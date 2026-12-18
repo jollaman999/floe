@@ -20,11 +20,18 @@
 它为每秒上报一千次甚至更多的鼠标而设计：服务端鼠标的每一次移动都会即时传出，电脑之间
 没有任何环节会把移动攒起来、之后再成批发送。
 
-服务端和客户端各自可以运行在 Windows 上，或运行在 Wayland 下使用 GNOME
-的 Linux 上；一个服务端可以同时接入多个客户端。Linux 的 X11 会话（Xfce 和其他 X11
-桌面）也能用，剪贴板可以传递文本、HTML 和图片，但复制的文件还不行，并且只在虚拟 X 显示上试过。macOS 的服务端和
-客户端已经写好，并在 CI 的 macOS 上完成了构建和单元测试，但还没有在真实的 Mac 上试过。
-它是一个使用自有协议的新程序，不能与 Synergy、Deskflow 或 Input Leap 配合使用。
+服务端和客户端可以运行在：
+
+- Windows 10、11。
+- Wayland 下的 Linux：GNOME 46 及以上（Ubuntu 24.04 及以上）、KDE Plasma 6。
+  GNOME 45 需要在权限对话框中取消勾选“记住此选择”。Ubuntu 22.04 这类更旧的
+  GNOME 缺少 Floe 需要的门户，请登录 X11 会话（“Ubuntu on Xorg”）。
+- Linux X11 会话（Xfce、Cinnamon、MATE 等）：剪贴板可以传递文本、HTML 和图片，
+  复制的文件暂不支持。只在虚拟 X 显示上试过。
+- macOS：已在 CI 中构建并通过单元测试，还没有在真实的 Mac 上试过。
+
+一个服务端可以同时接入多个客户端。Floe 使用自己的协议，不能与 Synergy、Deskflow、
+Input Leap 一起使用。
 
 ## 名字的由来
 

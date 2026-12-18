@@ -23,14 +23,19 @@ It is made for mice that report a thousand times a second or more: every move
 the server's mouse makes is passed on as it happens, and nothing between the
 computers holds moves back to send them later in a batch.
 
-The server and the client each run on Windows or on
-Linux with GNOME on Wayland; a server takes several clients at once. Linux X11
-sessions (Xfce and other X11 desktops) work too, sharing text, HTML and images
-through the clipboard but not yet copied files, and have only been tried on
-virtual X displays. A macOS server
-and client are written and built and unit tested on macOS in CI, but have not
-been tried on a real Mac yet. It is a new program with its own
-protocol and does not work with Synergy, Deskflow or Input Leap.
+The server and the client each run on:
+
+- Windows 10 and 11.
+- Linux on Wayland with GNOME 46 or newer (Ubuntu 24.04 and later) or KDE
+  Plasma 6. GNOME 45 works if you untick "Remember this selection" in its
+  permission dialog. Older GNOME, such as Ubuntu 22.04, lacks the desktop
+  portals Floe needs: log in to an X11 session there ("Ubuntu on Xorg").
+- Linux X11 sessions (Xfce, Cinnamon, MATE and others): text, HTML and images
+  go through the clipboard, copied files not yet. Tried on virtual X displays.
+- macOS: built and unit tested in CI, not yet tried on a real Mac.
+
+A server takes several clients at once. Floe has its own protocol and does
+not work with Synergy, Deskflow or Input Leap.
 
 ## The name
 
