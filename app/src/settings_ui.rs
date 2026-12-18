@@ -86,6 +86,14 @@ enum T {
     Saved,
     NotRunning,
     ConnectionNote,
+    Cut,
+    Paste,
+    Update,
+    UpToDate,
+    Checking,
+    InstallVersion,
+    Installing,
+    Updated,
     InfoTitle,
     SectionProgram,
     SectionRunning,
@@ -203,6 +211,17 @@ impl T {
                 "서버와 클라이언트 모두 이 포트의 TCP 와 UDP 를 씁니다. 서버는 들어오는 TCP·UDP 를, 클라이언트는 나가는 TCP·UDP 를 허용해야 합니다.",
             ),
             LanguageSummary => ("Language of this window", "이 창의 언어"),
+            Cut => ("Cut", "잘라내기"),
+            Paste => ("Paste", "붙여넣기"),
+            Update => ("Update", "업데이트"),
+            UpToDate => ("Up to date", "최신 버전입니다"),
+            Checking => ("Checking…", "확인하는 중…"),
+            InstallVersion => ("Install", "설치"),
+            Installing => ("Installing…", "설치하는 중…"),
+            Updated => (
+                "Updated: running Floe starts again",
+                "업데이트함: 실행 중인 Floe 가 다시 시작합니다",
+            ),
             InfoTitle => ("About Floe", "Floe 정보"),
             SectionProgram => ("Program", "프로그램"),
             SectionRunning => ("Running now", "지금 실행 중"),
@@ -596,6 +615,63 @@ impl T {
                 "Código fuente",
             ],
             State => ["状態", "状态", "狀態", "Zustand", "État", "Estado"],
+            Update => [
+                "アップデート",
+                "更新",
+                "更新",
+                "Aktualisierung",
+                "Mise à jour",
+                "Actualización",
+            ],
+            UpToDate => [
+                "最新です",
+                "已是最新",
+                "已是最新",
+                "Aktuell",
+                "À jour",
+                "Actualizado",
+            ],
+            Checking => [
+                "確認中…",
+                "检查中…",
+                "檢查中…",
+                "Wird geprüft…",
+                "Vérification…",
+                "Comprobando…",
+            ],
+            InstallVersion => [
+                "インストール",
+                "安装",
+                "安裝",
+                "Installieren",
+                "Installer",
+                "Instalar",
+            ],
+            Installing => [
+                "インストール中…",
+                "安装中…",
+                "安裝中…",
+                "Wird installiert…",
+                "Installation…",
+                "Instalando…",
+            ],
+            Updated => [
+                "更新しました：Floe が再起動します",
+                "已更新：Floe 将重新启动",
+                "已更新：Floe 將重新啟動",
+                "Aktualisiert: Floe startet neu",
+                "Mis à jour : Floe redémarre",
+                "Actualizado: Floe se reinicia",
+            ],
+            Cut => [
+                "切り取り",
+                "剪切",
+                "剪下",
+                "Ausschneiden",
+                "Couper",
+                "Cortar",
+            ],
+            Paste => ["貼り付け", "粘贴", "貼上", "Einfügen", "Coller", "Pegar"],
             LanguageSummary => [
                 "この画面の言語",
                 "此窗口的语言",
@@ -1724,7 +1800,7 @@ impl SettingsApp {
                     .password(!self.show_secret)
                     .font(egui::TextStyle::Monospace)
                     .desired_width(300.0);
-                typing |= ui.add(edit).has_focus();
+                typing |= text_menu(ui.add(edit), [t(T::Cut), t(T::Copy), t(T::Paste)]).has_focus();
                 let show = if self.show_secret {
                     t(T::Hide)
                 } else {
@@ -1796,7 +1872,7 @@ impl SettingsApp {
                             let edit = egui::TextEdit::singleline(new_name)
                                 .hint_text(t(T::NewName))
                                 .desired_width(INPUT_WIDTH - 70.0);
-                            let r = ui.add(edit);
+                            let r = text_menu(ui.add(edit), [t(T::Cut), t(T::Copy), t(T::Paste)]);
                             typing |= r.has_focus();
                             let enter =
                                 r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -1945,7 +2021,8 @@ impl SettingsApp {
                         let edit = egui::TextEdit::singleline(&mut form.port)
                             .hint_text(proto::DEFAULT_PORT.to_string())
                             .desired_width(INPUT_WIDTH);
-                        typing |= ui.add(edit).has_focus();
+                        typing |= text_menu(ui.add(edit), [t(T::Cut), t(T::Copy), t(T::Paste)])
+                            .has_focus();
                     });
                 }
                 Role::Client => {
@@ -1954,14 +2031,16 @@ impl SettingsApp {
                         let edit = egui::TextEdit::singleline(&mut form.server)
                             .hint_text("HOST[:PORT]")
                             .desired_width(INPUT_WIDTH);
-                        typing |= ui.add(edit).has_focus();
+                        typing |= text_menu(ui.add(edit), [t(T::Cut), t(T::Copy), t(T::Paste)])
+                            .has_focus();
                     });
                     let e = error_of("name");
                     row(ui, w, "name", t(T::ClientNameSummary), e, |ui| {
                         let edit = egui::TextEdit::singleline(&mut form.name)
                             .hint_text(host_name())
                             .desired_width(INPUT_WIDTH);
-                        typing |= ui.add(edit).has_focus();
+                        typing |= text_menu(ui.add(edit), [t(T::Cut), t(T::Copy), t(T::Paste)])
+                            .has_focus();
                     });
                 }
             });
@@ -2234,6 +2313,25 @@ fn header(ui: &mut egui::Ui) {
     });
 }
 
+/// A right-click menu on a text field: cut, copy and paste, through the
+/// system clipboard, on the field's selection.
+fn text_menu(r: egui::Response, [cut, copy, paste]: [&str; 3]) -> egui::Response {
+    r.context_menu(|ui| {
+        for (label, cmd) in [
+            (cut, egui::ViewportCommand::RequestCut),
+            (copy, egui::ViewportCommand::RequestCopy),
+            (paste, egui::ViewportCommand::RequestPaste),
+        ] {
+            if ui.button(label).clicked() {
+                r.request_focus();
+                ui.ctx().send_viewport_cmd(cmd);
+                ui.close();
+            }
+        }
+    });
+    r
+}
+
 /// What another Floe asks of an open window through its one-window port:
 /// `q` (the server or client quit) closes it, anything else brings it to the
 /// front.
@@ -2275,6 +2373,34 @@ struct InfoApp {
     /// Height last asked for, and when.
     fitted_h: f32,
     asked_at: Option<Instant>,
+    /// The update check or install running, and what it said last.
+    update: std::sync::Arc<std::sync::Mutex<UpdateState>>,
+}
+
+/// What the info window knows of updates.
+#[derive(Default, Clone)]
+enum UpdateState {
+    #[default]
+    Checking,
+    UpToDate,
+    Available(crate::update::Release),
+    Installing,
+    Done,
+    Failed(String),
+}
+
+/// Runs `job` on a thread of its own, putting what it says in `state`.
+fn run_update(
+    state: &std::sync::Arc<std::sync::Mutex<UpdateState>>,
+    ctx: &egui::Context,
+    job: impl FnOnce() -> UpdateState + Send + 'static,
+) {
+    let (state, ctx) = (state.clone(), ctx.clone());
+    std::thread::spawn(move || {
+        let s = job();
+        *state.lock().unwrap_or_else(|e| e.into_inner()) = s;
+        ctx.request_repaint();
+    });
 }
 
 impl eframe::App for InfoApp {
@@ -2287,6 +2413,11 @@ impl eframe::App for InfoApp {
                 T::InfoTitle.text(self.lang).to_string(),
             ));
             self.styled = true;
+            run_update(&self.update, &ctx, || match crate::update::check() {
+                Ok(Some(r)) => UpdateState::Available(r),
+                Ok(None) => UpdateState::UpToDate,
+                Err(e) => UpdateState::Failed(e),
+            });
         }
         if let Some(l) = &self.single {
             answer(l, &ctx);
@@ -2305,41 +2436,83 @@ impl eframe::App for InfoApp {
             ui.add(egui::Label::new(value).wrap());
             ui.end_row();
         };
-        let panel = egui::CentralPanel::default().show(ui, |ui| {
-            header(ui);
-            group(ui, t(T::SectionProgram), |ui| {
-                egui::Grid::new("program").num_columns(2).show(ui, |ui| {
-                    line(ui, t(T::Version), env!("CARGO_PKG_VERSION"));
-                    line(ui, t(T::License), "Apache-2.0");
-                    line(ui, "Log", &crate::live::log_path().display().to_string());
-                    ui.label(egui::RichText::new(t(T::Source)).weak());
-                    ui.hyperlink("https://github.com/jollaman999/floe");
-                    ui.end_row();
-                });
-            });
-            group(ui, t(T::SectionRunning), |ui| {
-                match self.live.as_ref().and_then(|(_, l)| l.as_ref()) {
-                    Some((role, status, peer)) => {
-                        egui::Grid::new("running").num_columns(2).show(ui, |ui| {
-                            let role = if role == "server" {
-                                t(T::RoleServer)
-                            } else {
-                                t(T::RoleClient)
-                            };
-                            line(ui, t(T::SectionRole), role);
-                            line(ui, t(T::State), status);
-                            if let Some(p) = peer {
-                                line(ui, "", p);
+        let panel =
+            egui::CentralPanel::default().show(ui, |ui| {
+                header(ui);
+                group(ui, t(T::SectionProgram), |ui| {
+                    egui::Grid::new("program").num_columns(2).show(ui, |ui| {
+                        line(ui, t(T::Version), env!("CARGO_PKG_VERSION"));
+                        line(ui, t(T::License), "Apache-2.0");
+                        ui.label(egui::RichText::new(t(T::Update)).weak());
+                        let state = self
+                            .update
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        ui.horizontal(|ui| match state {
+                            UpdateState::Checking => {
+                                ui.label(t(T::Checking));
+                            }
+                            UpdateState::UpToDate => {
+                                ui.label(t(T::UpToDate));
+                            }
+                            UpdateState::Available(r) => {
+                                ui.label(format!(
+                                    "{} \u{2192} {}",
+                                    env!("CARGO_PKG_VERSION"),
+                                    r.version
+                                ));
+                                if ui.button(t(T::InstallVersion)).clicked() {
+                                    *self.update.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        UpdateState::Installing;
+                                    run_update(&self.update, &ctx, move || {
+                                        match crate::update::install(&r) {
+                                            Ok(()) => UpdateState::Done,
+                                            Err(e) => UpdateState::Failed(e),
+                                        }
+                                    });
+                                }
+                            }
+                            UpdateState::Installing => {
+                                ui.label(t(T::Installing));
+                            }
+                            UpdateState::Done => {
+                                ui.label(t(T::Updated));
+                            }
+                            UpdateState::Failed(e) => {
+                                ui.add(egui::Label::new(egui::RichText::new(e).weak()).wrap());
                             }
                         });
+                        ui.end_row();
+                        line(ui, "Log", &crate::live::log_path().display().to_string());
+                        ui.label(egui::RichText::new(t(T::Source)).weak());
+                        ui.hyperlink("https://github.com/jollaman999/floe");
+                        ui.end_row();
+                    });
+                });
+                group(ui, t(T::SectionRunning), |ui| {
+                    match self.live.as_ref().and_then(|(_, l)| l.as_ref()) {
+                        Some((role, status, peer)) => {
+                            egui::Grid::new("running").num_columns(2).show(ui, |ui| {
+                                let role = if role == "server" {
+                                    t(T::RoleServer)
+                                } else {
+                                    t(T::RoleClient)
+                                };
+                                line(ui, t(T::SectionRole), role);
+                                line(ui, t(T::State), status);
+                                if let Some(p) = peer {
+                                    line(ui, "", p);
+                                }
+                            });
+                        }
+                        None => {
+                            ui.label(egui::RichText::new(t(T::NotRunning)).weak());
+                        }
                     }
-                    None => {
-                        ui.label(egui::RichText::new(t(T::NotRunning)).weak());
-                    }
-                }
+                });
+                ui.min_rect().bottom()
             });
-            ui.min_rect().bottom()
-        });
         // As tall as what it shows: no empty space below.
         // Checked against the window's real height, again after a while: a
         // resize asked for before the window is shown can be dropped.
@@ -2405,6 +2578,7 @@ pub fn run_info() -> ExitCode {
         live: None,
         fitted_h: 0.0,
         asked_at: None,
+        update: Default::default(),
     };
     let r = eframe::run_native(
         TITLE,
