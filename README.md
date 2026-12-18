@@ -21,9 +21,10 @@ the server's mouse makes is passed on as it happens, and nothing between the
 computers holds moves back to send them later in a batch.
 
 Status: work in progress. The server and the client each run on Windows or on
-Linux with GNOME on Wayland; a server takes several clients at once. It is a
-new program with its own protocol and does not work with Synergy, Deskflow or
-Input Leap.
+Linux with GNOME on Wayland; a server takes several clients at once. A macOS
+server and client are written and built and unit tested on macOS in CI, but
+have not been tried on a real Mac yet. It is a new program with its own
+protocol and does not work with Synergy, Deskflow or Input Leap.
 
 ## How it differs
 
@@ -50,7 +51,8 @@ Input Leap.
   in the other's. They are sent when copied, over a connection of their own so
   keys are not held up, up to 4 GiB at a time, and checked with SHA-256 on
   arrival.
-- Scroll Lock on the server brings the cursor home at once.
+- Scroll Lock on the server brings the cursor home at once. A Mac sees Scroll
+  Lock of a PC keyboard as F14, so F14 does it there.
 - If the connection drops, every key and button held on the client is let go,
   the server takes its mouse back, and the client keeps trying to connect again.
 - On GNOME the client asks once for permission to control the desktop and keeps
@@ -166,6 +168,11 @@ under the same name, its older connection is closed.
 The cursor comes back from a client next to the pixel that lies against where it
 left, so moving straight across and back returns to the same place.
 
+On macOS, both the server and the client need the Accessibility permission
+(System Settings > Privacy & Security > Accessibility), and the server also
+Input Monitoring, given to `floe` or to the terminal it runs in. Without it
+they say so and stop; macOS offers the setting on the first start.
+
 ## How it works
 
 ```mermaid
@@ -195,6 +202,9 @@ cargo build --release            # target/release/floe
 cargo test
 ```
 
+On a Mac the same commands work once the Xcode command line tools are installed
+(`xcode-select --install`).
+
 The Windows server is built with the GNU toolchain, natively or from Linux:
 
 ```sh
@@ -204,7 +214,7 @@ cargo build --release --target x86_64-pc-windows-gnu -p floe
 
 ## Planned
 
-- macOS.
+- Trying the macOS server and client on a real Mac; copied files on macOS.
 
 ## License
 

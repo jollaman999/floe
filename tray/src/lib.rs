@@ -100,6 +100,7 @@ impl View {
 
 /// The menu from top to bottom.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 pub(crate) enum Entry {
     /// A line of text that cannot be clicked.
     Line(String),
@@ -122,6 +123,7 @@ pub(crate) fn open_settings() {
     }
 }
 
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 pub(crate) fn menu(view: &View) -> Vec<Entry> {
     let mut entries = vec![Entry::Line(view.status_line.clone())];
     if let Some(p) = &view.peer_line {
@@ -145,6 +147,9 @@ impl Backend {
             Backend::Sni(h) => h.update(view),
             #[cfg(windows)]
             Backend::Windows(h) => h.update(view),
+            // No backend here (macOS): `open` fails, so there is never one.
+            #[cfg(not(any(target_os = "linux", windows)))]
+            _ => drop(view),
         }
     }
 }

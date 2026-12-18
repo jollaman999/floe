@@ -474,7 +474,7 @@ impl Engine {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::Side;
     use crate::edge::{Align, Layout, Rect};
@@ -536,7 +536,8 @@ mod tests {
         }]
     }
 
-    fn entered() -> (Engine, Vec<Out>) {
+    /// An engine with one client right of the server, entered.
+    pub(crate) fn entered() -> (Engine, Vec<Out>) {
         let mut e = single(RIGHT, CLIENT);
         let mut out = Vec::new();
         assert!(e.on_local_move(&hit(1919, 540), &mut out));

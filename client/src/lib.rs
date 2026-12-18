@@ -16,6 +16,10 @@
 //! with the server both ways: a change made by another program goes out as
 //! `ClipOffer`, and the server's offers are put on the clipboard. Files
 //! copied in a file manager travel both ways too, over a second connection.
+//!
+//! On macOS the injector posts Quartz events instead, the screen is every
+//! active display together, and the pasteboard is shared (text, HTML and
+//! PNG; not files).
 
 use std::fmt;
 use std::io;
@@ -32,6 +36,10 @@ mod ei;
 mod filelink;
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 mod inject;
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod mac_logic;
 #[cfg(target_os = "linux")]
 pub mod portal;
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
@@ -70,7 +78,7 @@ impl fmt::Display for ClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unsupported => {
-                f.write_str("input injection is only implemented on Linux and Windows")
+                f.write_str("input injection is only implemented on Linux, Windows and macOS")
             }
             Self::Io(e) => write!(f, "i/o error: {e}"),
             Self::Proto(e) => write!(f, "{e}"),
@@ -105,11 +113,15 @@ pub fn run(cfg: ClientConfig) -> Result<(), ClientError> {
 /// [`Status::request_quit`] was called and the keys and buttons held down on
 /// this desktop are released.
 pub fn run_with(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientError> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         status.set_connecting(&cfg.server.to_string());
         let (events_tx, events) = std::sync::mpsc::channel();
+        #[cfg(target_os = "linux")]
         let (inj, injector) = ei::start(events_tx.clone(), status.clone())?;
+        #[cfg(target_os = "macos")]
+        let (inj, injector) = mac::start(events_tx.clone(), status.clone())?;
+        #[cfg(target_os = "linux")]
         if let Some(link) = &inj.clip {
             filelink::enable(link);
         }
@@ -135,7 +147,7 @@ pub fn run_with(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientErro
         let _ = injector.join();
         r
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
         let _ = (cfg, status);
         Err(ClientError::Unsupported)

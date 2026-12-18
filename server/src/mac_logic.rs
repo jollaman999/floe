@@ -1,0 +1,316 @@
+//! The parts of the macOS capture that need no macOS calls, so their tests
+//! run on every platform: key codes for the engine, modifier state from event
+//! flags, buttons, wheel and screen geometry.
+
+use proto::mac_keys;
+use proto::{BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, WHEEL_DELTA};
+
+use crate::edge::Rect;
+use crate::keymap;
+
+/// macOS virtual key code of Caps Lock.
+pub const KEY_CAPS_LOCK: u16 = 0x39;
+
+/// The engine takes keys as the Windows low-level hook reports them: a
+/// virtual key that tells keys apart, and a scan code it turns into an evdev
+/// code. This gives a macOS key the same shape: the scan code (and extended
+/// flag) that `keymap::to_evdev` maps to the key's evdev code, and a virtual
+/// key that no Windows key uses, unique for each macOS key. The keys the
+/// engine knows only by their Windows virtual key (Scroll Lock, which leaves
+/// the client, Pause, Num Lock, Print Screen and the Korean keys) get that
+/// virtual key. Keys with no evdev code, or none the engine can reach (F16 to
+/// F20, keypad =, the JIS keys), get a scan code of 0: the engine swallows
+/// them while remote and sends nothing.
+pub fn engine_key(keycode: u16) -> (u32, u32, bool) {
+    let none = (0x2_0000 | u32::from(keycode), 0, false);
+    let Some(code) = mac_keys::mac_to_evdev(keycode) else {
+        return none;
+    };
+    let own = 0x1_0000 | code;
+    match code {
+        70 => (keymap::VK_SCROLL, 0x46, false),
+        keymap::KEY_HANGEUL => (keymap::VK_HANGUL, 0, false),
+        keymap::KEY_HANJA => (keymap::VK_HANJA, 0, false),
+        119 => (0x13, 0, false), // VK_PAUSE
+        69 => (0x90, 0, false),  // VK_NUMLOCK
+        99 => (0x2C, 0, false),  // VK_SNAPSHOT
+        1..=0x53 => (own, code, false),
+        86 => (own, 0x56, false),
+        87 => (own, 0x57, false),
+        88 => (own, 0x58, false),
+        _ => match extended_scan(code) {
+            Some(scan) => (own, scan, true),
+            None => none,
+        },
+    }
+}
+
+/// The extended set 1 scan code of an evdev code, for the keys
+/// `keymap::to_evdev` knows by one.
+fn extended_scan(code: u32) -> Option<u32> {
+    Some(match code {
+        96 => 0x1C,  // keypad Enter
+        97 => 0x1D,  // right Control
+        98 => 0x35,  // keypad /
+        100 => 0x38, // right Alt
+        102 => 0x47, // Home
+        103 => 0x48, // Up
+        104 => 0x49, // Page Up
+        105 => 0x4B, // Left
+        106 => 0x4D, // Right
+        107 => 0x4F, // End
+        108 => 0x50, // Down
+        109 => 0x51, // Page Down
+        110 => 0x52, // Insert
+        111 => 0x53, // Delete
+        113 => 0x20, // mute
+        114 => 0x2E, // volume down
+        115 => 0x30, // volume up
+        125 => 0x5B, // left Meta
+        126 => 0x5C, // right Meta
+        127 => 0x5D, // menu
+        _ => return None,
+    })
+}
+
+// CGEventFlags: one bit for each modifier, and one for each key of a pair
+// (the NX_DEVICE* masks of IOLLEvent.h).
+pub const FLAG_SHIFT: u64 = 0x0002_0000;
+pub const FLAG_CONTROL: u64 = 0x0004_0000;
+pub const FLAG_OPTION: u64 = 0x0008_0000;
+pub const FLAG_COMMAND: u64 = 0x0010_0000;
+pub const FLAG_LEFT_CONTROL: u64 = 0x0000_0001;
+pub const FLAG_LEFT_SHIFT: u64 = 0x0000_0002;
+pub const FLAG_RIGHT_SHIFT: u64 = 0x0000_0004;
+pub const FLAG_LEFT_COMMAND: u64 = 0x0000_0008;
+pub const FLAG_RIGHT_COMMAND: u64 = 0x0000_0010;
+pub const FLAG_LEFT_OPTION: u64 = 0x0000_0020;
+pub const FLAG_RIGHT_OPTION: u64 = 0x0000_0040;
+pub const FLAG_RIGHT_CONTROL: u64 = 0x0000_2000;
+
+/// `(key code, its own bit, the other key's bit, the modifier bit)`.
+const MODIFIERS: [(u16, u64, u64, u64); 8] = [
+    (0x38, FLAG_LEFT_SHIFT, FLAG_RIGHT_SHIFT, FLAG_SHIFT),
+    (0x3C, FLAG_RIGHT_SHIFT, FLAG_LEFT_SHIFT, FLAG_SHIFT),
+    (0x3B, FLAG_LEFT_CONTROL, FLAG_RIGHT_CONTROL, FLAG_CONTROL),
+    (0x3E, FLAG_RIGHT_CONTROL, FLAG_LEFT_CONTROL, FLAG_CONTROL),
+    (0x3A, FLAG_LEFT_OPTION, FLAG_RIGHT_OPTION, FLAG_OPTION),
+    (0x3D, FLAG_RIGHT_OPTION, FLAG_LEFT_OPTION, FLAG_OPTION),
+    (0x37, FLAG_LEFT_COMMAND, FLAG_RIGHT_COMMAND, FLAG_COMMAND),
+    (0x36, FLAG_RIGHT_COMMAND, FLAG_LEFT_COMMAND, FLAG_COMMAND),
+];
+
+/// A modifier key reports itself in a flags-changed event: whether the key
+/// `keycode` is down now that the flags are `flags`. `None` for keys that are
+/// not one of the eight modifiers (Caps Lock and Fn included). The key's own
+/// bit decides; an event without either key's bit of the pair (made by a
+/// program rather than a keyboard) falls back to the modifier bit.
+pub fn modifier_down(keycode: u16, flags: u64) -> Option<bool> {
+    let &(_, own, other, any) = MODIFIERS.iter().find(|m| m.0 == keycode)?;
+    if flags & (own | other) != 0 {
+        return Some(flags & own != 0);
+    }
+    Some(flags & any != 0)
+}
+
+/// `BUTTON_*` for a macOS mouse button number (kCGMouseEventButtonNumber).
+pub fn button_of(number: i64) -> Option<u8> {
+    Some(match number {
+        0 => BUTTON_LEFT,
+        1 => BUTTON_RIGHT,
+        2 => BUTTON_MIDDLE,
+        3 => BUTTON_BACK,
+        4 => BUTTON_FORWARD,
+        _ => return None,
+    })
+}
+
+/// Wheel for `Msg::Wheel` from a scroll event's line deltas
+/// (kCGScrollWheelEventFixedPtDeltaAxis1 and 2): positive axis 1 is up and
+/// positive axis 2 is left, while the message has positive dx to the right.
+pub fn wheel_of(axis1: f64, axis2: f64) -> (i32, i32) {
+    let units = |lines: f64| (lines * f64::from(WHEEL_DELTA)).round() as i32;
+    (units(-axis2), units(axis1))
+}
+
+/// The bounding box of `monitors`.
+pub fn desktop(monitors: &[Rect]) -> Option<Rect> {
+    let first = *monitors.first()?;
+    Some(monitors.iter().fold(first, |a, m| Rect {
+        left: a.left.min(m.left),
+        top: a.top.min(m.top),
+        right: a.right.max(m.right),
+        bottom: a.bottom.max(m.bottom),
+    }))
+}
+
+/// The monitor holding (x, y), or the nearest one.
+pub fn monitor_at(monitors: &[Rect], (x, y): (i32, i32)) -> Option<Rect> {
+    monitors.iter().copied().min_by_key(|m| {
+        let (cx, cy) = m.clamp(x, y);
+        let (dx, dy) = (i64::from(cx - x), i64::from(cy - y));
+        dx * dx + dy * dy
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{Engine, Out};
+    use proto::Msg;
+
+    #[test]
+    fn every_reachable_key_comes_out_of_the_engine_as_its_evdev_code() {
+        let unreachable = [0x40, 0x4F, 0x50, 0x51, 0x5A, 0x5D, 0x5E, 0x5F, 0x6A];
+        let mut vks = Vec::new();
+        for (mac, evdev) in mac_keys::pairs() {
+            let (vk, scan, ext) = engine_key(mac);
+            vks.push(vk);
+            let want = (!unreachable.contains(&mac)).then_some(evdev);
+            assert_eq!(keymap::to_evdev(vk, scan, ext), want, "mac {mac:#x}");
+            assert!(!keymap::is_fake_shift(scan, ext), "mac {mac:#x}");
+        }
+        let n = vks.len();
+        vks.sort_unstable();
+        vks.dedup();
+        assert_eq!(vks.len(), n, "the engine tells keys apart by virtual key");
+        // Fn has no evdev code.
+        assert_eq!(keymap::to_evdev(engine_key(0x3F).0, 0, false), None);
+    }
+
+    fn entered() -> (Engine, Vec<Out>) {
+        let (e, mut out) = crate::engine::tests::entered();
+        out.clear();
+        (e, out)
+    }
+
+    fn press(e: &mut Engine, mac: u16, down: bool, out: &mut Vec<Out>) -> bool {
+        let (vk, scan, ext) = engine_key(mac);
+        e.on_key(vk, scan, ext, down, out)
+    }
+
+    #[test]
+    fn left_and_right_modifiers_reach_the_client_apart() {
+        let (mut e, mut out) = entered();
+        // Shift, Control, Option (Alt) and Command (Win), left then right.
+        let keys = [0x38, 0x3C, 0x3B, 0x3E, 0x3A, 0x3D, 0x37, 0x36];
+        for k in keys {
+            assert!(press(&mut e, k, true, &mut out));
+        }
+        for k in keys {
+            assert!(press(&mut e, k, false, &mut out));
+        }
+        let codes: Vec<(u32, bool)> = out
+            .iter()
+            .map(|o| match o {
+                Out::Send(Msg::Key { code, down }) => (*code, *down),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        let evdev = [42, 54, 29, 97, 56, 100, 125, 126];
+        let want: Vec<(u32, bool)> = evdev
+            .iter()
+            .map(|c| (*c, true))
+            .chain(evdev.iter().map(|c| (*c, false)))
+            .collect();
+        assert_eq!(codes, want);
+    }
+
+    #[test]
+    fn scroll_lock_from_a_mac_keyboard_leaves() {
+        let (mut e, mut out) = entered();
+        assert!(press(&mut e, 0x6B, true, &mut out));
+        assert!(matches!(out.as_slice(), [Out::Left { .. }]));
+        assert!(!e.is_remote());
+    }
+
+    #[test]
+    fn keys_without_a_code_are_swallowed_silently() {
+        let (mut e, mut out) = entered();
+        assert!(press(&mut e, 0x3F, true, &mut out)); // Fn
+        assert!(press(&mut e, 0x3F, false, &mut out));
+        assert!(press(&mut e, 0x4F, true, &mut out)); // F18
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn modifier_state_from_the_flags() {
+        // Left Shift down, then right Shift down while left is held.
+        assert_eq!(
+            modifier_down(0x38, FLAG_SHIFT | FLAG_LEFT_SHIFT),
+            Some(true)
+        );
+        let both = FLAG_SHIFT | FLAG_LEFT_SHIFT | FLAG_RIGHT_SHIFT;
+        assert_eq!(modifier_down(0x3C, both), Some(true));
+        // Left Shift up while right is still held: the modifier bit stays.
+        assert_eq!(
+            modifier_down(0x38, FLAG_SHIFT | FLAG_RIGHT_SHIFT),
+            Some(false)
+        );
+        assert_eq!(modifier_down(0x3C, 0), Some(false));
+        assert_eq!(
+            modifier_down(0x3E, FLAG_CONTROL | FLAG_RIGHT_CONTROL),
+            Some(true)
+        );
+        assert_eq!(
+            modifier_down(0x3D, FLAG_OPTION | FLAG_RIGHT_OPTION),
+            Some(true)
+        );
+        assert_eq!(
+            modifier_down(0x37, FLAG_COMMAND | FLAG_LEFT_COMMAND),
+            Some(true)
+        );
+        assert_eq!(
+            modifier_down(0x36, FLAG_COMMAND | FLAG_LEFT_COMMAND),
+            Some(false)
+        );
+        // Without the bits of a pair, the modifier bit decides.
+        assert_eq!(modifier_down(0x3A, FLAG_OPTION), Some(true));
+        assert_eq!(modifier_down(0x3A, 0), Some(false));
+        assert_eq!(modifier_down(KEY_CAPS_LOCK, FLAG_SHIFT), None);
+        assert_eq!(modifier_down(0x00, FLAG_SHIFT), None);
+    }
+
+    #[test]
+    fn buttons_and_wheel() {
+        assert_eq!(button_of(0), Some(BUTTON_LEFT));
+        assert_eq!(button_of(1), Some(BUTTON_RIGHT));
+        assert_eq!(button_of(2), Some(BUTTON_MIDDLE));
+        assert_eq!(button_of(3), Some(BUTTON_BACK));
+        assert_eq!(button_of(4), Some(BUTTON_FORWARD));
+        assert_eq!(button_of(5), None);
+        assert_eq!(wheel_of(1.0, 0.0), (0, WHEEL_DELTA));
+        assert_eq!(wheel_of(-2.0, 0.0), (0, -2 * WHEEL_DELTA));
+        assert_eq!(wheel_of(0.0, 1.0), (-WHEEL_DELTA, 0));
+        assert_eq!(wheel_of(0.25, -0.5), (60, 30));
+    }
+
+    const MAIN: Rect = Rect {
+        left: 0,
+        top: 0,
+        right: 1440,
+        bottom: 900,
+    };
+    const LEFT: Rect = Rect {
+        left: -1920,
+        top: -180,
+        right: 0,
+        bottom: 900,
+    };
+
+    #[test]
+    fn edges_of_the_whole_desktop() {
+        let mons = [MAIN, LEFT];
+        assert_eq!(
+            desktop(&mons),
+            Some(Rect {
+                left: -1920,
+                top: -180,
+                right: 1440,
+                bottom: 900
+            })
+        );
+        assert_eq!(monitor_at(&mons, (-5, 1000)), Some(LEFT));
+        assert_eq!(monitor_at(&mons, (2000, 0)), Some(MAIN));
+    }
+}

@@ -22,6 +22,7 @@
 mod conn;
 mod crypto;
 mod error;
+pub mod mac_keys;
 mod motion;
 mod msg;
 pub mod status;

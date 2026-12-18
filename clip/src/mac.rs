@@ -1,0 +1,280 @@
+//! macOS: the general pasteboard (`NSPasteboard`), called through the
+//! Objective-C runtime.
+//!
+//! Read and written: plain text (`public.utf8-plain-text`), HTML
+//! (`public.html`) and PNG (`public.png`). An image only on the pasteboard
+//! as TIFF, and copied files, are not shared. The pasteboard has no change
+//! notification; a thread compares its change count four times a second.
+//! Changes this side made are not reported.
+
+use std::ffi::{CStr, c_void};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use crate::convert::{normalize_html, normalize_text};
+use crate::{ClipError, Clipboard, Formats, Gate, MIME_HTML, MIME_PNG, MIME_TEXT, OnChange};
+
+type Id = *mut c_void;
+type Sel = *mut c_void;
+
+#[cfg_attr(target_os = "macos", link(name = "objc"))]
+unsafe extern "C" {
+    fn objc_getClass(name: *const std::ffi::c_char) -> Id;
+    fn sel_registerName(name: *const std::ffi::c_char) -> Sel;
+    fn objc_msgSend();
+    fn objc_autoreleasePoolPush() -> *mut c_void;
+    fn objc_autoreleasePoolPop(pool: *mut c_void);
+}
+
+#[cfg_attr(target_os = "macos", link(name = "AppKit", kind = "framework"))]
+unsafe extern "C" {
+    static NSPasteboardTypeString: Id;
+    static NSPasteboardTypeHTML: Id;
+    static NSPasteboardTypePNG: Id;
+}
+
+const POLL: Duration = Duration::from_millis(250);
+
+/// `objc_msgSend` with the signature of the method called. The runtime
+/// entry point has none of its own and must be called through the right one.
+macro_rules! msg {
+    ($ret:ty; $obj:expr, $sel:expr $(, $arg:expr => $t:ty)*) => {{
+        let f: unsafe extern "C" fn(Id, Sel $(, $t)*) -> $ret =
+            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        f($obj, sel($sel) $(, $arg)*)
+    }};
+}
+
+/// # Safety
+/// Calls into the Objective-C runtime.
+unsafe fn sel(name: &CStr) -> Sel {
+    unsafe { sel_registerName(name.as_ptr()) }
+}
+
+/// An autorelease pool for the calls made while it lives.
+struct Pool(*mut c_void);
+
+impl Pool {
+    fn new() -> Pool {
+        // SAFETY: popped on drop, on the same thread.
+        Pool(unsafe { objc_autoreleasePoolPush() })
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        // SAFETY: pushed by `Pool::new`.
+        unsafe { objc_autoreleasePoolPop(self.0) }
+    }
+}
+
+/// # Safety
+/// Calls into the Objective-C runtime; keep a [`Pool`] alive around it.
+unsafe fn pasteboard() -> Result<Id, ClipError> {
+    unsafe {
+        let class = objc_getClass(c"NSPasteboard".as_ptr());
+        if class.is_null() {
+            return Err(ClipError::Os("no NSPasteboard class".into()));
+        }
+        let pb = msg!(Id; class, c"generalPasteboard");
+        if pb.is_null() {
+            return Err(ClipError::Os("no general pasteboard".into()));
+        }
+        Ok(pb)
+    }
+}
+
+fn change_count() -> Result<isize, ClipError> {
+    let _pool = Pool::new();
+    // SAFETY: a method of the pasteboard with no arguments.
+    unsafe {
+        let pb = pasteboard()?;
+        Ok(msg!(isize; pb, c"changeCount"))
+    }
+}
+
+/// The three types, in the order of [`crate::usable`].
+fn types() -> [(&'static str, Id); 3] {
+    // SAFETY: constant NSString objects of AppKit.
+    unsafe {
+        [
+            (MIME_TEXT, NSPasteboardTypeString),
+            (MIME_HTML, NSPasteboardTypeHTML),
+            (MIME_PNG, NSPasteboardTypePNG),
+        ]
+    }
+}
+
+/// What the pasteboard holds in the three types, and its change count.
+fn read() -> Result<(Formats, isize), ClipError> {
+    let max = proto::MAX_FRAME_LEN;
+    let _pool = Pool::new();
+    let mut formats = Vec::new();
+    // SAFETY: NSPasteboard and NSData methods; the bytes are copied while the
+    // pool keeps the data object alive.
+    unsafe {
+        let pb = pasteboard()?;
+        let count = msg!(isize; pb, c"changeCount");
+        for (mime, ty) in types() {
+            let data = msg!(Id; pb, c"dataForType:", ty => Id);
+            if data.is_null() {
+                continue;
+            }
+            let len = msg!(usize; data, c"length");
+            if len > max {
+                return Err(ClipError::TooLarge { len, max });
+            }
+            let bytes = msg!(*const u8; data, c"bytes");
+            let raw = if bytes.is_null() || len == 0 {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(bytes, len).to_vec()
+            };
+            let value = match mime {
+                MIME_TEXT => normalize_text(&raw),
+                MIME_HTML => normalize_html(&raw),
+                _ => raw,
+            };
+            if !value.is_empty() {
+                formats.push((mime.to_owned(), value));
+            }
+        }
+        Ok((formats, count))
+    }
+}
+
+/// Empties the pasteboard, puts `items` and returns the change count after.
+fn write(items: &Formats) -> Result<isize, ClipError> {
+    let _pool = Pool::new();
+    // SAFETY: NSPasteboard and NSData methods; NSData copies the bytes.
+    unsafe {
+        let pb = pasteboard()?;
+        let data_class = objc_getClass(c"NSData".as_ptr());
+        if data_class.is_null() {
+            return Err(ClipError::Os("no NSData class".into()));
+        }
+        msg!(isize; pb, c"clearContents");
+        let mut put = 0;
+        for (mime, bytes) in items {
+            let Some((_, ty)) = types().into_iter().find(|(m, _)| m == mime) else {
+                continue;
+            };
+            let data = msg!(Id; data_class, c"dataWithBytes:length:",
+                bytes.as_ptr() as *const c_void => *const c_void, bytes.len() => usize);
+            if data.is_null() {
+                continue;
+            }
+            if msg!(u8; pb, c"setData:forType:", data => Id, ty => Id) != 0 {
+                put += 1;
+            }
+        }
+        let count = msg!(isize; pb, c"changeCount");
+        if put == 0 {
+            return Err(ClipError::Os(
+                "the pasteboard took none of the types".into(),
+            ));
+        }
+        Ok(count)
+    }
+}
+
+struct Shared {
+    gate: Gate,
+    /// The change count after this side last wrote; a change with this count
+    /// is not reported.
+    own: AtomicIsize,
+    stop: AtomicBool,
+    /// Held while writing, so the watcher does not read half a change.
+    writing: Mutex<()>,
+}
+
+/// The macOS pasteboard. Dropping it ends the watching thread.
+pub struct MacClipboard {
+    shared: Arc<Shared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl MacClipboard {
+    pub fn new() -> Result<Self, ClipError> {
+        let first = change_count()?;
+        let shared = Arc::new(Shared {
+            gate: Gate::new(),
+            own: AtomicIsize::new(first),
+            stop: AtomicBool::new(false),
+            writing: Mutex::new(()),
+        });
+        let thread = {
+            let shared = shared.clone();
+            thread::Builder::new()
+                .name("clip-watch".into())
+                .spawn(move || watch_loop(&shared, first))
+                .map_err(|e| ClipError::Os(e.to_string()))?
+        };
+        Ok(Self {
+            shared,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for MacClipboard {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn watch_loop(shared: &Shared, mut last: isize) {
+    while !shared.stop.load(Ordering::Acquire) {
+        thread::sleep(POLL);
+        let count = match change_count() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("clip: pasteboard: {e}");
+                continue;
+            }
+        };
+        if count == last {
+            continue;
+        }
+        let _writing = shared.writing.lock().unwrap_or_else(|e| e.into_inner());
+        last = count;
+        if count == shared.own.load(Ordering::Acquire) {
+            continue;
+        }
+        let generation = shared.gate.begin_read();
+        match read() {
+            Ok((formats, at)) => {
+                last = at;
+                shared.gate.deliver(generation, formats);
+            }
+            Err(e @ ClipError::TooLarge { .. }) => {
+                eprintln!("clip: clipboard change {e}; not sent")
+            }
+            Err(e) => eprintln!("clip: reading the pasteboard: {e}"),
+        }
+    }
+}
+
+impl Clipboard for MacClipboard {
+    fn watch(&mut self, on_change: OnChange) {
+        self.shared.gate.watch(on_change);
+    }
+
+    fn set(&mut self, formats: Formats) -> Result<(), ClipError> {
+        let items = crate::usable(formats)?;
+        let _writing = self
+            .shared
+            .writing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.shared.gate.peer_set(&items);
+        let count = write(&items)?;
+        self.shared.own.store(count, Ordering::Release);
+        Ok(())
+    }
+}

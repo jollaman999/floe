@@ -3,8 +3,9 @@
 //! [`run`] keeps any number of clients connected at once, each with its own
 //! control connection, motion address and pings. Each client screen sits next
 //! to the server screen or next to another client screen ([`layout`]). While a
-//! placed client is connected, low-level hooks and Raw Input (Windows) or the
-//! InputCapture portal (Linux, see `linux.rs`) watch the local mouse and keyboard; when the cursor hits a border with a client next to it,
+//! placed client is connected, low-level hooks and Raw Input (Windows), the
+//! InputCapture portal (Linux, see `linux.rs`) or an event tap (macOS) watch
+//! the local mouse and keyboard; when the cursor hits a border with a client next to it,
 //! input is swallowed locally and sent to that client only, moving on to the
 //! screen beyond each border the virtual cursor crosses, until it crosses back
 //! to the server, Scroll Lock is pressed or the client goes away. The clipboard
@@ -47,6 +48,10 @@ mod keymap;
 pub mod layout;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod mac_logic;
 mod pointer;
 #[cfg(target_os = "linux")]
 mod portal;
@@ -124,7 +129,7 @@ pub enum ServerError {
     Capture(String),
     /// The arrangement of client screens does not hold together.
     Layout(String),
-    /// Input capture is only implemented on Windows and Linux.
+    /// Input capture is only implemented on Windows, Linux and macOS.
     Unsupported,
 }
 
@@ -136,7 +141,7 @@ impl fmt::Display for ServerError {
             Self::Protocol(m) => write!(f, "client error: {m}"),
             Self::Capture(m) => write!(f, "input capture failed: {m}"),
             Self::Layout(m) => write!(f, "screen arrangement: {m}"),
-            Self::Unsupported => f.write_str("the server only runs on Windows and Linux"),
+            Self::Unsupported => f.write_str("the server only runs on Windows, Linux and macOS"),
         }
     }
 }
@@ -201,10 +206,13 @@ pub fn run_watched(
     watch: Arc<layout::Watch>,
     status: Arc<Status>,
 ) -> Result<(), ServerError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         start_time();
+        #[cfg(windows)]
         win::init_process();
+        #[cfg(target_os = "macos")]
+        mac::init_process()?;
         let listener = std::net::TcpListener::bind(cfg.listen)?;
         let udp = UdpSocket::bind(listener.local_addr()?)?;
         log!("listening on {} (tcp+udp)", listener.local_addr()?);
@@ -214,7 +222,10 @@ pub fn run_watched(
             &cfg,
             watch,
             status,
+            #[cfg(windows)]
             win::start_capture,
+            #[cfg(target_os = "macos")]
+            mac::start_capture,
             open_clipboard,
         )
     }
@@ -222,7 +233,7 @@ pub fn run_watched(
     {
         linux::run(cfg, watch, status)
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         let _ = (cfg, watch, status);
         Err(ServerError::Unsupported)
@@ -308,6 +319,11 @@ where
                 Err(e) => log!("session with {addr} failed: {e}"),
             })?;
     }
+}
+
+#[cfg(target_os = "macos")]
+fn open_clipboard() -> Result<Box<dyn Clipboard + Send>, ClipError> {
+    Ok(Box::new(clip::mac::MacClipboard::new()?))
 }
 
 /// Events for the thread that owns a control channel writer, and for the hub.

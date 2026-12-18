@@ -18,7 +18,8 @@
 //! that copies what was just set would otherwise send it back.
 //!
 //! Backends: [`portal::PortalClipboard`] on Linux (the Clipboard portal on a
-//! RemoteDesktop or InputCapture session), [`windows::WinClipboard`] on Windows.
+//! RemoteDesktop or InputCapture session), [`windows::WinClipboard`] on Windows,
+//! [`mac::MacClipboard`] on macOS (text, HTML and PNG only).
 
 use std::fmt;
 
@@ -27,6 +28,8 @@ pub mod convert;
 pub mod files;
 mod gate;
 
+#[cfg(target_os = "macos")]
+pub mod mac;
 #[cfg(target_os = "linux")]
 pub mod portal;
 #[cfg(windows)]
@@ -71,7 +74,7 @@ pub enum ClipError {
     Closed,
     /// An image could not be decoded or converted.
     Image(String),
-    /// A system call failed (Windows).
+    /// A system call failed (Windows, macOS).
     Os(String),
     /// A portal call failed (Linux).
     Portal(String),
