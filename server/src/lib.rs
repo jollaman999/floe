@@ -29,8 +29,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use clip::{ClipError, Clipboard, Formats};
 use proto::status::Status;
 use proto::{
-    Conn, ConnWriter, MOTION_PACKET_LEN, MotionFilter, MotionSender, Msg, PROTOCOL_VERSION,
-    ProtoError,
+    ClipJoiner, ClipSender, Conn, ConnWriter, LastHeard, MOTION_PACKET_LEN, MotionFilter,
+    MotionSender, Msg, PROTOCOL_VERSION, ProtoError,
 };
 
 use crate::layout::Plan;
@@ -184,8 +184,13 @@ pub fn log_line(args: fmt::Arguments<'_>) {
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const PING_INTERVAL: Duration = Duration::from_secs(1);
-/// Once the client has answered a ping, a silence this long ends the session.
-const PONG_TIMEOUT: Duration = Duration::from_secs(3);
+/// A client that sends nothing for this long, not even a part of a frame, is
+/// gone and its session ends. It answers each ping, so a live one never is.
+const SILENCE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Longest a write to a client may block; longer, and the client stopped
+/// reading (a live one reads all the time: clipboard parts wait for its
+/// acknowledgements, so its socket buffer never fills).
+const WRITE_TIMEOUT: Duration = SILENCE_TIMEOUT;
 const PUNCH_POLL: Duration = Duration::from_millis(250);
 /// How often a waiting server looks for a quit request.
 const QUIT_POLL: Duration = Duration::from_millis(100);
@@ -391,7 +396,10 @@ fn open_clipboard() -> Result<Box<dyn Clipboard + Send>, ClipError> {
 pub(crate) enum Event {
     /// To a session: send this. To the hub: send this to the target.
     Send(Msg),
-    Pong,
+    /// To a session: a clipboard offer waits in its [`ClipSlot`].
+    Clip,
+    /// To a session: the client read this many more bytes of clipboard parts.
+    ClipAcked(u32),
     Closed(String),
     /// From the capture: later `Send`s go to the client of this session.
     Target(u64),
@@ -414,9 +422,27 @@ pub(crate) struct Joined {
     size: edge::Size,
     scale_pct: u16,
     tx: mpsc::Sender<Event>,
+    clip: Arc<ClipSlot>,
     motion: MotionTarget,
     /// The connection, to end the session from the hub.
     socket: TcpStream,
+}
+
+/// The clipboard offer (seq, formats) a session has yet to take: only the
+/// newest, so offers made while a slow client takes one do not pile up.
+#[derive(Default)]
+pub(crate) struct ClipSlot(Mutex<Option<(u32, Formats)>>);
+
+impl ClipSlot {
+    /// Puts the offer in place of one not yet taken and wakes the session.
+    fn put(&self, tx: &mpsc::Sender<Event>, seq: u32, formats: Formats) {
+        *lock(&self.0) = Some((seq, formats));
+        let _ = tx.send(Event::Clip);
+    }
+
+    fn take(&self) -> Option<(u32, Formats)> {
+        lock(&self.0).take()
+    }
 }
 
 /// What the input capture needs.
@@ -705,48 +731,67 @@ pub(crate) fn session(stream: TcpStream, net: &Net) -> Result<(), ServerError> {
 
     let (tx, rx) = mpsc::channel();
     let (mut reader, mut writer) = conn.split();
+    writer.set_write_timeout(Some(WRITE_TIMEOUT))?;
+    let heard = reader.last_heard();
+    let clip = Arc::new(ClipSlot::default());
     let _ = hub.send(Event::Joined(Box::new(Joined {
         id,
         name: name.clone(),
         size: client_size,
         scale_pct,
         tx: tx.clone(),
+        clip: clip.clone(),
         motion,
         socket: control.try_clone()?,
     })));
     let reader_thread = {
         let hub = hub.clone();
         thread::spawn(move || {
+            let mut joiner = ClipJoiner::new();
             loop {
-                match reader.recv() {
-                    Ok(Msg::Pong { .. }) => {
-                        if tx.send(Event::Pong).is_err() {
-                            break;
-                        }
-                    }
+                let event = match reader.recv() {
+                    Ok(Msg::Pong { .. }) => continue,
                     Ok(Msg::Bye) => {
                         let _ = tx.send(Event::Closed("client said bye".into()));
                         break;
                     }
-                    Ok(Msg::Ping { t_us }) => {
-                        if tx.send(Event::Send(Msg::Pong { t_us })).is_err() {
-                            break;
-                        }
-                    }
+                    Ok(Msg::Ping { t_us }) => Event::Send(Msg::Pong { t_us }),
                     Ok(Msg::ClipOffer { seq, formats }) => {
                         let _ = hub.send(Event::ClipFrom(id, seq, formats));
+                        continue;
                     }
-                    Ok(other) => log!("ignoring {}", msg_name(&other)),
-                    Err(e) => {
-                        let _ = tx.send(Event::Closed(format!("connection lost: {e}")));
-                        break;
+                    Ok(Msg::ClipPart {
+                        seq,
+                        offset,
+                        total,
+                        data,
+                    }) => match joiner.part(seq, offset, total, &data) {
+                        Ok(whole) => {
+                            if let Some(Msg::ClipOffer { seq, formats }) = whole {
+                                let _ = hub.send(Event::ClipFrom(id, seq, formats));
+                            }
+                            Event::Send(Msg::ClipAck {
+                                len: data.len() as u32,
+                            })
+                        }
+                        Err(e) => Event::Closed(format!("bad clipboard part: {e}")),
+                    },
+                    Ok(Msg::ClipAck { len }) => Event::ClipAcked(len),
+                    Ok(other) => {
+                        log!("ignoring {}", msg_name(&other));
+                        continue;
                     }
+                    Err(e) => Event::Closed(format!("connection lost: {e}")),
+                };
+                let end = matches!(event, Event::Closed(_));
+                if tx.send(event).is_err() || end {
+                    break;
                 }
             }
         })
     };
 
-    let result = pump(&rx, &mut writer, &name);
+    let result = pump(&rx, &mut writer, &clip, &heard, &name);
     let _ = writer.shutdown();
     lock(&punchers).remove(&id);
     let _ = hub.send(Event::Gone(id));
@@ -754,34 +799,57 @@ pub(crate) fn session(stream: TcpStream, net: &Net) -> Result<(), ServerError> {
     result
 }
 
-/// Writes queued messages and pings until the session ends.
+/// Writes queued messages, the clipboard and pings until the session ends.
+///
+/// Messages from the hub go first; the clipboard goes in parts between them,
+/// so a key never waits for more than [`proto::CLIP_WINDOW`] bytes of it. The
+/// client is gone once [`SILENCE_TIMEOUT`] passes without a byte from it.
 fn pump(
     rx: &mpsc::Receiver<Event>,
     writer: &mut ConnWriter,
+    clip: &ClipSlot,
+    heard: &LastHeard,
     name: &str,
 ) -> Result<(), ServerError> {
     let started = Instant::now();
     let mut next_ping = started + PING_INTERVAL;
-    let mut last_pong: Option<Instant> = None;
+    let mut out = ClipSender::new();
     loop {
-        let wait = next_ping.saturating_duration_since(Instant::now());
+        let wait = if out.ready() {
+            Duration::ZERO
+        } else {
+            next_ping.saturating_duration_since(Instant::now())
+        };
         match rx.recv_timeout(wait) {
             Ok(Event::Send(msg)) => writer.send(&msg)?,
-            Ok(Event::Pong) => last_pong = Some(Instant::now()),
+            Ok(Event::Clip) => {
+                if let Some((seq, formats)) = clip.take()
+                    && let Err(e) = out.offer(seq, formats)
+                {
+                    log!("clipboard {seq} not sent to client {name:?}: {e}");
+                }
+            }
+            Ok(Event::ClipAcked(len)) => out.acked(len),
             Ok(Event::Closed(reason)) => {
                 log!("client {name:?}: {reason}");
                 return Ok(());
             }
             Ok(_) => {}
-            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Timeout) => {
+                if let Some(m) = out.next() {
+                    writer.send(&m)?;
+                }
+            }
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
         }
         let now = Instant::now();
         if now >= next_ping {
-            if let Some(t) = last_pong
-                && now.duration_since(t) > PONG_TIMEOUT
-            {
-                log!("client {name:?} stopped answering pings");
+            let silent = heard.since();
+            if silent > SILENCE_TIMEOUT {
+                log!(
+                    "client {name:?} sent nothing for {:.1} s",
+                    silent.as_secs_f64()
+                );
                 return Ok(());
             }
             let t_us = started.elapsed().as_micros() as u64;
@@ -799,6 +867,7 @@ struct Member {
     /// Its placement; `None` when its name is not placed.
     slot: Option<usize>,
     tx: mpsc::Sender<Event>,
+    clip: Arc<ClipSlot>,
     socket: TcpStream,
 }
 
@@ -866,13 +935,14 @@ where
                         self.settle();
                     }
                 }
-                Event::ClipLocal(msg) => {
+                Event::ClipLocal(Msg::ClipOffer { seq, formats }) => {
                     for m in &self.members {
-                        let _ = m.tx.send(Event::Send(msg.clone()));
+                        m.clip.put(&m.tx, seq, formats.clone());
                     }
                 }
+                Event::ClipLocal(_) => {}
                 Event::ClipFrom(id, seq, formats) => self.clip_from(id, seq, formats),
-                Event::Pong | Event::Closed(_) => {}
+                Event::Clip | Event::ClipAcked(_) | Event::Closed(_) => {}
             }
         }
         self.members.clear();
@@ -987,6 +1057,7 @@ where
             size: j.size,
             slot,
             tx: j.tx,
+            clip: j.clip,
             socket: j.socket,
         });
         self.settle();
@@ -1087,10 +1158,7 @@ where
             );
         }
         for m in others {
-            let _ = m.tx.send(Event::Send(Msg::ClipOffer {
-                seq,
-                formats: formats.clone(),
-            }));
+            m.clip.put(&m.tx, seq, formats.clone());
         }
         match &self.clip {
             Some(link) => link.offer(seq, formats),
@@ -1114,6 +1182,8 @@ fn msg_name(m: &Msg) -> &'static str {
         Msg::FileChunk { .. } => "FileChunk",
         Msg::FileDone { .. } => "FileDone",
         Msg::Ping { .. } => "Ping",
+        Msg::ClipPart { .. } => "ClipPart",
+        Msg::ClipAck { .. } => "ClipAck",
         Msg::Pong { .. } => "Pong",
         Msg::Bye => "Bye",
     }
@@ -1531,8 +1601,8 @@ mod tests {
                 Err(_) => break answered.elapsed(),
             }
         };
-        assert!(ended > PONG_TIMEOUT, "{ended:?}");
-        assert!(ended < PING_INTERVAL * 3 + PONG_TIMEOUT, "{ended:?}");
+        assert!(ended > SILENCE_TIMEOUT, "{ended:?}");
+        assert!(ended < PING_INTERVAL * 3 + SILENCE_TIMEOUT, "{ended:?}");
         wait_for("the capture to stop", || {
             stopped.load(Ordering::Acquire) == 1
         });
@@ -1688,6 +1758,245 @@ mod tests {
         wait_for("the capture to stop", || {
             stopped.load(Ordering::Acquire) == 1
         });
+    }
+
+    /// Forwards one connection to `to`, at most `rate` bytes per second each
+    /// way, as a slow link does.
+    fn slow_link(to: SocketAddr, rate: usize) -> SocketAddr {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        thread::spawn(move || {
+            let (a, _) = l.accept().unwrap();
+            let b = TcpStream::connect(to).unwrap();
+            let pump = |mut from: TcpStream, mut into: TcpStream| {
+                thread::spawn(move || {
+                    use std::io::{Read, Write};
+                    let mut buf = vec![0u8; rate / 20];
+                    loop {
+                        let n = match from.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        if into.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    let _ = into.shutdown(std::net::Shutdown::Both);
+                    let _ = from.shutdown(std::net::Shutdown::Both);
+                })
+            };
+            pump(a.try_clone().unwrap(), b.try_clone().unwrap());
+            pump(b, a);
+        });
+        at
+    }
+
+    /// What a test client got, with when, until its connection ended.
+    type Got = mpsc::Receiver<(Instant, Result<Msg, String>)>;
+
+    /// Answers every ping of `client` from a thread of its own and puts
+    /// clipboard parts together, as the real client does, and passes on
+    /// everything else with the time it came.
+    fn answering(client: Conn) -> (Got, Arc<Mutex<ConnWriter>>) {
+        let (mut reader, writer) = client.split();
+        let writer = Arc::new(Mutex::new(writer));
+        let (tx, rx) = mpsc::channel();
+        let w = writer.clone();
+        thread::spawn(move || {
+            let mut joiner = proto::ClipJoiner::new();
+            loop {
+                let r = reader.recv();
+                let now = Instant::now();
+                let m = match r {
+                    Ok(Msg::Ping { t_us }) => {
+                        let _ = lock(&w).send(&Msg::Pong { t_us });
+                        continue;
+                    }
+                    Ok(Msg::ClipPart {
+                        seq,
+                        offset,
+                        total,
+                        data,
+                    }) => {
+                        let len = data.len() as u32;
+                        let _ = lock(&w).send(&Msg::ClipAck { len });
+                        match joiner.part(seq, offset, total, &data).unwrap() {
+                            Some(m) => m,
+                            None => continue,
+                        }
+                    }
+                    Ok(m) => m,
+                    Err(e) => {
+                        let _ = tx.send((now, Err(e.to_string())));
+                        return;
+                    }
+                };
+                if tx.send((now, Ok(m))).is_err() {
+                    return;
+                }
+            }
+        });
+        (rx, writer)
+    }
+
+    /// The first message `f` picks within `secs` seconds, with when it came.
+    fn wait_got<T>(got: &Got, secs: u64, mut f: impl FnMut(Msg) -> Option<T>) -> (Instant, T) {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match got.recv_timeout(left) {
+                Ok((at, Ok(m))) => {
+                    if let Some(t) = f(m) {
+                        return (at, t);
+                    }
+                }
+                Ok((_, Err(e))) => panic!("the connection ended: {e}"),
+                Err(_) => panic!("nothing picked in {secs} s"),
+            }
+        }
+    }
+
+    fn big(fill: u8) -> Formats {
+        vec![(clip::MIME_TEXT.to_owned(), vec![fill; 15 << 20])]
+    }
+
+    #[test]
+    fn a_large_clipboard_holds_up_neither_keys_nor_pings() {
+        use cliplink::tests::{Boxed, FakeClipboard};
+        let fake = FakeClipboard::default();
+        let f = fake.clone();
+        let (script, inputs) = mpsc::channel();
+        let (addr, watch) = start(single(), scripted(Arc::default(), inputs), move || {
+            Ok(Box::new(Boxed(f.clone())) as Box<dyn Clipboard + Send>)
+        });
+        // 15 MiB take about 4 s on this link.
+        let via = slow_link(addr, 4 << 20);
+        let (got, _writer) = answering(hello(via, "", 1920, 1080));
+        script.send(Input::Local(1919, 76)).unwrap();
+        wait_got(&got, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
+        wait_for("the clipboard link", || lock(&fake.watcher).is_some());
+
+        fake.change(big(b'z'));
+        thread::sleep(Duration::from_millis(500));
+        let pressed = Instant::now();
+        script.send(Input::Key(0x41, 0x1E, true)).unwrap();
+        let (mut key_took, mut formats) = (None, None);
+        while key_took.is_none() || formats.is_none() {
+            let (at, m) = wait_got(&got, 20, |m| {
+                matches!(m, Msg::Key { .. } | Msg::ClipOffer { .. }).then_some(m)
+            });
+            match m {
+                Msg::Key { .. } => key_took = Some(at - pressed),
+                Msg::ClipOffer { formats: f, .. } => formats = Some(f),
+                _ => unreachable!(),
+            }
+        }
+        let (key_took, formats) = (key_took.unwrap(), formats.unwrap());
+        eprintln!(
+            "key after {key_took:?}, clipboard after {:?}",
+            pressed.elapsed()
+        );
+        assert!(
+            key_took < Duration::from_millis(500),
+            "key held up {key_took:?}"
+        );
+        assert_eq!(formats, big(b'z'));
+        assert_eq!(watch.get().clients.len(), 1);
+    }
+
+    #[test]
+    fn a_client_that_reads_nothing_is_dropped_while_a_large_clipboard_waits() {
+        use cliplink::tests::{Boxed, FakeClipboard};
+        let fake = FakeClipboard::default();
+        let f = fake.clone();
+        let (addr, watch) = start(single(), fake_capture(Arc::default()), move || {
+            Ok(Box::new(Boxed(f.clone())) as Box<dyn Clipboard + Send>)
+        });
+        let mut client = connect(addr);
+        loop {
+            if let Msg::Ping { t_us } = client.recv().unwrap() {
+                client.send(&Msg::Pong { t_us }).unwrap();
+                break;
+            }
+        }
+        let silent = Instant::now();
+        wait_for("the clipboard link", || lock(&fake.watcher).is_some());
+        for fill in *b"abcd" {
+            fake.change(big(fill));
+        }
+        // From here on the client neither reads nor answers.
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while watch.get().clients.len() == 1 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        let took = silent.elapsed();
+        eprintln!("dropped: {} after {took:?}", watch.get().clients.is_empty());
+        assert!(
+            watch.get().clients.is_empty(),
+            "still a member after {took:?}"
+        );
+        assert!(took < SILENCE_TIMEOUT + PING_INTERVAL * 3, "{took:?}");
+        drop(client);
+    }
+
+    #[test]
+    fn a_client_sending_a_large_clipboard_over_a_slow_link_stays() {
+        use cliplink::tests::{Boxed, FakeClipboard};
+        let fake = FakeClipboard::default();
+        let f = fake.clone();
+        let (addr, watch) = start(single(), fake_capture(Arc::default()), move || {
+            Ok(Box::new(Boxed(f.clone())) as Box<dyn Clipboard + Send>)
+        });
+        // 15 MiB in one frame take about 7 s on this link.
+        let via = slow_link(addr, 2 << 20);
+        let (got, writer) = answering(hello(via, "", 100, 100));
+        wait_got(&got, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
+        // Pings are answered by now.
+        thread::sleep(PING_INTERVAL * 2);
+        let started = Instant::now();
+        lock(&writer)
+            .send(&Msg::ClipOffer {
+                seq: 1,
+                formats: big(b'u'),
+            })
+            .expect("the server closed the connection while it was sent");
+        assert_eq!(fake.wait_sets(1), vec![big(b'u')]);
+        eprintln!("clipboard set after {:?}", started.elapsed());
+        thread::sleep(PING_INTERVAL * 2);
+        assert_eq!(watch.get().clients.len(), 1, "dropped while it sent");
+        assert!(matches!(got.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn only_the_newest_clipboard_waits_for_a_slow_client() {
+        use cliplink::tests::{Boxed, FakeClipboard};
+        let fake = FakeClipboard::default();
+        let f = fake.clone();
+        let (addr, _) = start(single(), fake_capture(Arc::default()), move || {
+            Ok(Box::new(Boxed(f.clone())) as Box<dyn Clipboard + Send>)
+        });
+        let client = connect(addr);
+        wait_for("the clipboard link", || lock(&fake.watcher).is_some());
+        // The client reads nothing while four copies are made.
+        for fill in *b"abcd" {
+            fake.change(big(fill));
+            thread::sleep(Duration::from_millis(200));
+        }
+        let (got, _writer) = answering(client);
+        let mut fills = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            match got.recv_timeout(Duration::from_millis(1500)) {
+                Ok((_, Ok(Msg::ClipOffer { formats, .. }))) => fills.push(formats[0].1[0]),
+                Ok((_, Ok(_))) => {}
+                Ok((_, Err(e))) => panic!("the connection ended: {e}"),
+                Err(_) if fills.last() == Some(&b'd') => break,
+                Err(_) => {}
+            }
+        }
+        eprintln!("offers that came: {:?}", String::from_utf8_lossy(&fills));
+        assert_eq!(fills, b"d", "older offers were queued");
     }
 
     #[test]

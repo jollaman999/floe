@@ -1,6 +1,6 @@
 use crate::error::ProtoError;
 use crate::wire::{Dec, Enc};
-use crate::{FILE_CHUNK_MAX, MAX_FRAME_LEN};
+use crate::{CLIP_PART_MAX, FILE_CHUNK_MAX, MAX_FRAME_LEN};
 
 pub const BUTTON_LEFT: u8 = 1;
 pub const BUTTON_MIDDLE: u8 = 2;
@@ -86,6 +86,22 @@ pub enum Msg {
     Ping {
         t_us: u64,
     },
+    /// Bytes `offset..` of an encoded `ClipOffer` of `total` bytes, too large
+    /// to go in one frame: sent in parts so that keys and pings can go
+    /// between them. `data` is at most `CLIP_PART_MAX` bytes. The parts of one
+    /// offer come in order; a part at offset 0 starts a new offer and drops
+    /// one not yet complete.
+    ClipPart {
+        seq: u32,
+        offset: u32,
+        total: u32,
+        data: Vec<u8>,
+    },
+    /// The receiver of `ClipPart`s read `len` more bytes of their `data`, so
+    /// the sender may send more.
+    ClipAck {
+        len: u32,
+    },
     Pong {
         t_us: u64,
     },
@@ -107,6 +123,18 @@ const TAG_FILE_DONE: u8 = 12;
 const TAG_PING: u8 = 13;
 const TAG_PONG: u8 = 14;
 const TAG_BYE: u8 = 15;
+const TAG_CLIP_PART: u8 = 16;
+const TAG_CLIP_ACK: u8 = 17;
+
+fn check_part(len: usize) -> Result<(), ProtoError> {
+    if len > CLIP_PART_MAX {
+        return Err(ProtoError::TooLarge {
+            len,
+            max: CLIP_PART_MAX,
+        });
+    }
+    Ok(())
+}
 
 fn check_chunk(len: usize) -> Result<(), ProtoError> {
     if len > FILE_CHUNK_MAX {
@@ -226,6 +254,25 @@ impl Msg {
                 e.u64(*t_us);
                 e
             }
+            Msg::ClipPart {
+                seq,
+                offset,
+                total,
+                data,
+            } => {
+                check_part(data.len())?;
+                let mut e = Enc::new(TAG_CLIP_PART);
+                e.u32(*seq);
+                e.u32(*offset);
+                e.u32(*total);
+                e.bytes(data)?;
+                e
+            }
+            Msg::ClipAck { len } => {
+                let mut e = Enc::new(TAG_CLIP_ACK);
+                e.u32(*len);
+                e
+            }
             Msg::Pong { t_us } => {
                 let mut e = Enc::new(TAG_PONG);
                 e.u64(*t_us);
@@ -323,6 +370,20 @@ impl Msg {
                 sha256: d.bytes32()?,
             },
             TAG_PING => Msg::Ping { t_us: d.u64()? },
+            TAG_CLIP_PART => {
+                let seq = d.u32()?;
+                let offset = d.u32()?;
+                let total = d.u32()?;
+                let data = d.bytes()?;
+                check_part(data.len())?;
+                Msg::ClipPart {
+                    seq,
+                    offset,
+                    total,
+                    data,
+                }
+            }
+            TAG_CLIP_ACK => Msg::ClipAck { len: d.u32()? },
             TAG_PONG => Msg::Pong { t_us: d.u64()? },
             TAG_BYE => Msg::Bye,
             t => return Err(ProtoError::UnknownTag(t)),
@@ -390,6 +451,13 @@ mod tests {
                 sha256: [0x5A; 32],
             },
             Msg::Ping { t_us: 123 },
+            Msg::ClipPart {
+                seq: 4,
+                offset: 65536,
+                total: 200_000,
+                data: vec![0x3C; CLIP_PART_MAX],
+            },
+            Msg::ClipAck { len: 65536 },
             Msg::Pong { t_us: u64::MAX },
             Msg::Bye,
         ]
@@ -404,7 +472,7 @@ mod tests {
             tags.insert(buf[0]);
             assert_eq!(&Msg::decode(&buf).unwrap(), m);
         }
-        assert_eq!(tags.len(), 15, "one sample per variant");
+        assert_eq!(tags.len(), 17, "one sample per variant");
     }
 
     #[test]
@@ -490,6 +558,32 @@ mod tests {
             Msg::decode(&e.0),
             Err(ProtoError::TooLarge {
                 max: FILE_CHUNK_MAX,
+                ..
+            })
+        ));
+
+        let part = Msg::ClipPart {
+            seq: 1,
+            offset: 0,
+            total: u32::MAX,
+            data: vec![0; CLIP_PART_MAX + 1],
+        };
+        assert!(matches!(
+            part.encode(),
+            Err(ProtoError::TooLarge {
+                max: CLIP_PART_MAX,
+                ..
+            })
+        ));
+        let mut e = Enc::new(TAG_CLIP_PART);
+        e.u32(1);
+        e.u32(0);
+        e.u32(u32::MAX);
+        e.bytes(&vec![0; CLIP_PART_MAX + 1]).unwrap();
+        assert!(matches!(
+            Msg::decode(&e.0),
+            Err(ProtoError::TooLarge {
+                max: CLIP_PART_MAX,
                 ..
             })
         ));

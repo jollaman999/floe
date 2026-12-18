@@ -1,5 +1,7 @@
 use std::io::{self, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, UdpSocket};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -90,9 +92,56 @@ pub struct Conn {
 
 /// Receiving half of a [`Conn`], for use on its own thread.
 pub struct ConnReader {
-    stream: BufReader<TcpStream>,
+    stream: BufReader<Heard>,
     key: LessSafeKey,
     counter: u64,
+}
+
+/// When a [`ConnReader`] last read any bytes from its peer, for another
+/// thread to tell a peer gone quiet from one whose large frame is still on its
+/// way: each read counts, not only each whole frame.
+#[derive(Clone)]
+pub struct LastHeard {
+    base: Instant,
+    /// Milliseconds after `base`.
+    at_ms: Arc<AtomicU64>,
+}
+
+impl LastHeard {
+    fn new() -> Self {
+        LastHeard {
+            base: Instant::now(),
+            at_ms: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn touch(&self) {
+        let ms = self.base.elapsed().as_millis() as u64;
+        self.at_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// How long ago bytes last came; counted from the end of the handshake
+    /// until the first do.
+    pub fn since(&self) -> Duration {
+        let at = Duration::from_millis(self.at_ms.load(Ordering::Relaxed));
+        self.base.elapsed().saturating_sub(at)
+    }
+}
+
+/// The stream a [`ConnReader`] reads, noting when bytes come.
+struct Heard {
+    stream: TcpStream,
+    last: LastHeard,
+}
+
+impl Read for Heard {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.stream.read(buf)?;
+        if n > 0 {
+            self.last.touch();
+        }
+        Ok(n)
+    }
 }
 
 /// Sending half of a [`Conn`], for use on its own thread.
@@ -280,7 +329,10 @@ impl Conn {
         let read_half = stream.try_clone()?;
         Ok(Conn {
             reader: ConnReader {
-                stream: BufReader::new(read_half),
+                stream: BufReader::new(Heard {
+                    stream: read_half,
+                    last: LastHeard::new(),
+                }),
                 key: rx,
                 counter: 0,
             },
@@ -310,8 +362,7 @@ impl Conn {
     /// Windows each handle of a socket keeps its own, so setting it on another
     /// clone does not reach this one.
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<(), ProtoError> {
-        self.reader.stream.get_ref().set_read_timeout(timeout)?;
-        Ok(())
+        self.reader.set_read_timeout(timeout)
     }
 
     /// Key for motion datagrams this side sends (server: s2c, client: c2s).
@@ -344,15 +395,36 @@ impl ConnReader {
     pub fn recv(&mut self) -> Result<Msg, ProtoError> {
         let r = read_frame(&mut self.stream, &self.key, &mut self.counter);
         if matches!(r, Err(ProtoError::Decrypt)) {
-            let _ = self.stream.get_ref().shutdown(Shutdown::Both);
+            let _ = self.stream.get_ref().stream.shutdown(Shutdown::Both);
         }
         r
+    }
+
+    /// Sets the read timeout of the socket handle this half reads from (see
+    /// [`Conn::set_read_timeout`]). A `recv` that times out leaves the channel
+    /// unusable.
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<(), ProtoError> {
+        self.stream.get_ref().stream.set_read_timeout(timeout)?;
+        Ok(())
+    }
+
+    /// When this half last read bytes from the peer.
+    pub fn last_heard(&self) -> LastHeard {
+        self.stream.get_ref().last.clone()
     }
 }
 
 impl ConnWriter {
     pub fn send(&mut self, msg: &Msg) -> Result<(), ProtoError> {
         write_frame(&mut self.stream, &self.key, &mut self.counter, msg)
+    }
+
+    /// Sets the write timeout of the socket handle this half writes to, so a
+    /// peer that stopped reading cannot block `send` for ever. A `send` that
+    /// times out leaves the channel unusable.
+    pub fn set_write_timeout(&self, timeout: Option<Duration>) -> Result<(), ProtoError> {
+        self.stream.set_write_timeout(timeout)?;
+        Ok(())
     }
 
     /// Shuts the socket down in both directions, which also wakes a blocked `recv`.

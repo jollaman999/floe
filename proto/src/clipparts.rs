@@ -1,0 +1,280 @@
+//! A large clipboard offer in parts (`Msg::ClipPart`), so that the keys and
+//! pings sharing the control channel with it go between its parts instead of
+//! waiting for all of it.
+//!
+//! The sender keeps at most [`CLIP_WINDOW`] bytes of parts on the way that
+//! the receiver has not acknowledged with `Msg::ClipAck`. Without that, the
+//! socket buffers on both ends fill with clipboard bytes (megabytes), and a
+//! key written after them waits for them all to cross a slow link.
+
+use crate::error::ProtoError;
+use crate::msg::Msg;
+use crate::{CLIP_PART_MAX, MAX_FRAME_LEN};
+
+/// Bytes of `ClipPart` data the sender sends ahead of the receiver's
+/// `ClipAck`s: about 60 ms of a 4 MiB/s link in front of a key.
+pub const CLIP_WINDOW: usize = 256 * 1024;
+
+enum Pending {
+    /// Small enough for one `ClipOffer`.
+    Whole(Msg),
+    Parts {
+        seq: u32,
+        bytes: Vec<u8>,
+        sent: usize,
+    },
+}
+
+/// The clipboard offer one side has yet to send, newest only.
+#[derive(Default)]
+pub struct ClipSender {
+    pending: Option<Pending>,
+    unacked: usize,
+}
+
+impl ClipSender {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Makes `formats` the offer to send, in place of one not yet sent in
+    /// full; the receiver drops the parts it has of that one when the first
+    /// part of this one comes.
+    pub fn offer(&mut self, seq: u32, formats: Vec<(String, Vec<u8>)>) -> Result<(), ProtoError> {
+        let msg = Msg::ClipOffer { seq, formats };
+        let bytes = msg.encode()?;
+        self.pending = Some(if bytes.len() <= CLIP_PART_MAX {
+            Pending::Whole(msg)
+        } else {
+            Pending::Parts {
+                seq,
+                bytes,
+                sent: 0,
+            }
+        });
+        Ok(())
+    }
+
+    /// The receiver acknowledged `len` bytes of parts.
+    pub fn acked(&mut self, len: u32) {
+        self.unacked = self.unacked.saturating_sub(len as usize);
+    }
+
+    /// Whether [`ClipSender::next`] has a message now.
+    pub fn ready(&self) -> bool {
+        match self.pending {
+            None => false,
+            Some(Pending::Whole(_)) => true,
+            Some(Pending::Parts { .. }) => self.unacked < CLIP_WINDOW,
+        }
+    }
+
+    /// The next message to send, if any may go now: the whole `ClipOffer`,
+    /// or its next `ClipPart`.
+    pub fn next(&mut self) -> Option<Msg> {
+        if !self.ready() {
+            return None;
+        }
+        match self.pending.take()? {
+            Pending::Whole(m) => Some(m),
+            Pending::Parts { seq, bytes, sent } => {
+                let end = (sent + CLIP_PART_MAX).min(bytes.len());
+                let data = bytes[sent..end].to_vec();
+                self.unacked += data.len();
+                let msg = Msg::ClipPart {
+                    seq,
+                    offset: sent as u32,
+                    total: bytes.len() as u32,
+                    data,
+                };
+                if end < bytes.len() {
+                    self.pending = Some(Pending::Parts {
+                        seq,
+                        bytes,
+                        sent: end,
+                    });
+                }
+                Some(msg)
+            }
+        }
+    }
+}
+
+/// Puts the `ClipPart`s of an offer back together.
+#[derive(Default)]
+pub struct ClipJoiner {
+    seq: u32,
+    /// Size of the offer being put together; 0 when none is.
+    total: usize,
+    buf: Vec<u8>,
+}
+
+impl ClipJoiner {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Takes one part; returns the `ClipOffer` with its last part. A part that
+    /// does not carry on from the one before drops what came of its offer.
+    pub fn part(
+        &mut self,
+        seq: u32,
+        offset: u32,
+        total: u32,
+        data: &[u8],
+    ) -> Result<Option<Msg>, ProtoError> {
+        let (offset, total) = (offset as usize, total as usize);
+        if total > MAX_FRAME_LEN {
+            return Err(ProtoError::TooLarge {
+                len: total,
+                max: MAX_FRAME_LEN,
+            });
+        }
+        let end = offset + data.len();
+        if end > total {
+            return Err(ProtoError::TooLarge {
+                len: end,
+                max: total,
+            });
+        }
+        if offset == 0 {
+            self.seq = seq;
+            self.total = total;
+            self.buf = Vec::new();
+        } else if self.total == 0
+            || seq != self.seq
+            || total != self.total
+            || offset != self.buf.len()
+        {
+            self.total = 0;
+            self.buf = Vec::new();
+            return Ok(None);
+        }
+        self.buf.extend_from_slice(data);
+        if self.buf.len() < total {
+            return Ok(None);
+        }
+        let bytes = std::mem::take(&mut self.buf);
+        self.total = 0;
+        match Msg::decode(&bytes)? {
+            m @ Msg::ClipOffer { .. } => Ok(Some(m)),
+            _ => Err(ProtoError::UnknownTag(bytes[0])),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn formats(fill: u8, len: usize) -> Vec<(String, Vec<u8>)> {
+        vec![("text/plain".into(), vec![fill; len])]
+    }
+
+    /// Sends everything `s` has, acknowledging each part at once.
+    fn drain(s: &mut ClipSender, j: &mut ClipJoiner) -> (usize, Vec<Msg>) {
+        let (mut parts, mut whole) = (0, Vec::new());
+        while let Some(m) = s.next() {
+            match m {
+                Msg::ClipPart {
+                    seq,
+                    offset,
+                    total,
+                    data,
+                } => {
+                    parts += 1;
+                    s.acked(data.len() as u32);
+                    whole.extend(j.part(seq, offset, total, &data).unwrap());
+                }
+                m => whole.push(m),
+            }
+        }
+        (parts, whole)
+    }
+
+    #[test]
+    fn a_small_offer_goes_whole_and_a_large_one_in_parts() {
+        let (mut s, mut j) = (ClipSender::new(), ClipJoiner::new());
+        s.offer(1, formats(b'a', 100)).unwrap();
+        let (parts, got) = drain(&mut s, &mut j);
+        assert_eq!(parts, 0);
+        assert_eq!(
+            got,
+            vec![Msg::ClipOffer {
+                seq: 1,
+                formats: formats(b'a', 100)
+            }]
+        );
+
+        s.offer(2, formats(b'b', 1 << 20)).unwrap();
+        let (parts, got) = drain(&mut s, &mut j);
+        assert_eq!(parts, (1 << 20) / CLIP_PART_MAX + 1);
+        assert_eq!(
+            got,
+            vec![Msg::ClipOffer {
+                seq: 2,
+                formats: formats(b'b', 1 << 20)
+            }]
+        );
+    }
+
+    #[test]
+    fn no_more_than_the_window_goes_unacknowledged() {
+        let mut s = ClipSender::new();
+        s.offer(1, formats(b'a', 4 << 20)).unwrap();
+        let mut sent = 0;
+        while let Some(Msg::ClipPart { data, .. }) = s.next() {
+            sent += data.len();
+        }
+        assert!(
+            (CLIP_WINDOW..CLIP_WINDOW + CLIP_PART_MAX).contains(&sent),
+            "{sent}"
+        );
+        assert!(!s.ready());
+        s.acked(CLIP_PART_MAX as u32);
+        assert!(s.ready());
+    }
+
+    #[test]
+    fn a_newer_offer_replaces_one_half_sent() {
+        let (mut s, mut j) = (ClipSender::new(), ClipJoiner::new());
+        s.offer(1, formats(b'a', 1 << 20)).unwrap();
+        for _ in 0..3 {
+            let Some(Msg::ClipPart {
+                seq,
+                offset,
+                total,
+                data,
+            }) = s.next()
+            else {
+                panic!("expected a part");
+            };
+            s.acked(data.len() as u32);
+            assert_eq!(j.part(seq, offset, total, &data).unwrap(), None);
+        }
+        s.offer(2, formats(b'b', 1 << 20)).unwrap();
+        let (_, got) = drain(&mut s, &mut j);
+        assert_eq!(
+            got,
+            vec![Msg::ClipOffer {
+                seq: 2,
+                formats: formats(b'b', 1 << 20)
+            }]
+        );
+    }
+
+    #[test]
+    fn a_part_out_of_place_drops_the_offer_and_bad_ones_are_errors() {
+        let mut j = ClipJoiner::new();
+        assert_eq!(j.part(1, 10, 100, &[0; 10]).unwrap(), None);
+        assert_eq!(j.part(1, 0, 100, &[0; 10]).unwrap(), None);
+        // A gap: the rest of offer 1 is dropped.
+        assert_eq!(j.part(1, 20, 100, &[0; 80]).unwrap(), None);
+        assert_eq!(j.part(1, 10, 100, &[0; 90]).unwrap(), None);
+        assert!(j.part(1, 90, 100, &[0; 20]).is_err());
+        assert!(j.part(1, 0, (MAX_FRAME_LEN + 1) as u32, &[0]).is_err());
+        // Whole, but not a ClipOffer.
+        let bye = Msg::Bye.encode().unwrap();
+        assert!(j.part(1, 0, bye.len() as u32, &bye).is_err());
+    }
+}

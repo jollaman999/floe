@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use proto::{Conn, Msg, PROTOCOL_VERSION};
+use proto::{ClipJoiner, Conn, Msg, PROTOCOL_VERSION};
 
 fn usage() -> ExitCode {
     eprintln!("usage: fake_client --server HOST:PORT --secret S [--size WxH] [--seconds N]");
@@ -132,12 +132,40 @@ fn run(
     let control_thread = {
         let writer = writer.clone();
         thread::spawn(move || {
+            let mut joiner = ClipJoiner::new();
             loop {
                 match reader.recv() {
                     Ok(Msg::Ping { t_us }) => {
                         let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
                         if w.send(&Msg::Pong { t_us }).is_err() {
                             break;
+                        }
+                    }
+                    Ok(Msg::ClipPart {
+                        seq,
+                        offset,
+                        total,
+                        data,
+                    }) => {
+                        let len = data.len() as u32;
+                        let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
+                        if w.send(&Msg::ClipAck { len }).is_err() {
+                            break;
+                        }
+                        match joiner.part(seq, offset, total, &data) {
+                            Ok(Some(Msg::ClipOffer { seq, formats })) => {
+                                let sizes: Vec<usize> =
+                                    formats.iter().map(|(_, d)| d.len()).collect();
+                                log(
+                                    start,
+                                    &format!("control ClipOffer {seq} in parts, {sizes:?} B"),
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                log(start, &format!("bad clipboard part: {e}"));
+                                break;
+                            }
                         }
                     }
                     Ok(m) => log(start, &format!("control {m:?}")),

@@ -18,9 +18,11 @@
 //! bye                  Bye (if the client is still there), then wait for the next client
 //! ```
 //!
-//! Messages from the client are printed as `got MSG`; a `ClipOffer` as
-//! `got ClipOffer seq N: MIME LEN fnv64 HASH ...`, with the text of a
-//! `text/plain` format quoted after its hash. The hash is 64-bit FNV-1a.
+//! Messages from the client are printed as `got MSG`; a `ClipOffer` (also one
+//! that came in parts) as `got ClipOffer seq N: MIME LEN fnv64 HASH ...`, with
+//! the text of a `text/plain` format quoted after its hash. The hash is 64-bit
+//! FNV-1a. Pings go to the client every second, as the server sends them; its
+//! answers are not printed.
 //!
 //! The client's file channel is accepted next to the session; files it copies
 //! are received into `--incoming DIR` (default: a folder in the temp folder)
@@ -33,13 +35,15 @@ use std::io::{self, BufRead, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::Duration;
 
 use clip::files::{self, Files};
 use proto::{
-    Channel, Conn, ConnWriter, DEFAULT_PORT, MotionFilter, MotionSender, Msg, PROTOCOL_VERSION,
+    Channel, ClipJoiner, Conn, ConnWriter, DEFAULT_PORT, MotionFilter, MotionSender, Msg,
+    PROTOCOL_VERSION,
 };
 
 fn usage() -> ExitCode {
@@ -196,17 +200,58 @@ fn serve(
         say(&format!("motion peer {peer}"));
         let motion = conn.motion_sender(udp.try_clone()?, peer);
         let (mut reader, writer) = conn.split();
-        thread::spawn(move || {
-            while let Ok(m) = reader.recv() {
-                match m {
-                    Msg::ClipOffer { seq, formats } => {
-                        say(&format!("got ClipOffer seq {seq}: {}", describe(&formats)))
+        let writer = Arc::new(Mutex::new(writer));
+        let gone = Arc::new(AtomicBool::new(false));
+        {
+            let (writer, gone) = (writer.clone(), gone.clone());
+            thread::spawn(move || {
+                let mut joiner = ClipJoiner::new();
+                while let Ok(m) = reader.recv() {
+                    let m = match m {
+                        Msg::ClipPart {
+                            seq,
+                            offset,
+                            total,
+                            data,
+                        } => {
+                            let len = data.len() as u32;
+                            let _ = lock(&writer).send(&Msg::ClipAck { len });
+                            match joiner.part(seq, offset, total, &data) {
+                                Ok(Some(m)) => m,
+                                Ok(None) => continue,
+                                Err(e) => {
+                                    say(&format!("got a bad clipboard part: {e}"));
+                                    break;
+                                }
+                            }
+                        }
+                        m => m,
+                    };
+                    match m {
+                        Msg::ClipOffer { seq, formats } => {
+                            say(&format!("got ClipOffer seq {seq}: {}", describe(&formats)))
+                        }
+                        Msg::Pong { .. } => {}
+                        m => say(&format!("got {m:?}")),
                     }
-                    m => say(&format!("got {m:?}")),
                 }
-            }
-            say("client gone");
-        });
+                gone.store(true, Ordering::Relaxed);
+                say("client gone");
+            });
+        }
+        {
+            // The client leaves a server that sends nothing for a while.
+            let writer = writer.clone();
+            thread::spawn(move || {
+                let mut t_us = 0;
+                while !gone.load(Ordering::Relaxed)
+                    && lock(&writer).send(&Msg::Ping { t_us }).is_ok()
+                {
+                    thread::sleep(Duration::from_secs(1));
+                    t_us += 1_000_000;
+                }
+            });
+        }
         let mut s = Script {
             writer,
             motion,
@@ -265,8 +310,12 @@ fn learn_peer(conn: &Conn, udp: &UdpSocket) -> io::Result<SocketAddr> {
     }
 }
 
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 struct Script {
-    writer: ConnWriter,
+    writer: Arc<Mutex<ConnWriter>>,
     motion: MotionSender,
     seq: u32,
     files: Arc<Files>,
@@ -288,7 +337,7 @@ impl Script {
         };
         match w.first().copied() {
             None => {}
-            Some("enter") => self.writer.send(&Msg::Enter {
+            Some("enter") => lock(&self.writer).send(&Msg::Enter {
                 x: int(1)?,
                 y: int(2)?,
             })?,
@@ -304,28 +353,28 @@ impl Script {
                     thread::sleep(Duration::from_millis(1));
                 }
             }
-            Some("key") => self.writer.send(&Msg::Key {
+            Some("key") => lock(&self.writer).send(&Msg::Key {
                 code: int(1)? as u32,
                 down: down(2)?,
             })?,
             Some("tap") => {
                 for c in &w[1..] {
                     let code: u32 = c.parse()?;
-                    self.writer.send(&Msg::Key { code, down: true })?;
+                    lock(&self.writer).send(&Msg::Key { code, down: true })?;
                     thread::sleep(Duration::from_millis(20));
-                    self.writer.send(&Msg::Key { code, down: false })?;
+                    lock(&self.writer).send(&Msg::Key { code, down: false })?;
                     thread::sleep(Duration::from_millis(20));
                 }
             }
-            Some("button") => self.writer.send(&Msg::Button {
+            Some("button") => lock(&self.writer).send(&Msg::Button {
                 button: int(1)? as u8,
                 down: down(2)?,
             })?,
-            Some("wheel") => self.writer.send(&Msg::Wheel {
+            Some("wheel") => lock(&self.writer).send(&Msg::Wheel {
                 dx: int(1)?,
                 dy: int(2)?,
             })?,
-            Some("leave") => self.writer.send(&Msg::Leave)?,
+            Some("leave") => lock(&self.writer).send(&Msg::Leave)?,
             Some("offer") => {
                 let pairs = &w[1..];
                 if pairs.is_empty() || pairs.len() % 2 != 0 {
@@ -336,7 +385,7 @@ impl Script {
                     formats.push((p[0].to_owned(), std::fs::read(p[1])?));
                 }
                 self.seq = self.seq.wrapping_add(1);
-                self.writer.send(&Msg::ClipOffer {
+                lock(&self.writer).send(&Msg::ClipOffer {
                     seq: self.seq,
                     formats,
                 })?;
@@ -352,8 +401,8 @@ impl Script {
             }
             Some("sleep") => thread::sleep(Duration::from_millis(int(1)? as u64)),
             Some("bye") => {
-                let _ = self.writer.send(&Msg::Bye);
-                let _ = self.writer.shutdown();
+                let _ = lock(&self.writer).send(&Msg::Bye);
+                let _ = lock(&self.writer).shutdown();
                 return Ok(false);
             }
             Some(other) => return Err(format!("unknown command {other}").into()),

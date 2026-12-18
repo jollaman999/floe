@@ -6,13 +6,17 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use clip::Formats;
 use proto::status::Status;
-use proto::{Conn, ConnReader, ConnWriter, MotionReceiver, MotionSender, Msg, PROTOCOL_VERSION};
+use proto::{
+    ClipJoiner, ClipSender, Conn, ConnReader, ConnWriter, MotionReceiver, MotionSender, Msg,
+    PROTOCOL_VERSION,
+};
 
 use crate::cliplink::ClipLink;
 use crate::inject::{Cmd, Screen};
@@ -30,6 +34,12 @@ const MOTION_POLL: Duration = Duration::from_millis(500);
 const STATS_EVERY: Duration = Duration::from_secs(1);
 /// How often the main loop looks for a quit request.
 const QUIT_POLL: Duration = Duration::from_millis(100);
+/// The server pings every second; when nothing at all comes from it for this
+/// long (a stopped or vanished server, a dead link), the connection ends and
+/// the client connects again.
+const SERVER_SILENCE: Duration = Duration::from_secs(5);
+/// Longest a write to the server may block: longer, and it stopped reading.
+const WRITE_TIMEOUT: Duration = SERVER_SILENCE;
 
 /// What the main loop waits for.
 #[derive(Debug)]
@@ -179,14 +189,14 @@ fn wait_conn(
     }
 }
 
-/// One connected session with its two threads.
+/// One connected session with its threads.
 struct Connection {
-    /// The control socket, to shut down without waiting for the writer, which
-    /// a large clipboard offer may hold.
+    /// The control socket, to shut down without waiting for the writer.
     stream: TcpStream,
     clip: Option<Arc<ClipLink>>,
     stop: Arc<AtomicBool>,
     control: Option<JoinHandle<String>>,
+    writer: Option<JoinHandle<()>>,
     motion: Option<JoinHandle<()>>,
 }
 
@@ -244,8 +254,11 @@ impl Connection {
         let receiver = conn.motion_receiver(udp.try_clone()?);
         let sender = conn.motion_sender(udp, cfg.server);
         let (reader, writer) = conn.split();
-        let writer = Arc::new(Mutex::new(writer));
+        reader.set_read_timeout(Some(SERVER_SILENCE))?;
+        writer.set_write_timeout(Some(WRITE_TIMEOUT))?;
         let stop = Arc::new(AtomicBool::new(false));
+        let (out_tx, out_rx) = mpsc::channel();
+        let clip_slot: Arc<ClipSlot> = Arc::default();
 
         let motion = {
             let (stop, cmds) = (stop.clone(), inj.cmds.clone());
@@ -253,25 +266,34 @@ impl Connection {
                 .name("motion".into())
                 .spawn(move || motion_loop(receiver, sender, cmds, &stop))?
         };
+        let writer = {
+            let (stop, slot) = (stop.clone(), clip_slot.clone());
+            thread::Builder::new()
+                .name("writer".into())
+                .spawn(move || writer_loop(writer, &out_rx, &slot, &stop))?
+        };
         if let Some(link) = &inj.clip {
-            let writer = writer.clone();
-            link.connect(move |m| {
-                writer
-                    .lock()
-                    .map(|mut w| w.send(&m).is_ok())
-                    .unwrap_or(false)
+            let out = out_tx.clone();
+            // Only hands the offer over: the clipboard backend calls this
+            // with its lock held, and the writer may take seconds to send it.
+            link.connect(move |m| match m {
+                Msg::ClipOffer { seq, formats } => {
+                    *clip_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, formats));
+                    out.send(Out::Clip).is_ok()
+                }
+                m => out.send(Out::Send(m)).is_ok(),
             });
             if link.files_enabled() {
                 crate::filelink::open(cfg, link);
             }
         }
         let control = {
-            let (writer, cmds, events) = (writer.clone(), inj.cmds.clone(), events_tx.clone());
+            let (cmds, events) = (inj.cmds.clone(), events_tx.clone());
             let (stop, clip) = (stop.clone(), inj.clip.clone());
             thread::Builder::new()
                 .name("control".into())
                 .spawn(move || {
-                    let reason = control_loop(reader, &writer, &cmds, clip.as_deref());
+                    let reason = control_loop(reader, &out_tx, &cmds, clip.as_deref());
                     stop.store(true, Ordering::Relaxed);
                     let _ = events.send(Event::ConnEnded {
                         id,
@@ -285,6 +307,7 @@ impl Connection {
             clip: inj.clip.clone(),
             stop,
             control: Some(control),
+            writer: Some(writer),
             motion: Some(motion),
         })
     }
@@ -310,6 +333,9 @@ impl Connection {
                     .unwrap_or_else(|_| "control thread panicked".into())
             })
             .unwrap_or_default();
+        if let Some(h) = self.writer.take() {
+            let _ = h.join();
+        }
         if let Some(h) = self.motion.take() {
             let _ = h.join();
         }
@@ -332,6 +358,8 @@ fn kind(m: &Msg) -> &'static str {
         Msg::FileChunk { .. } => "FileChunk",
         Msg::FileDone { .. } => "FileDone",
         Msg::Ping { .. } => "Ping",
+        Msg::ClipPart { .. } => "ClipPart",
+        Msg::ClipAck { .. } => "ClipAck",
         Msg::Pong { .. } => "Pong",
         Msg::Bye => "Bye",
     }
@@ -352,18 +380,55 @@ pub(crate) fn command_of(m: &Msg) -> Option<Cmd> {
 /// Reads control messages until the channel ends; returns why.
 fn control_loop(
     mut reader: ConnReader,
-    writer: &Mutex<ConnWriter>,
+    out: &Sender<Out>,
     cmds: &Sender<Cmd>,
     clip: Option<&ClipLink>,
 ) -> String {
     let mut ignored_kinds: Vec<&'static str> = Vec::new();
+    let mut joiner = ClipJoiner::new();
     loop {
         let msg = match reader.recv() {
             Ok(m) => m,
             Err(proto::ProtoError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
                 return "server closed the connection".into();
             }
+            Err(proto::ProtoError::Io(e))
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return format!("nothing from the server for {} s", SERVER_SILENCE.as_secs());
+            }
             Err(e) => return e.to_string(),
+        };
+        let msg = match msg {
+            Msg::ClipPart {
+                seq,
+                offset,
+                total,
+                data,
+            } => {
+                let len = data.len() as u32;
+                let whole = match joiner.part(seq, offset, total, &data) {
+                    Ok(w) => w,
+                    Err(e) => return format!("bad clipboard part: {e}"),
+                };
+                if out.send(Out::Send(Msg::ClipAck { len })).is_err() {
+                    return "writer stopped".into();
+                }
+                match whole {
+                    Some(m) => m,
+                    None => continue,
+                }
+            }
+            Msg::ClipAck { len } => {
+                if out.send(Out::Acked(len)).is_err() {
+                    return "writer stopped".into();
+                }
+                continue;
+            }
+            m => m,
         };
         let msg = match (msg, clip) {
             (Msg::ClipOffer { seq, formats }, Some(link)) => {
@@ -376,15 +441,8 @@ fn control_loop(
             Msg::Enter { x, y } => log(format!("enter at ({x}, {y})")),
             Msg::Leave => log("leave"),
             Msg::Ping { t_us } => {
-                let r = writer
-                    .lock()
-                    .map_err(|_| "writer poisoned".to_string())
-                    .and_then(|mut w| {
-                        w.send(&Msg::Pong { t_us: *t_us })
-                            .map_err(|e| e.to_string())
-                    });
-                if let Err(e) = r {
-                    return format!("sending Pong: {e}");
+                if out.send(Out::Send(Msg::Pong { t_us: *t_us })).is_err() {
+                    return "writer stopped".into();
                 }
             }
             Msg::Bye => return "server said Bye".into(),
@@ -405,6 +463,57 @@ fn control_loop(
                     ignored_kinds.push(k);
                 }
             }
+        }
+    }
+}
+
+/// What the writer thread sends.
+enum Out {
+    Send(Msg),
+    /// A clipboard offer waits in the [`ClipSlot`].
+    Clip,
+    /// The server read this many more bytes of clipboard parts.
+    Acked(u32),
+}
+
+/// The newest clipboard offer (seq, formats) not yet taken by the writer.
+type ClipSlot = Mutex<Option<(u32, Formats)>>;
+
+/// Writes what `out` brings, and the clipboard in parts between it, until the
+/// connection ends. A failed write shuts the connection down, which ends the
+/// control loop too.
+fn writer_loop(mut writer: ConnWriter, out: &Receiver<Out>, slot: &ClipSlot, stop: &AtomicBool) {
+    let mut clip = ClipSender::new();
+    while !stop.load(Ordering::Relaxed) {
+        let wait = if clip.ready() {
+            Duration::ZERO
+        } else {
+            QUIT_POLL
+        };
+        let msg = match out.recv_timeout(wait) {
+            Ok(Out::Send(m)) => Some(m),
+            Ok(Out::Clip) => {
+                let offer = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some((seq, formats)) = offer
+                    && let Err(e) = clip.offer(seq, formats)
+                {
+                    log(format!("clipboard {seq} not sent: {e}"));
+                }
+                None
+            }
+            Ok(Out::Acked(len)) => {
+                clip.acked(len);
+                None
+            }
+            Err(RecvTimeoutError::Timeout) => clip.next(),
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        if let Some(m) = msg
+            && let Err(e) = writer.send(&m)
+        {
+            log(format!("sending {}: {e}", kind(&m)));
+            let _ = writer.shutdown();
+            return;
         }
     }
 }
@@ -866,5 +975,156 @@ mod tests {
                 Cmd::Disconnected,
             ]
         );
+    }
+
+    #[test]
+    fn a_server_that_sends_nothing_is_left_and_connected_again() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _udp = UdpSocket::bind(addr).unwrap();
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let cfg = ClientConfig {
+            server: addr,
+            secret: "pw".into(),
+            name: "test-desk".into(),
+        };
+        let client = {
+            let ev_tx = ev_tx.clone();
+            thread::spawn(move || {
+                let inj = InjectorHandle {
+                    cmds: cmd_tx,
+                    clip: None,
+                };
+                serve(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx)
+            })
+        };
+        // A stopped server: the connection stays open and nothing comes.
+        let _first = accept(&listener);
+        let silent = Instant::now();
+        listener.set_nonblocking(true).unwrap();
+        let deadline = silent + Duration::from_secs(12);
+        let again = loop {
+            match listener.accept() {
+                Ok(_) => break true,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(_) => break false,
+            }
+        };
+        let took = silent.elapsed();
+        eprintln!("connected again: {again} after {took:?}");
+        ev_tx.send(Event::Stop).unwrap();
+        assert!(client.join().unwrap().is_ok());
+        assert!(again, "still on the silent server after {took:?}");
+        assert!(took < SERVER_SILENCE + RECONNECT_DELAY + Duration::from_secs(2));
+    }
+
+    /// Forwards one connection to `to`, at most `rate` bytes per second each
+    /// way, as a slow link does.
+    fn slow_link(to: SocketAddr, rate: usize) -> SocketAddr {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        thread::spawn(move || {
+            let (a, _) = l.accept().unwrap();
+            let b = TcpStream::connect(to).unwrap();
+            let pump = |mut from: TcpStream, mut into: TcpStream| {
+                thread::spawn(move || {
+                    use std::io::{Read, Write};
+                    let mut buf = vec![0u8; rate / 20];
+                    loop {
+                        let n = match from.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        if into.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    let _ = into.shutdown(Shutdown::Both);
+                    let _ = from.shutdown(Shutdown::Both);
+                })
+            };
+            pump(a.try_clone().unwrap(), b.try_clone().unwrap());
+            pump(b, a);
+        });
+        at
+    }
+
+    #[test]
+    fn a_large_clipboard_copy_holds_up_no_pong() {
+        use crate::cliplink::tests::{Boxed, FakeClipboard};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _udp = UdpSocket::bind(addr).unwrap();
+        let fake = FakeClipboard::default();
+        let link = Arc::new(ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap());
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        // 15 MiB take about 4 s on this link.
+        let cfg = ClientConfig {
+            server: slow_link(addr, 4 << 20),
+            secret: "pw".into(),
+            name: "test-desk".into(),
+        };
+        let client = {
+            let ev_tx = ev_tx.clone();
+            thread::spawn(move || {
+                let inj = InjectorHandle {
+                    cmds: cmd_tx,
+                    clip: Some(link),
+                };
+                serve(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx)
+            })
+        };
+        let mut server = accept(&listener);
+        for _ in 0..500 {
+            if fake.watcher.lock().unwrap().is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let big = vec![(clip::MIME_TEXT.to_owned(), vec![b'c'; 15 << 20])];
+        let copying = {
+            let (fake, big) = (fake.clone(), big.clone());
+            thread::spawn(move || fake.change(big))
+        };
+        thread::sleep(Duration::from_millis(500));
+        server.send(&Msg::Ping { t_us: 3 }).unwrap();
+        let asked = Instant::now();
+        let (mut pong_took, mut formats) = (None, None);
+        let mut joiner = ClipJoiner::new();
+        while pong_took.is_none() || formats.is_none() {
+            let m = match server.recv().unwrap() {
+                Msg::ClipPart {
+                    seq,
+                    offset,
+                    total,
+                    data,
+                } => {
+                    let len = data.len() as u32;
+                    server.send(&Msg::ClipAck { len }).unwrap();
+                    joiner.part(seq, offset, total, &data).unwrap()
+                }
+                m => Some(m),
+            };
+            match m {
+                Some(Msg::Pong { t_us: 3 }) => pong_took = Some(asked.elapsed()),
+                Some(Msg::ClipOffer { formats: f, .. }) => formats = Some(f),
+                _ => {}
+            }
+        }
+        let pong_took = pong_took.unwrap();
+        eprintln!("Pong after {pong_took:?}");
+        copying.join().unwrap();
+        ev_tx.send(Event::Stop).unwrap();
+        assert!(client.join().unwrap().is_ok());
+        assert!(
+            pong_took < Duration::from_millis(500),
+            "Pong held up {pong_took:?}"
+        );
+        assert_eq!(formats.unwrap(), big);
     }
 }
