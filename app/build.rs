@@ -7,6 +7,22 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=../assets/floe.ico");
+    // The commit built, shown in the info window and logged at start:
+    // FLOE_COMMIT when the builder has no .git, else git's answer.
+    println!("cargo:rerun-if-env-changed=FLOE_COMMIT");
+    println!("cargo:rerun-if-changed=../.git/HEAD");
+    let commit = std::env::var("FLOE_COMMIT").ok().or_else(|| {
+        Command::new("git")
+            .args(["rev-parse", "--short", "HEAD"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    });
+    println!(
+        "cargo:rustc-env=FLOE_COMMIT={}",
+        commit.unwrap_or_else(|| "unknown".into())
+    );
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     if os != "windows" || env != "gnu" {

@@ -183,6 +183,11 @@ fn with_tray<E: std::fmt::Display>(
             Err(e) => fail(&format!("cannot open the settings window: {e}")),
         };
     }
+    eprintln!(
+        "floe {} ({})",
+        env!("CARGO_PKG_VERSION"),
+        env!("FLOE_COMMIT")
+    );
     update::clean_old();
     let status = Arc::new(Status::new());
     live::publish(role, status.clone());

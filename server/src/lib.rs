@@ -246,7 +246,7 @@ fn open_clipboard() -> Result<Box<dyn Clipboard + Send>, ClipError> {
 
 /// How long [`bind_listener`] waits for a port still held by a server that is
 /// ending (one starting again after its settings changed).
-const BIND_WAIT: Duration = Duration::from_secs(5);
+const BIND_WAIT: Duration = Duration::from_secs(30);
 
 /// Binds TCP and UDP on `addr`, trying again for [`BIND_WAIT`] while either
 /// is in use: the server before this one lets go of both only as it ends.
