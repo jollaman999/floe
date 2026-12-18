@@ -419,7 +419,7 @@ impl Ctx {
         }
         let now = monitors();
         if !now.is_empty() && now != self.monitors {
-            log_screens(self.side, &now);
+            log_screens(&now);
             self.monitors = now;
         }
     }
