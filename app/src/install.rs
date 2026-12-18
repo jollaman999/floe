@@ -4,7 +4,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-#[cfg(not(target_os = "linux"))]
 use std::process::Command;
 use std::process::ExitCode;
 
@@ -187,19 +186,44 @@ pub fn set_autostart(role: &str, on: bool) -> Result<(), String> {
     fs::write(&path, desktop_entry(&bin, role, true)).map_err(|e| format!("autostart entry: {e}"))
 }
 
+/// Makes the desktop see an icon just written under an icon theme folder that
+/// has a cache (`icon-theme.cache`, often left by other programs): a cache
+/// without the icon hides it and the dock shows a generic one. The cache is
+/// rebuilt, or without the tool marked out of date by touching the folder.
+#[cfg(target_os = "linux")]
+fn refresh_icon_cache(icon: &Path) {
+    // .../hicolor/256x256/apps/floe.png
+    let Some(theme) = icon.ancestors().nth(3) else {
+        return;
+    };
+    if !theme.join("icon-theme.cache").exists() {
+        return;
+    }
+    let rebuilt = Command::new("gtk-update-icon-cache")
+        .args(["--force", "--ignore-theme-index", "--quiet"])
+        .arg(theme)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !rebuilt && let Ok(dir) = fs::File::open(theme) {
+        let _ = dir.set_modified(std::time::SystemTime::now());
+    }
+}
+
 /// Gives the windows their icon in the dock before Floe is installed: a
 /// hidden menu entry named after the windows' class, and the icon.
 #[cfg(target_os = "linux")]
 pub fn ensure_window_icon() {
     let menu = paths::menu();
-    if menu.exists() {
+    let icon = paths::icon();
+    if menu.exists() && icon.exists() {
+        refresh_icon_cache(&icon);
         return;
     }
-    let icon = paths::icon();
     let bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("floe"));
     let entry = desktop_entry(&bin, "settings", false) + "NoDisplay=true\n";
     let _ = icon.parent().map(fs::create_dir_all);
     let _ = fs::write(&icon, include_bytes!("../../assets/floe-256.png"));
+    refresh_icon_cache(&icon);
     let _ = menu.parent().map(fs::create_dir_all);
     let _ = fs::write(&menu, entry);
 }
@@ -214,6 +238,7 @@ fn do_install(role: &str) -> Result<PathBuf, String> {
         fs::create_dir_all(d).map_err(|err| e("icon folder", err))?;
     }
     fs::write(&icon, include_bytes!("../../assets/floe-256.png")).map_err(|err| e("icon", err))?;
+    refresh_icon_cache(&icon);
     let menu = paths::menu();
     if let Some(d) = menu.parent() {
         fs::create_dir_all(d).map_err(|err| e("menu entry folder", err))?;
