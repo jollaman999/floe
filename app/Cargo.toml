@@ -14,3 +14,4 @@ proto.workspace = true
 ring.workspace = true
 server = { path = "../server" }
 client = { path = "../client" }
+tray = { path = "../tray" }

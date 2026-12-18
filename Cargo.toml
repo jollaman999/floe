@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["proto", "server", "client", "clip", "app"]
+members = ["proto", "server", "client", "clip", "tray", "app"]
 
 [workspace.package]
 version = "0.1.0"

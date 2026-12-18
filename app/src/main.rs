@@ -4,6 +4,12 @@
 
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use proto::status::Status;
 
 const USAGE: &str = "usage:
   floe pair
@@ -13,13 +19,22 @@ const USAGE: &str = "usage:
       screen is (default listen 0.0.0.0:24900)
   floe client --server HOST[:PORT] --secret SECRET [--name NAME]
       take the mouse and keyboard of the server at HOST (default port 24900)
-  floe --version";
+  floe --version
+  --verbose (or FLOE_LOG=debug) also logs the motion rate every second";
 
 /// Letters a pairing secret is written in: no 0/o, 1/l/i, so it reads back.
 const ALPHABET: &[u8; 32] = b"abcdefghjkmnpqrstuvwxyz23456789-";
 
+/// How long Quit in the tray waits for the server or client to let go of
+/// the input before the process ends anyway.
+const QUIT_WAIT: Duration = Duration::from_secs(3);
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--verbose") {
+        args.retain(|a| a != "--verbose");
+        proto::status::set_verbose(true);
+    }
     match args.first().map(String::as_str) {
         Some("--version") => {
             println!("floe {}", env!("CARGO_PKG_VERSION"));
@@ -109,10 +124,7 @@ fn run_server(args: &[String]) -> ExitCode {
         })
     })();
     match cfg {
-        Ok(cfg) => match server::run(cfg) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => fail(&e.to_string()),
-        },
+        Ok(cfg) => with_tray(tray::Role::Server, move |s| server::run_with(cfg, s)),
         Err(e) => fail(&e),
     }
 }
@@ -145,10 +157,49 @@ fn run_client(args: &[String]) -> ExitCode {
         })
     })();
     match cfg {
-        Ok(cfg) => match client::run(cfg) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => fail(&e.to_string()),
-        },
+        Ok(cfg) => with_tray(tray::Role::Client, move |s| client::run_with(cfg, s)),
+        Err(e) => fail(&e),
+    }
+}
+
+/// Runs `run` on a thread of its own, with a tray icon showing the status it
+/// keeps. Quit in the tray asks it to return; after `QUIT_WAIT` (stuck on a
+/// connect, or on the desktop's permission dialog) the process ends anyway.
+fn with_tray<E: std::fmt::Display>(
+    role: tray::Role,
+    run: impl FnOnce(Arc<Status>) -> Result<(), E> + Send + 'static,
+) -> ExitCode {
+    let status = Arc::new(Status::new());
+    let (done_tx, done) = mpsc::channel();
+    let worker = {
+        let status = status.clone();
+        thread::Builder::new().name("floe".into()).spawn(move || {
+            let _ = done_tx.send(run(status).map_err(|e| e.to_string()));
+        })
+    };
+    if let Err(e) = worker {
+        return fail(&e.to_string());
+    }
+    let tray = tray::spawn(role, status.clone())
+        .map_err(|e| eprintln!("floe: no tray icon: {e}"))
+        .ok();
+    let mut quit_at: Option<Instant> = None;
+    let result = loop {
+        match done.recv_timeout(Duration::from_millis(100)) {
+            Ok(r) => break r,
+            Err(RecvTimeoutError::Disconnected) => break Err("stopped unexpectedly".into()),
+            Err(RecvTimeoutError::Timeout) if status.quit_requested() => {
+                if quit_at.get_or_insert_with(Instant::now).elapsed() > QUIT_WAIT {
+                    eprintln!("floe: did not stop within {QUIT_WAIT:?}, quitting anyway");
+                    break Ok(());
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    };
+    drop(tray);
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
         Err(e) => fail(&e),
     }
 }

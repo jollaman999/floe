@@ -4,6 +4,7 @@
 //!   [`Msg`] values as `u32 len | ChaCha20-Poly1305 ciphertext` frames.
 //! - Motion channel (UDP): [`MotionSender`] / [`MotionReceiver`] carry absolute
 //!   cursor positions as encrypted datagrams; only the newest one is accepted.
+//! - [`status::Status`]: what a running server or client shows in its tray.
 //!
 //! Handshake (before any `Msg`), all integers big-endian:
 //!
@@ -23,6 +24,7 @@ mod crypto;
 mod error;
 mod motion;
 mod msg;
+pub mod status;
 mod wire;
 
 pub use conn::{Conn, ConnReader, ConnWriter};

@@ -1,0 +1,120 @@
+//! StatusNotifierItem over D-Bus (KDE Plasma, GNOME with the AppIndicator
+//! extension, XFCE, LXQt, waybar and others).
+
+use std::sync::Arc;
+
+use ksni::blocking::TrayMethods;
+use ksni::menu::{MenuItem, StandardItem};
+use proto::status::Status;
+
+use super::{APP_NAME, Dot, Entry, View, icon, menu};
+
+const ICON_SIZES: [u32; 5] = [16, 24, 32, 48, 64];
+
+struct Item {
+    view: View,
+    status: Arc<Status>,
+}
+
+/// dbusmenu reads a single underscore as an access key marker.
+fn escape_label(s: &str) -> String {
+    s.replace('_', "__")
+}
+
+impl ksni::Tray for Item {
+    fn id(&self) -> String {
+        "floe".into()
+    }
+
+    fn title(&self) -> String {
+        APP_NAME.into()
+    }
+
+    fn category(&self) -> ksni::Category {
+        ksni::Category::ApplicationStatus
+    }
+
+    fn status(&self) -> ksni::Status {
+        match self.view.dot {
+            Dot::Red => ksni::Status::NeedsAttention,
+            Dot::Green | Dot::Gray => ksni::Status::Active,
+        }
+    }
+
+    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+        ICON_SIZES
+            .iter()
+            .map(|&size| ksni::Icon {
+                width: size as i32,
+                height: size as i32,
+                data: icon::cached(size, self.view.dot).argb_be(),
+            })
+            .collect()
+    }
+
+    fn attention_icon_pixmap(&self) -> Vec<ksni::Icon> {
+        self.icon_pixmap()
+    }
+
+    fn tool_tip(&self) -> ksni::ToolTip {
+        ksni::ToolTip {
+            title: self.view.tooltip.clone(),
+            description: self.view.peer_line.clone().unwrap_or_default(),
+            ..Default::default()
+        }
+    }
+
+    fn menu(&self) -> Vec<MenuItem<Self>> {
+        menu(&self.view)
+            .into_iter()
+            .map(|entry| match entry {
+                Entry::Line(line) => StandardItem {
+                    label: escape_label(&line),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+                Entry::Separator => MenuItem::Separator,
+                Entry::Quit => StandardItem {
+                    label: "Quit".into(),
+                    activate: Box::new(|this: &mut Self| this.status.request_quit()),
+                    ..Default::default()
+                }
+                .into(),
+            })
+            .collect()
+    }
+}
+
+pub struct Handle(ksni::blocking::Handle<Item>);
+
+impl Handle {
+    pub fn update(&self, view: View) {
+        self.0.update(|item| item.view = view);
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.0.shutdown().wait();
+    }
+}
+
+/// Registers with the StatusNotifierWatcher on the session bus. Fails when
+/// there is no session bus or no watcher.
+pub fn spawn(view: View, status: Arc<Status>) -> Result<Handle, String> {
+    Item { view, status }
+        .spawn()
+        .map(Handle)
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn underscores_are_doubled() {
+        assert_eq!(escape_label("my_desk (10.0.0.2)"), "my__desk (10.0.0.2)");
+    }
+}

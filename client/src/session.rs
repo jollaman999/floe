@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use proto::status::Status;
 use proto::{Conn, ConnReader, ConnWriter, MotionReceiver, MotionSender, Msg, PROTOCOL_VERSION};
 
 use crate::cliplink::ClipLink;
@@ -27,6 +28,8 @@ pub(crate) const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 const KEEPALIVE_EVERY: Duration = Duration::from_secs(2);
 const MOTION_POLL: Duration = Duration::from_millis(500);
 const STATS_EVERY: Duration = Duration::from_secs(1);
+/// How often the main loop looks for a quit request.
+const QUIT_POLL: Duration = Duration::from_millis(100);
 
 /// What the main loop waits for.
 #[derive(Debug)]
@@ -66,35 +69,52 @@ pub(crate) fn wait_screen(events: &Receiver<Event>) -> Result<Screen, ClientErro
     }
 }
 
-/// Connects, serves and reconnects until the injector fails or `Event::Stop`.
+/// Connects, serves and reconnects until the injector fails, `Event::Stop` or
+/// a quit request in `status`.
 pub(crate) fn serve(
     cfg: &ClientConfig,
     mut screen: Screen,
     inj: &InjectorHandle,
+    status: &Status,
     events_tx: &Sender<Event>,
     events: &Receiver<Event>,
 ) -> Result<(), ClientError> {
     log(format!("screen {screen}"));
+    let server = cfg.server.to_string();
     let mut id = 0;
     loop {
+        if status.quit_requested() {
+            log("quit");
+            return Ok(());
+        }
         id += 1;
         match Connection::open(cfg, &screen, inj, events_tx, id) {
             Ok(conn) => {
-                let r = wait_conn(&conn, id, &mut screen, events);
+                status.set_connected(&server);
+                let r = wait_conn(&conn, id, &mut screen, status, events);
                 let reason = conn.close();
                 let _ = inj.cmds.send(Cmd::Disconnected);
                 match r {
                     Wait::Ended(why) => log(format!("disconnected: {}", why.unwrap_or(reason))),
                     Wait::Exit(r) => return r,
                 }
+                status.set_connecting(&server);
             }
-            Err(e) => log(format!("connecting to {}: {e}", cfg.server)),
+            Err(e) => {
+                log(format!("connecting to {}: {e}", cfg.server));
+                status.set_error(&format!("Cannot connect to {server}: {e}"));
+            }
         }
         let until = Instant::now() + RECONNECT_DELAY;
         loop {
             let left = until.saturating_duration_since(Instant::now());
-            match events.recv_timeout(left) {
-                Err(RecvTimeoutError::Timeout) => break,
+            match events.recv_timeout(left.min(QUIT_POLL)) {
+                Err(RecvTimeoutError::Timeout) if status.quit_requested() => {
+                    log("quit");
+                    return Ok(());
+                }
+                Err(RecvTimeoutError::Timeout) if left.is_zero() => break,
+                Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
                 Ok(Event::Screen(s)) => {
                     log(format!("screen changed to {s}"));
@@ -114,9 +134,25 @@ enum Wait {
     Exit(Result<(), ClientError>),
 }
 
-fn wait_conn(conn: &Connection, id: u64, screen: &mut Screen, events: &Receiver<Event>) -> Wait {
+fn wait_conn(
+    conn: &Connection,
+    id: u64,
+    screen: &mut Screen,
+    status: &Status,
+    events: &Receiver<Event>,
+) -> Wait {
     loop {
-        match events.recv() {
+        let event = match events.recv_timeout(QUIT_POLL) {
+            Ok(e) => Ok(e),
+            Err(RecvTimeoutError::Timeout) if status.quit_requested() => {
+                log("quit, releasing what is held down");
+                conn.shutdown();
+                return Wait::Exit(Ok(()));
+            }
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => Err(()),
+        };
+        match event {
             Ok(Event::ConnEnded { id: ended, reason }) if ended == id => {
                 return Wait::Ended(Some(reason));
             }
@@ -445,7 +481,9 @@ fn motion_loop(
             stats.stale = rx.dropped_stale() - stale_seen;
             stats.bad = rx.dropped_bad() - bad_seen;
             (stale_seen, bad_seen) = (rx.dropped_stale(), rx.dropped_bad());
-            if let Some(line) = stats.line(elapsed.as_secs_f64()) {
+            if let Some(line) = stats.line(elapsed.as_secs_f64())
+                && proto::status::verbose()
+            {
                 log(line);
             }
             stats = MotionStats::default();
@@ -603,7 +641,7 @@ mod tests {
                     cmds: cmd_tx,
                     clip: Some(link),
                 };
-                serve(&cfg, screen(), &inj, &ev_tx, &ev_rx)
+                serve(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx)
             })
         };
 
@@ -644,6 +682,104 @@ mod tests {
     }
 
     #[test]
+    fn status_follows_the_connection_and_a_quit_releases_and_returns() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _udp = UdpSocket::bind(addr).unwrap();
+        let status = Arc::new(Status::new());
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let cfg = ClientConfig {
+            server: addr,
+            secret: "pw".into(),
+            name: "test-desk".into(),
+        };
+        let client = {
+            let status = status.clone();
+            thread::spawn(move || {
+                let inj = InjectorHandle {
+                    cmds: cmd_tx,
+                    clip: None,
+                };
+                let r = serve(&cfg, screen(), &inj, &status, &ev_tx, &ev_rx);
+                (r, Instant::now())
+            })
+        };
+        let mut conn = accept(&listener);
+        conn.send(&Msg::Enter { x: 1, y: 2 }).unwrap();
+        conn.send(&Msg::Key {
+            code: 30,
+            down: true,
+        })
+        .unwrap();
+        conn.send(&Msg::Ping { t_us: 5 }).unwrap();
+        assert_eq!(conn.recv().unwrap(), Msg::Pong { t_us: 5 });
+        let snap = status.snapshot();
+        assert_eq!(snap.state, proto::status::LinkState::Connected);
+        assert_eq!(snap.peer, addr.to_string());
+
+        let asked = Instant::now();
+        status.request_quit();
+        let (r, ended) = client.join().unwrap();
+        assert!(r.is_ok(), "{r:?}");
+        // The motion thread notices the stop within one MOTION_POLL.
+        let took = ended - asked;
+        assert!(took < MOTION_POLL + QUIT_POLL * 5, "{took:?}");
+        let got: Vec<Cmd> = cmd_rx.try_iter().collect();
+        assert_eq!(
+            got,
+            vec![
+                Cmd::Enter { x: 1, y: 2 },
+                Cmd::Key {
+                    code: 30,
+                    down: true
+                },
+                Cmd::Disconnected,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_connect_shows_as_an_error_until_it_connects() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let status = Arc::new(Status::new());
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let cfg = ClientConfig {
+            server: addr,
+            secret: "pw".into(),
+            name: "test-desk".into(),
+        };
+        let client = {
+            let status = status.clone();
+            thread::spawn(move || {
+                let inj = InjectorHandle {
+                    cmds: cmd_tx,
+                    clip: None,
+                };
+                serve(&cfg, screen(), &inj, &status, &ev_tx, &ev_rx)
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while status.snapshot().state != proto::status::LinkState::Error {
+            assert!(Instant::now() < deadline, "no error shown");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let snap = status.snapshot();
+        assert!(
+            snap.error
+                .starts_with(&format!("Cannot connect to {addr}: ")),
+            "{}",
+            snap.error
+        );
+        assert_eq!(snap.peer, "");
+        status.request_quit();
+        assert!(client.join().unwrap().is_ok());
+    }
+
+    #[test]
     fn serves_a_session_and_reports_disconnect() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -667,6 +803,7 @@ mod tests {
                         cmds: cmd_tx,
                         clip: None,
                     },
+                    &Status::new(),
                     &ev_tx,
                     &ev_rx,
                 )

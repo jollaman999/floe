@@ -9,8 +9,10 @@ use std::collections::BTreeSet;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+use proto::status::Status;
 
 use reis::PendingRequestResult;
 use reis::ei;
@@ -34,7 +36,12 @@ fn log(msg: impl AsRef<str>) {
 
 /// Opens the portal session (which may wait for the user) and starts the
 /// injector thread. The first screen layout arrives as [`Event::Screen`].
-pub(crate) fn start(events: Sender<Event>) -> Result<InjectorHandle, ClientError> {
+/// The thread ends when every command sender is dropped, after applying what
+/// was queued. Each absolute move it injects is counted in `status`.
+pub(crate) fn start(
+    events: Sender<Event>,
+    status: Arc<Status>,
+) -> Result<(InjectorHandle, JoinHandle<()>), ClientError> {
     let token_file = portal::default_token_file();
     let (session, fd) =
         portal::open(token_file.as_deref(), |m| log(m)).map_err(ClientError::Injector)?;
@@ -45,7 +52,7 @@ pub(crate) fn start(events: Sender<Event>) -> Result<InjectorHandle, ClientError
     };
     let ctx = ei::Context::new(UnixStream::from(fd))?;
     let (tx, rx) = mpsc::channel();
-    thread::Builder::new()
+    let thread = thread::Builder::new()
         .name("inject".into())
         .spawn(move || {
             let resp = match reis::handshake::ei_handshake_blocking(
@@ -79,6 +86,7 @@ pub(crate) fn start(events: Sender<Event>) -> Result<InjectorHandle, ClientError
                 started: Instant::now(),
                 unroutable: BTreeSet::new(),
                 moves: 0,
+                status,
                 coalesced: 0,
                 stats_at: Instant::now(),
                 ignored_logged: Ignored::default(),
@@ -86,7 +94,7 @@ pub(crate) fn start(events: Sender<Event>) -> Result<InjectorHandle, ClientError
             let why = inj.run(&rx);
             let _ = inj.events.send(Event::InjectorFailed(why));
         })?;
-    Ok(InjectorHandle { cmds: tx, clip })
+    Ok((InjectorHandle { cmds: tx, clip }, thread))
 }
 
 /// The clipboard of `session`, on its connection; `None` (logged) when it
@@ -226,6 +234,7 @@ struct Injector {
     /// Operation kinds already logged as having no device.
     unroutable: BTreeSet<&'static str>,
     moves: u64,
+    status: Arc<Status>,
     coalesced: u64,
     stats_at: Instant,
     ignored_logged: Ignored,
@@ -382,6 +391,7 @@ impl Injector {
             let sent = match *op {
                 Op::MoveTo { x, y } => {
                     self.moves += 1;
+                    self.status.count_motion();
                     dev.interface::<ei::PointerAbsolute>()
                         .map(|p| p.motion_absolute(x, y))
                 }
@@ -428,9 +438,9 @@ impl Injector {
         if elapsed < STATS_EVERY {
             return;
         }
-        if self.moves > 0 {
+        if self.moves > 0 && proto::status::verbose() {
             log(format!(
-                "injected {}/s absolute moves (coalesced {})",
+                "current rate {} Hz (coalesced {})",
                 (self.moves as f64 / elapsed.as_secs_f64()).round(),
                 self.coalesced
             ));

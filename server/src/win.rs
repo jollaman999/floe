@@ -1,5 +1,6 @@
-//! Windows input capture: low-level mouse and keyboard hooks plus Raw Input on a
-//! message-only window, all on one dedicated thread.
+//! Windows input capture: low-level mouse and keyboard hooks and a message-only
+//! window for the statistics timer, all on one dedicated thread. While remote,
+//! each hooked mouse move is swallowed and sent (see `pointer`).
 
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -19,24 +20,20 @@ use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
-use windows_sys::Win32::UI::Input::{
-    GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, MOUSE_VIRTUAL_DESKTOP, RAWINPUT,
-    RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT, RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEMOUSE,
-    RegisterRawInputDevices,
-};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetSystemMetrics, HC_ACTION, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED,
-    LLKHF_UP, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, RegisterClassExW,
-    SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SetCursorPos, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx,
-    UnregisterClassW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
+    GetMessageW, GetSystemMetrics, HC_ACTION, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, KillTimer,
+    LLKHF_EXTENDED, LLKHF_UP, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
+    RegisterClassExW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SetCursorPos, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, UnregisterClassW,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW,
 };
 
 use crate::edge::{self, Rect};
 use crate::engine::{Engine, Out};
+use crate::pointer::{self, Anchor};
 use crate::{Capture, CaptureParams, Event, MotionOut, ServerError, Side};
 
 /// Posted to the capture thread to end it.
@@ -95,10 +92,9 @@ fn with_ctx<R>(f: impl FnOnce(&mut Ctx) -> R) -> Option<R> {
 
 #[derive(Default)]
 struct Stats {
-    raw: u64,
     hook_moves: u64,
     motions_logged: u64,
-    send_errors: u64,
+    errors_logged: u64,
 }
 
 struct Ctx {
@@ -107,7 +103,8 @@ struct Ctx {
     motion: MotionOut,
     events: mpsc::Sender<Event>,
     out: Vec<Out>,
-    last_abs: Option<(i32, i32)>,
+    /// Where the local cursor is held while remote.
+    anchor: Anchor,
     stats: Stats,
 }
 
@@ -121,29 +118,29 @@ impl Ctx {
                 Out::Send(msg) => {
                     let _ = self.events.send(Event::Send(msg));
                 }
-                Out::Motion(x, y) => {
-                    if self.motion.send(x, y).is_err() {
-                        self.stats.send_errors += 1;
-                    }
-                }
+                Out::Motion(x, y) => self.motion.send(x, y),
                 Out::Entered { client, server } => {
                     let _ = self.events.send(Event::Send(Msg::Enter {
                         x: client.0,
                         y: client.1,
                     }));
+                    let at = monitor_at(server).map_or(server, pointer::center);
                     log!(
-                        "enter: server ({}, {}) -> client ({}, {})",
+                        "enter: server ({}, {}) -> client ({}, {}), cursor held at ({}, {})",
                         server.0,
                         server.1,
                         client.0,
-                        client.1
+                        client.1,
+                        at.0,
+                        at.1
                     );
-                    self.last_abs = None;
-                    warp = Some(server);
+                    self.anchor.hold(at);
+                    warp = Some(at);
                 }
                 Out::Left { reason, warp: to } => {
                     let _ = self.events.send(Event::Send(Msg::Leave));
                     log!("leave ({reason:?}): server cursor at ({}, {})", to.0, to.1);
+                    self.anchor.release();
                     warp = Some(to);
                 }
             }
@@ -158,6 +155,9 @@ impl Ctx {
             WM_MOUSEMOVE => {
                 if self.engine.is_remote() {
                     self.stats.hook_moves += 1;
+                    if let Some((dx, dy)) = self.anchor.delta((info.pt.x, info.pt.y)) {
+                        self.engine.on_raw_motion(dx, dy, out);
+                    }
                     return true;
                 }
                 let (x, y, edge) = probe(self.side, info.pt);
@@ -183,40 +183,32 @@ impl Ctx {
         }
     }
 
-    fn on_raw(&mut self, raw: RawMove) {
-        if !self.engine.is_remote() {
-            self.last_abs = None;
+    /// Puts the cursor back on the anchor if something else moved it, since
+    /// moves are measured from there.
+    fn keep_anchor(&self) {
+        let Some((x, y)) = self.anchor.held() else {
             return;
-        }
-        let (dx, dy) = match raw {
-            RawMove::Relative(dx, dy) => (dx, dy),
-            RawMove::Absolute { x, y, virtual_desk } => {
-                let area = if virtual_desk {
-                    virtual_screen()
-                } else {
-                    primary_screen()
-                };
-                let px = area.left + (i64::from(x) * i64::from(area.width()) / 65_535) as i32;
-                let py = area.top + (i64::from(y) * i64::from(area.height()) / 65_535) as i32;
-                let prev = self.last_abs.replace((px, py));
-                match prev {
-                    Some((lx, ly)) => (px - lx, py - ly),
-                    None => return,
-                }
-            }
         };
-        if dx == 0 && dy == 0 {
-            return;
+        let mut p = POINT { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut p) } != 0 && (p.x, p.y) != (x, y) {
+            unsafe {
+                SetCursorPos(x, y);
+            }
         }
-        self.stats.raw += 1;
-        self.engine.on_raw_motion(dx, dy, &mut self.out);
     }
 
-    /// At most one line per second, only while something happens.
+    /// At most one line per second, only while something happens and only when
+    /// verbose logging is on.
     fn log_stats(&mut self) {
         let motions = self.motion.sent() - self.stats.motions_logged;
-        let s = &self.stats;
-        if motions == 0 && s.raw == 0 && s.hook_moves == 0 && s.send_errors == 0 {
+        let errors = self.motion.send_errors() - self.stats.errors_logged;
+        let moves = self.stats.hook_moves;
+        self.stats = Stats {
+            hook_moves: 0,
+            motions_logged: self.motion.sent(),
+            errors_logged: self.motion.send_errors(),
+        };
+        if (motions == 0 && moves == 0 && errors == 0) || !proto::status::verbose() {
             return;
         }
         let at = self
@@ -224,16 +216,7 @@ impl Ctx {
             .virtual_cursor()
             .map(|(x, y)| format!(", client cursor ({x}, {y})"))
             .unwrap_or_default();
-        log!(
-            "motion: {motions}/s sent, raw {}/s, hook moves {}/s, send errors {}{at}",
-            s.raw,
-            s.hook_moves,
-            s.send_errors
-        );
-        self.stats = Stats {
-            motions_logged: self.motion.sent(),
-            ..Stats::default()
-        };
+        log!("current rate {motions} Hz (hook moves {moves}/s, send errors {errors}){at}");
     }
 }
 
@@ -259,21 +242,16 @@ fn virtual_screen() -> Rect {
     }
 }
 
-fn primary_screen() -> Rect {
-    unsafe {
-        Rect {
-            left: 0,
-            top: 0,
-            right: GetSystemMetrics(SM_CXSCREEN),
-            bottom: GetSystemMetrics(SM_CYSCREEN),
-        }
-    }
-}
-
 fn monitor_info(m: HMONITOR) -> Option<MONITORINFO> {
     let mut mi: MONITORINFO = unsafe { zeroed() };
     mi.cbSize = size_of::<MONITORINFO>() as u32;
     (unsafe { GetMonitorInfoW(m, &mut mi) } != 0).then_some(mi)
+}
+
+/// The monitor (x, y) is on, or the nearest one.
+fn monitor_at((x, y): (i32, i32)) -> Option<Rect> {
+    let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+    monitor_info(monitor).map(|mi| rect(mi.rcMonitor))
 }
 
 /// Cursor position clamped to its monitor, plus that monitor if the position is on
@@ -339,38 +317,6 @@ fn log_screens(side: Side) {
     );
 }
 
-enum RawMove {
-    Relative(i32, i32),
-    Absolute { x: i32, y: i32, virtual_desk: bool },
-}
-
-fn read_raw_mouse(lparam: LPARAM) -> Option<RawMove> {
-    let mut raw: RAWINPUT = unsafe { zeroed() };
-    let mut size = size_of::<RAWINPUT>() as u32;
-    let n = unsafe {
-        GetRawInputData(
-            lparam as HRAWINPUT,
-            RID_INPUT,
-            &mut raw as *mut RAWINPUT as *mut c_void,
-            &mut size,
-            size_of::<RAWINPUTHEADER>() as u32,
-        )
-    };
-    if n == u32::MAX || raw.header.dwType != RIM_TYPEMOUSE {
-        return None;
-    }
-    let m = unsafe { raw.data.mouse };
-    if m.usFlags & MOUSE_MOVE_ABSOLUTE != 0 {
-        Some(RawMove::Absolute {
-            x: m.lLastX,
-            y: m.lLastY,
-            virtual_desk: m.usFlags & MOUSE_VIRTUAL_DESKTOP != 0,
-        })
-    } else {
-        Some(RawMove::Relative(m.lLastX, m.lLastY))
-    }
-}
-
 fn warp(to: Option<(i32, i32)>) {
     if let Some((x, y)) = to {
         unsafe {
@@ -422,19 +368,11 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
-        WM_INPUT => {
-            if let Some(raw) = read_raw_mouse(lparam) {
-                warp(
-                    with_ctx(|c| {
-                        c.on_raw(raw);
-                        c.flush()
-                    })
-                    .flatten(),
-                );
-            }
-        }
         WM_TIMER if wparam == STATS_TIMER => {
-            with_ctx(Ctx::log_stats);
+            with_ctx(|c| {
+                c.keep_anchor();
+                c.log_stats();
+            });
             return 0;
         }
         _ => {}
@@ -446,12 +384,11 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-/// Window, Raw Input registration and hooks of one capture thread.
+/// Window, timer and hooks of one capture thread.
 struct Resources {
     class: Vec<u16>,
     hinstance: *mut c_void,
     hwnd: HWND,
-    raw_registered: bool,
     hooks: Vec<HHOOK>,
 }
 
@@ -483,11 +420,10 @@ impl Resources {
                 null(),
             )
         };
-        let mut res = Resources {
+        let res = Resources {
             class,
             hinstance,
             hwnd,
-            raw_registered: false,
             hooks: Vec::new(),
         };
         if hwnd.is_null() {
@@ -496,19 +432,6 @@ impl Resources {
                 std::io::Error::last_os_error()
             ));
         }
-        let device = RAWINPUTDEVICE {
-            usUsagePage: 0x01,
-            usUsage: 0x02,
-            dwFlags: RIDEV_INPUTSINK,
-            hwndTarget: hwnd,
-        };
-        if unsafe { RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) } == 0 {
-            return Err(format!(
-                "RegisterRawInputDevices failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        res.raw_registered = true;
         unsafe { SetTimer(hwnd, STATS_TIMER, 1000, None) };
         Ok(res)
     }
@@ -536,15 +459,6 @@ impl Drop for Resources {
             for h in self.hooks.drain(..) {
                 UnhookWindowsHookEx(h);
             }
-            if self.raw_registered {
-                let device = RAWINPUTDEVICE {
-                    usUsagePage: 0x01,
-                    usUsage: 0x02,
-                    dwFlags: RIDEV_REMOVE,
-                    hwndTarget: null_mut(),
-                };
-                RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32);
-            }
             if !self.hwnd.is_null() {
                 KillTimer(self.hwnd, STATS_TIMER);
                 DestroyWindow(self.hwnd);
@@ -570,7 +484,7 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
             motion: p.motion,
             events: p.events,
             out: Vec::new(),
-            last_abs: None,
+            anchor: Anchor::default(),
             stats: Stats::default(),
         })
     });
@@ -593,9 +507,14 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
     }
 
     drop(res);
-    let was_remote = CTX
-        .with(|c| c.borrow_mut().take())
-        .is_some_and(|c| c.engine.is_remote());
+    let released = with_ctx(|c| {
+        let was_remote = c.engine.is_remote();
+        c.engine.release(&mut c.out);
+        (was_remote, c.flush())
+    });
+    CTX.with(|c| c.borrow_mut().take());
+    let (was_remote, to) = released.unwrap_or((false, None));
+    warp(to);
     if was_remote {
         log!("input capture stopped while remote, local input released");
     } else {

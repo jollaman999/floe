@@ -1,0 +1,301 @@
+//! The tray icon of a running server or client: a dot on the icon and the
+//! first menu line tell the link state and the current motion rate, the next
+//! line who is on the other end, and Quit asks the server or client to let go
+//! of the input and return (see [`Status::request_quit`]).
+//!
+//! Linux shows a StatusNotifierItem (KDE, GNOME with the AppIndicator
+//! extension, XFCE and others), Windows a notification area icon. The tray
+//! reads the shared [`Status`] once a second.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use proto::status::{LinkState, Rate, Snapshot, Status};
+
+pub mod icon;
+#[cfg(target_os = "linux")]
+mod sni;
+#[cfg(windows)]
+mod windows;
+
+pub const APP_NAME: &str = "Floe";
+
+/// How often the tray reads the status.
+pub const REFRESH: Duration = Duration::from_secs(1);
+/// The first menu line is cut to this many characters (long errors).
+const LINE_MAX: usize = 100;
+
+/// Which program the tray belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Server,
+    Client,
+}
+
+/// The state dot on the icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dot {
+    Green,
+    Gray,
+    Red,
+}
+
+/// What the tray shows, made from a [`Snapshot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct View {
+    pub dot: Dot,
+    /// First menu line: state and rate, or the error.
+    pub status_line: String,
+    /// Second menu line: the other end, when known.
+    pub peer_line: Option<String>,
+    pub tooltip: String,
+}
+
+fn cut(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max - 1).collect();
+    out.push('…');
+    out
+}
+
+impl View {
+    pub fn new(role: Role, s: &Snapshot) -> View {
+        let dot = match s.state {
+            LinkState::Connected => Dot::Green,
+            LinkState::Waiting | LinkState::Connecting => Dot::Gray,
+            LinkState::Error => Dot::Red,
+        };
+        let status_line = match s.state {
+            LinkState::Connected => match s.rate {
+                Rate::Live(hz) => format!("Connected · {hz} Hz"),
+                Rate::Last(hz) => format!("Connected · last {hz} Hz"),
+                Rate::Unknown => "Connected".to_string(),
+            },
+            LinkState::Waiting => "Waiting for the client".to_string(),
+            LinkState::Connecting => format!("Connecting to {}…", s.peer),
+            LinkState::Error => cut(&s.error, LINE_MAX),
+        };
+        let peer_line = match (role, s.state) {
+            (_, LinkState::Connecting) => None,
+            _ if s.peer.is_empty() => None,
+            (Role::Server, _) => Some(format!("Client: {}", s.peer)),
+            (Role::Client, _) => Some(format!("Server: {}", s.peer)),
+        };
+        let name = match role {
+            Role::Server => "Floe server",
+            Role::Client => "Floe client",
+        };
+        View {
+            dot,
+            tooltip: format!("{name} · {status_line}"),
+            status_line,
+            peer_line,
+        }
+    }
+}
+
+/// The menu from top to bottom.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Entry {
+    /// A line of text that cannot be clicked.
+    Line(String),
+    Separator,
+    Quit,
+}
+
+pub(crate) fn menu(view: &View) -> Vec<Entry> {
+    let mut entries = vec![Entry::Line(view.status_line.clone())];
+    if let Some(p) = &view.peer_line {
+        entries.push(Entry::Line(p.clone()));
+    }
+    entries.extend([Entry::Separator, Entry::Quit]);
+    entries
+}
+
+enum Backend {
+    #[cfg(target_os = "linux")]
+    Sni(sni::Handle),
+    #[cfg(windows)]
+    Windows(windows::Handle),
+}
+
+impl Backend {
+    fn update(&self, view: View) {
+        match self {
+            #[cfg(target_os = "linux")]
+            Backend::Sni(h) => h.update(view),
+            #[cfg(windows)]
+            Backend::Windows(h) => h.update(view),
+        }
+    }
+}
+
+/// A shown tray icon. Dropping it removes the icon.
+pub struct Tray {
+    stop: Arc<AtomicBool>,
+    refresher: Option<JoinHandle<()>>,
+}
+
+impl Drop for Tray {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(t) = self.refresher.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open(view: View, status: Arc<Status>) -> Result<Backend, String> {
+    sni::spawn(view, status).map(Backend::Sni)
+}
+
+#[cfg(windows)]
+fn open(view: View, status: Arc<Status>) -> Result<Backend, String> {
+    windows::spawn(view, status).map(Backend::Windows)
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn open(_view: View, _status: Arc<Status>) -> Result<Backend, String> {
+    Err("no tray on this platform".into())
+}
+
+/// Shows the tray icon for `role`, or says why it cannot.
+pub fn spawn(role: Role, status: Arc<Status>) -> Result<Tray, String> {
+    let mut view = View::new(role, &status.snapshot());
+    let backend = open(view.clone(), status.clone())?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let refresher = {
+        let stop = stop.clone();
+        thread::Builder::new()
+            .name("tray".into())
+            .spawn(move || {
+                let tick = Duration::from_millis(100);
+                let mut waited = Duration::ZERO;
+                while !stop.load(Ordering::Acquire) {
+                    thread::sleep(tick);
+                    waited += tick;
+                    if waited < REFRESH {
+                        continue;
+                    }
+                    waited = Duration::ZERO;
+                    let next = View::new(role, &status.snapshot());
+                    if next != view {
+                        view = next;
+                        backend.update(view.clone());
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?
+    };
+    Ok(Tray {
+        stop,
+        refresher: Some(refresher),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snap(state: LinkState, peer: &str, error: &str, rate: Rate) -> Snapshot {
+        Snapshot {
+            state,
+            peer: peer.into(),
+            error: error.into(),
+            rate,
+        }
+    }
+
+    #[test]
+    fn the_server_shows_the_client_and_the_rate() {
+        let v = View::new(
+            Role::Server,
+            &snap(LinkState::Waiting, "", "", Rate::Unknown),
+        );
+        assert_eq!(v.dot, Dot::Gray);
+        assert_eq!(v.status_line, "Waiting for the client");
+        assert_eq!(v.peer_line, None);
+        assert_eq!(v.tooltip, "Floe server · Waiting for the client");
+        assert_eq!(
+            menu(&v),
+            [
+                Entry::Line("Waiting for the client".into()),
+                Entry::Separator,
+                Entry::Quit
+            ]
+        );
+
+        let s = snap(
+            LinkState::Connected,
+            "desk (10.0.0.2)",
+            "",
+            Rate::Live(1240),
+        );
+        let v = View::new(Role::Server, &s);
+        assert_eq!(v.dot, Dot::Green);
+        assert_eq!(v.status_line, "Connected · 1240 Hz");
+        assert_eq!(v.peer_line.as_deref(), Some("Client: desk (10.0.0.2)"));
+        assert_eq!(
+            menu(&v),
+            [
+                Entry::Line("Connected · 1240 Hz".into()),
+                Entry::Line("Client: desk (10.0.0.2)".into()),
+                Entry::Separator,
+                Entry::Quit
+            ]
+        );
+        let v = View::new(
+            Role::Server,
+            &Snapshot {
+                rate: Rate::Last(1240),
+                ..s.clone()
+            },
+        );
+        assert_eq!(v.status_line, "Connected · last 1240 Hz");
+        let v = View::new(
+            Role::Server,
+            &Snapshot {
+                rate: Rate::Unknown,
+                ..s
+            },
+        );
+        assert_eq!(v.status_line, "Connected");
+    }
+
+    #[test]
+    fn the_client_shows_where_it_connects_and_why_it_cannot() {
+        let v = View::new(
+            Role::Client,
+            &snap(LinkState::Connecting, "10.0.0.1:24900", "", Rate::Unknown),
+        );
+        assert_eq!(v.dot, Dot::Gray);
+        assert_eq!(v.status_line, "Connecting to 10.0.0.1:24900…");
+        assert_eq!(v.peer_line, None);
+
+        let long = format!("Cannot connect to 10.0.0.1:24900: {}", "x".repeat(200));
+        let v = View::new(
+            Role::Client,
+            &snap(LinkState::Error, "10.0.0.1:24900", &long, Rate::Unknown),
+        );
+        assert_eq!(v.dot, Dot::Red);
+        assert_eq!(v.status_line.chars().count(), LINE_MAX);
+        assert!(
+            v.status_line
+                .starts_with("Cannot connect to 10.0.0.1:24900: x")
+        );
+        assert!(v.status_line.ends_with('…'));
+        assert_eq!(v.peer_line.as_deref(), Some("Server: 10.0.0.1:24900"));
+
+        let v = View::new(
+            Role::Client,
+            &snap(LinkState::Connected, "10.0.0.1:24900", "", Rate::Live(8000)),
+        );
+        assert_eq!(v.status_line, "Connected · 8000 Hz");
+        assert_eq!(v.tooltip, "Floe client · Connected · 8000 Hz");
+    }
+}

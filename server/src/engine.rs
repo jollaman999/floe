@@ -11,6 +11,8 @@ use crate::keymap;
 pub enum LeaveReason {
     Edge,
     ScrollLock,
+    /// The capture is stopping (quit, or the session ended).
+    Stopped,
 }
 
 /// What the capture layer has to do after an event.
@@ -211,6 +213,11 @@ impl Engine {
         true
     }
 
+    /// Leaves remote mode, if in it, before the capture stops.
+    pub fn release(&mut self, out: &mut Vec<Out>) {
+        self.leave(LeaveReason::Stopped, out);
+    }
+
     fn leave(&mut self, reason: LeaveReason, out: &mut Vec<Out>) {
         let Mode::Remote { pin, .. } = self.mode else {
             return;
@@ -355,6 +362,33 @@ mod tests {
         assert!(!e.on_key(keymap::VK_SCROLL, 0x46, false, false, &mut out));
         assert!(!e.on_key(VK_A, 0x1E, false, false, &mut out));
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn release_leaves_only_when_remote() {
+        let mut e = Engine::new(Side::Right, CLIENT);
+        let mut out = Vec::new();
+        e.release(&mut out);
+        assert!(out.is_empty());
+        let (mut e, mut out) = entered();
+        out.clear();
+        assert!(e.on_key(VK_A, 0x1E, false, true, &mut out));
+        out.clear();
+        e.release(&mut out);
+        assert_eq!(
+            out,
+            [
+                Out::Send(Msg::Key {
+                    code: 30,
+                    down: false
+                }),
+                Out::Left {
+                    reason: LeaveReason::Stopped,
+                    warp: (1917, 540)
+                },
+            ]
+        );
+        assert!(!e.is_remote());
     }
 
     #[test]

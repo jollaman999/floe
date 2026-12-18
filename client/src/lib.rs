@@ -19,6 +19,9 @@
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::Arc;
+
+use proto::status::Status;
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod cliplink;
@@ -86,16 +89,29 @@ impl From<proto::ProtoError> for ClientError {
 /// reconnects 2 seconds after each disconnect. Blocks; returns only when the
 /// injector cannot go on (portal refused or closed, libei disconnected).
 pub fn run(cfg: ClientConfig) -> Result<(), ClientError> {
+    run_with(cfg, Arc::new(Status::new()))
+}
+
+/// Like [`run`], and keeps `status` up to date. Also returns, with `Ok`, once
+/// [`Status::request_quit`] was called and the keys and buttons held down on
+/// this desktop are released.
+pub fn run_with(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientError> {
     #[cfg(target_os = "linux")]
     {
+        status.set_connecting(&cfg.server.to_string());
         let (events_tx, events) = std::sync::mpsc::channel();
-        let inj = ei::start(events_tx.clone())?;
+        let (inj, injector) = ei::start(events_tx.clone(), status.clone())?;
         let screen = session::wait_screen(&events)?;
-        session::serve(&cfg, screen, &inj, &events_tx, &events)
+        let r = session::serve(&cfg, screen, &inj, &status, &events_tx, &events);
+        // The injector applies what is queued, the release of held keys
+        // included, and stops once its last command sender is gone.
+        drop(inj);
+        let _ = injector.join();
+        r
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = cfg;
+        let _ = (cfg, status);
         Err(ClientError::Unsupported)
     }
 }

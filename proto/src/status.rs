@@ -1,0 +1,336 @@
+//! What a running server or client shows outside: the link state, who is on the
+//! other end, the current motion rate, and a quit request. The server or client
+//! writes it, the tray reads it; both hold an `Arc<Status>`.
+//!
+//! The rate is motions per second while the cursor moves: the server counts
+//! the motion datagrams it sends, the client the absolute moves it injects.
+//! A pause longer than [`RATE_GAP`] ends a burst, so pauses do not lower the
+//! rate, and after [`RATE_IDLE`] without motion the last rate is kept and
+//! reported as such.
+//!
+//! [`verbose`] says whether the once-a-second rate and statistics lines are
+//! logged: off unless [`set_verbose`] turned them on or `FLOE_LOG=debug`.
+
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// Longest run of motion measured as one; a longer run is measured per window.
+pub const RATE_WINDOW: Duration = Duration::from_secs(1);
+/// A pause this long ends a burst of motion.
+pub const RATE_GAP: Duration = Duration::from_millis(200);
+/// The shortest burst whose rate is reported.
+pub const RATE_MIN_SPAN: Duration = Duration::from_millis(100);
+/// After this long without motion the rate is the last one, not the current.
+pub const RATE_IDLE: Duration = Duration::from_secs(1);
+
+/// Where the link to the other side stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LinkState {
+    /// Server: listening, no client connected.
+    #[default]
+    Waiting,
+    /// Client: trying to reach the server.
+    Connecting,
+    Connected,
+    /// Something went wrong; [`Snapshot::error`] says what.
+    Error,
+}
+
+/// The motion rate as the tray shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rate {
+    /// No rate measured yet in this session.
+    Unknown,
+    /// Motions per second while the cursor moves now.
+    Live(u32),
+    /// Motions per second the last time the cursor moved.
+    Last(u32),
+}
+
+/// A copy of the status at one moment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    pub state: LinkState,
+    /// Server: the client's name and address. Client: the server address.
+    pub peer: String,
+    /// Set in [`LinkState::Error`].
+    pub error: String,
+    pub rate: Rate,
+}
+
+#[derive(Debug, Default)]
+struct Link {
+    state: LinkState,
+    peer: String,
+    error: String,
+}
+
+/// Shared status of one server or client. See the module documentation.
+#[derive(Debug, Default)]
+pub struct Status {
+    link: Mutex<Link>,
+    rate: Mutex<RateWindow>,
+    quit: AtomicBool,
+}
+
+/// 0: not decided yet, 1: quiet, 2: verbose.
+static VERBOSE: AtomicU8 = AtomicU8::new(0);
+
+/// Turns the once-a-second rate and statistics log lines on or off.
+pub fn set_verbose(on: bool) {
+    VERBOSE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+}
+
+/// Whether to log the once-a-second rate and statistics lines.
+pub fn verbose() -> bool {
+    match VERBOSE.load(Ordering::Relaxed) {
+        0 => {
+            let on = std::env::var("FLOE_LOG").is_ok_and(|v| v.eq_ignore_ascii_case("debug"));
+            set_verbose(on);
+            on
+        }
+        v => v == 2,
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Status {
+    pub fn new() -> Status {
+        Status::default()
+    }
+
+    fn set(&self, state: LinkState, peer: Option<&str>, error: &str) {
+        let mut link = lock(&self.link);
+        link.state = state;
+        if let Some(p) = peer {
+            link.peer = p.to_string();
+        }
+        link.error = error.to_string();
+    }
+
+    /// Server: listening for a client.
+    pub fn set_waiting(&self) {
+        self.set(LinkState::Waiting, Some(""), "");
+    }
+
+    /// Client: trying to reach `server`.
+    pub fn set_connecting(&self, server: &str) {
+        self.set(LinkState::Connecting, Some(server), "");
+    }
+
+    /// Connected to `peer`; the rate starts over.
+    pub fn set_connected(&self, peer: &str) {
+        *lock(&self.rate) = RateWindow::default();
+        self.set(LinkState::Connected, Some(peer), "");
+    }
+
+    /// Something went wrong; the peer stays as it was.
+    pub fn set_error(&self, error: &str) {
+        self.set(LinkState::Error, None, error);
+    }
+
+    /// One motion sent (server) or injected (client) now.
+    pub fn count_motion(&self) {
+        lock(&self.rate).record(Instant::now());
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let rate = lock(&self.rate).read(Instant::now());
+        let link = lock(&self.link);
+        Snapshot {
+            state: link.state,
+            peer: link.peer.clone(),
+            error: link.error.clone(),
+            rate,
+        }
+    }
+
+    /// Asks the server or client to let go of the input and return.
+    pub fn request_quit(&self) {
+        self.quit.store(true, Ordering::Release);
+    }
+
+    pub fn quit_requested(&self) -> bool {
+        self.quit.load(Ordering::Acquire)
+    }
+}
+
+/// Measures the motion rate from the times motions happen.
+#[derive(Debug, Clone, Default)]
+pub struct RateWindow {
+    /// First motion of the burst being measured.
+    first: Option<Instant>,
+    /// Latest motion, in or after the burst.
+    last: Option<Instant>,
+    /// Motions in the burst being measured, the first one included.
+    count: u64,
+    /// Rate of the latest burst or window that was measured.
+    measured: Option<u32>,
+}
+
+impl RateWindow {
+    pub fn record(&mut self, now: Instant) {
+        match (self.first, self.last) {
+            (Some(first), Some(last)) => {
+                if now.saturating_duration_since(last) > RATE_GAP {
+                    self.close();
+                    self.start(now);
+                    return;
+                }
+                self.count += 1;
+                self.last = Some(now);
+                if now.saturating_duration_since(first) >= RATE_WINDOW {
+                    self.close();
+                    self.start(now);
+                }
+            }
+            _ => self.start(now),
+        }
+    }
+
+    pub fn read(&mut self, now: Instant) -> Rate {
+        let Some(last) = self.last else {
+            return Rate::Unknown;
+        };
+        let quiet = now.saturating_duration_since(last);
+        if self.first.is_some() && quiet > RATE_GAP {
+            self.close();
+        }
+        if quiet > RATE_IDLE {
+            return self.measured.map_or(Rate::Unknown, Rate::Last);
+        }
+        self.burst_rate()
+            .or(self.measured)
+            .map_or(Rate::Unknown, Rate::Live)
+    }
+
+    fn start(&mut self, now: Instant) {
+        self.first = Some(now);
+        self.last = Some(now);
+        self.count = 1;
+    }
+
+    fn close(&mut self) {
+        if let Some(r) = self.burst_rate() {
+            self.measured = Some(r);
+        }
+        self.first = None;
+        self.count = 0;
+    }
+
+    /// Intervals per second in the open burst, once it is long enough.
+    fn burst_rate(&self) -> Option<u32> {
+        let span = self.last?.saturating_duration_since(self.first?);
+        if self.count < 2 || span < RATE_MIN_SPAN {
+            return None;
+        }
+        Some(((self.count - 1) as f64 / span.as_secs_f64()).round() as u32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Records motions every `every` from `from` for `len`; returns the end.
+    fn moving(w: &mut RateWindow, from: Instant, every: Duration, len: Duration) -> Instant {
+        let mut t = from;
+        while t < from + len {
+            w.record(t);
+            t += every;
+        }
+        t - every
+    }
+
+    const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn steady_motion_reads_its_rate_and_keeps_it_when_it_stops() {
+        let t0 = Instant::now();
+        let mut w = RateWindow::default();
+        assert_eq!(w.read(t0), Rate::Unknown);
+        let end = moving(&mut w, t0, MS, Duration::from_millis(3500));
+        assert_eq!(w.read(end), Rate::Live(1000));
+        assert_eq!(w.read(end + Duration::from_millis(900)), Rate::Live(1000));
+        assert_eq!(w.read(end + Duration::from_millis(1500)), Rate::Last(1000));
+        assert_eq!(w.read(end + Duration::from_secs(60)), Rate::Last(1000));
+    }
+
+    #[test]
+    fn the_rate_follows_the_mouse_within_a_window() {
+        let t0 = Instant::now();
+        let mut w = RateWindow::default();
+        let end = moving(&mut w, t0, MS, Duration::from_secs(2));
+        let us = Duration::from_micros(125);
+        let end = moving(&mut w, end + us, us, Duration::from_millis(1500));
+        assert_eq!(w.read(end), Rate::Live(8000));
+    }
+
+    #[test]
+    fn a_short_flick_is_measured_once_it_ends() {
+        let t0 = Instant::now();
+        let mut w = RateWindow::default();
+        let end = moving(&mut w, t0, 2 * MS, Duration::from_millis(300));
+        assert_eq!(w.read(end), Rate::Live(500));
+        assert_eq!(w.read(end + Duration::from_millis(300)), Rate::Live(500));
+        assert_eq!(w.read(end + Duration::from_secs(2)), Rate::Last(500));
+    }
+
+    #[test]
+    fn pauses_between_bursts_do_not_lower_the_rate() {
+        let t0 = Instant::now();
+        let mut w = RateWindow::default();
+        let end = moving(&mut w, t0, MS, Duration::from_millis(500));
+        let t1 = end + Duration::from_millis(500);
+        let end = moving(&mut w, t1, MS, Duration::from_millis(500));
+        assert_eq!(w.read(end), Rate::Live(1000));
+        assert_eq!(w.read(end + Duration::from_secs(5)), Rate::Last(1000));
+    }
+
+    #[test]
+    fn lone_motions_give_no_rate() {
+        let t0 = Instant::now();
+        let mut w = RateWindow::default();
+        for i in 0..5 {
+            w.record(t0 + Duration::from_millis(500) * i);
+        }
+        let end = t0 + Duration::from_secs(2);
+        assert_eq!(w.read(end), Rate::Unknown);
+        assert_eq!(w.read(end + Duration::from_secs(5)), Rate::Unknown);
+    }
+
+    #[test]
+    fn a_new_connection_starts_the_rate_over() {
+        let s = Status::new();
+        assert_eq!(s.snapshot().state, LinkState::Waiting);
+        s.set_connecting("server:24900");
+        assert_eq!(s.snapshot().peer, "server:24900");
+        s.set_error("cannot connect");
+        let snap = s.snapshot();
+        assert_eq!(
+            (snap.state, snap.peer.as_str(), snap.error.as_str()),
+            (LinkState::Error, "server:24900", "cannot connect")
+        );
+        {
+            let mut w = lock(&s.rate);
+            let t0 = Instant::now() - Duration::from_millis(500);
+            moving(&mut w, t0, MS, Duration::from_millis(400));
+        }
+        assert_eq!(s.snapshot().rate, Rate::Live(1000));
+        s.set_connected("desk (10.0.0.2)");
+        let snap = s.snapshot();
+        assert_eq!(snap.state, LinkState::Connected);
+        assert_eq!(snap.peer, "desk (10.0.0.2)");
+        assert_eq!(snap.error, "");
+        assert_eq!(snap.rate, Rate::Unknown);
+        s.set_waiting();
+        assert_eq!(s.snapshot().peer, "");
+        assert!(!s.quit_requested());
+        s.request_quit();
+        assert!(s.quit_requested());
+    }
+}
