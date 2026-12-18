@@ -11,4 +11,8 @@ L = {
     # where the editor's frame goes, and a point in its text
     "editor_at": (250, 70),
     "editor_text": (300, 150),
+    # a point on the Writer page, where Files goes, and a point in its file list
+    "writer_text": (350, 330),
+    "files_at": (200, 80),
+    "files_inside": (450, 300),
 }

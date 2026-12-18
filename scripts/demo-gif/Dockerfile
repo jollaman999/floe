@@ -1,6 +1,8 @@
 # Stock Ubuntu 26.04 GNOME session pieces, run headless for recording,
 # with the desktop portal (RemoteDesktop, for the client's libei input)
-# and a text editor to type into.
+# a text editor to type into, LibreOffice Writer to paste an image into and
+# Files to paste files into, with the Korean, Japanese and Chinese
+# desktop translations and fonts for the takes in those languages.
 FROM ubuntu:26.04
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -15,6 +17,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       ffmpeg python3-pil fonts-dejavu-core libxkbcommon0 libwayland-client0 libwayland-egl1 \
       libxcursor1 libxrandr2 libxi6 libx11-xcb1 libxkbcommon-x11-0 gir1.2-dbusmenu-glib-0.4 at-spi2-core procps iproute2 \
       gnome-control-center-data gsettings-desktop-schemas \
-      xdg-desktop-portal xdg-desktop-portal-gnome gnome-text-editor \
+      xdg-desktop-portal xdg-desktop-portal-gnome gnome-text-editor nautilus \
+      libreoffice-writer libreoffice-gtk3 libreoffice-style-yaru \
+      libreoffice-l10n-ko libreoffice-l10n-ja libreoffice-l10n-zh-cn \
+      locales language-pack-ko language-pack-gnome-ko language-pack-ja language-pack-gnome-ja \
+      language-pack-zh-hans language-pack-gnome-zh-hans fonts-noto-cjk \
+ && locale-gen en_US.UTF-8 ko_KR.UTF-8 ja_JP.UTF-8 zh_CN.UTF-8 \
  && rm -rf /var/lib/apt/lists/*
 RUN id ubuntu >/dev/null 2>&1 && (usermod -l user -d /home/user -m ubuntu && groupmod -n user ubuntu) || useradd -m -u 1000 -s /bin/bash user

@@ -10,6 +10,14 @@ export WAYLAND_DISPLAY=wayland-0 DISPLAY=:0
 export XCURSOR_THEME=Yaru XCURSOR_SIZE=24
 export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/tmp/sysbus
 export SCREEN=${SCREEN:-1280x720}
+# The language of the take: en keeps the image's default locale, the others
+# run the whole session in that language.
+export DEMO_LANG=${DEMO_LANG:-en}
+case "$DEMO_LANG" in
+    ko) export LANG=ko_KR.UTF-8 LANGUAGE=ko ;;
+    ja) export LANG=ja_JP.UTF-8 LANGUAGE=ja ;;
+    zh-CN) export LANG=zh_CN.UTF-8 LANGUAGE=zh_CN:zh ;;
+esac
 if [ -s /tmp/bus ]; then
     DBUS_SESSION_BUS_ADDRESS=$(cat /tmp/bus)
     export DBUS_SESSION_BUS_ADDRESS

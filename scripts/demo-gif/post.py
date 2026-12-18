@@ -6,7 +6,7 @@ import os, subprocess, sys
 # A kept range closer than this to the one before is joined to it.
 MERGE = 2.0
 WIDTH = int(os.environ.get("GIF_WIDTH", "960"))
-FPS = int(os.environ.get("GIF_FPS", "12"))
+FPS = int(os.environ.get("GIF_FPS", "25"))
 COLORS = int(os.environ.get("GIF_COLORS", "80"))
 STATS = os.environ.get("GIF_STATS", "full")
 DITHER = os.environ.get("GIF_DITHER", "none")
@@ -49,25 +49,67 @@ def edited(t, segments):
     return base
 
 
-CAPTIONS = {
-    "tray": "A Floe client runs here, in the top bar's tray",
-    "enter": "The cursor comes in from the server's screen...",
-    "typing": "...and the server's keyboard goes with it",
-    "paste": "Text copied on the server is pasted here",
-    "back": "Push the cursor back off the edge and it returns",
-}
-FONT = "Ubuntu Sans"
+LANG = os.environ.get("DEMO_LANG", "en")
+FONT, CAPTIONS = {
+    "en": ("Ubuntu Sans", {
+        "tray": "A Floe client runs here, in the top bar's tray",
+        "enter": "The cursor comes in from the server's screen...",
+        "speed": "Every move arrives at once: 1000 Hz, no lag, like a mouse plugged in here",
+        "typing": "...and the server's keyboard goes with it",
+        "paste": "Text copied on the server is pasted here",
+        "image": "Images too: copied on the server, pasted as a picture",
+        "files": "Files too: copied on the server, pasted into this folder",
+        "back": "Push the cursor back off the edge and it returns",
+    }),
+    "ko": ("Noto Sans CJK KR", {
+        "tray": "Floe 클라이언트가 상단 바의 트레이에서 실행 중입니다",
+        "enter": "서버 화면에서 커서가 넘어오고...",
+        "speed": "모든 움직임이 바로 도착합니다. 1000Hz, 지연 없이, 여기에 꽂은 마우스처럼",
+        "typing": "...서버의 키보드도 함께 따라옵니다",
+        "paste": "서버에서 복사한 글을 여기에 붙여넣습니다",
+        "image": "이미지도 서버에서 복사해 그림으로 붙여넣을 수 있습니다",
+        "files": "파일도 서버에서 복사해 이 폴더에 붙여넣습니다",
+        "back": "커서를 가장자리 밖으로 밀면 다시 돌아갑니다",
+    }),
+    "ja": ("Noto Sans CJK JP", {
+        "tray": "Floe クライアントがトップバーのトレイで動いています",
+        "enter": "サーバーの画面からカーソルが入ってきて...",
+        "speed": "すべての動きがすぐに届きます。1000Hz、遅延なし、ここにつないだマウスのように",
+        "typing": "...サーバーのキーボードもついてきます",
+        "paste": "サーバーでコピーしたテキストをここに貼り付けます",
+        "image": "画像もサーバーでコピーして、そのまま貼り付けられます",
+        "files": "ファイルもサーバーでコピーして、このフォルダーに貼り付けます",
+        "back": "カーソルを端から押し戻すと元に戻ります",
+    }),
+    "zh-CN": ("Noto Sans CJK SC", {
+        "tray": "Floe 客户端在顶栏的托盘中运行",
+        "enter": "光标从服务器的屏幕移了进来...",
+        "speed": "每一次移动都即刻送达:1000Hz,零延迟,就像直接接在这台电脑上的鼠标",
+        "typing": "...服务器的键盘也随之而来",
+        "paste": "在服务器上复制的文字,粘贴到这里",
+        "image": "图片也一样:在服务器上复制,在这里粘贴成图片",
+        "files": "文件也可以:在服务器上复制,粘贴到这个文件夹",
+        "back": "把光标推回边缘,它就回去了",
+    }),
+}[LANG]
 
 
 def plan(m):
-    raw = [(m["editor"] + 0.4, m["end"] + 0.3)]  # source time ranges kept, in order
+    raw = [  # source time ranges kept, in order: the editor, Writer, Files
+        (m["editor"] + 0.3, m["pasted"] + 1.2),
+        (m["writer"] - 0.2, m["image_pasted"] + 1.0),
+        (m["files"] - 0.2, m["end"] + 0.3),
+    ]
     segments, _ = cut(raw)
     captions = [  # (source start, source end, text)
         (raw[0][0], m["enter"], CAPTIONS["tray"]),
-        (m["enter"], m["typing"], CAPTIONS["enter"]),
+        (m["enter"], m["enter"] + 1.6, CAPTIONS["enter"]),
+        (m["enter"] + 1.6, m["typing"], CAPTIONS["speed"]),
         (m["typing"], m["offer"], CAPTIONS["typing"]),
-        (m["offer"], m["pasted"] + 1.0, CAPTIONS["paste"]),
-        (m["pasted"] + 1.0, raw[0][1], CAPTIONS["back"]),
+        (m["offer"], raw[0][1], CAPTIONS["paste"]),
+        (raw[1][0], raw[1][1], CAPTIONS["image"]),
+        (raw[2][0], m["files_pasted"] + 1.0, CAPTIONS["files"]),
+        (m["files_pasted"] + 1.0, raw[2][1], CAPTIONS["back"]),
     ]
     return segments, captions
 
@@ -96,7 +138,7 @@ def main(out, gif, frames):
     w, h = size(take)
 
     ass = os.path.join(out, "captions.ass")
-    fs = round(19 * w / 800)
+    fs = round((19 if LANG == "en" else 17) * w / 800)
     with open(ass, "w") as f:
         f.write(
             f"[Script Info]\nScriptType: v4.00+\nPlayResX: {w}\nPlayResY: {h}\nWrapStyle: 0\n\n"

@@ -6,7 +6,8 @@
 . /v/env.sh
 mkdir -p "$HOME"/Desktop "$XDG_RUNTIME_DIR" "$HOME"/.config/floe \
   "$HOME"/.local/share/gnome-shell/extensions "$HOME"/.local/share/applications \
-  "$HOME"/.local/state
+  "$HOME"/.local/state "$HOME"/Documents "$HOME"/.config/libreoffice/4/user
+cp /v/writer.xcu "$HOME"/.config/libreoffice/4/user/registrymodifications.xcu
 chmod 700 "$XDG_RUNTIME_DIR"
 cp -r /v/ext/floe-demo@local "$HOME"/.local/share/gnome-shell/extensions/
 mkdir -p "$HOME"/bin

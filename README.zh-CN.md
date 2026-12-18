@@ -9,7 +9,7 @@
 <p align="center"><a href="README.md">English</a> | <a href="README.ko.md">한국어</a> | <a href="README.ja.md">日本語</a> | 简体中文</p>
 
 <p align="center">
-  <img src="docs/demo.gif" alt="光标离开一台电脑,在另一台电脑上输入并粘贴,然后回来" width="720" />
+  <img src="docs/demo.zh-CN.gif" alt="光标离开一台电脑,在另一台电脑上输入并粘贴,然后回来" width="720" />
 </p>
 
 **Floe 让多台电脑共用一套鼠标和键盘。** 插着鼠标和键盘的那台电脑运行服务端，其余

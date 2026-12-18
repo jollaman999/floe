@@ -6,7 +6,7 @@
 # Writes OUT/take.mkv and OUT/marks.txt ("NAME SECONDS", seconds from the
 # first recorded frame); post.py cuts the waits out by the marks.
 # usage: scene.py OUT
-import json, math, os, subprocess, sys, time
+import json, math, os, random, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import desk
@@ -17,10 +17,17 @@ FS_LOG = "/tmp/fs.log"
 CLIENT_LOG = "/tmp/client.err"
 DIALOG = "xdg-desktop-portal-gnome"
 EDITOR = "org.gnome.TextEditor"
-TYPED = "Typed on the server's keyboard"
-COPIED = "Copied on the server, pasted here"
+WRITER = "libreoffice-writer"
+FILES = "org.gnome.Nautilus"
+LANG = os.environ.get("DEMO_LANG", "en")
+# Key taps cannot type CJK without an input method, so the typed line is
+# ASCII in every take; the pasted line travels as UTF-8 in the language.
+TYPED = "Typed on the server's keyboard" if LANG == "en" else "Hello Floe"
+COPIED = {"en": "Copied on the server, pasted here",
+          "ko": "서버에서 복사해 여기에 붙여넣음",
+          "ja": "サーバーでコピーして、ここに貼り付けました",
+          "zh-CN": "在服务器上复制,在这里粘贴"}[LANG]
 SCREEN_W, SCREEN_H = (int(v) for v in os.environ["SCREEN"].split("x"))
-STEP_MS = 16                                     # one motion step of the glide
 
 # evdev key codes for what TYPED needs
 KEYS = {"q": 16, "w": 17, "e": 18, "r": 19, "t": 20, "y": 21, "u": 22, "i": 23, "o": 24, "p": 25,
@@ -104,35 +111,66 @@ def log_has(text):
         return False
 
 
-def catmull(pts, t):
-    """A point at t in [0, 1] on a smooth curve through pts (uniform Catmull-Rom)."""
-    n = len(pts) - 1
-    s = min(t * n, n - 1e-9)
-    i = int(s)
-    u = s - i
-    p0, p1, p2, p3 = (pts[max(i - 1, 0)], pts[i], pts[i + 1], pts[min(i + 2, n)])
-    def f(a, b, c, e):
-        return 0.5 * (2 * b + (-a + c) * u + (2 * a - 5 * b + 4 * c - e) * u * u + (-a + 3 * b - 3 * c + e) * u ** 3)
-    return f(p0[0], p1[0], p2[0], p3[0]), f(p0[1], p1[1], p2[1], p3[1])
-
-
 pos = [0, 0]
+rng = random.Random(7)
 
 
-def glide_path(pts, secs):
-    """Moves the server's cursor along a smooth curve through pts, easing in
-    and out, in one small glide per STEP_MS."""
-    pts = [tuple(pos)] + list(pts)
-    steps = max(2, int(secs * 1000 / STEP_MS))
-    cmds, prev = [], tuple(pos)
-    for i in range(1, steps + 1):
-        e = 0.5 - 0.5 * math.cos(math.pi * i / steps)
-        x, y = catmull(pts, e)
-        cur = (round(min(max(x, 0), SCREEN_W - 1)), round(min(max(y, 0), SCREEN_H - 1)))
-        cmds.append(f"glide {prev[0]} {prev[1]} {cur[0]} {cur[1]} {STEP_MS}")
-        prev = cur
-    srv(*cmds, timeout=secs * 3 + 10)
-    pos[:] = prev
+def min_jerk(u):
+    return 10 * u ** 3 - 15 * u ** 4 + 6 * u ** 5
+
+
+def stroke(p0, p1, secs, curve, noise):
+    """The points of one aimed movement from p0 to p1, one per millisecond:
+    a minimum jerk speed profile (a quick start, the peak speed in the
+    middle, a soft landing), bent sideways by `curve` of the distance, with a
+    little hand tremor."""
+    n = max(2, int(secs * 1000))
+    dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+    dist = math.hypot(dx, dy) or 1.0
+    px, py = -dy / dist, dx / dist
+    out, jx, jy = [], 0.0, 0.0
+    for i in range(1, n + 1):
+        u = i / n
+        s = min_jerk(u)
+        side = curve * dist * math.sin(math.pi * s)
+        jx = 0.9 * jx + rng.uniform(-1, 1) * noise
+        jy = 0.9 * jy + rng.uniform(-1, 1) * noise
+        fade = 1 - u ** 4                         # the hand is steady at the target
+        out.append((p0[0] + dx * s + px * side + jx * fade, p0[1] + dy * s + py * side + jy * fade))
+    return out
+
+
+def human_move(tx, ty, secs=None, overshoot=True):
+    """Moves the server's cursor like a hand on a 1000 Hz mouse: a quick
+    flick that may overshoot a little, then a small correction onto the
+    target, one motion datagram per millisecond."""
+    p0 = tuple(pos)
+    dist = math.hypot(tx - p0[0], ty - p0[1])
+    if dist < 2:
+        return
+    secs = secs or 0.16 + 0.095 * math.log2(dist / 30 + 1)
+    curve = rng.choice((-1, 1)) * rng.uniform(0.03, 0.07)
+    pts = []
+    if overshoot and dist > 150:
+        ux, uy = (tx - p0[0]) / dist, (ty - p0[1]) / dist
+        o = rng.uniform(9, 16)
+        aim = (tx + ux * o, ty + uy * o)
+        pts += stroke(p0, aim, secs, curve, 0.35)
+        pts += stroke(aim, (tx, ty), 0.14, 0.0, 0.1)
+    else:
+        pts += stroke(p0, (tx, ty), secs, curve, 0.3)
+    cmds = []
+    for x, y in pts:
+        x = min(max(round(x), 0), SCREEN_W - 1)
+        y = min(max(round(y), 0), SCREEN_H - 1)
+        cmds.append(f"glide {x} {y} {x} {y} 1")
+    cmds[-1] = f"glide {tx} {ty} {tx} {ty} 1"
+    srv(*cmds, timeout=len(cmds) / 100 + 15)
+    pos[:] = [tx, ty]
+
+
+def rest(secs):
+    srv(f"sleep {int(secs * 1000)}")
 
 
 def click():
@@ -164,8 +202,15 @@ def stop():
     print(f"recorded {frames} frames, startup lag {lag:.2f}s", flush=True)
 
 
-with open("/tmp/clip.txt", "w") as f:
+with open("/tmp/clip.txt", "w", encoding="utf-8") as f:
     f.write(COPIED)
+# What the server copies as files: two texts and a picture.
+os.makedirs("/tmp/share", exist_ok=True)
+for name, text in (("notes.txt", "Floe: one mouse and keyboard, several computers.\n"),
+                   ("todo.txt", "1. Cross the screen edge\n2. Paste on the other computer\n")):
+    with open(f"/tmp/share/{name}", "w") as f:
+        f.write(text)
+subprocess.run(["cp", "/assets/floe-128.png", "/tmp/share/logo.png"], check=True)
 # The client asked for the input and the clipboard when it started; GNOME
 # shows its Remote Desktop dialog until it is answered.
 dlg = wait_window(DIALOG, timeout=30)
@@ -205,16 +250,21 @@ d("movewin", e["title"], *L["editor_at"])
 time.sleep(1.0)
 e = window(EDITOR)
 mark("editor", e["x"], e["y"], e["w"], e["h"])
-time.sleep(1.0)
+time.sleep(1.5)
 
 # The cursor comes in from the left edge.
-srv("enter 0 420")
-pos[:] = [0, 420]
-time.sleep(0.4)
+srv("enter 0 560")
+pos[:] = [0, 560]
 mark("enter")
+rest(0.3)
 tx, ty = e["x"] + L["editor_text"][0], e["y"] + L["editor_text"][1]
-glide_path([(180, 600), (560, 660), (1000, 540), (tx + 150, ty + 60), (tx, ty)], 3.6)
-time.sleep(0.3)
+mark("enter_flicks")
+for x, y in ((980, 560), (380, 650), (1000, 300)):
+    human_move(x, y)
+    rest(0.35)
+mark("sweep")
+human_move(tx, ty)
+rest(0.25)
 click()
 time.sleep(0.5)
 mark("typing")
@@ -229,8 +279,58 @@ mark("offer")
 srv("key 29 down", "sleep 40", "tap 47", "sleep 40", "key 29 up")
 time.sleep(1.5)
 mark("pasted")
+# Writer: an image copied on the server pastes as a picture.
+mark("writer_start")
+subprocess.Popen(["libreoffice", "--writer", "--norestore", "--nologo"],
+                 stdout=open("/tmp/writer.log", "w"), stderr=subprocess.STDOUT)
+o = wait_window(WRITER, timeout=90)
+time.sleep(3.0)
+o = window(WRITER)
+d("movewin", o["title"], *L["editor_at"])
+time.sleep(1.0)
+o = window(WRITER)
+mark("writer", o["x"], o["y"], o["w"], o["h"])
+time.sleep(0.8)
+wx, wy = o["x"] + L["writer_text"][0], o["y"] + L["writer_text"][1]
+human_move(wx, wy)
+rest(0.2)
+click()
+time.sleep(0.4)
+srv("offer image/png /assets/floe-256.png")
+time.sleep(1.2)
+mark("image_offer")
+srv("key 29 down", "sleep 40", "tap 47", "sleep 40", "key 29 up")
+time.sleep(2.5)
+mark("image_pasted")
+
+# Files: copied on the server, pasted into a folder.
+mark("files_start")
+subprocess.Popen(["nautilus", "--new-window", os.path.expanduser("~/Documents")],
+                 stdout=open("/tmp/nautilus.log", "w"), stderr=subprocess.STDOUT)
+n = wait_window(FILES, timeout=30)
+time.sleep(2.0)
+n = window(FILES)
+d("movewin", n["title"], *L["files_at"])
+time.sleep(1.0)
+n = window(FILES)
+mark("files", n["x"], n["y"], n["w"], n["h"])
+time.sleep(0.8)
+fx, fy = n["x"] + L["files_inside"][0], n["y"] + L["files_inside"][1]
+human_move(fx, fy)
+rest(0.2)
+click()
+time.sleep(0.4)
+srv("files /tmp/share/notes.txt /tmp/share/todo.txt /tmp/share/logo.png")
+time.sleep(3.0)                                  # the files cross the file channel
+mark("files_offer")
+srv("key 29 down", "sleep 40", "tap 47", "sleep 40", "key 29 up")
+time.sleep(3.0)
+mark("files_pasted")
+
 # Back to the left edge and off.
-glide_path([(tx - 120, ty + 200), (400, 640), (150, 520), (0, 430)], 3.0)
+human_move(300, 640)
+rest(0.2)
+human_move(0, 560)
 time.sleep(0.2)
 srv("leave")
 time.sleep(1.5)

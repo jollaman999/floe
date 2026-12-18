@@ -6,6 +6,9 @@
 #   GIF          where to write the GIF
 # The raw take, the marks, the client log and frames to check go to OUT_DIR
 # (default: a new folder from mktemp, printed at the end).
+# DEMO_LANG (en, ko, ja or zh-CN; default en) is the language of the desktop and
+# the captions. Each run has a container and OUT_DIR of its own, so takes in
+# several languages can run at once.
 # Environment: SCREEN (default 1280x720; layout.py matches it), GIF_WIDTH,
 # GIF_FPS, GIF_COLORS, GIF_STATS, GIF_DITHER (post.py), REBUILD=1 to rebuild
 # the image (it is also built when the Dockerfile changed: the tag is the
@@ -18,6 +21,9 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=$(realpath -m "${OUT_DIR:-$(mktemp -d -t floe-demo-gif.XXXXXX)}")
 IMAGE=floe-u2604-gif:$(sha256sum "$HERE/Dockerfile" | cut -c1-12)
 NAME=floe-u2604-gif-$$
+ASSETS=$(realpath "$HERE/../../assets")
+DEMO_LANG=${DEMO_LANG:-en}
+case "$DEMO_LANG" in en|ko|ja|zh-CN) ;; *) echo "record.sh: DEMO_LANG must be en, ko, ja or zh-CN" >&2; exit 2 ;; esac
 mkdir -p "$OUT"
 # The session runs as uid 1000 (the image's user) and writes here.
 chmod a+rwx "$OUT"
@@ -25,8 +31,8 @@ if [ -n "${REBUILD:-}" ] || ! docker image inspect "$IMAGE" >/dev/null 2>&1; the
   docker build -t "$IMAGE" "$HERE"
 fi
 docker run -d --rm --name "$NAME" --hostname demo --network none --shm-size 1g -u 1000:1000 \
-  -e PYTHONDONTWRITEBYTECODE=1 -e SCREEN="${SCREEN:-1280x720}" \
-  -v "$HERE":/v:ro -v "$BIN":/opt/floe:ro -v "$FAKE":/opt/fake_server:ro -v "$OUT":/out "$IMAGE" /v/start.sh >/dev/null
+  -e PYTHONDONTWRITEBYTECODE=1 -e SCREEN="${SCREEN:-1280x720}" -e DEMO_LANG="$DEMO_LANG" \
+  -v "$HERE":/v:ro -v "$BIN":/opt/floe:ro -v "$FAKE":/opt/fake_server:ro -v "$ASSETS":/assets:ro -v "$OUT":/out "$IMAGE" /v/start.sh >/dev/null
 trap 'docker stop -t 2 "$NAME" >/dev/null 2>&1 || true' EXIT
 for _ in $(seq 60); do docker exec "$NAME" test -s /tmp/bus && break; sleep 0.5; done
 docker exec "$NAME" test -s /tmp/bus || { echo "record.sh: the session did not start" >&2; exit 1; }
