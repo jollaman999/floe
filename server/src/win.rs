@@ -22,9 +22,9 @@ use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::{
-    GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, MOUSE_VIRTUAL_DESKTOP, RAWINPUT,
-    RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT, RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEMOUSE,
-    RegisterRawInputDevices,
+    GetRawInputBuffer, GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, MOUSE_VIRTUAL_DESKTOP,
+    RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT, RIDEV_INPUTSINK, RIDEV_REMOVE,
+    RIM_TYPEMOUSE, RegisterRawInputDevices,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -47,6 +47,15 @@ use crate::{Capture, CaptureParams, Event, MotionOut, ServerError, Side};
 const WM_STOP: u32 = WM_APP + 1;
 /// Asks the capture thread to put its keyboard hook in front again.
 const WM_REHOOK: u32 = WM_APP + 2;
+/// Asks the capture thread to put the cursor back in the middle of its monitor.
+const WM_RECENTER: u32 = WM_APP + 3;
+/// While remote, how far the server's cursor may wander from the anchor
+/// before it is put back.
+const RECENTER_AT: i32 = 200;
+/// Remote moves are the moves Windows makes of the server's own cursor, with
+/// its pointer speed, "Enhance pointer precision" and sub-pixel remainder,
+/// as the user feels them locally. Raw Input counts are only the fallback.
+const MOVES_FROM_HOOK: bool = true;
 const STATS_TIMER: usize = 1;
 
 type HookProc = unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT;
@@ -124,6 +133,8 @@ struct Ctx {
     /// Last position of an absolute pointing device (remote desktop, tablet),
     /// to turn its positions into moves.
     last_abs: Option<(i32, i32)>,
+    /// Where the server's cursor was at the last hooked move while remote.
+    last_pt: Option<(i32, i32)>,
 }
 
 impl Ctx {
@@ -153,11 +164,13 @@ impl Ctx {
                         at.1
                     );
                     self.anchor.hold(at);
+                    self.last_pt = Some(at);
                     warp = Some(at);
                     // Not from inside a hook callback: the message loop does it.
                     unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_REHOOK, 0, 0) };
                 }
                 Out::Left { reason, warp: to } => {
+                    self.last_pt = None;
                     let _ = self.events.send(Event::Send(Msg::Leave));
                     log!("leave ({reason:?}): server cursor at ({}, {})", to.0, to.1);
                     self.anchor.release();
@@ -174,10 +187,35 @@ impl Ctx {
         match msg {
             WM_MOUSEMOVE => {
                 if self.engine.is_remote() {
-                    // Swallowed so the cursor stays on the anchor; the move
-                    // itself comes from Raw Input (`on_raw`).
                     self.stats.hook_moves += 1;
-                    return true;
+                    if !MOVES_FROM_HOOK {
+                        // Swallowed so the cursor stays on the anchor; the
+                        // move comes from Raw Input, read here at the pace of
+                        // the mouse since Windows posts WM_INPUT to a window
+                        // in the background only about 125 times a second.
+                        for raw in drain_raw_buffer() {
+                            self.on_raw(raw);
+                        }
+                        return true;
+                    }
+                    // Windows moves the server's cursor as it always does;
+                    // the move is the difference from the last position.
+                    // Not swallowing it keeps Windows' sub-pixel remainder,
+                    // which a cursor held in place loses.
+                    let pt = (info.pt.x, info.pt.y);
+                    let from = self.last_pt.or(self.anchor.held()).unwrap_or(pt);
+                    self.last_pt = Some(pt);
+                    let (dx, dy) = (pt.0 - from.0, pt.1 - from.1);
+                    if dx != 0 || dy != 0 {
+                        self.engine.on_raw_motion(dx, dy, out);
+                    }
+                    if let Some((ax, ay)) = self.anchor.held()
+                        && ((pt.0 - ax).abs() > RECENTER_AT || (pt.1 - ay).abs() > RECENTER_AT)
+                    {
+                        // After Windows has applied this move: the loop does it.
+                        unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_RECENTER, 0, 0) };
+                    }
+                    return false;
                 }
                 let (x, y, edge) = probe(self.side, info.pt);
                 self.engine.on_local_move(x, y, edge, out)
@@ -232,15 +270,25 @@ impl Ctx {
 
     /// Puts the cursor back on the anchor if something else moved it, since
     /// moves are measured from there.
-    fn keep_anchor(&self) {
+    fn keep_anchor(&mut self) {
         let Some((x, y)) = self.anchor.held() else {
             return;
         };
         let mut p = POINT { x: 0, y: 0 };
-        if unsafe { GetCursorPos(&mut p) } != 0 && (p.x, p.y) != (x, y) {
-            unsafe {
-                SetCursorPos(x, y);
-            }
+        if unsafe { GetCursorPos(&mut p) } == 0 {
+            return;
+        }
+        let far = (p.x - x).abs() > RECENTER_AT || (p.y - y).abs() > RECENTER_AT;
+        if (MOVES_FROM_HOOK && far) || (!MOVES_FROM_HOOK && (p.x, p.y) != (x, y)) {
+            self.recenter();
+        }
+    }
+
+    /// Puts the server's cursor back on the anchor; moves are measured from there.
+    fn recenter(&mut self) {
+        if let Some((x, y)) = self.anchor.held() {
+            unsafe { SetCursorPos(x, y) };
+            self.last_pt = Some((x, y));
         }
     }
 
@@ -419,11 +467,15 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
-        WM_INPUT => {
-            if let Some(raw) = read_raw_mouse(lparam) {
+        WM_INPUT if !MOVES_FROM_HOOK => {
+            let mut moves: Vec<RawMove> = read_raw_mouse(lparam).into_iter().collect();
+            moves.extend(drain_raw_buffer());
+            if !moves.is_empty() {
                 warp(
                     with_ctx(|c| {
-                        c.on_raw(raw);
+                        for raw in moves {
+                            c.on_raw(raw);
+                        }
                         c.flush()
                     })
                     .flatten(),
@@ -499,7 +551,14 @@ fn read_raw_mouse(lparam: LPARAM) -> Option<RawMove> {
             size_of::<RAWINPUTHEADER>() as u32,
         )
     };
-    if n == u32::MAX || raw.header.dwType != RIM_TYPEMOUSE {
+    if n == u32::MAX {
+        return None;
+    }
+    raw_move_of(&raw)
+}
+
+fn raw_move_of(raw: &RAWINPUT) -> Option<RawMove> {
+    if raw.header.dwType != RIM_TYPEMOUSE {
         return None;
     }
     let m = unsafe { raw.data.mouse };
@@ -512,6 +571,46 @@ fn read_raw_mouse(lparam: LPARAM) -> Option<RawMove> {
     } else {
         Some(RawMove::Relative(m.lLastX, m.lLastY))
     }
+}
+
+/// Every raw input report waiting for this thread, read with
+/// GetRawInputBuffer, oldest first.
+fn drain_raw_buffer() -> Vec<RawMove> {
+    thread_local! {
+        static BUF: RefCell<Vec<u64>> = RefCell::new(vec![0u64; 8192]);
+    }
+    let header = size_of::<RAWINPUTHEADER>() as u32;
+    let mut out = Vec::new();
+    BUF.with(|b| {
+        let mut buf = b.borrow_mut();
+        let bytes = (buf.len() * size_of::<u64>()) as u32;
+        let base = buf.as_mut_ptr() as *mut u8;
+        loop {
+            let mut size = bytes;
+            let n = unsafe { GetRawInputBuffer(base as *mut RAWINPUT, &mut size, header) };
+            if n == 0 || n == u32::MAX {
+                break;
+            }
+            let mut at = 0usize;
+            for _ in 0..n {
+                if at + size_of::<RAWINPUTHEADER>() > bytes as usize {
+                    break;
+                }
+                // SAFETY: the buffer is 8-byte aligned and Windows wrote `n`
+                // records into it, each at the 8-byte boundary after the last.
+                let raw = unsafe { &*(base.add(at) as *const RAWINPUT) };
+                let len = raw.header.dwSize as usize;
+                if len == 0 {
+                    break;
+                }
+                if let Some(m) = raw_move_of(raw) {
+                    out.push(m);
+                }
+                at += (len + 7) & !7;
+            }
+        }
+    });
+    out
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -671,6 +770,7 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
             anchor: Anchor::default(),
             stats: Stats::default(),
             last_abs: None,
+            last_pt: None,
         })
     });
     if let Err(e) = res.hook() {
@@ -690,6 +790,14 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
         }
         if msg.hwnd.is_null() && msg.message == WM_REHOOK {
             rehook_keyboard();
+            continue;
+        }
+        if msg.hwnd.is_null() && msg.message == WM_RECENTER {
+            with_ctx(|c| {
+                if c.engine.is_remote() {
+                    c.recenter();
+                }
+            });
             continue;
         }
         unsafe { DispatchMessageW(&msg) };
