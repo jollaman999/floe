@@ -1663,6 +1663,40 @@ impl SettingsApp {
             });
         });
 
+        let role = match self.form.role {
+            Role::Server => "server",
+            Role::Client => "client",
+        };
+        group(ui, t(T::SectionInstall), |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(&mut self.autostart, t(T::StartAtLogin))
+                    .changed()
+                    && let Err(e) = crate::install::set_autostart(role, self.autostart)
+                {
+                    self.autostart = !self.autostart;
+                    self.install_note = Some(e);
+                }
+                if ui.button(t(T::Install)).clicked() {
+                    self.install_note = Some(match crate::install::run_install(role) {
+                        Ok(at) => format!("{}: {}", t(T::InstallDone), at.display()),
+                        Err(e) => e,
+                    });
+                    self.autostart = crate::install::autostart_enabled();
+                }
+                if ui.button(t(T::Uninstall)).clicked() {
+                    self.install_note = Some(match crate::install::run_uninstall(false) {
+                        Ok(()) => t(T::UninstallDone).to_string(),
+                        Err(e) => e,
+                    });
+                    self.autostart = crate::install::autostart_enabled();
+                }
+            });
+            if let Some(n) = &self.install_note {
+                ui.label(egui::RichText::new(n).weak().small());
+            }
+        });
+
         group(ui, t(T::SectionPairing), |ui| {
             ui.label(egui::RichText::new(t(T::SecretSummary)).weak().small());
             ui.horizontal(|ui| {
@@ -1917,39 +1951,6 @@ impl SettingsApp {
             });
         });
         ui.label(egui::RichText::new(t(T::ConnectionNote)).weak().small());
-        let role = match self.form.role {
-            Role::Server => "server",
-            Role::Client => "client",
-        };
-        group(ui, t(T::SectionInstall), |ui| {
-            ui.horizontal(|ui| {
-                if ui
-                    .checkbox(&mut self.autostart, t(T::StartAtLogin))
-                    .changed()
-                    && let Err(e) = crate::install::set_autostart(role, self.autostart)
-                {
-                    self.autostart = !self.autostart;
-                    self.install_note = Some(e);
-                }
-                if ui.button(t(T::Install)).clicked() {
-                    self.install_note = Some(match crate::install::run_install(role) {
-                        Ok(at) => format!("{}: {}", t(T::InstallDone), at.display()),
-                        Err(e) => e,
-                    });
-                    self.autostart = crate::install::autostart_enabled();
-                }
-                if ui.button(t(T::Uninstall)).clicked() {
-                    self.install_note = Some(match crate::install::run_uninstall(false) {
-                        Ok(()) => t(T::UninstallDone).to_string(),
-                        Err(e) => e,
-                    });
-                    self.autostart = crate::install::autostart_enabled();
-                }
-            });
-            if let Some(n) = &self.install_note {
-                ui.label(egui::RichText::new(n).weak().small());
-            }
-        });
         self.esc_taken = typing;
     }
 
