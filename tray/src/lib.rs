@@ -107,10 +107,27 @@ pub(crate) enum Entry {
     Separator,
     /// Opens the settings window.
     Settings,
+    /// Opens the info window.
+    Info,
     Quit,
 }
 
+/// Starts this program again as `floe info`, the info window.
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+pub(crate) fn open_info() {
+    let started = std::env::current_exe().and_then(|exe| {
+        std::process::Command::new(exe)
+            .arg("info")
+            .stdin(std::process::Stdio::null())
+            .spawn()
+    });
+    if let Err(e) = started {
+        eprintln!("floe: opening the info window: {e}");
+    }
+}
+
 /// Starts this program again as `floe settings`, the settings window.
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 pub(crate) fn open_settings() {
     // With the command and options this one runs with, so the window shows
     // what runs.
@@ -136,7 +153,7 @@ pub(crate) fn menu(view: &View) -> Vec<Entry> {
     if let Some(p) = &view.peer_line {
         entries.push(Entry::Line(p.clone()));
     }
-    entries.extend([Entry::Separator, Entry::Settings, Entry::Quit]);
+    entries.extend([Entry::Separator, Entry::Settings, Entry::Info, Entry::Quit]);
     entries
 }
 
@@ -254,6 +271,7 @@ mod tests {
                 Entry::Line("Waiting for the client".into()),
                 Entry::Separator,
                 Entry::Settings,
+                Entry::Info,
                 Entry::Quit
             ]
         );
@@ -275,6 +293,7 @@ mod tests {
                 Entry::Line("Client: desk (10.0.0.2)".into()),
                 Entry::Separator,
                 Entry::Settings,
+                Entry::Info,
                 Entry::Quit
             ]
         );

@@ -87,6 +87,13 @@ enum T {
     Saved,
     NotRunning,
     ConnectionNote,
+    InfoTitle,
+    SectionProgram,
+    SectionRunning,
+    Version,
+    License,
+    Source,
+    State,
     SectionInstall,
     StartAtLogin,
     Install,
@@ -198,6 +205,13 @@ impl T {
                 "서버와 클라이언트 모두 이 포트의 TCP 와 UDP 를 씁니다. 서버는 들어오는 TCP·UDP 를, 클라이언트는 나가는 TCP·UDP 를 허용해야 합니다.",
             ),
             LanguageSummary => ("Language of this window", "이 창의 언어"),
+            InfoTitle => ("About Floe", "Floe 정보"),
+            SectionProgram => ("Program", "프로그램"),
+            SectionRunning => ("Running now", "지금 실행 중"),
+            Version => ("Version", "버전"),
+            License => ("License", "라이선스"),
+            Source => ("Source", "소스"),
+            State => ("State", "상태"),
             SectionInstall => ("Install", "설치"),
             StartAtLogin => ("Start at login", "로그인할 때 시작"),
             Install => ("Install", "설치"),
@@ -535,6 +549,55 @@ impl T {
                 "Désinstallé",
                 "Desinstalado",
             ],
+            InfoTitle => [
+                "Floe について",
+                "关于 Floe",
+                "關於 Floe",
+                "Über Floe",
+                "À propos de Floe",
+                "Acerca de Floe",
+            ],
+            SectionProgram => [
+                "プログラム",
+                "程序",
+                "程式",
+                "Programm",
+                "Programme",
+                "Programa",
+            ],
+            SectionRunning => [
+                "実行中",
+                "正在运行",
+                "正在執行",
+                "Läuft gerade",
+                "En cours",
+                "En ejecución",
+            ],
+            Version => [
+                "バージョン",
+                "版本",
+                "版本",
+                "Version",
+                "Version",
+                "Versión",
+            ],
+            License => [
+                "ライセンス",
+                "许可证",
+                "授權",
+                "Lizenz",
+                "Licence",
+                "Licencia",
+            ],
+            Source => [
+                "ソース",
+                "源代码",
+                "原始碼",
+                "Quelltext",
+                "Source",
+                "Código fuente",
+            ],
+            State => ["状態", "状态", "狀態", "Zustand", "État", "Estado"],
             LanguageSummary => [
                 "この画面の言語",
                 "此窗口的语言",
@@ -2081,6 +2144,146 @@ fn theme_of_color_scheme(n: u32) -> Option<egui::Theme> {
 }
 
 /// Opens the settings window and returns when it closes.
+/// The port one open info window holds on the loopback interface.
+const INFO_PORT: u16 = 24907;
+
+/// The info window: the program and what the running server or client does,
+/// read once a second.
+struct InfoApp {
+    lang: Lang,
+    styled: bool,
+    single: Option<std::net::TcpListener>,
+    live: Option<(Instant, Option<(String, String, Option<String>)>)>,
+}
+
+impl eframe::App for InfoApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if !self.styled {
+            style(&ctx);
+            self.lang = crate::font::install_fonts(&ctx, self.lang).shown;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(
+                T::InfoTitle.text(self.lang).to_string(),
+            ));
+            self.styled = true;
+        }
+        if let Some(l) = &self.single
+            && l.accept().is_ok()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        if self
+            .live
+            .as_ref()
+            .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(1))
+        {
+            self.live = Some((Instant::now(), crate::live::read_parts()));
+        }
+        ctx.request_repaint_after(Duration::from_secs(1));
+        let t = |k: T| k.text(self.lang);
+        let line = |ui: &mut egui::Ui, key: &str, value: &str| {
+            ui.label(egui::RichText::new(key).weak());
+            ui.label(value);
+            ui.end_row();
+        };
+        egui::CentralPanel::default().show(ui, |ui| {
+            group(ui, t(T::SectionProgram), |ui| {
+                egui::Grid::new("program").num_columns(2).show(ui, |ui| {
+                    line(ui, "Floe", "A low-latency, pixel-precise KVM");
+                    line(ui, t(T::Version), env!("CARGO_PKG_VERSION"));
+                    line(ui, t(T::License), "Apache-2.0");
+                    ui.label(egui::RichText::new(t(T::Source)).weak());
+                    ui.hyperlink("https://github.com/jollaman999/floe");
+                    ui.end_row();
+                });
+            });
+            group(ui, t(T::SectionRunning), |ui| {
+                match self.live.as_ref().and_then(|(_, l)| l.as_ref()) {
+                    Some((role, status, peer)) => {
+                        egui::Grid::new("running").num_columns(2).show(ui, |ui| {
+                            let role = if role == "server" {
+                                t(T::RoleServer)
+                            } else {
+                                t(T::RoleClient)
+                            };
+                            line(ui, t(T::SectionRole), role);
+                            line(ui, t(T::State), status);
+                            if let Some(p) = peer {
+                                line(ui, "", p);
+                            }
+                        });
+                    }
+                    None => {
+                        ui.label(egui::RichText::new(t(T::NotRunning)).weak());
+                    }
+                }
+            });
+        });
+    }
+}
+
+/// Opens the info window, or brings the open one to the front.
+pub fn run_info() -> ExitCode {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], INFO_PORT));
+    let single = match std::net::TcpListener::bind(addr) {
+        Ok(l) if l.set_nonblocking(true).is_ok() => l,
+        _ => {
+            let _ = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1));
+            return ExitCode::SUCCESS;
+        }
+    };
+    #[cfg(target_os = "linux")]
+    {
+        crate::install::ensure_window_icon();
+        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        let x11 = std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty());
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
+        if wayland && prefer_x11(desktop.as_deref(), x11) {
+            // SAFETY: no other thread exists yet in this process.
+            unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
+        }
+    }
+    let lang = crate::config::path()
+        .and_then(|p| crate::config::load(&p).ok())
+        .and_then(|c| c.language)
+        .and_then(|c| Lang::from_code(&c))
+        .unwrap_or_else(crate::i18n::detect);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_app_id(APP_ID)
+        .with_title(TITLE)
+        .with_inner_size([480.0, 300.0]);
+    if let Some(icon) = window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+    let app = InfoApp {
+        lang,
+        styled: false,
+        single: Some(single),
+        live: None,
+    };
+    let r = eframe::run_native(
+        TITLE,
+        eframe::NativeOptions {
+            viewport,
+            ..Default::default()
+        },
+        Box::new(|cc| {
+            #[cfg(target_os = "linux")]
+            system_theme::follow(cc.egui_ctx.clone());
+            #[cfg(not(target_os = "linux"))]
+            let _ = cc;
+            Ok(Box::new(app))
+        }),
+    );
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("floe: cannot open the info window: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// This computer's host name, shown where a client's name is left empty.
 fn host_name() -> String {
     ["HOSTNAME", "COMPUTERNAME"]

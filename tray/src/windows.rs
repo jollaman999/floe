@@ -36,6 +36,7 @@ const ICON_SIZE: u32 = 16;
 const TOOLTIP_MAX: usize = 127;
 const QUIT_ID: &str = "floe-quit";
 const SETTINGS_ID: &str = "floe-settings";
+const INFO_ID: &str = "floe-info";
 
 /// The window procedure of the STATIC class, which the message window
 /// passes on to for everything but its own messages.
@@ -116,6 +117,7 @@ fn build_menu(view: &View) -> Result<Menu, String> {
             Entry::Line(line) => m.append(&MenuItem::new(escape_label(&line), false, None)),
             Entry::Separator => m.append(&PredefinedMenuItem::separator()),
             Entry::Settings => m.append(&MenuItem::with_id(SETTINGS_ID, "Settings", true, None)),
+            Entry::Info => m.append(&MenuItem::with_id(INFO_ID, "About Floe", true, None)),
             Entry::Quit => m.append(&MenuItem::with_id(QUIT_ID, "Quit", true, None)),
         }
         .map_err(|e| e.to_string())?;
@@ -230,6 +232,8 @@ fn run(
             status.request_quit();
         } else if event.id == SETTINGS_ID {
             super::open_settings();
+        } else if event.id == INFO_ID {
+            super::open_info();
         }
     })));
     // A left click on the icon opens the settings window; the right one the menu.

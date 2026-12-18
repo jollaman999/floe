@@ -65,6 +65,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("settings") => settings_ui::run(&args[1..]),
+        Some("info") => settings_ui::run_info(),
         Some("install") => install::install(&args[1..]),
         Some("uninstall") => install::uninstall(&args[1..]),
         Some("pair") => pair(&args[1..]),
