@@ -16,8 +16,8 @@
 computer the mouse and keyboard are plugged into runs the server; each of the
 others runs a client. Move the cursor past the edge of the server's screen and it
 carries on across the screen of the computer placed there, with the keyboard
-following it; move it back and it returns. Text, HTML and images copied on one
-computer can be pasted on another.
+following it; move it back and it returns. Text, HTML, images and files copied on
+one computer can be pasted on another, and files can be dragged across.
 
 It is made for mice that report a thousand times a second or more: every move
 the server's mouse makes is passed on as it happens, and nothing between the
@@ -63,6 +63,18 @@ moving freely and smoothly across machines.
 | License | GPL-2.0 (Synergy: commercial) | GPL-3.0 | Apache-2.0 |
 
 Deskflow and Lan Mouse cells were checked against their source code (Deskflow v1.27.0, Lan Mouse v0.11.0) in December 2026; the desktop versions come from their READMEs and maintainers' posts. Synergy is the commercial build of Deskflow; the older forks Input Leap (archived in 2026) and Barrier (no longer maintained) are left out.
+
+### Cursor latency
+
+<p align="center"><img src="docs/latency.svg" alt="Cursor latency of Floe, Deskflow and Lan Mouse at 1000 Hz and 125 Hz, on a clean network, with 1% loss and 2 ms jitter, and with a busy client CPU" width="860" /></p>
+
+Measured on one PC, each tool's server and client in its own container
+(method and script in `scripts/bench`). On a clean network the three are
+within 0.05 ms of each other at the median. Floe pulls ahead in the tail when
+packets are lost: it waits behind no lost or late packet, while Deskflow's TCP
+waits for the resend (up to 216 ms here) and Lan Mouse's cursor falls behind by
+the relative move a lost packet carried. On a clean network Lan Mouse has the
+shortest tail, and with a 125 Hz mouse Deskflow's median is about 0.6 ms later.
 
 ## Features
 
