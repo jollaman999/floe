@@ -1,0 +1,17 @@
+pkgbase = floe-bin
+	pkgdesc = A low-latency, pixel-precise KVM built for high polling rate mice.
+	pkgver = 0.1.1
+	pkgrel = 1
+	url = https://github.com/jollaman999/floe
+	arch = x86_64
+	license = Apache-2.0
+	depends = glibc
+	depends = gcc-libs
+	provides = floe=0.1.1
+	conflicts = floe
+	source_x86_64 = floe-bin-0.1.1-linux-x86_64::https://github.com/jollaman999/floe/releases/download/v0.1.1/floe-linux-x86_64
+	source_x86_64 = LICENSE-0.1.1::https://raw.githubusercontent.com/jollaman999/floe/v0.1.1/LICENSE
+	sha256sums_x86_64 = 6831b695b4c3dd9dbe87aa09fdde7cf851f29ea3cd68a7a35b9efe67374915da
+	sha256sums_x86_64 = cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30
+
+pkgname = floe-bin
