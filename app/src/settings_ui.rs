@@ -2248,6 +2248,7 @@ pub fn native_options(role: Role) -> eframe::NativeOptions {
     }
     eframe::NativeOptions {
         viewport,
+        renderer: RENDERER,
         ..Default::default()
     }
 }
@@ -2445,6 +2446,13 @@ pub fn tray_labels() -> [String; tray::LABEL_COUNT] {
     .map(|k| k.text(lang).to_string())
 }
 
+/// Direct3D through wgpu on Windows, where resizing an OpenGL window
+/// stutters; OpenGL elsewhere.
+#[cfg(windows)]
+const RENDERER: eframe::Renderer = eframe::Renderer::Wgpu;
+#[cfg(not(windows))]
+const RENDERER: eframe::Renderer = eframe::Renderer::Glow;
+
 /// The port one open info window holds on the loopback interface.
 const INFO_PORT: u16 = 24907;
 
@@ -2526,7 +2534,11 @@ impl eframe::App for InfoApp {
                 header(ui);
                 group(ui, t(T::SectionProgram), |ui| {
                     egui::Grid::new("program").num_columns(2).show(ui, |ui| {
-                        line(ui, t(T::Version), env!("CARGO_PKG_VERSION"));
+                        line(
+                            ui,
+                            t(T::Version),
+                            concat!(env!("CARGO_PKG_VERSION"), " (", env!("FLOE_COMMIT"), ")"),
+                        );
                         line(ui, t(T::License), "Apache-2.0");
                         ui.label(egui::RichText::new(t(T::Update)).weak());
                         let state = self
@@ -2671,6 +2683,7 @@ pub fn run_info() -> ExitCode {
         TITLE,
         eframe::NativeOptions {
             viewport,
+            renderer: RENDERER,
             ..Default::default()
         },
         Box::new(|cc| {
