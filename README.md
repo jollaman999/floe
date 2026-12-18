@@ -4,7 +4,7 @@
 
 <h1 align="center">Floe</h1>
 
-<p align="center">A low-latency KVM built for high polling rate mice.</p>
+<p align="center">A low-latency, pixel-precise KVM built for high polling rate mice.</p>
 
 <!-- A demo GIF of the cursor crossing between the computers goes here,
      as ![...](docs/demo.gif), once it is filmed. -->
