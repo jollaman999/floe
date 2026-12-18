@@ -86,6 +86,10 @@ enum T {
     Saved,
     NotRunning,
     ConnectionNote,
+    Connected,
+    Last,
+    WaitingClient,
+    ConnectingTo,
     Quit,
     Cut,
     Paste,
@@ -212,6 +216,10 @@ impl T {
                 "서버와 클라이언트 모두 이 포트의 TCP 와 UDP 를 씁니다. 서버는 들어오는 TCP·UDP 를, 클라이언트는 나가는 TCP·UDP 를 허용해야 합니다.",
             ),
             LanguageSummary => ("Language of this window", "이 창의 언어"),
+            Connected => ("Connected", "연결됨"),
+            Last => ("last", "마지막"),
+            WaitingClient => ("Waiting for the client", "클라이언트를 기다리는 중"),
+            ConnectingTo => ("Connecting to", "연결하는 중:"),
             Quit => ("Quit", "종료"),
             Cut => ("Cut", "잘라내기"),
             Paste => ("Paste", "붙여넣기"),
@@ -675,6 +683,31 @@ impl T {
             ],
             Paste => ["貼り付け", "粘贴", "貼上", "Einfügen", "Coller", "Pegar"],
             Quit => ["終了", "退出", "結束", "Beenden", "Quitter", "Salir"],
+            Connected => [
+                "接続済み",
+                "已连接",
+                "已連線",
+                "Verbunden",
+                "Connecté",
+                "Conectado",
+            ],
+            Last => ["最終", "最后", "最後", "zuletzt", "dernier", "último"],
+            WaitingClient => [
+                "クライアントを待っています",
+                "正在等待客户端",
+                "正在等待用戶端",
+                "Warte auf den Client",
+                "En attente du client",
+                "Esperando al cliente",
+            ],
+            ConnectingTo => [
+                "接続中:",
+                "正在连接:",
+                "正在連線:",
+                "Verbinde mit",
+                "Connexion à",
+                "Conectando a",
+            ],
             LanguageSummary => [
                 "この画面の言語",
                 "此窗口的语言",
@@ -2384,13 +2417,24 @@ pub fn close_windows() {
 
 /// The tray menu's Settings, About and Quit in the settings' language, or
 /// the system's.
-pub fn tray_labels() -> [String; 3] {
+pub fn tray_labels() -> [String; tray::LABEL_COUNT] {
     let lang = crate::config::path()
         .and_then(|p| crate::config::load(&p).ok())
         .and_then(|c| c.language)
         .and_then(|c| Lang::from_code(&c))
         .unwrap_or_else(crate::i18n::detect);
-    [T::WindowTitle, T::InfoTitle, T::Quit].map(|k| k.text(lang).to_string())
+    [
+        T::WindowTitle,
+        T::InfoTitle,
+        T::Quit,
+        T::Connected,
+        T::Last,
+        T::WaitingClient,
+        T::ConnectingTo,
+        T::RoleClient,
+        T::RoleServer,
+    ]
+    .map(|k| k.text(lang).to_string())
 }
 
 /// The port one open info window holds on the loopback interface.

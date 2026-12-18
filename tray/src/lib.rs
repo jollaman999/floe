@@ -71,19 +71,19 @@ impl View {
         };
         let status_line = match s.state {
             LinkState::Connected => match s.rate {
-                Rate::Live(hz) => format!("Connected · {hz} Hz"),
-                Rate::Last(hz) => format!("Connected · last {hz} Hz"),
-                Rate::Unknown => "Connected".to_string(),
+                Rate::Live(hz) => format!("{} · {hz} Hz", label(3)),
+                Rate::Last(hz) => format!("{} · {} {hz} Hz", label(3), label(4)),
+                Rate::Unknown => label(3),
             },
-            LinkState::Waiting => "Waiting for the client".to_string(),
-            LinkState::Connecting => format!("Connecting to {}…", s.peer),
+            LinkState::Waiting => label(5),
+            LinkState::Connecting => format!("{} {}…", label(6), s.peer),
             LinkState::Error => cut(&s.error, LINE_MAX),
         };
         let peer_line = match (role, s.state) {
             (_, LinkState::Connecting) => None,
             _ if s.peer.is_empty() => None,
-            (Role::Server, _) => Some(format!("Client: {}", s.peer)),
-            (Role::Client, _) => Some(format!("Server: {}", s.peer)),
+            (Role::Server, _) => Some(format!("{}: {}", label(7), s.peer)),
+            (Role::Client, _) => Some(format!("{}: {}", label(8), s.peer)),
         };
         let name = match role {
             Role::Server => "Floe server",
@@ -209,11 +209,26 @@ fn open(_view: View, _status: Arc<Status>) -> Result<Backend, String> {
 }
 
 /// Shows the tray icon for `role`, or says why it cannot.
-static LABELS: std::sync::OnceLock<[String; 3]> = std::sync::OnceLock::new();
+/// The tray's words, in this order: Settings, About Floe, Quit, Connected,
+/// last, Waiting for the client, Connecting to, Client, Server.
+pub const LABEL_COUNT: usize = 9;
+const ENGLISH: [&str; LABEL_COUNT] = [
+    "Settings",
+    "About Floe",
+    "Quit",
+    "Connected",
+    "last",
+    "Waiting for the client",
+    "Connecting to",
+    "Client",
+    "Server",
+];
 
-/// The menu's Settings, About and Quit in the user's language; English
-/// unless set before [`spawn`].
-pub fn set_labels(labels: [String; 3]) {
+static LABELS: std::sync::OnceLock<[String; LABEL_COUNT]> = std::sync::OnceLock::new();
+
+/// The tray's words in the user's language; English unless set before
+/// [`spawn`].
+pub fn set_labels(labels: [String; LABEL_COUNT]) {
     let _ = LABELS.set(labels);
 }
 
@@ -221,7 +236,7 @@ pub(crate) fn label(i: usize) -> String {
     LABELS
         .get()
         .map(|l| l[i].clone())
-        .unwrap_or_else(|| ["Settings", "About Floe", "Quit"][i].to_string())
+        .unwrap_or_else(|| ENGLISH[i].to_string())
 }
 
 pub fn spawn(role: Role, status: Arc<Status>) -> Result<Tray, String> {
