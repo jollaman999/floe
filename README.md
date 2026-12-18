@@ -1,9 +1,123 @@
-# Floe
+# <img src="assets/floe-128.png" alt="" width="36" align="absmiddle" /> Floe
 
 A low-latency KVM built for high polling rate mice.
 
-Floe shares one mouse and keyboard between computers over the network: the
-machine with the mouse runs the server (Windows first) and the other machine runs
-the client (Linux GNOME Wayland first), with the cursor crossing over at a screen
-edge, plus clipboard text, images and files. It is a new program with its own
-protocol and is not compatible with Synergy. Status: work in progress.
+**Floe shares one mouse and keyboard between two computers.** The computer the
+mouse and keyboard are plugged into runs the server; the other one runs the
+client. Push the cursor off the edge of the server's screen and it carries on
+across the client's screen, with the keyboard following it; push it back and it
+returns. Text, HTML and images copied on one computer can be pasted on the
+other.
+
+It is made for mice that report a thousand times a second or more: every move
+the server's mouse makes is passed on as it happens, and nothing between the two
+computers holds moves back to send them later in a batch.
+
+Status: work in progress. The server runs on Windows and the client on Linux
+with GNOME on Wayland. It is a new program with its own protocol and does not
+work with Synergy, Deskflow or Input Leap.
+
+## How it differs
+
+| | Synergy and its forks | Floe |
+|---|---|---|
+| Cursor moves | TCP, in order: one late packet holds up every move behind it | UDP: each packet carries where the cursor is now, so a late or lost one is simply passed over by the next |
+| A busy desktop | Moves pile up and arrive late | The client hands the desktop only the newest position when it falls behind |
+| Keys, buttons, clipboard | TCP | TCP, in order, so no key is lost or repeated |
+| Encryption | Optional TLS | Always: a pairing secret, a fresh key for each connection, ChaCha20-Poly1305 on both channels |
+
+## What it does
+
+- The cursor crosses at the screen edge you choose and comes back the same way.
+  While it is on the client, the server's own cursor stays put and the server
+  does not see the mouse or the keyboard.
+- Keys are sent as physical keys, so the client types with its own keyboard
+  layout. The Korean Han/Yeong and Hanja keys are passed on too.
+- Clipboard: text, HTML and images, both ways, from the moment the two connect.
+- Scroll Lock on the server brings the cursor home at once.
+- If the connection drops, every key and button held on the client is let go,
+  the server takes its mouse back, and the client keeps trying to connect again.
+- On GNOME the client asks once for permission to control the desktop and keeps
+  the answer, so later starts do not ask again.
+
+## Quick start
+
+There are no release builds yet; build Floe from source (see Building below).
+
+1. Make a pairing secret on either computer and use the same one on both:
+
+   ```sh
+   floe pair
+   ```
+
+2. On the server (the computer with the mouse), allow the port Floe listens on.
+   In an administrator PowerShell on Windows:
+
+   ```powershell
+   New-NetFirewallRule -DisplayName "Floe TCP" -Direction Inbound -Protocol TCP -LocalPort 24900 -Action Allow
+   New-NetFirewallRule -DisplayName "Floe UDP" -Direction Inbound -Protocol UDP -LocalPort 24900 -Action Allow
+   ```
+
+3. Start the server, saying on which side of its screen the client's screen is:
+
+   ```powershell
+   floe.exe server --secret SECRET --side right
+   ```
+
+4. Start the client and point it at the server. GNOME asks once to allow remote
+   interaction; allow it.
+
+   ```sh
+   floe client --server SERVER-ADDRESS --secret SECRET
+   ```
+
+Both print what they are doing, including the rate cursor moves are going
+through at, once a second.
+
+## How it works
+
+```mermaid
+flowchart LR
+    subgraph server [Server: the computer with the mouse]
+        capture[["mouse and keyboard hooks<br/>raw mouse input"]]
+    end
+    subgraph client [Client]
+        inject[["GNOME remote desktop portal<br/>libei"]]
+    end
+    capture == "UDP: cursor position, newest wins" ==> inject
+    capture -- "TCP: keys, buttons, wheel, clipboard" --> inject
+```
+
+The client connects to the server over TCP on port 24900. Both prove they hold
+the same pairing secret without sending it, and derive keys for this connection
+only. The server then sends cursor positions over UDP to the same port number;
+the client keeps only the newest one it has, and hands it to GNOME through the
+remote desktop portal and libei.
+
+## Building
+
+Floe is a Rust workspace (Rust 2024 edition).
+
+```sh
+cargo build --release            # target/release/floe
+cargo test
+```
+
+The Windows server is built with the GNU toolchain, natively or from Linux:
+
+```sh
+rustup target add x86_64-pc-windows-gnu    # and mingw-w64 for the linker
+cargo build --release --target x86_64-pc-windows-gnu -p floe
+```
+
+## Planned
+
+- A tray icon on both sides showing the connection and the current rate.
+- Placing the screens in a settings window, as Synergy does, including which
+  monitor each side attaches to.
+- Copying files and folders.
+- A Linux server and a Windows client, then macOS.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
