@@ -1106,7 +1106,17 @@ impl SettingsApp {
         };
         let file_cfg = cfg.clone();
         let (cfg, role) = match running {
-            Some((role, cli)) => (cli.over(cfg.clone()), role),
+            Some((role, mut cli)) => {
+                // The file's layout wins over the one the command line gave:
+                // its `--side` would come back as a second, unnamed screen.
+                if cfg.side.is_some() || !cfg.clients.is_empty() {
+                    cli.side = None;
+                    cli.align = None;
+                    cli.offset = None;
+                    cli.server_monitor = None;
+                }
+                (cli.over(cfg.clone()), role)
+            }
             None => {
                 let role = role_of(&cfg, cfg!(windows));
                 (cfg, role)
