@@ -103,10 +103,10 @@ on the port: allow incoming on the server, and outgoing on the client.
 ```mermaid
 flowchart LR
     subgraph server [Server: the computer with the mouse]
-        capture[["Catches the mouse and keyboard<br/>Windows: hooks · Linux: input capture portal · macOS: event tap"]]
+        capture[["Catches the mouse and keyboard<br/>Windows: hooks<br/>Linux: input capture portal<br/>macOS: event tap"]]
     end
     subgraph client [Client]
-        inject[["Moves the cursor, presses the keys<br/>Windows: SendInput · Linux: remote desktop portal · macOS: CGEvent"]]
+        inject[["Moves the cursor, presses the keys<br/>Windows: SendInput<br/>Linux: remote desktop portal<br/>macOS: CGEvent"]]
     end
     capture == "UDP: cursor position, newest wins" ==> inject
     capture -- "TCP: keys, buttons, wheel, clipboard" --> inject
