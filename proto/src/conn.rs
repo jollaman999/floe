@@ -365,6 +365,12 @@ impl Conn {
         self.reader.set_read_timeout(timeout)
     }
 
+    /// The write timeout of the handle this connection writes through (see
+    /// [`Conn::set_read_timeout`] for why it must be this one).
+    pub fn set_write_timeout(&self, timeout: Option<Duration>) -> Result<(), ProtoError> {
+        self.writer.set_write_timeout(timeout)
+    }
+
     /// Key for motion datagrams this side sends (server: s2c, client: c2s).
     pub fn udp_tx_key(&self) -> MotionKey {
         self.udp_tx.clone()

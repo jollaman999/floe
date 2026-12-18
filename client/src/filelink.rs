@@ -46,10 +46,12 @@ pub(crate) fn open(cfg: &ClientConfig, link: &ClipLink) {
 fn connect(cfg: &ClientConfig) -> Result<(Conn, TcpStream), proto::ProtoError> {
     let stream = TcpStream::connect_timeout(&cfg.server, CONNECT_TIMEOUT)?;
     let socket = stream.try_clone()?;
-    socket.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    socket.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    // On the handles the handshake reads and writes through: on Windows each
+    // handle keeps its own timeouts.
+    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
     let conn = Conn::client_for(stream, &cfg.secret, Channel::Files)?;
-    socket.set_read_timeout(None)?;
-    socket.set_write_timeout(None)?;
+    conn.set_read_timeout(None)?;
+    conn.set_write_timeout(None)?;
     Ok((conn, socket))
 }
