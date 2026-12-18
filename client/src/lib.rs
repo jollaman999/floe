@@ -24,18 +24,22 @@ use std::sync::Arc;
 
 use proto::status::Status;
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 mod cliplink;
 #[cfg(target_os = "linux")]
 mod ei;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 mod filelink;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 mod inject;
 #[cfg(target_os = "linux")]
 pub mod portal;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 mod session;
+#[cfg(windows)]
+mod win;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod winmap;
 
 /// Name used for the log prefix, the libei client name and the state folder.
 pub const APP: &str = "floe";
@@ -65,7 +69,9 @@ pub enum ClientError {
 impl fmt::Display for ClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unsupported => f.write_str("input injection is only implemented on Linux"),
+            Self::Unsupported => {
+                f.write_str("input injection is only implemented on Linux and Windows")
+            }
             Self::Io(e) => write!(f, "i/o error: {e}"),
             Self::Proto(e) => write!(f, "{e}"),
             Self::Protocol(e) => write!(f, "protocol: {e}"),
@@ -115,7 +121,21 @@ pub fn run_with(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientErro
         let _ = injector.join();
         r
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        status.set_connecting(&cfg.server.to_string());
+        let (events_tx, events) = std::sync::mpsc::channel();
+        let (inj, injector) = win::start(events_tx.clone(), status.clone())?;
+        if let Some(link) = &inj.clip {
+            filelink::enable(link);
+        }
+        let screen = session::wait_screen(&events)?;
+        let r = session::serve(&cfg, screen, &inj, &status, &events_tx, &events);
+        drop(inj);
+        let _ = injector.join();
+        r
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = (cfg, status);
         Err(ClientError::Unsupported)

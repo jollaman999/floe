@@ -20,10 +20,10 @@ It is made for mice that report a thousand times a second or more: every move
 the server's mouse makes is passed on as it happens, and nothing between the
 computers holds moves back to send them later in a batch.
 
-Status: work in progress. The server runs on Windows or on Linux with GNOME
-on Wayland, the client on Linux with GNOME on Wayland; a server takes several
-clients at once. A Windows client is on the way. It is a new program with its
-own protocol and does not work with Synergy, Deskflow or Input Leap.
+Status: work in progress. The server and the client each run on Windows or on
+Linux with GNOME on Wayland; a server takes several clients at once. It is a
+new program with its own protocol and does not work with Synergy, Deskflow or
+Input Leap.
 
 ## How it differs
 
@@ -204,7 +204,7 @@ cargo build --release --target x86_64-pc-windows-gnu -p floe
 
 ## Planned
 
-- A Windows client, then macOS.
+- macOS.
 
 ## License
 
