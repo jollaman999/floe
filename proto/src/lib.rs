@@ -41,6 +41,8 @@ pub mod mac_keys;
 mod motion;
 mod msg;
 pub mod status;
+#[cfg(target_os = "linux")]
+pub mod wake;
 mod wire;
 
 pub use clipparts::{CLIP_WINDOW, ClipJoiner, ClipSender};

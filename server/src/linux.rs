@@ -13,7 +13,12 @@
 //!
 //! The clipboard joins the same portal session when the portal grants it
 //! (InputCapture version 2, GNOME 51 and later).
+//!
+//! The capture thread sleeps in `poll` on the libei socket and on a [`Wake`]
+//! that the portal's signals and the commands from other threads use, so it
+//! does not wake up while nothing happens.
 
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -23,11 +28,11 @@ use std::time::{Duration, Instant};
 use clip::portal::{PortalClipboard, Refresh};
 use clip::{ClipError, Clipboard};
 use proto::status::Status;
+use proto::wake::Wake;
 use proto::{BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, Msg};
 use reis::PendingRequestResult;
 use reis::ei;
 use reis::event::{DeviceCapability, EiEvent, EiEventConverter};
-use rustix::event::{PollFd, PollFlags, Timespec};
 use zbus::blocking::Connection;
 use zbus::zvariant::OwnedObjectPath;
 
@@ -39,9 +44,6 @@ use crate::{
     Capture, CaptureParams, Event, MotionOut, ServerConfig, ServerError, Side, serve, start_time,
 };
 
-/// Longest wait on the libei socket before commands and portal signals are
-/// looked at again.
-const POLL: Duration = Duration::from_millis(10);
 /// How long input that arrives before the portal's `Activated` waits for it.
 const ACTIVATION_WAIT: Duration = Duration::from_millis(50);
 /// Smooth scrolling (touchpads) in libei units per wheel notch.
@@ -82,9 +84,24 @@ enum Cmd {
     Stop(SyncSender<()>),
 }
 
+/// The capture thread's commands, with what wakes it for them.
+#[derive(Clone)]
+struct Cmds {
+    tx: Sender<Cmd>,
+    wake: Arc<Wake>,
+}
+
+impl Cmds {
+    fn send(&self, c: Cmd) -> Result<(), ()> {
+        self.tx.send(c).map_err(|_| ())?;
+        self.wake.wake();
+        Ok(())
+    }
+}
+
 /// The portal session and the thread that reads its libei socket.
 struct Backend {
-    cmds: Option<Sender<Cmd>>,
+    cmds: Option<Cmds>,
     thread: Option<JoinHandle<String>>,
     /// The connection and session the clipboard joins, when granted.
     clipboard: Option<(Connection, OwnedObjectPath)>,
@@ -113,9 +130,11 @@ impl Backend {
         // Nothing is captured until a client is connected.
         let _ = portal.disable();
         let refresh: Arc<Mutex<Option<Refresh>>> = Arc::default();
+        let wake = portal.waker();
         let (tx, rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let refreshed = refresh.clone();
+        let woken = wake.clone();
         let thread = thread::Builder::new()
             .name("capture".into())
             .spawn(move || {
@@ -142,7 +161,7 @@ impl Backend {
                 };
                 let conv = EiEventConverter::new(&ctx, resp);
                 let mut c = Capturer::new(portal, ctx, conv, refreshed);
-                let why = c.run(&rx);
+                let why = c.run(&rx, &woken);
                 log!("input capture ended: {why}");
                 why
             })?;
@@ -160,7 +179,7 @@ impl Backend {
             }
         }
         Ok(Backend {
-            cmds: Some(tx),
+            cmds: Some(Cmds { tx, wake }),
             thread: Some(thread),
             clipboard,
             refresh,
@@ -204,7 +223,12 @@ impl Backend {
 
 impl Drop for Backend {
     fn drop(&mut self) {
-        self.cmds = None;
+        // The capture thread stops once it sees the commands end.
+        if let Some(c) = self.cmds.take() {
+            let wake = c.wake.clone();
+            drop(c);
+            wake.wake();
+        }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -212,7 +236,7 @@ impl Drop for Backend {
 }
 
 struct LinuxCapture {
-    cmds: Sender<Cmd>,
+    cmds: Cmds,
 }
 
 impl Capture for LinuxCapture {
@@ -289,6 +313,12 @@ struct Stats {
     early: u64,
 }
 
+impl Stats {
+    fn is_empty(&self) -> bool {
+        (self.moves | self.keys | self.buttons | self.early) == 0
+    }
+}
+
 struct Capturer {
     portal: Portal,
     ctx: ei::Context,
@@ -322,7 +352,9 @@ impl Capturer {
     }
 
     /// Runs until the commands end or the portal or libei fails; returns why.
-    fn run(&mut self, cmds: &Receiver<Cmd>) -> String {
+    /// Sleeps on the libei socket and `wake`, which the portal's signals
+    /// and the commands wake.
+    fn run(&mut self, cmds: &Receiver<Cmd>, wake: &Wake) -> String {
         loop {
             loop {
                 match cmds.try_recv() {
@@ -345,11 +377,21 @@ impl Capturer {
                 self.stop();
                 return why;
             }
-            if let Err(why) = self.wait_ei().and_then(|_| self.read_ei()) {
+            if self.stats.is_empty() {
+                // The window of the next statistics starts with their first input.
+                self.stats_at = Instant::now();
+            }
+            if let Err(why) = self.read_ei() {
                 self.stop();
                 return why;
             }
             self.log_stats();
+            let timeout = (!self.stats.is_empty() && proto::status::verbose())
+                .then(|| STATS_EVERY.saturating_sub(self.stats_at.elapsed()));
+            if let Err(e) = wake.wait(self.ctx.as_fd(), timeout) {
+                self.stop();
+                return format!("libei poll: {e}");
+            }
         }
     }
 
@@ -580,19 +622,6 @@ impl Capturer {
                     }
                 }
             }
-        }
-    }
-
-    /// Waits until the libei socket is readable or `POLL` passed.
-    fn wait_ei(&self) -> Result<(), String> {
-        let mut fds = [PollFd::new(&self.ctx, PollFlags::IN)];
-        let t = Timespec {
-            tv_sec: 0,
-            tv_nsec: POLL.as_nanos() as _,
-        };
-        match rustix::event::poll(&mut fds, Some(&t)) {
-            Ok(_) | Err(rustix::io::Errno::INTR) => Ok(()),
-            Err(e) => Err(format!("libei poll: {e}")),
         }
     }
 

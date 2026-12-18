@@ -1,22 +1,26 @@
 //! The injector: a libei sender on the socket the RemoteDesktop portal hands
-//! out, on a thread of its own.
+//! out, on two threads of its own.
 //!
-//! The thread waits for commands with a short timeout and reads the libei
-//! socket in between, so pings, device pauses and region changes are seen
-//! within `EI_POLL` while commands are injected as soon as they arrive.
+//! The `inject` thread blocks on the commands and injects each batch as soon
+//! as it arrives. The `libei` thread sleeps in `poll` on the libei socket and
+//! on the portal session's [`Wake`], so pings, device changes and the end of
+//! the session are seen as they come. They share the devices and the screen
+//! under a lock. Neither wakes up while nothing happens.
 
 use std::collections::BTreeSet;
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use proto::status::Status;
+use proto::wake::Wake;
 
 use reis::PendingRequestResult;
 use reis::ei;
-use reis::enumflags2::BitFlags;
 use reis::event::{DeviceCapability, EiEvent, EiEventConverter};
 
 use crate::ClientError;
@@ -25,7 +29,6 @@ use crate::inject::{Cmd, Ignored, Op, Rect, Screen, State, coalesce};
 use crate::portal;
 use crate::session::{Event, InjectorHandle};
 
-const EI_POLL: Duration = Duration::from_millis(10);
 /// Longest wait for libei to offer an absolute pointer after the session starts.
 const DEVICE_WAIT: Duration = Duration::from_secs(10);
 const STATS_EVERY: Duration = Duration::from_secs(1);
@@ -35,9 +38,10 @@ fn log(msg: impl AsRef<str>) {
 }
 
 /// Opens the portal session (which may wait for the user) and starts the
-/// injector thread. The first screen layout arrives as [`Event::Screen`].
-/// The thread ends when every command sender is dropped, after applying what
-/// was queued. Each absolute move it injects is counted in `status`.
+/// injector threads. The first screen layout arrives as [`Event::Screen`].
+/// The returned thread ends when every command sender is dropped, after
+/// applying what was queued, and once the `libei` thread has ended. Each
+/// absolute move it injects is counted in `status`.
 pub(crate) fn start(
     events: Sender<Event>,
     status: Arc<Status>,
@@ -74,25 +78,63 @@ pub(crate) fn start(
                     "not granted"
                 }
             ));
-            let conv = EiEventConverter::new(&ctx, resp);
+            let core = Arc::new(Mutex::new(Core::default()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let wake = session.waker();
+            let (conn_tx, conn_rx) = mpsc::sync_channel(1);
+            let (ei_ctx, ei_events, ei_core, ei_stop, ei_wake) = (
+                ctx.clone(),
+                events.clone(),
+                core.clone(),
+                stop.clone(),
+                wake.clone(),
+            );
+            // The event converter stays on the thread that makes it.
+            let reading = thread::Builder::new().name("libei".into()).spawn(move || {
+                let conv = EiEventConverter::new(&ei_ctx, resp);
+                let _ = conn_tx.send(conv.connection().clone());
+                let mut reader = Reader {
+                    session,
+                    ctx: ei_ctx,
+                    conv,
+                    core: ei_core,
+                    sequence: 0,
+                    events: ei_events,
+                    started: Instant::now(),
+                    stop: ei_stop,
+                    wake: ei_wake,
+                };
+                if let Some(why) = reader.run() {
+                    let _ = reader.events.send(Event::InjectorFailed(why));
+                }
+            });
+            let reading = match reading {
+                Ok(t) => t,
+                Err(e) => {
+                    let _ = events.send(Event::InjectorFailed(format!("libei thread: {e}")));
+                    return;
+                }
+            };
+            let Ok(conn) = conn_rx.recv() else {
+                let _ = reading.join();
+                return;
+            };
             let mut inj = Injector {
-                session,
                 ctx,
-                conv,
-                devices: Vec::new(),
-                sequence: 0,
-                state: None,
-                events,
-                started: Instant::now(),
-                unroutable: BTreeSet::new(),
+                conn,
+                core,
                 moves: 0,
                 status,
                 coalesced: 0,
                 stats_at: Instant::now(),
-                ignored_logged: Ignored::default(),
+                ops: Vec::new(),
+                touched: Vec::new(),
             };
-            let why = inj.run(&rx);
-            let _ = inj.events.send(Event::InjectorFailed(why));
+            inj.run(&rx);
+            stop.store(true, Ordering::Release);
+            wake.wake();
+            let _ = reading.join();
+            let _ = events.send(Event::InjectorFailed("stopped".into()));
         })?;
     Ok((InjectorHandle { cmds: tx, clip }, thread))
 }
@@ -229,23 +271,57 @@ impl Device {
     }
 }
 
-struct Injector {
-    session: portal::Session,
-    ctx: ei::Context,
-    conv: EiEventConverter,
+/// What both threads use: the devices libei offers and the screen they make.
+#[derive(Default)]
+struct Core {
     devices: Vec<Device>,
-    sequence: u32,
+    /// The `info` of each of `devices`, kept in step, for routing.
+    infos: Vec<DevInfo>,
     /// `None` until libei offers an absolute pointer with regions.
     state: Option<State>,
-    events: Sender<Event>,
-    started: Instant,
     /// Operation kinds already logged as having no device.
     unroutable: BTreeSet<&'static str>,
+    ignored_logged: Ignored,
+}
+
+impl Core {
+    fn devices_changed(&mut self) {
+        self.infos.clear();
+        self.infos
+            .extend(self.devices.iter().map(|d| d.info.clone()));
+    }
+}
+
+fn lock(core: &Mutex<Core>) -> MutexGuard<'_, Core> {
+    core.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The `inject` thread: applies the commands.
+struct Injector {
+    ctx: ei::Context,
+    conn: reis::event::Connection,
+    core: Arc<Mutex<Core>>,
     moves: u64,
     status: Arc<Status>,
     coalesced: u64,
     stats_at: Instant,
-    ignored_logged: Ignored,
+    /// Kept from batch to batch, so a batch allocates nothing.
+    ops: Vec<Op>,
+    touched: Vec<usize>,
+}
+
+/// The `libei` thread: reads the libei socket and watches the portal session.
+struct Reader {
+    session: portal::Session,
+    ctx: ei::Context,
+    conv: EiEventConverter,
+    core: Arc<Mutex<Core>>,
+    sequence: u32,
+    events: Sender<Event>,
+    started: Instant,
+    /// Set by the `inject` thread, with a wake, when it ends.
+    stop: Arc<AtomicBool>,
+    wake: Arc<Wake>,
 }
 
 fn now_us() -> u64 {
@@ -253,41 +329,41 @@ fn now_us() -> u64 {
     t.tv_sec as u64 * 1_000_000 + t.tv_nsec as u64 / 1_000
 }
 
-impl Injector {
-    /// Runs until the injector cannot go on; returns why.
-    fn run(&mut self, rx: &Receiver<Cmd>) -> String {
+impl Reader {
+    /// Runs until the `inject` thread ends (`None`) or libei or the portal
+    /// session cannot go on (`Some(why)`).
+    fn run(&mut self) -> Option<String> {
+        loop {
+            if self.stop.load(Ordering::Acquire) {
+                return None;
+            }
+            if let Some(why) = self.session.closed() {
+                return Some(why);
+            }
+            if let Err(why) = self.read_ei() {
+                return Some(why);
+            }
+            let timeout = if lock(&self.core).state.is_none() {
+                let left = DEVICE_WAIT.saturating_sub(self.started.elapsed());
+                if left.is_zero() {
+                    return Some("libei offered no absolute pointer with a region".into());
+                }
+                Some(left)
+            } else {
+                None
+            };
+            if let Err(e) = self.wake.wait(self.ctx.as_fd(), timeout) {
+                return Some(format!("libei poll: {e}"));
+            }
+        }
+    }
+
+    fn read_ei(&mut self) -> Result<(), String> {
         let bind = DeviceCapability::PointerAbsolute
             | DeviceCapability::Button
             | DeviceCapability::Scroll
             | DeviceCapability::Keyboard;
-        let mut batch = Vec::new();
-        loop {
-            match rx.recv_timeout(EI_POLL) {
-                Ok(c) => {
-                    batch.push(c);
-                    batch.extend(rx.try_iter());
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return "stopped".into(),
-            }
-            if let Some(why) = self.session.closed() {
-                return why;
-            }
-            if let Err(why) = self.read_ei(bind) {
-                return why;
-            }
-            if self.state.is_none() && self.started.elapsed() > DEVICE_WAIT {
-                return "libei offered no absolute pointer with a region".into();
-            }
-            if !batch.is_empty() {
-                self.apply(&mut batch);
-                batch.clear();
-            }
-            self.log_stats();
-        }
-    }
-
-    fn read_ei(&mut self, bind: BitFlags<DeviceCapability>) -> Result<(), String> {
+        // Ok(0) is "nothing to read"; the end of the socket is an error.
         self.ctx.read().map_err(|e| format!("libei: {e}"))?;
         while let Some(r) = self.ctx.pending_event() {
             match r {
@@ -299,8 +375,18 @@ impl Injector {
                 PendingRequestResult::InvalidObject(_) => {}
             }
         }
+        let core = self.core.clone();
+        let mut core = lock(&core);
         let mut changed = false;
+        let mut devices = false;
         while let Some(ev) = self.conv.next_event() {
+            devices |= matches!(
+                ev,
+                EiEvent::DeviceAdded(_)
+                    | EiEvent::DeviceRemoved(_)
+                    | EiEvent::DeviceResumed(_)
+                    | EiEvent::DevicePaused(_)
+            );
             match ev {
                 EiEvent::SeatAdded(s) => {
                     s.seat.bind_capabilities(bind);
@@ -309,17 +395,17 @@ impl Injector {
                     let dev = Device::new(d.device);
                     log(format!("device added: {}", dev.describe()));
                     changed |= dev.info.abs;
-                    self.devices.push(dev);
+                    core.devices.push(dev);
                 }
                 EiEvent::DeviceRemoved(d) => {
-                    if let Some(i) = self.devices.iter().position(|x| x.dev == d.device) {
-                        let dev = self.devices.remove(i);
+                    if let Some(i) = core.devices.iter().position(|x| x.dev == d.device) {
+                        let dev = core.devices.remove(i);
                         log(format!("device removed: {}", dev.describe()));
                         changed |= dev.info.abs;
                     }
                 }
                 EiEvent::DeviceResumed(d) => {
-                    if let Some(dev) = self.devices.iter_mut().find(|x| x.dev == d.device) {
+                    if let Some(dev) = core.devices.iter_mut().find(|x| x.dev == d.device) {
                         dev.info.resumed = true;
                         dev.dev
                             .device()
@@ -328,7 +414,7 @@ impl Injector {
                     }
                 }
                 EiEvent::DevicePaused(d) => {
-                    if let Some(dev) = self.devices.iter_mut().find(|x| x.dev == d.device) {
+                    if let Some(dev) = core.devices.iter_mut().find(|x| x.dev == d.device) {
                         dev.info.resumed = false;
                         log(format!("device paused: {}", dev.describe()));
                     }
@@ -343,67 +429,106 @@ impl Injector {
                 _ => {}
             }
         }
-        if changed {
-            self.update_screen();
+        if devices {
+            core.devices_changed();
         }
+        if changed {
+            update_screen(&mut core, &self.events);
+        }
+        drop(core);
         let _ = self.ctx.flush();
         Ok(())
     }
+}
 
-    fn update_screen(&mut self) {
-        let regions: Vec<Rect> = self
-            .devices
-            .iter()
-            .filter(|d| d.info.abs)
-            .flat_map(|d| d.info.regions.iter().copied())
-            .collect();
-        let scale_pct = self
-            .devices
-            .iter()
-            .filter(|d| d.info.abs)
-            .map(|d| d.info.scale_pct)
-            .max()
-            .filter(|&p| p > 0)
-            .unwrap_or(100);
-        let Some(screen) = Screen::new(regions).map(|s| s.with_scale_pct(scale_pct)) else {
-            if self.state.is_some() {
-                log("no absolute pointer region left");
-            }
-            return;
-        };
-        match &mut self.state {
-            Some(st) if *st.screen() == screen => return,
-            Some(st) => st.set_screen(screen.clone()),
-            None => self.state = Some(State::new(screen.clone())),
+fn update_screen(core: &mut Core, events: &Sender<Event>) {
+    let regions: Vec<Rect> = core
+        .devices
+        .iter()
+        .filter(|d| d.info.abs)
+        .flat_map(|d| d.info.regions.iter().copied())
+        .collect();
+    let scale_pct = core
+        .devices
+        .iter()
+        .filter(|d| d.info.abs)
+        .map(|d| d.info.scale_pct)
+        .max()
+        .filter(|&p| p > 0)
+        .unwrap_or(100);
+    let Some(screen) = Screen::new(regions).map(|s| s.with_scale_pct(scale_pct)) else {
+        if core.state.is_some() {
+            log("no absolute pointer region left");
         }
-        log(format!("absolute pointer area {screen}"));
-        let _ = self.events.send(Event::Screen(screen));
+        return;
+    };
+    match &mut core.state {
+        Some(st) if *st.screen() == screen => return,
+        Some(st) => st.set_screen(screen.clone()),
+        None => core.state = Some(State::new(screen.clone())),
+    }
+    log(format!("absolute pointer area {screen}"));
+    let _ = events.send(Event::Screen(screen));
+}
+
+impl Injector {
+    /// Runs until every command sender is gone, after applying what was queued.
+    fn run(&mut self, rx: &Receiver<Cmd>) {
+        let mut batch = Vec::new();
+        loop {
+            // Waits without limit unless a rate line is due.
+            let first = match self.stats_due() {
+                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                Some(left) => rx.recv_timeout(left),
+            };
+            match first {
+                Ok(c) => {
+                    batch.push(c);
+                    batch.extend(rx.try_iter());
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            if self.moves == 0 {
+                // The window of the next rate starts with its first move.
+                self.stats_at = Instant::now();
+                self.coalesced = 0;
+            }
+            if !batch.is_empty() {
+                self.apply(&mut batch);
+                batch.clear();
+            }
+            self.log_stats();
+        }
     }
 
     fn apply(&mut self, batch: &mut Vec<Cmd>) {
-        let Some(state) = &mut self.state else {
+        let mut core = lock(&self.core);
+        let core = &mut *core;
+        let Some(state) = &mut core.state else {
             return;
         };
         self.coalesced += coalesce(batch) as u64;
-        let mut ops = Vec::new();
+        let ops = &mut self.ops;
+        ops.clear();
         let was = state.entered();
         for c in batch.iter() {
-            state.handle(*c, &mut ops);
+            state.handle(*c, ops);
         }
-        if was && !state.entered() && state.ignored != self.ignored_logged {
+        if was && !state.entered() && state.ignored != core.ignored_logged {
             log(format!("ignored so far: {:?}", state.ignored));
-            self.ignored_logged = state.ignored;
+            core.ignored_logged = state.ignored;
         }
-        let infos: Vec<DevInfo> = self.devices.iter().map(|d| d.info.clone()).collect();
-        let mut touched = BTreeSet::new();
-        for op in &ops {
-            let Some(i) = pick(&infos, op) else {
-                if self.unroutable.insert(op_kind(op)) {
+        let touched = &mut self.touched;
+        touched.clear();
+        for op in ops.iter() {
+            let Some(i) = pick(&core.infos, op) else {
+                if core.unroutable.insert(op_kind(op)) {
                     log(format!("no resumed {} device, dropping input", op_kind(op)));
                 }
                 continue;
             };
-            let dev = &self.devices[i].dev;
+            let dev = &core.devices[i].dev;
             let sent = match *op {
                 Op::MoveTo { x, y } => {
                     self.moves += 1;
@@ -435,26 +560,32 @@ impl Injector {
                     )
                 }),
             };
-            if sent.is_some() {
-                touched.insert(i);
+            if sent.is_some() && !touched.contains(&i) {
+                touched.push(i);
             }
         }
         if touched.is_empty() {
             return;
         }
-        let (serial, t) = (self.conv.connection().serial(), now_us());
-        for i in touched {
-            self.devices[i].dev.device().frame(serial, t);
+        let (serial, t) = (self.conn.serial(), now_us());
+        for &i in touched.iter() {
+            core.devices[i].dev.device().frame(serial, t);
         }
         let _ = self.ctx.flush();
     }
 
+    /// How long until the rate line is due, while there is one to log.
+    fn stats_due(&self) -> Option<Duration> {
+        (self.moves > 0 && proto::status::verbose())
+            .then(|| STATS_EVERY.saturating_sub(self.stats_at.elapsed()))
+    }
+
     fn log_stats(&mut self) {
         let elapsed = self.stats_at.elapsed();
-        if elapsed < STATS_EVERY {
+        if self.moves == 0 || elapsed < STATS_EVERY {
             return;
         }
-        if self.moves > 0 && proto::status::verbose() {
+        if proto::status::verbose() {
             log(format!(
                 "current rate {} Hz (coalesced {})",
                 (self.moves as f64 / elapsed.as_secs_f64()).round(),

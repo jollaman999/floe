@@ -1,17 +1,27 @@
 //! X11: the `CLIPBOARD` selection, through x11rb.
 //!
 //! Read and written: UTF-8 text (`UTF8_STRING`, `text/plain;charset=utf-8`),
-//! HTML (`text/html`) and PNG (`image/png`). Copied files are not shared.
+//! HTML (`text/html`), PNG (`image/png`) and copied files (GNOME Files'
+//! `x-special/gnome-copied-files` and `text/uri-list`, read as
+//! [`MIME_FILES`]; offered under both and as their paths in text).
 //! XFixes reports each new owner of the selection; a change whose owner is
 //! this side's own window is this side's own and is not reported. Large
 //! contents are read in pieces (`INCR`); contents this side offers are
 //! written in one property, up to what the X server takes in one request.
+//!
+//! The selection thread sleeps in `poll` on its X connection and on a
+//! [`Wake`] that [`Clipboard::set`] and dropping the clipboard use, so it
+//! does not wake up while nothing happens.
 
+use std::os::fd::AsFd;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+use proto::wake::{self, Wake};
 
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::Event;
@@ -24,12 +34,12 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 use crate::convert::{normalize_html, normalize_text};
+use crate::files::{self, MIME_FILES};
+use crate::portal::{FILES_MAX, GNOME_FILES};
 use crate::{ClipError, Clipboard, Formats, Gate, MIME_HTML, MIME_PNG, MIME_TEXT, OnChange};
 
 /// How long a read waits for the owner of the selection to answer.
 const READ_WAIT: Duration = Duration::from_secs(2);
-/// How often the selection thread looks for requests from this side.
-const TICK: Duration = Duration::from_millis(20);
 
 fn os(e: impl std::fmt::Display) -> ClipError {
     ClipError::Os(e.to_string())
@@ -42,6 +52,8 @@ struct Atoms {
     text_utf8: Atom,
     html: Atom,
     png: Atom,
+    gnome_files: Atom,
+    uri_list: Atom,
     incr: Atom,
     prop: Atom,
 }
@@ -63,6 +75,8 @@ impl Atoms {
             text_utf8: atom(b"text/plain;charset=utf-8")?,
             html: atom(b"text/html")?,
             png: atom(b"image/png")?,
+            gnome_files: atom(GNOME_FILES.as_bytes())?,
+            uri_list: atom(MIME_FILES.as_bytes())?,
             incr: atom(b"INCR")?,
             prop: atom(b"FLOE_SELECTION")?,
         })
@@ -97,6 +111,8 @@ pub struct X11Clipboard {
     gate: Arc<Gate>,
     sets: Sender<Formats>,
     stop: Arc<AtomicBool>,
+    /// Wakes the selection thread for what `sets` and `stop` carry.
+    wake: Arc<Wake>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -117,6 +133,7 @@ impl X11Clipboard {
         let reader = open()?;
         let gate = Arc::new(Gate::new());
         let stop = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(Wake::new().map_err(os)?);
         let (sets, rx) = mpsc::channel();
         let mut owner = Owner {
             conn,
@@ -126,15 +143,16 @@ impl X11Clipboard {
             gate: gate.clone(),
             offered: Vec::new(),
         };
-        let stop2 = stop.clone();
+        let (stop2, wake2) = (stop.clone(), wake.clone());
         let thread = thread::Builder::new()
             .name("x11-clipboard".into())
-            .spawn(move || owner.run(&rx, &stop2))
+            .spawn(move || owner.run(&rx, &stop2, &wake2))
             .map_err(os)?;
         Ok(X11Clipboard {
             gate,
             sets,
             stop,
+            wake,
             thread: Some(thread),
         })
     }
@@ -143,6 +161,7 @@ impl X11Clipboard {
 impl Drop for X11Clipboard {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.wake.wake();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -155,10 +174,37 @@ impl Clipboard for X11Clipboard {
     }
 
     fn set(&mut self, formats: Formats) -> Result<(), ClipError> {
-        let items = crate::usable(formats)?;
-        self.gate.peer_set(&items);
-        self.sets.send(items).map_err(|_| ClipError::Closed)
+        let items = match files::files_of(&formats) {
+            Some(paths) => {
+                self.gate
+                    .peer_set(&[(MIME_FILES.to_owned(), files::uri_list(&paths))]);
+                offer_files(&paths)
+            }
+            None => {
+                let items = crate::usable(formats)?;
+                self.gate.peer_set(&items);
+                items
+            }
+        };
+        self.sets.send(items).map_err(|_| ClipError::Closed)?;
+        self.wake.wake();
+        Ok(())
     }
+}
+
+/// What to offer for copied files: GNOME's own type, which file managers
+/// paste, `text/uri-list` and, for anything that takes only text, the paths
+/// one per line.
+fn offer_files(paths: &[PathBuf]) -> Formats {
+    let text: Vec<String> = paths
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    vec![
+        (GNOME_FILES.to_owned(), files::gnome_copied_files(paths)),
+        (MIME_FILES.to_owned(), files::uri_list(paths)),
+        (MIME_TEXT.to_owned(), text.join("\n").into_bytes()),
+    ]
 }
 
 /// The selection thread: takes the selection for what the peer sent, answers
@@ -174,8 +220,16 @@ struct Owner {
 }
 
 impl Owner {
-    fn run(&mut self, sets: &Receiver<Formats>, stop: &AtomicBool) {
-        while !stop.load(Ordering::Acquire) {
+    fn run(&mut self, sets: &Receiver<Formats>, stop: &AtomicBool, wake: &Wake) {
+        loop {
+            loop {
+                match sets.try_recv() {
+                    Ok(items) => self.take(items),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => return,
+                }
+            }
+            // After the requests: taking the selection may queue events.
             loop {
                 match self.conn.poll_for_event() {
                     Ok(Some(ev)) => self.event(ev),
@@ -186,10 +240,14 @@ impl Owner {
                     }
                 }
             }
-            match sets.recv_timeout(TICK) {
-                Ok(items) => self.take(items),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            // Nothing queued on the connection now, so the next event comes
+            // through its socket.
+            if let Err(e) = wake.wait(self.conn.stream().as_fd(), None) {
+                eprintln!("clip: waiting for the X connection: {e}");
+                return;
             }
         }
     }
@@ -235,6 +293,10 @@ impl Owner {
             MIME_HTML
         } else if target == a.png {
             MIME_PNG
+        } else if target == a.gnome_files {
+            GNOME_FILES
+        } else if target == a.uri_list {
+            MIME_FILES
         } else {
             return None;
         };
@@ -281,6 +343,8 @@ impl Owner {
                     MIME_TEXT => atoms.extend([a.utf8, a.text_utf8]),
                     MIME_HTML => atoms.push(a.html),
                     MIME_PNG => atoms.push(a.png),
+                    GNOME_FILES => atoms.push(a.gnome_files),
+                    MIME_FILES => atoms.push(a.uri_list),
                     _ => {}
                 }
             }
@@ -321,6 +385,9 @@ fn read((conn, window, atoms): &(RustConnection, Window, Atoms)) -> Result<Forma
         })
         .unwrap_or_default();
     let mut out = Formats::new();
+    if let Some(files) = read_files(conn, *window, atoms, &targets)? {
+        out.push((MIME_FILES.into(), files));
+    }
     let text = [atoms.utf8, atoms.text_utf8]
         .into_iter()
         .find(|t| targets.contains(t));
@@ -342,6 +409,42 @@ fn read((conn, window, atoms): &(RustConnection, Window, Atoms)) -> Result<Forma
     Ok(out)
 }
 
+/// The copied files offered in `targets`, as a [`MIME_FILES`] list of local
+/// paths; `None` when none are offered or they are not all local files.
+fn read_files(
+    conn: &RustConnection,
+    window: Window,
+    atoms: &Atoms,
+    targets: &[Atom],
+) -> Result<Option<Vec<u8>>, ClipError> {
+    let Some(target) = [atoms.gnome_files, atoms.uri_list]
+        .into_iter()
+        .find(|t| targets.contains(t))
+    else {
+        return Ok(None);
+    };
+    let Some(data) = fetch(conn, window, atoms, target)? else {
+        return Ok(None);
+    };
+    if data.len() > FILES_MAX {
+        eprintln!(
+            "clip: a file list of {} bytes is too long; not sent",
+            data.len()
+        );
+        return Ok(None);
+    }
+    Ok(parse_files(target == atoms.gnome_files, &data).map(|p| files::uri_list(&p)))
+}
+
+/// The paths of a file list read as GNOME's type (`gnome`) or as `text/uri-list`.
+fn parse_files(gnome: bool, data: &[u8]) -> Option<Vec<PathBuf>> {
+    if gnome {
+        files::parse_gnome_copied_files(data)
+    } else {
+        files::parse_uri_list(data)
+    }
+}
+
 /// Waits for the next event on the reader connection that `pick` takes.
 fn wait<T>(
     conn: &RustConnection,
@@ -354,10 +457,11 @@ fn wait<T>(
                 return Ok(t);
             }
         }
-        if Instant::now() >= deadline {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
             return Err(os("the clipboard owner did not answer"));
         }
-        thread::sleep(Duration::from_millis(2));
+        wake::readable(conn.stream().as_fd(), Some(left)).map_err(os)?;
     }
 }
 
@@ -431,5 +535,60 @@ fn fetch(
                 max,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copied_files_are_offered_as_gnome_files_uris_and_paths() {
+        let paths = vec![PathBuf::from("/tmp/a b.txt"), PathBuf::from("/home/u/dir")];
+        let offered = offer_files(&paths);
+        let get = |m: &str| {
+            offered
+                .iter()
+                .find(|(t, _)| t == m)
+                .map(|(_, d)| String::from_utf8(d.clone()).unwrap())
+                .unwrap()
+        };
+        assert_eq!(
+            get(GNOME_FILES),
+            "copy\nfile:///tmp/a%20b.txt\nfile:///home/u/dir"
+        );
+        assert_eq!(
+            get(MIME_FILES),
+            "file:///tmp/a%20b.txt\r\nfile:///home/u/dir\r\n"
+        );
+        assert_eq!(get(MIME_TEXT), "/tmp/a b.txt\n/home/u/dir");
+        // What is offered reads back as the same files.
+        assert_eq!(
+            parse_files(true, get(GNOME_FILES).as_bytes()),
+            Some(paths.clone())
+        );
+        assert_eq!(parse_files(false, get(MIME_FILES).as_bytes()), Some(paths));
+    }
+
+    #[test]
+    fn file_lists_from_other_programs_are_parsed() {
+        let p = |s: &str| PathBuf::from(s);
+        // Nautilus and Thunar: a verb, then URIs; a cut is taken as a copy.
+        assert_eq!(
+            parse_files(true, b"cut\nfile:///home/u/x%C3%A9.png\nfile:///etc/hosts"),
+            Some(vec![p("/home/u/x\u{e9}.png"), p("/etc/hosts")])
+        );
+        assert_eq!(parse_files(true, b"move\nfile:///etc/hosts"), None);
+        // text/uri-list, comments and a missing last line end included.
+        assert_eq!(
+            parse_files(false, b"# from a file manager\r\nfile:///a\r\nfile:///b"),
+            Some(vec![p("/a"), p("/b")])
+        );
+        // Anything that is not a local file keeps the list from being shared.
+        assert_eq!(
+            parse_files(false, b"file:///a\nhttps://example.com/b"),
+            None
+        );
+        assert_eq!(parse_files(false, b""), None);
     }
 }

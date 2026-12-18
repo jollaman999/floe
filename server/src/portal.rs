@@ -21,10 +21,12 @@ use std::io::{self, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use proto::wake::Wake;
 use zbus::blocking::{Connection, MessageIterator};
 use zbus::message::Type;
 use zbus::zvariant::{self, OwnedObjectPath, OwnedValue, Value};
@@ -311,7 +313,9 @@ fn raw_of(msg: &Message) -> Option<Raw> {
     })
 }
 
-fn subscribe(conn: &Connection) -> Result<Receiver<Raw>, String> {
+/// The portal's signals, read on a thread of their own; `wake` is woken after
+/// each one and when the bus connection ends.
+fn subscribe(conn: &Connection, wake: Arc<Wake>) -> Result<Receiver<Raw>, String> {
     let rule = MatchRule::builder()
         .msg_type(Type::Signal)
         .path_namespace(PORTAL_PATH)
@@ -323,13 +327,17 @@ fn subscribe(conn: &Connection) -> Result<Receiver<Raw>, String> {
         .name("portal-signals".into())
         .spawn(move || {
             for m in iter {
-                let Ok(m) = m else { return };
-                if let Some(s) = raw_of(&m)
-                    && tx.send(s).is_err()
-                {
-                    return;
+                let Ok(m) = m else { break };
+                if let Some(s) = raw_of(&m) {
+                    if tx.send(s).is_err() {
+                        return;
+                    }
+                    wake.wake();
                 }
             }
+            // The receiver sees the end once `tx` is gone.
+            drop(tx);
+            wake.wake();
         })
         .map_err(|e| e.to_string())?;
     Ok(rx)
@@ -375,6 +383,8 @@ pub struct Portal {
     path: String,
     version: u32,
     signals: Receiver<Raw>,
+    /// Woken after each signal; see [`Portal::waker`].
+    wake: Arc<Wake>,
     /// Session signals that came while waiting for a `Response`.
     early: VecDeque<Signal>,
     clipboard: bool,
@@ -386,7 +396,8 @@ impl Portal {
     /// `log` gets one line per step that may need the user.
     pub fn open(token_file: Option<&Path>, log: impl Fn(&str)) -> Result<Portal, String> {
         let conn = Connection::session().map_err(|e| format!("session bus: {e}"))?;
-        let signals = subscribe(&conn)?;
+        let wake = Arc::new(Wake::new().map_err(|e| format!("eventfd: {e}"))?);
+        let signals = subscribe(&conn, wake.clone())?;
         // Before anything that shows a dialog.
         let version = check_version(
             conn.call_method(
@@ -407,6 +418,7 @@ impl Portal {
             path: String::new(),
             version,
             signals,
+            wake,
             early: VecDeque::new(),
             clipboard: false,
             tokens: 0,
@@ -700,6 +712,14 @@ impl Portal {
             options.insert("cursor_position", Value::from(c));
         }
         self.simple("Release", options)
+    }
+
+    /// Woken after each signal from the portal and when the bus connection
+    /// ends, for a thread that waits on other things too. Others may wake it
+    /// as well; [`next_signal`](Portal::next_signal) with no wait tells what
+    /// came.
+    pub fn waker(&self) -> Arc<Wake> {
+        self.wake.clone()
     }
 
     /// The next session signal, waiting at most `wait`. `Err` once the bus

@@ -28,8 +28,8 @@
   GNOME 缺少 Floe 需要的门户，请登录 X11 会话（“Ubuntu on Xorg”）。
 - wlroots 桌面（Sway、Hyprland 等）上的 Linux：直接使用桌面自身的 Wayland 协议，
   无需额外设置。已在 Sway 上试过，并在 Hyprland 上试过客户端。
-- Linux X11 会话（Xfce、Cinnamon、MATE 等）：剪贴板可以传递文本、HTML 和图片，
-  复制的文件暂不支持。只在虚拟 X 显示上试过。
+- Linux X11 会话（Xfce、Cinnamon、MATE 等）：剪贴板可以传递文本、HTML、图片和
+  复制的文件。只在虚拟 X 显示上试过。
 - macOS：已在 CI 中构建并通过单元测试，还没有在真实的 Mac 上试过。
 
 一个服务端可以同时接入多个客户端。Floe 使用自己的协议，不能与 Synergy、Deskflow、

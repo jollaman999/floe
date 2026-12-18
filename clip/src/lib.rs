@@ -19,7 +19,7 @@
 //!
 //! Backends: [`portal::PortalClipboard`] on Linux (the Clipboard portal on a
 //! RemoteDesktop or InputCapture session), [`x11::X11Clipboard`] in an X11
-//! session (text, HTML and PNG only), [`wlr::WlrClipboard`] on wlroots desktops
+//! session, [`wlr::WlrClipboard`] on wlroots desktops
 //! (Sway, Hyprland: the data-control protocol), [`windows::WinClipboard`] on Windows,
 //! [`mac::MacClipboard`] on macOS (text, HTML and PNG only).
 
