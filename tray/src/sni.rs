@@ -87,19 +87,19 @@ impl ksni::Tray for Item {
                 .into(),
                 Entry::Separator => MenuItem::Separator,
                 Entry::Settings => StandardItem {
-                    label: "Settings".into(),
+                    label: super::label(0),
                     activate: Box::new(|_: &mut Self| super::open_settings()),
                     ..Default::default()
                 }
                 .into(),
                 Entry::Info => StandardItem {
-                    label: "About Floe".into(),
+                    label: super::label(1),
                     activate: Box::new(|_: &mut Self| super::open_info()),
                     ..Default::default()
                 }
                 .into(),
                 Entry::Quit => StandardItem {
-                    label: "Quit".into(),
+                    label: super::label(2),
                     activate: Box::new(|this: &mut Self| this.status.request_quit()),
                     ..Default::default()
                 }

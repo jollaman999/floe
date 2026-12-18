@@ -198,6 +198,7 @@ fn with_tray<E: std::fmt::Display>(
     if let Err(e) = worker {
         return fail(&e.to_string());
     }
+    tray::set_labels(settings_ui::tray_labels());
     let tray = tray::spawn(role, status.clone())
         .map_err(|e| eprintln!("floe: no tray icon: {e}"))
         .ok();

@@ -209,6 +209,21 @@ fn open(_view: View, _status: Arc<Status>) -> Result<Backend, String> {
 }
 
 /// Shows the tray icon for `role`, or says why it cannot.
+static LABELS: std::sync::OnceLock<[String; 3]> = std::sync::OnceLock::new();
+
+/// The menu's Settings, About and Quit in the user's language; English
+/// unless set before [`spawn`].
+pub fn set_labels(labels: [String; 3]) {
+    let _ = LABELS.set(labels);
+}
+
+pub(crate) fn label(i: usize) -> String {
+    LABELS
+        .get()
+        .map(|l| l[i].clone())
+        .unwrap_or_else(|| ["Settings", "About Floe", "Quit"][i].to_string())
+}
+
 pub fn spawn(role: Role, status: Arc<Status>) -> Result<Tray, String> {
     let mut view = View::new(role, &status.snapshot());
     let backend = open(view.clone(), status.clone())?;

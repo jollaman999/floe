@@ -116,9 +116,11 @@ fn build_menu(view: &View) -> Result<Menu, String> {
         match entry {
             Entry::Line(line) => m.append(&MenuItem::new(escape_label(&line), false, None)),
             Entry::Separator => m.append(&PredefinedMenuItem::separator()),
-            Entry::Settings => m.append(&MenuItem::with_id(SETTINGS_ID, "Settings", true, None)),
-            Entry::Info => m.append(&MenuItem::with_id(INFO_ID, "About Floe", true, None)),
-            Entry::Quit => m.append(&MenuItem::with_id(QUIT_ID, "Quit", true, None)),
+            Entry::Settings => {
+                m.append(&MenuItem::with_id(SETTINGS_ID, super::label(0), true, None))
+            }
+            Entry::Info => m.append(&MenuItem::with_id(INFO_ID, super::label(1), true, None)),
+            Entry::Quit => m.append(&MenuItem::with_id(QUIT_ID, super::label(2), true, None)),
         }
         .map_err(|e| e.to_string())?;
     }
