@@ -7,9 +7,6 @@
     <marker id="headthin" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="7" markerHeight="7" orient="auto">
       <path d="M0 0 L10 5 L0 10 z" fill="#ffffff"/>
     </marker>
-    <filter id="lift" x="-10%" y="-40%" width="120%" height="180%">
-      <feDropShadow dx="0" dy="1" stdDeviation="1.2" flood-color="#0d1a5c" flood-opacity="0.55"/>
-    </filter>
   </defs>
 
   <rect width="960" height="440" rx="28" fill="url(#bg)"/>
@@ -59,17 +56,17 @@
     <rect x="446" y="92" width="68" height="26" rx="13" fill="#ffffff"/>
     <text x="480" y="110" text-anchor="middle" font-size="14" font-weight="700" fill="#2a45c9">UDP</text>
     <line x1="348" y1="134" x2="604" y2="134" stroke="#ffffff" stroke-width="3" stroke-linecap="round" marker-end="url(#headthin)"/>
-    <text x="480" y="162" text-anchor="middle" font-size="15" font-weight="600" filter="url(#lift)">光标位置，只用最新值</text>
+    <text x="480" y="162" text-anchor="middle" font-size="15" font-weight="600" stroke="#1b2a80" stroke-width="3" stroke-linejoin="round" paint-order="stroke">光标位置，只用最新值</text>
 
     <rect x="446" y="194" width="68" height="26" rx="13" fill="#ffffff"/>
     <text x="480" y="212" text-anchor="middle" font-size="14" font-weight="700" fill="#2a45c9">TCP</text>
     <line x1="348" y1="236" x2="604" y2="236" stroke="#ffffff" stroke-width="3" stroke-linecap="round" marker-end="url(#headthin)"/>
-    <text x="480" y="262" text-anchor="middle" font-size="15" font-weight="600" filter="url(#lift)">按键、按钮、滚轮、剪贴板</text>
+    <text x="480" y="262" text-anchor="middle" font-size="15" font-weight="600" stroke="#1b2a80" stroke-width="3" stroke-linejoin="round" paint-order="stroke">按键、按钮、滚轮、剪贴板</text>
 
     <rect x="446" y="294" width="68" height="26" rx="13" fill="#ffffff"/>
     <text x="480" y="312" text-anchor="middle" font-size="14" font-weight="700" fill="#2a45c9">TCP</text>
     <line x1="348" y1="336" x2="604" y2="336" stroke="#ffffff" stroke-width="3" stroke-linecap="round" marker-end="url(#headthin)"/>
-    <text x="480" y="362" text-anchor="middle" font-size="15" font-weight="600" filter="url(#lift)">复制的文件</text>
+    <text x="480" y="362" text-anchor="middle" font-size="15" font-weight="600" stroke="#1b2a80" stroke-width="3" stroke-linejoin="round" paint-order="stroke">复制的文件</text>
   </g>
-  <text x="480" y="60" text-anchor="middle" font-size="15" font-weight="600" fill="#ffffff" filter="url(#lift)">端口 24900，TCP 和 UDP</text>
+  <text x="480" y="60" text-anchor="middle" font-size="15" font-weight="600" fill="#ffffff" stroke="#1b2a80" stroke-width="3" stroke-linejoin="round" paint-order="stroke">端口 24900，TCP 和 UDP</text>
 </svg>
