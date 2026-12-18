@@ -22,6 +22,8 @@ mod settings_ui;
 mod update;
 
 const USAGE: &str = "usage:
+  floe
+      with no arguments, open the settings window (as floe settings)
   floe pair [--save]
       print a new pairing secret; give the same one to the server and the client.
       --save also writes it to the settings file
@@ -36,11 +38,13 @@ const USAGE: &str = "usage:
       open the settings window: pairing secret, address, and where the
       client screens are next to this one
   floe install [server|client]
-      copy floe to a fixed place, start it at login, add it to the app menu
-      (and on a Windows server allow it through the firewall)
+      copy floe to a fixed place, start it at login and right away, add it to
+      the app menu (and on a Windows server allow it through the firewall)
   floe uninstall [--purge]
       undo install; --purge also removes the settings and received files
   floe --version
+  floe --help (or -h)
+      print this
   --verbose (or FLOE_LOG=debug) also logs the motion rate every second
 
 options left out are read from the settings file floe.conf in
@@ -63,22 +67,60 @@ fn main() -> ExitCode {
         args.retain(|a| a != "--verbose");
         proto::status::set_verbose(true);
     }
-    match args.first().map(String::as_str) {
-        Some("--version") => {
+    let rest = args.get(1..).unwrap_or_default();
+    match command(args.first().map(String::as_str)) {
+        Command::Version => {
             println!("floe {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        Some("settings") => settings_ui::run(&args[1..]),
-        Some("info") => settings_ui::run_info(),
-        Some("install") => install::install(&args[1..]),
-        Some("uninstall") => install::uninstall(&args[1..]),
-        Some("pair") => pair(&args[1..]),
-        Some("server") => run_server(&args[1..]),
-        Some("client") => run_client(&args[1..]),
-        _ => {
+        Command::Help => {
+            println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        Command::Settings => settings_ui::run(rest),
+        Command::Info => settings_ui::run_info(),
+        Command::Install => install::install(rest),
+        Command::Uninstall => install::uninstall(rest),
+        Command::Pair => pair(rest),
+        Command::Server => run_server(rest),
+        Command::Client => run_client(rest),
+        Command::Unknown => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
         }
+    }
+}
+
+/// What the first argument asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Command {
+    Version,
+    Help,
+    Settings,
+    Info,
+    Install,
+    Uninstall,
+    Pair,
+    Server,
+    Client,
+    Unknown,
+}
+
+/// The command `first` names. None (started with no arguments, as by a
+/// double-click on the downloaded file) opens the settings window, where
+/// Floe is set up and installed.
+fn command(first: Option<&str>) -> Command {
+    match first {
+        None | Some("settings") => Command::Settings,
+        Some("--version") => Command::Version,
+        Some("--help" | "-h") => Command::Help,
+        Some("info") => Command::Info,
+        Some("install") => Command::Install,
+        Some("uninstall") => Command::Uninstall,
+        Some("pair") => Command::Pair,
+        Some("server") => Command::Server,
+        Some("client") => Command::Client,
+        Some(_) => Command::Unknown,
     }
 }
 
@@ -212,11 +254,15 @@ fn with_tray(
     // applied (`reload`, which shares the status's quit request).
     let exit = Arc::new(AtomicBool::new(false));
     let next = Arc::new(std::sync::Mutex::new(command.to_string()));
+    // Asked to quit by `floe install` run again, which starts the program it
+    // put in place: the settings window it may run in stays open.
+    let handed_over = Arc::new(AtomicBool::new(false));
     watch_settings(
         status.clone(),
         restart.clone(),
         reload.clone(),
         next.clone(),
+        [exit.clone(), handed_over.clone()],
     );
     let (done_tx, done) = mpsc::channel();
     let worker = {
@@ -268,7 +314,9 @@ fn with_tray(
         let cmd = next.lock().unwrap_or_else(|e| e.into_inner()).clone();
         start_again(&cmd)
     } else {
-        settings_ui::close_windows();
+        if !handed_over.load(Ordering::Acquire) {
+            settings_ui::close_windows();
+        }
         match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => fail(&e),
@@ -369,17 +417,21 @@ const SETTINGS_CHECK_EVERY: Duration = Duration::from_secs(1);
 /// When the settings file changes, asks the running server or client to stop
 /// with `reload` set, so it runs again with them in this process; with
 /// `restart` instead when an update put a new program in place
-/// ([`update::RESTART_MARK`] beside the settings file).
+/// ([`update::RESTART_MARK`] beside the settings file); with `exit` and
+/// `handed_over` when install was run again and starts the program itself
+/// ([`install::QUIT_MARK`]).
 fn watch_settings(
     status: Arc<Status>,
     restart: Arc<AtomicBool>,
     reload: Arc<AtomicBool>,
     command: Arc<std::sync::Mutex<String>>,
+    [exit, handed_over]: [Arc<AtomicBool>; 2],
 ) {
     let Some(path) = config::path() else {
         return;
     };
     let mark = path.with_file_name(update::RESTART_MARK);
+    let quit_mark = path.with_file_name(install::QUIT_MARK);
     let stamp = move || std::fs::metadata(&path).and_then(|m| m.modified()).ok();
     let mut last = stamp();
     let _ = thread::Builder::new()
@@ -392,6 +444,13 @@ fn watch_settings(
                     continue;
                 }
                 last = now;
+                if std::fs::remove_file(&quit_mark).is_ok() {
+                    eprintln!("floe: installed again, letting the new one start");
+                    handed_over.store(true, Ordering::Release);
+                    exit.store(true, Ordering::Release);
+                    status.request_quit();
+                    return;
+                }
                 if std::fs::remove_file(&mark).is_ok() {
                     eprintln!("floe: updated, starting the new program");
                     restart.store(true, Ordering::Release);
@@ -509,6 +568,20 @@ mod tests {
         // A quit request of its own (an update) ends it.
         status.request_quit();
         assert!(ending(&status, &reload, &exit));
+    }
+
+    #[test]
+    fn no_arguments_open_the_settings_window() {
+        assert_eq!(command(None), Command::Settings);
+        assert_eq!(command(Some("settings")), Command::Settings);
+        assert_eq!(command(Some("--help")), Command::Help);
+        assert_eq!(command(Some("-h")), Command::Help);
+        assert_eq!(command(Some("--version")), Command::Version);
+        assert_eq!(command(Some("install")), Command::Install);
+        assert_eq!(command(Some("client")), Command::Client);
+        assert_eq!(command(Some("bogus")), Command::Unknown);
+        assert_eq!(command(Some("")), Command::Unknown);
+        assert!(USAGE.contains("with no arguments, open the settings window"));
     }
 
     #[test]

@@ -120,35 +120,51 @@ shortest tail, and with a 125 Hz mouse Deskflow's median is about 0.6 ms later.
    | macOS on Apple silicon | `floe-macos-aarch64` |
    | macOS on Intel | `floe-macos-x86_64` |
 
-   `SHA256SUMS` in the release lists their checksums. On Linux and macOS, make
-   the file executable (`chmod +x`). The commands below call it `floe`:
-   rename the file (`floe.exe` on Windows) or use its name. Use the same Floe
+   `SHA256SUMS` in the release lists their checksums. Use the same Floe
    version on every computer: different versions may not connect.
 
-2. On each computer, install Floe as the server (the computer with the mouse)
-   or as a client. It starts at login from then on, with a tray icon:
+2. Run it:
 
-   ```sh
-   floe install server    # on the computer with the mouse
-   floe install client    # on each of the others
-   ```
+   - Windows: double-click the `.exe`.
+   - Linux: make it executable and run it:
 
-   On a Windows server, install asks once through UAC to let Floe through the
-   firewall: TCP and UDP on the server's port (24900 unless the settings say
-   otherwise), on private, domain and public networks alike. After changing
-   the port, install again.
+     ```sh
+     chmod +x floe-linux-x86_64
+     ./floe-linux-x86_64
+     ```
 
-3. Click the tray icon (on GNOME: double-click, or the middle button) to open
-   the settings window:
+     Double-clicking it in a file manager may not run programs.
+   - macOS: Install is not available on macOS yet. Make the file executable
+     (`chmod +x`) and run `./floe-macos-aarch64` (`floe-macos-x86_64` on
+     Intel) from a terminal for the settings window. Once it is set, start it
+     from a terminal with `./floe-macos-aarch64 server` or `client`; it does
+     not start at login.
 
-   - **Pairing**: press New on one computer, Copy, and paste the same secret on
-     the other.
+3. The settings window opens:
+
+   - Under **This computer**, choose **Server** on the computer with the mouse
+     and **Client** on each of the others.
+   - **Pairing**: press **New** on one computer, **Copy**, and paste the same
+     secret on the other.
    - On the server, **Screen layout**: drag each client's box next to the edge
      of the screen the cursor leaves through.
    - On a client, **Connection**: the server's address, and the name the server
      places its screen by (the host name when left empty).
 
    Changes are saved on their own and apply at once.
+
+4. Under **Install**, press **Install**. Floe is copied to its place and starts
+   right away with a tray icon, and at every login from then on (**Start at
+   login** turns that off and on). On a Windows server, install asks once
+   through UAC to let Floe through the firewall: TCP and UDP on the server's
+   port (24900 unless the settings say otherwise), on private, domain and
+   public networks alike. After changing the port, press **Install again**.
+
+   From a terminal the same is `floe install server` or `floe install client`
+   (with the downloaded file's name for `floe`).
+
+   Later, click the tray icon (on GNOME: double-click, or the middle button) to
+   open the settings window again.
 
 The desktop asks to allow input capture on a server and remote interaction on
 a client; allow it. On GNOME 46 the server is asked each time it starts and
@@ -160,11 +176,12 @@ updates.
 
 ## Settings
 
-`floe settings` opens a settings window: the pairing secret, the address, and
-the client screens laid out around the server's monitors by dragging them,
-Synergy style. Open it from the tray menu; what is saved applies at once to
-the running server or client. The server and the client both use TCP and UDP
-on the port: allow incoming on the server, and outgoing on the client.
+`floe settings`, or running `floe` without arguments, opens a settings window:
+the pairing secret, the address, and the client screens laid out around the
+server's monitors by dragging them, Synergy style. Open it from the tray menu;
+what is saved applies at once to the running server or client. The server and
+the client both use TCP and UDP on the port: allow incoming on the server, and
+outgoing on the client.
 
 ## How it works
 

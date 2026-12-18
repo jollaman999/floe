@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "linux", windows))]
 use std::process::Command;
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use crate::config;
 
@@ -21,7 +22,8 @@ pub fn install(args: &[String]) -> ExitCode {
             None => return fail("install: say server or client (the settings file does not)"),
         },
     };
-    match do_install(&role) {
+    let (installed, started) = install_and_start(&role);
+    let code = match installed {
         Ok(at) => {
             println!(
                 "floe: installed at {}; it starts at login as the {role}",
@@ -30,7 +32,146 @@ pub fn install(args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => fail(&format!("install: {e}")),
+    };
+    match started {
+        Some(Started::Now) => println!("floe: started the {role}"),
+        Some(Started::Running) => println!("floe: Floe already runs here; not started again"),
+        Some(Started::RunningAs(other)) => println!(
+            "floe: not started now: Floe already runs here as the {other}; \
+             quit it in its tray to start the {role}, or log in again"
+        ),
+        Some(Started::Failed(e)) => eprintln!("floe: not started now: {e}"),
+        None => {}
     }
+    code
+}
+
+/// What starting the installed program right after install did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Started {
+    /// It runs now as the role installed.
+    Now,
+    /// Floe already runs here as that role (or says not as what yet).
+    Running,
+    /// Floe already runs here as the other role, `server` or `client`.
+    RunningAs(String),
+    /// It could not be started, or ended at once.
+    Failed(String),
+}
+
+/// How long a running Floe is given to say its role in the status file.
+const ROLE_WAIT: Duration = Duration::from_secs(2);
+/// How long a started one is watched for ending at once.
+const START_WATCH: Duration = Duration::from_secs(1);
+
+/// Starts the installed program as `role` (`server` or `client`), on its
+/// own: no console, no terminal, not ended with the window or command that
+/// started it. Not when a server or client already runs here (it holds the
+/// one-instance lock): one that is started anyway would only open the
+/// settings window.
+fn start(role: &str) -> Started {
+    if let Some(s) = already(role, running()) {
+        return s;
+    }
+    start_program(role)
+}
+
+/// Whether a server or client runs here: `None` if not, else its role, if
+/// it says within [`ROLE_WAIT`].
+fn running() -> Option<Option<String>> {
+    // Taken and let go at once: the one started next takes it.
+    if crate::take_lock(Duration::ZERO).is_some() {
+        return None;
+    }
+    let until = Instant::now() + ROLE_WAIT;
+    loop {
+        if let Some((r, _, _)) = crate::live::read_parts() {
+            return Some(Some(r));
+        }
+        if Instant::now() >= until {
+            return Some(None);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// What to say instead of starting `role`, when `running` (see [`running`]).
+fn already(role: &str, running: Option<Option<String>>) -> Option<Started> {
+    match running? {
+        Some(r) if r != role => Some(Started::RunningAs(r)),
+        _ => Some(Started::Running),
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn start_program(role: &str) -> Started {
+    use std::process::Stdio;
+    let mut cmd = Command::new(paths::bin());
+    cmd.arg(role).stdin(Stdio::null()).stdout(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe extern "C" {
+            fn setsid() -> i32;
+        }
+        // Its output goes to the log file, as when started again after a
+        // settings change.
+        let log = crate::live::log_path();
+        if let Some(dir) = log.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        cmd.stderr(fs::File::create(&log).map_or_else(|_| Stdio::null(), Stdio::from));
+        // A session of its own: a terminal closing does not end it.
+        // SAFETY: setsid is async-signal-safe, as pre_exec requires.
+        unsafe {
+            cmd.pre_exec(|| {
+                if setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // DETACHED_PROCESS, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW: no
+        // console, so it writes its own log file.
+        cmd.stderr(Stdio::null())
+            .creation_flags(0x0000_0008 | 0x0000_0200 | 0x0800_0000);
+    }
+    // The settings window removes it to open through X11 on GNOME; the
+    // server and client need it to see the Wayland session.
+    #[cfg(target_os = "linux")]
+    if let Some(w) = crate::settings_ui::hidden_wayland_display() {
+        cmd.env("WAYLAND_DISPLAY", w);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return Started::Failed(format!("{}: {e}", paths::bin().display())),
+    };
+    // One that cannot start (no desktop session, say) ends within a moment.
+    let until = Instant::now() + START_WATCH;
+    while Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+        if let Ok(Some(s)) = child.try_wait() {
+            return Started::Failed(format!(
+                "it ended at once ({s}); see {}",
+                crate::live::log_path().display()
+            ));
+        }
+    }
+    // Waited for on a thread of its own, so it leaves no zombie behind when
+    // it ends before this process.
+    let _ = std::thread::Builder::new()
+        .name("started".into())
+        .spawn(move || child.wait());
+    Started::Now
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn start_program(_role: &str) -> Started {
+    Started::Failed("not available on this system yet".into())
 }
 
 /// `floe uninstall [--purge]`: takes away what `install` made; with
@@ -66,9 +207,75 @@ pub fn installed() -> bool {
     }
 }
 
-/// Installs for `role` (`server` or `client`); where the program went.
-pub fn run_install(role: &str) -> Result<PathBuf, String> {
-    do_install(role)
+/// Installs for `role` (`server` or `client`) and starts it: where the
+/// program went, and what starting it did (none when installing failed and
+/// nothing had to be started again).
+pub fn run_install(role: &str) -> (Result<PathBuf, String>, Option<Started>) {
+    install_and_start(role)
+}
+
+/// The first install starts the program unless Floe already runs here.
+/// Installed already (install run again, after a new download, a role or a
+/// port change), the running server or client is asked to quit first and
+/// the program put in place is started in its stead.
+fn install_and_start(role: &str) -> (Result<PathBuf, String>, Option<Started>) {
+    if !installed() {
+        return match do_install(role) {
+            Ok(at) => (Ok(at), Some(start(role))),
+            Err(e) => (Err(e), None),
+        };
+    }
+    let stopped = stop_running();
+    let installed = do_install(role);
+    let started = match stopped {
+        Err(e) => Some(Started::Failed(e)),
+        // Started again even when installing failed: it ran before.
+        Ok(true) => Some(start_program(role)),
+        Ok(false) if installed.is_ok() => Some(start_program(role)),
+        Ok(false) => None,
+    };
+    (installed, started)
+}
+
+/// Beside the settings file: the running server or client quits without
+/// starting again, as install run again starts the program it put in place.
+pub const QUIT_MARK: &str = "quit";
+/// How long the running one is given to quit: it looks at the settings file
+/// every second and may then take a few seconds to let go of the input.
+const STOP_WAIT: Duration = Duration::from_secs(10);
+
+/// Asks the running server or client to quit and waits for it: whether one
+/// ran, or why it is still running.
+fn stop_running() -> Result<bool, String> {
+    if crate::take_lock(Duration::ZERO).is_some() {
+        return Ok(false);
+    }
+    let path = config::path().ok_or("no settings folder: set HOME (APPDATA on Windows)")?;
+    let mark = path.with_file_name(QUIT_MARK);
+    let asked = (|| {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        fs::write(&mark, b"")?;
+        // Touching the settings file makes it look, as after an update.
+        fs::File::options()
+            .create(true)
+            .append(true)
+            .open(&path)?
+            .set_modified(std::time::SystemTime::now())
+    })();
+    if let Err(e) = asked {
+        let _ = fs::remove_file(&mark);
+        return Err(format!("cannot ask the running Floe to quit: {e}"));
+    }
+    if crate::take_lock(STOP_WAIT).is_some() {
+        return Ok(true);
+    }
+    // Left behind, it would end the next one at its first settings change.
+    let _ = fs::remove_file(&mark);
+    Err("the running Floe did not quit (an older version?): \
+         quit it in its tray, then start Floe again"
+        .into())
 }
 
 /// Uninstalls; the first thing that could not be removed, if any.
@@ -479,6 +686,26 @@ fn do_uninstall(_purge: bool) -> Vec<(&'static str, std::io::Result<()>)> {
         "uninstall",
         Err(std::io::Error::other("not available on this system yet")),
     )]
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+
+    #[test]
+    fn started_only_when_nothing_runs() {
+        assert_eq!(already("client", None), None);
+        assert_eq!(
+            already("client", Some(Some("client".into()))),
+            Some(Started::Running)
+        );
+        assert_eq!(
+            already("client", Some(Some("server".into()))),
+            Some(Started::RunningAs("server".into()))
+        );
+        // Running, its role not said yet.
+        assert_eq!(already("server", Some(None)), Some(Started::Running));
+    }
 }
 
 #[cfg(test)]

@@ -112,6 +112,11 @@ enum T {
     Uninstall,
     InstallDone,
     UninstallDone,
+    InstallAgain,
+    StartedNow,
+    AlreadyRunning,
+    RunningAs,
+    NotStarted,
     LanguageSummary,
     SystemLanguage,
 }
@@ -245,6 +250,17 @@ impl T {
             Uninstall => ("Uninstall", "삭제"),
             InstallDone => ("Installed", "설치함"),
             UninstallDone => ("Uninstalled", "삭제함"),
+            InstallAgain => ("Install again", "다시 설치"),
+            StartedNow => ("Started", "실행함"),
+            AlreadyRunning => (
+                "Already running; not started again",
+                "이미 실행 중이라 다시 시작하지 않음",
+            ),
+            RunningAs => (
+                "Not started: Floe already runs here as {role}; quit it in the tray first",
+                "시작하지 않음: 이 컴퓨터에서 Floe 가 이미 {role}(으)로 실행 중입니다. 먼저 트레이에서 종료하세요",
+            ),
+            NotStarted => ("Not started: {e}", "시작하지 못함: {e}"),
             SystemLanguage => ("As the system", "시스템 설정 따르기"),
         };
         match lang {
@@ -575,6 +591,46 @@ impl T {
                 "Deinstalliert",
                 "Désinstallé",
                 "Desinstalado",
+            ],
+            InstallAgain => [
+                "再インストール",
+                "重新安装",
+                "重新安裝",
+                "Erneut installieren",
+                "Réinstaller",
+                "Reinstalar",
+            ],
+            StartedNow => [
+                "起動しました",
+                "已启动",
+                "已啟動",
+                "Gestartet",
+                "Démarré",
+                "Iniciado",
+            ],
+            AlreadyRunning => [
+                "すでに実行中のため、もう一度は起動しません",
+                "已在运行，未再次启动",
+                "已在執行，未再次啟動",
+                "Läuft bereits; nicht erneut gestartet",
+                "Déjà en cours ; pas relancé",
+                "Ya se está ejecutando; no se inició de nuevo",
+            ],
+            RunningAs => [
+                "起動しません: Floe はすでに{role}として実行中です。先にトレイから終了してください",
+                "未启动：Floe 已作为{role}在运行，请先在托盘中退出",
+                "未啟動：Floe 已作為{role}在執行，請先在系統匣中結束",
+                "Nicht gestartet: Floe läuft hier bereits als {role}; zuerst im Tray beenden",
+                "Non démarré : Floe tourne déjà ici en tant que {role} ; quittez-le d'abord depuis la zone de notification",
+                "No iniciado: Floe ya se ejecuta aquí como {role}; ciérralo primero desde la bandeja",
+            ],
+            NotStarted => [
+                "起動できませんでした: {e}",
+                "未能启动：{e}",
+                "未能啟動：{e}",
+                "Nicht gestartet: {e}",
+                "Non démarré : {e}",
+                "No iniciado: {e}",
             ],
             InfoTitle => [
                 "Floe について",
@@ -2285,11 +2341,19 @@ impl SettingsApp {
                     self.install_note = Some(e);
                 }
                 let installed = crate::install::installed();
-                if !installed && ui.button(t(T::Install)).clicked() {
-                    self.install_note = Some(match crate::install::run_install(role) {
-                        Ok(at) => format!("{}: {}", t(T::InstallDone), at.display()),
-                        Err(e) => e,
-                    });
+                let label = if installed {
+                    T::InstallAgain
+                } else {
+                    T::Install
+                };
+                if ui.button(t(label)).clicked() {
+                    // The port and role on the form are what install uses.
+                    if self.can_save() {
+                        self.changed_at = None;
+                        self.save();
+                    }
+                    let (r, started) = crate::install::run_install(role);
+                    self.install_note = Some(install_note(lang, r, started));
                     self.autostart = crate::install::autostart_enabled();
                 }
                 if installed && ui.button(t(T::Uninstall)).clicked() {
@@ -2910,6 +2974,47 @@ fn single_window() -> Option<std::net::TcpListener> {
     }
 }
 
+/// What Install did, for the note under it: where the program went (or why
+/// not), and whether it runs now.
+fn install_note(
+    lang: Lang,
+    installed: Result<PathBuf, String>,
+    started: Option<crate::install::Started>,
+) -> String {
+    use crate::install::Started;
+    let mut note = match installed {
+        Ok(at) => format!("{}: {}", T::InstallDone.text(lang), at.display()),
+        Err(e) => e,
+    };
+    let then = match started {
+        None => return note,
+        Some(Started::Now) => T::StartedNow.text(lang).to_string(),
+        Some(Started::Running) => T::AlreadyRunning.text(lang).to_string(),
+        Some(Started::RunningAs(r)) => {
+            let role = if r == "server" {
+                T::RoleServer
+            } else {
+                T::RoleClient
+            };
+            T::RunningAs.text(lang).replace("{role}", role.text(lang))
+        }
+        Some(Started::Failed(e)) => T::NotStarted.text(lang).replace("{e}", &e),
+    };
+    note.push('\n');
+    note.push_str(&then);
+    note
+}
+
+/// `WAYLAND_DISPLAY` as this process got it, when the settings window took
+/// it away to open through X11: what it starts needs the Wayland session.
+static HIDDEN_WAYLAND: std::sync::OnceLock<std::ffi::OsString> = std::sync::OnceLock::new();
+
+/// See [`HIDDEN_WAYLAND`].
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn hidden_wayland_display() -> Option<&'static std::ffi::OsString> {
+    HIDDEN_WAYLAND.get()
+}
+
 pub fn run(args: &[String]) -> ExitCode {
     let Some(single) = single_window() else {
         eprintln!("floe settings: the settings window is open already");
@@ -2944,6 +3049,9 @@ pub fn run(args: &[String]) -> ExitCode {
     let via_x11 =
         cfg!(target_os = "linux") && wayland.is_some() && prefer_x11(desktop.as_deref(), x11);
     if via_x11 {
+        if let Some(w) = &wayland {
+            let _ = HIDDEN_WAYLAND.set(w.clone());
+        }
         // SAFETY: no other thread exists yet in this process.
         unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
     }
@@ -3443,5 +3551,37 @@ mod tests {
         let icon = window_icon().expect("icon");
         assert_eq!((icon.width, icon.height), (256, 256));
         assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+    }
+
+    #[test]
+    fn install_notes_say_whether_it_runs() {
+        use crate::install::Started;
+        let at = || Ok(PathBuf::from("/h/.local/bin/floe"));
+        assert_eq!(
+            install_note(Lang::En, at(), Some(Started::Now)),
+            "Installed: /h/.local/bin/floe\nStarted"
+        );
+        assert_eq!(
+            install_note(Lang::En, at(), Some(Started::RunningAs("server".into()))),
+            "Installed: /h/.local/bin/floe\nNot started: Floe already runs here as Server; \
+             quit it in the tray first"
+        );
+        let ko = install_note(Lang::Ko, at(), Some(Started::RunningAs("client".into())));
+        assert!(ko.contains("클라이언트(으)로"), "{ko}");
+        assert_eq!(
+            install_note(Lang::De, Err("x".into()), Some(Started::Failed("y".into()))),
+            "x\nNicht gestartet: y"
+        );
+        assert_eq!(install_note(Lang::En, Err("x".into()), None), "x");
+        // Every language fills the placeholders.
+        for lang in Lang::ALL {
+            for started in [
+                Started::RunningAs("server".into()),
+                Started::Failed("e".into()),
+            ] {
+                let n = install_note(lang, at(), Some(started));
+                assert!(!n.contains('{'), "{lang:?}: {n}");
+            }
+        }
     }
 }
