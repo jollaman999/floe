@@ -35,6 +35,12 @@ impl ksni::Tray for Item {
         super::open_settings();
     }
 
+    /// The middle button too: GNOME's tray shows the menu on a single click
+    /// and activates on a double one, but sends this without a menu.
+    fn secondary_activate(&mut self, _x: i32, _y: i32) {
+        super::open_settings();
+    }
+
     fn category(&self) -> ksni::Category {
         ksni::Category::ApplicationStatus
     }
