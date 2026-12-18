@@ -210,6 +210,7 @@ impl Connection {
             screen_w: b.w,
             screen_h: b.h,
             name: cfg.name.clone(),
+            scale_pct: screen.scale_pct(),
         })?;
         let session_id = match conn.recv()? {
             Msg::Welcome {
@@ -820,7 +821,8 @@ mod tests {
                 version: PROTOCOL_VERSION,
                 screen_w: 1280,
                 screen_h: 800,
-                name: "test-desk".into()
+                name: "test-desk".into(),
+                scale_pct: 100
             }
         );
         assert_eq!(pong, Msg::Pong { t_us: 99 });

@@ -20,6 +20,9 @@ pub enum Msg {
         screen_w: u32,
         screen_h: u32,
         name: String,
+        /// The client's display scale in percent (100 = no scaling), to move
+        /// the cursor there as far as on the server, measured in what is shown.
+        scale_pct: u16,
     },
     /// Server -> client, reply to `Hello`.
     Welcome {
@@ -125,12 +128,14 @@ impl Msg {
                 screen_w,
                 screen_h,
                 name,
+                scale_pct,
             } => {
                 let mut e = Enc::new(TAG_HELLO);
                 e.u16(*version);
                 e.u32(*screen_w);
                 e.u32(*screen_h);
                 e.str(name)?;
+                e.u16(*scale_pct);
                 e
             }
             Msg::Welcome {
@@ -251,6 +256,7 @@ impl Msg {
                 screen_w: d.u32()?,
                 screen_h: d.u32()?,
                 name: d.string()?,
+                scale_pct: d.u16()?,
             },
             TAG_WELCOME => Msg::Welcome {
                 version: d.u16()?,
@@ -337,6 +343,7 @@ mod tests {
                 screen_w: 2560,
                 screen_h: 1440,
                 name: "desk-\u{d55c}".into(),
+                scale_pct: 150,
             },
             Msg::Welcome {
                 version: 1,

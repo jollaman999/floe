@@ -67,6 +67,8 @@ impl fmt::Display for Rect {
 pub struct Screen {
     regions: Vec<Rect>,
     bounds: Rect,
+    /// Display scale in percent, sent to the server.
+    scale_pct: u16,
 }
 
 impl Screen {
@@ -90,12 +92,27 @@ impl Screen {
             w: u32::try_from(x1 - x0).ok()?,
             h: u32::try_from(y1 - y0).ok()?,
         };
-        Some(Screen { regions, bounds })
+        Some(Screen {
+            regions,
+            bounds,
+            scale_pct: 100,
+        })
     }
 
     /// Bounding box of all regions; its size is what `Hello` reports.
     pub fn bounds(&self) -> Rect {
         self.bounds
+    }
+
+    /// The same screen with display scale `pct` percent.
+    pub fn with_scale_pct(mut self, pct: u16) -> Screen {
+        self.scale_pct = pct;
+        self
+    }
+
+    /// Display scale in percent (100 = no scaling).
+    pub fn scale_pct(&self) -> u16 {
+        self.scale_pct
     }
 
     /// Maps server coordinates (origin at the top left of the bounding box)
@@ -126,6 +143,9 @@ impl fmt::Display for Screen {
                 write!(f, " {r}")?;
             }
             f.write_str(")")?;
+        }
+        if self.scale_pct != 100 {
+            write!(f, " scale {}%", self.scale_pct)?;
         }
         Ok(())
     }

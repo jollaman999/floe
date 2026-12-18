@@ -286,6 +286,8 @@ pub struct Present {
     /// Session id.
     pub id: u64,
     pub size: Size,
+    /// Its display scale in percent.
+    pub scale_pct: u16,
 }
 
 /// Which placements have a connected client, shared between the session
@@ -435,7 +437,11 @@ mod tests {
     const SMALL: Size = Size { w: 1280, h: 720 };
 
     fn present(id: u64, size: Size) -> Option<Present> {
-        Some(Present { id, size })
+        Some(Present {
+            id,
+            size,
+            scale_pct: 100,
+        })
     }
 
     #[test]

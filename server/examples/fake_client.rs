@@ -80,6 +80,7 @@ fn run(
         screen_w: w,
         screen_h: h,
         name: "fake-client".into(),
+        scale_pct: 100,
     })?;
     let welcome = conn.recv()?;
     log(start, &format!("got {welcome:?}"));

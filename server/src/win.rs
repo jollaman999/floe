@@ -19,7 +19,8 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
+    SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::{
     GetRawInputBuffer, GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, MOUSE_VIRTUAL_DESKTOP,
@@ -184,6 +185,8 @@ impl Ctx {
                     );
                     self.anchor.hold(at);
                     self.last_pt = Some(at);
+                    let pct = monitor_scale_pct(at);
+                    self.engine.set_source_scale_pct(pct);
                     warp = Some(at);
                     VEIL_AT.with(|v| v.set(monitor_at(server).unwrap_or_else(virtual_screen)));
                     unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_VEIL, 1, 0) };
@@ -351,6 +354,16 @@ impl Ctx {
             "current rate {motions} Hz (raw {raw}/s, hook moves {moves}/s, send errors {errors}){at}"
         );
     }
+}
+
+/// Display scale in percent of the monitor (x, y) is on (100 at 96 DPI).
+fn monitor_scale_pct((x, y): (i32, i32)) -> u16 {
+    let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+    let (mut dx, mut dy) = (96u32, 96u32);
+    if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) } != 0 {
+        return 100;
+    }
+    (dx * 100 / 96) as u16
 }
 
 fn rect(r: RECT) -> Rect {

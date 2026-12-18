@@ -123,6 +123,8 @@ struct DevInfo {
     keyboard: bool,
     resumed: bool,
     regions: Vec<Rect>,
+    /// Largest physical scale of its regions, in percent.
+    scale_pct: u16,
 }
 
 /// Which device an operation goes to: a resumed one with the capability;
@@ -190,6 +192,12 @@ impl Device {
                     h: r.height,
                 })
                 .collect(),
+            scale_pct: dev
+                .regions()
+                .iter()
+                .map(|r| (r.scale * 100.0).round() as u16)
+                .max()
+                .unwrap_or(100),
         };
         Device { dev, info }
     }
@@ -349,7 +357,15 @@ impl Injector {
             .filter(|d| d.info.abs)
             .flat_map(|d| d.info.regions.iter().copied())
             .collect();
-        let Some(screen) = Screen::new(regions) else {
+        let scale_pct = self
+            .devices
+            .iter()
+            .filter(|d| d.info.abs)
+            .map(|d| d.info.scale_pct)
+            .max()
+            .filter(|&p| p > 0)
+            .unwrap_or(100);
+        let Some(screen) = Screen::new(regions).map(|s| s.with_scale_pct(scale_pct)) else {
             if self.state.is_some() {
                 log("no absolute pointer region left");
             }

@@ -87,6 +87,10 @@ pub struct Engine {
     /// while still held: their releases are swallowed.
     orphan_keys: Vec<u32>,
     orphan_buttons: u32,
+    /// Display scale in percent where the moves come from (the server monitor
+    /// the cursor left), and the part of a pixel not moved yet after scaling.
+    source_scale_pct: u16,
+    remainder: (f64, f64),
 }
 
 fn bit(button: u8) -> u32 {
@@ -106,7 +110,38 @@ impl Engine {
             local_buttons: 0,
             orphan_keys: Vec::new(),
             orphan_buttons: 0,
+            source_scale_pct: 100,
+            remainder: (0.0, 0.0),
         }
+    }
+
+    /// Display scale in percent of the screen the moves for
+    /// [`Engine::on_raw_motion`] are measured on. Moves are scaled by the
+    /// client's scale over this one, so the cursor crosses as much of what is
+    /// shown on the client as it would on the server.
+    pub fn set_source_scale_pct(&mut self, pct: u16) {
+        self.source_scale_pct = pct.clamp(50, 400);
+        self.remainder = (0.0, 0.0);
+    }
+
+    /// (dx, dy) in the current client's pixels.
+    fn scaled(&mut self, slot: usize, dx: i32, dy: i32) -> (i32, i32) {
+        let client = self
+            .seen
+            .1
+            .get(slot)
+            .copied()
+            .flatten()
+            .map_or(100, |p| p.scale_pct);
+        if client == self.source_scale_pct {
+            return (dx, dy);
+        }
+        let f = f64::from(client) / f64::from(self.source_scale_pct);
+        let x = f64::from(dx) * f + self.remainder.0;
+        let y = f64::from(dy) * f + self.remainder.1;
+        let (ix, iy) = (x.trunc(), y.trunc());
+        self.remainder = (x - ix, y - iy);
+        (ix as i32, iy as i32)
     }
 
     /// The clients next to the server, for probing the server borders.
@@ -193,6 +228,10 @@ impl Engine {
         let Mode::Remote(mut r) = self.mode else {
             return;
         };
+        let (dx, dy) = self.scaled(r.slot, dx, dy);
+        if dx == 0 && dy == 0 {
+            return;
+        }
         let (side, at) = match edge::step(r.size, r.v, dx, dy) {
             Step::Same => return,
             Step::Move(x, y) => {
@@ -437,6 +476,7 @@ mod tests {
             Some(Present {
                 id: 1,
                 size: client,
+                scale_pct: 100,
             }),
         );
         Engine::new(s)
@@ -539,6 +579,27 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[test]
+    fn moves_are_scaled_by_the_client_scale_over_the_source_scale() {
+        let (mut e, mut out) = entered();
+        e.set_source_scale_pct(150);
+        let start = match e.mode {
+            Mode::Remote(r) => r.v,
+            Mode::Local => panic!("not remote"),
+        };
+        out.clear();
+        // 3 server pixels at 150% are 2 client pixels at 100%; 1 more is
+        // kept as a remainder and moves the cursor once 2 have come in.
+        e.on_raw_motion(3, 0, &mut out);
+        e.on_raw_motion(1, 0, &mut out);
+        e.on_raw_motion(1, 0, &mut out);
+        let at = match e.mode {
+            Mode::Remote(r) => r.v,
+            Mode::Local => panic!("not remote"),
+        };
+        assert_eq!(at, (start.0 + 3, start.1));
     }
 
     #[test]
@@ -754,12 +815,20 @@ mod tests {
                 ..named("b", Some("a"), Side::Right)
             },
         ]);
-        s.live.set(0, Some(Present { id: 10, size: FHD }));
+        s.live.set(
+            0,
+            Some(Present {
+                id: 10,
+                size: FHD,
+                scale_pct: 100,
+            }),
+        );
         s.live.set(
             1,
             Some(Present {
                 id: 20,
                 size: Size { w: 1280, h: 720 },
+                scale_pct: 100,
             }),
         );
         (Engine::new(s.clone()), s)
@@ -898,6 +967,7 @@ mod tests {
             Some(Present {
                 id: 21,
                 size: Size { w: 1280, h: 720 },
+                scale_pct: 100,
             }),
         );
         e.on_raw_motion(3, 0, &mut out);
@@ -947,8 +1017,22 @@ mod tests {
                 ..named("down", None, Side::Right)
             },
         ]);
-        s.live.set(0, Some(Present { id: 1, size: small }));
-        s.live.set(1, Some(Present { id: 2, size: small }));
+        s.live.set(
+            0,
+            Some(Present {
+                id: 1,
+                size: small,
+                scale_pct: 100,
+            }),
+        );
+        s.live.set(
+            1,
+            Some(Present {
+                id: 2,
+                size: small,
+                scale_pct: 100,
+            }),
+        );
         let mut e = Engine::new(s.clone());
         let hits = |y| {
             [0, 1].map(|slot| Entry {

@@ -327,6 +327,7 @@ pub(crate) struct Joined {
     id: u64,
     name: String,
     size: edge::Size,
+    scale_pct: u16,
     tx: mpsc::Sender<Event>,
     motion: MotionTarget,
     /// The connection, to end the session from the hub.
@@ -480,15 +481,17 @@ fn session_id() -> u64 {
     t ^ (u64::from(std::process::id()) << 32)
 }
 
-/// Reads `Hello`, answers `Welcome` and returns the client screen size and name.
-fn greet(conn: &mut Conn) -> Result<(edge::Size, String), ServerError> {
-    let (version, w, h, name) = match conn.recv()? {
+/// Reads `Hello`, answers `Welcome` and returns the client screen size, name
+/// and display scale in percent.
+fn greet(conn: &mut Conn) -> Result<(edge::Size, String, u16), ServerError> {
+    let (version, w, h, name, scale_pct) = match conn.recv()? {
         Msg::Hello {
             version,
             screen_w,
             screen_h,
             name,
-        } => (version, screen_w, screen_h, name),
+            scale_pct,
+        } => (version, screen_w, screen_h, name, scale_pct),
         other => {
             return Err(ServerError::Protocol(format!(
                 "expected Hello, got {other:?}"
@@ -508,12 +511,17 @@ fn greet(conn: &mut Conn) -> Result<(edge::Size, String), ServerError> {
         version: PROTOCOL_VERSION,
         session_id: session_id(),
     })?;
-    log!("client {name:?} screen {w}x{h}");
+    let scale_pct = if (50..=400).contains(&scale_pct) {
+        scale_pct
+    } else {
+        100
+    };
+    log!("client {name:?} screen {w}x{h}, scale {scale_pct}%");
     let size = edge::Size {
         w: w as i32,
         h: h as i32,
     };
-    Ok((size, name))
+    Ok((size, name, scale_pct))
 }
 
 /// What [`punch_loop`] needs to learn one client's motion address.
@@ -583,7 +591,7 @@ pub(crate) fn session(stream: TcpStream, net: &Net) -> Result<(), ServerError> {
     let control = stream.try_clone()?;
     control.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     let mut conn = Conn::server(stream, &net.secret)?;
-    let (client_size, name) = greet(&mut conn)?;
+    let (client_size, name, scale_pct) = greet(&mut conn)?;
     control.set_read_timeout(None)?;
 
     let client_ip = conn.peer_addr()?.ip();
@@ -613,6 +621,7 @@ pub(crate) fn session(stream: TcpStream, net: &Net) -> Result<(), ServerError> {
         id,
         name: name.clone(),
         size: client_size,
+        scale_pct,
         tx: tx.clone(),
         motion,
         socket: control.try_clone()?,
@@ -871,6 +880,7 @@ where
                     Some(layout::Present {
                         id: j.id,
                         size: j.size,
+                        scale_pct: j.scale_pct,
                     }),
                 );
             }
@@ -1199,6 +1209,7 @@ mod tests {
                 screen_w: w,
                 screen_h: h,
                 name: name.into(),
+                scale_pct: 100,
             })
             .unwrap();
         assert!(matches!(client.recv().unwrap(), Msg::Welcome { .. }));
@@ -1352,6 +1363,7 @@ mod tests {
                     screen_w: 10,
                     screen_h: 10,
                     name: String::new(),
+                    scale_pct: 100,
                 },
                 "version",
             ),
@@ -1361,6 +1373,7 @@ mod tests {
                     screen_w: 0,
                     screen_h: 10,
                     name: String::new(),
+                    scale_pct: 100,
                 },
                 "screen size",
             ),
