@@ -269,6 +269,9 @@ impl Engine {
                 client: v,
                 server: pin,
             });
+            if let Some(d) = &self.drag {
+                d.set_away(true);
+            }
             match dragged {
                 Some(m) => self.carry_drag(m, out),
                 None if self.local_buttons == 0 && self.drag.is_some() => {
@@ -599,6 +602,9 @@ impl Engine {
         self.orphan_keys.clear();
         self.orphan_buttons = 0;
         self.mode = Mode::Local;
+        if let Some(d) = &self.drag {
+            d.set_away(false);
+        }
         let layout = self.plan.placements()[r.root].layout();
         out.push(Out::Left {
             reason,
@@ -983,6 +989,28 @@ pub(crate) mod tests {
         // Nothing held is let go again when the cursor comes back.
         e.on_raw_motion(-1, 0, &mut out);
         assert!(matches!(out[..], [Out::Left { .. }]), "{out:?}");
+    }
+
+    #[test]
+    fn the_drag_source_hears_each_crossing_and_the_return() {
+        let d = drag_state(true);
+        let f = d.on_files();
+        let mut e = single(RIGHT, CLIENT).with_drag(d.clone());
+        let mut out = Vec::new();
+        // A plain cursor (or a drag whose button the capture did not see).
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        assert!(f.away());
+        assert_eq!(f.crossings(), 1);
+        e.on_raw_motion(-1, 0, &mut out);
+        assert!(!e.is_remote());
+        assert!(!f.away());
+        // With a carried drag.
+        d.set_files(vec!["/src/a.txt".into()]);
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        assert!(f.away());
+        assert_eq!(f.crossings(), 2);
+        e.release(&mut out);
+        assert!(!f.away(), "the capture stopped");
     }
 
     #[test]

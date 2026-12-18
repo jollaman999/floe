@@ -11,8 +11,9 @@
 //! (the local system never sees the release) until the source ends it at
 //! [`DragSource::end_drag`].
 
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use proto::Msg;
@@ -20,7 +21,36 @@ use proto::Msg;
 use crate::Side;
 
 /// Called by a source with the files of a drag; see [`DragSource::start`].
-pub(crate) type OnFiles = Box<dyn Fn(Vec<PathBuf>) + Send + Sync>;
+/// Also tells the source where the cursor is ([`OnFiles::away`]), for
+/// drags it loses sight of on the way out.
+pub(crate) struct OnFiles {
+    report: Box<dyn Fn(Vec<PathBuf>) + Send + Sync>,
+    state: Arc<DragState>,
+}
+
+impl Deref for OnFiles {
+    type Target = dyn Fn(Vec<PathBuf>) + Send + Sync;
+
+    fn deref(&self) -> &Self::Target {
+        &*self.report
+    }
+}
+
+impl OnFiles {
+    /// Whether the cursor is on a client now.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn away(&self) -> bool {
+        self.state.away.load(Ordering::Acquire)
+    }
+
+    /// How many times the cursor went over to a client, with a drag or
+    /// without: a source sees a change even when the cursor is back by the
+    /// time it looks.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn crossings(&self) -> u64 {
+        self.state.crossings.load(Ordering::Acquire)
+    }
+}
 
 /// Starts sending `paths` to the client; returns the transfer id, `None`
 /// when they cannot be sent (no file channel).
@@ -47,8 +77,9 @@ pub(crate) trait DragSource: Send {
     /// file drag is over an edge, calls `on_files(paths)` with its local
     /// paths (absolute, non-empty). When that drag leaves the edge again, is
     /// dropped or called off locally, calls `on_files(vec![])`. `on_files`
-    /// may be called from any thread; the last call counts. An error leaves
-    /// file drag off.
+    /// may be called from any thread; the last call counts. It also tells
+    /// when the cursor goes over to a client and comes back. An error
+    /// leaves file drag off.
     fn start(&mut self, edges: Vec<Edge>, on_files: OnFiles) -> Result<(), String>;
 
     /// The cursor crossed to a client with the drag last reported. The
@@ -134,6 +165,10 @@ pub(crate) type Ender = Box<dyn Fn(u64) + Send + Sync>;
 pub(crate) struct DragState {
     /// `inner.paths` is `Some`: lets the engine look without the lock.
     over: AtomicBool,
+    /// The cursor is on a client.
+    away: AtomicBool,
+    /// How many times the cursor went over to a client.
+    crossings: AtomicU64,
     inner: Mutex<Inner>,
     starter: Mutex<Option<Starter>>,
     ender: Mutex<Option<Ender>>,
@@ -175,7 +210,17 @@ impl DragState {
     /// The callback for [`DragSource::start`].
     pub fn on_files(self: &Arc<Self>) -> OnFiles {
         let me = self.clone();
-        Box::new(move |paths| me.set_files(paths))
+        OnFiles {
+            report: Box::new(move |paths| me.set_files(paths)),
+            state: self.clone(),
+        }
+    }
+
+    /// The engine moved the cursor onto a client (`true`) or back.
+    pub fn set_away(&self, away: bool) {
+        if !self.away.swap(away, Ordering::AcqRel) && away {
+            self.crossings.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     /// Whether a file drag is over an edge; no lock.
@@ -331,6 +376,25 @@ mod tests {
         d.end_local();
         d.end_local();
         assert_eq!(*lock(&ended), [5]);
+    }
+
+    #[test]
+    fn the_source_hears_where_the_cursor_is() {
+        let d = DragState::new();
+        let f = d.on_files();
+        assert!(!f.away());
+        assert_eq!(f.crossings(), 0);
+        d.set_away(true);
+        d.set_away(true);
+        assert!(f.away());
+        assert_eq!(f.crossings(), 1, "one crossing");
+        d.set_away(false);
+        assert!(!f.away());
+        d.set_away(true);
+        d.set_away(false);
+        assert_eq!(f.crossings(), 2, "seen after the cursor came back");
+        f(vec![PathBuf::from("/x")]);
+        assert!(d.file_drag(), "still reports the files");
     }
 
     #[test]

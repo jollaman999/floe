@@ -6,8 +6,10 @@
 //! client cannot place a window, so one transparent maximized toplevel holds
 //! the strips in its input region along its own borders: those are the work
 //! area's, so a strip lies next to the dock or the top bar rather than on the
-//! screen edge behind them (a drag reaches it on the way to the edge, see
-//! `LEAVE_GRACE`).
+//! screen edge behind them. A drag reaches it on the way to the edge and
+//! still has the dock to cross, so these strips are `PANEL_STRIP` thick (a
+//! drag moving several pixels at a time still lands on one) and a drag that
+//! leaves one toward the edge counts as over it for `PANEL_GRACE`.
 //!
 //! When a drag that offers `text/uri-list` enters a strip, the list is read
 //! (`receive`, before any drop and also while the input capture holds the
@@ -21,6 +23,17 @@
 //! whatever is under the cursor. They shrink back as soon as that drag ends
 //! or the plain pointer (no drag) shows up on them. KWin gives them no
 //! button-up for it, so on the layer shell `drag_escape` ends it with Escape.
+//!
+//! On GNOME the capture cannot see the held button, so a drag that is not
+//! over a strip any more when the cursor reaches the edge crosses as a plain
+//! cursor, and its files stay here. The compositor's drag lives on all the
+//! same, so when the cursor crosses with a file drag seen on the strips
+//! shortly before (`RECENT`) and not carried, the toplevel sweeps as after a
+//! carried drag. Its sweep lasts while the cursor is on a client, and a
+//! stale drag that leaves it (over the dock or the top bar) does not end it.
+//! Other windows stack above the toplevel, so it is mapped again for a
+//! sweep: that brings it up above them (GNOME also gives it the keyboard
+//! focus), and the stale drag lands on it wherever it is let go.
 
 use std::fs::File;
 use std::io::Read;
@@ -46,6 +59,7 @@ use crate::Side;
 use crate::drag::{DragSource, Edge, OnFiles};
 use crate::drag_escape::DragEscape;
 use crate::drag_x11::{STRIP, parse_uri_list};
+use crate::engine::LATE_DRAG;
 
 const URI_LIST: &str = "text/uri-list";
 /// Longest wait on the Wayland connection before commands are looked at.
@@ -54,6 +68,18 @@ const POLL: Duration = Duration::from_millis(20);
 /// to a screen edge behind the dock or a panel, it leaves the strip before
 /// it reaches the edge where the capture starts.
 const LEAVE_GRACE: Duration = Duration::from_millis(400);
+/// How thick the toplevel's strips are. They lie at the work area's
+/// borders, next to the dock: a drag coming at the edge a few pixels per
+/// event would step over a thinner one. Clicks there (on the desktop, where
+/// no window covers the strip) go to the strip.
+const PANEL_STRIP: i32 = 16;
+/// [`LEAVE_GRACE`] for a drag that leaves a toplevel strip toward the
+/// border: it still has the dock to cross, a pixel or two per event when
+/// slow (a 67 pixel dock at 1 pixel per 16 ms takes 1.1 s).
+const PANEL_GRACE: Duration = Duration::from_millis(1500);
+/// How recently a file drag must have been on a toplevel strip for a plain
+/// crossing to count as that drag's (see the module comment).
+const RECENT: Duration = Duration::from_secs(3);
 /// Longest time the surfaces take input everywhere after `end_drag` while
 /// no drag is over them.
 const SWEEP_MAX: Duration = Duration::from_secs(30);
@@ -138,6 +164,8 @@ struct Strip {
     /// toplevel.
     sides: Vec<Side>,
     layer: Option<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1>,
+    /// The toplevel's role, for the toplevel.
+    toplevel: Option<xdg_toplevel::XdgToplevel>,
     size: (i32, i32),
     configured: bool,
 }
@@ -148,6 +176,8 @@ struct Over {
     serial: u32,
     /// Its paths went to the hub.
     reported: bool,
+    /// It offers a file list.
+    files: bool,
 }
 
 struct St {
@@ -163,8 +193,21 @@ struct St {
     /// Mime types of the offers announced, by offer.
     offers: Vec<(wl_data_offer::WlDataOffer, Vec<String>)>,
     over: Option<Over>,
-    /// A drag left a strip at this time, still counted as over it.
-    left: Option<Instant>,
+    /// A drag left a strip at this time, still counted as over it for the
+    /// grace given.
+    left: Option<(Instant, Duration)>,
+    /// The strips are those of the toplevel (GNOME).
+    toplevel: bool,
+    /// Where the drag over the strips was last, and before that, in surface
+    /// coordinates.
+    pos: Option<(f64, f64)>,
+    prev: Option<(f64, f64)>,
+    /// When a file drag (not declined) was last over a strip.
+    seen: Option<Instant>,
+    /// [`OnFiles::crossings`] as last looked at.
+    crossings: u64,
+    /// The cursor crossed while a file drag was recent: when.
+    crossed: Option<Instant>,
     /// From `crossed` until that drag ends here: declined everywhere.
     declining: bool,
     /// Since `end_drag`: the surfaces take input everywhere.
@@ -201,6 +244,12 @@ impl St {
             offers: Vec::new(),
             over: None,
             left: None,
+            toplevel: false,
+            pos: None,
+            prev: None,
+            seen: None,
+            crossings: 0,
+            crossed: None,
             declining: false,
             sweeping: None,
             lists_tx,
@@ -244,28 +293,30 @@ impl St {
                     surface,
                     sides: vec![e.side],
                     layer: Some(layer),
+                    toplevel: None,
                     size: (0, 0),
                     configured: false,
                 });
             }
         } else if let Some(wm) = st.wm.clone() {
+            st.toplevel = true;
             let surface = compositor.create_surface(&qh, ());
             let xs = wm.get_xdg_surface(&surface, &qh, ());
             let tl = xs.get_toplevel(&qh, ());
-            tl.set_title("Floe".into());
-            tl.set_app_id("floe-drag".into());
-            tl.set_maximized();
+            dress(&tl);
             surface.commit();
             st.strips.push(Strip {
                 surface,
                 sides,
                 layer: None,
+                toplevel: Some(tl),
                 size: (0, 0),
                 configured: false,
             });
         } else {
             return Err("the compositor has neither the layer shell nor xdg-shell".into());
         }
+        st.crossings = st.on_files.crossings();
         queue.roundtrip(&mut st).map_err(|e| e.to_string())?;
         Ok((conn, queue, st))
     }
@@ -288,12 +339,17 @@ impl St {
         if self.sweeping.is_some() {
             region.add(0, 0, w, h);
         } else {
+            let t = if s.layer.is_some() {
+                STRIP
+            } else {
+                PANEL_STRIP
+            };
             for side in &s.sides {
                 let (x, y, rw, rh) = match side {
-                    Side::Left => (0, 0, STRIP, h),
-                    Side::Right => (w - STRIP, 0, STRIP, h),
-                    Side::Top => (0, 0, w, STRIP),
-                    Side::Bottom => (0, h - STRIP, w, STRIP),
+                    Side::Left => (0, 0, t.min(w), h),
+                    Side::Right => ((w - t).max(0), 0, t.min(w), h),
+                    Side::Top => (0, 0, w, t.min(h)),
+                    Side::Bottom => (0, (h - t).max(0), w, t.min(h)),
                 };
                 region.add(x, y, rw, rh);
             }
@@ -323,6 +379,15 @@ impl St {
                     set_layer_strip(layer, side);
                 }
                 self.strips[i].surface.commit();
+            } else if on && let Some(tl) = self.strips[i].toplevel.clone() {
+                // Mapped again, the toplevel comes up above the windows
+                // where the stale drag may be let go.
+                let s = &mut self.strips[i];
+                s.surface.attach(None, 0, 0);
+                s.surface.commit();
+                dress(&tl);
+                s.surface.commit();
+                s.configured = false;
             } else if self.strips[i].configured {
                 self.draw(i, qh);
             }
@@ -338,6 +403,69 @@ impl St {
             o.offer.destroy();
         }
         self.left = None;
+        self.pos = None;
+        self.prev = None;
+    }
+
+    /// Declines the drag over the strips from now on until it ends here.
+    /// `carried`: its files went to a client with it (the hub took them).
+    fn decline(&mut self, carried: bool) {
+        self.declining = true;
+        self.crossed = None;
+        if let Some(o) = &mut self.over {
+            if o.reported && !carried {
+                (self.on_files)(Vec::new());
+            }
+            o.reported = false;
+            o.offer.accept(o.serial, None);
+            o.offer.set_actions(DndAction::empty(), DndAction::empty());
+        }
+    }
+
+    /// How long the drag that just left the strips still counts as over
+    /// them.
+    fn grace(&self) -> Duration {
+        match (self.toplevel, self.strips.first(), self.pos) {
+            (true, Some(s), Some(last)) if went_out(&s.sides, s.size, last, self.prev) => {
+                PANEL_GRACE
+            }
+            _ => LEAVE_GRACE,
+        }
+    }
+
+    /// The toplevel's part of a crossing (see the module comment): a file
+    /// drag recent on the strips that did not go over with the cursor is
+    /// declined and the toplevel sweeps, for as long as the cursor is away
+    /// and [`SWEEP_MAX`] after.
+    fn watch_crossings(&mut self, qh: &QueueHandle<St>) {
+        let n = self.on_files.crossings();
+        if n != self.crossings {
+            self.crossings = n;
+            let recent = self.over.as_ref().is_some_and(|o| o.files)
+                || self.seen.is_some_and(|t| t.elapsed() < RECENT);
+            if recent && !self.declining {
+                self.crossed = Some(Instant::now());
+            }
+        }
+        // Files reported right after the crossing still go over within
+        // `LATE_DRAG`: then the hub says `Crossed` first.
+        if self.crossed.is_some_and(|t| t.elapsed() >= LATE_DRAG) {
+            log!("file drag: the cursor crossed without the drag; it ends here declined");
+            self.decline(false);
+            self.sweep(true, qh);
+        }
+        if self.on_files.away() && self.sweeping.is_some() {
+            self.sweeping = Some(Instant::now());
+        }
+    }
+
+    /// A drag over the strips moved to `(x, y)`.
+    fn moved(&mut self, x: f64, y: f64) {
+        self.prev = self.pos;
+        self.pos = Some((x, y));
+        if self.over.as_ref().is_some_and(|o| o.files) && !self.declining {
+            self.seen = Some(Instant::now());
+        }
     }
 
     fn mimes(&self, offer: &wl_data_offer::WlDataOffer) -> Vec<String> {
@@ -367,6 +495,37 @@ impl St {
                 }
             });
     }
+}
+
+/// Whether a drag last at `last` (before that at `prev`) on the toplevel of
+/// `size` with strips along `sides` left a strip toward its border: by its
+/// last move, else by being in the outer half of the strip.
+fn went_out(sides: &[Side], size: (i32, i32), last: (f64, f64), prev: Option<(f64, f64)>) -> bool {
+    let (w, h) = (f64::from(size.0), f64::from(size.1));
+    let t = f64::from(PANEL_STRIP);
+    sides.iter().any(|side| {
+        let depth = |(x, y): (f64, f64)| match side {
+            Side::Left => x,
+            Side::Right => w - x,
+            Side::Top => y,
+            Side::Bottom => h - y,
+        };
+        let d = depth(last);
+        if d >= t {
+            return false;
+        }
+        match prev.map(depth) {
+            Some(p) if p != d => d < p,
+            _ => d < t / 2.0,
+        }
+    })
+}
+
+/// What the toplevel asks for before it is mapped; unmapping forgets it.
+fn dress(tl: &xdg_toplevel::XdgToplevel) {
+    tl.set_title("Floe".into());
+    tl.set_app_id("floe-drag".into());
+    tl.set_maximized();
 }
 
 /// Anchors `layer` as a strip along `side`, over panels.
@@ -412,14 +571,7 @@ fn run(
     while !stop.load(Ordering::Relaxed) {
         loop {
             match cmds.try_recv() {
-                Ok(Cmd::Crossed) => {
-                    st.declining = true;
-                    if let Some(o) = &mut st.over {
-                        o.reported = false;
-                        o.offer.accept(o.serial, None);
-                        o.offer.set_actions(DndAction::empty(), DndAction::empty());
-                    }
-                }
+                Ok(Cmd::Crossed) => st.decline(true),
                 Ok(Cmd::EndDrag) => {
                     st.declining = true;
                     st.sweep(true, &qh);
@@ -439,8 +591,11 @@ fn run(
                 (st.on_files)(paths);
             }
         }
-        if st.left.is_some_and(|t| t.elapsed() >= LEAVE_GRACE) {
+        if st.left.is_some_and(|(t, grace)| t.elapsed() >= grace) {
             st.forget();
+        }
+        if st.toplevel {
+            st.watch_crossings(&qh);
         }
         // A stale drag on the surfaces keeps them up until it ends; with
         // none seen, they shrink back after a while.
@@ -673,8 +828,9 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for St {
                 st.offers.retain(|(o, _)| o.is_alive());
                 st.offers.push((id, Vec::new()));
             }
-            wl_data_device::Event::Motion { .. } => st.escape.drag_seen(st.sweeping),
-            wl_data_device::Event::Enter { serial, id, .. } => {
+            wl_data_device::Event::Enter {
+                serial, id, x, y, ..
+            } => {
                 st.escape.drag_seen(st.sweeping);
                 let Some(offer) = id else {
                     return;
@@ -685,6 +841,11 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for St {
                     st.forget();
                 }
                 st.left = None;
+                st.prev = None;
+                st.pos = Some((x, y));
+                if files && !st.declining {
+                    st.seen = Some(Instant::now());
+                }
                 if st.declining || !files {
                     offer.accept(serial, None);
                     offer.set_actions(DndAction::empty(), DndAction::empty());
@@ -702,25 +863,36 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for St {
                             offer,
                             serial,
                             reported: false,
+                            files,
                         });
                     }
                 }
             }
+            wl_data_device::Event::Motion { x, y, .. } => {
+                st.escape.drag_seen(st.sweeping);
+                st.moved(x, y);
+            }
             wl_data_device::Event::Leave => {
                 if st.declining {
                     st.forget();
-                    if st.sweeping.is_some() {
-                        // The stale drag ended here (or left the screen).
+                    // The stale drag ended here (or left the screen). The
+                    // toplevel does not cover the dock and the top bar: a
+                    // drag that leaves it may come back.
+                    if st.sweeping.is_some() && !st.toplevel {
                         st.declining = false;
                         st.sweep(false, qh);
                     }
                 } else if st.over.is_some() {
-                    st.left = Some(Instant::now());
+                    st.left = Some((Instant::now(), st.grace()));
+                    if st.over.as_ref().is_some_and(|o| o.files) {
+                        st.seen = Some(Instant::now());
+                    }
                 }
             }
             wl_data_device::Event::Drop => {
                 // Never a drop here: the offer goes unfinished, the source
                 // sees `cancelled`.
+                st.seen = None;
                 st.forget();
                 if st.sweeping.is_some() || st.declining {
                     st.declining = false;
@@ -734,4 +906,50 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for St {
     event_created_child!(St, wl_data_device::WlDataDevice, [
         wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
     ]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SIZE: (i32, i32) = (1213, 688);
+
+    #[test]
+    fn a_drag_leaving_toward_the_border_went_out() {
+        let left = [Side::Left];
+        // Slow, a pixel at a time, and in steps over the strip.
+        assert!(went_out(&left, SIZE, (0.0, 400.0), Some((1.0, 400.0))));
+        assert!(went_out(&left, SIZE, (3.0, 400.0), Some((9.0, 401.0))));
+        // Back into the work area.
+        assert!(!went_out(&left, SIZE, (15.0, 400.0), Some((14.0, 400.0))));
+        assert!(!went_out(&left, SIZE, (2.0, 400.0), Some((1.0, 400.0))));
+        // One position only: by where in the strip.
+        assert!(went_out(&left, SIZE, (5.0, 400.0), None));
+        assert!(!went_out(&left, SIZE, (12.0, 400.0), None));
+        // Along the strip: by where.
+        assert!(went_out(&left, SIZE, (1.0, 410.0), Some((1.0, 400.0))));
+        // Not in a strip of these sides.
+        assert!(!went_out(&left, SIZE, (600.0, 400.0), Some((700.0, 400.0))));
+        assert!(!went_out(
+            &[Side::Right],
+            SIZE,
+            (0.0, 400.0),
+            Some((1.0, 400.0))
+        ));
+    }
+
+    #[test]
+    fn each_border_has_its_way_out() {
+        let all = [Side::Left, Side::Right, Side::Top, Side::Bottom];
+        assert!(went_out(&all, SIZE, (1212.0, 300.0), Some((1205.0, 300.0))));
+        assert!(!went_out(
+            &all,
+            SIZE,
+            (1205.0, 300.0),
+            Some((1212.0, 300.0))
+        ));
+        assert!(went_out(&all, SIZE, (500.0, 0.5), Some((500.0, 6.0))));
+        assert!(went_out(&all, SIZE, (500.0, 687.0), Some((500.0, 680.0))));
+        assert!(!went_out(&all, SIZE, (500.0, 680.0), Some((500.0, 687.0))));
+    }
 }
