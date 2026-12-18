@@ -104,7 +104,22 @@ pub(crate) enum Entry {
     /// A line of text that cannot be clicked.
     Line(String),
     Separator,
+    /// Opens the settings window.
+    Settings,
     Quit,
+}
+
+/// Starts this program again as `floe settings`, the settings window.
+pub(crate) fn open_settings() {
+    let started = std::env::current_exe().and_then(|exe| {
+        std::process::Command::new(exe)
+            .arg("settings")
+            .stdin(std::process::Stdio::null())
+            .spawn()
+    });
+    if let Err(e) = started {
+        eprintln!("floe: opening the settings window: {e}");
+    }
 }
 
 pub(crate) fn menu(view: &View) -> Vec<Entry> {
@@ -112,7 +127,7 @@ pub(crate) fn menu(view: &View) -> Vec<Entry> {
     if let Some(p) = &view.peer_line {
         entries.push(Entry::Line(p.clone()));
     }
-    entries.extend([Entry::Separator, Entry::Quit]);
+    entries.extend([Entry::Separator, Entry::Settings, Entry::Quit]);
     entries
 }
 
@@ -226,6 +241,7 @@ mod tests {
             [
                 Entry::Line("Waiting for the client".into()),
                 Entry::Separator,
+                Entry::Settings,
                 Entry::Quit
             ]
         );
@@ -246,6 +262,7 @@ mod tests {
                 Entry::Line("Connected · 1240 Hz".into()),
                 Entry::Line("Client: desk (10.0.0.2)".into()),
                 Entry::Separator,
+                Entry::Settings,
                 Entry::Quit
             ]
         );

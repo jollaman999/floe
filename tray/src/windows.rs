@@ -35,6 +35,7 @@ const ICON_SIZE: u32 = 16;
 /// NOTIFYICONDATAW.szTip holds 128 UTF-16 units including the terminator.
 const TOOLTIP_MAX: usize = 127;
 const QUIT_ID: &str = "floe-quit";
+const SETTINGS_ID: &str = "floe-settings";
 
 /// The window procedure of the STATIC class, which the message window
 /// passes on to for everything but its own messages.
@@ -114,6 +115,7 @@ fn build_menu(view: &View) -> Result<Menu, String> {
         match entry {
             Entry::Line(line) => m.append(&MenuItem::new(escape_label(&line), false, None)),
             Entry::Separator => m.append(&PredefinedMenuItem::separator()),
+            Entry::Settings => m.append(&MenuItem::with_id(SETTINGS_ID, "Settings", true, None)),
             Entry::Quit => m.append(&MenuItem::with_id(QUIT_ID, "Quit", true, None)),
         }
         .map_err(|e| e.to_string())?;
@@ -225,6 +227,8 @@ fn run(
     MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
         if event.id == QUIT_ID {
             status.request_quit();
+        } else if event.id == SETTINGS_ID {
+            super::open_settings();
         }
     })));
     let _ = ready.send(Ok(window as usize));

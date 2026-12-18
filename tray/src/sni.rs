@@ -75,6 +75,12 @@ impl ksni::Tray for Item {
                 }
                 .into(),
                 Entry::Separator => MenuItem::Separator,
+                Entry::Settings => StandardItem {
+                    label: "Settings".into(),
+                    activate: Box::new(|_: &mut Self| super::open_settings()),
+                    ..Default::default()
+                }
+                .into(),
                 Entry::Quit => StandardItem {
                     label: "Quit".into(),
                     activate: Box::new(|this: &mut Self| this.status.request_quit()),
