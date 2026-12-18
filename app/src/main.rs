@@ -172,6 +172,16 @@ fn with_tray<E: std::fmt::Display>(
     command: &str,
     run: impl FnOnce(Arc<Status>) -> Result<(), E> + Send + 'static,
 ) -> ExitCode {
+    // Started again (the menu entry) while one runs: show its settings.
+    if std::env::var_os(RESTARTED).is_none() && live::read_parts().is_some() {
+        eprintln!("floe: already running; opening the settings window");
+        return match std::env::current_exe()
+            .and_then(|exe| std::process::Command::new(exe).arg("settings").spawn())
+        {
+            Ok(_) => ExitCode::SUCCESS,
+            Err(e) => fail(&format!("cannot open the settings window: {e}")),
+        };
+    }
     let status = Arc::new(Status::new());
     live::publish(role, status.clone());
     let restart = Arc::new(AtomicBool::new(false));
@@ -213,6 +223,10 @@ fn with_tray<E: std::fmt::Display>(
     }
 }
 
+/// Set for a server or client started again after its settings changed: the
+/// one before may still show as running for a moment.
+const RESTARTED: &str = "FLOE_RESTARTED";
+
 /// How often the settings file is looked at for a change.
 const SETTINGS_CHECK_EVERY: Duration = Duration::from_secs(1);
 
@@ -245,7 +259,7 @@ fn start_again(command: &str) -> ExitCode {
         Ok(exe) => exe,
         Err(e) => return fail(&format!("cannot start again: {e}")),
     });
-    cmd.arg(command);
+    cmd.arg(command).env(RESTARTED, "1");
     if proto::status::verbose() {
         cmd.arg("--verbose");
     }

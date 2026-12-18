@@ -358,9 +358,10 @@ fn do_install(role: &str) -> Result<PathBuf, String> {
     copy_self(&bin).map_err(|e| format!("copying the program: {e}"))?;
     set_autostart(role, true)?;
     let link = format!(
-        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}'); $s.TargetPath='{}'; $s.Arguments='settings'; $s.Save()",
+        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{0}'); $s.TargetPath='conhost.exe'; $s.Arguments='--headless \"{1}\" {2}'; $s.IconLocation='{1},0'; $s.Save()",
         paths::shortcut().display(),
-        bin.display()
+        bin.display(),
+        role
     );
     if !powershell(&link, false).unwrap_or(false) {
         eprintln!("floe: no Start menu entry (PowerShell failed)");
