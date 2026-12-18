@@ -18,7 +18,8 @@
 //! `cancelled`. After the drag crossed to a client the strip declines it.
 //! The compositor still holds that drag when the cursor comes back (the
 //! button-up went to the client), so [`DragSource::end_drag`] makes the
-//! surfaces take input everywhere for a while: the stale drag stays on Floe
+//! surfaces (on GNOME a second toplevel, see below) take input everywhere
+//! for a while: the stale drag stays on Floe
 //! and the next button-up ends it declined instead of dropping the files on
 //! whatever is under the cursor. They shrink back as soon as that drag ends
 //! or the plain pointer (no drag) shows up on them. KWin gives them no
@@ -31,9 +32,35 @@
 //! shortly before (`RECENT`) and not carried, the toplevel sweeps as after a
 //! carried drag. Its sweep lasts while the cursor is on a client, and a
 //! stale drag that leaves it (over the dock or the top bar) does not end it.
-//! Other windows stack above the toplevel, so it is mapped again for a
-//! sweep: that brings it up above them (GNOME also gives it the keyboard
-//! focus), and the stale drag lands on it wherever it is let go.
+//!
+//! GNOME puts a toplevel above the other windows when it is mapped and
+//! gives it the keyboard focus (once a drag going on ends), and a client
+//! cannot ask for less. So the toplevel with the strips is mapped once, and
+//! a sweep maps a second one, the cover, with input everywhere: it comes up
+//! above the windows where the stale drag may be let go. When the sweep
+//! ends the cover is destroyed, and GNOME gives the focus back to the
+//! window that had it (and raises it), as when any window closes. The
+//! strips stay below the windows clicked since they were mapped. Where they
+//! still lie above a window (right after they are mapped) or on the bare
+//! desktop, the plain pointer (no drag) coming onto a strip opens a hole in
+//! them around it (`HOLE`), so a click there goes to what is below, not to
+//! Floe.
+//!
+//! GNOME looks again at which surface is under the pointer when the
+//! pointer moves, a button is pressed or something on the screen moves,
+//! but not when an input region changes, and not at all while the pointer
+//! is on the toplevel: nothing lies above it. So a 1 x 1 subsurface of the
+//! toplevel that takes no input moves by a pixel with each change of the
+//! hole: the pointer goes through at once. A window below the toplevel
+//! gets the pointer looked at again with each event, so the hole stays as
+//! long as the pointer may be in it: a press there would go to the strips
+//! once it closed. A ring (`RING`) around the hole takes input too: the
+//! plain pointer on it or on the strips beside the hole left the hole,
+//! and a drag on it is on its way to the strips. Either closes the hole
+//! (the pointer on the strips opens it again there), and so does the
+//! cursor crossing to a client. The hole is only as wide as the strip
+//! (and `HOLE_EDGE`), so the ring lies right next to the strip, in front
+//! of a window that is a little away from it.
 
 use std::fs::File;
 use std::io::Read;
@@ -49,7 +76,8 @@ use rustix::event::{PollFd, PollFlags, Timespec};
 use wayland_client::protocol::wl_data_device_manager::DndAction;
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_output,
-    wl_pointer, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    wl_pointer, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor,
+    wl_subsurface, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, event_created_child};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
@@ -70,13 +98,21 @@ const POLL: Duration = Duration::from_millis(20);
 const LEAVE_GRACE: Duration = Duration::from_millis(400);
 /// How thick the toplevel's strips are. They lie at the work area's
 /// borders, next to the dock: a drag coming at the edge a few pixels per
-/// event would step over a thinner one. Clicks there (on the desktop, where
-/// no window covers the strip) go to the strip.
+/// event would step over a thinner one. A click there goes through them
+/// (see the module comment).
 const PANEL_STRIP: i32 = 16;
 /// [`LEAVE_GRACE`] for a drag that leaves a toplevel strip toward the
 /// border: it still has the dock to cross, a pixel or two per event when
 /// slow (a 67 pixel dock at 1 pixel per 16 ms takes 1.1 s).
 const PANEL_GRACE: Duration = Duration::from_millis(1500);
+/// How far along the strip the hole the plain pointer opens in the
+/// toplevel's strips reaches on each side of where it came onto them.
+const HOLE: i32 = 32;
+/// How far past the strip's own width the hole reaches.
+const HOLE_EDGE: i32 = 4;
+/// How wide the ring around the hole is: as thick as the strips, so a drag
+/// moving several pixels at a time lands on it.
+const RING: i32 = PANEL_STRIP;
 /// How recently a file drag must have been on a toplevel strip for a plain
 /// crossing to count as that drag's (see the module comment).
 const RECENT: Duration = Duration::from_secs(3);
@@ -170,6 +206,76 @@ struct Strip {
     configured: bool,
 }
 
+/// Which toplevel an `xdg_surface` or `xdg_toplevel` is for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Role {
+    /// The one with the strips.
+    Strips,
+    /// The cover of a sweep.
+    Cover,
+}
+
+/// The toplevel that takes input everywhere while the toplevel strips sweep.
+struct Cover {
+    surface: wl_surface::WlSurface,
+    xdg: xdg_surface::XdgSurface,
+    toplevel: xdg_toplevel::XdgToplevel,
+    size: (i32, i32),
+}
+
+impl Cover {
+    fn destroy(self) {
+        self.toplevel.destroy();
+        self.xdg.destroy();
+        self.surface.destroy();
+    }
+}
+
+/// The 1 x 1 subsurface of the toplevel that moves when the toplevel's
+/// input region changes (see the module comment).
+struct Nudge {
+    surface: wl_surface::WlSurface,
+    sub: wl_subsurface::WlSubsurface,
+    /// At x = 1 rather than 0.
+    moved: bool,
+}
+
+impl Nudge {
+    fn new(
+        parent: &wl_surface::WlSurface,
+        compositor: &wl_compositor::WlCompositor,
+        subcompositor: &wl_subcompositor::WlSubcompositor,
+        shm: &wl_shm::WlShm,
+        qh: &QueueHandle<St>,
+    ) -> Option<Nudge> {
+        let buffer = transparent_buffer(shm, 1, 1, qh)?;
+        let surface = compositor.create_surface(qh, ());
+        let sub = subcompositor.get_subsurface(&surface, parent, qh, ());
+        let region = compositor.create_region(qh, ());
+        surface.set_input_region(Some(&region));
+        region.destroy();
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage_buffer(0, 0, 1, 1);
+        surface.commit();
+        Some(Nudge {
+            surface,
+            sub,
+            moved: false,
+        })
+    }
+
+    /// Moves it, from the parent's next commit.
+    fn shift(&mut self) {
+        self.moved = !self.moved;
+        self.sub.set_position(i32::from(self.moved), 0);
+    }
+
+    fn destroy(self) {
+        self.sub.destroy();
+        self.surface.destroy();
+    }
+}
+
 /// A drag over a strip.
 struct Over {
     offer: wl_data_offer::WlDataOffer,
@@ -183,6 +289,7 @@ struct Over {
 struct St {
     on_files: OnFiles,
     compositor: Option<wl_compositor::WlCompositor>,
+    subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     shm: Option<wl_shm::WlShm>,
     seat: Option<wl_seat::WlSeat>,
     ddm: Option<wl_data_device_manager::WlDataDeviceManager>,
@@ -212,6 +319,12 @@ struct St {
     declining: bool,
     /// Since `end_drag`: the surfaces take input everywhere.
     sweeping: Option<Instant>,
+    /// The cover, while the toplevel strips sweep.
+    cover: Option<Cover>,
+    /// The centre of the hole in the toplevel strips, in surface
+    /// coordinates.
+    hole: Option<(i32, i32)>,
+    nudge: Option<Nudge>,
     /// File lists read, from the reader threads: offer id and paths.
     lists_tx: Sender<(u32, Vec<PathBuf>)>,
     lists: Receiver<(u32, Vec<PathBuf>)>,
@@ -234,6 +347,7 @@ impl St {
         let mut st = St {
             on_files,
             compositor: None,
+            subcompositor: None,
             shm: None,
             seat: None,
             ddm: None,
@@ -252,6 +366,9 @@ impl St {
             crossed: None,
             declining: false,
             sweeping: None,
+            cover: None,
+            hole: None,
+            nudge: None,
             lists_tx,
             lists,
             errors: 0,
@@ -301,9 +418,12 @@ impl St {
         } else if let Some(wm) = st.wm.clone() {
             st.toplevel = true;
             let surface = compositor.create_surface(&qh, ());
-            let xs = wm.get_xdg_surface(&surface, &qh, ());
-            let tl = xs.get_toplevel(&qh, ());
+            let xs = wm.get_xdg_surface(&surface, &qh, Role::Strips);
+            let tl = xs.get_toplevel(&qh, Role::Strips);
             dress(&tl);
+            if let (Some(sc), Some(shm)) = (&st.subcompositor, &st.shm) {
+                st.nudge = Nudge::new(&surface, &compositor, sc, shm, &qh);
+            }
             surface.commit();
             st.strips.push(Strip {
                 surface,
@@ -324,7 +444,7 @@ impl St {
     /// Draws strip `i` (fully transparent) at its configured size and sets
     /// where it takes input.
     fn draw(&mut self, i: usize, qh: &QueueHandle<St>) {
-        let (Some(shm), Some(compositor)) = (self.shm.clone(), self.compositor.clone()) else {
+        let Some(shm) = self.shm.clone() else {
             return;
         };
         let s = &self.strips[i];
@@ -335,31 +455,92 @@ impl St {
         };
         s.surface.attach(Some(&buffer), 0, 0);
         s.surface.damage_buffer(0, 0, w, h);
+        self.set_input(i, qh);
+    }
+
+    /// Sets where strip `i` takes input, and commits it. On the toplevel
+    /// GNOME looks again at once at what is under the pointer (see the
+    /// module comment).
+    fn set_input(&mut self, i: usize, qh: &QueueHandle<St>) {
+        let Some(compositor) = &self.compositor else {
+            return;
+        };
+        let s = &self.strips[i];
+        let (w, h) = (s.size.0.max(1), s.size.1.max(1));
         let region = compositor.create_region(qh, ());
-        if self.sweeping.is_some() {
+        if s.layer.is_some() && self.sweeping.is_some() {
             region.add(0, 0, w, h);
-        } else {
-            let t = if s.layer.is_some() {
-                STRIP
-            } else {
-                PANEL_STRIP
-            };
-            for side in &s.sides {
-                let (x, y, rw, rh) = match side {
-                    Side::Left => (0, 0, t.min(w), h),
-                    Side::Right => ((w - t).max(0), 0, t.min(w), h),
-                    Side::Top => (0, 0, w, t.min(h)),
-                    Side::Bottom => (0, (h - t).max(0), w, t.min(h)),
-                };
+        } else if s.layer.is_some() {
+            for &(x, y, rw, rh) in &strip_rects(&s.sides, (w, h), STRIP) {
                 region.add(x, y, rw, rh);
+            }
+        } else {
+            let (add, hole) = toplevel_input(&s.sides, (w, h), self.hole);
+            for (x, y, rw, rh) in add {
+                region.add(x, y, rw, rh);
+            }
+            if let Some((x, y, rw, rh)) = hole {
+                region.subtract(x, y, rw, rh);
             }
         }
         s.surface.set_input_region(Some(&region));
         region.destroy();
+        if s.toplevel.is_some()
+            && let Some(n) = &mut self.nudge
+        {
+            n.shift();
+        }
         s.surface.commit();
     }
 
-    /// Sweeps (input everywhere) or not, on every strip.
+    /// Draws the cover (fully transparent) at its configured size, taking
+    /// input everywhere.
+    fn draw_cover(&mut self, qh: &QueueHandle<St>) {
+        let (Some(shm), Some(compositor)) = (self.shm.clone(), self.compositor.clone()) else {
+            return;
+        };
+        let Some(c) = &self.cover else {
+            return;
+        };
+        let (w, h) = (c.size.0.max(1), c.size.1.max(1));
+        let Some(buffer) = transparent_buffer(&shm, w, h, qh) else {
+            self.errors += 1;
+            return;
+        };
+        c.surface.attach(Some(&buffer), 0, 0);
+        c.surface.damage_buffer(0, 0, w, h);
+        let region = compositor.create_region(qh, ());
+        region.add(0, 0, w, h);
+        c.surface.set_input_region(Some(&region));
+        region.destroy();
+        c.surface.commit();
+    }
+
+    /// Opens the hole in the toplevel strips around `at`, or closes it.
+    fn hole(&mut self, at: Option<(i32, i32)>, qh: &QueueHandle<St>) {
+        if at.is_none() && self.hole.is_none() {
+            return;
+        }
+        self.hole = at;
+        for i in 0..self.strips.len() {
+            if self.strips[i].toplevel.is_some() && self.strips[i].configured {
+                self.set_input(i, qh);
+            }
+        }
+    }
+
+    /// Whether `at` (surface coordinates) is on a toplevel strip.
+    fn on_strips(&self, at: (i32, i32)) -> bool {
+        self.strips.iter().any(|s| {
+            s.toplevel.is_some()
+                && strip_rects(&s.sides, (s.size.0.max(1), s.size.1.max(1)), PANEL_STRIP)
+                    .iter()
+                    .any(|&r| inside(r, at))
+        })
+    }
+
+    /// Sweeps (input everywhere) or not: every layer strip, or the cover
+    /// over the toplevel.
     fn sweep(&mut self, on: bool, qh: &QueueHandle<St>) {
         if self.sweeping.is_some() == on {
             return;
@@ -379,19 +560,37 @@ impl St {
                     set_layer_strip(layer, side);
                 }
                 self.strips[i].surface.commit();
-            } else if on && let Some(tl) = self.strips[i].toplevel.clone() {
-                // Mapped again, the toplevel comes up above the windows
-                // where the stale drag may be let go.
-                let s = &mut self.strips[i];
-                s.surface.attach(None, 0, 0);
-                s.surface.commit();
-                dress(&tl);
-                s.surface.commit();
-                s.configured = false;
-            } else if self.strips[i].configured {
-                self.draw(i, qh);
             }
         }
+        if self.toplevel {
+            if on {
+                self.open_cover(qh);
+            } else if let Some(c) = self.cover.take() {
+                c.destroy();
+            }
+        }
+    }
+
+    /// Maps the cover: GNOME puts it above the windows where the stale drag
+    /// may be let go.
+    fn open_cover(&mut self, qh: &QueueHandle<St>) {
+        let (Some(compositor), Some(wm)) = (&self.compositor, &self.wm) else {
+            return;
+        };
+        if self.cover.is_some() {
+            return;
+        }
+        let surface = compositor.create_surface(qh, ());
+        let xdg = wm.get_xdg_surface(&surface, qh, Role::Cover);
+        let toplevel = xdg.get_toplevel(qh, Role::Cover);
+        dress(&toplevel);
+        surface.commit();
+        self.cover = Some(Cover {
+            surface,
+            xdg,
+            toplevel,
+            size: (0, 0),
+        });
     }
 
     /// Tells the hub the drag over the strips is gone, when it had files.
@@ -441,6 +640,8 @@ impl St {
         let n = self.on_files.crossings();
         if n != self.crossings {
             self.crossings = n;
+            // The pointer left the screen: no click to let through.
+            self.hole(None, qh);
             let recent = self.over.as_ref().is_some_and(|o| o.files)
                 || self.seen.is_some_and(|t| t.elapsed() < RECENT);
             if recent && !self.declining {
@@ -495,6 +696,59 @@ impl St {
                 }
             });
     }
+}
+
+/// A rectangle: x, y, width, height.
+type Rect = (i32, i32, i32, i32);
+
+/// The rectangles of strips `t` thick along `sides` of a surface of `size`.
+fn strip_rects(sides: &[Side], size: (i32, i32), t: i32) -> Vec<Rect> {
+    let (w, h) = size;
+    sides
+        .iter()
+        .map(|side| match side {
+            Side::Left => (0, 0, t.min(w), h),
+            Side::Right => ((w - t).max(0), 0, t.min(w), h),
+            Side::Top => (0, 0, w, t.min(h)),
+            Side::Bottom => (0, (h - t).max(0), w, t.min(h)),
+        })
+        .collect()
+}
+
+/// The hole for a pointer that came onto the strips `strips` at `at`:
+/// across the strip it is on, and `HOLE` along it each way.
+fn hole_rect(strips: &[Rect], at: (i32, i32)) -> Rect {
+    let (mut x0, mut y0) = (at.0 - HOLE, at.1 - HOLE);
+    let (mut x1, mut y1) = (at.0 + HOLE, at.1 + HOLE);
+    if let Some(&(x, y, w, h)) = strips.iter().find(|&&r| inside(r, at)) {
+        x0 = x0.max(x - HOLE_EDGE);
+        y0 = y0.max(y - HOLE_EDGE);
+        x1 = x1.min(x + w + HOLE_EDGE);
+        y1 = y1.min(y + h + HOLE_EDGE);
+    }
+    (x0, y0, x1 - x0, y1 - y0)
+}
+
+/// Where the toplevel of `size` with strips along `sides` takes input: the
+/// rectangles to add (the strips, and with a hole centred at `hole` its
+/// ring) and the hole to take out of them.
+fn toplevel_input(
+    sides: &[Side],
+    size: (i32, i32),
+    hole: Option<(i32, i32)>,
+) -> (Vec<Rect>, Option<Rect>) {
+    let mut add = strip_rects(sides, size, PANEL_STRIP);
+    let Some(at) = hole else {
+        return (add, None);
+    };
+    let (x, y, w, h) = hole_rect(&add, at);
+    add.push((x - RING, y - RING, w + 2 * RING, h + 2 * RING));
+    (add, Some((x, y, w, h)))
+}
+
+/// Whether point `at` lies in rectangle `r`.
+fn inside(r: Rect, at: (i32, i32)) -> bool {
+    at.0 >= r.0 && at.0 < r.0 + r.2 && at.1 >= r.1 && at.1 < r.1 + r.3
 }
 
 /// Whether a drag last at `last` (before that at `prev`) on the toplevel of
@@ -627,6 +881,12 @@ fn run(
         }
     }
     st.forget();
+    if let Some(c) = st.cover.take() {
+        c.destroy();
+    }
+    if let Some(n) = st.nudge.take() {
+        n.destroy();
+    }
     for s in st.strips.drain(..) {
         if let Some(l) = s.layer {
             l.destroy();
@@ -654,6 +914,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for St {
             match interface.as_str() {
                 "wl_compositor" => st.compositor = Some(reg.bind(name, version.min(4), qh, ())),
                 "wl_shm" => st.shm = Some(reg.bind(name, 1, qh, ())),
+                "wl_subcompositor" => st.subcompositor = Some(reg.bind(name, 1, qh, ())),
                 "wl_seat" if st.seat.is_none() => {
                     st.seat = Some(reg.bind(name, version.min(5), qh, ()))
                 }
@@ -678,6 +939,8 @@ macro_rules! ignore {
 }
 ignore!(
     wl_compositor::WlCompositor,
+    wl_subcompositor::WlSubcompositor,
+    wl_subsurface::WlSubsurface,
     wl_shm::WlShm,
     wl_shm_pool::WlShmPool,
     wl_buffer::WlBuffer,
@@ -704,41 +967,63 @@ impl Dispatch<xdg_wm_base::XdgWmBase, ()> for St {
     }
 }
 
-impl Dispatch<xdg_surface::XdgSurface, ()> for St {
+impl Dispatch<xdg_surface::XdgSurface, Role> for St {
     fn event(
         st: &mut Self,
         xs: &xdg_surface::XdgSurface,
         ev: xdg_surface::Event,
-        _: &(),
+        role: &Role,
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
         if let xdg_surface::Event::Configure { serial } = ev {
             xs.ack_configure(serial);
-            if let Some(i) = st.strips.iter().position(|s| s.layer.is_none()) {
-                st.strips[i].configured = true;
-                st.draw(i, qh);
+            match role {
+                Role::Strips => {
+                    if let Some(i) = st.strips.iter().position(|s| s.layer.is_none()) {
+                        st.strips[i].configured = true;
+                        st.draw(i, qh);
+                    }
+                }
+                Role::Cover => {
+                    if st.cover.as_ref().is_some_and(|c| &c.xdg == xs) {
+                        st.draw_cover(qh);
+                    }
+                }
             }
         }
     }
 }
 
-// The toplevel's size comes before its xdg_surface configure.
-impl Dispatch<xdg_toplevel::XdgToplevel, ()> for St {
+// A toplevel's size comes before its xdg_surface configure.
+impl Dispatch<xdg_toplevel::XdgToplevel, Role> for St {
     fn event(
         st: &mut Self,
-        _: &xdg_toplevel::XdgToplevel,
+        tl: &xdg_toplevel::XdgToplevel,
         ev: xdg_toplevel::Event,
-        _: &(),
+        role: &Role,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let xdg_toplevel::Event::Configure { width, height, .. } = ev
-            && width > 0
-            && height > 0
-            && let Some(s) = st.strips.iter_mut().find(|s| s.layer.is_none())
-        {
-            s.size = (width, height);
+        let xdg_toplevel::Event::Configure { width, height, .. } = ev else {
+            return;
+        };
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        match role {
+            Role::Strips => {
+                if let Some(s) = st.strips.iter_mut().find(|s| s.layer.is_none()) {
+                    s.size = (width, height);
+                }
+            }
+            Role::Cover => {
+                if let Some(c) = &mut st.cover
+                    && &c.toplevel == tl
+                {
+                    c.size = (width, height);
+                }
+            }
         }
     }
 }
@@ -786,12 +1071,29 @@ impl Dispatch<wl_pointer::WlPointer, ()> for St {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        // The plain pointer on a strip: no drag goes on. A sweep is over.
-        if let wl_pointer::Event::Enter { .. } = ev
-            && st.sweeping.is_some()
+        // The plain pointer on a strip or the cover: no drag goes on. A
+        // sweep is over, and a toplevel strip lets it through.
+        let wl_pointer::Event::Enter {
+            surface,
+            surface_x,
+            surface_y,
+            ..
+        } = ev
+        else {
+            return;
+        };
+        if st.sweeping.is_some()
+            && (!st.toplevel || st.cover.as_ref().is_some_and(|c| c.surface == surface))
         {
             st.declining = false;
             st.sweep(false, qh);
+        }
+        // On the strips (beside the hole, if any): a hole there. On the
+        // ring: the pointer left the hole.
+        if st.toplevel && st.strips.iter().any(|s| s.surface == surface) {
+            let at = (surface_x as i32, surface_y as i32);
+            let hole = st.on_strips(at).then_some(at);
+            st.hole(hole, qh);
         }
     }
 }
@@ -829,12 +1131,25 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for St {
                 st.offers.push((id, Vec::new()));
             }
             wl_data_device::Event::Enter {
-                serial, id, x, y, ..
+                serial,
+                surface,
+                id,
+                x,
+                y,
             } => {
                 st.escape.drag_seen(st.sweeping);
                 let Some(offer) = id else {
                     return;
                 };
+                // A drag on the hole's ring or beside it: the hole closes
+                // before the drag gets to it, and the drag is over the
+                // strips from here on.
+                if st.toplevel
+                    && st.hole.is_some()
+                    && st.strips.iter().any(|s| s.surface == surface)
+                {
+                    st.hole(None, qh);
+                }
                 let files = st.mimes(&offer).iter().any(|m| m == URI_LIST);
                 let same = st.over.as_ref().is_some_and(|o| o.offer == offer);
                 if !same {
@@ -936,6 +1251,114 @@ mod tests {
             (0.0, 400.0),
             Some((1.0, 400.0))
         ));
+    }
+
+    #[test]
+    fn strips_lie_along_their_borders() {
+        let all = [Side::Left, Side::Right, Side::Top, Side::Bottom];
+        assert_eq!(
+            strip_rects(&all, SIZE, PANEL_STRIP),
+            vec![
+                (0, 0, 16, 688),
+                (1197, 0, 16, 688),
+                (0, 0, 1213, 16),
+                (0, 672, 1213, 16),
+            ]
+        );
+        // Thicker than the surface: the whole of it.
+        assert_eq!(
+            strip_rects(&[Side::Right, Side::Bottom], (10, 8), 16),
+            vec![(0, 0, 10, 8), (0, 0, 10, 8)]
+        );
+    }
+
+    /// Whether rectangle `r` holds rectangle `inner`.
+    fn holds(r: Rect, inner: Rect) -> bool {
+        r.0 <= inner.0
+            && r.1 <= inner.1
+            && r.0 + r.2 >= inner.0 + inner.2
+            && r.1 + r.3 >= inner.1 + inner.3
+    }
+
+    #[test]
+    fn the_hole_goes_across_the_strip_where_the_pointer_came() {
+        // Wherever in a strip the pointer is, the hole takes the strip's
+        // whole width there and a little more, `HOLE` along it each way.
+        let all = [Side::Left, Side::Right, Side::Top, Side::Bottom];
+        let strips = strip_rects(&all, SIZE, PANEL_STRIP);
+        let (w, h, t, e) = (SIZE.0, SIZE.1, PANEL_STRIP, HOLE_EDGE);
+        for d in 0..t {
+            assert_eq!(
+                hole_rect(&strips, (d, 400)),
+                (-e, 400 - HOLE, t + 2 * e, 2 * HOLE)
+            );
+            assert_eq!(
+                hole_rect(&strips, (w - 1 - d, 300)),
+                (w - t - e, 300 - HOLE, t + 2 * e, 2 * HOLE)
+            );
+            assert_eq!(
+                hole_rect(&strips, (600, d)),
+                (600 - HOLE, -e, 2 * HOLE, t + 2 * e)
+            );
+            assert_eq!(
+                hole_rect(&strips, (600, h - 1 - d)),
+                (600 - HOLE, h - t - e, 2 * HOLE, t + 2 * e)
+            );
+        }
+        // Off the strips (not asked for): the square around the point.
+        assert_eq!(
+            hole_rect(&strips, (600, 300)),
+            (600 - HOLE, 300 - HOLE, 2 * HOLE, 2 * HOLE)
+        );
+    }
+
+    /// Whether the toplevel of `SIZE` with a left strip and a hole at `hole`
+    /// takes input at `at`.
+    fn takes(hole: Option<(i32, i32)>, at: (i32, i32)) -> bool {
+        let (add, cut) = toplevel_input(&[Side::Left], SIZE, hole);
+        add.iter().any(|&r| inside(r, at)) && !cut.is_some_and(|r| inside(r, at))
+    }
+
+    #[test]
+    fn a_ring_around_the_hole_takes_input() {
+        // No hole: the strips only.
+        assert_eq!(
+            toplevel_input(&[Side::Left], SIZE, None),
+            (strip_rects(&[Side::Left], SIZE, PANEL_STRIP), None)
+        );
+        assert!(takes(None, (8, 400)));
+        assert!(!takes(None, (40, 400)));
+        // The pointer came onto the strip at (12, 400): no input across the
+        // strip there, the strip beside it and the ring right next to the
+        // strip take input.
+        let hole = Some((12, 400));
+        let x1 = PANEL_STRIP + HOLE_EDGE;
+        for at in [
+            (0, 400),
+            (8, 400),
+            (15, 400 - HOLE),
+            (x1 - 1, 400 + HOLE - 1),
+        ] {
+            assert!(!takes(hole, at), "{at:?}");
+        }
+        for at in [(8, 400 - HOLE - 1), (8, 400 + HOLE), (8, 200)] {
+            assert!(takes(hole, at), "strip {at:?}");
+        }
+        for at in [
+            (x1, 400),
+            (x1 + RING - 1, 400),
+            (x1 + 4, 400 - HOLE - RING),
+            (x1 + 4, 400 + HOLE + RING - 1),
+        ] {
+            assert!(takes(hole, at), "ring {at:?}");
+        }
+        for at in [
+            (x1 + RING, 400),
+            (x1 + 4, 400 + HOLE + RING),
+            (x1 + 4, 400 - HOLE - RING - 1),
+        ] {
+            assert!(!takes(hole, at), "past the ring {at:?}");
+        }
     }
 
     #[test]
