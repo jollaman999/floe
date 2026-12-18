@@ -1971,10 +1971,9 @@ const SINGLE_PORT: u16 = 24908;
 fn single_window() -> Option<std::net::TcpListener> {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], SINGLE_PORT));
     match std::net::TcpListener::bind(addr) {
-        Ok(l) => {
-            let _ = l.set_nonblocking(true);
-            Some(l)
-        }
+        // Not blocking, or the window would wait in `accept` on every frame.
+        // Set on this handle itself: on Windows a clone does not keep it.
+        Ok(l) => l.set_nonblocking(true).is_ok().then_some(l),
         Err(_) => {
             let _ = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1));
             None
@@ -2017,9 +2016,10 @@ pub fn run(args: &[String]) -> ExitCode {
         // SAFETY: no other thread exists yet in this process.
         unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
     }
-    let open = |path: Option<PathBuf>| {
+    let mut single = Some(single);
+    let mut open = |path: Option<PathBuf>| {
         let mut app = SettingsApp::with_running(path, running.clone());
-        app.single = single.try_clone().ok();
+        app.single = single.take();
         let role = app.form.role;
         eframe::run_native(
             TITLE,
@@ -2449,6 +2449,17 @@ mod tests {
         remove(&path, &dir);
         assert!(cfg.clients.is_empty());
         assert!(cfg.side.is_some());
+    }
+
+    #[test]
+    fn the_one_window_port_never_blocks() {
+        let Some(l) = single_window() else {
+            return; // a settings window is open on this machine
+        };
+        let started = std::time::Instant::now();
+        assert!(l.accept().is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(single_window().is_none());
     }
 
     #[test]
