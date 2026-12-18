@@ -2519,7 +2519,8 @@ impl eframe::App for InfoApp {
         // As tall as what it shows: no empty space below.
         // Checked against the window's real height, again after a while: a
         // resize asked for before the window is shown can be dropped.
-        let want = panel.inner + 8.0;
+        // A little room below, as at the bottom of the settings window.
+        let want = panel.inner + 20.0;
         let inner = ctx.input(|i| i.viewport().inner_rect);
         let again = (self.fitted_h - want).abs() > 0.5
             || self

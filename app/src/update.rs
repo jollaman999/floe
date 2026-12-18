@@ -107,7 +107,11 @@ fn version_key(v: &str) -> Vec<u64> {
 /// program and has a program for this system.
 pub fn check() -> Result<Option<Release>, String> {
     let name = asset_name().ok_or("no release for this system")?;
-    let body = get(&agent(), LATEST_URL)?;
+    let body = match get(&agent(), LATEST_URL) {
+        // No release made yet: nothing newer.
+        Err(e) if e.contains("404") => return Ok(None),
+        r => r?,
+    };
     let json = String::from_utf8_lossy(&body);
     let tag = values(&json, "tag_name")
         .first()
