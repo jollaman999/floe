@@ -7,8 +7,7 @@
 #               Wayland and OpenGL libraries, which a static program cannot load.
 # make release  build the release programs into dist/, in a Debian 12
 #               container (Docker), with SHA256SUMS: floe-linux-x86_64 (glibc
-#               2.35 and newer), floe-linux-x86_64-static and
-#               floe-windows-x86_64.exe (only Windows' own DLLs, the C runtime
+#               2.35 and newer) and floe-windows-x86_64.exe (only Windows' own DLLs, the C runtime
 #               linked in). The macOS programs are built by CI for each
 #               published release.
 
@@ -44,11 +43,11 @@ static: image
 	$(IN_DOCKER) cargo build --release -p floe --target x86_64-unknown-linux-musl
 	cp target/release-docker/x86_64-unknown-linux-musl/release/floe $(DIST)/floe-linux-x86_64-static
 
-release: static
+release: image
 	$(IN_DOCKER) sh -c 'cargo build --release -p floe && cargo build --release -p floe --target x86_64-pc-windows-gnu'
 	cp target/release-docker/release/floe $(DIST)/floe-linux-x86_64
 	cp target/release-docker/x86_64-pc-windows-gnu/release/floe.exe $(DIST)/floe-windows-x86_64.exe
-	cd $(DIST) && sha256sum floe-linux-x86_64 floe-linux-x86_64-static floe-windows-x86_64.exe > SHA256SUMS
+	cd $(DIST) && sha256sum floe-linux-x86_64 floe-windows-x86_64.exe > SHA256SUMS
 	@cat $(DIST)/SHA256SUMS
 
 clean:
