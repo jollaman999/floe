@@ -129,11 +129,11 @@ enum T {
     SectionConnection,
     ListenSummary,
     ServerSummary,
+    ClientNameSummary,
     Save,
     Close,
     Saved,
-    RestartNote,
-    File,
+    NotRunning,
 }
 
 impl T {
@@ -145,8 +145,8 @@ impl T {
             RoleServer => ("Server", "서버"),
             RoleClient => ("Client", "클라이언트"),
             RoleSummary => (
-                "The server has the mouse; the cursor crosses over to a client. Shows its settings; start it with `floe server` or `floe client`",
-                "서버는 마우스가 있는 쪽, 클라이언트는 커서가 넘어가는 쪽입니다. 그 설정을 보여 줍니다. 실행은 `floe server` 나 `floe client` 로 합니다",
+                "The server has the mouse; the cursor crosses over to a client. Shows its settings.",
+                "서버는 마우스가 있는 쪽, 클라이언트는 커서가 넘어가는 쪽입니다. 그 설정을 보여 줍니다.",
             ),
             SectionPairing => ("Pairing", "페어링"),
             SecretSummary => (
@@ -221,14 +221,17 @@ impl T {
                 "The server, HOST or HOST:PORT",
                 "서버 주소, HOST 또는 HOST:PORT",
             ),
+            ClientNameSummary => (
+                "This computer's name; the server places its screen by it. Empty: the host name",
+                "이 컴퓨터의 이름. 서버는 이 이름으로 화면 자리를 찾습니다. 비우면 호스트 이름",
+            ),
             Save => ("Save", "저장"),
             Close => ("Close", "닫기"),
             Saved => ("Saved", "저장함"),
-            RestartNote => (
-                "A running floe server or client reads the settings when it starts: start it again to apply them.",
-                "실행 중인 floe server·client 는 시작할 때 설정을 읽습니다. 다시 시작해야 반영됩니다.",
+            NotRunning => (
+                "No floe server or client is running",
+                "실행 중인 floe server·client 가 없습니다",
             ),
-            File => ("Settings file", "설정 파일"),
         };
         match lang {
             Lang::En => en,
@@ -267,6 +270,9 @@ pub struct Form {
     pub secret: String,
     /// The client's server, HOST[:PORT].
     pub server: String,
+    /// The client's name, which the server places its screen by; empty for
+    /// the host name.
+    pub name: String,
     /// The server's listen address, kept as the file has it; the window only
     /// edits the port.
     pub listen_ip: IpAddr,
@@ -292,6 +298,7 @@ impl Form {
             role,
             secret: cfg.secret.clone().unwrap_or_default(),
             server: cfg.server.clone().unwrap_or_default(),
+            name: cfg.name.clone().unwrap_or_default(),
             listen_ip: listen.ip(),
             port: listen.port().to_string(),
             screens,
@@ -302,11 +309,12 @@ impl Form {
     /// role, or why the form cannot be saved.
     pub fn changes(&self) -> Result<Vec<(String, Option<String>)>, String> {
         let secret = self.secret.trim();
-        if secret.is_empty() {
-            return Err("secret is required: press New to make one".into());
+        let mut out = Vec::new();
+        // Left empty, the secret in the file stays as it is.
+        if !secret.is_empty() {
+            config::check_secret(secret).map_err(|e| format!("secret: {e}"))?;
+            out.push(("secret".to_string(), Some(secret.to_string())));
         }
-        config::check_secret(secret).map_err(|e| format!("secret: {e}"))?;
-        let mut out = vec![("secret".to_string(), Some(secret.to_string()))];
         match self.role {
             Role::Server => {
                 let port = self
@@ -328,6 +336,11 @@ impl Form {
                     return Err("server is required: the server's HOST or HOST:PORT".into());
                 }
                 out.push(("server".to_string(), Some(server.to_string())));
+                let name = self.name.trim();
+                out.push((
+                    "name".to_string(),
+                    (!name.is_empty()).then(|| name.to_string()),
+                ));
             }
         }
         Ok(out)
@@ -628,6 +641,12 @@ pub struct SettingsApp {
     /// True while `monitors` is that stand-in (Linux).
     monitors_as_one: bool,
     monitors_read: bool,
+    monitors_checked_at: Option<Instant>,
+    /// Role the window was last sized for.
+    sized_for: Option<Role>,
+    /// Held while the window is open: another `floe settings` connects to
+    /// bring this one to the front instead of opening a second window.
+    single: Option<std::net::TcpListener>,
     show_secret: bool,
     /// The screen whose settings the rows below the layout box show.
     selected: usize,
@@ -649,7 +668,14 @@ pub struct SettingsApp {
 }
 
 impl SettingsApp {
+    #[cfg(test)]
     pub fn new(path: Option<PathBuf>) -> Self {
+        Self::with_running(path, None)
+    }
+
+    /// Like [`SettingsApp::new`], with the role and the command-line options of
+    /// a running server or client over the file, so the window shows what runs.
+    pub fn with_running(path: Option<PathBuf>, running: Option<(Role, Config)>) -> Self {
         let (cfg, error) = match &path {
             Some(p) => match config::load(p) {
                 Ok(c) => (c, None),
@@ -660,10 +686,21 @@ impl SettingsApp {
                 Some("no settings folder: set HOME (APPDATA on Windows)".to_string()),
             ),
         };
-        let form = Form::from_config(&cfg, role_of(&cfg, cfg!(windows)));
+        let file_cfg = cfg.clone();
+        let (cfg, role) = match running {
+            Some((role, cli)) => (cli.over(cfg.clone()), role),
+            None => {
+                let role = role_of(&cfg, cfg!(windows));
+                (cfg, role)
+            }
+        };
+        let form = Form::from_config(&cfg, role);
+        // What the file holds, so options a running one was started with and
+        // the file lacks can be saved.
+        let loaded = Form::from_config(&file_cfg, role);
         SettingsApp {
             path,
-            loaded: form.clone(),
+            loaded,
             form,
             error,
             failed: None,
@@ -672,6 +709,9 @@ impl SettingsApp {
             monitors: Vec::new(),
             monitors_as_one: false,
             monitors_read: false,
+            monitors_checked_at: None,
+            sized_for: None,
+            single: None,
             show_secret: false,
             selected: 0,
             drag: None,
@@ -766,12 +806,33 @@ impl SettingsApp {
     /// are those of a DPI aware process only then. Elsewhere one monitor of
     /// the size of the one the window is on stands for all.
     fn read_monitors(&mut self, ctx: &egui::Context) {
+        // The system's list is read again now and then, so a monitor plugged
+        // in or out shows at once.
+        let due = self
+            .monitors_checked_at
+            .is_none_or(|t| t.elapsed() >= MONITOR_CHECK_EVERY);
         if self.monitors_read {
+            if self.monitors_as_one {
+                return;
+            }
+            if due {
+                self.monitors_checked_at = Some(Instant::now());
+                if let Some(list) = system_monitors()
+                    && list != self.monitors
+                {
+                    self.monitors = list;
+                }
+            }
+            ctx.request_repaint_after(MONITOR_CHECK_EVERY);
             return;
         }
         if let Some(list) = system_monitors() {
-            self.monitors = list;
+            self.monitors_checked_at = Some(Instant::now());
+            if list != self.monitors {
+                self.monitors = list;
+            }
             self.monitors_read = true;
+            ctx.request_repaint_after(MONITOR_CHECK_EVERY);
             return;
         }
         let (size, ppp) = ctx.input(|i| (i.viewport().monitor_size, i.pixels_per_point));
@@ -787,6 +848,44 @@ impl SettingsApp {
         }];
         self.monitors_as_one = true;
         self.monitors_read = size.is_some();
+    }
+
+    /// Sizes the window for the role on show: a client has no layout.
+    /// Also keeps the window on its monitor: on a small or scaled screen the
+    /// size asked for can be taller than the screen.
+    fn fit_role(&mut self, ctx: &egui::Context) {
+        let role = self.form.role;
+        if self.sized_for == Some(role) {
+            return;
+        }
+        let Some(monitor) = ctx.input(|i| i.viewport().monitor_size) else {
+            // Not known on the very first frame on some systems: next frame.
+            ctx.request_repaint();
+            return;
+        };
+        let [w, h] = window_size(role);
+        // Room for the title bar and a task bar or panel.
+        let size = egui::vec2(w.min(monitor.x - 40.0), h.min(monitor.y - 120.0));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        let outer = ctx.input(|i| i.viewport().outer_rect);
+        if let Some(outer) = outer
+            && (outer.top() < 0.0 || outer.top() + size.y + 80.0 > monitor.y)
+        {
+            let x = ((monitor.x - size.x) / 2.0).max(0.0);
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, 40.0)));
+        }
+        self.sized_for = Some(role);
+    }
+
+    /// Brings the window to the front when another `floe settings` asked.
+    fn answer_others(&mut self, ctx: &egui::Context) {
+        if let Some(l) = &self.single
+            && l.accept().is_ok()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        ctx.request_repaint_after(Duration::from_millis(500));
     }
 
     /// Gives the window the fonts of its language, when that changed.
@@ -1328,6 +1427,13 @@ impl SettingsApp {
                             .desired_width(INPUT_WIDTH);
                         typing |= ui.add(edit).has_focus();
                     });
+                    let e = error_of("name");
+                    row(ui, w, "name", t(T::ClientNameSummary), e, |ui| {
+                        let edit = egui::TextEdit::singleline(&mut form.name)
+                            .hint_text(host_name())
+                            .desired_width(INPUT_WIDTH);
+                        typing |= ui.add(edit).has_focus();
+                    });
                 }
             });
         });
@@ -1372,14 +1478,10 @@ impl SettingsApp {
             }
         });
         ui.add_space(4.0);
-        ui.label(egui::RichText::new(t(T::RestartNote)).weak().small());
-        if let Some(p) = &self.path {
-            ui.label(
-                egui::RichText::new(format!("{}: {}", t(T::File), p.display()))
-                    .weak()
-                    .small(),
-            );
-        }
+        // What the running server or client reports: its state and rate.
+        let live = crate::live::read().unwrap_or_else(|| t(T::NotRunning).to_string());
+        ui.label(egui::RichText::new(live).weak());
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
     }
 }
 
@@ -1393,6 +1495,8 @@ pub fn layout(app: &mut SettingsApp, ui: &mut egui::Ui) {
     app.forget_stale_error();
     app.follow_language(ui.ctx());
     app.read_monitors(ui.ctx());
+    app.fit_role(ui.ctx());
+    app.answer_others(ui.ctx());
     app.keys(ui.ctx());
     egui::CentralPanel::default().show(ui, |ui| {
         egui::ScrollArea::vertical()
@@ -1412,6 +1516,18 @@ impl eframe::App for SettingsApp {
 }
 
 pub const WINDOW_SIZE: [f32; 2] = [700.0, 900.0];
+/// A client has no screens to lay out: a shorter window.
+pub const CLIENT_WINDOW_SIZE: [f32; 2] = [700.0, 380.0];
+/// How often the system's monitors are read again.
+const MONITOR_CHECK_EVERY: Duration = Duration::from_secs(2);
+
+/// The window size for `role`.
+pub fn window_size(role: Role) -> [f32; 2] {
+    match role {
+        Role::Server => WINDOW_SIZE,
+        Role::Client => CLIENT_WINDOW_SIZE,
+    }
+}
 
 /// The icon for the title bar and task bar.
 fn window_icon() -> Option<egui::IconData> {
@@ -1426,11 +1542,11 @@ fn window_icon() -> Option<egui::IconData> {
     })
 }
 
-pub fn native_options() -> eframe::NativeOptions {
+pub fn native_options(role: Role) -> eframe::NativeOptions {
     let mut viewport = egui::ViewportBuilder::default()
         .with_app_id(APP_ID)
         .with_title(TITLE)
-        .with_inner_size(WINDOW_SIZE);
+        .with_inner_size(window_size(role));
     if let Some(icon) = window_icon() {
         viewport = viewport.with_icon(icon);
     }
@@ -1446,9 +1562,141 @@ pub fn prefer_x11(desktop: Option<&str>, x11: bool) -> bool {
     x11 && desktop.is_some_and(|d| d.split(':').any(|p| p.eq_ignore_ascii_case("gnome")))
 }
 
+/// Takes the light or dark setting of the desktop from the XDG desktop portal.
+/// The window keeps egui's `ThemePreference::System`, which through X11 (and so
+/// Xwayland on GNOME) gets no theme and uses the fallback; this sets that
+/// fallback, now and on every change.
+#[cfg(target_os = "linux")]
+mod system_theme {
+    use eframe::egui;
+    use zbus::blocking::{Connection, Proxy, proxy};
+    use zbus::proxy::CacheProperties;
+    use zbus::zvariant::{OwnedValue, Value};
+
+    const PORTAL: &str = "org.freedesktop.portal.Desktop";
+    const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
+    const SETTINGS: &str = "org.freedesktop.portal.Settings";
+    const APPEARANCE: &str = "org.freedesktop.appearance";
+    const COLOR_SCHEME: &str = "color-scheme";
+
+    /// Starts a thread that keeps the fallback theme of `ctx` on the desktop's
+    /// setting. Without a portal nothing changes.
+    pub fn follow(ctx: egui::Context) {
+        let _ = std::thread::Builder::new()
+            .name("theme".into())
+            .spawn(move || {
+                let _ = watch(&ctx);
+            });
+    }
+
+    fn watch(ctx: &egui::Context) -> zbus::Result<()> {
+        let conn = Connection::session()?;
+        let portal: Proxy = proxy::Builder::new(&conn)
+            .destination(PORTAL)?
+            .path(PORTAL_PATH)?
+            .interface(SETTINGS)?
+            .cache_properties(CacheProperties::No)
+            .build()?;
+        let changes = portal.receive_signal("SettingChanged")?;
+        let now: zbus::Result<OwnedValue> = portal.call("ReadOne", &(APPEARANCE, COLOR_SCHEME));
+        let now = match now {
+            Ok(v) => v,
+            Err(_) => portal.call("Read", &(APPEARANCE, COLOR_SCHEME))?,
+        };
+        set(ctx, &now);
+        for m in changes {
+            let Ok((namespace, key, value)) =
+                m.body().deserialize::<(String, String, OwnedValue)>()
+            else {
+                continue;
+            };
+            if namespace == APPEARANCE && key == COLOR_SCHEME {
+                set(ctx, &value);
+            }
+        }
+        Ok(())
+    }
+
+    fn set(ctx: &egui::Context, value: &Value<'_>) {
+        if let Some(theme) = color_scheme(value).and_then(super::theme_of_color_scheme) {
+            ctx.options_mut(|o| o.fallback_theme = theme);
+            ctx.request_repaint();
+        }
+    }
+
+    /// The number in `value`; `Read` wraps it in one more variant.
+    fn color_scheme(value: &Value<'_>) -> Option<u32> {
+        match value {
+            Value::U32(n) => Some(*n),
+            Value::Value(inner) => color_scheme(inner),
+            _ => None,
+        }
+    }
+}
+
+/// The theme for the portal's `color-scheme`: 1 prefers dark; 2 prefers light,
+/// and 0 (no preference) is what GNOME sends for its light default.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn theme_of_color_scheme(n: u32) -> Option<egui::Theme> {
+    match n {
+        1 => Some(egui::Theme::Dark),
+        0 | 2 => Some(egui::Theme::Light),
+        _ => None,
+    }
+}
+
 /// Opens the settings window and returns when it closes.
-pub fn run() -> ExitCode {
+/// This computer's host name, shown where a client's name is left empty.
+fn host_name() -> String {
+    ["HOSTNAME", "COMPUTERNAME"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok())
+        .or_else(|| std::fs::read_to_string("/proc/sys/kernel/hostname").ok())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// The port one open settings window holds on the loopback interface.
+const SINGLE_PORT: u16 = 24908;
+
+/// Takes the one-window port, or asks the window holding it to come to the
+/// front and returns `None`.
+fn single_window() -> Option<std::net::TcpListener> {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], SINGLE_PORT));
+    match std::net::TcpListener::bind(addr) {
+        Ok(l) => {
+            let _ = l.set_nonblocking(true);
+            Some(l)
+        }
+        Err(_) => {
+            let _ = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1));
+            None
+        }
+    }
+}
+
+pub fn run(args: &[String]) -> ExitCode {
+    let Some(single) = single_window() else {
+        eprintln!("floe settings: the settings window is open already");
+        return ExitCode::SUCCESS;
+    };
     let path = config::path();
+    // `floe settings server|client OPTIONS`: what a running one was started with.
+    let running = match args.first().map(String::as_str) {
+        Some("server") => Some((Role::Server, config::SERVER_OPTIONS)),
+        Some("client") => Some((Role::Client, config::CLIENT_OPTIONS)),
+        _ => None,
+    }
+    .and_then(|(role, known)| {
+        let cli = crate::options(&args[1..], known).and_then(|o| Config::from_options(&o));
+        match cli {
+            Ok(c) => Some((role, c)),
+            Err(e) => {
+                eprintln!("floe settings: {e}");
+                None
+            }
+        }
+    });
     match &path {
         Some(p) => eprintln!("settings file: {}", p.display()),
         None => eprintln!("no settings folder: set HOME (APPDATA on Windows)"),
@@ -1463,9 +1711,21 @@ pub fn run() -> ExitCode {
         unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
     }
     let open = |path: Option<PathBuf>| {
-        let app = SettingsApp::new(path);
-        eframe::run_native(TITLE, native_options(), Box::new(|_| Ok(Box::new(app))))
-            .map_err(|e| e.to_string())
+        let mut app = SettingsApp::with_running(path, running.clone());
+        app.single = single.try_clone().ok();
+        let role = app.form.role;
+        eframe::run_native(
+            TITLE,
+            native_options(role),
+            Box::new(|cc| {
+                #[cfg(target_os = "linux")]
+                system_theme::follow(cc.egui_ctx.clone());
+                #[cfg(not(target_os = "linux"))]
+                let _ = cc;
+                Ok(Box::new(app))
+            }),
+        )
+        .map_err(|e| e.to_string())
     };
     let mut result = open(path.clone());
     if let (Err(e), true) = (&result, via_x11) {
@@ -1497,6 +1757,7 @@ mod tests {
             role: Role::Server,
             secret: SECRET.into(),
             server: String::new(),
+            name: String::new(),
             listen_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             port: "24900".into(),
             screens: vec![Screen {
@@ -1621,7 +1882,9 @@ mod tests {
             secret: "  ".into(),
             ..server_form()
         };
-        assert!(e.changes().unwrap_err().starts_with("secret is required"));
+        // Left empty, the secret in the file stays: no key for it.
+        let c = e.changes().unwrap();
+        assert!(!c.iter().any(|(k, _)| k == "secret"), "{c:?}");
         let e = Form {
             secret: "short".into(),
             ..server_form()
@@ -1641,6 +1904,7 @@ mod tests {
             vec![
                 ("secret", Some(SECRET.to_string())),
                 ("server", Some("example.invalid:25000".to_string())),
+                ("name", None),
             ]
         );
         let e = Form {

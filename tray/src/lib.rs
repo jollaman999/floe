@@ -112,9 +112,16 @@ pub(crate) enum Entry {
 
 /// Starts this program again as `floe settings`, the settings window.
 pub(crate) fn open_settings() {
+    // With the command and options this one runs with, so the window shows
+    // what runs.
+    let running: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| a != "--verbose")
+        .collect();
     let started = std::env::current_exe().and_then(|exe| {
         std::process::Command::new(exe)
             .arg("settings")
+            .args(running)
             .stdin(std::process::Stdio::null())
             .spawn()
     });

@@ -213,7 +213,7 @@ pub fn run_watched(
         win::init_process();
         #[cfg(target_os = "macos")]
         mac::init_process()?;
-        let listener = std::net::TcpListener::bind(cfg.listen)?;
+        let listener = bind_listener(cfg.listen)?;
         let udp = UdpSocket::bind(listener.local_addr()?)?;
         log!("listening on {} (tcp+udp)", listener.local_addr()?);
         serve(
@@ -243,6 +243,23 @@ pub fn run_watched(
 #[cfg(windows)]
 fn open_clipboard() -> Result<Box<dyn Clipboard + Send>, ClipError> {
     Ok(Box::new(clip::windows::WinClipboard::new()?))
+}
+
+/// How long [`bind_listener`] waits for a port still held by a server that is
+/// ending (one starting again after its settings changed).
+const BIND_WAIT: Duration = Duration::from_secs(5);
+
+/// Binds `addr`, trying again for [`BIND_WAIT`] while it is in use.
+pub(crate) fn bind_listener(addr: SocketAddr) -> io::Result<TcpListener> {
+    let until = Instant::now() + BIND_WAIT;
+    loop {
+        match TcpListener::bind(addr) {
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse && Instant::now() < until => {
+                thread::sleep(Duration::from_millis(200));
+            }
+            r => return r,
+        }
+    }
 }
 
 /// Accepts clients on `listener` until accepting fails; each one is served by a

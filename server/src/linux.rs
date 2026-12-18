@@ -14,7 +14,7 @@
 //! The clipboard joins the same portal session when the portal grants it
 //! (InputCapture version 2, GNOME 51 and later).
 
-use std::net::{TcpListener, UdpSocket};
+use std::net::UdpSocket;
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -64,7 +64,7 @@ pub(crate) fn run(
 ) -> Result<(), ServerError> {
     start_time();
     let backend = Arc::new(Backend::open()?);
-    let listener = TcpListener::bind(cfg.listen)?;
+    let listener = crate::bind_listener(cfg.listen)?;
     let udp = UdpSocket::bind(listener.local_addr()?)?;
     log!("listening on {} (tcp+udp)", listener.local_addr()?);
     let (b1, b2) = (backend.clone(), backend);

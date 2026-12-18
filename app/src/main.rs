@@ -4,6 +4,7 @@
 
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -14,6 +15,7 @@ mod config;
 mod font;
 mod layout;
 mod layout_conf;
+mod live;
 mod settings_ui;
 
 const USAGE: &str = "usage:
@@ -55,7 +57,7 @@ fn main() -> ExitCode {
             println!("floe {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        Some("settings") if args.len() == 1 => settings_ui::run(),
+        Some("settings") => settings_ui::run(&args[1..]),
         Some("pair") => pair(&args[1..]),
         Some("server") => run_server(&args[1..]),
         Some("client") => run_client(&args[1..]),
@@ -133,7 +135,9 @@ fn options<'a>(args: &'a [String], known: &[&str]) -> Result<Vec<(&'a str, &'a s
 fn run_server(args: &[String]) -> ExitCode {
     let cfg = config::server_config(args);
     match cfg {
-        Ok(cfg) => with_tray(tray::Role::Server, move |s| server::run_with(cfg, s)),
+        Ok(cfg) => with_tray(tray::Role::Server, "server", move |s| {
+            server::run_with(cfg, s)
+        }),
         Err(e) => fail(&e),
     }
 }
@@ -141,7 +145,9 @@ fn run_server(args: &[String]) -> ExitCode {
 fn run_client(args: &[String]) -> ExitCode {
     let cfg = config::client_config(args);
     match cfg {
-        Ok(cfg) => with_tray(tray::Role::Client, move |s| client::run_with(cfg, s)),
+        Ok(cfg) => with_tray(tray::Role::Client, "client", move |s| {
+            client::run_with(cfg, s)
+        }),
         Err(e) => fail(&e),
     }
 }
@@ -149,11 +155,17 @@ fn run_client(args: &[String]) -> ExitCode {
 /// Runs `run` on a thread of its own, with a tray icon showing the status it
 /// keeps. Quit in the tray asks it to return; after `QUIT_WAIT` (stuck on a
 /// connect, or on the desktop's permission dialog) the process ends anyway.
+/// When the settings file changes (the settings window saved), it stops the
+/// same way and starts again as `floe COMMAND`, reading the new settings.
 fn with_tray<E: std::fmt::Display>(
     role: tray::Role,
+    command: &str,
     run: impl FnOnce(Arc<Status>) -> Result<(), E> + Send + 'static,
 ) -> ExitCode {
     let status = Arc::new(Status::new());
+    live::publish(role, status.clone());
+    let restart = Arc::new(AtomicBool::new(false));
+    watch_settings(status.clone(), restart.clone());
     let (done_tx, done) = mpsc::channel();
     let worker = {
         let status = status.clone();
@@ -182,9 +194,54 @@ fn with_tray<E: std::fmt::Display>(
         }
     };
     drop(tray);
+    if restart.load(Ordering::Acquire) {
+        return start_again(command);
+    }
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => fail(&e),
+    }
+}
+
+/// How often the settings file is looked at for a change.
+const SETTINGS_CHECK_EVERY: Duration = Duration::from_secs(1);
+
+/// Asks `status` to quit, with `restart` set, once the settings file changes.
+fn watch_settings(status: Arc<Status>, restart: Arc<AtomicBool>) {
+    let Some(path) = config::path() else {
+        return;
+    };
+    let stamp = move || std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    let first = stamp();
+    let _ = thread::Builder::new()
+        .name("settings".into())
+        .spawn(move || {
+            while !status.quit_requested() {
+                thread::sleep(SETTINGS_CHECK_EVERY);
+                if stamp() != first {
+                    eprintln!("floe: the settings changed, starting again");
+                    restart.store(true, Ordering::Release);
+                    status.request_quit();
+                    return;
+                }
+            }
+        });
+}
+
+/// Starts this program again as `floe COMMAND`: every setting is in the file
+/// now, as the settings window saved it.
+fn start_again(command: &str) -> ExitCode {
+    let mut cmd = std::process::Command::new(match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => return fail(&format!("cannot start again: {e}")),
+    });
+    cmd.arg(command);
+    if proto::status::verbose() {
+        cmd.arg("--verbose");
+    }
+    match cmd.spawn() {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(e) => fail(&format!("cannot start again: {e}")),
     }
 }
 
