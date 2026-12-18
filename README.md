@@ -6,22 +6,23 @@
 
 <p align="center">A low-latency KVM built for high polling rate mice.</p>
 
-<!-- A demo GIF of the cursor crossing between the two computers goes here,
+<!-- A demo GIF of the cursor crossing between the computers goes here,
      as ![...](docs/demo.gif), once it is filmed. -->
 
-**Floe shares one mouse and keyboard between two computers.** The computer the
-mouse and keyboard are plugged into runs the server; the other one runs the
-client. Push the cursor off the edge of the server's screen and it carries on
-across the client's screen, with the keyboard following it; push it back and it
-returns. Text, HTML and images copied on one computer can be pasted on the
-other.
+**Floe shares one mouse and keyboard between multiple computers.** The
+computer the mouse and keyboard are plugged into runs the server; each of the
+others runs a client. Push the cursor off the edge of the server's screen and it
+carries on across the screen of the computer placed there, with the keyboard
+following it; push it back and it returns. Text, HTML and images copied on one
+computer can be pasted on another.
 
 It is made for mice that report a thousand times a second or more: every move
-the server's mouse makes is passed on as it happens, and nothing between the two
+the server's mouse makes is passed on as it happens, and nothing between the
 computers holds moves back to send them later in a batch.
 
 Status: work in progress. The server runs on Windows and the client on Linux
-with GNOME on Wayland. It is a new program with its own protocol and does not
+with GNOME on Wayland, and for now a server takes one client at a time; more
+clients, a Windows client and a Linux server are on the way. It is a new program with its own protocol and does not
 work with Synergy, Deskflow or Input Leap.
 
 ## How it differs
@@ -123,6 +124,7 @@ cargo build --release --target x86_64-pc-windows-gnu -p floe
 - Placing the screens in a settings window, as Synergy does, including which
   monitor each side attaches to.
 - Copying files and folders.
+- More than one client at a time, each placed on its own side or monitor.
 - A Linux server and a Windows client, then macOS.
 
 ## License
