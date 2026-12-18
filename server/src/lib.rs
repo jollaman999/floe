@@ -213,8 +213,7 @@ pub fn run_watched(
         win::init_process();
         #[cfg(target_os = "macos")]
         mac::init_process()?;
-        let listener = bind_listener(cfg.listen)?;
-        let udp = UdpSocket::bind(listener.local_addr()?)?;
+        let (listener, udp) = bind_ports(cfg.listen)?;
         log!("listening on {} (tcp+udp)", listener.local_addr()?);
         serve(
             listener,
@@ -249,11 +248,15 @@ fn open_clipboard() -> Result<Box<dyn Clipboard + Send>, ClipError> {
 /// ending (one starting again after its settings changed).
 const BIND_WAIT: Duration = Duration::from_secs(5);
 
-/// Binds `addr`, trying again for [`BIND_WAIT`] while it is in use.
-pub(crate) fn bind_listener(addr: SocketAddr) -> io::Result<TcpListener> {
+/// Binds TCP and UDP on `addr`, trying again for [`BIND_WAIT`] while either
+/// is in use: the server before this one lets go of both only as it ends.
+pub(crate) fn bind_ports(addr: SocketAddr) -> io::Result<(TcpListener, UdpSocket)> {
     let until = Instant::now() + BIND_WAIT;
     loop {
-        match TcpListener::bind(addr) {
+        let r = TcpListener::bind(addr)
+            .and_then(|l| Ok((UdpSocket::bind(l.local_addr()?)?, l)))
+            .map(|(u, l)| (l, u));
+        match r {
             Err(e) if e.kind() == io::ErrorKind::AddrInUse && Instant::now() < until => {
                 thread::sleep(Duration::from_millis(200));
             }
