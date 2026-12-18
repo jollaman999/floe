@@ -1,0 +1,588 @@
+//! What to inject, independent of how: turns control and motion messages into
+//! evdev-level operations, tracks held keys and buttons, and maps server
+//! coordinates onto the screen regions.
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+use proto::{BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT};
+
+/// evdev button codes (linux/input-event-codes.h).
+pub const BTN_LEFT: u32 = 0x110;
+pub const BTN_RIGHT: u32 = 0x111;
+pub const BTN_MIDDLE: u32 = 0x112;
+pub const BTN_SIDE: u32 = 0x113;
+pub const BTN_EXTRA: u32 = 0x114;
+
+/// Maps a `proto::BUTTON_*` value to its evdev code.
+pub fn evdev_button(button: u8) -> Option<u32> {
+    match button {
+        BUTTON_LEFT => Some(BTN_LEFT),
+        BUTTON_MIDDLE => Some(BTN_MIDDLE),
+        BUTTON_RIGHT => Some(BTN_RIGHT),
+        BUTTON_BACK => Some(BTN_SIDE),
+        BUTTON_FORWARD => Some(BTN_EXTRA),
+        _ => None,
+    }
+}
+
+/// A rectangle in compositor logical pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl Rect {
+    fn right(&self) -> i64 {
+        i64::from(self.x) + i64::from(self.w)
+    }
+
+    fn bottom(&self) -> i64 {
+        i64::from(self.y) + i64::from(self.h)
+    }
+
+    fn contains(&self, x: i64, y: i64) -> bool {
+        x >= i64::from(self.x) && x < self.right() && y >= i64::from(self.y) && y < self.bottom()
+    }
+
+    /// The point of this rectangle closest to (x, y).
+    fn clamp(&self, x: i64, y: i64) -> (i64, i64) {
+        let cx = x.clamp(i64::from(self.x), self.right() - 1);
+        let cy = y.clamp(i64::from(self.y), self.bottom() - 1);
+        (cx, cy)
+    }
+}
+
+impl fmt::Display for Rect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}x{}+{}+{}", self.w, self.h, self.x, self.y)
+    }
+}
+
+/// The area the absolute pointer can reach: one or more regions (monitors).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Screen {
+    regions: Vec<Rect>,
+    bounds: Rect,
+}
+
+impl Screen {
+    /// `None` when no region has an area.
+    pub fn new(regions: Vec<Rect>) -> Option<Screen> {
+        let mut regions: Vec<Rect> = regions.into_iter().filter(|r| r.w > 0 && r.h > 0).collect();
+        regions.sort_by_key(|r| (r.y, r.x, r.w, r.h));
+        regions.dedup();
+        let first = regions.first()?;
+        let (mut x0, mut y0) = (i64::from(first.x), i64::from(first.y));
+        let (mut x1, mut y1) = (first.right(), first.bottom());
+        for r in &regions[1..] {
+            x0 = x0.min(i64::from(r.x));
+            y0 = y0.min(i64::from(r.y));
+            x1 = x1.max(r.right());
+            y1 = y1.max(r.bottom());
+        }
+        let bounds = Rect {
+            x: i32::try_from(x0).ok()?,
+            y: i32::try_from(y0).ok()?,
+            w: u32::try_from(x1 - x0).ok()?,
+            h: u32::try_from(y1 - y0).ok()?,
+        };
+        Some(Screen { regions, bounds })
+    }
+
+    /// Bounding box of all regions; its size is what `Hello` reports.
+    pub fn bounds(&self) -> Rect {
+        self.bounds
+    }
+
+    /// Maps server coordinates (origin at the top left of the bounding box)
+    /// to compositor coordinates, moved onto the nearest region when the point
+    /// falls outside every region.
+    pub fn map(&self, x: i32, y: i32) -> (i32, i32) {
+        let px = i64::from(self.bounds.x) + i64::from(x);
+        let py = i64::from(self.bounds.y) + i64::from(y);
+        if self.regions.iter().any(|r| r.contains(px, py)) {
+            return (px as i32, py as i32);
+        }
+        let (cx, cy) = self
+            .regions
+            .iter()
+            .map(|r| r.clamp(px, py))
+            .min_by_key(|&(cx, cy)| i128::from(cx - px).pow(2) + i128::from(cy - py).pow(2))
+            .expect("a screen has at least one region");
+        (cx as i32, cy as i32)
+    }
+}
+
+impl fmt::Display for Screen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}x{}", self.bounds.w, self.bounds.h)?;
+        if self.regions.len() > 1 || self.regions[0] != self.bounds {
+            f.write_str(" (regions")?;
+            for r in &self.regions {
+                write!(f, " {r}")?;
+            }
+            f.write_str(")")?;
+        }
+        Ok(())
+    }
+}
+
+/// Input from the server, as the injector receives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cmd {
+    Enter {
+        x: i32,
+        y: i32,
+    },
+    Motion {
+        x: i32,
+        y: i32,
+    },
+    Leave,
+    Key {
+        code: u32,
+        down: bool,
+    },
+    Button {
+        button: u8,
+        down: bool,
+    },
+    Wheel {
+        dx: i32,
+        dy: i32,
+    },
+    /// The connection to the server ended.
+    Disconnected,
+}
+
+/// One evdev-level operation for the injector backend.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Op {
+    /// Absolute position in compositor logical pixels.
+    MoveTo {
+        x: f32,
+        y: f32,
+    },
+    Key {
+        code: u32,
+        down: bool,
+    },
+    Button {
+        code: u32,
+        down: bool,
+    },
+    /// Discrete scroll, 120 per notch, positive = down / right (libei).
+    Scroll {
+        dx: i32,
+        dy: i32,
+    },
+}
+
+/// Drops every `Motion` that is directly followed by another `Motion`: only
+/// the newest absolute position of a run matters. Returns how many were dropped.
+pub fn coalesce(cmds: &mut Vec<Cmd>) -> usize {
+    let before = cmds.len();
+    let mut out: Vec<Cmd> = Vec::with_capacity(before);
+    for c in cmds.drain(..) {
+        if let (Cmd::Motion { .. }, Some(Cmd::Motion { .. })) = (c, out.last()) {
+            out.pop();
+        }
+        out.push(c);
+    }
+    *cmds = out;
+    before - cmds.len()
+}
+
+/// Counts of input the state machine refused.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Ignored {
+    /// Motion, keys, buttons or wheel while the cursor is not on this screen.
+    pub outside: u64,
+    /// A key or button pressed while already down (server autorepeat).
+    pub repeat: u64,
+    /// A key or button released while not down.
+    pub unmatched: u64,
+    /// A button number with no evdev mapping.
+    pub unknown_button: u64,
+}
+
+/// Turns [`Cmd`]s into [`Op`]s.
+///
+/// Input is only injected between `Enter` and `Leave`. Keys and buttons held
+/// down are remembered so `Leave` and `Disconnected` can release them.
+/// Repeated presses are dropped: the compositor repeats held keys itself.
+pub struct State {
+    screen: Screen,
+    entered: bool,
+    keys: BTreeSet<u32>,
+    buttons: BTreeSet<u32>,
+    pub ignored: Ignored,
+}
+
+impl State {
+    pub fn new(screen: Screen) -> State {
+        State {
+            screen,
+            entered: false,
+            keys: BTreeSet::new(),
+            buttons: BTreeSet::new(),
+            ignored: Ignored::default(),
+        }
+    }
+
+    pub fn set_screen(&mut self, screen: Screen) {
+        self.screen = screen;
+    }
+
+    pub fn screen(&self) -> &Screen {
+        &self.screen
+    }
+
+    pub fn entered(&self) -> bool {
+        self.entered
+    }
+
+    fn move_to(&self, x: i32, y: i32, out: &mut Vec<Op>) {
+        let (x, y) = self.screen.map(x, y);
+        out.push(Op::MoveTo {
+            x: x as f32,
+            y: y as f32,
+        });
+    }
+
+    fn release_all(&mut self, out: &mut Vec<Op>) {
+        for code in std::mem::take(&mut self.buttons) {
+            out.push(Op::Button { code, down: false });
+        }
+        for code in std::mem::take(&mut self.keys) {
+            out.push(Op::Key { code, down: false });
+        }
+    }
+
+    /// Updates held state; false when the press or release is to be dropped.
+    fn press(held: &mut BTreeSet<u32>, ignored: &mut Ignored, code: u32, down: bool) -> bool {
+        if down {
+            if held.insert(code) {
+                return true;
+            }
+            ignored.repeat += 1;
+        } else {
+            if held.remove(&code) {
+                return true;
+            }
+            ignored.unmatched += 1;
+        }
+        false
+    }
+
+    pub fn handle(&mut self, cmd: Cmd, out: &mut Vec<Op>) {
+        match cmd {
+            Cmd::Enter { x, y } => {
+                self.entered = true;
+                self.move_to(x, y, out);
+            }
+            Cmd::Leave | Cmd::Disconnected => {
+                self.entered = false;
+                self.release_all(out);
+            }
+            _ if !self.entered => self.ignored.outside += 1,
+            Cmd::Motion { x, y } => self.move_to(x, y, out),
+            Cmd::Key { code, down } => {
+                if Self::press(&mut self.keys, &mut self.ignored, code, down) {
+                    out.push(Op::Key { code, down });
+                }
+            }
+            Cmd::Button { button, down } => {
+                let Some(code) = evdev_button(button) else {
+                    self.ignored.unknown_button += 1;
+                    return;
+                };
+                if Self::press(&mut self.buttons, &mut self.ignored, code, down) {
+                    out.push(Op::Button { code, down });
+                }
+            }
+            Cmd::Wheel { dx, dy } => {
+                if dx != 0 || dy != 0 {
+                    out.push(Op::Scroll {
+                        dx,
+                        dy: dy.saturating_neg(),
+                    });
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proto::WHEEL_DELTA;
+
+    fn rect(x: i32, y: i32, w: u32, h: u32) -> Rect {
+        Rect { x, y, w, h }
+    }
+
+    fn one() -> Screen {
+        Screen::new(vec![rect(0, 0, 1920, 1080)]).unwrap()
+    }
+
+    fn run(state: &mut State, cmds: &[Cmd]) -> Vec<Op> {
+        let mut out = Vec::new();
+        for c in cmds {
+            state.handle(*c, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn bounds_union_of_regions() {
+        let s = Screen::new(vec![rect(1920, 0, 1280, 1024), rect(0, 0, 1920, 1080)]).unwrap();
+        assert_eq!(s.bounds(), rect(0, 0, 3200, 1080));
+        let s = Screen::new(vec![rect(-1280, 200, 1280, 1024), rect(0, 0, 1920, 1080)]).unwrap();
+        assert_eq!(s.bounds(), rect(-1280, 0, 3200, 1224));
+        assert_eq!(
+            s.to_string(),
+            "3200x1224 (regions 1920x1080+0+0 1280x1024+-1280+200)"
+        );
+        assert_eq!(one().to_string(), "1920x1080");
+        assert!(Screen::new(vec![rect(0, 0, 0, 10)]).is_none());
+        assert!(Screen::new(Vec::new()).is_none());
+    }
+
+    #[test]
+    fn map_offsets_by_bounds_and_clamps_to_nearest_region() {
+        let s = Screen::new(vec![rect(-1280, 200, 1280, 1024), rect(0, 0, 1920, 1080)]).unwrap();
+        assert_eq!(s.map(0, 200), (-1280, 200));
+        assert_eq!(s.map(1280, 0), (0, 0));
+        // Above the left monitor: the gap at the top goes to the left monitor's top edge.
+        assert_eq!(s.map(100, 50), (-1180, 200));
+        // Below the right monitor: onto its bottom row.
+        assert_eq!(s.map(2000, 1200), (720, 1079));
+        // Past every edge: the far corner.
+        assert_eq!(s.map(i32::MAX, i32::MAX), (1919, 1079));
+        assert_eq!(s.map(i32::MIN, i32::MIN), (-1280, 200));
+        assert_eq!(one().map(1920, 1080), (1919, 1079));
+        assert_eq!(one().map(-5, 7), (0, 7));
+    }
+
+    #[test]
+    fn coalesce_keeps_last_of_each_motion_run_and_order() {
+        let mut cmds = vec![
+            Cmd::Motion { x: 1, y: 1 },
+            Cmd::Motion { x: 2, y: 2 },
+            Cmd::Button {
+                button: 1,
+                down: true,
+            },
+            Cmd::Motion { x: 3, y: 3 },
+            Cmd::Motion { x: 4, y: 4 },
+            Cmd::Motion { x: 5, y: 5 },
+            Cmd::Leave,
+            Cmd::Motion { x: 6, y: 6 },
+        ];
+        assert_eq!(coalesce(&mut cmds), 3);
+        assert_eq!(
+            cmds,
+            vec![
+                Cmd::Motion { x: 2, y: 2 },
+                Cmd::Button {
+                    button: 1,
+                    down: true
+                },
+                Cmd::Motion { x: 5, y: 5 },
+                Cmd::Leave,
+                Cmd::Motion { x: 6, y: 6 },
+            ]
+        );
+        let mut none = vec![Cmd::Leave];
+        assert_eq!(coalesce(&mut none), 0);
+    }
+
+    #[test]
+    fn nothing_is_injected_before_enter_or_after_leave() {
+        let mut st = State::new(one());
+        let out = run(
+            &mut st,
+            &[
+                Cmd::Motion { x: 5, y: 5 },
+                Cmd::Key {
+                    code: 30,
+                    down: true,
+                },
+                Cmd::Wheel { dx: 0, dy: 120 },
+            ],
+        );
+        assert!(out.is_empty());
+        assert_eq!(st.ignored.outside, 3);
+        let out = run(
+            &mut st,
+            &[
+                Cmd::Enter { x: 10, y: 20 },
+                Cmd::Motion { x: 11, y: 21 },
+                Cmd::Leave,
+                Cmd::Motion { x: 12, y: 22 },
+            ],
+        );
+        assert_eq!(
+            out,
+            vec![
+                Op::MoveTo { x: 10.0, y: 20.0 },
+                Op::MoveTo { x: 11.0, y: 21.0 }
+            ]
+        );
+        assert_eq!(st.ignored.outside, 4);
+        assert!(!st.entered());
+    }
+
+    #[test]
+    fn leave_and_disconnect_release_everything_held() {
+        for end in [Cmd::Leave, Cmd::Disconnected] {
+            let mut st = State::new(one());
+            let out = run(
+                &mut st,
+                &[
+                    Cmd::Enter { x: 0, y: 0 },
+                    Cmd::Key {
+                        code: 29,
+                        down: true,
+                    },
+                    Cmd::Key {
+                        code: 30,
+                        down: true,
+                    },
+                    Cmd::Key {
+                        code: 30,
+                        down: false,
+                    },
+                    Cmd::Button {
+                        button: BUTTON_LEFT,
+                        down: true,
+                    },
+                    Cmd::Key {
+                        code: 42,
+                        down: true,
+                    },
+                    end,
+                ],
+            );
+            assert_eq!(
+                out[out.len() - 3..],
+                [
+                    Op::Button {
+                        code: BTN_LEFT,
+                        down: false
+                    },
+                    Op::Key {
+                        code: 29,
+                        down: false
+                    },
+                    Op::Key {
+                        code: 42,
+                        down: false
+                    },
+                ]
+            );
+            // Nothing left to release a second time.
+            assert!(run(&mut st, &[Cmd::Leave]).is_empty());
+        }
+    }
+
+    #[test]
+    fn repeats_and_unmatched_releases_are_dropped() {
+        let mut st = State::new(one());
+        let out = run(
+            &mut st,
+            &[
+                Cmd::Enter { x: 0, y: 0 },
+                Cmd::Key {
+                    code: 30,
+                    down: true,
+                },
+                Cmd::Key {
+                    code: 30,
+                    down: true,
+                },
+                Cmd::Key {
+                    code: 30,
+                    down: false,
+                },
+                Cmd::Key {
+                    code: 30,
+                    down: false,
+                },
+                Cmd::Button {
+                    button: 9,
+                    down: true,
+                },
+            ],
+        );
+        assert_eq!(
+            out[1..],
+            [
+                Op::Key {
+                    code: 30,
+                    down: true
+                },
+                Op::Key {
+                    code: 30,
+                    down: false
+                }
+            ]
+        );
+        assert_eq!(
+            st.ignored,
+            Ignored {
+                outside: 0,
+                repeat: 1,
+                unmatched: 1,
+                unknown_button: 1
+            }
+        );
+    }
+
+    #[test]
+    fn buttons_map_to_evdev_and_wheel_flips_vertical() {
+        let mut st = State::new(one());
+        let mut cmds = vec![Cmd::Enter { x: 0, y: 0 }];
+        for b in [
+            BUTTON_LEFT,
+            BUTTON_MIDDLE,
+            BUTTON_RIGHT,
+            BUTTON_BACK,
+            BUTTON_FORWARD,
+        ] {
+            cmds.push(Cmd::Button {
+                button: b,
+                down: true,
+            });
+        }
+        cmds.push(Cmd::Wheel {
+            dx: WHEEL_DELTA,
+            dy: 2 * WHEEL_DELTA,
+        });
+        cmds.push(Cmd::Wheel { dx: 0, dy: 0 });
+        let out = run(&mut st, &cmds);
+        let codes: Vec<u32> = out
+            .iter()
+            .filter_map(|o| match o {
+                Op::Button { code, down: true } => Some(*code),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            codes,
+            [BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE, BTN_EXTRA]
+        );
+        assert_eq!(
+            out.last(),
+            Some(&Op::Scroll {
+                dx: WHEEL_DELTA,
+                dy: -2 * WHEEL_DELTA
+            })
+        );
+    }
+}

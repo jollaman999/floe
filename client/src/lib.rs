@@ -1,1 +1,95 @@
 //! Linux client: injects input received from the server.
+//!
+//! [`run`] opens a RemoteDesktop session through the xdg desktop portal, takes
+//! the libei socket it hands out, and injects what the server sends: absolute
+//! pointer positions from the UDP motion channel, and Enter / Leave, keys,
+//! buttons and wheel from the TCP control channel. The screen size sent in
+//! `Hello` is the bounding box of the absolute pointer regions libei reports.
+//!
+//! The motion channel: the client binds an ephemeral UDP port and, right after
+//! `Welcome` and then every 2 seconds, sends a motion datagram (position 0, 0)
+//! from it to the server's UDP port (the TCP port). The server sends motion to
+//! where that came from; NATs and stateful firewalls keep the path open. The
+//! server's `Ping` is answered with a `Pong` carrying the same value.
+
+use std::fmt;
+use std::io;
+use std::net::SocketAddr;
+
+#[cfg(target_os = "linux")]
+mod ei;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod inject;
+#[cfg(target_os = "linux")]
+pub mod portal;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod session;
+
+/// Name used for the log prefix, the libei client name and the state folder.
+pub const APP: &str = "floe";
+
+#[derive(Debug, Clone)]
+pub struct ClientConfig {
+    /// Server address; TCP control and UDP motion use the same port.
+    pub server: SocketAddr,
+    /// Pairing secret shared with the server.
+    pub secret: String,
+    /// Name of this machine, sent in `Hello`.
+    pub name: String,
+}
+
+#[derive(Debug)]
+pub enum ClientError {
+    /// This platform has no injector.
+    Unsupported,
+    Io(io::Error),
+    Proto(proto::ProtoError),
+    /// The server sent something this client does not expect.
+    Protocol(String),
+    /// The portal session or libei could not be opened, or stopped.
+    Injector(String),
+}
+
+impl fmt::Display for ClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsupported => f.write_str("input injection is only implemented on Linux"),
+            Self::Io(e) => write!(f, "i/o error: {e}"),
+            Self::Proto(e) => write!(f, "{e}"),
+            Self::Protocol(e) => write!(f, "protocol: {e}"),
+            Self::Injector(e) => write!(f, "injector: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ClientError {}
+
+impl From<io::Error> for ClientError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<proto::ProtoError> for ClientError {
+    fn from(e: proto::ProtoError) -> Self {
+        Self::Proto(e)
+    }
+}
+
+/// Runs the client: opens the injector, then connects to the server and
+/// reconnects 2 seconds after each disconnect. Blocks; returns only when the
+/// injector cannot go on (portal refused or closed, libei disconnected).
+pub fn run(cfg: ClientConfig) -> Result<(), ClientError> {
+    #[cfg(target_os = "linux")]
+    {
+        let (events_tx, events) = std::sync::mpsc::channel();
+        let inj = ei::start(events_tx.clone())?;
+        let screen = session::wait_screen(&events)?;
+        session::serve(&cfg, screen, &inj, &events_tx, &events)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = cfg;
+        Err(ClientError::Unsupported)
+    }
+}

@@ -5,3 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+proto.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+clip = { path = "../clip" }
+reis = { version = "0.7", default-features = false }
+rustix = { version = "1", default-features = false, features = ["std", "time"] }
+zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }

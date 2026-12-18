@@ -9,3 +9,7 @@ name = "floe"
 path = "src/main.rs"
 
 [dependencies]
+proto.workspace = true
+ring.workspace = true
+server = { path = "../server" }
+client = { path = "../client" }

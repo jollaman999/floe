@@ -1,0 +1,615 @@
+//! The connection to the server: handshake, `Hello` / `Welcome`, the control
+//! messages and the motion datagrams, and reconnecting. Platform independent;
+//! the injector behind [`InjectorHandle`] does the platform part.
+
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use proto::{Conn, ConnReader, ConnWriter, MotionReceiver, MotionSender, Msg, PROTOCOL_VERSION};
+
+use crate::inject::{Cmd, Screen};
+use crate::{ClientConfig, ClientError};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest wait for the handshake and the `Welcome` reply.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const RECONNECT_DELAY: Duration = Duration::from_secs(2);
+/// How often the punch (a motion datagram at 0, 0) goes to the server, so it
+/// learns, and NATs and firewalls keep open, the address motion is sent back to.
+/// The first one goes right after `Welcome`.
+const KEEPALIVE_EVERY: Duration = Duration::from_secs(2);
+const MOTION_POLL: Duration = Duration::from_millis(500);
+const STATS_EVERY: Duration = Duration::from_secs(1);
+
+/// What the main loop waits for.
+#[derive(Debug)]
+pub(crate) enum Event {
+    /// The injector has a (new) screen layout.
+    Screen(Screen),
+    /// The injector stopped and cannot inject any more.
+    InjectorFailed(String),
+    /// Connection number `id` ended.
+    ConnEnded { id: u64, reason: String },
+    /// Ends `serve`; used by tests.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Stop,
+}
+
+/// The running injector, seen from the connection side.
+pub(crate) struct InjectorHandle {
+    pub cmds: Sender<Cmd>,
+}
+
+fn log(msg: impl AsRef<str>) {
+    eprintln!("{} client: {}", crate::APP, msg.as_ref());
+}
+
+/// Waits for the injector's first screen layout.
+pub(crate) fn wait_screen(events: &Receiver<Event>) -> Result<Screen, ClientError> {
+    loop {
+        match events.recv() {
+            Ok(Event::Screen(s)) => return Ok(s),
+            Ok(Event::InjectorFailed(r)) => return Err(ClientError::Injector(r)),
+            Ok(Event::Stop) | Err(_) => return Err(ClientError::Injector("stopped".into())),
+            Ok(Event::ConnEnded { .. }) => {}
+        }
+    }
+}
+
+/// Connects, serves and reconnects until the injector fails or `Event::Stop`.
+pub(crate) fn serve(
+    cfg: &ClientConfig,
+    mut screen: Screen,
+    inj: &InjectorHandle,
+    events_tx: &Sender<Event>,
+    events: &Receiver<Event>,
+) -> Result<(), ClientError> {
+    log(format!("screen {screen}"));
+    let mut id = 0;
+    loop {
+        id += 1;
+        match Connection::open(cfg, &screen, inj, events_tx, id) {
+            Ok(conn) => {
+                let r = wait_conn(&conn, id, &mut screen, events);
+                let reason = conn.close();
+                let _ = inj.cmds.send(Cmd::Disconnected);
+                match r {
+                    Wait::Ended(why) => log(format!("disconnected: {}", why.unwrap_or(reason))),
+                    Wait::Exit(r) => return r,
+                }
+            }
+            Err(e) => log(format!("connecting to {}: {e}", cfg.server)),
+        }
+        let until = Instant::now() + RECONNECT_DELAY;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            match events.recv_timeout(left) {
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+                Ok(Event::Screen(s)) => {
+                    log(format!("screen changed to {s}"));
+                    screen = s;
+                }
+                Ok(Event::InjectorFailed(r)) => return Err(ClientError::Injector(r)),
+                Ok(Event::Stop) => return Ok(()),
+                Ok(Event::ConnEnded { .. }) => {}
+            }
+        }
+    }
+}
+
+enum Wait {
+    /// The connection ended; `Some` overrides the reason the threads saw.
+    Ended(Option<String>),
+    Exit(Result<(), ClientError>),
+}
+
+fn wait_conn(conn: &Connection, id: u64, screen: &mut Screen, events: &Receiver<Event>) -> Wait {
+    loop {
+        match events.recv() {
+            Ok(Event::ConnEnded { id: ended, reason }) if ended == id => {
+                return Wait::Ended(Some(reason));
+            }
+            Ok(Event::ConnEnded { .. }) => {}
+            Ok(Event::Screen(s)) => {
+                if s == *screen {
+                    continue;
+                }
+                // Hello is the only place the size goes; reconnect to send it.
+                log(format!("screen changed to {s}, reconnecting"));
+                *screen = s;
+                conn.shutdown();
+                return Wait::Ended(Some("screen changed".into()));
+            }
+            Ok(Event::InjectorFailed(r)) => {
+                conn.shutdown();
+                return Wait::Exit(Err(ClientError::Injector(r)));
+            }
+            Ok(Event::Stop) | Err(_) => {
+                conn.shutdown();
+                return Wait::Exit(Ok(()));
+            }
+        }
+    }
+}
+
+/// One connected session with its two threads.
+struct Connection {
+    writer: Arc<Mutex<ConnWriter>>,
+    stop: Arc<AtomicBool>,
+    control: Option<JoinHandle<String>>,
+    motion: Option<JoinHandle<()>>,
+}
+
+impl Connection {
+    fn open(
+        cfg: &ClientConfig,
+        screen: &Screen,
+        inj: &InjectorHandle,
+        events_tx: &Sender<Event>,
+        id: u64,
+    ) -> Result<Connection, ClientError> {
+        let stream = TcpStream::connect_timeout(&cfg.server, CONNECT_TIMEOUT)?;
+        let timeouts = stream.try_clone()?;
+        timeouts.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+        timeouts.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+        let mut conn = Conn::client(stream, &cfg.secret)?;
+        let b = screen.bounds();
+        conn.send(&Msg::Hello {
+            version: PROTOCOL_VERSION,
+            screen_w: b.w,
+            screen_h: b.h,
+            name: cfg.name.clone(),
+        })?;
+        let session_id = match conn.recv()? {
+            Msg::Welcome {
+                version,
+                session_id,
+            } if version == PROTOCOL_VERSION => session_id,
+            Msg::Welcome { version, .. } => {
+                return Err(ClientError::Protocol(format!(
+                    "server speaks version {version}, this client {PROTOCOL_VERSION}"
+                )));
+            }
+            other => {
+                return Err(ClientError::Protocol(format!(
+                    "expected Welcome, got {}",
+                    kind(&other)
+                )));
+            }
+        };
+        timeouts.set_read_timeout(None)?;
+        timeouts.set_write_timeout(None)?;
+        log(format!(
+            "connected to {} (session {session_id:016x}), sent screen {}x{}",
+            cfg.server, b.w, b.h
+        ));
+
+        let local: IpAddr = match cfg.server.ip() {
+            IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+            IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+        };
+        let udp = UdpSocket::bind(SocketAddr::new(local, 0))?;
+        let receiver = conn.motion_receiver(udp.try_clone()?);
+        let sender = conn.motion_sender(udp, cfg.server);
+        let (reader, writer) = conn.split();
+        let writer = Arc::new(Mutex::new(writer));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let motion = {
+            let (stop, cmds) = (stop.clone(), inj.cmds.clone());
+            thread::Builder::new()
+                .name("motion".into())
+                .spawn(move || motion_loop(receiver, sender, cmds, &stop))?
+        };
+        let control = {
+            let (writer, cmds, events) = (writer.clone(), inj.cmds.clone(), events_tx.clone());
+            let stop = stop.clone();
+            thread::Builder::new()
+                .name("control".into())
+                .spawn(move || {
+                    let reason = control_loop(reader, &writer, &cmds);
+                    stop.store(true, Ordering::Relaxed);
+                    let _ = events.send(Event::ConnEnded {
+                        id,
+                        reason: reason.clone(),
+                    });
+                    reason
+                })?
+        };
+        Ok(Connection {
+            writer,
+            stop,
+            control: Some(control),
+            motion: Some(motion),
+        })
+    }
+
+    fn shutdown(&self) {
+        if let Ok(w) = self.writer.lock() {
+            let _ = w.shutdown();
+        }
+    }
+
+    /// Stops both threads; returns why the control channel ended.
+    fn close(mut self) -> String {
+        self.stop.store(true, Ordering::Relaxed);
+        self.shutdown();
+        let reason = self
+            .control
+            .take()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| "control thread panicked".into())
+            })
+            .unwrap_or_default();
+        if let Some(h) = self.motion.take() {
+            let _ = h.join();
+        }
+        reason
+    }
+}
+
+fn kind(m: &Msg) -> &'static str {
+    match m {
+        Msg::Hello { .. } => "Hello",
+        Msg::Welcome { .. } => "Welcome",
+        Msg::Enter { .. } => "Enter",
+        Msg::Leave => "Leave",
+        Msg::Key { .. } => "Key",
+        Msg::Button { .. } => "Button",
+        Msg::Wheel { .. } => "Wheel",
+        Msg::ClipOffer { .. } => "ClipOffer",
+        Msg::ClipRequest { .. } => "ClipRequest",
+        Msg::FileOffer { .. } => "FileOffer",
+        Msg::FileChunk { .. } => "FileChunk",
+        Msg::FileDone { .. } => "FileDone",
+        Msg::Ping { .. } => "Ping",
+        Msg::Pong { .. } => "Pong",
+        Msg::Bye => "Bye",
+    }
+}
+
+/// The command a control message turns into, if any.
+pub(crate) fn command_of(m: &Msg) -> Option<Cmd> {
+    Some(match *m {
+        Msg::Enter { x, y } => Cmd::Enter { x, y },
+        Msg::Leave => Cmd::Leave,
+        Msg::Key { code, down } => Cmd::Key { code, down },
+        Msg::Button { button, down } => Cmd::Button { button, down },
+        Msg::Wheel { dx, dy } => Cmd::Wheel { dx, dy },
+        _ => return None,
+    })
+}
+
+/// Reads control messages until the channel ends; returns why.
+fn control_loop(mut reader: ConnReader, writer: &Mutex<ConnWriter>, cmds: &Sender<Cmd>) -> String {
+    let mut ignored_kinds: Vec<&'static str> = Vec::new();
+    loop {
+        let msg = match reader.recv() {
+            Ok(m) => m,
+            Err(proto::ProtoError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                return "server closed the connection".into();
+            }
+            Err(e) => return e.to_string(),
+        };
+        match &msg {
+            Msg::Enter { x, y } => log(format!("enter at ({x}, {y})")),
+            Msg::Leave => log("leave"),
+            Msg::Ping { t_us } => {
+                let r = writer
+                    .lock()
+                    .map_err(|_| "writer poisoned".to_string())
+                    .and_then(|mut w| {
+                        w.send(&Msg::Pong { t_us: *t_us })
+                            .map_err(|e| e.to_string())
+                    });
+                if let Err(e) = r {
+                    return format!("sending Pong: {e}");
+                }
+            }
+            Msg::Bye => return "server said Bye".into(),
+            _ => {}
+        }
+        match command_of(&msg) {
+            Some(c) => {
+                if cmds.send(c).is_err() {
+                    return "injector stopped".into();
+                }
+            }
+            None => {
+                let k = kind(&msg);
+                if !matches!(msg, Msg::Ping { .. } | Msg::Pong { .. })
+                    && !ignored_kinds.contains(&k)
+                {
+                    log(format!("ignoring {k} messages"));
+                    ignored_kinds.push(k);
+                }
+            }
+        }
+    }
+}
+
+/// Per-second motion counts for the log.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MotionStats {
+    /// Accepted datagrams.
+    pub accepted: u64,
+    /// Accepted but replaced by a newer one already waiting in the socket.
+    pub superseded: u64,
+    pub stale: u64,
+    pub bad: u64,
+}
+
+impl MotionStats {
+    /// The log line for one interval, `None` when nothing happened.
+    pub fn line(&self, secs: f64) -> Option<String> {
+        if *self == MotionStats::default() {
+            return None;
+        }
+        let rate = (self.accepted as f64 / secs.max(1e-3)).round() as u64;
+        Some(format!(
+            "motion {rate}/s (superseded {}, dropped stale {}, bad {})",
+            self.superseded, self.stale, self.bad
+        ))
+    }
+}
+
+fn motion_loop(
+    mut rx: MotionReceiver,
+    mut keepalive: MotionSender,
+    cmds: Sender<Cmd>,
+    stop: &AtomicBool,
+) {
+    if let Err(e) = rx.socket().set_read_timeout(Some(MOTION_POLL)) {
+        log(format!("motion socket: {e}"));
+        return;
+    }
+    let mut next_keepalive = Instant::now();
+    let mut stats = MotionStats::default();
+    let mut interval_start = Instant::now();
+    let (mut stale_seen, mut bad_seen) = (0, 0);
+    while !stop.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if now >= next_keepalive {
+            if let Err(e) = keepalive.send(0, 0) {
+                log(format!("motion keepalive: {e}"));
+            }
+            next_keepalive = now + KEEPALIVE_EVERY;
+        }
+        match rx.recv() {
+            Ok((m, _)) => {
+                let (latest, superseded) = drain_newest(&mut rx, (m.x, m.y));
+                stats.accepted += 1 + superseded;
+                stats.superseded += superseded;
+                if cmds
+                    .send(Cmd::Motion {
+                        x: latest.0,
+                        y: latest.1,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
+            Err(e) => {
+                log(format!("motion socket: {e}"));
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+        let elapsed = interval_start.elapsed();
+        if elapsed >= STATS_EVERY {
+            stats.stale = rx.dropped_stale() - stale_seen;
+            stats.bad = rx.dropped_bad() - bad_seen;
+            (stale_seen, bad_seen) = (rx.dropped_stale(), rx.dropped_bad());
+            if let Some(line) = stats.line(elapsed.as_secs_f64()) {
+                log(line);
+            }
+            stats = MotionStats::default();
+            interval_start = Instant::now();
+        }
+    }
+}
+
+/// Reads whatever accepted datagrams are already waiting and returns the newest
+/// position with how many were passed over.
+fn drain_newest(rx: &mut MotionReceiver, first: (i32, i32)) -> ((i32, i32), u64) {
+    let mut latest = first;
+    let mut superseded = 0;
+    if rx.socket().set_nonblocking(true).is_err() {
+        return (latest, 0);
+    }
+    while let Ok((m, _)) = rx.recv() {
+        latest = (m.x, m.y);
+        superseded += 1;
+    }
+    let _ = rx.socket().set_nonblocking(false);
+    (latest, superseded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inject::Rect;
+    use proto::{BUTTON_LEFT, MotionDrop, MotionFilter};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+
+    #[test]
+    fn stats_line_only_with_activity() {
+        assert_eq!(MotionStats::default().line(1.0), None);
+        let s = MotionStats {
+            accepted: 500,
+            superseded: 3,
+            stale: 2,
+            bad: 1,
+        };
+        assert_eq!(
+            s.line(0.5).unwrap(),
+            "motion 1000/s (superseded 3, dropped stale 2, bad 1)"
+        );
+    }
+
+    #[test]
+    fn control_messages_map_to_commands() {
+        assert_eq!(
+            command_of(&Msg::Enter { x: 1, y: 2 }),
+            Some(Cmd::Enter { x: 1, y: 2 })
+        );
+        assert_eq!(command_of(&Msg::Leave), Some(Cmd::Leave));
+        assert_eq!(
+            command_of(&Msg::Wheel { dx: 0, dy: -120 }),
+            Some(Cmd::Wheel { dx: 0, dy: -120 })
+        );
+        assert_eq!(command_of(&Msg::Ping { t_us: 1 }), None);
+        assert_eq!(command_of(&Msg::Bye), None);
+    }
+
+    fn screen() -> Screen {
+        Screen::new(vec![Rect {
+            x: 0,
+            y: 0,
+            w: 1280,
+            h: 800,
+        }])
+        .unwrap()
+    }
+
+    /// A fake server: checks Hello, learns the motion address from the
+    /// keepalive, then plays Enter, motion, a key and Leave, answers Ping and
+    /// hangs up. Returns the Hello it got and the Pong.
+    fn fake_server(listener: TcpListener, udp: UdpSocket) -> (Msg, Msg) {
+        let (s, _) = listener.accept().unwrap();
+        let mut conn = Conn::server(s, "pw").unwrap();
+        let hello = conn.recv().unwrap();
+        conn.send(&Msg::Welcome {
+            version: PROTOCOL_VERSION,
+            session_id: 7,
+        })
+        .unwrap();
+        let mut filter = MotionFilter::new(conn.udp_rx_key());
+        let mut buf = [0u8; 64];
+        let peer = loop {
+            let (n, from) = udp.recv_from(&mut buf).unwrap();
+            match filter.open(&buf[..n]) {
+                Ok(m) => {
+                    assert_eq!((m.x, m.y), (0, 0));
+                    break from;
+                }
+                Err(MotionDrop::Stale) => {}
+                Err(e) => panic!("keepalive rejected: {e:?}"),
+            }
+        };
+        let mut motion = conn.motion_sender(udp, peer);
+        conn.send(&Msg::Enter { x: 0, y: 400 }).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        for i in 1..=50 {
+            motion.send(i * 10, 400).unwrap();
+        }
+        thread::sleep(Duration::from_millis(200));
+        conn.send(&Msg::Button {
+            button: BUTTON_LEFT,
+            down: true,
+        })
+        .unwrap();
+        conn.send(&Msg::Key {
+            code: 30,
+            down: true,
+        })
+        .unwrap();
+        conn.send(&Msg::Ping { t_us: 99 }).unwrap();
+        let pong = conn.recv().unwrap();
+        conn.send(&Msg::Leave).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        (hello, pong)
+    }
+
+    #[test]
+    fn serves_a_session_and_reports_disconnect() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let udp = UdpSocket::bind(addr).unwrap();
+        let server = thread::spawn(move || fake_server(listener, udp));
+
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let cfg = ClientConfig {
+            server: addr,
+            secret: "pw".into(),
+            name: "test-desk".into(),
+        };
+        let client = {
+            let ev_tx = ev_tx.clone();
+            thread::spawn(move || {
+                serve(
+                    &cfg,
+                    screen(),
+                    &InjectorHandle { cmds: cmd_tx },
+                    &ev_tx,
+                    &ev_rx,
+                )
+            })
+        };
+        let (hello, pong) = server.join().unwrap();
+        assert_eq!(
+            hello,
+            Msg::Hello {
+                version: PROTOCOL_VERSION,
+                screen_w: 1280,
+                screen_h: 800,
+                name: "test-desk".into()
+            }
+        );
+        assert_eq!(pong, Msg::Pong { t_us: 99 });
+
+        let mut got = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !got.contains(&Cmd::Disconnected) && Instant::now() < deadline {
+            if let Ok(c) = cmd_rx.recv_timeout(Duration::from_millis(100)) {
+                got.push(c);
+            }
+        }
+        ev_tx.send(Event::Stop).unwrap();
+        assert!(client.join().unwrap().is_ok());
+
+        let motions: Vec<(i32, i32)> = got
+            .iter()
+            .filter_map(|c| match c {
+                Cmd::Motion { x, y } => Some((*x, *y)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(motions.last(), Some(&(500, 400)), "{got:?}");
+        assert!(motions.windows(2).all(|w| w[0].0 < w[1].0), "{motions:?}");
+        let others: Vec<Cmd> = got
+            .into_iter()
+            .filter(|c| !matches!(c, Cmd::Motion { .. }))
+            .collect();
+        assert_eq!(
+            others,
+            vec![
+                Cmd::Enter { x: 0, y: 400 },
+                Cmd::Button {
+                    button: BUTTON_LEFT,
+                    down: true
+                },
+                Cmd::Key {
+                    code: 30,
+                    down: true
+                },
+                Cmd::Leave,
+                Cmd::Disconnected,
+            ]
+        );
+    }
+}

@@ -1,0 +1,109 @@
+# Drives the headless GNOME Shell through Mutter's own D-Bus APIs (not the
+# client under test): one RemoteDesktop session with a ScreenCast stream of
+# the monitor, used to click GNOME's permission dialog and take screenshots.
+#   desk.py serve          hold the sessions, answer on SOCK
+#   desk.py CMD ARGS...    send one command to the server
+# Commands: move X Y | click [left|right] | key KEYSYM | shot PATH
+import os, socket, subprocess, sys, time
+
+SOCK = "/tmp/desk.sock"
+BTN = {"left": 0x110, "right": 0x111}
+
+
+def serve():
+    import dbus
+    from dbus.mainloop.glib import DBusGMainLoop
+    from gi.repository import GLib
+
+    DBusGMainLoop(set_as_default=True)
+    bus = dbus.SessionBus()
+    w, h = (int(v) for v in os.environ["SCREEN"].split("x"))
+
+    dc = dbus.Interface(bus.get_object("org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig"),
+                        "org.gnome.Mutter.DisplayConfig")
+    connector = str(dc.GetCurrentState()[1][0][0][0])
+
+    rd = dbus.Interface(bus.get_object("org.gnome.Mutter.RemoteDesktop", "/org/gnome/Mutter/RemoteDesktop"),
+                        "org.gnome.Mutter.RemoteDesktop")
+    rd_path = rd.CreateSession()
+    rd_obj = bus.get_object("org.gnome.Mutter.RemoteDesktop", rd_path)
+    rds = dbus.Interface(rd_obj, "org.gnome.Mutter.RemoteDesktop.Session")
+    sid = rd_obj.Get("org.gnome.Mutter.RemoteDesktop.Session", "SessionId",
+                     dbus_interface="org.freedesktop.DBus.Properties")
+    sc = dbus.Interface(bus.get_object("org.gnome.Mutter.ScreenCast", "/org/gnome/Mutter/ScreenCast"),
+                        "org.gnome.Mutter.ScreenCast")
+    sc_path = sc.CreateSession({"remote-desktop-session-id": sid})
+    scs = dbus.Interface(bus.get_object("org.gnome.Mutter.ScreenCast", sc_path), "org.gnome.Mutter.ScreenCast.Session")
+    stream = scs.RecordMonitor(connector, {"cursor-mode": dbus.UInt32(1)})
+    node = []
+    bus.add_signal_receiver(lambda n: node.append(int(n)), "PipeWireStreamAdded",
+                            "org.gnome.Mutter.ScreenCast.Stream", path=stream)
+    rds.Start()
+    ctx = GLib.MainContext.default()
+    deadline = time.monotonic() + 10
+    while not node and time.monotonic() < deadline:
+        ctx.iteration(False)
+        time.sleep(0.01)
+    if not node:
+        sys.exit("no PipeWire stream")
+    print(f"connector {connector} stream {stream} node {node[0]}", flush=True)
+
+    def handle(line):
+        a = line.split()
+        cmd = a[0]
+        if cmd == "move":
+            rds.NotifyPointerMotionAbsolute(stream, float(a[1]), float(a[2]))
+            return "ok"
+        if cmd == "click":
+            b = BTN[a[1] if len(a) > 1 else "left"]
+            rds.NotifyPointerButton(b, True)
+            time.sleep(0.06)
+            rds.NotifyPointerButton(b, False)
+            return "ok"
+        if cmd == "key":
+            k = int(a[1], 0)
+            rds.NotifyKeyboardKeysym(k, True)
+            time.sleep(0.04)
+            rds.NotifyKeyboardKeysym(k, False)
+            return "ok"
+        if cmd == "shot":
+            r = subprocess.run(["gst-launch-1.0", "-q", "pipewiresrc", f"path={node[0]}", "do-timestamp=true",
+                                "keepalive-time=40", "always-copy=true", "!", "videoconvert", "!",
+                                f"video/x-raw,format=RGB,width={w},height={h}", "!", "videorate", "!",
+                                "pngenc", "snapshot=true", "!", "filesink", f"location={a[1]}"],
+                               capture_output=True, text=True, timeout=20)
+            return "ok" if r.returncode == 0 else "fail " + r.stderr.strip()[-300:]
+        return "unknown command"
+
+    try:
+        os.unlink(SOCK)
+    except FileNotFoundError:
+        pass
+    srv = socket.socket(socket.AF_UNIX)
+    srv.bind(SOCK)
+    srv.listen(4)
+    while True:
+        c, _ = srv.accept()
+        with c:
+            line = c.makefile().readline().strip()
+            try:
+                out = handle(line)
+            except Exception as e:  # report to the caller and keep serving
+                out = f"fail {type(e).__name__}: {e}"
+            c.sendall((out + "\n").encode())
+
+
+def send(args):
+    c = socket.socket(socket.AF_UNIX)
+    c.connect(SOCK)
+    c.sendall((" ".join(args) + "\n").encode())
+    return c.makefile().readline().strip()
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "serve":
+        serve()
+    else:
+        out = send(sys.argv[1:])
+        print(out)
+        sys.exit(1 if out.startswith(("fail", "unknown")) else 0)
