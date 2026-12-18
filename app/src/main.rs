@@ -221,15 +221,20 @@ fn with_tray<E: std::fmt::Display>(
             Err(RecvTimeoutError::Timeout) => {}
         }
     };
-    drop(tray);
-    if restart.load(Ordering::Acquire) {
-        return start_again(command);
-    }
-    settings_ui::close_windows();
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => fail(&e),
-    }
+    // The tray's thread is not waited for, and the process ends at once:
+    // waiting there could hold the ports past the start of the next one.
+    std::mem::forget(tray);
+    let code = if restart.load(Ordering::Acquire) {
+        start_again(command)
+    } else {
+        settings_ui::close_windows();
+        match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => fail(&e),
+        }
+    };
+    let _ = std::io::Write::flush(&mut std::io::stderr());
+    std::process::exit(if code == ExitCode::SUCCESS { 0 } else { 1 })
 }
 
 /// Set for a server or client started again after its settings changed: the
