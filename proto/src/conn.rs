@@ -306,6 +306,14 @@ impl Conn {
         Ok(self.writer.stream.peer_addr()?)
     }
 
+    /// Sets the read timeout of the socket handle messages are read from. On
+    /// Windows each handle of a socket keeps its own, so setting it on another
+    /// clone does not reach this one.
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<(), ProtoError> {
+        self.reader.stream.get_ref().set_read_timeout(timeout)?;
+        Ok(())
+    }
+
     /// Key for motion datagrams this side sends (server: s2c, client: c2s).
     pub fn udp_tx_key(&self) -> MotionKey {
         self.udp_tx.clone()

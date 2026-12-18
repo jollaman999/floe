@@ -100,6 +100,7 @@ fn file_channel(stream: TcpStream, secret: &str) -> Result<(Conn, TcpStream), pr
     let socket = stream.try_clone()?;
     stream.set_read_timeout(Some(FIRST_BYTES_TIMEOUT))?;
     let conn = Conn::server_for(stream, secret, Channel::Files)?;
+    conn.set_read_timeout(None)?;
     socket.set_read_timeout(None)?;
     Ok((conn, socket))
 }
@@ -178,5 +179,29 @@ mod tests {
         drop(junk);
         assert!(incoming.recv_timeout(Duration::from_millis(300)).is_err());
         assert!(files_rx.recv_timeout(Duration::from_millis(10)).is_err());
+    }
+
+    #[test]
+    fn a_file_channel_stays_open_while_nothing_is_sent() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (files_tx, files_rx) = mpsc::channel();
+        let files_tx = Mutex::new(files_tx);
+        let _incoming = dispatch(listener, "pw".into(), move |conn, socket| {
+            let _ = files_tx.lock().unwrap().send((conn, socket));
+        });
+        let file = thread::spawn(move || {
+            let s = TcpStream::connect(addr).unwrap();
+            let mut c = Conn::client_for(s, "pw", Channel::Files).unwrap();
+            // Longer than every timeout used while the channel was set up,
+            // with the server already waiting to read.
+            thread::sleep(FIRST_BYTES_TIMEOUT + Duration::from_secs(1));
+            c.send(&proto::Msg::Bye).unwrap();
+            c
+        });
+        let (conn, _socket) = files_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (mut reader, _writer) = conn.split();
+        assert_eq!(reader.recv().unwrap(), proto::Msg::Bye);
+        let _client = file.join().unwrap();
     }
 }
