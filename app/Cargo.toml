@@ -16,6 +16,8 @@ server = { path = "../server" }
 client = { path = "../client" }
 eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tray = { path = "../tray" }
 
 [target.'cfg(windows)'.dependencies]

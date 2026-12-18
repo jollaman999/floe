@@ -19,6 +19,7 @@ mod layout;
 mod layout_conf;
 mod live;
 mod settings_ui;
+mod update;
 
 const USAGE: &str = "usage:
   floe pair [--save]
@@ -182,6 +183,7 @@ fn with_tray<E: std::fmt::Display>(
             Err(e) => fail(&format!("cannot open the settings window: {e}")),
         };
     }
+    update::clean_old();
     let status = Arc::new(Status::new());
     live::publish(role, status.clone());
     let restart = Arc::new(AtomicBool::new(false));
