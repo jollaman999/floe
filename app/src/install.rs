@@ -85,7 +85,7 @@ fn fail(msg: &str) -> ExitCode {
 }
 
 fn role_from_file() -> Option<&'static str> {
-    let cfg = config::load(&config::path()?).ok()?;
+    let (cfg, _) = config::load_keeping_secret(&config::path()?).ok()?;
     if cfg.side.is_some() || !cfg.clients.is_empty() {
         Some("server")
     } else if cfg.server.is_some() {
@@ -380,11 +380,12 @@ fn do_install(role: &str) -> Result<PathBuf, String> {
         eprintln!("floe: no Start menu entry (PowerShell failed)");
     }
     if role == "server" {
-        let rules = format!(
-            "Remove-NetFirewallRule -DisplayName 'Floe server (TCP)','Floe server (UDP)' -ErrorAction SilentlyContinue; New-NetFirewallRule -DisplayName 'Floe server (TCP)' -Direction Inbound -Program '{0}' -Protocol TCP -Action Allow; New-NetFirewallRule -DisplayName 'Floe server (UDP)' -Direction Inbound -Program '{0}' -Protocol UDP -Action Allow",
-            bin.display()
+        let port = server_port();
+        let rules = firewall_rules(&bin, port);
+        println!(
+            "floe: asking Windows to allow the server through the firewall \
+             (TCP and UDP port {port}, private and domain networks)"
         );
-        println!("floe: asking Windows to allow the server through the firewall");
         if !powershell(&rules, true).unwrap_or(false) {
             return Err(format!(
                 "installed at {}, but the firewall was not allowed (UAC cancelled?): \
@@ -394,6 +395,35 @@ fn do_install(role: &str) -> Result<PathBuf, String> {
         }
     }
     Ok(bin)
+}
+
+/// The port the server listens on, as the settings file says, else the default.
+#[cfg(windows)]
+fn server_port() -> u16 {
+    config::path()
+        .and_then(|p| config::load_keeping_secret(&p).ok())
+        .and_then(|(c, _)| c.listen)
+        .map_or(proto::DEFAULT_PORT, |a| a.port())
+}
+
+/// The PowerShell that lets the server at `bin` take TCP and UDP on `port`,
+/// on private and domain networks only: not on a public one, such as a café's.
+#[cfg(any(windows, test))]
+fn firewall_rules(bin: &Path, port: u16) -> String {
+    let rule = |proto: &str| {
+        format!(
+            "New-NetFirewallRule -DisplayName 'Floe server ({proto})' -Direction Inbound \
+             -Program '{}' -Protocol {proto} -LocalPort {port} -Profile Private,Domain \
+             -Action Allow",
+            bin.display()
+        )
+    };
+    format!(
+        "Remove-NetFirewallRule -DisplayName 'Floe server (TCP)','Floe server (UDP)' \
+         -ErrorAction SilentlyContinue; {}; {}",
+        rule("TCP"),
+        rule("UDP")
+    )
 }
 
 #[cfg(windows)]
@@ -447,6 +477,32 @@ fn do_uninstall(_purge: bool) -> Vec<(&'static str, std::io::Result<()>)> {
         "uninstall",
         Err(std::io::Error::other("not available on this system yet")),
     )]
+}
+
+#[cfg(test)]
+mod firewall_tests {
+    use super::*;
+
+    #[test]
+    fn rules_allow_only_the_port_on_private_and_domain_networks() {
+        let r = firewall_rules(Path::new(r"C:\Users\u\AppData\Local\floe\floe.exe"), 25000);
+        assert!(
+            r.starts_with(
+                "Remove-NetFirewallRule -DisplayName 'Floe server (TCP)','Floe server (UDP)' "
+            ),
+            "{r}"
+        );
+        for proto in ["TCP", "UDP"] {
+            let rule = format!(
+                "New-NetFirewallRule -DisplayName 'Floe server ({proto})' -Direction Inbound \
+                 -Program 'C:\\Users\\u\\AppData\\Local\\floe\\floe.exe' -Protocol {proto} \
+                 -LocalPort 25000 -Profile Private,Domain -Action Allow"
+            );
+            assert!(r.contains(&rule), "{r}");
+        }
+        // Passed inside double quotes to the elevated PowerShell.
+        assert!(!r.contains('"'), "{r}");
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

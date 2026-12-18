@@ -5,10 +5,14 @@
 //!    and the restore token saved last time, if any, then
 //!    `Clipboard.RequestClipboard` so the same session (and the same dialog)
 //!    also covers the clipboard.
-//! 3. `RemoteDesktop.Start`. Without a usable restore token GNOME shows a
-//!    dialog the user has to accept. The answer carries the next restore token;
+//! 3. `RemoteDesktop.Start`. Without a usable restore token the desktop shows
+//!    a dialog the user has to accept. The answer carries the next restore token;
 //!    each token works once, so it is saved again every time.
 //! 4. `RemoteDesktop.ConnectToEIS` hands out the libei socket.
+//!
+//! Before step 1 the portal's `version` (2 or later) and its methods (with
+//! `ConnectToEIS`) are looked at: an older portal (GNOME 42, Ubuntu 22.04)
+//! would show the dialog and fail only after the user allowed it.
 //!
 //! The clipboard is joined with `clip::portal::PortalClipboard::attach`, on
 //! [`Session::connection`] and [`Session::path`], when
@@ -38,6 +42,10 @@ const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const REMOTE_DESKTOP: &str = "org.freedesktop.portal.RemoteDesktop";
 const REQUEST: &str = "org.freedesktop.portal.Request";
 const SESSION: &str = "org.freedesktop.portal.Session";
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+const INTROSPECTABLE: &str = "org.freedesktop.DBus.Introspectable";
+/// The first `RemoteDesktop` version with `ConnectToEIS`.
+const EIS_VERSION: u32 = 2;
 
 const DEVICE_KEYBOARD: u32 = 1;
 const DEVICE_POINTER: u32 = 2;
@@ -45,7 +53,7 @@ const PERSIST_UNTIL_REVOKED: u32 = 2;
 
 /// Longest wait for a portal call, or for a `Response` that needs no user.
 const CALL_WAIT: Duration = Duration::from_secs(10);
-/// How long GNOME's dialog may wait for the user.
+/// How long the desktop's dialog may wait for the user.
 pub const DIALOG_WAIT: Duration = Duration::from_secs(300);
 const LONGEST_TOKEN: usize = 256;
 
@@ -314,10 +322,75 @@ fn token(n: u32) -> String {
     )
 }
 
+/// What to do on a desktop whose portal cannot give Floe the input.
+pub const TOO_OLD_HINT: &str = "log in with an X11 session instead (\"Ubuntu on Xorg\" on \
+     Ubuntu's login screen) or use a newer desktop";
+
+/// Whether the RemoteDesktop portal can hand out a libei socket: `version` is
+/// its `version` property (`Err`: no such portal), `connect_to_eis` whether
+/// its interface lists that method (`None`: it could not be read).
+fn check_portal(version: Result<u32, String>, connect_to_eis: Option<bool>) -> Result<(), String> {
+    let why = match version {
+        Err(e) => format!("the desktop has no remote desktop portal ({e})"),
+        Ok(v) if v < EIS_VERSION => format!(
+            "the desktop's remote desktop portal is version {v}, without ConnectToEIS \
+             (version {EIS_VERSION} and later)"
+        ),
+        Ok(_) if connect_to_eis == Some(false) => {
+            "the desktop's remote desktop portal has no ConnectToEIS".to_string()
+        }
+        Ok(_) => return Ok(()),
+    };
+    Err(format!(
+        "{why}: this desktop is too old for Floe on Wayland; {TOO_OLD_HINT}"
+    ))
+}
+
+/// Whether introspection `xml` lists `method` in interface `iface`.
+fn lists_method(xml: &str, iface: &str, method: &str) -> bool {
+    let start = format!("<interface name=\"{iface}\">");
+    let Some(at) = xml.find(&start) else {
+        return false;
+    };
+    let body = &xml[at + start.len()..];
+    let body = &body[..body.find("</interface>").unwrap_or(body.len())];
+    body.contains(&format!("<method name=\"{method}\""))
+}
+
+/// Looks at the portal before anything shows a dialog (see [`check_portal`]).
+fn check_remote_desktop(conn: &Connection) -> Result<(), String> {
+    let version = conn
+        .call_method(
+            Some(PORTAL),
+            PORTAL_PATH,
+            Some(PROPERTIES),
+            "Get",
+            &(REMOTE_DESKTOP, "version"),
+        )
+        .map_err(|e| e.to_string())
+        .and_then(|r| {
+            let v: OwnedValue = r.body().deserialize().map_err(|e| e.to_string())?;
+            u32::try_from(v).map_err(|e| e.to_string())
+        });
+    let connect_to_eis = conn
+        .call_method(
+            Some(PORTAL),
+            PORTAL_PATH,
+            Some(INTROSPECTABLE),
+            "Introspect",
+            &(),
+        )
+        .ok()
+        .and_then(|r| r.body().deserialize::<String>().ok())
+        .map(|xml| lists_method(&xml, REMOTE_DESKTOP, "ConnectToEIS"));
+    check_portal(version, connect_to_eis)
+}
+
 /// Opens a session with keyboard and pointer and returns it with the libei
 /// socket. `log` gets one line per step that may need the user.
 pub fn open(token_file: Option<&Path>, log: impl Fn(&str)) -> Result<(Session, OwnedFd), String> {
     let conn = Connection::session().map_err(|e| format!("session bus: {e}"))?;
+    check_remote_desktop(&conn)?;
     let signals = subscribe(&conn)?;
 
     let options: HashMap<&str, Value> = HashMap::from([
@@ -375,7 +448,7 @@ pub fn open(token_file: Option<&Path>, log: impl Fn(&str)) -> Result<(Session, O
     log(if restore.is_some() {
         "starting the remote desktop session with the saved permission"
     } else {
-        "starting the remote desktop session: allow it in the dialog GNOME shows"
+        "starting the remote desktop session: allow it in the dialog your desktop shows"
     });
     let options: HashMap<&str, Value> = HashMap::from([("handle_token", token(4).into())]);
     let request = request_of(
@@ -460,6 +533,52 @@ mod tests {
         forget_token(&path).unwrap();
         assert_eq!(load_token(&path), None);
         fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_portal_without_connect_to_eis_is_refused_before_any_dialog() {
+        assert_eq!(check_portal(Ok(2), Some(true)), Ok(()));
+        assert_eq!(check_portal(Ok(3), None), Ok(()));
+        // GNOME 42 (Ubuntu 22.04): version 1, no ConnectToEIS.
+        let e = check_portal(Ok(1), Some(false)).unwrap_err();
+        assert!(e.contains("version 1, without ConnectToEIS"), "{e}");
+        assert!(e.contains("too old for Floe on Wayland"), "{e}");
+        assert!(e.contains("Ubuntu on Xorg"), "{e}");
+        assert!(check_portal(Ok(1), None).is_err());
+        let e = check_portal(Ok(2), Some(false)).unwrap_err();
+        assert!(e.contains("has no ConnectToEIS"), "{e}");
+        let e = check_portal(Err("No such interface".into()), None).unwrap_err();
+        assert!(
+            e.contains("no remote desktop portal (No such interface)"),
+            "{e}"
+        );
+        assert!(e.contains("X11 session"), "{e}");
+    }
+
+    #[test]
+    fn introspection_is_read_per_interface() {
+        let xml = r#"<node>
+ <interface name="org.freedesktop.portal.ScreenCast">
+  <method name="ConnectToEIS"><arg type="h" direction="out"/></method>
+ </interface>
+ <interface name="org.freedesktop.portal.RemoteDesktop">
+  <method name="CreateSession"><arg type="o" direction="out"/></method>
+  <method name="Start"/>
+  <property name="version" type="u" access="read"/>
+ </interface>
+</node>"#;
+        assert!(lists_method(xml, REMOTE_DESKTOP, "Start"));
+        assert!(!lists_method(xml, REMOTE_DESKTOP, "ConnectToEIS"));
+        assert!(!lists_method(
+            xml,
+            "org.freedesktop.portal.Missing",
+            "Start"
+        ));
+        let newer = xml.replace(
+            "<method name=\"Start\"/>",
+            "<method name=\"Start\"/><method name=\"ConnectToEIS\">",
+        );
+        assert!(lists_method(&newer, REMOTE_DESKTOP, "ConnectToEIS"));
     }
 
     #[test]

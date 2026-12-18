@@ -1,7 +1,9 @@
 //! The tray icon of a running server or client: a dot on the icon and the
 //! first menu line tell the link state and the current motion rate, the next
 //! line who is on the other end, and Quit asks the server or client to let go
-//! of the input and return (see [`Status::request_quit`]).
+//! of the input and return (see [`Status::request_quit`]) and sets the exit
+//! flag given to [`spawn`], so the program ends even while the server or
+//! client is being started again with new settings.
 //!
 //! Linux shows a StatusNotifierItem (KDE, GNOME with the AppIndicator
 //! extension, XFCE and others), Windows a notification area icon. The tray
@@ -131,10 +133,7 @@ pub(crate) fn open_info() {
 pub(crate) fn open_settings() {
     // With the command and options this one runs with, so the window shows
     // what runs.
-    let running: Vec<String> = std::env::args()
-        .skip(1)
-        .filter(|a| a != "--verbose")
-        .collect();
+    let running = settings_args(std::env::args().skip(1));
     let started = std::env::current_exe().and_then(|exe| {
         std::process::Command::new(exe)
             .arg("settings")
@@ -145,6 +144,26 @@ pub(crate) fn open_settings() {
     if let Err(e) = started {
         eprintln!("floe: opening the settings window: {e}");
     }
+}
+
+/// The options of this program passed on to the settings window: not
+/// `--verbose`, and not `--secret` with its value, which a command line shows
+/// to every user of the computer (`ps`, Task Manager).
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+fn settings_args(args: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut args = args.into_iter();
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--verbose" => {}
+            "--secret" => {
+                args.next();
+            }
+            _ if a.starts_with("--secret=") => {}
+            _ => out.push(a),
+        }
+    }
+    out
 }
 
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
@@ -193,18 +212,36 @@ impl Drop for Tray {
     }
 }
 
+/// What Quit in the menu does: marks that the program is to end, then asks
+/// the server or client to let go of the input and return. The mark comes
+/// first, so whoever sees the request sees the mark too.
+#[derive(Clone)]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+pub(crate) struct Quit {
+    status: Arc<Status>,
+    exit: Arc<AtomicBool>,
+}
+
+impl Quit {
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+    pub(crate) fn quit(&self) {
+        self.exit.store(true, Ordering::Release);
+        self.status.request_quit();
+    }
+}
+
 #[cfg(target_os = "linux")]
-fn open(view: View, status: Arc<Status>) -> Result<Backend, String> {
-    sni::spawn(view, status).map(Backend::Sni)
+fn open(view: View, quit: Quit) -> Result<Backend, String> {
+    sni::spawn(view, quit).map(Backend::Sni)
 }
 
 #[cfg(windows)]
-fn open(view: View, status: Arc<Status>) -> Result<Backend, String> {
-    windows::spawn(view, status).map(Backend::Windows)
+fn open(view: View, quit: Quit) -> Result<Backend, String> {
+    windows::spawn(view, quit).map(Backend::Windows)
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-fn open(_view: View, _status: Arc<Status>) -> Result<Backend, String> {
+fn open(_view: View, _quit: Quit) -> Result<Backend, String> {
     Err("no tray on this platform".into())
 }
 
@@ -239,9 +276,14 @@ pub(crate) fn label(i: usize) -> String {
         .unwrap_or_else(|| ENGLISH[i].to_string())
 }
 
-pub fn spawn(role: Role, status: Arc<Status>) -> Result<Tray, String> {
+/// Shows the tray icon. Quit in its menu sets `exit` and asks `status` to quit.
+pub fn spawn(role: Role, status: Arc<Status>, exit: Arc<AtomicBool>) -> Result<Tray, String> {
     let mut view = View::new(role, &status.snapshot());
-    let backend = open(view.clone(), status.clone())?;
+    let quit = Quit {
+        status: status.clone(),
+        exit,
+    };
+    let backend = open(view.clone(), quit)?;
     let stop = Arc::new(AtomicBool::new(false));
     let refresher = {
         let stop = stop.clone();
@@ -275,6 +317,28 @@ pub fn spawn(role: Role, status: Arc<Status>) -> Result<Tray, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_secret_is_not_passed_to_the_settings_window() {
+        let args = |a: &[&str]| settings_args(a.iter().map(|s| s.to_string()));
+        assert_eq!(
+            args(&[
+                "server",
+                "--secret",
+                "abcde-fghjk-mnpqr-stuvw-xyz23-45678",
+                "--side",
+                "left",
+                "--verbose",
+            ]),
+            ["server", "--side", "left"]
+        );
+        assert_eq!(
+            args(&["client", "--server", "h", "--secret=x", "--name", "n"]),
+            ["client", "--server", "h", "--name", "n"]
+        );
+        assert_eq!(args(&["client", "--secret"]), ["client"]);
+        assert_eq!(args(&[]), Vec::<String>::new());
+    }
 
     fn snap(state: LinkState, peer: &str, error: &str, rate: Rate) -> Snapshot {
         Snapshot {

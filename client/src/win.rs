@@ -356,7 +356,7 @@ impl Injector {
         if elapsed < STATS_EVERY {
             return;
         }
-        if self.moves > 0 {
+        if self.moves > 0 && proto::status::verbose() {
             log(format!(
                 "injected {}/s absolute moves (coalesced {}, failed batches {})",
                 (self.moves as f64 / elapsed.as_secs_f64()).round(),

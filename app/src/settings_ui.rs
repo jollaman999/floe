@@ -1351,8 +1351,10 @@ impl SettingsApp {
     /// a running server or client over the file, so the window shows what runs.
     pub fn with_running(path: Option<PathBuf>, running: Option<(Role, Config)>) -> Self {
         let (cfg, error) = match &path {
-            Some(p) => match config::load(p) {
-                Ok(c) => (c, None),
+            // A secret not made by `floe pair` shows at its row, with the
+            // rest of the file in the form so a new one can be saved over it.
+            Some(p) => match config::load_keeping_secret(p) {
+                Ok((c, refused)) => (c, refused.map(|e| format!("secret: {e}"))),
                 Err(e) => (Config::default(), Some(e)),
             },
             None => (
@@ -2582,8 +2584,8 @@ pub fn close_windows() {
 /// the system's.
 pub fn tray_labels() -> [String; tray::LABEL_COUNT] {
     let lang = crate::config::path()
-        .and_then(|p| crate::config::load(&p).ok())
-        .and_then(|c| c.language)
+        .and_then(|p| crate::config::load_keeping_secret(&p).ok())
+        .and_then(|(c, _)| c.language)
         .and_then(|c| Lang::from_code(&c))
         .unwrap_or_else(crate::i18n::detect);
     [
@@ -2812,8 +2814,8 @@ pub fn run_info() -> ExitCode {
         }
     }
     let lang = crate::config::path()
-        .and_then(|p| crate::config::load(&p).ok())
-        .and_then(|c| c.language)
+        .and_then(|p| crate::config::load_keeping_secret(&p).ok())
+        .and_then(|(c, _)| c.language)
         .and_then(|c| Lang::from_code(&c))
         .unwrap_or_else(crate::i18n::detect);
     let mut viewport = egui::ViewportBuilder::default()
@@ -3200,9 +3202,46 @@ mod tests {
     }
 
     #[test]
+    fn a_made_up_secret_in_the_file_shows_at_its_row_and_a_new_one_saves() {
+        let (path, dir) = temp_conf("weak-secret");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "role = server\nsecret = correcthorsebatterystaple\nlisten = 0.0.0.0:25000\n\
+             side = left\nalign = center\n",
+        )
+        .unwrap();
+        let mut app = SettingsApp::new(Some(path.clone()));
+        let e = app.error().unwrap_or_default().to_string();
+        assert!(
+            e.starts_with("secret: not a secret made by `floe pair`"),
+            "{e}"
+        );
+        assert_eq!(error_key(&e), Some("secret"));
+        // The rest of the file is in the form, not the defaults.
+        assert_eq!(app.form().port, "25000");
+        assert_eq!(app.form().screens.len(), 1);
+        assert_eq!(app.form().screens[0].placement.side, Side::Left);
+        // Saved as it is, the made-up secret is refused again.
+        assert!(!app.save());
+        assert!(app.error().unwrap().starts_with("secret: "));
+        app.form_mut().secret = crate::new_secret().unwrap();
+        assert!(app.save(), "{:?}", app.error());
+        let cfg = config::load(&path).unwrap();
+        remove(&path, &dir);
+        assert_eq!(cfg.secret.as_deref(), Some(app.form().secret.as_str()));
+        assert_eq!(cfg.side, Some(Side::Left));
+        assert_eq!(cfg.align, Some(Align::Center));
+        assert_eq!(cfg.listen, Some("0.0.0.0:25000".parse().unwrap()));
+    }
+
+    #[test]
     fn errors_go_to_their_row() {
         assert_eq!(error_key("secret is required: press New"), Some("secret"));
-        assert_eq!(error_key("secret: the secret is too short"), Some("secret"));
+        assert_eq!(
+            error_key("secret: not a secret made by `floe pair`"),
+            Some("secret")
+        );
         assert_eq!(error_key("listen: \"x\" is not a port"), Some("listen"));
         assert_eq!(error_key("/cfg/floe.conf: line 1: unknown key"), None);
     }

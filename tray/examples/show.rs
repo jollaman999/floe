@@ -36,7 +36,7 @@ fn main() -> std::process::ExitCode {
             }
         });
     }
-    let tray = match tray::spawn(role, status.clone()) {
+    let tray = match tray::spawn(role, status.clone(), Arc::default()) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("no tray: {e}");

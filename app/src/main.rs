@@ -49,6 +49,9 @@ more clients are placed there by name with client.NAME.* keys";
 
 /// Letters a pairing secret is written in: no 0/o, 1/l/i, so it reads back.
 const ALPHABET: &[u8; 32] = b"abcdefghjkmnpqrstuvwxyz23456789-";
+/// A pairing secret is this many groups of [`SECRET_GROUP_LEN`] letters.
+const SECRET_GROUPS: usize = 6;
+const SECRET_GROUP_LEN: usize = 5;
 
 /// How long Quit in the tray waits for the server or client to let go of
 /// the input before the process ends anyway.
@@ -88,7 +91,7 @@ fn fail(msg: &str) -> ExitCode {
 /// `-`, is never drawn), in groups of five for reading aloud.
 fn new_secret() -> Result<String, String> {
     use ring::rand::{SecureRandom, SystemRandom};
-    let mut bytes = [0u8; 30];
+    let mut bytes = [0u8; SECRET_GROUPS * SECRET_GROUP_LEN];
     SystemRandom::new()
         .fill(&mut bytes)
         .map_err(|_| "no random numbers from the system".to_string())?;
@@ -97,7 +100,7 @@ fn new_secret() -> Result<String, String> {
         .map(|b| ALPHABET[(*b % 31) as usize] as char)
         .collect();
     Ok(letters
-        .chunks(5)
+        .chunks(SECRET_GROUP_LEN)
         .map(|c| c.iter().collect::<String>())
         .collect::<Vec<_>>()
         .join("-"))
@@ -202,9 +205,12 @@ fn with_tray(
     update::clean_old();
     let _lock = lock;
     let status = Arc::new(Status::new());
-    live::publish(role, status.clone());
+    let live = live::publish(role, status.clone());
     let restart = Arc::new(AtomicBool::new(false));
     let reload = Arc::new(AtomicBool::new(false));
+    // Quit in the tray: the process ends, even while new settings are being
+    // applied (`reload`, which shares the status's quit request).
+    let exit = Arc::new(AtomicBool::new(false));
     let next = Arc::new(std::sync::Mutex::new(command.to_string()));
     watch_settings(
         status.clone(),
@@ -214,28 +220,16 @@ fn with_tray(
     );
     let (done_tx, done) = mpsc::channel();
     let worker = {
-        let (status, reload) = (status.clone(), reload.clone());
+        let (status, reload, exit) = (status.clone(), reload.clone(), exit.clone());
         thread::Builder::new().name("floe".into()).spawn(move || {
-            let mut first = true;
-            loop {
-                let r = run(status.clone(), first);
-                first = false;
-                // Saved settings apply in this process: run again with them.
-                if reload.swap(false, Ordering::AcqRel) {
-                    status.reset_quit();
-                    eprintln!("floe: the settings changed, applying them");
-                    continue;
-                }
-                let _ = done_tx.send(r);
-                return;
-            }
+            let _ = done_tx.send(run_until_done(&run, &status, &reload, &exit));
         })
     };
     if let Err(e) = worker {
         return fail(&e.to_string());
     }
     tray::set_labels(settings_ui::tray_labels());
-    let tray = tray::spawn(role, status.clone())
+    let tray = tray::spawn(role, status.clone(), exit.clone())
         .map_err(|e| eprintln!("floe: no tray icon: {e}"))
         .ok();
     let mut quit_at: Option<Instant> = None;
@@ -243,9 +237,7 @@ fn with_tray(
         match done.recv_timeout(Duration::from_millis(100)) {
             Ok(r) => break r,
             Err(RecvTimeoutError::Disconnected) => break Err("stopped unexpectedly".into()),
-            Err(RecvTimeoutError::Timeout)
-                if status.quit_requested() && !reload.load(Ordering::Acquire) =>
-            {
+            Err(RecvTimeoutError::Timeout) if ending(&status, &reload, &exit) => {
                 if quit_at.get_or_insert_with(Instant::now).elapsed() > QUIT_WAIT {
                     eprintln!("floe: did not stop within {QUIT_WAIT:?}, quitting anyway");
                     break Ok(());
@@ -264,6 +256,9 @@ fn with_tray(
             let _ = gone_tx.send(());
         });
     let _ = gone.recv_timeout(Duration::from_secs(1));
+    // Stopped first: a write after the removal would leave a status line of
+    // a process that is gone.
+    live.stop();
     live::clear();
     let code = if restart.load(Ordering::Acquire) {
         let cmd = next.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -277,6 +272,39 @@ fn with_tray(
     };
     let _ = std::io::Write::flush(&mut std::io::stderr());
     std::process::exit(if code == ExitCode::SUCCESS { 0 } else { 1 })
+}
+
+/// Runs the server or client, again each time the settings changed
+/// (`reload`), until it returns for good: Quit in the tray (`exit`) ends it
+/// even when the settings changed too.
+fn run_until_done(
+    run: &impl Fn(Arc<Status>, bool) -> Result<(), String>,
+    status: &Arc<Status>,
+    reload: &AtomicBool,
+    exit: &AtomicBool,
+) -> Result<(), String> {
+    let mut first = true;
+    loop {
+        let r = run(status.clone(), first);
+        first = false;
+        if !exit.load(Ordering::Acquire) && reload.swap(false, Ordering::AcqRel) {
+            status.reset_quit();
+            // A Quit between the look above and the reset: its request was
+            // just taken back, so end here.
+            if !exit.load(Ordering::Acquire) {
+                eprintln!("floe: the settings changed, applying them");
+                continue;
+            }
+        }
+        return r;
+    }
+}
+
+/// Whether the process is ending, so a server or client that does not
+/// return within `QUIT_WAIT` is left behind: Quit in the tray, or a quit
+/// request that is not for applying new settings.
+fn ending(status: &Status, reload: &AtomicBool, exit: &AtomicBool) -> bool {
+    exit.load(Ordering::Acquire) || (status.quit_requested() && !reload.load(Ordering::Acquire))
 }
 
 /// Set for a server or client started again after its settings changed: the
@@ -428,6 +456,55 @@ mod tests {
         assert_eq!(letters.len(), 30);
         assert!(letters.bytes().all(|c| ALPHABET[..31].contains(&c)), "{a}");
         assert_eq!(a.split('-').count(), 6);
+    }
+
+    #[test]
+    fn quit_while_new_settings_are_applied_still_ends() {
+        let status = Arc::new(Status::new());
+        let (reload, exit) = (AtomicBool::new(false), AtomicBool::new(false));
+        let runs = std::cell::Cell::new(0);
+        // The settings change, and Quit is clicked before the run returns.
+        let r = run_until_done(
+            &|s: Arc<Status>, _| {
+                runs.set(runs.get() + 1);
+                reload.store(true, Ordering::Release);
+                s.request_quit();
+                exit.store(true, Ordering::Release);
+                s.request_quit();
+                Ok(())
+            },
+            &status,
+            &reload,
+            &exit,
+        );
+        assert_eq!((r, runs.get()), (Ok(()), 1));
+        assert!(ending(&status, &reload, &exit));
+
+        // Without Quit the run starts again with the new settings, the quit
+        // request taken back; the process is not ending meanwhile.
+        let status = Arc::new(Status::new());
+        let (reload, exit) = (AtomicBool::new(false), AtomicBool::new(false));
+        runs.set(0);
+        let r = run_until_done(
+            &|s: Arc<Status>, first| {
+                runs.set(runs.get() + 1);
+                if first {
+                    reload.store(true, Ordering::Release);
+                    s.request_quit();
+                    assert!(!ending(&s, &reload, &exit));
+                    return Ok(());
+                }
+                assert!(!s.quit_requested());
+                Err("second run".into())
+            },
+            &status,
+            &reload,
+            &exit,
+        );
+        assert_eq!((r, runs.get()), (Err("second run".into()), 2));
+        // A quit request of its own (an update) ends it.
+        status.request_quit();
+        assert!(ending(&status, &reload, &exit));
     }
 
     #[test]

@@ -111,12 +111,28 @@ fn path_from(windows: bool, var: impl Fn(&str) -> Option<OsString>) -> Option<Pa
     Some(dir.join("floe").join("floe.conf"))
 }
 
+/// Checks that `s` is written as `floe pair` writes a secret: six groups of
+/// five letters from [`crate::ALPHABET`] joined by `-`, about 148 random bits.
+/// Nothing else is taken: one who recorded a connection can try secrets
+/// against it offline, so a secret a person made up could be guessed.
 pub fn check_secret(s: &str) -> Result<(), String> {
-    if s.chars().filter(char::is_ascii_alphanumeric).count() < 20 {
-        return Err("the secret is too short: use one made by `floe pair`".into());
+    let letters = &crate::ALPHABET[..crate::ALPHABET.len() - 1];
+    let groups: Vec<&str> = s.split('-').collect();
+    let made_by_pair = groups.len() == crate::SECRET_GROUPS
+        && groups
+            .iter()
+            .all(|g| g.len() == crate::SECRET_GROUP_LEN && g.bytes().all(|b| letters.contains(&b)));
+    if made_by_pair {
+        Ok(())
+    } else {
+        Err(WEAK_SECRET.into())
     }
-    Ok(())
 }
+
+/// Why a secret is refused.
+const WEAK_SECRET: &str = "not a secret made by `floe pair`: run `floe pair --save` or press New \
+     in the settings window, and put the new one on both computers \
+     (a secret a person made up can be guessed from a recorded connection)";
 
 impl Config {
     /// Sets `key` (a file key) from `value`, checking the value.
@@ -245,7 +261,15 @@ fn line_key(line: &str) -> Option<&str> {
 
 /// Reads settings file text; errors name the line (from 1).
 pub fn parse(text: &str) -> Result<Config, String> {
+    parse_with(text, true).map(|(cfg, _)| cfg)
+}
+
+/// [`parse`] when `strict`; else a secret not made by `floe pair` is kept,
+/// with why it is refused beside the settings, so the settings window can
+/// show the rest of the file and offer a new secret instead of showing nothing.
+fn parse_with(text: &str, strict: bool) -> Result<(Config, Option<String>), String> {
     let mut cfg = Config::default();
+    let mut refused = None;
     let mut seen: Vec<(String, usize)> = Vec::new();
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     for (i, line) in text.lines().enumerate() {
@@ -264,17 +288,32 @@ pub fn parse(text: &str) -> Result<Config, String> {
         if value.is_empty() {
             return Err(format!("line {n}: {key} has no value"));
         }
-        cfg.set(key, value).map_err(|e| format!("line {n}: {e}"))?;
+        if key == "secret" && !strict {
+            refused = check_secret(value).err();
+            cfg.secret = Some(value.to_string());
+        } else {
+            cfg.set(key, value).map_err(|e| format!("line {n}: {e}"))?;
+        }
         seen.push((key.to_string(), n));
     }
-    Ok(cfg)
+    Ok((cfg, refused))
 }
 
 /// Settings from the file at `path`; a missing file gives no settings.
 pub fn load(path: &Path) -> Result<Config, String> {
+    load_with(path, true).map(|(cfg, _)| cfg)
+}
+
+/// Like [`load`], but a secret not made by `floe pair` is kept, with why it
+/// is refused beside the settings (see [`parse_with`]).
+pub fn load_keeping_secret(path: &Path) -> Result<(Config, Option<String>), String> {
+    load_with(path, false)
+}
+
+fn load_with(path: &Path, strict: bool) -> Result<(Config, Option<String>), String> {
     match fs::read_to_string(path) {
-        Ok(text) => parse(&text).map_err(|e| format!("{}: {e}", path.display())),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Config::default()),
+        Ok(text) => parse_with(&text, strict).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok((Config::default(), None)),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
@@ -516,6 +555,62 @@ mod tests {
     }
 
     #[test]
+    fn only_secrets_made_by_pair_are_taken() {
+        assert_eq!(check_secret(SECRET), Ok(()));
+        assert_eq!(check_secret(OTHER), Ok(()));
+        for _ in 0..20 {
+            let made = crate::new_secret().unwrap();
+            assert_eq!(check_secret(&made), Ok(()), "{made}");
+        }
+        let refused = [
+            "",
+            "short",
+            // Long enough for the old check (20 letters or digits), but chosen.
+            "correcthorsebatterystaple",
+            "MySecretPassword12345678",
+            // The shape of one, with letters `floe pair` never writes.
+            "abcde-fghij-mnpqr-stuvw-xyz23-45678",
+            "abcde-fghjk-mnpqr-stuvw-xyz23-45670",
+            "ABCDE-FGHJK-MNPQR-STUVW-XYZ23-45678",
+            // Groups missing, too long, too short, or not joined by `-`.
+            "abcde-fghjk-mnpqr-stuvw-xyz23",
+            "abcde-fghjk-mnpqr-stuvw-xyz23-45678-abcde",
+            "abcde-fghjk-mnpqr-stuvw-xyz23-4567",
+            "abcde-fghjk-mnpqr-stuvw-xyz23-456789",
+            "abcdefghjkmnpqrstuvwxyz2345678",
+            "abcde fghjk mnpqr stuvw xyz23 45678",
+            "abcde-fghjk-mnpqr-stuvw-xyz23-45678-",
+            "-abcde-fghjk-mnpqr-stuvw-xyz23-45678",
+            "abcde--fghjk-mnpqr-stuvw-xyz23-4567",
+        ];
+        for s in refused {
+            let e = check_secret(s).unwrap_err();
+            assert!(e.contains("floe pair"), "{s:?}: {e}");
+        }
+        let e = Config::from_options(&[("--secret", "correcthorsebatterystaple")]).unwrap_err();
+        assert!(
+            e.starts_with("--secret: not a secret made by `floe pair`"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_refused_secret_can_be_read_beside_the_rest() {
+        let text = "side = left\nsecret = correcthorsebatterystaple\nlisten = 127.0.0.1:1\n";
+        let e = parse(text).unwrap_err();
+        assert!(e.starts_with("line 2: not a secret made by"), "{e}");
+        let (cfg, refused) = parse_with(text, false).unwrap();
+        assert_eq!(cfg.secret.as_deref(), Some("correcthorsebatterystaple"));
+        assert_eq!(cfg.side, Some(Side::Left));
+        assert_eq!(cfg.listen, Some("127.0.0.1:1".parse().unwrap()));
+        assert!(refused.unwrap().contains("floe pair"));
+        // A good secret is not refused, and other bad values still stop it.
+        let (cfg, refused) = parse_with(&format!("secret = {SECRET}\n"), false).unwrap();
+        assert_eq!((cfg.secret.as_deref(), refused), (Some(SECRET), None));
+        assert!(parse_with("secret = x\nside = middle\n", false).is_err());
+    }
+
+    #[test]
     fn errors_name_the_line() {
         let cases = [
             (
@@ -527,7 +622,10 @@ mod tests {
             ("offset = 1.5\n", "line 1: \"1.5\""),
             ("server_monitor = -1\n", "line 1: \"-1\""),
             ("listen = nowhere\n", "line 1: \"nowhere\""),
-            ("secret = short\n", "line 1: the secret is too short"),
+            (
+                "secret = short\n",
+                "line 1: not a secret made by `floe pair`",
+            ),
             ("side right\n", "line 1: expected `key = value`"),
             ("side =\n", "line 1: side has no value"),
             (

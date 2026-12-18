@@ -1,19 +1,16 @@
 //! StatusNotifierItem over D-Bus (KDE Plasma, GNOME with the AppIndicator
 //! extension, XFCE, LXQt, waybar and others).
 
-use std::sync::Arc;
-
 use ksni::blocking::TrayMethods;
 use ksni::menu::{MenuItem, StandardItem};
-use proto::status::Status;
 
-use super::{APP_NAME, Dot, Entry, View, icon, menu};
+use super::{APP_NAME, Dot, Entry, Quit, View, icon, menu};
 
 const ICON_SIZES: [u32; 5] = [16, 24, 32, 48, 64];
 
 struct Item {
     view: View,
-    status: Arc<Status>,
+    quit: Quit,
 }
 
 /// dbusmenu reads a single underscore as an access key marker.
@@ -100,7 +97,7 @@ impl ksni::Tray for Item {
                 .into(),
                 Entry::Quit => StandardItem {
                     label: super::label(2),
-                    activate: Box::new(|this: &mut Self| this.status.request_quit()),
+                    activate: Box::new(|this: &mut Self| this.quit.quit()),
                     ..Default::default()
                 }
                 .into(),
@@ -125,8 +122,8 @@ impl Drop for Handle {
 
 /// Registers with the StatusNotifierWatcher on the session bus. Fails when
 /// there is no session bus or no watcher.
-pub fn spawn(view: View, status: Arc<Status>) -> Result<Handle, String> {
-    Item { view, status }
+pub fn spawn(view: View, quit: Quit) -> Result<Handle, String> {
+    Item { view, quit }
         .spawn()
         .map(Handle)
         .map_err(|e| e.to_string())

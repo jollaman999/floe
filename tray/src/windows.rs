@@ -13,7 +13,6 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use proto::status::Status;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -26,7 +25,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, WM_APP, WNDPROC,
 };
 
-use super::{APP_NAME, Entry, View, icon, menu};
+use super::{APP_NAME, Entry, Quit, View, icon, menu};
 
 const WM_TRAY_UPDATE: u32 = WM_APP + 1;
 const WM_TRAY_QUIT: u32 = WM_APP + 2;
@@ -210,7 +209,7 @@ fn message_window() -> Result<HWND, String> {
 
 fn run(
     initial: View,
-    status: Arc<Status>,
+    quit: Quit,
     pending: Arc<Mutex<Option<View>>>,
     ready: mpsc::Sender<Result<usize, String>>,
 ) {
@@ -230,7 +229,7 @@ fn run(
     };
     MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
         if event.id == QUIT_ID {
-            status.request_quit();
+            quit.quit();
         } else if event.id == SETTINGS_ID {
             super::open_settings();
         } else if event.id == INFO_ID {
@@ -275,7 +274,7 @@ fn run(
     drop(tray);
 }
 
-pub fn spawn(initial: View, status: Arc<Status>) -> Result<Handle, String> {
+pub fn spawn(initial: View, quit: Quit) -> Result<Handle, String> {
     // Before any window: the server measures the cursor in physical pixels.
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -285,7 +284,7 @@ pub fn spawn(initial: View, status: Arc<Status>) -> Result<Handle, String> {
     let thread_pending = pending.clone();
     let thread = std::thread::Builder::new()
         .name("tray-windows".into())
-        .spawn(move || run(initial, status, thread_pending, ready_tx))
+        .spawn(move || run(initial, quit, thread_pending, ready_tx))
         .map_err(|e| e.to_string())?;
     let window = match ready_rx.recv() {
         Ok(Ok(id)) => id,

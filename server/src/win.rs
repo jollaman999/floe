@@ -151,6 +151,8 @@ struct Ctx {
     last_abs: Option<(i32, i32)>,
     /// Where the server's cursor was at the last hooked move while remote.
     last_pt: Option<(i32, i32)>,
+    /// Lines for the `capture-log` thread to log.
+    log: mpsc::Sender<String>,
 }
 
 impl Ctx {
@@ -174,15 +176,11 @@ impl Ctx {
                         y: client.1,
                     }));
                     let at = monitor_at(server).map_or(server, pointer::center);
-                    log!(
+                    // The field, not `Ctx::log`: `self.out` is borrowed.
+                    let _ = self.log.send(format!(
                         "enter: server ({}, {}) -> client ({}, {}), cursor held at ({}, {})",
-                        server.0,
-                        server.1,
-                        client.0,
-                        client.1,
-                        at.0,
-                        at.1
-                    );
+                        server.0, server.1, client.0, client.1, at.0, at.1
+                    ));
                     self.anchor.hold(at);
                     self.last_pt = Some(at);
                     let pct = monitor_scale_pct(at);
@@ -197,7 +195,10 @@ impl Ctx {
                     self.last_pt = None;
                     unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_VEIL, 0, 0) };
                     let _ = self.events.send(Event::Send(Msg::Leave));
-                    log!("leave ({reason:?}): server cursor at ({}, {})", to.0, to.1);
+                    let _ = self.log.send(format!(
+                        "leave ({reason:?}): server cursor at ({}, {})",
+                        to.0, to.1
+                    ));
                     self.anchor.release();
                     warp = Some(to);
                 }
@@ -350,9 +351,14 @@ impl Ctx {
             .virtual_cursor()
             .map(|(x, y)| format!(", client cursor ({x}, {y})"))
             .unwrap_or_default();
-        log!(
+        self.log(format!(
             "current rate {motions} Hz (raw {raw}/s, hook moves {moves}/s, send errors {errors}){at}"
-        );
+        ));
+    }
+
+    /// Logs a line through the `capture-log` thread (see [`capture_thread`]).
+    fn log(&self, line: String) {
+        let _ = self.log.send(line);
     }
 }
 
@@ -907,6 +913,18 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
         }
     };
     log_screens(p.engine.plan());
+    // Once the hooks are in, this thread runs them: every mouse move and key
+    // of the desktop waits for it. Writing to a console waits as long as the
+    // console does not take the text (a selection in QuickEdit mode holds it
+    // until Esc), so lines go to a thread of their own to be written there.
+    let (log_tx, log_rx) = mpsc::channel::<String>();
+    let logger = thread::Builder::new()
+        .name("capture-log".into())
+        .spawn(move || {
+            for line in log_rx {
+                log!("{line}");
+            }
+        });
     CTX.with(|c| {
         *c.borrow_mut() = Some(Ctx {
             roots: p.engine.roots(),
@@ -927,6 +945,7 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
             stats: Stats::default(),
             last_abs: None,
             last_pt: None,
+            log: log_tx.clone(),
         })
     });
     if let Err(e) = res.hook() {
@@ -936,7 +955,7 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
         return;
     }
     let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
-    log!("input capture started");
+    let _ = log_tx.send("input capture started".into());
 
     let mut msg: MSG = unsafe { zeroed() };
     loop {
@@ -969,6 +988,11 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
     CTX.with(|c| c.borrow_mut().take());
     let (was_remote, to) = released.unwrap_or((false, None));
     warp(to);
+    // The hooks are out: lines still queued are written before the last one.
+    drop(log_tx);
+    if let Ok(t) = logger {
+        let _ = t.join();
+    }
     if was_remote {
         log!("input capture stopped while remote, local input released");
     } else {

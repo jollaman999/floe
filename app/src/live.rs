@@ -4,6 +4,8 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -41,23 +43,66 @@ pub fn log_path() -> PathBuf {
     dir.join("floe.log")
 }
 
-/// Writes the status of `role` every second for as long as the process runs:
-/// a quit that only runs the server or client again with new settings must
-/// not take the status away. [`clear`] removes it as the process ends.
-pub fn publish(role: tray::Role, status: Arc<Status>) {
-    let _ = thread::Builder::new().name("live".into()).spawn(move || {
-        let path = path();
-        loop {
-            let view = tray::View::new(role, &status.snapshot());
-            let role = match role {
-                tray::Role::Server => "server",
-                tray::Role::Client => "client",
-            };
-            let peer = view.peer_line.unwrap_or_default();
-            let _ = fs::write(&path, format!("{role}\n{}\n{peer}\n", view.status_line));
-            thread::sleep(Duration::from_secs(1));
+/// How often the status file is written.
+const EVERY: Duration = Duration::from_secs(1);
+/// How often the writing thread looks whether it is to stop.
+const STOP_POLL: Duration = Duration::from_millis(50);
+/// Longest wait in [`Publisher::stop`] for the writing thread.
+const STOP_WAIT: Duration = Duration::from_secs(1);
+
+/// The thread that writes the status file; [`Publisher::stop`] ends it.
+pub struct Publisher {
+    stop: Arc<AtomicBool>,
+    /// Disconnected once the thread is done writing.
+    done: Option<mpsc::Receiver<()>>,
+}
+
+impl Publisher {
+    /// Ends the writing thread, waiting a moment at most: after this no
+    /// write comes, so [`clear`] can remove the file for good.
+    pub fn stop(self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(done) = self.done {
+            let _ = done.recv_timeout(STOP_WAIT);
         }
-    });
+    }
+}
+
+/// Writes the status of `role` every second until [`Publisher::stop`]: a
+/// quit that only runs the server or client again with new settings must
+/// not take the status away. [`clear`] removes it as the process ends.
+pub fn publish(role: tray::Role, status: Arc<Status>) -> Publisher {
+    publish_to(path(), role, status)
+}
+
+fn publish_to(path: PathBuf, role: tray::Role, status: Arc<Status>) -> Publisher {
+    let stop = Arc::new(AtomicBool::new(false));
+    let (done_tx, done) = mpsc::channel::<()>();
+    let started = {
+        let stop = stop.clone();
+        thread::Builder::new().name("live".into()).spawn(move || {
+            // Dropped as the thread ends, which `Publisher::stop` waits for.
+            let _done = done_tx;
+            while !stop.load(Ordering::Acquire) {
+                let view = tray::View::new(role, &status.snapshot());
+                let role = match role {
+                    tray::Role::Server => "server",
+                    tray::Role::Client => "client",
+                };
+                let peer = view.peer_line.unwrap_or_default();
+                let _ = fs::write(&path, format!("{role}\n{}\n{peer}\n", view.status_line));
+                let mut waited = Duration::ZERO;
+                while waited < EVERY && !stop.load(Ordering::Acquire) {
+                    thread::sleep(STOP_POLL);
+                    waited += STOP_POLL;
+                }
+            }
+        })
+    };
+    Publisher {
+        stop,
+        done: started.is_ok().then_some(done),
+    }
 }
 
 /// Removes the status file, as the process ends.
@@ -90,4 +135,33 @@ fn read_raw() -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_write_comes_after_stop() {
+        let dir = std::env::temp_dir().join(format!("floe-live-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("floe-status");
+        let p = publish_to(path.clone(), tray::Role::Server, Arc::new(Status::new()));
+        let mut tries = 0;
+        while !path.exists() && tries < 100 {
+            thread::sleep(Duration::from_millis(10));
+            tries += 1;
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("server\n"), "{text:?}");
+        let at = std::time::Instant::now();
+        p.stop();
+        assert!(at.elapsed() < STOP_WAIT, "{:?}", at.elapsed());
+        fs::remove_file(&path).unwrap();
+        // Longer than the thread waits between writes.
+        thread::sleep(EVERY + Duration::from_millis(300));
+        let back = path.exists();
+        fs::remove_dir(&dir).unwrap();
+        assert!(!back, "the status file was written again after stop");
+    }
 }

@@ -3,8 +3,9 @@
 //! Version 2 of the interface (GNOME 51):
 //! 1. `CreateSession2`, then `Clipboard.RequestClipboard` on the new session.
 //! 2. `Start` with keyboard and pointer, `persist_mode` 2 and the restore token
-//!    saved last time, if any. Without a usable token GNOME shows a dialog the
-//!    user has to accept; the answer carries the next token, which is saved.
+//!    saved last time, if any. Without a usable token the desktop shows a
+//!    dialog the user has to accept; the answer carries the next token, which
+//!    is saved.
 //!
 //! Version 1 (GNOME 45 to 50) has no restore token and no clipboard:
 //! `CreateSession` shows the dialog every time the session is opened.
@@ -45,7 +46,7 @@ const PERSIST_UNTIL_REVOKED: u32 = 2;
 
 /// Longest wait for a portal call, or for a `Response` that needs no user.
 const CALL_WAIT: Duration = Duration::from_secs(10);
-/// How long GNOME's dialog may wait for the user.
+/// How long the desktop's dialog may wait for the user.
 const DIALOG_WAIT: Duration = Duration::from_secs(300);
 const LONGEST_TOKEN: usize = 256;
 /// Name used for the D-Bus tokens and the state folder.
@@ -342,6 +343,22 @@ fn call_err(method: &str) -> impl Fn(zbus::Error) -> String + '_ {
     }
 }
 
+/// What to do on a desktop whose portal cannot give Floe the input.
+const TOO_OLD_HINT: &str = "log in with an X11 session instead (\"Ubuntu on Xorg\" on \
+     Ubuntu's login screen) or use a newer desktop";
+
+/// The InputCapture portal's `version` property, or why the desktop cannot
+/// run a Floe server on Wayland when there is none (GNOME 44 and older, such
+/// as GNOME 42 on Ubuntu 22.04).
+fn check_version(version: Result<u32, String>) -> Result<u32, String> {
+    version.map_err(|e| {
+        format!(
+            "the desktop has no input capture portal ({e}): this desktop is too old for a \
+             Floe server on Wayland; {TOO_OLD_HINT}"
+        )
+    })
+}
+
 /// An open InputCapture session. Dropping it closes the session, which also
 /// ends any capture still active.
 pub struct Portal {
@@ -361,19 +378,21 @@ impl Portal {
     pub fn open(token_file: Option<&Path>, log: impl Fn(&str)) -> Result<Portal, String> {
         let conn = Connection::session().map_err(|e| format!("session bus: {e}"))?;
         let signals = subscribe(&conn)?;
-        let version = conn
-            .call_method(
+        // Before anything that shows a dialog.
+        let version = check_version(
+            conn.call_method(
                 Some(PORTAL),
                 PORTAL_PATH,
                 Some(PROPERTIES),
                 "Get",
                 &(INPUT_CAPTURE, "version"),
             )
-            .map_err(|e| format!("the desktop has no input capture portal ({e})"))
+            .map_err(|e| e.to_string())
             .and_then(|r| {
                 let v: OwnedValue = r.body().deserialize().map_err(|e| e.to_string())?;
                 u32::try_from(v).map_err(|e| e.to_string())
-            })?;
+            }),
+        )?;
         let mut portal = Portal {
             conn,
             path: String::new(),
@@ -387,8 +406,8 @@ impl Portal {
             portal.start_v2(token_file, &log)?;
         } else {
             log(&format!(
-                "input capture portal version {version}: GNOME asks for permission every time \
-                 the server starts (no restore token before version 2)"
+                "input capture portal version {version}: the desktop asks for permission every \
+                 time the server starts (no restore token before version 2)"
             ));
             portal.create_v1(&log)?;
         }
@@ -462,7 +481,7 @@ impl Portal {
             ("session_handle_token", session.into()),
             ("capabilities", (CAP_KEYBOARD | CAP_POINTER).into()),
         ]);
-        log("opening the input capture session: allow it in the dialog GNOME shows");
+        log("opening the input capture session: allow it in the dialog your desktop shows");
         let reply = self.conn.call_method(
             Some(PORTAL),
             PORTAL_PATH,
@@ -515,7 +534,7 @@ impl Portal {
         log(if restore.is_some() {
             "starting the input capture session with the saved permission"
         } else {
-            "starting the input capture session: allow it in the dialog GNOME shows"
+            "starting the input capture session: allow it in the dialog your desktop shows"
         });
         let reply = self.conn.call_method(
             Some(PORTAL),
@@ -538,7 +557,7 @@ impl Portal {
             let saved = match dict_str(&results, "restore_token").and_then(|t| parse_token(&t)) {
                 Some(t) => save_token(p, &t),
                 None => {
-                    log("the portal gave no restore token: GNOME will ask again next time");
+                    log("the portal gave no restore token: the desktop will ask again next time");
                     forget_token(p)
                 }
             };
@@ -723,6 +742,22 @@ impl Drop for Portal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_input_capture_portal_says_what_to_do() {
+        assert_eq!(check_version(Ok(1)), Ok(1));
+        assert_eq!(check_version(Ok(2)), Ok(2));
+        let e = check_version(Err(
+            "org.freedesktop.DBus.Error.InvalidArgs: No such interface".into(),
+        ))
+        .unwrap_err();
+        assert!(
+            e.starts_with("the desktop has no input capture portal (org."),
+            "{e}"
+        );
+        assert!(e.contains("too old for a Floe server on Wayland"), "{e}");
+        assert!(e.contains("Ubuntu on Xorg"), "{e}");
+    }
 
     fn rect(left: i32, top: i32, w: i32, h: i32) -> Rect {
         Rect {
