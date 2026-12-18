@@ -14,6 +14,7 @@ use proto::status::Status;
 mod config;
 mod font;
 mod i18n;
+mod install;
 mod layout;
 mod layout_conf;
 mod live;
@@ -33,6 +34,11 @@ const USAGE: &str = "usage:
   floe settings
       open the settings window: pairing secret, address, and where the
       client screens are next to this one
+  floe install [server|client]
+      copy floe to a fixed place, start it at login, add it to the app menu
+      (and on a Windows server allow it through the firewall)
+  floe uninstall [--purge]
+      undo install; --purge also removes the settings and received files
   floe --version
   --verbose (or FLOE_LOG=debug) also logs the motion rate every second
 
@@ -59,6 +65,8 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("settings") => settings_ui::run(&args[1..]),
+        Some("install") => install::install(&args[1..]),
+        Some("uninstall") => install::uninstall(&args[1..]),
         Some("pair") => pair(&args[1..]),
         Some("server") => run_server(&args[1..]),
         Some("client") => run_client(&args[1..]),

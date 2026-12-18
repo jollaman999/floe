@@ -87,6 +87,12 @@ enum T {
     Saved,
     NotRunning,
     ConnectionNote,
+    SectionInstall,
+    StartAtLogin,
+    Install,
+    Uninstall,
+    InstallDone,
+    UninstallDone,
     LanguageSummary,
     SystemLanguage,
 }
@@ -192,6 +198,12 @@ impl T {
                 "서버와 클라이언트 모두 이 포트의 TCP 와 UDP 를 씁니다. 서버는 들어오는 TCP·UDP 를, 클라이언트는 나가는 TCP·UDP 를 허용해야 합니다.",
             ),
             LanguageSummary => ("Language of this window", "이 창의 언어"),
+            SectionInstall => ("Install", "설치"),
+            StartAtLogin => ("Start at login", "로그인할 때 시작"),
+            Install => ("Install", "설치"),
+            Uninstall => ("Uninstall", "삭제"),
+            InstallDone => ("Installed", "설치함"),
+            UninstallDone => ("Uninstalled", "삭제함"),
             SystemLanguage => ("As the system", "시스템 설정 따르기"),
         };
         match lang {
@@ -474,6 +486,54 @@ impl T {
                 "Server und Client nutzen beide TCP und UDP auf diesem Port: Der Server muss eingehendes TCP und UDP zulassen, der Client ausgehendes.",
                 "Le serveur et le client utilisent tous deux TCP et UDP sur ce port : le serveur doit accepter TCP et UDP entrants, le client les laisser sortir.",
                 "El servidor y el cliente usan TCP y UDP en este puerto: el servidor debe permitir TCP y UDP entrantes, y el cliente los salientes.",
+            ],
+            SectionInstall => [
+                "インストール",
+                "安装",
+                "安裝",
+                "Installation",
+                "Installation",
+                "Instalación",
+            ],
+            StartAtLogin => [
+                "ログイン時に起動",
+                "登录时启动",
+                "登入時啟動",
+                "Beim Anmelden starten",
+                "Lancer à l'ouverture de session",
+                "Iniciar al iniciar sesión",
+            ],
+            Install => [
+                "インストール",
+                "安装",
+                "安裝",
+                "Installieren",
+                "Installer",
+                "Instalar",
+            ],
+            Uninstall => [
+                "アンインストール",
+                "卸载",
+                "解除安裝",
+                "Deinstallieren",
+                "Désinstaller",
+                "Desinstalar",
+            ],
+            InstallDone => [
+                "インストールしました",
+                "已安装",
+                "已安裝",
+                "Installiert",
+                "Installé",
+                "Instalado",
+            ],
+            UninstallDone => [
+                "アンインストールしました",
+                "已卸载",
+                "已解除安裝",
+                "Deinstalliert",
+                "Désinstallé",
+                "Desinstalado",
             ],
             LanguageSummary => [
                 "この画面の言語",
@@ -931,6 +991,10 @@ pub struct SettingsApp {
     /// When the form was last saved, to show and fade the notice.
     saved_at: Option<Instant>,
     copied_at: Option<Instant>,
+    /// The running one's status line, read once a second.
+    live: Option<(Instant, Option<String>)>,
+    /// The title last given to the window.
+    title: Option<String>,
     /// Monitors from the system, or one standing for all of them.
     monitors: Vec<Monitor>,
     /// True while `monitors` is that stand-in (Linux).
@@ -939,6 +1003,10 @@ pub struct SettingsApp {
     monitors_checked_at: Option<Instant>,
     /// Role the window was last sized for.
     sized_for: Option<Role>,
+    /// Whether Floe starts at login, as the checkbox shows it.
+    autostart: bool,
+    /// What Install, Uninstall or the checkbox did last.
+    install_note: Option<String>,
     /// Held while the window is open: another `floe settings` connects to
     /// bring this one to the front instead of opening a second window.
     single: Option<std::net::TcpListener>,
@@ -1001,12 +1069,16 @@ impl SettingsApp {
             failed: None,
             saved_at: None,
             copied_at: None,
+            live: None,
+            title: None,
             monitors: Vec::new(),
             monitors_as_one: false,
             monitors_read: false,
             monitors_checked_at: None,
             sized_for: None,
             single: None,
+            autostart: crate::install::autostart_enabled(),
+            install_note: None,
             show_secret: false,
             selected: 0,
             drag: None,
@@ -1145,6 +1217,33 @@ impl SettingsApp {
         self.monitors_read = size.is_some();
     }
 
+    /// The running server's or client's state and rate in the title bar,
+    /// read once a second, and not while a button is held (resizing or
+    /// dragging), so nothing but the drag happens then.
+    fn show_live(&mut self, ctx: &egui::Context) {
+        let t = |k: T| k.text(self.lang);
+        let busy = ctx.input(|i| i.pointer.any_down());
+        if !busy
+            && self
+                .live
+                .as_ref()
+                .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(1))
+        {
+            self.live = Some((Instant::now(), crate::live::read()));
+        }
+        let live = self
+            .live
+            .as_ref()
+            .and_then(|(_, l)| l.clone())
+            .unwrap_or_else(|| t(T::NotRunning).to_string());
+        let title = format!("{} \u{b7} {live}", t(T::WindowTitle));
+        if self.title.as_deref() != Some(title.as_str()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = Some(title);
+        }
+        ctx.request_repaint_after(Duration::from_secs(1));
+    }
+
     /// Sizes the window for the role on show: a client has no layout.
     /// Also keeps the window on its monitor: on a small or scaled screen the
     /// size asked for can be taller than the screen.
@@ -1191,9 +1290,8 @@ impl SettingsApp {
         }
         self.fonts_for = Some(want);
         self.lang = crate::font::install_fonts(ctx, want).shown;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(
-            T::WindowTitle.text(self.lang).to_string(),
-        ));
+        // The title is given again, in the new language, by `show_live`.
+        self.title = None;
         ctx.request_repaint();
     }
 
@@ -1519,19 +1617,18 @@ impl SettingsApp {
                     }
                 }
                 let has = !self.form.secret.trim().is_empty();
-                if ui.add_enabled(has, egui::Button::new(t(T::Copy))).clicked() {
+                // The button says Copied for a moment: no text beside it to
+                // be cut off at the edge of the window.
+                let copied = self
+                    .copied_at
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(2));
+                let label = if copied { t(T::Copied) } else { t(T::Copy) };
+                if ui.add_enabled(has, egui::Button::new(label)).clicked() {
                     ui.ctx().copy_text(self.form.secret.trim().to_string());
                     self.copied_at = Some(Instant::now());
                 }
-                if let Some(at) = self.copied_at {
-                    let shown = saved_opacity(at.elapsed());
-                    if shown > 0.0 {
-                        ui.colored_label(
-                            ok_color(ui.visuals()).gamma_multiply(shown),
-                            t(T::Copied),
-                        );
-                        ui.ctx().request_repaint_after(Duration::from_millis(50));
-                    }
+                if copied {
+                    ui.ctx().request_repaint_after(Duration::from_millis(200));
                 }
             });
             if let Some(e) = error_of("secret") {
@@ -1744,6 +1841,39 @@ impl SettingsApp {
             });
         });
         ui.label(egui::RichText::new(t(T::ConnectionNote)).weak().small());
+        let role = match self.form.role {
+            Role::Server => "server",
+            Role::Client => "client",
+        };
+        group(ui, t(T::SectionInstall), |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(&mut self.autostart, t(T::StartAtLogin))
+                    .changed()
+                    && let Err(e) = crate::install::set_autostart(role, self.autostart)
+                {
+                    self.autostart = !self.autostart;
+                    self.install_note = Some(e);
+                }
+                if ui.button(t(T::Install)).clicked() {
+                    self.install_note = Some(match crate::install::run_install(role) {
+                        Ok(at) => format!("{}: {}", t(T::InstallDone), at.display()),
+                        Err(e) => e,
+                    });
+                    self.autostart = crate::install::autostart_enabled();
+                }
+                if ui.button(t(T::Uninstall)).clicked() {
+                    self.install_note = Some(match crate::install::run_uninstall(false) {
+                        Ok(()) => t(T::UninstallDone).to_string(),
+                        Err(e) => e,
+                    });
+                    self.autostart = crate::install::autostart_enabled();
+                }
+            });
+            if let Some(n) = &self.install_note {
+                ui.label(egui::RichText::new(n).weak().small());
+            }
+        });
         self.esc_taken = typing;
     }
 
@@ -1785,9 +1915,7 @@ impl SettingsApp {
             }
         });
         ui.add_space(4.0);
-        // What the running server or client reports: its state and rate.
-        let live = crate::live::read().unwrap_or_else(|| t(T::NotRunning).to_string());
-        ui.label(egui::RichText::new(live).weak());
+        self.show_live(ui.ctx());
         ui.ctx().request_repaint_after(Duration::from_secs(1));
     }
 }
@@ -1986,6 +2114,8 @@ pub fn run(args: &[String]) -> ExitCode {
         eprintln!("floe settings: the settings window is open already");
         return ExitCode::SUCCESS;
     };
+    #[cfg(target_os = "linux")]
+    crate::install::ensure_window_icon();
     let path = config::path();
     // `floe settings server|client OPTIONS`: what a running one was started with.
     let running = match args.first().map(String::as_str) {
