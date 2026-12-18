@@ -649,6 +649,10 @@ fn firewall_rules(bin: &Path, port: u16) -> String {
 
 #[cfg(windows)]
 fn do_uninstall(purge: bool) -> Vec<(&'static str, std::io::Result<()>)> {
+    // A running floe.exe cannot be removed: it quits first.
+    if let Err(e) = stop_running() {
+        return vec![("running Floe", Err(std::io::Error::other(e)))];
+    }
     let _ = set_autostart("", false);
     let mut out = vec![
         ("Start menu entry", remove(&paths::shortcut())),
