@@ -3,8 +3,8 @@
 # starts recording and says READY (the file OUT/ready); the host then plays
 # the input on the Windows server (kvm/plan.py). Everything that happens
 # here after that is the Floe client obeying that server; this script only
-# watches the client's log for the cursor entering and leaving (three times:
-# text, an image, files).
+# watches the client's log for the cursor entering and leaving (six times:
+# the offset check twice, text, an image, files, a file drag).
 # Writes OUT/take.mkv and OUT/marks.txt ("NAME SECONDS", seconds from the
 # first recorded frame): dialog, ready, enter, leave, end.
 # usage: scene_kvm.py OUT
@@ -108,8 +108,10 @@ mark("connected")
 # shows a bit of its title bar, which the Windows side clicks to bring it up.
 WRITER = "libreoffice-writer"
 FILES = "org.gnome.Nautilus"
-EDITOR_AT, WRITER_AT, FILES_AT = (40, 50), (300, 150), (370, 230)
+EDITOR_AT, WRITER_AT, FILES_AT = (110, 50), (300, 150), (370, 230)   # the editor clear of the dock
 os.makedirs(os.path.expanduser("~/Documents"), exist_ok=True)
+# a bigger editor font, so the typed and pasted lines read in the small picture
+subprocess.run(["gsettings", "set", "org.gnome.TextEditor", "custom-font", "Ubuntu Mono 28"], check=False)
 subprocess.Popen(["gnome-text-editor", "--standalone", "--new-window"],
                  stdout=open("/tmp/editor.log", "w"), stderr=subprocess.STDOUT)
 e = wait_window(EDITOR)
@@ -140,10 +142,10 @@ if not wait_count("enter at", 1, 90):
     stop()
     sys.exit("scene: the cursor never entered")
 mark("enter")
-if not wait_count("floe client: leave", 3, 90):
+if not wait_count("floe client: leave", 6, 150):
     mark("fail")
     stop()
-    sys.exit("scene: the cursor did not come back three times")
+    sys.exit("scene: the cursor did not come back six times")
 mark("leave")
 time.sleep(3.0)
 mark("end")

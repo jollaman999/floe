@@ -12,6 +12,7 @@
 import math, random, sys
 
 W = 1280                                         # one screen's width
+OFF = 160                                        # how far the Ubuntu screen sits below the Windows one (--align top --offset)
 rng = random.Random(11)
 
 # Events: (ms, kind, a, b). kind 0 relative move (a, b), 1 key (vk, down),
@@ -38,6 +39,27 @@ class Plan:
 
     def _step(self, nx, ny):
         """One millisecond: moves the cursor to (nx, ny) with the integer delta."""
+        self.fx, self.fy = nx, ny
+        # the screens' bounds: the edge between them only has a neighbour where
+        # they overlap, and the cursor stays on the screen it is on
+        rx, ry = round(nx), round(ny)
+        if self.x < W:                            # on the Windows screen
+            if rx >= W and not (OFF <= ry < 800):
+                nx = W - 1
+            nx = max(nx, 0)
+            ny = min(max(ny, 0), 799)
+        else:                                     # on the Ubuntu screen
+            if rx < W and not (0 <= ry < 800):
+                nx = W
+            nx = min(nx, W + 1279)
+            ny = min(max(ny, OFF), OFF + 799)
+        self.fx, self.fy = nx, ny
+        # the edge only has a neighbour where the screens overlap: elsewhere the
+        # cursor stops at it
+        if self.x < W <= round(nx) and not (OFF <= round(ny) < 800):
+            nx = W - 1
+        if self.x >= W > round(nx) and not (0 <= round(ny) < 800):
+            nx = W
         self.fx, self.fy = nx, ny
         dx, dy = round(nx) - self.x, round(ny) - self.y
         if self.x < W <= self.x + dx:
@@ -71,7 +93,7 @@ class Plan:
         dist = math.hypot(tx - p0[0], ty - p0[1])
         if dist < 2:
             return
-        secs = 0.17 + 0.1 * math.log2(dist / 30 + 1)
+        secs = 0.13 + 0.075 * math.log2(dist / 30 + 1)
         curve = rng.choice((-1, 1)) * rng.uniform(0.03, 0.07)
         if overshoot and dist > 150:
             ux, uy = (tx - p0[0]) / dist, (ty - p0[1]) / dist
@@ -115,9 +137,98 @@ NOTEPAD_TEXT_AT = (260, 230)
 PAINT_TITLE = (700, 165)
 EXPLORER_TITLE = (1000, 277)
 EXPLORER_BLANK = (1050, 560)
-EDITOR_TITLE = (W + 420, 70)
-WRITER_TITLE = (W + 870, 165)
-FILES_BLANK = (W + 1130, 500)
+EDITOR_TITLE = (W + 500, 70 + OFF)
+WRITER_TITLE = (W + 870, 165 + OFF)
+FILES_BLANK = (W + 1130, 500 + OFF)
+DRAG_SLIVER = (1210, 600)                          # a bit of the second Explorer window that the others leave showing
+DRAG_FILE = (853, 625)                             # memo.txt in it
+
+# The settings window is shown at SET_AT; the points below are offsets from
+# its top left corner, measured on the VM (the layout preview does not move
+# with the language, only its text does).
+SET_AT = (290, 20)
+SET = {
+    "this": (281, 380), "client": (417, 380),     # the boxes before any change
+    "left": (140, 380),                           # where the client goes first: left of this computer
+    "top": (417, 314),                            # then above it
+    "name": (224, 507), "add": (325, 507),        # the field to add a screen, and its button
+    "align": (253, 629), "align_top": (160, 686),  # the alignment list and its second item
+}
+
+
+def drag(p, x0, y0, x1, y1, ms=420):
+    """A mouse drag: to the start, press, a slow aimed move, let go."""
+    p.move(x0, y0, overshoot=False)
+    p.rest(0.1)
+    p.ev.append((round(p.t), 2, 1, 0))
+    p.t += 80
+    p._stroke((x1, y1), ms, 0.02, 0.15)
+    p.rest(0.06)
+    p.ev.append((round(p.t), 2, 0, 0))
+    p.t += 40
+
+
+def settings_scene(p):
+    """Opens the settings window and moves the Ubuntu screen around the
+    Windows one: left, above, a second screen added and set beside it, back to
+    the right, and finally set off downwards (the layout the rest of the film
+    runs with)."""
+    ox, oy = SET_AT
+    at = lambda xy: (ox + xy[0], oy + xy[1])
+    p.mark("set_start")
+    p.ev.append((round(p.t), 4, ox, oy))
+    p.rest(0.7)
+    drag(p, *at(SET["client"]), *at(SET["left"]))                 # Ubuntu left of Windows
+    p.rest(0.5)
+    drag(p, *at((281, 380)), *at(SET["top"]))                     # and above it
+    p.rest(0.5)
+    p.mark("set_mid")
+    p.move(*at(SET["name"]), overshoot=False)                     # a second screen
+    p.click()
+    p.type("tablet", pace=60)
+    p.move(*at(SET["add"]), overshoot=False)
+    p.click()
+    p.rest(0.5)
+    drag(p, *at((394, 409)), *at((400, 350)))                     # next to Ubuntu
+    p.rest(0.5)
+    drag(p, *at((304, 352)), *at((396, 409)))                     # Ubuntu back to the right
+    p.rest(0.5)
+    p.move(*at(SET["align"]), overshoot=False)                    # aligned at the top...
+    p.click()
+    p.rest(0.4)
+    p.move(*at(SET["align_top"]), overshoot=False)
+    p.click()
+    p.rest(0.4)
+    drag(p, *at((349, 380)), *at((349, 397)), ms=450)              # ...and set 160 px down
+    p.rest(0.9)
+    p.ev.append((round(p.t), 5, 0, 0))
+    p.t += 30
+    p.mark("set_end")
+
+
+def offset_scene(p):
+    """The Ubuntu screen sits OFF pixels lower: the cursor stops at the part of
+    the Windows edge with no neighbour, and crosses where the screens overlap,
+    arriving at the matching height."""
+    p.rest(0.3)
+    p.mark("off_start")
+    p.move(1000, 400)
+    p.move(1100, 90)
+    p.move(W + 60, 90)                            # above the Ubuntu screen: stops at the edge
+    p.rest(0.6)
+    p.move(1050, 300)
+    p.move(W + 260, 300)                          # near the top of the shared edge
+    p.rest(0.45)
+    p.move(W + 110, 300)
+    p.move(950, 330)                              # back
+    p.rest(0.2)
+    p.move(1050, 690)
+    p.move(W + 260, 690)                          # near the bottom of it
+    p.rest(0.45)
+    p.move(W + 110, 690)
+    p.move(940, 600)
+    p.rest(0.3)
+    p.mark("off_end")
 
 
 def build(notepad_text, ubuntu_text):
@@ -125,6 +236,9 @@ def build(notepad_text, ubuntu_text):
     p = Plan((260, 640))
     p.rest(0.7)
     p.mark("start")
+    if SET:
+        settings_scene(p)
+        offset_scene(p)
     p.move(900, 250)                              # a wander across the desktop
     p.rest(0.25)
     p.move(NOTEPAD_TEXT_AT[0] + 40, NOTEPAD_TEXT_AT[1] + 60)
@@ -197,10 +311,30 @@ def build(notepad_text, ubuntu_text):
     p.key(VK["v"], ctrl=True)
     p.rest(1.6)
     p.mark("files_leave")
-    p.move(W + 200, 640)
+    p.move(W + 200, 560)
     p.move(980, 560)                              # back on Windows
-    p.move(640, 420)
-    p.rest(0.7)
+    # drag and drop: both files of the second Explorer window, dragged across
+    p.move(*DRAG_SLIVER)
+    p.click()
+    p.rest(0.3)
+    p.move(*DRAG_FILE, overshoot=False)
+    p.click()
+    p.rest(0.15)
+    p.key(VK["a"], ctrl=True)
+    p.rest(0.25)
+    p.mark("drag_press")
+    p.ev.append((round(p.t), 2, 1, 0))            # the button stays down all the way over
+    p.t += 150
+    p._stroke(FILES_BLANK, 1700, 0.0, 0.2)
+    p.rest(0.5)
+    p.ev.append((round(p.t), 2, 0, 0))            # let go: the drop
+    p.t += 40
+    p.mark("drag_drop")
+    p.rest(2.0)                                   # the files arrive
+    p.mark("drag_leave")
+    p.move(W + 200, 560)
+    p.move(900, 560)                              # back on Windows
+    p.rest(0.6)
     p.mark("end")
     return p
 

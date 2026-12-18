@@ -27,7 +27,15 @@ The install takes about 20 minutes and ends at the desktop (1280x800). Then:
 3. Make it start at every logon: queue a script that writes
    `%ProgramData%\Microsoft\Windows\Start Menu\Programs\StartUp\floe-agent.cmd`
    with `powershell -w hidden -ep bypass -c "while(1){try{iex(irm http://host.lan:8077/a)}catch{Start-Sleep 2}}"`.
-4. Open Notepad once and dismiss its "automatically saves" tip, so it does not
+4. For the settings window: the guest has no OpenGL, which `floe settings` needs.
+   Put Mesa's software OpenGL next to `floe.exe`: `opengl32.dll` and
+   `libgallium_wgl.dll` from the x64 folder of the mesa-dist-win release
+   (`mesa3d-VERSION-release-mingw.7z`, MIT licensed; the msvc build needs the
+   VC++ runtime, which a fresh Windows lacks) in `$HOME/floe-kvm/shared`;
+   `guest.py prep` copies them to `C:\floe`. This is only for the film, not
+   something Floe needs. Its window only appears with llvmpipe on one thread
+   (`GALLIUM_DRIVER=llvmpipe`, `LP_NUM_THREADS=0`, set by `prep`).
+5. Open Notepad once and dismiss its "automatically saves" tip, so it does not
    show in the film.
 
 ## Record
@@ -45,6 +53,12 @@ container must reach the VM's address and port 24931 itself.)
 
 How it works:
 
+* Two machines run side by side in the film: the settings window is a real
+  `floe settings` on the Windows guest, in a settings and status folder of its
+  own (so it never touches the running server), with `language` set to the
+  take's language. The server itself runs with `--align top --offset 160`, which
+  is the layout the settings scene ends on, and `compose.py` draws the Ubuntu
+  monitor lowered by the same amount.
 * The Ubuntu container runs the real client; the Windows guest runs the real
   server. Nothing is faked on either side.
 * `plan.py` makes one timed event list (a person's mouse at 1000 Hz: flicks,

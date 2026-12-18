@@ -9,11 +9,7 @@
 <p align="center"><a href="README.md">English</a> | 한국어 | <a href="README.ja.md">日本語</a> | <a href="README.zh-CN.md">简体中文</a></p>
 
 <p align="center">
-  <img src="docs/kvm.ko.gif" alt="Windows 컴퓨터의 마우스와 키보드 하나로 Ubuntu 컴퓨터까지 씁니다. Windows에서 복사한 텍스트, 이미지, 파일을 Ubuntu에 붙여넣고 커서가 돌아옵니다" width="900" />
-</p>
-
-<p align="center">
-  <img src="docs/demo.ko.gif" alt="Floe 설정 창에서 클라이언트 화면을 끌어 배치한 뒤, 커서가 다른 컴퓨터로 넘어가 텍스트를 입력하고 텍스트·이미지·파일을 붙여넣고 돌아옵니다" width="720" />
+  <img src="docs/kvm.ko.gif" alt="Windows 컴퓨터의 마우스와 키보드 하나로 Ubuntu 컴퓨터까지 씁니다. 설정 창에서 화면을 배치하고, 어긋난 가장자리를 넘고, 텍스트·이미지·파일을 복사해 붙여넣고 끌어 넘깁니다" width="900" />
 </p>
 
 **Floe는 마우스와 키보드 하나를 여러 대의 컴퓨터에서 함께 쓰는 프로그램입니다.**

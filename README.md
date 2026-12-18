@@ -9,11 +9,7 @@
 <p align="center">English | <a href="README.ko.md">한국어</a> | <a href="README.ja.md">日本語</a> | <a href="README.zh-CN.md">简体中文</a></p>
 
 <p align="center">
-  <img src="docs/kvm.gif" alt="One mouse and keyboard on a Windows computer carry on across an Ubuntu computer: text, an image and files copied on Windows are pasted on Ubuntu, and the cursor comes back" width="900" />
-</p>
-
-<p align="center">
-  <img src="docs/demo.gif" alt="The Floe settings window places client screens by dragging; then the cursor leaves one computer, types and pastes text, an image and files on another, and comes back" width="720" />
+  <img src="docs/kvm.gif" alt="One mouse and keyboard on a Windows computer carry on across an Ubuntu computer: the screens are laid out in the settings window, the cursor crosses an offset edge, and text, an image and files are copied, pasted and dragged across" width="900" />
 </p>
 
 **Floe shares one mouse and keyboard between multiple computers.** The

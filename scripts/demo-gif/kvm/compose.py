@@ -16,62 +16,80 @@ LANG = os.environ.get("DEMO_LANG", "en")
 FPS = int(os.environ.get("GIF_FPS", "25"))
 COLORS = int(os.environ.get("GIF_COLORS", "128"))
 
-CW, CH = 1200, 590
+OFFSET = 160                                      # px the Ubuntu screen sits below the Windows one (plan.OFF)
+CW, CH = 1200, 656
 SW, SH = 528, 330                                 # one screen
 BEZEL = 16
 MON = (SW + 2 * BEZEL, SH + 2 * BEZEL)
 MON_Y = 56
 LEFT_X, RIGHT_X = 20, 20 + MON[0] + 40
+OFFY = round(OFFSET * SH / 800)                   # the same offset, in this picture
 LATENCY = float(os.environ.get("KVM_LATENCY", "0.15"))  # seconds the Windows play really starts after the go was sent (agent poll, HTTP), measured on the crossing
 
 TEXT = {
     "en": {
         "font": ("/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf", 0), "ass": "Ubuntu Sans",
         "win": "Windows - server (mouse and keyboard here)", "ubu": "Ubuntu - client",
-        "c": ["Type and copy on the Windows computer, the server",
-              "Push the cursor off the edge: it carries on across the Ubuntu screen, 1000 Hz, no lag",
+        "c": ["Set it up in one window",
+              "Put each screen where it really is",
+              "Screens set off from each other? The cursor lines up as on your desk",
+              "Type and copy on the Windows computer, the server",
+              "Move the cursor past the edge and it carries on onto the Ubuntu screen, 1000 Hz, no lag",
               "The keyboard follows it, and the copied text pastes there",
               "Copy an image on Windows...",
               "...and paste it as a picture on Ubuntu",
               "Select files in Explorer and copy them...",
               "...and paste them into a folder on Ubuntu",
-              "Push it back and the cursor returns to Windows"],
+              "Move it back and it returns",
+              "Or just drag files across"],
     },
     "ko": {
         "font": ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 1), "ass": "Noto Sans CJK KR",
         "win": "Windows - 서버 (마우스와 키보드가 여기에 있음)", "ubu": "Ubuntu - 클라이언트",
-        "c": ["서버인 Windows 컴퓨터에서 입력하고 복사합니다",
-              "커서를 화면 가장자리 밖으로 밀면 Ubuntu 화면으로 이어집니다. 1000Hz, 지연 없이",
+        "c": ["설정은 창 하나로",
+              "화면을 실제 놓인 자리대로",
+              "모니터가 서로 어긋나 있어도 커서는 책상 위 모습 그대로 이어집니다",
+              "서버인 Windows 컴퓨터에서 입력하고 복사합니다",
+              "커서를 그대로 옆으로 넘기면 Ubuntu 화면으로 이어집니다. 1000Hz, 지연 없이",
               "키보드도 따라오고, 복사한 글이 그대로 붙여넣어집니다",
               "Windows에서 이미지를 복사하고...",
               "...Ubuntu에 그림으로 붙여넣습니다",
               "탐색기에서 파일을 골라 복사하고...",
               "...Ubuntu의 폴더에 붙여넣습니다",
-              "다시 밀면 커서는 Windows로 돌아갑니다"],
+              "다시 옆으로 넘기면 Windows로 돌아옵니다",
+              "파일을 그대로 끌어 옆 화면에 놓아도 됩니다"],
     },
     "ja": {
         "font": ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0), "ass": "Noto Sans CJK JP",
         "win": "Windows - サーバー (マウスとキーボードはこちら)", "ubu": "Ubuntu - クライアント",
-        "c": ["サーバーの Windows で入力してコピーします",
-              "カーソルを端から押し出すと Ubuntu の画面に続きます。1000Hz、遅延なし",
+        "c": ["設定はひとつのウィンドウで",
+              "画面を実際の置き場所のままに",
+              "画面がずれて置かれていても、カーソルは机の上と同じようにつながります",
+              "サーバーの Windows で入力してコピーします",
+              "カーソルをそのまま横へ動かすと Ubuntu の画面へ続きます。1000Hz、遅延なし",
               "キーボードもついてきて、コピーしたテキストがそのまま貼り付きます",
               "Windows で画像をコピーして...",
               "...Ubuntu に画像として貼り付けます",
               "エクスプローラーでファイルを選んでコピーして...",
               "...Ubuntu のフォルダーに貼り付けます",
-              "押し戻すとカーソルは Windows に戻ります"],
+              "元へ動かすとカーソルは Windows に戻ります",
+              "ファイルをそのままドラッグして、隣の画面に置くこともできます"],
     },
     "zh-CN": {
         "font": ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2), "ass": "Noto Sans CJK SC",
         "win": "Windows - 服务器(鼠标和键盘在这里)", "ubu": "Ubuntu - 客户端",
-        "c": ["在服务器 Windows 上输入并复制",
-              "把光标推出屏幕边缘,它会接着出现在 Ubuntu 屏幕上,1000Hz,零延迟",
+        "c": ["设置只需一个窗口",
+              "屏幕放在实际的位置",
+              "屏幕错开摆放也没关系,光标就像在你的桌面上一样衔接",
+              "在服务器 Windows 上输入并复制",
+              "把光标直接移到旁边，就会进入 Ubuntu 屏幕。1000Hz，零延迟",
               "键盘也跟着过去,复制的文字直接粘贴",
               "在 Windows 上复制一张图片...",
               "...在 Ubuntu 上粘贴成图片",
               "在资源管理器中选中文件并复制...",
               "...粘贴到 Ubuntu 的文件夹中",
-              "推回来,光标就回到 Windows"],
+              "再移回来，光标就回到 Windows",
+              "也可以直接把文件拖到旁边的屏幕上"],
     },
 }[LANG]
 
@@ -81,29 +99,38 @@ def background(path):
     g = ImageDraw.Draw(im)
     path_, idx = TEXT["font"]
     font = ImageFont.truetype(path_, 22, index=idx)
-    for x, label in ((LEFT_X, TEXT["win"]), (RIGHT_X, TEXT["ubu"])):
+    for x, dy, label in ((LEFT_X, 0, TEXT["win"]), (RIGHT_X, OFFY, TEXT["ubu"])):
         w = g.textlength(label, font=font)
-        g.text((x + MON[0] / 2 - w / 2, 14), label, fill=(40, 44, 52), font=font)
-    for x in (LEFT_X, RIGHT_X):
-        g.rounded_rectangle((x, MON_Y, x + MON[0], MON_Y + MON[1]), 18, fill=(38, 40, 46))
-        g.rounded_rectangle((x + 6, MON_Y + 6, x + MON[0] - 6, MON_Y + MON[1] - 6), 14, outline=(70, 73, 82), width=1)
+        g.text((x + MON[0] / 2 - w / 2, 14 + dy), label, fill=(40, 44, 52), font=font)
+    for x, dy in ((LEFT_X, 0), (RIGHT_X, OFFY)):
+        top = MON_Y + dy
+        g.rounded_rectangle((x, top, x + MON[0], top + MON[1]), 18, fill=(38, 40, 46))
+        g.rounded_rectangle((x + 6, top + 6, x + MON[0] - 6, top + MON[1] - 6), 14, outline=(70, 73, 82), width=1)
         cx = x + MON[0] // 2
-        g.polygon([(cx - 26, MON_Y + MON[1]), (cx + 26, MON_Y + MON[1]), (cx + 40, MON_Y + MON[1] + 26),
-                   (cx - 40, MON_Y + MON[1] + 26)], fill=(120, 124, 134))
-        g.rounded_rectangle((cx - 80, MON_Y + MON[1] + 24, cx + 80, MON_Y + MON[1] + 34), 5, fill=(96, 100, 110))
-    # the link between the computers
-    y = MON_Y + MON[1] + 30
+        g.polygon([(cx - 26, top + MON[1]), (cx + 26, top + MON[1]), (cx + 40, top + MON[1] + 26),
+                   (cx - 40, top + MON[1] + 26)], fill=(120, 124, 134))
+        g.rounded_rectangle((cx - 80, top + MON[1] + 24, cx + 80, top + MON[1] + 34), 5, fill=(96, 100, 110))
+    # the link between the computers, stepping down to the lower screen
+    y0 = MON_Y + MON[1] + 30
+    y1 = y0 + OFFY
     x0, x1 = LEFT_X + MON[0] // 2 + 80, RIGHT_X + MON[0] // 2 - 80
-    for x in range(x0, x1, 14):
-        g.line((x, y, x + 7, y), fill=(0, 120, 212), width=3)
-    g.ellipse((x0 - 5, y - 5, x0 + 5, y + 5), fill=(0, 120, 212))
-    g.ellipse((x1 - 5, y - 5, x1 + 5, y + 5), fill=(0, 120, 212))
+    xm = (x0 + x1) // 2
+    blue = (0, 120, 212)
+    for x in range(x0, xm, 14):
+        g.line((x, y0, min(x + 7, xm), y0), fill=blue, width=3)
+    for y in range(y0, y1, 14):
+        g.line((xm, y, xm, min(y + 7, y1)), fill=blue, width=3)
+    for x in range(xm, x1, 14):
+        g.line((x, y1, min(x + 7, x1), y1), fill=blue, width=3)
+    g.ellipse((x0 - 5, y0 - 5, x0 + 5, y0 + 5), fill=blue)
+    g.ellipse((x1 - 5, y1 - 5, x1 + 5, y1 + 5), fill=blue)
     lf = ImageFont.truetype("/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf", 18)
     t = "Floe"
     w = g.textlength(t, font=lf)
-    g.rounded_rectangle(((x0 + x1) / 2 - w / 2 - 12, y - 16, (x0 + x1) / 2 + w / 2 + 12, y + 16), 14, fill=(244, 245, 247),
-                        outline=(0, 120, 212), width=2)
-    g.text(((x0 + x1) / 2 - w / 2, y - 12), t, fill=(0, 120, 212), font=lf)
+    ly = (y0 + y1) / 2
+    g.rounded_rectangle((xm - w / 2 - 12, ly - 16, xm + w / 2 + 12, ly + 16), 14, fill=(244, 245, 247), outline=blue, width=2)
+    g.text((xm - w / 2, ly - 12), t, fill=blue, font=lf)
+    y = y0
     # keyboard and mouse under the Windows monitor
     ky = MON_Y + MON[1] + 64
     kx = LEFT_X + MON[0] // 2 - 190
@@ -154,10 +181,11 @@ def main():
     background(bg)
     ass = os.path.join(d, "kvm.ass")
     m = {k: v / 1000 for k, v in pm.items()}
-    cap = [(m["start"], m["copied"] + 0.3), (m["copied"] + 0.3, m["paste"] - 0.4), (m["paste"] - 0.4, m["leave"]),
+    cap = [(m["set_start"], m["set_mid"]), (m["set_mid"], m["set_end"]), (m["off_start"], m["off_end"]),
+           (m["off_end"], m["copied"] + 0.3), (m["copied"] + 0.3, m["paste"] - 0.4), (m["paste"] - 0.4, m["leave"]),
            (m["leave"], m["img_paste"] - 0.5), (m["img_paste"] - 0.5, m["img_leave"] + 0.5),
            (m["img_leave"] + 0.5, m["files_paste"] - 0.6), (m["files_paste"] - 0.6, m["files_leave"]),
-           (m["files_leave"], m["end"])]
+           (m["files_leave"], m["drag_press"]), (m["drag_press"], m["drag_leave"])]
     fs = 21 if LANG == "en" else 20
     with open(ass, "w") as f:
         f.write(f"[Script Info]\nScriptType: v4.00+\nPlayResX: {CW}\nPlayResY: {CH}\nWrapStyle: 0\n\n"
@@ -179,7 +207,7 @@ def main():
                     os.path.join(d, "take.mkv"), "-vf", f"setpts=PTS-STARTPTS,{scale}", "-c:v", "libx264", "-qp", "0",
                     "-preset", "ultrafast", uclip], check=True)
     graph = (
-        f"[0:v][1:v]overlay={LEFT_X + BEZEL}:{MON_Y + BEZEL}[b1];[b1][2:v]overlay={RIGHT_X + BEZEL}:{MON_Y + BEZEL},"
+        f"[0:v][1:v]overlay={LEFT_X + BEZEL}:{MON_Y + BEZEL}[b1];[b1][2:v]overlay={RIGHT_X + BEZEL}:{MON_Y + BEZEL + OFFY},"
         f"ass={ass},split[x][y];[x]palettegen=max_colors={COLORS}:stats_mode=diff[p];[y][p]paletteuse=dither=none:diff_mode=rectangle"
     )
     # the background is a still: one frame, held by -loop with the clips' rate

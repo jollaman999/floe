@@ -9,11 +9,7 @@
 <p align="center"><a href="README.md">English</a> | <a href="README.ko.md">한국어</a> | <a href="README.ja.md">日本語</a> | 简体中文</p>
 
 <p align="center">
-  <img src="docs/kvm.zh-CN.gif" alt="一套鼠标键盘从 Windows 电脑延伸到 Ubuntu 电脑：在 Windows 上复制的文字、图片和文件粘贴到 Ubuntu，然后光标回来" width="900" />
-</p>
-
-<p align="center">
-  <img src="docs/demo.zh-CN.gif" alt="在 Floe 设置窗口中拖动摆放客户端屏幕，然后光标移到另一台电脑，输入文字并粘贴文字、图片和文件，再回来" width="720" />
+  <img src="docs/kvm.zh-CN.gif" alt="一套鼠标键盘从 Windows 电脑延伸到 Ubuntu 电脑：在设置窗口中摆放屏幕，越过错开的边缘，复制粘贴并拖动文字、图片和文件" width="900" />
 </p>
 
 **Floe 让多台电脑共用一套鼠标和键盘。** 插着鼠标和键盘的那台电脑运行服务端，其余

@@ -9,11 +9,7 @@
 <p align="center"><a href="README.md">English</a> | <a href="README.ko.md">한국어</a> | 日本語 | <a href="README.zh-CN.md">简体中文</a></p>
 
 <p align="center">
-  <img src="docs/kvm.ja.gif" alt="Windows コンピューターのマウスとキーボードで Ubuntu コンピューターも操作します。Windows でコピーしたテキスト、画像、ファイルを Ubuntu に貼り付け、カーソルが戻ってきます" width="900" />
-</p>
-
-<p align="center">
-  <img src="docs/demo.ja.gif" alt="Floe の設定ウィンドウでクライアント画面をドラッグして配置し、カーソルが別のコンピューターへ移ってテキストを入力し、テキスト・画像・ファイルを貼り付けて戻ってきます" width="720" />
+  <img src="docs/kvm.ja.gif" alt="Windows コンピューターのマウスとキーボードで Ubuntu コンピューターも操作します。設定ウィンドウで画面を配置し、ずれた端を越え、テキスト・画像・ファイルをコピーして貼り付け、ドラッグして渡します" width="900" />
 </p>
 
 **Floe は、1 組のマウスとキーボードを複数のコンピューターで共有します。**

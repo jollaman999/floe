@@ -61,12 +61,13 @@ HOST=${KVM_HOST:-$(pc "docker inspect -f '{{range .NetworkSettings.Networks}}{{.
 # 0. the VM's helpers: the queue server and the screen recorder, and the exe
 for f in srv.py agent.ps1 cap.py; do pcin "cat > $SHARED/$f" < "$HERE/kvm/$f"; done
 pcin "cat > $SHARED/floe-256.png" < "$HERE/../../assets/floe-256.png"
+pcin "cat > $SHARED/floe-128.png" < "$HERE/../../assets/floe-128.png"
 # FLOE_EXE is a local file to upload, or "-" when floe.exe is already in the shared folder
 [ "$EXE" = - ] || pcin "cat > $SHARED/floe.exe" < "$EXE"
 pc "docker exec $VM bash -c 'pkill -f [s]rv.py; true'; docker exec -d $VM python3 /shared/srv.py 8077; mkdir -p $SHARED/q"
 
 # 1. the guest: the server, Notepad in place
-python3 "$HERE/kvm/guest.py" prep "$SECRET" "$PORT" > "$OUT/prep.ps1"
+python3 "$HERE/kvm/guest.py" prep "$SECRET" "$PORT" "$DEMO_LANG" > "$OUT/prep.ps1"
 python3 "$HERE/kvm/guest.py" arm "$OUT/plan.json" > "$OUT/arm.ps1"
 python3 "$HERE/kvm/guest.py" go > "$OUT/go.ps1"
 pc "rm -f $SHARED/prep.done $SHARED/arm.done $SHARED/play.done"
@@ -112,7 +113,7 @@ sleep 2
 [ "$status" = 0 ] || { echo "record_kvm.sh: the scene failed, see $OUT/scene.log" >&2; exit "$status"; }
 docker exec "$NAME" cat /tmp/client.err > "$OUT/client.log"
 rm -rf "$OUT/win"; mkdir -p "$OUT/win"
-PC_TIMEOUT=300 pc "docker exec $VM tar -C /tmp/frames -cf - . | gzip -1" | tar -xzf - -C "$OUT/win"
+PC_TIMEOUT=900 pc "docker exec $VM tar -C /tmp/frames -cf - . | gzip -1" | tar -xzf - -C "$OUT/win"
 pc "docker exec $VM rm -rf /tmp/frames"
 
 # 5. side by side
