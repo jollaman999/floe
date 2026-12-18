@@ -1094,6 +1094,120 @@ fn grid(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui, f32)) {
 
 /// A row: the key, its widget, and beside that `summary` or the error about
 /// the row.
+/// The label of the row for settings key `key`, in `lang`.
+fn key_label(key: &str, lang: Lang) -> &str {
+    let names: [&'static str; 8] = match key {
+        "role" => [
+            "role", "역할", "役割", "角色", "角色", "Rolle", "Rôle", "Función",
+        ],
+        "language" => [
+            "language", "언어", "言語", "语言", "語言", "Sprache", "Langue", "Idioma",
+        ],
+        "secret" => [
+            "secret",
+            "비밀",
+            "シークレット",
+            "密钥",
+            "密鑰",
+            "Geheimnis",
+            "Secret",
+            "Secreto",
+        ],
+        "screens" => [
+            "screens",
+            "화면",
+            "画面",
+            "屏幕",
+            "螢幕",
+            "Bildschirme",
+            "Écrans",
+            "Pantallas",
+        ],
+        "name" => [
+            "name", "이름", "名前", "名称", "名稱", "Name", "Nom", "Nombre",
+        ],
+        "of" => [
+            "of",
+            "붙은 대상",
+            "接続先",
+            "所靠",
+            "所靠",
+            "Neben",
+            "Accolé à",
+            "Unido a",
+        ],
+        "side" => ["side", "변", "辺", "边", "邊", "Seite", "Côté", "Lado"],
+        "align" => [
+            "align",
+            "정렬",
+            "揃え",
+            "对齐",
+            "對齊",
+            "Ausrichtung",
+            "Alignement",
+            "Alineación",
+        ],
+        "offset" => [
+            "offset",
+            "오프셋",
+            "オフセット",
+            "偏移",
+            "偏移",
+            "Versatz",
+            "Décalage",
+            "Desplazamiento",
+        ],
+        "listen" => [
+            "listen",
+            "포트",
+            "ポート",
+            "端口",
+            "連接埠",
+            "Port",
+            "Port",
+            "Puerto",
+        ],
+        "server" => [
+            "server",
+            "서버",
+            "サーバー",
+            "服务器",
+            "伺服器",
+            "Server",
+            "Serveur",
+            "Servidor",
+        ],
+        "server_monitor" => [
+            "monitor",
+            "모니터",
+            "モニター",
+            "显示器",
+            "顯示器",
+            "Monitor",
+            "Écran",
+            "Monitor",
+        ],
+        "log" => [
+            "Log",
+            "로그",
+            "ログ",
+            "日志",
+            "日誌",
+            "Protokoll",
+            "Journal",
+            "Registro",
+        ],
+        other => return other,
+    };
+    let i = Lang::ALL.iter().position(|l| *l == lang).unwrap_or(0);
+    names[i]
+}
+
+thread_local! {
+    /// The language the rows are drawn in this frame.
+    static ROW_LANG: std::cell::Cell<Lang> = const { std::cell::Cell::new(Lang::En) };
+}
+
 fn row(
     ui: &mut egui::Ui,
     width: f32,
@@ -1102,7 +1216,7 @@ fn row(
     error: Option<&str>,
     widget: impl FnOnce(&mut egui::Ui),
 ) {
-    ui.label(key);
+    ui.label(key_label(key, ROW_LANG.with(|l| l.get())));
     ui.horizontal(|ui| {
         ui.set_width(INPUT_WIDTH);
         widget(ui);
@@ -1864,7 +1978,7 @@ impl SettingsApp {
             ui.horizontal(|ui| {
                 ui.horizontal(|ui| {
                     ui.set_width(LABEL_WIDTH);
-                    ui.label("secret");
+                    ui.label(key_label("secret", lang));
                 });
                 let edit = egui::TextEdit::singleline(&mut self.form.secret)
                     .password(!self.show_secret)
@@ -2193,6 +2307,7 @@ pub fn layout(app: &mut SettingsApp, ui: &mut egui::Ui) {
     }
     app.forget_stale_error();
     app.follow_language(ui.ctx());
+    ROW_LANG.with(|l| l.set(app.lang));
     app.read_monitors(ui.ctx());
     app.fit_role(ui.ctx());
     app.answer_others(ui.ctx());
@@ -2602,7 +2717,11 @@ impl eframe::App for InfoApp {
                             }
                         });
                         ui.end_row();
-                        line(ui, "Log", &crate::live::log_path().display().to_string());
+                        line(
+                            ui,
+                            key_label("log", self.lang),
+                            &crate::live::log_path().display().to_string(),
+                        );
                         ui.label(egui::RichText::new(t(T::Source)).weak());
                         ui.hyperlink("https://github.com/jollaman999/floe");
                         ui.end_row();
