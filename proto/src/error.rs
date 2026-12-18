@@ -42,7 +42,7 @@ impl fmt::Display for ProtoError {
             Self::BadBool(b) => write!(f, "invalid bool byte {b}"),
             Self::BadUtf8 => f.write_str("invalid utf-8 string"),
             Self::TooLarge { len, max } => write!(f, "length {len} exceeds limit {max}"),
-            Self::BadMagic => f.write_str("peer is not a jolla-kvm endpoint"),
+            Self::BadMagic => f.write_str("peer is not a Floe endpoint"),
             Self::VersionMismatch { ours, theirs } => {
                 write!(f, "protocol version mismatch: ours {ours}, peer {theirs}")
             }

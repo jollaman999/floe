@@ -105,13 +105,13 @@ fn version_mismatch_is_reported_to_both_sides() {
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || Conn::server(listener.accept().unwrap().0, "x").err());
     let mut raw = TcpStream::connect(addr).unwrap();
-    let mut hello = b"JKVM".to_vec();
+    let mut hello = b"FLOE".to_vec();
     hello.extend_from_slice(&(PROTOCOL_VERSION + 1).to_be_bytes());
     hello.extend_from_slice(&[0; 32]);
     raw.write_all(&hello).unwrap();
     let mut reply = [0u8; 38];
     raw.read_exact(&mut reply).unwrap();
-    assert_eq!(&reply[..4], b"JKVM");
+    assert_eq!(&reply[..4], b"FLOE");
     assert_eq!(u16::from_be_bytes([reply[4], reply[5]]), PROTOCOL_VERSION);
     assert!(matches!(
         server.join().unwrap(),

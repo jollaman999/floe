@@ -11,7 +11,7 @@ use crate::motion::{MotionKey, MotionReceiver, MotionSender};
 use crate::msg::Msg;
 use crate::{MAX_FRAME_LEN, PROTOCOL_VERSION};
 
-const MAGIC: [u8; 4] = *b"JKVM";
+const MAGIC: [u8; 4] = *b"FLOE";
 const HELLO_LEN: usize = MAGIC.len() + 2 + RANDOM_LEN;
 const MAX_WIRE_LEN: usize = MAX_FRAME_LEN + TAG_LEN;
 

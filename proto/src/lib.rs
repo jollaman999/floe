@@ -1,4 +1,4 @@
-//! Wire protocol shared by the jolla-kvm server and client.
+//! Wire protocol shared by the Floe server and client.
 //!
 //! - Control channel (TCP): [`Conn`] runs a pairing-secret handshake, then carries
 //!   [`Msg`] values as `u32 len | ChaCha20-Poly1305 ciphertext` frames.
@@ -8,8 +8,8 @@
 //! Handshake (before any `Msg`), all integers big-endian:
 //!
 //! ```text
-//! C -> S  "JKVM" | version:u16 | client_random:[u8;32]
-//! S -> C  "JKVM" | version:u16 | server_random:[u8;32] | server_confirm:[u8;32]
+//! C -> S  "FLOE" | version:u16 | client_random:[u8;32]
+//! S -> C  "FLOE" | version:u16 | server_random:[u8;32] | server_confirm:[u8;32]
 //! C -> S  client_confirm:[u8;32]
 //! ```
 //!

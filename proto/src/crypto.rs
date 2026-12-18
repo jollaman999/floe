@@ -8,11 +8,11 @@ pub(crate) const RANDOM_LEN: usize = 32;
 pub(crate) const CONFIRM_LEN: usize = 32;
 pub(crate) const TAG_LEN: usize = 16;
 
-const INFO_TCP_C2S: &[u8] = b"jolla-kvm v1 tcp c2s";
-const INFO_TCP_S2C: &[u8] = b"jolla-kvm v1 tcp s2c";
-const INFO_UDP_S2C: &[u8] = b"jolla-kvm v1 udp s2c";
-const INFO_UDP_C2S: &[u8] = b"jolla-kvm v1 udp c2s";
-const INFO_CONFIRM: &[u8] = b"jolla-kvm v1 confirm";
+const INFO_TCP_C2S: &[u8] = b"floe v1 tcp c2s";
+const INFO_TCP_S2C: &[u8] = b"floe v1 tcp s2c";
+const INFO_UDP_S2C: &[u8] = b"floe v1 udp s2c";
+const INFO_UDP_C2S: &[u8] = b"floe v1 udp c2s";
+const INFO_CONFIRM: &[u8] = b"floe v1 confirm";
 
 pub(crate) const LABEL_SERVER: &[u8] = b"server";
 pub(crate) const LABEL_CLIENT: &[u8] = b"client";

@@ -1,11 +1,11 @@
 [package]
-name = "jolla-kvm"
+name = "floe"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "jolla-kvm"
+name = "floe"
 path = "src/main.rs"
 
 [dependencies]
