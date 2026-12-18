@@ -217,6 +217,7 @@ fn with_tray<E: std::fmt::Display>(
     if restart.load(Ordering::Acquire) {
         return start_again(command);
     }
+    settings_ui::close_windows();
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => fail(&e),
@@ -262,6 +263,17 @@ fn start_again(command: &str) -> ExitCode {
     cmd.arg(command).env(RESTARTED, "1");
     if proto::status::verbose() {
         cmd.arg("--verbose");
+    }
+    // Started without the console it had: its output goes to the log file.
+    let log = live::log_path();
+    if let Some(dir) = log.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(f) = std::fs::File::create(&log) {
+        if let Ok(f2) = f.try_clone() {
+            cmd.stdout(f2);
+        }
+        cmd.stderr(f);
     }
     match cmd.spawn() {
         Ok(_) => ExitCode::SUCCESS,

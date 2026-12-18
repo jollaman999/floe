@@ -21,6 +21,26 @@ fn path() -> PathBuf {
     dir.join("floe-status")
 }
 
+/// Where a server or client started again after a settings change writes
+/// its output.
+pub fn log_path() -> PathBuf {
+    #[cfg(windows)]
+    let dir = std::env::var_os("LOCALAPPDATA")
+        .map_or_else(std::env::temp_dir, PathBuf::from)
+        .join("floe");
+    #[cfg(not(windows))]
+    let dir = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .map_or_else(std::env::temp_dir, PathBuf::from)
+                .join(".local/state")
+        })
+        .join("floe");
+    dir.join("floe.log")
+}
+
 /// Writes the status of `role` every second until `status` asks to quit,
 /// then removes the file.
 pub fn publish(role: tray::Role, status: Arc<Status>) {

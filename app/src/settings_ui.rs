@@ -1392,11 +1392,8 @@ impl SettingsApp {
 
     /// Brings the window to the front when another `floe settings` asked.
     fn answer_others(&mut self, ctx: &egui::Context) {
-        if let Some(l) = &self.single
-            && l.accept().is_ok()
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        if let Some(l) = &self.single {
+            answer(l, ctx);
         }
         ctx.request_repaint_after(Duration::from_millis(500));
     }
@@ -2227,6 +2224,34 @@ fn header(ui: &mut egui::Ui) {
     });
 }
 
+/// What another Floe asks of an open window through its one-window port:
+/// `q` (the server or client quit) closes it, anything else brings it to the
+/// front.
+fn answer(l: &std::net::TcpListener, ctx: &egui::Context) {
+    let Ok((mut s, _)) = l.accept() else {
+        return;
+    };
+    let _ = s.set_nonblocking(false);
+    let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+    let mut b = [0u8; 1];
+    if matches!(std::io::Read::read(&mut s, &mut b), Ok(1)) && b[0] == b'q' {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    } else {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+}
+
+/// Closes the open settings and info windows, as the server or client quits.
+pub fn close_windows() {
+    for port in [SINGLE_PORT, INFO_PORT] {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        if let Ok(mut s) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)) {
+            let _ = std::io::Write::write_all(&mut s, b"q");
+        }
+    }
+}
+
 /// The port one open info window holds on the loopback interface.
 const INFO_PORT: u16 = 24907;
 
@@ -2252,10 +2277,8 @@ impl eframe::App for InfoApp {
             ));
             self.styled = true;
         }
-        if let Some(l) = &self.single
-            && l.accept().is_ok()
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        if let Some(l) = &self.single {
+            answer(l, &ctx);
         }
         if self
             .live
@@ -2277,6 +2300,7 @@ impl eframe::App for InfoApp {
                 egui::Grid::new("program").num_columns(2).show(ui, |ui| {
                     line(ui, t(T::Version), env!("CARGO_PKG_VERSION"));
                     line(ui, t(T::License), "Apache-2.0");
+                    line(ui, "Log", &crate::live::log_path().display().to_string());
                     ui.label(egui::RichText::new(t(T::Source)).weak());
                     ui.hyperlink("https://github.com/jollaman999/floe");
                     ui.end_row();
