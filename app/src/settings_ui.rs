@@ -911,7 +911,7 @@ const INPUT_WIDTH: f32 = 220.0;
 const COLUMN_GAP: f32 = 14.0;
 /// Size of the section titles, above the 14 of the rows.
 const TITLE_SIZE: f32 = 15.0;
-const CANVAS_HEIGHT: f32 = 250.0;
+const CANVAS_HEIGHT: f32 = 170.0;
 
 /// Blue of the button of the main action, and of the client box, with white
 /// text on it.
@@ -1044,6 +1044,9 @@ pub struct SettingsApp {
     live: Option<(Instant, Option<String>)>,
     /// The title last given to the window.
     title: Option<String>,
+    /// Height of everything the window shows, and the one it was fitted to.
+    content_h: f32,
+    fitted_h: Option<f32>,
     /// The form as last drawn, and when it last changed.
     last_form: Form,
     changed_at: Option<Instant>,
@@ -1126,6 +1129,8 @@ impl SettingsApp {
             title: None,
             last_form,
             changed_at: None,
+            content_h: 0.0,
+            fitted_h: None,
             monitors: Vec::new(),
             monitors_as_one: false,
             monitors_read: false,
@@ -1360,6 +1365,29 @@ impl SettingsApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, 40.0)));
         }
         self.sized_for = Some(role);
+    }
+
+    /// Makes the window as tall as what it shows, within its monitor, when
+    /// that height changed (on open, a screen added, the role switched).
+    fn fit_content(&mut self, ctx: &egui::Context) {
+        let h = self.content_h;
+        if h <= 0.0 || self.fitted_h.is_some_and(|f| (f - h).abs() < 2.0) {
+            return;
+        }
+        let (monitor, inner) = ctx.input(|i| (i.viewport().monitor_size, i.viewport().inner_rect));
+        let (Some(monitor), Some(inner)) = (monitor, inner) else {
+            ctx.request_repaint();
+            return;
+        };
+        // The central panel's margins around the scrolled content.
+        let want = (h + 16.0).min(monitor.y - 120.0);
+        if (inner.height() - want).abs() > 2.0 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                inner.width(),
+                want,
+            )));
+        }
+        self.fitted_h = Some(h);
     }
 
     /// Brings the window to the front when another `floe settings` asked.
@@ -1678,40 +1706,6 @@ impl SettingsApp {
             });
         });
 
-        let role = match self.form.role {
-            Role::Server => "server",
-            Role::Client => "client",
-        };
-        group(ui, t(T::SectionInstall), |ui| {
-            ui.horizontal(|ui| {
-                if ui
-                    .checkbox(&mut self.autostart, t(T::StartAtLogin))
-                    .changed()
-                    && let Err(e) = crate::install::set_autostart(role, self.autostart)
-                {
-                    self.autostart = !self.autostart;
-                    self.install_note = Some(e);
-                }
-                if ui.button(t(T::Install)).clicked() {
-                    self.install_note = Some(match crate::install::run_install(role) {
-                        Ok(at) => format!("{}: {}", t(T::InstallDone), at.display()),
-                        Err(e) => e,
-                    });
-                    self.autostart = crate::install::autostart_enabled();
-                }
-                if ui.button(t(T::Uninstall)).clicked() {
-                    self.install_note = Some(match crate::install::run_uninstall(false) {
-                        Ok(()) => t(T::UninstallDone).to_string(),
-                        Err(e) => e,
-                    });
-                    self.autostart = crate::install::autostart_enabled();
-                }
-            });
-            if let Some(n) = &self.install_note {
-                ui.label(egui::RichText::new(n).weak().small());
-            }
-        });
-
         group(ui, t(T::SectionPairing), |ui| {
             ui.label(egui::RichText::new(t(T::SecretSummary)).weak().small());
             ui.horizontal(|ui| {
@@ -1966,6 +1960,39 @@ impl SettingsApp {
             });
         });
         ui.label(egui::RichText::new(t(T::ConnectionNote)).weak().small());
+        let role = match self.form.role {
+            Role::Server => "server",
+            Role::Client => "client",
+        };
+        group(ui, t(T::SectionInstall), |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(&mut self.autostart, t(T::StartAtLogin))
+                    .changed()
+                    && let Err(e) = crate::install::set_autostart(role, self.autostart)
+                {
+                    self.autostart = !self.autostart;
+                    self.install_note = Some(e);
+                }
+                if ui.button(t(T::Install)).clicked() {
+                    self.install_note = Some(match crate::install::run_install(role) {
+                        Ok(at) => format!("{}: {}", t(T::InstallDone), at.display()),
+                        Err(e) => e,
+                    });
+                    self.autostart = crate::install::autostart_enabled();
+                }
+                if ui.button(t(T::Uninstall)).clicked() {
+                    self.install_note = Some(match crate::install::run_uninstall(false) {
+                        Ok(()) => t(T::UninstallDone).to_string(),
+                        Err(e) => e,
+                    });
+                    self.autostart = crate::install::autostart_enabled();
+                }
+            });
+            if let Some(n) = &self.install_note {
+                ui.label(egui::RichText::new(n).weak().small());
+            }
+        });
         self.esc_taken = typing;
     }
 
@@ -2014,13 +2041,16 @@ pub fn layout(app: &mut SettingsApp, ui: &mut egui::Ui) {
     app.answer_others(ui.ctx());
     app.keys(ui.ctx());
     egui::CentralPanel::default().show(ui, |ui| {
-        egui::ScrollArea::vertical()
+        let out = egui::ScrollArea::vertical()
             .auto_shrink([false, true])
             .show(ui, |ui| {
+                header(ui);
                 app.draw_form(ui);
                 app.draw_actions(ui);
             });
+        app.content_h = out.content_size.y;
     });
+    app.fit_content(ui.ctx());
     app.esc_taken |= egui::Popup::is_any_open(ui.ctx());
 }
 
@@ -2032,7 +2062,7 @@ impl eframe::App for SettingsApp {
 
 pub const WINDOW_SIZE: [f32; 2] = [700.0, 900.0];
 /// A client has no screens to lay out: a shorter window.
-pub const CLIENT_WINDOW_SIZE: [f32; 2] = [700.0, 380.0];
+pub const CLIENT_WINDOW_SIZE: [f32; 2] = [700.0, 520.0];
 /// How long a change rests before it is saved.
 const SETTLE: Duration = Duration::from_millis(1500);
 
@@ -2164,6 +2194,37 @@ fn theme_of_color_scheme(n: u32) -> Option<egui::Theme> {
 }
 
 /// Opens the settings window and returns when it closes.
+/// The Floe icon and name, centred at the top of a window.
+fn header(ui: &mut egui::Ui) {
+    let id = egui::Id::NULL.with("floe-header-icon");
+    let tex = ui.ctx().data_mut(|d| d.get_temp::<egui::TextureHandle>(id));
+    let tex = tex.or_else(|| {
+        let png = include_bytes!("../../assets/floe-256.png");
+        let img = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?;
+        let rgba = img.to_rgba8();
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+        let t = ui
+            .ctx()
+            .load_texture("floe-icon", color, egui::TextureOptions::LINEAR);
+        ui.ctx().data_mut(|d| d.insert_temp(id, t.clone()));
+        Some(t)
+    });
+    // Icon and name side by side, centred: little height taken.
+    let name = egui::RichText::new("Floe").size(24.0).strong();
+    let galley_w = 70.0;
+    let side = 44.0;
+    let total = side + 8.0 + galley_w;
+    ui.horizontal(|ui| {
+        ui.add_space(((ui.available_width() - total) / 2.0).max(0.0));
+        if let Some(t) = &tex {
+            ui.add(egui::Image::new(t).fit_to_exact_size(egui::vec2(side, side)));
+        }
+        ui.label(name);
+    });
+    ui.add_space(2.0);
+}
+
 /// The port one open info window holds on the loopback interface.
 const INFO_PORT: u16 = 24907;
 
@@ -2207,6 +2268,7 @@ impl eframe::App for InfoApp {
             ui.end_row();
         };
         egui::CentralPanel::default().show(ui, |ui| {
+            header(ui);
             group(ui, t(T::SectionProgram), |ui| {
                 egui::Grid::new("program").num_columns(2).show(ui, |ui| {
                     line(ui, "Floe", "A low-latency, pixel-precise KVM");
@@ -2271,7 +2333,7 @@ pub fn run_info() -> ExitCode {
     let mut viewport = egui::ViewportBuilder::default()
         .with_app_id(APP_ID)
         .with_title(TITLE)
-        .with_inner_size([480.0, 300.0]);
+        .with_inner_size([480.0, 420.0]);
     if let Some(icon) = window_icon() {
         viewport = viewport.with_icon(icon);
     }
