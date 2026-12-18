@@ -2,8 +2,9 @@
 //! through XInput 2 raw events and core grabs.
 //!
 //! While local, XInput 2 raw motion on the root window says that the mouse
-//! moved; the pointer is then looked up (`QueryPointer`) and checked against
-//! the client side edges. Raw button events keep track of buttons held
+//! moved; when that motion may have brought it onto a monitor border, the
+//! pointer is looked up (`QueryPointer`) and checked against the client side
+//! edges (see `Spare`). Raw button events keep track of buttons held
 //! locally, so a drag does not cross over. Raw events are read on a second
 //! connection: the X server sends none to the client that holds a core grab,
 //! and they are wanted while grabbed too. On entering, the pointer and the
@@ -477,6 +478,81 @@ impl Accum {
     }
 }
 
+/// How long a pointer position looked up while local is trusted: raw motion
+/// does not see warps by other programs, and absolute devices report
+/// positions rather than moves.
+const SPARE_FOR: Duration = Duration::from_millis(100);
+/// How many times the summed raw motion is taken as the farthest the pointer
+/// may have gone, and how many pixels are added to it.
+const SPARE_SLACK: f64 = 2.0;
+const SPARE_MARGIN: f64 = 4.0;
+
+/// Spares the `QueryPointer` round trip on local raw motion far from every
+/// monitor border. The pointer can only enter a client on a monitor or
+/// desktop border, and the raw (accelerated) motion since the last lookup
+/// bounds how far it went, so the lookup is needed only once that sum may
+/// reach the nearest border, or the last lookup is too old.
+#[derive(Debug, Default)]
+struct Spare {
+    /// When the pointer was last looked up, and how far it then was from
+    /// the nearest vertical and the nearest horizontal border line.
+    last: Option<(Instant, i32, i32)>,
+    /// The raw motion since then, the absolute values summed per axis.
+    moved: (f64, f64),
+    /// A motion was not looked up.
+    spared: bool,
+}
+
+impl Spare {
+    /// Adds a raw motion; true if the pointer may be on a border now.
+    fn needs_lookup(&mut self, dx: f64, dy: f64) -> bool {
+        self.moved.0 += dx.abs();
+        self.moved.1 += dy.abs();
+        let Some((t, room_x, room_y)) = self.last else {
+            return true;
+        };
+        let far = |moved: f64, room: i32| moved * SPARE_SLACK + SPARE_MARGIN < f64::from(room);
+        let spare =
+            far(self.moved.0, room_x) && far(self.moved.1, room_y) && t.elapsed() < SPARE_FOR;
+        self.spared |= spare;
+        !spare
+    }
+
+    /// The pointer was looked up at `at`.
+    fn looked_up(&mut self, at: (i32, i32), monitors: &[Rect]) {
+        self.last = border_room(at, monitors).map(|(x, y)| (Instant::now(), x, y));
+        self.moved = (0.0, 0.0);
+        self.spared = false;
+    }
+
+    /// A motion went without a lookup and the last lookup is too old: the
+    /// pointer may have stopped on a border.
+    fn due(&self) -> bool {
+        self.spared && self.last.is_none_or(|(t, ..)| t.elapsed() >= SPARE_FOR)
+    }
+
+    fn forget(&mut self) {
+        self.last = None;
+    }
+}
+
+/// How far `at` is from the nearest vertical and the nearest horizontal
+/// border line of any monitor or the desktop, in pixels; `None` outside the
+/// desktop, where any point may count as on its border.
+fn border_room((x, y): (i32, i32), monitors: &[Rect]) -> Option<(i32, i32)> {
+    let desk = desktop(monitors)?;
+    if !desk.contains(x, y) {
+        return None;
+    }
+    let near = |v: i32, lines: &mut dyn Iterator<Item = i32>| {
+        lines.map(|l| (v - l).abs()).min().unwrap_or(0)
+    };
+    let all = || monitors.iter().chain([&desk]);
+    let room_x = near(x, &mut all().flat_map(|m| [m.left, m.right - 1]));
+    let room_y = near(y, &mut all().flat_map(|m| [m.top, m.bottom - 1]));
+    Some((room_x, room_y))
+}
+
 struct X11Capture {
     stop: Arc<AtomicBool>,
     thread: JoinHandle<()>,
@@ -582,6 +658,7 @@ struct Ctx {
     out: Vec<Out>,
     monitors: Vec<Rect>,
     moves: Accum,
+    spare: Spare,
     /// Where the hidden cursor is held while remote.
     held: Option<(i32, i32)>,
     /// When the last grab failed.
@@ -609,14 +686,10 @@ impl Ctx {
                         let _ = self.x.conn.flush();
                         self.regrab();
                     }
-                } else if self.grab_failed.is_none_or(|t| t.elapsed() >= GRAB_RETRY) {
-                    let at = self.x.pointer()?;
-                    if let Some(desk) = desktop(&self.monitors) {
-                        let monitors = &self.monitors;
-                        let hits = layout::probe(&self.roots, at, desk, monitors, || {
-                            monitor_at(monitors, at)
-                        });
-                        self.engine.on_local_move(&hits, out);
+                } else {
+                    let (dx, dy) = raw_xy(&e.valuator_mask, &e.axisvalues);
+                    if self.spare.needs_lookup(dx, dy) {
+                        self.local_move()?;
                     }
                 }
             }
@@ -717,6 +790,33 @@ impl Ctx {
             self.moves = Accum::default();
             log!("file drag over: the pointer is grabbed again");
         }
+    }
+
+    /// Looks up the local pointer and lets the engine see whether it is on
+    /// an edge to cross; not for a while after a failed grab.
+    fn local_move(&mut self) -> Result<(), String> {
+        if self.grab_failed.is_some_and(|t| t.elapsed() < GRAB_RETRY) {
+            return Ok(());
+        }
+        let at = self.x.pointer()?;
+        self.spare.looked_up(at, &self.monitors);
+        if let Some(desk) = desktop(&self.monitors) {
+            let monitors = &self.monitors;
+            let hits = layout::probe(&self.roots, at, desk, monitors, || monitor_at(monitors, at));
+            self.engine.on_local_move(&hits, &mut self.out);
+        }
+        Ok(())
+    }
+
+    /// Looks up the local pointer when motion went without a lookup for a
+    /// while (see [`Spare::due`]).
+    fn local_recheck(&mut self) -> Result<(), String> {
+        if self.engine.is_remote() || !self.spare.due() {
+            return Ok(());
+        }
+        self.local_move()?;
+        self.flush_all();
+        Ok(())
     }
 
     /// Carries out queued outputs and the cursor actions they lead to.
@@ -844,6 +944,7 @@ impl Ctx {
         if !now.is_empty() && now != self.monitors {
             log_monitors(&now);
             self.monitors = now;
+            self.spare.forget();
         }
     }
 
@@ -879,7 +980,7 @@ impl Ctx {
             };
             match ev {
                 Ok(Some(ev)) => self.on_event(ev)?,
-                Ok(None) => return Ok(()),
+                Ok(None) => return self.local_recheck(),
                 Err(e) => return Err(e.to_string()),
             }
         }
@@ -926,6 +1027,7 @@ fn capture_thread(
         out: Vec::new(),
         monitors,
         moves: Accum::default(),
+        spare: Spare::default(),
         held: None,
         grab_failed: None,
         ungrabbed: None,
@@ -1023,5 +1125,66 @@ mod tests {
         assert_eq!(a.take(0.6, -0.6), (0, 0));
         assert_eq!(a.take(0.6, -0.6), (1, -1));
         assert_eq!(a.take(2.0, 0.0), (2, 0));
+    }
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn border_room_is_the_distance_to_the_nearest_border_line() {
+        let one = [rect(0, 0, 1920, 1080)];
+        assert_eq!(border_room((960, 540), &one), Some((959, 539)));
+        assert_eq!(border_room((0, 1079), &one), Some((0, 0)));
+        // Two monitors side by side: the shared border counts too.
+        let two = [rect(0, 0, 1920, 1080), rect(1920, 0, 3840, 1080)];
+        assert_eq!(border_room((1900, 540), &two), Some((19, 539)));
+        assert_eq!(border_room((1930, 540), &two), Some((10, 539)));
+        // Outside the desktop, or no monitor at all.
+        assert_eq!(border_room((1920, 0), &one), None);
+        assert_eq!(border_room((-1, 5), &one), None);
+        assert_eq!(border_room((5, 5), &[]), None);
+    }
+
+    #[test]
+    fn spares_lookups_only_while_motion_cannot_reach_a_border() {
+        let one = [rect(0, 0, 1920, 1080)];
+        let mut s = Spare::default();
+        // Nothing looked up yet.
+        assert!(s.needs_lookup(1.0, 0.0));
+        s.looked_up((960, 540), &one);
+        // 539 px of room up and down: 260 px of motion (520 with the slack,
+        // 524 with the margin) still fits, 268 no longer does.
+        assert!(!s.needs_lookup(0.0, 130.0));
+        assert!(!s.needs_lookup(0.0, -130.0));
+        assert!(!s.due());
+        assert!(s.needs_lookup(0.0, 8.0));
+        // Near a border every motion is looked up.
+        s.looked_up((3, 540), &one);
+        assert!(s.needs_lookup(0.0, 0.0));
+        s.looked_up((1919, 540), &one);
+        assert!(s.needs_lookup(0.25, 0.0));
+        // A monitor change forgets the room.
+        s.looked_up((960, 540), &one);
+        s.forget();
+        assert!(s.needs_lookup(0.0, 0.0));
+    }
+
+    #[test]
+    fn an_old_lookup_is_redone() {
+        let one = [rect(0, 0, 1920, 1080)];
+        let mut s = Spare::default();
+        s.looked_up((960, 540), &one);
+        assert!(!s.needs_lookup(1.0, 1.0));
+        s.last = s.last.map(|(t, x, y)| (t - SPARE_FOR, x, y));
+        assert!(s.due());
+        assert!(s.needs_lookup(1.0, 1.0));
+        s.looked_up((960, 540), &one);
+        assert!(!s.due());
     }
 }
