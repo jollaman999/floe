@@ -72,6 +72,7 @@ pub(crate) trait DragSink: Send {
 }
 
 /// Refuses every drag; the server is told it is off.
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) struct NoSink;
 
 impl DragSink for NoSink {
@@ -86,7 +87,7 @@ impl DragSink for NoSink {
 pub(crate) fn open_sink() -> Box<dyn DragSink> {
     #[cfg(windows)]
     {
-        Box::new(NoSink)
+        Box::new(crate::drag_win::WinSink::new())
     }
     #[cfg(target_os = "linux")]
     {

@@ -1,0 +1,909 @@
+//! Windows drag source: learns which files the user drags toward a client.
+//!
+//! While a mouse button is down, a thin, almost transparent topmost window
+//! lies along each border that leads to a client (a "strip"). Each strip is an
+//! OLE drop target (`RegisterDragDrop`): when a drag from Explorer or another
+//! program reaches the border, `DragEnter` reads `CF_HDROP` and reports the
+//! paths, and the drag is answered with "copy" so the user sees it will be
+//! carried. When the cursor crosses to the client the drag on this computer
+//! must end without a drop: the button-up goes to the client, so Windows would
+//! keep dragging here. [`WinSource::crossed`] posts Escape to the thread that
+//! runs the drag (found with `CoGetCallerTID` in `DragEnter`), which cancels
+//! it, and the strips refuse it until then.
+//!
+//! The strips show only while a button is down (looked at every
+//! [`POLL_MS`]): shown all the time, they would take clicks at the screen
+//! border, such as on a scroll bar or the taskbar.
+
+use crate::Side;
+use crate::edge::Rect;
+
+/// Thickness of each strip, in pixels. The cursor stops on the last pixel of
+/// the border, so one would do; two leave room for rounding.
+const STRIP: i32 = 2;
+/// How often the mouse buttons are looked at, in milliseconds.
+const POLL_MS: u32 = 40;
+
+const DROPEFFECT_NONE: u32 = 0;
+const DROPEFFECT_COPY: u32 = 1;
+
+/// The strip along `side` of `area` (a monitor or the whole desktop).
+fn strip(side: Side, area: Rect) -> Rect {
+    match side {
+        Side::Left => Rect {
+            right: area.left + STRIP.min(area.width()),
+            ..area
+        },
+        Side::Right => Rect {
+            left: area.right - STRIP.min(area.width()),
+            ..area
+        },
+        Side::Top => Rect {
+            bottom: area.top + STRIP.min(area.height()),
+            ..area
+        },
+        Side::Bottom => Rect {
+            top: area.bottom - STRIP.min(area.height()),
+            ..area
+        },
+    }
+}
+
+/// The strips for `edges` (side, monitor number) on a desktop `desk` with
+/// `monitors` in `EnumDisplayMonitors` order. An edge on a monitor that does
+/// not exist gets none (it cannot be entered either); the same strip twice is
+/// listed once.
+fn strips(edges: &[(Side, Option<usize>)], desk: Rect, monitors: &[Rect]) -> Vec<Rect> {
+    let mut out: Vec<Rect> = Vec::new();
+    for &(side, monitor) in edges {
+        let area = match monitor {
+            Some(n) => match monitors.get(n) {
+                Some(m) => *m,
+                None => continue,
+            },
+            None => desk,
+        };
+        if area.width() <= 0 || area.height() <= 0 {
+            continue;
+        }
+        let s = strip(side, area);
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// The answer to a drag over a strip: copy, if the source allows it, while
+/// the drag carries files and has not crossed yet; else nothing.
+fn effect(files: bool, crossed: bool, allowed: u32) -> u32 {
+    if files && !crossed {
+        allowed & DROPEFFECT_COPY
+    } else {
+        DROPEFFECT_NONE
+    }
+}
+
+/// Whether the strips should be up: a button is down, and it was pressed
+/// after the last crossing. `armed` turns true once no button is down; a
+/// crossing turns it false, since the button-up that ends that drag is
+/// swallowed and Windows may still think the button is down.
+fn want_strips(down: bool, armed: &mut bool) -> bool {
+    if !down {
+        *armed = true;
+        return false;
+    }
+    *armed
+}
+
+#[cfg(windows)]
+pub(crate) use imp::WinSource;
+
+#[cfg(windows)]
+mod imp {
+    use std::cell::Cell;
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use std::path::PathBuf;
+    use std::ptr::{null, null_mut};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::mpsc;
+    use std::thread::{self, JoinHandle};
+
+    use windows_sys::Win32::Foundation::{
+        E_NOINTERFACE, E_POINTER, HWND, LPARAM, LRESULT, POINTL, RECT, S_OK, WPARAM,
+    };
+    use windows_sys::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    };
+    use windows_sys::Win32::System::Com::{
+        CoGetCallerTID, DVASPECT_CONTENT, FORMATETC, STGMEDIUM, TYMED_HGLOBAL,
+    };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    use windows_sys::Win32::System::Ole::{
+        CF_HDROP, OleInitialize, OleUninitialize, RegisterDragDrop, ReleaseStgMedium,
+        RevokeDragDrop,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GUITHREADINFO,
+        GetGUIThreadInfo, GetMessageW, GetSystemMetrics, HWND_TOPMOST, KillTimer, LWA_ALPHA,
+        MA_NOACTIVATE, MSG, PostMessageW, PostThreadMessageW, RegisterClassExW, SM_CXVIRTUALSCREEN,
+        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SWP_NOACTIVATE,
+        SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, WM_APP,
+        WM_KEYDOWN, WM_KEYUP, WM_MOUSEACTIVATE, WM_QUIT, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    };
+    use windows_sys::core::{BOOL, GUID, HRESULT};
+
+    use super::{POLL_MS, effect, strips, want_strips};
+    use crate::drag::{DragSource, Edge, OnFiles};
+    use crate::edge::Rect;
+
+    /// Posted to the strip thread: the drag crossed, take the strips down.
+    const WM_CROSSED: u32 = WM_APP + 1;
+    /// Largest `CF_HDROP` read.
+    const HDROP_MAX: usize = 16 << 20;
+
+    const IID_IUNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_c000_000000000046);
+    const IID_IDROPTARGET: GUID = GUID::from_u128(0x00000122_0000_0000_c000_000000000046);
+
+    /// What the hub thread and the strip thread share.
+    #[derive(Default)]
+    struct Shared {
+        /// The last reported drag crossed to a client.
+        crossed: AtomicBool,
+        /// The thread running the drag last seen over a strip (0: none).
+        source_thread: AtomicU32,
+    }
+
+    struct Worker {
+        thread_id: u32,
+        thread: JoinHandle<()>,
+    }
+
+    /// The Windows [`DragSource`].
+    pub(crate) struct WinSource {
+        shared: Arc<Shared>,
+        worker: Option<Worker>,
+    }
+
+    impl WinSource {
+        pub(crate) fn new() -> WinSource {
+            WinSource {
+                shared: Arc::default(),
+                worker: None,
+            }
+        }
+    }
+
+    impl Drop for WinSource {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    impl DragSource for WinSource {
+        fn start(&mut self, edges: Vec<Edge>, on_files: OnFiles) -> Result<(), String> {
+            self.stop();
+            self.shared.crossed.store(false, Ordering::SeqCst);
+            self.shared.source_thread.store(0, Ordering::SeqCst);
+            let edges: Vec<_> = edges.iter().map(|e| (e.side, e.server_monitor)).collect();
+            if edges.is_empty() {
+                return Ok(());
+            }
+            let (tx, rx) = mpsc::sync_channel(1);
+            let shared = self.shared.clone();
+            let thread = thread::Builder::new()
+                .name("drag-source".into())
+                .spawn(move || strip_thread(edges, on_files, shared, tx))
+                .map_err(|e| format!("starting the drag thread: {e}"))?;
+            match rx.recv() {
+                Ok(Ok(thread_id)) => {
+                    self.worker = Some(Worker { thread_id, thread });
+                    Ok(())
+                }
+                Ok(Err(e)) => {
+                    let _ = thread.join();
+                    Err(e)
+                }
+                Err(_) => {
+                    let _ = thread.join();
+                    Err("the drag thread ended".into())
+                }
+            }
+        }
+
+        fn crossed(&mut self) {
+            self.shared.crossed.store(true, Ordering::SeqCst);
+            if let Some(w) = &self.worker {
+                // SAFETY: plain call; the thread may have ended, then it fails.
+                unsafe { PostThreadMessageW(w.thread_id, WM_CROSSED, 0, 0) };
+            }
+            // Called off at once: nothing on this computer waits for it, and
+            // the button-up that would end it goes to the client.
+            let tid = self.shared.source_thread.load(Ordering::SeqCst);
+            if tid != 0 {
+                cancel_drag(tid, false);
+            }
+        }
+
+        fn end_drag(&mut self) {
+            // Normally over since `crossed`; this catches a drag that did not
+            // take the first Escape. Only while it still holds the mouse
+            // capture, so no Escape reaches a program that is done.
+            let tid = self.shared.source_thread.swap(0, Ordering::SeqCst);
+            if tid != 0 {
+                cancel_drag(tid, true);
+            }
+        }
+
+        fn stop(&mut self) {
+            if let Some(w) = self.worker.take() {
+                // SAFETY: plain call; the thread ends its loop on WM_QUIT.
+                unsafe { PostThreadMessageW(w.thread_id, WM_QUIT, 0, 0) };
+                let _ = w.thread.join();
+            }
+        }
+    }
+
+    /// Ends the OLE drag that thread `tid` runs, as Escape would: `DoDragDrop`
+    /// looks at the keyboard messages of its own thread, and its drop source
+    /// then cancels, so nothing is dropped on any window. Posted to the window
+    /// holding the mouse capture (the drag's), else to the thread unless
+    /// `only_captured`.
+    fn cancel_drag(tid: u32, only_captured: bool) {
+        let mut gui: GUITHREADINFO = unsafe { zeroed() };
+        gui.cbSize = size_of::<GUITHREADINFO>() as u32;
+        // SAFETY: `gui` is a GUITHREADINFO with its size set.
+        let capture = if unsafe { GetGUIThreadInfo(tid, &mut gui) } != 0 {
+            gui.hwndCapture
+        } else {
+            null_mut()
+        };
+        if capture.is_null() && only_captured {
+            return;
+        }
+        // Repeat count 1, scan code 1 (Escape); the up also has the previous
+        // state and transition bits.
+        let down: LPARAM = 1 | (1 << 16);
+        let up: LPARAM = down | (1 << 30) | (1 << 31);
+        // SAFETY: plain calls; posting to a window or thread that is gone fails.
+        let posted = unsafe {
+            if capture.is_null() {
+                PostThreadMessageW(tid, WM_KEYDOWN, VK_ESCAPE as WPARAM, down) != 0
+                    && PostThreadMessageW(tid, WM_KEYUP, VK_ESCAPE as WPARAM, up) != 0
+            } else {
+                PostMessageW(capture, WM_KEYDOWN, VK_ESCAPE as WPARAM, down) != 0
+                    && PostMessageW(capture, WM_KEYUP, VK_ESCAPE as WPARAM, up) != 0
+            }
+        };
+        if posted {
+            log!(
+                "file drag: called off the drag on this computer (Escape to {})",
+                if capture.is_null() {
+                    "its thread"
+                } else {
+                    "its capture window"
+                }
+            );
+        } else {
+            log!(
+                "file drag: could not cancel the drag on this computer: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+
+    /// The strip windows, on the strip thread.
+    struct Strips {
+        edges: Vec<(crate::Side, Option<usize>)>,
+        windows: Vec<HWND>,
+        shown: bool,
+        armed: bool,
+    }
+
+    impl Strips {
+        /// Puts the strips where the borders are now (monitors may have
+        /// changed since the last time) and shows them.
+        fn show(&mut self) {
+            let list = list_monitors();
+            let rects = strips(&self.edges, virtual_screen(), &list);
+            for (i, hwnd) in self.windows.iter().enumerate() {
+                // SAFETY: windows of this thread.
+                unsafe {
+                    match rects.get(i) {
+                        Some(r) => {
+                            SetWindowPos(
+                                *hwnd,
+                                HWND_TOPMOST,
+                                r.left,
+                                r.top,
+                                r.width(),
+                                r.height(),
+                                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                            );
+                        }
+                        None => {
+                            ShowWindow(*hwnd, SW_HIDE);
+                        }
+                    }
+                }
+            }
+            self.shown = true;
+        }
+
+        fn hide(&mut self) {
+            for hwnd in &self.windows {
+                // SAFETY: windows of this thread.
+                unsafe { ShowWindow(*hwnd, SW_HIDE) };
+            }
+            self.shown = false;
+        }
+
+        fn poll(&mut self, shared: &Shared) {
+            // SAFETY: plain calls. The high bit is "down now"; left and right
+            // cover swapped buttons, since this reads the physical ones.
+            let down = unsafe { GetAsyncKeyState(VK_LBUTTON as i32) < 0 }
+                || unsafe { GetAsyncKeyState(VK_RBUTTON as i32) < 0 };
+            if !down {
+                shared.crossed.store(false, Ordering::SeqCst);
+            }
+            let want = want_strips(down, &mut self.armed);
+            if want && !self.shown {
+                self.show();
+            } else if !want && self.shown {
+                self.hide();
+            }
+        }
+    }
+
+    fn strip_thread(
+        edges: Vec<(crate::Side, Option<usize>)>,
+        on_files: OnFiles,
+        shared: Arc<Shared>,
+        ready: mpsc::SyncSender<Result<u32, String>>,
+    ) {
+        // SAFETY: once on this thread, undone at the end of it.
+        let hr = unsafe { OleInitialize(null()) };
+        if hr < 0 {
+            let _ = ready.send(Err(format!("OleInitialize failed: {hr:#010x}")));
+            return;
+        }
+        let class = wide("FloeDragStrip");
+        // SAFETY: GetModuleHandleW(null) is this program; the class name
+        // outlives every window of it, which are destroyed on this thread.
+        let instance = unsafe { GetModuleHandleW(null()) };
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(strip_proc),
+            hInstance: instance,
+            lpszClassName: class.as_ptr(),
+            ..unsafe { zeroed() }
+        };
+        // Fails harmlessly when a strip thread before this one registered it.
+        unsafe { RegisterClassExW(&wc) };
+        let target = DropTarget::create(on_files, shared.clone());
+        let mut strips = Strips {
+            windows: Vec::new(),
+            shown: false,
+            armed: true,
+            edges,
+        };
+        let mut failure = None;
+        for _ in 0..strips.edges.len() {
+            // SAFETY: the class is registered; the window is this thread's.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    class.as_ptr(),
+                    class.as_ptr(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    1,
+                    1,
+                    null_mut(),
+                    null_mut(),
+                    instance,
+                    null(),
+                )
+            };
+            if hwnd.is_null() {
+                failure = Some(format!(
+                    "making a drop window: {}",
+                    std::io::Error::last_os_error()
+                ));
+                break;
+            }
+            // Alpha 1, not 0: a fully transparent window lets the mouse, and
+            // so the drag, through.
+            unsafe { SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA) };
+            strips.windows.push(hwnd);
+            // SAFETY: `target` is a live IDropTarget; OLE takes a reference.
+            let hr = unsafe { RegisterDragDrop(hwnd, target as *mut c_void) };
+            if hr < 0 {
+                failure = Some(format!("RegisterDragDrop failed: {hr:#010x}"));
+                break;
+            }
+        }
+        // SAFETY: a thread timer: WM_TIMER with no window comes to this loop.
+        let timer = if failure.is_none() {
+            unsafe { SetTimer(null_mut(), 0, POLL_MS, None) }
+        } else {
+            0
+        };
+        if failure.is_none() && timer == 0 {
+            failure = Some(format!("SetTimer: {}", std::io::Error::last_os_error()));
+        }
+        match failure {
+            Some(e) => {
+                let _ = ready.send(Err(e));
+            }
+            None => {
+                // SAFETY: plain call.
+                let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
+                // SAFETY: an ordinary message loop; dispatching also lets COM
+                // deliver the calls of other programs' drags to the target.
+                let mut msg: MSG = unsafe { zeroed() };
+                while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
+                    if msg.hwnd.is_null() && msg.message == WM_TIMER && msg.wParam == timer {
+                        strips.poll(&shared);
+                        continue;
+                    }
+                    if msg.hwnd.is_null() && msg.message == WM_CROSSED {
+                        strips.armed = false;
+                        strips.hide();
+                        continue;
+                    }
+                    unsafe { DispatchMessageW(&msg) };
+                }
+            }
+        }
+        // SAFETY: what this thread made, taken down on it.
+        unsafe {
+            if timer != 0 {
+                KillTimer(null_mut(), timer);
+            }
+            for hwnd in &strips.windows {
+                RevokeDragDrop(*hwnd);
+                DestroyWindow(*hwnd);
+            }
+            DropTarget::release(target as *mut c_void);
+            OleUninitialize();
+        }
+    }
+
+    unsafe extern "system" fn strip_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+            // SAFETY: the arguments as the system passed them.
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    // --- IDropTarget, by hand -------------------------------------------------
+
+    #[repr(C)]
+    struct DropTargetVtbl {
+        query_interface:
+            unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        drag_enter:
+            unsafe extern "system" fn(*mut c_void, *mut c_void, u32, POINTL, *mut u32) -> HRESULT,
+        drag_over: unsafe extern "system" fn(*mut c_void, u32, POINTL, *mut u32) -> HRESULT,
+        drag_leave: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+        drop: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, POINTL, *mut u32) -> HRESULT,
+    }
+
+    /// The start of `IDataObject`'s table: only `GetData` is called.
+    #[repr(C)]
+    struct DataObjectVtbl {
+        query_interface:
+            unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        get_data:
+            unsafe extern "system" fn(*mut c_void, *const FORMATETC, *mut STGMEDIUM) -> HRESULT,
+    }
+
+    static DROP_TARGET_VTBL: DropTargetVtbl = DropTargetVtbl {
+        query_interface: DropTarget::query_interface,
+        add_ref: DropTarget::add_ref,
+        release: DropTarget::release,
+        drag_enter: DropTarget::drag_enter,
+        drag_over: DropTarget::drag_over,
+        drag_leave: DropTarget::drag_leave,
+        drop: DropTarget::drop,
+    };
+
+    /// The drop target of every strip. COM calls it on the strip thread only
+    /// (an apartment-threaded object), so its state needs no lock.
+    #[repr(C)]
+    struct DropTarget {
+        vtbl: *const DropTargetVtbl,
+        refs: AtomicU32,
+        on_files: OnFiles,
+        shared: Arc<Shared>,
+        /// The drag over a strip now carries files.
+        files: Cell<bool>,
+    }
+
+    impl DropTarget {
+        fn create(on_files: OnFiles, shared: Arc<Shared>) -> *mut DropTarget {
+            Box::into_raw(Box::new(DropTarget {
+                vtbl: &DROP_TARGET_VTBL,
+                refs: AtomicU32::new(1),
+                on_files,
+                shared,
+                files: Cell::new(false),
+            }))
+        }
+
+        unsafe fn this<'a>(p: *mut c_void) -> &'a DropTarget {
+            // SAFETY: COM passes the pointer handed out by `create`, alive
+            // while it holds a reference.
+            unsafe { &*(p as *const DropTarget) }
+        }
+
+        unsafe extern "system" fn query_interface(
+            this: *mut c_void,
+            riid: *const GUID,
+            out: *mut *mut c_void,
+        ) -> HRESULT {
+            if out.is_null() || riid.is_null() {
+                return E_POINTER;
+            }
+            // SAFETY: checked for null above; COM passes valid pointers.
+            unsafe {
+                let iid = &*riid;
+                if same_guid(iid, &IID_IUNKNOWN) || same_guid(iid, &IID_IDROPTARGET) {
+                    Self::add_ref(this);
+                    *out = this;
+                    S_OK
+                } else {
+                    *out = null_mut();
+                    E_NOINTERFACE
+                }
+            }
+        }
+
+        unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+            // SAFETY: see `this`.
+            unsafe { Self::this(this) }
+                .refs
+                .fetch_add(1, Ordering::Relaxed)
+                + 1
+        }
+
+        unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+            // SAFETY: see `this`; the last reference frees the box.
+            unsafe {
+                let left = Self::this(this).refs.fetch_sub(1, Ordering::AcqRel) - 1;
+                if left == 0 {
+                    drop(Box::from_raw(this as *mut DropTarget));
+                }
+                left
+            }
+        }
+
+        unsafe extern "system" fn drag_enter(
+            this: *mut c_void,
+            data: *mut c_void,
+            _keys: u32,
+            _pt: POINTL,
+            effect_out: *mut u32,
+        ) -> HRESULT {
+            // SAFETY: see `this`; COM passes a live data object and effect.
+            let me = unsafe { Self::this(this) };
+            let paths = unsafe { read_hdrop(data) };
+            let files = !paths.is_empty();
+            me.files.set(files);
+            let crossed = me.shared.crossed.load(Ordering::SeqCst);
+            if files && !crossed {
+                let mut tid = 0u32;
+                // SAFETY: plain call; the caller is the drag's thread, in
+                // another process or this one.
+                if unsafe { CoGetCallerTID(&mut tid) } >= 0 && tid != 0 {
+                    me.shared.source_thread.store(tid, Ordering::SeqCst);
+                }
+                (me.on_files)(paths);
+            }
+            if !effect_out.is_null() {
+                unsafe { *effect_out = effect(files, crossed, *effect_out) };
+            }
+            S_OK
+        }
+
+        unsafe extern "system" fn drag_over(
+            this: *mut c_void,
+            _keys: u32,
+            _pt: POINTL,
+            effect_out: *mut u32,
+        ) -> HRESULT {
+            // SAFETY: see `this`.
+            let me = unsafe { Self::this(this) };
+            if !effect_out.is_null() {
+                let crossed = me.shared.crossed.load(Ordering::SeqCst);
+                unsafe { *effect_out = effect(me.files.get(), crossed, *effect_out) };
+            }
+            S_OK
+        }
+
+        /// The drag left the strip, was cancelled or (`drop`) let go on it.
+        fn ended(&self) {
+            if self.files.replace(false) && !self.shared.crossed.load(Ordering::SeqCst) {
+                (self.on_files)(Vec::new());
+            }
+        }
+
+        unsafe extern "system" fn drag_leave(this: *mut c_void) -> HRESULT {
+            // SAFETY: see `this`.
+            unsafe { Self::this(this) }.ended();
+            S_OK
+        }
+
+        unsafe extern "system" fn drop(
+            this: *mut c_void,
+            _data: *mut c_void,
+            _keys: u32,
+            _pt: POINTL,
+            effect_out: *mut u32,
+        ) -> HRESULT {
+            // Let go on the border without crossing: nothing is dropped here.
+            if !effect_out.is_null() {
+                unsafe { *effect_out = super::DROPEFFECT_NONE };
+            }
+            // SAFETY: see `this`.
+            unsafe { Self::this(this) }.ended();
+            S_OK
+        }
+    }
+
+    /// The paths in `data`'s `CF_HDROP`; none when it has none.
+    unsafe fn read_hdrop(data: *mut c_void) -> Vec<PathBuf> {
+        if data.is_null() {
+            return Vec::new();
+        }
+        let format = FORMATETC {
+            cfFormat: CF_HDROP,
+            ptd: null_mut(),
+            dwAspect: DVASPECT_CONTENT,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL as u32,
+        };
+        // SAFETY: `data` is a live IDataObject; the medium is released below
+        // and its memory read only between lock and unlock.
+        unsafe {
+            let vtbl = *(data as *const *const DataObjectVtbl);
+            let mut medium: STGMEDIUM = zeroed();
+            if ((*vtbl).get_data)(data, &format, &mut medium) < 0 {
+                return Vec::new();
+            }
+            let mut bytes = Vec::new();
+            if medium.tymed == TYMED_HGLOBAL as u32 {
+                let h = medium.u.hGlobal;
+                let size = GlobalSize(h);
+                if size <= HDROP_MAX {
+                    let p = GlobalLock(h);
+                    if !p.is_null() {
+                        bytes = std::slice::from_raw_parts(p as *const u8, size).to_vec();
+                        GlobalUnlock(h);
+                    }
+                }
+            }
+            ReleaseStgMedium(&mut medium);
+            clip::files::hdrop::parse(&bytes)
+                .unwrap_or_default()
+                .into_iter()
+                .map(PathBuf::from)
+                .collect()
+        }
+    }
+
+    fn same_guid(a: &GUID, b: &GUID) -> bool {
+        a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(Some(0)).collect()
+    }
+
+    fn virtual_screen() -> Rect {
+        // SAFETY: plain calls.
+        unsafe {
+            let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            Rect {
+                left,
+                top,
+                right: left + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                bottom: top + GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            }
+        }
+    }
+
+    unsafe extern "system" fn collect_monitor(
+        m: HMONITOR,
+        _: HDC,
+        _: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        // SAFETY: `data` is the Vec `list_monitors` passed.
+        let list = unsafe { &mut *(data as *mut Vec<Rect>) };
+        let mut mi: MONITORINFO = unsafe { zeroed() };
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        if unsafe { GetMonitorInfoW(m, &mut mi) } != 0 {
+            let r = mi.rcMonitor;
+            list.push(Rect {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+            });
+        }
+        1
+    }
+
+    /// Monitors in `EnumDisplayMonitors` order, the numbers `Edge` uses (the
+    /// same list as the capture's).
+    fn list_monitors() -> Vec<Rect> {
+        let mut list: Vec<Rect> = Vec::new();
+        // SAFETY: the callback gets `list` for the length of the call.
+        unsafe {
+            EnumDisplayMonitors(
+                null_mut(),
+                null(),
+                Some(collect_monitor),
+                &mut list as *mut _ as LPARAM,
+            );
+        }
+        list
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DESK: Rect = Rect {
+        left: 0,
+        top: 0,
+        right: 3840,
+        bottom: 1080,
+    };
+    const LEFT_MON: Rect = Rect {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1080,
+    };
+    const RIGHT_MON: Rect = Rect {
+        left: 1920,
+        top: 0,
+        right: 3840,
+        bottom: 1080,
+    };
+
+    #[test]
+    fn strips_lie_on_the_inside_of_each_border() {
+        let r = |l, t, rr, b| Rect {
+            left: l,
+            top: t,
+            right: rr,
+            bottom: b,
+        };
+        assert_eq!(strip(Side::Left, DESK), r(0, 0, STRIP, 1080));
+        assert_eq!(strip(Side::Right, DESK), r(3840 - STRIP, 0, 3840, 1080));
+        assert_eq!(strip(Side::Top, DESK), r(0, 0, 3840, STRIP));
+        assert_eq!(strip(Side::Bottom, DESK), r(0, 1080 - STRIP, 3840, 1080));
+    }
+
+    #[test]
+    fn a_strip_on_a_negative_monitor_stays_on_it() {
+        let m = Rect {
+            left: -1280,
+            top: -200,
+            right: 0,
+            bottom: 824,
+        };
+        let s = strip(Side::Left, m);
+        assert_eq!(
+            (s.left, s.right, s.top, s.bottom),
+            (-1280, -1280 + STRIP, -200, 824)
+        );
+    }
+
+    #[test]
+    fn edges_pick_their_monitor_or_the_desktop() {
+        let mons = [LEFT_MON, RIGHT_MON];
+        let got = strips(
+            &[
+                (Side::Right, Some(1)),
+                (Side::Left, None),
+                (Side::Top, Some(0)),
+            ],
+            DESK,
+            &mons,
+        );
+        assert_eq!(
+            got,
+            vec![
+                strip(Side::Right, RIGHT_MON),
+                strip(Side::Left, DESK),
+                strip(Side::Top, LEFT_MON),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_missing_monitor_and_a_repeated_strip_are_skipped() {
+        let got = strips(
+            &[
+                (Side::Right, Some(5)),
+                (Side::Right, None),
+                (Side::Right, None),
+            ],
+            DESK,
+            &[LEFT_MON],
+        );
+        assert_eq!(got, vec![strip(Side::Right, DESK)]);
+        let empty = Rect {
+            left: 5,
+            top: 5,
+            right: 5,
+            bottom: 5,
+        };
+        assert!(strips(&[(Side::Left, None)], empty, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_tiny_area_is_not_overrun() {
+        let one = Rect {
+            left: 10,
+            top: 10,
+            right: 11,
+            bottom: 11,
+        };
+        assert_eq!(strip(Side::Right, one), one);
+        assert_eq!(strip(Side::Bottom, one), one);
+    }
+
+    #[test]
+    fn files_are_answered_with_copy_until_they_cross() {
+        let all = 1 | 2 | 4;
+        assert_eq!(effect(true, false, all), DROPEFFECT_COPY);
+        assert_eq!(
+            effect(true, false, 2),
+            DROPEFFECT_NONE,
+            "move only: refused"
+        );
+        assert_eq!(effect(true, true, all), DROPEFFECT_NONE);
+        assert_eq!(effect(false, false, all), DROPEFFECT_NONE);
+    }
+
+    #[test]
+    fn strips_come_back_only_after_a_release() {
+        let mut armed = true;
+        assert!(!want_strips(false, &mut armed));
+        assert!(want_strips(true, &mut armed));
+        // Crossed: the button-up went to the client, Windows may still say down.
+        armed = false;
+        assert!(!want_strips(true, &mut armed));
+        assert!(!want_strips(true, &mut armed));
+        assert!(!want_strips(false, &mut armed));
+        assert!(armed);
+        assert!(want_strips(true, &mut armed));
+    }
+}

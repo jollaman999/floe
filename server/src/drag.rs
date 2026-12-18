@@ -68,6 +68,7 @@ pub(crate) trait DragSource: Send {
 }
 
 /// File drag off.
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) struct NoSource;
 
 impl DragSource for NoSource {
@@ -84,7 +85,7 @@ impl DragSource for NoSource {
 pub(crate) fn open_source() -> Box<dyn DragSource> {
     #[cfg(windows)]
     {
-        Box::new(NoSource)
+        Box::new(crate::drag_win::WinSource::new())
     }
     #[cfg(target_os = "linux")]
     {

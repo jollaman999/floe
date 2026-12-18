@@ -43,6 +43,7 @@ macro_rules! log {
 
 mod cliplink;
 mod drag;
+mod drag_win;
 mod edge;
 mod engine;
 mod filelink;
