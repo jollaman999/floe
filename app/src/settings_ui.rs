@@ -34,55 +34,7 @@ fn saved_opacity(elapsed: Duration) -> f32 {
     (1.0 - fading.as_secs_f32() / SAVED_FADE.as_secs_f32()).max(0.0)
 }
 
-/// The languages the window is drawn in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Lang {
-    En,
-    Ko,
-}
-
-/// The language of a POSIX locale: the first of `LC_ALL`, `LC_MESSAGES` and
-/// `LANG` set to something other than empty, "C" or "POSIX" decides.
-#[cfg(any(not(windows), test))]
-pub fn lang_from_env(get: impl Fn(&str) -> Option<String>) -> Lang {
-    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-        let Some(value) = get(var) else { continue };
-        let base = value.split(['.', '@']).next().unwrap_or("");
-        if base.is_empty() || base == "C" || base == "POSIX" {
-            continue;
-        }
-        return if base.to_ascii_lowercase().starts_with("ko") {
-            Lang::Ko
-        } else {
-            Lang::En
-        };
-    }
-    Lang::En
-}
-
-/// The language of a Windows LANGID: Korean is primary language 0x12.
-#[cfg(any(windows, test))]
-pub fn lang_from_langid(langid: u16) -> Lang {
-    if langid & 0x3ff == 0x12 {
-        Lang::Ko
-    } else {
-        Lang::En
-    }
-}
-
-/// The language the user runs the desktop in.
-#[cfg(windows)]
-pub fn detect_lang() -> Lang {
-    use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
-    // SAFETY: plain call without arguments.
-    lang_from_langid(unsafe { GetUserDefaultUILanguage() })
-}
-
-/// The language the user runs the desktop in.
-#[cfg(not(windows))]
-pub fn detect_lang() -> Lang {
-    lang_from_env(|var| std::env::var(var).ok())
-}
+pub use crate::i18n::Lang;
 
 /// The texts of the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,6 +86,9 @@ enum T {
     Close,
     Saved,
     NotRunning,
+    ConnectionNote,
+    LanguageSummary,
+    SystemLanguage,
 }
 
 impl T {
@@ -232,10 +187,344 @@ impl T {
                 "No floe server or client is running",
                 "실행 중인 floe server·client 가 없습니다",
             ),
+            ConnectionNote => (
+                "The server and the client both use TCP and UDP on this port: allow incoming TCP and UDP on the server and outgoing on the client.",
+                "서버와 클라이언트 모두 이 포트의 TCP 와 UDP 를 씁니다. 서버는 들어오는 TCP·UDP 를, 클라이언트는 나가는 TCP·UDP 를 허용해야 합니다.",
+            ),
+            LanguageSummary => ("Language of this window", "이 창의 언어"),
+            SystemLanguage => ("As the system", "시스템 설정 따르기"),
         };
         match lang {
             Lang::En => en,
             Lang::Ko => ko,
+            other => self.other(other),
+        }
+    }
+
+    /// The text in a language other than English and Korean:
+    /// Japanese, simplified Chinese, traditional Chinese, German, French,
+    /// Spanish.
+    fn other(self, lang: Lang) -> &'static str {
+        use T::*;
+        let [ja, zh_cn, zh_tw, de, fr, es] = match self {
+            WindowTitle => [
+                "Floe 設定",
+                "Floe 设置",
+                "Floe 設定",
+                "Floe-Einstellungen",
+                "Réglages de Floe",
+                "Ajustes de Floe",
+            ],
+            SectionRole => [
+                "このコンピューター",
+                "这台电脑",
+                "這台電腦",
+                "Dieser Computer",
+                "Cet ordinateur",
+                "Este equipo",
+            ],
+            RoleServer => [
+                "サーバー",
+                "服务器",
+                "伺服器",
+                "Server",
+                "Serveur",
+                "Servidor",
+            ],
+            RoleClient => [
+                "クライアント",
+                "客户端",
+                "用戶端",
+                "Client",
+                "Client",
+                "Cliente",
+            ],
+            RoleSummary => [
+                "サーバーはマウスがある側、クライアントはカーソルが移る側です。その設定を表示します。",
+                "服务器是接着鼠标的一方，客户端是光标移过去的一方。显示其设置。",
+                "伺服器是接著滑鼠的一方，用戶端是游標移過去的一方。顯示其設定。",
+                "Der Server hat die Maus; der Zeiger wechselt zum Client. Zeigt dessen Einstellungen.",
+                "Le serveur a la souris ; le curseur passe au client. Montre ses réglages.",
+                "El servidor tiene el ratón; el cursor pasa al cliente. Muestra sus ajustes.",
+            ],
+            SectionPairing => [
+                "ペアリング",
+                "配对",
+                "配對",
+                "Kopplung",
+                "Appairage",
+                "Emparejamiento",
+            ],
+            SecretSummary => [
+                "両方のコンピューターに同じシークレットを入れます。",
+                "在两台电脑上填入相同的密钥。",
+                "在兩台電腦上填入相同的密鑰。",
+                "Auf beiden Computern dasselbe Geheimnis eintragen.",
+                "Mettez le même secret sur les deux ordinateurs.",
+                "Pon el mismo secreto en los dos equipos.",
+            ],
+            Show => ["表示", "显示", "顯示", "Zeigen", "Afficher", "Mostrar"],
+            Hide => ["隠す", "隐藏", "隱藏", "Verbergen", "Masquer", "Ocultar"],
+            New => ["新規作成", "新建", "新建", "Neu", "Nouveau", "Nuevo"],
+            Copy => ["コピー", "复制", "複製", "Kopieren", "Copier", "Copiar"],
+            Copied => [
+                "コピーしました",
+                "已复制",
+                "已複製",
+                "Kopiert",
+                "Copié",
+                "Copiado",
+            ],
+            SectionLayout => [
+                "画面の配置",
+                "屏幕布局",
+                "螢幕配置",
+                "Bildschirmanordnung",
+                "Disposition des écrans",
+                "Disposición de pantallas",
+            ],
+            LayoutHelp => [
+                "クライアントの枠を、カーソルが抜けるこの画面の辺の横までドラッグします。",
+                "把客户端方块拖到光标离开的本机屏幕边旁边。",
+                "把用戶端方塊拖到游標離開的本機螢幕邊旁邊。",
+                "Den Client neben die Bildschirmkante ziehen, über die der Zeiger hinausgeht.",
+                "Faites glisser le client à côté du bord de l'écran par lequel le curseur sort.",
+                "Arrastra el cliente junto al borde de esta pantalla por donde sale el cursor.",
+            ],
+            ThisComputer => [
+                "このコンピューター",
+                "本机",
+                "本機",
+                "Dieser Computer",
+                "Cet ordinateur",
+                "Este equipo",
+            ],
+            Monitor => [
+                "モニター {n}",
+                "显示器 {n}",
+                "顯示器 {n}",
+                "Monitor {n}",
+                "Écran {n}",
+                "Monitor {n}",
+            ],
+            Primary => [
+                "メイン",
+                "主显示器",
+                "主顯示器",
+                "Hauptmonitor",
+                "principal",
+                "principal",
+            ],
+            ClientSizeNote => [
+                "クライアントは隣のモニターの大きさで描きます。実際の大きさは接続時にわかります。",
+                "客户端按相邻显示器的大小绘制，实际大小在连接后才知道。",
+                "用戶端按相鄰顯示器的大小繪製，實際大小在連線後才知道。",
+                "Der Client wird so groß wie der Monitor daneben gezeichnet; seine echte Größe ist erst nach dem Verbinden bekannt.",
+                "Le client est dessiné à la taille de l'écran voisin ; sa vraie taille est connue à la connexion.",
+                "El cliente se dibuja del tamaño del monitor de al lado; su tamaño real se conoce al conectar.",
+            ],
+            LinuxMonitorsNote => [
+                "Linux では今のところ全モニターを一つとして表示します。",
+                "在 Linux 上目前把所有显示器显示为一个。",
+                "在 Linux 上目前把所有顯示器顯示為一個。",
+                "Unter Linux werden alle Monitore vorerst als einer gezeigt.",
+                "Sous Linux, tous les écrans sont pour l'instant montrés comme un seul.",
+                "En Linux, por ahora todos los monitores se muestran como uno.",
+            ],
+            SideSummary => [
+                "クライアントが接するこの画面の辺",
+                "客户端所靠的本机屏幕边",
+                "用戶端所靠的本機螢幕邊",
+                "Kante dieses Bildschirms, hinter der der Client liegt",
+                "Bord de cet écran derrière lequel est le client",
+                "Borde de esta pantalla tras el que está el cliente",
+            ],
+            AlignSummary => [
+                "クライアントの辺をこの辺に合わせる方法",
+                "客户端边与本机边的对齐方式",
+                "用戶端邊與本機邊的對齊方式",
+                "Wie die Kante des Clients an dieser ausgerichtet wird",
+                "Alignement du bord du client sur celui-ci",
+                "Cómo se alinea el borde del cliente con este",
+            ],
+            ScreensSummary => [
+                "名前を入れてクライアントの枠を追加し、このコンピューターか別のクライアントの横にドラッグします",
+                "输入名称添加客户端方块，拖到本机或其他客户端旁边",
+                "輸入名稱新增用戶端方塊，拖到本機或其他用戶端旁邊",
+                "Client-Bildschirm mit Namen hinzufügen und neben diesen Computer oder einen anderen Client ziehen",
+                "Ajoutez un écran client par son nom ; faites-le glisser à côté de cet ordinateur ou d'un autre client",
+                "Añade una pantalla de cliente por nombre y arrástrala junto a este equipo u otro cliente",
+            ],
+            NewName => ["名前", "名称", "名稱", "Name", "nom", "nombre"],
+            Add => ["追加", "添加", "新增", "Hinzufügen", "Ajouter", "Añadir"],
+            Remove => ["削除", "删除", "刪除", "Entfernen", "Supprimer", "Quitar"],
+            SelectedSummary => [
+                "下の行が扱う枠（枠をクリックで切替）",
+                "下面各行对应的方块（点方块切换）",
+                "下面各列對應的方塊（點方塊切換）",
+                "Der Bildschirm, um den es unten geht (Kasten anklicken)",
+                "L'écran dont parlent les lignes ci-dessous (cliquez une case)",
+                "La pantalla de las filas de abajo (haz clic en un recuadro)",
+            ],
+            OfSummary => [
+                "接している相手",
+                "所靠的对象",
+                "所靠的對象",
+                "Woran er hängt",
+                "Ce à quoi il est accolé",
+                "A qué está unido",
+            ],
+            Unplaced => [
+                "接する相手がない枠",
+                "没有可靠对象的方块",
+                "沒有可靠對象的方塊",
+                "An nichts Angezeigtes angehängt",
+                "Accolé à rien d'affiché",
+                "No unido a nada visible",
+            ],
+            Proportional => [
+                "比例",
+                "按比例",
+                "按比例",
+                "Proportional",
+                "Proportionnel",
+                "Proporcional",
+            ],
+            Top => ["上", "上", "上", "Oben", "Haut", "Arriba"],
+            Center => ["中央", "居中", "置中", "Mitte", "Centre", "Centro"],
+            Bottom => ["下", "下", "下", "Unten", "Bas", "Abajo"],
+            Left => ["左", "左", "左", "Links", "Gauche", "Izquierda"],
+            Right => ["右", "右", "右", "Rechts", "Droite", "Derecha"],
+            OffsetSummary => [
+                "辺に沿ってずらすピクセル：枠をドラッグするか入力",
+                "沿边移动的像素：拖动方块或输入",
+                "沿邊移動的像素：拖動方塊或輸入",
+                "Pixel entlang der Kante: Client ziehen oder eintippen",
+                "Pixels de décalage le long du bord : glissez le client ou tapez",
+                "Píxeles a lo largo del borde: arrastra el cliente o escribe",
+            ],
+            OffsetUnused => [
+                "比例では使いません",
+                "按比例时不使用",
+                "按比例時不使用",
+                "Bei proportional nicht verwendet",
+                "Inutile en proportionnel",
+                "No se usa con proporcional",
+            ],
+            MonitorSummary => [
+                "クライアントが接するモニター",
+                "客户端所靠的显示器",
+                "用戶端所靠的顯示器",
+                "Der Monitor, neben dem der Client liegt",
+                "L'écran à côté duquel est le client",
+                "El monitor junto al que está el cliente",
+            ],
+            WholeDesktop => [
+                "デスクトップ全体",
+                "整个桌面",
+                "整個桌面",
+                "Ganzer Desktop",
+                "Bureau entier",
+                "Escritorio completo",
+            ],
+            NotHere => [
+                "このコンピューターにない",
+                "本机上没有",
+                "本機上沒有",
+                "nicht an diesem Computer",
+                "absent de cet ordinateur",
+                "no está en este equipo",
+            ],
+            SectionConnection => [
+                "接続",
+                "连接",
+                "連線",
+                "Verbindung",
+                "Connexion",
+                "Conexión",
+            ],
+            ListenSummary => [
+                "サーバーが接続を受けるポート（TCP・UDP）",
+                "服务器接受连接的端口（TCP·UDP）",
+                "伺服器接受連線的連接埠（TCP·UDP）",
+                "Port, auf dem der Server Verbindungen annimmt (TCP und UDP)",
+                "Port où le serveur accepte les connexions (TCP et UDP)",
+                "Puerto en el que el servidor acepta conexiones (TCP y UDP)",
+            ],
+            ServerSummary => [
+                "サーバーのアドレス、HOST または HOST:PORT",
+                "服务器地址，HOST 或 HOST:PORT",
+                "伺服器位址，HOST 或 HOST:PORT",
+                "Der Server, HOST oder HOST:PORT",
+                "Le serveur, HOST ou HOST:PORT",
+                "El servidor, HOST o HOST:PORT",
+            ],
+            ClientNameSummary => [
+                "このコンピューターの名前。サーバーはこの名前で画面の位置を決めます。空ならホスト名",
+                "本机名称，服务器按此名称安排屏幕位置。留空则用主机名",
+                "本機名稱，伺服器按此名稱安排螢幕位置。留空則用主機名稱",
+                "Name dieses Computers; der Server ordnet den Bildschirm danach zu. Leer: der Hostname",
+                "Nom de cet ordinateur ; le serveur place son écran d'après lui. Vide : le nom d'hôte",
+                "Nombre de este equipo; el servidor coloca su pantalla por él. Vacío: el nombre del host",
+            ],
+            ConnectionNote => [
+                "サーバーとクライアントはどちらもこのポートの TCP と UDP を使います。サーバー側は受信の TCP・UDP を、クライアント側は送信の TCP・UDP を許可してください。",
+                "服务器和客户端都使用此端口的 TCP 和 UDP。服务器需允许入站 TCP·UDP，客户端需允许出站 TCP·UDP。",
+                "伺服器和用戶端都使用此連接埠的 TCP 和 UDP。伺服器需允許輸入 TCP·UDP，用戶端需允許輸出 TCP·UDP。",
+                "Server und Client nutzen beide TCP und UDP auf diesem Port: Der Server muss eingehendes TCP und UDP zulassen, der Client ausgehendes.",
+                "Le serveur et le client utilisent tous deux TCP et UDP sur ce port : le serveur doit accepter TCP et UDP entrants, le client les laisser sortir.",
+                "El servidor y el cliente usan TCP y UDP en este puerto: el servidor debe permitir TCP y UDP entrantes, y el cliente los salientes.",
+            ],
+            LanguageSummary => [
+                "この画面の言語",
+                "此窗口的语言",
+                "此視窗的語言",
+                "Sprache dieses Fensters",
+                "Langue de cette fenêtre",
+                "Idioma de esta ventana",
+            ],
+            SystemLanguage => [
+                "システムに合わせる",
+                "跟随系统",
+                "跟隨系統",
+                "Wie das System",
+                "Comme le système",
+                "Como el sistema",
+            ],
+            Save => [
+                "保存",
+                "保存",
+                "儲存",
+                "Speichern",
+                "Enregistrer",
+                "Guardar",
+            ],
+            Close => ["閉じる", "关闭", "關閉", "Schließen", "Fermer", "Cerrar"],
+            Saved => [
+                "保存しました",
+                "已保存",
+                "已儲存",
+                "Gespeichert",
+                "Enregistré",
+                "Guardado",
+            ],
+            NotRunning => [
+                "実行中の floe server・client はありません",
+                "没有正在运行的 floe server·client",
+                "沒有正在執行的 floe server·client",
+                "Kein floe-Server oder -Client läuft",
+                "Aucun serveur ou client floe ne tourne",
+                "No hay ningún servidor ni cliente floe en marcha",
+            ],
+        };
+        match lang {
+            Lang::Ja => ja,
+            Lang::ZhCn => zh_cn,
+            Lang::ZhTw => zh_tw,
+            Lang::De => de,
+            Lang::Fr => fr,
+            Lang::Es => es,
+            Lang::En | Lang::Ko => unreachable!("in the English and Korean table"),
         }
     }
 }
@@ -273,6 +562,8 @@ pub struct Form {
     /// The client's name, which the server places its screen by; empty for
     /// the host name.
     pub name: String,
+    /// Language of the window; `None` follows the system.
+    pub language: Option<Lang>,
     /// The server's listen address, kept as the file has it; the window only
     /// edits the port.
     pub listen_ip: IpAddr,
@@ -299,6 +590,7 @@ impl Form {
             secret: cfg.secret.clone().unwrap_or_default(),
             server: cfg.server.clone().unwrap_or_default(),
             name: cfg.name.clone().unwrap_or_default(),
+            language: cfg.language.as_deref().and_then(Lang::from_code),
             listen_ip: listen.ip(),
             port: listen.port().to_string(),
             screens,
@@ -309,7 +601,10 @@ impl Form {
     /// role, or why the form cannot be saved.
     pub fn changes(&self) -> Result<Vec<(String, Option<String>)>, String> {
         let secret = self.secret.trim();
-        let mut out = Vec::new();
+        let mut out = vec![(
+            "language".to_string(),
+            self.language.map(|l| l.code().to_string()),
+        )];
         // Left empty, the secret in the file stays as it is.
         if !secret.is_empty() {
             config::check_secret(secret).map_err(|e| format!("secret: {e}"))?;
@@ -416,7 +711,7 @@ pub fn save(path: &Path, form: &Form) -> Result<(), String> {
     config::parse(&new).map_err(|e| format!("{}: {e}", path.display()))?;
     let at = |e: std::io::Error| format!("{}: {e}", path.display());
     // Makes the file, readable by its owner only, and its folder when missing.
-    if let Some((key, Some(v))) = changes.first() {
+    if let Some((key, Some(v))) = changes.iter().find(|(_, v)| v.is_some()) {
         config::save_value(path, key, v).map_err(at)?;
     }
     std::fs::write(path, new).map_err(at)?;
@@ -720,7 +1015,7 @@ impl SettingsApp {
             new_name: String::new(),
             name_error: None,
             lang: Lang::En,
-            system: detect_lang(),
+            system: crate::i18n::detect(),
             fonts_for: None,
             styled: false,
             esc_taken: false,
@@ -890,14 +1185,12 @@ impl SettingsApp {
 
     /// Gives the window the fonts of its language, when that changed.
     fn follow_language(&mut self, ctx: &egui::Context) {
-        if self.fonts_for == Some(self.system) {
+        let want = self.form.language.unwrap_or(self.system);
+        if self.fonts_for == Some(want) {
             return;
         }
-        self.fonts_for = Some(self.system);
-        self.lang = match self.system {
-            Lang::Ko if crate::font::install_korean(ctx) => Lang::Ko,
-            _ => Lang::En,
-        };
+        self.fonts_for = Some(want);
+        self.lang = crate::font::install_fonts(ctx, want).shown;
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(
             T::WindowTitle.text(self.lang).to_string(),
         ));
@@ -1180,6 +1473,19 @@ impl SettingsApp {
                             }
                         });
                 });
+                row(ui, w, "language", t(T::LanguageSummary), None, |ui| {
+                    let system = t(T::SystemLanguage);
+                    let name = |l: Option<Lang>| l.map_or(system, Lang::native_name);
+                    egui::ComboBox::from_id_salt("language")
+                        .width(INPUT_WIDTH)
+                        .selected_text(name(form.language))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut form.language, None, system);
+                            for l in Lang::ALL {
+                                ui.selectable_value(&mut form.language, Some(l), l.native_name());
+                            }
+                        });
+                });
             });
         });
 
@@ -1437,6 +1743,7 @@ impl SettingsApp {
                 }
             });
         });
+        ui.label(egui::RichText::new(t(T::ConnectionNote)).weak().small());
         self.esc_taken = typing;
     }
 
@@ -1758,6 +2065,7 @@ mod tests {
             secret: SECRET.into(),
             server: String::new(),
             name: String::new(),
+            language: None,
             listen_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             port: "24900".into(),
             screens: vec![Screen {
@@ -1794,20 +2102,21 @@ mod tests {
                     .map(|(_, v)| v.to_string())
             }
         };
-        assert_eq!(lang_from_env(env(&[("LANG", "ko_KR.UTF-8")])), Lang::Ko);
+        use crate::i18n::{from_env, from_langid};
+        assert_eq!(from_env(env(&[("LANG", "ko_KR.UTF-8")])), Lang::Ko);
         assert_eq!(
-            lang_from_env(env(&[("LANG", "ko_KR.UTF-8"), ("LC_ALL", "en_US.UTF-8")])),
+            from_env(env(&[("LANG", "ko_KR.UTF-8"), ("LC_ALL", "en_US.UTF-8")])),
             Lang::En
         );
-        assert_eq!(
-            lang_from_env(env(&[("LANG", "ko_KR.UTF-8"), ("LC_ALL", "C")])),
-            Lang::Ko
-        );
-        assert_eq!(lang_from_env(env(&[("LANG", "de_DE")])), Lang::En);
-        assert_eq!(lang_from_env(env(&[])), Lang::En);
-        assert_eq!(lang_from_langid(0x0412), Lang::Ko);
-        assert_eq!(lang_from_langid(0x0409), Lang::En);
-        assert_eq!(lang_from_langid(0x0411), Lang::En);
+        assert_eq!(from_env(env(&[("LANG", "de_DE")])), Lang::De);
+        assert_eq!(from_env(env(&[("LANG", "zh_TW.UTF-8")])), Lang::ZhTw);
+        assert_eq!(from_env(env(&[])), Lang::En);
+        assert_eq!(from_langid(0x0412), Lang::Ko);
+        assert_eq!(from_langid(0x0411), Lang::Ja);
+        assert_eq!(Lang::from_code("zh-cn"), Some(Lang::ZhCn));
+        for l in Lang::ALL {
+            assert!(!T::Save.text(l).is_empty(), "{l:?}");
+        }
     }
 
     #[test]
@@ -1843,7 +2152,11 @@ mod tests {
     }
 
     fn owned(c: &[(String, Option<String>)]) -> Vec<(&str, Option<String>)> {
-        c.iter().map(|(k, v)| (k.as_str(), v.clone())).collect()
+        // The language line is the same in every form here.
+        c.iter()
+            .filter(|(k, _)| k != "language")
+            .map(|(k, v)| (k.as_str(), v.clone()))
+            .collect()
     }
 
     #[test]

@@ -100,78 +100,9 @@ through at, once a second.
 
 `floe settings` opens a settings window: the pairing secret, the address, and
 the client screens laid out around the server's monitors by dragging them,
-Synergy style. It writes the same settings file as below.
-
-`floe pair --save` makes a pairing secret and writes it to the settings file;
-copy that line to the other computer. Without options, `floe server` and
-`floe client` read everything from the file, and an option given on the command
-line wins over the same key in the file.
-
-The file is `$XDG_CONFIG_HOME/floe/floe.conf` (`~/.config/floe/floe.conf`) on
-Linux and `%APPDATA%\floe\floe.conf` on Windows: one `key = value` per line, `#`
-starts a comment. An unknown key or a bad value stops Floe with the line number.
-
-```ini
-# both computers
-secret = abcde-fghjk-mnpqr-stuvw-xyz23-45678
-
-# server (the computer with the mouse)
-side = right          # the client screen is right of the server screen
-align = top           # proportional (default), top, center or bottom
-offset = 200          # client screen 200 px lower than the server's top edge
-server_monitor = 1    # attach to monitor 1 instead of the whole desktop
-#listen = 0.0.0.0:24900
-
-# client
-server = 192.0.2.10   # HOST[:PORT], default port 24900
-#name = laptop
-```
-
-More than one client: place each by the name it sends (`name`, by default its
-host name) with `client.NAME.*` keys, in the file only. A client can sit next to
-the server or next to another client:
-
-```ini
-# laptop right of the server, tablet below the laptop
-client.laptop.side = right
-client.laptop.server_monitor = 1
-client.tablet.of = laptop
-client.tablet.side = bottom
-client.tablet.align = center
-```
-
-| Key | Meaning |
-|-----|---------|
-| `client.NAME.side` | Side of the screen it is next to: `left`, `right`, `top` or `bottom`. Required. |
-| `client.NAME.of` | That screen: `server` (default) or another client's NAME. Every client must lead back to the server. |
-| `client.NAME.align`, `client.NAME.offset` | As `align` and `offset`, along that side. |
-| `client.NAME.server_monitor` | As `server_monitor`; only for a client next to the server. |
-
-NAME is letters, digits, `-`, `_` and `.`, matched ignoring case. The
-single-client keys `side`, `align`, `offset` and `server_monitor` still work and
-place one client next to the server; a client whose name has no `client.NAME`
-keys takes that place. A client that fits no place stays connected and shares
-the clipboard, but the cursor does not go there. When a client connects again
-under the same name, its older connection is closed.
-
-| Key | Option | Meaning |
-|-----|--------|---------|
-| `secret` | `--secret` | Pairing secret, the same on both computers. Make it with `floe pair`. |
-| `listen` | `--listen` | Server address and port for TCP and UDP. Default `0.0.0.0:24900`. |
-| `side` | `--side` | Where the client screen is next to the server screen: `left`, `right`, `top` or `bottom`. |
-| `align` | `--align` | How positions line up along that side. `proportional` (default) stretches the whole server monitor edge over the whole client edge. `top`, `center` and `bottom` map one server pixel to one client pixel with the top, middle or bottom ends lined up (left, middle or right ends for a client above or below); where the screens do not overlap, the cursor does not cross. |
-| `offset` | `--offset` | Pixels the client screen is moved along the side, positive = down or right. Needs `top`, `center` or `bottom` alignment. |
-| `server_monitor` | `--server-monitor` | Number of the server monitor whose side the client is attached to, from 0 in the order the server log lists them; pick a side on the outside of the desktop. Without it, the side of the whole desktop. |
-| `server` | `--server` | Client: the server to connect to, `HOST[:PORT]`. |
-| `name` | `--name` | Client: the name sent to the server. Default the host name. |
-
-The cursor comes back from a client next to the pixel that lies against where it
-left, so moving straight across and back returns to the same place.
-
-On macOS, both the server and the client need the Accessibility permission
-(System Settings > Privacy & Security > Accessibility), and the server also
-Input Monitoring, given to `floe` or to the terminal it runs in. Without it
-they say so and stop; macOS offers the setting on the first start.
+Synergy style. Open it from the tray menu; what is saved applies at once to
+the running server or client. The server and the client both use TCP and UDP
+on the port: allow incoming on the server, and outgoing on the client.
 
 ## How it works
 

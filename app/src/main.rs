@@ -13,6 +13,7 @@ use proto::status::Status;
 
 mod config;
 mod font;
+mod i18n;
 mod layout;
 mod layout_conf;
 mod live;

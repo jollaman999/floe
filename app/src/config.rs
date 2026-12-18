@@ -44,6 +44,8 @@ pub struct Config {
     pub server_monitor: Option<usize>,
     pub server: Option<String>,
     pub name: Option<String>,
+    /// Language of the settings window: a `Lang` code; none for the system's.
+    pub language: Option<String>,
     /// `client.NAME.*` keys, in the order each name first appears.
     pub clients: Vec<ClientKeys>,
 }
@@ -140,6 +142,14 @@ impl Config {
                 self.server = Some(value.to_string());
             }
             "name" => self.name = Some(value.to_string()),
+            "language" => {
+                if crate::i18n::Lang::from_code(value).is_none() && value != "system" {
+                    return Err(format!(
+                        "language: {value:?} is not one of system, en, ko, ja, zh-CN, zh-TW, de, fr, es"
+                    ));
+                }
+                self.language = (value != "system").then(|| value.to_string());
+            }
             "client_monitor" => return Err("client_monitor is not supported yet".into()),
             _ => match key
                 .strip_prefix("client.")
@@ -205,6 +215,7 @@ impl Config {
             server_monitor: self.server_monitor.or(under.server_monitor),
             server: self.server.or(under.server),
             name: self.name.or(under.name),
+            language: self.language.or(under.language),
             clients: if self.clients.is_empty() {
                 under.clients
             } else {
@@ -479,6 +490,7 @@ mod tests {
             cfg,
             Config {
                 secret: Some(SECRET.into()),
+                language: None,
                 listen: Some("192.0.2.1:25000".parse().unwrap()),
                 side: Some(Side::Right),
                 align: Some(Align::Center),
