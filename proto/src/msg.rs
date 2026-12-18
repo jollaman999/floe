@@ -1,0 +1,504 @@
+use crate::error::ProtoError;
+use crate::wire::{Dec, Enc};
+use crate::{FILE_CHUNK_MAX, MAX_FRAME_LEN};
+
+pub const BUTTON_LEFT: u8 = 1;
+pub const BUTTON_MIDDLE: u8 = 2;
+pub const BUTTON_RIGHT: u8 = 3;
+pub const BUTTON_BACK: u8 = 4;
+pub const BUTTON_FORWARD: u8 = 5;
+
+/// One wheel notch in `Msg::Wheel`.
+pub const WHEEL_DELTA: i32 = 120;
+
+/// Control channel message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Msg {
+    /// Client -> server, first message. Screen size in client pixels.
+    Hello {
+        version: u16,
+        screen_w: u32,
+        screen_h: u32,
+        name: String,
+    },
+    /// Server -> client, reply to `Hello`.
+    Welcome {
+        version: u16,
+        session_id: u64,
+    },
+    /// The cursor entered the client screen at (x, y).
+    Enter {
+        x: i32,
+        y: i32,
+    },
+    /// The cursor left the client screen; the client releases all held keys and buttons.
+    Leave,
+    /// `code` is a Linux evdev keycode.
+    Key {
+        code: u32,
+        down: bool,
+    },
+    /// `button` is one of the `BUTTON_*` constants.
+    Button {
+        button: u8,
+        down: bool,
+    },
+    /// `WHEEL_DELTA` (120) per notch. Positive `dy` scrolls up, positive `dx` scrolls right.
+    Wheel {
+        dx: i32,
+        dy: i32,
+    },
+    /// Clipboard contents as (mime type, data) pairs.
+    ClipOffer {
+        seq: u32,
+        formats: Vec<(String, Vec<u8>)>,
+    },
+    /// Placeholder: ask for one format of clipboard offer `seq`.
+    ClipRequest {
+        seq: u32,
+        mime: String,
+    },
+    /// Placeholder: files as (name, size) pairs.
+    FileOffer {
+        transfer_id: u64,
+        files: Vec<(String, u64)>,
+    },
+    /// Placeholder: `data` is at most `FILE_CHUNK_MAX` bytes.
+    FileChunk {
+        transfer_id: u64,
+        index: u32,
+        offset: u64,
+        data: Vec<u8>,
+    },
+    /// Placeholder: end of file `transfer_id` with its SHA-256.
+    FileDone {
+        transfer_id: u64,
+        sha256: [u8; 32],
+    },
+    Ping {
+        t_us: u64,
+    },
+    Pong {
+        t_us: u64,
+    },
+    Bye,
+}
+
+const TAG_HELLO: u8 = 1;
+const TAG_WELCOME: u8 = 2;
+const TAG_ENTER: u8 = 3;
+const TAG_LEAVE: u8 = 4;
+const TAG_KEY: u8 = 5;
+const TAG_BUTTON: u8 = 6;
+const TAG_WHEEL: u8 = 7;
+const TAG_CLIP_OFFER: u8 = 8;
+const TAG_CLIP_REQUEST: u8 = 9;
+const TAG_FILE_OFFER: u8 = 10;
+const TAG_FILE_CHUNK: u8 = 11;
+const TAG_FILE_DONE: u8 = 12;
+const TAG_PING: u8 = 13;
+const TAG_PONG: u8 = 14;
+const TAG_BYE: u8 = 15;
+
+fn check_chunk(len: usize) -> Result<(), ProtoError> {
+    if len > FILE_CHUNK_MAX {
+        return Err(ProtoError::TooLarge {
+            len,
+            max: FILE_CHUNK_MAX,
+        });
+    }
+    Ok(())
+}
+
+impl Msg {
+    /// Encodes as `tag:u8 | fields`, integers big-endian, strings and byte
+    /// strings as `len:u32 | bytes`, lists as `count:u32 | items`.
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        let e = match self {
+            Msg::Hello {
+                version,
+                screen_w,
+                screen_h,
+                name,
+            } => {
+                let mut e = Enc::new(TAG_HELLO);
+                e.u16(*version);
+                e.u32(*screen_w);
+                e.u32(*screen_h);
+                e.str(name)?;
+                e
+            }
+            Msg::Welcome {
+                version,
+                session_id,
+            } => {
+                let mut e = Enc::new(TAG_WELCOME);
+                e.u16(*version);
+                e.u64(*session_id);
+                e
+            }
+            Msg::Enter { x, y } => {
+                let mut e = Enc::new(TAG_ENTER);
+                e.i32(*x);
+                e.i32(*y);
+                e
+            }
+            Msg::Leave => Enc::new(TAG_LEAVE),
+            Msg::Key { code, down } => {
+                let mut e = Enc::new(TAG_KEY);
+                e.u32(*code);
+                e.bool(*down);
+                e
+            }
+            Msg::Button { button, down } => {
+                let mut e = Enc::new(TAG_BUTTON);
+                e.u8(*button);
+                e.bool(*down);
+                e
+            }
+            Msg::Wheel { dx, dy } => {
+                let mut e = Enc::new(TAG_WHEEL);
+                e.i32(*dx);
+                e.i32(*dy);
+                e
+            }
+            Msg::ClipOffer { seq, formats } => {
+                let mut e = Enc::new(TAG_CLIP_OFFER);
+                e.u32(*seq);
+                e.count(formats.len())?;
+                for (mime, data) in formats {
+                    e.str(mime)?;
+                    e.bytes(data)?;
+                }
+                e
+            }
+            Msg::ClipRequest { seq, mime } => {
+                let mut e = Enc::new(TAG_CLIP_REQUEST);
+                e.u32(*seq);
+                e.str(mime)?;
+                e
+            }
+            Msg::FileOffer { transfer_id, files } => {
+                let mut e = Enc::new(TAG_FILE_OFFER);
+                e.u64(*transfer_id);
+                e.count(files.len())?;
+                for (name, size) in files {
+                    e.str(name)?;
+                    e.u64(*size);
+                }
+                e
+            }
+            Msg::FileChunk {
+                transfer_id,
+                index,
+                offset,
+                data,
+            } => {
+                check_chunk(data.len())?;
+                let mut e = Enc::new(TAG_FILE_CHUNK);
+                e.u64(*transfer_id);
+                e.u32(*index);
+                e.u64(*offset);
+                e.bytes(data)?;
+                e
+            }
+            Msg::FileDone {
+                transfer_id,
+                sha256,
+            } => {
+                let mut e = Enc::new(TAG_FILE_DONE);
+                e.u64(*transfer_id);
+                e.0.extend_from_slice(sha256);
+                e
+            }
+            Msg::Ping { t_us } => {
+                let mut e = Enc::new(TAG_PING);
+                e.u64(*t_us);
+                e
+            }
+            Msg::Pong { t_us } => {
+                let mut e = Enc::new(TAG_PONG);
+                e.u64(*t_us);
+                e
+            }
+            Msg::Bye => Enc::new(TAG_BYE),
+        };
+        if e.0.len() > MAX_FRAME_LEN {
+            return Err(ProtoError::TooLarge {
+                len: e.0.len(),
+                max: MAX_FRAME_LEN,
+            });
+        }
+        Ok(e.0)
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Msg, ProtoError> {
+        if buf.len() > MAX_FRAME_LEN {
+            return Err(ProtoError::TooLarge {
+                len: buf.len(),
+                max: MAX_FRAME_LEN,
+            });
+        }
+        let mut d = Dec::new(buf);
+        let msg = match d.u8()? {
+            TAG_HELLO => Msg::Hello {
+                version: d.u16()?,
+                screen_w: d.u32()?,
+                screen_h: d.u32()?,
+                name: d.string()?,
+            },
+            TAG_WELCOME => Msg::Welcome {
+                version: d.u16()?,
+                session_id: d.u64()?,
+            },
+            TAG_ENTER => Msg::Enter {
+                x: d.i32()?,
+                y: d.i32()?,
+            },
+            TAG_LEAVE => Msg::Leave,
+            TAG_KEY => Msg::Key {
+                code: d.u32()?,
+                down: d.bool()?,
+            },
+            TAG_BUTTON => Msg::Button {
+                button: d.u8()?,
+                down: d.bool()?,
+            },
+            TAG_WHEEL => Msg::Wheel {
+                dx: d.i32()?,
+                dy: d.i32()?,
+            },
+            TAG_CLIP_OFFER => {
+                let seq = d.u32()?;
+                let n = d.count()?;
+                let mut formats = Vec::new();
+                for _ in 0..n {
+                    let mime = d.string()?;
+                    let data = d.bytes()?;
+                    formats.push((mime, data));
+                }
+                Msg::ClipOffer { seq, formats }
+            }
+            TAG_CLIP_REQUEST => Msg::ClipRequest {
+                seq: d.u32()?,
+                mime: d.string()?,
+            },
+            TAG_FILE_OFFER => {
+                let transfer_id = d.u64()?;
+                let n = d.count()?;
+                let mut files = Vec::new();
+                for _ in 0..n {
+                    let name = d.string()?;
+                    let size = d.u64()?;
+                    files.push((name, size));
+                }
+                Msg::FileOffer { transfer_id, files }
+            }
+            TAG_FILE_CHUNK => {
+                let transfer_id = d.u64()?;
+                let index = d.u32()?;
+                let offset = d.u64()?;
+                let data = d.bytes()?;
+                check_chunk(data.len())?;
+                Msg::FileChunk {
+                    transfer_id,
+                    index,
+                    offset,
+                    data,
+                }
+            }
+            TAG_FILE_DONE => Msg::FileDone {
+                transfer_id: d.u64()?,
+                sha256: d.bytes32()?,
+            },
+            TAG_PING => Msg::Ping { t_us: d.u64()? },
+            TAG_PONG => Msg::Pong { t_us: d.u64()? },
+            TAG_BYE => Msg::Bye,
+            t => return Err(ProtoError::UnknownTag(t)),
+        };
+        d.finish()?;
+        Ok(msg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn samples() -> Vec<Msg> {
+        vec![
+            Msg::Hello {
+                version: 1,
+                screen_w: 2560,
+                screen_h: 1440,
+                name: "desk-\u{d55c}".into(),
+            },
+            Msg::Welcome {
+                version: 1,
+                session_id: 0x0102_0304_0506_0708,
+            },
+            Msg::Enter { x: -5, y: 1439 },
+            Msg::Leave,
+            Msg::Key {
+                code: 30,
+                down: true,
+            },
+            Msg::Button {
+                button: BUTTON_FORWARD,
+                down: false,
+            },
+            Msg::Wheel {
+                dx: -WHEEL_DELTA,
+                dy: 2 * WHEEL_DELTA,
+            },
+            Msg::ClipOffer {
+                seq: 7,
+                formats: vec![
+                    ("text/plain;charset=utf-8".into(), b"hello".to_vec()),
+                    ("image/png".into(), vec![0x89, b'P', b'N', b'G']),
+                    ("text/html".into(), Vec::new()),
+                ],
+            },
+            Msg::ClipRequest {
+                seq: 7,
+                mime: "image/png".into(),
+            },
+            Msg::FileOffer {
+                transfer_id: 9,
+                files: vec![("a.txt".into(), 3), ("b.bin".into(), u64::MAX)],
+            },
+            Msg::FileChunk {
+                transfer_id: 9,
+                index: 2,
+                offset: 131072,
+                data: vec![0xAB; FILE_CHUNK_MAX],
+            },
+            Msg::FileDone {
+                transfer_id: 9,
+                sha256: [0x5A; 32],
+            },
+            Msg::Ping { t_us: 123 },
+            Msg::Pong { t_us: u64::MAX },
+            Msg::Bye,
+        ]
+    }
+
+    #[test]
+    fn every_message_round_trips() {
+        let all = samples();
+        let mut tags = std::collections::BTreeSet::new();
+        for m in &all {
+            let buf = m.encode().unwrap();
+            tags.insert(buf[0]);
+            assert_eq!(&Msg::decode(&buf).unwrap(), m);
+        }
+        assert_eq!(tags.len(), 15, "one sample per variant");
+    }
+
+    #[test]
+    fn known_encoding_is_big_endian() {
+        let buf = Msg::Enter { x: 1, y: -2 }.encode().unwrap();
+        assert_eq!(buf, [TAG_ENTER, 0, 0, 0, 1, 0xFF, 0xFF, 0xFF, 0xFE]);
+        let buf = Msg::Key {
+            code: 0x0102,
+            down: true,
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(buf, [TAG_KEY, 0, 0, 1, 2, 1]);
+    }
+
+    #[test]
+    fn every_truncation_is_rejected() {
+        for m in samples() {
+            let buf = m.encode().unwrap();
+            for cut in 0..buf.len() {
+                assert!(
+                    matches!(Msg::decode(&buf[..cut]), Err(ProtoError::Truncated)),
+                    "{m:?} cut at {cut}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn trailing_bytes_are_rejected() {
+        let mut buf = Msg::Leave.encode().unwrap();
+        buf.push(0);
+        assert!(matches!(Msg::decode(&buf), Err(ProtoError::TrailingBytes)));
+    }
+
+    #[test]
+    fn bad_tag_bool_and_utf8_are_rejected() {
+        assert!(matches!(Msg::decode(&[0]), Err(ProtoError::UnknownTag(0))));
+        assert!(matches!(
+            Msg::decode(&[TAG_KEY, 0, 0, 0, 1, 2]),
+            Err(ProtoError::BadBool(2))
+        ));
+        let mut buf = vec![TAG_CLIP_REQUEST, 0, 0, 0, 1, 0, 0, 0, 1, 0xFF];
+        assert!(matches!(Msg::decode(&buf), Err(ProtoError::BadUtf8)));
+        buf.truncate(1);
+        assert!(matches!(Msg::decode(&buf), Err(ProtoError::Truncated)));
+    }
+
+    #[test]
+    fn huge_lengths_and_counts_are_rejected_without_allocating() {
+        let mut buf = vec![TAG_CLIP_OFFER, 0, 0, 0, 1];
+        buf.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert!(matches!(Msg::decode(&buf), Err(ProtoError::Truncated)));
+
+        let mut buf = vec![TAG_CLIP_REQUEST, 0, 0, 0, 1];
+        buf.extend_from_slice(&u32::MAX.to_be_bytes());
+        buf.extend_from_slice(b"abc");
+        assert!(matches!(Msg::decode(&buf), Err(ProtoError::Truncated)));
+    }
+
+    #[test]
+    fn oversized_chunk_and_message_are_rejected() {
+        let chunk = Msg::FileChunk {
+            transfer_id: 1,
+            index: 0,
+            offset: 0,
+            data: vec![0; FILE_CHUNK_MAX + 1],
+        };
+        assert!(matches!(
+            chunk.encode(),
+            Err(ProtoError::TooLarge {
+                max: FILE_CHUNK_MAX,
+                ..
+            })
+        ));
+
+        let mut e = Enc::new(TAG_FILE_CHUNK);
+        e.u64(1);
+        e.u32(0);
+        e.u64(0);
+        e.bytes(&vec![0; FILE_CHUNK_MAX + 1]).unwrap();
+        assert!(matches!(
+            Msg::decode(&e.0),
+            Err(ProtoError::TooLarge {
+                max: FILE_CHUNK_MAX,
+                ..
+            })
+        ));
+
+        let big = Msg::ClipOffer {
+            seq: 1,
+            formats: vec![("x".into(), vec![0; MAX_FRAME_LEN])],
+        };
+        assert!(matches!(
+            big.encode(),
+            Err(ProtoError::TooLarge {
+                max: MAX_FRAME_LEN,
+                ..
+            })
+        ));
+        assert!(matches!(
+            Msg::decode(&vec![TAG_BYE; MAX_FRAME_LEN + 1]),
+            Err(ProtoError::TooLarge {
+                max: MAX_FRAME_LEN,
+                ..
+            })
+        ));
+    }
+}

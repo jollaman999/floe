@@ -1,0 +1,11 @@
+[package]
+name = "jolla-kvm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "jolla-kvm"
+path = "src/main.rs"
+
+[dependencies]

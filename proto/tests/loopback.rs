@@ -1,0 +1,291 @@
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::thread;
+use std::time::Duration;
+
+use proto::{
+    Conn, MOTION_PACKET_LEN, Motion, MotionDrop, MotionFilter, Msg, PROTOCOL_VERSION, ProtoError,
+};
+
+fn connect(
+    client_secret: &'static str,
+    server_secret: &'static str,
+) -> (Result<Conn, ProtoError>, Result<Conn, ProtoError>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (s, _) = listener.accept().unwrap();
+        Conn::server(s, server_secret)
+    });
+    let client = Conn::client(TcpStream::connect(addr).unwrap(), client_secret);
+    (client, server.join().unwrap())
+}
+
+#[test]
+fn handshake_then_hello_welcome_enter_key() {
+    let (client, server) = connect("correct horse", "correct horse");
+    let (mut client, mut server) = (client.unwrap(), server.unwrap());
+
+    let hello = Msg::Hello {
+        version: PROTOCOL_VERSION,
+        screen_w: 2560,
+        screen_h: 1440,
+        name: "laptop".into(),
+    };
+    client.send(&hello).unwrap();
+    assert_eq!(server.recv().unwrap(), hello);
+
+    let welcome = Msg::Welcome {
+        version: PROTOCOL_VERSION,
+        session_id: 42,
+    };
+    server.send(&welcome).unwrap();
+    assert_eq!(client.recv().unwrap(), welcome);
+
+    let script = [
+        Msg::Enter { x: 0, y: 700 },
+        Msg::Key {
+            code: 30,
+            down: true,
+        },
+        Msg::Key {
+            code: 30,
+            down: false,
+        },
+        Msg::Leave,
+    ];
+    for m in &script {
+        server.send(m).unwrap();
+    }
+    for m in &script {
+        assert_eq!(&client.recv().unwrap(), m);
+    }
+
+    client.send(&Msg::Ping { t_us: 77 }).unwrap();
+    assert_eq!(server.recv().unwrap(), Msg::Ping { t_us: 77 });
+
+    let (mut reader, writer) = client.split();
+    server.send(&Msg::Bye).unwrap();
+    assert_eq!(reader.recv().unwrap(), Msg::Bye);
+    writer.shutdown().unwrap();
+    assert!(matches!(server.recv(), Err(ProtoError::Io(_))));
+}
+
+#[test]
+fn different_secrets_fail_on_both_sides() {
+    let (client, server) = connect("secret-a", "secret-b");
+    assert!(matches!(client, Err(ProtoError::SecretMismatch)));
+    assert!(matches!(server, Err(ProtoError::SecretMismatch)));
+}
+
+#[test]
+fn empty_secret_is_refused() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    assert!(matches!(
+        Conn::client(stream, ""),
+        Err(ProtoError::EmptySecret)
+    ));
+}
+
+#[test]
+fn non_protocol_peer_is_rejected() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || Conn::server(listener.accept().unwrap().0, "x").err());
+    let mut raw = TcpStream::connect(addr).unwrap();
+    raw.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n12345678901")
+        .unwrap();
+    assert!(matches!(server.join().unwrap(), Some(ProtoError::BadMagic)));
+}
+
+#[test]
+fn version_mismatch_is_reported_to_both_sides() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || Conn::server(listener.accept().unwrap().0, "x").err());
+    let mut raw = TcpStream::connect(addr).unwrap();
+    let mut hello = b"JKVM".to_vec();
+    hello.extend_from_slice(&(PROTOCOL_VERSION + 1).to_be_bytes());
+    hello.extend_from_slice(&[0; 32]);
+    raw.write_all(&hello).unwrap();
+    let mut reply = [0u8; 38];
+    raw.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply[..4], b"JKVM");
+    assert_eq!(u16::from_be_bytes([reply[4], reply[5]]), PROTOCOL_VERSION);
+    assert!(matches!(
+        server.join().unwrap(),
+        Some(ProtoError::VersionMismatch { theirs, .. }) if theirs == PROTOCOL_VERSION + 1
+    ));
+}
+
+struct XorShift(u64);
+
+impl XorShift {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+}
+
+fn pos(index: u64) -> (i32, i32) {
+    ((index % 2560) as i32, (index / 2560) as i32)
+}
+
+enum Kind {
+    Good,
+    Tampered,
+}
+
+#[test]
+fn ten_thousand_motions_with_reorder_duplicates_and_tampering() {
+    const N: u64 = 10_000;
+    let (client, server) = connect("pw", "pw");
+    let (client, server) = (client.unwrap(), server.unwrap());
+    let tx_key = server.udp_tx_key();
+
+    let mut rng = XorShift(0x9E37_79B9_7F4A_7C15);
+    let mut order: Vec<u64> = (0..N).collect();
+    for i in 0..order.len() {
+        let span = (rng.next() % 8) as usize;
+        let j = (i + span).min(order.len() - 1);
+        order.swap(i, j);
+    }
+    let mut wire: Vec<([u8; MOTION_PACKET_LEN], Kind)> = Vec::new();
+    for &index in &order {
+        let (x, y) = pos(index);
+        let packet = tx_key.seal(index, index as u32, x, y);
+        match rng.next() % 10 {
+            0 => {
+                wire.push((packet, Kind::Good));
+                wire.push((packet, Kind::Good));
+            }
+            1 => {
+                let mut bad = packet;
+                let at = rng.next() as usize % MOTION_PACKET_LEN;
+                bad[at] ^= 1 << (rng.next() % 8);
+                wire.push((bad, Kind::Tampered));
+                wire.push((packet, Kind::Good));
+            }
+            2 => {
+                let mut bad = tx_key.seal(index + N, 0, -1, -1);
+                bad[0..4].copy_from_slice(&(index as u32).to_be_bytes());
+                wire.push((bad, Kind::Tampered));
+                wire.push((packet, Kind::Good));
+            }
+            _ => wire.push((packet, Kind::Good)),
+        }
+    }
+    let last = tx_key.seal(N, N as u32, pos(N).0, pos(N).1);
+    for _ in 0..8 {
+        wire.push((last, Kind::Good));
+    }
+    let tampered = wire
+        .iter()
+        .filter(|(_, k)| matches!(k, Kind::Tampered))
+        .count() as u64;
+    assert!(tampered > 1000);
+
+    let mut expected = MotionFilter::new(server.udp_tx_key());
+    let mut expected_accepted = Vec::new();
+    let mut expected_bad = 0u64;
+    for (p, kind) in &wire {
+        match (expected.open(p), kind) {
+            (Ok(m), Kind::Good) => expected_accepted.push(m),
+            (Ok(m), Kind::Tampered) => panic!("tampered packet accepted: {m:?}"),
+            (Err(MotionDrop::BadTag), Kind::Tampered) => expected_bad += 1,
+            (Err(MotionDrop::BadTag | MotionDrop::Malformed), Kind::Good) => {
+                panic!("good packet rejected as bad")
+            }
+            (Err(_), _) => {}
+        }
+    }
+    assert!(
+        expected_bad > 500,
+        "auth path exercised {expected_bad} times"
+    );
+    assert_eq!(expected.highest(), Some(N));
+
+    let rx_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let rx_addr = rx_sock.local_addr().unwrap();
+    let mut receiver = client.motion_receiver(rx_sock);
+    receiver
+        .socket()
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let total = wire.len() as u64;
+    let recv_thread = thread::spawn(move || {
+        let mut got: Vec<Motion> = Vec::new();
+        loop {
+            match receiver.recv() {
+                Ok((m, _)) => got.push(m),
+                Err(_) => break,
+            }
+            if got.len() as u64 + receiver.dropped_stale() + receiver.dropped_bad() == total {
+                break;
+            }
+        }
+        (got, receiver.dropped_stale(), receiver.dropped_bad())
+    });
+
+    let tx_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    for (i, (p, _)) in wire.iter().enumerate() {
+        tx_sock.send_to(p, rx_addr).unwrap();
+        if i % 128 == 127 || i + 8 >= wire.len() {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    let (got, stale, bad) = recv_thread.join().unwrap();
+
+    let lost = total - (got.len() as u64 + stale + bad);
+    if lost == 0 {
+        assert_eq!(bad, expected_bad);
+        assert_eq!(got, expected_accepted);
+    } else {
+        eprintln!("loopback dropped {lost} of {total} datagrams");
+        assert!(bad <= tampered);
+    }
+    assert!(bad > 0);
+    for pair in got.windows(2) {
+        assert!(pair[1].seq > pair[0].seq, "accepted out of order: {pair:?}");
+    }
+    for m in &got {
+        assert_eq!((m.x, m.y), pos(u64::from(m.seq)));
+        assert_eq!(m.t_us, m.seq);
+    }
+    let newest = got.last().unwrap();
+    assert_eq!(newest.seq as u64, N);
+    assert_eq!((newest.x, newest.y), pos(N));
+}
+
+#[test]
+fn motion_sender_to_receiver() {
+    let (client, server) = connect("pw", "pw");
+    let (client, server) = (client.unwrap(), server.unwrap());
+    let rx_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let rx_addr = rx_sock.local_addr().unwrap();
+    let mut receiver = client.motion_receiver(rx_sock);
+    receiver
+        .socket()
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut sender = server.motion_sender(UdpSocket::bind("127.0.0.1:0").unwrap(), rx_addr);
+    for i in 0..5 {
+        assert_eq!(sender.send(i * 10, i * 20).unwrap(), i as u32);
+        let (m, from) = receiver.recv().unwrap();
+        assert_eq!((m.seq, m.x, m.y), (i as u32, i * 10, i * 20));
+        assert_eq!(from, sender.socket().local_addr().unwrap());
+    }
+
+    let mut wrong_dir = client.motion_sender(UdpSocket::bind("127.0.0.1:0").unwrap(), rx_addr);
+    for _ in 0..10 {
+        wrong_dir.send(1, 1).unwrap();
+    }
+    sender.send(99, 99).unwrap();
+    let (m, _) = receiver.recv().unwrap();
+    assert_eq!((m.x, m.y), (99, 99));
+    assert_eq!(receiver.dropped_stale(), 5);
+    assert_eq!(receiver.dropped_bad(), 5);
+}
