@@ -1122,7 +1122,7 @@ pub struct SettingsApp {
     title: Option<String>,
     /// Height of everything the window shows, and the one it was fitted to.
     content_h: f32,
-    fitted_h: Option<f32>,
+    fitted_for: Option<(Role, usize)>,
     /// The form as last drawn, and when it last changed.
     last_form: Form,
     changed_at: Option<Instant>,
@@ -1216,7 +1216,7 @@ impl SettingsApp {
             last_form,
             changed_at: None,
             content_h: 0.0,
-            fitted_h: None,
+            fitted_for: None,
             monitors: Vec::new(),
             monitors_as_one: false,
             monitors_read: false,
@@ -1455,9 +1455,12 @@ impl SettingsApp {
 
     /// Makes the window as tall as what it shows, within its monitor, when
     /// that height changed (on open, a screen added, the role switched).
+    /// Not while the user resizes: the height of wrapped text changes with
+    /// the width, and asking for a size then fights the drag.
     fn fit_content(&mut self, ctx: &egui::Context) {
         let h = self.content_h;
-        if h <= 0.0 || self.fitted_h.is_some_and(|f| (f - h).abs() < 2.0) {
+        let key = (self.form.role, self.form.screens.len());
+        if h <= 0.0 || self.fitted_for == Some(key) {
             return;
         }
         let (monitor, inner) = ctx.input(|i| (i.viewport().monitor_size, i.viewport().inner_rect));
@@ -1473,7 +1476,7 @@ impl SettingsApp {
                 want,
             )));
         }
-        self.fitted_h = Some(h);
+        self.fitted_for = Some(key);
     }
 
     /// Brings the window to the front when another `floe settings` asked.
