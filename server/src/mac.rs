@@ -560,6 +560,7 @@ fn capture_thread(
     stop: Arc<AtomicBool>,
     ready: mpsc::SyncSender<Result<(), String>>,
 ) {
+    proto::prio::raise_current_thread("capture");
     let monitors = monitors();
     if monitors.is_empty() {
         let _ = ready.send(Err("no active display".into()));

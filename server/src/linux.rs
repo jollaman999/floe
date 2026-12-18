@@ -138,6 +138,7 @@ impl Backend {
         let thread = thread::Builder::new()
             .name("capture".into())
             .spawn(move || {
+                proto::prio::raise_current_thread("capture");
                 let connected = ei::Context::new(UnixStream::from(fd))
                     .map_err(|e| format!("libei: {e}"))
                     .and_then(|ctx| {

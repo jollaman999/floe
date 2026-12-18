@@ -614,7 +614,10 @@ impl MotionOut {
             let shared = shared.clone();
             thread::Builder::new()
                 .name("motion".into())
-                .spawn(move || motion_loop(&shared, &targets, &status))?
+                .spawn(move || {
+                    proto::prio::raise_current_thread("motion out");
+                    motion_loop(&shared, &targets, &status)
+                })?
         };
         Ok(MotionOut {
             shared,

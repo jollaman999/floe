@@ -2305,6 +2305,8 @@ dependencies = [
  "pake-cpace",
  "ring",
  "rustix 1.1.6",
+ "windows-sys 0.61.2",
+ "zbus",
 ]
 
 [[package]]

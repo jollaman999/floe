@@ -1005,6 +1005,7 @@ fn capture_thread(
     stop: Arc<AtomicBool>,
     ready: mpsc::SyncSender<Result<(), String>>,
 ) {
+    proto::prio::raise_current_thread("capture");
     let x = match X::connect().and_then(|x| x.select_input().map(|()| x)) {
         Ok(x) => x,
         Err(e) => {

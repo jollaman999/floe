@@ -907,6 +907,7 @@ fn capture_thread(
     stop: Arc<AtomicBool>,
     ready: mpsc::SyncSender<Result<(), String>>,
 ) {
+    proto::prio::raise_current_thread("capture");
     let (conn, globals, mut queue) = match connect() {
         Ok(c) => c,
         Err(e) => {

@@ -905,6 +905,7 @@ impl Drop for Resources {
 }
 
 fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>) {
+    proto::prio::raise_current_thread("capture");
     let mut res = match Resources::new() {
         Ok(r) => r,
         Err(e) => {

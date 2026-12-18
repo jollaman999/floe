@@ -1,5 +1,6 @@
 //! What a running server or client is doing, for the settings window: the
-//! tray's status lines, written to a small file every second.
+//! tray's status lines and the priority its input threads got, written to a
+//! small file every second.
 
 use std::fs;
 use std::path::PathBuf;
@@ -9,7 +10,10 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, SystemTime};
 
+use proto::prio::{PrioOutcome, Via};
 use proto::status::Status;
+
+use crate::i18n::Lang;
 
 /// A status line older than this is from a server or client that is gone.
 const STALE: Duration = Duration::from_secs(3);
@@ -90,7 +94,11 @@ fn publish_to(path: PathBuf, role: tray::Role, status: Arc<Status>) -> Publisher
                     tray::Role::Client => "client",
                 };
                 let peer = view.peer_line.unwrap_or_default();
-                let _ = fs::write(&path, format!("{role}\n{}\n{peer}\n", view.status_line));
+                let prio = proto::prio::encode(&proto::prio::threads());
+                let _ = fs::write(
+                    &path,
+                    format!("{role}\n{}\n{peer}\n{prio}\n", view.status_line),
+                );
                 let mut waited = Duration::ZERO;
                 while waited < EVERY && !stop.load(Ordering::Acquire) {
                     thread::sleep(STOP_POLL);
@@ -119,6 +127,67 @@ pub fn read_parts() -> Option<(String, String, Option<String>)> {
     let status = lines.next()?.to_string();
     let peer = lines.next().filter(|p| !p.is_empty()).map(str::to_string);
     Some((role, status, peer))
+}
+
+/// The info window's line on the input threads' priority: its label and
+/// value in `lang`, if a server or client runs and raised any. Threads
+/// with the same outcome share a line.
+pub fn input_threads(lang: Lang) -> Option<(&'static str, String)> {
+    let text = read_raw()?;
+    input_threads_of(text.lines().nth(3)?, lang)
+}
+
+/// [`input_threads`] for the line of the status file `line`.
+fn input_threads_of(line: &str, lang: Lang) -> Option<(&'static str, String)> {
+    let threads = proto::prio::decode(line);
+    let mut groups: Vec<(Vec<String>, PrioOutcome)> = Vec::new();
+    for (name, o) in threads {
+        match groups.iter_mut().find(|(_, g)| *g == o) {
+            Some((names, _)) => names.push(name),
+            None => groups.push((vec![name], o)),
+        }
+    }
+    let value = match groups.as_slice() {
+        [] => return None,
+        [(_, o)] => outcome_text(o, lang),
+        _ => groups
+            .iter()
+            .map(|(names, o)| format!("{}: {}", names.join(", "), outcome_text(o, lang)))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    };
+    Some((words(lang)[0], value))
+}
+
+/// "Input threads", "realtime", "normal" and "highest" in `lang`.
+fn words(lang: Lang) -> [&'static str; 4] {
+    match lang {
+        Lang::En => ["Input threads", "realtime", "normal", "highest"],
+        Lang::Ko => ["입력 스레드", "실시간", "보통", "가장 높음"],
+        Lang::Ja => ["入力スレッド", "リアルタイム", "通常", "最高"],
+        Lang::ZhCn => ["输入线程", "实时", "普通", "最高"],
+        Lang::ZhTw => ["輸入執行緒", "即時", "一般", "最高"],
+        Lang::De => ["Eingabe-Threads", "Echtzeit", "normal", "höchste"],
+        Lang::Fr => ["Threads d'entrée", "temps réel", "normale", "la plus haute"],
+        Lang::Es => ["Hilos de entrada", "tiempo real", "normal", "la más alta"],
+    }
+}
+
+/// One outcome as the info window shows it. Error texts stay as the
+/// system gave them.
+fn outcome_text(o: &PrioOutcome, lang: Lang) -> String {
+    let [_, realtime, normal, highest] = words(lang);
+    match o {
+        PrioOutcome::Realtime { priority } => format!("{realtime} (SCHED_RR {priority}, rtkit)"),
+        PrioOutcome::Nice { nice, via, .. } => match via {
+            Via::Rtkit => format!("nice {nice} (rtkit)"),
+            Via::Setpriority => format!("nice {nice}"),
+        },
+        PrioOutcome::Highest => format!("{highest} (THREAD_PRIORITY_HIGHEST)"),
+        PrioOutcome::UserInteractive => "QoS user-interactive".to_string(),
+        PrioOutcome::Normal { reason } if reason.is_empty() => normal.to_string(),
+        PrioOutcome::Normal { reason } => format!("{normal} ({reason})"),
+    }
 }
 
 fn read_raw() -> Option<String> {
@@ -154,6 +223,7 @@ mod tests {
         }
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.starts_with("server\n"), "{text:?}");
+        assert_eq!(text.lines().count(), 4, "{text:?}");
         let at = std::time::Instant::now();
         p.stop();
         assert!(at.elapsed() < STOP_WAIT, "{:?}", at.elapsed());
@@ -163,5 +233,53 @@ mod tests {
         let back = path.exists();
         fs::remove_dir(&dir).unwrap();
         assert!(!back, "the status file was written again after stop");
+    }
+
+    #[test]
+    fn outcomes_read_in_every_language() {
+        for lang in Lang::ALL {
+            let [label, realtime, normal, highest] = words(lang);
+            assert!(!label.is_empty() && !realtime.is_empty());
+            let rt = outcome_text(&PrioOutcome::Realtime { priority: 10 }, lang);
+            assert_eq!(rt, format!("{realtime} (SCHED_RR 10, rtkit)"));
+            let n = outcome_text(
+                &PrioOutcome::Normal {
+                    reason: "rtkit: refused".into(),
+                },
+                lang,
+            );
+            assert_eq!(n, format!("{normal} (rtkit: refused)"));
+            let h = outcome_text(&PrioOutcome::Highest, lang);
+            assert!(h.starts_with(highest), "{h}");
+        }
+        let nice = PrioOutcome::Nice {
+            nice: -15,
+            via: Via::Rtkit,
+            refused: "x".into(),
+        };
+        assert_eq!(outcome_text(&nice, Lang::En), "nice -15 (rtkit)");
+    }
+
+    #[test]
+    fn threads_with_one_outcome_share_a_line() {
+        let rt = PrioOutcome::Realtime { priority: 10 };
+        let normal = PrioOutcome::Normal {
+            reason: "rtkit: no".into(),
+        };
+        let same = proto::prio::encode(&[("capture", rt.clone()), ("motion out", rt.clone())]);
+        assert_eq!(
+            input_threads_of(&same, Lang::En),
+            Some(("Input threads", "realtime (SCHED_RR 10, rtkit)".into()))
+        );
+        let mixed =
+            proto::prio::encode(&[("inject", rt.clone()), ("motion in", normal), ("libei", rt)]);
+        assert_eq!(
+            input_threads_of(&mixed, Lang::Ko),
+            Some((
+                "입력 스레드",
+                "inject, libei: 실시간 (SCHED_RR 10, rtkit)\nmotion in: 보통 (rtkit: no)".into()
+            ))
+        );
+        assert_eq!(input_threads_of("", Lang::En), None);
     }
 }

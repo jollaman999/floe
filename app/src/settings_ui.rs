@@ -2844,6 +2844,9 @@ impl eframe::App for InfoApp {
                                 if let Some(p) = peer {
                                     line(ui, "", p);
                                 }
+                                if let Some((k, v)) = crate::live::input_threads(self.lang) {
+                                    line(ui, k, &v);
+                                }
                             });
                         }
                         None => {

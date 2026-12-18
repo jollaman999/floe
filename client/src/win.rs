@@ -89,6 +89,7 @@ pub(crate) fn start(
     let thread = thread::Builder::new()
         .name("inject".into())
         .spawn(move || {
+            proto::prio::raise_current_thread("inject");
             let mut inj = Injector {
                 state: Repeating::new(State::new(layout.screen.clone())),
                 layout,

@@ -596,6 +596,7 @@ fn motion_loop(
     cmds: Sender<Cmd>,
     stop: &AtomicBool,
 ) {
+    proto::prio::raise_current_thread("motion in");
     if let Err(e) = rx.socket().set_read_timeout(Some(MOTION_POLL)) {
         log(format!("motion socket: {e}"));
         return;

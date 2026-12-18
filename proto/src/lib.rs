@@ -40,6 +40,7 @@ mod error;
 pub mod mac_keys;
 mod motion;
 mod msg;
+pub mod prio;
 pub mod status;
 #[cfg(target_os = "linux")]
 pub mod wake;

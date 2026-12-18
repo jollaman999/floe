@@ -59,6 +59,7 @@ pub(crate) fn start(
     let thread = thread::Builder::new()
         .name("inject".into())
         .spawn(move || {
+            proto::prio::raise_current_thread("inject");
             let resp = match reis::handshake::ei_handshake_blocking(
                 &ctx,
                 crate::APP,
@@ -91,6 +92,7 @@ pub(crate) fn start(
             );
             // The event converter stays on the thread that makes it.
             let reading = thread::Builder::new().name("libei".into()).spawn(move || {
+                proto::prio::raise_current_thread("libei");
                 let conv = EiEventConverter::new(&ei_ctx, resp);
                 let _ = conn_tx.send(conv.connection().clone());
                 let mut reader = Reader {

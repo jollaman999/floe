@@ -205,6 +205,7 @@ pub(crate) fn start(
     let thread = thread::Builder::new()
         .name("inject".into())
         .spawn(move || {
+            proto::prio::raise_current_thread("inject");
             let mut inj = Injector::new(screen, events, status);
             let why = inj.run(&rx);
             inj.release();
