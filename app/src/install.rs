@@ -295,7 +295,7 @@ const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 fn powershell(script: &str, elevated: bool) -> std::io::Result<bool> {
     let script = if elevated {
         format!(
-            "Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-Command',\"{}\"",
+            "$p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile','-Command',\"{}\"; exit $p.ExitCode",
             script.replace('"', "`\"")
         )
     } else {
@@ -374,7 +374,11 @@ fn do_install(role: &str) -> Result<PathBuf, String> {
         );
         println!("floe: asking Windows to allow the server through the firewall");
         if !powershell(&rules, true).unwrap_or(false) {
-            eprintln!("floe: the firewall rules were not added (UAC refused?)");
+            return Err(format!(
+                "installed at {}, but the firewall was not allowed (UAC cancelled?): \
+                 clients cannot connect until it is; install again to ask once more",
+                bin.display()
+            ));
         }
     }
     Ok(bin)
