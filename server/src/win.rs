@@ -17,18 +17,20 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetMessageW, GetSystemMetrics, HC_ACTION, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, KillTimer,
-    LLKHF_EXTENDED, LLKHF_UP, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
-    RegisterClassExW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SetCursorPos, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, UnregisterClassW,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    EVENT_SYSTEM_FOREGROUND, GetCursorPos, GetMessageW, GetSystemMetrics, HC_ACTION, HHOOK,
+    HWND_MESSAGE, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, LLKHF_UP, MONITORINFOF_PRIMARY, MSG,
+    MSLLHOOKSTRUCT, PostThreadMessageW, RegisterClassExW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos, SetTimer, SetWindowsHookExW,
+    UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
+    WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WM_XBUTTONDOWN,
+    WM_XBUTTONUP, WNDCLASSEXW,
 };
 
 use crate::edge::{self, Rect};
@@ -38,6 +40,8 @@ use crate::{Capture, CaptureParams, Event, MotionOut, ServerError, Side};
 
 /// Posted to the capture thread to end it.
 const WM_STOP: u32 = WM_APP + 1;
+/// Asks the capture thread to put its keyboard hook in front again.
+const WM_REHOOK: u32 = WM_APP + 2;
 const STATS_TIMER: usize = 1;
 
 type HookProc = unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT;
@@ -83,6 +87,11 @@ pub(crate) fn start_capture(p: CaptureParams) -> Result<Box<dyn Capture>, Server
 
 thread_local! {
     static CTX: RefCell<Option<Ctx>> = const { RefCell::new(None) };
+    /// The keyboard hook of this capture thread and the module it came from.
+    /// It is installed again whenever another program may have put its own
+    /// low-level keyboard hook in front of it (see [`rehook_keyboard`]).
+    static KBD_HOOK: std::cell::Cell<(HHOOK, *mut c_void)> =
+        const { std::cell::Cell::new((null_mut(), null_mut())) };
 }
 
 /// Runs `f` on the capture state unless it is missing or already borrowed.
@@ -136,6 +145,8 @@ impl Ctx {
                     );
                     self.anchor.hold(at);
                     warp = Some(at);
+                    // Not from inside a hook callback: the message loop does it.
+                    unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_REHOOK, 0, 0) };
                 }
                 Out::Left { reason, warp: to } => {
                     let _ = self.events.send(Event::Send(Msg::Leave));
@@ -369,15 +380,55 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_TIMER if wparam == STATS_TIMER => {
-            with_ctx(|c| {
+            let remote = with_ctx(|c| {
                 c.keep_anchor();
                 c.log_stats();
+                c.engine.is_remote()
             });
+            if remote == Some(true) {
+                rehook_keyboard();
+            }
             return 0;
         }
         _ => {}
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Installs the keyboard hook again, in front of every other one, then
+/// removes the old one. Windows calls the most recently installed low-level
+/// hook first, and a program that takes the keyboard for itself, such as the
+/// Remote Desktop client in full screen, installs its hook when it is
+/// activated and does not pass keys on: without this, keys typed while the
+/// cursor is on the client would never reach us.
+fn rehook_keyboard() {
+    let (old, hinstance) = KBD_HOOK.with(|k| k.get());
+    if hinstance.is_null() {
+        return;
+    }
+    let new = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), hinstance, 0) };
+    if new.is_null() {
+        return;
+    }
+    KBD_HOOK.with(|k| k.set((new, hinstance)));
+    if !old.is_null() {
+        unsafe { UnhookWindowsHookEx(old) };
+    }
+}
+
+/// Another window came to the front: it may have hooked the keyboard.
+unsafe extern "system" fn foreground_changed(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if with_ctx(|c| c.engine.is_remote()) == Some(true) {
+        rehook_keyboard();
+    }
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -390,6 +441,8 @@ struct Resources {
     hinstance: *mut c_void,
     hwnd: HWND,
     hooks: Vec<HHOOK>,
+    /// Tells us when another window comes to the front.
+    foreground: HWINEVENTHOOK,
 }
 
 impl Resources {
@@ -425,6 +478,7 @@ impl Resources {
             hinstance,
             hwnd,
             hooks: Vec::new(),
+            foreground: null_mut(),
         };
         if hwnd.is_null() {
             return Err(format!(
@@ -447,8 +501,23 @@ impl Resources {
                     std::io::Error::last_os_error()
                 ));
             }
-            self.hooks.push(h);
+            if id == WH_KEYBOARD_LL {
+                KBD_HOOK.with(|k| k.set((h, self.hinstance)));
+            } else {
+                self.hooks.push(h);
+            }
         }
+        self.foreground = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                null_mut(),
+                Some(foreground_changed),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        };
         Ok(())
     }
 }
@@ -458,6 +527,13 @@ impl Drop for Resources {
         unsafe {
             for h in self.hooks.drain(..) {
                 UnhookWindowsHookEx(h);
+            }
+            let (kbd, _) = KBD_HOOK.with(|k| k.replace((null_mut(), null_mut())));
+            if !kbd.is_null() {
+                UnhookWindowsHookEx(kbd);
+            }
+            if !self.foreground.is_null() {
+                UnhookWinEvent(self.foreground);
             }
             if !self.hwnd.is_null() {
                 KillTimer(self.hwnd, STATS_TIMER);
@@ -502,6 +578,10 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
         let r = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
         if r == 0 || r == -1 || (msg.hwnd.is_null() && msg.message == WM_STOP) {
             break;
+        }
+        if msg.hwnd.is_null() && msg.message == WM_REHOOK {
+            rehook_keyboard();
+            continue;
         }
         unsafe { DispatchMessageW(&msg) };
     }
