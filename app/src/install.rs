@@ -107,7 +107,12 @@ fn already(role: &str, running: Option<Option<String>>) -> Option<Started> {
 fn start_program(role: &str) -> Started {
     use std::process::Stdio;
     let mut cmd = Command::new(paths::bin());
-    cmd.arg(role).stdin(Stdio::null()).stdout(Stdio::null());
+    // Marked as started again: its log goes on after the lines of the one
+    // it replaces (Install again) instead of wiping them.
+    cmd.arg(role)
+        .env(crate::RESTARTED, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -120,7 +125,8 @@ fn start_program(role: &str) -> Started {
         if let Some(dir) = log.parent() {
             let _ = fs::create_dir_all(dir);
         }
-        cmd.stderr(fs::File::create(&log).map_or_else(|_| Stdio::null(), Stdio::from));
+        let opened = fs::File::options().create(true).append(true).open(&log);
+        cmd.stderr(opened.map_or_else(|_| Stdio::null(), Stdio::from));
         // A session of its own: a terminal closing does not end it.
         // SAFETY: setsid is async-signal-safe, as pre_exec requires.
         unsafe {
