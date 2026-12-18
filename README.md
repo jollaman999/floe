@@ -74,14 +74,30 @@ moving freely and smoothly across machines.
   Lock of a PC keyboard as F14, so F14 does it there.
 - If the connection drops, every key and button held on the client is let go,
   the server takes its mouse back, and the client keeps trying to connect again.
-- On GNOME the client asks once for permission to control the desktop and keeps
-  the answer, so later starts do not ask again.
+  A client also notices within a few seconds when the server goes silent.
+- On GNOME and KDE Plasma the client asks once for permission to control the
+  desktop and keeps the answer, so later starts do not ask again.
+- A settings window and a tray icon in eight languages; changes apply at once,
+  without restarting. Updates are offered from the tray menu's About Floe.
 
 ## Quick start
 
-There are no release builds yet; build Floe from source (see Building below).
+1. Download the program for each computer from the
+   [latest release](https://github.com/jollaman999/floe/releases/latest):
 
-1. On each computer, install Floe as the server (the computer with the mouse)
+   | System | File |
+   |---|---|
+   | Windows 10 and 11 (x86_64) | `floe-windows-x86_64.exe` |
+   | Linux x86_64 (glibc 2.35 or newer) | `floe-linux-x86_64` |
+   | macOS on Apple silicon | `floe-macos-aarch64` |
+   | macOS on Intel | `floe-macos-x86_64` |
+
+   `SHA256SUMS` in the release lists their checksums. On Linux and macOS, make
+   the file executable (`chmod +x`). The commands below call it `floe`:
+   rename the file (`floe.exe` on Windows) or use its name. Use the same Floe
+   version on every computer: different versions may not connect.
+
+2. On each computer, install Floe as the server (the computer with the mouse)
    or as a client. It starts at login from then on, with a tray icon:
 
    ```sh
@@ -90,9 +106,12 @@ There are no release builds yet; build Floe from source (see Building below).
    ```
 
    On a Windows server, install asks once through UAC to let Floe through the
-   firewall.
+   firewall: TCP and UDP on the server's port (24900 unless the settings say
+   otherwise), on private and domain networks only. On a network Windows calls
+   public, make it private for clients to connect, and after changing the port,
+   install again.
 
-2. Click the tray icon (on GNOME: double-click, or the middle button) to open
+3. Click the tray icon (on GNOME: double-click, or the middle button) to open
    the settings window:
 
    - **Pairing**: press New on one computer, Copy, and paste the same secret on
@@ -104,11 +123,13 @@ There are no release builds yet; build Floe from source (see Building below).
 
    Changes are saved on their own and apply at once.
 
-GNOME asks to allow input capture on a server and remote interaction on a
-client; allow it. From GNOME 51 it keeps the answer and shares the clipboard
-too. In an X11 session nothing asks: Floe uses the XInput 2 and XTEST
-extensions of the X server. The tray menu's About Floe shows the version, the
-live state and rate, and offers updates.
+The desktop asks to allow input capture on a server and remote interaction on
+a client; allow it. On GNOME 46 the server is asked each time it starts and
+does not share its own clipboard, as its input capture portal offers neither;
+on KDE Plasma tick "without asking next time" in that dialog. In an X11 session
+nothing asks: Floe uses the XInput 2 and XTEST extensions of the X server. The
+tray menu's About Floe shows the version, the live state and rate, and offers
+updates.
 
 ## Settings
 
@@ -135,14 +156,20 @@ one beside it.
 Floe is a Rust workspace (Rust 2024 edition).
 
 ```sh
-cargo build --release            # target/release/floe
-cargo test
+make                 # build for this system: target/release/floe
+make test            # run the tests
+make update          # update the dependencies
+make release         # Linux and Windows release files in dist/ (Docker)
 ```
+
+`make release` builds in a Debian 12 container, so the Linux program runs on
+glibc 2.35 and newer; the macOS files are built by CI for each published
+release.
 
 On a Mac the same commands work once the Xcode command line tools are installed
 (`xcode-select --install`).
 
-The Windows server is built with the GNU toolchain, natively or from Linux:
+The Windows program is built with the GNU toolchain, natively or from Linux:
 
 ```sh
 rustup target add x86_64-pc-windows-gnu    # and mingw-w64 for the linker

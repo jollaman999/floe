@@ -64,14 +64,30 @@ floe 指的是漂在海面上的一块平坦的浮冰。每台电脑是一块浮
 - 在服务端按 Scroll Lock，光标会立刻回来。Mac 会把 PC 键盘的 Scroll Lock 识别为 F14，
   所以在 Mac 上用 F14。
 - 连接断开时，客户端上按住的所有按键和按钮都会松开，服务端收回鼠标，客户端不断尝试重新
-  连接。
-- 在 GNOME 上，客户端会请求一次控制桌面的权限并保存答复，之后再启动就不会再询问。
+  连接。客户端还能在几秒内察觉服务端不再有任何动静。
+- 在 GNOME 和 KDE Plasma 上，客户端会请求一次控制桌面的权限并保存答复，之后再启动就
+  不会再询问。
+- 设置窗口和托盘图标支持八种语言；更改立即生效，无需重启。更新可从托盘菜单的“关于 Floe”
+  获取。
 
 ## 快速开始
 
-目前还没有发布构建；请从源码构建 Floe（见下面的“构建”）。
+1. 从[最新发布](https://github.com/jollaman999/floe/releases/latest)为每台电脑下载对应的
+   程序：
 
-1. 在每台电脑上，把 Floe 安装为服务端（插着鼠标的那台）或客户端。此后它会在登录时
+   | 系统 | 文件 |
+   |---|---|
+   | Windows 10 和 11（x86_64） | `floe-windows-x86_64.exe` |
+   | Linux x86_64（glibc 2.35 或更高版本） | `floe-linux-x86_64` |
+   | Apple 芯片的 macOS | `floe-macos-aarch64` |
+   | Intel 的 macOS | `floe-macos-x86_64` |
+
+   发布页中的 `SHA256SUMS` 列出了这些文件的校验和。在 Linux 和 macOS 上，请给文件加上可执行
+   权限（`chmod +x`）。下面的命令把这个程序称为 `floe`：请重命名文件（Windows 上为
+   `floe.exe`），或直接使用它原来的名字。每台电脑上请使用相同版本的 Floe：版本不同可能
+   无法连接。
+
+2. 在每台电脑上，把 Floe 安装为服务端（插着鼠标的那台）或客户端。此后它会在登录时
    随托盘图标一起启动：
 
    ```sh
@@ -79,9 +95,11 @@ floe 指的是漂在海面上的一块平坦的浮冰。每台电脑是一块浮
    floe install client    # on each of the others
    ```
 
-   在 Windows 服务端上，安装时会通过 UAC 请求一次授权，让 Floe 通过防火墙。
+   在 Windows 服务端上，安装时会通过 UAC 请求一次授权，让 Floe 通过防火墙：放行服务端端口
+   （设置中没有改动时为 24900）上的 TCP 和 UDP，且仅限专用网络和域网络。在 Windows 视为
+   公用的网络上，要让客户端能够连接，需把它改为专用网络；更改端口后，请重新安装。
 
-2. 点击托盘图标（GNOME 上：双击，或按中键）打开设置窗口：
+3. 点击托盘图标（GNOME 上：双击，或按中键）打开设置窗口：
 
    - **配对**：在一台电脑上点“新建”，复制，然后把同一个密钥粘贴到另一台电脑上。
    - 在服务端的**屏幕布局**中：把每个客户端的方框拖到光标离开时所经过的屏幕边缘旁边。
@@ -90,8 +108,9 @@ floe 指的是漂在海面上的一块平坦的浮冰。每台电脑是一块浮
 
    更改会自动保存并立即生效。
 
-GNOME 会在服务端询问是否允许输入捕获，在客户端询问是否允许远程交互；请允许。从 GNOME 51
-起，它会保存答复，剪贴板也会一并共享。在 X11 会话中不会询问任何东西：Floe 使用 X 服务器
+桌面会在服务端询问是否允许输入捕获，在客户端询问是否允许远程交互；请允许。在 GNOME 46 上，
+服务端每次启动都会被询问，并且不共享自己的剪贴板，因为它的输入捕获门户这两样都不提供；
+在 KDE Plasma 上，请在该对话框中勾选“without asking next time”。在 X11 会话中不会询问任何东西：Floe 使用 X 服务器
 的 XInput 2 和 XTEST 扩展。托盘菜单里的“关于 Floe”会显示版本、实时状态和速率，并提供
 更新。
 
@@ -116,13 +135,18 @@ UDP 发到相同编号的端口；客户端只保留收到的最新一个，并�
 Floe 是一个 Rust 工作区（Rust 2024 edition）。
 
 ```sh
-cargo build --release            # target/release/floe
-cargo test
+make                 # build for this system: target/release/floe
+make test            # run the tests
+make update          # update the dependencies
+make release         # Linux and Windows release files in dist/ (Docker)
 ```
+
+`make release` 在 Debian 12 容器中构建，因此 Linux 程序可在 glibc 2.35 及更高版本上运行；
+macOS 文件由 CI 在每次发布时构建。
 
 在 Mac 上，安装好 Xcode 命令行工具（`xcode-select --install`）后，同样的命令即可使用。
 
-Windows 服务端使用 GNU 工具链构建，可以在 Windows 上原生构建，也可以从 Linux 交叉构建：
+Windows 程序使用 GNU 工具链构建，可以在 Windows 上原生构建，也可以从 Linux 交叉构建：
 
 ```sh
 rustup target add x86_64-pc-windows-gnu    # and mingw-w64 for the linker
