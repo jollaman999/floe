@@ -1169,6 +1169,7 @@ pub struct SettingsApp {
     fitted_for: Option<(Role, usize)>,
     last_h: f32,
     same_frames: u32,
+    fit_tries: u32,
     /// The form as last drawn, and when it last changed.
     last_form: Form,
     changed_at: Option<Instant>,
@@ -1265,6 +1266,7 @@ impl SettingsApp {
             fitted_for: None,
             last_h: 0.0,
             same_frames: 0,
+            fit_tries: 0,
             monitors: Vec::new(),
             monitors_as_one: false,
             monitors_read: false,
@@ -1519,6 +1521,10 @@ impl SettingsApp {
             self.same_frames = 0;
             self.last_h = h;
         }
+        // At most a few tries: on a screen too short for it all, the
+        // scrollbar coming and going changes the wrapping, and the height
+        // would swing back and forth, the window flickering.
+        self.fit_tries += 1;
         ctx.request_repaint();
         let (monitor, inner) = ctx.input(|i| (i.viewport().monitor_size, i.viewport().inner_rect));
         let (Some(monitor), Some(inner)) = (monitor, inner) else {
@@ -1533,9 +1539,10 @@ impl SettingsApp {
                 want,
             )));
         }
-        if self.same_frames >= 5 {
+        if self.same_frames >= 5 || self.fit_tries >= 20 {
             self.fitted_for = Some(key);
             self.same_frames = 0;
+            self.fit_tries = 0;
         }
     }
 
