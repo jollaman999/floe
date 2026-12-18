@@ -26,6 +26,11 @@ fn note(msg: &str) {
     eprintln!("{} client: {msg}", crate::APP);
 }
 
+/// `formats` without the ones that carry no bytes.
+fn without_empty(formats: Formats) -> Formats {
+    formats.into_iter().filter(|(_, d)| !d.is_empty()).collect()
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -150,6 +155,10 @@ impl ClipLink {
                 },
                 None => files::without_files(formats),
             };
+            // A format with no bytes says nothing; a desktop that failed to
+            // take the peer's clipboard can report one (Plasma 6.5), and
+            // sending it would wipe the peer's clipboard.
+            let formats = without_empty(formats);
             if formats.is_empty() {
                 return;
             }
@@ -338,6 +347,26 @@ pub(crate) mod tests {
             vec![Msg::ClipOffer {
                 seq: 2,
                 formats: text("c")
+            }]
+        );
+    }
+
+    #[test]
+    fn a_change_with_no_bytes_is_not_sent_and_empty_formats_are_left_out() {
+        let fake = FakeClipboard::default();
+        let link = ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap();
+        let (got, send) = collector();
+        link.connect(send);
+        fake.change(text(""));
+        let mut both = text("");
+        both.push((MIME_PNG.to_owned(), vec![1, 2, 3]));
+        fake.change(both);
+
+        assert_eq!(
+            *lock(&got),
+            vec![Msg::ClipOffer {
+                seq: 0,
+                formats: vec![(MIME_PNG.to_owned(), vec![1, 2, 3])]
             }]
         );
     }
