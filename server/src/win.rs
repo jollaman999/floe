@@ -148,6 +148,9 @@ struct Ctx {
     last_abs: Option<(i32, i32)>,
     /// Where the server's cursor was at the last hooked move while remote.
     last_pt: Option<(i32, i32)>,
+    /// After the cursor was put back on the anchor: where it was before, for
+    /// moves Windows had already worked out from there and that arrive after.
+    old_frame: Option<(i32, i32)>,
 }
 
 impl Ctx {
@@ -186,6 +189,7 @@ impl Ctx {
                 }
                 Out::Left { reason, warp: to } => {
                     self.last_pt = None;
+                    self.old_frame = None;
                     unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_VEIL, 0, 0) };
                     let _ = self.events.send(Event::Send(Msg::Leave));
                     log!("leave ({reason:?}): server cursor at ({}, {})", to.0, to.1);
@@ -219,8 +223,19 @@ impl Ctx {
                     // Not swallowing it keeps Windows' sub-pixel remainder,
                     // which a cursor held in place loses.
                     let pt = (info.pt.x, info.pt.y);
-                    let from = self.last_pt.or(self.anchor.held()).unwrap_or(pt);
-                    self.last_pt = Some(pt);
+                    let current = self.last_pt.or(self.anchor.held()).unwrap_or(pt);
+                    let from = match self.old_frame {
+                        Some(old) if dist2(pt, old) < dist2(pt, current) => {
+                            // Worked out before the cursor was put back.
+                            self.old_frame = Some(pt);
+                            old
+                        }
+                        _ => {
+                            self.old_frame = None;
+                            self.last_pt = Some(pt);
+                            current
+                        }
+                    };
                     let (dx, dy) = (pt.0 - from.0, pt.1 - from.1);
                     if dx != 0 || dy != 0 {
                         self.engine.on_raw_motion(dx, dy, out);
@@ -304,6 +319,7 @@ impl Ctx {
     fn recenter(&mut self) {
         if let Some((x, y)) = self.anchor.held() {
             unsafe { SetCursorPos(x, y) };
+            self.old_frame = self.last_pt.filter(|p| *p != (x, y));
             self.last_pt = Some((x, y));
         }
     }
@@ -333,6 +349,11 @@ impl Ctx {
             "current rate {motions} Hz (raw {raw}/s, hook moves {moves}/s, send errors {errors}){at}"
         );
     }
+}
+
+fn dist2(a: (i32, i32), b: (i32, i32)) -> i64 {
+    let (dx, dy) = (i64::from(a.0 - b.0), i64::from(a.1 - b.1));
+    dx * dx + dy * dy
 }
 
 fn rect(r: RECT) -> Rect {
@@ -871,6 +892,7 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
             stats: Stats::default(),
             last_abs: None,
             last_pt: None,
+            old_frame: None,
         })
     });
     if let Err(e) = res.hook() {
