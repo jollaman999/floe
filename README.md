@@ -62,39 +62,33 @@ protocol and does not work with Synergy, Deskflow or Input Leap.
 
 There are no release builds yet; build Floe from source (see Building below).
 
-1. Make a pairing secret on either computer and use the same one on both:
+1. On each computer, install Floe as the server (the computer with the mouse)
+   or as a client. It starts at login from then on, with a tray icon:
 
    ```sh
-   floe pair
+   floe install server    # on the computer with the mouse
+   floe install client    # on each of the others
    ```
 
-2. On the server (the computer with the mouse), allow the port Floe listens on.
-   In an administrator PowerShell on Windows:
+   On a Windows server, install asks once through UAC to let Floe through the
+   firewall.
 
-   ```powershell
-   New-NetFirewallRule -DisplayName "Floe TCP" -Direction Inbound -Protocol TCP -LocalPort 24900 -Action Allow
-   New-NetFirewallRule -DisplayName "Floe UDP" -Direction Inbound -Protocol UDP -LocalPort 24900 -Action Allow
-   ```
+2. Click the tray icon (on GNOME: double-click, or the middle button) to open
+   the settings window:
 
-3. Start the server, saying on which side of its screen the client's screen is:
+   - **Pairing**: press New on one computer, Copy, and paste the same secret on
+     the other.
+   - On the server, **Screen layout**: drag each client's box next to the edge
+     of the screen the cursor leaves through.
+   - On a client, **Connection**: the server's address, and the name the server
+     places its screen by (the host name when left empty).
 
-   ```powershell
-   floe.exe server --secret SECRET --side right
-   ```
+   Changes are saved on their own and apply at once.
 
-   A Linux server runs `floe server` the same way. GNOME asks to allow input
-   capture; from GNOME 51 it keeps the answer and shares the clipboard too,
-   while GNOME 50 and older ask at every start and share no clipboard.
-
-4. Start the client and point it at the server. GNOME asks once to allow remote
-   interaction; allow it.
-
-   ```sh
-   floe client --server SERVER-ADDRESS --secret SECRET
-   ```
-
-Both print what they are doing, including the rate cursor moves are going
-through at, once a second.
+GNOME asks to allow input capture on a server and remote interaction on a
+client; allow it. From GNOME 51 it keeps the answer and shares the clipboard
+too. The tray menu's About Floe shows the version, the live state and rate,
+and offers updates.
 
 ## Settings
 
