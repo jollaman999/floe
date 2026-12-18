@@ -12,6 +12,7 @@ clip = { path = "../clip" }
 reis = { version = "0.7", default-features = false }
 rustix = { version = "1", default-features = false, features = ["std", "event"] }
 zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
+x11rb = { version = "0.14", features = ["randr", "xfixes", "xinput", "xkb"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

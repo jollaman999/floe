@@ -17,6 +17,10 @@
 //! `ClipOffer`, and the server's offers are put on the clipboard. Files
 //! copied in a file manager travel both ways too, over a second connection.
 //!
+//! In an X11 session (Xfce and other X11 desktops: `XDG_SESSION_TYPE=x11`, or
+//! `DISPLAY` set without `WAYLAND_DISPLAY`) the injector uses XTEST instead,
+//! the screen is the RandR monitors, and the clipboard is not shared.
+//!
 //! On macOS the injector posts Quartz events instead, the screen is every
 //! active display together, and the pasteboard is shared (text, HTML and
 //! PNG; not files).
@@ -48,6 +52,8 @@ mod session;
 mod win;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod winmap;
+#[cfg(target_os = "linux")]
+mod x11;
 
 /// Name used for the log prefix, the libei client name and the state folder.
 pub const APP: &str = "floe";
@@ -70,7 +76,8 @@ pub enum ClientError {
     Proto(proto::ProtoError),
     /// The server sent something this client does not expect.
     Protocol(String),
-    /// The portal session or libei could not be opened, or stopped.
+    /// The injector (portal session and libei, or the X display) could not
+    /// be opened, or stopped.
     Injector(String),
 }
 
@@ -118,7 +125,11 @@ pub fn run_with(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientErro
         status.set_connecting(&cfg.server.to_string());
         let (events_tx, events) = std::sync::mpsc::channel();
         #[cfg(target_os = "linux")]
-        let (inj, injector) = ei::start(events_tx.clone(), status.clone())?;
+        let (inj, injector) = if x11::x11_session() {
+            x11::start(events_tx.clone(), status.clone())?
+        } else {
+            ei::start(events_tx.clone(), status.clone())?
+        };
         #[cfg(target_os = "macos")]
         let (inj, injector) = mac::start(events_tx.clone(), status.clone())?;
         #[cfg(target_os = "linux")]

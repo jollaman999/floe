@@ -21,9 +21,11 @@ the server's mouse makes is passed on as it happens, and nothing between the
 computers holds moves back to send them later in a batch.
 
 Status: work in progress. The server and the client each run on Windows or on
-Linux with GNOME on Wayland; a server takes several clients at once. A macOS
-server and client are written and built and unit tested on macOS in CI, but
-have not been tried on a real Mac yet. It is a new program with its own
+Linux with GNOME on Wayland; a server takes several clients at once. Linux X11
+sessions (Xfce and other X11 desktops) work too, so far without clipboard and
+file sharing, and have only been tried on virtual X displays. A macOS server
+and client are written and built and unit tested on macOS in CI, but have not
+been tried on a real Mac yet. It is a new program with its own
 protocol and does not work with Synergy, Deskflow or Input Leap.
 
 ## The name
@@ -95,8 +97,9 @@ There are no release builds yet; build Floe from source (see Building below).
 
 GNOME asks to allow input capture on a server and remote interaction on a
 client; allow it. From GNOME 51 it keeps the answer and shares the clipboard
-too. The tray menu's About Floe shows the version, the live state and rate,
-and offers updates.
+too. In an X11 session nothing asks: Floe uses the XInput 2 and XTEST
+extensions of the X server. The tray menu's About Floe shows the version, the
+live state and rate, and offers updates.
 
 ## Settings
 
@@ -111,10 +114,10 @@ on the port: allow incoming on the server, and outgoing on the client.
 ```mermaid
 flowchart LR
     subgraph server [Server: the computer with the mouse]
-        capture[["Catches the mouse and keyboard<br/>Windows: hooks<br/>Linux: input capture portal<br/>macOS: event tap"]]
+        capture[["Catches the mouse and keyboard<br/>Windows: hooks<br/>Linux: input capture portal, on X11 XInput 2<br/>macOS: event tap"]]
     end
     subgraph client [Client]
-        inject[["Moves the cursor, presses the keys<br/>Windows: SendInput<br/>Linux: remote desktop portal<br/>macOS: CGEvent"]]
+        inject[["Moves the cursor, presses the keys<br/>Windows: SendInput<br/>Linux: remote desktop portal, on X11 XTEST<br/>macOS: CGEvent"]]
     end
     capture == "UDP: cursor position, newest wins" ==> inject
     capture -- "TCP: keys, buttons, wheel, clipboard" --> inject

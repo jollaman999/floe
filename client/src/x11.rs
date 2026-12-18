@@ -1,0 +1,511 @@
+//! X11 injector (Xfce and other X11 sessions): XTEST on a thread
+//! of its own.
+//!
+//! X11 sessions have no RemoteDesktop portal, so input goes in through the
+//! XTEST extension instead. The screen regions are the RandR monitors (the
+//! whole root window when RandR lists none) in root window pixels, which is
+//! what an absolute XTEST move takes. X key codes are evdev codes plus 8;
+//! wheel notches are presses of buttons 4 to 7. The layout is read again
+//! every `SCREEN_POLL`, so a monitor change reaches the server.
+//!
+//! The clipboard is not shared in an X11 session yet.
+
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use proto::status::Status;
+use x11rb::connection::Connection;
+use x11rb::protocol::randr::{self, ConnectionExt as _};
+use x11rb::protocol::xproto::{self, ConnectionExt as _};
+use x11rb::protocol::xtest::ConnectionExt as _;
+use x11rb::rust_connection::RustConnection;
+
+use crate::ClientError;
+use crate::inject::{
+    BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE, Cmd, Ignored, Op, Rect, Screen, State,
+    coalesce,
+};
+use crate::session::{Event, InjectorHandle};
+
+const SCREEN_POLL: Duration = Duration::from_secs(1);
+const STATS_EVERY: Duration = Duration::from_secs(1);
+/// X key codes are evdev key codes plus this.
+const KEYCODE_OFFSET: u32 = 8;
+const NOTCH: i32 = proto::WHEEL_DELTA;
+/// How many X errors are logged before the rest are only counted.
+const ERRORS_LOGGED: u64 = 10;
+
+fn log(msg: impl AsRef<str>) {
+    eprintln!("{} client: {}", crate::APP, msg.as_ref());
+}
+
+/// Whether this process runs in an X11 session rather than a Wayland one:
+/// `XDG_SESSION_TYPE` says x11, or there is an X display and no Wayland one.
+pub(crate) fn x11_session() -> bool {
+    let var = |name| std::env::var(name).ok();
+    is_x11(
+        var("XDG_SESSION_TYPE").as_deref(),
+        var("WAYLAND_DISPLAY").as_deref(),
+        var("DISPLAY").as_deref(),
+    )
+}
+
+fn is_x11(session_type: Option<&str>, wayland: Option<&str>, display: Option<&str>) -> bool {
+    let set = |v: Option<&str>| v.is_some_and(|v| !v.is_empty());
+    session_type == Some("x11") || (!set(wayland) && set(display))
+}
+
+/// Connects to the X display and starts the injector thread. The first screen
+/// layout is sent as [`Event::Screen`] before this returns. The thread ends
+/// when every command sender is dropped, after applying what was queued.
+pub(crate) fn start(
+    events: Sender<Event>,
+    status: Arc<Status>,
+) -> Result<(InjectorHandle, JoinHandle<()>), ClientError> {
+    let (conn, screen_num) = RustConnection::connect(None)
+        .map_err(|e| ClientError::Injector(format!("cannot open the X display: {e}")))?;
+    let root = conn.setup().roots[screen_num].root;
+    match conn
+        .xtest_get_version(2, 2)
+        .map_err(|e| e.to_string())
+        .and_then(|c| c.reply().map_err(|e| e.to_string()))
+    {
+        Ok(v) => log(format!(
+            "X11 session: XTEST {}.{}",
+            v.major_version, v.minor_version
+        )),
+        Err(e) => {
+            return Err(ClientError::Injector(format!(
+                "the X server has no XTEST extension: {e}"
+            )));
+        }
+    }
+    let randr = conn
+        .randr_query_version(1, 5)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .is_some_and(|v| v.major_version > 1 || v.minor_version >= 5);
+    let screen = read_screen(&conn, root, randr)
+        .ok_or_else(|| ClientError::Injector("no monitor found".into()))?;
+    log("clipboard not shared: not implemented in X11 sessions yet");
+    let _ = events.send(Event::Screen(screen.clone()));
+    let (tx, rx) = mpsc::channel();
+    let thread = thread::Builder::new()
+        .name("inject".into())
+        .spawn(move || {
+            let mut inj = Injector {
+                conn,
+                root,
+                randr,
+                state: State::new(screen),
+                wheel: Wheel::default(),
+                events,
+                status,
+                moves: 0,
+                coalesced: 0,
+                stats_at: Instant::now(),
+                ignored_logged: Ignored::default(),
+                unmapped: Vec::new(),
+                errors: 0,
+            };
+            let why = inj.run(&rx);
+            let _ = inj.events.send(Event::InjectorFailed(why));
+        })?;
+    Ok((
+        InjectorHandle {
+            cmds: tx,
+            clip: None,
+        },
+        thread,
+    ))
+}
+
+/// The RandR monitors, or the root window when there are none.
+fn read_screen(conn: &RustConnection, root: xproto::Window, randr: bool) -> Option<Screen> {
+    let mut regions = Vec::new();
+    if randr && let Ok(reply) = randr::get_monitors(conn, root, true).map(|c| c.reply()) {
+        match reply {
+            Ok(m) => regions.extend(m.monitors.iter().map(|m| Rect {
+                x: i32::from(m.x),
+                y: i32::from(m.y),
+                w: u32::from(m.width),
+                h: u32::from(m.height),
+            })),
+            Err(e) => log(format!("RandR monitors: {e}")),
+        }
+    }
+    if regions.is_empty() {
+        let g = conn.get_geometry(root).ok()?.reply().ok()?;
+        regions.push(Rect {
+            x: 0,
+            y: 0,
+            w: u32::from(g.width),
+            h: u32::from(g.height),
+        });
+    }
+    Screen::new(regions)
+}
+
+/// One XTEST `FakeInput` request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Fake {
+    kind: u8,
+    detail: u8,
+    x: i16,
+    y: i16,
+}
+
+impl Fake {
+    fn new(kind: u8, detail: u8) -> Fake {
+        Fake {
+            kind,
+            detail,
+            x: 0,
+            y: 0,
+        }
+    }
+}
+
+/// The X pointer button for an evdev button code.
+fn x_button(code: u32) -> Option<u8> {
+    Some(match code {
+        BTN_LEFT => 1,
+        BTN_MIDDLE => 2,
+        BTN_RIGHT => 3,
+        BTN_SIDE => 8,
+        BTN_EXTRA => 9,
+        _ => return None,
+    })
+}
+
+/// Wheel amounts not yet a whole notch, per axis.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Wheel {
+    x: i32,
+    y: i32,
+}
+
+impl Wheel {
+    /// Adds a scroll (120 per notch, positive = down / right, as [`Op::Scroll`])
+    /// and returns the X buttons to click, one per whole notch: 4 up, 5 down,
+    /// 6 left, 7 right. What is left over waits for the next scroll.
+    fn clicks(&mut self, dx: i32, dy: i32) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (rest, d, less, more) in [(&mut self.y, dy, 4u8, 5u8), (&mut self.x, dx, 6, 7)] {
+            *rest = rest.saturating_add(d);
+            while *rest >= NOTCH {
+                *rest -= NOTCH;
+                out.push(more);
+            }
+            while *rest <= -NOTCH {
+                *rest += NOTCH;
+                out.push(less);
+            }
+        }
+        out
+    }
+}
+
+/// The XTEST requests for `op`; empty when X has no way to inject it.
+fn fakes_of(op: &Op, wheel: &mut Wheel) -> Vec<Fake> {
+    match *op {
+        Op::MoveTo { x, y } => vec![Fake {
+            kind: xproto::MOTION_NOTIFY_EVENT,
+            // Absolute (a relative move has detail 1).
+            detail: 0,
+            x: x.round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16,
+            y: y.round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16,
+        }],
+        Op::Button { code, down } => x_button(code)
+            .map(|b| {
+                let kind = if down {
+                    xproto::BUTTON_PRESS_EVENT
+                } else {
+                    xproto::BUTTON_RELEASE_EVENT
+                };
+                vec![Fake::new(kind, b)]
+            })
+            .unwrap_or_default(),
+        Op::Scroll { dx, dy } => wheel
+            .clicks(dx, dy)
+            .into_iter()
+            .flat_map(|b| {
+                [
+                    Fake::new(xproto::BUTTON_PRESS_EVENT, b),
+                    Fake::new(xproto::BUTTON_RELEASE_EVENT, b),
+                ]
+            })
+            .collect(),
+        Op::Key { code, down } => u8::try_from(code + KEYCODE_OFFSET)
+            .map(|k| {
+                let kind = if down {
+                    xproto::KEY_PRESS_EVENT
+                } else {
+                    xproto::KEY_RELEASE_EVENT
+                };
+                vec![Fake::new(kind, k)]
+            })
+            .unwrap_or_default(),
+    }
+}
+
+struct Injector {
+    conn: RustConnection,
+    root: xproto::Window,
+    randr: bool,
+    state: State,
+    wheel: Wheel,
+    events: Sender<Event>,
+    status: Arc<Status>,
+    moves: u64,
+    coalesced: u64,
+    stats_at: Instant,
+    ignored_logged: Ignored,
+    /// Key codes and buttons already logged as having no X mapping.
+    unmapped: Vec<String>,
+    /// X errors seen so far.
+    errors: u64,
+}
+
+impl Injector {
+    /// Runs until the connection side goes away or the X connection breaks;
+    /// returns why.
+    fn run(&mut self, rx: &Receiver<Cmd>) -> String {
+        let mut batch = Vec::new();
+        let mut screen_at = Instant::now();
+        loop {
+            match rx.recv_timeout(SCREEN_POLL) {
+                Ok(c) => {
+                    batch.push(c);
+                    batch.extend(rx.try_iter());
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    let _ = self.conn.flush();
+                    return "stopped".into();
+                }
+            }
+            if !batch.is_empty() {
+                let r = self.apply(&mut batch);
+                batch.clear();
+                if let Err(why) = r {
+                    return why;
+                }
+            }
+            if screen_at.elapsed() >= SCREEN_POLL {
+                if let Err(why) = self.check_screen() {
+                    return why;
+                }
+                screen_at = Instant::now();
+            }
+            if let Err(why) = self.read_errors() {
+                return why;
+            }
+            self.log_stats();
+        }
+    }
+
+    fn check_screen(&mut self) -> Result<(), String> {
+        // A broken connection shows up here even while nothing is injected.
+        self.conn
+            .get_input_focus()
+            .map_err(|e| format!("X connection: {e}"))?
+            .reply()
+            .map_err(|e| format!("X connection: {e}"))?;
+        let Some(screen) = read_screen(&self.conn, self.root, self.randr) else {
+            return Ok(());
+        };
+        if *self.state.screen() != screen {
+            log(format!("monitors changed: {screen}"));
+            self.state.set_screen(screen.clone());
+            let _ = self.events.send(Event::Screen(screen));
+        }
+        Ok(())
+    }
+
+    /// Logs the errors the X server sent back for earlier requests.
+    fn read_errors(&mut self) -> Result<(), String> {
+        loop {
+            match self.conn.poll_for_event() {
+                Ok(Some(x11rb::protocol::Event::Error(e))) => {
+                    self.errors += 1;
+                    if self.errors <= ERRORS_LOGGED {
+                        log(format!("X error: {e:?}"));
+                    }
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => return Ok(()),
+                Err(e) => return Err(format!("X connection: {e}")),
+            }
+        }
+    }
+
+    fn apply(&mut self, batch: &mut Vec<Cmd>) -> Result<(), String> {
+        self.coalesced += coalesce(batch) as u64;
+        let mut ops = Vec::new();
+        let was = self.state.entered();
+        for c in batch.iter() {
+            self.state.handle(*c, &mut ops);
+        }
+        if was && !self.state.entered() {
+            self.wheel = Wheel::default();
+            if self.state.ignored != self.ignored_logged {
+                log(format!("ignored so far: {:?}", self.state.ignored));
+                self.ignored_logged = self.state.ignored;
+            }
+        }
+        let mut sent = false;
+        for op in &ops {
+            if matches!(op, Op::MoveTo { .. }) {
+                self.moves += 1;
+                self.status.count_motion();
+            }
+            let fakes = fakes_of(op, &mut self.wheel);
+            if fakes.is_empty() && !matches!(op, Op::Scroll { .. }) {
+                let what = match *op {
+                    Op::Key { code, .. } => format!("key {code}"),
+                    Op::Button { code, .. } => format!("button {code:#x}"),
+                    _ => format!("{op:?}"),
+                };
+                if !self.unmapped.contains(&what) {
+                    log(format!("no X11 mapping for {what}, dropping it"));
+                    self.unmapped.push(what);
+                }
+            }
+            for f in fakes {
+                self.conn
+                    .xtest_fake_input(
+                        f.kind,
+                        f.detail,
+                        x11rb::CURRENT_TIME,
+                        self.root,
+                        f.x,
+                        f.y,
+                        0,
+                    )
+                    .map_err(|e| format!("X connection: {e}"))?;
+                sent = true;
+            }
+        }
+        if sent {
+            self.conn
+                .flush()
+                .map_err(|e| format!("X connection: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn log_stats(&mut self) {
+        let elapsed = self.stats_at.elapsed();
+        if elapsed < STATS_EVERY {
+            return;
+        }
+        if self.moves > 0 && proto::status::verbose() {
+            log(format!(
+                "current rate {} Hz (coalesced {})",
+                (self.moves as f64 / elapsed.as_secs_f64()).round(),
+                self.coalesced
+            ));
+        }
+        self.moves = 0;
+        self.coalesced = 0;
+        self.stats_at = Instant::now();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picks_x11_from_the_session_type_or_the_displays() {
+        assert!(is_x11(Some("x11"), None, Some(":0")));
+        assert!(is_x11(Some("x11"), Some("wayland-0"), Some(":0")));
+        assert!(is_x11(None, None, Some(":0")));
+        assert!(is_x11(Some("tty"), Some(""), Some(":1")));
+        assert!(!is_x11(Some("wayland"), Some("wayland-0"), Some(":0")));
+        assert!(!is_x11(None, Some("wayland-0"), Some(":0")));
+        assert!(!is_x11(None, None, None));
+        assert!(!is_x11(None, None, Some("")));
+    }
+
+    #[test]
+    fn wheel_notches_click_buttons_4_to_7_and_keep_the_rest() {
+        let mut w = Wheel::default();
+        // Positive dy is down (button 5), positive dx is right (button 7).
+        assert_eq!(w.clicks(0, 120), vec![5]);
+        assert_eq!(w.clicks(0, -240), vec![4, 4]);
+        assert_eq!(w.clicks(120, 0), vec![7]);
+        assert_eq!(w.clicks(-120, 0), vec![6]);
+        assert_eq!(w.clicks(0, 60), Vec::<u8>::new());
+        assert_eq!(w.clicks(0, 60), vec![5]);
+        assert_eq!(w.clicks(0, -50), Vec::<u8>::new());
+        assert_eq!(w, Wheel { x: 0, y: -50 });
+    }
+
+    #[test]
+    fn ops_become_xtest_requests() {
+        let mut w = Wheel::default();
+        assert_eq!(
+            fakes_of(&Op::MoveTo { x: 10.4, y: 20.6 }, &mut w),
+            vec![Fake {
+                kind: xproto::MOTION_NOTIFY_EVENT,
+                detail: 0,
+                x: 10,
+                y: 21
+            }]
+        );
+        for (code, b) in [
+            (BTN_LEFT, 1),
+            (BTN_MIDDLE, 2),
+            (BTN_RIGHT, 3),
+            (BTN_SIDE, 8),
+            (BTN_EXTRA, 9),
+        ] {
+            assert_eq!(
+                fakes_of(&Op::Button { code, down: true }, &mut w),
+                vec![Fake::new(xproto::BUTTON_PRESS_EVENT, b)]
+            );
+        }
+        assert!(
+            fakes_of(
+                &Op::Button {
+                    code: 0x115,
+                    down: true
+                },
+                &mut w
+            )
+            .is_empty()
+        );
+        // KEY_A (30) is X key code 38.
+        assert_eq!(
+            fakes_of(
+                &Op::Key {
+                    code: 30,
+                    down: false
+                },
+                &mut w
+            ),
+            vec![Fake::new(xproto::KEY_RELEASE_EVENT, 38)]
+        );
+        assert!(
+            fakes_of(
+                &Op::Key {
+                    code: 248,
+                    down: true
+                },
+                &mut w
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            fakes_of(&Op::Scroll { dx: 0, dy: -120 }, &mut w),
+            vec![
+                Fake::new(xproto::BUTTON_PRESS_EVENT, 4),
+                Fake::new(xproto::BUTTON_RELEASE_EVENT, 4)
+            ]
+        );
+    }
+}

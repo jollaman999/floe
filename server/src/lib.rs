@@ -4,7 +4,8 @@
 //! control connection, motion address and pings. Each client screen sits next
 //! to the server screen or next to another client screen ([`layout`]). While a
 //! placed client is connected, low-level hooks and Raw Input (Windows), the
-//! InputCapture portal (Linux, see `linux.rs`) or an event tap (macOS) watch
+//! InputCapture portal (Linux on Wayland, see `linux.rs`), XInput 2 and grabs
+//! (Linux on X11, see `x11.rs`) or an event tap (macOS) watch
 //! the local mouse and keyboard; when the cursor hits a border with a client next to it,
 //! input is swallowed locally and sent to that client only, moving on to the
 //! screen beyond each border the virtual cursor crosses, until it crosses back
@@ -57,6 +58,8 @@ mod pointer;
 mod portal;
 #[cfg(windows)]
 mod win;
+#[cfg(target_os = "linux")]
+mod x11;
 
 pub use edge::Align;
 pub use layout::Placement;
@@ -230,7 +233,11 @@ pub fn run_watched(
     }
     #[cfg(target_os = "linux")]
     {
-        linux::run(cfg, watch, status)
+        if x11::x11_session() {
+            x11::run(cfg, watch, status)
+        } else {
+            linux::run(cfg, watch, status)
+        }
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
