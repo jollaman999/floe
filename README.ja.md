@@ -154,10 +154,6 @@ rustup target add x86_64-pc-windows-gnu    # and mingw-w64 for the linker
 cargo build --release --target x86_64-pc-windows-gnu -p floe
 ```
 
-## 予定
-
-- 実機の Mac での macOS サーバーとクライアントの動作確認、macOS でのコピーしたファイルの対応。
-
 ## ライセンス
 
 Apache License 2.0。[LICENSE](LICENSE) を参照してください。

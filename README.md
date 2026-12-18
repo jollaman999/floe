@@ -154,10 +154,6 @@ rustup target add x86_64-pc-windows-gnu    # and mingw-w64 for the linker
 cargo build --release --target x86_64-pc-windows-gnu -p floe
 ```
 
-## Planned
-
-- Trying the macOS server and client on a real Mac; copied files on macOS.
-
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
