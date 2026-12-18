@@ -19,7 +19,8 @@
 //!
 //! Backends: [`portal::PortalClipboard`] on Linux (the Clipboard portal on a
 //! RemoteDesktop or InputCapture session), [`x11::X11Clipboard`] in an X11
-//! session (text, HTML and PNG only), [`windows::WinClipboard`] on Windows,
+//! session (text, HTML and PNG only), [`wlr::WlrClipboard`] on wlroots desktops
+//! (Sway, Hyprland: the data-control protocol), [`windows::WinClipboard`] on Windows,
 //! [`mac::MacClipboard`] on macOS (text, HTML and PNG only).
 
 use std::fmt;
@@ -35,6 +36,8 @@ pub mod mac;
 pub mod portal;
 #[cfg(windows)]
 pub mod windows;
+#[cfg(target_os = "linux")]
+pub mod wlr;
 #[cfg(target_os = "linux")]
 pub mod x11;
 

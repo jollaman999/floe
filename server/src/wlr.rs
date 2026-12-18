@@ -208,9 +208,7 @@ pub(crate) fn run(
 }
 
 fn open_clipboard() -> Result<Box<dyn Clipboard + Send>, ClipError> {
-    Err(ClipError::Os(
-        "the clipboard is not shared on wlroots desktops yet".into(),
-    ))
+    Ok(Box::new(clip::wlr::WlrClipboard::new()?))
 }
 
 /// Connects to the compositor and checks for the [`REQUIRED`] globals.

@@ -21,6 +21,11 @@
 //! `DISPLAY` set without `WAYLAND_DISPLAY`) the injector uses XTEST instead,
 //! the screen is the RandR monitors, and the clipboard is not shared.
 //!
+//! On wlroots desktops (Sway, Hyprland), whose portal cannot hand out a libei
+//! socket, the injector uses the compositor's virtual pointer and virtual
+//! keyboard protocols instead, the screen is the outputs, and the clipboard
+//! is shared through data-control (text, HTML, PNG and files).
+//!
 //! On macOS the injector posts Quartz events instead, the screen is every
 //! active display together, and the pasteboard is shared (text, HTML and
 //! PNG; not files).
@@ -56,6 +61,8 @@ mod session;
 mod win;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod winmap;
+#[cfg(target_os = "linux")]
+mod wlr;
 #[cfg(target_os = "linux")]
 mod x11;
 
@@ -131,6 +138,8 @@ pub fn run_with(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientErro
         #[cfg(target_os = "linux")]
         let (inj, injector) = if x11::x11_session() {
             x11::start(events_tx.clone(), status.clone())?
+        } else if wlr::chosen() {
+            wlr::start(events_tx.clone(), status.clone())?
         } else {
             ei::start(events_tx.clone(), status.clone())?
         };

@@ -47,7 +47,7 @@ const SESSION: &str = "org.freedesktop.portal.Session";
 const DBUS: &str = "org.freedesktop.DBus";
 
 /// Longest wait for the other end of a clipboard pipe to take or give more.
-const PIPE_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const PIPE_WAIT: Duration = Duration::from_secs(5);
 
 /// Types offered for each canonical type, preferred first. The first is also
 /// the one asked for when reading, if offered.
@@ -55,9 +55,9 @@ const TEXT_TYPES: &[&str] = &[MIME_TEXT, "text/plain", "UTF8_STRING"];
 const HTML_TYPES: &[&str] = &[MIME_HTML];
 const PNG_TYPES: &[&str] = &[MIME_PNG];
 /// GNOME Files' own type for copied files: `copy` or `cut`, then URIs.
-const GNOME_FILES: &str = "x-special/gnome-copied-files";
+pub(crate) const GNOME_FILES: &str = "x-special/gnome-copied-files";
 /// Largest file list read.
-const FILES_MAX: usize = 4 << 20;
+pub(crate) const FILES_MAX: usize = 4 << 20;
 
 fn types_of(canonical: &str) -> &'static [&'static str] {
     match canonical {
@@ -252,7 +252,7 @@ impl Clipboard for PortalClipboard {
 }
 
 /// Every type to offer for canonical `items`, in order, and the data of each.
-fn offer(items: Formats) -> (HashMap<String, Arc<[u8]>>, Vec<&'static str>) {
+pub(crate) fn offer(items: Formats) -> (HashMap<String, Arc<[u8]>>, Vec<&'static str>) {
     let mut map = HashMap::new();
     let mut types = Vec::new();
     for (mime, data) in items {
@@ -267,7 +267,9 @@ fn offer(items: Formats) -> (HashMap<String, Arc<[u8]>>, Vec<&'static str>) {
 
 /// What to offer for copied files: GNOME's own type, which GNOME Files
 /// pastes, and `text/uri-list` for everything else.
-fn offer_files(paths: &[std::path::PathBuf]) -> (HashMap<String, Arc<[u8]>>, Vec<&'static str>) {
+pub(crate) fn offer_files(
+    paths: &[std::path::PathBuf],
+) -> (HashMap<String, Arc<[u8]>>, Vec<&'static str>) {
     let map = HashMap::from([
         (
             GNOME_FILES.to_owned(),
@@ -279,14 +281,14 @@ fn offer_files(paths: &[std::path::PathBuf]) -> (HashMap<String, Arc<[u8]>>, Vec
 }
 
 /// The offered type to read a file list from, if any.
-fn pick_files(offered: &[String]) -> Option<&String> {
+pub(crate) fn pick_files(offered: &[String]) -> Option<&String> {
     [GNOME_FILES, MIME_FILES]
         .into_iter()
         .find_map(|want| offered.iter().find(|have| have.eq_ignore_ascii_case(want)))
 }
 
 /// For each canonical type, the offered type to read it as.
-fn pick(offered: &[String]) -> Vec<(&'static str, String)> {
+pub(crate) fn pick(offered: &[String]) -> Vec<(&'static str, String)> {
     [MIME_TEXT, MIME_HTML, MIME_PNG]
         .into_iter()
         .filter_map(|c| {
@@ -577,7 +579,7 @@ fn timed_out() -> io::Error {
 
 /// Writes all of `data` to `fd`, giving up when no progress is possible
 /// for `wait`.
-fn write_all(fd: OwnedFd, data: &[u8], wait: Duration) -> io::Result<usize> {
+pub(crate) fn write_all(fd: OwnedFd, data: &[u8], wait: Duration) -> io::Result<usize> {
     let mut file = File::from(fd);
     let mut done = 0;
     while done < data.len() {
@@ -601,7 +603,7 @@ fn write_all(fd: OwnedFd, data: &[u8], wait: Duration) -> io::Result<usize> {
 
 /// Reads `fd` to its end, failing with `InvalidData` past `limit` bytes or
 /// `TimedOut` when nothing comes for `wait`.
-fn read_all(fd: OwnedFd, limit: usize, wait: Duration) -> io::Result<Vec<u8>> {
+pub(crate) fn read_all(fd: OwnedFd, limit: usize, wait: Duration) -> io::Result<Vec<u8>> {
     let mut file = File::from(fd);
     let mut out = Vec::new();
     let mut buf = vec![0u8; 64 << 10];

@@ -358,7 +358,7 @@ fn lists_method(xml: &str, iface: &str, method: &str) -> bool {
 }
 
 /// Looks at the portal before anything shows a dialog (see [`check_portal`]).
-fn check_remote_desktop(conn: &Connection) -> Result<(), String> {
+pub(crate) fn check_remote_desktop(conn: &Connection) -> Result<(), String> {
     let version = conn
         .call_method(
             Some(PORTAL),
