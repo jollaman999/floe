@@ -933,7 +933,15 @@ pub fn save(path: &Path, form: &Form) -> Result<(), String> {
         old
     };
     let new = apply(&base, &changes);
-    config::parse(&new).map_err(|e| format!("{}: {e}", path.display()))?;
+    let parsed = config::parse(&new).map_err(|e| format!("{}: {e}", path.display()))?;
+    // The server's own check of the layout: a layout it refuses would stop
+    // the running server as it starts again.
+    if form.role == Role::Server
+        && let Err(e) = config::server_settings(Config::default(), parsed, None)
+        && !e.contains("secret")
+    {
+        return Err(format!("layout: {e}"));
+    }
     let at = |e: std::io::Error| format!("{}: {e}", path.display());
     // Makes the file, readable by its owner only, and its folder when missing.
     if let Some((key, Some(v))) = changes.iter().find(|(_, v)| v.is_some()) {
