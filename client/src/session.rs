@@ -19,6 +19,7 @@ use proto::{
 };
 
 use crate::cliplink::ClipLink;
+use crate::drag::{self, Drag, DragCtl, SharedSink};
 use crate::inject::{Cmd, Screen};
 use crate::{ClientConfig, ClientError};
 
@@ -91,6 +92,7 @@ pub(crate) fn serve(
 ) -> Result<(), ClientError> {
     log(format!("screen {screen}"));
     let server = cfg.server.to_string();
+    let sink: SharedSink = Arc::new(Mutex::new(drag::open_sink()));
     let mut id = 0;
     loop {
         if status.quit_requested() {
@@ -98,7 +100,7 @@ pub(crate) fn serve(
             return Ok(());
         }
         id += 1;
-        match Connection::open(cfg, &screen, inj, events_tx, id) {
+        match Connection::open(cfg, &screen, inj, &sink, events_tx, id) {
             Ok(conn) => {
                 status.set_connected(&server);
                 let r = wait_conn(&conn, id, &mut screen, status, events);
@@ -194,6 +196,8 @@ struct Connection {
     /// The control socket, to shut down without waiting for the writer.
     stream: TcpStream,
     clip: Option<Arc<ClipLink>>,
+    /// The drag of files from the server; ends with the connection.
+    drag: Option<Arc<DragCtl>>,
     stop: Arc<AtomicBool>,
     control: Option<JoinHandle<String>>,
     writer: Option<JoinHandle<()>>,
@@ -205,6 +209,7 @@ impl Connection {
         cfg: &ClientConfig,
         screen: &Screen,
         inj: &InjectorHandle,
+        sink: &SharedSink,
         events_tx: &Sender<Event>,
         id: u64,
     ) -> Result<Connection, ClientError> {
@@ -263,6 +268,19 @@ impl Connection {
         let stop = Arc::new(AtomicBool::new(false));
         let (out_tx, out_rx) = mpsc::channel();
         let clip_slot: Arc<ClipSlot> = Arc::default();
+        let drag = {
+            let out = out_tx.clone();
+            Arc::new(DragCtl::start(Drag::new(
+                sink.clone(),
+                inj.cmds.clone(),
+                Box::new(move |m| {
+                    let _ = out.send(Out::Send(m));
+                }),
+            ))?)
+        };
+        if let Some(files) = inj.clip.as_ref().and_then(|l| l.files()) {
+            files.watch(drag.watcher());
+        }
 
         let motion = {
             let (stop, cmds) = (stop.clone(), inj.cmds.clone());
@@ -293,11 +311,11 @@ impl Connection {
         }
         let control = {
             let (cmds, events) = (inj.cmds.clone(), events_tx.clone());
-            let (stop, clip) = (stop.clone(), inj.clip.clone());
+            let (stop, clip, drag) = (stop.clone(), inj.clip.clone(), drag.clone());
             thread::Builder::new()
                 .name("control".into())
                 .spawn(move || {
-                    let reason = control_loop(reader, &out_tx, &cmds, clip.as_deref());
+                    let reason = control_loop(reader, &out_tx, &cmds, clip.as_deref(), &drag);
                     stop.store(true, Ordering::Relaxed);
                     let _ = events.send(Event::ConnEnded {
                         id,
@@ -309,6 +327,7 @@ impl Connection {
         Ok(Connection {
             stream: control_stream,
             clip: inj.clip.clone(),
+            drag: Some(drag),
             stop,
             control: Some(control),
             writer: Some(writer),
@@ -327,6 +346,9 @@ impl Connection {
         self.shutdown();
         if let Some(link) = self.clip.take() {
             link.disconnect();
+            if let Some(files) = link.files() {
+                files.unwatch();
+            }
             link.detach_files();
         }
         let reason = self
@@ -343,6 +365,8 @@ impl Connection {
         if let Some(h) = self.motion.take() {
             let _ = h.join();
         }
+        // Calls a drag still going on off, letting its button go.
+        drop(self.drag.take());
         reason
     }
 }
@@ -366,6 +390,8 @@ fn kind(m: &Msg) -> &'static str {
         Msg::ClipAck { .. } => "ClipAck",
         Msg::Pong { .. } => "Pong",
         Msg::Bye => "Bye",
+        Msg::DragFiles { .. } => "DragFiles",
+        Msg::DragCancel { .. } => "DragCancel",
     }
 }
 
@@ -387,6 +413,7 @@ fn control_loop(
     out: &Sender<Out>,
     cmds: &Sender<Cmd>,
     clip: Option<&ClipLink>,
+    drag: &DragCtl,
 ) -> String {
     let mut ignored_kinds: Vec<&'static str> = Vec::new();
     let mut joiner = ClipJoiner::new();
@@ -442,6 +469,20 @@ fn control_loop(
             (m, _) => m,
         };
         match &msg {
+            Msg::DragFiles { transfer_id, names } => {
+                let dir = clip
+                    .and_then(ClipLink::files)
+                    .map(|f| f.dir_of(*transfer_id));
+                drag.files(*transfer_id, names, dir.as_deref());
+                continue;
+            }
+            Msg::DragCancel { transfer_id } => {
+                drag.server_cancel(*transfer_id);
+                continue;
+            }
+            _ => {}
+        }
+        match &msg {
             Msg::Enter { x, y } => log(format!("enter at ({x}, {y})")),
             Msg::Leave => log("leave"),
             Msg::Ping { t_us } => {
@@ -454,7 +495,9 @@ fn control_loop(
         }
         match command_of(&msg) {
             Some(c) => {
-                if cmds.send(c).is_err() {
+                if let Some(c) = drag.cmd(c)
+                    && cmds.send(c).is_err()
+                {
                     return "injector stopped".into();
                 }
             }
@@ -662,6 +705,10 @@ mod tests {
         );
         assert_eq!(command_of(&Msg::Ping { t_us: 1 }), None);
         assert_eq!(command_of(&Msg::Bye), None);
+    }
+
+    fn no_sink() -> SharedSink {
+        Arc::new(Mutex::new(Box::new(drag::NoSink)))
     }
 
     fn screen() -> Screen {
@@ -1152,7 +1199,7 @@ mod tests {
         let (done_tx, done) = mpsc::channel();
         thread::spawn(move || {
             let started = Instant::now();
-            let failed = Connection::open(&cfg, &screen(), &inj, &ev_tx, 1).is_err();
+            let failed = Connection::open(&cfg, &screen(), &inj, &no_sink(), &ev_tx, 1).is_err();
             let _ = done_tx.send((failed, started.elapsed()));
         });
         let r = done.recv_timeout(HANDSHAKE_TIMEOUT * 2);

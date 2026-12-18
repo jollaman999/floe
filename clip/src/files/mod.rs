@@ -131,6 +131,28 @@ fn mib(n: u64) -> String {
 /// Called with what to put on the clipboard when a copy has come in.
 pub type Deliver = Box<dyn Fn(Formats) + Send + Sync>;
 
+/// How a copy ended, for [`Files::watch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Finished {
+    /// Every byte of copy `id` went out.
+    Sent { id: u64 },
+    /// Copy `id` was not sent, or not all of it: called off, nothing to send
+    /// in it, or the channel failed.
+    SendFailed { id: u64, why: String },
+    /// Copy `id` came in whole and its SHA-256 matches; `paths` are its
+    /// top-level items.
+    Received { id: u64, paths: Vec<PathBuf> },
+    /// Copy `id` was not received: refused, called off on either side,
+    /// replaced by a newer one, or broken.
+    ReceiveFailed { id: u64, why: String },
+}
+
+/// Called with every copy that ends. For [`Finished::Received`] it returns
+/// true to take the copy, which then does not go on the clipboard; what it
+/// returns for the others does not matter. Runs on the channel's threads, so
+/// it must not wait for long.
+pub type Watcher = Box<dyn Fn(&Finished) -> bool + Send + Sync>;
+
 enum Job {
     Send { id: u64, paths: Vec<PathBuf> },
     Cancel { id: u64 },
@@ -186,6 +208,7 @@ struct Shared {
     wake: Condvar,
     incoming: Mutex<In>,
     chan: Mutex<Option<Chan>>,
+    watcher: Mutex<Option<Arc<Watcher>>>,
     /// Held through a whole attach or detach, so that two at once cannot
     /// each close the channel before and then both put theirs in place,
     /// leaving one running that nothing stops.
@@ -194,6 +217,14 @@ struct Shared {
     /// back: lets a test call the copy off right then.
     #[cfg(test)]
     after_write: Mutex<Option<Box<dyn FnMut() + Send>>>,
+}
+
+impl Shared {
+    /// Tells the watcher, if any, that a copy ended; true when it took it.
+    fn finished(&self, f: &Finished) -> bool {
+        let w = lock(&self.watcher).clone();
+        w.is_some_and(|w| w(f))
+    }
 }
 
 /// File copy for one side. Copies go over the file channel last given to
@@ -214,6 +245,7 @@ impl Files {
                 wake: Condvar::new(),
                 incoming: Mutex::new(In::default()),
                 chan: Mutex::new(None),
+                watcher: Mutex::new(None),
                 swap: Mutex::new(()),
                 #[cfg(test)]
                 after_write: Mutex::new(None),
@@ -276,33 +308,80 @@ impl Files {
     }
 
     /// Sends the files and folders at `paths` to the peer, calling off a copy
-    /// still being sent. Returns at once; listing and reading happen on the
-    /// channel's thread.
-    pub fn send(&self, paths: Vec<PathBuf>) {
+    /// still being sent. Returns at once with the id of the copy, `None` when
+    /// there is no file channel; listing and reading happen on the channel's
+    /// thread.
+    pub fn send(&self, paths: Vec<PathBuf>) -> Option<u64> {
         if !self.attached() {
             note("files copied, but there is no file channel to the peer; not sent");
-            return;
+            return None;
         }
+        let id = new_id();
         let mut out = lock(&self.shared.out);
         out.generation += 1;
-        out.job = Some(Job::Send {
-            id: new_id(),
-            paths,
-        });
+        if let Some(Job::Send { id: old, .. }) = out.job.replace(Job::Send { id, paths }) {
+            drop(out);
+            self.shared.finished(&Finished::SendFailed {
+                id: old,
+                why: "replaced by a newer copy".into(),
+            });
+        } else {
+            drop(out);
+        }
         self.shared.wake.notify_all();
+        Some(id)
+    }
+
+    /// Calls `watcher` with every copy that ends from now on, in place of the
+    /// one before.
+    pub fn watch(&self, watcher: Watcher) {
+        *lock(&self.shared.watcher) = Some(Arc::new(watcher));
+    }
+
+    /// Stops calling the watcher.
+    pub fn unwatch(&self) {
+        *lock(&self.shared.watcher) = None;
+    }
+
+    /// The folder copy `id` is received into.
+    pub fn dir_of(&self, id: u64) -> PathBuf {
+        self.shared.root.join(dir_name(id))
     }
 
     /// Calls off the copy being sent, if any.
     pub fn cancel_outgoing(&self) {
         let mut out = lock(&self.shared.out);
-        let id = match (&out.job, out.active) {
-            (Some(Job::Send { id, .. }), _) => *id,
-            (_, Some(id)) => id,
+        let (id, pending) = match (&out.job, out.active) {
+            (Some(Job::Send { id, .. }), _) => (*id, true),
+            (_, Some(id)) => (id, false),
             _ => return,
         };
         out.generation += 1;
         out.job = Some(Job::Cancel { id });
+        drop(out);
         self.shared.wake.notify_all();
+        // A copy being sent says so itself when it stops.
+        if pending {
+            self.shared.finished(&Finished::SendFailed {
+                id,
+                why: "called off".into(),
+            });
+        }
+    }
+
+    /// Calls off copy `id` if it is the one being sent or about to be.
+    pub fn cancel_sending(&self, id: u64) {
+        let current = {
+            let out = lock(&self.shared.out);
+            match (&out.job, out.active) {
+                (Some(Job::Send { id, .. }), _) => Some(*id),
+                (_, Some(id)) => Some(id),
+                _ => None,
+            }
+        };
+        if current == Some(id) {
+            self.cancel_outgoing();
+        }
     }
 
     /// Drops the copy being received, if any, with its folder. Returns at
@@ -315,6 +394,10 @@ impl Files {
         };
         if let Some(id) = id {
             note(&format!("copy {id:016x} called off"));
+            self.shared.finished(&Finished::ReceiveFailed {
+                id,
+                why: "called off".into(),
+            });
         }
         // When the read thread has the copy out, it removes the folder itself
         // once it sees `cancels` moved on.
@@ -390,11 +473,22 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
                     (st.current.take(), prev, st.cancels)
                 };
                 if let Some(inc) = old {
-                    note(&format!("copy {:016x} replaced", inc.id()));
+                    let id = inc.id();
+                    note(&format!("copy {id:016x} replaced"));
                     inc.abort();
+                    if id != transfer_id {
+                        s.finished(&Finished::ReceiveFailed {
+                            id,
+                            why: "replaced by a newer copy".into(),
+                        });
+                    }
                 }
                 if files.is_empty() {
                     note(&format!("copy {transfer_id:016x} called off by the peer"));
+                    s.finished(&Finished::ReceiveFailed {
+                        id: transfer_id,
+                        why: "called off by the peer".into(),
+                    });
                     continue;
                 }
                 if let Some(prev) = prev {
@@ -407,6 +501,10 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
                             drop(st);
                             note(&format!("copy {transfer_id:016x} called off"));
                             inc.abort();
+                            s.finished(&Finished::ReceiveFailed {
+                                id: transfer_id,
+                                why: "called off".into(),
+                            });
                             continue;
                         }
                         let (_, total) = inc.progress();
@@ -419,7 +517,13 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
                         st.current = Some(inc);
                         last_note = Instant::now();
                     }
-                    Err(e) => note(&format!("copy {transfer_id:016x} refused: {e}")),
+                    Err(e) => {
+                        note(&format!("copy {transfer_id:016x} refused: {e}"));
+                        s.finished(&Finished::ReceiveFailed {
+                            id: transfer_id,
+                            why: e,
+                        });
+                    }
                 }
             }
             Msg::FileChunk {
@@ -454,6 +558,10 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
                         drop(st);
                         note(&format!("copy {transfer_id:016x} dropped: {e}"));
                         inc.abort();
+                        s.finished(&Finished::ReceiveFailed {
+                            id: transfer_id,
+                            why: e,
+                        });
                     }
                     Ok(()) => {
                         if last_note.elapsed() >= PROGRESS_EVERY {
@@ -494,15 +602,30 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
                     Ok(paths) => {
                         st.last = Some(transfer_id);
                         drop(st);
-                        note(&format!(
-                            "copy {transfer_id:016x} received, SHA-256 matches: {} item(s) on the clipboard",
-                            paths.len()
-                        ));
-                        (s.deliver)(vec![(MIME_FILES.to_owned(), uri_list(&paths))]);
+                        let taken = s.finished(&Finished::Received {
+                            id: transfer_id,
+                            paths: paths.clone(),
+                        });
+                        if taken {
+                            note(&format!(
+                                "copy {transfer_id:016x} received, SHA-256 matches: {} item(s) dropped",
+                                paths.len()
+                            ));
+                        } else {
+                            note(&format!(
+                                "copy {transfer_id:016x} received, SHA-256 matches: {} item(s) on the clipboard",
+                                paths.len()
+                            ));
+                            (s.deliver)(vec![(MIME_FILES.to_owned(), uri_list(&paths))]);
+                        }
                     }
                     Err(e) => {
                         drop(st);
                         note(&format!("copy {transfer_id:016x} dropped: {e}"));
+                        s.finished(&Finished::ReceiveFailed {
+                            id: transfer_id,
+                            why: e,
+                        });
                     }
                 }
             }
@@ -516,7 +639,12 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
         st.current.take()
     };
     if let Some(inc) = taken {
+        let id = inc.id();
         inc.abort();
+        s.finished(&Finished::ReceiveFailed {
+            id,
+            why: "the file channel closed".into(),
+        });
     }
 }
 
@@ -567,14 +695,19 @@ fn send_job(
     generation: u64,
     stop: &AtomicBool,
 ) -> Result<(), String> {
+    let failed = |why: String| {
+        s.finished(&Finished::SendFailed { id, why });
+    };
     let entries = match list::expand(paths) {
         Ok(e) if e.is_empty() => {
             note("nothing to send in the copied files");
+            failed("nothing to send".into());
             return Ok(());
         }
         Ok(e) => e,
         Err(e) => {
             note(&format!("copied files not sent: {e}"));
+            failed(e.to_string());
             return Ok(());
         }
     };
@@ -605,17 +738,23 @@ fn send_job(
                 "copy {id:016x} sent in {secs:.1} s ({}/s)",
                 mib((total as f64 / secs) as u64)
             ));
+            s.finished(&Finished::Sent { id });
             Ok(())
         }
         Ok(SendEnd::Cancelled) => {
             note(&format!("copy {id:016x} called off"));
+            failed("called off".into());
             Ok(())
         }
         Err(SendError::Source(e)) => {
             note(&format!("copy {id:016x} called off: {e}"));
+            failed(e);
             Ok(())
         }
-        Err(SendError::Channel(e)) => Err(e),
+        Err(SendError::Channel(e)) => {
+            failed(format!("file channel failed: {e}"));
+            Err(e)
+        }
     }
 }
 
@@ -941,8 +1080,94 @@ pub(crate) mod tests {
         let t = TempDir::new("nochan");
         let f = Files::new(t.path().join("in"), Box::new(|_| panic!("delivered")));
         assert!(!f.attached());
-        f.send(vec![t.path().to_path_buf()]);
+        assert_eq!(f.send(vec![t.path().to_path_buf()]), None);
         assert!(lock(&f.shared.out).job.is_none());
+    }
+
+    /// Calls `f`'s watcher into a channel; takes received copies when `take`.
+    fn watched(f: &Files, take: bool) -> mpsc::Receiver<Finished> {
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        f.watch(Box::new(move |e| {
+            let _ = lock(&tx).send(e.clone());
+            take
+        }));
+        rx
+    }
+
+    #[test]
+    fn the_watcher_hears_how_copies_end_and_may_keep_them_off_the_clipboard() {
+        let t = TempDir::new("watch");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("one.txt"), b"one").unwrap();
+        let (a, _a_rx, b, b_rx) = pair(&t);
+        let sent = watched(&a, false);
+        let got = watched(&b, true);
+        let wait = Duration::from_secs(10);
+
+        let id = a.send(vec![src.join("one.txt")]).unwrap();
+        assert_eq!(sent.recv_timeout(wait).unwrap(), Finished::Sent { id });
+        let dir = b.dir_of(id);
+        assert_eq!(
+            got.recv_timeout(wait).unwrap(),
+            Finished::Received {
+                id,
+                paths: vec![dir.join("one.txt")]
+            }
+        );
+        assert_eq!(fs::read(dir.join("one.txt")).unwrap(), b"one");
+        assert!(
+            b_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "taken: not on the clipboard"
+        );
+
+        // Nothing to send in it: the sender hears it failed.
+        let id = a.send(vec![src.join("missing")]).unwrap();
+        assert!(matches!(
+            sent.recv_timeout(wait).unwrap(),
+            Finished::SendFailed { id: i, .. } if i == id
+        ));
+
+        // Untaken copies still go to the clipboard.
+        b.unwatch();
+        a.send(vec![src.join("one.txt")]).unwrap();
+        assert!(files_of(&b_rx.recv_timeout(wait).unwrap()).is_some());
+    }
+
+    #[test]
+    fn a_copy_called_off_is_heard_on_both_sides() {
+        let t = TempDir::new("watch-cancel");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("big.bin"), vec![1u8; 64 << 20]).unwrap();
+        let (a, _a_rx, b, _b_rx) = pair(&t);
+        let sent = watched(&a, false);
+        let got = watched(&b, true);
+        let wait = Duration::from_secs(10);
+
+        let id = a.send(vec![src.join("big.bin")]).unwrap();
+        // Once the receiver has the offer, call it off from there.
+        let started = Instant::now();
+        while lock(&b.shared.incoming).receiving != Some(id) {
+            assert!(started.elapsed() < wait, "the offer never came");
+            thread::sleep(Duration::from_millis(5));
+        }
+        b.cancel_incoming();
+        assert!(matches!(
+            got.recv_timeout(wait).unwrap(),
+            Finished::ReceiveFailed { id: i, .. } if i == id
+        ));
+        a.cancel_sending(id + 1);
+        a.cancel_sending(id);
+        loop {
+            match sent.recv_timeout(wait).unwrap() {
+                Finished::SendFailed { id: i, .. } if i == id => break,
+                // It may have gone out whole before the call.
+                Finished::Sent { id: i } if i == id => break,
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     #[test]

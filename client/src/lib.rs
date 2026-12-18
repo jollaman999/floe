@@ -34,6 +34,8 @@ use proto::status::Status;
 
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 mod cliplink;
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+mod drag;
 #[cfg(target_os = "linux")]
 mod ei;
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]

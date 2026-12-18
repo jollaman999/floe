@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use proto::{BUTTON_FORWARD, BUTTON_LEFT, Msg};
 
+use crate::drag::DragState;
 use crate::edge::{self, Border, Size, Step};
 use crate::keymap;
 use crate::layout::{self, Entry, Hop, Live, Plan, Present, Root};
@@ -92,6 +93,10 @@ pub struct Engine {
     held_buttons: u32,
     /// Bit `n` set: button `n` was pressed while local and is still down.
     local_buttons: u32,
+    /// What the drag source reports; `None` without one.
+    drag: Option<Arc<DragState>>,
+    /// Bit `n` set: button `n` holds a file drag carried to the client.
+    drag_buttons: u32,
     /// Keys and buttons let go on a client the cursor left for another client
     /// while still held: their releases are swallowed.
     orphan_keys: Vec<u32>,
@@ -117,11 +122,20 @@ impl Engine {
             held_keys: Vec::new(),
             held_buttons: 0,
             local_buttons: 0,
+            drag: None,
+            drag_buttons: 0,
             orphan_keys: Vec::new(),
             orphan_buttons: 0,
             source_scale_pct: 100,
             remainder: (0.0, 0.0),
         }
+    }
+
+    /// Lets the cursor cross with a button held while `drag` has a file drag
+    /// over an edge, carrying the drag to the client.
+    pub(crate) fn with_drag(mut self, drag: Arc<DragState>) -> Self {
+        self.drag = Some(drag);
+        self
     }
 
     /// Display scale in percent of the screen the moves for
@@ -192,13 +206,21 @@ impl Engine {
 
     /// The local cursor moved; `hits` are the clients it may enter where it is
     /// (see [`layout::probe`]). Returns true to swallow the event.
+    ///
+    /// With a button held the cursor stays on the server (moving a window or
+    /// selecting text there), except while the drag source reports a file
+    /// drag over the edge: then the drag goes over to the client too.
     pub fn on_local_move(&mut self, hits: &[Entry], out: &mut Vec<Out>) -> bool {
         let was_remote = self.is_remote();
         self.check_live(out);
         if was_remote {
             return true;
         }
-        if hits.is_empty() || self.local_buttons != 0 {
+        if hits.is_empty() {
+            return false;
+        }
+        let file_drag = self.drag.as_ref().is_some_and(|d| d.file_drag());
+        if self.local_buttons != 0 && !file_drag {
             return false;
         }
         for hit in hits {
@@ -209,6 +231,15 @@ impl Engine {
             let layout = self.plan.placements()[hit.slot].layout();
             let Some(v) = edge::enter_point(layout, pin, hit.border, present.size) else {
                 continue;
+            };
+            let dragged = if file_drag {
+                match self.drag.as_ref().and_then(|d| d.cross()) {
+                    Some(m) => Some(m),
+                    // The files cannot go: neither does the cursor.
+                    None => return false,
+                }
+            } else {
+                None
             };
             self.mode = Mode::Remote(Remote {
                 slot: hit.slot,
@@ -226,9 +257,43 @@ impl Engine {
                 client: v,
                 server: pin,
             });
+            if let Some(m) = dragged {
+                self.carry_drag(m, out);
+            }
             return true;
         }
         false
+    }
+
+    /// Sends `drag` (`Msg::DragFiles`), then presses on the client the
+    /// buttons held for it, which go up there later: the client readies its
+    /// drag before the press. A source may report a drag whose button the
+    /// capture did not see go down (it does not see local buttons): that is
+    /// the left one.
+    fn carry_drag(&mut self, drag: Msg, out: &mut Vec<Out>) {
+        let held = if self.local_buttons == 0 {
+            bit(BUTTON_LEFT)
+        } else {
+            self.local_buttons
+        };
+        out.push(Out::Send(drag));
+        for button in BUTTON_LEFT..=BUTTON_FORWARD {
+            if held & bit(button) != 0 {
+                out.push(Out::Send(Msg::Button { button, down: true }));
+            }
+        }
+        self.held_buttons |= held;
+        self.drag_buttons = held;
+        self.local_buttons = 0;
+    }
+
+    /// The carried drag is over here: its buttons went up, or they are let
+    /// go on the way out.
+    fn end_drag(&mut self) {
+        self.drag_buttons = 0;
+        if let Some(d) = &self.drag {
+            d.end_local();
+        }
     }
 
     /// Relative motion from Raw Input.
@@ -392,6 +457,11 @@ impl Engine {
                 self.local_buttons |= b;
             } else {
                 self.local_buttons &= !b;
+                if self.local_buttons == 0
+                    && let Some(d) = &self.drag
+                {
+                    d.buttons_up();
+                }
             }
             return false;
         }
@@ -409,6 +479,12 @@ impl Engine {
         if self.held_buttons & b != 0 {
             self.held_buttons &= !b;
             out.push(Out::Send(Msg::Button { button, down }));
+            if self.drag_buttons & b != 0 {
+                self.drag_buttons &= !b;
+                if self.drag_buttons == 0 {
+                    self.end_drag();
+                }
+            }
             return true;
         }
         self.local_buttons &= !b;
@@ -450,6 +526,9 @@ impl Engine {
             self.orphan_buttons |= self.held_buttons;
         }
         self.held_buttons = 0;
+        if self.drag_buttons != 0 {
+            self.end_drag();
+        }
     }
 
     /// Leaves remote mode, if in it, before the capture stops.
@@ -790,6 +869,148 @@ pub(crate) mod tests {
                 }),
             ]
         );
+    }
+
+    /// A drag state whose transfers get ids 100, 101, ...; `None` sends
+    /// nothing (no file channel).
+    fn drag_state(send: bool) -> Arc<DragState> {
+        let d = DragState::new();
+        let next = std::sync::atomic::AtomicU64::new(100);
+        d.set_starter(Some(Box::new(move |_| {
+            send.then(|| next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        })));
+        d
+    }
+
+    #[test]
+    fn a_held_button_crosses_only_with_a_file_drag_and_carries_it() {
+        let d = drag_state(true);
+        let mut e = single(RIGHT, CLIENT).with_drag(d.clone());
+        let mut out = Vec::new();
+        assert!(!e.on_button(BUTTON_LEFT, true, &mut out));
+        // Moving a window: no file drag, no crossing.
+        assert!(!e.on_local_move(&hit(1919, 540), &mut out));
+        assert!(out.is_empty());
+
+        d.set_files(vec!["/src/a.txt".into(), "/src/b".into()]);
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        assert_eq!(
+            out,
+            [
+                Out::Target(1),
+                Out::Entered {
+                    client: (0, 720),
+                    server: (1919, 540)
+                },
+                Out::Send(Msg::DragFiles {
+                    transfer_id: 100,
+                    names: vec!["a.txt".into(), "b".into()]
+                }),
+                Out::Send(Msg::Button {
+                    button: BUTTON_LEFT,
+                    down: true
+                }),
+            ]
+        );
+        assert_eq!(d.crossed(), Some(100));
+        assert!(!d.file_drag(), "the drag is the client's now");
+        out.clear();
+        // The release is the client's, where the drop waits for the files.
+        assert!(e.on_button(BUTTON_LEFT, false, &mut out));
+        assert_eq!(
+            out,
+            [Out::Send(Msg::Button {
+                button: BUTTON_LEFT,
+                down: false
+            })]
+        );
+        out.clear();
+        // Nothing held is let go again when the cursor comes back.
+        e.on_raw_motion(-1, 0, &mut out);
+        assert!(matches!(out[..], [Out::Left { .. }]), "{out:?}");
+    }
+
+    #[test]
+    fn the_local_drag_ends_at_the_release_on_the_client_or_on_coming_back() {
+        for release in [true, false] {
+            let d = drag_state(true);
+            let ended = Arc::new(std::sync::Mutex::new(Vec::new()));
+            {
+                let ended = ended.clone();
+                d.set_ender(Some(Box::new(move |id| ended.lock().unwrap().push(id))));
+            }
+            let mut e = single(RIGHT, CLIENT).with_drag(d.clone());
+            let mut out = Vec::new();
+            assert!(!e.on_button(BUTTON_LEFT, true, &mut out));
+            d.set_files(vec!["/src/a.txt".into()]);
+            assert!(e.on_local_move(&hit(1919, 540), &mut out));
+            assert!(e.on_button(BUTTON_RIGHT, true, &mut out));
+            assert!(e.on_button(BUTTON_RIGHT, false, &mut out));
+            assert!(ended.lock().unwrap().is_empty(), "not the drag's button");
+            if release {
+                assert!(e.on_button(BUTTON_LEFT, false, &mut out));
+            } else {
+                e.on_raw_motion(-1, 0, &mut out);
+                assert!(!e.is_remote());
+            }
+            assert_eq!(*ended.lock().unwrap(), [100], "release {release}");
+            e.on_raw_motion(-1, 0, &mut out);
+            assert_eq!(ended.lock().unwrap().len(), 1, "once");
+        }
+    }
+
+    #[test]
+    fn a_file_drag_that_cannot_be_sent_does_not_cross() {
+        let d = drag_state(false);
+        let mut e = single(RIGHT, CLIENT).with_drag(d.clone());
+        let mut out = Vec::new();
+        assert!(!e.on_button(BUTTON_LEFT, true, &mut out));
+        d.set_files(vec!["/src/a.txt".into()]);
+        assert!(!e.on_local_move(&hit(1919, 540), &mut out));
+        assert!(out.is_empty());
+        assert!(!e.is_remote());
+    }
+
+    #[test]
+    fn a_file_drag_ends_when_the_local_buttons_go_up() {
+        let d = drag_state(true);
+        let mut e = single(RIGHT, CLIENT).with_drag(d.clone());
+        let mut out = Vec::new();
+        assert!(!e.on_button(BUTTON_LEFT, true, &mut out));
+        assert!(!e.on_button(BUTTON_RIGHT, true, &mut out));
+        d.set_files(vec!["/src/a.txt".into()]);
+        assert!(!e.on_button(BUTTON_RIGHT, false, &mut out));
+        assert!(d.file_drag(), "the left button still holds it");
+        assert!(!e.on_button(BUTTON_LEFT, false, &mut out));
+        assert!(!d.file_drag());
+        // A plain crossing afterwards carries nothing.
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        assert_eq!(out.len(), 2, "{out:?}");
+    }
+
+    #[test]
+    fn a_file_drag_whose_button_the_capture_did_not_see_presses_the_left_one() {
+        let d = drag_state(true);
+        let mut e = single(RIGHT, CLIENT).with_drag(d.clone());
+        let mut out = Vec::new();
+        d.set_files(vec!["/src/a.txt".into()]);
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        assert_eq!(
+            out[2..],
+            [
+                Out::Send(Msg::DragFiles {
+                    transfer_id: 100,
+                    names: vec!["a.txt".into()]
+                }),
+                Out::Send(Msg::Button {
+                    button: BUTTON_LEFT,
+                    down: true
+                }),
+            ]
+        );
+        out.clear();
+        assert!(e.on_button(BUTTON_LEFT, false, &mut out));
+        assert_eq!(out.len(), 1);
     }
 
     #[test]

@@ -106,6 +106,17 @@ pub enum Msg {
         t_us: u64,
     },
     Bye,
+    /// Server -> client: files are being dragged onto the client screen.
+    /// `names` are the top-level names of the dragged items, in order; the
+    /// files themselves come on the file channel as copy `transfer_id`.
+    DragFiles {
+        transfer_id: u64,
+        names: Vec<String>,
+    },
+    /// Either way: the drag of copy `transfer_id` is called off.
+    DragCancel {
+        transfer_id: u64,
+    },
 }
 
 const TAG_HELLO: u8 = 1;
@@ -125,6 +136,8 @@ const TAG_PONG: u8 = 14;
 const TAG_BYE: u8 = 15;
 const TAG_CLIP_PART: u8 = 16;
 const TAG_CLIP_ACK: u8 = 17;
+const TAG_DRAG_FILES: u8 = 18;
+const TAG_DRAG_CANCEL: u8 = 19;
 
 fn check_part(len: usize) -> Result<(), ProtoError> {
     if len > CLIP_PART_MAX {
@@ -279,6 +292,20 @@ impl Msg {
                 e
             }
             Msg::Bye => Enc::new(TAG_BYE),
+            Msg::DragFiles { transfer_id, names } => {
+                let mut e = Enc::new(TAG_DRAG_FILES);
+                e.u64(*transfer_id);
+                e.count(names.len())?;
+                for name in names {
+                    e.str(name)?;
+                }
+                e
+            }
+            Msg::DragCancel { transfer_id } => {
+                let mut e = Enc::new(TAG_DRAG_CANCEL);
+                e.u64(*transfer_id);
+                e
+            }
         };
         if e.0.len() > MAX_FRAME_LEN {
             return Err(ProtoError::TooLarge {
@@ -386,6 +413,18 @@ impl Msg {
             TAG_CLIP_ACK => Msg::ClipAck { len: d.u32()? },
             TAG_PONG => Msg::Pong { t_us: d.u64()? },
             TAG_BYE => Msg::Bye,
+            TAG_DRAG_FILES => {
+                let transfer_id = d.u64()?;
+                let n = d.count()?;
+                let mut names = Vec::new();
+                for _ in 0..n {
+                    names.push(d.string()?);
+                }
+                Msg::DragFiles { transfer_id, names }
+            }
+            TAG_DRAG_CANCEL => Msg::DragCancel {
+                transfer_id: d.u64()?,
+            },
             t => return Err(ProtoError::UnknownTag(t)),
         };
         d.finish()?;
@@ -460,6 +499,15 @@ mod tests {
             Msg::ClipAck { len: 65536 },
             Msg::Pong { t_us: u64::MAX },
             Msg::Bye,
+            Msg::DragFiles {
+                transfer_id: 0xF00D,
+                names: vec!["a.txt".into(), "\u{d3f4}\u{b354}".into(), String::new()],
+            },
+            Msg::DragFiles {
+                transfer_id: u64::MAX,
+                names: Vec::new(),
+            },
+            Msg::DragCancel { transfer_id: 7 },
         ]
     }
 
@@ -472,7 +520,7 @@ mod tests {
             tags.insert(buf[0]);
             assert_eq!(&Msg::decode(&buf).unwrap(), m);
         }
-        assert_eq!(tags.len(), 17, "one sample per variant");
+        assert_eq!(tags.len(), 19, "a sample of every variant");
     }
 
     #[test]
@@ -499,6 +547,42 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn drag_messages_have_a_known_encoding() {
+        let buf = Msg::DragFiles {
+            transfer_id: 1,
+            names: vec!["ab".into()],
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(
+            buf,
+            [
+                TAG_DRAG_FILES,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                0,
+                2,
+                b'a',
+                b'b'
+            ]
+        );
+        let buf = Msg::DragCancel { transfer_id: 2 }.encode().unwrap();
+        assert_eq!(buf, [TAG_DRAG_CANCEL, 0, 0, 0, 0, 0, 0, 0, 2]);
     }
 
     #[test]

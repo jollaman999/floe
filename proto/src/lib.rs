@@ -42,7 +42,7 @@ pub use msg::{
 };
 
 /// Protocol version sent in the handshake and in `Hello` / `Welcome`.
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 
 /// Default port for both the TCP control channel and the UDP motion channel.
 pub const DEFAULT_PORT: u16 = 24900;

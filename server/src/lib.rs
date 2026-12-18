@@ -42,6 +42,7 @@ macro_rules! log {
 }
 
 mod cliplink;
+mod drag;
 mod edge;
 mod engine;
 mod filelink;
@@ -421,6 +422,15 @@ pub(crate) enum Event {
     ClipFrom(u64, u32, Formats),
     /// To the hub: release local input, say Leave and Bye, and end.
     Quit,
+    /// To the hub: a file drag went over to a client as transfer `id`.
+    DragCrossed(u64),
+    /// To the hub: the drag that crossed as transfer `id` is over on the
+    /// client side; the local drag has to end.
+    DragEnded(u64),
+    /// To the hub: the file copy `id` ended; `Ok` when all of it was sent.
+    DragSent(u64, Result<(), String>),
+    /// To the hub: client `session` called off the drag of transfer `id`.
+    DragCancelFrom(u64, u64),
 }
 
 /// A session that finished the handshake, as the hub keeps it.
@@ -823,6 +833,10 @@ pub(crate) fn session(
                         Err(e) => Event::Closed(format!("bad clipboard part: {e}")),
                     },
                     Ok(Msg::ClipAck { len }) => Event::ClipAcked(len),
+                    Ok(Msg::DragCancel { transfer_id }) => {
+                        let _ = hub.send(Event::DragCancelFrom(id, transfer_id));
+                        continue;
+                    }
                     Ok(other) => {
                         log!("ignoring {}", msg_name(&other));
                         continue;
@@ -921,6 +935,10 @@ struct Member {
 /// gets the captured input, the input capture and the clipboard.
 struct Hub<F, C> {
     shared: layout::Shared,
+    /// The file drag the source reports, shared with the engine.
+    drag: Arc<drag::DragState>,
+    /// The drag source, while the capture runs.
+    source: Option<Box<dyn drag::DragSource>>,
     motions: Motions,
     members: Vec<Member>,
     target: Option<u64>,
@@ -952,6 +970,8 @@ where
                 plan: Arc::new(plan),
                 live,
             },
+            drag: drag::DragState::new(),
+            source: None,
             motions: Arc::default(),
             members: Vec::new(),
             target: None,
@@ -988,11 +1008,49 @@ where
                 }
                 Event::ClipLocal(_) => {}
                 Event::ClipFrom(id, seq, formats) => self.clip_from(id, seq, formats),
+                Event::DragCrossed(id) => {
+                    log!("files dragged to the client as copy {id:016x}");
+                    if let Some(s) = &mut self.source {
+                        s.crossed();
+                    }
+                }
+                Event::DragEnded(id) => {
+                    log!("drag of copy {id:016x} over: ending the local drag");
+                    if let Some(s) = &mut self.source {
+                        s.end_drag();
+                    }
+                }
+                Event::DragSent(id, r) => self.drag_sent(id, r),
+                Event::DragCancelFrom(session, id) => {
+                    if self.drag.end(id) {
+                        log!(
+                            "client {:?} called off the drag of copy {id:016x}",
+                            self.name_of(session)
+                        );
+                        if let Some(f) = self.clip.as_ref().and_then(|l| l.files()) {
+                            f.cancel_sending(id);
+                        }
+                        self.drag.end_local();
+                    }
+                }
                 Event::Clip | Event::ClipAcked(_) | Event::Closed(_) => {}
             }
         }
         self.members.clear();
         self.settle();
+    }
+
+    /// The copy of a dragged file list ended: a failed one calls the drag
+    /// off on the client, which would otherwise wait for it.
+    fn drag_sent(&mut self, id: u64, r: Result<(), String>) {
+        if !self.drag.end(id) {
+            return;
+        }
+        if let Err(why) = r {
+            log!("dragged files (copy {id:016x}) not sent: {why}; drag called off");
+            self.to_target(Msg::DragCancel { transfer_id: id });
+            self.drag.end_local();
+        }
     }
 
     /// Releases local input, passes on what the capture sent on its way out
@@ -1001,6 +1059,7 @@ where
         if let Some(c) = self.capture.take() {
             c.stop();
         }
+        self.stop_source();
         for event in rx.try_iter() {
             match event {
                 Event::Send(msg) => self.to_target(msg),
@@ -1138,13 +1197,17 @@ where
                 .map_err(ServerError::from)
                 .and_then(|motion| {
                     (self.start_capture)(CaptureParams {
-                        engine: engine::Engine::new(self.shared.clone()),
+                        engine: engine::Engine::new(self.shared.clone())
+                            .with_drag(self.drag.clone()),
                         motion,
                         events: self.tx.clone(),
                     })
                 });
             match started {
-                Ok(c) => self.capture = Some(c),
+                Ok(c) => {
+                    self.capture = Some(c);
+                    self.start_source();
+                }
                 Err(e) => {
                     log!("{e}: closing the placed clients");
                     for m in self.members.iter().filter(|m| m.slot.is_some()) {
@@ -1154,10 +1217,15 @@ where
             }
         } else if !placed && let Some(c) = self.capture.take() {
             c.stop();
+            self.stop_source();
             log!("local mode");
         }
         if self.members.is_empty() {
             if let Some(link) = self.clip.take() {
+                self.drag.set_starter(None);
+                if let Some(f) = link.files() {
+                    f.unwatch();
+                }
                 filelink::unbind();
                 link.disconnect();
                 link.detach_files();
@@ -1172,6 +1240,7 @@ where
                     link.connect(move |m| tx.send(Event::ClipLocal(m)).is_ok());
                     let link = Arc::new(link);
                     filelink::bind(&link);
+                    self.drag_files_through(&link);
                     self.clip = Some(link);
                 }
                 Err(e) => log!("clipboard not shared: {e}"),
@@ -1194,6 +1263,65 @@ where
             })
             .collect();
         self.watch.update(|s| s.clients = clients);
+    }
+
+    /// Starts the drag source next to the clients' borders, with the
+    /// capture.
+    fn start_source(&mut self) {
+        self.stop_source();
+        let edges = self
+            .shared
+            .plan
+            .roots()
+            .into_iter()
+            .map(|r| drag::Edge {
+                side: r.side,
+                server_monitor: r.server_monitor,
+            })
+            .collect();
+        let tx = self.tx.clone();
+        self.drag.set_ender(Some(Box::new(move |id| {
+            let _ = tx.send(Event::DragEnded(id));
+        })));
+        let mut source = drag::open_source();
+        match source.start(edges, self.drag.on_files()) {
+            Ok(()) => self.source = Some(source),
+            Err(e) => log!("file drag off: {e}"),
+        }
+    }
+
+    fn stop_source(&mut self) {
+        if let Some(mut s) = self.source.take() {
+            s.stop();
+        }
+        self.drag.set_files(Vec::new());
+    }
+
+    /// Sends the files of crossing drags through `link`'s file copy, and
+    /// hears how each copy ends.
+    fn drag_files_through(&self, link: &Arc<cliplink::ClipLink>) {
+        let Some(files) = link.files() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        files.watch(Box::new(move |f| {
+            let event = match f {
+                clip::files::Finished::Sent { id } => Event::DragSent(*id, Ok(())),
+                clip::files::Finished::SendFailed { id, why } => {
+                    Event::DragSent(*id, Err(why.clone()))
+                }
+                _ => return false,
+            };
+            let _ = tx.send(event);
+            false
+        }));
+        let weak = Arc::downgrade(&files);
+        let tx = self.tx.clone();
+        self.drag.set_starter(Some(Box::new(move |paths| {
+            let id = weak.upgrade()?.send(paths)?;
+            let _ = tx.send(Event::DragCrossed(id));
+            Some(id)
+        })));
     }
 
     /// Puts a client's offer on the local clipboard and passes it on to the
@@ -1236,6 +1364,8 @@ fn msg_name(m: &Msg) -> &'static str {
         Msg::ClipAck { .. } => "ClipAck",
         Msg::Pong { .. } => "Pong",
         Msg::Bye => "Bye",
+        Msg::DragFiles { .. } => "DragFiles",
+        Msg::DragCancel { .. } => "DragCancel",
     }
 }
 

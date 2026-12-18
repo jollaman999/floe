@@ -122,6 +122,11 @@ impl ClipLink {
         }
     }
 
+    /// The file copy, when on.
+    pub fn files(&self) -> Option<Arc<Files>> {
+        lock(&self.files).clone()
+    }
+
     /// Closes the file channel, if any.
     pub fn detach_files(&self) {
         let f = lock(&self.files).clone();
