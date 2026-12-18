@@ -18,9 +18,9 @@
 
 **Floe shares one mouse and keyboard between multiple computers.** The
 computer the mouse and keyboard are plugged into runs the server; each of the
-others runs a client. Push the cursor off the edge of the server's screen and it
+others runs a client. Move the cursor past the edge of the server's screen and it
 carries on across the screen of the computer placed there, with the keyboard
-following it; push it back and it returns. Text, HTML and images copied on one
+following it; move it back and it returns. Text, HTML and images copied on one
 computer can be pasted on another.
 
 It is made for mice that report a thousand times a second or more: every move
@@ -70,8 +70,8 @@ Lan Mouse details are from its README as of December 2026.
 
 ## Features
 
-- Cross at the screen edge: push the cursor past the edge you set and it moves
-  on to the computer beside it; push it back across that edge and it returns.
+- Cross at the screen edge: move the cursor past the edge you set and it carries
+  on to the computer beside it; move it back across that edge and it returns.
   While it is on a client, the server's cursor stays where it was and all mouse
   and keyboard input goes to the client.
 - Screens as they really sit: in the settings window, drag each screen to
