@@ -2123,14 +2123,15 @@ impl SettingsApp {
                     self.autostart = !self.autostart;
                     self.install_note = Some(e);
                 }
-                if ui.button(t(T::Install)).clicked() {
+                let installed = crate::install::installed();
+                if !installed && ui.button(t(T::Install)).clicked() {
                     self.install_note = Some(match crate::install::run_install(role) {
                         Ok(at) => format!("{}: {}", t(T::InstallDone), at.display()),
                         Err(e) => e,
                     });
                     self.autostart = crate::install::autostart_enabled();
                 }
-                if ui.button(t(T::Uninstall)).clicked() {
+                if installed && ui.button(t(T::Uninstall)).clicked() {
                     self.install_note = Some(match crate::install::run_uninstall(false) {
                         Ok(()) => t(T::UninstallDone).to_string(),
                         Err(e) => e,

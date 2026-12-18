@@ -54,6 +54,18 @@ pub fn uninstall(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Whether Floe is installed: the program is in its fixed place.
+pub fn installed() -> bool {
+    #[cfg(any(target_os = "linux", windows))]
+    {
+        paths::bin().exists()
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        false
+    }
+}
+
 /// Installs for `role` (`server` or `client`); where the program went.
 pub fn run_install(role: &str) -> Result<PathBuf, String> {
     do_install(role)
