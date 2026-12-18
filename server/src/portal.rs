@@ -35,39 +35,44 @@ use zbus::{MatchRule, Message};
 use crate::Side;
 use crate::edge::Rect;
 
-const PORTAL: &str = "org.freedesktop.portal.Desktop";
-const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
+pub(crate) const PORTAL: &str = "org.freedesktop.portal.Desktop";
+pub(crate) const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const INPUT_CAPTURE: &str = "org.freedesktop.portal.InputCapture";
-const REQUEST: &str = "org.freedesktop.portal.Request";
+pub(crate) const REQUEST: &str = "org.freedesktop.portal.Request";
 const SESSION: &str = "org.freedesktop.portal.Session";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
 const CAP_KEYBOARD: u32 = 1;
 const CAP_POINTER: u32 = 2;
-const PERSIST_UNTIL_REVOKED: u32 = 2;
+pub(crate) const PERSIST_UNTIL_REVOKED: u32 = 2;
 
 /// Longest wait for a portal call, or for a `Response` that needs no user.
-const CALL_WAIT: Duration = Duration::from_secs(10);
+pub(crate) const CALL_WAIT: Duration = Duration::from_secs(10);
 /// How long the desktop's dialog may wait for the user.
-const DIALOG_WAIT: Duration = Duration::from_secs(300);
+pub(crate) const DIALOG_WAIT: Duration = Duration::from_secs(300);
 const LONGEST_TOKEN: usize = 256;
 /// Name used for the D-Bus tokens and the state folder.
 const APP: &str = "floe";
 
-type Dict = HashMap<String, OwnedValue>;
+pub(crate) type Dict = HashMap<String, OwnedValue>;
 
 /// `$XDG_STATE_HOME/floe/input-capture-token`, or the same under `~/.local/state`.
 pub fn default_token_file() -> Option<PathBuf> {
+    state_file("input-capture-token")
+}
+
+/// `$XDG_STATE_HOME/floe/<name>`, or the same under `~/.local/state`.
+pub(crate) fn state_file(name: &str) -> Option<PathBuf> {
     let base = match std::env::var_os("XDG_STATE_HOME") {
         Some(dir) if !dir.is_empty() => PathBuf::from(dir),
         _ => PathBuf::from(std::env::var_os("HOME")?)
             .join(".local")
             .join("state"),
     };
-    Some(base.join(APP).join("input-capture-token"))
+    Some(base.join(APP).join(name))
 }
 
-fn load_token(path: &Path) -> Option<String> {
+pub(crate) fn load_token(path: &Path) -> Option<String> {
     parse_token(&fs::read_to_string(path).ok()?)
 }
 
@@ -79,7 +84,7 @@ fn parse_token(s: &str) -> Option<String> {
 }
 
 /// Writes `token` to `path`, readable by the user only.
-fn save_token(path: &Path, token: &str) -> io::Result<()> {
+pub(crate) fn save_token(path: &Path, token: &str) -> io::Result<()> {
     if parse_token(token).is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -104,14 +109,14 @@ fn save_token(path: &Path, token: &str) -> io::Result<()> {
     fs::rename(&tmp, path)
 }
 
-fn forget_token(path: &Path) -> io::Result<()> {
+pub(crate) fn forget_token(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
 }
 
-fn dict_str(d: &Dict, key: &str) -> Option<String> {
+pub(crate) fn dict_str(d: &Dict, key: &str) -> Option<String> {
     match &**d.get(key)? {
         Value::Str(s) => Some(s.to_string()),
         Value::ObjectPath(p) => Some(p.to_string()),
@@ -126,7 +131,7 @@ fn dict_bool(d: &Dict, key: &str) -> Option<bool> {
     }
 }
 
-fn dict_u32(d: &Dict, key: &str) -> Option<u32> {
+pub(crate) fn dict_u32(d: &Dict, key: &str) -> Option<u32> {
     match &**d.get(key)? {
         Value::U32(v) => Some(*v),
         _ => None,
@@ -181,7 +186,7 @@ const CANCELLED: &str = "cancelled by the user";
 
 /// A `Response` code: 0 carried out, 1 cancelled by the user, else ended some
 /// other way.
-fn check_code(step: &str, code: u32) -> Result<(), String> {
+pub(crate) fn check_code(step: &str, code: u32) -> Result<(), String> {
     match code {
         0 => Ok(()),
         1 => Err(format!("{step}: {CANCELLED}")),
@@ -343,7 +348,7 @@ fn subscribe(conn: &Connection, wake: Arc<Wake>) -> Result<Receiver<Raw>, String
     Ok(rx)
 }
 
-fn request_of(reply: Message) -> Result<String, String> {
+pub(crate) fn request_of(reply: Message) -> Result<String, String> {
     let path: OwnedObjectPath = reply
         .body()
         .deserialize()
@@ -351,7 +356,7 @@ fn request_of(reply: Message) -> Result<String, String> {
     Ok(path.to_string())
 }
 
-fn call_err(method: &str) -> impl Fn(zbus::Error) -> String + '_ {
+pub(crate) fn call_err(method: &str) -> impl Fn(zbus::Error) -> String + '_ {
     move |e| match e {
         zbus::Error::MethodError(name, text, _) => {
             format!("{method}: {name}: {}", text.unwrap_or_default())

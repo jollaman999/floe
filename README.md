@@ -169,9 +169,11 @@ shortest tail, and with a 125 Hz mouse Deskflow's median is about 0.6 ms later.
 The desktop asks to allow input capture on a server and remote interaction on
 a client; allow it. On GNOME 46 the server is asked each time it starts and
 does not share its own clipboard, as its input capture portal offers neither;
-on KDE Plasma tick "without asking next time" in that dialog. In an X11 session
-nothing asks: Floe uses the XInput 2 and XTEST extensions of the X server. The
-tray menu's About Floe shows the version, the live state and rate, and offers
+on KDE Plasma tick "without asking next time" in that dialog. A KDE Plasma
+server also asks once for remote control: it presses Escape after a file drag
+to a client, so the drag ends on the server too. In an X11 session nothing
+asks: Floe uses the XInput 2 and XTEST extensions of the X server. The tray
+menu's About Floe shows the version, the live state and rate, and offers
 updates.
 
 ## Settings

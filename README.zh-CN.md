@@ -148,7 +148,9 @@ Deskflow 和 Lan Mouse 的内容于 2026 年 12 月对照其源代码（Deskflow
 
 桌面会在服务端询问是否允许输入捕获，在客户端询问是否允许远程交互；请允许。在 GNOME 46 上，
 服务端每次启动都会被询问，并且不共享自己的剪贴板，因为它的输入捕获门户这两样都不提供；
-在 KDE Plasma 上，请在该对话框中勾选“without asking next time”。在 X11 会话中不会询问任何东西：Floe 使用 X 服务器
+在 KDE Plasma 上，请在该对话框中勾选“without asking next time”。KDE Plasma
+服务端还会询问一次是否允许远程控制：把文件拖到客户端之后，它会按下 Escape，
+让服务端上的拖动也随之结束。在 X11 会话中不会询问任何东西：Floe 使用 X 服务器
 的 XInput 2 和 XTEST 扩展。托盘菜单里的“关于 Floe”会显示版本、实时状态和速率，并提供
 更新。
 

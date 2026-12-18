@@ -19,7 +19,8 @@
 //! surfaces take input everywhere for a while: the stale drag stays on Floe
 //! and the next button-up ends it declined instead of dropping the files on
 //! whatever is under the cursor. They shrink back as soon as that drag ends
-//! or the plain pointer (no drag) shows up on them.
+//! or the plain pointer (no drag) shows up on them. KWin gives them no
+//! button-up for it, so on the layer shell `drag_escape` ends it with Escape.
 
 use std::fs::File;
 use std::io::Read;
@@ -43,6 +44,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_l
 
 use crate::Side;
 use crate::drag::{DragSource, Edge, OnFiles};
+use crate::drag_escape::DragEscape;
 use crate::drag_x11::{STRIP, parse_uri_list};
 
 const URI_LIST: &str = "text/uri-list";
@@ -171,6 +173,8 @@ struct St {
     lists_tx: Sender<(u32, Vec<PathBuf>)>,
     lists: Receiver<(u32, Vec<PathBuf>)>,
     errors: u32,
+    /// Ends a stale drag with Escape (layer shell only).
+    escape: DragEscape,
 }
 
 impl St {
@@ -202,6 +206,7 @@ impl St {
             lists_tx,
             lists,
             errors: 0,
+            escape: DragEscape::default(),
         };
         queue.roundtrip(&mut st).map_err(|e| e.to_string())?;
         let (Some(compositor), Some(_), Some(seat), Some(ddm)) =
@@ -221,6 +226,7 @@ impl St {
             }
         }
         if let Some(shell) = st.layer_shell.clone() {
+            st.escape = DragEscape::start();
             for e in &edges {
                 let surface = compositor.create_surface(&qh, ());
                 let output = e.server_monitor.and_then(|i| st.outputs.get(i));
@@ -667,7 +673,9 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for St {
                 st.offers.retain(|(o, _)| o.is_alive());
                 st.offers.push((id, Vec::new()));
             }
+            wl_data_device::Event::Motion { .. } => st.escape.drag_seen(st.sweeping),
             wl_data_device::Event::Enter { serial, id, .. } => {
+                st.escape.drag_seen(st.sweeping);
                 let Some(offer) = id else {
                     return;
                 };

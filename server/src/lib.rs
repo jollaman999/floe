@@ -44,6 +44,8 @@ macro_rules! log {
 
 mod cliplink;
 mod drag;
+#[cfg(target_os = "linux")]
+mod drag_escape;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod drag_mac;
 #[cfg(target_os = "linux")]
