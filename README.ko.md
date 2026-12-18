@@ -9,6 +9,10 @@
 <p align="center"><a href="README.md">English</a> | 한국어 | <a href="README.ja.md">日本語</a> | <a href="README.zh-CN.md">简体中文</a></p>
 
 <p align="center">
+  <img src="docs/kvm.ko.gif" alt="Windows 컴퓨터의 마우스와 키보드 하나로 Ubuntu 컴퓨터까지 이어서 쓰는 모습: 커서가 가장자리를 넘어가고, 거기서 입력하고 붙여넣은 뒤 돌아옴" width="900" />
+</p>
+
+<p align="center">
   <img src="docs/demo.ko.gif" alt="커서가 한 컴퓨터를 떠나 다른 컴퓨터에서 입력하고 붙여넣은 뒤 돌아오는 모습" width="720" />
 </p>
 

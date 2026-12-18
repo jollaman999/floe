@@ -12,7 +12,7 @@ chmod 700 "$XDG_RUNTIME_DIR"
 cp -r /v/ext/floe-demo@local "$HOME"/.local/share/gnome-shell/extensions/
 mkdir -p "$HOME"/bin
 cp /opt/floe "$HOME"/bin/floe
-cp /opt/fake_server "$HOME"/bin/fake_server
+[ -f /opt/fake_server ] && cp /opt/fake_server "$HOME"/bin/fake_server
 # Launchers for the stock dock favorites whose icons Yaru ships (Firefox,
 # Thunderbird and the App Center are snaps and cannot run here). They are
 # never started; they only put the stock icons in the dock.

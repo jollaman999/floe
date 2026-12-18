@@ -1,0 +1,173 @@
+# Inside the container: puts the Windows VM's recording and the Ubuntu
+# container's recording side by side in two monitor bezels, with a keyboard
+# and mouse drawn under the Windows one, labels and a caption per step, and
+# writes the GIF. The two recordings are lined up on the moment the cursor
+# crosses from Windows to Ubuntu.
+# usage: compose.py DIR GIF
+#   DIR has win/ (PPM frames and times.txt), take.mkv and marks.txt (the Ubuntu
+#   take, scene_kvm.py), plan.json (plan.py's marks, in ms) and win.json
+#   ({"go": seconds into the Windows recording when the play started}).
+# Environment: DEMO_LANG (en, ko, ja, zh-CN), GIF_FPS (default 20), GIF_COLORS.
+import json, os, subprocess, sys
+from PIL import Image, ImageDraw, ImageFont
+
+d, gif = sys.argv[1], sys.argv[2]
+LANG = os.environ.get("DEMO_LANG", "en")
+FPS = int(os.environ.get("GIF_FPS", "25"))
+COLORS = int(os.environ.get("GIF_COLORS", "128"))
+
+CW, CH = 1200, 590
+SW, SH = 528, 330                                 # one screen
+BEZEL = 16
+MON = (SW + 2 * BEZEL, SH + 2 * BEZEL)
+MON_Y = 56
+LEFT_X, RIGHT_X = 20, 20 + MON[0] + 40
+LATENCY = float(os.environ.get("KVM_LATENCY", "0.15"))  # seconds the Windows play really starts after the go was sent (agent poll, HTTP), measured on the crossing
+
+TEXT = {
+    "en": {
+        "font": ("/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf", 0), "ass": "Ubuntu Sans",
+        "win": "Windows - server (mouse and keyboard here)", "ubu": "Ubuntu - client",
+        "c": ["Type and copy on the Windows computer, the server",
+              "Push the cursor off the edge: it carries on across the Ubuntu screen, 1000 Hz, no lag",
+              "The keyboard follows it, and the copied text pastes there",
+              "Push it back and the cursor returns to Windows"],
+    },
+    "ko": {
+        "font": ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 1), "ass": "Noto Sans CJK KR",
+        "win": "Windows - 서버 (마우스와 키보드가 여기에 있음)", "ubu": "Ubuntu - 클라이언트",
+        "c": ["서버인 Windows 컴퓨터에서 입력하고 복사합니다",
+              "커서를 화면 가장자리 밖으로 밀면 Ubuntu 화면으로 이어집니다. 1000Hz, 지연 없이",
+              "키보드도 따라오고, 복사한 글이 그대로 붙여넣어집니다",
+              "다시 밀면 커서는 Windows로 돌아갑니다"],
+    },
+    "ja": {
+        "font": ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0), "ass": "Noto Sans CJK JP",
+        "win": "Windows - サーバー (マウスとキーボードはこちら)", "ubu": "Ubuntu - クライアント",
+        "c": ["サーバーの Windows で入力してコピーします",
+              "カーソルを端から押し出すと Ubuntu の画面に続きます。1000Hz、遅延なし",
+              "キーボードもついてきて、コピーしたテキストがそのまま貼り付きます",
+              "押し戻すとカーソルは Windows に戻ります"],
+    },
+    "zh-CN": {
+        "font": ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2), "ass": "Noto Sans CJK SC",
+        "win": "Windows - 服务器(鼠标和键盘在这里)", "ubu": "Ubuntu - 客户端",
+        "c": ["在服务器 Windows 上输入并复制",
+              "把光标推出屏幕边缘,它会接着出现在 Ubuntu 屏幕上,1000Hz,零延迟",
+              "键盘也跟着过去,复制的文字直接粘贴",
+              "推回来,光标就回到 Windows"],
+    },
+}[LANG]
+
+
+def background(path):
+    im = Image.new("RGB", (CW, CH), (244, 245, 247))
+    g = ImageDraw.Draw(im)
+    path_, idx = TEXT["font"]
+    font = ImageFont.truetype(path_, 22, index=idx)
+    for x, label in ((LEFT_X, TEXT["win"]), (RIGHT_X, TEXT["ubu"])):
+        w = g.textlength(label, font=font)
+        g.text((x + MON[0] / 2 - w / 2, 14), label, fill=(40, 44, 52), font=font)
+    for x in (LEFT_X, RIGHT_X):
+        g.rounded_rectangle((x, MON_Y, x + MON[0], MON_Y + MON[1]), 18, fill=(38, 40, 46))
+        g.rounded_rectangle((x + 6, MON_Y + 6, x + MON[0] - 6, MON_Y + MON[1] - 6), 14, outline=(70, 73, 82), width=1)
+        cx = x + MON[0] // 2
+        g.polygon([(cx - 26, MON_Y + MON[1]), (cx + 26, MON_Y + MON[1]), (cx + 40, MON_Y + MON[1] + 26),
+                   (cx - 40, MON_Y + MON[1] + 26)], fill=(120, 124, 134))
+        g.rounded_rectangle((cx - 80, MON_Y + MON[1] + 24, cx + 80, MON_Y + MON[1] + 34), 5, fill=(96, 100, 110))
+    # the link between the computers
+    y = MON_Y + MON[1] + 30
+    x0, x1 = LEFT_X + MON[0] // 2 + 80, RIGHT_X + MON[0] // 2 - 80
+    for x in range(x0, x1, 14):
+        g.line((x, y, x + 7, y), fill=(0, 120, 212), width=3)
+    g.ellipse((x0 - 5, y - 5, x0 + 5, y + 5), fill=(0, 120, 212))
+    g.ellipse((x1 - 5, y - 5, x1 + 5, y + 5), fill=(0, 120, 212))
+    lf = ImageFont.truetype("/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf", 18)
+    t = "Floe"
+    w = g.textlength(t, font=lf)
+    g.rounded_rectangle(((x0 + x1) / 2 - w / 2 - 12, y - 16, (x0 + x1) / 2 + w / 2 + 12, y + 16), 14, fill=(244, 245, 247),
+                        outline=(0, 120, 212), width=2)
+    g.text(((x0 + x1) / 2 - w / 2, y - 12), t, fill=(0, 120, 212), font=lf)
+    # keyboard and mouse under the Windows monitor
+    ky = MON_Y + MON[1] + 64
+    kx = LEFT_X + MON[0] // 2 - 190
+    g.rounded_rectangle((kx, ky, kx + 270, ky + 70), 10, fill=(214, 217, 224), outline=(150, 154, 164), width=2)
+    for r in range(4):
+        for c in range(13 if r < 3 else 0):
+            g.rounded_rectangle((kx + 10 + c * 19.5, ky + 8 + r * 14, kx + 10 + c * 19.5 + 15, ky + 8 + r * 14 + 10), 2,
+                                fill=(246, 247, 249))
+    g.rounded_rectangle((kx + 56, ky + 52, kx + 214, ky + 62), 2, fill=(246, 247, 249))
+    mx = kx + 310
+    g.rounded_rectangle((mx, ky - 4, mx + 46, ky + 74), 23, fill=(214, 217, 224), outline=(150, 154, 164), width=2)
+    g.line((mx + 23, ky - 3, mx + 23, ky + 28), fill=(150, 154, 164), width=2)
+    g.line((mx + 2, ky + 28, mx + 44, ky + 28), fill=(150, 154, 164), width=2)
+    g.rounded_rectangle((mx + 19, ky + 8, mx + 27, ky + 22), 4, fill=(0, 120, 212))
+    # cables up to the monitor's stand
+    g.line((kx + 135, ky, kx + 135, MON_Y + MON[1] + 34), fill=(120, 124, 134), width=3)
+    g.line((mx + 23, ky - 4, mx + 23, ky - 18), fill=(120, 124, 134), width=3)
+    g.line((mx + 23, ky - 18, kx + 135, ky - 18), fill=(120, 124, 134), width=3)
+    im.save(path)
+
+
+def ts(t):
+    cs = int(round(max(t, 0) * 100))
+    return f"{cs // 360000}:{cs // 6000 % 60:02d}:{cs // 100 % 60:02d}.{cs % 100:02d}"
+
+
+def main():
+    win = json.load(open(os.path.join(d, "win.json")))
+    pm = json.load(open(os.path.join(d, "plan.json")))
+    lm = dict(l.split() for l in open(os.path.join(d, "marks.txt")))
+    lm = {k: float(v) for k, v in lm.items()}
+    go = win["go"] + LATENCY
+    wc = go + pm["cross"] / 1000
+    a = lm["enter"] - wc                         # Ubuntu time = Windows time + a
+    ws = go + pm["start"] / 1000 - 0.6
+    we = go + pm["end"] / 1000
+    dur = we - ws
+    if lm["leave"] + 2.5 < we + a:
+        sys.exit("compose: the Ubuntu take ends before the Windows play does")
+    # concat list for the Windows frames, each held until the next one
+    times = [l.split() for l in open(os.path.join(d, "win", "times.txt"))]
+    lst = os.path.join(d, "win.txt")
+    with open(lst, "w") as f:
+        for i, (idx, t) in enumerate(times):
+            nxt = float(times[i + 1][1]) if i + 1 < len(times) else float(t) + 0.05
+            f.write(f"file 'win/{int(idx):05d}.ppm'\nduration {nxt - float(t):.4f}\n")
+    bg = os.path.join(d, "bg.png")
+    background(bg)
+    ass = os.path.join(d, "kvm.ass")
+    cap = [(pm["start"] / 1000, pm["copied"] / 1000 + 0.3), (pm["copied"] / 1000 + 0.3, pm["paste"] / 1000 - 0.4),
+           (pm["paste"] / 1000 - 0.4, pm["leave"] / 1000), (pm["leave"] / 1000, pm["end"] / 1000)]
+    fs = 21 if LANG == "en" else 20
+    with open(ass, "w") as f:
+        f.write(f"[Script Info]\nScriptType: v4.00+\nPlayResX: {CW}\nPlayResY: {CH}\nWrapStyle: 0\n\n"
+                "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, "
+                "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, "
+                "Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+                f"Style: Cap,{TEXT['ass']},{fs},&H00302C2C,&H00302C2C,&H18FFFFFF,&H00000000,0,0,0,0,100,100,0,0,3,"
+                "7,0,2,20,20,18,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+        for (a0, b0), text in zip(cap, TEXT["c"]):
+            f.write(f"Dialogue: 0,{ts(a0 + go - ws)},{ts(b0 + go - ws)},Cap,,0,0,0,,{text}\n")
+    # each recording is cut and scaled on its own first, so that no filter has
+    # to hold frames while it waits for another input
+    wclip, uclip = os.path.join(d, "win.mkv"), os.path.join(d, "ubuntu.mkv")
+    scale = f"fps={FPS},scale={SW}:{SH}:flags=lanczos"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", lst, "-vf",
+                    f"trim=start={ws:.3f}:duration={dur:.3f},setpts=PTS-STARTPTS,{scale}", "-c:v", "libx264", "-qp", "0",
+                    "-preset", "ultrafast", wclip], check=True)
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-ss", f"{ws + a:.3f}", "-t", f"{dur:.3f}", "-i",
+                    os.path.join(d, "take.mkv"), "-vf", f"setpts=PTS-STARTPTS,{scale}", "-c:v", "libx264", "-qp", "0",
+                    "-preset", "ultrafast", uclip], check=True)
+    graph = (
+        f"[0:v][1:v]overlay={LEFT_X + BEZEL}:{MON_Y + BEZEL}[b1];[b1][2:v]overlay={RIGHT_X + BEZEL}:{MON_Y + BEZEL},"
+        f"ass={ass},split[x][y];[x]palettegen=max_colors={COLORS}:stats_mode=diff[p];[y][p]paletteuse=dither=none:diff_mode=rectangle"
+    )
+    # the background is a still: one frame, held by -loop with the clips' rate
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-loop", "1", "-framerate", str(FPS), "-t", f"{dur:.3f}", "-i", bg,
+                    "-i", wclip, "-i", uclip, "-filter_complex", graph.replace("[0:v][1:v]", "[0:v][1:v]", 1).replace("[b1][2:v]", "[b1][2:v]"),
+                    "-t", f"{dur:.3f}", gif], check=True)
+    print(f"shift {a:.3f}s, {dur:.1f}s, {os.path.getsize(gif) // 1024} KB")
+
+
+main()

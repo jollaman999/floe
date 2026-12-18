@@ -9,6 +9,10 @@
 <p align="center"><a href="README.md">English</a> | <a href="README.ko.md">한국어</a> | 日本語 | <a href="README.zh-CN.md">简体中文</a></p>
 
 <p align="center">
+  <img src="docs/kvm.ja.gif" alt="Windows コンピューターのマウスとキーボードがそのまま Ubuntu コンピューターへ続く様子: カーソルが端を越え、そこで入力と貼り付けをして戻ってくる" width="900" />
+</p>
+
+<p align="center">
   <img src="docs/demo.ja.gif" alt="カーソルが一方のコンピューターを離れ、もう一方で入力と貼り付けをして戻ってくる様子" width="720" />
 </p>
 

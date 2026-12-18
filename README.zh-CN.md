@@ -9,6 +9,10 @@
 <p align="center"><a href="README.md">English</a> | <a href="README.ko.md">한국어</a> | <a href="README.ja.md">日本語</a> | 简体中文</p>
 
 <p align="center">
+  <img src="docs/kvm.zh-CN.gif" alt="一套鼠标键盘从 Windows 电脑延伸到 Ubuntu 电脑:光标越过边缘,在那里输入并粘贴,然后回来" width="900" />
+</p>
+
+<p align="center">
   <img src="docs/demo.zh-CN.gif" alt="光标离开一台电脑,在另一台电脑上输入并粘贴,然后回来" width="720" />
 </p>
 
