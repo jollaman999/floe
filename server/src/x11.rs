@@ -888,6 +888,10 @@ impl Ctx {
         let mut edge = None;
         let mut carrying = false;
         for out in self.out.drain(..) {
+            if !matches!(out, Out::Motion(..)) {
+                // Motion so far goes out before what follows it.
+                self.motion.flush();
+            }
             match out {
                 Out::Send(msg) => {
                     carrying |= matches!(msg, Msg::DragFiles { .. });
@@ -970,8 +974,8 @@ impl Ctx {
         log!("current rate {motions} Hz (raw motion events {moves}/s, send errors {errors}){at}");
     }
 
-    /// Handles every event that arrived on either connection; an error when
-    /// one broke.
+    /// Handles every event that arrived on either connection, then sends the
+    /// newest position; an error when a connection broke.
     fn drain(&mut self) -> Result<(), String> {
         loop {
             let ev = match self.x.raw.poll_for_event() {
@@ -980,7 +984,11 @@ impl Ctx {
             };
             match ev {
                 Ok(Some(ev)) => self.on_event(ev)?,
-                Ok(None) => return self.local_recheck(),
+                Ok(None) => {
+                    let r = self.local_recheck();
+                    self.motion.flush();
+                    return r;
+                }
                 Err(e) => return Err(e.to_string()),
             }
         }
@@ -1019,11 +1027,14 @@ fn capture_thread(
         return;
     }
     let roots = p.engine.roots();
+    let mut motion = p.motion;
+    // This loop reads the input itself: positions go out from here.
+    motion.set_direct();
     let mut c = Ctx {
         x,
         roots,
         engine: p.engine,
-        motion: p.motion,
+        motion,
         events: p.events,
         out: Vec::new(),
         monitors,

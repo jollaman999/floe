@@ -557,15 +557,31 @@ const RESEND_AFTER: [Duration; 3] = [
     Duration::from_millis(60),
 ];
 
-/// Motion sender for the capture. [`MotionOut::send`] only hands the position,
-/// with the session [`MotionOut::select`] chose, to a thread of its own that
-/// sends it, so the low-level hook that calls it never waits on the socket.
-/// When positions come faster than they go out, only the newest is sent. When
-/// they stop, the last one is sent again at [`RESEND_AFTER`], unless a session
-/// is selected first; after that the thread waits without a timeout.
+/// Motion sender for the capture, with a thread of its own.
+///
+/// By default [`MotionOut::send`] only hands the position, with the session
+/// [`MotionOut::select`] chose, to that thread, which sends it, so the
+/// low-level hook that calls it never waits on the socket. When positions
+/// come faster than they go out, only the newest is sent.
+///
+/// A capture that reads its input in a loop of its own (X11, wlroots, the
+/// portal) calls [`MotionOut::set_direct`] instead: then `send` keeps the
+/// newest position and [`MotionOut::flush`], called once the input read so
+/// far is handled, sends it on the calling thread, as soon as the move is
+/// read and without waking another thread for every move.
+///
+/// Either way, when positions stop, the thread sends the last one again at
+/// [`RESEND_AFTER`], unless a session is selected first; after that it waits
+/// without a timeout.
 pub(crate) struct MotionOut {
     shared: Arc<MotionShared>,
+    targets: Motions,
+    status: Arc<Status>,
     current: Option<u64>,
+    /// Sends from the calling thread (see [`MotionOut::set_direct`]).
+    direct: bool,
+    /// The newest position for [`MotionOut::flush`] (session, position).
+    held: Option<(u64, (i32, i32))>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -590,6 +606,16 @@ struct Pending {
     /// one is not sent again: the cursor entered or left a screen since, and
     /// a position from before that must not follow the Enter.
     selection: u64,
+    /// The last position sent, when it went out first, and how many times it
+    /// went out again.
+    last: Option<(Queued, Instant, usize)>,
+    /// Positions are sent by the capture's thread (see
+    /// [`MotionOut::set_direct`]).
+    direct: bool,
+    /// The thread waits without a timeout, so a position sent directly has
+    /// to wake it for the re-sends. While it waits for a re-send it is not
+    /// woken: it looks at `last` again when it wakes.
+    idle: bool,
     stop: bool,
 }
 
@@ -611,7 +637,7 @@ impl MotionOut {
     fn start(targets: Motions, status: Arc<Status>) -> io::Result<MotionOut> {
         let shared = Arc::new(MotionShared::default());
         let thread = {
-            let shared = shared.clone();
+            let (shared, targets, status) = (shared.clone(), targets.clone(), status.clone());
             thread::Builder::new()
                 .name("motion".into())
                 .spawn(move || {
@@ -621,13 +647,29 @@ impl MotionOut {
         };
         Ok(MotionOut {
             shared,
+            targets,
+            status,
             current: None,
+            direct: false,
+            held: None,
             thread: Some(thread),
         })
     }
 
+    /// From now on [`MotionOut::send`] only keeps the newest position, and
+    /// [`MotionOut::flush`] sends it on the calling thread. For a capture
+    /// that reads its input in a loop of its own and calls `flush` each time
+    /// it has handled what it read; not for a hook that must not wait on the
+    /// socket.
+    pub fn set_direct(&mut self) {
+        self.direct = true;
+        lock(&self.shared.pending).direct = true;
+    }
+
     /// Later motion goes to the client of session `id`.
     pub fn select(&mut self, id: u64) {
+        // A position kept for the session selected so far goes to it first.
+        self.flush();
         self.current = Some(id);
         lock(&self.shared.pending).selection += 1;
     }
@@ -638,6 +680,10 @@ impl MotionOut {
             self.shared.errors.fetch_add(1, Ordering::Relaxed);
             return;
         };
+        if self.direct {
+            self.held = Some((id, (x, y)));
+            return;
+        }
         let mut p = lock(&self.shared.pending);
         p.pos = Some(Queued {
             id,
@@ -646,6 +692,32 @@ impl MotionOut {
         });
         drop(p);
         self.shared.ready.notify_one();
+    }
+
+    /// Sends the position [`MotionOut::send`] kept, if any, on this thread
+    /// (after [`MotionOut::set_direct`]; else there is none).
+    pub fn flush(&mut self) {
+        let Some((id, at)) = self.held.take() else {
+            return;
+        };
+        // Sent with `pending` held, as the thread's re-sends are: a re-send
+        // of an older position cannot go out in between and be taken for the
+        // newest one.
+        let mut p = lock(&self.shared.pending);
+        let q = Queued {
+            id,
+            at,
+            selection: p.selection,
+        };
+        let sent = send_queued(&self.targets, &q);
+        if sent.is_some() {
+            p.last = Some((q, Instant::now(), 0));
+            if p.idle {
+                self.shared.ready.notify_one();
+            }
+        }
+        drop(p);
+        count_sent(&self.shared, &self.status, sent, false);
     }
 
     /// Motion datagrams sent so far, not counting re-sends.
@@ -659,79 +731,101 @@ impl MotionOut {
     }
 }
 
+/// Sends `q` to its session: `None` when the session is gone, else whether
+/// the datagram went out.
+fn send_queued(targets: &Motions, q: &Queued) -> Option<bool> {
+    let mut targets = lock(targets);
+    targets.get_mut(&q.id).map(|t| {
+        if t.peer.changed.swap(false, Ordering::AcqRel) {
+            let addr = *lock(&t.peer.addr);
+            t.sender.set_peer(addr);
+        }
+        t.sender.send(q.at.0, q.at.1).is_ok()
+    })
+}
+
+/// Counts a send, or a re-send when `again`.
+fn count_sent(shared: &MotionShared, status: &Status, sent: Option<bool>, again: bool) {
+    match (sent, again) {
+        (Some(true), false) => {
+            shared.sent.fetch_add(1, Ordering::Relaxed);
+            status.count_motion();
+        }
+        (Some(true), true) => {
+            #[cfg(test)]
+            shared.resent.fetch_add(1, Ordering::Relaxed);
+        }
+        // The session ended: there is no cursor to put right.
+        (None, true) => {}
+        (Some(false), _) | (None, false) => {
+            shared.errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// The thread of [`MotionOut`]: sends each queued position, then the last one
 /// again at [`RESEND_AFTER`] while nothing newer comes.
 fn motion_loop(shared: &MotionShared, targets: &Motions, status: &Status) {
-    // The last position sent, when it went out first, and how many times it
-    // went out again.
-    let mut last: Option<(Queued, Instant, usize)> = None;
+    let mut p = lock(&shared.pending);
     loop {
-        let (q, again) = {
-            let mut p = lock(&shared.pending);
-            loop {
-                if let Some(q) = p.pos.take() {
-                    break (q, false);
-                }
-                if p.stop {
-                    return;
-                }
-                let due = last
-                    .filter(|(q, _, n)| q.selection == p.selection && *n < RESEND_AFTER.len())
-                    .map(|(q, at, n)| (q, at + RESEND_AFTER[n]));
-                match due {
-                    Some((q, due)) => {
-                        let now = Instant::now();
-                        if now >= due {
-                            break (q, true);
-                        }
-                        p = match shared.ready.wait_timeout(p, due - now) {
-                            Ok((p, _)) => p,
-                            Err(e) => e.into_inner().0,
-                        };
-                    }
-                    None => {
-                        last = None;
-                        p = shared.ready.wait(p).unwrap_or_else(|e| e.into_inner());
-                    }
-                }
-                #[cfg(test)]
-                shared.wakes.fetch_add(1, Ordering::Relaxed);
+        let (q, again) = loop {
+            if let Some(q) = p.pos.take() {
+                break (q, false);
             }
+            if p.stop {
+                return;
+            }
+            let due = p
+                .last
+                .filter(|(q, _, n)| q.selection == p.selection && *n < RESEND_AFTER.len())
+                .map(|(q, at, n)| (q, at + RESEND_AFTER[n]));
+            match due {
+                Some((q, due)) => {
+                    let now = Instant::now();
+                    if now >= due {
+                        break (q, true);
+                    }
+                    p = match shared.ready.wait_timeout(p, due - now) {
+                        Ok((p, _)) => p,
+                        Err(e) => e.into_inner().0,
+                    };
+                }
+                None => {
+                    p.last = None;
+                    p.idle = true;
+                    p = shared.ready.wait(p).unwrap_or_else(|e| e.into_inner());
+                    p.idle = false;
+                }
+            }
+            #[cfg(test)]
+            shared.wakes.fetch_add(1, Ordering::Relaxed);
         };
-        let mut targets = lock(targets);
-        let sent = targets.get_mut(&q.id).map(|t| {
-            if t.peer.changed.swap(false, Ordering::AcqRel) {
-                let addr = *lock(&t.peer.addr);
-                t.sender.set_peer(addr);
-            }
-            t.sender.send(q.at.0, q.at.1).is_ok()
-        });
-        drop(targets);
-        match &mut last {
-            Some((_, _, n)) if again => *n += 1,
-            _ => last = Some((q, Instant::now(), 0)),
+        // With direct sends a re-send goes out with `pending` held (see
+        // `MotionOut::flush`); otherwise only this thread sends, and the
+        // capture is not kept waiting on the socket.
+        let sent = if again && p.direct {
+            send_queued(targets, &q)
+        } else {
+            drop(p);
+            let sent = send_queued(targets, &q);
+            p = lock(&shared.pending);
+            sent
+        };
+        if !again {
+            p.last = Some((q, Instant::now(), 0));
+        } else if sent.is_none() {
+            p.last = None;
+        } else if let Some((_, _, n)) = &mut p.last {
+            *n += 1;
         }
-        match (sent, again) {
-            (Some(true), false) => {
-                shared.sent.fetch_add(1, Ordering::Relaxed);
-                status.count_motion();
-            }
-            (Some(true), true) => {
-                #[cfg(test)]
-                shared.resent.fetch_add(1, Ordering::Relaxed);
-            }
-            // The session ended: there is no cursor to put right.
-            (None, true) => last = None,
-            (Some(false), _) | (None, false) => {
-                shared.errors.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+        count_sent(shared, status, sent, again);
     }
 }
 
 /// Sends what is queued, then ends the sending thread.
 impl Drop for MotionOut {
     fn drop(&mut self) {
+        self.flush();
         lock(&self.shared.pending).stop = true;
         self.shared.ready.notify_one();
         if let Some(t) = self.thread.take() {
@@ -739,7 +833,6 @@ impl Drop for MotionOut {
         }
     }
 }
-
 #[cfg(test)]
 mod motion_tests {
     use super::*;
@@ -873,6 +966,91 @@ mod motion_tests {
         assert_eq!(link.join().unwrap(), 1);
         let end = got.last().map(|m| (m.x, m.y));
         assert_eq!(end, Some((49, 7)), "{got:?}");
+    }
+    /// As [`stroke`], for a capture that sends directly: a flush after each
+    /// move, as after each batch of input read.
+    fn direct_stroke(out: &mut MotionOut) {
+        for x in 0..50 {
+            out.send(x, 7);
+            out.flush();
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn direct_sends_only_the_newest_position_at_the_flush() {
+        let sock = client_socket(Duration::from_millis(300));
+        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let mut rx = client.motion_receiver(sock);
+        out.set_direct();
+        out.send(1, 7);
+        out.send(2, 7);
+        assert!(rx.recv().is_err(), "nothing goes out before the flush");
+        out.flush();
+        let got = arrivals(&mut rx);
+        assert_eq!(got.len(), 1 + RESEND_AFTER.len(), "{got:?}");
+        assert!(got.iter().all(|m| (m.x, m.y) == (2, 7)), "{got:?}");
+        assert_eq!(out.sent(), 1);
+        assert_eq!(out.send_errors(), 0);
+    }
+
+    #[test]
+    fn direct_sends_re_send_the_last_position_and_never_an_older_one_after_a_newer() {
+        let sock = client_socket(Duration::from_millis(300));
+        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let mut rx = client.motion_receiver(sock);
+        out.set_direct();
+        direct_stroke(&mut out);
+        let got = arrivals(&mut rx);
+        // Re-sends during the stroke (a test thread slept past 4 ms) and
+        // after it never put the cursor back.
+        assert!(got.windows(2).all(|w| w[0].x <= w[1].x), "{got:?}");
+        let last: Vec<_> = got.iter().filter(|m| (m.x, m.y) == (49, 7)).collect();
+        assert_eq!(last.len(), 1 + RESEND_AFTER.len(), "{got:?}");
+        for (m, after) in last[1..].iter().zip(RESEND_AFTER) {
+            let gap = Duration::from_micros(u64::from(m.t_us.wrapping_sub(last[0].t_us)));
+            assert!(gap >= after, "{gap:?} < {after:?}");
+        }
+        assert_eq!(out.sent(), 50);
+        let resent = out.shared.resent.load(Ordering::Relaxed);
+        assert_eq!(out.sent() + resent, got.len() as u64);
+
+        // At rest the thread sleeps until the next move.
+        let wakes = out.shared.wakes.load(Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(out.shared.wakes.load(Ordering::Relaxed), wakes);
+
+        // The next move goes out and wakes it for its re-sends.
+        out.send(60, 7);
+        out.flush();
+        let got = arrivals(&mut rx);
+        assert_eq!(got.len(), 1 + RESEND_AFTER.len(), "{got:?}");
+        assert!(got.iter().all(|m| (m.x, m.y) == (60, 7)), "{got:?}");
+    }
+
+    #[test]
+    fn direct_a_new_selection_sends_the_kept_position_without_re_sends() {
+        let sock = client_socket(Duration::from_millis(300));
+        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let mut rx = client.motion_receiver(sock);
+        out.set_direct();
+        out.send(5, 7);
+        out.select(1);
+        let got = arrivals(&mut rx);
+        assert_eq!(got.iter().map(|m| (m.x, m.y)).collect::<Vec<_>>(), [(5, 7)]);
+        assert_eq!(out.shared.resent.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn direct_a_kept_position_goes_out_when_the_sender_ends() {
+        let sock = client_socket(Duration::from_millis(300));
+        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let mut rx = client.motion_receiver(sock);
+        out.set_direct();
+        out.send(9, 7);
+        drop(out);
+        let (m, _) = rx.recv().unwrap();
+        assert_eq!((m.x, m.y), (9, 7));
     }
 }
 

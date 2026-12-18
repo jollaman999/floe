@@ -386,6 +386,10 @@ impl Capturer {
                 self.stop();
                 return why;
             }
+            // The newest position goes out once the input read so far is handled.
+            if let Some(a) = &mut self.active {
+                a.motion.flush();
+            }
             self.log_stats();
             let timeout = (!self.stats.is_empty() && proto::status::verbose())
                 .then(|| STATS_EVERY.saturating_sub(self.stats_at.elapsed()));
@@ -399,9 +403,12 @@ impl Capturer {
     fn start(&mut self, p: CaptureParams) -> Result<(), String> {
         self.stop();
         let roots = p.engine.roots();
+        let mut motion = p.motion;
+        // This loop reads the input itself: positions go out from here.
+        motion.set_direct();
         let mut a = Active {
             engine: p.engine,
-            motion: p.motion,
+            motion,
             events: p.events,
             roots,
             zones: Vec::new(),
@@ -581,6 +588,10 @@ impl Capturer {
             return;
         };
         for out in self.out.drain(..) {
+            if !matches!(out, Out::Motion(..)) {
+                // Motion so far goes out before what follows it.
+                a.motion.flush();
+            }
             match out {
                 Out::Send(msg) => {
                     let _ = a.events.send(Event::Send(msg));

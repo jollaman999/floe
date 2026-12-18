@@ -827,6 +827,10 @@ impl State {
         while i < self.out.len() {
             let out = self.out[i].clone();
             i += 1;
+            if !matches!(out, Out::Motion(..)) {
+                // Motion so far goes out before what follows it.
+                self.motion.flush();
+            }
             match out {
                 Out::Send(msg) => {
                     let _ = self.events.send(Event::Send(msg));
@@ -923,6 +927,8 @@ fn capture_thread(
             return;
         }
     };
+    // This loop reads the input itself: positions go out from here.
+    state.motion.set_direct();
     // Seat capabilities and output geometry, then the configures of the strips.
     for _ in 0..2 {
         if let Err(e) = queue.roundtrip(&mut state) {
@@ -994,9 +1000,11 @@ fn capture_thread(
 }
 
 /// Sends what is queued, waits until the socket is readable or `POLL`
-/// passed, and handles what arrived.
+/// passed, and handles what arrived. The newest position goes out each time
+/// the events read so far are handled.
 fn wait(conn: &Connection, queue: &mut EventQueue<State>, state: &mut State) -> Result<(), String> {
     queue.dispatch_pending(state).map_err(|e| e.to_string())?;
+    state.motion.flush();
     conn.flush().map_err(|e| e.to_string())?;
     if let Some(guard) = queue.prepare_read() {
         let readable = {
@@ -1018,6 +1026,7 @@ fn wait(conn: &Connection, queue: &mut EventQueue<State>, state: &mut State) -> 
         }
     }
     queue.dispatch_pending(state).map_err(|e| e.to_string())?;
+    state.motion.flush();
     conn.flush().map_err(|e| e.to_string())
 }
 
