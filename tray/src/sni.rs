@@ -30,6 +30,11 @@ impl ksni::Tray for Item {
         APP_NAME.into()
     }
 
+    /// A click on the icon opens the settings window.
+    fn activate(&mut self, _x: i32, _y: i32) {
+        super::open_settings();
+    }
+
     fn category(&self) -> ksni::Category {
         ksni::Category::ApplicationStatus
     }

@@ -15,7 +15,7 @@ use std::thread::JoinHandle;
 
 use proto::status::Status;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -127,6 +127,7 @@ fn build(view: &View) -> Result<TrayIcon, String> {
     TrayIconBuilder::new()
         .with_id(APP_NAME)
         .with_menu(Box::new(build_menu(view)?))
+        .with_menu_on_left_click(false)
         .with_menu_on_left_click(true)
         .with_tooltip(tooltip(view))
         .with_icon(make_icon(view)?)
@@ -231,6 +232,17 @@ fn run(
             super::open_settings();
         }
     })));
+    // A left click on the icon opens the settings window; the right one the menu.
+    TrayIconEvent::set_event_handler(Some(|event: TrayIconEvent| {
+        if let TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        } = event
+        {
+            super::open_settings();
+        }
+    }));
     let _ = ready.send(Ok(window as usize));
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -254,6 +266,7 @@ fn run(
         DestroyWindow(window);
     }
     MenuEvent::set_event_handler(None);
+    TrayIconEvent::set_event_handler(None::<fn(TrayIconEvent)>);
     drop(tray);
 }
 
