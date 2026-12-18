@@ -121,7 +121,7 @@ def draw():
 def main(folder):
     big = draw()
     big.save(f"{folder}/floe-1024.png")
-    for size in (16, 24, 32, 48, 64, 128, 256):
+    for size in (16, 24, 32, 48, 64, 128, 256, 512):
         big.resize((size, size), Image.LANCZOS).save(f"{folder}/floe-{size}.png")
 
 

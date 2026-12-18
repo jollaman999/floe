@@ -1,6 +1,13 @@
-# <img src="assets/floe-128.png" alt="" width="36" align="absmiddle" /> Floe
+<p align="center">
+  <img src="assets/floe-512.png" alt="The Floe icon: a cursor hopping from one ice floe to another" width="200" />
+</p>
 
-A low-latency KVM built for high polling rate mice.
+<h1 align="center">Floe</h1>
+
+<p align="center">A low-latency KVM built for high polling rate mice.</p>
+
+<!-- A demo GIF of the cursor crossing between the two computers goes here,
+     as ![...](docs/demo.gif), once it is filmed. -->
 
 **Floe shares one mouse and keyboard between two computers.** The computer the
 mouse and keyboard are plugged into runs the server; the other one runs the
