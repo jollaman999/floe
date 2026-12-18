@@ -111,6 +111,68 @@ def log_has(text):
         return False
 
 
+FLOE = os.path.expanduser("~/bin/floe")
+SETTINGS = "floe"
+SETTINGS_ENV = dict(os.environ, XDG_CONFIG_HOME="/tmp/settings-demo")
+# Colours of the settings window's layout box (light theme).
+SELECTED, OTHER, HERE, WHITE = (26, 95, 180), (98, 140, 196), (222, 228, 237), (255, 255, 255)
+
+
+def boxes(w):
+    """Finds, on a shot of the settings window `w`, the layout box's screens
+    (selected client, other client, this computer: x0 y0 x1 y1) and the row
+    of the field that names a new screen (x0 x1 y)."""
+    from PIL import Image
+    time.sleep(0.12)                             # the window draws a drop on its next frame
+    d("shot", "/tmp/layout.png")
+    im = Image.open("/tmp/layout.png").convert("RGB")
+    px = im.load()
+    x, top, bottom = w["x"] + 30, w["y"] + 120, min(w["y"] + w["h"], SCREEN_H) - 1
+    # The layout box: the tallest white run down a column near the left edge.
+    best, y = (0, 0), top
+    while y < bottom:
+        if px[x, y] == WHITE:
+            y0 = y
+            while y < bottom and px[x, y] == WHITE:
+                y += 1
+            best = max(best, (y - y0, y0))
+        y += 1
+    ch, cy0 = best
+    out = {}
+    for name, colour in (("selected", SELECTED), ("other", OTHER), ("here", HERE)):
+        pts = [(i, j) for j in range(cy0, cy0 + ch, 2) for i in range(w["x"], w["x"] + w["w"], 2)
+               if px[i, j] == colour]
+        if pts:
+            xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+            out[name] = (min(xs), min(ys), max(xs), max(ys))
+    # The name field: the first long white run on a row below the layout box
+    # (the hint text inside it breaks the run for a few pixels).
+    for j in range(cy0 + ch + 5, bottom):
+        runs, s, last = [], None, None
+        for i in range(w["x"] + 20, w["x"] + w["w"] - 20):
+            if px[i, j] == WHITE:
+                if s is None or i - last > 8:
+                    if s is not None:
+                        runs.append((s, last))
+                    s = i
+                last = i
+        if s is not None:
+            runs.append((s, last))
+        long = [r for r in runs if r[1] - r[0] > 100]
+        if long:
+            out["field"] = (long[0][0], long[0][1], j + 8)
+            break
+    print("boxes", out, flush=True)
+    return out
+
+
+def drag(box, to, secs=0.45):
+    """Takes hold of `box` in its middle and drops its middle at `to`."""
+    cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+    d("move", cx, cy, 0.25)
+    d("drag", cx, cy, to[0], to[1], secs)
+
+
 pos = [0, 0]
 rng = random.Random(7)
 
@@ -211,6 +273,24 @@ for name, text in (("notes.txt", "Floe: one mouse and keyboard, several computer
     with open(f"/tmp/share/{name}", "w") as f:
         f.write(text)
 subprocess.run(["cp", "/assets/floe-128.png", "/tmp/share/logo.png"], check=True)
+# The settings the window shows: a server with one client, the laptop, on
+# its right, lined up by the middles so a drop keeps its offset.
+os.makedirs("/tmp/settings-demo/floe", exist_ok=True)
+with open("/tmp/settings-demo/floe/floe.conf", "w") as f:
+    f.write("role = server\nsecret = abcde-fghjk-mnpqr-stuvw-xyz23-45678\nlisten = 0.0.0.0:24801\n"
+            "client.laptop.side = right\nclient.laptop.align = center\n")
+# The settings window adds its menu entry and icon when it first starts, and
+# the dock shows a stock icon for a window whose entry came after it. Started
+# once before the take, and closed as soon as they are there.
+menu = os.path.expanduser("~/.local/share/applications/floe.desktop")
+if not os.path.exists(menu):
+    warm = subprocess.Popen([FLOE, "settings"], env=dict(SETTINGS_ENV, XDG_CONFIG_HOME="/tmp/settings-warm"),
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    end = time.time() + 20
+    while not os.path.exists(menu) and time.time() < end:
+        time.sleep(0.05)
+    warm.terminate()
+    warm.wait()
 # The client asked for the input and the clipboard when it started; GNOME
 # shows its Remote Desktop dialog until it is answered.
 dlg = wait_window(DIALOG, timeout=30)
@@ -239,6 +319,70 @@ while not any("hello" in l for l in open(FS_LOG, errors="replace").read().splitl
     time.sleep(0.2)
 time.sleep(1.5)
 mark("ready")
+
+# The settings window, as a server would show it: a settings file of its own
+# (XDG_CONFIG_HOME), so that nothing it saves touches the running client,
+# which starts again when its own file changes.
+mark("settings_start")
+subprocess.Popen([FLOE, "settings"], env=SETTINGS_ENV,
+                 stdout=open("/tmp/settings.log", "w"), stderr=subprocess.STDOUT)
+wait_window(SETTINGS, timeout=30)
+time.sleep(1.5)                                  # the window sizes itself to what it shows
+w = window(SETTINGS)
+b = boxes(w)
+mark("settings", w["x"], w["y"], w["w"], w["h"])
+t = time.time()
+
+
+def hold(secs):
+    """Waits until `secs` after the last step began (finding the boxes counts)."""
+    global t
+    time.sleep(max(0.0, t + secs - time.time()))
+    t = time.time()
+
+
+hold(0.7)                                        # as saved: the laptop on the right
+here = b["here"]
+drag(b["selected"], (here[0] - (here[2] - here[0]) / 2, (here[1] + here[3]) / 2))
+t = time.time()
+mark("layout_left")
+b = boxes(w)
+hold(0.6)
+here, ww = b["here"], b["here"][2] - b["here"][0]
+# Above, a little to the right: the alignment keeps the offset it was dropped at.
+drag(b["selected"], ((here[0] + here[2]) / 2 + 0.4 * ww, here[1] - (here[3] - here[1]) / 2))
+t = time.time()
+mark("layout_top")
+b = boxes(w)
+hold(0.6)
+# A second client, by name: it takes a free side of this computer.
+fx0, fx1, fy = b["field"]
+d("move", (fx0 + fx1) / 2, fy, 0.3)
+d("click")
+time.sleep(0.1)
+for ch in "tablet":
+    d("key", hex(ord(ch)))
+    time.sleep(0.03)
+d("move", fx1 + 26, fy, 0.2)
+time.sleep(0.05)
+d("click")
+t = time.time()
+mark("layout_two")
+b = boxes(w)
+hold(0.6)
+# And that one beside the other client instead.
+lap = b["other"]
+drag(b["selected"], (lap[2] + (lap[2] - lap[0]) / 2, (lap[1] + lap[3]) / 2))
+t = time.time()
+mark("layout_chain")
+hold(0.8)
+d("move", w["x"] + L["settings_close"][0], w["y"] + L["settings_close"][1], 0.3)
+time.sleep(0.05)
+d("click")
+wait_window(SETTINGS, present=False)
+time.sleep(0.2)
+mark("settings_end")
+d("move", *L["park"], 0.4)
 
 # The text editor, in place, with a bigger font so it reads in the GIF.
 subprocess.Popen(["gnome-text-editor", "--standalone", "--new-window"],

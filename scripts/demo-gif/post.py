@@ -59,6 +59,8 @@ FONT, CAPTIONS = {
         "paste": "Text copied on the server is pasted here",
         "image": "Images too: copied on the server, pasted as a picture",
         "files": "Files too: copied on the server, pasted into this folder",
+        "setup": "Set it up in one window",
+        "place": "Put each screen where it really is",
         "back": "Push the cursor back off the edge and it returns",
     }),
     "ko": ("Noto Sans CJK KR", {
@@ -69,6 +71,8 @@ FONT, CAPTIONS = {
         "paste": "서버에서 복사한 글을 여기에 붙여넣습니다",
         "image": "이미지도 서버에서 복사해 그림으로 붙여넣을 수 있습니다",
         "files": "파일도 서버에서 복사해 이 폴더에 붙여넣습니다",
+        "setup": "설정은 창 하나로",
+        "place": "화면을 실제 놓인 자리대로",
         "back": "커서를 가장자리 밖으로 밀면 다시 돌아갑니다",
     }),
     "ja": ("Noto Sans CJK JP", {
@@ -79,6 +83,8 @@ FONT, CAPTIONS = {
         "paste": "サーバーでコピーしたテキストをここに貼り付けます",
         "image": "画像もサーバーでコピーして、そのまま貼り付けられます",
         "files": "ファイルもサーバーでコピーして、このフォルダーに貼り付けます",
+        "setup": "設定はひとつのウィンドウで",
+        "place": "画面は実際に置いた場所のとおりに",
         "back": "カーソルを端から押し戻すと元に戻ります",
     }),
     "zh-CN": ("Noto Sans CJK SC", {
@@ -89,27 +95,32 @@ FONT, CAPTIONS = {
         "paste": "在服务器上复制的文字,粘贴到这里",
         "image": "图片也一样:在服务器上复制,在这里粘贴成图片",
         "files": "文件也可以:在服务器上复制,粘贴到这个文件夹",
+        "setup": "一个窗口完成设置",
+        "place": "屏幕按实际摆放的位置排列",
         "back": "把光标推回边缘,它就回去了",
     }),
 }[LANG]
 
 
 def plan(m):
-    raw = [  # source time ranges kept, in order: the editor, Writer, Files
-        (m["editor"] + 0.3, m["pasted"] + 1.2),
-        (m["writer"] - 0.2, m["image_pasted"] + 1.0),
-        (m["files"] - 0.2, m["end"] + 0.3),
+    raw = [  # source time ranges kept, in order: settings, the editor, Writer, Files
+        (m["settings"] - 0.2, m["settings_end"] - 0.15),
+        (m["editor"] + 0.3, m["pasted"] + 0.8),
+        (m["writer"] - 0.2, m["image_pasted"] + 0.7),
+        (m["files"] - 0.2, m["end"] - 0.4),
     ]
     segments, _ = cut(raw)
     captions = [  # (source start, source end, text)
-        (raw[0][0], m["enter"], CAPTIONS["tray"]),
+        (raw[0][0], m["layout_left"] + 0.5, CAPTIONS["setup"]),
+        (m["layout_left"] + 0.5, raw[0][1], CAPTIONS["place"]),
+        (raw[1][0], m["enter"], CAPTIONS["tray"]),
         (m["enter"], m["enter"] + 1.6, CAPTIONS["enter"]),
         (m["enter"] + 1.6, m["typing"], CAPTIONS["speed"]),
         (m["typing"], m["offer"], CAPTIONS["typing"]),
-        (m["offer"], raw[0][1], CAPTIONS["paste"]),
-        (raw[1][0], raw[1][1], CAPTIONS["image"]),
-        (raw[2][0], m["files_pasted"] + 1.0, CAPTIONS["files"]),
-        (m["files_pasted"] + 1.0, raw[2][1], CAPTIONS["back"]),
+        (m["offer"], raw[1][1], CAPTIONS["paste"]),
+        (raw[2][0], raw[2][1], CAPTIONS["image"]),
+        (raw[3][0], m["files_pasted"] + 1.0, CAPTIONS["files"]),
+        (m["files_pasted"] + 1.0, raw[3][1], CAPTIONS["back"]),
     ]
     return segments, captions
 

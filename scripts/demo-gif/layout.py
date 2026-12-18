@@ -15,4 +15,6 @@ L = {
     "writer_text": (350, 330),
     "files_at": (200, 80),
     "files_inside": (450, 300),
+    # the settings window's close button in its title bar, as an offset from the window
+    "settings_close": (681, 18),
 }

@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/demo.gif" alt="The cursor leaves one computer, types and pastes on another, and comes back" width="720" />
+  <img src="docs/demo.gif" alt="The Floe settings window places client screens by dragging; then the cursor leaves one computer, types and pastes text, an image and files on another, and comes back" width="720" />
 </p>
 
 **Floe shares one mouse and keyboard between multiple computers.** The

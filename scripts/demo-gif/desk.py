@@ -7,7 +7,7 @@
 #   desk.py CMD ARGS...           send one command to the server
 # Commands: move X Y [SECONDS] | click [left|right] | key KEYSYM |
 #   keys KEYSYM... (held down in order, then let go, as for Ctrl+V) |
-#   shot PATH | rec PATH | stop | windows | movewin TITLE X Y | pos
+#   drag X0 Y0 X1 Y1 SECONDS | shot PATH | rec PATH | stop | windows | movewin TITLE X Y | pos
 import json, math, os, socket, subprocess, sys, threading, time
 
 SOCK = "/tmp/desk.sock"
@@ -100,6 +100,24 @@ def serve():
             for k in reversed(ks):
                 rds.NotifyKeyboardKeysym(k, False)
                 time.sleep(0.04)
+            return "ok"
+        if cmd == "drag":
+            # drag X0 Y0 X1 Y1 SECONDS: press at the start, ease to the end, let go
+            x0, y0, x1, y1, secs = (float(v) for v in a[1:6])
+            motion(x0, y0)
+            time.sleep(0.08)
+            rds.NotifyPointerButton(BTN["left"], True)
+            time.sleep(0.08)
+            n = max(1, int(secs * 60))
+            t0 = time.monotonic()
+            for i in range(1, n + 1):
+                e = 0.5 - 0.5 * math.cos(math.pi * i / n)
+                motion(x0 + (x1 - x0) * e, y0 + (y1 - y0) * e)
+                dly = t0 + i * secs / n - time.monotonic()
+                if dly > 0:
+                    time.sleep(dly)
+            time.sleep(0.08)
+            rds.NotifyPointerButton(BTN["left"], False)
             return "ok"
         if cmd == "pos":
             return f"{state['x']:.0f} {state['y']:.0f}"
