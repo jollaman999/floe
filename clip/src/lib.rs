@@ -18,7 +18,7 @@
 //! that copies what was just set would otherwise send it back.
 //!
 //! Backends: [`portal::PortalClipboard`] on Linux (the Clipboard portal on a
-//! RemoteDesktop session), [`windows::WinClipboard`] on Windows.
+//! RemoteDesktop or InputCapture session), [`windows::WinClipboard`] on Windows.
 
 use std::fmt;
 

@@ -20,10 +20,10 @@ It is made for mice that report a thousand times a second or more: every move
 the server's mouse makes is passed on as it happens, and nothing between the
 computers holds moves back to send them later in a batch.
 
-Status: work in progress. The server runs on Windows and the client on Linux
-with GNOME on Wayland; a server takes several clients at once. A Windows client
-and a Linux server are on the way. It is a new program with its own protocol
-and does not work with Synergy, Deskflow or Input Leap.
+Status: work in progress. The server runs on Windows or on Linux with GNOME
+on Wayland, the client on Linux with GNOME on Wayland; a server takes several
+clients at once. A Windows client is on the way. It is a new program with its
+own protocol and does not work with Synergy, Deskflow or Input Leap.
 
 ## How it differs
 
@@ -79,6 +79,10 @@ There are no release builds yet; build Floe from source (see Building below).
    ```powershell
    floe.exe server --secret SECRET --side right
    ```
+
+   A Linux server runs `floe server` the same way. GNOME asks to allow input
+   capture; from GNOME 51 it keeps the answer and shares the clipboard too,
+   while GNOME 50 and older ask at every start and share no clipboard.
 
 4. Start the client and point it at the server. GNOME asks once to allow remote
    interaction; allow it.
@@ -167,7 +171,7 @@ left, so moving straight across and back returns to the same place.
 ```mermaid
 flowchart LR
     subgraph server [Server: the computer with the mouse]
-        capture[["mouse and keyboard hooks<br/>raw mouse input"]]
+        capture[["Windows: mouse and keyboard hooks, raw mouse input<br/>GNOME: input capture portal, libei"]]
     end
     subgraph client [Client]
         inject[["GNOME remote desktop portal<br/>libei"]]
@@ -200,7 +204,7 @@ cargo build --release --target x86_64-pc-windows-gnu -p floe
 
 ## Planned
 
-- A Linux server and a Windows client, then macOS.
+- A Windows client, then macOS.
 
 ## License
 

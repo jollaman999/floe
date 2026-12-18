@@ -2401,7 +2401,10 @@ version = "0.1.0"
 dependencies = [
  "clip",
  "proto",
+ "reis",
+ "rustix 1.1.6",
  "windows-sys 0.61.2",
+ "zbus",
 ]
 
 [[package]]

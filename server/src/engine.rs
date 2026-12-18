@@ -65,6 +65,15 @@ enum Mode {
     Remote(Remote),
 }
 
+/// Linux evdev code of Scroll Lock, the emergency release for capture layers
+/// that see evdev codes.
+#[cfg(any(not(windows), test))]
+pub const KEY_SCROLLLOCK: u32 = 70;
+/// Marks `Held::vk` values that stand for an evdev code (Linux capture) instead
+/// of a virtual key.
+#[cfg(any(not(windows), test))]
+const EVDEV_HELD: u32 = 1 << 31;
+
 /// A key swallowed while remote; `code` is `None` for keys without an evdev code.
 #[derive(Debug, Clone, Copy)]
 struct Held {
@@ -332,6 +341,42 @@ impl Engine {
             }
             // Pressed before entering: let the local system see the release.
             None => false,
+        }
+    }
+
+    /// Key event that already carries a Linux evdev code, the code the client
+    /// takes (Linux capture). Returns true to swallow it.
+    #[cfg(any(not(windows), test))]
+    pub fn on_evdev_key(&mut self, code: u32, down: bool, out: &mut Vec<Out>) -> bool {
+        if !self.is_remote() {
+            return false;
+        }
+        if code == KEY_SCROLLLOCK {
+            if down {
+                self.leave(LeaveReason::ScrollLock, out);
+            }
+            return true;
+        }
+        let held = EVDEV_HELD | code;
+        let pos = self.held_keys.iter().position(|h| h.vk == held);
+        match (down, pos) {
+            (true, None) => {
+                self.held_keys.push(Held {
+                    vk: held,
+                    code: Some(code),
+                });
+                out.push(Out::Send(Msg::Key { code, down: true }));
+                true
+            }
+            // Auto repeat: the client repeats on its own.
+            (true, Some(_)) => true,
+            (false, Some(i)) => {
+                self.held_keys.remove(i);
+                out.push(Out::Send(Msg::Key { code, down: false }));
+                true
+            }
+            // Pressed before entering: let the local system see the release.
+            (false, None) => false,
         }
     }
 
@@ -767,6 +812,85 @@ mod tests {
         assert!(!e.on_button(BUTTON_LEFT, false, &mut out));
         assert!(out.is_empty());
         assert_eq!(e.local_buttons, 0);
+    }
+
+    #[test]
+    fn evdev_keys_are_forwarded_once_and_released_on_leave() {
+        let mut e = single(RIGHT, CLIENT);
+        let mut out = Vec::new();
+        assert!(!e.on_evdev_key(30, true, &mut out));
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        out.clear();
+        assert!(e.on_evdev_key(29, true, &mut out));
+        assert!(e.on_evdev_key(30, true, &mut out));
+        assert!(e.on_evdev_key(30, true, &mut out));
+        assert!(e.on_evdev_key(30, false, &mut out));
+        // Right Shift (54) stays apart from left Shift (42).
+        assert!(e.on_evdev_key(54, true, &mut out));
+        assert!(!e.on_evdev_key(31, false, &mut out));
+        e.release(&mut out);
+        let key = |code, down| Out::Send(Msg::Key { code, down });
+        assert_eq!(
+            out,
+            [
+                key(29, true),
+                key(30, true),
+                key(30, false),
+                key(54, true),
+                key(54, false),
+                key(29, false),
+                Out::Left {
+                    reason: LeaveReason::Stopped,
+                    warp: (1917, 540)
+                },
+            ]
+        );
+        assert!(!e.is_remote());
+    }
+
+    #[test]
+    fn evdev_and_hook_keys_do_not_mix_up() {
+        let (mut e, mut out) = entered();
+        out.clear();
+        // VK_A (0x41) and evdev 0x41 (KEY_F7) are different keys.
+        assert!(e.on_key(VK_A, 0x1E, false, true, &mut out));
+        assert!(e.on_evdev_key(VK_A, true, &mut out));
+        assert!(e.on_evdev_key(VK_A, false, &mut out));
+        assert_eq!(
+            out,
+            [
+                Out::Send(Msg::Key {
+                    code: 30,
+                    down: true
+                }),
+                Out::Send(Msg::Key {
+                    code: 0x41,
+                    down: true
+                }),
+                Out::Send(Msg::Key {
+                    code: 0x41,
+                    down: false
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn evdev_scroll_lock_leaves_and_is_never_sent() {
+        let (mut e, mut out) = entered();
+        out.clear();
+        assert!(e.on_evdev_key(KEY_SCROLLLOCK, true, &mut out));
+        assert_eq!(
+            out,
+            [Out::Left {
+                reason: LeaveReason::ScrollLock,
+                warp: (1917, 540)
+            }]
+        );
+        out.clear();
+        assert!(!e.on_evdev_key(KEY_SCROLLLOCK, false, &mut out));
+        e.release(&mut out);
+        assert!(out.is_empty());
     }
 
     #[test]

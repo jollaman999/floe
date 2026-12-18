@@ -16,14 +16,18 @@
 //! session, so the same [`zbus::blocking::Connection`] must be passed (an async
 //! `zbus::Connection` converts with `.into()`). This module never closes the
 //! connection or the session.
+//!
+//! The server joins an InputCapture session (version 2) the same way. The
+//! portal lets it read the clipboard only while it captures input; see
+//! [`Refresh`].
 
 use std::collections::HashMap;
 use std::ffi::{c_int, c_ulong};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::Duration;
 
@@ -99,6 +103,10 @@ struct Shared {
     /// What this session offers, by every type offered.
     offered: Mutex<HashMap<String, Arc<[u8]>>>,
     closed: AtomicBool,
+    /// Read generation of the latest change another program made.
+    latest: AtomicU64,
+    /// Types of the latest change when it could not be read, for [`Refresh`].
+    unread: Mutex<Option<Vec<String>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -146,6 +154,8 @@ impl PortalClipboard {
             gate: Gate::new(),
             offered: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
+            latest: AtomicU64::new(0),
+            unread: Mutex::new(None),
         });
         let s = shared.clone();
         thread::Builder::new()
@@ -154,6 +164,45 @@ impl PortalClipboard {
             .map_err(|e| ClipError::Portal(e.to_string()))?;
         Ok(Self { shared })
     }
+}
+
+impl PortalClipboard {
+    /// A handle that reads the latest change again if it could not be read
+    /// when it came.
+    pub fn refresher(&self) -> Refresh {
+        Refresh(Arc::downgrade(&self.shared))
+    }
+}
+
+/// Reads again a change that could not be read when it came. The portal lets
+/// an InputCapture session read the clipboard only while it captures input,
+/// so the server calls [`Refresh::refresh`] when a capture starts.
+#[derive(Clone)]
+pub struct Refresh(Weak<Shared>);
+
+impl Refresh {
+    pub fn refresh(&self) {
+        let Some(s) = self.0.upgrade() else {
+            return;
+        };
+        if s.closed.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(types) = lock(&s.unread).take() else {
+            return;
+        };
+        start_read(&s, types);
+    }
+}
+
+/// Reads the change offering `types` on a thread of its own.
+fn start_read(s: &Arc<Shared>, types: Vec<String>) {
+    let generation = s.gate.begin_read();
+    s.latest.store(generation, Ordering::Relaxed);
+    let s = s.clone();
+    let _ = thread::Builder::new()
+        .name("clip-read".into())
+        .spawn(move || read_change(&s, &types, generation));
 }
 
 impl Drop for PortalClipboard {
@@ -356,11 +405,8 @@ fn signals(iter: MessageIterator, s: Arc<Shared>) {
                     continue;
                 }
                 lock(&s.offered).clear();
-                let generation = s.gate.begin_read();
-                let s = s.clone();
-                let _ = thread::Builder::new()
-                    .name("clip-read".into())
-                    .spawn(move || read_change(&s, &mime_types, generation));
+                *lock(&s.unread) = None;
+                start_read(&s, mime_types);
             }
             Signal::Transfer {
                 session,
@@ -386,6 +432,7 @@ fn signals(iter: MessageIterator, s: Arc<Shared>) {
 /// Reads what another program offers and reports it.
 fn read_change(s: &Shared, offered: &[String], generation: u64) {
     let mut formats = Vec::new();
+    let mut failed = false;
     if let Some(mime) = pick_files(offered) {
         let paths = read_selection(s, mime, FILES_MAX).map(|d| {
             if mime.eq_ignore_ascii_case(GNOME_FILES) {
@@ -397,7 +444,10 @@ fn read_change(s: &Shared, offered: &[String], generation: u64) {
         match paths {
             Ok(Some(paths)) => formats.push((MIME_FILES.to_owned(), files::uri_list(&paths))),
             Ok(None) => {}
-            Err(e) => eprintln!("clip: reading clipboard {mime}: {e}"),
+            Err(e) => {
+                eprintln!("clip: reading clipboard {mime}: {e}");
+                failed = true;
+            }
         }
     }
     for (canonical, mime) in pick(offered) {
@@ -414,8 +464,14 @@ fn read_change(s: &Shared, offered: &[String], generation: u64) {
                 eprintln!("clip: clipboard {mime} {e}; not sent");
                 return;
             }
-            Err(e) => eprintln!("clip: reading clipboard {mime}: {e}"),
+            Err(e) => {
+                eprintln!("clip: reading clipboard {mime}: {e}");
+                failed = true;
+            }
         }
+    }
+    if failed && formats.is_empty() && s.latest.load(Ordering::Relaxed) == generation {
+        *lock(&s.unread) = Some(offered.to_vec());
     }
     s.gate.deliver(generation, formats);
 }

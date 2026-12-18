@@ -1,10 +1,10 @@
-//! Windows server: captures local input and forwards it to the clients.
+//! The server: captures local input and forwards it to the clients.
 //!
 //! [`run`] keeps any number of clients connected at once, each with its own
 //! control connection, motion address and pings. Each client screen sits next
 //! to the server screen or next to another client screen ([`layout`]). While a
-//! placed client is connected, low-level hooks and Raw Input watch the local
-//! mouse and keyboard; when the cursor hits a border with a client next to it,
+//! placed client is connected, low-level hooks and Raw Input (Windows) or the
+//! InputCapture portal (Linux, see `linux.rs`) watch the local mouse and keyboard; when the cursor hits a border with a client next to it,
 //! input is swallowed locally and sent to that client only, moving on to the
 //! screen beyond each border the virtual cursor crosses, until it crosses back
 //! to the server, Scroll Lock is pressed or the client goes away. The clipboard
@@ -45,7 +45,11 @@ mod engine;
 mod filelink;
 mod keymap;
 pub mod layout;
+#[cfg(target_os = "linux")]
+mod linux;
 mod pointer;
+#[cfg(target_os = "linux")]
+mod portal;
 #[cfg(windows)]
 mod win;
 
@@ -120,7 +124,7 @@ pub enum ServerError {
     Capture(String),
     /// The arrangement of client screens does not hold together.
     Layout(String),
-    /// Input capture is only implemented on Windows.
+    /// Input capture is only implemented on Windows and Linux.
     Unsupported,
 }
 
@@ -132,7 +136,7 @@ impl fmt::Display for ServerError {
             Self::Protocol(m) => write!(f, "client error: {m}"),
             Self::Capture(m) => write!(f, "input capture failed: {m}"),
             Self::Layout(m) => write!(f, "screen arrangement: {m}"),
-            Self::Unsupported => f.write_str("the server only runs on Windows"),
+            Self::Unsupported => f.write_str("the server only runs on Windows and Linux"),
         }
     }
 }
@@ -214,7 +218,11 @@ pub fn run_watched(
             open_clipboard,
         )
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::run(cfg, watch, status)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (cfg, watch, status);
         Err(ServerError::Unsupported)

@@ -1,0 +1,847 @@
+//! An InputCapture session through the xdg desktop portal (GNOME 45 and later).
+//!
+//! Version 2 of the interface (GNOME 51):
+//! 1. `CreateSession2`, then `Clipboard.RequestClipboard` on the new session.
+//! 2. `Start` with keyboard and pointer, `persist_mode` 2 and the restore token
+//!    saved last time, if any. Without a usable token GNOME shows a dialog the
+//!    user has to accept; the answer carries the next token, which is saved.
+//!
+//! Version 1 (GNOME 45 to 50) has no restore token and no clipboard:
+//! `CreateSession` shows the dialog every time the session is opened.
+//!
+//! Then, for both: `GetZones`, `SetPointerBarriers` on the edges the client is
+//! attached to, `ConnectToEIS` for the libei socket and `Enable`. When the
+//! pointer pushes against a barrier the portal sends `Activated` and the libei
+//! socket carries the captured input until `Release`.
+
+use std::collections::{HashMap, VecDeque};
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{self, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use zbus::blocking::{Connection, MessageIterator};
+use zbus::message::Type;
+use zbus::zvariant::{self, OwnedObjectPath, OwnedValue, Value};
+use zbus::{MatchRule, Message};
+
+use crate::Side;
+use crate::edge::Rect;
+
+const PORTAL: &str = "org.freedesktop.portal.Desktop";
+const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
+const INPUT_CAPTURE: &str = "org.freedesktop.portal.InputCapture";
+const REQUEST: &str = "org.freedesktop.portal.Request";
+const SESSION: &str = "org.freedesktop.portal.Session";
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+
+const CAP_KEYBOARD: u32 = 1;
+const CAP_POINTER: u32 = 2;
+const PERSIST_UNTIL_REVOKED: u32 = 2;
+
+/// Longest wait for a portal call, or for a `Response` that needs no user.
+const CALL_WAIT: Duration = Duration::from_secs(10);
+/// How long GNOME's dialog may wait for the user.
+const DIALOG_WAIT: Duration = Duration::from_secs(300);
+const LONGEST_TOKEN: usize = 256;
+/// Name used for the D-Bus tokens and the state folder.
+const APP: &str = "floe";
+
+type Dict = HashMap<String, OwnedValue>;
+
+/// `$XDG_STATE_HOME/floe/input-capture-token`, or the same under `~/.local/state`.
+pub fn default_token_file() -> Option<PathBuf> {
+    let base = match std::env::var_os("XDG_STATE_HOME") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => PathBuf::from(std::env::var_os("HOME")?)
+            .join(".local")
+            .join("state"),
+    };
+    Some(base.join(APP).join("input-capture-token"))
+}
+
+fn load_token(path: &Path) -> Option<String> {
+    parse_token(&fs::read_to_string(path).ok()?)
+}
+
+fn parse_token(s: &str) -> Option<String> {
+    let t = s.trim();
+    let plausible =
+        !t.is_empty() && t.len() <= LONGEST_TOKEN && t.bytes().all(|b| b.is_ascii_graphic());
+    plausible.then(|| t.to_owned())
+}
+
+/// Writes `token` to `path`, readable by the user only.
+fn save_token(path: &Path, token: &str) -> io::Result<()> {
+    if parse_token(token).is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a restore token",
+        ));
+    }
+    if let Some(dir) = path.parent() {
+        DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.set_permissions(fs::Permissions::from_mode(0o600))?;
+    f.write_all(format!("{token}\n").as_bytes())?;
+    f.sync_all()?;
+    fs::rename(&tmp, path)
+}
+
+fn forget_token(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+fn dict_str(d: &Dict, key: &str) -> Option<String> {
+    match &**d.get(key)? {
+        Value::Str(s) => Some(s.to_string()),
+        Value::ObjectPath(p) => Some(p.to_string()),
+        _ => None,
+    }
+}
+
+fn dict_bool(d: &Dict, key: &str) -> Option<bool> {
+    match &**d.get(key)? {
+        Value::Bool(b) => Some(*b),
+        _ => None,
+    }
+}
+
+fn dict_u32(d: &Dict, key: &str) -> Option<u32> {
+    match &**d.get(key)? {
+        Value::U32(v) => Some(*v),
+        _ => None,
+    }
+}
+
+fn dict_point(d: &Dict, key: &str) -> Option<(f64, f64)> {
+    let Value::Structure(s) = &**d.get(key)? else {
+        return None;
+    };
+    match s.fields() {
+        [Value::F64(x), Value::F64(y)] => Some((*x, *y)),
+        _ => None,
+    }
+}
+
+/// `zones` of a `GetZones` answer as rectangles; entries of the wrong shape are skipped.
+fn dict_zones(d: &Dict, key: &str) -> Vec<Rect> {
+    let Some(Value::Array(a)) = d.get(key).map(|v| &**v) else {
+        return Vec::new();
+    };
+    a.iter()
+        .filter_map(|v| match v {
+            Value::Structure(s) => match s.fields() {
+                [Value::U32(w), Value::U32(h), Value::I32(x), Value::I32(y)] => Some(Rect {
+                    left: *x,
+                    top: *y,
+                    right: x.saturating_add(*w as i32),
+                    bottom: y.saturating_add(*h as i32),
+                }),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+fn dict_u32_list(d: &Dict, key: &str) -> Vec<u32> {
+    let Some(Value::Array(a)) = d.get(key).map(|v| &**v) else {
+        return Vec::new();
+    };
+    a.iter()
+        .filter_map(|v| match v {
+            Value::U32(n) => Some(*n),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A `Response` code: 0 carried out, 1 cancelled by the user, else ended some
+/// other way.
+fn check_code(step: &str, code: u32) -> Result<(), String> {
+    match code {
+        0 => Ok(()),
+        1 => Err(format!("{step}: cancelled by the user")),
+        c => Err(format!("{step}: the portal ended the request ({c})")),
+    }
+}
+
+/// A pointer barrier on the edge of one zone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Barrier {
+    /// Non-zero id the portal reports in `Activated`.
+    pub id: u32,
+    /// The zone (monitor) whose edge it lies on.
+    pub zone: Rect,
+    /// x1, y1, x2, y2 as `SetPointerBarriers` takes them.
+    pub position: (i32, i32, i32, i32),
+}
+
+/// Barriers on the `side` border of the desktop: on the matching edge of every
+/// zone that reaches the bounding box of all zones on that side. A vertical
+/// barrier sits at the zone's x (left) or x + width (right) and spans its
+/// height inclusive; a horizontal one likewise.
+pub fn barriers_for(side: Side, zones: &[Rect]) -> Vec<Barrier> {
+    let Some(first) = zones.first() else {
+        return Vec::new();
+    };
+    let desk = zones.iter().fold(*first, |a, z| Rect {
+        left: a.left.min(z.left),
+        top: a.top.min(z.top),
+        right: a.right.max(z.right),
+        bottom: a.bottom.max(z.bottom),
+    });
+    let mut out = Vec::new();
+    for z in zones.iter().filter(|z| z.width() > 0 && z.height() > 0) {
+        let position = match side {
+            Side::Left if z.left == desk.left => (z.left, z.top, z.left, z.bottom - 1),
+            Side::Right if z.right == desk.right => (z.right, z.top, z.right, z.bottom - 1),
+            Side::Top if z.top == desk.top => (z.left, z.top, z.right - 1, z.top),
+            Side::Bottom if z.bottom == desk.bottom => (z.left, z.bottom, z.right - 1, z.bottom),
+            _ => continue,
+        };
+        out.push(Barrier {
+            id: out.len() as u32 + 1,
+            zone: *z,
+            position,
+        });
+    }
+    out
+}
+
+/// What the portal says about the session after it started.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Signal {
+    /// The pointer hit a barrier: input now goes to the libei socket.
+    Activated {
+        id: Option<u32>,
+        cursor: Option<(f64, f64)>,
+        barrier: Option<u32>,
+    },
+    /// Capturing stopped (after `Release` or on the compositor's own accord).
+    Deactivated { id: Option<u32> },
+    /// The session was disabled; barriers and `Enable` are needed again.
+    Disabled,
+    /// The monitors changed; zones and barriers are needed again.
+    ZonesChanged,
+    /// The portal closed the session.
+    Closed,
+}
+
+enum Raw {
+    Response {
+        path: String,
+        code: u32,
+        results: Dict,
+    },
+    Session {
+        path: String,
+        signal: Signal,
+    },
+}
+
+fn parse_signal(member: &str, options: &Dict) -> Option<Signal> {
+    Some(match member {
+        "Activated" => Signal::Activated {
+            id: dict_u32(options, "activation_id"),
+            cursor: dict_point(options, "cursor_position"),
+            barrier: dict_u32(options, "barrier_id"),
+        },
+        "Deactivated" => Signal::Deactivated {
+            id: dict_u32(options, "activation_id"),
+        },
+        "Disabled" => Signal::Disabled,
+        "ZonesChanged" => Signal::ZonesChanged,
+        _ => return None,
+    })
+}
+
+fn raw_of(msg: &Message) -> Option<Raw> {
+    let h = msg.header();
+    let iface = h.interface()?.as_str();
+    let member = h.member()?.as_str();
+    Some(match (iface, member) {
+        (REQUEST, "Response") => {
+            let (code, results): (u32, Dict) = msg.body().deserialize().ok()?;
+            Raw::Response {
+                path: h.path()?.to_string(),
+                code,
+                results,
+            }
+        }
+        (SESSION, "Closed") => Raw::Session {
+            path: h.path()?.to_string(),
+            signal: Signal::Closed,
+        },
+        (INPUT_CAPTURE, _) => {
+            let (path, options): (OwnedObjectPath, Dict) = msg.body().deserialize().ok()?;
+            Raw::Session {
+                path: path.to_string(),
+                signal: parse_signal(member, &options)?,
+            }
+        }
+        _ => return None,
+    })
+}
+
+fn subscribe(conn: &Connection) -> Result<Receiver<Raw>, String> {
+    let rule = MatchRule::builder()
+        .msg_type(Type::Signal)
+        .path_namespace(PORTAL_PATH)
+        .map_err(|e| e.to_string())?
+        .build();
+    let iter = MessageIterator::for_match_rule(rule, conn, Some(256)).map_err(|e| e.to_string())?;
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("portal-signals".into())
+        .spawn(move || {
+            for m in iter {
+                let Ok(m) = m else { return };
+                if let Some(s) = raw_of(&m)
+                    && tx.send(s).is_err()
+                {
+                    return;
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(rx)
+}
+
+fn request_of(reply: Message) -> Result<String, String> {
+    let path: OwnedObjectPath = reply
+        .body()
+        .deserialize()
+        .map_err(|e| format!("request handle: {e}"))?;
+    Ok(path.to_string())
+}
+
+fn call_err(method: &str) -> impl Fn(zbus::Error) -> String + '_ {
+    move |e| match e {
+        zbus::Error::MethodError(name, text, _) => {
+            format!("{method}: {name}: {}", text.unwrap_or_default())
+        }
+        e => format!("{method}: {e}"),
+    }
+}
+
+/// An open InputCapture session. Dropping it closes the session, which also
+/// ends any capture still active.
+pub struct Portal {
+    conn: Connection,
+    path: String,
+    version: u32,
+    signals: Receiver<Raw>,
+    /// Session signals that came while waiting for a `Response`.
+    early: VecDeque<Signal>,
+    clipboard: bool,
+    tokens: u32,
+}
+
+impl Portal {
+    /// Opens a session with keyboard and pointer; may wait for the user.
+    /// `log` gets one line per step that may need the user.
+    pub fn open(token_file: Option<&Path>, log: impl Fn(&str)) -> Result<Portal, String> {
+        let conn = Connection::session().map_err(|e| format!("session bus: {e}"))?;
+        let signals = subscribe(&conn)?;
+        let version = conn
+            .call_method(
+                Some(PORTAL),
+                PORTAL_PATH,
+                Some(PROPERTIES),
+                "Get",
+                &(INPUT_CAPTURE, "version"),
+            )
+            .map_err(|e| format!("the desktop has no input capture portal ({e})"))
+            .and_then(|r| {
+                let v: OwnedValue = r.body().deserialize().map_err(|e| e.to_string())?;
+                u32::try_from(v).map_err(|e| e.to_string())
+            })?;
+        let mut portal = Portal {
+            conn,
+            path: String::new(),
+            version,
+            signals,
+            early: VecDeque::new(),
+            clipboard: false,
+            tokens: 0,
+        };
+        if version >= 2 {
+            portal.start_v2(token_file, &log)?;
+        } else {
+            log(&format!(
+                "input capture portal version {version}: GNOME asks for permission every time \
+                 the server starts (no restore token before version 2)"
+            ));
+            portal.create_v1(&log)?;
+        }
+        Ok(portal)
+    }
+
+    fn token(&mut self) -> String {
+        self.tokens += 1;
+        format!("{APP}_{}_{}", std::process::id(), self.tokens)
+    }
+
+    fn session_path(&self) -> zvariant::ObjectPath<'_> {
+        zvariant::ObjectPath::try_from(self.path.as_str()).expect("checked when the session opened")
+    }
+
+    fn set_path(&mut self, path: String) -> Result<(), String> {
+        zvariant::ObjectPath::try_from(path.as_str())
+            .map_err(|e| format!("session handle: {e}"))?;
+        self.path = path;
+        Ok(())
+    }
+
+    /// Waits for the `Response` of `request`; session signals seen meanwhile are kept.
+    fn wait_response(&mut self, request: &str, wait: Duration) -> Result<(u32, Dict), String> {
+        let deadline = Instant::now() + wait;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.signals.recv_timeout(left) {
+                Ok(Raw::Response {
+                    path,
+                    code,
+                    results,
+                }) if path == request => return Ok((code, results)),
+                Ok(Raw::Session { path, signal }) if path == self.path => {
+                    if signal == Signal::Closed {
+                        return Err("the portal closed the session".into());
+                    }
+                    self.early.push_back(signal);
+                }
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => {
+                    let _ =
+                        self.conn
+                            .call_method(Some(PORTAL), request, Some(REQUEST), "Close", &());
+                    return Err("no answer from the portal".into());
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err("session bus connection lost".into());
+                }
+            }
+        }
+    }
+
+    /// Waits for the result of a method that answered with a Request handle.
+    fn finish(
+        &mut self,
+        method: &str,
+        reply: zbus::Result<Message>,
+        wait: Duration,
+    ) -> Result<Dict, String> {
+        let request = request_of(reply.map_err(call_err(method))?)?;
+        let (code, results) = self.wait_response(&request, wait)?;
+        check_code(method, code)?;
+        Ok(results)
+    }
+
+    fn create_v1(&mut self, log: &impl Fn(&str)) -> Result<(), String> {
+        let (handle, session) = (self.token(), self.token());
+        let options: HashMap<&str, Value> = HashMap::from([
+            ("handle_token", handle.into()),
+            ("session_handle_token", session.into()),
+            ("capabilities", (CAP_KEYBOARD | CAP_POINTER).into()),
+        ]);
+        log("opening the input capture session: allow it in the dialog GNOME shows");
+        let reply = self.conn.call_method(
+            Some(PORTAL),
+            PORTAL_PATH,
+            Some(INPUT_CAPTURE),
+            "CreateSession",
+            &("", options),
+        );
+        let results = self.finish("CreateSession", reply, DIALOG_WAIT)?;
+        let path = dict_str(&results, "session_handle")
+            .ok_or_else(|| "CreateSession: no session_handle".to_string())?;
+        self.set_path(path)?;
+        check_capabilities(dict_u32(&results, "capabilities").unwrap_or(0))
+    }
+
+    fn start_v2(&mut self, token_file: Option<&Path>, log: &impl Fn(&str)) -> Result<(), String> {
+        let session = self.token();
+        let options: HashMap<&str, Value> =
+            HashMap::from([("session_handle_token", session.into())]);
+        let reply = self
+            .conn
+            .call_method(
+                Some(PORTAL),
+                PORTAL_PATH,
+                Some(INPUT_CAPTURE),
+                "CreateSession2",
+                &(options,),
+            )
+            .map_err(call_err("CreateSession2"))?;
+        let results: Dict = reply
+            .body()
+            .deserialize()
+            .map_err(|e| format!("CreateSession2: {e}"))?;
+        let path = dict_str(&results, "session_handle")
+            .ok_or_else(|| "CreateSession2: no session_handle".to_string())?;
+        self.set_path(path)?;
+        if let Err(e) = clip::portal::request_clipboard(&self.conn, &self.session_path()) {
+            log(&format!("clipboard not requested: {e}"));
+        }
+
+        let restore = token_file.and_then(load_token);
+        let handle = self.token();
+        let mut options: HashMap<&str, Value> = HashMap::from([
+            ("handle_token", handle.into()),
+            ("capabilities", (CAP_KEYBOARD | CAP_POINTER).into()),
+            ("persist_mode", PERSIST_UNTIL_REVOKED.into()),
+        ]);
+        if let Some(t) = &restore {
+            options.insert("restore_token", t.as_str().into());
+        }
+        log(if restore.is_some() {
+            "starting the input capture session with the saved permission"
+        } else {
+            "starting the input capture session: allow it in the dialog GNOME shows"
+        });
+        let reply = self.conn.call_method(
+            Some(PORTAL),
+            PORTAL_PATH,
+            Some(INPUT_CAPTURE),
+            "Start",
+            &(self.session_path(), "", options),
+        );
+        let started = self.finish("Start", reply, DIALOG_WAIT);
+        let results = match started {
+            Ok(r) => r,
+            Err(e) => {
+                if let Some(p) = token_file {
+                    let _ = forget_token(p);
+                }
+                return Err(e);
+            }
+        };
+        if let Some(p) = token_file {
+            let saved = match dict_str(&results, "restore_token").and_then(|t| parse_token(&t)) {
+                Some(t) => save_token(p, &t),
+                None => {
+                    log("the portal gave no restore token: GNOME will ask again next time");
+                    forget_token(p)
+                }
+            };
+            if let Err(e) = saved {
+                log(&format!("restore token {}: {e}", p.display()));
+            }
+        }
+        self.clipboard = dict_bool(&results, "clipboard_enabled").unwrap_or(false);
+        let caps = dict_u32(&results, "capabilities").unwrap_or(0);
+        if let Err(e) = check_capabilities(caps) {
+            if let Some(p) = token_file {
+                let _ = forget_token(p);
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// The connection that created the session; the portal accepts clipboard
+    /// calls for this session only from it.
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub fn path(&self) -> OwnedObjectPath {
+        OwnedObjectPath::try_from(self.path.as_str()).expect("checked when the session opened")
+    }
+
+    /// Whether `Start` granted clipboard access (version 2 only).
+    pub fn clipboard_enabled(&self) -> bool {
+        self.clipboard
+    }
+
+    /// The monitors as zones, and the zone set the barriers have to name.
+    pub fn zones(&mut self) -> Result<(Vec<Rect>, u32), String> {
+        let handle = self.token();
+        let options: HashMap<&str, Value> = HashMap::from([("handle_token", handle.into())]);
+        let reply = self.conn.call_method(
+            Some(PORTAL),
+            PORTAL_PATH,
+            Some(INPUT_CAPTURE),
+            "GetZones",
+            &(self.session_path(), options),
+        );
+        let results = self.finish("GetZones", reply, CALL_WAIT)?;
+        let zone_set =
+            dict_u32(&results, "zone_set").ok_or_else(|| "GetZones: no zone_set".to_string())?;
+        Ok((dict_zones(&results, "zones"), zone_set))
+    }
+
+    /// Replaces the barriers; returns the ids the portal refused.
+    pub fn set_barriers(
+        &mut self,
+        barriers: &[Barrier],
+        zone_set: u32,
+    ) -> Result<Vec<u32>, String> {
+        let handle = self.token();
+        let options: HashMap<&str, Value> = HashMap::from([("handle_token", handle.into())]);
+        let list: Vec<HashMap<&str, Value>> = barriers
+            .iter()
+            .map(|b| {
+                HashMap::from([
+                    ("barrier_id", Value::from(b.id)),
+                    ("position", Value::from(b.position)),
+                ])
+            })
+            .collect();
+        let reply = self.conn.call_method(
+            Some(PORTAL),
+            PORTAL_PATH,
+            Some(INPUT_CAPTURE),
+            "SetPointerBarriers",
+            &(self.session_path(), options, list, zone_set),
+        );
+        let results = self.finish("SetPointerBarriers", reply, CALL_WAIT)?;
+        Ok(dict_u32_list(&results, "failed_barriers"))
+    }
+
+    /// The libei socket that carries captured input.
+    pub fn connect_to_eis(&self) -> Result<OwnedFd, String> {
+        let none: HashMap<&str, Value> = HashMap::new();
+        let reply = self
+            .conn
+            .call_method(
+                Some(PORTAL),
+                PORTAL_PATH,
+                Some(INPUT_CAPTURE),
+                "ConnectToEIS",
+                &(self.session_path(), none),
+            )
+            .map_err(call_err("ConnectToEIS"))?;
+        let fd: zvariant::OwnedFd = reply
+            .body()
+            .deserialize()
+            .map_err(|e| format!("ConnectToEIS: {e}"))?;
+        Ok(fd.into())
+    }
+
+    fn simple(&self, method: &str, options: HashMap<&str, Value>) -> Result<(), String> {
+        self.conn
+            .call_method(
+                Some(PORTAL),
+                PORTAL_PATH,
+                Some(INPUT_CAPTURE),
+                method,
+                &(self.session_path(), options),
+            )
+            .map_err(call_err(method))?;
+        Ok(())
+    }
+
+    pub fn enable(&self) -> Result<(), String> {
+        self.simple("Enable", HashMap::new())
+    }
+
+    pub fn disable(&self) -> Result<(), String> {
+        self.simple("Disable", HashMap::new())
+    }
+
+    /// Ends the capture `id` and puts the pointer at `cursor` (zone coordinates).
+    pub fn release(&self, id: Option<u32>, cursor: Option<(f64, f64)>) -> Result<(), String> {
+        let mut options: HashMap<&str, Value> = HashMap::new();
+        if let Some(id) = id {
+            options.insert("activation_id", id.into());
+        }
+        if let Some(c) = cursor {
+            options.insert("cursor_position", Value::from(c));
+        }
+        self.simple("Release", options)
+    }
+
+    /// The next session signal, waiting at most `wait`. `Err` once the bus
+    /// connection is gone.
+    pub fn next_signal(&mut self, wait: Duration) -> Result<Option<Signal>, String> {
+        if let Some(s) = self.early.pop_front() {
+            return Ok(Some(s));
+        }
+        let deadline = Instant::now() + wait;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.signals.recv_timeout(left) {
+                Ok(Raw::Session { path, signal }) if path == self.path => return Ok(Some(signal)),
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => return Ok(None),
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err("session bus connection lost".into());
+                }
+            }
+        }
+    }
+}
+
+fn check_capabilities(caps: u32) -> Result<(), String> {
+    let want = CAP_KEYBOARD | CAP_POINTER;
+    if caps & want != want {
+        return Err(format!(
+            "the session was granted capabilities {caps:#x}, keyboard and pointer are needed"
+        ));
+    }
+    Ok(())
+}
+
+impl Drop for Portal {
+    fn drop(&mut self) {
+        if !self.path.is_empty() {
+            let _ = self.conn.call_method(
+                Some(PORTAL),
+                self.path.as_str(),
+                Some(SESSION),
+                "Close",
+                &(),
+            );
+        }
+        let _ = self.conn.clone().close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(left: i32, top: i32, w: i32, h: i32) -> Rect {
+        Rect {
+            left,
+            top,
+            right: left + w,
+            bottom: top + h,
+        }
+    }
+
+    #[test]
+    fn barriers_sit_on_the_outer_edge_of_the_desktop() {
+        let one = [rect(0, 0, 1024, 768)];
+        assert_eq!(
+            barriers_for(Side::Right, &one),
+            [Barrier {
+                id: 1,
+                zone: one[0],
+                position: (1024, 0, 1024, 767)
+            }]
+        );
+        assert_eq!(barriers_for(Side::Left, &one)[0].position, (0, 0, 0, 767));
+        assert_eq!(barriers_for(Side::Top, &one)[0].position, (0, 0, 1023, 0));
+        assert_eq!(
+            barriers_for(Side::Bottom, &one)[0].position,
+            (0, 768, 1023, 768)
+        );
+
+        // Two monitors side by side, the right one taller and higher.
+        let two = [rect(0, 0, 1920, 1080), rect(1920, -200, 1280, 1440)];
+        let right = barriers_for(Side::Right, &two);
+        assert_eq!(right.len(), 1);
+        assert_eq!(right[0].zone, two[1]);
+        assert_eq!(right[0].position, (3200, -200, 3200, 1239));
+        let left = barriers_for(Side::Left, &two);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].position, (0, 0, 0, 1079));
+        let top = barriers_for(Side::Top, &two);
+        assert_eq!(top.len(), 1);
+        assert_eq!(top[0].position, (1920, -200, 3199, -200));
+        let bottom = barriers_for(Side::Bottom, &two);
+        assert_eq!(bottom.len(), 1);
+        assert_eq!(bottom[0].position, (1920, 1240, 3199, 1240));
+
+        // Two monitors of equal height: both have a top edge on the border.
+        let even = [rect(0, 0, 1920, 1080), rect(1920, 0, 1920, 1080)];
+        let top = barriers_for(Side::Top, &even);
+        assert_eq!(
+            top.iter().map(|b| (b.id, b.position)).collect::<Vec<_>>(),
+            [(1, (0, 0, 1919, 0)), (2, (1920, 0, 3839, 0))]
+        );
+        assert!(barriers_for(Side::Right, &[]).is_empty());
+        assert!(barriers_for(Side::Right, &[rect(0, 0, 0, 10)]).is_empty());
+    }
+
+    #[test]
+    fn signals_and_zones_are_read_from_the_portal_dicts() {
+        let mut d = Dict::new();
+        d.insert("activation_id".into(), OwnedValue::from(7u32));
+        d.insert("barrier_id".into(), OwnedValue::from(2u32));
+        d.insert(
+            "cursor_position".into(),
+            OwnedValue::try_from(Value::from((1024.0f64, 400.5f64))).unwrap(),
+        );
+        assert_eq!(
+            parse_signal("Activated", &d),
+            Some(Signal::Activated {
+                id: Some(7),
+                cursor: Some((1024.0, 400.5)),
+                barrier: Some(2)
+            })
+        );
+        assert_eq!(
+            parse_signal("Deactivated", &d),
+            Some(Signal::Deactivated { id: Some(7) })
+        );
+        assert_eq!(
+            parse_signal("Disabled", &Dict::new()),
+            Some(Signal::Disabled)
+        );
+        assert_eq!(parse_signal("Other", &d), None);
+
+        let mut z = Dict::new();
+        z.insert(
+            "zones".into(),
+            OwnedValue::try_from(Value::from(vec![
+                (1024u32, 768u32, 0i32, 0i32),
+                (800, 600, 1024, -100),
+            ]))
+            .unwrap(),
+        );
+        z.insert(
+            "failed_barriers".into(),
+            OwnedValue::try_from(Value::from(vec![3u32])).unwrap(),
+        );
+        assert_eq!(
+            dict_zones(&z, "zones"),
+            [rect(0, 0, 1024, 768), rect(1024, -100, 800, 600)]
+        );
+        assert_eq!(dict_u32_list(&z, "failed_barriers"), [3]);
+        assert!(dict_zones(&z, "missing").is_empty());
+    }
+
+    #[test]
+    fn token_file_round_trip_and_rejects_junk() {
+        let dir = std::env::temp_dir().join(format!("{APP}-ic-token-test-{}", std::process::id()));
+        let path = dir.join("input-capture-token");
+        assert_eq!(load_token(&path), None);
+        save_token(&path, "abc-123").unwrap();
+        assert_eq!(load_token(&path).as_deref(), Some("abc-123"));
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(save_token(&path, "has space").is_err());
+        assert_eq!(load_token(&path).as_deref(), Some("abc-123"));
+        forget_token(&path).unwrap();
+        forget_token(&path).unwrap();
+        assert_eq!(load_token(&path), None);
+        fs::remove_dir(&dir).unwrap();
+    }
+}
