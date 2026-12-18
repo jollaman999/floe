@@ -1897,20 +1897,39 @@ mod tests {
     #[test]
     fn silent_client_times_out_in_the_handshake() {
         let (net, listener, _hub) = net();
-        let addr = listener.local_addr().unwrap();
+        let idle = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let me = idle.local_addr().unwrap();
         let server = thread::spawn(move || {
-            let (s, a) = listener.accept().unwrap();
+            // Only this test's connection: a port freed by another test may
+            // have been reused for this listener while something still
+            // connects to it.
+            let (s, a) = loop {
+                let (s, a) = listener.accept().unwrap();
+                if a == me {
+                    break (s, a);
+                }
+            };
             let started = Instant::now();
             let r = session(s, &net, filelink::Ticket::untracked(a.ip()));
             (r, started.elapsed())
         });
-        let _idle = TcpStream::connect(addr).unwrap();
         let (r, took) = server.join().unwrap();
+        // What ended it is the read timing out, not the clock read here.
         assert!(
-            matches!(r, Err(ServerError::Proto(ProtoError::Io(_)))),
-            "{r:?}"
+            matches!(
+                &r,
+                Err(ServerError::Proto(ProtoError::Io(e)))
+                    if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+            ),
+            "{r:?} after {took:?}"
         );
-        assert!(took >= HANDSHAKE_TIMEOUT && took < HANDSHAKE_TIMEOUT * 2);
+        // Not before the timeout; the upper bound only says it did not wait
+        // for ever, with room for a loaded machine.
+        assert!(
+            took >= HANDSHAKE_TIMEOUT && took < HANDSHAKE_TIMEOUT * 3,
+            "{took:?}"
+        );
+        drop(idle);
     }
 
     #[test]
@@ -2585,15 +2604,25 @@ mod tests {
             let path = self.src.join(name);
             std::fs::write(&path, name.as_bytes()).unwrap();
             self.script.send(Input::Drag(vec![path])).unwrap();
-            self.script.send(Input::Local(1919, 300)).unwrap();
-            wait_got(&self.a, 5, |m| match m {
-                Msg::DragFiles { transfer_id, names } => {
-                    assert_eq!(names, [name]);
-                    Some(transfer_id)
+            // The cursor crosses with the drag only once the server has
+            // taken in a file channel; the last one opened may still be on
+            // its way to the hub. A crossing that does not happen changes
+            // nothing, so the cursor goes onto the edge again until it
+            // crosses, as a user's would; once it has, these moves are
+            // ignored.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                self.script.send(Input::Local(1919, 300)).unwrap();
+                match self.a.recv_timeout(Duration::from_millis(100)) {
+                    Ok((_, Ok(Msg::DragFiles { transfer_id, names }))) => {
+                        assert_eq!(names, [name]);
+                        return transfer_id;
+                    }
+                    Ok((_, Ok(_))) => {}
+                    Ok((_, Err(e))) => panic!("the connection ended: {e}"),
+                    Err(_) => assert!(Instant::now() < deadline, "no DragFiles in 5 s"),
                 }
-                _ => None,
-            })
-            .1
+            }
         }
     }
 
