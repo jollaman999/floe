@@ -4,13 +4,13 @@
 //! connections to the session loop; a file channel goes to the clipboard link
 //! of the running session ([`bind`]), or waits for it.
 
-use std::io;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::collections::HashMap;
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use proto::{Channel, Conn};
 
@@ -18,6 +18,18 @@ use crate::cliplink::ClipLink;
 
 /// Longest wait for the first bytes, and for the handshake of a file channel.
 const FIRST_BYTES_TIMEOUT: Duration = Duration::from_secs(5);
+/// Most connections at a time that have not finished their handshake, in all
+/// and from one address. More are closed as they come, so connections that
+/// never finish cannot use up the threads and descriptors of the process.
+const MAX_PENDING: usize = 32;
+const MAX_PENDING_PER_IP: usize = 8;
+/// Longest a connection may take from accept to the end of its handshake. Each
+/// read has a timeout of its own, which a peer sending a byte now and then
+/// never trips.
+const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
+/// Pause before accepting again after accept failed, for example when the
+/// process ran out of descriptors: those in use come free again.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
 /// The session's link and a file channel that came before it.
 #[derive(Default)]
@@ -35,11 +47,143 @@ static SLOT: Mutex<Slot> = Mutex::new(Slot {
 });
 
 fn slot() -> MutexGuard<'static, Slot> {
-    SLOT.lock().unwrap_or_else(|e| e.into_inner())
+    lock(&SLOT)
 }
 
-/// A connection the session loop serves, or why accepting stopped.
-pub(crate) type Accepted = io::Result<(TcpStream, SocketAddr)>;
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A control connection for the session loop, still in its handshake.
+pub(crate) struct Accepted {
+    pub(crate) stream: TcpStream,
+    pub(crate) addr: SocketAddr,
+    /// Finish it once the handshake is done.
+    pub(crate) ticket: Ticket,
+}
+
+/// Connections that have not finished their handshake, in all and per source
+/// address.
+#[derive(Default)]
+struct Pending {
+    total: usize,
+    per_ip: HashMap<IpAddr, usize>,
+}
+
+impl Pending {
+    /// Counts one more from `ip`, unless that makes too many.
+    fn admit(&mut self, ip: IpAddr) -> bool {
+        let n = self.per_ip.get(&ip).copied().unwrap_or(0);
+        if self.total >= MAX_PENDING || n >= MAX_PENDING_PER_IP {
+            return false;
+        }
+        self.total += 1;
+        self.per_ip.insert(ip, n + 1);
+        true
+    }
+
+    fn release(&mut self, ip: IpAddr) {
+        self.total = self.total.saturating_sub(1);
+        if let Some(n) = self.per_ip.get_mut(&ip) {
+            *n -= 1;
+            if *n == 0 {
+                self.per_ip.remove(&ip);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Handshake,
+    Done,
+    /// The deadline passed and the socket was shut down.
+    Expired,
+}
+
+/// A connection in its handshake: it counts as pending, and a thread of its
+/// own shuts its socket down when [`HANDSHAKE_DEADLINE`] passes, until
+/// [`Ticket::finish`] or drop.
+pub(crate) struct Ticket {
+    pending: Arc<Mutex<Pending>>,
+    ip: IpAddr,
+    phase: Arc<(Mutex<Phase>, Condvar)>,
+}
+
+impl Ticket {
+    /// `None` when too many connections are pending already, or the deadline
+    /// cannot be kept (no thread or descriptor for it).
+    fn issue(pending: &Arc<Mutex<Pending>>, stream: &TcpStream, ip: IpAddr) -> Option<Ticket> {
+        if !lock(pending).admit(ip) {
+            return None;
+        }
+        // From here on, dropping it releases the count.
+        let ticket = Ticket {
+            pending: pending.clone(),
+            ip,
+            phase: Arc::new((Mutex::new(Phase::Handshake), Condvar::new())),
+        };
+        let socket = stream.try_clone().ok()?;
+        let phase = ticket.phase.clone();
+        let end = Instant::now() + HANDSHAKE_DEADLINE;
+        thread::Builder::new()
+            .name("handshake deadline".into())
+            .spawn(move || {
+                let (m, cv) = &*phase;
+                let mut p = lock(m);
+                while *p == Phase::Handshake {
+                    let left = end.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        *p = Phase::Expired;
+                        let _ = socket.shutdown(Shutdown::Both);
+                        return;
+                    }
+                    p = cv
+                        .wait_timeout(p, left)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+            })
+            .ok()?;
+        Some(ticket)
+    }
+
+    /// A ticket for a connection the caller accepted itself, with no deadline.
+    #[cfg(test)]
+    pub(crate) fn untracked(ip: IpAddr) -> Ticket {
+        let pending = Arc::new(Mutex::new(Pending::default()));
+        lock(&pending).admit(ip);
+        Ticket {
+            pending,
+            ip,
+            phase: Arc::new((Mutex::new(Phase::Handshake), Condvar::new())),
+        }
+    }
+
+    /// Ends the handshake: the connection no longer counts as pending, and its
+    /// deadline is off. `false` when the deadline passed first, so the socket
+    /// is shut down.
+    pub(crate) fn finish(self) -> bool {
+        self.end()
+    }
+
+    fn end(&self) -> bool {
+        let (m, cv) = &*self.phase;
+        let mut p = lock(m);
+        if *p == Phase::Handshake {
+            *p = Phase::Done;
+            cv.notify_all();
+        }
+        *p != Phase::Expired
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        self.end();
+        lock(&self.pending).release(self.ip);
+    }
+}
 
 /// Accepts on `listener` from a thread of its own: control connections come
 /// out of the returned receiver, file channels go to the session's link.
@@ -75,33 +219,69 @@ where
     let (tx, rx) = mpsc::channel();
     let on_files = Arc::new(on_files);
     let secret: Arc<str> = secret.into();
+    let pending = Arc::new(Mutex::new(Pending::default()));
     thread::spawn(move || {
+        // Whether the last connection or accept was turned away, so a run of
+        // them is logged once.
+        let (mut refusing, mut failing) = (false, false);
         loop {
-            let (stream, addr) = match listener.accept() {
-                // Woken to end: the listener goes with this thread.
-                _ if stop.load(std::sync::atomic::Ordering::Acquire) => return,
+            let accepted = listener.accept();
+            // Woken to end: the listener goes with this thread.
+            if stop.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            let (stream, addr) = match accepted {
                 Ok(a) => a,
                 Err(e) => {
-                    let _ = tx.send(Err(e));
-                    return;
+                    if !failing {
+                        log!("accepting a connection failed: {e}; trying again");
+                    }
+                    failing = true;
+                    thread::sleep(ACCEPT_RETRY);
+                    continue;
                 }
             };
-            let (tx, on_files, secret) = (tx.clone(), on_files.clone(), secret.clone());
-            thread::spawn(move || match Channel::peek(&stream, FIRST_BYTES_TIMEOUT) {
-                Ok(Some(Channel::Control)) => {
-                    let _ = stream.set_read_timeout(None);
-                    let _ = tx.send(Ok((stream, addr)));
+            failing = false;
+            let Some(ticket) = Ticket::issue(&pending, &stream, addr.ip()) else {
+                if !refusing {
+                    log!(
+                        "too many connections are in their handshake; closing new ones from {addr}"
+                    );
                 }
-                Ok(Some(Channel::Files)) => match file_channel(stream, &secret) {
-                    Ok((conn, socket)) => {
-                        log!("file channel from {addr}");
-                        on_files(conn, socket);
+                refusing = true;
+                continue;
+            };
+            refusing = false;
+            let (tx, on_files, secret) = (tx.clone(), on_files.clone(), secret.clone());
+            let spawned = thread::Builder::new()
+                .name("handshake".into())
+                .spawn(move || match Channel::peek(&stream, FIRST_BYTES_TIMEOUT) {
+                    Ok(Some(Channel::Control)) => {
+                        let _ = stream.set_read_timeout(None);
+                        let _ = tx.send(Accepted {
+                            stream,
+                            addr,
+                            ticket,
+                        });
                     }
-                    Err(e) => log!("file channel from {addr} failed: {e}"),
-                },
-                Ok(None) => log!("connection from {addr} is not a Floe client; closed"),
-                Err(e) => log!("connection from {addr} sent nothing: {e}"),
-            });
+                    Ok(Some(Channel::Files)) => match file_channel(stream, &secret) {
+                        Ok((conn, socket)) => {
+                            if ticket.finish() {
+                                log!("file channel from {addr}");
+                                on_files(conn, socket);
+                            } else {
+                                log!("file channel from {addr} took too long; closed");
+                            }
+                        }
+                        Err(e) => log!("file channel from {addr} failed: {e}"),
+                    },
+                    Ok(None) => log!("connection from {addr} is not a Floe client; closed"),
+                    Err(e) => log!("connection from {addr} sent nothing: {e}"),
+                });
+            // The connection went with the closure.
+            if let Err(e) = spawned {
+                log!("no thread for the connection from {addr}: {e}; closed");
+            }
         }
     });
     rx
@@ -152,6 +332,7 @@ pub(crate) fn unbind() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
 
     #[test]
     fn control_and_file_channels_are_told_apart() {
@@ -182,10 +363,10 @@ mod tests {
             let s = TcpStream::connect(addr).unwrap();
             Conn::client(s, "pw").map(|_| ())
         });
-        let (stream, _) = incoming
+        let stream = incoming
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
-            .unwrap();
+            .stream;
         let server = Conn::server(stream, "pw").unwrap();
         control.join().unwrap().unwrap();
         assert!(server.peer_addr().is_ok());
@@ -224,5 +405,114 @@ mod tests {
         let (mut reader, _writer) = conn.split();
         assert_eq!(reader.recv().unwrap(), proto::Msg::Bye);
         let _client = file.join().unwrap();
+    }
+
+    #[test]
+    fn pending_connections_are_capped_in_all_and_per_address() {
+        let mut p = Pending::default();
+        let ip = |n: u8| IpAddr::from([10, 0, 0, n]);
+        for _ in 0..MAX_PENDING_PER_IP {
+            assert!(p.admit(ip(1)));
+        }
+        assert!(!p.admit(ip(1)));
+        let mut n = 2;
+        while p.total < MAX_PENDING {
+            assert!(p.admit(ip(n)), "{}", p.total);
+            n += 1;
+        }
+        assert!(!p.admit(ip(200)), "one more in all");
+        p.release(ip(1));
+        assert!(p.admit(ip(1)));
+        assert!(!p.admit(ip(200)));
+        for _ in 0..MAX_PENDING_PER_IP {
+            p.release(ip(1));
+        }
+        assert!(!p.per_ip.contains_key(&ip(1)));
+        assert!(p.admit(ip(200)));
+    }
+
+    #[test]
+    fn a_ninth_pending_connection_from_one_address_is_closed_at_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _incoming = dispatch(listener, "pw".into(), Arc::default(), |_, _| {});
+        // Connected, and saying nothing.
+        let _idle: Vec<TcpStream> = (0..8).map(|_| TcpStream::connect(addr).unwrap()).collect();
+        let mut ninth = TcpStream::connect(addr).unwrap();
+        ninth
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let started = std::time::Instant::now();
+        let r = io::Read::read(&mut ninth, &mut [0u8; 1]);
+        let took = started.elapsed();
+        assert!(
+            matches!(&r, Ok(0))
+                || r.as_ref().is_err_and(|e| matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                )),
+            "the ninth connection is still open: {r:?} after {took:?}"
+        );
+        assert!(took < Duration::from_secs(1), "{took:?}");
+    }
+
+    /// Runs out of file descriptors while a client connects, then checks that
+    /// the server still accepts it once descriptors are free again. Lowering
+    /// the limit would starve the other tests, so this runs again in a process
+    /// of its own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn accepting_goes_on_after_running_out_of_descriptors() {
+        const CHILD: &str = "FLOE_TEST_FD_CHILD";
+        const NAME: &str = "filelink::tests::accepting_goes_on_after_running_out_of_descriptors";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(r#"ulimit -n 256 && exec "$0" "$@""#)
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{log}");
+            assert!(log.contains("1 passed"), "{log}");
+            return;
+        }
+        let fill = |fillers: &mut Vec<std::fs::File>| loop {
+            match std::fs::File::open("/dev/null") {
+                Ok(f) => fillers.push(f),
+                // EMFILE
+                Err(e) if e.raw_os_error() == Some(24) => break,
+                Err(e) => panic!("{e}"),
+            }
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        // Connected, and waiting to be accepted.
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut fillers = Vec::new();
+        // Again, for any descriptor another thread let go of meanwhile.
+        for _ in 0..3 {
+            fill(&mut fillers);
+            thread::sleep(Duration::from_millis(20));
+        }
+        let (files_tx, files_rx) = mpsc::channel();
+        let files_tx = Mutex::new(files_tx);
+        let _incoming = dispatch(
+            listener,
+            "pw".into(),
+            Arc::default(),
+            move |conn, socket| {
+                let _ = files_tx.lock().unwrap().send((conn, socket));
+            },
+        );
+        thread::sleep(Duration::from_millis(500));
+        fillers.clear();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let client = Conn::client_for(stream, "pw", Channel::Files);
+        assert!(client.is_ok(), "{:?}", client.err());
+        assert!(files_rx.recv_timeout(Duration::from_secs(5)).is_ok());
     }
 }

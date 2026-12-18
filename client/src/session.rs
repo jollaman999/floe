@@ -211,9 +211,13 @@ impl Connection {
         let stream = TcpStream::connect_timeout(&cfg.server, CONNECT_TIMEOUT)?;
         let control_stream = stream.try_clone()?;
         let timeouts = stream.try_clone()?;
-        timeouts.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+        // The handshake reads from `stream`, and Welcome comes through the
+        // reader `conn` keeps: each gets the timeout on its own handle, as on
+        // Windows every handle of a socket keeps a timeout of its own.
+        stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
         timeouts.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
         let mut conn = Conn::client(stream, &cfg.secret)?;
+        conn.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
         let b = screen.bounds();
         conn.send(&Msg::Hello {
             version: PROTOCOL_VERSION,
@@ -239,7 +243,7 @@ impl Connection {
                 )));
             }
         };
-        timeouts.set_read_timeout(None)?;
+        conn.set_read_timeout(None)?;
         timeouts.set_write_timeout(None)?;
         log(format!(
             "connected to {} (session {session_id:016x}), sent screen {}x{}",
@@ -1126,5 +1130,35 @@ mod tests {
             "Pong held up {pong_took:?}"
         );
         assert_eq!(formats.unwrap(), big);
+    }
+
+    #[test]
+    fn a_server_that_says_nothing_fails_the_handshake() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Accepts and keeps the connection open without a word.
+        let silent = thread::spawn(move || listener.accept().unwrap());
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        let (ev_tx, _ev_rx) = mpsc::channel();
+        let cfg = ClientConfig {
+            server: addr,
+            secret: "pw".into(),
+            name: "test-desk".into(),
+        };
+        let inj = InjectorHandle {
+            cmds: cmd_tx,
+            clip: None,
+        };
+        let (done_tx, done) = mpsc::channel();
+        thread::spawn(move || {
+            let started = Instant::now();
+            let failed = Connection::open(&cfg, &screen(), &inj, &ev_tx, 1).is_err();
+            let _ = done_tx.send((failed, started.elapsed()));
+        });
+        let r = done.recv_timeout(HANDSHAKE_TIMEOUT * 2);
+        let _server_side = silent.join();
+        let (failed, took) = r.expect("the handshake is still waiting");
+        assert!(failed);
+        assert!(took >= HANDSHAKE_TIMEOUT, "{took:?}");
     }
 }

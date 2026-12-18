@@ -369,8 +369,12 @@ where
             let _ = punch.join();
             return Ok(());
         }
-        let (stream, addr) = match incoming.recv_timeout(QUIT_POLL) {
-            Ok(accepted) => accepted?,
+        let filelink::Accepted {
+            stream,
+            addr,
+            ticket,
+        } = match incoming.recv_timeout(QUIT_POLL) {
+            Ok(accepted) => accepted,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => {
                 return Err(io::Error::other("the accept thread ended").into());
@@ -378,12 +382,16 @@ where
         };
         log!("connection from {addr}");
         let net = net.clone();
-        thread::Builder::new()
+        let spawned = thread::Builder::new()
             .name(format!("session {addr}"))
-            .spawn(move || match session(stream, &net) {
+            .spawn(move || match session(stream, &net, ticket) {
                 Ok(()) => log!("session with {addr} ended"),
                 Err(e) => log!("session with {addr} failed: {e}"),
-            })?;
+            });
+        // The connection went with the closure.
+        if let Err(e) = spawned {
+            log!("no thread for the session with {addr}: {e}; closed");
+        }
     }
 }
 
@@ -425,7 +433,26 @@ pub(crate) struct Joined {
     clip: Arc<ClipSlot>,
     motion: MotionTarget,
     /// The connection, to end the session from the hub.
-    socket: TcpStream,
+    socket: Hangup,
+}
+
+/// A socket that is shut down when dropped, unless taken with [`Hangup::keep`]:
+/// a session whose [`Joined`] never reaches the hub (the run ended first) ends
+/// instead of living on unseen.
+pub(crate) struct Hangup(Option<TcpStream>);
+
+impl Hangup {
+    fn keep(mut self) -> TcpStream {
+        self.0.take().expect("a Hangup is kept once")
+    }
+}
+
+impl Drop for Hangup {
+    fn drop(&mut self) {
+        if let Some(s) = &self.0 {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    }
 }
 
 /// The clipboard offer (seq, formats) a session has yet to take: only the
@@ -698,15 +725,26 @@ pub(crate) struct Net {
 }
 
 /// Serves one accepted connection until it ends, as one of the clients `hub`
-/// keeps track of.
-pub(crate) fn session(stream: TcpStream, net: &Net) -> Result<(), ServerError> {
+/// keeps track of. `ticket` is finished once the client said Hello.
+pub(crate) fn session(
+    stream: TcpStream,
+    net: &Net,
+    ticket: filelink::Ticket,
+) -> Result<(), ServerError> {
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let hub = &net.hub;
     let control = stream.try_clone()?;
-    control.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    // The handshake reads from `stream`, and Hello comes through the reader
+    // `conn` keeps: each gets the timeout on its own handle, as on Windows
+    // every handle of a socket keeps a timeout of its own.
+    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     let mut conn = Conn::server(stream, &net.secret)?;
+    conn.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     let (client_size, name, scale_pct) = greet(&mut conn)?;
-    control.set_read_timeout(None)?;
+    conn.set_read_timeout(None)?;
+    if !ticket.finish() {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "the handshake took too long").into());
+    }
 
     let client_ip = conn.peer_addr()?.ip();
     let default_peer = SocketAddr::new(client_ip, net.udp.local_addr()?.port());
@@ -734,7 +772,7 @@ pub(crate) fn session(stream: TcpStream, net: &Net) -> Result<(), ServerError> {
     writer.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let heard = reader.last_heard();
     let clip = Arc::new(ClipSlot::default());
-    let _ = hub.send(Event::Joined(Box::new(Joined {
+    let joined = Event::Joined(Box::new(Joined {
         id,
         name: name.clone(),
         size: client_size,
@@ -742,8 +780,16 @@ pub(crate) fn session(stream: TcpStream, net: &Net) -> Result<(), ServerError> {
         tx: tx.clone(),
         clip: clip.clone(),
         motion,
-        socket: control.try_clone()?,
-    })));
+        socket: Hangup(Some(control.try_clone()?)),
+    }));
+    if hub.send(joined).is_err() {
+        // The run that accepted it is over (the settings were applied again,
+        // say): the client connects to the next one.
+        let _ = writer.shutdown();
+        lock(&punchers).remove(&id);
+        log!("client {name:?} finished its handshake after the server stopped; closed");
+        return Ok(());
+    }
     let reader_thread = {
         let hub = hub.clone();
         thread::spawn(move || {
@@ -959,6 +1005,10 @@ where
             match event {
                 Event::Send(msg) => self.to_target(msg),
                 Event::Target(id) => self.target = Some(id),
+                // Too late to join: dropping it shuts its socket down, which
+                // ends its session. So does dropping one still queued when
+                // the hub ends.
+                Event::Joined(j) => drop(j),
                 _ => {}
             }
         }
@@ -1058,7 +1108,7 @@ where
             slot,
             tx: j.tx,
             clip: j.clip,
-            socket: j.socket,
+            socket: j.socket.keep(),
         });
         self.settle();
     }
@@ -1539,8 +1589,8 @@ mod tests {
             let (net, listener, hub) = net();
             let addr = listener.local_addr().unwrap();
             let server = thread::spawn(move || {
-                let (s, _) = listener.accept().unwrap();
-                session(s, &net)
+                let (s, a) = listener.accept().unwrap();
+                session(s, &net, filelink::Ticket::untracked(a.ip()))
             });
             let mut client = Conn::client(TcpStream::connect(addr).unwrap(), SECRET).unwrap();
             client.send(&first).unwrap();
@@ -1557,9 +1607,9 @@ mod tests {
         let (net, listener, _hub) = net();
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
-            let (s, _) = listener.accept().unwrap();
+            let (s, a) = listener.accept().unwrap();
             let started = Instant::now();
-            let r = session(s, &net);
+            let r = session(s, &net, filelink::Ticket::untracked(a.ip()));
             (r, started.elapsed())
         });
         let _idle = TcpStream::connect(addr).unwrap();
@@ -1606,6 +1656,122 @@ mod tests {
         wait_for("the capture to stop", || {
             stopped.load(Ordering::Acquire) == 1
         });
+    }
+
+    #[test]
+    fn client_that_never_answers_a_ping_is_dropped() {
+        let (addr, watch) = start(single(), fake_capture(Arc::default()), no_clipboard);
+        let mut client = connect(addr);
+        let welcomed = Instant::now();
+        let ended = loop {
+            match client.recv() {
+                Ok(_) if welcomed.elapsed() > Duration::from_secs(10) => {
+                    panic!("still connected after 10 s without a pong")
+                }
+                Ok(_) => {}
+                Err(_) => break welcomed.elapsed(),
+            }
+        };
+        assert!(ended < PING_INTERVAL * 3 + SILENCE_TIMEOUT, "{ended:?}");
+        wait_for("no clients", || watch.get().clients.is_empty());
+    }
+
+    /// Connects and sends the control channel's magic, then `rest` one byte a
+    /// second; returns how long after connecting the server hung up, or `None`
+    /// when it did not within `limit`.
+    fn hangup_after(addr: SocketAddr, rest: usize, limit: Duration) -> Option<Duration> {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let started = Instant::now();
+        let mut reader = s.try_clone().unwrap();
+        let closed = thread::spawn(move || {
+            let _ = io::Read::read(&mut reader, &mut [0u8; 64]);
+            started.elapsed()
+        });
+        io::Write::write_all(&mut s, b"FLOE").unwrap();
+        let mut sent = 0;
+        while !closed.is_finished() && started.elapsed() < limit {
+            if sent < rest && io::Write::write_all(&mut s, &[0]).is_ok() {
+                sent += 1;
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
+        let _ = s.shutdown(std::net::Shutdown::Both);
+        let took = closed.join().unwrap();
+        (took < limit).then_some(took)
+    }
+
+    #[test]
+    fn a_handshake_sent_a_byte_at_a_time_is_cut_at_its_deadline() {
+        let (addr, _) = start(single(), fake_capture(Arc::default()), no_clipboard);
+        // Short of a whole client hello, and each byte well within the read
+        // timeout.
+        let took = hangup_after(addr, 30, Duration::from_secs(20));
+        assert!(
+            took.is_some_and(|t| t < Duration::from_secs(12)),
+            "{took:?}"
+        );
+    }
+
+    #[test]
+    fn a_client_that_stops_after_the_magic_is_closed_by_the_read_timeout() {
+        let (addr, _) = start(single(), fake_capture(Arc::default()), no_clipboard);
+        let took = hangup_after(addr, 0, Duration::from_secs(20));
+        assert!(
+            took.is_some_and(|t| t >= HANDSHAKE_TIMEOUT && t < HANDSHAKE_TIMEOUT * 3 / 2),
+            "{took:?}"
+        );
+    }
+
+    #[test]
+    fn a_client_greeting_while_the_server_quits_is_closed() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let udp = UdpSocket::bind(listener.local_addr().unwrap()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let status = Arc::new(Status::new());
+        let st = status.clone();
+        let server = thread::spawn(move || {
+            serve(
+                listener,
+                udp,
+                &single(),
+                Arc::new(Watch::default()),
+                st,
+                fake_capture(Arc::default()),
+                no_clipboard,
+            )
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut client = Conn::client(stream, SECRET).unwrap();
+        // The session waits for Hello now.
+        thread::sleep(Duration::from_millis(300));
+        status.request_quit();
+        server.join().unwrap().unwrap();
+        client
+            .send(&Msg::Hello {
+                version: PROTOCOL_VERSION,
+                screen_w: 100,
+                screen_h: 100,
+                name: String::new(),
+                scale_pct: 100,
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let ended = loop {
+            if Instant::now() > deadline {
+                break false;
+            }
+            match client.recv() {
+                Ok(Msg::Ping { t_us }) => {
+                    let _ = client.send(&Msg::Pong { t_us });
+                }
+                Ok(_) => {}
+                Err(_) => break true,
+            }
+        };
+        assert!(ended, "the session outlived the run it was accepted by");
     }
 
     #[test]
