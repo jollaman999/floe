@@ -56,7 +56,7 @@ moving freely and smoothly across machines.
 | Cursor moves | TCP, in order: one late packet holds up every move behind it | UDP | UDP: each packet carries where the cursor is now, so a late or lost one is simply passed over by the next |
 | A busy desktop | Moves pile up and arrive late | Not documented | The client hands the desktop only the newest position when it falls behind |
 | Keys, buttons | TCP | UDP, with the motion | TCP, in order, so no key is lost or repeated |
-| Encryption | Optional TLS | DTLS; you authorize each device's certificate fingerprint | Always: a pairing secret, a fresh key for each connection, ChaCha20-Poly1305 on both channels |
+| Encryption | Optional TLS | DTLS; you authorize each device's certificate fingerprint | Always on: only computers holding the same pairing secret connect; each connection makes its own key, and keys (TCP) and cursor moves (UDP) are both encrypted with ChaCha20-Poly1305 |
 | Clipboard | Text, HTML, images | On its roadmap | Text, HTML, images, both ways |
 | Files | Varies by fork | Not documented | Copy and paste between file managers, checked with SHA-256 |
 | Linux on Wayland | Depends on the fork | GNOME 45+, KDE Plasma 6.1+, Sway, Hyprland and other wlroots desktops | GNOME 45+ and KDE Plasma 6; not wlroots desktops yet |
