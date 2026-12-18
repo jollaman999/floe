@@ -2,7 +2,6 @@
 //! client (the computer the cursor crosses over to), or make a pairing
 //! secret for the two.
 
-use std::net::{SocketAddr, ToSocketAddrs};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -11,16 +10,25 @@ use std::time::{Duration, Instant};
 
 use proto::status::Status;
 
+mod config;
+
 const USAGE: &str = "usage:
-  floe pair
-      print a new pairing secret; give the same one to the server and the client
-  floe server --secret SECRET --side left|right|top|bottom [--listen ADDR:PORT]
+  floe pair [--save]
+      print a new pairing secret; give the same one to the server and the client.
+      --save also writes it to the settings file
+  floe server [--secret SECRET] [--side left|right|top|bottom] [--listen ADDR:PORT]
+              [--align proportional|top|center|bottom] [--offset PIXELS]
+              [--server-monitor N]
       share this computer's mouse and keyboard; --side says where the client's
       screen is (default listen 0.0.0.0:24900)
-  floe client --server HOST[:PORT] --secret SECRET [--name NAME]
+  floe client [--server HOST[:PORT]] [--secret SECRET] [--name NAME]
       take the mouse and keyboard of the server at HOST (default port 24900)
   floe --version
-  --verbose (or FLOE_LOG=debug) also logs the motion rate every second";
+  --verbose (or FLOE_LOG=debug) also logs the motion rate every second
+
+options left out are read from the settings file floe.conf in
+$XDG_CONFIG_HOME/floe (~/.config/floe), or %APPDATA%\\floe on Windows;
+more clients are placed there by name with client.NAME.* keys";
 
 /// Letters a pairing secret is written in: no 0/o, 1/l/i, so it reads back.
 const ALPHABET: &[u8; 32] = b"abcdefghjkmnpqrstuvwxyz23456789-";
@@ -40,13 +48,7 @@ fn main() -> ExitCode {
             println!("floe {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        Some("pair") => match new_secret() {
-            Ok(s) => {
-                println!("{s}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => fail(&e),
-        },
+        Some("pair") => pair(&args[1..]),
         Some("server") => run_server(&args[1..]),
         Some("client") => run_client(&args[1..]),
         _ => {
@@ -80,6 +82,32 @@ fn new_secret() -> Result<String, String> {
         .join("-"))
 }
 
+fn pair(args: &[String]) -> ExitCode {
+    let save = match args {
+        [] => false,
+        [a] if a == "--save" => true,
+        _ => {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let s = match new_secret() {
+        Ok(s) => s,
+        Err(e) => return fail(&e),
+    };
+    println!("{s}");
+    if save {
+        let Some(path) = config::path() else {
+            return fail("no settings folder: set HOME (APPDATA on Windows)");
+        };
+        if let Err(e) = config::save_value(&path, "secret", &s) {
+            return fail(&format!("{}: {e}", path.display()));
+        }
+        eprintln!("saved to {}", path.display());
+    }
+    ExitCode::SUCCESS
+}
+
 /// `--key value` pairs; an unknown key or a key without a value is an error.
 fn options<'a>(args: &'a [String], known: &[&str]) -> Result<Vec<(&'a str, &'a str)>, String> {
     let mut out = Vec::new();
@@ -94,35 +122,8 @@ fn options<'a>(args: &'a [String], known: &[&str]) -> Result<Vec<(&'a str, &'a s
     Ok(out)
 }
 
-fn get<'a>(opts: &[(&str, &'a str)], key: &str) -> Option<&'a str> {
-    opts.iter().rev().find(|(k, _)| *k == key).map(|(_, v)| *v)
-}
-
-fn secret(opts: &[(&str, &str)]) -> Result<String, String> {
-    let s = get(opts, "--secret").ok_or("--secret is required (make one with `floe pair`)")?;
-    if s.chars().filter(char::is_ascii_alphanumeric).count() < 20 {
-        return Err("the secret is too short: use one made by `floe pair`".into());
-    }
-    Ok(s.to_string())
-}
-
 fn run_server(args: &[String]) -> ExitCode {
-    let cfg = (|| -> Result<server::ServerConfig, String> {
-        let opts = options(args, &["--secret", "--side", "--listen"])?;
-        let listen: SocketAddr = get(&opts, "--listen")
-            .unwrap_or("0.0.0.0:24900")
-            .parse()
-            .map_err(|e| format!("--listen: {e}"))?;
-        let client_side = get(&opts, "--side")
-            .ok_or("--side is required")?
-            .parse()
-            .map_err(|e| format!("--side: {e}"))?;
-        Ok(server::ServerConfig {
-            listen,
-            secret: secret(&opts)?,
-            client_side,
-        })
-    })();
+    let cfg = config::server_config(args);
     match cfg {
         Ok(cfg) => with_tray(tray::Role::Server, move |s| server::run_with(cfg, s)),
         Err(e) => fail(&e),
@@ -130,32 +131,7 @@ fn run_server(args: &[String]) -> ExitCode {
 }
 
 fn run_client(args: &[String]) -> ExitCode {
-    let cfg = (|| -> Result<client::ClientConfig, String> {
-        let opts = options(args, &["--server", "--secret", "--name"])?;
-        let host = get(&opts, "--server").ok_or("--server is required")?;
-        let with_port = if host
-            .rsplit_once(':')
-            .is_some_and(|(_, p)| p.parse::<u16>().is_ok())
-        {
-            host.to_string()
-        } else {
-            format!("{host}:{}", proto::DEFAULT_PORT)
-        };
-        let server = with_port
-            .to_socket_addrs()
-            .map_err(|e| format!("--server {host}: {e}"))?
-            .next()
-            .ok_or_else(|| format!("--server {host}: no address"))?;
-        let name = get(&opts, "--name")
-            .map(str::to_string)
-            .or_else(|| std::env::var("HOSTNAME").ok())
-            .unwrap_or_else(|| "floe-client".into());
-        Ok(client::ClientConfig {
-            server,
-            secret: secret(&opts)?,
-            name,
-        })
-    })();
+    let cfg = config::client_config(args);
     match cfg {
         Ok(cfg) => with_tray(tray::Role::Client, move |s| client::run_with(cfg, s)),
         Err(e) => fail(&e),
@@ -225,10 +201,9 @@ mod tests {
             .map(String::from)
             .to_vec();
         let opts = options(&args, &["--side", "--secret"]).unwrap();
-        assert_eq!(get(&opts, "--side"), Some("right"));
+        assert_eq!(opts, [("--side", "right"), ("--secret", "x")]);
         assert!(options(&args, &["--side"]).is_err());
         let dangling: Vec<String> = vec!["--side".into()];
         assert!(options(&dangling, &["--side"]).is_err());
-        assert!(secret(&[("--secret", "short")]).is_err());
     }
 }

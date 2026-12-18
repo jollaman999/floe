@@ -1,16 +1,20 @@
-//! Platform independent switching logic: decides which local events are swallowed
-//! and what is sent to the client.
+//! Platform independent switching logic: decides which local events are swallowed,
+//! which client screen the cursor is on and what is sent to it.
+
+use std::sync::Arc;
 
 use proto::{BUTTON_FORWARD, BUTTON_LEFT, Msg};
 
-use crate::Side;
-use crate::edge::{self, Rect, Size, Step};
+use crate::edge::{self, Border, Size, Step};
 use crate::keymap;
+use crate::layout::{self, Entry, Hop, Live, Plan, Present, Root};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeaveReason {
     Edge,
     ScrollLock,
+    /// The client the cursor was on went away.
+    Gone,
     /// The capture is stopping (quit, or the session ended).
     Stopped,
 }
@@ -22,6 +26,9 @@ pub enum Out {
     Send(Msg),
     /// Send on the motion channel (client pixels).
     Motion(i32, i32),
+    /// Later `Send`, `Motion`, `Entered` and `Left` go to the client of this
+    /// session.
+    Target(u64),
     /// Send `Msg::Enter` with `client`; the local cursor stays pinned at `server`.
     Entered {
         client: (i32, i32),
@@ -35,9 +42,27 @@ pub enum Out {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Remote {
+    /// Placement and session the cursor is on, and that client's screen size.
+    slot: usize,
+    id: u64,
+    size: Size,
+    /// Virtual cursor on that client.
+    v: (i32, i32),
+    /// Where the local cursor is pinned, and the border it entered through.
+    pin: (i32, i32),
+    border: Border,
+    /// The client next to the server it entered, its size, and the last virtual
+    /// cursor position there.
+    root: usize,
+    root_size: Size,
+    root_v: (i32, i32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Local,
-    Remote { v: (i32, i32), pin: (i32, i32) },
+    Remote(Remote),
 }
 
 /// A key swallowed while remote; `code` is `None` for keys without an evdev code.
@@ -48,14 +73,20 @@ struct Held {
 }
 
 pub struct Engine {
-    side: Side,
-    client: Size,
+    plan: Arc<Plan>,
+    live: Arc<Live>,
+    /// `live` as last read, and its generation then.
+    seen: (u64, Vec<Option<Present>>),
     mode: Mode,
     held_keys: Vec<Held>,
     /// Bit `n` set: button `n` was pressed while remote.
     held_buttons: u32,
     /// Bit `n` set: button `n` was pressed while local and is still down.
     local_buttons: u32,
+    /// Keys and buttons let go on a client the cursor left for another client
+    /// while still held: their releases are swallowed.
+    orphan_keys: Vec<u32>,
+    orphan_buttons: u32,
 }
 
 fn bit(button: u8) -> u32 {
@@ -63,70 +94,154 @@ fn bit(button: u8) -> u32 {
 }
 
 impl Engine {
-    pub fn new(side: Side, client: Size) -> Self {
+    pub(crate) fn new(shared: layout::Shared) -> Self {
+        let seen = (shared.live.generation(), shared.live.read());
         Self {
-            side,
-            client,
+            plan: shared.plan,
+            live: shared.live,
+            seen,
             mode: Mode::Local,
             held_keys: Vec::new(),
             held_buttons: 0,
             local_buttons: 0,
+            orphan_keys: Vec::new(),
+            orphan_buttons: 0,
         }
     }
 
+    /// The clients next to the server, for probing the server borders.
+    pub fn roots(&self) -> Vec<Root> {
+        self.plan.roots()
+    }
+
+    pub fn plan(&self) -> &Plan {
+        &self.plan
+    }
+
     pub fn is_remote(&self) -> bool {
-        matches!(self.mode, Mode::Remote { .. })
+        matches!(self.mode, Mode::Remote(_))
     }
 
     /// Virtual cursor position on the client while remote.
     pub fn virtual_cursor(&self) -> Option<(i32, i32)> {
         match self.mode {
-            Mode::Remote { v, .. } => Some(v),
+            Mode::Remote(r) => Some(r.v),
             Mode::Local => None,
         }
     }
 
-    /// The local cursor is at (x, y). `edge` is the monitor it is on when (x, y) is on
-    /// the client side edge of the desktop. Returns true to swallow the event.
-    pub fn on_local_move(
-        &mut self,
-        x: i32,
-        y: i32,
-        edge: Option<Rect>,
-        out: &mut Vec<Out>,
-    ) -> bool {
-        if self.is_remote() {
+    /// Reads which clients are connected if that changed, and comes back to the
+    /// server if the client the cursor is on is gone.
+    fn check_live(&mut self, out: &mut Vec<Out>) {
+        let generation = self.live.generation();
+        if generation == self.seen.0 {
+            return;
+        }
+        self.seen = (generation, self.live.read());
+        if let Mode::Remote(r) = self.mode {
+            let still = self.seen.1.get(r.slot).copied().flatten();
+            if still.map(|p| p.id) != Some(r.id) {
+                self.leave(LeaveReason::Gone, out);
+            }
+        }
+    }
+
+    /// The local cursor moved; `hits` are the clients it may enter where it is
+    /// (see [`layout::probe`]). Returns true to swallow the event.
+    pub fn on_local_move(&mut self, hits: &[Entry], out: &mut Vec<Out>) -> bool {
+        let was_remote = self.is_remote();
+        self.check_live(out);
+        if was_remote {
             return true;
         }
-        let Some(monitor) = edge else {
-            return false;
-        };
-        if self.local_buttons != 0 {
+        if hits.is_empty() || self.local_buttons != 0 {
             return false;
         }
-        let pin = monitor.clamp(x, y);
-        let v = edge::enter_point(self.side, pin.0, pin.1, monitor, self.client);
-        self.mode = Mode::Remote { v, pin };
-        out.push(Out::Entered {
-            client: v,
-            server: pin,
-        });
-        true
+        for hit in hits {
+            let Some(present) = self.seen.1.get(hit.slot).copied().flatten() else {
+                continue;
+            };
+            let pin = hit.border.monitor.clamp(hit.at.0, hit.at.1);
+            let layout = self.plan.placements()[hit.slot].layout();
+            let Some(v) = edge::enter_point(layout, pin, hit.border, present.size) else {
+                continue;
+            };
+            self.mode = Mode::Remote(Remote {
+                slot: hit.slot,
+                id: present.id,
+                size: present.size,
+                v,
+                pin,
+                border: hit.border,
+                root: hit.slot,
+                root_size: present.size,
+                root_v: v,
+            });
+            out.push(Out::Target(present.id));
+            out.push(Out::Entered {
+                client: v,
+                server: pin,
+            });
+            return true;
+        }
+        false
     }
 
     /// Relative motion from Raw Input.
     pub fn on_raw_motion(&mut self, dx: i32, dy: i32, out: &mut Vec<Out>) {
-        let Mode::Remote { v, pin } = self.mode else {
+        self.check_live(out);
+        let Mode::Remote(mut r) = self.mode else {
             return;
         };
-        match edge::step(self.side, self.client, v, dx, dy) {
+        let (side, at) = match edge::step(r.size, r.v, dx, dy) {
+            Step::Same => return,
             Step::Move(x, y) => {
-                self.mode = Mode::Remote { v: (x, y), pin };
-                out.push(Out::Motion(x, y));
+                self.moved(r, (x, y), out);
+                return;
             }
-            Step::Same => {}
-            Step::Leave => self.leave(LeaveReason::Edge, out),
+            Step::Cross(side, at) => (side, at),
+        };
+        match layout::hop(&self.plan, &self.seen.1, r.slot, side, at) {
+            Hop::Stay => {
+                if at != r.v {
+                    self.moved(r, at, out);
+                }
+            }
+            Hop::Server => {
+                r.v = at;
+                if r.slot == r.root {
+                    r.root_v = at;
+                }
+                self.mode = Mode::Remote(r);
+                self.leave(LeaveReason::Edge, out);
+            }
+            Hop::Client { slot, v } => {
+                let Some(next) = self.seen.1.get(slot).copied().flatten() else {
+                    return;
+                };
+                self.release_held(true, out);
+                out.push(Out::Send(Msg::Leave));
+                out.push(Out::Target(next.id));
+                out.push(Out::Send(Msg::Enter { x: v.0, y: v.1 }));
+                r.slot = slot;
+                r.id = next.id;
+                r.size = next.size;
+                r.v = v;
+                if slot == r.root {
+                    r.root_v = v;
+                }
+                self.mode = Mode::Remote(r);
+            }
         }
+    }
+
+    fn moved(&mut self, mut r: Remote, to: (i32, i32), out: &mut Vec<Out>) {
+        r.v = to;
+        if r.slot == r.root {
+            r.root_v = to;
+        }
+        self.mode = Mode::Remote(r);
+        out.push(Out::Motion(to.0, to.1));
     }
 
     /// Key event from the low-level hook. Returns true to swallow it.
@@ -138,6 +253,7 @@ impl Engine {
         down: bool,
         out: &mut Vec<Out>,
     ) -> bool {
+        self.check_live(out);
         if !self.is_remote() {
             return false;
         }
@@ -148,6 +264,12 @@ impl Engine {
             return true;
         }
         if keymap::is_fake_shift(scan, extended) {
+            return true;
+        }
+        if let Some(i) = self.orphan_keys.iter().position(|&k| k == vk) {
+            if !down {
+                self.orphan_keys.remove(i);
+            }
             return true;
         }
         let pos = self.held_keys.iter().position(|h| h.vk == vk);
@@ -176,6 +298,7 @@ impl Engine {
 
     /// Mouse button from the low-level hook (`BUTTON_*`). Returns true to swallow it.
     pub fn on_button(&mut self, button: u8, down: bool, out: &mut Vec<Out>) -> bool {
+        self.check_live(out);
         if !(BUTTON_LEFT..=BUTTON_FORWARD).contains(&button) {
             return self.is_remote();
         }
@@ -187,6 +310,12 @@ impl Engine {
                 self.local_buttons &= !b;
             }
             return false;
+        }
+        if self.orphan_buttons & b != 0 {
+            if !down {
+                self.orphan_buttons &= !b;
+            }
+            return true;
         }
         if down {
             self.held_buttons |= b;
@@ -204,6 +333,7 @@ impl Engine {
 
     /// Wheel in `WHEEL_DELTA` units, positive dy = up, positive dx = right.
     pub fn on_wheel(&mut self, dx: i32, dy: i32, out: &mut Vec<Out>) -> bool {
+        self.check_live(out);
         if !self.is_remote() {
             return false;
         }
@@ -213,18 +343,15 @@ impl Engine {
         true
     }
 
-    /// Leaves remote mode, if in it, before the capture stops.
-    pub fn release(&mut self, out: &mut Vec<Out>) {
-        self.leave(LeaveReason::Stopped, out);
-    }
-
-    fn leave(&mut self, reason: LeaveReason, out: &mut Vec<Out>) {
-        let Mode::Remote { pin, .. } = self.mode else {
-            return;
-        };
+    /// Lets go of every key and button held on the current client. With
+    /// `orphan`, their later releases are swallowed.
+    fn release_held(&mut self, orphan: bool, out: &mut Vec<Out>) {
         for held in self.held_keys.drain(..).rev() {
             if let Some(code) = held.code {
                 out.push(Out::Send(Msg::Key { code, down: false }));
+            }
+            if orphan {
+                self.orphan_keys.push(held.vk);
             }
         }
         for button in BUTTON_LEFT..=BUTTON_FORWARD {
@@ -235,11 +362,29 @@ impl Engine {
                 }));
             }
         }
+        if orphan {
+            self.orphan_buttons |= self.held_buttons;
+        }
         self.held_buttons = 0;
+    }
+
+    /// Leaves remote mode, if in it, before the capture stops.
+    pub fn release(&mut self, out: &mut Vec<Out>) {
+        self.leave(LeaveReason::Stopped, out);
+    }
+
+    fn leave(&mut self, reason: LeaveReason, out: &mut Vec<Out>) {
+        let Mode::Remote(r) = self.mode else {
+            return;
+        };
+        self.release_held(false, out);
+        self.orphan_keys.clear();
+        self.orphan_buttons = 0;
         self.mode = Mode::Local;
+        let layout = self.plan.placements()[r.root].layout();
         out.push(Out::Left {
             reason,
-            warp: edge::return_point(self.side, pin),
+            warp: edge::return_point(layout, r.pin, r.border, r.root_size, r.root_v),
         });
     }
 }
@@ -247,6 +392,9 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Side;
+    use crate::edge::{Align, Layout, Rect};
+    use crate::layout::{Placement, Shared};
     use proto::{BUTTON_RIGHT, WHEEL_DELTA};
 
     const MON: Rect = Rect {
@@ -256,21 +404,65 @@ mod tests {
         bottom: 1080,
     };
     const CLIENT: Size = Size { w: 2560, h: 1440 };
+    const ON_MON: Border = Border {
+        monitor: MON,
+        desk: MON,
+    };
+    const RIGHT: Layout = Layout {
+        side: Side::Right,
+        align: Align::Proportional,
+        offset: 0,
+    };
     const VK_A: u32 = 0x41;
     const VK_LCONTROL: u32 = 0xA2;
 
+    fn shared(placements: Vec<Placement>) -> Shared {
+        let plan = Plan::new(placements).unwrap();
+        let live = Live::new(plan.len());
+        Shared {
+            plan: Arc::new(plan),
+            live: Arc::new(live),
+        }
+    }
+
+    /// One unnamed client placed by `layout`, connected as session 1.
+    fn single(layout: Layout, client: Size) -> Engine {
+        let s = shared(vec![Placement {
+            align: layout.align,
+            offset: layout.offset,
+            ..Placement::unnamed(layout.side)
+        }]);
+        s.live.set(
+            0,
+            Some(Present {
+                id: 1,
+                size: client,
+            }),
+        );
+        Engine::new(s)
+    }
+
+    /// The local cursor at (x, y) on the right border of `MON`, next to slot 0.
+    fn hit(x: i32, y: i32) -> [Entry; 1] {
+        [Entry {
+            slot: 0,
+            at: (x, y),
+            border: ON_MON,
+        }]
+    }
+
     fn entered() -> (Engine, Vec<Out>) {
-        let mut e = Engine::new(Side::Right, CLIENT);
+        let mut e = single(RIGHT, CLIENT);
         let mut out = Vec::new();
-        assert!(e.on_local_move(1919, 540, Some(MON), &mut out));
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
         (e, out)
     }
 
     #[test]
     fn local_moves_pass_until_the_edge() {
-        let mut e = Engine::new(Side::Right, CLIENT);
+        let mut e = single(RIGHT, CLIENT);
         let mut out = Vec::new();
-        assert!(!e.on_local_move(1000, 540, None, &mut out));
+        assert!(!e.on_local_move(&[], &mut out));
         assert!(!e.on_key(VK_A, 0x1E, false, true, &mut out));
         assert!(!e.on_wheel(0, WHEEL_DELTA, &mut out));
         e.on_raw_motion(5, 5, &mut out);
@@ -283,13 +475,16 @@ mod tests {
         let (mut e, mut out) = entered();
         assert_eq!(
             out,
-            [Out::Entered {
-                client: (0, 720),
-                server: (1919, 540)
-            }]
+            [
+                Out::Target(1),
+                Out::Entered {
+                    client: (0, 720),
+                    server: (1919, 540)
+                }
+            ]
         );
         out.clear();
-        assert!(e.on_local_move(1919, 540, None, &mut out));
+        assert!(e.on_local_move(&[], &mut out));
         e.on_raw_motion(10, -20, &mut out);
         e.on_raw_motion(0, 0, &mut out);
         e.on_raw_motion(-10, 0, &mut out);
@@ -300,10 +495,77 @@ mod tests {
             out,
             [Out::Left {
                 reason: LeaveReason::Edge,
-                warp: (1917, 540)
+                warp: (1917, 525)
             }]
         );
         assert!(!e.is_remote());
+    }
+
+    #[test]
+    fn one_to_one_enters_only_next_to_the_client_and_returns_alongside() {
+        let small = Size { w: 1280, h: 720 };
+        let layout = Layout {
+            side: Side::Right,
+            align: Align::Top,
+            offset: 300,
+        };
+        let mut e = single(layout, small);
+        let mut out = Vec::new();
+        assert!(!e.on_local_move(&hit(1919, 299), &mut out));
+        assert!(!e.on_local_move(&hit(1919, 1020), &mut out));
+        assert!(out.is_empty());
+        assert!(!e.is_remote());
+        assert!(e.on_local_move(&hit(1919, 400), &mut out));
+        assert_eq!(
+            out,
+            [
+                Out::Target(1),
+                Out::Entered {
+                    client: (0, 100),
+                    server: (1919, 400)
+                }
+            ]
+        );
+        out.clear();
+        e.on_raw_motion(50, 500, &mut out);
+        e.on_raw_motion(-60, 0, &mut out);
+        assert_eq!(
+            out,
+            [
+                Out::Motion(50, 600),
+                Out::Left {
+                    reason: LeaveReason::Edge,
+                    warp: (1917, 900)
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn release_leaves_only_when_remote() {
+        let (mut e, mut out) = entered();
+        out.clear();
+        assert!(e.on_key(VK_A, 0x1E, false, true, &mut out));
+        out.clear();
+        e.release(&mut out);
+        assert_eq!(
+            out[0],
+            Out::Send(Msg::Key {
+                code: 30,
+                down: false
+            })
+        );
+        assert!(matches!(
+            out[1],
+            Out::Left {
+                reason: LeaveReason::Stopped,
+                ..
+            }
+        ));
+        assert!(!e.is_remote());
+        out.clear();
+        e.release(&mut out);
+        assert!(out.is_empty());
     }
 
     #[test]
@@ -365,38 +627,11 @@ mod tests {
     }
 
     #[test]
-    fn release_leaves_only_when_remote() {
-        let mut e = Engine::new(Side::Right, CLIENT);
-        let mut out = Vec::new();
-        e.release(&mut out);
-        assert!(out.is_empty());
-        let (mut e, mut out) = entered();
-        out.clear();
-        assert!(e.on_key(VK_A, 0x1E, false, true, &mut out));
-        out.clear();
-        e.release(&mut out);
-        assert_eq!(
-            out,
-            [
-                Out::Send(Msg::Key {
-                    code: 30,
-                    down: false
-                }),
-                Out::Left {
-                    reason: LeaveReason::Stopped,
-                    warp: (1917, 540)
-                },
-            ]
-        );
-        assert!(!e.is_remote());
-    }
-
-    #[test]
     fn auto_repeat_and_keys_pressed_before_entering() {
-        let mut e = Engine::new(Side::Right, CLIENT);
+        let mut e = single(RIGHT, CLIENT);
         let mut out = Vec::new();
         assert!(!e.on_key(VK_LCONTROL, 0x1D, false, true, &mut out));
-        assert!(e.on_local_move(1919, 0, Some(MON), &mut out));
+        assert!(e.on_local_move(&hit(1919, 0), &mut out));
         out.clear();
         assert!(e.on_key(VK_A, 0x1E, false, true, &mut out));
         assert!(e.on_key(VK_A, 0x1E, false, true, &mut out));
@@ -452,24 +687,22 @@ mod tests {
 
     #[test]
     fn a_held_local_button_blocks_entering() {
-        let mut e = Engine::new(Side::Right, CLIENT);
+        let mut e = single(RIGHT, CLIENT);
         let mut out = Vec::new();
         assert!(!e.on_button(BUTTON_LEFT, true, &mut out));
-        assert!(!e.on_local_move(1919, 10, Some(MON), &mut out));
+        assert!(!e.on_local_move(&hit(1919, 10), &mut out));
         assert!(!e.on_button(BUTTON_LEFT, false, &mut out));
-        assert!(e.on_local_move(1919, 10, Some(MON), &mut out));
-        assert_eq!(out.len(), 1);
+        assert!(e.on_local_move(&hit(1919, 10), &mut out));
+        assert_eq!(out.len(), 2);
     }
 
     #[test]
     fn local_button_released_while_remote_goes_to_the_local_system() {
-        let mut e = Engine::new(Side::Right, CLIENT);
+        let mut e = single(RIGHT, CLIENT);
         let mut out = Vec::new();
+        assert!(e.on_local_move(&hit(1919, 0), &mut out));
         e.local_buttons = bit(BUTTON_LEFT);
-        e.mode = Mode::Remote {
-            v: (0, 0),
-            pin: (1919, 0),
-        };
+        out.clear();
         assert!(!e.on_button(BUTTON_LEFT, false, &mut out));
         assert!(out.is_empty());
         assert_eq!(e.local_buttons, 0);
@@ -500,5 +733,249 @@ mod tests {
                 }),
             ]
         );
+    }
+
+    fn named(name: &str, of: Option<&str>, side: Side) -> Placement {
+        Placement {
+            name: Some(name.into()),
+            of: of.map(String::from),
+            ..Placement::unnamed(side)
+        }
+    }
+
+    const FHD: Size = Size { w: 1920, h: 1080 };
+
+    /// server | A (1920x1080, session 10) | B (1280x720, session 20, 1:1 top).
+    fn row() -> (Engine, Shared) {
+        let s = shared(vec![
+            named("a", None, Side::Right),
+            Placement {
+                align: Align::Top,
+                ..named("b", Some("a"), Side::Right)
+            },
+        ]);
+        s.live.set(0, Some(Present { id: 10, size: FHD }));
+        s.live.set(
+            1,
+            Some(Present {
+                id: 20,
+                size: Size { w: 1280, h: 720 },
+            }),
+        );
+        (Engine::new(s.clone()), s)
+    }
+
+    #[test]
+    fn server_to_a_to_b_to_a_to_server() {
+        let (mut e, _s) = row();
+        let mut out = Vec::new();
+        assert!(e.on_local_move(&hit(1919, 300), &mut out));
+        e.on_raw_motion(1919, 0, &mut out);
+        assert_eq!(
+            out,
+            [
+                Out::Target(10),
+                Out::Entered {
+                    client: (0, 300),
+                    server: (1919, 300)
+                },
+                Out::Motion(1919, 300),
+            ]
+        );
+        out.clear();
+        e.on_raw_motion(1, 0, &mut out);
+        assert_eq!(
+            out,
+            [
+                Out::Send(Msg::Leave),
+                Out::Target(20),
+                Out::Send(Msg::Enter { x: 0, y: 300 }),
+            ]
+        );
+        out.clear();
+        e.on_raw_motion(5, 10, &mut out);
+        e.on_raw_motion(-6, 0, &mut out);
+        assert_eq!(
+            out,
+            [
+                Out::Motion(5, 310),
+                Out::Send(Msg::Leave),
+                Out::Target(10),
+                Out::Send(Msg::Enter { x: 1919, y: 310 }),
+            ]
+        );
+        out.clear();
+        e.on_raw_motion(-1919, 0, &mut out);
+        e.on_raw_motion(-1, 0, &mut out);
+        assert_eq!(
+            out,
+            [
+                Out::Motion(0, 310),
+                Out::Left {
+                    reason: LeaveReason::Edge,
+                    warp: (1917, 310)
+                },
+            ]
+        );
+        assert!(!e.is_remote());
+    }
+
+    #[test]
+    fn rows_of_a_with_nothing_next_to_them_stop_at_the_border() {
+        let (mut e, _s) = row();
+        let mut out = Vec::new();
+        assert!(e.on_local_move(&hit(1919, 900), &mut out));
+        out.clear();
+        // B is 720 rows high: A row 900 has nothing on its right.
+        e.on_raw_motion(5000, 0, &mut out);
+        e.on_raw_motion(1, 0, &mut out);
+        assert_eq!(out, [Out::Motion(1919, 900)]);
+        assert_eq!(e.virtual_cursor(), Some((1919, 900)));
+    }
+
+    #[test]
+    fn switching_clients_lets_go_of_held_keys_and_buttons_there() {
+        let (mut e, _s) = row();
+        let mut out = Vec::new();
+        assert!(e.on_local_move(&hit(1919, 300), &mut out));
+        e.on_raw_motion(1919, 0, &mut out);
+        assert!(e.on_key(VK_LCONTROL, 0x1D, false, true, &mut out));
+        assert!(e.on_button(BUTTON_LEFT, true, &mut out));
+        out.clear();
+        e.on_raw_motion(1, 0, &mut out);
+        assert_eq!(
+            out,
+            [
+                Out::Send(Msg::Key {
+                    code: 29,
+                    down: false
+                }),
+                Out::Send(Msg::Button {
+                    button: BUTTON_LEFT,
+                    down: false
+                }),
+                Out::Send(Msg::Leave),
+                Out::Target(20),
+                Out::Send(Msg::Enter { x: 0, y: 300 }),
+            ]
+        );
+        out.clear();
+        // Still held: the repeat and the releases go nowhere.
+        assert!(e.on_key(VK_LCONTROL, 0x1D, false, true, &mut out));
+        assert!(e.on_key(VK_LCONTROL, 0x1D, false, false, &mut out));
+        assert!(e.on_button(BUTTON_LEFT, false, &mut out));
+        assert!(out.is_empty());
+        // Pressed again on B: B gets it.
+        assert!(e.on_key(VK_LCONTROL, 0x1D, false, true, &mut out));
+        assert!(e.on_button(BUTTON_LEFT, true, &mut out));
+        assert_eq!(
+            out,
+            [
+                Out::Send(Msg::Key {
+                    code: 29,
+                    down: true
+                }),
+                Out::Send(Msg::Button {
+                    button: BUTTON_LEFT,
+                    down: true
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_client_going_away_brings_the_cursor_home() {
+        let (mut e, s) = row();
+        let mut out = Vec::new();
+        assert!(e.on_local_move(&hit(1919, 300), &mut out));
+        e.on_raw_motion(1919, 0, &mut out);
+        e.on_raw_motion(1, 0, &mut out);
+        assert!(e.on_key(VK_A, 0x1E, false, true, &mut out));
+        out.clear();
+        // B reconnects: a new session in its place is not the one the cursor is on.
+        s.live.set(
+            1,
+            Some(Present {
+                id: 21,
+                size: Size { w: 1280, h: 720 },
+            }),
+        );
+        e.on_raw_motion(3, 0, &mut out);
+        assert_eq!(
+            out,
+            [
+                Out::Send(Msg::Key {
+                    code: 30,
+                    down: false
+                }),
+                Out::Left {
+                    reason: LeaveReason::Gone,
+                    warp: (1917, 300)
+                },
+            ]
+        );
+        assert!(!e.is_remote());
+        // B's way back is through A: with A gone, B leads home.
+        out.clear();
+        assert!(e.on_local_move(&hit(1919, 300), &mut out));
+        e.on_raw_motion(1919, 0, &mut out);
+        e.on_raw_motion(1, 0, &mut out);
+        s.live.set(0, None);
+        out.clear();
+        e.on_raw_motion(-1, 0, &mut out);
+        assert_eq!(
+            out,
+            [Out::Left {
+                reason: LeaveReason::Edge,
+                warp: (1917, 300)
+            }]
+        );
+    }
+
+    #[test]
+    fn the_first_connected_client_that_lies_against_the_cursor_is_entered() {
+        // Two small clients stacked on the right of the server.
+        let small = Size { w: 1280, h: 540 };
+        let s = shared(vec![
+            Placement {
+                align: Align::Top,
+                ..named("up", None, Side::Right)
+            },
+            Placement {
+                align: Align::Top,
+                offset: 540,
+                ..named("down", None, Side::Right)
+            },
+        ]);
+        s.live.set(0, Some(Present { id: 1, size: small }));
+        s.live.set(1, Some(Present { id: 2, size: small }));
+        let mut e = Engine::new(s.clone());
+        let hits = |y| {
+            [0, 1].map(|slot| Entry {
+                slot,
+                at: (1919, y),
+                border: ON_MON,
+            })
+        };
+        let mut out = Vec::new();
+        assert!(e.on_local_move(&hits(700), &mut out));
+        assert_eq!(out[0], Out::Target(2));
+        assert_eq!(
+            out[1],
+            Out::Entered {
+                client: (0, 160),
+                server: (1919, 700)
+            }
+        );
+        let mut e = Engine::new(s.clone());
+        out.clear();
+        assert!(e.on_local_move(&hits(100), &mut out));
+        assert_eq!(out[0], Out::Target(1));
+        // Not connected: not entered.
+        s.live.set(0, None);
+        let mut e = Engine::new(s);
+        out.clear();
+        assert!(!e.on_local_move(&hits(100), &mut out));
+        assert!(out.is_empty());
     }
 }

@@ -1,0 +1,884 @@
+//! The settings file and how it combines with command line options.
+//!
+//! The file holds one `key = value` per line; `#` starts a comment, blank lines
+//! are skipped. Every key is optional, and a command line option wins over the
+//! same key in the file. Keys (the option of the same meaning in brackets):
+//!
+//! - `secret` (`--secret`): pairing secret, the same on both computers
+//! - `listen` (`--listen`): server address and port, default `0.0.0.0:24900`
+//! - `side` (`--side`): where the client screen is: left, right, top, bottom
+//! - `align` (`--align`): proportional (default), top, center, bottom
+//! - `offset` (`--offset`): pixels the client screen is moved along the side
+//! - `server_monitor` (`--server-monitor`): server monitor number to attach to
+//! - `server` (`--server`): the client's server, HOST[:PORT]
+//! - `name` (`--name`): the client's name, sent to the server
+//!
+//! `side`, `align`, `offset` and `server_monitor` place one client next to the
+//! server whatever its name. More clients are placed by name, file only:
+//!
+//! - `client.NAME.side`: left, right, top or bottom of the screen it is next to
+//! - `client.NAME.of`: that screen, `server` (default) or another client's NAME
+//! - `client.NAME.align`, `client.NAME.offset`: as `align` and `offset`
+//! - `client.NAME.server_monitor`: as `server_monitor`, next to the server only
+//!
+//! A client whose name is not placed takes the place `side` gives, if any.
+//! An unknown key, a key given twice or a bad value stops the program with
+//! the line number.
+
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+
+use server::{Align, Placement, Side};
+
+/// Settings read from the file or the command line; `None` = not given.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Config {
+    pub secret: Option<String>,
+    pub listen: Option<SocketAddr>,
+    pub side: Option<Side>,
+    pub align: Option<Align>,
+    pub offset: Option<i32>,
+    pub server_monitor: Option<usize>,
+    pub server: Option<String>,
+    pub name: Option<String>,
+    /// `client.NAME.*` keys, in the order each name first appears.
+    pub clients: Vec<ClientKeys>,
+}
+
+/// The `client.NAME.*` keys of one name; `None` = not given.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ClientKeys {
+    pub name: String,
+    pub side: Option<Side>,
+    pub of: Option<String>,
+    pub align: Option<Align>,
+    pub offset: Option<i32>,
+    pub server_monitor: Option<usize>,
+}
+
+/// Characters a client name in a key may have besides ASCII letters and digits.
+const NAME_PUNCT: &[char] = &['-', '_', '.'];
+
+fn check_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || NAME_PUNCT.contains(&c))
+    {
+        return Err(format!(
+            "client name {name:?}: use letters, digits, '-', '_' and '.'"
+        ));
+    }
+    if name.eq_ignore_ascii_case("server") {
+        return Err("\"server\" cannot be a client name".into());
+    }
+    Ok(())
+}
+
+pub const SERVER_OPTIONS: &[&str] = &[
+    "--secret",
+    "--side",
+    "--align",
+    "--offset",
+    "--server-monitor",
+    "--listen",
+];
+pub const CLIENT_OPTIONS: &[&str] = &["--server", "--secret", "--name"];
+
+/// Where the settings file is: `%APPDATA%\floe\floe.conf` on Windows,
+/// `$XDG_CONFIG_HOME/floe/floe.conf` or `~/.config/floe/floe.conf` elsewhere.
+pub fn path() -> Option<PathBuf> {
+    path_from(cfg!(windows), |k| std::env::var_os(k))
+}
+
+fn path_from(windows: bool, var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let set = |k: &str| var(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let dir = if windows {
+        set("APPDATA")?
+    } else {
+        match set("XDG_CONFIG_HOME").filter(|p| p.is_absolute()) {
+            Some(p) => p,
+            None => set("HOME")?.join(".config"),
+        }
+    };
+    Some(dir.join("floe").join("floe.conf"))
+}
+
+pub fn check_secret(s: &str) -> Result<(), String> {
+    if s.chars().filter(char::is_ascii_alphanumeric).count() < 20 {
+        return Err("the secret is too short: use one made by `floe pair`".into());
+    }
+    Ok(())
+}
+
+impl Config {
+    /// Sets `key` (a file key) from `value`, checking the value.
+    fn set(&mut self, key: &str, value: &str) -> Result<(), String> {
+        fn parse<T: std::str::FromStr>(v: &str) -> Result<T, String>
+        where
+            T::Err: std::fmt::Display,
+        {
+            v.parse::<T>().map_err(|e| format!("{v:?}: {e}"))
+        }
+        match key {
+            "secret" => {
+                check_secret(value)?;
+                self.secret = Some(value.to_string());
+            }
+            "listen" => self.listen = Some(parse(value)?),
+            "side" => self.side = Some(value.parse()?),
+            "align" => self.align = Some(value.parse()?),
+            "offset" => self.offset = Some(parse(value)?),
+            "server_monitor" => self.server_monitor = Some(parse(value)?),
+            "server" => {
+                if value.chars().any(char::is_whitespace) {
+                    return Err(format!("{value:?} is not HOST[:PORT]"));
+                }
+                self.server = Some(value.to_string());
+            }
+            "name" => self.name = Some(value.to_string()),
+            "client_monitor" => return Err("client_monitor is not supported yet".into()),
+            _ => match key
+                .strip_prefix("client.")
+                .and_then(|rest| rest.rsplit_once('.'))
+            {
+                Some((name, prop)) => self.set_client(name, prop, value)?,
+                None => return Err(format!("unknown key {key:?}")),
+            },
+        }
+        Ok(())
+    }
+
+    /// Sets the `client.NAME.PROP` key.
+    fn set_client(&mut self, name: &str, prop: &str, value: &str) -> Result<(), String> {
+        check_name(name)?;
+        let i = match self.clients.iter().position(|c| c.name == name) {
+            Some(i) => i,
+            None => {
+                self.clients.push(ClientKeys {
+                    name: name.to_string(),
+                    ..ClientKeys::default()
+                });
+                self.clients.len() - 1
+            }
+        };
+        let c = &mut self.clients[i];
+        match prop {
+            "side" => c.side = Some(value.parse()?),
+            "of" => {
+                if !value.eq_ignore_ascii_case("server") {
+                    check_name(value)?;
+                }
+                c.of = Some(value.to_string());
+            }
+            "align" => c.align = Some(value.parse()?),
+            "offset" => c.offset = Some(value.parse().map_err(|e| format!("{value:?}: {e}"))?),
+            "server_monitor" => {
+                c.server_monitor = Some(value.parse().map_err(|e| format!("{value:?}: {e}"))?)
+            }
+            _ => return Err(format!("unknown key \"client.{name}.{prop}\"")),
+        }
+        Ok(())
+    }
+
+    /// Settings from command line `--key value` pairs.
+    pub fn from_options(opts: &[(&str, &str)]) -> Result<Self, String> {
+        let mut cfg = Config::default();
+        for (opt, value) in opts {
+            let key = opt.trim_start_matches("--").replace('-', "_");
+            cfg.set(&key, value).map_err(|e| format!("{opt}: {e}"))?;
+        }
+        Ok(cfg)
+    }
+
+    /// Each setting of `self`, or of `under` where `self` has none.
+    pub fn over(self, under: Config) -> Config {
+        Config {
+            secret: self.secret.or(under.secret),
+            listen: self.listen.or(under.listen),
+            side: self.side.or(under.side),
+            align: self.align.or(under.align),
+            offset: self.offset.or(under.offset),
+            server_monitor: self.server_monitor.or(under.server_monitor),
+            server: self.server.or(under.server),
+            name: self.name.or(under.name),
+            clients: if self.clients.is_empty() {
+                under.clients
+            } else {
+                self.clients
+            },
+        }
+    }
+}
+
+/// The key of a settings line, or `None` for a blank or comment line.
+fn line_key(line: &str) -> Option<&str> {
+    let text = line.split('#').next().unwrap_or("").trim();
+    if text.is_empty() {
+        return None;
+    }
+    Some(text.split_once('=').map_or(text, |(k, _)| k).trim())
+}
+
+/// Reads settings file text; errors name the line (from 1).
+pub fn parse(text: &str) -> Result<Config, String> {
+    let mut cfg = Config::default();
+    let mut seen: Vec<(String, usize)> = Vec::new();
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    for (i, line) in text.lines().enumerate() {
+        let n = i + 1;
+        let text = line.split('#').next().unwrap_or("").trim();
+        if text.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = text.split_once('=') else {
+            return Err(format!("line {n}: expected `key = value`, got {text:?}"));
+        };
+        let (key, value) = (key.trim(), value.trim());
+        if let Some((_, first)) = seen.iter().find(|(k, _)| k == key) {
+            return Err(format!("line {n}: {key} is already set on line {first}"));
+        }
+        if value.is_empty() {
+            return Err(format!("line {n}: {key} has no value"));
+        }
+        cfg.set(key, value).map_err(|e| format!("line {n}: {e}"))?;
+        seen.push((key.to_string(), n));
+    }
+    Ok(cfg)
+}
+
+/// Settings from the file at `path`; a missing file gives no settings.
+pub fn load(path: &Path) -> Result<Config, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => parse(&text).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Config::default()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// `text` with `key = value` in place of the first `key` line, later `key`
+/// lines dropped, or added at the end. Other lines are kept as they are.
+pub fn set_value(text: &str, key: &str, value: &str) -> String {
+    let mut out = String::new();
+    let mut done = false;
+    for line in text.lines() {
+        if line_key(line) == Some(key) {
+            if !done {
+                out.push_str(&format!("{key} = {value}\n"));
+                done = true;
+            }
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !done {
+        out.push_str(&format!("{key} = {value}\n"));
+    }
+    out
+}
+
+/// Writes `key = value` into the settings file at `path`, making the file
+/// (readable by its owner only on Unix) and its folder when missing.
+pub fn save_value(path: &Path, key: &str, value: &str) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let old = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let mut open = fs::OpenOptions::new();
+    open.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        open.mode(0o600);
+        if path.exists() {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    io::Write::write_all(
+        &mut open.open(path)?,
+        set_value(&old, key, value).as_bytes(),
+    )
+}
+
+/// " (or `key` in PATH)", for errors about a missing setting.
+fn or_in(key: &str, file: Option<&Path>) -> String {
+    match file {
+        Some(p) => format!(" (or `{key}` in {})", p.display()),
+        None => String::new(),
+    }
+}
+
+/// Server settings from `cli` over `file` (read from `path`).
+pub fn server_settings(
+    cli: Config,
+    file: Config,
+    path: Option<&Path>,
+) -> Result<server::ServerConfig, String> {
+    let c = cli.over(file);
+    let secret = c.secret.ok_or_else(|| {
+        format!(
+            "--secret is required{} (make one with `floe pair --save`)",
+            or_in("secret", path)
+        )
+    })?;
+    let mut clients = Vec::new();
+    if let Some(side) = c.side {
+        clients.push(Placement {
+            name: None,
+            of: None,
+            side,
+            align: c.align.unwrap_or(Align::Proportional),
+            offset: c.offset.unwrap_or(0),
+            server_monitor: c.server_monitor,
+        });
+    } else if c.align.is_some() || c.offset.is_some() || c.server_monitor.is_some() {
+        return Err(format!(
+            "align, offset and server_monitor need --side{}",
+            or_in("side", path)
+        ));
+    }
+    for k in &c.clients {
+        let side = k
+            .side
+            .ok_or_else(|| format!("client.{}.side is required", k.name))?;
+        clients.push(Placement {
+            name: Some(k.name.clone()),
+            of: k.of.clone().filter(|of| !of.eq_ignore_ascii_case("server")),
+            side,
+            align: k.align.unwrap_or(Align::Proportional),
+            offset: k.offset.unwrap_or(0),
+            server_monitor: k.server_monitor,
+        });
+    }
+    if clients.is_empty() {
+        return Err(format!("--side is required{}", or_in("side", path)));
+    }
+    if clients
+        .iter()
+        .any(|p| p.name.is_none() && p.offset != 0 && p.align == Align::Proportional)
+    {
+        return Err("offset needs align = top, center or bottom".into());
+    }
+    server::layout::Plan::new(clients.clone())?;
+    Ok(server::ServerConfig {
+        listen: c
+            .listen
+            .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], proto::DEFAULT_PORT))),
+        secret,
+        clients,
+    })
+}
+
+/// Client settings from `cli` over `file` (read from `path`); `hostname` is the
+/// name used when none is set.
+pub fn client_settings(
+    cli: Config,
+    file: Config,
+    path: Option<&Path>,
+    hostname: Option<String>,
+) -> Result<client::ClientConfig, String> {
+    let c = cli.over(file);
+    let host = c
+        .server
+        .ok_or_else(|| format!("--server is required{}", or_in("server", path)))?;
+    let secret = c.secret.ok_or_else(|| {
+        format!(
+            "--secret is required{} (use the server's secret)",
+            or_in("secret", path)
+        )
+    })?;
+    let with_port = if host
+        .rsplit_once(':')
+        .is_some_and(|(_, p)| p.parse::<u16>().is_ok())
+    {
+        host.clone()
+    } else {
+        format!("{host}:{}", proto::DEFAULT_PORT)
+    };
+    let server = with_port
+        .to_socket_addrs()
+        .map_err(|e| format!("server {host}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("server {host}: no address"))?;
+    Ok(client::ClientConfig {
+        server,
+        secret,
+        name: c.name.or(hostname).unwrap_or_else(|| "floe-client".into()),
+    })
+}
+
+/// The settings file's path and contents (none when no path can be found).
+fn file() -> Result<(Option<PathBuf>, Config), String> {
+    match path() {
+        Some(p) => {
+            let cfg = load(&p)?;
+            Ok((Some(p), cfg))
+        }
+        None => Ok((None, Config::default())),
+    }
+}
+
+pub fn server_config(args: &[String]) -> Result<server::ServerConfig, String> {
+    let cli = Config::from_options(&crate::options(args, SERVER_OPTIONS)?)?;
+    let (path, file) = file()?;
+    server_settings(cli, file, path.as_deref())
+}
+
+pub fn client_config(args: &[String]) -> Result<client::ClientConfig, String> {
+    let cli = Config::from_options(&crate::options(args, CLIENT_OPTIONS)?)?;
+    let (path, file) = file()?;
+    client_settings(cli, file, path.as_deref(), hostname())
+}
+
+/// This computer's name: `HOSTNAME` or `COMPUTERNAME` when exported, else the
+/// kernel's host name on Linux.
+fn hostname() -> Option<String> {
+    ["HOSTNAME", "COMPUTERNAME"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok())
+        .or_else(|| fs::read_to_string("/proc/sys/kernel/hostname").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECRET: &str = "abcde-fghjk-mnpqr-stuvw-xyz23-45678";
+    const OTHER: &str = "zzzzz-yyyyy-xxxxx-wwwww-vvvvv-uuuuu";
+
+    fn opts<'a>(pairs: &[(&'a str, &'a str)]) -> Config {
+        Config::from_options(pairs).unwrap()
+    }
+
+    #[test]
+    fn reads_every_key_with_comments_and_spaces() {
+        let text = format!(
+            "\u{feff}# floe settings\n\
+             \n\
+             secret = {SECRET}\n\
+             listen=192.0.2.1:25000\r\n\
+             \tside = Right   # client on the right\n\
+             align = center\n\
+             offset = -40\n\
+             server_monitor = 1\n\
+             server = example.invalid:25000\n\
+             name = desk\n"
+        );
+        let cfg = parse(&text).unwrap();
+        assert_eq!(
+            cfg,
+            Config {
+                secret: Some(SECRET.into()),
+                listen: Some("192.0.2.1:25000".parse().unwrap()),
+                side: Some(Side::Right),
+                align: Some(Align::Center),
+                offset: Some(-40),
+                server_monitor: Some(1),
+                server: Some("example.invalid:25000".into()),
+                name: Some("desk".into()),
+                clients: Vec::new(),
+            }
+        );
+        assert_eq!(parse("").unwrap(), Config::default());
+        assert_eq!(parse("# only\n\n   \n").unwrap(), Config::default());
+    }
+
+    #[test]
+    fn errors_name_the_line() {
+        let cases = [
+            (
+                "side = right\ncolour = blue\n",
+                "line 2: unknown key \"colour\"",
+            ),
+            ("\n\nside = middle\n", "line 3: unknown side"),
+            ("side = right\nalign = diagonal\n", "line 2: unknown align"),
+            ("offset = 1.5\n", "line 1: \"1.5\""),
+            ("server_monitor = -1\n", "line 1: \"-1\""),
+            ("listen = nowhere\n", "line 1: \"nowhere\""),
+            ("secret = short\n", "line 1: the secret is too short"),
+            ("side right\n", "line 1: expected `key = value`"),
+            ("side =\n", "line 1: side has no value"),
+            (
+                "side = left\n# x\nside = right\n",
+                "line 3: side is already set on line 1",
+            ),
+            (
+                "server = two words\n",
+                "line 1: \"two words\" is not HOST[:PORT]",
+            ),
+            (
+                "client_monitor = 1\n",
+                "line 1: client_monitor is not supported yet",
+            ),
+        ];
+        for (text, want) in cases {
+            match parse(text) {
+                Err(e) => assert!(e.starts_with(want), "{text:?}: {e}"),
+                Ok(c) => panic!("{text:?} parsed as {c:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn command_line_wins_over_the_file() {
+        let file = parse(&format!(
+            "secret = {SECRET}\nside = left\nalign = top\noffset = 30\nlisten = 127.0.0.1:1\n"
+        ))
+        .unwrap();
+        let cli = opts(&[
+            ("--side", "bottom"),
+            ("--offset", "-5"),
+            ("--secret", OTHER),
+        ]);
+        let s = server_settings(cli, file.clone(), None).unwrap();
+        assert_eq!(s.clients[0].side, Side::Bottom);
+        assert_eq!(s.clients[0].offset, -5);
+        assert_eq!(s.secret, OTHER);
+        assert_eq!(s.clients[0].align, Align::Top);
+        assert_eq!(s.listen, "127.0.0.1:1".parse().unwrap());
+        assert_eq!(s.clients[0].server_monitor, None);
+
+        // Nothing on the command line: everything from the file.
+        let s = server_settings(Config::default(), file, None).unwrap();
+        assert_eq!(s.clients[0].side, Side::Left);
+        assert_eq!(s.clients[0].offset, 30);
+        assert_eq!(s.secret, SECRET);
+
+        let mon = opts(&[
+            ("--server-monitor", "2"),
+            ("--side", "top"),
+            ("--secret", SECRET),
+        ]);
+        let s = server_settings(mon, Config::default(), None).unwrap();
+        assert_eq!(s.clients[0].server_monitor, Some(2));
+        assert_eq!(s.clients[0].align, Align::Proportional);
+        assert_eq!(s.clients[0].offset, 0);
+        assert_eq!(
+            s.listen,
+            SocketAddr::from(([0, 0, 0, 0], proto::DEFAULT_PORT))
+        );
+    }
+
+    #[test]
+    fn missing_and_conflicting_server_settings() {
+        let path = Path::new("/cfg/floe.conf");
+        let e = server_settings(opts(&[("--side", "left")]), Config::default(), Some(path))
+            .unwrap_err();
+        assert!(
+            e.contains("--secret is required (or `secret` in /cfg/floe.conf)"),
+            "{e}"
+        );
+        let e =
+            server_settings(opts(&[("--secret", SECRET)]), Config::default(), None).unwrap_err();
+        assert_eq!(e, "--side is required");
+        let file = parse("offset = 10\nside = right\n").unwrap();
+        let e = server_settings(opts(&[("--secret", SECRET)]), file.clone(), None).unwrap_err();
+        assert_eq!(e, "offset needs align = top, center or bottom");
+        let cli = opts(&[("--secret", SECRET), ("--align", "bottom")]);
+        assert_eq!(
+            server_settings(cli, file, None).unwrap().clients[0].offset,
+            10
+        );
+        assert!(
+            Config::from_options(&[("--offset", "x")])
+                .unwrap_err()
+                .starts_with("--offset: ")
+        );
+        assert!(Config::from_options(&[("--secret", "short")]).is_err());
+    }
+
+    #[test]
+    fn client_settings_from_both_places() {
+        let file = parse(&format!(
+            "secret = {SECRET}\nserver = 127.0.0.1\nname = filed\n"
+        ))
+        .unwrap();
+        let c =
+            client_settings(Config::default(), file.clone(), None, Some("host".into())).unwrap();
+        assert_eq!(
+            c.server,
+            SocketAddr::from(([127, 0, 0, 1], proto::DEFAULT_PORT))
+        );
+        assert_eq!(c.name, "filed");
+        assert_eq!(c.secret, SECRET);
+        let cli = opts(&[("--server", "127.0.0.2:7"), ("--name", "given")]);
+        let c = client_settings(cli, file, None, None).unwrap();
+        assert_eq!(c.server, SocketAddr::from(([127, 0, 0, 2], 7)));
+        assert_eq!(c.name, "given");
+        let only = opts(&[("--server", "127.0.0.1"), ("--secret", SECRET)]);
+        let c =
+            client_settings(only.clone(), Config::default(), None, Some("host".into())).unwrap();
+        assert_eq!(c.name, "host");
+        let c = client_settings(only, Config::default(), None, None).unwrap();
+        assert_eq!(c.name, "floe-client");
+        let e = client_settings(Config::default(), Config::default(), None, None).unwrap_err();
+        assert_eq!(e, "--server is required");
+    }
+
+    #[test]
+    fn path_per_system() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| OsString::from(v))
+            }
+        };
+        assert_eq!(
+            path_from(false, env(&[("HOME", "/h"), ("XDG_CONFIG_HOME", "/x")])),
+            Some(PathBuf::from("/x/floe/floe.conf"))
+        );
+        assert_eq!(
+            path_from(false, env(&[("HOME", "/h"), ("XDG_CONFIG_HOME", "")])),
+            Some(PathBuf::from("/h/.config/floe/floe.conf"))
+        );
+        assert_eq!(
+            path_from(false, env(&[("HOME", "/h"), ("XDG_CONFIG_HOME", "rel")])),
+            Some(PathBuf::from("/h/.config/floe/floe.conf"))
+        );
+        assert_eq!(path_from(false, env(&[])), None);
+        assert_eq!(
+            path_from(true, env(&[("APPDATA", "/a"), ("HOME", "/h")])),
+            Some(PathBuf::from("/a").join("floe").join("floe.conf"))
+        );
+        assert_eq!(path_from(true, env(&[("HOME", "/h")])), None);
+    }
+
+    #[test]
+    fn set_value_replaces_or_appends_and_keeps_the_rest() {
+        let text = "# mine\nside = right # keep\nsecret = old # c\nsecret=older\n";
+        assert_eq!(
+            set_value(text, "secret", SECRET),
+            format!("# mine\nside = right # keep\nsecret = {SECRET}\n")
+        );
+        assert_eq!(
+            set_value("side = left", "offset", "-3"),
+            "side = left\noffset = -3\n"
+        );
+        assert_eq!(set_value("", "secret", "x"), "secret = x\n");
+        assert_eq!(
+            set_value("# secret = commented\n", "secret", "x"),
+            "# secret = commented\nsecret = x\n"
+        );
+        let back = parse(&set_value(text, "secret", SECRET)).unwrap();
+        assert_eq!(back.secret.as_deref(), Some(SECRET));
+        assert_eq!(back.side, Some(Side::Right));
+    }
+
+    #[test]
+    fn save_value_makes_the_folder_and_a_private_file() {
+        let dir = std::env::temp_dir().join(format!("floe-config-test-{}", std::process::id()));
+        let path = dir.join("floe").join("floe.conf");
+        save_value(&path, "secret", SECRET).unwrap();
+        fs::write(
+            &path,
+            format!("side = top\n{}", fs::read_to_string(&path).unwrap()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        save_value(&path, "secret", OTHER).unwrap();
+        let cfg = load(&path).unwrap();
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777
+        };
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(dir.join("floe")).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        assert_eq!(cfg.secret.as_deref(), Some(OTHER));
+        assert_eq!(cfg.side, Some(Side::Top));
+        #[cfg(unix)]
+        assert_eq!(mode, 0o600);
+        assert_eq!(load(&path).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn clients_are_placed_by_name() {
+        let text = format!(
+            "secret = {SECRET}\n\
+             client.laptop.side = right\n\
+             client.tab.of = laptop\n\
+             client.tab.side = bottom\n\
+             client.tab.align = center\n\
+             client.tab.offset = -20\n\
+             client.laptop.server_monitor = 1\n\
+             client.desk.pc.side = left\n\
+             client.desk.pc.of = Server\n"
+        );
+        let cfg = parse(&text).unwrap();
+        assert_eq!(cfg.clients.len(), 3);
+        assert_eq!(cfg.clients[2].name, "desk.pc");
+        let s = server_settings(Config::default(), cfg, None).unwrap();
+        let named = |name: &str, of: Option<&str>, side| Placement {
+            name: Some(name.into()),
+            of: of.map(String::from),
+            side,
+            align: Align::Proportional,
+            offset: 0,
+            server_monitor: None,
+        };
+        assert_eq!(
+            s.clients,
+            vec![
+                Placement {
+                    server_monitor: Some(1),
+                    ..named("laptop", None, Side::Right)
+                },
+                Placement {
+                    align: Align::Center,
+                    offset: -20,
+                    ..named("tab", Some("laptop"), Side::Bottom)
+                },
+                named("desk.pc", None, Side::Left),
+            ]
+        );
+    }
+
+    #[test]
+    fn single_client_keys_still_place_one_client_next_to_the_others() {
+        let file = parse(&format!(
+            "secret = {SECRET}\nside = top\nalign = top\noffset = 7\nclient.a.side = left\n"
+        ))
+        .unwrap();
+        let s = server_settings(Config::default(), file.clone(), None).unwrap();
+        assert_eq!(s.clients.len(), 2);
+        assert_eq!(
+            s.clients[0],
+            Placement {
+                align: Align::Top,
+                offset: 7,
+                ..Placement::unnamed(Side::Top)
+            }
+        );
+        assert_eq!(s.clients[1].name.as_deref(), Some("a"));
+        // Only named clients: no --side needed.
+        let named = parse(&format!("secret = {SECRET}\nclient.a.side = left\n")).unwrap();
+        let s = server_settings(Config::default(), named, None).unwrap();
+        assert_eq!(s.clients.len(), 1);
+        // The command line --side replaces the file's unnamed client only.
+        let s = server_settings(opts(&[("--side", "right")]), file, None).unwrap();
+        assert_eq!(s.clients[0].side, Side::Right);
+        assert_eq!(s.clients[1].side, Side::Left);
+    }
+
+    #[test]
+    fn client_key_errors() {
+        let cases = [
+            (
+                "client.a.colour = red\n",
+                "line 1: unknown key \"client.a.colour\"",
+            ),
+            ("client.a.side = middle\n", "line 1: unknown side"),
+            ("client..side = left\n", "line 1: client name \"\""),
+            ("client.a b.side = left\n", "line 1: client name \"a b\""),
+            (
+                "client.server.side = left\n",
+                "line 1: \"server\" cannot be",
+            ),
+            ("client.a.offset = x\n", "line 1: \"x\""),
+            (
+                "client.a.of = two words\n",
+                "line 1: client name \"two words\"",
+            ),
+            (
+                "client.a.side = left\nclient.a.side = right\n",
+                "line 2: client.a.side is already set on line 1",
+            ),
+            (
+                "client.side = left\n",
+                "line 1: unknown key \"client.side\"",
+            ),
+        ];
+        for (text, want) in cases {
+            match parse(text) {
+                Err(e) => assert!(e.starts_with(want), "{text:?}: {e}"),
+                Ok(c) => panic!("{text:?} parsed as {c:?}"),
+            }
+        }
+        let settings = |text: &str| {
+            server_settings(
+                Config::default(),
+                parse(&format!("secret = {SECRET}\n{text}")).unwrap(),
+                None,
+            )
+        };
+        assert_eq!(
+            settings("client.a.of = b\n").unwrap_err(),
+            "client.a.side is required"
+        );
+        assert_eq!(
+            settings("client.a.side = left\nclient.a.of = b\n").unwrap_err(),
+            "client a is next to \"b\", which is not placed"
+        );
+        assert_eq!(
+            settings(
+                "client.a.side = left\nclient.a.of = b\nclient.b.side = left\nclient.b.of = a\n"
+            )
+            .unwrap_err(),
+            "client a does not lead back to the server"
+        );
+        assert_eq!(
+            settings("align = top\nclient.a.side = left\n").unwrap_err(),
+            "align, offset and server_monitor need --side"
+        );
+        assert_eq!(
+            settings("client.a.side = left\nclient.a.offset = 3\n").unwrap_err(),
+            "client a: offset needs align = top, center or bottom"
+        );
+    }
+
+    #[test]
+    fn config_lines_read_back_the_same() {
+        let placements = vec![
+            Placement {
+                align: Align::Bottom,
+                offset: -4,
+                server_monitor: Some(2),
+                ..Placement::unnamed(Side::Left)
+            },
+            Placement {
+                name: Some("a".into()),
+                of: None,
+                side: Side::Right,
+                align: Align::Proportional,
+                offset: 0,
+                server_monitor: None,
+            },
+            Placement {
+                name: Some("b-2".into()),
+                of: Some("a".into()),
+                side: Side::Top,
+                align: Align::Center,
+                offset: 12,
+                server_monitor: None,
+            },
+        ];
+        let mut text = format!("secret = {SECRET}\n");
+        for p in &placements {
+            for (k, v) in p.config_lines() {
+                text = set_value(&text, &k, &v);
+            }
+        }
+        assert!(text.contains("client.b-2.of = a\n"), "{text}");
+        assert!(text.contains("\nside = left\n"), "{text}");
+        assert!(!text.contains("client.a.align"), "{text}");
+        let s = server_settings(Config::default(), parse(&text).unwrap(), None).unwrap();
+        assert_eq!(s.clients, placements);
+    }
+}

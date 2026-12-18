@@ -5,7 +5,7 @@
 use std::net::SocketAddr;
 use std::process::ExitCode;
 
-use server::{ServerConfig, Side};
+use server::{Placement, ServerConfig, Side};
 
 fn usage() -> ExitCode {
     eprintln!("usage: serve --secret S --side left|right|top|bottom [--listen ADDR:PORT]");
@@ -46,7 +46,7 @@ fn main() -> ExitCode {
     match server::run(ServerConfig {
         listen,
         secret,
-        client_side,
+        clients: vec![Placement::unnamed(client_side)],
     }) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

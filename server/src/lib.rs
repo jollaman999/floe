@@ -1,17 +1,22 @@
-//! Windows server: captures local input and forwards it to the client.
+//! Windows server: captures local input and forwards it to the clients.
 //!
-//! [`run`] accepts one client at a time. While a client is connected, low-level
-//! hooks and Raw Input watch the local mouse and keyboard; when the cursor hits the
-//! configured edge, input is swallowed locally and sent to the client until the
-//! virtual cursor crosses back, Scroll Lock is pressed or the client goes away.
-//! The clipboard is shared both ways while connected: a change made by another
-//! program goes to the client as `ClipOffer`, and the client's offers are put on
-//! the local clipboard.
+//! [`run`] keeps any number of clients connected at once, each with its own
+//! control connection, motion address and pings. Each client screen sits next
+//! to the server screen or next to another client screen ([`layout`]). While a
+//! placed client is connected, low-level hooks and Raw Input watch the local
+//! mouse and keyboard; when the cursor hits a border with a client next to it,
+//! input is swallowed locally and sent to that client only, moving on to the
+//! screen beyond each border the virtual cursor crosses, until it crosses back
+//! to the server, Scroll Lock is pressed or the client goes away. The clipboard
+//! is shared with every client: a change made by another program goes to all of
+//! them as `ClipOffer`, and a client's offer is put on the local clipboard and
+//! passed on to the other clients.
 #![cfg_attr(not(windows), allow(dead_code))]
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -19,12 +24,14 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use clip::{ClipError, Clipboard};
+use clip::{ClipError, Clipboard, Formats};
 use proto::status::Status;
 use proto::{
-    Conn, ConnWriter, MOTION_PACKET_LEN, MotionFilter, MotionKey, MotionSender, Msg,
-    PROTOCOL_VERSION, ProtoError,
+    Conn, ConnWriter, MOTION_PACKET_LEN, MotionFilter, MotionSender, Msg, PROTOCOL_VERSION,
+    ProtoError,
 };
+
+use crate::layout::Plan;
 
 macro_rules! log {
     ($($arg:tt)*) => {
@@ -37,9 +44,13 @@ mod edge;
 mod engine;
 mod filelink;
 mod keymap;
+pub mod layout;
 mod pointer;
 #[cfg(windows)]
 mod win;
+
+pub use edge::Align;
+pub use layout::Placement;
 
 /// Where the client screen sits relative to the server screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +77,18 @@ impl FromStr for Side {
     }
 }
 
+impl Side {
+    /// The side across: left for right, top for bottom.
+    pub fn opposite(self) -> Side {
+        match self {
+            Side::Left => Side::Right,
+            Side::Right => Side::Left,
+            Side::Top => Side::Bottom,
+            Side::Bottom => Side::Top,
+        }
+    }
+}
+
 impl fmt::Display for Side {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -81,10 +104,10 @@ impl fmt::Display for Side {
 pub struct ServerConfig {
     /// TCP control and UDP motion address (same port).
     pub listen: SocketAddr,
-    /// Pairing secret shared with the client.
+    /// Pairing secret shared with the clients.
     pub secret: String,
-    /// Side of the server screen the client screen is attached to.
-    pub client_side: Side,
+    /// Where each client screen sits.
+    pub clients: Vec<Placement>,
 }
 
 #[derive(Debug)]
@@ -95,6 +118,8 @@ pub enum ServerError {
     Protocol(String),
     /// Hooks or Raw Input could not be set up.
     Capture(String),
+    /// The arrangement of client screens does not hold together.
+    Layout(String),
     /// Input capture is only implemented on Windows.
     Unsupported,
 }
@@ -106,6 +131,7 @@ impl fmt::Display for ServerError {
             Self::Proto(e) => write!(f, "protocol error: {e}"),
             Self::Protocol(m) => write!(f, "client error: {m}"),
             Self::Capture(m) => write!(f, "input capture failed: {m}"),
+            Self::Layout(m) => write!(f, "screen arrangement: {m}"),
             Self::Unsupported => f.write_str("the server only runs on Windows"),
         }
     }
@@ -149,62 +175,48 @@ const PING_INTERVAL: Duration = Duration::from_secs(1);
 /// Once the client has answered a ping, a silence this long ends the session.
 const PONG_TIMEOUT: Duration = Duration::from_secs(3);
 const PUNCH_POLL: Duration = Duration::from_millis(250);
-/// How often a waiting server or a session looks for a quit request.
+/// How often a waiting server looks for a quit request.
 const QUIT_POLL: Duration = Duration::from_millis(100);
 
 /// Runs the server until a fatal error. Blocks the calling thread.
 pub fn run(cfg: ServerConfig) -> Result<(), ServerError> {
-    run_with(cfg, Arc::new(Status::new()))
+    run_watched(cfg, Arc::default(), Arc::new(Status::new()))
 }
 
 /// Like [`run`], and keeps `status` up to date. Returns `Ok` once
-/// [`Status::request_quit`] was called and local input is released (after
-/// a `Leave` and `Bye` to the client, if one is connected).
+/// [`Status::request_quit`] was called and local input is released (after a
+/// `Leave` and `Bye` to the clients).
 pub fn run_with(cfg: ServerConfig, status: Arc<Status>) -> Result<(), ServerError> {
+    run_watched(cfg, Arc::default(), status)
+}
+
+/// Like [`run_with`], and keeps `watch` up to date with the connected clients
+/// and where the cursor is.
+pub fn run_watched(
+    cfg: ServerConfig,
+    watch: Arc<layout::Watch>,
+    status: Arc<Status>,
+) -> Result<(), ServerError> {
     #[cfg(windows)]
     {
         start_time();
         win::init_process();
         let listener = std::net::TcpListener::bind(cfg.listen)?;
         let udp = UdpSocket::bind(listener.local_addr()?)?;
-        log!(
-            "listening on {} (tcp+udp), client is on the {} side",
-            listener.local_addr()?,
-            cfg.client_side
-        );
-        status.set_waiting();
-        let incoming = filelink::listen(listener, cfg.secret.clone());
-        loop {
-            if status.quit_requested() {
-                log!("quit");
-                return Ok(());
-            }
-            let (stream, addr) = match incoming.recv_timeout(QUIT_POLL) {
-                Ok(accepted) => accepted?,
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => {
-                    return Err(io::Error::other("the accept thread ended").into());
-                }
-            };
-            stream.set_nonblocking(false)?;
-            log!("connection from {addr}");
-            match session(
-                stream,
-                &udp,
-                &cfg,
-                &status,
-                win::start_capture,
-                open_clipboard,
-            ) {
-                Ok(()) => log!("session with {addr} ended, local mode"),
-                Err(e) => log!("session with {addr} failed: {e}, local mode"),
-            }
-            status.set_waiting();
-        }
+        log!("listening on {} (tcp+udp)", listener.local_addr()?);
+        serve(
+            listener,
+            udp,
+            &cfg,
+            watch,
+            status,
+            win::start_capture,
+            open_clipboard,
+        )
     }
     #[cfg(not(windows))]
     {
-        let _ = (cfg, status);
+        let _ = (cfg, watch, status);
         Err(ServerError::Unsupported)
     }
 }
@@ -214,17 +226,116 @@ fn open_clipboard() -> Result<Box<dyn Clipboard + Send>, ClipError> {
     Ok(Box::new(clip::windows::WinClipboard::new()?))
 }
 
-/// Session events delivered to the thread that owns the control channel writer.
+/// Accepts clients on `listener` until accepting fails; each one is served by a
+/// thread of its own, and one more thread keeps track of them all.
+pub(crate) fn serve<F, C>(
+    listener: TcpListener,
+    udp: UdpSocket,
+    cfg: &ServerConfig,
+    watch: Arc<layout::Watch>,
+    status: Arc<Status>,
+    start_capture: F,
+    open_clipboard: C,
+) -> Result<(), ServerError>
+where
+    F: Fn(CaptureParams) -> Result<Box<dyn Capture>, ServerError> + Send + 'static,
+    C: Fn() -> Result<Box<dyn Clipboard + Send>, ClipError> + Send + 'static,
+{
+    let plan = Plan::new(cfg.clients.clone()).map_err(ServerError::Layout)?;
+    for p in plan.placements() {
+        let of = p.of.as_deref().unwrap_or("the server");
+        log!(
+            "client {} is {} of {of}, align {}, offset {}{}",
+            p.label(),
+            p.side,
+            p.align,
+            p.offset,
+            p.server_monitor
+                .map(|n| format!(", server monitor {n}"))
+                .unwrap_or_default()
+        );
+    }
+    let (hub_tx, hub_rx) = mpsc::channel();
+    let hub = {
+        let tx = hub_tx.clone();
+        let status = status.clone();
+        thread::Builder::new().name("hub".into()).spawn(move || {
+            Hub::new(plan, tx, watch, status, start_capture, open_clipboard).run(&hub_rx)
+        })?
+    };
+    let net = Arc::new(Net {
+        udp: udp.try_clone()?,
+        secret: cfg.secret.clone(),
+        hub: hub_tx,
+        punchers: Arc::default(),
+    });
+    {
+        let punchers = net.punchers.clone();
+        thread::Builder::new()
+            .name("punch".into())
+            .spawn(move || punch_loop(udp, punchers))?;
+    }
+    status.set_waiting();
+    let incoming = filelink::listen(listener, cfg.secret.clone());
+    loop {
+        if status.quit_requested() {
+            log!("quit");
+            let _ = net.hub.send(Event::Quit);
+            let _ = hub.join();
+            return Ok(());
+        }
+        let (stream, addr) = match incoming.recv_timeout(QUIT_POLL) {
+            Ok(accepted) => accepted?,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("the accept thread ended").into());
+            }
+        };
+        log!("connection from {addr}");
+        let net = net.clone();
+        thread::Builder::new()
+            .name(format!("session {addr}"))
+            .spawn(move || match session(stream, &net) {
+                Ok(()) => log!("session with {addr} ended"),
+                Err(e) => log!("session with {addr} failed: {e}"),
+            })?;
+    }
+}
+
+/// Events for the thread that owns a control channel writer, and for the hub.
 pub(crate) enum Event {
+    /// To a session: send this. To the hub: send this to the target.
     Send(Msg),
     Pong,
     Closed(String),
+    /// From the capture: later `Send`s go to the client of this session.
+    Target(u64),
+    /// A client finished the handshake.
+    Joined(Box<Joined>),
+    /// The session ended.
+    Gone(u64),
+    /// Another program changed the local clipboard.
+    ClipLocal(Msg),
+    /// A client offered its clipboard (session, seq, formats).
+    ClipFrom(u64, u32, Formats),
+    /// To the hub: release local input, say Leave and Bye, and end.
+    Quit,
 }
 
-/// What the input capture needs for one session.
+/// A session that finished the handshake, as the hub keeps it.
+pub(crate) struct Joined {
+    id: u64,
+    name: String,
+    size: edge::Size,
+    tx: mpsc::Sender<Event>,
+    motion: MotionTarget,
+    /// The connection, to end the session from the hub.
+    socket: TcpStream,
+}
+
+/// What the input capture needs.
 pub(crate) struct CaptureParams {
-    pub side: Side,
-    pub client: edge::Size,
+    pub engine: engine::Engine,
     pub motion: MotionOut,
     pub events: mpsc::Sender<Event>,
 }
@@ -234,13 +345,22 @@ pub(crate) trait Capture {
     fn stop(self: Box<Self>);
 }
 
-/// Motion sender for the capture: [`MotionOut::send`] only hands the position
-/// to a thread of its own that sends it, so the low-level hook that calls it
-/// never waits on the socket. When positions come faster than they go out,
-/// only the newest one is sent. The peer address can be updated from another
-/// thread.
+/// Motion sender of one session, with a peer address that can be updated from
+/// another thread.
+pub(crate) struct MotionTarget {
+    sender: MotionSender,
+    peer: Arc<PeerSlot>,
+}
+
+type Motions = Arc<Mutex<HashMap<u64, MotionTarget>>>;
+
+/// Motion sender for the capture. [`MotionOut::send`] only hands the position,
+/// with the session [`MotionOut::select`] chose, to a thread of its own that
+/// sends it, so the low-level hook that calls it never waits on the socket.
+/// When positions come faster than they go out, only the newest is sent.
 pub(crate) struct MotionOut {
     shared: Arc<MotionShared>,
+    current: Option<u64>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -251,7 +371,8 @@ struct PeerSlot {
 
 #[derive(Default)]
 struct Pending {
-    pos: Option<(i32, i32)>,
+    /// Session and position not sent yet.
+    pos: Option<(u64, (i32, i32))>,
     stop: bool,
 }
 
@@ -264,11 +385,7 @@ struct MotionShared {
 }
 
 impl MotionOut {
-    fn start(
-        mut sender: MotionSender,
-        peer: Arc<PeerSlot>,
-        status: Arc<Status>,
-    ) -> io::Result<MotionOut> {
+    fn start(targets: Motions, status: Arc<Status>) -> io::Result<MotionOut> {
         let shared = Arc::new(MotionShared::default());
         let thread = {
             let shared = shared.clone();
@@ -276,8 +393,8 @@ impl MotionOut {
                 .name("motion".into())
                 .spawn(move || {
                     loop {
-                        let pos = {
-                            let mut p = shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+                        let (id, (x, y)) = {
+                            let mut p = lock(&shared.pending);
                             while p.pos.is_none() && !p.stop {
                                 p = shared.ready.wait(p).unwrap_or_else(|e| e.into_inner());
                             }
@@ -286,35 +403,46 @@ impl MotionOut {
                                 None => return,
                             }
                         };
-                        if peer.changed.swap(false, Ordering::AcqRel) {
-                            let addr = *peer.addr.lock().unwrap_or_else(|e| e.into_inner());
-                            sender.set_peer(addr);
-                        }
-                        match sender.send(pos.0, pos.1) {
-                            Ok(_) => {
-                                shared.sent.fetch_add(1, Ordering::Relaxed);
-                                status.count_motion();
+                        let mut targets = lock(&targets);
+                        let sent = match targets.get_mut(&id) {
+                            Some(t) => {
+                                if t.peer.changed.swap(false, Ordering::AcqRel) {
+                                    let addr = *lock(&t.peer.addr);
+                                    t.sender.set_peer(addr);
+                                }
+                                t.sender.send(x, y).is_ok()
                             }
-                            Err(_) => {
-                                shared.errors.fetch_add(1, Ordering::Relaxed);
-                            }
+                            None => false,
+                        };
+                        drop(targets);
+                        if sent {
+                            shared.sent.fetch_add(1, Ordering::Relaxed);
+                            status.count_motion();
+                        } else {
+                            shared.errors.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                 })?
         };
         Ok(MotionOut {
             shared,
+            current: None,
             thread: Some(thread),
         })
     }
 
-    /// Queues (x, y), replacing a position not sent yet.
+    /// Later motion goes to the client of session `id`.
+    pub fn select(&mut self, id: u64) {
+        self.current = Some(id);
+    }
+
+    /// Queues (x, y) for the selected client, replacing a position not sent yet.
     pub fn send(&mut self, x: i32, y: i32) {
-        self.shared
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pos = Some((x, y));
+        let Some(id) = self.current else {
+            self.shared.errors.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        lock(&self.shared.pending).pos = Some((id, (x, y)));
         self.shared.ready.notify_one();
     }
 
@@ -332,16 +460,16 @@ impl MotionOut {
 /// Sends what is queued, then ends the sending thread.
 impl Drop for MotionOut {
     fn drop(&mut self) {
-        self.shared
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .stop = true;
+        lock(&self.shared.pending).stop = true;
         self.shared.ready.notify_one();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
     }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn session_id() -> u64 {
@@ -388,18 +516,22 @@ fn greet(conn: &mut Conn) -> Result<(edge::Size, String), ServerError> {
     Ok((size, name))
 }
 
-/// Learns the client's motion address from authentic datagrams it sends to the
-/// server port, for clients whose UDP port differs from the server port.
-fn punch_loop(
-    socket: UdpSocket,
-    key: MotionKey,
-    client_ip: IpAddr,
+/// What [`punch_loop`] needs to learn one client's motion address.
+struct Puncher {
+    ip: IpAddr,
+    filter: MotionFilter,
     peer: Arc<PeerSlot>,
-    stop: Arc<AtomicBool>,
-) {
-    let mut filter = MotionFilter::new(key);
+}
+
+type Punchers = Arc<Mutex<HashMap<u64, Puncher>>>;
+
+/// Learns each client's motion address from authentic datagrams it sends to the
+/// server port, for clients whose UDP port differs from the server port. One
+/// thread reads them for every session, trying the keys of the sessions from
+/// the sender's address.
+fn punch_loop(socket: UdpSocket, punchers: Punchers) {
     let mut buf = [0u8; MOTION_PACKET_LEN + 1];
-    while !stop.load(Ordering::Acquire) {
+    loop {
         let (n, src) = match socket.recv_from(&mut buf) {
             Ok(r) => r,
             Err(e)
@@ -418,84 +550,75 @@ fn punch_loop(
                 continue;
             }
         };
-        if src.ip() != client_ip || filter.open(&buf[..n]).is_err() {
+        let mut punchers = lock(&punchers);
+        let Some(p) = punchers
+            .values_mut()
+            .filter(|p| p.ip == src.ip())
+            .find_map(|p| p.filter.open(&buf[..n]).is_ok().then_some(p))
+        else {
             continue;
-        }
-        let mut addr = peer.addr.lock().unwrap_or_else(|e| e.into_inner());
+        };
+        let mut addr = p.peer.addr.lock().unwrap_or_else(|e| e.into_inner());
         if *addr != src {
             *addr = src;
-            peer.changed.store(true, Ordering::Release);
+            p.peer.changed.store(true, Ordering::Release);
             log!("motion goes to {src}");
         }
     }
 }
 
-/// Serves one accepted connection until it ends or a quit is requested. Local
-/// input is released, and the clipboard `open_clipboard` gave closed, before
-/// this returns.
-pub(crate) fn session<F, C>(
-    stream: TcpStream,
-    udp: &UdpSocket,
-    cfg: &ServerConfig,
-    status: &Arc<Status>,
-    start_capture: F,
-    open_clipboard: C,
-) -> Result<(), ServerError>
-where
-    F: FnOnce(CaptureParams) -> Result<Box<dyn Capture>, ServerError>,
-    C: FnOnce() -> Result<Box<dyn Clipboard + Send>, ClipError>,
-{
+/// What every session shares.
+pub(crate) struct Net {
+    udp: UdpSocket,
+    secret: String,
+    hub: mpsc::Sender<Event>,
+    punchers: Punchers,
+}
+
+/// Serves one accepted connection until it ends, as one of the clients `hub`
+/// keeps track of.
+pub(crate) fn session(stream: TcpStream, net: &Net) -> Result<(), ServerError> {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let hub = &net.hub;
     let control = stream.try_clone()?;
     control.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    let mut conn = Conn::server(stream, &cfg.secret)?;
+    let mut conn = Conn::server(stream, &net.secret)?;
     let (client_size, name) = greet(&mut conn)?;
     control.set_read_timeout(None)?;
 
     let client_ip = conn.peer_addr()?.ip();
-    status.set_connected(&if name.is_empty() {
-        client_ip.to_string()
-    } else {
-        format!("{name} ({client_ip})")
-    });
-    let default_peer = SocketAddr::new(client_ip, udp.local_addr()?.port());
+    let default_peer = SocketAddr::new(client_ip, net.udp.local_addr()?.port());
     let peer = Arc::new(PeerSlot {
         changed: AtomicBool::new(false),
         addr: Mutex::new(default_peer),
     });
-    let stop = Arc::new(AtomicBool::new(false));
-    let punch_socket = udp.try_clone()?;
-    punch_socket.set_read_timeout(Some(PUNCH_POLL))?;
-    let punch = {
-        let (key, peer, stop) = (conn.udp_rx_key(), peer.clone(), stop.clone());
-        thread::spawn(move || punch_loop(punch_socket, key, client_ip, peer, stop))
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let motion = MotionTarget {
+        sender: conn.motion_sender(net.udp.try_clone()?, default_peer),
+        peer: peer.clone(),
     };
-    let motion = MotionOut::start(
-        conn.motion_sender(udp.try_clone()?, default_peer),
-        peer,
-        status.clone(),
-    )?;
+    let punchers = net.punchers.clone();
+    lock(&punchers).insert(
+        id,
+        Puncher {
+            ip: client_ip,
+            filter: MotionFilter::new(conn.udp_rx_key()),
+            peer,
+        },
+    );
 
     let (tx, rx) = mpsc::channel();
-    let clipboard = match open_clipboard()
-        .map_err(|e| e.to_string())
-        .and_then(|cb| cliplink::ClipLink::start(cb).map_err(|e| e.to_string()))
-    {
-        Ok(link) => {
-            let tx = tx.clone();
-            link.connect(move |m| tx.send(Event::Send(m)).is_ok());
-            let link = Arc::new(link);
-            filelink::bind(&link);
-            Some(link)
-        }
-        Err(e) => {
-            log!("clipboard not shared: {e}");
-            None
-        }
-    };
     let (mut reader, mut writer) = conn.split();
+    let _ = hub.send(Event::Joined(Box::new(Joined {
+        id,
+        name: name.clone(),
+        size: client_size,
+        tx: tx.clone(),
+        motion,
+        socket: control.try_clone()?,
+    })));
     let reader_thread = {
-        let tx = tx.clone();
-        let clipboard = clipboard.clone();
+        let hub = hub.clone();
         thread::spawn(move || {
             loop {
                 match reader.recv() {
@@ -513,10 +636,9 @@ where
                             break;
                         }
                     }
-                    Ok(Msg::ClipOffer { seq, formats }) => match &clipboard {
-                        Some(link) => link.offer(seq, formats),
-                        None => log!("ignoring ClipOffer: no clipboard"),
-                    },
+                    Ok(Msg::ClipOffer { seq, formats }) => {
+                        let _ = hub.send(Event::ClipFrom(id, seq, formats));
+                    }
                     Ok(other) => log!("ignoring {}", msg_name(&other)),
                     Err(e) => {
                         let _ = tx.send(Event::Closed(format!("connection lost: {e}")));
@@ -527,65 +649,33 @@ where
         })
     };
 
-    let result = match start_capture(CaptureParams {
-        side: cfg.client_side,
-        client: client_size,
-        motion,
-        events: tx,
-    }) {
-        Ok(capture) => {
-            let r = pump(&rx, &mut writer, status);
-            capture.stop();
-            if status.quit_requested() {
-                // What the capture sent on its way out: key releases and Leave.
-                for event in rx.try_iter() {
-                    if let Event::Send(m) = event {
-                        let _ = writer.send(&m);
-                    }
-                }
-                let _ = writer.send(&Msg::Bye);
-            }
-            r
-        }
-        Err(e) => Err(e),
-    };
+    let result = pump(&rx, &mut writer, &name);
     let _ = writer.shutdown();
-    stop.store(true, Ordering::Release);
-    if let Some(link) = &clipboard {
-        filelink::unbind();
-        link.disconnect();
-        link.detach_files();
-    }
+    lock(&punchers).remove(&id);
+    let _ = hub.send(Event::Gone(id));
     let _ = reader_thread.join();
-    let _ = punch.join();
-    drop(clipboard);
     result
 }
 
-/// Writes queued messages and pings until the session ends or a quit is requested.
+/// Writes queued messages and pings until the session ends.
 fn pump(
     rx: &mpsc::Receiver<Event>,
     writer: &mut ConnWriter,
-    status: &Status,
+    name: &str,
 ) -> Result<(), ServerError> {
     let started = Instant::now();
     let mut next_ping = started + PING_INTERVAL;
     let mut last_pong: Option<Instant> = None;
     loop {
-        if status.quit_requested() {
-            log!("quit requested");
-            return Ok(());
-        }
-        let wait = next_ping
-            .saturating_duration_since(Instant::now())
-            .min(QUIT_POLL);
+        let wait = next_ping.saturating_duration_since(Instant::now());
         match rx.recv_timeout(wait) {
             Ok(Event::Send(msg)) => writer.send(&msg)?,
             Ok(Event::Pong) => last_pong = Some(Instant::now()),
             Ok(Event::Closed(reason)) => {
-                log!("{reason}");
+                log!("client {name:?}: {reason}");
                 return Ok(());
             }
+            Ok(_) => {}
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
         }
@@ -594,12 +684,319 @@ fn pump(
             if let Some(t) = last_pong
                 && now.duration_since(t) > PONG_TIMEOUT
             {
-                log!("client stopped answering pings");
+                log!("client {name:?} stopped answering pings");
                 return Ok(());
             }
             let t_us = started.elapsed().as_micros() as u64;
             writer.send(&Msg::Ping { t_us })?;
             next_ping = now + PING_INTERVAL;
+        }
+    }
+}
+
+/// A connected client as the hub keeps it.
+struct Member {
+    id: u64,
+    name: String,
+    size: edge::Size,
+    /// Its placement; `None` when its name is not placed.
+    slot: Option<usize>,
+    tx: mpsc::Sender<Event>,
+    socket: TcpStream,
+}
+
+/// Keeps track of the connected clients: which placement each takes, which one
+/// gets the captured input, the input capture and the clipboard.
+struct Hub<F, C> {
+    shared: layout::Shared,
+    motions: Motions,
+    members: Vec<Member>,
+    target: Option<u64>,
+    capture: Option<Box<dyn Capture>>,
+    clip: Option<Arc<cliplink::ClipLink>>,
+    tx: mpsc::Sender<Event>,
+    watch: Arc<layout::Watch>,
+    status: Arc<Status>,
+    start_capture: F,
+    open_clipboard: C,
+}
+
+impl<F, C> Hub<F, C>
+where
+    F: Fn(CaptureParams) -> Result<Box<dyn Capture>, ServerError>,
+    C: Fn() -> Result<Box<dyn Clipboard + Send>, ClipError>,
+{
+    fn new(
+        plan: Plan,
+        tx: mpsc::Sender<Event>,
+        watch: Arc<layout::Watch>,
+        status: Arc<Status>,
+        start_capture: F,
+        open_clipboard: C,
+    ) -> Self {
+        let live = Arc::new(layout::Live::new(plan.len()));
+        Hub {
+            shared: layout::Shared {
+                plan: Arc::new(plan),
+                live,
+            },
+            motions: Arc::default(),
+            members: Vec::new(),
+            target: None,
+            capture: None,
+            clip: None,
+            tx,
+            watch,
+            status,
+            start_capture,
+            open_clipboard,
+        }
+    }
+
+    fn run(mut self, rx: &mpsc::Receiver<Event>) {
+        while let Ok(event) = rx.recv() {
+            match event {
+                Event::Quit => {
+                    self.quit(rx);
+                    return;
+                }
+                Event::Send(msg) => self.to_target(msg),
+                Event::Target(id) => self.target = Some(id),
+                Event::Joined(j) => self.join(*j),
+                Event::Gone(id) => {
+                    if let Some(i) = self.members.iter().position(|m| m.id == id) {
+                        self.remove(i);
+                        self.settle();
+                    }
+                }
+                Event::ClipLocal(msg) => {
+                    for m in &self.members {
+                        let _ = m.tx.send(Event::Send(msg.clone()));
+                    }
+                }
+                Event::ClipFrom(id, seq, formats) => self.clip_from(id, seq, formats),
+                Event::Pong | Event::Closed(_) => {}
+            }
+        }
+        self.members.clear();
+        self.settle();
+    }
+
+    /// Releases local input, passes on what the capture sent on its way out
+    /// (key releases and Leave), says Bye to every client and forgets them.
+    fn quit(&mut self, rx: &mpsc::Receiver<Event>) {
+        if let Some(c) = self.capture.take() {
+            c.stop();
+        }
+        for event in rx.try_iter() {
+            match event {
+                Event::Send(msg) => self.to_target(msg),
+                Event::Target(id) => self.target = Some(id),
+                _ => {}
+            }
+        }
+        for m in &self.members {
+            let _ = m.tx.send(Event::Send(Msg::Bye));
+        }
+        // Each session writes Bye before it sees its socket close.
+        thread::sleep(Duration::from_millis(200));
+        for m in &self.members {
+            let _ = m.socket.shutdown(std::net::Shutdown::Both);
+        }
+        self.members.clear();
+        self.settle();
+    }
+
+    fn name_of(&self, id: u64) -> &str {
+        self.members
+            .iter()
+            .find(|m| m.id == id)
+            .map_or("?", |m| m.name.as_str())
+    }
+
+    fn to_target(&mut self, msg: Msg) {
+        let Some(target) = self.target else {
+            return;
+        };
+        let Some(m) = self.members.iter().find(|m| m.id == target) else {
+            return;
+        };
+        let cursor = match &msg {
+            Msg::Enter { .. } => Some(layout::Cursor::Client(m.name.clone())),
+            Msg::Leave => Some(layout::Cursor::Server),
+            _ => None,
+        };
+        if let Msg::Enter { x, y } = &msg {
+            log!("cursor on client {:?} at ({x}, {y})", m.name);
+        }
+        let _ = m.tx.send(Event::Send(msg));
+        if let Some(c) = cursor {
+            self.watch.update(|s| s.cursor = c);
+        }
+    }
+
+    fn join(&mut self, j: Joined) {
+        let plan = self.shared.plan.clone();
+        let slot = plan.slot_for(&j.name);
+        while let Some(i) = self.members.iter().position(|m| {
+            m.name.eq_ignore_ascii_case(&j.name) || (slot.is_some() && m.slot == slot)
+        }) {
+            let old = &self.members[i];
+            if old.name.eq_ignore_ascii_case(&j.name) {
+                log!(
+                    "client {:?} connected again: closing its older connection",
+                    j.name
+                );
+            } else {
+                log!(
+                    "client {:?} takes the place of client {:?}: closing that one",
+                    j.name,
+                    old.name
+                );
+            }
+            let _ = old.socket.shutdown(std::net::Shutdown::Both);
+            self.remove(i);
+        }
+        match slot {
+            Some(s) => {
+                let p = &plan.placements()[s];
+                log!(
+                    "client {:?} is the screen {} of {}",
+                    j.name,
+                    p.side,
+                    p.of.as_deref().unwrap_or("the server")
+                );
+                self.shared.live.set(
+                    s,
+                    Some(layout::Present {
+                        id: j.id,
+                        size: j.size,
+                    }),
+                );
+            }
+            None => log!(
+                "client {:?} is not in the layout: connected, but the cursor does not go there",
+                j.name
+            ),
+        }
+        self.motions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(j.id, j.motion);
+        self.members.push(Member {
+            id: j.id,
+            name: j.name,
+            size: j.size,
+            slot,
+            tx: j.tx,
+            socket: j.socket,
+        });
+        self.settle();
+    }
+
+    /// Forgets member `i`; its session ends on its own.
+    fn remove(&mut self, i: usize) {
+        let m = self.members.remove(i);
+        if let Some(s) = m.slot {
+            self.shared.live.set(s, None);
+        }
+        self.motions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&m.id);
+        if self.target == Some(m.id) {
+            self.target = None;
+            self.watch.update(|s| s.cursor = layout::Cursor::Server);
+        }
+    }
+
+    /// Runs the capture while a placed client is connected and shares the
+    /// clipboard while any client is.
+    fn settle(&mut self) {
+        let placed = self.members.iter().any(|m| m.slot.is_some());
+        if placed && self.capture.is_none() {
+            let started = MotionOut::start(self.motions.clone(), self.status.clone())
+                .map_err(ServerError::from)
+                .and_then(|motion| {
+                    (self.start_capture)(CaptureParams {
+                        engine: engine::Engine::new(self.shared.clone()),
+                        motion,
+                        events: self.tx.clone(),
+                    })
+                });
+            match started {
+                Ok(c) => self.capture = Some(c),
+                Err(e) => {
+                    log!("{e}: closing the placed clients");
+                    for m in self.members.iter().filter(|m| m.slot.is_some()) {
+                        let _ = m.socket.shutdown(std::net::Shutdown::Both);
+                    }
+                }
+            }
+        } else if !placed && let Some(c) = self.capture.take() {
+            c.stop();
+            log!("local mode");
+        }
+        if self.members.is_empty() {
+            if let Some(link) = self.clip.take() {
+                filelink::unbind();
+                link.disconnect();
+                link.detach_files();
+            }
+        } else if self.clip.is_none() {
+            match (self.open_clipboard)()
+                .map_err(|e| e.to_string())
+                .and_then(|cb| cliplink::ClipLink::start(cb).map_err(|e| e.to_string()))
+            {
+                Ok(link) => {
+                    let tx = self.tx.clone();
+                    link.connect(move |m| tx.send(Event::ClipLocal(m)).is_ok());
+                    let link = Arc::new(link);
+                    filelink::bind(&link);
+                    self.clip = Some(link);
+                }
+                Err(e) => log!("clipboard not shared: {e}"),
+            }
+        }
+        if self.members.is_empty() {
+            self.status.set_waiting();
+        } else {
+            let names: Vec<&str> = self.members.iter().map(|m| m.name.as_str()).collect();
+            self.status.set_connected(&names.join(", "));
+        }
+        let clients = self
+            .members
+            .iter()
+            .map(|m| layout::Client {
+                name: m.name.clone(),
+                w: m.size.w,
+                h: m.size.h,
+                placed: m.slot.is_some(),
+            })
+            .collect();
+        self.watch.update(|s| s.clients = clients);
+    }
+
+    /// Puts a client's offer on the local clipboard and passes it on to the
+    /// other clients.
+    fn clip_from(&mut self, id: u64, seq: u32, formats: Formats) {
+        let others: Vec<&Member> = self.members.iter().filter(|m| m.id != id).collect();
+        if !others.is_empty() {
+            log!(
+                "clipboard {seq} from client {:?} passed on to {} other client(s)",
+                self.name_of(id),
+                others.len()
+            );
+        }
+        for m in others {
+            let _ = m.tx.send(Event::Send(Msg::ClipOffer {
+                seq,
+                formats: formats.clone(),
+            }));
+        }
+        match &self.clip {
+            Some(link) => link.offer(seq, formats),
+            None => log!("ignoring ClipOffer: no clipboard"),
         }
     }
 }
@@ -627,10 +1024,18 @@ fn msg_name(m: &Msg) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
+    use crate::engine::{Engine, Out};
+    use crate::layout::{Cursor, Watch};
+    use proto::MotionReceiver;
     use std::sync::atomic::AtomicU32;
 
     const SECRET: &str = "0123456789abcdef0123456789abcdef";
+    const MON: edge::Rect = edge::Rect {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1080,
+    };
 
     struct FakeCapture {
         stop: Arc<AtomicBool>,
@@ -646,53 +1051,143 @@ mod tests {
         }
     }
 
-    /// Sends Enter, then motion (n, 2n) every 10 ms until stopped.
-    fn fake_capture(
-        stopped: Arc<AtomicU32>,
-    ) -> impl FnOnce(CaptureParams) -> Result<Box<dyn Capture>, ServerError> {
-        move |p: CaptureParams| {
-            let stop = Arc::new(AtomicBool::new(false));
-            let flag = stop.clone();
-            let thread = thread::spawn(move || {
-                let mut motion = p.motion;
-                p.events
-                    .send(Event::Send(Msg::Enter { x: 0, y: 7 }))
-                    .unwrap();
-                let mut n = 0;
-                while !flag.load(Ordering::Acquire) {
-                    n += 1;
-                    motion.send(n, 2 * n);
-                    thread::sleep(Duration::from_millis(10));
+    /// What `win.rs` does with the engine's outputs.
+    fn deliver(out: &mut Vec<Out>, motion: &mut MotionOut, events: &mpsc::Sender<Event>) {
+        for o in out.drain(..) {
+            let _ = match o {
+                Out::Send(m) => events.send(Event::Send(m)),
+                Out::Motion(x, y) => {
+                    motion.send(x, y);
+                    Ok(())
                 }
-            });
-            Ok(Box::new(FakeCapture {
-                stop,
-                stopped,
-                thread,
-            }) as Box<dyn Capture>)
+                Out::Target(id) => {
+                    motion.select(id);
+                    events.send(Event::Target(id))
+                }
+                Out::Entered { client, .. } => events.send(Event::Send(Msg::Enter {
+                    x: client.0,
+                    y: client.1,
+                })),
+                Out::Left { .. } => events.send(Event::Send(Msg::Leave)),
+            };
         }
     }
 
-    fn config() -> ServerConfig {
+    /// Input for the engine on a 1920x1080 server screen.
+    enum Input {
+        /// The local cursor at (x, y).
+        Local(i32, i32),
+        Raw(i32, i32),
+        Key(u32, u32, bool),
+    }
+
+    fn apply(e: &mut Engine, input: Input, out: &mut Vec<Out>) {
+        match input {
+            Input::Local(x, y) => {
+                let hits = layout::probe(&e.roots(), (x, y), MON, &[MON], || Some(MON));
+                e.on_local_move(&hits, out);
+            }
+            Input::Raw(dx, dy) => e.on_raw_motion(dx, dy, out),
+            Input::Key(vk, scan, down) => {
+                e.on_key(vk, scan, false, down, out);
+            }
+        }
+    }
+
+    type Factory = Box<dyn Fn(CaptureParams) -> Result<Box<dyn Capture>, ServerError> + Send>;
+
+    /// A capture that runs `body` on a thread of its own until stopped.
+    fn fake(
+        stopped: Arc<AtomicU32>,
+        body: impl Fn(CaptureParams, Arc<AtomicBool>) + Send + Sync + 'static,
+    ) -> Factory {
+        let body = Arc::new(body);
+        Box::new(move |p: CaptureParams| {
+            let stop = Arc::new(AtomicBool::new(false));
+            let (flag, body) = (stop.clone(), body.clone());
+            let thread = thread::spawn(move || body(p, flag));
+            Ok(Box::new(FakeCapture {
+                stop,
+                stopped: stopped.clone(),
+                thread,
+            }) as Box<dyn Capture>)
+        })
+    }
+
+    /// Enters the client on the right of the server at server row 76, then
+    /// moves the cursor by (1, 2) every 10 ms until stopped.
+    fn fake_capture(stopped: Arc<AtomicU32>) -> Factory {
+        fake(stopped, |p, stop| {
+            let (mut e, mut motion, mut out) = (p.engine, p.motion, Vec::new());
+            apply(&mut e, Input::Local(1919, 76), &mut out);
+            deliver(&mut out, &mut motion, &p.events);
+            while !stop.load(Ordering::Acquire) {
+                e.on_raw_motion(1, 2, &mut out);
+                deliver(&mut out, &mut motion, &p.events);
+                thread::sleep(Duration::from_millis(10));
+            }
+        })
+    }
+
+    /// Applies what the test sends on `script` until stopped.
+    fn scripted(stopped: Arc<AtomicU32>, script: mpsc::Receiver<Input>) -> Factory {
+        let script = Mutex::new(script);
+        fake(stopped, move |p, stop| {
+            let (mut e, mut motion, mut out) = (p.engine, p.motion, Vec::new());
+            while !stop.load(Ordering::Acquire) {
+                let input = lock(&script).recv_timeout(Duration::from_millis(10));
+                match input {
+                    Ok(i) => apply(&mut e, i, &mut out),
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+                deliver(&mut out, &mut motion, &p.events);
+            }
+        })
+    }
+
+    fn config(clients: Vec<Placement>) -> ServerConfig {
         ServerConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             secret: SECRET.into(),
-            client_side: Side::Right,
+            clients,
         }
     }
 
-    fn bind() -> (TcpListener, UdpSocket) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let udp = UdpSocket::bind(listener.local_addr().unwrap()).unwrap();
-        (listener, udp)
+    fn single() -> ServerConfig {
+        config(vec![Placement::unnamed(Side::Right)])
     }
 
     fn no_clipboard() -> Result<Box<dyn Clipboard + Send>, ClipError> {
         Err(ClipError::Closed)
     }
 
-    /// Connects, says Hello and reads Welcome and the fake capture's Enter.
-    fn connect(addr: SocketAddr) -> Conn {
+    /// Serves `cfg` on a loopback port; returns the address and the watch.
+    fn start<C>(cfg: ServerConfig, capture: Factory, clipboard: C) -> (SocketAddr, Arc<Watch>)
+    where
+        C: Fn() -> Result<Box<dyn Clipboard + Send>, ClipError> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let udp = UdpSocket::bind(listener.local_addr().unwrap()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let watch = Arc::new(Watch::default());
+        let w = watch.clone();
+        thread::spawn(move || {
+            serve(
+                listener,
+                udp,
+                &cfg,
+                w,
+                Arc::new(Status::new()),
+                capture,
+                clipboard,
+            )
+        });
+        (addr, watch)
+    }
+
+    /// Connects as `name` with a `w`x`h` screen and reads Welcome.
+    fn hello(addr: SocketAddr, name: &str, w: u32, h: u32) -> Conn {
         let stream = TcpStream::connect(addr).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -701,36 +1196,63 @@ mod tests {
         client
             .send(&Msg::Hello {
                 version: PROTOCOL_VERSION,
-                screen_w: 100,
-                screen_h: 100,
-                name: String::new(),
+                screen_w: w,
+                screen_h: h,
+                name: name.into(),
             })
             .unwrap();
         assert!(matches!(client.recv().unwrap(), Msg::Welcome { .. }));
-        assert_eq!(client.recv().unwrap(), Msg::Enter { x: 0, y: 7 });
         client
     }
 
+    /// The next message other than a ping, within 5 seconds.
+    fn next(c: &mut Conn) -> Msg {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match c.recv().unwrap() {
+                Msg::Ping { .. } => {}
+                m => return m,
+            }
+        }
+        panic!("only pings for 5 seconds");
+    }
+
+    /// Connects, says Hello and reads Welcome and the fake capture's Enter.
+    fn connect(addr: SocketAddr) -> Conn {
+        let mut client = hello(addr, "", 100, 100);
+        assert_eq!(next(&mut client), Msg::Enter { x: 0, y: 7 });
+        client
+    }
+
+    fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
+        for _ in 0..500 {
+            if f() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    /// Makes the server send this client's motion to a socket of its own.
+    fn punch(client: &Conn, server: SocketAddr) -> MotionReceiver {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut sender = client.motion_sender(sock.try_clone().unwrap(), server);
+        for _ in 0..3 {
+            sender.send(0, 0).unwrap();
+        }
+        client.motion_receiver(sock)
+    }
+
     #[test]
-    fn clipboard_goes_both_ways_and_closes_with_the_session() {
+    fn clipboard_goes_both_ways_and_closes_with_the_last_client() {
         use cliplink::tests::{Boxed, FakeClipboard, text};
-        let (listener, udp) = bind();
-        let addr = listener.local_addr().unwrap();
         let fake = FakeClipboard::default();
-        let server = {
-            let fake = fake.clone();
-            thread::spawn(move || {
-                let (s, _) = listener.accept().unwrap();
-                session(
-                    s,
-                    &udp,
-                    &config(),
-                    &Arc::default(),
-                    fake_capture(Arc::default()),
-                    move || Ok(Box::new(Boxed(fake)) as Box<dyn Clipboard + Send>),
-                )
-            })
-        };
+        let f = fake.clone();
+        let (addr, _) = start(single(), fake_capture(Arc::default()), move || {
+            Ok(Box::new(Boxed(f.clone())) as Box<dyn Clipboard + Send>)
+        });
         let mut client = connect(addr);
         client
             .send(&Msg::ClipOffer {
@@ -741,14 +1263,8 @@ mod tests {
         assert_eq!(fake.wait_sets(1), vec![text("from the client")]);
 
         fake.change(text("from the server"));
-        let offer = loop {
-            match client.recv().unwrap() {
-                Msg::Ping { .. } => {}
-                m => break m,
-            }
-        };
         assert_eq!(
-            offer,
+            next(&mut client),
             Msg::ClipOffer {
                 seq: 0,
                 formats: text("from the server")
@@ -756,162 +1272,74 @@ mod tests {
         );
 
         drop(client);
-        assert!(server.join().unwrap().is_ok());
-        assert!(*fake.dropped.lock().unwrap());
+        wait_for("the clipboard to close", || *fake.dropped.lock().unwrap());
         assert_eq!(fake.wait_sets(1).len(), 1);
     }
 
     #[test]
-    fn motion_out_sends_the_newest_position_from_its_own_thread() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let client = thread::spawn(move || Conn::client(TcpStream::connect(addr).unwrap(), SECRET));
-        let server = Conn::server(listener.accept().unwrap().0, SECRET).unwrap();
-        let client = client.join().unwrap().unwrap();
-        let rx_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-        rx_sock
-            .set_read_timeout(Some(Duration::from_millis(500)))
-            .unwrap();
-        let to = rx_sock.local_addr().unwrap();
-        let mut receiver = client.motion_receiver(rx_sock);
-        let peer = Arc::new(PeerSlot {
-            changed: AtomicBool::new(false),
-            addr: Mutex::new(to),
+    fn a_clients_clipboard_is_passed_on_to_the_others() {
+        use cliplink::tests::{Boxed, FakeClipboard, text};
+        let fake = FakeClipboard::default();
+        let f = fake.clone();
+        let cfg = config(vec![Placement {
+            name: Some("a".into()),
+            ..Placement::unnamed(Side::Right)
+        }]);
+        let (addr, watch) = start(cfg, fake_capture(Arc::default()), move || {
+            Ok(Box::new(Boxed(f.clone())) as Box<dyn Clipboard + Send>)
         });
-        let status = Arc::new(Status::new());
-        let tx_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let mut out =
-            MotionOut::start(server.motion_sender(tx_sock, to), peer, status.clone()).unwrap();
-        for n in 1..=1000 {
-            out.send(n, 2 * n);
-        }
-        drop(out);
-        let mut last = None;
-        let mut got = 0;
-        while let Ok((m, _)) = receiver.recv() {
-            got += 1;
-            last = Some((m.x, m.y));
-            if last == Some((1000, 2000)) {
-                break;
-            }
-        }
+        let mut a = hello(addr, "a", 100, 100);
+        assert_eq!(next(&mut a), Msg::Enter { x: 0, y: 7 });
+        // Not placed: b only shares the clipboard.
+        let mut b = hello(addr, "b", 100, 100);
+        wait_for("two clients", || watch.get().clients.len() == 2);
+        a.send(&Msg::ClipOffer {
+            seq: 3,
+            formats: text("copied on a"),
+        })
+        .unwrap();
         assert_eq!(
-            last,
-            Some((1000, 2000)),
-            "the newest position goes out last"
-        );
-        assert!((1..=1000).contains(&got), "{got}");
-    }
-
-    #[test]
-    fn status_follows_the_session_and_a_quit_says_bye() {
-        let (listener, udp) = bind();
-        let addr = listener.local_addr().unwrap();
-        let status = Arc::new(Status::new());
-        let server = {
-            let status = status.clone();
-            thread::spawn(move || {
-                let (s, _) = listener.accept().unwrap();
-                let r = session(
-                    s,
-                    &udp,
-                    &config(),
-                    &status,
-                    fake_capture(Arc::default()),
-                    no_clipboard,
-                );
-                (r, Instant::now())
-            })
-        };
-        let mut client = connect(addr);
-        thread::sleep(Duration::from_millis(500));
-        let snap = status.snapshot();
-        assert_eq!(snap.state, proto::status::LinkState::Connected);
-        assert_eq!(snap.peer, "127.0.0.1");
-        match snap.rate {
-            proto::status::Rate::Live(hz) => assert!((50..=110).contains(&hz), "{hz} Hz"),
-            other => panic!("expected a live rate, got {other:?}"),
-        }
-
-        let asked = Instant::now();
-        status.request_quit();
-        let last = loop {
-            match client.recv().unwrap() {
-                Msg::Ping { .. } => {}
-                m => break m,
+            next(&mut b),
+            Msg::ClipOffer {
+                seq: 3,
+                formats: text("copied on a")
             }
-        };
-        assert_eq!(last, Msg::Bye);
-        let (r, ended) = server.join().unwrap();
-        assert!(r.is_ok(), "{r:?}");
-        assert!(ended - asked < QUIT_POLL * 5, "{:?}", ended - asked);
+        );
+        assert_eq!(fake.wait_sets(1), vec![text("copied on a")]);
     }
 
     #[test]
     fn hello_welcome_motion_to_punched_address_and_release_on_disconnect() {
-        let (listener, udp) = bind();
-        let server_addr = listener.local_addr().unwrap();
         let stopped = Arc::new(AtomicU32::new(0));
-        let server = {
-            let stopped = stopped.clone();
-            thread::spawn(move || {
-                let (s, _) = listener.accept().unwrap();
-                session(
-                    s,
-                    &udp,
-                    &config(),
-                    &Arc::default(),
-                    fake_capture(stopped),
-                    no_clipboard,
-                )
-            })
-        };
-
-        let stream = TcpStream::connect(server_addr).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let mut client = Conn::client(stream, SECRET).unwrap();
-        client
-            .send(&Msg::Hello {
-                version: PROTOCOL_VERSION,
-                screen_w: 2560,
-                screen_h: 1440,
-                name: "test".into(),
-            })
-            .unwrap();
-        assert!(matches!(
-            client.recv().unwrap(),
-            Msg::Welcome {
-                version: PROTOCOL_VERSION,
-                ..
-            }
-        ));
-        assert_eq!(client.recv().unwrap(), Msg::Enter { x: 0, y: 7 });
-
-        let rx_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-        rx_sock
-            .set_read_timeout(Some(Duration::from_millis(100)))
-            .unwrap();
-        let mut punch = client.motion_sender(rx_sock.try_clone().unwrap(), server_addr);
-        let mut receiver = client.motion_receiver(rx_sock);
-        let mut got = None;
-        for _ in 0..50 {
-            punch.send(0, 0).unwrap();
-            if let Ok((m, _)) = receiver.recv() {
-                got = Some(m);
-                break;
-            }
-        }
-        let m = got.expect("no motion reached the punched address");
+        let (addr, _) = start(single(), fake_capture(stopped.clone()), no_clipboard);
+        let mut client = hello(addr, "test", 2560, 1440);
+        // Server row 76 of 1080 is client row 101 of 1440.
+        assert_eq!(next(&mut client), Msg::Enter { x: 0, y: 101 });
+        let mut receiver = punch(&client, addr);
+        let (m, _) = receiver
+            .recv()
+            .expect("no motion reached the punched address");
         assert!(m.x > 0);
-        assert_eq!(m.y, 2 * m.x);
+        assert_eq!(m.y, 101 + 2 * m.x);
         assert_eq!(stopped.load(Ordering::Acquire), 0);
 
         drop(client);
-        let result = server.join().unwrap();
-        assert!(result.is_ok(), "{result:?}");
-        assert_eq!(stopped.load(Ordering::Acquire), 1);
+        wait_for("the capture to stop", || {
+            stopped.load(Ordering::Acquire) == 1
+        });
+    }
+
+    fn net() -> (Net, TcpListener, mpsc::Receiver<Event>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let udp = UdpSocket::bind(listener.local_addr().unwrap()).unwrap();
+        let (hub, rx) = mpsc::channel();
+        let net = Net {
+            udp,
+            secret: SECRET.into(),
+            hub,
+            punchers: Arc::default(),
+        };
+        (net, listener, rx)
     }
 
     #[test]
@@ -937,48 +1365,30 @@ mod tests {
                 "screen size",
             ),
         ] {
-            let (listener, udp) = bind();
+            let (net, listener, hub) = net();
             let addr = listener.local_addr().unwrap();
-            let stopped = Arc::new(AtomicU32::new(0));
-            let server = {
-                let stopped = stopped.clone();
-                thread::spawn(move || {
-                    let (s, _) = listener.accept().unwrap();
-                    session(
-                        s,
-                        &udp,
-                        &config(),
-                        &Arc::default(),
-                        fake_capture(stopped),
-                        no_clipboard,
-                    )
-                })
-            };
+            let server = thread::spawn(move || {
+                let (s, _) = listener.accept().unwrap();
+                session(s, &net)
+            });
             let mut client = Conn::client(TcpStream::connect(addr).unwrap(), SECRET).unwrap();
             client.send(&first).unwrap();
             match server.join().unwrap() {
                 Err(ServerError::Protocol(m)) => assert!(m.contains(want), "{m}"),
                 other => panic!("expected protocol error, got {other:?}"),
             }
-            assert_eq!(stopped.load(Ordering::Acquire), 0);
+            assert!(hub.try_recv().is_err(), "the hub heard of it");
         }
     }
 
     #[test]
     fn silent_client_times_out_in_the_handshake() {
-        let (listener, udp) = bind();
+        let (net, listener, _hub) = net();
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
             let started = Instant::now();
-            let r = session(
-                s,
-                &udp,
-                &config(),
-                &Arc::default(),
-                fake_capture(Arc::default()),
-                no_clipboard,
-            );
+            let r = session(s, &net);
             (r, started.elapsed())
         });
         let _idle = TcpStream::connect(addr).unwrap();
@@ -992,80 +1402,191 @@ mod tests {
 
     #[test]
     fn capture_failure_ends_the_session() {
-        let (listener, udp) = bind();
-        let addr = listener.local_addr().unwrap();
-        let server = thread::spawn(move || {
-            let (s, _) = listener.accept().unwrap();
-            session(
-                s,
-                &udp,
-                &config(),
-                &Arc::default(),
-                |_| Err(ServerError::Capture("no hooks".into())),
-                no_clipboard,
-            )
-        });
-        let mut client = Conn::client(TcpStream::connect(addr).unwrap(), SECRET).unwrap();
-        client
-            .send(&Msg::Hello {
-                version: PROTOCOL_VERSION,
-                screen_w: 100,
-                screen_h: 100,
-                name: String::new(),
-            })
-            .unwrap();
-        assert!(matches!(client.recv().unwrap(), Msg::Welcome { .. }));
-        assert!(matches!(
-            server.join().unwrap(),
-            Err(ServerError::Capture(m)) if m == "no hooks"
-        ));
+        let (addr, _) = start(
+            single(),
+            Box::new(|_| Err(ServerError::Capture("no hooks".into()))),
+            no_clipboard,
+        );
+        let mut client = hello(addr, "", 100, 100);
         assert!(client.recv().is_err());
     }
 
     #[test]
     fn client_that_stops_answering_pings_is_dropped() {
-        let (listener, udp) = bind();
-        let addr = listener.local_addr().unwrap();
         let stopped = Arc::new(AtomicU32::new(0));
-        let server = {
-            let stopped = stopped.clone();
-            thread::spawn(move || {
-                let (s, _) = listener.accept().unwrap();
-                let started = Instant::now();
-                let r = session(
-                    s,
-                    &udp,
-                    &config(),
-                    &Arc::default(),
-                    fake_capture(stopped),
-                    no_clipboard,
-                );
-                (r, started.elapsed())
-            })
-        };
-        let mut client = Conn::client(TcpStream::connect(addr).unwrap(), SECRET).unwrap();
-        client
-            .send(&Msg::Hello {
-                version: PROTOCOL_VERSION,
-                screen_w: 100,
-                screen_h: 100,
-                name: String::new(),
-            })
-            .unwrap();
-        assert!(matches!(client.recv().unwrap(), Msg::Welcome { .. }));
-        assert_eq!(client.recv().unwrap(), Msg::Enter { x: 0, y: 7 });
+        let (addr, _) = start(single(), fake_capture(stopped.clone()), no_clipboard);
+        let mut client = connect(addr);
         let t_us = match client.recv().unwrap() {
             Msg::Ping { t_us } => t_us,
             other => panic!("expected Ping, got {other:?}"),
         };
+        let answered = Instant::now();
         client.send(&Msg::Pong { t_us }).unwrap();
         // Keep the connection open but never answer again.
-        let (r, took) = server.join().unwrap();
-        assert!(r.is_ok(), "{r:?}");
-        assert!(took > PING_INTERVAL + PONG_TIMEOUT, "{took:?}");
-        assert!(took < PING_INTERVAL * 3 + PONG_TIMEOUT, "{took:?}");
-        assert_eq!(stopped.load(Ordering::Acquire), 1);
-        drop(client);
+        let ended = loop {
+            match client.recv() {
+                Ok(Msg::Ping { .. }) => {}
+                Ok(other) => panic!("unexpected {other:?}"),
+                Err(_) => break answered.elapsed(),
+            }
+        };
+        assert!(ended > PONG_TIMEOUT, "{ended:?}");
+        assert!(ended < PING_INTERVAL * 3 + PONG_TIMEOUT, "{ended:?}");
+        wait_for("the capture to stop", || {
+            stopped.load(Ordering::Acquire) == 1
+        });
+    }
+
+    #[test]
+    fn the_same_name_again_closes_the_older_connection() {
+        let stopped = Arc::new(AtomicU32::new(0));
+        let cfg = config(vec![Placement {
+            name: Some("laptop".into()),
+            ..Placement::unnamed(Side::Right)
+        }]);
+        let (addr, watch) = start(cfg, fake_capture(stopped.clone()), no_clipboard);
+        let mut first = hello(addr, "laptop", 100, 100);
+        assert_eq!(next(&mut first), Msg::Enter { x: 0, y: 7 });
+        let mut second = hello(addr, "LAPTOP", 200, 100);
+        assert!(
+            (0..10).any(|_| first.recv().is_err()),
+            "the older connection is still open"
+        );
+        wait_for("one client", || {
+            let s = watch.get();
+            s.clients.len() == 1 && s.clients[0].w == 200
+        });
+        // The capture keeps running for the new connection.
+        assert_eq!(stopped.load(Ordering::Acquire), 0);
+        second.send(&Msg::Bye).unwrap();
+        wait_for("the capture to stop", || {
+            stopped.load(Ordering::Acquire) == 1
+        });
+    }
+
+    #[test]
+    fn a_name_not_in_the_layout_stays_connected_without_the_cursor() {
+        let stopped = Arc::new(AtomicU32::new(0));
+        let started = Arc::new(AtomicU32::new(0));
+        let capture = {
+            let (started, inner) = (started.clone(), fake_capture(stopped.clone()));
+            Box::new(move |p| {
+                started.fetch_add(1, Ordering::AcqRel);
+                inner(p)
+            }) as Factory
+        };
+        let cfg = config(vec![Placement {
+            name: Some("laptop".into()),
+            ..Placement::unnamed(Side::Right)
+        }]);
+        let (addr, watch) = start(cfg, capture, no_clipboard);
+        let mut stranger = hello(addr, "desk", 100, 100);
+        // Answered pings for two seconds, never entered.
+        for _ in 0..2 {
+            match stranger.recv().unwrap() {
+                Msg::Ping { t_us } => stranger.send(&Msg::Pong { t_us }).unwrap(),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        let s = watch.get();
+        assert_eq!(s.clients.len(), 1);
+        assert!(!s.clients[0].placed);
+        assert_eq!(started.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn cursor_goes_from_the_server_to_a_to_b_and_back() {
+        let (script, inputs) = mpsc::channel();
+        let stopped = Arc::new(AtomicU32::new(0));
+        // server | a (1920x1080) | b (1280x720, 1:1, top ends lined up)
+        let cfg = config(vec![
+            Placement {
+                name: Some("a".into()),
+                ..Placement::unnamed(Side::Right)
+            },
+            Placement {
+                name: Some("b".into()),
+                of: Some("a".into()),
+                align: Align::Top,
+                ..Placement::unnamed(Side::Right)
+            },
+        ]);
+        let (addr, watch) = start(cfg, scripted(stopped.clone(), inputs), no_clipboard);
+        let mut a = hello(addr, "a", 1920, 1080);
+        let mut b = hello(addr, "b", 1280, 720);
+        let mut a_motion = punch(&a, addr);
+        let mut b_motion = punch(&b, addr);
+        wait_for("two clients", || watch.get().clients.len() == 2);
+        // The punch thread wakes up for each datagram; give it time to read them.
+        thread::sleep(Duration::from_millis(200));
+        let pos = |rx: &mut MotionReceiver| {
+            let (m, _) = rx.recv().expect("no motion");
+            (m.x, m.y)
+        };
+        script.send(Input::Local(1919, 300)).unwrap();
+        assert_eq!(next(&mut a), Msg::Enter { x: 0, y: 300 });
+        wait_for("the cursor on a", || {
+            watch.get().cursor == Cursor::Client("a".into())
+        });
+        script.send(Input::Raw(100, 5)).unwrap();
+        assert_eq!(pos(&mut a_motion), (100, 305));
+
+        // Hold A on a, then cross to b: a gets the release and Leave, b Enter.
+        script.send(Input::Key(0x41, 0x1E, true)).unwrap();
+        script.send(Input::Raw(2000, 0)).unwrap();
+        assert_eq!(
+            next(&mut a),
+            Msg::Key {
+                code: 30,
+                down: true
+            }
+        );
+        assert_eq!(
+            next(&mut a),
+            Msg::Key {
+                code: 30,
+                down: false
+            }
+        );
+        assert_eq!(next(&mut a), Msg::Leave);
+        assert_eq!(next(&mut b), Msg::Enter { x: 0, y: 305 });
+        wait_for("the cursor on b", || {
+            watch.get().cursor == Cursor::Client("b".into())
+        });
+        // Keys now go to b only, and the held A's release goes nowhere.
+        script.send(Input::Key(0x41, 0x1E, false)).unwrap();
+        script.send(Input::Key(0x42, 0x30, true)).unwrap();
+        assert_eq!(
+            next(&mut b),
+            Msg::Key {
+                code: 48,
+                down: true
+            }
+        );
+        script.send(Input::Raw(10, 10)).unwrap();
+        assert_eq!(pos(&mut b_motion), (10, 315));
+
+        // Back over b's left border to a, then over a's left border home.
+        script.send(Input::Raw(-11, 0)).unwrap();
+        assert_eq!(
+            next(&mut b),
+            Msg::Key {
+                code: 48,
+                down: false
+            }
+        );
+        assert_eq!(next(&mut b), Msg::Leave);
+        assert_eq!(next(&mut a), Msg::Enter { x: 1919, y: 315 });
+        script.send(Input::Raw(-1919, 0)).unwrap();
+        script.send(Input::Raw(-1, 0)).unwrap();
+        assert_eq!(next(&mut a), Msg::Leave);
+        wait_for("the cursor home", || watch.get().cursor == Cursor::Server);
+        assert_eq!(pos(&mut a_motion), (0, 315));
+        assert_eq!(stopped.load(Ordering::Acquire), 0);
+        drop((a, b));
+        wait_for("the capture to stop", || {
+            stopped.load(Ordering::Acquire) == 1
+        });
     }
 
     #[test]
@@ -1075,5 +1596,7 @@ mod tests {
         assert_eq!("top".parse::<Side>(), Ok(Side::Top));
         assert_eq!("bottom".parse::<Side>(), Ok(Side::Bottom));
         assert!("middle".parse::<Side>().is_err());
+        assert_eq!(Side::Top.opposite(), Side::Bottom);
+        assert_eq!(Side::Left.opposite(), Side::Right);
     }
 }

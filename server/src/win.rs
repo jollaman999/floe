@@ -41,10 +41,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_POPUP,
 };
 
-use crate::edge::{self, Rect};
+use crate::edge::Rect;
 use crate::engine::{Engine, Out};
+use crate::layout::{self, Entry, Plan, Root};
 use crate::pointer::{self, Anchor};
-use crate::{Capture, CaptureParams, Event, MotionOut, ServerError, Side};
+use crate::{Capture, CaptureParams, Event, MotionOut, ServerError};
 
 /// Posted to the capture thread to end it.
 const WM_STOP: u32 = WM_APP + 1;
@@ -133,7 +134,10 @@ struct Stats {
 }
 
 struct Ctx {
-    side: Side,
+    /// The clients next to the server.
+    roots: Vec<Root>,
+    /// Monitor list for `server_monitor`, with the virtual screen it was read for.
+    monitors: (Rect, Vec<Rect>),
     engine: Engine,
     motion: MotionOut,
     events: mpsc::Sender<Event>,
@@ -159,6 +163,10 @@ impl Ctx {
                     let _ = self.events.send(Event::Send(msg));
                 }
                 Out::Motion(x, y) => self.motion.send(x, y),
+                Out::Target(id) => {
+                    let _ = self.events.send(Event::Target(id));
+                    self.motion.select(id);
+                }
                 Out::Entered { client, server } => {
                     let _ = self.events.send(Event::Send(Msg::Enter {
                         x: client.0,
@@ -241,8 +249,8 @@ impl Ctx {
                     }
                     return false;
                 }
-                let (x, y, edge) = probe(self.side, info.pt);
-                self.engine.on_local_move(x, y, edge, out)
+                let hits = probe(&self.roots, info.pt, &mut self.monitors);
+                self.engine.on_local_move(&hits, out)
             }
             WM_LBUTTONDOWN => self.engine.on_button(BUTTON_LEFT, true, out),
             WM_LBUTTONUP => self.engine.on_button(BUTTON_LEFT, false, out),
@@ -379,22 +387,17 @@ fn monitor_at((x, y): (i32, i32)) -> Option<Rect> {
     monitor_info(monitor).map(|mi| rect(mi.rcMonitor))
 }
 
-/// Cursor position clamped to its monitor, plus that monitor if the position is on
-/// the client side border of the whole desktop.
-fn probe(side: Side, pt: POINT) -> (i32, i32, Option<Rect>) {
+/// The clients the cursor at `pt` may enter there (see [`layout::probe`]). The
+/// list in `monitors` is read again when the virtual screen changes.
+fn probe(roots: &[Root], pt: POINT, monitors: &mut (Rect, Vec<Rect>)) -> Vec<Entry> {
     let desk = virtual_screen();
-    let (vx, vy) = desk.clamp(pt.x, pt.y);
-    if !edge::at_edge(side, vx, vy, desk) {
-        return (pt.x, pt.y, None);
+    if roots.iter().any(|r| r.server_monitor.is_some()) && monitors.0 != desk {
+        *monitors = (desk, list_monitors().into_iter().map(|(r, _)| r).collect());
     }
-    let monitor = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
-    let Some(mi) = monitor_info(monitor) else {
-        return (vx, vy, None);
-    };
-    let mon = rect(mi.rcMonitor);
-    let (x, y) = mon.clamp(pt.x, pt.y);
-    let hit = edge::at_edge(side, x, y, desk);
-    (x, y, hit.then_some(mon))
+    layout::probe(roots, (pt.x, pt.y), desk, &monitors.1, || {
+        let monitor = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+        monitor_info(monitor).map(|mi| rect(mi.rcMonitor))
+    })
 }
 
 unsafe extern "system" fn collect_monitor(
@@ -410,7 +413,9 @@ unsafe extern "system" fn collect_monitor(
     1
 }
 
-fn log_screens(side: Side) {
+/// Monitors in `EnumDisplayMonitors` order (the numbers `server_monitor` uses),
+/// each with whether it is the primary one.
+fn list_monitors() -> Vec<(Rect, bool)> {
     let mut list: Vec<(Rect, bool)> = Vec::new();
     unsafe {
         EnumDisplayMonitors(
@@ -420,6 +425,11 @@ fn log_screens(side: Side) {
             &mut list as *mut _ as LPARAM,
         );
     }
+    list
+}
+
+fn log_screens(plan: &Plan) {
+    let list = list_monitors();
     for (i, (r, primary)) in list.iter().enumerate() {
         log!(
             "monitor {i}: ({}, {})-({}, {}) {}x{}{}",
@@ -434,12 +444,26 @@ fn log_screens(side: Side) {
     }
     let d = virtual_screen();
     log!(
-        "virtual screen: ({}, {})-({}, {}), entering on its {side} border",
+        "virtual screen: ({}, {})-({}, {})",
         d.left,
         d.top,
         d.right,
         d.bottom
     );
+    for root in plan.roots() {
+        let name = plan.placements()[root.slot].label();
+        let side = root.side;
+        match root.server_monitor {
+            None => log!("client {name}: entering on the {side} border of the virtual screen"),
+            Some(n) if n < list.len() => {
+                log!("client {name}: entering on the {side} border of monitor {n}")
+            }
+            Some(n) => log!(
+                "client {name}: monitor {n} does not exist (there are {}), it cannot be entered",
+                list.len()
+            ),
+        }
+    }
 }
 
 fn warp(to: Option<(i32, i32)>) {
@@ -869,11 +893,20 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
             return;
         }
     };
-    log_screens(p.side);
+    log_screens(p.engine.plan());
     CTX.with(|c| {
         *c.borrow_mut() = Some(Ctx {
-            side: p.side,
-            engine: Engine::new(p.side, p.client),
+            roots: p.engine.roots(),
+            monitors: (
+                Rect {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                },
+                Vec::new(),
+            ),
+            engine: p.engine,
             motion: p.motion,
             events: p.events,
             out: Vec::new(),
