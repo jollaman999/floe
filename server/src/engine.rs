@@ -396,6 +396,27 @@ mod tests {
     }
 
     #[test]
+    fn the_right_shift_key_reaches_the_client() {
+        let (mut e, mut out) = entered();
+        out.clear();
+        assert!(e.on_key(0xA1, 0x36, true, true, &mut out));
+        assert!(e.on_key(0xA1, 0x36, true, false, &mut out));
+        assert_eq!(
+            out,
+            vec![
+                Out::Send(Msg::Key {
+                    code: 54,
+                    down: true
+                }),
+                Out::Send(Msg::Key {
+                    code: 54,
+                    down: false
+                }),
+            ]
+        );
+    }
+
+    #[test]
     fn a_held_local_button_blocks_entering() {
         let mut e = Engine::new(Side::Right, CLIENT);
         let mut out = Vec::new();

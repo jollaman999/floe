@@ -10,9 +10,11 @@ pub const VK_HANJA: u32 = 0x19;
 pub const KEY_HANGEUL: u32 = 122;
 pub const KEY_HANJA: u32 = 123;
 
-/// Shift that keyboards insert around extended keys while Num Lock is on (E0 2A / E0 36).
+/// Shift that keyboards insert around extended keys while Num Lock is on
+/// (E0 2A). E0 36 is not one: the low-level hook reports the right Shift key
+/// itself with the extended flag.
 pub fn is_fake_shift(scan: u32, extended: bool) -> bool {
-    extended && (scan == 0x2A || scan == 0x36)
+    extended && scan == 0x2A
 }
 
 /// Linux evdev keycode for a key event seen by the low-level keyboard hook.
@@ -62,6 +64,7 @@ fn from_scan(scan: u32, extended: bool) -> Option<u32> {
         0x2E => 114, // KEY_VOLUMEDOWN
         0x30 => 115, // KEY_VOLUMEUP
         0x35 => 98,  // KEY_KPSLASH
+        0x36 => 54,  // KEY_RIGHTSHIFT, reported extended by the low-level hook
         0x37 => 99,  // KEY_SYSRQ
         0x38 => 100, // KEY_RIGHTALT
         0x47 => 102, // KEY_HOME
@@ -284,8 +287,12 @@ mod tests {
     #[test]
     fn fake_shift_and_unknown_keys() {
         assert!(is_fake_shift(0x2A, true));
-        assert!(is_fake_shift(0x36, true));
         assert!(!is_fake_shift(0x2A, false));
+        // The right Shift key comes with the extended flag from the hook.
+        assert!(!is_fake_shift(0x36, true));
+        assert_eq!(to_evdev(0xA1, 0x36, true), Some(54));
+        assert_eq!(to_evdev(0xA1, 0x36, false), Some(54));
+        assert_eq!(to_evdev(0xA0, 0x2A, false), Some(42));
         assert_eq!(to_evdev(0xFF, 0x7E, true), None);
         assert_eq!(to_evdev(0xFF, 0, false), None);
     }
