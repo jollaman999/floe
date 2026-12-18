@@ -82,7 +82,6 @@ enum T {
     ListenSummary,
     ServerSummary,
     ClientNameSummary,
-    Save,
     Close,
     Saved,
     NotRunning,
@@ -193,7 +192,6 @@ impl T {
                 "This computer's name; the server places its screen by it. Empty: the host name",
                 "이 컴퓨터의 이름. 서버는 이 이름으로 화면 자리를 찾습니다. 비우면 호스트 이름",
             ),
-            Save => ("Save", "저장"),
             Close => ("Close", "닫기"),
             Saved => ("Saved", "저장함"),
             NotRunning => (
@@ -614,14 +612,6 @@ impl T {
                 "Comme le système",
                 "Como el sistema",
             ],
-            Save => [
-                "保存",
-                "保存",
-                "儲存",
-                "Speichern",
-                "Enregistrer",
-                "Guardar",
-            ],
             Close => ["閉じる", "关闭", "關閉", "Schließen", "Fermer", "Cerrar"],
             Saved => [
                 "保存しました",
@@ -940,10 +930,6 @@ fn ok_color(v: &egui::Visuals) -> egui::Color32 {
     }
 }
 
-fn filled_button(text: &str, fill: egui::Color32) -> egui::Button<'static> {
-    egui::Button::new(egui::RichText::new(text).color(egui::Color32::WHITE)).fill(fill)
-}
-
 /// Spacing and text sizes of the window for both themes; on the light theme
 /// fields and buttons get an edge and weak text is darker so it reads.
 fn style(ctx: &egui::Context) {
@@ -1058,6 +1044,9 @@ pub struct SettingsApp {
     live: Option<(Instant, Option<String>)>,
     /// The title last given to the window.
     title: Option<String>,
+    /// The form as last drawn, and when it last changed.
+    last_form: Form,
+    changed_at: Option<Instant>,
     /// Monitors from the system, or one standing for all of them.
     monitors: Vec<Monitor>,
     /// True while `monitors` is that stand-in (Linux).
@@ -1124,6 +1113,7 @@ impl SettingsApp {
         // What the file holds, so options a running one was started with and
         // the file lacks can be saved.
         let loaded = Form::from_config(&file_cfg, role);
+        let last_form = form.clone();
         SettingsApp {
             path,
             loaded,
@@ -1134,6 +1124,8 @@ impl SettingsApp {
             copied_at: None,
             live: None,
             title: None,
+            last_form,
+            changed_at: None,
             monitors: Vec::new(),
             monitors_as_one: false,
             monitors_read: false,
@@ -1305,6 +1297,27 @@ impl SettingsApp {
             self.title = Some(title);
         }
         ctx.request_repaint_after(Duration::from_secs(1));
+    }
+
+    /// Saves a change on its own once nothing changed for `SETTLE` and no
+    /// text field has the keyboard: there is no Save button. A form that
+    /// would not save shows why at its field instead.
+    fn save_when_settled(&mut self, ctx: &egui::Context) {
+        if self.form != self.last_form {
+            self.last_form = self.form.clone();
+            self.changed_at = Some(Instant::now());
+        }
+        let Some(at) = self.changed_at else {
+            return;
+        };
+        if self.esc_taken || at.elapsed() < SETTLE {
+            ctx.request_repaint_after(Duration::from_millis(200));
+            return;
+        }
+        self.changed_at = None;
+        if self.can_save() {
+            self.save();
+        }
     }
 
     /// Sizes the window for the role on show: a client has no layout.
@@ -1949,20 +1962,8 @@ impl SettingsApp {
             ui.colored_label(ui.visuals().error_fg_color, e);
             ui.add_space(4.0);
         }
+        self.save_when_settled(ui.ctx());
         ui.horizontal(|ui| {
-            let can_save = self.can_save();
-            let save = if can_save {
-                filled_button(t(T::Save), PRIMARY_FILL)
-            } else {
-                egui::Button::new(t(T::Save))
-            };
-            if ui
-                .add_enabled(can_save, save)
-                .on_hover_text("Ctrl+S")
-                .clicked()
-            {
-                self.save();
-            }
             if ui.button(t(T::Close)).on_hover_text("Esc").clicked() {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -2016,6 +2017,9 @@ impl eframe::App for SettingsApp {
 pub const WINDOW_SIZE: [f32; 2] = [700.0, 900.0];
 /// A client has no screens to lay out: a shorter window.
 pub const CLIENT_WINDOW_SIZE: [f32; 2] = [700.0, 380.0];
+/// How long a change rests before it is saved.
+const SETTLE: Duration = Duration::from_millis(1500);
+
 /// How often the system's monitors are read again.
 const MONITOR_CHECK_EVERY: Duration = Duration::from_secs(2);
 
@@ -2448,7 +2452,7 @@ mod tests {
         assert_eq!(from_langid(0x0411), Lang::Ja);
         assert_eq!(Lang::from_code("zh-cn"), Some(Lang::ZhCn));
         for l in Lang::ALL {
-            assert!(!T::Save.text(l).is_empty(), "{l:?}");
+            assert!(!T::Close.text(l).is_empty(), "{l:?}");
         }
     }
 
