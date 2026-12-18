@@ -4,6 +4,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "linux", windows))]
 use std::process::Command;
 use std::process::ExitCode;
 
@@ -419,7 +420,7 @@ pub fn set_autostart(_role: &str, _on: bool) -> Result<(), String> {
 
 #[cfg(not(any(target_os = "linux", windows)))]
 fn do_install(_role: &str) -> Result<PathBuf, String> {
-    let _ = (copy_self, Command::new);
+    let _ = copy_self;
     Err("not available on this system yet".into())
 }
 
