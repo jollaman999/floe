@@ -431,7 +431,7 @@ dependencies = [
 
 [[package]]
 name = "client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clip",
  "proto",
@@ -445,7 +445,7 @@ dependencies = [
 
 [[package]]
 name = "clip"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "image",
  "proto",
@@ -942,7 +942,7 @@ dependencies = [
 
 [[package]]
 name = "floe"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "client",
  "eframe",
@@ -2233,7 +2233,7 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
 name = "proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ring",
 ]
@@ -2581,7 +2581,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clip",
  "proto",
@@ -2932,7 +2932,7 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "tray"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "image",
  "ksni",
