@@ -55,18 +55,18 @@ moving freely and smoothly across machines.
 
 | | Deskflow (and Synergy, built on it) | Lan Mouse | Floe |
 |---|---|---|---|
-| Cursor moves | TCP, in order: one late packet holds up every move behind it | UDP | UDP: each packet carries where the cursor is now, so a late or lost one is simply passed over by the next |
-| A busy desktop | Moves pile up and arrive late | Not documented | The client hands the desktop only the newest position when it falls behind |
-| Keys, buttons | TCP | UDP, with the motion | TCP, in order, so no key is lost or repeated |
-| Encryption | TLS, on by default | DTLS; you authorize each device's certificate fingerprint | Always on: only computers holding the same pairing secret connect (CPace, so a recorded connection gives nothing to guess it with); each connection makes its own key, and keys (TCP) and cursor moves (UDP) are both encrypted with ChaCha20-Poly1305 |
-| Clipboard | Text and images | On its roadmap | Text, HTML and images, both ways |
-| Files | Not in Deskflow; Synergy 4 (early access, paid tiers) adds file transfer | Not documented | Copy and paste, or drag across the edge, between file managers; checked with SHA-256 |
-| Linux on Wayland | GNOME 46+ and KDE Plasma 6.1+ (clipboard only from GNOME 50 and Plasma 6.7.1); no server on wlroots desktops | GNOME 45+, KDE Plasma 6.1+, Sway, Hyprland and other wlroots desktops | GNOME 45+, KDE Plasma 6, and wlroots desktops such as Sway and Hyprland, server and client |
+| Cursor moves | TCP, in order: every move is sent as the new position, and one late packet holds up every move behind it | UDP (DTLS): every move is sent as its own packet, as a step from the last position | UDP: every move is sent as the new position, so a late or lost packet holds nothing up and the next one simply replaces it |
+| A busy desktop | When more input has already arrived, the client jumps to the newest position; moves held up on the network still wait for the late packet | Every move is replayed in order, none merged; a lost packet's step is lost | The client hands the desktop only the newest position when it falls behind; nothing waits behind a lost packet |
+| Keys, buttons | TCP, on the same connection as the moves | UDP, on the same channel as the moves, with no resend | TCP, in order, on a connection of their own beside the UDP moves, so no key is lost or repeated |
+| Encryption | TLS, on by default, checking the other computer's certificate fingerprint | DTLS, always on; the receiving computer accepts only fingerprints you authorized, but the sending side does not check the receiver's certificate | Always on: only computers holding the same pairing secret connect (CPace, so a recorded connection gives nothing to guess it with); each connection makes its own key, and keys (TCP) and cursor moves (UDP) are both encrypted with ChaCha20-Poly1305 |
+| Clipboard | Text, HTML and images; on Wayland text and images only, and only when the desktop portal allows clipboard access | None (still an open item in its README) | Text, HTML and images, both ways (a server on GNOME up to 50 cannot share its own clipboard: its input capture portal gives none) |
+| Files | Not in Deskflow (the old Synergy file-transfer messages are still defined but do nothing); Synergy 4 (early access, paid tiers) adds file transfer | None | Copy and paste, or drag across the edge, between file managers; checked with SHA-256 |
+| Linux on Wayland | GNOME 46+ and KDE Plasma 6.1+ through the InputCapture and RemoteDesktop portals (clipboard only from GNOME 50 and Plasma 6.7.1); no server on wlroots desktops | GNOME 45+, KDE Plasma 6.1+, Sway, Hyprland and other wlroots desktops | GNOME 45+, KDE Plasma 6, and wlroots desktops such as Sway and Hyprland, server and client |
 | Linux on X11 | Server and client | Receiving side only | Server and client |
 | Screen layout | Screens around each other | Each client left, right, above or below | Dragged in the settings window as the monitors really sit, offset or of different sizes; clients can sit beside clients |
 | License | GPL-2.0 (Synergy: commercial) | GPL-3.0 | Apache-2.0 |
 
-Deskflow and Lan Mouse details are from their READMEs, release notes and maintainers' posts as of December 2026. Synergy is the commercial build of Deskflow; the older forks Input Leap (archived in 2026) and Barrier (no longer maintained) are left out.
+Deskflow and Lan Mouse cells were checked against their source code (Deskflow v1.27.0, Lan Mouse v0.11.0) in December 2026; the desktop versions come from their READMEs and maintainers' posts. Synergy is the commercial build of Deskflow; the older forks Input Leap (archived in 2026) and Barrier (no longer maintained) are left out.
 
 ## Features
 
