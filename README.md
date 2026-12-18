@@ -61,7 +61,7 @@ moving freely and smoothly across machines.
 | Files | Varies by fork | Not documented | Copy and paste between file managers, checked with SHA-256 |
 | Linux on Wayland | Depends on the fork | GNOME 45+, KDE Plasma 6.1+, Sway, Hyprland and other wlroots desktops | GNOME 45+ and KDE Plasma 6; not wlroots desktops yet |
 | Linux on X11 | Server and client | Receiving side only | Server and client |
-| Screen layout | Screens around each other | Each client left, right, above or below | Dragged in the settings window; clients can sit beside clients |
+| Screen layout | Screens around each other | Each client left, right, above or below | Dragged in the settings window as the monitors really sit, offset or of different sizes; clients can sit beside clients |
 | License | GPL-2.0 | GPL-3.0 | Apache-2.0 |
 
 Lan Mouse details are from its README as of December 2026.
@@ -72,6 +72,11 @@ Lan Mouse details are from its README as of December 2026.
   on to the computer beside it; push it back across that edge and it returns.
   While it is on a client, the server's cursor stays where it was and all mouse
   and keyboard input goes to the client.
+- Screens as they really sit: in the settings window, drag each screen to
+  where it is on your desk: a little higher or lower, a different size, or
+  half off to the side. The cursor crosses at the point that lines up with
+  where it left, so going from a tall monitor to a short one, or between
+  monitors set off from each other, feels like one continuous desk.
 - Several clients: use several at once, as in Synergy. Place each beside the
   server or beside another client. Keys, buttons and the wheel go only to the
   client the cursor is on; when the cursor moves to another client, whatever
