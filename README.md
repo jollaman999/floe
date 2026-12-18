@@ -26,6 +26,14 @@ server and client are written and built and unit tested on macOS in CI, but
 have not been tried on a real Mac yet. It is a new program with its own
 protocol and does not work with Synergy, Deskflow or Input Leap.
 
+## The name
+
+A floe is a flat sheet of ice drifting on the sea. Each computer is a floe, and
+the cursor hops from one to the next and glides on as if the ice went on, with
+nothing in between to slow it: that is what the icon shows. The name is short,
+easy to type as a command, and says the one thing Floe is about: the cursor
+moving freely and smoothly across machines.
+
 ## How it differs
 
 | | Synergy and its forks | Floe |
