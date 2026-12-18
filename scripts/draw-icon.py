@@ -1,8 +1,8 @@
 # Draws the Floe icon: python3 scripts/draw-icon.py assets
 #
 # Seen from above: two ice floes on open water, and a cursor (the
-# synergy-middle pointer outline) hopping from one to the other, its shadow
-# on the water below. Few, bold shapes so it still reads at small sizes.
+# synergy-middle pointer outline) hopping from one to the other along a soft
+# trail, its shadow on the water below. Few, bold shapes so it still reads at small sizes.
 # Drawn four times larger, then scaled down, for smooth edges. Needs Pillow.
 
 import math
@@ -18,7 +18,6 @@ S = OUT * K
 POINTER = [(56, 12), (56, 216), (108, 163), (129, 208), (154, 196), (134, 152), (196, 152)]
 
 INK = (18, 20, 46, 255)
-GOLD = (255, 205, 70, 255)
 
 
 def s(v):
@@ -84,9 +83,19 @@ def draw():
         layer(im, (150, 215, 250, 255), shifted(body, 6, 10))  # the edge seen at the side
         layer(im, (255, 255, 255, 255), body)
 
-    # The hop: dots from the left floe to the cursor.
-    for (x, y, r) in [(330, 470, 24), (410, 380, 30), (500, 315, 36)]:
-        d.ellipse((s(x - r), s(y - r), s(x + r), s(y + r)), fill=GOLD)
+    # The hop: a soft trail from the left floe to the cursor, thin and faint
+    # where it left, wider and brighter where the cursor is.
+    trail = Image.new("L", (S, S), 0)
+    td = ImageDraw.Draw(trail)
+    p0, p1, p2 = (320, 560), (330, 330), (560, 250)
+    steps = 120
+    for i in range(steps + 1):
+        t = i / steps
+        x = (1 - t) ** 2 * p0[0] + 2 * (1 - t) * t * p1[0] + t * t * p2[0]
+        y = (1 - t) ** 2 * p0[1] + 2 * (1 - t) * t * p1[1] + t * t * p2[1]
+        r = 6 + 30 * t
+        td.ellipse((s(x - r), s(y - r), s(x + r), s(y + r)), fill=round(60 + 160 * t))
+    layer(im, (190, 240, 255, 255), trail.filter(ImageFilter.GaussianBlur(s(6))))
 
     # The cursor above the water, its shadow cast down and to the right.
     scale, ox, oy = 1.9, 520, 170
