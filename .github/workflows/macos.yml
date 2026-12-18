@@ -3,14 +3,13 @@ name: macOS
 on:
   push:
     branches: [main, "wip/**"]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
-  release:
-    types: [published]
 
 jobs:
   build-and-test:
-    if: github.event_name != 'release'
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
     runs-on: macos-latest
     env:
       CARGO_TERM_COLOR: always
@@ -29,16 +28,17 @@ jobs:
         run: cargo test
 
   release-binaries:
-    # Builds the macOS programs for a published release and adds them, and
-    # their lines in SHA256SUMS, to its assets.
-    if: github.event_name == 'release'
+    # Builds the macOS programs for a pushed release tag and keeps them as
+    # this run's artifacts. `make release` waits for the run, takes them,
+    # and signs SHA256SUMS over them with the programs it built; the release
+    # key never leaves the computer the release is made on, so nothing here
+    # signs or publishes.
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
     runs-on: macos-latest
     permissions:
-      contents: write
+      contents: read
     env:
       CARGO_TERM_COLOR: always
-      GH_TOKEN: ${{ github.token }}
-      TAG: ${{ github.event.release.tag_name }}
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
@@ -52,10 +52,15 @@ jobs:
             FLOE_COMMIT=$(git rev-parse --short HEAD) cargo build --release -p floe --target $arch-apple-darwin
             cp target/$arch-apple-darwin/release/floe floe-macos-$arch
           done
-      - name: Upload
-        run: |
-          gh release download "$TAG" -p SHA256SUMS -O SHA256SUMS
-          grep -v 'floe-macos-' SHA256SUMS > sums || true
-          shasum -a 256 floe-macos-aarch64 floe-macos-x86_64 >> sums
-          mv sums SHA256SUMS
-          gh release upload "$TAG" floe-macos-aarch64 floe-macos-x86_64 SHA256SUMS --clobber
+      - uses: actions/upload-artifact@v4
+        with:
+          name: floe-macos-aarch64
+          path: floe-macos-aarch64
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: floe-macos-x86_64
+          path: floe-macos-x86_64
+          if-no-files-found: error
+          retention-days: 7

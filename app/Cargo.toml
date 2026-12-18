@@ -9,6 +9,12 @@ description = "A low-latency, pixel-precise KVM built for high polling rate mice
 name = "floe"
 path = "src/main.rs"
 
+[features]
+# A development build: updates install a release on its checksum alone,
+# without checking the release key's signature over SHA256SUMS. `make build`
+# turns it on; release builds leave it off.
+dev = []
+
 [dependencies]
 proto.workspace = true
 ring.workspace = true

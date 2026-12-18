@@ -157,11 +157,15 @@ Floe 是一个 Rust 工作区（Rust 2024 edition）。
 make                 # build for this system: target/release/floe
 make test            # run the tests
 make update          # update the dependencies
-make release         # Linux and Windows release files in dist/ (Docker)
+make release         # build, sign and publish the release (see below)
 ```
 
-`make release` 在 Debian 12 容器中构建，因此 Linux 程序可在 glibc 2.35 及更高版本上运行；
-macOS 文件由 CI 在每次发布时构建。
+`make release` 在 `Cargo.toml` 中版本的标签 `vX.Y.Z` 位于 HEAD 并已推送后发布该版本。
+Linux 和 Windows 程序在 Debian 12 容器中构建，因此 Linux 程序可在 glibc 2.35 及更高版本上运行；
+macOS 程序取自 CI 为该标签构建的结果。随后用发布密钥（`RELEASE_SIGNING_KEY`，默认为
+`~/floe/floe-jolla.key`）为 `SHA256SUMS`（第一行为 `# floe vX.Y.Z`）签名，生成
+`SHA256SUMS.sig`。需要 Docker、`gh`，以及通过 `RELEASE_NOTES=<文件>` 提供的发布说明。
+信息窗口中的更新只安装签名和版本行都核对无误的发布；`make` 生成开发版构建，其更新不检查签名。
 
 在 Mac 上，安装好 Xcode 命令行工具（`xcode-select --install`）后，同样的命令即可使用。
 

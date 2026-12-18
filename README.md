@@ -178,12 +178,18 @@ Floe is a Rust workspace (Rust 2024 edition).
 make                 # build for this system: target/release/floe
 make test            # run the tests
 make update          # update the dependencies
-make release         # Linux and Windows release files in dist/ (Docker)
+make release         # build, sign and publish the release (see below)
 ```
 
-`make release` builds in a Debian 12 container, so the Linux program runs on
-glibc 2.35 and newer; the macOS files are built by CI for each published
-release.
+`make release` publishes the release of the version in `Cargo.toml` once its
+tag `vX.Y.Z` is on HEAD and pushed. It builds the Linux and Windows programs in
+a Debian 12 container, so the Linux program runs on glibc 2.35 and newer, takes
+the macOS programs CI builds for the tag, and signs `SHA256SUMS` (first line
+`# floe vX.Y.Z`) into `SHA256SUMS.sig` with the release key
+(`RELEASE_SIGNING_KEY`, by default `~/floe/floe-jolla.key`). It needs Docker,
+`gh` and the notes as `RELEASE_NOTES=<file>`. Updates from the info window
+install only a release whose signature and version line check out; `make`
+makes a development build, whose updates skip the signature.
 
 On a Mac the same commands work once the Xcode command line tools are installed
 (`xcode-select --install`).

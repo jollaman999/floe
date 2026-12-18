@@ -2,14 +2,25 @@
 //!
 //! The info window asks for the latest release when it opens. A newer one is
 //! offered there; nothing is installed until it is chosen. Installing
-//! downloads the program for this system and `SHA256SUMS` of the release,
-//! checks the program's SHA-256 against its line there, and puts it in place
-//! of this one: on Windows by moving the running file aside to `floe.old.exe`
-//! first, as a running program cannot be overwritten there, elsewhere through
-//! a file beside it renamed over it. A running server or client then starts
-//! again with it: touching the settings file asks it to, as a saved change
-//! does. There is no signature check: the checksum guards against a broken
-//! download, not against a release that is not the project's.
+//! downloads `SHA256SUMS` of the release and `SHA256SUMS.sig`, and believes
+//! the checksums only once the release key's signature over them matches and
+//! their version line names the release's tag (`release_sums`). A release
+//! without the signature or the line, every one made before them, is not
+//! installed here: it can still be downloaded by hand. Then it downloads the
+//! program for this system, checks its SHA-256 against its line there, and
+//! puts it in place of this one: on Windows by moving the running file aside
+//! to `floe.old.exe` first, as a running program cannot be overwritten there,
+//! elsewhere through a file beside it renamed over it. A running server or
+//! client then starts again with it: touching the settings file asks it to,
+//! as a saved change does.
+//!
+//! A development build (the `dev` feature, which `make build` turns on)
+//! installs a release on its checksum alone, without the signature: it is
+//! built where the release key may not be, and is not one to run where a
+//! release is trusted. It says so in the log when it installs.
+
+#[path = "release_sums.rs"]
+mod release_sums;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,6 +31,12 @@ use std::time::Duration;
 pub const RESTART_MARK: &str = "restart";
 
 const LATEST_URL: &str = "https://api.github.com/repos/jollaman999/floe/releases/latest";
+/// Where a release that cannot be checked here can be downloaded by hand.
+const RELEASES_PAGE: &str = "https://github.com/jollaman999/floe/releases";
+/// Whether the signature over `SHA256SUMS` is checked: all but `dev` builds.
+const CHECK_SIGNATURE: bool = !cfg!(feature = "dev");
+/// Largest `SHA256SUMS.sig` taken: it is 64 bytes.
+const SIG_LIMIT: u64 = 1 << 10;
 const TIMEOUT: Duration = Duration::from_secs(60);
 /// Largest download taken: the program is a few MiB.
 const LIMIT: u64 = 64 << 20;
@@ -35,12 +52,15 @@ fn asset_name() -> Option<&'static str> {
     }
 }
 
-/// A newer release: its version and where its program and checksums are.
+/// A newer release: its version and where its program, checksums and their
+/// signature are.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Release {
     pub version: String,
+    tag: String,
     program_url: String,
     sums_url: String,
+    sig_url: Option<String>,
 }
 
 fn agent() -> ureq::Agent {
@@ -62,6 +82,10 @@ fn agent() -> ureq::Agent {
 }
 
 fn get(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
+    get_limited(agent, url, LIMIT)
+}
+
+fn get_limited(agent: &ureq::Agent, url: &str, limit: u64) -> Result<Vec<u8>, String> {
     let mut resp = agent
         .get(url)
         .header(
@@ -72,7 +96,7 @@ fn get(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("cannot get {url}: {e}"))?;
     resp.body_mut()
         .with_config()
-        .limit(LIMIT)
+        .limit(limit)
         .read_to_vec()
         .map_err(|e| format!("cannot read {url}: {e}"))
 }
@@ -135,6 +159,8 @@ pub fn check() -> Result<Option<Release>, String> {
     };
     Ok(Some(Release {
         version: tag.trim_start_matches('v').to_string(),
+        sig_url: find("SHA256SUMS.sig"),
+        tag,
         program_url,
         sums_url,
     }))
@@ -142,7 +168,7 @@ pub fn check() -> Result<Option<Release>, String> {
 
 /// The SHA-256 `SHA256SUMS` gives for `file`, as hex.
 fn sum_for<'a>(sums: &'a str, file: &str) -> Option<&'a str> {
-    sums.lines().find_map(|l| {
+    sums.lines().filter(|l| !l.starts_with('#')).find_map(|l| {
         let mut parts = l.split_whitespace();
         let hash = parts.next()?;
         let name = parts.next()?.trim_start_matches('*');
@@ -154,12 +180,72 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Holds the checksums of the release tagged `tag` to `sig`, the signature
+/// `key` made over them (when `check_sig`), and their version line to `tag`.
+/// The tag and the version line are held to each other in every build.
+fn trust(
+    sums: &[u8],
+    sig: Option<&[u8]>,
+    tag: &str,
+    key: &[u8],
+    check_sig: bool,
+) -> Result<(), String> {
+    if check_sig {
+        let sig = sig.ok_or(format!(
+            "release {tag} has no SHA256SUMS.sig, so it cannot be checked and is not \
+             installed; download it by hand from {RELEASES_PAGE}"
+        ))?;
+        if !release_sums::verify(sums, sig, key) {
+            return Err(format!(
+                "the SHA256SUMS of release {tag} is not signed by the release key: \
+                 its SHA256SUMS.sig does not match it; not installed"
+            ));
+        }
+    }
+    release_sums::signed_version(sums, tag).map_err(|e| {
+        format!("release {tag}: {e}; not installed, download it by hand from {RELEASES_PAGE}")
+    })?;
+    Ok(())
+}
+
 /// Downloads `rel`, checks it and puts it in place of this program; then
-/// asks a running server or client to start again with it.
+/// asks a running server or client to start again with it. A failure goes
+/// to the log as well as back to the info window.
 pub fn install(rel: &Release) -> Result<(), String> {
+    let r = install_checked(rel);
+    if let Err(e) = &r {
+        eprintln!("floe: update to {}: {e}", rel.tag);
+    }
+    r
+}
+
+fn install_checked(rel: &Release) -> Result<(), String> {
     let name = asset_name().ok_or("no release for this system")?;
     let agent = agent();
-    let sums = String::from_utf8_lossy(&get(&agent, &rel.sums_url)?).into_owned();
+    if CHECK_SIGNATURE && rel.sig_url.is_none() {
+        // Said before anything is downloaded.
+        trust(&[], None, &rel.tag, &release_sums::RELEASE_KEY, true)?;
+    }
+    let sums = get(&agent, &rel.sums_url)?;
+    let sig = match (&rel.sig_url, CHECK_SIGNATURE) {
+        (Some(url), true) => Some(get_limited(&agent, url, SIG_LIMIT)?),
+        _ => None,
+    };
+    trust(
+        &sums,
+        sig.as_deref(),
+        &rel.tag,
+        &release_sums::RELEASE_KEY,
+        CHECK_SIGNATURE,
+    )?;
+    if !CHECK_SIGNATURE {
+        eprintln!(
+            "floe: development build: installing {} on its checksum alone, \
+             without checking SHA256SUMS.sig",
+            rel.tag
+        );
+    }
+    let sums = String::from_utf8_lossy(&sums).into_owned();
     let want = sum_for(&sums, name).ok_or(format!("SHA256SUMS has no line for {name}"))?;
     let program = get(&agent, &rel.program_url)?;
     let got = hex(ring::digest::digest(&ring::digest::SHA256, &program).as_ref());
@@ -218,5 +304,117 @@ mod tests {
         let sums = "ab12  floe-linux-x86_64\ncd34 *floe-windows-x86_64.exe\n";
         assert_eq!(sum_for(sums, "floe-windows-x86_64.exe"), Some("cd34"));
         assert_eq!(sum_for(sums, "nope"), None);
+        assert_eq!(sum_for("# floe v0.2.0\nab12  floe\n", "floe"), Some("ab12"));
+    }
+
+    fn key_pair() -> ring::signature::Ed25519KeyPair {
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap()
+    }
+
+    const SUMS: &[u8] = b"# floe v0.2.0\nab12  floe-linux-x86_64\ncd34  floe-windows-x86_64.exe\n";
+
+    #[test]
+    fn signed_sums_are_taken() {
+        use ring::signature::KeyPair;
+        let k = key_pair();
+        let sig = k.sign(SUMS);
+        let key = k.public_key().as_ref();
+        assert_eq!(trust(SUMS, Some(sig.as_ref()), "v0.2.0", key, true), Ok(()));
+        // Signed as v0.2.0 and put up as v0.3.0: refused, also unchecked.
+        assert!(trust(SUMS, Some(sig.as_ref()), "v0.3.0", key, true).is_err());
+        assert!(trust(SUMS, None, "v0.3.0", key, false).is_err());
+    }
+
+    #[test]
+    fn tampered_sums_are_refused() {
+        use ring::signature::KeyPair;
+        let k = key_pair();
+        let sig = k.sign(SUMS);
+        let mut sums = SUMS.to_vec();
+        let i = sums.iter().position(|&b| b == b'a').unwrap();
+        sums[i] = b'b';
+        let e = trust(
+            &sums,
+            Some(sig.as_ref()),
+            "v0.2.0",
+            k.public_key().as_ref(),
+            true,
+        );
+        assert!(e.unwrap_err().contains("not signed by the release key"));
+        let mut bad = sig.as_ref().to_vec();
+        bad[0] ^= 1;
+        assert!(trust(SUMS, Some(&bad), "v0.2.0", k.public_key().as_ref(), true).is_err());
+        assert!(
+            trust(
+                SUMS,
+                Some(&bad[..63]),
+                "v0.2.0",
+                k.public_key().as_ref(),
+                true
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn another_key_is_refused() {
+        use ring::signature::KeyPair;
+        let (k, other) = (key_pair(), key_pair());
+        let sig = other.sign(SUMS);
+        assert!(
+            trust(
+                SUMS,
+                Some(sig.as_ref()),
+                "v0.2.0",
+                k.public_key().as_ref(),
+                true
+            )
+            .is_err()
+        );
+        // Nor is the project's key one a test key matches.
+        assert!(
+            trust(
+                SUMS,
+                Some(sig.as_ref()),
+                "v0.2.0",
+                &release_sums::RELEASE_KEY,
+                true
+            )
+            .is_err()
+        );
+    }
+
+    /// SHA256SUMS for a made-up v0.0.0, signed by `make sign`'s tool with
+    /// the release key itself.
+    const FIXTURE: &[u8] = b"# floe v0.0.0\n\
+        f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d  test-fixture\n";
+    const FIXTURE_SIG: &str = "a6e4722bb739c52761f85a2a92db87923d824b352c3f0ba6dae82507d650ba9b\
+                               6bf2125128f1064cb18a7f2a82bb65dc138113873d0d175da4c61d04e9019b0d";
+
+    #[test]
+    fn the_release_key_checks_a_real_signature() {
+        let sig: Vec<u8> = (0..FIXTURE_SIG.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&FIXTURE_SIG[i..i + 2], 16).unwrap())
+            .collect();
+        let key = &release_sums::RELEASE_KEY;
+        assert_eq!(trust(FIXTURE, Some(&sig), "v0.0.0", key, true), Ok(()));
+        assert!(trust(FIXTURE, Some(&sig), "v0.0.1", key, true).is_err());
+        let mut sums = FIXTURE.to_vec();
+        *sums.last_mut().unwrap() = b' ';
+        assert!(trust(&sums, Some(&sig), "v0.0.0", key, true).is_err());
+    }
+
+    #[test]
+    fn missing_signature_is_refused() {
+        let e = trust(SUMS, None, "v0.2.0", &release_sums::RELEASE_KEY, true).unwrap_err();
+        assert!(e.contains("no SHA256SUMS.sig") && e.contains(RELEASES_PAGE));
+        // A development build goes on the version line alone.
+        assert_eq!(
+            trust(SUMS, None, "v0.2.0", &release_sums::RELEASE_KEY, false),
+            Ok(())
+        );
     }
 }
