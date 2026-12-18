@@ -29,13 +29,16 @@ use windows_sys::Win32::UI::Input::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     EVENT_SYSTEM_FOREGROUND, GetCursorPos, GetMessageW, GetSystemMetrics, HC_ACTION, HHOOK,
-    HWND_MESSAGE, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, LLKHF_UP, MONITORINFOF_PRIMARY, MSG,
-    MSLLHOOKSTRUCT, PostThreadMessageW, RegisterClassExW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos, SetTimer, SetWindowsHookExW,
-    UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
-    WM_APP, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WM_XBUTTONDOWN,
-    WM_XBUTTONUP, WNDCLASSEXW,
+    HWND_MESSAGE, HWND_TOPMOST, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, LLKHF_UP, LWA_ALPHA,
+    MA_NOACTIVATE, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, RegisterClassExW,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE,
+    SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor, SetCursorPos, SetLayeredWindowAttributes, SetTimer,
+    SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, UnregisterClassW,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_INPUT, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WM_XBUTTONDOWN,
+    WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 use crate::edge::{self, Rect};
@@ -56,6 +59,8 @@ const RECENTER_AT: i32 = 200;
 /// its pointer speed, "Enhance pointer precision" and sub-pixel remainder,
 /// as the user feels them locally. Raw Input counts are only the fallback.
 const MOVES_FROM_HOOK: bool = true;
+/// Shows (wparam 1) or hides (0) the veil that hides the server's cursor.
+const WM_VEIL: u32 = WM_APP + 4;
 const STATS_TIMER: usize = 1;
 
 type HookProc = unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT;
@@ -106,6 +111,14 @@ thread_local! {
     /// low-level keyboard hook in front of it (see [`rehook_keyboard`]).
     static KBD_HOOK: std::cell::Cell<(HHOOK, *mut c_void)> =
         const { std::cell::Cell::new((null_mut(), null_mut())) };
+    /// The veil: an almost transparent window over the monitor the server's
+    /// cursor is held on while remote, with no cursor shape, so the cursor
+    /// does not show there (and the windows below see no hovering). It never
+    /// takes the focus. Where it is shown next.
+    static VEIL: std::cell::Cell<HWND> = const { std::cell::Cell::new(null_mut()) };
+    static VEIL_AT: std::cell::Cell<Rect> = const {
+        std::cell::Cell::new(Rect { left: 0, top: 0, right: 0, bottom: 0 })
+    };
 }
 
 /// Runs `f` on the capture state unless it is missing or already borrowed.
@@ -166,11 +179,14 @@ impl Ctx {
                     self.anchor.hold(at);
                     self.last_pt = Some(at);
                     warp = Some(at);
+                    VEIL_AT.with(|v| v.set(monitor_at(server).unwrap_or_else(virtual_screen)));
+                    unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_VEIL, 1, 0) };
                     // Not from inside a hook callback: the message loop does it.
                     unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_REHOOK, 0, 0) };
                 }
                 Out::Left { reason, warp: to } => {
                     self.last_pt = None;
+                    unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_VEIL, 0, 0) };
                     let _ = self.events.send(Event::Send(Msg::Leave));
                     log!("leave ({reason:?}): server cursor at ({}, {})", to.0, to.1);
                     self.anchor.release();
@@ -613,6 +629,85 @@ fn drain_raw_buffer() -> Vec<RawMove> {
     out
 }
 
+unsafe extern "system" fn veil_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_SETCURSOR => {
+            unsafe { SetCursor(null_mut()) };
+            1
+        }
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn create_veil(hinstance: *mut c_void) {
+    let class = wide("FloeVeil");
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(veil_proc),
+        hInstance: hinstance,
+        lpszClassName: class.as_ptr(),
+        ..unsafe { zeroed() }
+    };
+    unsafe { RegisterClassExW(&wc) };
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class.as_ptr(),
+            class.as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            null_mut(),
+            null_mut(),
+            hinstance,
+            null(),
+        )
+    };
+    if hwnd.is_null() {
+        log!(
+            "no veil for the cursor: {}",
+            std::io::Error::last_os_error()
+        );
+        return;
+    }
+    // Alpha 1, not 0: a fully transparent window lets the mouse through.
+    unsafe { SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA) };
+    VEIL.with(|v| v.set(hwnd));
+}
+
+fn show_veil(r: Rect) {
+    let hwnd = VEIL.with(|v| v.get());
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            r.left,
+            r.top,
+            r.width(),
+            r.height(),
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
+    };
+}
+
+fn hide_veil() {
+    let hwnd = VEIL.with(|v| v.get());
+    if !hwnd.is_null() {
+        unsafe { ShowWindow(hwnd, SW_HIDE) };
+    }
+}
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
@@ -656,6 +751,7 @@ impl Resources {
                 null(),
             )
         };
+        create_veil(hinstance);
         let res = Resources {
             class,
             hinstance,
@@ -733,6 +829,10 @@ impl Drop for Resources {
             if !self.foreground.is_null() {
                 UnhookWinEvent(self.foreground);
             }
+            let veil = VEIL.with(|v| v.replace(null_mut()));
+            if !veil.is_null() {
+                DestroyWindow(veil);
+            }
             if self.raw_registered {
                 let device = RAWINPUTDEVICE {
                     usUsagePage: 0x01,
@@ -790,6 +890,15 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
         }
         if msg.hwnd.is_null() && msg.message == WM_REHOOK {
             rehook_keyboard();
+            continue;
+        }
+        if msg.hwnd.is_null() && msg.message == WM_VEIL {
+            let remote = with_ctx(|c| c.engine.is_remote()) == Some(true);
+            if msg.wParam == 1 && remote {
+                show_veil(VEIL_AT.with(|v| v.get()));
+            } else {
+                hide_veil();
+            }
             continue;
         }
         if msg.hwnd.is_null() && msg.message == WM_RECENTER {
