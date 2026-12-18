@@ -325,18 +325,25 @@ fn dict_bool(d: &Dict, key: &str) -> Option<bool> {
 }
 
 fn dict_strs(d: &Dict, key: &str) -> Vec<String> {
-    let Some(v) = d.get(key) else {
-        return Vec::new();
-    };
-    let Value::Array(a) = &**v else {
-        return Vec::new();
-    };
-    a.iter()
-        .filter_map(|v| match v {
-            Value::Str(s) => Some(s.to_string()),
-            _ => None,
-        })
-        .collect()
+    d.get(key).map(|v| strs(v)).unwrap_or_default()
+}
+
+/// The strings of an array of strings. xdg-desktop-portal 1.18 (GNOME 45 and
+/// 46) sends `mime_types` wrapped in a structure, `(as)`; later ones send the
+/// array, `as`.
+fn strs(v: &Value) -> Vec<String> {
+    match v {
+        Value::Array(a) => a
+            .iter()
+            .filter_map(|v| match v {
+                Value::Str(s) => Some(s.to_string()),
+                _ => None,
+            })
+            .collect(),
+        Value::Structure(s) => s.fields().iter().flat_map(strs).collect(),
+        Value::Value(v) => strs(v),
+        _ => Vec::new(),
+    }
 }
 
 /// `SelectionOwnerChanged` options: offered types, and whether this session
@@ -623,6 +630,25 @@ fn read_all(fd: OwnedFd, limit: usize, wait: Duration) -> io::Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn offered_types_are_read_bare_or_wrapped_in_a_structure() {
+        use zbus::zvariant::{OwnedValue, StructureBuilder, Value};
+        let types = vec!["text/plain;charset=utf-8", "text/uri-list"];
+        let bare: OwnedValue = Value::from(types.clone()).try_into().unwrap();
+        let wrapped: OwnedValue = Value::Structure(
+            StructureBuilder::new()
+                .add_field(types.clone())
+                .build()
+                .unwrap(),
+        )
+        .try_into()
+        .unwrap();
+        for v in [bare, wrapped] {
+            let d: super::Dict = std::collections::HashMap::from([("mime_types".to_string(), v)]);
+            assert_eq!(super::parse_owner(&d).0, types);
+        }
+    }
     use super::*;
     use std::os::unix::net::UnixStream;
 
