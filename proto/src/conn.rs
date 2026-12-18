@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use ring::aead::LessSafeKey;
 
 use crate::crypto::{
-    self, CONFIRM_LEN, LABEL_CLIENT, LABEL_SERVER, RANDOM_LEN, SessionKeys, TAG_LEN,
+    self, CONFIRM_LEN, LABEL_CLIENT, LABEL_SERVER, PAKE1_LEN, PAKE2_LEN, PakeClient, PakeContext,
+    RANDOM_LEN, SessionKeys, TAG_LEN,
 };
 use crate::error::ProtoError;
 use crate::motion::{MotionKey, MotionReceiver, MotionSender};
@@ -22,8 +23,8 @@ const PEEK_PAUSE: Duration = Duration::from_millis(10);
 
 /// What a TCP connection to the server port carries. The first four bytes of
 /// the handshake tell it: `FLOE` for the control channel, `FLOF` for a file
-/// channel. They are part of the transcript the confirm values cover, so a
-/// connection cannot be passed off as the other kind.
+/// channel. They name both sides in the PAKE and are part of its transcript,
+/// so a connection cannot be passed off as the other kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Channel {
     Control,
@@ -37,6 +38,14 @@ impl Channel {
         match self {
             Channel::Control => MAGIC,
             Channel::Files => FILES_MAGIC,
+        }
+    }
+
+    /// The names the client and the server go by in the PAKE.
+    fn pake_ids(self) -> (&'static str, &'static str) {
+        match self {
+            Channel::Control => ("FLOE client", "FLOE server"),
+            Channel::Files => ("FLOF client", "FLOF server"),
         }
     }
 
@@ -175,10 +184,23 @@ fn parse_hello(magic: [u8; 4], buf: &[u8; HELLO_LEN]) -> Result<[u8; RANDOM_LEN]
     Ok(random)
 }
 
-fn transcript(client_hello: &[u8; HELLO_LEN], server_hello: &[u8; HELLO_LEN]) -> Vec<u8> {
-    let mut t = Vec::with_capacity(HELLO_LEN * 2);
-    t.extend_from_slice(client_hello);
-    t.extend_from_slice(server_hello);
+fn hellos(client_hello: &[u8; HELLO_LEN], server_hello: &[u8; HELLO_LEN]) -> [u8; HELLO_LEN * 2] {
+    let mut t = [0u8; HELLO_LEN * 2];
+    t[..HELLO_LEN].copy_from_slice(client_hello);
+    t[HELLO_LEN..].copy_from_slice(server_hello);
+    t
+}
+
+/// Everything sent before the confirm values, in the order it was sent.
+fn transcript(
+    hellos: &[u8; HELLO_LEN * 2],
+    pake1: &[u8; PAKE1_LEN],
+    pake2: &[u8; PAKE2_LEN],
+) -> Vec<u8> {
+    let mut t = Vec::with_capacity(hellos.len() + PAKE1_LEN + PAKE2_LEN);
+    t.extend_from_slice(hellos);
+    t.extend_from_slice(pake1);
+    t.extend_from_slice(pake2);
     t
 }
 
@@ -246,20 +268,38 @@ impl Conn {
         }
         let mut stream = stream;
         stream.set_nodelay(true)?;
-        let client_hello = hello_bytes(magic, &crypto::random()?);
+        let client_random = crypto::random()?;
+        let client_hello = hello_bytes(magic, &client_random);
         stream.write_all(&client_hello)?;
 
         let mut server_hello = [0u8; HELLO_LEN];
         stream.read_exact(&mut server_hello)?;
         let server_random = parse_hello(magic, &server_hello)?;
-        let mut server_confirm = [0u8; CONFIRM_LEN];
-        stream.read_exact(&mut server_confirm)?;
 
-        let client_random = parse_hello(magic, &client_hello)?;
-        let keys = SessionKeys::derive(secret.as_bytes(), &client_random, &server_random);
-        let t = transcript(&client_hello, &server_hello);
+        let hellos = hellos(&client_hello, &server_hello);
+        let (client_id, server_id) = channel.pake_ids();
+        let ctx = PakeContext {
+            client_id,
+            server_id,
+            transcript: &hellos,
+        };
+        let (pake, pake1) = PakeClient::start(secret, &ctx)?;
+        stream.write_all(&pake1)?;
+
+        let mut reply = [0u8; PAKE2_LEN + CONFIRM_LEN];
+        stream.read_exact(&mut reply)?;
+        let mut pake2 = [0u8; PAKE2_LEN];
+        pake2.copy_from_slice(&reply[..PAKE2_LEN]);
+        let server_confirm = &reply[PAKE2_LEN..];
+
+        let shared = pake.finish(&pake2)?;
+        let keys = SessionKeys::derive(&shared, &client_random, &server_random);
+        let t = transcript(&hellos, &pake1, &pake2);
+        // Sent before the server's value is checked so that a server with
+        // another secret reports the mismatch too. It gives nothing to check a
+        // guessed secret against offline: its key comes out of the PAKE.
         stream.write_all(&keys.confirm(LABEL_CLIENT, &t))?;
-        if !keys.verify_confirm(LABEL_SERVER, &t, &server_confirm) {
+        if !keys.verify_confirm(LABEL_SERVER, &t, server_confirm) {
             return Err(ProtoError::SecretMismatch);
         }
         Conn::new(
@@ -289,20 +329,28 @@ impl Conn {
         if client_hello[..4] != magic {
             return Err(ProtoError::BadMagic);
         }
-        let server_hello = hello_bytes(magic, &crypto::random()?);
-        let client_random = match parse_hello(magic, &client_hello) {
-            Ok(r) => r,
-            Err(e) => {
-                stream.write_all(&server_hello)?;
-                return Err(e);
-            }
+        let server_random = crypto::random()?;
+        let server_hello = hello_bytes(magic, &server_random);
+        // Sent before the version is checked so that a client of another
+        // version can tell the user which one this server speaks.
+        stream.write_all(&server_hello)?;
+        let client_random = parse_hello(magic, &client_hello)?;
+
+        let hellos = hellos(&client_hello, &server_hello);
+        let (client_id, server_id) = channel.pake_ids();
+        let ctx = PakeContext {
+            client_id,
+            server_id,
+            transcript: &hellos,
         };
-        let server_random = parse_hello(magic, &server_hello)?;
-        let keys = SessionKeys::derive(secret.as_bytes(), &client_random, &server_random);
-        let t = transcript(&client_hello, &server_hello);
-        let mut out = Vec::with_capacity(HELLO_LEN + CONFIRM_LEN);
-        out.extend_from_slice(&server_hello);
-        out.extend_from_slice(&keys.confirm(LABEL_SERVER, &t));
+        let mut pake1 = [0u8; PAKE1_LEN];
+        stream.read_exact(&mut pake1)?;
+        let (shared, pake2) = crypto::pake_answer(secret, &ctx, &pake1)?;
+        let keys = SessionKeys::derive(&shared, &client_random, &server_random);
+        let t = transcript(&hellos, &pake1, &pake2);
+        let mut out = [0u8; PAKE2_LEN + CONFIRM_LEN];
+        out[..PAKE2_LEN].copy_from_slice(&pake2);
+        out[PAKE2_LEN..].copy_from_slice(&keys.confirm(LABEL_SERVER, &t));
         stream.write_all(&out)?;
 
         let mut client_confirm = [0u8; CONFIRM_LEN];
@@ -442,7 +490,10 @@ impl ConnWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::motion::{MotionDrop, MotionFilter};
+    use ring::{hkdf, hmac};
     use std::io::Cursor;
+    use std::net::TcpListener;
 
     fn key() -> LessSafeKey {
         crypto::aead_key(&[7; 32])
@@ -526,6 +577,315 @@ mod tests {
             read_frame(&mut Cursor::new(wire), &key(), &mut 0),
             Err(ProtoError::Io(_))
         ));
+    }
+
+    const SECS5: Option<Duration> = Some(Duration::from_secs(5));
+
+    /// The handshake flights in order: whether the client sends it, and its length.
+    const FLIGHTS: [(bool, usize); 5] = [
+        (true, HELLO_LEN),
+        (false, HELLO_LEN),
+        (true, PAKE1_LEN),
+        (false, PAKE2_LEN + CONFIRM_LEN),
+        (true, CONFIRM_LEN),
+    ];
+
+    type Ends = (Result<Conn, ProtoError>, Result<Conn, ProtoError>);
+
+    fn pair(client_secret: &'static str, server_secret: &'static str, channel: Channel) -> Ends {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            s.set_read_timeout(SECS5).unwrap();
+            Conn::server_for(s, server_secret, channel)
+        });
+        let s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(SECS5).unwrap();
+        let client = Conn::client_for(s, client_secret, channel);
+        (client, server.join().unwrap())
+    }
+
+    /// Runs a handshake through a relay that records each flight and lets
+    /// `tamper` change it (given the flights already passed) before passing it on.
+    fn relay(
+        client_secret: &'static str,
+        server_secret: &'static str,
+        channels: (Channel, Channel),
+        tamper: impl Fn(&[Vec<u8>], &mut Vec<u8>),
+    ) -> (Ends, Vec<Vec<u8>>) {
+        let to_server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let to_relay = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (server_addr, relay_addr) = (
+            to_server.local_addr().unwrap(),
+            to_relay.local_addr().unwrap(),
+        );
+        let server = thread::spawn(move || {
+            let (s, _) = to_server.accept().unwrap();
+            s.set_read_timeout(SECS5).unwrap();
+            Conn::server_for(s, server_secret, channels.1)
+        });
+        let client = thread::spawn(move || {
+            let s = TcpStream::connect(relay_addr).unwrap();
+            s.set_read_timeout(SECS5).unwrap();
+            Conn::client_for(s, client_secret, channels.0)
+        });
+        let (mut cs, _) = to_relay.accept().unwrap();
+        let mut ss = TcpStream::connect(server_addr).unwrap();
+        cs.set_read_timeout(SECS5).unwrap();
+        ss.set_read_timeout(SECS5).unwrap();
+        let mut flights = Vec::new();
+        for (from_client, len) in FLIGHTS {
+            let (src, dst) = if from_client {
+                (&mut cs, &mut ss)
+            } else {
+                (&mut ss, &mut cs)
+            };
+            let mut buf = vec![0u8; len];
+            if src.read_exact(&mut buf).is_err() {
+                break;
+            }
+            tamper(&flights, &mut buf);
+            let _ = dst.write_all(&buf);
+            flights.push(buf);
+        }
+        drop((cs, ss));
+        ((client.join().unwrap(), server.join().unwrap()), flights)
+    }
+
+    fn untouched(_: &[Vec<u8>], _: &mut Vec<u8>) {}
+
+    fn both_mismatch((client, server): &Ends) -> bool {
+        matches!(client, Err(ProtoError::SecretMismatch))
+            && matches!(server, Err(ProtoError::SecretMismatch))
+    }
+
+    fn arr<const N: usize>(b: &[u8]) -> [u8; N] {
+        b.try_into().unwrap()
+    }
+
+    #[test]
+    fn handshake_round_trip_on_both_channels() {
+        for channel in [Channel::Control, Channel::Files] {
+            let (client, server) = pair("pw", "pw", channel);
+            let (mut client, mut server) = (client.unwrap(), server.unwrap());
+            client.send(&Msg::Ping { t_us: 1 }).unwrap();
+            assert_eq!(server.recv().unwrap(), Msg::Ping { t_us: 1 });
+            server.send(&Msg::Leave).unwrap();
+            assert_eq!(client.recv().unwrap(), Msg::Leave);
+        }
+    }
+
+    #[test]
+    fn udp_motion_keys_match_by_direction() {
+        let (client, server) = pair("pw", "pw", Channel::Control);
+        let (client, server) = (client.unwrap(), server.unwrap());
+        let packet = server.udp_tx_key().seal(0, 1, 2, 3);
+        let m = MotionFilter::new(client.udp_rx_key())
+            .open(&packet)
+            .unwrap();
+        assert_eq!((m.x, m.y), (2, 3));
+        let packet = client.udp_tx_key().seal(0, 1, 4, 5);
+        let m = MotionFilter::new(server.udp_rx_key())
+            .open(&packet)
+            .unwrap();
+        assert_eq!((m.x, m.y), (4, 5));
+        // A side cannot open what it sent itself.
+        assert_eq!(
+            MotionFilter::new(client.udp_rx_key()).open(&packet),
+            Err(MotionDrop::BadTag)
+        );
+    }
+
+    #[test]
+    fn wrong_secret_fails_on_both_sides_alike() {
+        for (c, s) in [("secret-a", "secret-b"), ("secret-b", "secret-a")] {
+            let (ends, flights) = relay(c, s, (Channel::Control, Channel::Control), untouched);
+            assert!(both_mismatch(&ends));
+            // Every flight went, at its usual length: neither side stops early
+            // or tells whose secret is the odd one out.
+            let lens: Vec<usize> = flights.iter().map(Vec::len).collect();
+            assert_eq!(lens, FLIGHTS.map(|f| f.1));
+        }
+    }
+
+    /// Records a good handshake's flights.
+    fn recorded() -> Vec<Vec<u8>> {
+        let ((client, server), flights) =
+            relay("pw", "pw", (Channel::Control, Channel::Control), untouched);
+        assert!(client.is_ok() && server.is_ok());
+        assert_eq!(flights.len(), FLIGHTS.len());
+        flights
+    }
+
+    #[test]
+    fn replayed_flights_fail() {
+        let old = recorded();
+
+        // The client's flights sent again to a server that knows the secret.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            s.set_read_timeout(SECS5).unwrap();
+            Conn::server(s, "pw")
+        });
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(SECS5).unwrap();
+        let mut reply = [0u8; HELLO_LEN + PAKE2_LEN + CONFIRM_LEN];
+        s.write_all(&old[0]).unwrap();
+        s.read_exact(&mut reply[..HELLO_LEN]).unwrap();
+        s.write_all(&old[2]).unwrap();
+        s.read_exact(&mut reply[HELLO_LEN..]).unwrap();
+        s.write_all(&old[4]).unwrap();
+        assert!(matches!(
+            server.join().unwrap(),
+            Err(ProtoError::SecretMismatch)
+        ));
+
+        // The server's flights sent again to a client that knows the secret.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let fake = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_read_timeout(SECS5).unwrap();
+            let mut buf = [0u8; HELLO_LEN + PAKE1_LEN];
+            s.read_exact(&mut buf[..HELLO_LEN]).unwrap();
+            s.write_all(&old[1]).unwrap();
+            s.read_exact(&mut buf[HELLO_LEN..]).unwrap();
+            s.write_all(&old[3]).unwrap();
+            let mut confirm = [0u8; CONFIRM_LEN];
+            let _ = s.read_exact(&mut confirm);
+        });
+        let s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(SECS5).unwrap();
+        assert!(matches!(
+            Conn::client(s, "pw"),
+            Err(ProtoError::SecretMismatch)
+        ));
+        fake.join().unwrap();
+    }
+
+    #[test]
+    fn reflected_messages_fail() {
+        // The server's own confirm handed back to it as the client's.
+        let (ends, _) = relay(
+            "pw",
+            "pw",
+            (Channel::Control, Channel::Control),
+            |prev, buf| {
+                if prev.len() == 4 {
+                    buf.copy_from_slice(&prev[3][PAKE2_LEN..]);
+                }
+            },
+        );
+        assert!(ends.0.is_ok());
+        assert!(matches!(ends.1, Err(ProtoError::SecretMismatch)));
+
+        // The client's own PAKE point handed back to it as the server's.
+        let (ends, _) = relay(
+            "pw",
+            "pw",
+            (Channel::Control, Channel::Control),
+            |prev, buf| {
+                if prev.len() == 3 {
+                    buf[..PAKE2_LEN].copy_from_slice(&prev[2][PAKE1_LEN - PAKE2_LEN..]);
+                }
+            },
+        );
+        assert!(both_mismatch(&ends));
+
+        // The client's hello handed back to it as the server's.
+        let (ends, _) = relay(
+            "pw",
+            "pw",
+            (Channel::Control, Channel::Control),
+            |prev, buf| {
+                if prev.len() == 1 {
+                    buf.copy_from_slice(&prev[0]);
+                }
+            },
+        );
+        assert!(both_mismatch(&ends));
+    }
+
+    #[test]
+    fn a_file_channel_relabelled_as_control_fails() {
+        // Each side sees the magic it expects, but they ran on different channels.
+        let (ends, _) = relay(
+            "pw",
+            "pw",
+            (Channel::Files, Channel::Control),
+            |prev, buf| match prev.len() {
+                0 => buf[..4].copy_from_slice(&MAGIC),
+                1 => buf[..4].copy_from_slice(&FILES_MAGIC),
+                _ => {}
+            },
+        );
+        assert!(both_mismatch(&ends));
+    }
+
+    /// What protocol version 4 did: keys straight from the secret, so a
+    /// recorded server confirm could be checked against each guess offline.
+    fn v4_offline_check(guess: &str, hellos: &[u8], server_confirm: &[u8]) -> bool {
+        let mut salt = [0u8; RANDOM_LEN * 2];
+        salt[..RANDOM_LEN].copy_from_slice(&hellos[6..HELLO_LEN]);
+        salt[RANDOM_LEN..].copy_from_slice(&hellos[HELLO_LEN + 6..]);
+        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &salt).extract(guess.as_bytes());
+        let key: hmac::Key = prk
+            .expand(&[b"floe v1 confirm"], hmac::HMAC_SHA256)
+            .unwrap()
+            .into();
+        let mut data = LABEL_SERVER.to_vec();
+        data.extend_from_slice(hellos);
+        hmac::verify(&key, &data, server_confirm).is_ok()
+    }
+
+    #[test]
+    fn a_recorded_handshake_gives_no_offline_check() {
+        let flights = recorded();
+        let (client_hello, server_hello) = (&flights[0], &flights[1]);
+        let pake1: [u8; PAKE1_LEN] = arr(&flights[2]);
+        let pake2: [u8; PAKE2_LEN] = arr(&flights[3][..PAKE2_LEN]);
+        let (server_confirm, client_confirm) = (&flights[3][PAKE2_LEN..], &flights[4]);
+
+        // The hellos carry no secret: magic, version and a random.
+        let mut version = b"FLOE".to_vec();
+        version.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+        assert_eq!(client_hello[..6], version[..]);
+        assert_eq!(server_hello[..6], version[..]);
+
+        // An attacker who recorded this and holds the right secret as a guess
+        // still cannot recreate a value to compare: everything below uses
+        // only the recording and the guess, and none of it matches.
+        let guess = "pw";
+        let hellos = hellos(&arr(client_hello), &arr(server_hello));
+        let t = transcript(&hellos, &pake1, &pake2);
+        let randoms = (arr(&hellos[6..HELLO_LEN]), arr(&hellos[HELLO_LEN + 6..]));
+        assert!(!v4_offline_check(guess, &hellos, server_confirm));
+
+        let ctx = PakeContext {
+            client_id: "FLOE client",
+            server_id: "FLOE server",
+            transcript: &hellos,
+        };
+        // Answering the recorded pake1 as the server would.
+        let (shared, _) = crypto::pake_answer(guess, &ctx, &pake1).unwrap();
+        let keys = SessionKeys::derive(&shared, &randoms.0, &randoms.1);
+        assert!(!keys.verify_confirm(LABEL_SERVER, &t, server_confirm));
+        assert!(!keys.verify_confirm(LABEL_CLIENT, &t, client_confirm));
+        // Finishing the recorded pake2 as the client would.
+        let (pake, _) = PakeClient::start(guess, &ctx).unwrap();
+        let keys = SessionKeys::derive(&pake.finish(&pake2).unwrap(), &randoms.0, &randoms.1);
+        assert!(!keys.verify_confirm(LABEL_SERVER, &t, server_confirm));
+        assert!(!keys.verify_confirm(LABEL_CLIENT, &t, client_confirm));
+        // The points are valid group elements under any guess, so their
+        // encoding rules no secret out either.
+        for wrong in ["pw2", "x"] {
+            assert!(crypto::pake_answer(wrong, &ctx, &pake1).is_ok());
+            let (pake, _) = PakeClient::start(wrong, &ctx).unwrap();
+            assert!(pake.finish(&pake2).is_ok());
+        }
     }
 
     #[test]

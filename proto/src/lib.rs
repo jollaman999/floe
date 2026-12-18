@@ -1,6 +1,6 @@
 //! Wire protocol shared by the Floe server and client.
 //!
-//! - Control channel (TCP): [`Conn`] runs a pairing-secret handshake, then carries
+//! - Control channel (TCP): [`Conn`] runs a PAKE handshake on the pairing secret, then carries
 //!   [`Msg`] values as `u32 len | ChaCha20-Poly1305 ciphertext` frames. A
 //!   large clipboard goes in parts ([`ClipSender`], [`ClipJoiner`]) so keys
 //!   and pings are not held up behind it.
@@ -11,15 +11,27 @@
 //! Handshake (before any `Msg`), all integers big-endian:
 //!
 //! ```text
-//! C -> S  "FLOE" | version:u16 | client_random:[u8;32]
-//! S -> C  "FLOE" | version:u16 | server_random:[u8;32] | server_confirm:[u8;32]
+//! C -> S  magic | version:u16 | client_random:[u8;32]
+//! S -> C  magic | version:u16 | server_random:[u8;32]
+//! C -> S  pake1:[u8;48]                       session id and CPace point
+//! S -> C  pake2:[u8;32] | server_confirm:[u8;32]
 //! C -> S  client_confirm:[u8;32]
 //! ```
 //!
+//! `magic` is `FLOE` for the control channel and `FLOF` for a file channel. The
+//! pairing secret goes only into CPace (a balanced PAKE over ristretto255), with
+//! `"<magic> client"` and `"<magic> server"` as the two identities and both
+//! hellos as associated data. The secret reaches the wire only through the
+//! PAKE: the two points, which look random to anyone without it, and the
+//! confirm values, keyed by the PAKE's output. Testing a guess against them
+//! needs one side's private scalar, so a recorded connection gives nothing to
+//! guess against offline, and an active attacker gets one guess per connection.
+//!
 //! Keys come from HKDF-SHA256 with salt = client_random | server_random and the
-//! pairing secret as input key material. The confirm values are HMAC-SHA256 over the
-//! transcript, so a wrong secret is reported as [`ProtoError::SecretMismatch`] on both
-//! sides before any message is exchanged.
+//! PAKE's shared secret as input key material. The confirm values are
+//! HMAC-SHA256 over the transcript (hellos, pake1, pake2) with a role label, so
+//! a wrong secret is reported as [`ProtoError::SecretMismatch`] on both sides
+//! before any message is exchanged.
 
 mod clipparts;
 mod conn;
@@ -42,7 +54,7 @@ pub use msg::{
 };
 
 /// Protocol version sent in the handshake and in `Hello` / `Welcome`.
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 5;
 
 /// Default port for both the TCP control channel and the UDP motion channel.
 pub const DEFAULT_PORT: u16 = 24900;

@@ -121,6 +121,32 @@ fn version_mismatch_is_reported_to_both_sides() {
     ));
 }
 
+#[test]
+fn an_older_server_is_reported_as_a_version_mismatch() {
+    // What a version 4 server does: read the 38-byte hello, answer with its
+    // own and close.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let old = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut hello = [0u8; 38];
+        s.read_exact(&mut hello).unwrap();
+        let mut reply = b"FLOE".to_vec();
+        reply.extend_from_slice(&(PROTOCOL_VERSION - 1).to_be_bytes());
+        reply.extend_from_slice(&[0; 32]);
+        s.write_all(&reply).unwrap();
+    });
+    let stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    assert!(matches!(
+        Conn::client(stream, "x"),
+        Err(ProtoError::VersionMismatch { theirs, .. }) if theirs == PROTOCOL_VERSION - 1
+    ));
+    old.join().unwrap();
+}
+
 struct XorShift(u64);
 
 impl XorShift {

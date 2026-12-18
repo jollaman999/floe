@@ -6,3 +6,4 @@ license.workspace = true
 
 [dependencies]
 ring.workspace = true
+pake-cpace = "0.1.8"

@@ -113,8 +113,9 @@ fn path_from(windows: bool, var: impl Fn(&str) -> Option<OsString>) -> Option<Pa
 
 /// Checks that `s` is written as `floe pair` writes a secret: six groups of
 /// five letters from [`crate::ALPHABET`] joined by `-`, about 148 random bits.
-/// Nothing else is taken: one who recorded a connection can try secrets
-/// against it offline, so a secret a person made up could be guessed.
+/// Nothing else is taken: the handshake (a PAKE) gives no offline guess, but
+/// a secret a person made up could still be tried online, one connection per
+/// guess.
 pub fn check_secret(s: &str) -> Result<(), String> {
     let letters = &crate::ALPHABET[..crate::ALPHABET.len() - 1];
     let groups: Vec<&str> = s.split('-').collect();
