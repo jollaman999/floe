@@ -661,6 +661,8 @@ impl MotionOut {
     /// that reads its input in a loop of its own and calls `flush` each time
     /// it has handled what it read; not for a hook that must not wait on the
     /// socket.
+    // Unused where only hooks capture (Windows, macOS).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn set_direct(&mut self) {
         self.direct = true;
         lock(&self.shared.pending).direct = true;
