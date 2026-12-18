@@ -766,6 +766,13 @@ pub enum Role {
 /// The role shown first: what the file is set up for, else the usual one for
 /// this system (the server on Windows, the client elsewhere).
 pub fn role_of(cfg: &Config, windows: bool) -> Role {
+    if let Some(r) = cfg.role.as_deref() {
+        return if r == "server" {
+            Role::Server
+        } else {
+            Role::Client
+        };
+    }
     if cfg.side.is_some() {
         Role::Server
     } else if cfg.server.is_some() {
@@ -826,10 +833,22 @@ impl Form {
     /// role, or why the form cannot be saved.
     pub fn changes(&self) -> Result<Vec<(String, Option<String>)>, String> {
         let secret = self.secret.trim();
-        let mut out = vec![(
-            "language".to_string(),
-            self.language.map(|l| l.code().to_string()),
-        )];
+        let mut out = vec![
+            (
+                "language".to_string(),
+                self.language.map(|l| l.code().to_string()),
+            ),
+            (
+                "role".to_string(),
+                Some(
+                    match self.role {
+                        Role::Server => "server",
+                        Role::Client => "client",
+                    }
+                    .to_string(),
+                ),
+            ),
+        ];
         // Left empty, the secret in the file stays as it is.
         if !secret.is_empty() {
             config::check_secret(secret).map_err(|e| format!("secret: {e}"))?;
@@ -1544,11 +1563,7 @@ impl SettingsApp {
             self.live = Some((
                 Instant::now(),
                 crate::live::read_parts().map(|(_, status, peer)| {
-                    let state = status
-                        .split(" \u{b7} ")
-                        .next()
-                        .unwrap_or(&status)
-                        .to_string();
+                    let state = status;
                     match peer {
                         Some(p) => format!("{state} \u{b7} {p}"),
                         None => state,
@@ -3042,7 +3057,7 @@ mod tests {
     fn owned(c: &[(String, Option<String>)]) -> Vec<(&str, Option<String>)> {
         // The language line is the same in every form here.
         c.iter()
-            .filter(|(k, _)| k != "language")
+            .filter(|(k, _)| k != "language" && k != "role")
             .map(|(k, v)| (k.as_str(), v.clone()))
             .collect()
     }
@@ -3156,7 +3171,7 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                "# my floe\nname = desk # keep\nserver = example.invalid\nsecret = {SECRET}\n\
+                "# my floe\nname = desk # keep\nserver = example.invalid\nrole = server\nsecret = {SECRET}\n\
                  listen = 0.0.0.0:24900\nside = left\nalign = center\noffset = -40\n"
             )
         );

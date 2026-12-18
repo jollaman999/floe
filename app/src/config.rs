@@ -46,6 +46,8 @@ pub struct Config {
     pub name: Option<String>,
     /// Language of the settings window: a `Lang` code; none for the system's.
     pub language: Option<String>,
+    /// `server` or `client`, as the settings window last saved it.
+    pub role: Option<String>,
     /// `client.NAME.*` keys, in the order each name first appears.
     pub clients: Vec<ClientKeys>,
 }
@@ -142,6 +144,12 @@ impl Config {
                 self.server = Some(value.to_string());
             }
             "name" => self.name = Some(value.to_string()),
+            "role" => {
+                if value != "server" && value != "client" {
+                    return Err(format!("role: {value:?} is not server or client"));
+                }
+                self.role = Some(value.to_string());
+            }
             "language" => {
                 if crate::i18n::Lang::from_code(value).is_none() && value != "system" {
                     return Err(format!(
@@ -216,6 +224,7 @@ impl Config {
             server: self.server.or(under.server),
             name: self.name.or(under.name),
             language: self.language.or(under.language),
+            role: self.role.or(under.role),
             clients: if self.clients.is_empty() {
                 under.clients
             } else {
@@ -491,6 +500,7 @@ mod tests {
             Config {
                 secret: Some(SECRET.into()),
                 language: None,
+                role: None,
                 listen: Some("192.0.2.1:25000".parse().unwrap()),
                 side: Some(Side::Right),
                 align: Some(Align::Center),

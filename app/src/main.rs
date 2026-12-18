@@ -205,7 +205,13 @@ fn with_tray(
     live::publish(role, status.clone());
     let restart = Arc::new(AtomicBool::new(false));
     let reload = Arc::new(AtomicBool::new(false));
-    watch_settings(status.clone(), restart.clone(), reload.clone());
+    let next = Arc::new(std::sync::Mutex::new(command.to_string()));
+    watch_settings(
+        status.clone(),
+        restart.clone(),
+        reload.clone(),
+        next.clone(),
+    );
     let (done_tx, done) = mpsc::channel();
     let worker = {
         let (status, reload) = (status.clone(), reload.clone());
@@ -259,7 +265,8 @@ fn with_tray(
         });
     let _ = gone.recv_timeout(Duration::from_secs(1));
     let code = if restart.load(Ordering::Acquire) {
-        start_again(command)
+        let cmd = next.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        start_again(&cmd)
     } else {
         settings_ui::close_windows();
         match result {
@@ -330,7 +337,12 @@ const SETTINGS_CHECK_EVERY: Duration = Duration::from_secs(1);
 /// with `reload` set, so it runs again with them in this process; with
 /// `restart` instead when an update put a new program in place
 /// ([`update::RESTART_MARK`] beside the settings file).
-fn watch_settings(status: Arc<Status>, restart: Arc<AtomicBool>, reload: Arc<AtomicBool>) {
+fn watch_settings(
+    status: Arc<Status>,
+    restart: Arc<AtomicBool>,
+    reload: Arc<AtomicBool>,
+    command: Arc<std::sync::Mutex<String>>,
+) {
     let Some(path) = config::path() else {
         return;
     };
@@ -353,6 +365,21 @@ fn watch_settings(status: Arc<Status>, restart: Arc<AtomicBool>, reload: Arc<Ato
                     status.request_quit();
                     return;
                 }
+                // The other role chosen in the settings: start again as that.
+                let role = config::path()
+                    .and_then(|p| config::load(&p).ok())
+                    .and_then(|c| c.role);
+                let mut cmd = command.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(r) = role
+                    && r != *cmd
+                {
+                    eprintln!("floe: the role changed to {r}, starting again");
+                    *cmd = r;
+                    restart.store(true, Ordering::Release);
+                    status.request_quit();
+                    return;
+                }
+                drop(cmd);
                 reload.store(true, Ordering::Release);
                 status.request_quit();
             }
