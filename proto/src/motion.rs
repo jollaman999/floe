@@ -195,10 +195,26 @@ impl MotionReceiver {
         let mut buf = [0u8; MOTION_PACKET_LEN + 1];
         loop {
             let (n, from) = self.socket.recv_from(&mut buf)?;
-            match self.filter.open(&buf[..n]) {
-                Ok(m) => return Ok((m, from)),
-                Err(MotionDrop::Stale) => self.dropped_stale += 1,
-                Err(MotionDrop::Malformed | MotionDrop::BadTag) => self.dropped_bad += 1,
+            if let Some(m) = self.accept(&buf[..n]) {
+                return Ok((m, from));
+            }
+        }
+    }
+
+    /// Filters a datagram read from [`Self::socket`] some other way (for
+    /// example without waiting): the motion if it is accepted, `None` if it
+    /// was dropped and counted. A buffer of `MOTION_PACKET_LEN + 1` bytes
+    /// lets a longer datagram show up as malformed.
+    pub fn accept(&mut self, packet: &[u8]) -> Option<Motion> {
+        match self.filter.open(packet) {
+            Ok(m) => Some(m),
+            Err(MotionDrop::Stale) => {
+                self.dropped_stale += 1;
+                None
+            }
+            Err(MotionDrop::Malformed | MotionDrop::BadTag) => {
+                self.dropped_bad += 1;
+                None
             }
         }
     }

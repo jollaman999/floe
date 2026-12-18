@@ -655,6 +655,29 @@ fn motion_loop(
 
 /// Reads whatever accepted datagrams are already waiting and returns the newest
 /// position with how many were passed over.
+///
+/// `MSG_DONTWAIT` reads without waiting while the socket stays blocking for
+/// the next wait in [`motion_loop`]: one `recvfrom` per waiting datagram and
+/// one that finds none, where switching the socket to non-blocking and back
+/// cost two more system calls per motion.
+#[cfg(target_os = "linux")]
+fn drain_newest(rx: &mut MotionReceiver, first: (i32, i32)) -> ((i32, i32), u64) {
+    use rustix::net::{RecvFlags, recv};
+    let mut latest = first;
+    let mut superseded = 0;
+    let mut buf = [0u8; proto::MOTION_PACKET_LEN + 1];
+    while let Ok((n, _)) = recv(rx.socket(), &mut buf[..], RecvFlags::DONTWAIT) {
+        if let Some(m) = rx.accept(&buf[..n]) {
+            latest = (m.x, m.y);
+            superseded += 1;
+        }
+    }
+    (latest, superseded)
+}
+
+/// Reads whatever accepted datagrams are already waiting and returns the newest
+/// position with how many were passed over.
+#[cfg(not(target_os = "linux"))]
 fn drain_newest(rx: &mut MotionReceiver, first: (i32, i32)) -> ((i32, i32), u64) {
     let mut latest = first;
     let mut superseded = 0;
@@ -676,6 +699,81 @@ mod tests {
     use proto::{BUTTON_LEFT, MotionDrop, MotionFilter};
     use std::net::TcpListener;
     use std::sync::mpsc;
+
+    /// A motion receiver on loopback, the key its server side seals with, and
+    /// a socket to send from.
+    fn motion_pair() -> (MotionReceiver, proto::MotionKey, UdpSocket, SocketAddr) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            Conn::server(s, "pw").unwrap()
+        });
+        let client = Conn::client(std::net::TcpStream::connect(addr).unwrap(), "pw").unwrap();
+        let server = server.join().unwrap();
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = udp.local_addr().unwrap();
+        udp.set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let rx = client.motion_receiver(udp);
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        (rx, server.udp_tx_key(), tx, to)
+    }
+
+    #[test]
+    fn drain_keeps_the_newest_accepted_and_leaves_the_socket_blocking() {
+        let (mut rx, key, tx, to) = motion_pair();
+        // Waiting in the socket: 0, 2, a late 1, garbage, 3, 3 again, 4.
+        for p in [
+            &key.seal(0, 0, 10, 1)[..],
+            &key.seal(2, 0, 12, 1),
+            &key.seal(1, 0, 11, 1),
+            &[7u8; 5],
+            &key.seal(3, 0, 13, 1),
+            &key.seal(3, 0, 13, 1),
+            &key.seal(4, 0, 14, 1),
+        ] {
+            tx.send_to(p, to).unwrap();
+        }
+        let (first, _) = rx.recv().unwrap();
+        assert_eq!((first.seq, first.x), (0, 10));
+        assert_eq!(drain_newest(&mut rx, (first.x, first.y)), ((14, 1), 3));
+        assert_eq!((rx.dropped_stale(), rx.dropped_bad()), (2, 1));
+
+        // Nothing waiting: the drain returns at once with the position given.
+        let t = Instant::now();
+        assert_eq!(drain_newest(&mut rx, (14, 1)), ((14, 1), 0));
+        assert!(
+            t.elapsed() < Duration::from_millis(100),
+            "{:?}",
+            t.elapsed()
+        );
+
+        // The socket still waits (up to its read timeout) for the next one.
+        let t = Instant::now();
+        let e = rx.recv().unwrap_err();
+        assert!(
+            matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
+            "{e}"
+        );
+        assert!(
+            t.elapsed() >= Duration::from_millis(200),
+            "{:?}",
+            t.elapsed()
+        );
+
+        // Newer ones after a drain are taken, older ones still dropped.
+        tx.send_to(&key.seal(4, 0, 0, 0), to).unwrap();
+        tx.send_to(&key.seal(6, 0, 16, 1), to).unwrap();
+        tx.send_to(&key.seal(5, 0, 15, 1), to).unwrap();
+        let (m, _) = rx.recv().unwrap();
+        assert_eq!((m.seq, m.x), (6, 16));
+        assert_eq!(drain_newest(&mut rx, (m.x, m.y)), ((16, 1), 0));
+        assert_eq!((rx.dropped_stale(), rx.dropped_bad()), (4, 1));
+    }
 
     #[test]
     fn stats_line_only_with_activity() {

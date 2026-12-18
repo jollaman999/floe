@@ -13,7 +13,7 @@ ring.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 reis = { version = "0.7", default-features = false }
-rustix = { version = "1", default-features = false, features = ["std", "time", "event", "fs"] }
+rustix = { version = "1", default-features = false, features = ["std", "time", "event", "fs", "net"] }
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client", "unstable"] }
 wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
