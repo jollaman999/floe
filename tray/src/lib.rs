@@ -22,6 +22,9 @@ mod sni;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(windows)]
+pub use windows::balloon;
+
 pub const APP_NAME: &str = "Floe";
 
 /// How often the tray reads the status.

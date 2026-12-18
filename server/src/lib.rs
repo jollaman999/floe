@@ -1684,6 +1684,9 @@ where
             // Which client the drag goes to is known once its DragFiles
             // reaches the hub (see `send_dragged`): the files go from there.
             if !weak.upgrade()?.any_attached() {
+                clip::files::report(&clip::files::Notice::NotSent {
+                    why: clip::files::Reason::NoChannel,
+                });
                 return None;
             }
             let id = clip::files::copy_id();

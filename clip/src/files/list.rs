@@ -6,7 +6,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::{MAX_ENTRIES, MAX_TOTAL};
+use super::MAX_ENTRIES;
 
 /// Longest name in an offer, and longest part of one.
 const NAME_MAX: usize = 4096;
@@ -85,8 +85,9 @@ pub fn check_name(name: &str) -> Result<(), String> {
 }
 
 /// The entries of a received offer, checked: names (see [`check_name`]),
-/// no repeats, at most [`MAX_ENTRIES`] and [`MAX_TOTAL`] bytes, and every
-/// entry inside a folder listed before it.
+/// no repeats, at most [`MAX_ENTRIES`], sizes that add up within a `u64`, and
+/// every entry inside a folder listed before it. How large a copy may be is
+/// up to the room where it lands (see `super::space`).
 pub fn from_wire(files: &[(String, u64)]) -> Result<Vec<Entry>, String> {
     if files.len() > MAX_ENTRIES {
         return Err(format!("{} entries, more than {MAX_ENTRIES}", files.len()));
@@ -117,8 +118,7 @@ pub fn from_wire(files: &[(String, u64)]) -> Result<Vec<Entry>, String> {
         }
         total = total
             .checked_add(*size)
-            .filter(|t| *t <= MAX_TOTAL)
-            .ok_or_else(|| format!("more than {MAX_TOTAL} bytes in all"))?;
+            .ok_or_else(|| "sizes add up past 2^64 bytes".to_string())?;
         out.push(Entry {
             name: name.to_owned(),
             size: *size,
@@ -155,7 +155,7 @@ fn file_name(path: &Path) -> Option<String> {
 /// Linked files are followed, linked folders inside a folder skipped, and so
 /// is anything not a file or folder; a later top-level item with the name of
 /// an earlier one is left out. Fails on a name [`check_name`] refuses, or past
-/// [`MAX_ENTRIES`] or [`MAX_TOTAL`].
+/// [`MAX_ENTRIES`] (with a [`TooMany`] inside the error).
 pub fn expand(paths: &[PathBuf]) -> io::Result<Vec<Entry>> {
     let mut l = Lister::default();
     for p in paths {
@@ -191,6 +191,23 @@ fn invalid(msg: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
 
+/// The error inside what [`expand`] returns past [`MAX_ENTRIES`].
+#[derive(Debug)]
+pub struct TooMany;
+
+impl std::fmt::Display for TooMany {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "more than {MAX_ENTRIES} entries")
+    }
+}
+
+impl std::error::Error for TooMany {}
+
+/// Whether `e`, from [`expand`], is for too many entries.
+pub fn is_too_many(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|i| i.is::<TooMany>())
+}
+
 impl Lister {
     fn skipped(&self, p: &Path, why: &str) {
         eprintln!("clip: files: {} {why}; left out", p.display());
@@ -199,13 +216,12 @@ impl Lister {
     fn push(&mut self, e: Entry) -> io::Result<()> {
         check_name(&e.name).map_err(invalid)?;
         if self.out.len() >= MAX_ENTRIES {
-            return Err(invalid(format!("more than {MAX_ENTRIES} entries")));
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, TooMany));
         }
         self.total = self
             .total
             .checked_add(e.size)
-            .filter(|t| *t <= MAX_TOTAL)
-            .ok_or_else(|| invalid(format!("more than {MAX_TOTAL} bytes in all")))?;
+            .ok_or_else(|| invalid("sizes add up past 2^64 bytes".into()))?;
         self.out.push(e);
         Ok(())
     }
@@ -508,12 +524,14 @@ mod tests {
             w(&[("a", 1), ("A", 1)]),
             w(&[("d/x", 1)]),
             w(&[("d/", 5)]),
-            w(&[("a", MAX_TOTAL), ("b", 1)]),
+            w(&[("a", u64::MAX), ("b", 1)]),
             w(&[("a", u64::MAX), ("b", u64::MAX)]),
         ] {
             assert!(from_wire(&bad).is_err(), "{bad:?}");
         }
-        assert!(from_wire(&w(&[("a", MAX_TOTAL)])).is_ok());
+        // No fixed limit on the size: past 4 GiB in one file and in all.
+        let big = from_wire(&w(&[("a", 5 << 30), ("b", u64::MAX - (5 << 30))])).unwrap();
+        assert_eq!(total_size(&big), u64::MAX);
         let many: Vec<(String, u64)> = (0..=MAX_ENTRIES).map(|i| (format!("f{i}"), 0)).collect();
         assert!(from_wire(&many).is_err());
     }
@@ -648,5 +666,26 @@ mod tests {
         assert!(expand(&[root.join("missing")]).is_err());
         fs::write(root.join("bad\\name"), b"").unwrap();
         assert!(expand(&[root.join("bad\\name")]).is_err());
+    }
+
+    #[test]
+    fn too_many_entries_are_told_apart_from_other_errors() {
+        let mut l = Lister {
+            out: vec![
+                Entry {
+                    name: "x".into(),
+                    size: 0,
+                    dir: false,
+                    src: None,
+                };
+                MAX_ENTRIES
+            ],
+            ..Lister::default()
+        };
+        let e = l.file(Path::new("/y"), "y".into(), 1).unwrap_err();
+        assert!(is_too_many(&e), "{e}");
+        assert_eq!(e.to_string(), format!("more than {MAX_ENTRIES} entries"));
+        let other = l.file(Path::new("/z"), "../z".into(), 1).unwrap_err();
+        assert!(!is_too_many(&other));
     }
 }

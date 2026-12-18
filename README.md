@@ -97,7 +97,8 @@ shortest tail, and with a 125 Hz mouse Deskflow's median is about 0.6 ms later.
   What one client copies can be pasted on the server and on every other client.
 - Files and folders: copy them in one file manager and paste them in the
   other. Sending starts as soon as you copy, over a separate connection so keys
-  are never held up, up to 4 GiB at a time, checked with SHA-256 on arrival.
+  are never held up, as large as the receiver has free disk space for, checked
+  with SHA-256 on arrival.
 - Back at once: press Scroll Lock on the server to bring the cursor straight
   back. A Mac sees a PC keyboard's Scroll Lock as F14, so press F14 there.
 - When the connection drops: every key and button held on the client is

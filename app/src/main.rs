@@ -18,6 +18,7 @@ mod install;
 mod layout;
 mod layout_conf;
 mod live;
+mod notify;
 mod settings_ui;
 mod update;
 
@@ -198,6 +199,7 @@ fn run_server(args: &[String]) -> ExitCode {
     with_tray(tray::Role::Server, "server", move |s, first| {
         let a = if first { args.clone() } else { Vec::new() };
         let cfg = config::server_config(&a)?;
+        notify::apply_settings();
         server::run_with(cfg, s).map_err(|e| e.to_string())
     })
 }
@@ -210,6 +212,7 @@ fn run_client(args: &[String]) -> ExitCode {
     with_tray(tray::Role::Client, "client", move |s, first| {
         let a = if first { args.clone() } else { Vec::new() };
         let cfg = config::client_config(&a)?;
+        notify::apply_settings();
         client::run_with(cfg, s).map_err(|e| e.to_string())
     })
 }
@@ -245,6 +248,7 @@ fn with_tray(
         env!("FLOE_COMMIT")
     );
     update::clean_old();
+    notify::start();
     let _lock = lock;
     let status = Arc::new(Status::new());
     let live = live::publish(role, status.clone());

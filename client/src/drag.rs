@@ -19,7 +19,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use clip::files::Finished;
+use clip::files::{Finished, Notice, Reason};
 use proto::Msg;
 
 use crate::inject::Cmd;
@@ -150,6 +150,30 @@ enum Why {
     Here,
     /// By the server, or the connection ended: nobody is told.
     Quiet,
+}
+
+/// Whether the user is told that a drag was called off (see
+/// [`clip::files::report`]). A drag the user ends (Escape, moving away) is
+/// not told unless its drop was waiting for the files; one whose files did
+/// not come is told by the file copy itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Tell {
+    /// When the drop was waiting for the files.
+    Held(Reason),
+    Always(Reason),
+    Never,
+}
+
+impl Tell {
+    /// What to tell, if anything, for a drag whose drop was waiting when
+    /// `held`.
+    fn reason(self, held: bool) -> Option<Reason> {
+        match self {
+            Tell::Always(r) => Some(r),
+            Tell::Held(r) if held => Some(r),
+            Tell::Held(_) | Tell::Never => None,
+        }
+    }
 }
 
 /// The drag state of one connection; see the module comment.
@@ -345,7 +369,11 @@ impl Drag {
                 Some(cmd)
             }
             Cmd::Disconnected => {
-                self.call_off(Why::Quiet, "disconnected");
+                self.call_off_as(
+                    Why::Quiet,
+                    "disconnected",
+                    Tell::Held(Reason::ConnectionLost),
+                );
                 Some(cmd)
             }
             _ => Some(cmd),
@@ -398,9 +426,11 @@ impl Drag {
             .and_then(|a| a.held)
             .is_some_and(|(_, t)| now >= t)
         {
-            self.call_off(
+            let secs = HOLD_TIMEOUT.as_secs();
+            self.call_off_as(
                 Why::Here,
-                &format!("the files took longer than {} s", HOLD_TIMEOUT.as_secs()),
+                &format!("the files took longer than {secs} s"),
+                Tell::Always(Reason::Timeout { secs }),
             );
         }
     }
@@ -410,7 +440,11 @@ impl Drag {
         self.let_press_go();
         self.after_enter = None;
         if self.active.is_some() {
-            self.call_off(Why::Quiet, "the connection ended");
+            self.call_off_as(
+                Why::Quiet,
+                "the connection ended",
+                Tell::Held(Reason::ConnectionLost),
+            );
         }
     }
 
@@ -419,7 +453,7 @@ impl Drag {
             return;
         };
         if !ok {
-            self.call_off(Why::Here, "the files did not come");
+            self.call_off_as(Why::Here, "the files did not come", Tell::Never);
             return;
         }
         match a.held {
@@ -444,11 +478,18 @@ impl Drag {
     }
 
     fn call_off(&mut self, why: Why, reason: &str) {
+        self.call_off_as(why, reason, Tell::Held(Reason::CalledOff));
+    }
+
+    fn call_off_as(&mut self, why: Why, reason: &str, tell: Tell) {
         let Some(a) = self.active.take() else {
             return;
         };
         self.waiting = None;
         log(format!("drag of copy {:016x} called off: {reason}", a.id));
+        if let Some(why) = tell.reason(a.held.is_some()) {
+            clip::files::report(&Notice::DragCalledOff { id: a.id, why });
+        }
         if a.begun {
             lock(&self.sink).cancel();
         }
@@ -1100,5 +1141,19 @@ pub(crate) mod tests {
         drop(ctl);
         assert_eq!(lock(&calls).last(), Some(&Call::Cancel));
         assert!(replies.try_recv().is_err());
+    }
+
+    #[test]
+    fn only_a_drop_left_waiting_or_timed_out_is_told() {
+        let lost = Reason::ConnectionLost;
+        assert_eq!(Tell::Held(lost.clone()).reason(true), Some(lost.clone()));
+        assert_eq!(
+            Tell::Held(lost).reason(false),
+            None,
+            "moved away before the drop"
+        );
+        let late = Reason::Timeout { secs: 60 };
+        assert_eq!(Tell::Always(late.clone()).reason(false), Some(late));
+        assert_eq!(Tell::Never.reason(true), None, "the file copy tells it");
     }
 }

@@ -119,6 +119,10 @@ enum T {
     NotStarted,
     LanguageSummary,
     SystemLanguage,
+    SectionFiles,
+    NotifyOn,
+    NotifySummary,
+    MaxCopySummary,
 }
 
 impl T {
@@ -262,6 +266,16 @@ impl T {
             ),
             NotStarted => ("Not started: {e}", "시작하지 못함: {e}"),
             SystemLanguage => ("As the system", "시스템 설정 따르기"),
+            SectionFiles => ("File copy", "파일 복사"),
+            NotifyOn => ("Show notifications", "알림 표시"),
+            NotifySummary => (
+                "Desktop notifications when copied or dragged files are refused, come in (with progress) or fail.",
+                "복사하거나 끌어 온 파일을 거부했을 때, 받는 동안(진행률)과 받았을 때, 실패했을 때 데스크톱 알림을 띄웁니다.",
+            ),
+            MaxCopySummary => (
+                "Largest copy taken from the other computer, such as 64G. Empty: as much as the disk has room for, keeping 1 GiB or 5 % free.",
+                "상대 컴퓨터에서 받을 가장 큰 복사 크기, 예: 64G. 비우면 디스크 여유만큼 받고 1 GiB 또는 5 %는 남겨 둡니다.",
+            ),
         };
         match lang {
             Lang::En => en,
@@ -797,6 +811,38 @@ impl T {
                 "Aucun serveur ou client floe ne tourne",
                 "No hay ningún servidor ni cliente floe en marcha",
             ],
+            SectionFiles => [
+                "ファイルのコピー",
+                "文件复制",
+                "檔案複製",
+                "Dateien kopieren",
+                "Copie de fichiers",
+                "Copia de archivos",
+            ],
+            NotifyOn => [
+                "通知を表示",
+                "显示通知",
+                "顯示通知",
+                "Mitteilungen anzeigen",
+                "Afficher les notifications",
+                "Mostrar notificaciones",
+            ],
+            NotifySummary => [
+                "コピーまたはドラッグしたファイルが拒否されたとき、受信中(進行状況)と受信したとき、失敗したときにデスクトップ通知を表示します。",
+                "复制或拖动的文件被拒绝、正在接收（含进度）、接收完成或失败时显示桌面通知。",
+                "複製或拖曳的檔案被拒絕、正在接收（含進度）、接收完成或失敗時顯示桌面通知。",
+                "Desktop-Mitteilungen, wenn kopierte oder gezogene Dateien abgelehnt werden, ankommen (mit Fortschritt) oder fehlschlagen.",
+                "Notifications du bureau quand des fichiers copiés ou glissés sont refusés, arrivent (avec la progression) ou échouent.",
+                "Notificaciones de escritorio cuando los archivos copiados o arrastrados se rechazan, llegan (con el progreso) o fallan.",
+            ],
+            MaxCopySummary => [
+                "相手のコンピューターから受け取るコピーの上限。例: 64G。空欄ならディスクの空きの範囲で受け取り、1 GiB か 5 % は空けておきます。",
+                "从另一台电脑接收的单次复制上限，如 64G。留空则只受磁盘空间限制，并保留 1 GiB 或 5% 的余量。",
+                "從另一台電腦接收的單次複製上限，例如 64G。留空則只受磁碟空間限制，並保留 1 GiB 或 5% 的餘裕。",
+                "Größte Kopie, die vom anderen Computer angenommen wird, etwa 64G. Leer: so viel, wie die Festplatte Platz hat; 1 GiB oder 5 % bleiben frei.",
+                "Plus grosse copie acceptée de l'autre ordinateur, par exemple 64G. Vide : autant que le disque peut contenir, en gardant 1 Gio ou 5 % libres.",
+                "Copia más grande que se acepta del otro equipo, por ejemplo 64G. Vacío: tanto como quepa en el disco, dejando libres 1 GiB o un 5 %.",
+            ],
         };
         match lang {
             Lang::Ja => ja,
@@ -858,6 +904,10 @@ pub struct Form {
     pub port: String,
     /// The client screens next to this server.
     pub screens: Vec<Screen>,
+    /// Desktop notifications about file copies.
+    pub notify: bool,
+    /// `max_copy_size` as typed (`64G`); empty for none.
+    pub max_copy: String,
 }
 
 impl Form {
@@ -882,6 +932,11 @@ impl Form {
             listen_ip: listen.ip(),
             port: listen.port().to_string(),
             screens,
+            notify: cfg.notify.unwrap_or(true),
+            max_copy: cfg
+                .max_copy_size
+                .map(config::size_value)
+                .unwrap_or_default(),
         }
     }
 
@@ -905,6 +960,18 @@ impl Form {
                 ),
             ),
         ];
+        // On, the default, is left out of the file, and so is no limit.
+        out.push((
+            "notify".to_string(),
+            (!self.notify).then(|| "off".to_string()),
+        ));
+        let max = self.max_copy.trim();
+        let max = if max.is_empty() {
+            None
+        } else {
+            config::parse_size(max).map_err(|e| format!("max_copy_size: {e}"))?
+        };
+        out.push(("max_copy_size".to_string(), max.map(config::size_value)));
         // Left empty, the secret in the file stays as it is.
         if !secret.is_empty() {
             config::check_secret(secret).map_err(|e| format!("secret: {e}"))?;
@@ -1283,6 +1350,26 @@ fn key_label(key: &str, lang: Lang) -> &str {
             "Écran",
             "Monitor",
         ],
+        "notify" => [
+            "notify",
+            "알림",
+            "通知",
+            "通知",
+            "通知",
+            "Mitteilungen",
+            "Notifications",
+            "Notificaciones",
+        ],
+        "max_copy_size" => [
+            "max_copy_size",
+            "최대 복사 크기",
+            "最大コピーサイズ",
+            "最大复制大小",
+            "最大複製大小",
+            "Max. Kopiegröße",
+            "Taille max. de copie",
+            "Tamaño máx. de copia",
+        ],
         "log" => [
             "Log",
             "로그",
@@ -1353,9 +1440,16 @@ fn side_label(side: Side, lang: Lang) -> &'static str {
 /// The key of a form row an error is about, from its first word.
 fn error_key(e: &str) -> Option<&str> {
     let first = e.split([' ', ':']).next()?;
-    ["secret", "listen", "server", "layout", "name"]
-        .contains(&first)
-        .then_some(first)
+    [
+        "secret",
+        "listen",
+        "server",
+        "layout",
+        "name",
+        "max_copy_size",
+    ]
+    .contains(&first)
+    .then_some(first)
 }
 
 pub struct SettingsApp {
@@ -2326,6 +2420,22 @@ impl SettingsApp {
             });
         });
         ui.label(egui::RichText::new(t(T::ConnectionNote)).weak().small());
+        group(ui, t(T::SectionFiles), |ui| {
+            let form = &mut self.form;
+            grid(ui, "files", |ui, w| {
+                row(ui, w, "notify", t(T::NotifySummary), None, |ui| {
+                    ui.checkbox(&mut form.notify, t(T::NotifyOn));
+                });
+                let e = error_of("max_copy_size");
+                row(ui, w, "max_copy_size", t(T::MaxCopySummary), e, |ui| {
+                    let edit = egui::TextEdit::singleline(&mut form.max_copy)
+                        .hint_text("64G")
+                        .desired_width(INPUT_WIDTH);
+                    typing |=
+                        text_menu(ui.add(edit), [t(T::Cut), t(T::Copy), t(T::Paste)]).has_focus();
+                });
+            });
+        });
         let role = match self.form.role {
             Role::Server => "server",
             Role::Client => "client",
@@ -3120,7 +3230,38 @@ mod tests {
                     server_monitor: Some(1),
                 },
             }],
+            notify: true,
+            max_copy: String::new(),
         }
+    }
+
+    #[test]
+    fn notifications_and_the_copy_limit_go_into_the_file() {
+        let key = |c: &[(String, Option<String>)], k: &str| {
+            c.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+        };
+        let f = server_form();
+        let c = f.changes().unwrap();
+        assert_eq!(key(&c, "notify"), Some(None), "on is the default: left out");
+        assert_eq!(key(&c, "max_copy_size"), Some(None));
+        let f = Form {
+            notify: false,
+            max_copy: " 64 gb ".into(),
+            ..server_form()
+        };
+        let c = f.changes().unwrap();
+        assert_eq!(key(&c, "notify"), Some(Some("off".into())));
+        assert_eq!(key(&c, "max_copy_size"), Some(Some("64G".into())));
+        let text = apply("", &c);
+        let back = Form::from_config(&config::parse(&text).unwrap(), Role::Server);
+        assert!(!back.notify);
+        assert_eq!(back.max_copy, "64G");
+        let bad = Form {
+            max_copy: "lots".into(),
+            ..server_form()
+        };
+        let e = bad.changes().unwrap_err();
+        assert_eq!(error_key(&e), Some("max_copy_size"), "{e}");
     }
 
     fn temp_conf(name: &str) -> (PathBuf, PathBuf) {
@@ -3194,9 +3335,9 @@ mod tests {
     }
 
     fn owned(c: &[(String, Option<String>)]) -> Vec<(&str, Option<String>)> {
-        // The language line is the same in every form here.
+        // These lines are the same in every form here.
         c.iter()
-            .filter(|(k, _)| k != "language" && k != "role")
+            .filter(|(k, _)| !["language", "role", "notify", "max_copy_size"].contains(&k.as_str()))
             .map(|(k, v)| (k.as_str(), v.clone()))
             .collect()
     }

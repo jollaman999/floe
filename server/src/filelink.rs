@@ -401,6 +401,9 @@ impl FileShare {
         let all = self.all();
         if all.is_empty() {
             log!("files copied, but no client has a file channel; not sent");
+            clip::files::report(&clip::files::Notice::NotSent {
+                why: clip::files::Reason::NoChannel,
+            });
         }
         for f in all {
             f.send(paths.clone());
@@ -452,6 +455,43 @@ mod tests {
             version: PROTOCOL_VERSION,
             session_id: id,
         }
+    }
+
+    #[test]
+    fn a_file_channel_without_the_pairing_secret_never_reaches_the_file_copy() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (files_tx, files_rx) = mpsc::channel();
+        let files_tx = Mutex::new(files_tx);
+        let _incoming = listen(listener, "pw".into(), Arc::default(), move |s, _, _| {
+            let _ = files_tx.lock().unwrap().send(s);
+        });
+        // The handshake (CPace over the secret) fails on both ends, so no
+        // offer can follow.
+        let s = TcpStream::connect(addr).unwrap();
+        let raw = s.try_clone().unwrap();
+        let e = Conn::client_for(s, "not-the-secret", Channel::Files).err();
+        println!("client with another secret: {e:?}");
+        assert!(matches!(e, Some(ProtoError::SecretMismatch)), "{e:?}");
+        // Bytes sent anyway after the failed handshake go nowhere.
+        let mut raw = raw;
+        let _ = io::Write::write_all(&mut raw, &[0u8; 64]);
+        raw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut buf = [0u8; 16];
+        let r = io::Read::read(&mut raw, &mut buf);
+        let closed = match &r {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(e) => !matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
+        };
+        assert!(closed, "the server closed the connection: {r:?}");
+        assert!(
+            files_rx.recv_timeout(Duration::from_millis(500)).is_err(),
+            "no file channel was handed to the file copy"
+        );
     }
 
     #[test]

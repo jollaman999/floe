@@ -12,6 +12,11 @@
 //! - `server_monitor` (`--server-monitor`): server monitor number to attach to
 //! - `server` (`--server`): the client's server, HOST[:PORT]
 //! - `name` (`--name`): the client's name, sent to the server
+//! - `notify`: `on` (default) or `off`, desktop notifications about file
+//!   copies
+//! - `max_copy_size`: the largest copy taken from the other computer, such
+//!   as `64G` (K, M, G, T: binary units), or `off` (default): only the free
+//!   space where it lands limits it
 //!
 //! `side`, `align`, `offset` and `server_monitor` place one client next to the
 //! server whatever its name. More clients are placed by name, file only:
@@ -48,6 +53,10 @@ pub struct Config {
     pub language: Option<String>,
     /// `server` or `client`, as the settings window last saved it.
     pub role: Option<String>,
+    /// Desktop notifications about file copies; `None` = on.
+    pub notify: Option<bool>,
+    /// Largest copy received, in bytes; `None` = off.
+    pub max_copy_size: Option<u64>,
     /// `client.NAME.*` keys, in the order each name first appears.
     pub clients: Vec<ClientKeys>,
 }
@@ -175,6 +184,16 @@ impl Config {
                 }
                 self.language = (value != "system").then(|| value.to_string());
             }
+            "notify" => {
+                self.notify = Some(match value {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(format!("notify: {value:?} is not on or off")),
+                })
+            }
+            "max_copy_size" => {
+                self.max_copy_size = parse_size(value).map_err(|e| format!("max_copy_size: {e}"))?
+            }
             "client_monitor" => return Err("client_monitor is not supported yet".into()),
             _ => match key
                 .strip_prefix("client.")
@@ -242,6 +261,8 @@ impl Config {
             name: self.name.or(under.name),
             language: self.language.or(under.language),
             role: self.role.or(under.role),
+            notify: self.notify.or(under.notify),
+            max_copy_size: self.max_copy_size.or(under.max_copy_size),
             clients: if self.clients.is_empty() {
                 under.clients
             } else {
@@ -249,6 +270,47 @@ impl Config {
             },
         }
     }
+}
+
+/// A size as `max_copy_size` takes it: bytes, or a number with K, M, G or
+/// T (powers of 1024; `GB`, `GiB` and lower case read the same); `off`
+/// gives `None`.
+pub fn parse_size(text: &str) -> Result<Option<u64>, String> {
+    let t = text.trim();
+    if t.eq_ignore_ascii_case("off") {
+        return Ok(None);
+    }
+    let digits = t.bytes().take_while(u8::is_ascii_digit).count();
+    let (num, unit) = t.split_at(digits);
+    let unit = unit.trim().to_ascii_uppercase();
+    let shift = match unit.trim_end_matches("IB").trim_end_matches('B') {
+        "" => 0,
+        "K" => 10,
+        "M" => 20,
+        "G" => 30,
+        "T" => 40,
+        _ => return Err(format!("{text:?} is not a size such as 64G, or off")),
+    };
+    let n: u64 = num
+        .parse()
+        .map_err(|_| format!("{text:?} is not a size such as 64G, or off"))?;
+    if n == 0 {
+        return Err("0 takes nothing; use off for no limit".into());
+    }
+    n.checked_mul(1u64 << shift)
+        .map(Some)
+        .ok_or_else(|| format!("{text:?} is too large"))
+}
+
+/// `n` bytes as [`parse_size`] reads them back, in the largest unit that
+/// holds it whole: `64G`, `1536M`, `100`.
+pub fn size_value(n: u64) -> String {
+    for (shift, unit) in [(40, "T"), (30, "G"), (20, "M"), (10, "K")] {
+        if n >= 1u64 << shift && n % (1u64 << shift) == 0 {
+            return format!("{}{unit}", n >> shift);
+        }
+    }
+    n.to_string()
 }
 
 /// The key of a settings line, or `None` for a blank or comment line.
@@ -548,6 +610,8 @@ mod tests {
                 server_monitor: Some(1),
                 server: Some("example.invalid:25000".into()),
                 name: Some("desk".into()),
+                notify: None,
+                max_copy_size: None,
                 clients: Vec::new(),
             }
         );
@@ -1001,5 +1065,37 @@ mod tests {
         assert!(!text.contains("client.a.align"), "{text}");
         let s = server_settings(Config::default(), parse(&text).unwrap(), None).unwrap();
         assert_eq!(s.clients, placements);
+    }
+
+    #[test]
+    fn notify_and_max_copy_size_are_read() {
+        let cfg = parse("notify = off\nmax_copy_size = 64G\n").unwrap();
+        assert_eq!(
+            (cfg.notify, cfg.max_copy_size),
+            (Some(false), Some(64 << 30))
+        );
+        let cfg = parse("notify = on\nmax_copy_size = off\n").unwrap();
+        assert_eq!((cfg.notify, cfg.max_copy_size), (Some(true), None));
+        assert!(parse("notify = maybe\n").unwrap_err().contains("line 1"));
+        assert!(parse("max_copy_size = 12X\n").is_err());
+        for (text, want) in [
+            ("100", Some(100)),
+            ("64G", Some(64 << 30)),
+            ("64gb", Some(64 << 30)),
+            ("64 GiB", Some(64 << 30)),
+            ("1536m", Some(1536 << 20)),
+            ("2T", Some(2 << 40)),
+            ("OFF", None),
+        ] {
+            assert_eq!(parse_size(text), Ok(want), "{text}");
+        }
+        for bad in ["", "0", "G", "-1", "1.5G", "99999999999T"] {
+            assert!(parse_size(bad).is_err(), "{bad}");
+        }
+        for n in [100u64, 1536 << 20, 64 << 30, 2 << 40, (64 << 30) + 1] {
+            assert_eq!(parse_size(&size_value(n)), Ok(Some(n)));
+        }
+        assert_eq!(size_value(64 << 30), "64G");
+        assert_eq!(size_value(1536 << 20), "1536M");
     }
 }

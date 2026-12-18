@@ -454,6 +454,7 @@ dependencies = [
  "image",
  "proto",
  "ring",
+ "rustix 1.1.6",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
@@ -993,6 +994,7 @@ name = "floe"
 version = "0.1.1"
 dependencies = [
  "client",
+ "clip",
  "eframe",
  "image",
  "proto",

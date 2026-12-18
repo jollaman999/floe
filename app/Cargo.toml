@@ -19,6 +19,7 @@ dev = []
 proto.workspace = true
 ring.workspace = true
 server = { path = "../server" }
+clip = { path = "../clip" }
 client = { path = "../client" }
 eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
 image = { version = "0.25", default-features = false, features = ["png"] }

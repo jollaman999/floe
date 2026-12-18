@@ -8,7 +8,7 @@
 //! `Drop` waiting for the thread forever.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -18,6 +18,10 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+use windows_sys::Win32::UI::Shell::{
+    NIF_INFO, NIF_REALTIME, NIIF_ERROR, NIIF_INFO, NIIF_NOSOUND, NIIF_RESPECT_QUIET_TIME,
+    NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DestroyWindow, DispatchMessageW, EndMenu, GWLP_WNDPROC,
@@ -40,6 +44,68 @@ const INFO_ID: &str = "floe-info";
 /// The window procedure of the STATIC class, which the message window
 /// passes on to for everything but its own messages.
 static STATIC_PROC: AtomicIsize = AtomicIsize::new(0);
+
+/// tray-icon's window of the icon, for balloons; 0 while there is no icon.
+static ICON_WINDOW: AtomicIsize = AtomicIsize::new(0);
+/// The id the icon has with the shell, once a balloon found it.
+static ICON_ID: AtomicU32 = AtomicU32::new(0);
+/// tray-icon numbers its icons from 1 and does not say which number an
+/// icon has; a balloon tries these on the icon's own window.
+const ICON_IDS: std::ops::RangeInclusive<u32> = 1..=8;
+/// NOTIFYICONDATAW.szInfoTitle and szInfo hold this many UTF-16 units with
+/// the terminator.
+const INFO_TITLE_LEN: usize = 64;
+const INFO_LEN: usize = 256;
+
+/// `s` in `out` as UTF-16, cut to fit with its terminator.
+fn put_wide(out: &mut [u16], s: &str) {
+    let mut n = 0;
+    for c in s.chars() {
+        let mut buf = [0u16; 2];
+        let units = c.encode_utf16(&mut buf);
+        if n + units.len() >= out.len() {
+            break;
+        }
+        out[n..n + units.len()].copy_from_slice(units);
+        n += units.len();
+    }
+    out[n] = 0;
+}
+
+/// Shows a balloon from the tray icon, in place of the one shown, with
+/// `title` and `text` (empty: takes the one shown away). `error` shows the
+/// error sign; `passing` (progress) is dropped when it cannot be shown at
+/// once and makes no sound. False when there is no icon to show it from.
+pub fn balloon(title: &str, text: &str, error: bool, passing: bool) -> bool {
+    let window = ICON_WINDOW.load(Ordering::Acquire);
+    if window == 0 {
+        return false;
+    }
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: window as HWND,
+        uFlags: NIF_INFO | if passing { NIF_REALTIME } else { 0 },
+        dwInfoFlags: if error { NIIF_ERROR } else { NIIF_INFO }
+            | NIIF_RESPECT_QUIET_TIME
+            | if passing { NIIF_NOSOUND } else { 0 },
+        ..Default::default()
+    };
+    put_wide(&mut nid.szInfoTitle[..INFO_TITLE_LEN], title);
+    put_wide(&mut nid.szInfo[..INFO_LEN], text);
+    let known = ICON_ID.load(Ordering::Relaxed);
+    let ids = std::iter::once(known)
+        .filter(|id| *id != 0)
+        .chain(ICON_IDS.filter(|id| *id != known));
+    for id in ids {
+        nid.uID = id;
+        // SAFETY: `nid` is filled in and sized; Shell_NotifyIconW only reads it.
+        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) } != 0 {
+            ICON_ID.store(id, Ordering::Relaxed);
+            return true;
+        }
+    }
+    false
+}
 
 thread_local! {
     /// Set on the tray thread when the quit message arrived.
@@ -227,6 +293,7 @@ fn run(
             return;
         }
     };
+    ICON_WINDOW.store(tray.window_handle() as isize, Ordering::Release);
     MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
         if event.id == QUIT_ID {
             quit.quit();
@@ -266,6 +333,7 @@ fn run(
             apply(&tray, &view);
         }
     }
+    ICON_WINDOW.store(0, Ordering::Release);
     unsafe {
         DestroyWindow(window);
     }

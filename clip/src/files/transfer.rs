@@ -15,6 +15,13 @@ pub fn dir_name(id: u64) -> String {
     format!("{id:016x}")
 }
 
+/// The mark beside the folder `dir` of a copy while it is not complete:
+/// `<id>.part`. A folder that still has one after the program ended (it was
+/// stopped mid-copy) is removed at the next start (see `super::clean_stale`).
+pub(crate) fn part_mark(dir: &Path) -> PathBuf {
+    dir.with_extension("part")
+}
+
 /// Where entry `name` goes under `dir`.
 fn target(dir: &Path, name: &str) -> PathBuf {
     let mut p = dir.to_path_buf();
@@ -150,7 +157,9 @@ fn send_file(
     Ok(SendEnd::Done)
 }
 
-/// A copy being received into `root/<id>/`.
+/// A copy being received into `root/<id>/`. The sender is held to its
+/// offer: every byte must belong to a declared file, in order, and no file
+/// may get more than its declared size; anything else drops the copy.
 pub struct Incoming {
     id: u64,
     dir: PathBuf,
@@ -166,15 +175,17 @@ pub struct Incoming {
 
 impl Incoming {
     /// Checks the offer (see [`list::from_wire`]) and makes its folders under
-    /// a fresh `root/<id>/`.
+    /// a fresh `root/<id>/`, marked as not complete until [`Incoming::finish`].
     pub fn start(root: &Path, id: u64, files: &[(String, u64)]) -> Result<Incoming, String> {
         let entries = list::from_wire(files)?;
         let dir = root.join(dir_name(id));
         let made = (|| -> io::Result<()> {
+            fs::create_dir_all(root)?;
+            File::create(part_mark(&dir))?;
             if dir.exists() {
                 fs::remove_dir_all(&dir)?;
             }
-            fs::create_dir_all(&dir)?;
+            fs::create_dir(&dir)?;
             for e in entries.iter().filter(|e| e.dir) {
                 fs::create_dir(target(&dir, &e.name))?;
             }
@@ -213,6 +224,11 @@ impl Incoming {
         &self.entries
     }
 
+    /// How many top-level items the copy has.
+    pub fn items(&self) -> usize {
+        list::top_level(&self.entries).len()
+    }
+
     /// Moves past folders and finished files to the next file that wants
     /// bytes, creating it (and any empty file passed on the way).
     fn advance(&mut self) -> Result<(), String> {
@@ -243,6 +259,12 @@ impl Incoming {
     /// Writes one `FileChunk`; it must be the next piece of the copy.
     pub fn push(&mut self, index: u32, offset: u64, data: &[u8]) -> Result<(), String> {
         self.advance()?;
+        if self.cur >= self.entries.len() {
+            return Err(format!(
+                "piece {index}@{offset} after the last of the {} entries the offer declared",
+                self.entries.len()
+            ));
+        }
         if index as usize != self.cur || offset != self.written {
             return Err(format!(
                 "piece {index}@{offset} out of order, expected {}@{}",
@@ -252,6 +274,14 @@ impl Incoming {
         let size = self.entries[self.cur].size;
         if data.len() as u64 > size - self.written {
             return Err(format!("piece {index}@{offset} runs past the file's size"));
+        }
+        // Follows from the check above; kept on its own so that the total
+        // the offer declared holds even if that one changes.
+        if self.received + data.len() as u64 > self.total {
+            return Err(format!(
+                "piece {index}@{offset} runs past the {} bytes the offer declared",
+                self.total
+            ));
         }
         let file = self.file.as_mut().ok_or("no file open")?;
         file.write_all(data)
@@ -275,7 +305,7 @@ impl Incoming {
             }
             let digest = std::mem::replace(&mut self.hash, Context::new(&SHA256)).finish();
             if digest.as_ref() != sha256 {
-                return Err("SHA-256 does not match".into());
+                return Err(super::notice::WHY_SHA.into());
             }
             Ok(())
         });
@@ -284,6 +314,7 @@ impl Incoming {
             self.abort();
             return Err(e);
         }
+        remove_mark(&self.dir);
         Ok(list::top_level(&self.entries)
             .into_iter()
             .map(|n| self.dir.join(n))
@@ -294,6 +325,16 @@ impl Incoming {
     pub fn abort(mut self) {
         self.file = None;
         remove_dir(&self.dir);
+        remove_mark(&self.dir);
+    }
+}
+
+/// Removes the not-complete mark of the copy folder `dir`, if any.
+pub(crate) fn remove_mark(dir: &Path) {
+    match fs::remove_file(part_mark(dir)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => eprintln!("clip: files: removing {}: {e}", part_mark(dir).display()),
     }
 }
 
@@ -489,7 +530,7 @@ mod tests {
             vec![("../escape".to_owned(), 1)],
             vec![("/etc/x".to_owned(), 1)],
             vec![("C:\\x".to_owned(), 1)],
-            vec![("a".to_owned(), super::super::MAX_TOTAL + 1)],
+            vec![("a".to_owned(), u64::MAX), ("b".to_owned(), 1)],
         ] {
             assert!(Incoming::start(&root, 1, &files).is_err(), "{files:?}");
         }
@@ -551,5 +592,79 @@ mod tests {
             matches!(r, Err(SendError::Channel(ref m)) if m == "gone"),
             "{r:?}"
         );
+    }
+
+    /// A sparse file of `size` bytes, zeros but for `tail` at its end.
+    fn sparse(path: &Path, size: u64, tail: &[u8]) {
+        use std::io::{Seek, SeekFrom};
+        let mut f = File::create(path).unwrap();
+        f.set_len(size).unwrap();
+        f.seek(SeekFrom::Start(size - tail.len() as u64)).unwrap();
+        f.write_all(tail).unwrap();
+    }
+
+    #[test]
+    fn a_file_past_4_gib_goes_out_whole_with_offsets_past_32_bits() {
+        let t = TempDir::new("sparse");
+        let p = t.path().join("big.bin");
+        let size = (4u64 << 30) + 3 * FILE_CHUNK_MAX as u64 + 17;
+        sparse(&p, size, b"tail!");
+        let entries = list::expand(std::slice::from_ref(&p)).unwrap();
+        assert_eq!(entries[0].size, size);
+        assert_eq!(Entry::wire(&entries[0]), ("big.bin".to_owned(), size));
+
+        let mut hash = Context::new(&SHA256);
+        let (mut next, mut last_data, mut done, mut offer) = (0u64, Vec::new(), None, None);
+        let mut progress = 0u64;
+        let r = send(
+            0x4b,
+            &entries,
+            &mut |m| {
+                match m {
+                    Msg::FileOffer { files, .. } => offer = Some(files.clone()),
+                    Msg::FileChunk {
+                        offset,
+                        data,
+                        index,
+                        ..
+                    } => {
+                        assert_eq!((*index, *offset), (0, next));
+                        next += data.len() as u64;
+                        hash.update(data);
+                        last_data = data.clone();
+                    }
+                    Msg::FileDone { sha256, .. } => done = Some(*sha256),
+                    _ => {}
+                }
+                Ok(())
+            },
+            &|| false,
+            &mut |sent| progress = sent,
+        );
+        assert_eq!(r.unwrap(), SendEnd::Done);
+        assert_eq!(offer, Some(vec![("big.bin".to_owned(), size)]));
+        assert_eq!((next, progress), (size, size));
+        assert!(next > u64::from(u32::MAX));
+        assert!(last_data.ends_with(b"tail!"));
+        assert_eq!(done.unwrap().as_slice(), hash.finish().as_ref());
+        println!(
+            "sent {size} bytes ({}), last offset past 2^32, SHA-256 matches",
+            super::super::notice::size_text(size)
+        );
+    }
+
+    #[test]
+    fn an_offer_past_4_gib_is_taken_and_held_to_its_sizes() {
+        let t = TempDir::new("big-offer");
+        let root = t.path().join("in");
+        let five = 5u64 << 30;
+        let mut inc = Incoming::start(&root, 7, &[("a".into(), five), ("b".into(), 3)]).unwrap();
+        assert_eq!(inc.progress(), (0, five + 3));
+        assert!(part_mark(&root.join(dir_name(7))).exists());
+        inc.push(0, 0, b"abc").unwrap();
+        assert!(inc.push(0, 10, b"x").unwrap_err().contains("out of order"));
+        inc.abort();
+        assert!(!root.join(dir_name(7)).exists());
+        assert!(!part_mark(&root.join(dir_name(7))).exists());
     }
 }
