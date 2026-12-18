@@ -65,6 +65,8 @@ const QUIT_WAIT: Duration = Duration::from_secs(3);
 fn main() -> ExitCode {
     // Remembered before an update can replace the program's file.
     let _ = proto::exe::current_exe();
+    #[cfg(windows)]
+    close_own_console();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--verbose") {
         args.retain(|a| a != "--verbose");
@@ -90,6 +92,49 @@ fn main() -> ExitCode {
         Command::Unknown => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
+        }
+    }
+}
+
+/// Started from Explorer (a double-click), Floe gets a console window of
+/// its own that would stay empty beside the settings window: it is let go,
+/// and the window closes. A console shared with the cmd or PowerShell Floe
+/// was typed in stays, for its output, and so does a hidden one (`conhost
+/// --headless`, CREATE_NO_WINDOW), which the programs Floe starts share.
+///
+/// The standard handles that were the console's go to NUL: let go, their
+/// numbers are free for the next handle opened (a pipe to `reg`), and
+/// printing to one ended Floe with "failed printing to stdout: Access is
+/// denied".
+#[cfg(windows)]
+fn close_own_console() {
+    use std::os::windows::io::IntoRawHandle;
+    use windows_sys::Win32::System::Console::{
+        FreeConsole, GetConsoleMode, GetConsoleProcessList, GetConsoleWindow, GetStdHandle,
+        STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+    };
+    let mut pids = [0u32; 2];
+    let ids = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
+    // SAFETY: plain calls; `pids` has room for the 2 ids it is said to, and
+    // the NUL handle stays open for the process.
+    unsafe {
+        if GetConsoleWindow().is_null() || GetConsoleProcessList(pids.as_mut_ptr(), 2) != 1 {
+            return;
+        }
+        let on_console = ids.map(|id| {
+            let mut mode = 0;
+            GetConsoleMode(GetStdHandle(id), &mut mode) != 0
+        });
+        FreeConsole();
+        let nul = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open("NUL")
+            .map_or(std::ptr::null_mut(), |f| f.into_raw_handle());
+        for (id, console) in ids.into_iter().zip(on_console) {
+            if console {
+                SetStdHandle(id, nul);
+            }
         }
     }
 }

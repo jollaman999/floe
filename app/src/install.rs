@@ -508,6 +508,18 @@ mod paths {
 #[cfg(windows)]
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
+/// `program`, a console program, run without a console window of its own:
+/// the settings window opened by a double-click has let its console go (see
+/// main.rs), and Windows would open a new window for each one.
+#[cfg(windows)]
+fn hidden(program: &str) -> Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = Command::new(program);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
 /// Runs PowerShell with `script`; with `elevated`, in a new PowerShell
 /// started through UAC, waiting for it.
 #[cfg(windows)]
@@ -520,7 +532,7 @@ fn powershell(script: &str, elevated: bool) -> std::io::Result<bool> {
     } else {
         script.to_string()
     };
-    Command::new("powershell")
+    hidden("powershell")
         .args(["-NoProfile", "-Command", &script])
         .status()
         .map(|s| s.success())
@@ -529,7 +541,7 @@ fn powershell(script: &str, elevated: bool) -> std::io::Result<bool> {
 /// Whether Floe starts at login.
 #[cfg(windows)]
 pub fn autostart_enabled() -> bool {
-    Command::new("reg")
+    hidden("reg")
         .args(["query", RUN_KEY, "/v", "Floe"])
         .output()
         .is_ok_and(|o| o.status.success())
@@ -559,7 +571,7 @@ pub fn set_autostart(role: &str, on: bool) -> Result<(), String> {
             .map(String::from)
             .to_vec()
     };
-    let ok = Command::new("reg")
+    let ok = hidden("reg")
         .args(&args)
         .output()
         .map_err(|e| format!("autostart: {e}"))?
