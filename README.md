@@ -23,7 +23,7 @@ It is made for mice that report a thousand times a second or more: every move
 the server's mouse makes is passed on as it happens, and nothing between the
 computers holds moves back to send them later in a batch.
 
-Status: work in progress. The server and the client each run on Windows or on
+The server and the client each run on Windows or on
 Linux with GNOME on Wayland; a server takes several clients at once. Linux X11
 sessions (Xfce and other X11 desktops) work too, sharing text, HTML and images
 through the clipboard but not yet copied files, and have only been tried on
