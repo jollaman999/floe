@@ -193,6 +193,7 @@ fn with_tray(
             Err(e) => fail(&format!("cannot open the settings window: {e}")),
         };
     }
+    log_to_file_without_console();
     eprintln!(
         "floe {} ({})",
         env!("CARGO_PKG_VERSION"),
@@ -273,6 +274,34 @@ fn with_tray(
 /// Set for a server or client started again after its settings changed: the
 /// one before may still show as running for a moment.
 const RESTARTED: &str = "FLOE_RESTARTED";
+
+/// Without a console (the Start menu entry, autostart) the output goes to the
+/// log file, so a failure leaves a trace. Windows only: on Linux the desktop
+/// session keeps it.
+fn log_to_file_without_console() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::IntoRawHandle;
+        use windows_sys::Win32::System::Console::{
+            GetConsoleWindow, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+        };
+        // SAFETY: plain calls; the handle stays open for the process.
+        if !unsafe { GetConsoleWindow() }.is_null() {
+            return;
+        }
+        let log = live::log_path();
+        if let Some(dir) = log.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(f) = std::fs::File::create(&log) {
+            let h = f.into_raw_handle();
+            unsafe {
+                SetStdHandle(STD_ERROR_HANDLE, h);
+                SetStdHandle(STD_OUTPUT_HANDLE, h);
+            }
+        }
+    }
+}
 
 /// The loopback port the running server or client holds as its lock.
 const LOCK_PORT: u16 = 24906;
