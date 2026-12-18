@@ -1113,6 +1113,27 @@ fn grid(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui, f32)) {
 
 /// A row: the key, its widget, and beside that `summary` or the error about
 /// the row.
+/// `font`, made smaller (down to 7 pt) until `text` fits in a box of `size`
+/// with a little margin: a long label (Japanese "このコンピューター" in a small
+/// box, say) would otherwise run over the box's edges.
+fn fitting_font(
+    painter: &egui::Painter,
+    text: &str,
+    size: egui::Vec2,
+    font: &egui::FontId,
+) -> egui::FontId {
+    let room = size - egui::vec2(6.0, 4.0);
+    let mut f = font.clone();
+    while f.size > 7.0 {
+        let g = painter.layout_no_wrap(text.to_string(), f.clone(), egui::Color32::WHITE);
+        if g.size().x <= room.x && g.size().y <= room.y {
+            break;
+        }
+        f.size -= 0.5;
+    }
+    f
+}
+
 /// The label of the row for settings key `key`, in `lang`.
 fn key_label(key: &str, lang: Lang) -> &str {
     let names: [&'static str; 8] = match key {
@@ -1789,11 +1810,12 @@ impl SettingsApp {
                     label = format!("{label}\n({})", T::Primary.text(lang));
                 }
             }
+            let font = fitting_font(&painter, &label, r.size(), &font);
             painter.text(
                 r.center(),
                 egui::Align2::CENTER_CENTER,
                 label,
-                font.clone(),
+                font,
                 mon_text,
             );
         }
@@ -1927,11 +1949,12 @@ impl SettingsApp {
             };
             let boxed = shown.shrink(1.0);
             painter.rect(boxed, 3, fill, stroke, egui::StrokeKind::Inside);
+            let name_font = fitting_font(&painter, &screens[i].name, boxed.size(), &font);
             painter.text(
                 boxed.center(),
                 egui::Align2::CENTER_CENTER,
                 &screens[i].name,
-                font.clone(),
+                name_font,
                 egui::Color32::WHITE,
             );
             self.screen_boxes.push((i, shown));
