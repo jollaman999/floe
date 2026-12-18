@@ -1,0 +1,614 @@
+//! Linux: the desktop clipboard through the xdg desktop portal, for GNOME on
+//! Wayland, where a program without a window has no other way to it.
+//!
+//! The Clipboard portal has no session of its own; it joins a RemoteDesktop
+//! session, which the input side opens. One session for both means one
+//! permission dialog. The session owner does this:
+//!
+//! 1. `RemoteDesktop.CreateSession`, `RemoteDesktop.SelectDevices`.
+//! 2. [`request_clipboard`] on the same connection and session. It must come
+//!    before `Start`.
+//! 3. `RemoteDesktop.Start`; its results say `clipboard_enabled`.
+//! 4. When that is true, [`PortalClipboard::attach`] with the connection and the
+//!    session path.
+//!
+//! The portal accepts clipboard calls only from the connection that created the
+//! session, so the same [`zbus::blocking::Connection`] must be passed (an async
+//! `zbus::Connection` converts with `.into()`). This module never closes the
+//! connection or the session.
+
+use std::collections::HashMap;
+use std::ffi::{c_int, c_ulong};
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
+use std::time::Duration;
+
+use zbus::blocking::{Connection, MessageIterator};
+use zbus::message::Type;
+use zbus::zvariant::{self, ObjectPath, OwnedObjectPath, OwnedValue, Value};
+use zbus::{MatchRule, Message};
+
+use crate::convert::{normalize_html, normalize_text};
+use crate::{ClipError, Clipboard, Formats, Gate, MIME_HTML, MIME_PNG, MIME_TEXT, OnChange};
+
+const PORTAL: &str = "org.freedesktop.portal.Desktop";
+const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
+const CLIPBOARD: &str = "org.freedesktop.portal.Clipboard";
+const SESSION: &str = "org.freedesktop.portal.Session";
+const DBUS: &str = "org.freedesktop.DBus";
+
+/// Longest wait for the other end of a clipboard pipe to take or give more.
+const PIPE_WAIT: Duration = Duration::from_secs(5);
+
+/// Types offered for each canonical type, preferred first. The first is also
+/// the one asked for when reading, if offered.
+const TEXT_TYPES: &[&str] = &[MIME_TEXT, "text/plain", "UTF8_STRING"];
+const HTML_TYPES: &[&str] = &[MIME_HTML];
+const PNG_TYPES: &[&str] = &[MIME_PNG];
+
+fn types_of(canonical: &str) -> &'static [&'static str] {
+    match canonical {
+        MIME_TEXT => TEXT_TYPES,
+        MIME_HTML => HTML_TYPES,
+        _ => PNG_TYPES,
+    }
+}
+
+type Dict = HashMap<String, OwnedValue>;
+
+fn call_err(e: zbus::Error) -> ClipError {
+    match e {
+        zbus::Error::MethodError(name, text, _) => {
+            ClipError::Portal(format!("{name}: {}", text.unwrap_or_default()))
+        }
+        e => ClipError::Portal(e.to_string()),
+    }
+}
+
+/// `Clipboard.RequestClipboard` on `session`; call it after `SelectDevices` and
+/// before `Start`, on the connection that created the session.
+pub fn request_clipboard(conn: &Connection, session: &ObjectPath<'_>) -> Result<(), ClipError> {
+    let none: HashMap<&str, Value> = HashMap::new();
+    conn.call_method(
+        Some(PORTAL),
+        PORTAL_PATH,
+        Some(CLIPBOARD),
+        "RequestClipboard",
+        &(session, none),
+    )
+    .map_err(call_err)?;
+    Ok(())
+}
+
+/// What the portal thread and the writers share.
+struct Shared {
+    conn: Connection,
+    session: OwnedObjectPath,
+    /// Unique bus name of the portal; signals from anyone else are dropped.
+    portal: String,
+    gate: Gate,
+    /// What this session offers, by every type offered.
+    offered: Mutex<HashMap<String, Arc<[u8]>>>,
+    closed: AtomicBool,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The clipboard of a RemoteDesktop session opened elsewhere.
+///
+/// A thread reads the portal's signals. It ends when the connection closes, or
+/// at the next portal signal after this value is dropped or the session closes;
+/// until then it keeps a clone of the connection.
+pub struct PortalClipboard {
+    shared: Arc<Shared>,
+}
+
+impl PortalClipboard {
+    /// Joins the clipboard of `session`, which was started with clipboard access
+    /// on `conn` (see the module comment).
+    pub fn attach(
+        conn: impl Into<Connection>,
+        session: OwnedObjectPath,
+    ) -> Result<Self, ClipError> {
+        let conn = conn.into();
+        let rule = MatchRule::builder()
+            .msg_type(Type::Signal)
+            .path_namespace(PORTAL_PATH)
+            .map_err(call_err)?
+            .build();
+        // Subscribed before anything else, so no signal after this is missed.
+        let iter = MessageIterator::for_match_rule(rule, &conn, Some(64)).map_err(call_err)?;
+        let reply = conn
+            .call_method(
+                Some(DBUS),
+                "/org/freedesktop/DBus",
+                Some(DBUS),
+                "GetNameOwner",
+                &(PORTAL,),
+            )
+            .map_err(call_err)?;
+        let portal: String = reply.body().deserialize().map_err(call_err)?;
+        let shared = Arc::new(Shared {
+            conn,
+            session,
+            portal,
+            gate: Gate::new(),
+            offered: Mutex::new(HashMap::new()),
+            closed: AtomicBool::new(false),
+        });
+        let s = shared.clone();
+        thread::Builder::new()
+            .name("clip-portal".into())
+            .spawn(move || signals(iter, s))
+            .map_err(|e| ClipError::Portal(e.to_string()))?;
+        Ok(Self { shared })
+    }
+}
+
+impl Drop for PortalClipboard {
+    fn drop(&mut self) {
+        self.shared.closed.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Clipboard for PortalClipboard {
+    fn watch(&mut self, on_change: OnChange) {
+        self.shared.gate.watch(on_change);
+    }
+
+    fn set(&mut self, formats: Formats) -> Result<(), ClipError> {
+        let s = &self.shared;
+        if s.closed.load(Ordering::Relaxed) {
+            return Err(ClipError::Closed);
+        }
+        let items = crate::usable(formats)?;
+        s.gate.peer_set(&items);
+        let (offered, types) = offer(items);
+        // In place before the call, so a transfer asked for right after finds it.
+        *lock(&s.offered) = offered;
+        let options: HashMap<&str, Value> = HashMap::from([("mime_types", types.into())]);
+        let r = s.conn.call_method(
+            Some(PORTAL),
+            PORTAL_PATH,
+            Some(CLIPBOARD),
+            "SetSelection",
+            &(&s.session, options),
+        );
+        if let Err(e) = r {
+            lock(&s.offered).clear();
+            return Err(call_err(e));
+        }
+        Ok(())
+    }
+}
+
+/// Every type to offer for canonical `items`, in order, and the data of each.
+fn offer(items: Formats) -> (HashMap<String, Arc<[u8]>>, Vec<&'static str>) {
+    let mut map = HashMap::new();
+    let mut types = Vec::new();
+    for (mime, data) in items {
+        let data: Arc<[u8]> = data.into();
+        for &t in types_of(&mime) {
+            map.insert(t.to_owned(), data.clone());
+            types.push(t);
+        }
+    }
+    (map, types)
+}
+
+/// For each canonical type, the offered type to read it as.
+fn pick(offered: &[String]) -> Vec<(&'static str, String)> {
+    [MIME_TEXT, MIME_HTML, MIME_PNG]
+        .into_iter()
+        .filter_map(|c| {
+            types_of(c).iter().find_map(|want| {
+                offered
+                    .iter()
+                    .find(|have| have.eq_ignore_ascii_case(want))
+                    .map(|have| (c, have.clone()))
+            })
+        })
+        .collect()
+}
+
+#[derive(Debug)]
+enum Signal {
+    OwnerChanged {
+        session: String,
+        mime_types: Vec<String>,
+        is_owner: bool,
+    },
+    Transfer {
+        session: String,
+        mime: String,
+        serial: u32,
+    },
+    Closed {
+        session: String,
+    },
+}
+
+fn dict_bool(d: &Dict, key: &str) -> Option<bool> {
+    match &**d.get(key)? {
+        Value::Bool(b) => Some(*b),
+        _ => None,
+    }
+}
+
+fn dict_strs(d: &Dict, key: &str) -> Vec<String> {
+    let Some(v) = d.get(key) else {
+        return Vec::new();
+    };
+    let Value::Array(a) = &**v else {
+        return Vec::new();
+    };
+    a.iter()
+        .filter_map(|v| match v {
+            Value::Str(s) => Some(s.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `SelectionOwnerChanged` options: offered types, and whether this session
+/// is the owner.
+fn parse_owner(options: &Dict) -> (Vec<String>, bool) {
+    (
+        dict_strs(options, "mime_types"),
+        dict_bool(options, "session_is_owner").unwrap_or(false),
+    )
+}
+
+/// The signal in `msg` if it comes from `portal`.
+fn signal_of(msg: &Message, portal: &str) -> Option<Signal> {
+    let h = msg.header();
+    if h.sender().map(|s| s.as_str()) != Some(portal) {
+        return None;
+    }
+    let iface = h.interface()?.as_str();
+    let member = h.member()?.as_str();
+    let body = msg.body();
+    Some(match (iface, member) {
+        (CLIPBOARD, "SelectionOwnerChanged") => {
+            let (session, options): (OwnedObjectPath, Dict) = body.deserialize().ok()?;
+            let (mime_types, is_owner) = parse_owner(&options);
+            Signal::OwnerChanged {
+                session: session.to_string(),
+                mime_types,
+                is_owner,
+            }
+        }
+        (CLIPBOARD, "SelectionTransfer") => {
+            let (session, mime, serial): (OwnedObjectPath, String, u32) =
+                body.deserialize().ok()?;
+            Signal::Transfer {
+                session: session.to_string(),
+                mime,
+                serial,
+            }
+        }
+        (SESSION, "Closed") => Signal::Closed {
+            session: h.path()?.to_string(),
+        },
+        _ => return None,
+    })
+}
+
+fn signals(iter: MessageIterator, s: Arc<Shared>) {
+    for m in iter {
+        if s.closed.load(Ordering::Relaxed) {
+            return;
+        }
+        let Ok(msg) = m else {
+            return;
+        };
+        let Some(signal) = signal_of(&msg, &s.portal) else {
+            continue;
+        };
+        let ours = |session: &str| session == s.session.as_str();
+        match signal {
+            Signal::OwnerChanged {
+                session,
+                mime_types,
+                is_owner,
+            } if ours(&session) => {
+                if is_owner {
+                    continue;
+                }
+                lock(&s.offered).clear();
+                let generation = s.gate.begin_read();
+                let s = s.clone();
+                let _ = thread::Builder::new()
+                    .name("clip-read".into())
+                    .spawn(move || read_change(&s, &mime_types, generation));
+            }
+            Signal::Transfer {
+                session,
+                mime,
+                serial,
+            } if ours(&session) => {
+                let data = lock(&s.offered).get(&mime).cloned();
+                let s = s.clone();
+                let _ = thread::Builder::new()
+                    .name("clip-write".into())
+                    .spawn(move || serve(&s, &mime, serial, data));
+            }
+            Signal::Closed { session } if ours(&session) => {
+                eprintln!("clip: the portal closed the clipboard session");
+                s.closed.store(true, Ordering::Relaxed);
+                return;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Reads what another program offers and reports it.
+fn read_change(s: &Shared, offered: &[String], generation: u64) {
+    let mut formats = Vec::new();
+    for (canonical, mime) in pick(offered) {
+        match read_selection(s, &mime, proto::MAX_FRAME_LEN) {
+            Ok(data) => {
+                let data = match canonical {
+                    MIME_TEXT => normalize_text(&data),
+                    MIME_HTML => normalize_html(&data),
+                    _ => data,
+                };
+                formats.push((canonical.to_owned(), data));
+            }
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                eprintln!("clip: clipboard {mime} {e}; not sent");
+                return;
+            }
+            Err(e) => eprintln!("clip: reading clipboard {mime}: {e}"),
+        }
+    }
+    s.gate.deliver(generation, formats);
+}
+
+/// Answers a `SelectionTransfer` with `data`, or a failure without it.
+fn serve(s: &Shared, mime: &str, serial: u32, data: Option<Arc<[u8]>>) {
+    let result = match data {
+        None => Err(format!("{mime} not offered")),
+        Some(d) => write_selection(s, serial, &d),
+    };
+    if let Err(e) = &result {
+        eprintln!("clip: serving clipboard {mime}: {e}");
+    }
+    let _ = s.conn.call_method(
+        Some(PORTAL),
+        PORTAL_PATH,
+        Some(CLIPBOARD),
+        "SelectionWriteDone",
+        &(&s.session, serial, result.is_ok()),
+    );
+}
+
+fn write_selection(s: &Shared, serial: u32, data: &[u8]) -> Result<usize, String> {
+    let reply = s
+        .conn
+        .call_method(
+            Some(PORTAL),
+            PORTAL_PATH,
+            Some(CLIPBOARD),
+            "SelectionWrite",
+            &(&s.session, serial),
+        )
+        .map_err(|e| format!("SelectionWrite: {e}"))?;
+    let fd: zvariant::OwnedFd = reply.body().deserialize().map_err(|e| e.to_string())?;
+    write_all(OwnedFd::from(fd), data, PIPE_WAIT).map_err(|e| e.to_string())
+}
+
+fn read_selection(s: &Shared, mime: &str, limit: usize) -> io::Result<Vec<u8>> {
+    let reply = s
+        .conn
+        .call_method(
+            Some(PORTAL),
+            PORTAL_PATH,
+            Some(CLIPBOARD),
+            "SelectionRead",
+            &(&s.session, mime),
+        )
+        .map_err(|e| io::Error::other(format!("SelectionRead: {e}")))?;
+    let fd: zvariant::OwnedFd = reply.body().deserialize().map_err(io::Error::other)?;
+    read_all(OwnedFd::from(fd), limit, PIPE_WAIT)
+}
+
+// ---- pipes ----
+
+const POLLIN: i16 = 1;
+const POLLOUT: i16 = 4;
+/// Writes of at most this many bytes to a pipe that polls writable do not
+/// block.
+const PIPE_BUF: usize = 4096;
+
+#[repr(C)]
+struct PollFd {
+    fd: c_int,
+    events: i16,
+    revents: i16,
+}
+
+unsafe extern "C" {
+    fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
+}
+
+/// Waits for `fd` to be ready for `events`; false on timeout.
+fn ready(fd: &impl AsRawFd, events: i16, wait: Duration) -> io::Result<bool> {
+    let mut pfd = PollFd {
+        fd: fd.as_raw_fd(),
+        events,
+        revents: 0,
+    };
+    let ms = wait.as_millis().min(c_int::MAX as u128) as c_int;
+    loop {
+        // SAFETY: pfd lives across the call.
+        let n = unsafe { poll(&mut pfd, 1, ms) };
+        if n >= 0 {
+            return Ok(n > 0);
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+fn timed_out() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "the other end stopped")
+}
+
+/// Writes all of `data` to `fd`, giving up when no progress is possible
+/// for `wait`.
+fn write_all(fd: OwnedFd, data: &[u8], wait: Duration) -> io::Result<usize> {
+    let mut file = File::from(fd);
+    let mut done = 0;
+    while done < data.len() {
+        if !ready(&file, POLLOUT, wait)? {
+            return Err(timed_out());
+        }
+        let end = data.len().min(done + PIPE_BUF);
+        match file.write(&data[done..end]) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => done += n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(done)
+}
+
+/// Reads `fd` to its end, failing with `InvalidData` past `limit` bytes or
+/// `TimedOut` when nothing comes for `wait`.
+fn read_all(fd: OwnedFd, limit: usize, wait: Duration) -> io::Result<Vec<u8>> {
+    let mut file = File::from(fd);
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 64 << 10];
+    loop {
+        if !ready(&file, POLLIN, wait)? {
+            return Err(timed_out());
+        }
+        match file.read(&mut buf) {
+            Ok(0) => return Ok(out),
+            Ok(n) if out.len() + n > limit => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("is larger than {limit} bytes"),
+                ));
+            }
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+
+    fn dict(items: &[(&str, Value)]) -> Dict {
+        items
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), OwnedValue::try_from(v.clone()).unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn owner_changed_options() {
+        let o = dict(&[
+            ("mime_types", Value::from(vec![MIME_TEXT, "text/html"])),
+            ("session_is_owner", Value::from(true)),
+        ]);
+        assert_eq!(
+            parse_owner(&o),
+            (vec![MIME_TEXT.to_owned(), "text/html".to_owned()], true)
+        );
+        assert_eq!(parse_owner(&dict(&[])), (Vec::new(), false));
+        let wrong = dict(&[("mime_types", Value::from(MIME_TEXT))]);
+        assert_eq!(parse_owner(&wrong), (Vec::new(), false));
+    }
+
+    #[test]
+    fn an_offer_names_every_alias_in_order() {
+        let (map, types) = offer(vec![
+            (MIME_TEXT.into(), b"t".to_vec()),
+            (MIME_PNG.into(), b"p".to_vec()),
+        ]);
+        assert_eq!(types, [MIME_TEXT, "text/plain", "UTF8_STRING", MIME_PNG]);
+        assert_eq!(&*map["UTF8_STRING"], b"t");
+        assert_eq!(&*map[MIME_PNG], b"p");
+        assert_eq!(map.len(), 4);
+        let v = Value::from(types);
+        assert_eq!(v.value_signature().to_string(), "as");
+    }
+
+    #[test]
+    fn the_preferred_offered_type_is_read() {
+        let offered: Vec<String> = ["image/png", "TEXT/PLAIN", "UTF8_STRING", "text/uri-list"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(
+            pick(&offered),
+            vec![
+                (MIME_TEXT, "TEXT/PLAIN".to_owned()),
+                (MIME_PNG, "image/png".to_owned())
+            ]
+        );
+        assert_eq!(pick(&["x/y".to_owned()]), vec![]);
+    }
+
+    #[test]
+    fn a_pipe_is_read_to_its_end_within_the_limit() {
+        let (mut w, r) = UnixStream::pair().unwrap();
+        w.write_all(b"hello").unwrap();
+        drop(w);
+        let got = read_all(OwnedFd::from(r), 5, Duration::from_secs(1)).unwrap();
+        assert_eq!(got, b"hello");
+
+        let (mut w, r) = UnixStream::pair().unwrap();
+        w.write_all(b"hello!").unwrap();
+        drop(w);
+        let e = read_all(OwnedFd::from(r), 5, Duration::from_secs(1)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+
+        let (w, r) = UnixStream::pair().unwrap();
+        let e = read_all(OwnedFd::from(r), 5, Duration::from_millis(50)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        drop(w);
+    }
+
+    #[test]
+    fn a_pipe_gets_everything_or_a_timeout() {
+        let (w, mut r) = UnixStream::pair().unwrap();
+        let data: Vec<u8> = (0..300_000u32).map(|i| i as u8).collect();
+        let reader = thread::spawn(move || {
+            let mut got = Vec::new();
+            r.read_to_end(&mut got).unwrap();
+            got
+        });
+        let n = write_all(OwnedFd::from(w), &data, Duration::from_secs(1)).unwrap();
+        assert_eq!(n, data.len());
+        assert_eq!(reader.join().unwrap(), data);
+
+        let (w, r) = UnixStream::pair().unwrap();
+        let e = write_all(OwnedFd::from(w), &data, Duration::from_millis(50)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        drop(r);
+    }
+}

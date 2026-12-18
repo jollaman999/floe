@@ -1,1 +1,151 @@
-//! Clipboard and file sharing between server and client.
+//! Clipboard sharing between server and client.
+//!
+//! Each side has a [`Clipboard`]: [`watch`](Clipboard::watch) reports what another
+//! program put on the desktop clipboard, [`set`](Clipboard::set) puts what the peer
+//! sent. Contents travel as (MIME type, bytes) pairs, the `formats` of
+//! `proto::Msg::ClipOffer`, in three types:
+//!
+//! | MIME | bytes |
+//! |------|-------|
+//! | [`MIME_TEXT`] | UTF-8 text, LF line ends |
+//! | [`MIME_HTML`] | UTF-8 HTML fragment or document |
+//! | [`MIME_PNG`] | a PNG file |
+//!
+//! Loops are cut in two places. A backend ignores changes it made itself, and a
+//! change whose [`fingerprint`] equals what the peer last sent or what was last
+//! reported is not reported: the other side holds it already. A clipboard manager
+//! that copies what was just set would otherwise send it back.
+//!
+//! Backends: [`portal::PortalClipboard`] on Linux (the Clipboard portal on a
+//! RemoteDesktop session), [`windows::WinClipboard`] on Windows.
+
+use std::fmt;
+
+pub mod bitmap;
+pub mod convert;
+mod gate;
+
+#[cfg(target_os = "linux")]
+pub mod portal;
+#[cfg(windows)]
+pub mod windows;
+
+pub use gate::{Delivery, Gate, fingerprint, offer_len};
+
+/// UTF-8 text with LF line ends.
+pub const MIME_TEXT: &str = "text/plain;charset=utf-8";
+/// UTF-8 HTML.
+pub const MIME_HTML: &str = "text/html";
+/// A PNG file.
+pub const MIME_PNG: &str = "image/png";
+
+/// Clipboard contents as (MIME type, bytes) pairs.
+pub type Formats = Vec<(String, Vec<u8>)>;
+
+/// Called with each change another program made to the desktop clipboard.
+pub type OnChange = Box<dyn FnMut(Formats) + Send>;
+
+/// The desktop clipboard of one side.
+pub trait Clipboard {
+    /// Reports later changes made by other programs to `on_change`, replacing an
+    /// earlier callback. It runs on a thread of the backend; it must not call
+    /// `watch` itself, and a slow one delays the next change.
+    fn watch(&mut self, on_change: OnChange);
+
+    /// Puts `formats` on the desktop clipboard. Types other than the three MIME
+    /// constants are skipped; none of them left is [`ClipError::NoUsableFormat`].
+    fn set(&mut self, formats: Formats) -> Result<(), ClipError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipError {
+    /// None of the formats is one this crate handles.
+    NoUsableFormat,
+    /// An offer or a single format is larger than allowed.
+    TooLarge { len: usize, max: usize },
+    /// The clipboard session is gone (Linux: the portal closed it).
+    Closed,
+    /// An image could not be decoded or converted.
+    Image(String),
+    /// A system call failed (Windows).
+    Os(String),
+    /// A portal call failed (Linux).
+    Portal(String),
+}
+
+impl fmt::Display for ClipError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoUsableFormat => f.write_str("no clipboard format this side can use"),
+            Self::TooLarge { len, max } => write!(f, "clipboard of {len} bytes exceeds {max}"),
+            Self::Closed => f.write_str("the clipboard session is closed"),
+            Self::Image(e) => write!(f, "image: {e}"),
+            Self::Os(e) => write!(f, "system: {e}"),
+            Self::Portal(e) => write!(f, "portal: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ClipError {}
+
+/// The canonical MIME type `mime` stands for, ignoring ASCII case. Plain
+/// `text/plain` is taken as UTF-8.
+pub fn canonical_mime(mime: &str) -> Option<&'static str> {
+    [
+        (MIME_TEXT, MIME_TEXT),
+        ("text/plain", MIME_TEXT),
+        (MIME_HTML, MIME_HTML),
+        (MIME_PNG, MIME_PNG),
+    ]
+    .into_iter()
+    .find(|(m, _)| m.eq_ignore_ascii_case(mime))
+    .map(|(_, c)| c)
+}
+
+/// `formats` with canonical MIME types, unknown ones and repeats dropped, in
+/// the order text, HTML, PNG.
+pub fn usable(formats: Formats) -> Result<Formats, ClipError> {
+    let mut out: Formats = Vec::new();
+    for want in [MIME_TEXT, MIME_HTML, MIME_PNG] {
+        if let Some((_, data)) = formats
+            .iter()
+            .find(|(m, _)| canonical_mime(m) == Some(want))
+        {
+            out.push((want.to_owned(), data.clone()));
+        }
+    }
+    if out.is_empty() {
+        return Err(ClipError::NoUsableFormat);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mimes_are_matched_without_case_and_ordered() {
+        assert_eq!(canonical_mime("TEXT/PLAIN"), Some(MIME_TEXT));
+        assert_eq!(canonical_mime("text/plain;charset=UTF-8"), Some(MIME_TEXT));
+        assert_eq!(canonical_mime("text/uri-list"), None);
+        let got = usable(vec![
+            ("image/png".into(), b"p".to_vec()),
+            ("text/uri-list".into(), b"u".to_vec()),
+            ("text/plain".into(), b"t".to_vec()),
+            (MIME_TEXT.into(), b"second".to_vec()),
+        ])
+        .unwrap();
+        assert_eq!(
+            got,
+            vec![
+                (MIME_TEXT.to_owned(), b"t".to_vec()),
+                (MIME_PNG.to_owned(), b"p".to_vec()),
+            ]
+        );
+        assert_eq!(
+            usable(vec![("x/y".into(), Vec::new())]),
+            Err(ClipError::NoUsableFormat)
+        );
+    }
+}
