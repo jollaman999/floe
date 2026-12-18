@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 proto.workspace = true
+clip = { path = "../clip" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

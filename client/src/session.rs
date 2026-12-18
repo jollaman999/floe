@@ -1,9 +1,10 @@
 //! The connection to the server: handshake, `Hello` / `Welcome`, the control
-//! messages and the motion datagrams, and reconnecting. Platform independent;
-//! the injector behind [`InjectorHandle`] does the platform part.
+//! messages and the motion datagrams, the clipboard, and reconnecting.
+//! Platform independent; the injector behind [`InjectorHandle`] does the
+//! platform part.
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use proto::{Conn, ConnReader, ConnWriter, MotionReceiver, MotionSender, Msg, PROTOCOL_VERSION};
 
+use crate::cliplink::ClipLink;
 use crate::inject::{Cmd, Screen};
 use crate::{ClientConfig, ClientError};
 
@@ -43,6 +45,9 @@ pub(crate) enum Event {
 /// The running injector, seen from the connection side.
 pub(crate) struct InjectorHandle {
     pub cmds: Sender<Cmd>,
+    /// The desktop clipboard, when the session has access to it; each
+    /// connection in turn shares it with the server.
+    pub clip: Option<Arc<ClipLink>>,
 }
 
 fn log(msg: impl AsRef<str>) {
@@ -140,7 +145,10 @@ fn wait_conn(conn: &Connection, id: u64, screen: &mut Screen, events: &Receiver<
 
 /// One connected session with its two threads.
 struct Connection {
-    writer: Arc<Mutex<ConnWriter>>,
+    /// The control socket, to shut down without waiting for the writer, which
+    /// a large clipboard offer may hold.
+    stream: TcpStream,
+    clip: Option<Arc<ClipLink>>,
     stop: Arc<AtomicBool>,
     control: Option<JoinHandle<String>>,
     motion: Option<JoinHandle<()>>,
@@ -155,6 +163,7 @@ impl Connection {
         id: u64,
     ) -> Result<Connection, ClientError> {
         let stream = TcpStream::connect_timeout(&cfg.server, CONNECT_TIMEOUT)?;
+        let control_stream = stream.try_clone()?;
         let timeouts = stream.try_clone()?;
         timeouts.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
         timeouts.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
@@ -207,13 +216,22 @@ impl Connection {
                 .name("motion".into())
                 .spawn(move || motion_loop(receiver, sender, cmds, &stop))?
         };
+        if let Some(link) = &inj.clip {
+            let writer = writer.clone();
+            link.connect(move |m| {
+                writer
+                    .lock()
+                    .map(|mut w| w.send(&m).is_ok())
+                    .unwrap_or(false)
+            });
+        }
         let control = {
             let (writer, cmds, events) = (writer.clone(), inj.cmds.clone(), events_tx.clone());
-            let stop = stop.clone();
+            let (stop, clip) = (stop.clone(), inj.clip.clone());
             thread::Builder::new()
                 .name("control".into())
                 .spawn(move || {
-                    let reason = control_loop(reader, &writer, &cmds);
+                    let reason = control_loop(reader, &writer, &cmds, clip.as_deref());
                     stop.store(true, Ordering::Relaxed);
                     let _ = events.send(Event::ConnEnded {
                         id,
@@ -223,7 +241,8 @@ impl Connection {
                 })?
         };
         Ok(Connection {
-            writer,
+            stream: control_stream,
+            clip: inj.clip.clone(),
             stop,
             control: Some(control),
             motion: Some(motion),
@@ -231,15 +250,17 @@ impl Connection {
     }
 
     fn shutdown(&self) {
-        if let Ok(w) = self.writer.lock() {
-            let _ = w.shutdown();
-        }
+        let _ = self.stream.shutdown(Shutdown::Both);
     }
 
-    /// Stops both threads; returns why the control channel ended.
+    /// Stops both threads and the clipboard sharing; returns why the control
+    /// channel ended.
     fn close(mut self) -> String {
         self.stop.store(true, Ordering::Relaxed);
         self.shutdown();
+        if let Some(link) = self.clip.take() {
+            link.disconnect();
+        }
         let reason = self
             .control
             .take()
@@ -288,7 +309,12 @@ pub(crate) fn command_of(m: &Msg) -> Option<Cmd> {
 }
 
 /// Reads control messages until the channel ends; returns why.
-fn control_loop(mut reader: ConnReader, writer: &Mutex<ConnWriter>, cmds: &Sender<Cmd>) -> String {
+fn control_loop(
+    mut reader: ConnReader,
+    writer: &Mutex<ConnWriter>,
+    cmds: &Sender<Cmd>,
+    clip: Option<&ClipLink>,
+) -> String {
     let mut ignored_kinds: Vec<&'static str> = Vec::new();
     loop {
         let msg = match reader.recv() {
@@ -297,6 +323,13 @@ fn control_loop(mut reader: ConnReader, writer: &Mutex<ConnWriter>, cmds: &Sende
                 return "server closed the connection".into();
             }
             Err(e) => return e.to_string(),
+        };
+        let msg = match (msg, clip) {
+            (Msg::ClipOffer { seq, formats }, Some(link)) => {
+                link.offer(seq, formats);
+                continue;
+            }
+            (m, _) => m,
         };
         match &msg {
             Msg::Enter { x, y } => log(format!("enter at ({x}, {y})")),
@@ -534,6 +567,82 @@ mod tests {
         (hello, pong)
     }
 
+    /// Accepts the client's next connection and answers its Hello.
+    fn accept(listener: &TcpListener) -> Conn {
+        let (s, _) = listener.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut conn = Conn::server(s, "pw").unwrap();
+        assert!(matches!(conn.recv().unwrap(), Msg::Hello { .. }));
+        conn.send(&Msg::Welcome {
+            version: PROTOCOL_VERSION,
+            session_id: 1,
+        })
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn the_clipboard_follows_each_connection_and_is_released_at_the_end() {
+        use crate::cliplink::tests::{Boxed, FakeClipboard, text};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _udp = UdpSocket::bind(addr).unwrap();
+        let fake = FakeClipboard::default();
+        let link = Arc::new(ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap());
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let cfg = ClientConfig {
+            server: addr,
+            secret: "pw".into(),
+            name: "test-desk".into(),
+        };
+        let client = {
+            let ev_tx = ev_tx.clone();
+            thread::spawn(move || {
+                let inj = InjectorHandle {
+                    cmds: cmd_tx,
+                    clip: Some(link),
+                };
+                serve(&cfg, screen(), &inj, &ev_tx, &ev_rx)
+            })
+        };
+
+        let mut first = accept(&listener);
+        first
+            .send(&Msg::ClipOffer {
+                seq: 4,
+                formats: text("from the server"),
+            })
+            .unwrap();
+        assert_eq!(fake.wait_sets(1), vec![text("from the server")]);
+        fake.change(text("copied here"));
+        assert_eq!(
+            first.recv().unwrap(),
+            Msg::ClipOffer {
+                seq: 0,
+                formats: text("copied here")
+            }
+        );
+        drop(first);
+
+        let mut second = accept(&listener);
+        second.send(&Msg::Ping { t_us: 1 }).unwrap();
+        assert_eq!(second.recv().unwrap(), Msg::Pong { t_us: 1 });
+        fake.change(text("copied again"));
+        assert_eq!(
+            second.recv().unwrap(),
+            Msg::ClipOffer {
+                seq: 1,
+                formats: text("copied again")
+            }
+        );
+
+        ev_tx.send(Event::Stop).unwrap();
+        assert!(client.join().unwrap().is_ok());
+        assert!(*fake.dropped.lock().unwrap());
+        assert_eq!(fake.wait_sets(1).len(), 1);
+    }
+
     #[test]
     fn serves_a_session_and_reports_disconnect() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -554,7 +663,10 @@ mod tests {
                 serve(
                     &cfg,
                     screen(),
-                    &InjectorHandle { cmds: cmd_tx },
+                    &InjectorHandle {
+                        cmds: cmd_tx,
+                        clip: None,
+                    },
                     &ev_tx,
                     &ev_rx,
                 )

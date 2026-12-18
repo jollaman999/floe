@@ -4,6 +4,9 @@
 //! hooks and Raw Input watch the local mouse and keyboard; when the cursor hits the
 //! configured edge, input is swallowed locally and sent to the client until the
 //! virtual cursor crosses back, Scroll Lock is pressed or the client goes away.
+//! The clipboard is shared both ways while connected: a change made by another
+//! program goes to the client as `ClipOffer`, and the client's offers are put on
+//! the local clipboard.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::fmt;
@@ -16,6 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use clip::{ClipError, Clipboard};
 use proto::{
     Conn, ConnWriter, MOTION_PACKET_LEN, MotionFilter, MotionKey, MotionSender, Msg,
     PROTOCOL_VERSION, ProtoError,
@@ -27,6 +31,7 @@ macro_rules! log {
     };
 }
 
+mod cliplink;
 mod edge;
 mod engine;
 mod keymap;
@@ -158,7 +163,7 @@ pub fn run(cfg: ServerConfig) -> Result<(), ServerError> {
         loop {
             let (stream, addr) = listener.accept()?;
             log!("connection from {addr}");
-            match session(stream, &udp, &cfg, win::start_capture) {
+            match session(stream, &udp, &cfg, win::start_capture, open_clipboard) {
                 Ok(()) => log!("session with {addr} ended, local mode"),
                 Err(e) => log!("session with {addr} failed: {e}, local mode"),
             }
@@ -169,6 +174,11 @@ pub fn run(cfg: ServerConfig) -> Result<(), ServerError> {
         let _ = cfg;
         Err(ServerError::Unsupported)
     }
+}
+
+#[cfg(windows)]
+fn open_clipboard() -> Result<Box<dyn Clipboard + Send>, ClipError> {
+    Ok(Box::new(clip::windows::WinClipboard::new()?))
 }
 
 /// Session events delivered to the thread that owns the control channel writer.
@@ -305,16 +315,18 @@ fn punch_loop(
     }
 }
 
-/// Serves one accepted connection until it ends. Local input is released before
-/// this returns.
-pub(crate) fn session<F>(
+/// Serves one accepted connection until it ends. Local input is released, and
+/// the clipboard `open_clipboard` gave closed, before this returns.
+pub(crate) fn session<F, C>(
     stream: TcpStream,
     udp: &UdpSocket,
     cfg: &ServerConfig,
     start_capture: F,
+    open_clipboard: C,
 ) -> Result<(), ServerError>
 where
     F: FnOnce(CaptureParams) -> Result<Box<dyn Capture>, ServerError>,
+    C: FnOnce() -> Result<Box<dyn Clipboard + Send>, ClipError>,
 {
     let control = stream.try_clone()?;
     control.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
@@ -342,9 +354,24 @@ where
     };
 
     let (tx, rx) = mpsc::channel();
+    let clipboard = match open_clipboard()
+        .map_err(|e| e.to_string())
+        .and_then(|cb| cliplink::ClipLink::start(cb).map_err(|e| e.to_string()))
+    {
+        Ok(link) => {
+            let tx = tx.clone();
+            link.connect(move |m| tx.send(Event::Send(m)).is_ok());
+            Some(Arc::new(link))
+        }
+        Err(e) => {
+            log!("clipboard not shared: {e}");
+            None
+        }
+    };
     let (mut reader, mut writer) = conn.split();
     let reader_thread = {
         let tx = tx.clone();
+        let clipboard = clipboard.clone();
         thread::spawn(move || {
             loop {
                 match reader.recv() {
@@ -362,6 +389,10 @@ where
                             break;
                         }
                     }
+                    Ok(Msg::ClipOffer { seq, formats }) => match &clipboard {
+                        Some(link) => link.offer(seq, formats),
+                        None => log!("ignoring ClipOffer: no clipboard"),
+                    },
                     Ok(other) => log!("ignoring {}", msg_name(&other)),
                     Err(e) => {
                         let _ = tx.send(Event::Closed(format!("connection lost: {e}")));
@@ -387,8 +418,12 @@ where
     };
     let _ = writer.shutdown();
     stop.store(true, Ordering::Release);
+    if let Some(link) = &clipboard {
+        link.disconnect();
+    }
     let _ = reader_thread.join();
     let _ = punch.join();
+    drop(clipboard);
     result
 }
 
@@ -507,6 +542,79 @@ mod tests {
         (listener, udp)
     }
 
+    fn no_clipboard() -> Result<Box<dyn Clipboard + Send>, ClipError> {
+        Err(ClipError::Closed)
+    }
+
+    /// Connects, says Hello and reads Welcome and the fake capture's Enter.
+    fn connect(addr: SocketAddr) -> Conn {
+        let stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut client = Conn::client(stream, SECRET).unwrap();
+        client
+            .send(&Msg::Hello {
+                version: PROTOCOL_VERSION,
+                screen_w: 100,
+                screen_h: 100,
+                name: String::new(),
+            })
+            .unwrap();
+        assert!(matches!(client.recv().unwrap(), Msg::Welcome { .. }));
+        assert_eq!(client.recv().unwrap(), Msg::Enter { x: 0, y: 7 });
+        client
+    }
+
+    #[test]
+    fn clipboard_goes_both_ways_and_closes_with_the_session() {
+        use cliplink::tests::{Boxed, FakeClipboard, text};
+        let (listener, udp) = bind();
+        let addr = listener.local_addr().unwrap();
+        let fake = FakeClipboard::default();
+        let server = {
+            let fake = fake.clone();
+            thread::spawn(move || {
+                let (s, _) = listener.accept().unwrap();
+                session(
+                    s,
+                    &udp,
+                    &config(),
+                    fake_capture(Arc::default()),
+                    move || Ok(Box::new(Boxed(fake)) as Box<dyn Clipboard + Send>),
+                )
+            })
+        };
+        let mut client = connect(addr);
+        client
+            .send(&Msg::ClipOffer {
+                seq: 9,
+                formats: text("from the client"),
+            })
+            .unwrap();
+        assert_eq!(fake.wait_sets(1), vec![text("from the client")]);
+
+        fake.change(text("from the server"));
+        let offer = loop {
+            match client.recv().unwrap() {
+                Msg::Ping { .. } => {}
+                m => break m,
+            }
+        };
+        assert_eq!(
+            offer,
+            Msg::ClipOffer {
+                seq: 0,
+                formats: text("from the server")
+            }
+        );
+
+        drop(client);
+        assert!(server.join().unwrap().is_ok());
+        assert!(*fake.dropped.lock().unwrap());
+        assert_eq!(fake.wait_sets(1).len(), 1);
+    }
+
     #[test]
     fn hello_welcome_motion_to_punched_address_and_release_on_disconnect() {
         let (listener, udp) = bind();
@@ -516,7 +624,7 @@ mod tests {
             let stopped = stopped.clone();
             thread::spawn(move || {
                 let (s, _) = listener.accept().unwrap();
-                session(s, &udp, &config(), fake_capture(stopped))
+                session(s, &udp, &config(), fake_capture(stopped), no_clipboard)
             })
         };
 
@@ -597,7 +705,7 @@ mod tests {
                 let stopped = stopped.clone();
                 thread::spawn(move || {
                     let (s, _) = listener.accept().unwrap();
-                    session(s, &udp, &config(), fake_capture(stopped))
+                    session(s, &udp, &config(), fake_capture(stopped), no_clipboard)
                 })
             };
             let mut client = Conn::client(TcpStream::connect(addr).unwrap(), SECRET).unwrap();
@@ -617,7 +725,13 @@ mod tests {
         let server = thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
             let started = Instant::now();
-            let r = session(s, &udp, &config(), fake_capture(Arc::default()));
+            let r = session(
+                s,
+                &udp,
+                &config(),
+                fake_capture(Arc::default()),
+                no_clipboard,
+            );
             (r, started.elapsed())
         });
         let _idle = TcpStream::connect(addr).unwrap();
@@ -635,9 +749,13 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
-            session(s, &udp, &config(), |_| {
-                Err(ServerError::Capture("no hooks".into()))
-            })
+            session(
+                s,
+                &udp,
+                &config(),
+                |_| Err(ServerError::Capture("no hooks".into())),
+                no_clipboard,
+            )
         });
         let mut client = Conn::client(TcpStream::connect(addr).unwrap(), SECRET).unwrap();
         client
@@ -666,7 +784,7 @@ mod tests {
             thread::spawn(move || {
                 let (s, _) = listener.accept().unwrap();
                 let started = Instant::now();
-                let r = session(s, &udp, &config(), fake_capture(stopped));
+                let r = session(s, &udp, &config(), fake_capture(stopped), no_clipboard);
                 (r, started.elapsed())
             })
         };

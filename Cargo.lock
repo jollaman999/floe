@@ -744,6 +744,7 @@ dependencies = [
 name = "server"
 version = "0.1.0"
 dependencies = [
+ "clip",
  "proto",
  "windows-sys 0.61.2",
 ]

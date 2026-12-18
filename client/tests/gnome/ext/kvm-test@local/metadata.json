@@ -1,6 +1,6 @@
 {
   "uuid": "kvm-test@local",
   "name": "kvm client test helper",
-  "description": "Test helper: reports the pointer position, modifier state and windows over D-Bus. Draws nothing.",
+  "description": "Test helper: reports the pointer position, modifier state and windows, and reads and sets the clipboard, over D-Bus. Draws nothing.",
   "shell-version": ["50"]
 }

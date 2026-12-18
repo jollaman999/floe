@@ -11,11 +11,17 @@
 //! from it to the server's UDP port (the TCP port). The server sends motion to
 //! where that came from; NATs and stateful firewalls keep the path open. The
 //! server's `Ping` is answered with a `Pong` carrying the same value.
+//!
+//! When the portal grants clipboard access, the desktop clipboard is shared
+//! with the server both ways: a change made by another program goes out as
+//! `ClipOffer`, and the server's offers are put on the clipboard.
 
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod cliplink;
 #[cfg(target_os = "linux")]
 mod ei;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

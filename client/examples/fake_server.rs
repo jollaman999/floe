@@ -12,9 +12,14 @@
 //! button N down|up     proto::BUTTON_* number
 //! wheel DX DY          120 per notch, positive DY = up
 //! leave                Leave
+//! offer MIME FILE...   ClipOffer with the contents of each FILE as MIME
 //! sleep MS
 //! bye                  Bye (if the client is still there), then wait for the next client
 //! ```
+//!
+//! Messages from the client are printed as `got MSG`; a `ClipOffer` as
+//! `got ClipOffer seq N: MIME LEN fnv64 HASH ...`, with the text of a
+//! `text/plain` format quoted after its hash. The hash is 64-bit FNV-1a.
 //!
 //! usage: fake_server [--listen ADDR] --secret SECRET
 
@@ -95,11 +100,20 @@ fn serve(addr: SocketAddr, secret: &str) -> Result<(), Box<dyn std::error::Error
         let (mut reader, writer) = conn.split();
         thread::spawn(move || {
             while let Ok(m) = reader.recv() {
-                say(&format!("got {m:?}"));
+                match m {
+                    Msg::ClipOffer { seq, formats } => {
+                        say(&format!("got ClipOffer seq {seq}: {}", describe(&formats)))
+                    }
+                    m => say(&format!("got {m:?}")),
+                }
             }
             say("client gone");
         });
-        let mut s = Script { writer, motion };
+        let mut s = Script {
+            writer,
+            motion,
+            seq: 0,
+        };
         loop {
             let Some(line) = lines.next() else {
                 return Ok(());
@@ -115,6 +129,27 @@ fn serve(addr: SocketAddr, secret: &str) -> Result<(), Box<dyn std::error::Error
             }
         }
     }
+}
+
+/// 64-bit FNV-1a, for comparing clipboard data in the log.
+fn fnv64(data: &[u8]) -> u64 {
+    data.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+fn describe(formats: &[(String, Vec<u8>)]) -> String {
+    let parts: Vec<String> = formats
+        .iter()
+        .map(|(mime, data)| {
+            let mut p = format!("{mime} {} fnv64 {:016x}", data.len(), fnv64(data));
+            if mime.starts_with("text/plain") {
+                p.push_str(&format!(" {:?}", String::from_utf8_lossy(data)));
+            }
+            p
+        })
+        .collect();
+    parts.join(", ")
 }
 
 /// Waits for the client's first motion keepalive and returns where it came from.
@@ -134,6 +169,7 @@ fn learn_peer(conn: &Conn, udp: &UdpSocket) -> io::Result<SocketAddr> {
 struct Script {
     writer: ConnWriter,
     motion: MotionSender,
+    seq: u32,
 }
 
 impl Script {
@@ -190,6 +226,21 @@ impl Script {
                 dy: int(2)?,
             })?,
             Some("leave") => self.writer.send(&Msg::Leave)?,
+            Some("offer") => {
+                let pairs = &w[1..];
+                if pairs.is_empty() || pairs.len() % 2 != 0 {
+                    return Err("expected MIME FILE pairs".into());
+                }
+                let mut formats = Vec::new();
+                for p in pairs.chunks(2) {
+                    formats.push((p[0].to_owned(), std::fs::read(p[1])?));
+                }
+                self.seq = self.seq.wrapping_add(1);
+                self.writer.send(&Msg::ClipOffer {
+                    seq: self.seq,
+                    formats,
+                })?;
+            }
             Some("sleep") => thread::sleep(Duration::from_millis(int(1)? as u64)),
             Some("bye") => {
                 let _ = self.writer.send(&Msg::Bye);

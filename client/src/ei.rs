@@ -7,6 +7,7 @@
 
 use std::collections::BTreeSet;
 use std::os::unix::net::UnixStream;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,6 +18,7 @@ use reis::enumflags2::BitFlags;
 use reis::event::{DeviceCapability, EiEvent, EiEventConverter};
 
 use crate::ClientError;
+use crate::cliplink::ClipLink;
 use crate::inject::{Cmd, Ignored, Op, Rect, Screen, State, coalesce};
 use crate::portal;
 use crate::session::{Event, InjectorHandle};
@@ -36,6 +38,11 @@ pub(crate) fn start(events: Sender<Event>) -> Result<InjectorHandle, ClientError
     let token_file = portal::default_token_file();
     let (session, fd) =
         portal::open(token_file.as_deref(), |m| log(m)).map_err(ClientError::Injector)?;
+    let clip = if session.clipboard_enabled() {
+        join_clipboard(&session)
+    } else {
+        None
+    };
     let ctx = ei::Context::new(UnixStream::from(fd))?;
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
@@ -79,7 +86,24 @@ pub(crate) fn start(events: Sender<Event>) -> Result<InjectorHandle, ClientError
             let why = inj.run(&rx);
             let _ = inj.events.send(Event::InjectorFailed(why));
         })?;
-    Ok(InjectorHandle { cmds: tx })
+    Ok(InjectorHandle { cmds: tx, clip })
+}
+
+/// The clipboard of `session`, on its connection; `None` (logged) when it
+/// cannot be joined. It stops working when the session closes.
+fn join_clipboard(session: &portal::Session) -> Option<Arc<ClipLink>> {
+    let attached =
+        clip::portal::PortalClipboard::attach(session.connection().clone(), session.path());
+    let link = attached
+        .map_err(|e| e.to_string())
+        .and_then(|cb| ClipLink::start(Box::new(cb)).map_err(|e| e.to_string()));
+    match link {
+        Ok(l) => Some(Arc::new(l)),
+        Err(e) => {
+            log(format!("clipboard not shared: {e}"));
+            None
+        }
+    }
 }
 
 /// What routing needs to know about a libei device.

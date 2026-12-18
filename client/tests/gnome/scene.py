@@ -1,9 +1,9 @@
 # Inside the container: the fake server and the client under test, GNOME's
 # permission dialog answered through desk.py, then checks of what reached
-# GNOME. Writes OUT/results.txt (one PASS/FAIL line per check), the logs and
+# GNOME and of the clipboard both ways. Writes OUT/results.txt (one PASS/FAIL line per check), the logs and
 # screenshots to OUT. Exit code 1 when a check failed.
 # usage: scene.py OUT
-import json, os, re, subprocess, sys, threading, time
+import base64, json, os, re, struct, subprocess, sys, threading, time, zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import desk
@@ -15,6 +15,7 @@ TOKEN = os.path.expanduser("~/.local/state")
 DIALOG = "xdg-desktop-portal-gnome"
 PROBE = "org.kvmtest.Editor"
 SHIFT, CONTROL = 1, 4
+MIME_TEXT = "text/plain;charset=utf-8"
 results = []
 
 
@@ -30,10 +31,44 @@ def finish():
     sys.exit(0 if all(r.startswith("PASS") for r in results) else 1)
 
 
-def probe(method):
+def probe(method, *args):
     r = subprocess.run(["gdbus", "call", "--session", "-d", "org.kvmtest.Probe", "-o", "/org/kvmtest/Probe",
-                        "-m", f"org.kvmtest.Probe.{method}"], capture_output=True, text=True, check=True)
-    return re.match(r"\('(.*)',\)", r.stdout.strip(), re.S).group(1)
+                        "-m", f"org.kvmtest.Probe.{method}", *(f"'{a}'" for a in args)],
+                       capture_output=True, text=True, check=True)
+    m = re.match(r"\('(.*)',\)", r.stdout.strip(), re.S)
+    return m.group(1) if m else ""
+
+
+def clip_get(mime):
+    return base64.b64decode(probe("ClipboardGet", mime))
+
+
+def clip_set(mime, data):
+    probe("ClipboardSet", mime, base64.b64encode(data).decode())
+
+
+def fnv64(data):
+    h = 0xcbf29ce484222325
+    for b in data:
+        h = ((h ^ b) * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+    return f"{h:016x}"
+
+
+def png(w, h):
+    """An RGBA PNG of a colour gradient."""
+    rows = b"".join(b"\0" + bytes(v for x in range(w) for v in (x * 255 // w, y * 255 // h, 90, 255))
+                    for y in range(h))
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+def write(path, data):
+    with open(path, "wb") as f:
+        f.write(data)
+    return path
 
 
 def pointer():
@@ -115,6 +150,45 @@ class FakeServer:
         time.sleep(settle)
 
 
+def offered_from(i, timeout):
+    """The next ClipOffer the fake server got from line index i on, as
+    {mime: (len, fnv64, text or None)}, and its line index."""
+    j, line = fs.wait_line("got ClipOffer", i, timeout)
+    if line is None:
+        return None, i
+    formats = {}
+    for part in re.finditer(r'([\w.+/;=-]+) (\d+) fnv64 ([0-9a-f]{16})(?: "((?:[^"\\]|\\.)*)")?',
+                            line.split(": ", 1)[1]):
+        formats[part.group(1)] = (int(part.group(2)), part.group(3), part.group(4))
+    return formats, j + 1
+
+
+def server_to_gnome(tag, text, html=None, image=None):
+    """The fake server offers text (and HTML and a PNG); checks GNOME's
+    clipboard holds each, and that nothing comes back."""
+    args = [MIME_TEXT, write(f"/tmp/clip-{tag}.txt", text.encode())]
+    if html is not None:
+        args += ["text/html", write(f"/tmp/clip-{tag}.html", html.encode())]
+    if image is not None:
+        args += ["image/png", write(f"/tmp/clip-{tag}.png", image)]
+    n = len(fs.lines)
+    fs.cmd("offer " + " ".join(args), 0.5)
+    types = wait(lambda: (t := json.loads(probe("ClipboardTypes") or "[]")) and MIME_TEXT in t and t, 5) or []
+    check(f"{tag}: server offer appears on GNOME's clipboard", MIME_TEXT in types, str(types))
+    got = clip_get(MIME_TEXT).decode(errors="replace")
+    check(f"{tag}: GNOME reads the server's text", got == text, repr(got))
+    if html is not None:
+        got = clip_get("text/html").decode(errors="replace")
+        check(f"{tag}: GNOME reads the server's HTML", got == html, repr(got))
+    if image is not None:
+        got = clip_get("image/png")
+        check(f"{tag}: GNOME reads the server's PNG byte for byte", got == image,
+              f"{len(got)} bytes, want {len(image)}")
+    time.sleep(1.0)
+    echo, _ = offered_from(n, 0.1)
+    check(f"{tag}: the server's offer is not sent back", echo is None, str(echo))
+
+
 def start_client(n):
     log = open(f"{OUT}/client-{n}.log", "w")
     return subprocess.Popen(["/opt/connect", "--server", "127.0.0.1:24900", "--secret", SECRET],
@@ -194,6 +268,25 @@ typed = open(TYPED).read() if os.path.exists(TYPED) else ""
 check("keys typed into the editor", typed == "helloW", repr(typed))
 d("shot", f"{OUT}/2-typed.png")
 
+# Clipboard, server to GNOME: text, HTML and an image in one offer.
+image = png(64, 48)
+server_to_gnome("clip", "Floe clipboard \u2713 line 1\nline 2", "<b>Floe</b> clipboard", image)
+
+# Clipboard, GNOME to server: Ctrl+A, Ctrl+C in the editor.
+n = len(fs.lines)
+fs.cmd("key 29 down", 0.1)
+fs.cmd("tap 30 46", 0.1)
+fs.cmd("key 29 up", 0.3)
+got, n = offered_from(n, 10)
+check("text copied in a GNOME app reaches the server", got is not None and got.get(MIME_TEXT, (0, 0, None))[2] == "helloW",
+      str(got))
+
+# An image put on GNOME's clipboard reaches the server unchanged.
+clip_set("image/png", image)
+got, n = offered_from(n, 10)
+check("an image copied on GNOME reaches the server unchanged",
+      got is not None and got.get("image/png", (0, ""))[:2] == (len(image), fnv64(image)), str(got))
+
 # Held keys are released on Leave and on disconnect.
 fs.cmd("key 42 down", 0.1)
 fs.cmd("key 29 down")
@@ -212,6 +305,14 @@ i, again = fs.wait_line("hello", n, 10)
 check("client reconnects after the server hangs up", again is not None)
 fs.wait_line("motion peer", i or n, 10)
 
+# The clipboard is shared again on the new connection.
+server_to_gnome("reconnect", "after the reconnect")
+n = len(fs.lines)
+clip_set(MIME_TEXT, b"copied after the reconnect")
+got, n = offered_from(n, 10)
+check("a GNOME copy reaches the server after the reconnect",
+      got is not None and got.get(MIME_TEXT, (0, 0, None))[2] == "copied after the reconnect", str(got))
+
 # Second run: the saved restore token opens the session without asking.
 client.terminate()
 client.wait(5)
@@ -223,6 +324,8 @@ _, hello = fs.wait_line("hello", n, 15)
 check("second run connects without a dialog", hello is not None and window(DIALOG) is None)
 fs.cmd("enter 640 200")
 check("second run injects", pointer()[:2] == (640, 200), str(pointer()))
+check("second run: clipboard access granted", "clipboard access granted" in open(f"{OUT}/client-2.log").read())
+server_to_gnome("second-run", "second run text")
 d("shot", f"{OUT}/3-second-run.png")
 fs.cmd("bye")
 client.terminate()
