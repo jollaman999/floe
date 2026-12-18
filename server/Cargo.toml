@@ -13,6 +13,9 @@ reis = { version = "0.7", default-features = false }
 rustix = { version = "1", default-features = false, features = ["std", "event"] }
 zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
 x11rb = { version = "0.14", features = ["randr", "xfixes", "xinput", "xkb"] }
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

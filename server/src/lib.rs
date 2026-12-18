@@ -61,6 +61,8 @@ mod portal;
 #[cfg(windows)]
 mod win;
 #[cfg(target_os = "linux")]
+mod wlr;
+#[cfg(target_os = "linux")]
 mod x11;
 
 pub use edge::Align;
@@ -242,6 +244,8 @@ pub fn run_watched(
     {
         if x11::x11_session() {
             x11::run(cfg, watch, status)
+        } else if wlr::wanted() {
+            wlr::run(cfg, watch, status)
         } else {
             linux::run(cfg, watch, status)
         }
