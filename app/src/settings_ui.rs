@@ -2044,7 +2044,6 @@ pub fn layout(app: &mut SettingsApp, ui: &mut egui::Ui) {
         let out = egui::ScrollArea::vertical()
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                header(ui);
                 app.draw_form(ui);
                 app.draw_actions(ui);
             });
@@ -2194,7 +2193,7 @@ fn theme_of_color_scheme(n: u32) -> Option<egui::Theme> {
 }
 
 /// Opens the settings window and returns when it closes.
-/// The Floe icon and name, centred at the top of a window.
+/// The Floe icon and name, centred at the top of the info window.
 fn header(ui: &mut egui::Ui) {
     let id = egui::Id::NULL.with("floe-header-icon");
     let tex = ui.ctx().data_mut(|d| d.get_temp::<egui::TextureHandle>(id));
@@ -2210,19 +2209,22 @@ fn header(ui: &mut egui::Ui) {
         ui.ctx().data_mut(|d| d.insert_temp(id, t.clone()));
         Some(t)
     });
-    // Icon and name side by side, centred: little height taken.
-    let name = egui::RichText::new("Floe").size(24.0).strong();
-    let galley_w = 70.0;
-    let side = 44.0;
-    let total = side + 8.0 + galley_w;
-    ui.horizontal(|ui| {
-        ui.add_space(((ui.available_width() - total) / 2.0).max(0.0));
+    // As at the top of the README: the icon large, the name and the line
+    // under it.
+    ui.vertical_centered(|ui| {
+        ui.add_space(8.0);
         if let Some(t) = &tex {
-            ui.add(egui::Image::new(t).fit_to_exact_size(egui::vec2(side, side)));
+            ui.add(egui::Image::new(t).fit_to_exact_size(egui::vec2(128.0, 128.0)));
         }
-        ui.label(name);
+        ui.label(egui::RichText::new("Floe").size(30.0).strong());
+        ui.label(
+            egui::RichText::new(
+                "A low-latency, pixel-precise KVM built for high polling rate mice.",
+            )
+            .weak(),
+        );
+        ui.add_space(8.0);
     });
-    ui.add_space(2.0);
 }
 
 /// The port one open info window holds on the loopback interface.
@@ -2235,6 +2237,8 @@ struct InfoApp {
     styled: bool,
     single: Option<std::net::TcpListener>,
     live: Option<(Instant, Option<(String, String, Option<String>)>)>,
+    /// Height of what the window showed when it was last fitted.
+    fitted_h: f32,
 }
 
 impl eframe::App for InfoApp {
@@ -2264,14 +2268,13 @@ impl eframe::App for InfoApp {
         let t = |k: T| k.text(self.lang);
         let line = |ui: &mut egui::Ui, key: &str, value: &str| {
             ui.label(egui::RichText::new(key).weak());
-            ui.label(value);
+            ui.add(egui::Label::new(value).wrap());
             ui.end_row();
         };
-        egui::CentralPanel::default().show(ui, |ui| {
+        let panel = egui::CentralPanel::default().show(ui, |ui| {
             header(ui);
             group(ui, t(T::SectionProgram), |ui| {
                 egui::Grid::new("program").num_columns(2).show(ui, |ui| {
-                    line(ui, "Floe", "A low-latency, pixel-precise KVM");
                     line(ui, t(T::Version), env!("CARGO_PKG_VERSION"));
                     line(ui, t(T::License), "Apache-2.0");
                     ui.label(egui::RichText::new(t(T::Source)).weak());
@@ -2300,7 +2303,18 @@ impl eframe::App for InfoApp {
                     }
                 }
             });
+            ui.min_rect().bottom()
         });
+        // As tall as what it shows: no empty space below.
+        let bottom = panel.inner;
+        if (self.fitted_h - bottom).abs() > 2.0 {
+            let w = ctx.input(|i| i.viewport().inner_rect.map_or(480.0, |r| r.width()));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                w,
+                bottom + 8.0,
+            )));
+            self.fitted_h = bottom;
+        }
     }
 }
 
@@ -2342,6 +2356,7 @@ pub fn run_info() -> ExitCode {
         styled: false,
         single: Some(single),
         live: None,
+        fitted_h: 0.0,
     };
     let r = eframe::run_native(
         TITLE,
