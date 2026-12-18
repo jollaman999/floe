@@ -1,13 +1,14 @@
 # Draws the Floe icon: python3 scripts/draw-icon.py assets
 #
-# A cursor (the synergy-middle pointer outline) hopping from one ice floe to
-# another along a few dots, on a purple-to-blue tile over a water band. Few,
-# bold shapes so it still reads at 16 px. Drawn four times larger, then
-# scaled down, for smooth edges. Needs Pillow.
+# Seen from above: two ice floes on open water, and a cursor (the
+# synergy-middle pointer outline) hopping from one to the other, its shadow
+# on the water below. Few, bold shapes so it still reads at small sizes.
+# Drawn four times larger, then scaled down, for smooth edges. Needs Pillow.
 
+import math
 import sys
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
 OUT = 1024
 K = 4  # supersampling factor
@@ -17,8 +18,6 @@ S = OUT * K
 POINTER = [(56, 12), (56, 216), (108, 163), (129, 208), (154, 196), (134, 152), (196, 152)]
 
 INK = (18, 20, 46, 255)
-ICE = (255, 255, 255, 255)
-ICE_SIDE = (140, 210, 250, 255)
 GOLD = (255, 205, 70, 255)
 
 
@@ -30,41 +29,84 @@ def lerp(a, b, t):
     return tuple(round(a[i] + (b[i] - a[i]) * t) for i in range(len(a)))
 
 
+def water():
+    """Open water from above: light in the middle, deep purple at the edges."""
+    im = Image.new("RGBA", (S, S))
+    px = im.load()
+    inner, outer = (64, 170, 245), (60, 40, 170)
+    cx, cy = S * 0.46, S * 0.44
+    step = K * 2
+    d = ImageDraw.Draw(im)
+    for y in range(0, S, step):
+        for x in range(0, S, step):
+            r = math.hypot(x - cx, y - cy) / (S * 0.72)
+            d.rectangle((x, y, x + step, y + step), fill=lerp(inner, outer, min(1.0, r)) + (255,))
+    del px
+    return im.filter(ImageFilter.GaussianBlur(K * 2))
+
+
+def blob(points, smooth):
+    """A rounded floe outline: the polygon grown and shrunk by `smooth`."""
+    m = Image.new("L", (S, S), 0)
+    ImageDraw.Draw(m).polygon([(s(x), s(y)) for x, y in points], fill=255)
+    m = m.filter(ImageFilter.GaussianBlur(s(smooth)))
+    return m.point(lambda v: 255 if v > 128 else 0)
+
+
+def shifted(mask, dx, dy):
+    return ImageChops.offset(mask, s(dx), s(dy))
+
+
+def layer(im, rgba, mask):
+    """Blends `rgba` over `im` where `mask` is set, at the colour's alpha."""
+    top = Image.new("RGBA", (S, S), rgba[:3] + (0,))
+    top.putalpha(mask.point(lambda v: v * rgba[3] // 255))
+    im.alpha_composite(top)
+
+
 def draw():
-    im = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    tile = Image.new("RGBA", (S, S))
-    td = ImageDraw.Draw(tile)
-    top, bottom = (92, 62, 230, 255), (40, 120, 235, 255)
-    for y in range(S):
-        td.line((0, y, S, y), fill=lerp(top, bottom, y / (S - 1)))
-    # water band
-    td.rectangle((0, s(700), S, S), fill=(22, 52, 140, 255))
-    mask = Image.new("L", (S, S), 0)
-    ImageDraw.Draw(mask).rounded_rectangle((s(32), s(32), s(992), s(992)), radius=s(220), fill=255)
-    im.paste(tile, (0, 0), mask)
+    im = water()
     d = ImageDraw.Draw(im)
 
-    def floe(x0, x1, top):
-        d.rounded_rectangle((s(x0 + 14), s(top + 30), s(x1 - 14), s(top + 92)), radius=s(22), fill=ICE_SIDE)
-        d.rounded_rectangle((s(x0), s(top), s(x1), s(top + 56)), radius=s(28), fill=ICE)
+    # Faint ripple rings around the floes.
+    rings = Image.new("L", (S, S), 0)
+    for (cx, cy, r) in [(300, 650, 240), (720, 770, 200)]:
+        ImageDraw.Draw(rings).ellipse((s(cx - r), s(cy - r * 0.8), s(cx + r), s(cy + r * 0.8)), outline=255, width=s(8))
+    layer(im, (255, 255, 255, 45), rings)
 
-    floe(96, 420, 660)
-    floe(600, 928, 690)
+    floes = [
+        [(150, 610), (230, 540), (380, 548), (452, 628), (420, 712), (300, 762), (186, 722)],
+        [(596, 730), (668, 668), (812, 676), (878, 760), (826, 850), (676, 868), (606, 812)],
+    ]
+    for pts in floes:
+        body = blob(pts, 6)
+        layer(im, (10, 20, 70, 150), shifted(body, 16, 22).filter(ImageFilter.GaussianBlur(s(12))))
+        layer(im, (150, 215, 250, 255), shifted(body, 6, 10))  # the edge seen at the side
+        layer(im, (255, 255, 255, 255), body)
 
-    # Four bold dots arcing from the left floe toward the cursor.
-    for (x, y, r) in [(250, 560, 26), (290, 420, 32), (380, 305, 37), (500, 240, 42)]:
+    # The hop: dots from the left floe to the cursor.
+    for (x, y, r) in [(330, 470, 24), (410, 380, 30), (500, 315, 36)]:
         d.ellipse((s(x - r), s(y - r), s(x + r), s(y + r)), fill=GOLD)
 
-    # The cursor, large, with a thick dark outline.
-    scale, ox, oy = 2.0, 520, 150
+    # The cursor above the water, its shadow cast down and to the right.
+    scale, ox, oy = 1.9, 520, 170
     pts = [(s(ox + x * scale), s(oy + y * scale)) for x, y in POINTER]
-    width = s(44)
+    sh = Image.new("L", (S, S), 0)
+    ImageDraw.Draw(sh).polygon([(x + s(46), y + s(58)) for x, y in pts], fill=255)
+    layer(im, (10, 20, 70, 130), sh.filter(ImageFilter.GaussianBlur(s(14))))
+    d = ImageDraw.Draw(im)
+    width = s(40)
     d.line(pts + [pts[0]], fill=INK, width=width, joint="curve")
     for (x, y) in pts:
         r = width // 2
         d.ellipse((x - r, y - r, x + r, y + r), fill=INK)
     d.polygon(pts, fill=(255, 255, 255, 255))
-    return im.resize((OUT, OUT), Image.LANCZOS)
+
+    mask = Image.new("L", (S, S), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((s(32), s(32), s(992), s(992)), radius=s(220), fill=255)
+    out = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    out.paste(im, (0, 0), mask)
+    return out.resize((OUT, OUT), Image.LANCZOS)
 
 
 def main(folder):
