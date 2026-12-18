@@ -130,7 +130,6 @@ fn build(view: &View) -> Result<TrayIcon, String> {
         .with_id(APP_NAME)
         .with_menu(Box::new(build_menu(view)?))
         .with_menu_on_left_click(false)
-        .with_menu_on_left_click(true)
         .with_tooltip(tooltip(view))
         .with_icon(make_icon(view)?)
         .build()
