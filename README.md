@@ -34,6 +34,8 @@ The server and the client each run on:
   Plasma 6. GNOME 45 works if you untick "Remember this selection" in its
   permission dialog. Older GNOME, such as Ubuntu 22.04, lacks the desktop
   portals Floe needs: log in to an X11 session there ("Ubuntu on Xorg").
+- Linux on wlroots desktops (Sway, Hyprland and others) through their own
+  Wayland protocols, nothing to set up. Tried on Sway; Hyprland not yet.
 - Linux X11 sessions (Xfce, Cinnamon, MATE and others): text, HTML and images
   go through the clipboard, copied files not yet. Tried on virtual X displays.
 - macOS: built and unit tested in CI, not yet tried on a real Mac.
@@ -59,7 +61,7 @@ moving freely and smoothly across machines.
 | Encryption | Optional TLS | DTLS; you authorize each device's certificate fingerprint | Always on: only computers holding the same pairing secret connect; each connection makes its own key, and keys (TCP) and cursor moves (UDP) are both encrypted with ChaCha20-Poly1305 |
 | Clipboard | Text, HTML, images | On its roadmap | Text, HTML, images, both ways |
 | Files | Varies by fork | Not documented | Copy and paste between file managers, checked with SHA-256 |
-| Linux on Wayland | Depends on the fork | GNOME 45+, KDE Plasma 6.1+, Sway, Hyprland and other wlroots desktops | GNOME 45+ and KDE Plasma 6; not wlroots desktops yet |
+| Linux on Wayland | Depends on the fork | GNOME 45+, KDE Plasma 6.1+, Sway, Hyprland and other wlroots desktops | GNOME 45+, KDE Plasma 6, and wlroots desktops such as Sway and Hyprland |
 | Linux on X11 | Server and client | Receiving side only | Server and client |
 | Screen layout | Screens around each other | Each client left, right, above or below | Dragged in the settings window as the monitors really sit, offset or of different sizes; clients can sit beside clients |
 | License | GPL-2.0 | GPL-3.0 | Apache-2.0 |

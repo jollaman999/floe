@@ -33,6 +33,8 @@
   권한 대화상자에서 "이 선택 기억하기"를 해제하면 됩니다. Ubuntu 22.04처럼 그보다
   오래된 GNOME에는 Floe에 필요한 포털이 없으니 X11 세션("Ubuntu on Xorg")으로
   로그인하세요.
+- wlroots 데스크톱(Sway, Hyprland 등)의 Linux: 그 데스크톱의 Wayland 프로토콜을
+  바로 쓰므로 따로 설정할 것이 없습니다. Sway에서 시험했고, Hyprland는 아직입니다.
 - Linux X11 세션(Xfce, Cinnamon, MATE 등): 클립보드로 텍스트·HTML·이미지를
   주고받고, 복사한 파일은 아직 지원하지 않습니다. 가상 X 디스플레이에서
   시험했습니다.
@@ -60,7 +62,7 @@ floe는 바다 위를 떠다니는 납작한 얼음판입니다. 컴퓨터 한 �
 | 암호화 | TLS는 선택 | DTLS, 기기마다 인증서 지문을 직접 승인 | 항상 암호화: 같은 페어링 시크릿을 가진 컴퓨터끼리만 연결되고, 연결할 때마다 새 키를 만들어 키 입력(TCP)과 커서 이동(UDP)을 모두 ChaCha20-Poly1305로 암호화 |
 | 클립보드 | 텍스트, HTML, 이미지 | 로드맵에 있음 | 텍스트, HTML, 이미지를 양방향으로 |
 | 파일 | 포크마다 다름 | 문서에 없음 | 파일 관리자 사이에서 복사해 붙여넣기, SHA-256으로 검증 |
-| Wayland의 Linux | 포크에 따라 다름 | GNOME 45+, KDE Plasma 6.1+, Sway, Hyprland 등 wlroots 데스크톱 | GNOME 45+와 KDE Plasma 6, wlroots 데스크톱은 아직 미지원 |
+| Wayland의 Linux | 포크에 따라 다름 | GNOME 45+, KDE Plasma 6.1+, Sway, Hyprland 등 wlroots 데스크톱 | GNOME 45+, KDE Plasma 6, Sway·Hyprland 같은 wlroots 데스크톱 |
 | X11의 Linux | 서버와 클라이언트 | 수신 쪽만 | 서버와 클라이언트 |
 | 화면 배치 | 화면이 서로를 둘러싸는 방식 | 클라이언트마다 왼쪽, 오른쪽, 위, 아래 | 설정 창에서 실제 놓인 대로 끌어 배치(어긋나거나 크기가 달라도 그대로), 클라이언트끼리도 나란히 둘 수 있음 |
 | 라이선스 | GPL-2.0 | GPL-3.0 | Apache-2.0 |

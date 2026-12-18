@@ -30,6 +30,8 @@
 - Wayland 下的 Linux：GNOME 46 及以上（Ubuntu 24.04 及以上）、KDE Plasma 6。
   GNOME 45 需要在权限对话框中取消勾选“记住此选择”。Ubuntu 22.04 这类更旧的
   GNOME 缺少 Floe 需要的门户，请登录 X11 会话（“Ubuntu on Xorg”）。
+- wlroots 桌面（Sway、Hyprland 等）上的 Linux：直接使用桌面自身的 Wayland 协议，
+  无需额外设置。已在 Sway 上试过，Hyprland 尚未试过。
 - Linux X11 会话（Xfce、Cinnamon、MATE 等）：剪贴板可以传递文本、HTML 和图片，
   复制的文件暂不支持。只在虚拟 X 显示上试过。
 - macOS：已在 CI 中构建并通过单元测试，还没有在真实的 Mac 上试过。
@@ -53,7 +55,7 @@ floe 指的是漂在海面上的一块平坦的浮冰。每台电脑是一块浮
 | 加密 | 可选的 TLS | DTLS；需要逐台设备手动授权其证书指纹 | 始终加密：只有持有相同配对密钥的电脑才能连接，每次连接都生成新密钥，按键（TCP）和光标移动（UDP）都用 ChaCha20-Poly1305 加密 |
 | 剪贴板 | 文本、HTML、图片 | 在路线图中 | 文本、HTML、图片，双向 |
 | 文件 | 因分支而异 | 文档未说明 | 在文件管理器之间复制粘贴，用 SHA-256 校验 |
-| Wayland 上的 Linux | 取决于分支 | GNOME 45+、KDE Plasma 6.1+、Sway、Hyprland 及其他 wlroots 桌面 | GNOME 45+ 和 KDE Plasma 6；暂不支持 wlroots 桌面 |
+| Wayland 上的 Linux | 取决于分支 | GNOME 45+、KDE Plasma 6.1+、Sway、Hyprland 及其他 wlroots 桌面 | GNOME 45+、KDE Plasma 6，以及 Sway、Hyprland 等 wlroots 桌面 |
 | X11 上的 Linux | 服务端和客户端 | 仅接收端 | 服务端和客户端 |
 | 屏幕布局 | 屏幕环绕彼此 | 每个客户端位于左、右、上或下 | 在设置窗口中按实际摆放拖动（错开或尺寸不同也照样）；客户端之间也可以相邻 |
 | 许可证 | GPL-2.0 | GPL-3.0 | Apache-2.0 |
