@@ -23,11 +23,14 @@ fn find<'a>(formats: &'a [(String, Vec<u8>)], want: &str) -> Option<&'a [u8]> {
 }
 
 /// A digest of what the clipboard holds, the same however the desktop stored
-/// it: of the text if any (line ends and trailing NULs ignored), else of the
-/// image pixels, else of the HTML. `None` without any of the three.
+/// it: of the file list if any, else of the text (line ends and trailing NULs
+/// ignored), else of the image pixels, else of the HTML. `None` without any
+/// of these.
 pub fn fingerprint(formats: &[(String, Vec<u8>)]) -> Option<u64> {
     let mut h = DefaultHasher::new();
-    if let Some(t) = find(formats, MIME_TEXT) {
+    if let Some(paths) = crate::files::files_of(formats) {
+        (4u8, paths).hash(&mut h);
+    } else if let Some(t) = find(formats, MIME_TEXT) {
         (0u8, normalize_text(t)).hash(&mut h);
     } else if let Some(p) = find(formats, MIME_PNG) {
         match bitmap::png_pixels(p) {
@@ -52,7 +55,7 @@ pub enum Delivery {
     Stale,
     /// Larger than one message may be.
     TooLarge,
-    /// None of the three formats.
+    /// None of the formats.
     Empty,
     /// Nobody watches yet.
     NoWatcher,
@@ -266,5 +269,29 @@ mod tests {
             fingerprint(&text("<b>t</b>"))
         );
         assert_eq!(fingerprint(&[]), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_list_decides_the_fingerprint_and_echoes_are_dropped() {
+        use crate::files::MIME_FILES;
+        let files = |l: &str| vec![(MIME_FILES.to_owned(), l.as_bytes().to_vec())];
+        let fp = fingerprint(&files("file:///tmp/a\r\nfile:///tmp/b\r\n"));
+        assert!(fp.is_some());
+        assert_eq!(fp, fingerprint(&files("file:///tmp/a\nfile:///tmp/b")));
+        assert_ne!(fp, fingerprint(&files("file:///tmp/a")));
+        let mut with_text = files("file:///tmp/a\nfile:///tmp/b");
+        with_text.push((MIME_TEXT.to_owned(), b"/tmp/a".to_vec()));
+        assert_eq!(fingerprint(&with_text), fp);
+        assert_eq!(fingerprint(&files("https://e.com/")), None);
+
+        let gate = Gate::new();
+        let got = counting(&gate);
+        gate.peer_set(&files("file:///tmp/a\r\n"));
+        let g = gate.begin_read();
+        assert_eq!(gate.deliver(g, files("file:///tmp/a\n")), Delivery::Echo);
+        let g = gate.begin_read();
+        assert_eq!(gate.deliver(g, files("file:///tmp/c\n")), Delivery::Sent);
+        assert_eq!(got.lock().unwrap().len(), 1);
     }
 }

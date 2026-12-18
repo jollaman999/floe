@@ -8,6 +8,9 @@ license.workspace = true
 proto.workspace = true
 clip = { path = "../clip" }
 
+[dev-dependencies]
+ring.workspace = true
+
 [target.'cfg(target_os = "linux")'.dependencies]
 reis = { version = "0.7", default-features = false }
 rustix = { version = "1", default-features = false, features = ["std", "time"] }

@@ -14,7 +14,8 @@
 //!
 //! When the portal grants clipboard access, the desktop clipboard is shared
 //! with the server both ways: a change made by another program goes out as
-//! `ClipOffer`, and the server's offers are put on the clipboard.
+//! `ClipOffer`, and the server's offers are put on the clipboard. Files
+//! copied in a file manager travel both ways too, over a second connection.
 
 use std::fmt;
 use std::io;
@@ -27,6 +28,8 @@ use proto::status::Status;
 mod cliplink;
 #[cfg(target_os = "linux")]
 mod ei;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod filelink;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod inject;
 #[cfg(target_os = "linux")]
@@ -101,6 +104,9 @@ pub fn run_with(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientErro
         status.set_connecting(&cfg.server.to_string());
         let (events_tx, events) = std::sync::mpsc::channel();
         let (inj, injector) = ei::start(events_tx.clone(), status.clone())?;
+        if let Some(link) = &inj.clip {
+            filelink::enable(link);
+        }
         let screen = session::wait_screen(&events)?;
         let r = session::serve(&cfg, screen, &inj, &status, &events_tx, &events);
         // The injector applies what is queued, the release of held keys

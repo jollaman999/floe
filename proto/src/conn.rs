@@ -1,5 +1,7 @@
-use std::io::{BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, UdpSocket};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use ring::aead::LessSafeKey;
 
@@ -12,7 +14,68 @@ use crate::msg::Msg;
 use crate::{MAX_FRAME_LEN, PROTOCOL_VERSION};
 
 const MAGIC: [u8; 4] = *b"FLOE";
+const FILES_MAGIC: [u8; 4] = *b"FLOF";
 const HELLO_LEN: usize = MAGIC.len() + 2 + RANDOM_LEN;
+const PEEK_PAUSE: Duration = Duration::from_millis(10);
+
+/// What a TCP connection to the server port carries. The first four bytes of
+/// the handshake tell it: `FLOE` for the control channel, `FLOF` for a file
+/// channel. They are part of the transcript the confirm values cover, so a
+/// connection cannot be passed off as the other kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Channel {
+    Control,
+    /// Bulk file copy, apart from the control channel so a large file does not
+    /// hold up keys and pings.
+    Files,
+}
+
+impl Channel {
+    fn magic(self) -> [u8; 4] {
+        match self {
+            Channel::Control => MAGIC,
+            Channel::Files => FILES_MAGIC,
+        }
+    }
+
+    /// The channel whose handshake starts with `prefix` (at least four bytes).
+    pub fn of_prefix(prefix: &[u8]) -> Option<Channel> {
+        [Channel::Control, Channel::Files]
+            .into_iter()
+            .find(|c| prefix.get(..4) == Some(&c.magic()[..]))
+    }
+
+    /// Waits up to `wait` for the first four bytes of an accepted stream and
+    /// tells its channel without consuming them. `Ok(None)` when they name no
+    /// channel or the peer closed first; `TimedOut` when they did not come.
+    pub fn peek(stream: &TcpStream, wait: Duration) -> io::Result<Option<Channel>> {
+        let end = Instant::now() + wait;
+        let mut buf = [0u8; 4];
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            stream.set_read_timeout(Some(left))?;
+            let n = match stream.peek(&mut buf) {
+                Ok(n) => n,
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock) => {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            if n == 0 {
+                return Ok(None);
+            }
+            if n >= buf.len() {
+                return Ok(Channel::of_prefix(&buf));
+            }
+            // Fewer than four bytes so far; peek returns at once until more come.
+            thread::sleep(PEEK_PAUSE);
+        }
+    }
+}
 const MAX_WIRE_LEN: usize = MAX_FRAME_LEN + TAG_LEN;
 
 /// Encrypted control channel over a TCP stream.
@@ -39,16 +102,16 @@ pub struct ConnWriter {
     counter: u64,
 }
 
-fn hello_bytes(random: &[u8; RANDOM_LEN]) -> [u8; HELLO_LEN] {
+fn hello_bytes(magic: [u8; 4], random: &[u8; RANDOM_LEN]) -> [u8; HELLO_LEN] {
     let mut out = [0u8; HELLO_LEN];
-    out[..4].copy_from_slice(&MAGIC);
+    out[..4].copy_from_slice(&magic);
     out[4..6].copy_from_slice(&PROTOCOL_VERSION.to_be_bytes());
     out[6..].copy_from_slice(random);
     out
 }
 
-fn parse_hello(buf: &[u8; HELLO_LEN]) -> Result<[u8; RANDOM_LEN], ProtoError> {
-    if buf[..4] != MAGIC {
+fn parse_hello(magic: [u8; 4], buf: &[u8; HELLO_LEN]) -> Result<[u8; RANDOM_LEN], ProtoError> {
+    if buf[..4] != magic {
         return Err(ProtoError::BadMagic);
     }
     let theirs = u16::from_be_bytes([buf[4], buf[5]]);
@@ -114,21 +177,36 @@ fn read_frame<R: Read>(r: &mut R, key: &LessSafeKey, counter: &mut u64) -> Resul
 impl Conn {
     /// Runs the client side of the handshake on a connected stream.
     pub fn client(stream: TcpStream, secret: &str) -> Result<Conn, ProtoError> {
+        Conn::client_for(stream, secret, Channel::Control)
+    }
+
+    /// Runs the server side of the handshake on an accepted stream.
+    pub fn server(stream: TcpStream, secret: &str) -> Result<Conn, ProtoError> {
+        Conn::server_for(stream, secret, Channel::Control)
+    }
+
+    /// [`Conn::client`] for a connection that carries `channel`.
+    pub fn client_for(
+        stream: TcpStream,
+        secret: &str,
+        channel: Channel,
+    ) -> Result<Conn, ProtoError> {
+        let magic = channel.magic();
         if secret.is_empty() {
             return Err(ProtoError::EmptySecret);
         }
         let mut stream = stream;
         stream.set_nodelay(true)?;
-        let client_hello = hello_bytes(&crypto::random()?);
+        let client_hello = hello_bytes(magic, &crypto::random()?);
         stream.write_all(&client_hello)?;
 
         let mut server_hello = [0u8; HELLO_LEN];
         stream.read_exact(&mut server_hello)?;
-        let server_random = parse_hello(&server_hello)?;
+        let server_random = parse_hello(magic, &server_hello)?;
         let mut server_confirm = [0u8; CONFIRM_LEN];
         stream.read_exact(&mut server_confirm)?;
 
-        let client_random = parse_hello(&client_hello)?;
+        let client_random = parse_hello(magic, &client_hello)?;
         let keys = SessionKeys::derive(secret.as_bytes(), &client_random, &server_random);
         let t = transcript(&client_hello, &server_hello);
         stream.write_all(&keys.confirm(LABEL_CLIENT, &t))?;
@@ -144,8 +222,14 @@ impl Conn {
         )
     }
 
-    /// Runs the server side of the handshake on an accepted stream.
-    pub fn server(stream: TcpStream, secret: &str) -> Result<Conn, ProtoError> {
+    /// [`Conn::server`] for a connection that carries `channel`; a client
+    /// that opened another kind gets [`ProtoError::BadMagic`].
+    pub fn server_for(
+        stream: TcpStream,
+        secret: &str,
+        channel: Channel,
+    ) -> Result<Conn, ProtoError> {
+        let magic = channel.magic();
         if secret.is_empty() {
             return Err(ProtoError::EmptySecret);
         }
@@ -153,18 +237,18 @@ impl Conn {
         stream.set_nodelay(true)?;
         let mut client_hello = [0u8; HELLO_LEN];
         stream.read_exact(&mut client_hello)?;
-        if client_hello[..4] != MAGIC {
+        if client_hello[..4] != magic {
             return Err(ProtoError::BadMagic);
         }
-        let server_hello = hello_bytes(&crypto::random()?);
-        let client_random = match parse_hello(&client_hello) {
+        let server_hello = hello_bytes(magic, &crypto::random()?);
+        let client_random = match parse_hello(magic, &client_hello) {
             Ok(r) => r,
             Err(e) => {
                 stream.write_all(&server_hello)?;
                 return Err(e);
             }
         };
-        let server_random = parse_hello(&server_hello)?;
+        let server_random = parse_hello(magic, &server_hello)?;
         let keys = SessionKeys::derive(secret.as_bytes(), &client_random, &server_random);
         let t = transcript(&client_hello, &server_hello);
         let mut out = Vec::with_capacity(HELLO_LEN + CONFIRM_LEN);

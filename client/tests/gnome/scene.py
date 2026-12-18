@@ -1,9 +1,10 @@
 # Inside the container: the fake server and the client under test, GNOME's
 # permission dialog answered through desk.py, then checks of what reached
-# GNOME and of the clipboard both ways. Writes OUT/results.txt (one PASS/FAIL line per check), the logs and
+# GNOME, of the clipboard both ways and of copied files both ways. Writes OUT/results.txt (one PASS/FAIL line per check), the logs and
 # screenshots to OUT. Exit code 1 when a check failed.
 # usage: scene.py OUT
-import base64, json, os, re, struct, subprocess, sys, threading, time, zlib
+import base64, hashlib, json, os, re, struct, subprocess, sys, threading, time, zlib
+from urllib.parse import quote, unquote, urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import desk
@@ -16,6 +17,8 @@ DIALOG = "xdg-desktop-portal-gnome"
 PROBE = "org.kvmtest.Editor"
 SHIFT, CONTROL = 1, 4
 MIME_TEXT = "text/plain;charset=utf-8"
+GNOME_FILES = "x-special/gnome-copied-files"
+INCOMING = os.path.expanduser("~/.cache/floe/incoming")
 results = []
 
 
@@ -189,6 +192,94 @@ def server_to_gnome(tag, text, html=None, image=None):
     check(f"{tag}: the server's offer is not sent back", echo is None, str(echo))
 
 
+def sha256(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def tree(base, top):
+    """{name relative to base: sha256} of every file under each path in top."""
+    out = {}
+    for t in top:
+        if os.path.isdir(t):
+            for d, _, names in os.walk(t):
+                for n in names:
+                    p = os.path.join(d, n)
+                    out[os.path.relpath(p, base)] = sha256(p)
+        else:
+            out[os.path.relpath(t, base)] = sha256(t)
+    return out
+
+
+def make_tree(base):
+    """Two files and a folder (with a sub-folder and an empty file) under base.
+    No spaces: the fake server's commands split on them."""
+    os.makedirs(f"{base}/folder/inner", exist_ok=True)
+    write(f"{base}/one-\u2713.txt", "first file \u2713\n".encode())
+    write(f"{base}/two.bin", os.urandom(300_000))
+    write(f"{base}/folder/inner/three.txt", b"third")
+    write(f"{base}/folder/four.bin", os.urandom(70_000))
+    write(f"{base}/folder/empty", b"")
+    return [f"{base}/one-\u2713.txt", f"{base}/two.bin", f"{base}/folder"]
+
+
+def got_files(i, timeout):
+    """{name: sha256} of the next copy the fake server received from line i
+    on, its top-level count, and the next line index."""
+    j, line = fs.wait_line("got files ", i, timeout)
+    if line is None:
+        return None, 0, i
+    out = {}
+    for k in range(i, j):
+        m = re.match(r"got file (.+) (\d+) sha256 ([0-9a-f]{64})$", fs.lines[k])
+        if m:
+            out[m.group(1)] = m.group(3)
+    return out, int(line.split()[2]), j + 1
+
+
+def files_from_server(tag):
+    """The fake server copies two files and a folder; checks they show up on
+    GNOME's clipboard as copied files whose contents match, and that nothing
+    comes back."""
+    top = make_tree(f"/tmp/send-{tag}")
+    want = tree(f"/tmp/send-{tag}", top)
+    n = len(fs.lines)
+    fs.cmd("files " + " ".join(top), 0.5)
+    types = wait(lambda: (t := json.loads(probe("ClipboardTypes") or "[]")) and GNOME_FILES in t and t, 10) or []
+    check(f"{tag}: copied files appear on GNOME's clipboard", GNOME_FILES in types, str(types))
+    check(f"{tag}: offered as a uri list too", "text/uri-list" in types, str(types))
+    raw = clip_get(GNOME_FILES).decode(errors="replace")
+    lines = raw.split("\n")
+    paths = [unquote(urlparse(u).path) for u in lines[1:] if u]
+    check(f"{tag}: GNOME reads a copy of {len(top)} items", lines[0] == "copy" and len(paths) == len(top), repr(raw))
+    base = os.path.dirname(paths[0]) if paths else ""
+    check(f"{tag}: received under the incoming folder", base.startswith(INCOMING + "/"), base)
+    got = tree(base, paths) if paths and all(os.path.exists(p) for p in paths) else {}
+    check(f"{tag}: every received file has the sent SHA-256", got == want,
+          f"{len(got)} files, want {len(want)}; differ: {sorted(set(got.items()) ^ set(want.items()))[:4]}")
+    time.sleep(1.0)
+    echo, _ = offered_from(n, 0.1)
+    back, _, _ = got_files(n, 0.1)
+    check(f"{tag}: the copy is not sent back", echo is None and back is None, f"{echo} {back}")
+    return base
+
+
+def files_from_gnome(tag, mime):
+    """Files put on GNOME's clipboard as `mime` reach the fake server whole."""
+    top = make_tree(f"/tmp/gnome-{tag}")
+    want = tree(f"/tmp/gnome-{tag}", top)
+    uris = ["file://" + quote(p) for p in top]
+    data = ("copy\n" + "\n".join(uris)) if mime == GNOME_FILES else "".join(u + "\r\n" for u in uris)
+    n = len(fs.lines)
+    clip_set(mime, data.encode())
+    got, count, _ = got_files(n, 20)
+    check(f"{tag}: files copied on GNOME as {mime} reach the server", count == len(top), f"{count} items")
+    check(f"{tag}: the server's files have GNOME's SHA-256", got == want,
+          f"{len(got or {})} files, want {len(want)}")
+    echo, _ = offered_from(n, 0.1)
+    check(f"{tag}: no ClipOffer is sent for copied files", echo is None, str(echo))
+
+
 def start_client(n):
     log = open(f"{OUT}/client-{n}.log", "w")
     return subprocess.Popen(["/opt/connect", "--server", "127.0.0.1:24900", "--secret", SECRET],
@@ -312,6 +403,15 @@ clip_set(MIME_TEXT, b"copied after the reconnect")
 got, n = offered_from(n, 10)
 check("a GNOME copy reaches the server after the reconnect",
       got is not None and got.get(MIME_TEXT, (0, 0, None))[2] == "copied after the reconnect", str(got))
+
+# Files, server to GNOME and back; the copy before is removed when the next comes.
+first = files_from_server("files")
+fs.cmd("sleep 1")
+files_from_gnome("gnome-files", GNOME_FILES)
+files_from_gnome("gnome-uris", "text/uri-list")
+second = files_from_server("files-again")
+check("the copy before is removed when the next arrives", not os.path.exists(first) and os.path.exists(second),
+      f"{first} {second}")
 
 # Second run: the saved restore token opens the session without asking.
 client.terminate()

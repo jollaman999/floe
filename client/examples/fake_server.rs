@@ -13,6 +13,7 @@
 //! wheel DX DY          120 per notch, positive DY = up
 //! leave                Leave
 //! offer MIME FILE...   ClipOffer with the contents of each FILE as MIME
+//! files PATH...        copy the files and folders at each PATH over the file channel
 //! sleep MS
 //! bye                  Bye (if the client is still there), then wait for the next client
 //! ```
@@ -21,28 +22,40 @@
 //! `got ClipOffer seq N: MIME LEN fnv64 HASH ...`, with the text of a
 //! `text/plain` format quoted after its hash. The hash is 64-bit FNV-1a.
 //!
-//! usage: fake_server [--listen ADDR] --secret SECRET
+//! The client's file channel is accepted next to the session; files it copies
+//! are received into `--incoming DIR` (default: a folder in the temp folder)
+//! and printed as `got file NAME SIZE sha256 HEX` per file, NAME relative to
+//! the copy, then `got files N` with the number of top-level items.
+//!
+//! usage: fake_server [--listen ADDR] [--incoming DIR] --secret SECRET
 
 use std::io::{self, BufRead, Write};
-use std::net::{SocketAddr, TcpListener, UdpSocket};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use proto::{Conn, ConnWriter, DEFAULT_PORT, MotionFilter, MotionSender, Msg, PROTOCOL_VERSION};
+use clip::files::{self, Files};
+use proto::{
+    Channel, Conn, ConnWriter, DEFAULT_PORT, MotionFilter, MotionSender, Msg, PROTOCOL_VERSION,
+};
 
 fn usage() -> ExitCode {
-    eprintln!("usage: fake_server [--listen ADDR] --secret SECRET");
+    eprintln!("usage: fake_server [--listen ADDR] [--incoming DIR] --secret SECRET");
     ExitCode::from(2)
 }
 
 fn main() -> ExitCode {
     let mut listen = format!("127.0.0.1:{DEFAULT_PORT}");
     let mut secret = None;
+    let mut incoming = std::env::temp_dir().join(format!("fake-server-{}", std::process::id()));
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match (a.as_str(), args.next()) {
             ("--listen", Some(v)) => listen = v,
+            ("--incoming", Some(v)) => incoming = PathBuf::from(v),
             ("--secret", Some(v)) => secret = Some(v),
             _ => return usage(),
         }
@@ -57,7 +70,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match serve(addr, &secret) {
+    match serve(addr, &secret, incoming) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("fake_server: {e}");
@@ -72,13 +85,98 @@ fn say(line: &str) {
     let _ = out.flush();
 }
 
-fn serve(addr: SocketAddr, secret: &str) -> Result<(), Box<dyn std::error::Error>> {
+/// SHA-256 of a file, in hex.
+fn sha256_hex(path: &Path) -> io::Result<String> {
+    let data = std::fs::read(path)?;
+    let d = ring::digest::digest(&ring::digest::SHA256, &data);
+    Ok(d.as_ref().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Prints every file under `path`, named from `base`.
+fn print_files(base: &Path, path: &Path) {
+    if path.is_dir() {
+        let mut children: Vec<PathBuf> = match std::fs::read_dir(path) {
+            Ok(d) => d.flatten().map(|e| e.path()).collect(),
+            Err(e) => return say(&format!("got error reading {}: {e}", path.display())),
+        };
+        children.sort();
+        for c in children {
+            print_files(base, &c);
+        }
+        return;
+    }
+    let name = path
+        .strip_prefix(base)
+        .unwrap_or(path)
+        .display()
+        .to_string();
+    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    match sha256_hex(path) {
+        Ok(h) => say(&format!("got file {name} {size} sha256 {h}")),
+        Err(e) => say(&format!("got error reading {name}: {e}")),
+    }
+}
+
+/// Accepts on `listener`: control connections come out of the receiver, file
+/// channels go to `files`.
+fn accept_loop(
+    listener: TcpListener,
+    secret: String,
+    files: Arc<Files>,
+) -> mpsc::Receiver<(TcpStream, SocketAddr)> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        while let Ok((stream, from)) = listener.accept() {
+            match Channel::peek(&stream, Duration::from_secs(10)) {
+                Ok(Some(Channel::Files)) => {
+                    let r = stream
+                        .try_clone()
+                        .map_err(proto::ProtoError::from)
+                        .and_then(|socket| {
+                            Conn::server_for(stream, &secret, Channel::Files).map(|c| (c, socket))
+                        });
+                    match r {
+                        Ok((conn, socket)) => match files.attach(conn, socket) {
+                            Ok(()) => say(&format!("file channel from {from}")),
+                            Err(e) => say(&format!("file channel from {from}: {e}")),
+                        },
+                        Err(e) => say(&format!("file channel from {from} failed: {e}")),
+                    }
+                }
+                Ok(Some(Channel::Control)) => {
+                    if tx.send((stream, from)).is_err() {
+                        return;
+                    }
+                }
+                Ok(None) | Err(_) => say(&format!("connection from {from} dropped")),
+            }
+        }
+    });
+    rx
+}
+
+fn serve(
+    addr: SocketAddr,
+    secret: &str,
+    incoming: PathBuf,
+) -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind(addr)?;
     let udp = UdpSocket::bind(addr)?;
+    let files = Arc::new(Files::new(
+        incoming,
+        Box::new(|formats| {
+            let paths = files::files_of(&formats).unwrap_or_default();
+            for p in &paths {
+                print_files(p.parent().unwrap_or(p), p);
+            }
+            say(&format!("got files {}", paths.len()));
+        }),
+    ));
+    let accepted = accept_loop(listener, secret.to_owned(), files.clone());
     say(&format!("listening {addr}"));
     let mut lines = io::stdin().lock().lines();
     loop {
-        let (stream, from) = listener.accept()?;
+        let (stream, from) = accepted.recv()?;
         stream.set_read_timeout(Some(Duration::from_secs(10)))?;
         let mut conn = match Conn::server(stream.try_clone()?, secret) {
             Ok(c) => c,
@@ -113,6 +211,7 @@ fn serve(addr: SocketAddr, secret: &str) -> Result<(), Box<dyn std::error::Error
             writer,
             motion,
             seq: 0,
+            files: files.clone(),
         };
         loop {
             let Some(line) = lines.next() else {
@@ -170,6 +269,7 @@ struct Script {
     writer: ConnWriter,
     motion: MotionSender,
     seq: u32,
+    files: Arc<Files>,
 }
 
 impl Script {
@@ -240,6 +340,15 @@ impl Script {
                     seq: self.seq,
                     formats,
                 })?;
+            }
+            Some("files") => {
+                if w.len() < 2 {
+                    return Err("expected PATH...".into());
+                }
+                if !self.files.attached() {
+                    return Err("no file channel".into());
+                }
+                self.files.send(w[1..].iter().map(PathBuf::from).collect());
             }
             Some("sleep") => thread::sleep(Duration::from_millis(int(1)? as u64)),
             Some("bye") => {

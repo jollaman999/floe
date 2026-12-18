@@ -10,6 +10,7 @@
 //! | [`MIME_TEXT`] | UTF-8 text, LF line ends |
 //! | [`MIME_HTML`] | UTF-8 HTML fragment or document |
 //! | [`MIME_PNG`] | a PNG file |
+//! | [`files::MIME_FILES`] | local files copied in a file manager, as `file://` URIs; never sent as is (see [`files`]) |
 //!
 //! Loops are cut in two places. A backend ignores changes it made itself, and a
 //! change whose [`fingerprint`] equals what the peer last sent or what was last
@@ -23,6 +24,7 @@ use std::fmt;
 
 pub mod bitmap;
 pub mod convert;
+pub mod files;
 mod gate;
 
 #[cfg(target_os = "linux")]
@@ -52,8 +54,10 @@ pub trait Clipboard {
     /// `watch` itself, and a slow one delays the next change.
     fn watch(&mut self, on_change: OnChange);
 
-    /// Puts `formats` on the desktop clipboard. Types other than the three MIME
-    /// constants are skipped; none of them left is [`ClipError::NoUsableFormat`].
+    /// Puts `formats` on the desktop clipboard. A [`files::MIME_FILES`] list
+    /// is put as files, alone; otherwise types other than the three MIME
+    /// constants are skipped, and none of them left is
+    /// [`ClipError::NoUsableFormat`].
     fn set(&mut self, formats: Formats) -> Result<(), ClipError>;
 }
 

@@ -5,14 +5,22 @@
 //! slow clipboard (an image to convert, another program holding it) does not
 //! hold up the connection; when several arrive meanwhile only the newest is
 //! put.
+//!
+//! With [`ClipLink::enable_files`], files copied in a file manager go to the
+//! peer as files over a file channel (see `clip::files`) instead of in
+//! `ClipOffer`, and files the peer copied are put on the clipboard when they
+//! have all come in.
 
 use std::io;
+use std::net::TcpStream;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
+use clip::files::{self, Files};
 use clip::{Clipboard, Formats};
-use proto::Msg;
+use proto::{Conn, Msg};
 
 fn note(msg: &str) {
     log!("{msg}");
@@ -35,11 +43,22 @@ struct Inner {
     wake: Condvar,
 }
 
+impl Inner {
+    /// Hands `formats` to the setter thread.
+    fn queue(&self, formats: Formats) {
+        lock(&self.incoming).latest = Some(formats);
+        self.wake.notify_one();
+    }
+}
+
+type FilesSlot = Mutex<Option<Arc<Files>>>;
+
 pub(crate) struct ClipLink {
     inner: Arc<Inner>,
     /// `seq` of the next `ClipOffer`; kept across connections.
     seq: Arc<AtomicU32>,
     setter: Option<JoinHandle<()>>,
+    files: Arc<FilesSlot>,
 }
 
 /// "text/plain;charset=utf-8 5 B, image/png 300 B", for the log.
@@ -68,7 +87,43 @@ impl ClipLink {
             inner,
             seq: Arc::new(AtomicU32::new(0)),
             setter: Some(setter),
+            files: Arc::new(Mutex::new(None)),
         })
+    }
+
+    /// Shares copied files too, receiving them into folders under `root`.
+    /// Does nothing when on already.
+    pub fn enable_files(&self, root: PathBuf) {
+        let mut slot = lock(&self.files);
+        if slot.is_some() {
+            return;
+        }
+        let inner = self.inner.clone();
+        *slot = Some(Arc::new(Files::new(
+            root,
+            Box::new(move |formats| inner.queue(formats)),
+        )));
+    }
+
+    /// Copies files over `conn`, a file channel whose stream `socket` is a
+    /// clone of, from now on; closes the one before. Dropped when files are
+    /// off.
+    pub fn attach_files(&self, conn: Conn, socket: TcpStream) {
+        let Some(f) = lock(&self.files).clone() else {
+            note("file channel dropped: file copy is off");
+            return;
+        };
+        if let Err(e) = f.attach(conn, socket) {
+            note(&format!("file channel: {e}"));
+        }
+    }
+
+    /// Closes the file channel, if any.
+    pub fn detach_files(&self) {
+        let f = lock(&self.files).clone();
+        if let Some(f) = f {
+            f.detach();
+        }
     }
 
     /// Sends later local changes through `send`, replacing an earlier peer.
@@ -76,7 +131,19 @@ impl ClipLink {
     /// long; a change too large for one message is logged and dropped.
     pub fn connect(&self, mut send: impl FnMut(Msg) -> bool + Send + 'static) {
         let seq = self.seq.clone();
+        let files = self.files.clone();
         lock(&self.inner.clipboard).watch(Box::new(move |formats| {
+            let shared = lock(&files).clone();
+            let formats = match shared {
+                Some(f) => match f.route(formats) {
+                    Some(rest) => rest,
+                    None => return,
+                },
+                None => files::without_files(formats),
+            };
+            if formats.is_empty() {
+                return;
+            }
             let len = clip::offer_len(&formats);
             if len > proto::MAX_FRAME_LEN {
                 note(&format!(
@@ -107,8 +174,14 @@ impl ClipLink {
             "clipboard {seq} from the peer: {}",
             describe(&formats)
         ));
-        lock(&self.inner.incoming).latest = Some(formats);
-        self.inner.wake.notify_one();
+        let shared = lock(&self.files).clone();
+        if let Some(f) = shared {
+            f.cancel_incoming();
+        }
+        let formats = files::without_files(formats);
+        if !formats.is_empty() {
+            self.inner.queue(formats);
+        }
     }
 }
 
@@ -120,6 +193,7 @@ impl Drop for ClipLink {
             let _ = t.join();
         }
         self.disconnect();
+        self.detach_files();
     }
 }
 

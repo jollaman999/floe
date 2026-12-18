@@ -5,7 +5,9 @@
 //! registered `PNG` format when a program offers it, else `CF_DIBV5` or
 //! `CF_DIB` converted to PNG. Written: `CF_UNICODETEXT`, `HTML Format`, and an
 //! image as both `PNG` and `CF_DIB` (Windows makes the other bitmap formats
-//! from that). Changes this window made are not reported.
+//! from that). Copied files are read from `CF_HDROP`, and put as `CF_HDROP`
+//! with `Preferred DropEffect` set to copy. Changes this window made are not
+//! reported.
 
 use std::cell::RefCell;
 use std::io;
@@ -25,7 +27,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows_sys::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_UNICODETEXT};
+use windows_sys::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE,
     MSG, PostMessageW, PostQuitMessage, RegisterClassW, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY,
@@ -33,6 +35,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::convert::{from_cf_html, text_to_utf16, to_cf_html, utf16_to_text};
+use crate::files::{self, MIME_FILES, hdrop};
 use crate::{
     ClipError, Clipboard, Formats, Gate, MIME_HTML, MIME_PNG, MIME_TEXT, OnChange, bitmap,
 };
@@ -42,6 +45,10 @@ const OPEN_TRIES: u32 = 20;
 const OPEN_PAUSE: Duration = Duration::from_millis(10);
 /// Largest DIB read: an 8K image at 32 bits, with room for any header.
 const DIB_MAX: usize = bitmap::MAX_IMAGE_PIXELS as usize * 4 + 4096;
+/// Largest `CF_HDROP` read.
+const HDROP_MAX: usize = 16 << 20;
+/// `DROPEFFECT_COPY`, for `Preferred DropEffect`.
+const DROPEFFECT_COPY: u32 = 1;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -55,6 +62,7 @@ struct Shared {
     gate: Gate,
     html: u32,
     png: u32,
+    drop_effect: u32,
 }
 
 /// The window's state, on its thread.
@@ -79,19 +87,21 @@ pub struct WinClipboard {
 impl WinClipboard {
     pub fn new() -> Result<Self, ClipError> {
         // SAFETY: NUL-terminated names.
-        let (html, png) = unsafe {
+        let (html, png, drop_effect) = unsafe {
             (
                 RegisterClipboardFormatW(wide("HTML Format").as_ptr()),
                 RegisterClipboardFormatW(wide("PNG").as_ptr()),
+                RegisterClipboardFormatW(wide("Preferred DropEffect").as_ptr()),
             )
         };
-        if html == 0 || png == 0 {
+        if html == 0 || png == 0 || drop_effect == 0 {
             return Err(os_err("RegisterClipboardFormatW"));
         }
         let shared = Arc::new(Shared {
             gate: Gate::new(),
             html,
             png,
+            drop_effect,
         });
         let (tx, rx) = mpsc::channel();
         let s = shared.clone();
@@ -286,6 +296,7 @@ impl Drop for Open {
 /// What was read, before conversion (done with the clipboard closed).
 #[derive(Default)]
 struct Raw {
+    hdrop: Option<Vec<u8>>,
     text: Option<Vec<u8>>,
     html: Option<Vec<u8>>,
     png: Option<Vec<u8>>,
@@ -324,6 +335,7 @@ impl Window {
         let max = proto::MAX_FRAME_LEN;
         let open = Open::new(self.hwnd)?;
         let mut raw = Raw {
+            hdrop: open.get(CF_HDROP as u32, HDROP_MAX)?,
             text: open.get(CF_UNICODETEXT as u32, max)?,
             html: open.get(self.shared.html, max)?,
             png: open.get(self.shared.png, max)?,
@@ -341,6 +353,10 @@ const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 fn convert(raw: Raw) -> Formats {
     let mut formats = Vec::new();
+    if let Some(paths) = raw.hdrop.as_deref().and_then(hdrop::parse) {
+        let paths: Vec<std::path::PathBuf> = paths.into_iter().map(Into::into).collect();
+        formats.push((MIME_FILES.to_owned(), files::uri_list(&paths)));
+    }
     if let Some(t) = raw.text {
         let units: Vec<u16> = t
             .chunks_exact(2)
@@ -377,6 +393,23 @@ impl Clipboard for WinClipboard {
     }
 
     fn set(&mut self, formats: Formats) -> Result<(), ClipError> {
+        if let Some(paths) = files::files_of(&formats) {
+            let names: Vec<String> = paths
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            let out = vec![
+                (CF_HDROP as u32, hdrop::build(&names)),
+                (
+                    self.shared.drop_effect,
+                    DROPEFFECT_COPY.to_le_bytes().to_vec(),
+                ),
+            ];
+            self.shared
+                .gate
+                .peer_set(&[(MIME_FILES.to_owned(), files::uri_list(&paths))]);
+            return self.put_all(&out);
+        }
         let items = crate::usable(formats)?;
         let mut out: Vec<(u32, Vec<u8>)> = Vec::new();
         for (mime, data) in &items {
@@ -399,6 +432,13 @@ impl Clipboard for WinClipboard {
             }
         }
         self.shared.gate.peer_set(&items);
+        self.put_all(&out)
+    }
+}
+
+impl WinClipboard {
+    /// Empties the clipboard and puts each (format, bytes) pair.
+    fn put_all(&self, out: &[(u32, Vec<u8>)]) -> Result<(), ClipError> {
         let open = Open::new(self.hwnd())?;
         // SAFETY: the clipboard is open; emptying makes this window its owner.
         if unsafe { EmptyClipboard() } == 0 {
@@ -406,7 +446,7 @@ impl Clipboard for WinClipboard {
         }
         let mut first_err = None;
         let mut put = 0;
-        for (format, data) in &out {
+        for (format, data) in out {
             match open.put(*format, data) {
                 Ok(()) => put += 1,
                 Err(e) => {

@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 proto.workspace = true
+ring.workspace = true
 image = { version = "0.25", default-features = false, features = ["bmp", "png"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

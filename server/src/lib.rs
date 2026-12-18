@@ -35,6 +35,7 @@ macro_rules! log {
 mod cliplink;
 mod edge;
 mod engine;
+mod filelink;
 mod keymap;
 mod pointer;
 #[cfg(windows)]
@@ -166,25 +167,24 @@ pub fn run_with(cfg: ServerConfig, status: Arc<Status>) -> Result<(), ServerErro
         win::init_process();
         let listener = std::net::TcpListener::bind(cfg.listen)?;
         let udp = UdpSocket::bind(listener.local_addr()?)?;
-        listener.set_nonblocking(true)?;
         log!(
             "listening on {} (tcp+udp), client is on the {} side",
             listener.local_addr()?,
             cfg.client_side
         );
         status.set_waiting();
+        let incoming = filelink::listen(listener, cfg.secret.clone());
         loop {
             if status.quit_requested() {
                 log!("quit");
                 return Ok(());
             }
-            let (stream, addr) = match listener.accept() {
-                Ok(c) => c,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(QUIT_POLL);
-                    continue;
+            let (stream, addr) = match incoming.recv_timeout(QUIT_POLL) {
+                Ok(accepted) => accepted?,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(io::Error::other("the accept thread ended").into());
                 }
-                Err(e) => return Err(e.into()),
             };
             stream.set_nonblocking(false)?;
             log!("connection from {addr}");
@@ -483,7 +483,9 @@ where
         Ok(link) => {
             let tx = tx.clone();
             link.connect(move |m| tx.send(Event::Send(m)).is_ok());
-            Some(Arc::new(link))
+            let link = Arc::new(link);
+            filelink::bind(&link);
+            Some(link)
         }
         Err(e) => {
             log!("clipboard not shared: {e}");
@@ -550,7 +552,9 @@ where
     let _ = writer.shutdown();
     stop.store(true, Ordering::Release);
     if let Some(link) = &clipboard {
+        filelink::unbind();
         link.disconnect();
+        link.detach_files();
     }
     let _ = reader_thread.join();
     let _ = punch.join();

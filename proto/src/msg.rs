@@ -58,19 +58,24 @@ pub enum Msg {
         seq: u32,
         mime: String,
     },
-    /// Placeholder: files as (name, size) pairs.
+    /// File channel: the start of copy `transfer_id`, as (name, size) pairs.
+    /// A name is a relative path with `/` between parts; one that ends in `/`
+    /// is a folder (size 0). Folders come before what is in them. An empty
+    /// list cancels `transfer_id` and whatever the receiver was taking.
     FileOffer {
         transfer_id: u64,
         files: Vec<(String, u64)>,
     },
-    /// Placeholder: `data` is at most `FILE_CHUNK_MAX` bytes.
+    /// File channel: bytes `offset..` of entry `index` of the offer. `data` is
+    /// at most `FILE_CHUNK_MAX` bytes; chunks come in order, file by file.
     FileChunk {
         transfer_id: u64,
         index: u32,
         offset: u64,
         data: Vec<u8>,
     },
-    /// Placeholder: end of file `transfer_id` with its SHA-256.
+    /// File channel: the end of copy `transfer_id`, with the SHA-256 of the
+    /// contents of all its files one after the other, in offer order.
     FileDone {
         transfer_id: u64,
         sha256: [u8; 32],

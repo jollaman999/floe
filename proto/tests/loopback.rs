@@ -4,7 +4,8 @@ use std::thread;
 use std::time::Duration;
 
 use proto::{
-    Conn, MOTION_PACKET_LEN, Motion, MotionDrop, MotionFilter, Msg, PROTOCOL_VERSION, ProtoError,
+    Channel, Conn, MOTION_PACKET_LEN, Motion, MotionDrop, MotionFilter, Msg, PROTOCOL_VERSION,
+    ProtoError,
 };
 
 fn connect(
@@ -288,4 +289,92 @@ fn motion_sender_to_receiver() {
     assert_eq!((m.x, m.y), (99, 99));
     assert_eq!(receiver.dropped_stale(), 5);
     assert_eq!(receiver.dropped_bad(), 5);
+}
+
+fn connect_channel(
+    client_channel: Channel,
+    server_channel: Channel,
+) -> (
+    Result<Conn, ProtoError>,
+    Result<Conn, ProtoError>,
+    Option<Channel>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (s, _) = listener.accept().unwrap();
+        let seen = Channel::peek(&s, Duration::from_secs(5)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        (Conn::server_for(s, "pw", server_channel), seen)
+    });
+    let stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let client = Conn::client_for(stream, "pw", client_channel);
+    let (server, seen) = server.join().unwrap();
+    (client, server, seen)
+}
+
+#[test]
+fn a_file_channel_is_told_apart_and_carries_messages() {
+    let (client, server, seen) = connect_channel(Channel::Files, Channel::Files);
+    assert_eq!(seen, Some(Channel::Files));
+    let (mut client, mut server) = (client.unwrap(), server.unwrap());
+    let offer = Msg::FileOffer {
+        transfer_id: 3,
+        files: vec![("dir/".into(), 0), ("dir/a.txt".into(), 5)],
+    };
+    client.send(&offer).unwrap();
+    assert_eq!(server.recv().unwrap(), offer);
+    server.send(&Msg::Bye).unwrap();
+    assert_eq!(client.recv().unwrap(), Msg::Bye);
+
+    let (_, _, seen) = connect_channel(Channel::Control, Channel::Control);
+    assert_eq!(seen, Some(Channel::Control));
+}
+
+#[test]
+fn a_channel_of_the_wrong_kind_is_refused() {
+    let (client, server, _) = connect_channel(Channel::Files, Channel::Control);
+    assert!(matches!(server, Err(ProtoError::BadMagic)));
+    assert!(client.is_err());
+    let (client, server, _) = connect_channel(Channel::Control, Channel::Files);
+    assert!(matches!(server, Err(ProtoError::BadMagic)));
+    assert!(client.is_err());
+}
+
+#[test]
+fn peek_waits_for_four_bytes_and_leaves_them() {
+    assert_eq!(Channel::of_prefix(b"FLOE...."), Some(Channel::Control));
+    assert_eq!(Channel::of_prefix(b"FLOF"), Some(Channel::Files));
+    assert_eq!(Channel::of_prefix(b"FLO"), None);
+    assert_eq!(Channel::of_prefix(b"HTTP"), None);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let writer = thread::spawn(move || {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(b"FL").unwrap();
+        thread::sleep(Duration::from_millis(100));
+        s.write_all(b"OFxyz").unwrap();
+        thread::sleep(Duration::from_millis(300));
+        s
+    });
+    let (mut s, _) = listener.accept().unwrap();
+    assert_eq!(
+        Channel::peek(&s, Duration::from_secs(5)).unwrap(),
+        Some(Channel::Files)
+    );
+    let mut all = [0u8; 7];
+    s.read_exact(&mut all).unwrap();
+    assert_eq!(&all, b"FLOFxyz");
+    drop(writer.join().unwrap());
+
+    let silent = TcpStream::connect(addr).unwrap();
+    let (s, _) = listener.accept().unwrap();
+    let e = Channel::peek(&s, Duration::from_millis(100)).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+    drop(silent);
+    assert_eq!(Channel::peek(&s, Duration::from_secs(5)).unwrap(), None);
 }

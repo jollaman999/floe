@@ -260,6 +260,9 @@ impl Connection {
                     .map(|mut w| w.send(&m).is_ok())
                     .unwrap_or(false)
             });
+            if link.files_enabled() {
+                crate::filelink::open(cfg, link);
+            }
         }
         let control = {
             let (writer, cmds, events) = (writer.clone(), inj.cmds.clone(), events_tx.clone());
@@ -296,6 +299,7 @@ impl Connection {
         self.shutdown();
         if let Some(link) = self.clip.take() {
             link.disconnect();
+            link.detach_files();
         }
         let reason = self
             .control

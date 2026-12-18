@@ -1,0 +1,55 @@
+//! The file channel: a second connection to the server, next to the control
+//! channel, that copied files travel over (see `clip::files`).
+
+use std::net::TcpStream;
+use std::time::Duration;
+
+use proto::{Channel, Conn};
+
+use crate::ClientConfig;
+use crate::cliplink::ClipLink;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn log(msg: impl AsRef<str>) {
+    eprintln!("{} client: {}", crate::APP, msg.as_ref());
+}
+
+/// Turns file copy on for `link`, receiving into the usual folder, and
+/// removes old received copies there.
+pub(crate) fn enable(link: &ClipLink) {
+    let Some(root) = clip::files::incoming_root() else {
+        log("no folder for received files; file copy is off");
+        return;
+    };
+    clip::files::clean_stale(&root, clip::files::STALE_AFTER);
+    log(format!("received files go to {}", root.display()));
+    link.enable_files(root);
+}
+
+/// Opens a file channel to the server and gives it to `link`. A failure is
+/// logged: the session goes on without file copy.
+pub(crate) fn open(cfg: &ClientConfig, link: &ClipLink) {
+    match connect(cfg) {
+        Ok((conn, socket)) => {
+            log("file channel open");
+            link.attach_files(conn, socket);
+        }
+        Err(e) => log(format!(
+            "file channel to {}: {e}; files not shared",
+            cfg.server
+        )),
+    }
+}
+
+fn connect(cfg: &ClientConfig) -> Result<(Conn, TcpStream), proto::ProtoError> {
+    let stream = TcpStream::connect_timeout(&cfg.server, CONNECT_TIMEOUT)?;
+    let socket = stream.try_clone()?;
+    socket.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    socket.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    let conn = Conn::client_for(stream, &cfg.secret, Channel::Files)?;
+    socket.set_read_timeout(None)?;
+    socket.set_write_timeout(None)?;
+    Ok((conn, socket))
+}

@@ -33,6 +33,7 @@ use zbus::zvariant::{self, ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::{MatchRule, Message};
 
 use crate::convert::{normalize_html, normalize_text};
+use crate::files::{self, MIME_FILES};
 use crate::{ClipError, Clipboard, Formats, Gate, MIME_HTML, MIME_PNG, MIME_TEXT, OnChange};
 
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
@@ -49,6 +50,10 @@ const PIPE_WAIT: Duration = Duration::from_secs(5);
 const TEXT_TYPES: &[&str] = &[MIME_TEXT, "text/plain", "UTF8_STRING"];
 const HTML_TYPES: &[&str] = &[MIME_HTML];
 const PNG_TYPES: &[&str] = &[MIME_PNG];
+/// GNOME Files' own type for copied files: `copy` or `cut`, then URIs.
+const GNOME_FILES: &str = "x-special/gnome-copied-files";
+/// Largest file list read.
+const FILES_MAX: usize = 4 << 20;
 
 fn types_of(canonical: &str) -> &'static [&'static str] {
     match canonical {
@@ -167,9 +172,18 @@ impl Clipboard for PortalClipboard {
         if s.closed.load(Ordering::Relaxed) {
             return Err(ClipError::Closed);
         }
-        let items = crate::usable(formats)?;
-        s.gate.peer_set(&items);
-        let (offered, types) = offer(items);
+        let (offered, types) = match files::files_of(&formats) {
+            Some(paths) => {
+                s.gate
+                    .peer_set(&[(MIME_FILES.to_owned(), files::uri_list(&paths))]);
+                offer_files(&paths)
+            }
+            None => {
+                let items = crate::usable(formats)?;
+                s.gate.peer_set(&items);
+                offer(items)
+            }
+        };
         // In place before the call, so a transfer asked for right after finds it.
         *lock(&s.offered) = offered;
         let options: HashMap<&str, Value> = HashMap::from([("mime_types", types.into())]);
@@ -200,6 +214,26 @@ fn offer(items: Formats) -> (HashMap<String, Arc<[u8]>>, Vec<&'static str>) {
         }
     }
     (map, types)
+}
+
+/// What to offer for copied files: GNOME's own type, which GNOME Files
+/// pastes, and `text/uri-list` for everything else.
+fn offer_files(paths: &[std::path::PathBuf]) -> (HashMap<String, Arc<[u8]>>, Vec<&'static str>) {
+    let map = HashMap::from([
+        (
+            GNOME_FILES.to_owned(),
+            Arc::from(files::gnome_copied_files(paths)),
+        ),
+        (MIME_FILES.to_owned(), Arc::from(files::uri_list(paths))),
+    ]);
+    (map, vec![GNOME_FILES, MIME_FILES])
+}
+
+/// The offered type to read a file list from, if any.
+fn pick_files(offered: &[String]) -> Option<&String> {
+    [GNOME_FILES, MIME_FILES]
+        .into_iter()
+        .find_map(|want| offered.iter().find(|have| have.eq_ignore_ascii_case(want)))
 }
 
 /// For each canonical type, the offered type to read it as.
@@ -352,6 +386,20 @@ fn signals(iter: MessageIterator, s: Arc<Shared>) {
 /// Reads what another program offers and reports it.
 fn read_change(s: &Shared, offered: &[String], generation: u64) {
     let mut formats = Vec::new();
+    if let Some(mime) = pick_files(offered) {
+        let paths = read_selection(s, mime, FILES_MAX).map(|d| {
+            if mime.eq_ignore_ascii_case(GNOME_FILES) {
+                files::parse_gnome_copied_files(&d)
+            } else {
+                files::parse_uri_list(&d)
+            }
+        });
+        match paths {
+            Ok(Some(paths)) => formats.push((MIME_FILES.to_owned(), files::uri_list(&paths))),
+            Ok(None) => {}
+            Err(e) => eprintln!("clip: reading clipboard {mime}: {e}"),
+        }
+    }
     for (canonical, mime) in pick(offered) {
         match read_selection(s, &mime, proto::MAX_FRAME_LEN) {
             Ok(data) => {
@@ -556,6 +604,28 @@ mod tests {
         assert_eq!(map.len(), 4);
         let v = Value::from(types);
         assert_eq!(v.value_signature().to_string(), "as");
+    }
+
+    #[test]
+    fn files_are_offered_for_gnome_files_and_read_back() {
+        use std::path::PathBuf;
+        let paths = vec![PathBuf::from("/c/in/a b.txt"), PathBuf::from("/c/in/d")];
+        let (map, types) = offer_files(&paths);
+        assert_eq!(types, [GNOME_FILES, MIME_FILES]);
+        assert_eq!(
+            &*map[GNOME_FILES],
+            b"copy\nfile:///c/in/a%20b.txt\nfile:///c/in/d"
+        );
+        assert_eq!(files::parse_uri_list(&map[MIME_FILES]).unwrap(), paths);
+        let offered: Vec<String> = ["text/plain", "text/uri-list", GNOME_FILES]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(pick_files(&offered).map(String::as_str), Some(GNOME_FILES));
+        assert_eq!(
+            pick_files(&offered[..2]).map(String::as_str),
+            Some("text/uri-list")
+        );
+        assert_eq!(pick_files(&offered[..1]), None);
     }
 
     #[test]

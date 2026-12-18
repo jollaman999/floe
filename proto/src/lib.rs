@@ -27,7 +27,7 @@ mod msg;
 pub mod status;
 mod wire;
 
-pub use conn::{Conn, ConnReader, ConnWriter};
+pub use conn::{Channel, Conn, ConnReader, ConnWriter};
 pub use error::ProtoError;
 pub use motion::{
     MOTION_PACKET_LEN, Motion, MotionDrop, MotionFilter, MotionKey, MotionReceiver, MotionSender,

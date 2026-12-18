@@ -42,6 +42,10 @@ work with Synergy, Deskflow or Input Leap.
 - Keys are sent as physical keys, so the client types with its own keyboard
   layout. The Korean Han/Yeong and Hanja keys are passed on too.
 - Clipboard: text, HTML and images, both ways, from the moment the two connect.
+- Files and folders: copy them in the file manager on one side and paste them
+  in the other's. They are sent when copied, over a connection of their own so
+  keys are not held up, up to 4 GiB at a time, and checked with SHA-256 on
+  arrival.
 - Scroll Lock on the server brings the cursor home at once.
 - If the connection drops, every key and button held on the client is let go,
   the server takes its mouse back, and the client keeps trying to connect again.
@@ -123,7 +127,6 @@ cargo build --release --target x86_64-pc-windows-gnu -p floe
 - A tray icon on both sides showing the connection and the current rate.
 - Placing the screens in a settings window, as Synergy does, including which
   monitor each side attaches to.
-- Copying files and folders.
 - More than one client at a time, each placed on its own side or monitor.
 - A Linux server and a Windows client, then macOS.
 

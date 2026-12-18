@@ -229,6 +229,7 @@ dependencies = [
  "clip",
  "proto",
  "reis",
+ "ring",
  "rustix",
  "zbus",
 ]
@@ -239,6 +240,7 @@ version = "0.1.0"
 dependencies = [
  "image",
  "proto",
+ "ring",
  "windows-sys 0.61.2",
  "zbus",
 ]

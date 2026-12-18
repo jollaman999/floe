@@ -1,0 +1,733 @@
+//! Copying files through the clipboard: copy files or folders in the file
+//! manager of one computer, paste them in the other's.
+//!
+//! A copy of files shows up from a backend as a [`MIME_FILES`] format, a
+//! `text/uri-list` of local paths. [`Files::route`] takes it out of what goes
+//! to the peer as `ClipOffer` and sends the files themselves, at once, over a
+//! file channel: a TCP connection of its own (`proto::Channel::Files`), so a
+//! large file does not hold up keys and pings on the control channel.
+//!
+//! The receiver writes them into `<incoming>/<transfer id>/` (see
+//! [`incoming_root`]), checks the size and SHA-256, and puts the received
+//! items on its clipboard as a file list; pasting makes the file manager
+//! copy them from there. The folder of the copy before is removed when a new
+//! one starts, and folders older than [`STALE_AFTER`] when the program starts
+//! ([`clean_stale`]).
+//!
+//! A newer clipboard change on either side calls off a copy still on its way,
+//! so it cannot land on top of what was copied after it.
+
+use std::fs;
+use std::io;
+use std::net::{Shutdown, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use proto::{Conn, ConnReader, ConnWriter, Msg};
+
+use crate::Formats;
+
+pub mod hdrop;
+pub mod list;
+mod transfer;
+
+pub use list::{
+    Entry, check_name, gnome_copied_files, parse_gnome_copied_files, parse_uri_list, uri_list,
+};
+pub use transfer::{Incoming, SendEnd, SendError, dir_name, send};
+
+/// A list of local files on the clipboard, as `text/uri-list`.
+pub const MIME_FILES: &str = "text/uri-list";
+/// Largest copy, all files together.
+pub const MAX_TOTAL: u64 = 4 << 30;
+/// Most entries (files and folders) in one copy.
+pub const MAX_ENTRIES: usize = 100_000;
+/// Received folders older than this are removed at start.
+pub const STALE_AFTER: Duration = Duration::from_secs(24 * 3600);
+const PROGRESS_EVERY: Duration = Duration::from_secs(1);
+
+fn note(msg: &str) {
+    eprintln!("clip: files: {msg}");
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Where received files go: `$XDG_CACHE_HOME/floe/incoming` (else
+/// `~/.cache/floe/incoming`) on Linux, `%LOCALAPPDATA%\floe\incoming` on
+/// Windows.
+pub fn incoming_root() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    #[cfg(not(windows))]
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")));
+    base.map(|b| b.join("floe").join("incoming"))
+}
+
+/// Removes the copy folders in `root` (named by [`dir_name`]) last changed
+/// more than `age` ago; anything else in `root` stays.
+pub fn clean_stale(root: &Path, age: Duration) {
+    let Ok(dir) = fs::read_dir(root) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for e in dir.flatten() {
+        let name = e.file_name();
+        let ours = name
+            .to_str()
+            .is_some_and(|n| n.len() == 16 && n.bytes().all(|b| b.is_ascii_hexdigit()));
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|d| d > age);
+        if ours && old && e.file_type().is_ok_and(|t| t.is_dir()) {
+            note(&format!("removing old copy {}", e.path().display()));
+            transfer::remove_dir(&e.path());
+        }
+    }
+}
+
+/// The local paths of the [`MIME_FILES`] format in `formats`, if any.
+pub fn files_of(formats: &[(String, Vec<u8>)]) -> Option<Vec<PathBuf>> {
+    formats
+        .iter()
+        .find(|(m, _)| m.eq_ignore_ascii_case(MIME_FILES))
+        .and_then(|(_, d)| parse_uri_list(d))
+}
+
+/// `formats` without a file list.
+pub fn without_files(formats: Formats) -> Formats {
+    formats
+        .into_iter()
+        .filter(|(m, _)| !m.eq_ignore_ascii_case(MIME_FILES))
+        .collect()
+}
+
+fn new_id() -> u64 {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut b = [0u8; 8];
+    if SystemRandom::new().fill(&mut b).is_ok() {
+        return u64::from_be_bytes(b);
+    }
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(1)
+}
+
+fn mib(n: u64) -> String {
+    format!("{:.1} MiB", n as f64 / (1024.0 * 1024.0))
+}
+
+/// Called with what to put on the clipboard when a copy has come in.
+pub type Deliver = Box<dyn Fn(Formats) + Send + Sync>;
+
+enum Job {
+    Send { id: u64, paths: Vec<PathBuf> },
+    Cancel { id: u64 },
+}
+
+#[derive(Default)]
+struct Out {
+    /// Bumped by every new job; a send stops when it moves on.
+    generation: u64,
+    job: Option<Job>,
+    /// The copy being sent.
+    active: Option<u64>,
+}
+
+#[derive(Default)]
+struct In {
+    current: Option<Incoming>,
+    /// The copy received last, whose folder goes when the next one starts.
+    last: Option<u64>,
+}
+
+struct Chan {
+    socket: TcpStream,
+    stop: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Chan {
+    fn close(self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = self.socket.shutdown(Shutdown::Both);
+        for t in self.threads {
+            let _ = t.join();
+        }
+    }
+}
+
+struct Shared {
+    root: PathBuf,
+    deliver: Deliver,
+    out: Mutex<Out>,
+    wake: Condvar,
+    incoming: Mutex<In>,
+    chan: Mutex<Option<Chan>>,
+}
+
+/// File copy for one side. Copies go over the file channel last given to
+/// [`Files::attach`].
+pub struct Files {
+    shared: Arc<Shared>,
+}
+
+impl Files {
+    /// Receives into folders under `root`; `deliver` puts a received copy on
+    /// the clipboard.
+    pub fn new(root: PathBuf, deliver: Deliver) -> Files {
+        Files {
+            shared: Arc::new(Shared {
+                root,
+                deliver,
+                out: Mutex::new(Out::default()),
+                wake: Condvar::new(),
+                incoming: Mutex::new(In::default()),
+                chan: Mutex::new(None),
+            }),
+        }
+    }
+
+    /// Uses `conn`, a file channel whose stream `socket` is a clone of, in
+    /// place of the one before (which is closed).
+    pub fn attach(&self, conn: Conn, socket: TcpStream) -> io::Result<()> {
+        self.detach();
+        let (reader, writer) = conn.split();
+        let stop = Arc::new(AtomicBool::new(false));
+        lock(&self.shared.out).job = None;
+        let r = {
+            let (s, stop) = (self.shared.clone(), stop.clone());
+            thread::Builder::new()
+                .name("files-in".into())
+                .spawn(move || read_loop(&s, reader, &stop))?
+        };
+        let w = {
+            let (s, stop) = (self.shared.clone(), stop.clone());
+            thread::Builder::new()
+                .name("files-out".into())
+                .spawn(move || write_loop(&s, writer, &stop))?
+        };
+        *lock(&self.shared.chan) = Some(Chan {
+            socket,
+            stop,
+            threads: vec![r, w],
+        });
+        Ok(())
+    }
+
+    /// Closes the file channel, calling off copies on their way both ways.
+    pub fn detach(&self) {
+        let old = lock(&self.shared.chan).take();
+        if let Some(c) = old {
+            {
+                // Under the lock the writer checks `stop` with, so it cannot
+                // miss the wake-up.
+                let _out = lock(&self.shared.out);
+                c.stop.store(true, Ordering::Release);
+            }
+            self.shared.wake.notify_all();
+            c.close();
+        }
+        self.cancel_incoming();
+    }
+
+    pub fn attached(&self) -> bool {
+        lock(&self.shared.chan).is_some()
+    }
+
+    /// Sends the files and folders at `paths` to the peer, calling off a copy
+    /// still being sent. Returns at once; listing and reading happen on the
+    /// channel's thread.
+    pub fn send(&self, paths: Vec<PathBuf>) {
+        if !self.attached() {
+            note("files copied, but there is no file channel to the peer; not sent");
+            return;
+        }
+        let mut out = lock(&self.shared.out);
+        out.generation += 1;
+        out.job = Some(Job::Send {
+            id: new_id(),
+            paths,
+        });
+        self.shared.wake.notify_all();
+    }
+
+    /// Calls off the copy being sent, if any.
+    pub fn cancel_outgoing(&self) {
+        let mut out = lock(&self.shared.out);
+        let id = match (&out.job, out.active) {
+            (Some(Job::Send { id, .. }), _) => *id,
+            (_, Some(id)) => id,
+            _ => return,
+        };
+        out.generation += 1;
+        out.job = Some(Job::Cancel { id });
+        self.shared.wake.notify_all();
+    }
+
+    /// Drops the copy being received, if any, with its folder.
+    pub fn cancel_incoming(&self) {
+        let taken = lock(&self.shared.incoming).current.take();
+        if let Some(inc) = taken {
+            note(&format!("copy {:016x} called off", inc.id()));
+            inc.abort();
+        }
+    }
+
+    /// What of a local clipboard change goes to the peer as `ClipOffer`: a
+    /// file list is sent as files here, and `None` returned; anything else
+    /// calls off copies on their way (it is newer) and is returned.
+    pub fn route(&self, formats: Formats) -> Option<Formats> {
+        if let Some(paths) = files_of(&formats) {
+            self.send(paths);
+            return None;
+        }
+        self.cancel_outgoing();
+        self.cancel_incoming();
+        Some(without_files(formats))
+    }
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        self.detach();
+    }
+}
+
+fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
+    let mut last_note = Instant::now();
+    loop {
+        let msg = match reader.recv() {
+            Ok(m) => m,
+            Err(e) => {
+                if !stop.load(Ordering::Acquire) {
+                    note(&format!("file channel closed: {e}"));
+                }
+                break;
+            }
+        };
+        match msg {
+            Msg::FileOffer { transfer_id, files } => {
+                let mut st = lock(&s.incoming);
+                if let Some(inc) = st.current.take() {
+                    note(&format!("copy {:016x} replaced", inc.id()));
+                    inc.abort();
+                }
+                if files.is_empty() {
+                    note(&format!("copy {transfer_id:016x} called off by the peer"));
+                    continue;
+                }
+                if let Some(prev) = st.last.take() {
+                    transfer::remove_dir(&s.root.join(dir_name(prev)));
+                }
+                match Incoming::start(&s.root, transfer_id, &files) {
+                    Ok(inc) => {
+                        let (_, total) = inc.progress();
+                        note(&format!(
+                            "receiving copy {transfer_id:016x}: {} entries, {}",
+                            inc.entries().len(),
+                            mib(total)
+                        ));
+                        st.current = Some(inc);
+                        last_note = Instant::now();
+                    }
+                    Err(e) => note(&format!("copy {transfer_id:016x} refused: {e}")),
+                }
+            }
+            Msg::FileChunk {
+                transfer_id,
+                index,
+                offset,
+                data,
+            } => {
+                let mut st = lock(&s.incoming);
+                let Some(inc) = st.current.as_mut().filter(|i| i.id() == transfer_id) else {
+                    continue;
+                };
+                if let Err(e) = inc.push(index, offset, &data) {
+                    note(&format!("copy {transfer_id:016x} dropped: {e}"));
+                    if let Some(inc) = st.current.take() {
+                        inc.abort();
+                    }
+                } else if last_note.elapsed() >= PROGRESS_EVERY {
+                    let (got, total) = inc.progress();
+                    note(&format!(
+                        "copy {transfer_id:016x}: {} of {}",
+                        mib(got),
+                        mib(total)
+                    ));
+                    last_note = Instant::now();
+                }
+            }
+            Msg::FileDone {
+                transfer_id,
+                sha256,
+            } => {
+                let mut st = lock(&s.incoming);
+                if st.current.as_ref().map(Incoming::id) != Some(transfer_id) {
+                    continue;
+                }
+                let inc = st.current.take().expect("checked above");
+                match inc.finish(sha256) {
+                    Ok(paths) => {
+                        st.last = Some(transfer_id);
+                        drop(st);
+                        note(&format!(
+                            "copy {transfer_id:016x} received, SHA-256 matches: {} item(s) on the clipboard",
+                            paths.len()
+                        ));
+                        (s.deliver)(vec![(MIME_FILES.to_owned(), uri_list(&paths))]);
+                    }
+                    Err(e) => note(&format!("copy {transfer_id:016x} dropped: {e}")),
+                }
+            }
+            Msg::Bye => break,
+            other => note(&format!("ignoring {other:?} on the file channel")),
+        }
+    }
+    let taken = lock(&s.incoming).current.take();
+    if let Some(inc) = taken {
+        inc.abort();
+    }
+}
+
+fn write_loop(s: &Shared, mut writer: ConnWriter, stop: &AtomicBool) {
+    loop {
+        let (job, generation) = {
+            let mut out = lock(&s.out);
+            loop {
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Some(j) = out.job.take() {
+                    break (j, out.generation);
+                }
+                out = s.wake.wait(out).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let r = match job {
+            Job::Cancel { id } => writer
+                .send(&Msg::FileOffer {
+                    transfer_id: id,
+                    files: Vec::new(),
+                })
+                .map_err(|e| e.to_string()),
+            Job::Send { id, paths } => {
+                lock(&s.out).active = Some(id);
+                let r = send_job(s, &mut writer, id, &paths, generation, stop);
+                lock(&s.out).active = None;
+                r
+            }
+        };
+        if let Err(e) = r {
+            if !stop.load(Ordering::Acquire) {
+                note(&format!("file channel failed: {e}"));
+            }
+            let _ = writer.shutdown();
+            return;
+        }
+    }
+}
+
+/// Lists and sends one copy; `Err` only when the channel failed.
+fn send_job(
+    s: &Shared,
+    writer: &mut ConnWriter,
+    id: u64,
+    paths: &[PathBuf],
+    generation: u64,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    let entries = match list::expand(paths) {
+        Ok(e) if e.is_empty() => {
+            note("nothing to send in the copied files");
+            return Ok(());
+        }
+        Ok(e) => e,
+        Err(e) => {
+            note(&format!("copied files not sent: {e}"));
+            return Ok(());
+        }
+    };
+    let total = list::total_size(&entries);
+    note(&format!(
+        "sending copy {id:016x}: {} entries, {}",
+        entries.len(),
+        mib(total)
+    ));
+    let started = Instant::now();
+    let mut last_note = Instant::now();
+    let r = send(
+        id,
+        &entries,
+        &mut |m| writer.send(m).map_err(|e| e.to_string()),
+        &|| stop.load(Ordering::Acquire) || lock(&s.out).generation != generation,
+        &mut |sent| {
+            if last_note.elapsed() >= PROGRESS_EVERY {
+                note(&format!("copy {id:016x}: {} of {}", mib(sent), mib(total)));
+                last_note = Instant::now();
+            }
+        },
+    );
+    match r {
+        Ok(SendEnd::Done) => {
+            let secs = started.elapsed().as_secs_f64().max(1e-3);
+            note(&format!(
+                "copy {id:016x} sent in {secs:.1} s ({}/s)",
+                mib((total as f64 / secs) as u64)
+            ));
+            Ok(())
+        }
+        Ok(SendEnd::Cancelled) => {
+            note(&format!("copy {id:016x} called off"));
+            Ok(())
+        }
+        Err(SendError::Source(e)) => {
+            note(&format!("copy {id:016x} called off: {e}"));
+            Ok(())
+        }
+        Err(SendError::Channel(e)) => Err(e),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use proto::Channel;
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+
+    /// A folder removed again when dropped.
+    pub(crate) struct TempDir(PathBuf);
+
+    impl TempDir {
+        pub fn new(tag: &str) -> TempDir {
+            let p = std::env::temp_dir().join(format!(
+                "floe-files-test-{tag}-{}-{:x}",
+                std::process::id(),
+                new_id()
+            ));
+            fs::create_dir_all(&p).unwrap();
+            TempDir(p)
+        }
+
+        pub fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sha(data: &[u8]) -> Vec<u8> {
+        ring::digest::digest(&ring::digest::SHA256, data)
+            .as_ref()
+            .to_vec()
+    }
+
+    /// Two `Files` joined by a file channel over loopback; each delivers to a
+    /// channel of its own.
+    fn pair(
+        t: &TempDir,
+    ) -> (
+        Files,
+        mpsc::Receiver<Formats>,
+        Files,
+        mpsc::Receiver<Formats>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            assert_eq!(
+                Channel::peek(&s, Duration::from_secs(5)).unwrap(),
+                Some(Channel::Files)
+            );
+            let socket = s.try_clone().unwrap();
+            (Conn::server_for(s, "pw", Channel::Files).unwrap(), socket)
+        });
+        let s = TcpStream::connect(addr).unwrap();
+        let socket = s.try_clone().unwrap();
+        let client = Conn::client_for(s, "pw", Channel::Files).unwrap();
+        let (server, server_socket) = server.join().unwrap();
+        let make = |name: &str| {
+            let (tx, rx) = mpsc::channel();
+            let tx = Mutex::new(tx);
+            let f = Files::new(
+                t.path().join(name),
+                Box::new(move |formats| {
+                    let _ = lock(&tx).send(formats);
+                }),
+            );
+            (f, rx)
+        };
+        let (a, a_rx) = make("a-in");
+        let (b, b_rx) = make("b-in");
+        a.attach(client, socket).unwrap();
+        b.attach(server, server_socket).unwrap();
+        (a, a_rx, b, b_rx)
+    }
+
+    #[test]
+    fn copied_files_and_a_folder_arrive_both_ways_and_replace_the_last_copy() {
+        let t = TempDir::new("engine");
+        let src = t.path().join("src");
+        fs::create_dir_all(src.join("folder/inner")).unwrap();
+        fs::write(src.join("one.txt"), b"first file").unwrap();
+        fs::write(src.join("two.bin"), vec![9u8; 200_000]).unwrap();
+        fs::write(src.join("folder/inner/three.txt"), b"third").unwrap();
+        let (a, a_rx, b, b_rx) = pair(&t);
+
+        let list = uri_list(&[src.join("one.txt"), src.join("two.bin"), src.join("folder")]);
+        assert_eq!(
+            a.route(vec![
+                (MIME_FILES.to_owned(), list),
+                (crate::MIME_TEXT.to_owned(), b"paths".to_vec()),
+            ]),
+            None
+        );
+        let got = b_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let paths = files_of(&got).unwrap();
+        assert_eq!(paths.len(), 3);
+        let dir = paths[0].parent().unwrap().to_path_buf();
+        assert_eq!(dir.parent().unwrap(), t.path().join("b-in"));
+        assert_eq!(
+            sha(&fs::read(dir.join("two.bin")).unwrap()),
+            sha(&vec![9u8; 200_000])
+        );
+        assert_eq!(fs::read(dir.join("one.txt")).unwrap(), b"first file");
+        assert_eq!(
+            fs::read(dir.join("folder/inner/three.txt")).unwrap(),
+            b"third"
+        );
+
+        b.send(vec![src.join("one.txt")]);
+        let back = files_of(&a_rx.recv_timeout(Duration::from_secs(10)).unwrap()).unwrap();
+        assert_eq!(fs::read(&back[0]).unwrap(), b"first file");
+
+        a.send(vec![src.join("folder")]);
+        let next = files_of(&b_rx.recv_timeout(Duration::from_secs(10)).unwrap()).unwrap();
+        assert_eq!(fs::read(next[0].join("inner/three.txt")).unwrap(), b"third");
+        assert!(!dir.exists(), "the copy before is removed");
+
+        assert_eq!(
+            a.route(vec![(crate::MIME_TEXT.to_owned(), b"t".to_vec())]),
+            Some(vec![(crate::MIME_TEXT.to_owned(), b"t".to_vec())])
+        );
+    }
+
+    #[test]
+    fn a_newer_change_calls_off_a_copy_on_its_way() {
+        let t = TempDir::new("cancel-engine");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("big.bin"), vec![1u8; 32 << 20]).unwrap();
+        fs::write(src.join("small.txt"), b"small").unwrap();
+        let (a, _a_rx, b, b_rx) = pair(&t);
+
+        a.send(vec![src.join("big.bin")]);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while lock(&b.shared.incoming).current.is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(lock(&b.shared.incoming).current.is_some());
+        a.send(vec![src.join("small.txt")]);
+        let got = files_of(&b_rx.recv_timeout(Duration::from_secs(20)).unwrap()).unwrap();
+        assert_eq!(got.len(), 1);
+        assert!(got[0].ends_with("small.txt"));
+        assert!(b_rx.recv_timeout(Duration::from_millis(300)).is_err());
+        let left: Vec<_> = fs::read_dir(t.path().join("b-in")).unwrap().collect();
+        assert_eq!(left.len(), 1, "only the finished copy is kept");
+
+        a.send(vec![src.join("big.bin")]);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while lock(&b.shared.incoming).current.is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            a.route(vec![(crate::MIME_TEXT.to_owned(), b"newer".to_vec())]),
+            Some(vec![(crate::MIME_TEXT.to_owned(), b"newer".to_vec())])
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while lock(&b.shared.incoming).current.is_some() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(lock(&b.shared.incoming).current.is_none());
+        assert!(b_rx.recv_timeout(Duration::from_millis(500)).is_err());
+
+        drop(a);
+        drop(b);
+    }
+
+    #[test]
+    fn without_a_channel_nothing_is_sent() {
+        let t = TempDir::new("nochan");
+        let f = Files::new(t.path().join("in"), Box::new(|_| panic!("delivered")));
+        assert!(!f.attached());
+        f.send(vec![t.path().to_path_buf()]);
+        assert!(lock(&f.shared.out).job.is_none());
+    }
+
+    #[test]
+    fn only_old_copy_folders_are_cleaned() {
+        let t = TempDir::new("stale");
+        let root = t.path();
+        fs::create_dir_all(root.join(dir_name(1)).join("x")).unwrap();
+        fs::create_dir_all(root.join("keep-me")).unwrap();
+        fs::write(root.join("0123456789abcdef"), b"a file").unwrap();
+        clean_stale(root, Duration::from_secs(3600));
+        assert!(root.join(dir_name(1)).exists(), "new folders stay");
+        thread::sleep(Duration::from_millis(20));
+        clean_stale(root, Duration::from_millis(1));
+        assert!(!root.join(dir_name(1)).exists());
+        assert!(root.join("keep-me").exists());
+        assert!(root.join("0123456789abcdef").exists());
+    }
+
+    #[test]
+    fn file_lists_are_found_and_stripped() {
+        let f = vec![
+            (crate::MIME_TEXT.to_owned(), b"t".to_vec()),
+            ("TEXT/URI-LIST".to_owned(), b"file:///x\r\n".to_vec()),
+        ];
+        #[cfg(unix)]
+        assert_eq!(files_of(&f), Some(vec![PathBuf::from("/x")]));
+        assert_eq!(
+            without_files(f),
+            vec![(crate::MIME_TEXT.to_owned(), b"t".to_vec())]
+        );
+        assert_eq!(
+            files_of(&[(MIME_FILES.to_owned(), b"https://e.com/".to_vec())]),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_incoming_folder_follows_xdg() {
+        // Read only: the variables are not changed, as tests run in parallel.
+        let got = incoming_root();
+        match std::env::var_os("XDG_CACHE_HOME").filter(|p| Path::new(p).is_absolute()) {
+            Some(c) => assert_eq!(got, Some(PathBuf::from(c).join("floe/incoming"))),
+            None => {
+                if let Some(h) = std::env::var_os("HOME") {
+                    assert_eq!(got, Some(PathBuf::from(h).join(".cache/floe/incoming")));
+                }
+            }
+        }
+    }
+}
