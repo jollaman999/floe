@@ -27,7 +27,8 @@ The server and the client each run on:
 
 - Windows 10 and 11.
 - Linux on Wayland with GNOME 46 or newer (Ubuntu 24.04 and later) or KDE
-  Plasma 6. GNOME 45 works if you untick "Remember this selection" in its
+  Plasma 6.1 or newer (the clipboard from Plasma 6.6 on a client and 6.7 on a
+  server). GNOME 45 works if you untick "Remember this selection" in its
   permission dialog. Older GNOME, such as Ubuntu 22.04, lacks the desktop
   portals Floe needs: log in to an X11 session there ("Ubuntu on Xorg").
 - Linux on wlroots desktops (Sway, Hyprland and others) through their own
@@ -57,7 +58,7 @@ moving freely and smoothly across machines.
 | Encryption | TLS, on by default, checking the other computer's certificate fingerprint | DTLS, always on; the receiving computer accepts only fingerprints you authorized, but the sending side does not check the receiver's certificate | Always on: only computers holding the same pairing secret connect (CPace, so a recorded connection gives nothing to guess it with); each connection makes its own key, and keys (TCP) and cursor moves (UDP) are both encrypted with ChaCha20-Poly1305 |
 | Clipboard | Text, HTML and images; on Wayland text and images only, and only when the desktop portal allows clipboard access | None (still an open item in its README) | Text, HTML and images, both ways (a server on GNOME up to 50 cannot share its own clipboard: its input capture portal gives none) |
 | Files | Not in Deskflow (the old Synergy file-transfer messages are still defined but do nothing); Synergy 4 (early access, paid tiers) adds file transfer | None | Copy and paste, or drag across the edge, between file managers; checked with SHA-256 |
-| Linux on Wayland | GNOME 46+ and KDE Plasma 6.1+ through the InputCapture and RemoteDesktop portals (clipboard only from GNOME 50 and Plasma 6.7.1); no server on wlroots desktops | GNOME 45+, KDE Plasma 6.1+, Sway, Hyprland and other wlroots desktops | GNOME 45+, KDE Plasma 6, and wlroots desktops such as Sway and Hyprland, server and client |
+| Linux on Wayland | GNOME 46+ and KDE Plasma 6.1+ through the InputCapture and RemoteDesktop portals (clipboard only from GNOME 50 and Plasma 6.7.1); no server on wlroots desktops | GNOME 45+, KDE Plasma 6.1+, Sway, Hyprland and other wlroots desktops | GNOME 45+, KDE Plasma 6.1+, and wlroots desktops such as Sway and Hyprland, server and client |
 | Linux on X11 | Server and client | Receiving side only | Server and client |
 | Screen layout | Screens around each other | Each client left, right, above or below | Dragged in the settings window as the monitors really sit, offset or of different sizes; clients can sit beside clients |
 | License | GPL-2.0 (Synergy: commercial) | GPL-3.0 | Apache-2.0 |

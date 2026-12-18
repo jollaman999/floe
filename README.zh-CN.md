@@ -23,7 +23,7 @@
 服务端和客户端可以运行在：
 
 - Windows 10、11。
-- Wayland 下的 Linux：GNOME 46 及以上（Ubuntu 24.04 及以上）、KDE Plasma 6。
+- Wayland 下的 Linux：GNOME 46 及以上（Ubuntu 24.04 及以上）、KDE Plasma 6.1 及以上（剪贴板：客户端从 Plasma 6.6、服务端从 6.7 起）。
   GNOME 45 需要在权限对话框中取消勾选“记住此选择”。Ubuntu 22.04 这类更旧的
   GNOME 缺少 Floe 需要的门户，请登录 X11 会话（“Ubuntu on Xorg”）。
 - wlroots 桌面（Sway、Hyprland 等）上的 Linux：直接使用桌面自身的 Wayland 协议，
@@ -51,7 +51,7 @@ floe 指的是漂在海面上的一块平坦的浮冰。每台电脑是一块浮
 | 加密 | TLS，默认开启，会校验对方电脑的证书指纹 | DTLS，始终开启；接收端只接受你授权过的指纹，但发送端不校验接收端的证书 | 始终加密：只有持有相同配对密钥的电脑才能连接（采用 CPace，所以录下的连接无从用来猜出密钥），每次连接都生成新密钥，按键（TCP）和光标移动（UDP）都用 ChaCha20-Poly1305 加密 |
 | 剪贴板 | 文本、HTML 和图片；Wayland 上仅文本和图片，且仅在桌面门户允许访问剪贴板时可用 | 无（在其 README 中仍是待办项） | 文本、HTML、图片，双向（GNOME 50 及以前的服务端无法共享自己的剪贴板：其输入捕获门户不提供剪贴板） |
 | 文件 | Deskflow 没有（旧的 Synergy 文件传输消息仍有定义，但不起作用）；Synergy 4（抢先体验，付费档）增加了文件传输 | 无 | 在文件管理器之间复制粘贴，或拖过屏幕边缘；用 SHA-256 校验 |
-| Wayland 上的 Linux | 通过 InputCapture 和 RemoteDesktop 门户支持 GNOME 46+、KDE Plasma 6.1+（剪贴板仅 GNOME 50、Plasma 6.7.1 起支持）；wlroots 桌面上没有服务端 | GNOME 45+、KDE Plasma 6.1+、Sway、Hyprland 及其他 wlroots 桌面 | GNOME 45+、KDE Plasma 6，以及 Sway、Hyprland 等 wlroots 桌面，服务端和客户端 |
+| Wayland 上的 Linux | 通过 InputCapture 和 RemoteDesktop 门户支持 GNOME 46+、KDE Plasma 6.1+（剪贴板仅 GNOME 50、Plasma 6.7.1 起支持）；wlroots 桌面上没有服务端 | GNOME 45+、KDE Plasma 6.1+、Sway、Hyprland 及其他 wlroots 桌面 | GNOME 45+、KDE Plasma 6.1+，以及 Sway、Hyprland 等 wlroots 桌面，服务端和客户端 |
 | X11 上的 Linux | 服务端和客户端 | 仅接收端 | 服务端和客户端 |
 | 屏幕布局 | 屏幕环绕彼此 | 每个客户端位于左、右、上或下 | 在设置窗口中按实际摆放拖动（错开或尺寸不同也照样）；客户端之间也可以相邻 |
 | 许可证 | GPL-2.0（Synergy：商业） | GPL-3.0 | Apache-2.0 |

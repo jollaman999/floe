@@ -25,7 +25,7 @@
 서버와 클라이언트는 다음 환경에서 실행됩니다.
 
 - Windows 10, 11
-- Wayland의 Linux: GNOME 46 이상(Ubuntu 24.04 이상), KDE Plasma 6. GNOME 45는
+- Wayland의 Linux: GNOME 46 이상(Ubuntu 24.04 이상), KDE Plasma 6.1 이상(클립보드는 클라이언트가 Plasma 6.6, 서버가 6.7부터). GNOME 45는
   권한 대화상자에서 "이 선택 기억하기"를 해제하면 됩니다. Ubuntu 22.04처럼 그보다
   오래된 GNOME에는 Floe에 필요한 포털이 없으니 X11 세션("Ubuntu on Xorg")으로
   로그인하세요.
@@ -57,7 +57,7 @@ floe는 바다 위를 떠다니는 납작한 얼음판입니다. 컴퓨터 한 �
 | 암호화 | TLS, 기본으로 켜짐, 상대 컴퓨터의 인증서 지문을 확인 | DTLS, 항상 켜짐. 받는 컴퓨터는 직접 승인한 지문만 받아들이지만, 보내는 쪽은 받는 쪽의 인증서를 확인하지 않음 | 항상 암호화: 같은 페어링 시크릿을 가진 컴퓨터끼리만 연결되고(CPace라서 녹화한 연결로는 시크릿을 추측할 단서를 얻지 못함), 연결할 때마다 새 키를 만들어 키 입력(TCP)과 커서 이동(UDP)을 모두 ChaCha20-Poly1305로 암호화 |
 | 클립보드 | 텍스트, HTML, 이미지. Wayland에서는 텍스트와 이미지만, 그것도 데스크톱 포털이 클립보드 접근을 허용할 때만 | 없음(README에서 아직 미해결 항목) | 텍스트, HTML, 이미지를 양방향으로(GNOME 50까지의 서버는 자기 클립보드를 공유할 수 없음: 입력 캡처 포털이 클립보드를 제공하지 않음) |
 | 파일 | Deskflow에는 없음(예전 Synergy 파일 전송 메시지는 정의만 남아 있고 동작하지 않음). Synergy 4(얼리 액세스, 유료 등급)에서 파일 전송이 추가됨 | 없음 | 파일 관리자 사이에서 복사해 붙여넣거나 화면 가장자리 너머로 끌어다 놓기, SHA-256으로 검증 |
-| Wayland의 Linux | InputCapture와 RemoteDesktop 포털을 통해 GNOME 46+, KDE Plasma 6.1+(클립보드는 GNOME 50, Plasma 6.7.1부터만), wlroots 데스크톱에서는 서버 없음 | GNOME 45+, KDE Plasma 6.1+, Sway, Hyprland 등 wlroots 데스크톱 | GNOME 45+, KDE Plasma 6, Sway·Hyprland 같은 wlroots 데스크톱, 서버와 클라이언트 |
+| Wayland의 Linux | InputCapture와 RemoteDesktop 포털을 통해 GNOME 46+, KDE Plasma 6.1+(클립보드는 GNOME 50, Plasma 6.7.1부터만), wlroots 데스크톱에서는 서버 없음 | GNOME 45+, KDE Plasma 6.1+, Sway, Hyprland 등 wlroots 데스크톱 | GNOME 45+, KDE Plasma 6.1+, Sway·Hyprland 같은 wlroots 데스크톱, 서버와 클라이언트 |
 | X11의 Linux | 서버와 클라이언트 | 수신 쪽만 | 서버와 클라이언트 |
 | 화면 배치 | 화면이 서로를 둘러싸는 방식 | 클라이언트마다 왼쪽, 오른쪽, 위, 아래 | 설정 창에서 실제 놓인 대로 끌어 배치(어긋나거나 크기가 달라도 그대로), 클라이언트끼리도 나란히 둘 수 있음 |
 | 라이선스 | GPL-2.0(Synergy: 상용) | GPL-3.0 | Apache-2.0 |

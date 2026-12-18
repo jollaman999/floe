@@ -26,7 +26,7 @@ HTML、画像、ファイルは、別のコンピューターに貼り付けら�
 サーバーとクライアントは次の環境で動作します。
 
 - Windows 10、11
-- Wayland の Linux: GNOME 46 以降（Ubuntu 24.04 以降）、KDE Plasma 6。GNOME 45
+- Wayland の Linux: GNOME 46 以降（Ubuntu 24.04 以降）、KDE Plasma 6.1 以降(クリップボードはクライアントが Plasma 6.6、サーバーが 6.7 から)。GNOME 45
   では権限ダイアログの「この選択を記憶する」のチェックを外せば動作します。
   Ubuntu 22.04 のような古い GNOME には Floe に必要なポータルがないため、X11
   セッション（「Ubuntu on Xorg」）でログインしてください。
@@ -58,7 +58,7 @@ floe は、海に浮かぶ平らな氷の板のことです。コンピュータ
 | 暗号化 | TLS、デフォルトで有効、相手のコンピューターの証明書フィンガープリントを確認 | DTLS、常に有効。受信側は承認したフィンガープリントだけを受け入れるが、送信側は受信側の証明書を確認しない | 常に暗号化: 同じペアリングの秘密を持つコンピューター同士だけが接続し(CPace なので、記録した通信からは秘密を推測する手がかりが得られない)、接続ごとに新しい鍵を作って、キー入力(TCP)とカーソル移動(UDP)の両方を ChaCha20-Poly1305 で暗号化 |
 | クリップボード | テキスト、HTML、画像。Wayland ではテキストと画像のみで、デスクトップポータルがクリップボードへのアクセスを許可した場合に限る | なし(README ではまだ未対応の項目) | テキスト、HTML、画像を双方向で(GNOME 50 までのサーバーは自分のクリップボードを共有できない: 入力キャプチャのポータルがクリップボードを提供しないため) |
 | ファイル | Deskflow にはない(古い Synergy のファイル転送メッセージは定義が残っているだけで動作しない)。Synergy 4(アーリーアクセス、有料プラン)でファイル転送が加わる | なし | ファイルマネージャー間でコピー＆ペースト、または画面の端をまたいでドラッグ。SHA-256 で検証 |
-| Wayland 上の Linux | InputCapture と RemoteDesktop のポータル経由で GNOME 46+、KDE Plasma 6.1+(クリップボードは GNOME 50、Plasma 6.7.1 から)。wlroots デスクトップではサーバーなし | GNOME 45+、KDE Plasma 6.1+、Sway、Hyprland などの wlroots デスクトップ | GNOME 45+、KDE Plasma 6、Sway や Hyprland などの wlroots デスクトップ、サーバーとクライアント |
+| Wayland 上の Linux | InputCapture と RemoteDesktop のポータル経由で GNOME 46+、KDE Plasma 6.1+(クリップボードは GNOME 50、Plasma 6.7.1 から)。wlroots デスクトップではサーバーなし | GNOME 45+、KDE Plasma 6.1+、Sway、Hyprland などの wlroots デスクトップ | GNOME 45+、KDE Plasma 6.1+、Sway や Hyprland などの wlroots デスクトップ、サーバーとクライアント |
 | X11 上の Linux | サーバーとクライアント | 受信側のみ | サーバーとクライアント |
 | 画面の配置 | 画面が互いを取り囲む形 | クライアントごとに左、右、上、下 | 設定ウィンドウで実際の置き方どおりにドラッグして配置(ずれやサイズ違いもそのまま)。クライアント同士も隣に置ける |
 | ライセンス | GPL-2.0(Synergy: 商用) | GPL-3.0 | Apache-2.0 |
