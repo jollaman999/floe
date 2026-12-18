@@ -54,31 +54,32 @@ moving freely and smoothly across machines.
 | Keys, buttons, clipboard | TCP | TCP, in order, so no key is lost or repeated |
 | Encryption | Optional TLS | Always: a pairing secret, a fresh key for each connection, ChaCha20-Poly1305 on both channels |
 
-## What it does
+## Features
 
-- The cursor crosses at the screen edge you choose and comes back the same way.
-  While it is on a client, the server's own cursor stays put and the server
-  does not see the mouse or the keyboard.
-- Several clients at once, each next to the server or next to another client,
-  as in Synergy. Keys, buttons and the wheel go only to the client the cursor
-  is on; crossing to another client lets go of what is held on the one left.
-- Keys are sent as physical keys, so the client types with its own keyboard
-  layout. The Korean Han/Yeong and Hanja keys are passed on too.
+- Cross at the screen edge: push the cursor past the edge you set and it moves
+  on to the computer beside it; push it back across that edge and it returns.
+  While it is on a client, the server's cursor stays where it was and all mouse
+  and keyboard input goes to the client.
+- Several clients: use several at once, as in Synergy. Place each beside the
+  server or beside another client. Keys, buttons and the wheel go only to the
+  client the cursor is on; when the cursor moves to another client, whatever
+  was held down on the one it left is released.
+- Keyboard: physical keys are sent as they are, so each computer types with its
+  own keyboard layout. The Korean Han/Yeong and Hanja keys are sent too.
 - Clipboard: text, HTML and images, both ways, from the moment the two connect.
-  What one client copies goes to the server and to every other client.
-- Files and folders: copy them in the file manager on one side and paste them
-  in the other's. They are sent when copied, over a connection of their own so
-  keys are not held up, up to 4 GiB at a time, and checked with SHA-256 on
-  arrival.
-- Scroll Lock on the server brings the cursor home at once. A Mac sees Scroll
-  Lock of a PC keyboard as F14, so F14 does it there.
-- If the connection drops, every key and button held on the client is let go,
-  the server takes its mouse back, and the client keeps trying to connect again.
-  A client also notices within a few seconds when the server goes silent.
-- On GNOME and KDE Plasma the client asks once for permission to control the
-  desktop and keeps the answer, so later starts do not ask again.
-- A settings window and a tray icon in eight languages; changes apply at once,
-  without restarting. Updates are offered from the tray menu's About Floe.
+  What one client copies can be pasted on the server and on every other client.
+- Files and folders: copy them in one file manager and paste them in the
+  other. Sending starts as soon as you copy, over a separate connection so keys
+  are never held up, up to 4 GiB at a time, checked with SHA-256 on arrival.
+- Back at once: press Scroll Lock on the server to bring the cursor straight
+  back. A Mac sees a PC keyboard's Scroll Lock as F14, so press F14 there.
+- When the connection drops: every key and button held on the client is
+  released, the server takes its mouse back, and the client keeps reconnecting.
+  A client also notices within a few seconds when the server stops answering.
+- Permission once: on GNOME and KDE Plasma the client asks once for permission
+  to control the desktop and remembers the answer.
+- Settings window and tray icon: in eight languages; changes apply at once,
+  without restarting. Updates come from "About Floe" in the tray menu.
 
 ## Quick start
 
