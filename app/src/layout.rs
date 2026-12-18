@@ -1,0 +1,945 @@
+//! Where the client screens go next to the server's monitors and next to each
+//! other, as the settings window shows them (like Synergy's screen grid). Only
+//! geometry in server pixels, so dragging the boxes around is tested without a
+//! window.
+//!
+//! Each client screen is attached to an edge of something: the server (`of` is
+//! [`Of::Server`]) or another client screen. The numbers follow what the server
+//! does with them: `side` is the edge of that thing the client is behind,
+//! `server_monitor` the server monitor whose edge it is (none = the edge of the
+//! whole desktop; only for the server), and `offset` moves the client along
+//! that edge from where `align` puts it, positive = down / right.
+
+use server::{Align, Side};
+
+/// Rectangle in server pixels; `right` and `bottom` are exclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl Rect {
+    pub const fn new(left: i32, top: i32, w: i32, h: i32) -> Rect {
+        Rect {
+            left,
+            top,
+            right: left + w,
+            bottom: top + h,
+        }
+    }
+
+    pub fn width(&self) -> i32 {
+        self.right - self.left
+    }
+
+    pub fn height(&self) -> i32 {
+        self.bottom - self.top
+    }
+
+    pub fn union(self, o: Rect) -> Rect {
+        Rect {
+            left: self.left.min(o.left),
+            top: self.top.min(o.top),
+            right: self.right.max(o.right),
+            bottom: self.bottom.max(o.bottom),
+        }
+    }
+
+    fn center(&self) -> (i64, i64) {
+        (
+            (i64::from(self.left) + i64::from(self.right)) / 2,
+            (i64::from(self.top) + i64::from(self.bottom)) / 2,
+        )
+    }
+
+    /// Start and length along an edge on `side`.
+    fn span(&self, side: Side) -> (i32, i32) {
+        match side {
+            Side::Left | Side::Right => (self.top, self.height()),
+            Side::Top | Side::Bottom => (self.left, self.width()),
+        }
+    }
+}
+
+/// The monitor size assumed when none is known.
+pub const FALLBACK_MONITOR: Rect = Rect::new(0, 0, 1920, 1080);
+
+/// Where the client screen is: the settings the layout box edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placement {
+    pub side: Side,
+    pub align: Align,
+    pub offset: i32,
+    pub server_monitor: Option<usize>,
+}
+
+impl Default for Placement {
+    fn default() -> Self {
+        Placement {
+            side: Side::Right,
+            align: Align::Proportional,
+            offset: 0,
+            server_monitor: None,
+        }
+    }
+}
+
+pub const SIDES: [Side; 4] = [Side::Left, Side::Right, Side::Top, Side::Bottom];
+
+/// Bounding box of all monitors (the virtual screen).
+pub fn desk(monitors: &[Rect]) -> Rect {
+    monitors
+        .iter()
+        .copied()
+        .reduce(Rect::union)
+        .unwrap_or(FALLBACK_MONITOR)
+}
+
+/// What a client screen is attached to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Of {
+    Server,
+    /// The client screen of this name.
+    Client(String),
+}
+
+/// A client screen of the layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Screen {
+    pub name: String,
+    pub of: Of,
+    pub placement: Placement,
+}
+
+/// The rectangle the client is laid against: the chosen monitor, or the whole
+/// desktop when none is chosen or the chosen one does not exist here.
+pub fn target(monitors: &[Rect], server_monitor: Option<usize>) -> Rect {
+    server_monitor
+        .and_then(|n| monitors.get(n))
+        .copied()
+        .unwrap_or_else(|| desk(monitors))
+}
+
+/// Size a client box is drawn with: a client's real size is only known once it
+/// connects, so it is taken to be that of the server monitor it is attached
+/// to (the first monitor otherwise).
+pub fn client_size(monitors: &[Rect], server_monitor: Option<usize>) -> (i32, i32) {
+    let m = server_monitor
+        .and_then(|n| monitors.get(n))
+        .or(monitors.first())
+        .copied()
+        .unwrap_or(FALLBACK_MONITOR);
+    (m.width().max(1), m.height().max(1))
+}
+
+/// Length of a `(w, h)` client along an edge on `side`.
+fn along_len(side: Side, (w, h): (i32, i32)) -> i32 {
+    match side {
+        Side::Left | Side::Right => h,
+        Side::Top | Side::Bottom => w,
+    }
+}
+
+/// Where the client's start (top, or left for top / bottom) lies along the
+/// edge `start..start + len` for `align` with no offset, `c` its length.
+/// The same rule as the server's 1:1 alignments.
+fn base(align: Align, start: i32, len: i32, c: i32) -> i32 {
+    match align {
+        Align::Top | Align::Proportional => start,
+        Align::Center => start + (len - c).div_euclid(2),
+        Align::Bottom => start + len - c,
+    }
+}
+
+/// The box of a `size` client placed by `p` against `t`. With
+/// `Align::Proportional` the whole edge maps onto the whole client, so the box
+/// is drawn as long as the edge.
+pub fn place_against(t: Rect, size: (i32, i32), p: Placement) -> Rect {
+    let (start, len) = t.span(p.side);
+    let (a, c) = match p.align {
+        Align::Proportional => (start, len),
+        align => {
+            let c = along_len(p.side, size);
+            (base(align, start, len, c) + p.offset, c)
+        }
+    };
+    let (w, h) = size;
+    match p.side {
+        Side::Right => Rect::new(t.right, a, w, c),
+        Side::Left => Rect::new(t.left - w, a, w, c),
+        Side::Bottom => Rect::new(a, t.bottom, c, h),
+        Side::Top => Rect::new(a, t.top - h, c, h),
+    }
+}
+
+/// The box of a client attached to the server by `p`.
+pub fn client_rect(monitors: &[Rect], p: Placement) -> Rect {
+    place_against(
+        target(monitors, p.server_monitor),
+        client_size(monitors, p.server_monitor),
+        p,
+    )
+}
+
+fn index_of(screens: &[Screen], name: &str) -> Option<usize> {
+    screens.iter().position(|s| s.name == name)
+}
+
+/// What screen `i` is laid against and the size it is drawn with, once the
+/// box of what it hangs off is in `rects`.
+fn anchor(
+    monitors: &[Rect],
+    screens: &[Screen],
+    rects: &[Option<Rect>],
+    i: usize,
+) -> Option<(Rect, (i32, i32))> {
+    let s = &screens[i];
+    match &s.of {
+        Of::Server => Some((
+            target(monitors, s.placement.server_monitor),
+            client_size(monitors, s.placement.server_monitor),
+        )),
+        Of::Client(name) => {
+            let k = index_of(screens, name).filter(|k| *k != i)?;
+            Some(((*rects.get(k)?)?, client_size(monitors, None)))
+        }
+    }
+}
+
+/// The box of every screen, `None` for one that hangs off a screen that does
+/// not exist or, through others, off itself.
+pub fn screen_rects(monitors: &[Rect], screens: &[Screen]) -> Vec<Option<Rect>> {
+    let mut rects: Vec<Option<Rect>> = vec![None; screens.len()];
+    for _ in 0..screens.len() {
+        let mut changed = false;
+        for i in 0..screens.len() {
+            if rects[i].is_some() {
+                continue;
+            }
+            if let Some((t, size)) = anchor(monitors, screens, &rects, i) {
+                rects[i] = Some(place_against(t, size, screens[i].placement));
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    rects
+}
+
+/// True when screen `i` is `k` or hangs off `k`, directly or through others:
+/// moving `k` moves it too.
+pub fn hangs_off(screens: &[Screen], i: usize, k: usize) -> bool {
+    let mut cur = i;
+    for _ in 0..=screens.len() {
+        if cur == k {
+            return true;
+        }
+        match screens.get(cur).map(|s| &s.of) {
+            Some(Of::Client(name)) => match index_of(screens, name) {
+                Some(next) => cur = next,
+                None => return false,
+            },
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// True when no other monitor lies beyond the `side` edge of monitor `i`, next
+/// to it: the cursor leaving there goes nowhere on the server, so the client
+/// can be put there.
+pub fn open_side(monitors: &[Rect], i: usize, side: Side) -> bool {
+    let Some(m) = monitors.get(i) else {
+        return false;
+    };
+    !monitors.iter().enumerate().any(|(j, o)| {
+        if j == i {
+            return false;
+        }
+        let beside_v = o.top < m.bottom && o.bottom > m.top;
+        let beside_h = o.left < m.right && o.right > m.left;
+        match side {
+            Side::Right => o.left >= m.right && beside_v,
+            Side::Left => o.right <= m.left && beside_v,
+            Side::Bottom => o.top >= m.bottom && beside_h,
+            Side::Top => o.bottom <= m.top && beside_h,
+        }
+    })
+}
+
+fn overlaps(a: Rect, b: Rect) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+/// `offset` as dragged, tidied: within a fortieth of the edge it becomes 0, so
+/// lining the ends or middles up is easy, else it is rounded to 10 pixels.
+pub fn tidy_offset(offset: i32, edge_len: i32) -> i32 {
+    if i64::from(offset).abs() * 40 < i64::from(edge_len) {
+        return 0;
+    }
+    (f64::from(offset) / 10.0).round() as i32 * 10
+}
+
+/// The offset that puts a `size` client with its middle at `center` (along the
+/// edge) against `t`, tidied, and kept overlapping the edge by a pixel.
+fn offset_for(t: Rect, size: (i32, i32), side: Side, align: Align, center: i64) -> i32 {
+    if align == Align::Proportional {
+        return 0;
+    }
+    let (start, len) = t.span(side);
+    let c = along_len(side, size);
+    let b = base(align, start, len, c);
+    let a = (center - i64::from(c) / 2).clamp(i64::from(start - c + 1), i64::from(start + len - 1))
+        as i32;
+    tidy_offset(a - b, len).clamp(start - c + 1 - b, start + len - 1 - b)
+}
+
+/// Where screen `moving` goes when its box is dropped at `dropped` (server
+/// pixels), keeping `align`: the closest edge it may be attached to. The edges
+/// are the open sides of every server monitor (the whole desktop's with one
+/// monitor) and the sides of every other client screen that does not hang off
+/// `moving`. A place where the box would cover a monitor or another box is only
+/// taken when there is no other.
+pub fn snap(
+    monitors: &[Rect],
+    screens: &[Screen],
+    moving: usize,
+    dropped: Rect,
+    align: Align,
+) -> (Of, Placement) {
+    let rects = screen_rects(monitors, screens);
+    let mut anchors: Vec<(Of, Option<usize>, Rect, (i32, i32))> = Vec::new();
+    if monitors.len() > 1 {
+        for i in 0..monitors.len() {
+            anchors.push((
+                Of::Server,
+                Some(i),
+                monitors[i],
+                client_size(monitors, Some(i)),
+            ));
+        }
+    } else {
+        anchors.push((
+            Of::Server,
+            None,
+            desk(monitors),
+            client_size(monitors, None),
+        ));
+    }
+    let free = |k: usize| k != moving && !hangs_off(screens, k, moving);
+    for (k, r) in rects.iter().enumerate() {
+        if let Some(r) = r
+            && free(k)
+        {
+            let of = Of::Client(screens[k].name.clone());
+            anchors.push((of, None, *r, client_size(monitors, None)));
+        }
+    }
+    let obstacles: Vec<Rect> = monitors
+        .iter()
+        .copied()
+        .chain(
+            rects
+                .iter()
+                .enumerate()
+                .filter(|(k, _)| free(*k))
+                .filter_map(|(_, r)| *r),
+        )
+        .collect();
+    let (cx, cy) = dropped.center();
+    let mut best: Option<((bool, i64), Of, Placement)> = None;
+    for (of, server_monitor, t, size) in &anchors {
+        for side in SIDES {
+            if let Some(i) = server_monitor
+                && !open_side(monitors, *i, side)
+            {
+                continue;
+            }
+            let center = match side {
+                Side::Left | Side::Right => cy,
+                Side::Top | Side::Bottom => cx,
+            };
+            let p = Placement {
+                side,
+                align,
+                offset: offset_for(*t, *size, side, align, center),
+                server_monitor: *server_monitor,
+            };
+            let placed = place_against(*t, *size, p);
+            let (px, py) = placed.center();
+            let covers = obstacles.iter().any(|o| overlaps(placed, *o));
+            let score = (covers, (px - cx).pow(2) + (py - cy).pow(2));
+            if best.as_ref().is_none_or(|(b, _, _)| score < *b) {
+                best = Some((score, of.clone(), p));
+            }
+        }
+    }
+    best.map(|(_, of, p)| (of, p))
+        .unwrap_or((Of::Server, Placement::default()))
+}
+
+/// Screen `i`'s placement with `align` changed, keeping its box where it is
+/// drawn when the new alignment can (offset recomputed); proportional has no
+/// offset.
+pub fn with_align(monitors: &[Rect], screens: &[Screen], i: usize, align: Align) -> Placement {
+    let p = screens[i].placement;
+    let mut out = Placement { align, ..p };
+    if align == Align::Proportional || p.align == Align::Proportional {
+        out.offset = 0;
+        return out;
+    }
+    let rects = screen_rects(monitors, screens);
+    let Some((t, size)) = anchor(monitors, screens, &rects, i) else {
+        return out;
+    };
+    let (start, len) = t.span(p.side);
+    let c = along_len(p.side, size);
+    out.offset = base(p.align, start, len, c) + p.offset - base(align, start, len, c);
+    out
+}
+
+/// `p` (attached to the server) moved to `server_monitor`: the side is kept
+/// when it is open on that monitor, else the first open one is taken, and the
+/// offset starts again from 0.
+pub fn on_monitor(monitors: &[Rect], p: Placement, server_monitor: Option<usize>) -> Placement {
+    let side = match server_monitor {
+        Some(n) if n < monitors.len() && !open_side(monitors, n, p.side) => SIDES
+            .into_iter()
+            .find(|s| open_side(monitors, n, *s))
+            .unwrap_or(p.side),
+        _ => p.side,
+    };
+    Placement {
+        side,
+        offset: 0,
+        server_monitor,
+        ..p
+    }
+}
+
+/// `name` trimmed, if it can name a new screen: not empty, at most 64 letters,
+/// digits, `-`, `_` or `.`, and not taken.
+pub fn check_name(screens: &[Screen], name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("name is required".into());
+    }
+    if name.chars().count() > 64
+        || !name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(format!(
+            "name {name:?}: use up to 64 letters, digits, -, _ or ."
+        ));
+    }
+    if index_of(screens, name).is_some() {
+        return Err(format!("name {name:?} is taken"));
+    }
+    Ok(name.to_string())
+}
+
+/// Adds a screen called `name` at the first free place: an open side of the
+/// server (right, left, top, bottom; the first monitor's sides first), else to
+/// the right of the last screen.
+pub fn add(monitors: &[Rect], screens: &mut Vec<Screen>, name: String) {
+    let rects: Vec<Rect> = screen_rects(monitors, screens)
+        .into_iter()
+        .flatten()
+        .collect();
+    let order = [Side::Right, Side::Left, Side::Top, Side::Bottom];
+    let targets: Vec<Option<usize>> = if monitors.len() > 1 {
+        (0..monitors.len()).map(Some).collect()
+    } else {
+        vec![None]
+    };
+    for server_monitor in targets {
+        for side in order {
+            if let Some(n) = server_monitor
+                && !open_side(monitors, n, side)
+            {
+                continue;
+            }
+            let p = Placement {
+                side,
+                server_monitor,
+                ..Placement::default()
+            };
+            let r = client_rect(monitors, p);
+            if !rects.iter().any(|o| overlaps(r, *o)) {
+                screens.push(Screen {
+                    name,
+                    of: Of::Server,
+                    placement: p,
+                });
+                return;
+            }
+        }
+    }
+    let of = match screens.last() {
+        Some(s) => Of::Client(s.name.clone()),
+        None => Of::Server,
+    };
+    screens.push(Screen {
+        name,
+        of,
+        placement: Placement::default(),
+    });
+}
+
+/// Removes screen `i`. The screens attached to it take its place (what it was
+/// attached to, and how), so nothing is left hanging off a missing screen.
+pub fn remove(screens: &mut Vec<Screen>, i: usize) {
+    if i >= screens.len() {
+        return;
+    }
+    let gone = screens.remove(i);
+    for s in screens.iter_mut() {
+        if s.of == Of::Client(gone.name.clone()) {
+            s.of = gone.of.clone();
+            s.placement = gone.placement;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ONE: [Rect; 1] = [Rect::new(0, 0, 1920, 1080)];
+    /// A 2560x1440 monitor 0 with a 1920x1080 monitor 1 to its right, tops lined up.
+    const TWO: [Rect; 2] = [Rect::new(0, 0, 2560, 1440), Rect::new(2560, 0, 1920, 1080)];
+
+    fn place(side: Side, align: Align, offset: i32, server_monitor: Option<usize>) -> Placement {
+        Placement {
+            side,
+            align,
+            offset,
+            server_monitor,
+        }
+    }
+
+    /// One screen attached to the server by `p`.
+    fn one(p: Placement) -> Vec<Screen> {
+        vec![screen("a", Of::Server, p)]
+    }
+
+    fn screen(name: &str, of: Of, placement: Placement) -> Screen {
+        Screen {
+            name: name.into(),
+            of,
+            placement,
+        }
+    }
+
+    /// `snap` for the only screen, which stays attached to the server.
+    fn snap1(monitors: &[Rect], dropped: Rect, align: Align) -> Placement {
+        let (of, p) = snap(monitors, &one(Placement::default()), 0, dropped, align);
+        assert_eq!(of, Of::Server);
+        p
+    }
+
+    fn with_align1(monitors: &[Rect], p: Placement, align: Align) -> Placement {
+        with_align(monitors, &one(p), 0, align)
+    }
+
+    fn of(name: &str) -> Of {
+        Of::Client(name.into())
+    }
+
+    /// The box `p` draws, moved by (dx, dy).
+    fn moved(monitors: &[Rect], p: Placement, dx: i32, dy: i32) -> Rect {
+        let r = client_rect(monitors, p);
+        Rect::new(r.left + dx, r.top + dy, r.width(), r.height())
+    }
+
+    #[test]
+    fn the_client_box_sits_against_the_edge() {
+        let p = |side, align, offset| client_rect(&ONE, place(side, align, offset, None));
+        assert_eq!(
+            p(Side::Right, Align::Top, 0),
+            Rect::new(1920, 0, 1920, 1080)
+        );
+        assert_eq!(
+            p(Side::Left, Align::Top, 200),
+            Rect::new(-1920, 200, 1920, 1080)
+        );
+        assert_eq!(
+            p(Side::Top, Align::Bottom, -30),
+            Rect::new(-30, -1080, 1920, 1080)
+        );
+        assert_eq!(
+            p(Side::Bottom, Align::Center, 5),
+            Rect::new(5, 1080, 1920, 1080)
+        );
+        // Proportional spans the whole edge.
+        assert_eq!(
+            client_rect(&TWO, place(Side::Bottom, Align::Proportional, 99, None)),
+            Rect::new(0, 1440, 4480, 1440)
+        );
+        // Attached to monitor 1, the box takes monitor 1's size.
+        assert_eq!(
+            client_rect(&TWO, place(Side::Right, Align::Center, 0, Some(1))),
+            Rect::new(4480, 0, 1920, 1080)
+        );
+        // On the whole desktop the box has monitor 0's size, centred on the desktop edge.
+        assert_eq!(
+            client_rect(&TWO, place(Side::Top, Align::Center, 0, None)),
+            Rect::new(960, -1440, 2560, 1440)
+        );
+    }
+
+    #[test]
+    fn offsets_follow_the_server_rule_for_a_smaller_client() {
+        // A 1920x1080 client against a 2560x1440 monitor: centred is 180 down.
+        let small = [Rect::new(0, 0, 2560, 1440), Rect::new(2560, 0, 1920, 1080)];
+        // Attached to monitor 1 (1080 tall) the box is 1080 tall: centred at 0.
+        let r = client_rect(&small, place(Side::Right, Align::Center, 0, Some(1)));
+        assert_eq!((r.top, r.bottom), (0, 1080));
+        // On the whole desktop (1440 tall) with a 2560x1440 box: centred at 0 too.
+        let r = client_rect(&small, place(Side::Right, Align::Bottom, 0, None));
+        assert_eq!((r.top, r.bottom), (0, 1440));
+        assert_eq!(base(Align::Center, 0, 1440, 1080), 180);
+        assert_eq!(base(Align::Bottom, 0, 1440, 1080), 360);
+        assert_eq!(base(Align::Center, 0, 1080, 1441), -181);
+    }
+
+    #[test]
+    fn dropping_picks_the_nearest_side() {
+        let start = place(Side::Right, Align::Top, 0, None);
+        let at = |dx, dy| snap1(&ONE, moved(&ONE, start, dx, dy), Align::Top);
+        assert_eq!(at(0, 0), start);
+        // Dragged down by 300 along the right edge: offset 300.
+        assert_eq!(at(0, 300), place(Side::Right, Align::Top, 300, None));
+        // Dragged up by 123: rounded to 10 pixels.
+        assert_eq!(at(0, -123), place(Side::Right, Align::Top, -120, None));
+        // Within a fortieth of the edge (27 px of 1080) it lines up.
+        assert_eq!(at(0, 20), start);
+        assert_eq!(at(0, -26), start);
+        // Moved over to the left of the screen.
+        assert_eq!(at(-3840, 0), place(Side::Left, Align::Top, 0, None), "left");
+        // Below the screen, 500 to the right.
+        assert_eq!(
+            at(-1420, 1080),
+            place(Side::Bottom, Align::Top, 500, None),
+            "bottom"
+        );
+        // Above, a little to the left.
+        assert_eq!(
+            at(-2000, -1100),
+            place(Side::Top, Align::Top, -80, None),
+            "top"
+        );
+    }
+
+    #[test]
+    fn dropping_far_along_keeps_the_client_touching_the_edge() {
+        let start = place(Side::Right, Align::Top, 0, None);
+        let p = snap1(&ONE, moved(&ONE, start, 0, 5000), Align::Top);
+        // Further down than this, the bottom side wins; at most the client
+        // starts on the last server row.
+        assert_eq!(p.side, Side::Bottom);
+        let p = snap1(&ONE, moved(&ONE, start, 100, 1000), Align::Top);
+        assert_eq!(p, place(Side::Right, Align::Top, 1000, None));
+        let p = snap1(&ONE, moved(&ONE, start, 0, -1000), Align::Top);
+        assert_eq!(p, place(Side::Right, Align::Top, -1000, None));
+        // Past the corner both sides are about as near; whichever wins, the
+        // client still touches the screen.
+        for dy in [-1200, -5000, 1200] {
+            let p = snap1(&ONE, moved(&ONE, start, 0, dy), Align::Top);
+            let r = client_rect(&ONE, p);
+            let touches = match p.side {
+                Side::Right | Side::Left => r.bottom > 0 && r.top < 1080,
+                Side::Top | Side::Bottom => r.right > 0 && r.left < 1920,
+            };
+            assert!(touches, "{dy}: {p:?} {r:?}");
+        }
+        // The offset itself is kept to one pixel of overlap.
+        let t = ONE[0];
+        assert_eq!(
+            offset_for(t, (1920, 1080), Side::Right, Align::Top, -5000),
+            -1079
+        );
+        assert_eq!(
+            offset_for(t, (1920, 1080), Side::Right, Align::Top, 9000),
+            1079
+        );
+        assert_eq!(
+            offset_for(t, (1920, 1080), Side::Right, Align::Bottom, 9000),
+            1079
+        );
+        assert_eq!(
+            offset_for(t, (1920, 1080), Side::Right, Align::Proportional, 9000),
+            0
+        );
+    }
+
+    #[test]
+    fn dropping_keeps_the_alignment() {
+        let start = place(Side::Right, Align::Center, 0, None);
+        assert_eq!(snap1(&ONE, moved(&ONE, start, 0, 0), Align::Center), start);
+        assert_eq!(
+            snap1(&ONE, moved(&ONE, start, 0, -400), Align::Center),
+            place(Side::Right, Align::Center, -400, None)
+        );
+        let b = place(Side::Bottom, Align::Bottom, 0, None);
+        assert_eq!(
+            snap1(&ONE, moved(&ONE, b, 250, 40), Align::Bottom),
+            place(Side::Bottom, Align::Bottom, 250, None)
+        );
+        // Proportional has no offset: dragging along only picks the side.
+        let p = place(Side::Right, Align::Proportional, 0, None);
+        assert_eq!(snap1(&ONE, moved(&ONE, p, 0, 300), Align::Proportional), p);
+        assert_eq!(
+            snap1(&ONE, moved(&ONE, p, -1920, 1200), Align::Proportional).side,
+            Side::Bottom
+        );
+    }
+
+    #[test]
+    fn with_more_monitors_the_drop_names_the_monitor() {
+        let start = place(Side::Right, Align::Top, 0, Some(1));
+        assert_eq!(snap1(&TWO, moved(&TWO, start, 0, 0), Align::Top), start);
+        // Under monitor 0.
+        let under0 = Rect::new(300, 1500, 2560, 1440);
+        assert_eq!(
+            snap1(&TWO, under0, Align::Top),
+            place(Side::Bottom, Align::Top, 300, Some(0))
+        );
+        // Under monitor 1.
+        let under1 = Rect::new(2700, 1100, 1920, 1080);
+        assert_eq!(
+            snap1(&TWO, under1, Align::Top),
+            place(Side::Bottom, Align::Top, 140, Some(1))
+        );
+        // Left of monitor 0.
+        let left = Rect::new(-2600, 100, 2560, 1440);
+        assert_eq!(
+            snap1(&TWO, left, Align::Top),
+            place(Side::Left, Align::Top, 100, Some(0))
+        );
+        // Between the two monitors is not offered: dropped on the border it
+        // goes to an open side instead.
+        let between = Rect::new(1600, 0, 1920, 1080);
+        let p = snap1(&TWO, between, Align::Top);
+        assert!(
+            !(p.side == Side::Right && p.server_monitor == Some(0))
+                && !(p.side == Side::Left && p.server_monitor == Some(1)),
+            "{p:?}"
+        );
+    }
+
+    #[test]
+    fn open_sides() {
+        assert!(SIDES.iter().all(|&s| open_side(&ONE, 0, s)));
+        assert!(!open_side(&TWO, 0, Side::Right));
+        assert!(!open_side(&TWO, 1, Side::Left));
+        assert!(open_side(&TWO, 0, Side::Left));
+        assert!(open_side(&TWO, 1, Side::Right));
+        assert!(open_side(&TWO, 1, Side::Bottom));
+        assert!(!open_side(&TWO, 2, Side::Bottom));
+        // Monitor 1 lower down, not beside monitor 0's right edge rows at all.
+        let apart = [
+            Rect::new(0, 0, 1920, 1080),
+            Rect::new(1920, 1080, 1920, 1080),
+        ];
+        assert!(open_side(&apart, 0, Side::Right));
+        // Stacked: monitor 1 below monitor 0.
+        let stacked = [Rect::new(0, 0, 1920, 1080), Rect::new(0, 1080, 1920, 1080)];
+        assert!(!open_side(&stacked, 0, Side::Bottom));
+        assert!(!open_side(&stacked, 1, Side::Top));
+        assert!(open_side(&stacked, 0, Side::Right));
+    }
+
+    #[test]
+    fn tidying_offsets() {
+        assert_eq!(tidy_offset(0, 1080), 0);
+        assert_eq!(tidy_offset(26, 1080), 0);
+        assert_eq!(tidy_offset(-26, 1080), 0);
+        assert_eq!(tidy_offset(27, 1080), 30);
+        assert_eq!(tidy_offset(-123, 1080), -120);
+        assert_eq!(tidy_offset(125, 1080), 130);
+        assert_eq!(tidy_offset(1234, 1920), 1230);
+    }
+
+    #[test]
+    fn changing_the_alignment_keeps_the_box_in_place() {
+        // Under the whole two-monitor desktop: a 2560 wide box on a 4480 wide edge.
+        let p = place(Side::Bottom, Align::Top, 180, None);
+        let before = client_rect(&TWO, p);
+        for (align, offset) in [
+            (Align::Center, -780),
+            (Align::Bottom, -1740),
+            (Align::Top, 180),
+        ] {
+            let q = with_align1(&TWO, p, align);
+            assert_eq!(q.offset, offset, "{align:?}");
+            assert_eq!(client_rect(&TWO, q), before, "{align:?}");
+        }
+        let q = with_align1(
+            &ONE,
+            place(Side::Right, Align::Top, 300, None),
+            Align::Center,
+        );
+        assert_eq!(q.offset, 300);
+        let q = with_align1(
+            &ONE,
+            place(Side::Right, Align::Top, 300, None),
+            Align::Proportional,
+        );
+        assert_eq!(q.offset, 0);
+        let q = with_align1(
+            &ONE,
+            place(Side::Right, Align::Proportional, 0, None),
+            Align::Bottom,
+        );
+        assert_eq!(q, place(Side::Right, Align::Bottom, 0, None));
+    }
+
+    #[test]
+    fn screens_hang_off_each_other() {
+        let r = place(Side::Right, Align::Top, 0, None);
+        let screens = vec![
+            screen("b", of("a"), place(Side::Bottom, Align::Center, 100, None)),
+            screen("a", Of::Server, r),
+            screen(
+                "c",
+                of("b"),
+                place(Side::Right, Align::Proportional, 7, None),
+            ),
+            screen("lost", of("nobody"), r),
+            screen("x", of("y"), r),
+            screen("y", of("x"), r),
+        ];
+        let rects = screen_rects(&ONE, &screens);
+        assert_eq!(rects[1], Some(Rect::new(1920, 0, 1920, 1080)));
+        assert_eq!(rects[0], Some(Rect::new(2020, 1080, 1920, 1080)));
+        // Proportional against b's right edge spans it.
+        assert_eq!(rects[2], Some(Rect::new(3940, 1080, 1920, 1080)));
+        assert_eq!(&rects[3..], [None, None, None]);
+        assert!(hangs_off(&screens, 2, 1));
+        assert!(hangs_off(&screens, 2, 2));
+        assert!(!hangs_off(&screens, 1, 2));
+        assert!(!hangs_off(&screens, 3, 1));
+        assert!(!hangs_off(&screens, 4, 1), "a loop ends");
+    }
+
+    #[test]
+    fn dropping_next_to_another_client() {
+        let a = place(Side::Right, Align::Top, 0, None);
+        let screens = vec![
+            screen("a", Of::Server, a),
+            screen("b", Of::Server, place(Side::Left, Align::Top, 0, None)),
+        ];
+        // b dropped right of a, 200 lower: attached to a's right edge.
+        let dropped = Rect::new(3840, 200, 1920, 1080);
+        assert_eq!(
+            snap(&ONE, &screens, 1, dropped, Align::Top),
+            (of("a"), place(Side::Right, Align::Top, 200, None))
+        );
+        // Dropped on top of a (where it would cover a): a's side is taken
+        // instead of the server's right edge.
+        let on_a = Rect::new(1960, 30, 1920, 1080);
+        let (o, p) = snap(&ONE, &screens, 1, on_a, Align::Top);
+        assert_eq!(o, of("a"), "{p:?}");
+        // a cannot be attached to b while b hangs off a.
+        let chain = vec![
+            screen("a", Of::Server, a),
+            screen("b", of("a"), place(Side::Right, Align::Top, 0, None)),
+        ];
+        let (o, _) = snap(
+            &ONE,
+            &chain,
+            0,
+            Rect::new(3840 + 1920, 0, 1920, 1080),
+            Align::Top,
+        );
+        assert_eq!(o, Of::Server);
+    }
+
+    #[test]
+    fn adding_finds_a_free_side_and_removing_reattaches() {
+        let mut screens = Vec::new();
+        add(&ONE, &mut screens, "a".into());
+        add(&ONE, &mut screens, "b".into());
+        add(&ONE, &mut screens, "c".into());
+        add(&ONE, &mut screens, "d".into());
+        add(&ONE, &mut screens, "e".into());
+        let sides: Vec<(Of, Side)> = screens
+            .iter()
+            .map(|s| (s.of.clone(), s.placement.side))
+            .collect();
+        assert_eq!(
+            sides,
+            [
+                (Of::Server, Side::Right),
+                (Of::Server, Side::Left),
+                (Of::Server, Side::Top),
+                (Of::Server, Side::Bottom),
+                (of("d"), Side::Right),
+            ]
+        );
+        // With two monitors the shared edge is skipped.
+        let mut two = Vec::new();
+        add(&TWO, &mut two, "a".into());
+        add(&TWO, &mut two, "b".into());
+        assert_eq!(two[0].placement.server_monitor, Some(0));
+        assert_eq!(
+            two[0].placement.side,
+            Side::Left,
+            "monitor 0's right is monitor 1"
+        );
+        assert_eq!(two[1].placement.side, Side::Top);
+
+        let mut chain = vec![
+            screen("a", Of::Server, place(Side::Right, Align::Top, 0, None)),
+            screen("b", of("a"), place(Side::Bottom, Align::Top, 50, None)),
+            screen("c", of("b"), place(Side::Right, Align::Top, 0, None)),
+        ];
+        remove(&mut chain, 0);
+        assert_eq!(chain[0].of, Of::Server);
+        assert_eq!(chain[0].placement, place(Side::Right, Align::Top, 0, None));
+        assert_eq!(chain[1].of, of("b"));
+        remove(&mut chain, 9);
+        assert_eq!(chain.len(), 2);
+    }
+
+    #[test]
+    fn names() {
+        let s = one(Placement::default());
+        assert_eq!(check_name(&s, " desk-2 "), Ok("desk-2".to_string()));
+        assert_eq!(check_name(&s, "노트북"), Ok("노트북".to_string()));
+        assert!(check_name(&s, "a").unwrap_err().contains("taken"));
+        assert!(check_name(&s, "  ").is_err());
+        assert!(check_name(&s, "two words").is_err());
+        assert!(check_name(&s, &"x".repeat(65)).is_err());
+    }
+
+    #[test]
+    fn moving_to_another_monitor_keeps_an_open_side() {
+        let p = place(Side::Right, Align::Center, 120, Some(1));
+        assert_eq!(
+            on_monitor(&TWO, p, Some(0)),
+            place(Side::Left, Align::Center, 0, Some(0))
+        );
+        assert_eq!(
+            on_monitor(&TWO, p, None),
+            place(Side::Right, Align::Center, 0, None)
+        );
+        let q = place(Side::Bottom, Align::Top, 5, Some(1));
+        assert_eq!(on_monitor(&TWO, q, Some(0)).side, Side::Bottom);
+    }
+
+    #[test]
+    fn missing_monitors() {
+        assert_eq!(desk(&[]), FALLBACK_MONITOR);
+        assert_eq!(target(&ONE, Some(3)), ONE[0]);
+        assert_eq!(client_size(&[], None), (1920, 1080));
+        assert_eq!(desk(&TWO), Rect::new(0, 0, 4480, 1440));
+    }
+}

@@ -11,6 +11,10 @@ use std::time::{Duration, Instant};
 use proto::status::Status;
 
 mod config;
+mod font;
+mod layout;
+mod layout_conf;
+mod settings_ui;
 
 const USAGE: &str = "usage:
   floe pair [--save]
@@ -23,6 +27,9 @@ const USAGE: &str = "usage:
       screen is (default listen 0.0.0.0:24900)
   floe client [--server HOST[:PORT]] [--secret SECRET] [--name NAME]
       take the mouse and keyboard of the server at HOST (default port 24900)
+  floe settings
+      open the settings window: pairing secret, address, and where the
+      client screens are next to this one
   floe --version
   --verbose (or FLOE_LOG=debug) also logs the motion rate every second
 
@@ -48,6 +55,7 @@ fn main() -> ExitCode {
             println!("floe {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+        Some("settings") if args.len() == 1 => settings_ui::run(),
         Some("pair") => pair(&args[1..]),
         Some("server") => run_server(&args[1..]),
         Some("client") => run_client(&args[1..]),

@@ -1,0 +1,1891 @@
+//! The settings window (`floe settings`): edits floe.conf with egui. The
+//! client's place next to the server's screen is set by dragging a box, as in
+//! Synergy's screen layout.
+//!
+//! The form and how it goes into the file do not need a window, so they are
+//! kept apart from the drawing code and tested on their own. Config keys and
+//! errors, which come from `config` and the command line too, stay in English.
+
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use server::{Align, Side};
+
+use crate::config::{self, Config};
+use crate::layout::{self, Of, Placement, Rect, Screen};
+use crate::layout_conf;
+
+/// The application name eframe runs the window under.
+pub const TITLE: &str = "Floe settings";
+/// The name the window gives the desktop (Wayland app id, X11 class).
+pub const APP_ID: &str = "floe";
+
+/// How long the "Saved" notice stays after a save, and how long it then takes
+/// to fade out.
+const SAVED_SHOWN: Duration = Duration::from_millis(1500);
+const SAVED_FADE: Duration = Duration::from_millis(300);
+
+/// How strongly the "Saved" notice shows `elapsed` after the save, 1 down to 0.
+fn saved_opacity(elapsed: Duration) -> f32 {
+    let fading = elapsed.saturating_sub(SAVED_SHOWN);
+    (1.0 - fading.as_secs_f32() / SAVED_FADE.as_secs_f32()).max(0.0)
+}
+
+/// The languages the window is drawn in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lang {
+    En,
+    Ko,
+}
+
+/// The language of a POSIX locale: the first of `LC_ALL`, `LC_MESSAGES` and
+/// `LANG` set to something other than empty, "C" or "POSIX" decides.
+#[cfg(any(not(windows), test))]
+pub fn lang_from_env(get: impl Fn(&str) -> Option<String>) -> Lang {
+    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        let Some(value) = get(var) else { continue };
+        let base = value.split(['.', '@']).next().unwrap_or("");
+        if base.is_empty() || base == "C" || base == "POSIX" {
+            continue;
+        }
+        return if base.to_ascii_lowercase().starts_with("ko") {
+            Lang::Ko
+        } else {
+            Lang::En
+        };
+    }
+    Lang::En
+}
+
+/// The language of a Windows LANGID: Korean is primary language 0x12.
+#[cfg(any(windows, test))]
+pub fn lang_from_langid(langid: u16) -> Lang {
+    if langid & 0x3ff == 0x12 {
+        Lang::Ko
+    } else {
+        Lang::En
+    }
+}
+
+/// The language the user runs the desktop in.
+#[cfg(windows)]
+pub fn detect_lang() -> Lang {
+    use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
+    // SAFETY: plain call without arguments.
+    lang_from_langid(unsafe { GetUserDefaultUILanguage() })
+}
+
+/// The language the user runs the desktop in.
+#[cfg(not(windows))]
+pub fn detect_lang() -> Lang {
+    lang_from_env(|var| std::env::var(var).ok())
+}
+
+/// The texts of the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum T {
+    WindowTitle,
+    SectionRole,
+    RoleServer,
+    RoleClient,
+    RoleSummary,
+    SectionPairing,
+    SecretSummary,
+    Show,
+    Hide,
+    New,
+    Copy,
+    Copied,
+    SectionLayout,
+    LayoutHelp,
+    ThisComputer,
+    Monitor,
+    Primary,
+    ClientSizeNote,
+    LinuxMonitorsNote,
+    SideSummary,
+    AlignSummary,
+    ScreensSummary,
+    NewName,
+    Add,
+    Remove,
+    SelectedSummary,
+    OfSummary,
+    Unplaced,
+    Proportional,
+    Top,
+    Center,
+    Bottom,
+    Left,
+    Right,
+    OffsetSummary,
+    OffsetUnused,
+    MonitorSummary,
+    WholeDesktop,
+    NotHere,
+    SectionConnection,
+    ListenSummary,
+    ServerSummary,
+    Save,
+    Close,
+    Saved,
+    RestartNote,
+    File,
+}
+
+impl T {
+    fn text(self, lang: Lang) -> &'static str {
+        use T::*;
+        let (en, ko) = match self {
+            WindowTitle => ("Floe settings", "Floe 설정"),
+            SectionRole => ("This computer", "이 컴퓨터"),
+            RoleServer => ("Server", "서버"),
+            RoleClient => ("Client", "클라이언트"),
+            RoleSummary => (
+                "The server has the mouse; the cursor crosses over to a client. Shows its settings; start it with `floe server` or `floe client`",
+                "서버는 마우스가 있는 쪽, 클라이언트는 커서가 넘어가는 쪽입니다. 그 설정을 보여 줍니다. 실행은 `floe server` 나 `floe client` 로 합니다",
+            ),
+            SectionPairing => ("Pairing", "페어링"),
+            SecretSummary => (
+                "Put the same secret on both computers.",
+                "두 컴퓨터에 같은 비밀을 넣습니다.",
+            ),
+            Show => ("Show", "보기"),
+            Hide => ("Hide", "숨기기"),
+            New => ("New", "새로 만들기"),
+            Copy => ("Copy", "복사"),
+            Copied => ("Copied", "복사함"),
+            SectionLayout => ("Screen layout", "화면 배치"),
+            LayoutHelp => (
+                "Drag the client next to the edge of this computer's screen the cursor leaves through.",
+                "클라이언트 칸을 끌어 커서가 넘어갈 이 컴퓨터 화면의 변 옆에 놓으세요.",
+            ),
+            ThisComputer => ("This computer", "이 컴퓨터"),
+            Monitor => ("Monitor {n}", "모니터 {n}"),
+            Primary => ("primary", "주 모니터"),
+            ClientSizeNote => (
+                "The client is drawn as large as the monitor it is next to; its real size is known once it connects.",
+                "클라이언트 칸은 붙인 모니터 크기로 그립니다. 실제 크기는 연결할 때 알 수 있습니다.",
+            ),
+            LinuxMonitorsNote => (
+                "On Linux all monitors are shown as one for now.",
+                "Linux 에서는 아직 모니터를 하나로 보여 줍니다.",
+            ),
+            SideSummary => (
+                "Edge of this screen the client is behind",
+                "클라이언트가 붙은 이 화면의 변",
+            ),
+            AlignSummary => (
+                "How the client's edge lines up with this one",
+                "클라이언트 변을 이 화면 변에 맞추는 방법",
+            ),
+            ScreensSummary => (
+                "Add a client screen by name; drag it next to this computer or another client",
+                "이름을 넣어 클라이언트 칸을 추가합니다. 이 컴퓨터나 다른 클라이언트 옆에 끌어다 놓으세요",
+            ),
+            NewName => ("name", "이름"),
+            Add => ("Add", "추가"),
+            Remove => ("Remove", "삭제"),
+            SelectedSummary => (
+                "The screen the rows below are about (click a box)",
+                "아래 줄이 다루는 칸 (칸을 누르면 바뀜)",
+            ),
+            OfSummary => ("What it is attached to", "붙어 있는 대상"),
+            Unplaced => ("Not attached to anything shown", "붙을 대상이 없는 칸"),
+            Proportional => ("Proportional", "비례"),
+            Top => ("Top", "위"),
+            Center => ("Center", "가운데"),
+            Bottom => ("Bottom", "아래"),
+            Left => ("Left", "왼쪽"),
+            Right => ("Right", "오른쪽"),
+            OffsetSummary => (
+                "Pixels moved along the edge: drag the client or type",
+                "변을 따라 옮긴 픽셀: 칸을 끌거나 입력",
+            ),
+            OffsetUnused => ("Not used with proportional", "비례에서는 쓰지 않음"),
+            MonitorSummary => (
+                "The monitor the client is next to",
+                "클라이언트를 붙인 모니터",
+            ),
+            WholeDesktop => ("Whole desktop", "데스크톱 전체"),
+            NotHere => ("not on this computer", "이 컴퓨터에 없음"),
+            SectionConnection => ("Connection", "연결"),
+            ListenSummary => (
+                "Port the server takes connections on (TCP and UDP)",
+                "서버가 연결을 받는 포트 (TCP·UDP)",
+            ),
+            ServerSummary => (
+                "The server, HOST or HOST:PORT",
+                "서버 주소, HOST 또는 HOST:PORT",
+            ),
+            Save => ("Save", "저장"),
+            Close => ("Close", "닫기"),
+            Saved => ("Saved", "저장함"),
+            RestartNote => (
+                "A running floe server or client reads the settings when it starts: start it again to apply them.",
+                "실행 중인 floe server·client 는 시작할 때 설정을 읽습니다. 다시 시작해야 반영됩니다.",
+            ),
+            File => ("Settings file", "설정 파일"),
+        };
+        match lang {
+            Lang::En => en,
+            Lang::Ko => ko,
+        }
+    }
+}
+
+/// Which computer this is; it decides which settings the window shows. The
+/// file has no key for it: the command started (`floe server` or `floe client`)
+/// decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Server,
+    Client,
+}
+
+/// The role shown first: what the file is set up for, else the usual one for
+/// this system (the server on Windows, the client elsewhere).
+pub fn role_of(cfg: &Config, windows: bool) -> Role {
+    if cfg.side.is_some() {
+        Role::Server
+    } else if cfg.server.is_some() {
+        Role::Client
+    } else if windows {
+        Role::Server
+    } else {
+        Role::Client
+    }
+}
+
+/// What the window edits.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Form {
+    pub role: Role,
+    pub secret: String,
+    /// The client's server, HOST[:PORT].
+    pub server: String,
+    /// The server's listen address, kept as the file has it; the window only
+    /// edits the port.
+    pub listen_ip: IpAddr,
+    pub port: String,
+    /// The client screens next to this server.
+    pub screens: Vec<Screen>,
+}
+
+impl Form {
+    pub fn from_config(cfg: &Config, role: Role) -> Form {
+        let listen = cfg
+            .listen
+            .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], proto::DEFAULT_PORT)));
+        let mut screens = layout_conf::screens_from(cfg);
+        if screens.is_empty() {
+            screens.push(Screen {
+                name: layout_conf::DEFAULT_NAME.to_string(),
+                of: Of::Server,
+                placement: Placement::default(),
+            });
+        }
+        Form {
+            role,
+            secret: cfg.secret.clone().unwrap_or_default(),
+            server: cfg.server.clone().unwrap_or_default(),
+            listen_ip: listen.ip(),
+            port: listen.port().to_string(),
+            screens,
+        }
+    }
+
+    /// The keys to write (`Some`) or take out of the file (`None`) for this
+    /// role, or why the form cannot be saved.
+    pub fn changes(&self) -> Result<Vec<(String, Option<String>)>, String> {
+        let secret = self.secret.trim();
+        if secret.is_empty() {
+            return Err("secret is required: press New to make one".into());
+        }
+        config::check_secret(secret).map_err(|e| format!("secret: {e}"))?;
+        let mut out = vec![("secret".to_string(), Some(secret.to_string()))];
+        match self.role {
+            Role::Server => {
+                let port = self
+                    .port
+                    .trim()
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|p| *p != 0)
+                    .ok_or_else(|| format!("listen: {:?} is not a port (1-65535)", self.port))?;
+                out.push((
+                    "listen".to_string(),
+                    Some(SocketAddr::new(self.listen_ip, port).to_string()),
+                ));
+                out.extend(layout_conf::changes(&self.screens)?);
+            }
+            Role::Client => {
+                let server = self.server.trim();
+                if server.is_empty() {
+                    return Err("server is required: the server's HOST or HOST:PORT".into());
+                }
+                out.push(("server".to_string(), Some(server.to_string())));
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The key of a settings line, or `None` for a blank or comment line; the
+/// same reading as `config`.
+fn line_key(line: &str) -> Option<&str> {
+    let text = line.split('#').next().unwrap_or("").trim();
+    if text.is_empty() {
+        return None;
+    }
+    Some(text.split_once('=').map_or(text, |(k, _)| k).trim())
+}
+
+/// `text` without the lines of `key`; other lines are kept as they are.
+pub fn drop_key(text: &str, key: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        if line_key(line) != Some(key) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// `text` without the `client.NAME.*` lines of a layout saved before.
+fn drop_client_keys(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        if !line_key(line).is_some_and(layout_conf::is_client_key) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// `text` with `changes` made.
+pub fn apply(text: &str, changes: &[(String, Option<String>)]) -> String {
+    let mut out = text.to_string();
+    for (key, value) in changes {
+        out = match value {
+            Some(v) => config::set_value(&out, key, v),
+            None => drop_key(&out, key),
+        };
+    }
+    out
+}
+
+fn read_text(path: &Path) -> Result<String, String> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => Ok(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Writes the form into the settings file at `path`, keeping its other lines
+/// and comments; the layout keys of a server are written anew. Nothing is
+/// written when the file would not read back.
+pub fn save(path: &Path, form: &Form) -> Result<(), String> {
+    let changes = form.changes()?;
+    let old = read_text(path)?;
+    let base = if form.role == Role::Server {
+        drop_client_keys(&old)
+    } else {
+        old
+    };
+    let new = apply(&base, &changes);
+    config::parse(&new).map_err(|e| format!("{}: {e}", path.display()))?;
+    let at = |e: std::io::Error| format!("{}: {e}", path.display());
+    // Makes the file, readable by its owner only, and its folder when missing.
+    if let Some((key, Some(v))) = changes.first() {
+        config::save_value(path, key, v).map_err(at)?;
+    }
+    std::fs::write(path, new).map_err(at)?;
+    Ok(())
+}
+
+/// A server monitor: where it is and whether it is the primary one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Monitor {
+    pub rect: Rect,
+    pub primary: bool,
+}
+
+/// The monitors in the order `server_monitor` numbers them, or `None` where
+/// this system cannot list them yet (all monitors are then shown as one).
+#[cfg(windows)]
+pub fn system_monitors() -> Option<Vec<Monitor>> {
+    win::monitors()
+}
+
+#[cfg(not(windows))]
+pub fn system_monitors() -> Option<Vec<Monitor>> {
+    None
+}
+
+#[cfg(windows)]
+mod win {
+    use std::mem::{size_of, zeroed};
+    use std::ptr::{null, null_mut};
+
+    use windows_sys::Win32::Foundation::{LPARAM, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
+
+    use super::Monitor;
+    use crate::layout::Rect;
+
+    unsafe extern "system" fn collect(
+        m: HMONITOR,
+        _: HDC,
+        _: *mut RECT,
+        data: LPARAM,
+    ) -> windows_sys::core::BOOL {
+        let list = unsafe { &mut *(data as *mut Vec<Monitor>) };
+        let mut mi: MONITORINFO = unsafe { zeroed() };
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        if unsafe { GetMonitorInfoW(m, &mut mi) } != 0 {
+            let r = mi.rcMonitor;
+            list.push(Monitor {
+                rect: Rect {
+                    left: r.left,
+                    top: r.top,
+                    right: r.right,
+                    bottom: r.bottom,
+                },
+                primary: mi.dwFlags & MONITORINFOF_PRIMARY != 0,
+            });
+        }
+        1
+    }
+
+    /// Monitors in `EnumDisplayMonitors` order, as the server numbers them.
+    pub fn monitors() -> Option<Vec<Monitor>> {
+        let mut list: Vec<Monitor> = Vec::new();
+        // SAFETY: `collect` only writes to `list`, which outlives the call.
+        unsafe {
+            EnumDisplayMonitors(
+                null_mut(),
+                null(),
+                Some(collect),
+                &mut list as *mut _ as LPARAM,
+            );
+        }
+        (!list.is_empty()).then_some(list)
+    }
+}
+
+/// Width of the column of key names, the same in every section.
+const LABEL_WIDTH: f32 = 110.0;
+/// Width of every text field and list.
+const INPUT_WIDTH: f32 = 220.0;
+const COLUMN_GAP: f32 = 14.0;
+/// Size of the section titles, above the 14 of the rows.
+const TITLE_SIZE: f32 = 15.0;
+const CANVAS_HEIGHT: f32 = 250.0;
+
+/// Blue of the button of the main action, and of the client box, with white
+/// text on it.
+const PRIMARY_FILL: egui::Color32 = egui::Color32::from_rgb(26, 95, 180);
+/// Client boxes other than the selected one.
+const OTHER_FILL: egui::Color32 = egui::Color32::from_rgb(98, 140, 196);
+/// Edge of the selected box and the edge it is attached to.
+const SELECTED: egui::Color32 = egui::Color32::from_rgb(245, 160, 0);
+
+/// Green that reads on the light and the dark theme, for what went well.
+fn ok_color(v: &egui::Visuals) -> egui::Color32 {
+    if v.dark_mode {
+        egui::Color32::from_rgb(90, 200, 120)
+    } else {
+        egui::Color32::from_rgb(20, 130, 50)
+    }
+}
+
+fn filled_button(text: &str, fill: egui::Color32) -> egui::Button<'static> {
+    egui::Button::new(egui::RichText::new(text).color(egui::Color32::WHITE)).fill(fill)
+}
+
+/// Spacing and text sizes of the window for both themes; on the light theme
+/// fields and buttons get an edge and weak text is darker so it reads.
+fn style(ctx: &egui::Context) {
+    ctx.all_styles_mut(|s| {
+        s.spacing.item_spacing = egui::vec2(8.0, 5.0);
+        s.spacing.button_padding = egui::vec2(10.0, 3.0);
+        s.spacing.interact_size.y = 22.0;
+        if let Some(f) = s.text_styles.get_mut(&egui::TextStyle::Small) {
+            f.size = 12.0;
+        }
+        if !s.visuals.dark_mode {
+            s.visuals.widgets.inactive.bg_stroke =
+                egui::Stroke::new(1.0, egui::Color32::from_gray(190));
+            s.visuals.weak_text_color = Some(egui::Color32::from_gray(110));
+        } else {
+            s.visuals.weak_text_color = Some(egui::Color32::from_gray(135));
+        }
+    });
+}
+
+/// A title and below it a frame as wide as `ui` holding what `add` draws.
+fn group(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+    ui.add_space(8.0);
+    ui.label(egui::RichText::new(title).size(TITLE_SIZE).strong());
+    egui::Frame::group(ui.style())
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        });
+}
+
+/// Rows of key, widget and summary. `add` gets the width of the third column.
+fn grid(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui, f32)) {
+    let width = ui.available_width() - LABEL_WIDTH - INPUT_WIDTH - 2.0 * COLUMN_GAP;
+    egui::Grid::new(id)
+        .num_columns(3)
+        .min_col_width(LABEL_WIDTH)
+        .spacing([COLUMN_GAP, 8.0])
+        .show(ui, |ui| add(ui, width));
+}
+
+/// A row: the key, its widget, and beside that `summary` or the error about
+/// the row.
+fn row(
+    ui: &mut egui::Ui,
+    width: f32,
+    key: &str,
+    summary: &str,
+    error: Option<&str>,
+    widget: impl FnOnce(&mut egui::Ui),
+) {
+    ui.label(key);
+    ui.horizontal(|ui| {
+        ui.set_width(INPUT_WIDTH);
+        widget(ui);
+    });
+    ui.horizontal(|ui| {
+        ui.set_width(width.max(60.0));
+        let text = match error {
+            Some(e) => egui::RichText::new(e).color(ui.visuals().error_fg_color),
+            None => egui::RichText::new(summary).weak(),
+        };
+        ui.add(egui::Label::new(text.small()).wrap());
+    });
+    ui.end_row();
+}
+
+/// The name of `align` as the window shows it for a client on `side`.
+fn align_label(align: Align, side: Side, lang: Lang) -> &'static str {
+    let across = matches!(side, Side::Top | Side::Bottom);
+    match align {
+        Align::Proportional => T::Proportional.text(lang),
+        Align::Top if across => T::Left.text(lang),
+        Align::Top => T::Top.text(lang),
+        Align::Center => T::Center.text(lang),
+        Align::Bottom if across => T::Right.text(lang),
+        Align::Bottom => T::Bottom.text(lang),
+    }
+}
+
+fn side_label(side: Side, lang: Lang) -> &'static str {
+    match side {
+        Side::Left => T::Left.text(lang),
+        Side::Right => T::Right.text(lang),
+        Side::Top => T::Top.text(lang),
+        Side::Bottom => T::Bottom.text(lang),
+    }
+}
+
+/// The key of a form row an error is about, from its first word.
+fn error_key(e: &str) -> Option<&str> {
+    let first = e.split([' ', ':']).next()?;
+    ["secret", "listen", "server", "layout", "name"]
+        .contains(&first)
+        .then_some(first)
+}
+
+pub struct SettingsApp {
+    path: Option<PathBuf>,
+    form: Form,
+    /// The form as the file holds it; Save is offered when they differ.
+    loaded: Form,
+    error: Option<String>,
+    /// The form a save of it failed with `error`; the error goes once the
+    /// form is edited. Errors of the file as loaded stay.
+    failed: Option<Form>,
+    /// When the form was last saved, to show and fade the notice.
+    saved_at: Option<Instant>,
+    copied_at: Option<Instant>,
+    /// Monitors from the system, or one standing for all of them.
+    monitors: Vec<Monitor>,
+    /// True while `monitors` is that stand-in (Linux).
+    monitors_as_one: bool,
+    monitors_read: bool,
+    show_secret: bool,
+    /// The screen whose settings the rows below the layout box show.
+    selected: usize,
+    /// The screen being dragged and its box, in window points.
+    drag: Option<(usize, egui::Rect)>,
+    /// Where in the dragged box the pointer took hold of it.
+    grab: egui::Vec2,
+    /// Where each screen's box was drawn in the last frame, in window points.
+    screen_boxes: Vec<(usize, egui::Rect)>,
+    /// The name typed for a new screen, and why it was refused.
+    new_name: String,
+    name_error: Option<String>,
+    lang: Lang,
+    system: Lang,
+    fonts_for: Option<Lang>,
+    styled: bool,
+    /// A text field had the keyboard in the last frame, or a list was open.
+    esc_taken: bool,
+}
+
+impl SettingsApp {
+    pub fn new(path: Option<PathBuf>) -> Self {
+        let (cfg, error) = match &path {
+            Some(p) => match config::load(p) {
+                Ok(c) => (c, None),
+                Err(e) => (Config::default(), Some(e)),
+            },
+            None => (
+                Config::default(),
+                Some("no settings folder: set HOME (APPDATA on Windows)".to_string()),
+            ),
+        };
+        let form = Form::from_config(&cfg, role_of(&cfg, cfg!(windows)));
+        SettingsApp {
+            path,
+            loaded: form.clone(),
+            form,
+            error,
+            failed: None,
+            saved_at: None,
+            copied_at: None,
+            monitors: Vec::new(),
+            monitors_as_one: false,
+            monitors_read: false,
+            show_secret: false,
+            selected: 0,
+            drag: None,
+            grab: egui::Vec2::ZERO,
+            screen_boxes: Vec::new(),
+            new_name: String::new(),
+            name_error: None,
+            lang: Lang::En,
+            system: detect_lang(),
+            fonts_for: None,
+            styled: false,
+            esc_taken: false,
+        }
+    }
+
+    #[cfg(test)]
+    /// Takes `lang` instead of the system language.
+    pub fn with_system_language(mut self, lang: Lang) -> Self {
+        self.system = lang;
+        self
+    }
+
+    #[cfg(test)]
+    /// Uses `monitors` instead of asking the system.
+    pub fn with_monitors(mut self, monitors: Vec<Monitor>) -> Self {
+        self.monitors = monitors;
+        self.monitors_read = true;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn form(&self) -> &Form {
+        &self.form
+    }
+
+    #[cfg(test)]
+    pub fn form_mut(&mut self) -> &mut Form {
+        &mut self.form
+    }
+
+    #[cfg(test)]
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    #[cfg(test)]
+    /// Where screen `i`'s box was drawn in the last frame, in window points.
+    pub fn screen_box(&self, i: usize) -> Option<egui::Rect> {
+        self.screen_boxes
+            .iter()
+            .find(|(k, _)| *k == i)
+            .map(|(_, r)| *r)
+    }
+
+    pub fn can_save(&self) -> bool {
+        self.form != self.loaded || self.error.is_some()
+    }
+
+    pub fn save(&mut self) -> bool {
+        let Some(path) = &self.path else {
+            return false;
+        };
+        match save(path, &self.form) {
+            Ok(()) => {
+                self.loaded = self.form.clone();
+                self.error = None;
+                self.saved_at = Some(Instant::now());
+                true
+            }
+            Err(e) => {
+                self.error = Some(e);
+                self.failed = Some(self.form.clone());
+                self.saved_at = None;
+                false
+            }
+        }
+    }
+
+    /// Drops the error of a failed save once the form was edited since.
+    pub fn forget_stale_error(&mut self) {
+        if self.failed.as_ref().is_some_and(|f| *f != self.form) {
+            self.error = None;
+            self.failed = None;
+        }
+    }
+
+    fn rects(&self) -> Vec<Rect> {
+        self.monitors.iter().map(|m| m.rect).collect()
+    }
+
+    /// Reads the monitors once the window is up: on Windows the coordinates
+    /// are those of a DPI aware process only then. Elsewhere one monitor of
+    /// the size of the one the window is on stands for all.
+    fn read_monitors(&mut self, ctx: &egui::Context) {
+        if self.monitors_read {
+            return;
+        }
+        if let Some(list) = system_monitors() {
+            self.monitors = list;
+            self.monitors_read = true;
+            return;
+        }
+        let (size, ppp) = ctx.input(|i| (i.viewport().monitor_size, i.pixels_per_point));
+        let rect = match size {
+            Some(s) if s.x > 0.0 && s.y > 0.0 => {
+                Rect::new(0, 0, (s.x * ppp).round() as i32, (s.y * ppp).round() as i32)
+            }
+            _ => layout::FALLBACK_MONITOR,
+        };
+        self.monitors = vec![Monitor {
+            rect,
+            primary: true,
+        }];
+        self.monitors_as_one = true;
+        self.monitors_read = size.is_some();
+    }
+
+    /// Gives the window the fonts of its language, when that changed.
+    fn follow_language(&mut self, ctx: &egui::Context) {
+        if self.fonts_for == Some(self.system) {
+            return;
+        }
+        self.fonts_for = Some(self.system);
+        self.lang = match self.system {
+            Lang::Ko if crate::font::install_korean(ctx) => Lang::Ko,
+            _ => Lang::En,
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(
+            T::WindowTitle.text(self.lang).to_string(),
+        ));
+        ctx.request_repaint();
+    }
+
+    /// Ctrl+S saves when Save is offered. Esc closes the window unless a text
+    /// field had the keyboard or a list was open.
+    fn keys(&mut self, ctx: &egui::Context) {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S))
+            && self.can_save()
+        {
+            self.save();
+        }
+        if !self.esc_taken
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    /// The layout box: the server's monitors and the client boxes to drag.
+    fn draw_canvas(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        let mons = self.rects();
+        let screens = self.form.screens.clone();
+        let rects = layout::screen_rects(&mons, &screens);
+        let (cw, ch) = mons
+            .iter()
+            .fold((0, 0), |(w, h), m| (w.max(m.width()), h.max(m.height())));
+        let used = rects
+            .iter()
+            .flatten()
+            .copied()
+            .fold(layout::desk(&mons), Rect::union);
+        let world = Rect {
+            left: used.left - cw / 2,
+            top: used.top - ch / 2,
+            right: used.right + cw / 2,
+            bottom: used.bottom + ch / 2,
+        };
+        let (resp, painter) = ui.allocate_painter(
+            egui::vec2(ui.available_width(), CANVAS_HEIGHT),
+            egui::Sense::hover(),
+        );
+        let canvas = resp.rect;
+        let visuals = ui.visuals().clone();
+        painter.rect_filled(canvas, 6, visuals.extreme_bg_color);
+        let painter = painter.with_clip_rect(canvas);
+        let scale =
+            (canvas.width() / world.width() as f32).min(canvas.height() / world.height() as f32);
+        let origin =
+            canvas.center() - egui::vec2(world.width() as f32, world.height() as f32) * scale / 2.0;
+        let to_screen = |r: Rect| {
+            egui::Rect::from_min_max(
+                origin
+                    + egui::vec2((r.left - world.left) as f32, (r.top - world.top) as f32) * scale,
+                origin
+                    + egui::vec2((r.right - world.left) as f32, (r.bottom - world.top) as f32)
+                        * scale,
+            )
+        };
+        let from_screen = |r: egui::Rect| {
+            let x = |v: f32| ((v - origin.x) / scale).round() as i32 + world.left;
+            let y = |v: f32| ((v - origin.y) / scale).round() as i32 + world.top;
+            Rect {
+                left: x(r.min.x),
+                top: y(r.min.y),
+                right: x(r.max.x),
+                bottom: y(r.max.y),
+            }
+        };
+
+        let (mon_fill, mon_text) = if visuals.dark_mode {
+            (egui::Color32::from_gray(70), egui::Color32::from_gray(225))
+        } else {
+            (
+                egui::Color32::from_rgb(222, 228, 237),
+                egui::Color32::from_gray(40),
+            )
+        };
+        let edge_stroke = egui::Stroke::new(1.0, visuals.widgets.inactive.fg_stroke.color);
+        let font = egui::FontId::proportional(12.0);
+        let many = self.monitors.len() > 1;
+        for (i, m) in self.monitors.iter().enumerate() {
+            let r = to_screen(m.rect).shrink(1.0);
+            painter.rect(r, 3, mon_fill, edge_stroke, egui::StrokeKind::Inside);
+            let mut label = T::ThisComputer.text(lang).to_string();
+            if many {
+                label = format!(
+                    "{label}\n{}",
+                    T::Monitor.text(lang).replace("{n}", &i.to_string())
+                );
+                if m.primary {
+                    label = format!("{label}\n({})", T::Primary.text(lang));
+                }
+            }
+            painter.text(
+                r.center(),
+                egui::Align2::CENTER_CENTER,
+                label,
+                font.clone(),
+                mon_text,
+            );
+        }
+
+        // The edge the selected screen is attached to.
+        if let Some(s) = screens.get(self.selected) {
+            let anchor = match &s.of {
+                Of::Server => Some(layout::target(&mons, s.placement.server_monitor)),
+                Of::Client(name) => screens
+                    .iter()
+                    .position(|o| &o.name == name)
+                    .and_then(|k| rects[k]),
+            };
+            if let Some(t) = anchor.map(to_screen) {
+                let (a, b) = match s.placement.side {
+                    Side::Left => (t.left_top(), t.left_bottom()),
+                    Side::Right => (t.right_top(), t.right_bottom()),
+                    Side::Top => (t.left_top(), t.right_top()),
+                    Side::Bottom => (t.left_bottom(), t.right_bottom()),
+                };
+                painter.line_segment([a, b], egui::Stroke::new(3.0, SELECTED));
+            }
+        }
+
+        // Hit areas first, so a drag that started last frame keeps its box.
+        let mut boxes: Vec<(usize, egui::Rect)> = Vec::new();
+        for (i, r) in rects.iter().enumerate() {
+            let Some(r) = r else { continue };
+            let placed = to_screen(*r);
+            let hit = match self.drag {
+                Some((d, at)) if d == i => at,
+                _ => placed,
+            };
+            let resp = ui.interact(
+                hit,
+                ui.make_persistent_id(("screen", i)),
+                egui::Sense::click_and_drag(),
+            );
+            if resp.clicked() || resp.drag_started() {
+                self.selected = i;
+            }
+            if resp.drag_started() {
+                self.drag = Some((i, placed));
+                let origin = ui.input(|inp| inp.pointer.press_origin());
+                self.grab = origin.map_or(placed.size() / 2.0, |o| o - placed.min);
+            }
+            if let Some((d, at)) = self.drag.as_mut()
+                && *d == i
+            {
+                // The box follows the pointer from where it was taken hold of,
+                // also over the distance moved before egui calls it a drag.
+                match ui.input(|inp| inp.pointer.latest_pos()) {
+                    Some(pos) => *at = egui::Rect::from_min_size(pos - self.grab, at.size()),
+                    None => *at = at.translate(resp.drag_delta()),
+                }
+                if resp.drag_stopped() || !resp.dragged() {
+                    let (of, p) = layout::snap(
+                        &mons,
+                        &screens,
+                        i,
+                        from_screen(*at),
+                        screens[i].placement.align,
+                    );
+                    self.form.screens[i].of = of;
+                    self.form.screens[i].placement = p;
+                    self.drag = None;
+                }
+            }
+            if resp.hovered() || matches!(self.drag, Some((d, _)) if d == i) {
+                ui.ctx().set_cursor_icon(if self.drag.is_some() {
+                    egui::CursorIcon::Grabbing
+                } else {
+                    egui::CursorIcon::Grab
+                });
+            }
+            boxes.push((i, placed));
+        }
+
+        // Where the dragged screen would go, and its box with the screens that
+        // hang off it moved along.
+        let mut moved = egui::Vec2::ZERO;
+        let mut dragged = None;
+        if let Some((d, at)) = self.drag
+            && let Some(r) = rects.get(d).copied().flatten()
+        {
+            moved = at.min - to_screen(r).min;
+            dragged = Some(d);
+            let (of, p) = layout::snap(
+                &mons,
+                &screens,
+                d,
+                from_screen(at),
+                screens[d].placement.align,
+            );
+            let mut preview = screens.clone();
+            preview[d].of = of;
+            preview[d].placement = p;
+            if let Some(g) = layout::screen_rects(&mons, &preview)[d] {
+                let ghost = to_screen(g).shrink(1.0);
+                let pts = [
+                    ghost.left_top(),
+                    ghost.right_top(),
+                    ghost.right_bottom(),
+                    ghost.left_bottom(),
+                    ghost.left_top(),
+                ];
+                let dash = egui::Stroke::new(1.5, SELECTED);
+                painter.extend(egui::Shape::dashed_line(&pts, dash, 6.0, 4.0));
+            }
+        }
+        self.screen_boxes.clear();
+        for (i, placed) in boxes {
+            let follows = dragged.is_some_and(|d| layout::hangs_off(&screens, i, d));
+            let shown = if follows {
+                placed.translate(moved)
+            } else {
+                placed
+            };
+            let selected = i == self.selected;
+            let fill = if follows {
+                PRIMARY_FILL.gamma_multiply(0.8)
+            } else if selected {
+                PRIMARY_FILL
+            } else {
+                OTHER_FILL
+            };
+            let stroke = if selected {
+                egui::Stroke::new(2.0, SELECTED)
+            } else {
+                egui::Stroke::new(1.0, egui::Color32::WHITE)
+            };
+            let boxed = shown.shrink(1.0);
+            painter.rect(boxed, 3, fill, stroke, egui::StrokeKind::Inside);
+            painter.text(
+                boxed.center(),
+                egui::Align2::CENTER_CENTER,
+                &screens[i].name,
+                font.clone(),
+                egui::Color32::WHITE,
+            );
+            self.screen_boxes.push((i, shown));
+        }
+        let lost: Vec<&str> = screens
+            .iter()
+            .zip(&rects)
+            .filter(|(_, r)| r.is_none())
+            .map(|(s, _)| s.name.as_str())
+            .collect();
+        if !lost.is_empty() {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!("{}: {}", T::Unplaced.text(lang), lost.join(", ")),
+            );
+        }
+    }
+
+    fn draw_form(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        let t = |k: T| k.text(lang);
+        let error = self.error.clone();
+        let error_of = |key: &str| error.as_deref().filter(|e| error_key(e) == Some(key));
+        let mut typing = false;
+
+        group(ui, t(T::SectionRole), |ui| {
+            grid(ui, "role", |ui, w| {
+                let form = &mut self.form;
+                row(ui, w, "role", t(T::RoleSummary), None, |ui| {
+                    let name = |r: Role| match r {
+                        Role::Server => t(T::RoleServer),
+                        Role::Client => t(T::RoleClient),
+                    };
+                    egui::ComboBox::from_id_salt("role")
+                        .width(INPUT_WIDTH)
+                        .selected_text(name(form.role))
+                        .show_ui(ui, |ui| {
+                            for r in [Role::Server, Role::Client] {
+                                ui.selectable_value(&mut form.role, r, name(r));
+                            }
+                        });
+                });
+            });
+        });
+
+        group(ui, t(T::SectionPairing), |ui| {
+            ui.label(egui::RichText::new(t(T::SecretSummary)).weak().small());
+            ui.horizontal(|ui| {
+                ui.horizontal(|ui| {
+                    ui.set_width(LABEL_WIDTH);
+                    ui.label("secret");
+                });
+                let edit = egui::TextEdit::singleline(&mut self.form.secret)
+                    .password(!self.show_secret)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(300.0);
+                typing |= ui.add(edit).has_focus();
+                let show = if self.show_secret {
+                    t(T::Hide)
+                } else {
+                    t(T::Show)
+                };
+                if ui.button(show).clicked() {
+                    self.show_secret = !self.show_secret;
+                }
+                if ui.button(t(T::New)).clicked() {
+                    match crate::new_secret() {
+                        Ok(s) => {
+                            self.form.secret = s;
+                            self.show_secret = true;
+                        }
+                        Err(e) => self.error = Some(e),
+                    }
+                }
+                let has = !self.form.secret.trim().is_empty();
+                if ui.add_enabled(has, egui::Button::new(t(T::Copy))).clicked() {
+                    ui.ctx().copy_text(self.form.secret.trim().to_string());
+                    self.copied_at = Some(Instant::now());
+                }
+                if let Some(at) = self.copied_at {
+                    let shown = saved_opacity(at.elapsed());
+                    if shown > 0.0 {
+                        ui.colored_label(
+                            ok_color(ui.visuals()).gamma_multiply(shown),
+                            t(T::Copied),
+                        );
+                        ui.ctx().request_repaint_after(Duration::from_millis(50));
+                    }
+                }
+            });
+            if let Some(e) = error_of("secret") {
+                ui.colored_label(ui.visuals().error_fg_color, e);
+            }
+        });
+
+        if self.form.role == Role::Server {
+            group(ui, t(T::SectionLayout), |ui| {
+                ui.label(egui::RichText::new(t(T::LayoutHelp)).weak().small());
+                self.draw_canvas(ui);
+                let mut note = t(T::ClientSizeNote).to_string();
+                if self.monitors_as_one {
+                    note = format!("{note} {}", t(T::LinuxMonitorsNote));
+                }
+                ui.label(egui::RichText::new(note).weak().small());
+                if let Some(e) = error_of("layout") {
+                    ui.colored_label(ui.visuals().error_fg_color, e);
+                }
+                ui.add_space(4.0);
+                self.selected = self.selected.min(self.form.screens.len().saturating_sub(1));
+                let mons = self.rects();
+                let monitors = self.monitors.clone();
+                let as_one = self.monitors_as_one;
+                let screens_now = self.form.screens.clone();
+                let selected = &mut self.selected;
+                let new_name = &mut self.new_name;
+                let name_error = &mut self.name_error;
+                let form = &mut self.form;
+                grid(ui, "layout", |ui, w| {
+                    let shown_error = name_error.clone();
+                    row(
+                        ui,
+                        w,
+                        "screens",
+                        t(T::ScreensSummary),
+                        shown_error.as_deref(),
+                        |ui| {
+                            let edit = egui::TextEdit::singleline(new_name)
+                                .hint_text(t(T::NewName))
+                                .desired_width(INPUT_WIDTH - 70.0);
+                            let r = ui.add(edit);
+                            typing |= r.has_focus();
+                            let enter =
+                                r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if ui.button(t(T::Add)).clicked() || enter {
+                                match layout::check_name(&form.screens, new_name) {
+                                    Ok(name) => {
+                                        layout::add(&mons, &mut form.screens, name);
+                                        *selected = form.screens.len() - 1;
+                                        new_name.clear();
+                                        *name_error = None;
+                                    }
+                                    Err(e) => *name_error = Some(e),
+                                }
+                            }
+                        },
+                    );
+                    if form.screens.is_empty() {
+                        return;
+                    }
+                    row(ui, w, "name", t(T::SelectedSummary), None, |ui| {
+                        egui::ComboBox::from_id_salt("selected")
+                            .width(INPUT_WIDTH - 80.0)
+                            .selected_text(form.screens[*selected].name.as_str())
+                            .show_ui(ui, |ui| {
+                                for (i, s) in screens_now.iter().enumerate() {
+                                    ui.selectable_value(selected, i, s.name.as_str());
+                                }
+                            });
+                        if ui.button(t(T::Remove)).clicked() {
+                            layout::remove(&mut form.screens, *selected);
+                            *selected = (*selected).min(form.screens.len().saturating_sub(1));
+                        }
+                    });
+                    if form.screens.is_empty() {
+                        return;
+                    }
+                    let i = *selected;
+                    let of_text = match &form.screens[i].of {
+                        Of::Server => t(T::ThisComputer).to_string(),
+                        Of::Client(n) => n.clone(),
+                    };
+                    row(ui, w, "of", t(T::OfSummary), None, |ui| {
+                        ui.label(of_text);
+                    });
+                    let to_server = form.screens[i].of == Of::Server;
+                    let p = &mut form.screens[i].placement;
+                    row(ui, w, "side", t(T::SideSummary), None, |ui| {
+                        egui::ComboBox::from_id_salt("side")
+                            .width(INPUT_WIDTH)
+                            .selected_text(side_label(p.side, lang))
+                            .show_ui(ui, |ui| {
+                                for s in layout::SIDES {
+                                    let open = match p.server_monitor {
+                                        Some(n) if to_server && n < mons.len() => {
+                                            layout::open_side(&mons, n, s)
+                                        }
+                                        _ => true,
+                                    };
+                                    if open {
+                                        ui.selectable_value(&mut p.side, s, side_label(s, lang));
+                                    }
+                                }
+                            });
+                    });
+                    let mut align = p.align;
+                    let side = p.side;
+                    row(ui, w, "align", t(T::AlignSummary), None, |ui| {
+                        egui::ComboBox::from_id_salt("align")
+                            .width(INPUT_WIDTH)
+                            .selected_text(align_label(align, side, lang))
+                            .show_ui(ui, |ui| {
+                                for a in [
+                                    Align::Proportional,
+                                    Align::Top,
+                                    Align::Center,
+                                    Align::Bottom,
+                                ] {
+                                    ui.selectable_value(&mut align, a, align_label(a, side, lang));
+                                }
+                            });
+                    });
+                    if align != p.align {
+                        *p = layout::with_align(&mons, &screens_now, i, align);
+                    }
+                    let proportional = p.align == Align::Proportional;
+                    let summary = if proportional {
+                        t(T::OffsetUnused)
+                    } else {
+                        t(T::OffsetSummary)
+                    };
+                    row(ui, w, "offset", summary, None, |ui| {
+                        let mut v = if proportional { 0 } else { p.offset };
+                        let drag = egui::DragValue::new(&mut v).speed(1.0).suffix(" px");
+                        if ui.add_enabled(!proportional, drag).changed() {
+                            p.offset = v;
+                        }
+                    });
+                    if to_server && (monitors.len() > 1 || p.server_monitor.is_some()) {
+                        let name = |n: Option<usize>| match n {
+                            None => t(T::WholeDesktop).to_string(),
+                            Some(i) => {
+                                let mut s = T::Monitor.text(lang).replace("{n}", &i.to_string());
+                                match monitors.get(i) {
+                                    Some(m) if m.primary => {
+                                        s = format!("{s} ({})", t(T::Primary));
+                                    }
+                                    Some(_) => {}
+                                    None if !as_one => s = format!("{s} ({})", t(T::NotHere)),
+                                    None => {}
+                                }
+                                s
+                            }
+                        };
+                        row(ui, w, "server_monitor", t(T::MonitorSummary), None, |ui| {
+                            let mut sel = p.server_monitor;
+                            egui::ComboBox::from_id_salt("server_monitor")
+                                .width(INPUT_WIDTH)
+                                .selected_text(name(sel))
+                                .show_ui(ui, |ui| {
+                                    let mut items: Vec<Option<usize>> = vec![None];
+                                    items.extend((0..monitors.len()).map(Some));
+                                    if let Some(n) = p.server_monitor
+                                        && n >= monitors.len()
+                                    {
+                                        items.push(Some(n));
+                                    }
+                                    for n in items {
+                                        ui.selectable_value(&mut sel, n, name(n));
+                                    }
+                                });
+                            if sel != p.server_monitor {
+                                *p = layout::on_monitor(&mons, *p, sel);
+                            }
+                        });
+                    }
+                });
+            });
+        }
+
+        group(ui, t(T::SectionConnection), |ui| {
+            let form = &mut self.form;
+            grid(ui, "connection", |ui, w| match form.role {
+                Role::Server => {
+                    let e = error_of("listen");
+                    row(ui, w, "listen", t(T::ListenSummary), e, |ui| {
+                        let edit = egui::TextEdit::singleline(&mut form.port)
+                            .hint_text(proto::DEFAULT_PORT.to_string())
+                            .desired_width(INPUT_WIDTH);
+                        typing |= ui.add(edit).has_focus();
+                    });
+                }
+                Role::Client => {
+                    let e = error_of("server");
+                    row(ui, w, "server", t(T::ServerSummary), e, |ui| {
+                        let edit = egui::TextEdit::singleline(&mut form.server)
+                            .hint_text("HOST[:PORT]")
+                            .desired_width(INPUT_WIDTH);
+                        typing |= ui.add(edit).has_focus();
+                    });
+                }
+            });
+        });
+        self.esc_taken = typing;
+    }
+
+    /// The buttons and what saving did.
+    fn draw_actions(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        let t = |k: T| k.text(lang);
+        ui.add_space(8.0);
+        if let Some(e) = self.error.as_deref().filter(|e| error_key(e).is_none()) {
+            ui.colored_label(ui.visuals().error_fg_color, e);
+            ui.add_space(4.0);
+        }
+        ui.horizontal(|ui| {
+            let can_save = self.can_save();
+            let save = if can_save {
+                filled_button(t(T::Save), PRIMARY_FILL)
+            } else {
+                egui::Button::new(t(T::Save))
+            };
+            if ui
+                .add_enabled(can_save, save)
+                .on_hover_text("Ctrl+S")
+                .clicked()
+            {
+                self.save();
+            }
+            if ui.button(t(T::Close)).on_hover_text("Esc").clicked() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            if let Some(at) = self.saved_at
+                && self.form == self.loaded
+            {
+                let shown = saved_opacity(at.elapsed());
+                if shown > 0.0 {
+                    let color = ok_color(ui.visuals()).gamma_multiply(shown);
+                    ui.colored_label(color, t(T::Saved));
+                    ui.ctx().request_repaint_after(Duration::from_millis(50));
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(t(T::RestartNote)).weak().small());
+        if let Some(p) = &self.path {
+            ui.label(
+                egui::RichText::new(format!("{}: {}", t(T::File), p.display()))
+                    .weak()
+                    .small(),
+            );
+        }
+    }
+}
+
+/// Lays out the whole window in `ui`.
+pub fn layout(app: &mut SettingsApp, ui: &mut egui::Ui) {
+    if !app.styled {
+        style(ui.ctx());
+        app.styled = true;
+        ui.ctx().request_repaint();
+    }
+    app.forget_stale_error();
+    app.follow_language(ui.ctx());
+    app.read_monitors(ui.ctx());
+    app.keys(ui.ctx());
+    egui::CentralPanel::default().show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                app.draw_form(ui);
+                app.draw_actions(ui);
+            });
+    });
+    app.esc_taken |= egui::Popup::is_any_open(ui.ctx());
+}
+
+impl eframe::App for SettingsApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        layout(self, ui);
+    }
+}
+
+pub const WINDOW_SIZE: [f32; 2] = [700.0, 900.0];
+
+/// The icon for the title bar and task bar.
+fn window_icon() -> Option<egui::IconData> {
+    let png = include_bytes!("../../assets/floe-256.png");
+    let image = image::load_from_memory_with_format(png, image::ImageFormat::Png)
+        .ok()?
+        .into_rgba8();
+    Some(egui::IconData {
+        width: image.width(),
+        height: image.height(),
+        rgba: image.into_raw(),
+    })
+}
+
+pub fn native_options() -> eframe::NativeOptions {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_app_id(APP_ID)
+        .with_title(TITLE)
+        .with_inner_size(WINDOW_SIZE);
+    if let Some(icon) = window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+    eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    }
+}
+
+/// Whether to open the window through X11 instead of Wayland: on GNOME, which
+/// does not frame Wayland windows, when an X server (Xwayland) is there.
+pub fn prefer_x11(desktop: Option<&str>, x11: bool) -> bool {
+    x11 && desktop.is_some_and(|d| d.split(':').any(|p| p.eq_ignore_ascii_case("gnome")))
+}
+
+/// Opens the settings window and returns when it closes.
+pub fn run() -> ExitCode {
+    let path = config::path();
+    match &path {
+        Some(p) => eprintln!("settings file: {}", p.display()),
+        None => eprintln!("no settings folder: set HOME (APPDATA on Windows)"),
+    }
+    let wayland = std::env::var_os("WAYLAND_DISPLAY");
+    let x11 = std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty());
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
+    let via_x11 =
+        cfg!(target_os = "linux") && wayland.is_some() && prefer_x11(desktop.as_deref(), x11);
+    if via_x11 {
+        // SAFETY: no other thread exists yet in this process.
+        unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
+    }
+    let open = |path: Option<PathBuf>| {
+        let app = SettingsApp::new(path);
+        eframe::run_native(TITLE, native_options(), Box::new(|_| Ok(Box::new(app))))
+            .map_err(|e| e.to_string())
+    };
+    let mut result = open(path.clone());
+    if let (Err(e), true) = (&result, via_x11) {
+        eprintln!("cannot open the settings window through X11 ({e}), trying Wayland");
+        if let Some(w) = &wayland {
+            // SAFETY: the failed window left no threads behind that read the environment.
+            unsafe { std::env::set_var("WAYLAND_DISPLAY", w) };
+        }
+        result = open(path);
+    }
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("floe: cannot open the settings window: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    const SECRET: &str = "abcde-fghjk-mnpqr-stuvw-xyz23-45678";
+
+    fn server_form() -> Form {
+        Form {
+            role: Role::Server,
+            secret: SECRET.into(),
+            server: String::new(),
+            listen_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            port: "24900".into(),
+            screens: vec![Screen {
+                name: layout_conf::DEFAULT_NAME.into(),
+                of: Of::Server,
+                placement: Placement {
+                    side: Side::Left,
+                    align: Align::Center,
+                    offset: -40,
+                    server_monitor: Some(1),
+                },
+            }],
+        }
+    }
+
+    fn temp_conf(name: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("floe-settings-{name}-{}", std::process::id()));
+        (dir.join("floe").join("floe.conf"), dir)
+    }
+
+    fn remove(path: &Path, dir: &Path) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_dir(dir.join("floe"));
+        let _ = std::fs::remove_dir(dir);
+    }
+
+    #[test]
+    fn languages() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        assert_eq!(lang_from_env(env(&[("LANG", "ko_KR.UTF-8")])), Lang::Ko);
+        assert_eq!(
+            lang_from_env(env(&[("LANG", "ko_KR.UTF-8"), ("LC_ALL", "en_US.UTF-8")])),
+            Lang::En
+        );
+        assert_eq!(
+            lang_from_env(env(&[("LANG", "ko_KR.UTF-8"), ("LC_ALL", "C")])),
+            Lang::Ko
+        );
+        assert_eq!(lang_from_env(env(&[("LANG", "de_DE")])), Lang::En);
+        assert_eq!(lang_from_env(env(&[])), Lang::En);
+        assert_eq!(lang_from_langid(0x0412), Lang::Ko);
+        assert_eq!(lang_from_langid(0x0409), Lang::En);
+        assert_eq!(lang_from_langid(0x0411), Lang::En);
+    }
+
+    #[test]
+    fn the_role_follows_the_file() {
+        let side = config::parse("side = right\nserver = example.invalid\n").unwrap();
+        assert_eq!(role_of(&side, false), Role::Server);
+        let client = config::parse("server = example.invalid\n").unwrap();
+        assert_eq!(role_of(&client, true), Role::Client);
+        assert_eq!(role_of(&Config::default(), true), Role::Server);
+        assert_eq!(role_of(&Config::default(), false), Role::Client);
+    }
+
+    #[test]
+    fn the_form_reads_the_file() {
+        let cfg = config::parse(&format!(
+            "secret = {SECRET}\nlisten = 192.0.2.1:25000\nside = left\nalign = center\noffset = -40\nserver_monitor = 1\n"
+        ))
+        .unwrap();
+        let f = Form::from_config(&cfg, Role::Server);
+        assert_eq!(f.port, "25000");
+        assert_eq!(f.listen_ip, "192.0.2.1".parse::<IpAddr>().unwrap());
+        let want = Form {
+            listen_ip: f.listen_ip,
+            port: "25000".into(),
+            ..server_form()
+        };
+        assert_eq!(f, want);
+        let d = Form::from_config(&Config::default(), Role::Client);
+        assert_eq!(d.port, proto::DEFAULT_PORT.to_string());
+        assert_eq!(d.screens.len(), 1, "one screen to drag from the start");
+        assert_eq!(d.screens[0].placement, Placement::default());
+        assert_eq!(d.secret, "");
+    }
+
+    fn owned(c: &[(String, Option<String>)]) -> Vec<(&str, Option<String>)> {
+        c.iter().map(|(k, v)| (k.as_str(), v.clone())).collect()
+    }
+
+    #[test]
+    fn server_changes() {
+        let f = server_form();
+        let c = f.changes().unwrap();
+        let want: Vec<(&str, Option<String>)> = vec![
+            ("secret", Some(SECRET.into())),
+            ("listen", Some("0.0.0.0:24900".into())),
+            ("side", Some("left".into())),
+            ("align", Some("center".into())),
+            ("offset", Some("-40".into())),
+            ("server_monitor", Some("1".into())),
+        ];
+        assert_eq!(owned(&c), want);
+        // Proportional writes offset 0, which the server requires.
+        let mut p = server_form();
+        p.screens[0].placement.align = Align::Proportional;
+        p.screens[0].placement.server_monitor = None;
+        let c = p.changes().unwrap();
+        assert!(owned(&c).contains(&("offset", Some("0".into()))), "{c:?}");
+        assert!(owned(&c).contains(&("server_monitor", None)), "{c:?}");
+        for (port, ok) in [
+            ("0", false),
+            ("65536", false),
+            ("x", false),
+            (" 25000 ", true),
+        ] {
+            let f = Form {
+                port: port.into(),
+                ..server_form()
+            };
+            assert_eq!(f.changes().is_ok(), ok, "{port}");
+        }
+        let e = Form {
+            secret: "  ".into(),
+            ..server_form()
+        };
+        assert!(e.changes().unwrap_err().starts_with("secret is required"));
+        let e = Form {
+            secret: "short".into(),
+            ..server_form()
+        };
+        assert!(e.changes().unwrap_err().starts_with("secret: "));
+    }
+
+    #[test]
+    fn client_changes() {
+        let f = Form {
+            role: Role::Client,
+            server: " example.invalid:25000 ".into(),
+            ..server_form()
+        };
+        assert_eq!(
+            owned(&f.changes().unwrap()),
+            vec![
+                ("secret", Some(SECRET.to_string())),
+                ("server", Some("example.invalid:25000".to_string())),
+            ]
+        );
+        let e = Form {
+            server: String::new(),
+            ..f
+        };
+        assert!(e.changes().unwrap_err().starts_with("server is required"));
+    }
+
+    #[test]
+    fn dropping_and_applying_keep_other_lines() {
+        let text = "# mine\nserver_monitor = 2 # was\nside = right\nserver_monitor=3\n";
+        assert_eq!(drop_key(text, "server_monitor"), "# mine\nside = right\n");
+        assert_eq!(
+            drop_key("# server_monitor = 1\n", "server_monitor"),
+            "# server_monitor = 1\n"
+        );
+        let out = apply(
+            text,
+            &[
+                ("side".to_string(), Some("top".into())),
+                ("server_monitor".to_string(), None),
+            ],
+        );
+        assert_eq!(out, "# mine\nside = top\n");
+    }
+
+    #[test]
+    fn saving_writes_the_keys_and_keeps_the_rest() {
+        let (path, dir) = temp_conf("save");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "# my floe\nname = desk # keep\nserver_monitor = 0\nserver = example.invalid\n",
+        )
+        .unwrap();
+        let mut f = server_form();
+        f.screens[0].placement.server_monitor = None;
+        let r = save(&path, &f);
+        let text = std::fs::read_to_string(&path).unwrap();
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777
+        };
+        remove(&path, &dir);
+        r.unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "# my floe\nname = desk # keep\nserver = example.invalid\nsecret = {SECRET}\n\
+                 listen = 0.0.0.0:24900\nside = left\nalign = center\noffset = -40\n"
+            )
+        );
+        #[cfg(unix)]
+        assert_eq!(mode, 0o600);
+        let cfg = config::parse(&text).unwrap();
+        assert_eq!(cfg.side, Some(Side::Left));
+        assert_eq!(cfg.server_monitor, None);
+        assert_eq!(cfg.name.as_deref(), Some("desk"));
+    }
+
+    #[test]
+    fn saving_refuses_a_file_that_would_not_read_back() {
+        let (path, dir) = temp_conf("refuse");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "colour = blue\n").unwrap();
+        let r = save(&path, &server_form());
+        let text = std::fs::read_to_string(&path).unwrap();
+        remove(&path, &dir);
+        let e = r.unwrap_err();
+        assert!(e.contains("unknown key \"colour\""), "{e}");
+        assert_eq!(text, "colour = blue\n", "nothing written");
+    }
+
+    #[test]
+    fn errors_go_to_their_row() {
+        assert_eq!(error_key("secret is required: press New"), Some("secret"));
+        assert_eq!(error_key("secret: the secret is too short"), Some("secret"));
+        assert_eq!(error_key("listen: \"x\" is not a port"), Some("listen"));
+        assert_eq!(error_key("/cfg/floe.conf: line 1: unknown key"), None);
+    }
+
+    #[test]
+    fn align_names_follow_the_side() {
+        assert_eq!(align_label(Align::Top, Side::Right, Lang::En), "Top");
+        assert_eq!(align_label(Align::Top, Side::Bottom, Lang::En), "Left");
+        assert_eq!(align_label(Align::Bottom, Side::Top, Lang::Ko), "오른쪽");
+        assert_eq!(align_label(Align::Center, Side::Left, Lang::Ko), "가운데");
+    }
+
+    /// Runs one frame of `app` with `events` in a 680x760 window.
+    fn frame(ctx: &egui::Context, app: &mut SettingsApp, events: Vec<egui::Event>) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(WINDOW_SIZE[0], WINDOW_SIZE[1]),
+            )),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| layout(app, ui))
+            .textures_delta
+            .clear();
+    }
+
+    fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// Drags screen `i`'s box by `by` in steps and lets go.
+    fn drag(ctx: &egui::Context, app: &mut SettingsApp, i: usize, by: egui::Vec2) {
+        let start = app.screen_box(i).expect("box drawn").center();
+        frame(ctx, app, vec![egui::Event::PointerMoved(start)]);
+        frame(ctx, app, vec![button(start, true)]);
+        for k in 1..=10 {
+            let at = start + by * (k as f32 / 10.0);
+            frame(ctx, app, vec![egui::Event::PointerMoved(at)]);
+        }
+        frame(ctx, app, vec![button(start + by, false)]);
+        frame(ctx, app, vec![]);
+    }
+
+    fn two_monitors() -> Vec<Monitor> {
+        vec![
+            Monitor {
+                rect: Rect::new(0, 0, 2560, 1440),
+                primary: true,
+            },
+            Monitor {
+                rect: Rect::new(2560, 0, 1920, 1080),
+                primary: false,
+            },
+        ]
+    }
+
+    fn server_app(path: &Path) -> (egui::Context, SettingsApp) {
+        let mut app = SettingsApp::new(Some(path.to_path_buf()))
+            .with_system_language(Lang::En)
+            .with_monitors(two_monitors());
+        app.form_mut().role = Role::Server;
+        app.form_mut().secret = SECRET.into();
+        app.form_mut().screens[0].placement = Placement {
+            side: Side::Right,
+            align: Align::Top,
+            offset: 0,
+            server_monitor: Some(1),
+        };
+        let ctx = egui::Context::default();
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![]);
+        (ctx, app)
+    }
+
+    #[test]
+    fn dragging_the_client_box_sets_side_offset_and_monitor() {
+        let (path, dir) = temp_conf("drag");
+        let (ctx, mut app) = server_app(&path);
+        let before = app.screen_box(0).unwrap();
+        // Straight down along the right edge of monitor 1, by a third of the
+        // box (360 of its 1080 pixels).
+        drag(&ctx, &mut app, 0, egui::vec2(0.0, before.height() / 3.0));
+        let p = app.form().screens[0].placement;
+        assert_eq!((p.side, p.server_monitor), (Side::Right, Some(1)), "{p:?}");
+        assert!((340..=380).contains(&p.offset), "{p:?}");
+        // From its centre (5440, ~900) to under monitor 0 (1280, 2160).
+        let b = app.screen_box(0).unwrap();
+        let scale = b.width() / 1920.0;
+        let world = egui::vec2(1280.0 - 5440.0, 2160.0 - 540.0 - p.offset as f32);
+        drag(&ctx, &mut app, 0, world * scale);
+        let s = &app.form().screens[0];
+        assert_eq!(s.of, Of::Server);
+        let p = s.placement;
+        assert_eq!((p.side, p.server_monitor), (Side::Bottom, Some(0)), "{p:?}");
+        assert!(app.save(), "{:?}", app.error());
+        let cfg = config::load(&path).unwrap();
+        remove(&path, &dir);
+        assert_eq!(cfg.side, Some(Side::Bottom));
+        assert_eq!(cfg.server_monitor, Some(0));
+        assert_eq!(cfg.align, Some(Align::Top));
+        assert_eq!(cfg.offset, Some(p.offset));
+        assert_eq!(cfg.secret.as_deref(), Some(SECRET));
+    }
+
+    #[test]
+    fn a_second_screen_is_dragged_next_to_the_first() {
+        let (path, dir) = temp_conf("second");
+        let (ctx, mut app) = server_app(&path);
+        app.new_name = "laptop".into();
+        let mons: Vec<Rect> = two_monitors().iter().map(|m| m.rect).collect();
+        let name = layout::check_name(&app.form().screens, &app.new_name).unwrap();
+        layout::add(&mons, &mut app.form_mut().screens, name);
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![]);
+        // The first screen sits right of monitor 1 at (4480, 0); drop the
+        // laptop right of it: its own centre goes to (4480 + 1920 + 960, 540).
+        let first = app.screen_box(0).unwrap();
+        let scale = first.width() / 1920.0;
+        let laptop = app.screen_box(1).unwrap();
+        let goal = first.center() + egui::vec2(1920.0 * scale, 0.0);
+        drag(&ctx, &mut app, 1, goal - laptop.center());
+        let s = &app.form().screens[1];
+        assert_eq!(s.of, Of::Client(layout_conf::DEFAULT_NAME.into()), "{s:?}");
+        assert_eq!(s.placement.side, Side::Right, "{s:?}");
+        // Moving the first screen takes the laptop along.
+        let laptop_before = app.screen_box(1).unwrap();
+        drag(&ctx, &mut app, 0, egui::vec2(0.0, first.height() / 3.0));
+        let laptop_after = app.screen_box(1).unwrap();
+        assert!(laptop_after.top() > laptop_before.top() + 1.0);
+        // Two screens are saved by name, the laptop next to the first.
+        assert!(app.save(), "{:?}", app.error());
+        let cfg = config::load(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(cfg.side, None, "{text}");
+        assert_eq!(cfg.clients.len(), 2, "{text}");
+        let laptop = cfg.clients.iter().find(|c| c.name == "laptop").unwrap();
+        assert_eq!(laptop.of.as_deref(), Some(layout_conf::DEFAULT_NAME));
+        assert_eq!(laptop.side, Some(Side::Right));
+        // Back to one screen: the single-client keys again, no named ones.
+        layout::remove(&mut app.form_mut().screens, 1);
+        frame(&ctx, &mut app, vec![]);
+        assert!(app.save(), "{:?}", app.error());
+        let cfg = config::load(&path).unwrap();
+        remove(&path, &dir);
+        assert!(cfg.clients.is_empty());
+        assert!(cfg.side.is_some());
+    }
+
+    #[test]
+    fn prefers_x11_on_gnome_only() {
+        assert!(prefer_x11(Some("ubuntu:GNOME"), true));
+        assert!(!prefer_x11(Some("ubuntu:GNOME"), false));
+        assert!(!prefer_x11(Some("KDE"), true));
+        assert!(!prefer_x11(None, true));
+    }
+
+    #[test]
+    fn the_window_icon_loads() {
+        let icon = window_icon().expect("icon");
+        assert_eq!((icon.width, icon.height), (256, 256));
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+    }
+}

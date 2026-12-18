@@ -92,6 +92,10 @@ through at, once a second.
 
 ## Settings
 
+`floe settings` opens a settings window: the pairing secret, the address, and
+the client screens laid out around the server's monitors by dragging them,
+Synergy style. It writes the same settings file as below.
+
 `floe pair --save` makes a pairing secret and writes it to the settings file;
 copy that line to the other computer. Without options, `floe server` and
 `floe client` read everything from the file, and an option given on the command
@@ -196,9 +200,6 @@ cargo build --release --target x86_64-pc-windows-gnu -p floe
 
 ## Planned
 
-- A tray icon on both sides showing the connection and the current rate.
-- Placing the screens in a settings window, as Synergy does, including which
-  monitor each side attaches to.
 - A Linux server and a Windows client, then macOS.
 
 ## License
