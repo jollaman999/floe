@@ -2377,9 +2377,11 @@ mod tests {
         let (addr, watch) = start(cfg, scripted(stopped.clone(), inputs), no_clipboard);
         let mut a = hello(addr, "a", 1920, 1080);
         let mut b = hello(addr, "b", 1280, 720);
+        // Welcome comes before the session listens for the punch, and a punch
+        // that comes first is dropped; the hub lists a client only once it does.
+        wait_for("two clients", || watch.get().clients.len() == 2);
         let mut a_motion = punch(&a, addr);
         let mut b_motion = punch(&b, addr);
-        wait_for("two clients", || watch.get().clients.len() == 2);
         // The punch thread wakes up for each datagram; give it time to read them.
         thread::sleep(Duration::from_millis(200));
         let pos = |rx: &mut MotionReceiver| {
