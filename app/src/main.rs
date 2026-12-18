@@ -234,7 +234,11 @@ fn with_tray(
         .ok();
     let mut quit_at: Option<Instant> = None;
     let result = loop {
-        match done.recv_timeout(Duration::from_millis(100)) {
+        // macOS: the main thread runs the AppKit event loop the file drags need.
+        #[cfg(target_os = "macos")]
+        server::pump_main(Duration::from_millis(100));
+        let wait = if cfg!(target_os = "macos") { 1 } else { 100 };
+        match done.recv_timeout(Duration::from_millis(wait)) {
             Ok(r) => break r,
             Err(RecvTimeoutError::Disconnected) => break Err("stopped unexpectedly".into()),
             Err(RecvTimeoutError::Timeout) if ending(&status, &reload, &exit) => {

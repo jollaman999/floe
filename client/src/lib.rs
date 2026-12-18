@@ -41,6 +41,8 @@ use proto::status::Status;
 mod cliplink;
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 mod drag;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod drag_mac;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod drag_win;
 #[cfg(target_os = "linux")]

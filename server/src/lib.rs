@@ -43,6 +43,8 @@ macro_rules! log {
 
 mod cliplink;
 mod drag;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod drag_mac;
 mod drag_win;
 mod edge;
 mod engine;
@@ -64,6 +66,9 @@ mod win;
 mod wlr;
 #[cfg(target_os = "linux")]
 mod x11;
+
+#[cfg(target_os = "macos")]
+pub use drag_mac::pump_main;
 
 pub use edge::Align;
 pub use layout::Placement;

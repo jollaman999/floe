@@ -95,7 +95,7 @@ pub(crate) fn open_sink() -> Box<dyn DragSink> {
     }
     #[cfg(target_os = "macos")]
     {
-        Box::new(NoSink)
+        Box::new(crate::drag_mac::MacDragSink::new())
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
