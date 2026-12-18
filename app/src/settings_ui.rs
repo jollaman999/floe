@@ -2380,7 +2380,10 @@ pub fn native_options(role: Role) -> eframe::NativeOptions {
     let mut viewport = egui::ViewportBuilder::default()
         .with_app_id(APP_ID)
         .with_title(TITLE)
-        .with_inner_size(window_size(role));
+        .with_inner_size(window_size(role))
+        // Sized by Floe to what it shows, within the screen, with a scroll
+        // bar for the rest: not resized by hand (which stutters with OpenGL).
+        .with_resizable(false);
     if let Some(icon) = window_icon() {
         viewport = viewport.with_icon(icon);
     }
