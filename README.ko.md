@@ -34,7 +34,7 @@
   오래된 GNOME에는 Floe에 필요한 포털이 없으니 X11 세션("Ubuntu on Xorg")으로
   로그인하세요.
 - wlroots 데스크톱(Sway, Hyprland 등)의 Linux: 그 데스크톱의 Wayland 프로토콜을
-  바로 쓰므로 따로 설정할 것이 없습니다. Sway에서 시험했고, Hyprland는 아직입니다.
+  바로 쓰므로 따로 설정할 것이 없습니다. Sway에서 시험했고, Hyprland에서는 클라이언트를 시험했습니다.
 - Linux X11 세션(Xfce, Cinnamon, MATE 등): 클립보드로 텍스트·HTML·이미지를
   주고받고, 복사한 파일은 아직 지원하지 않습니다. 가상 X 디스플레이에서
   시험했습니다.

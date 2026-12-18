@@ -35,7 +35,7 @@ The server and the client each run on:
   permission dialog. Older GNOME, such as Ubuntu 22.04, lacks the desktop
   portals Floe needs: log in to an X11 session there ("Ubuntu on Xorg").
 - Linux on wlroots desktops (Sway, Hyprland and others) through their own
-  Wayland protocols, nothing to set up. Tried on Sway; Hyprland not yet.
+  Wayland protocols, nothing to set up. Tried on Sway, and the client on Hyprland.
 - Linux X11 sessions (Xfce, Cinnamon, MATE and others): text, HTML and images
   go through the clipboard, copied files not yet. Tried on virtual X displays.
 - macOS: built and unit tested in CI, not yet tried on a real Mac.
