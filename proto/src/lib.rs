@@ -37,6 +37,7 @@ mod clipparts;
 mod conn;
 mod crypto;
 mod error;
+pub mod exe;
 pub mod mac_keys;
 mod motion;
 mod msg;

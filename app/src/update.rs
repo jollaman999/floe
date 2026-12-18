@@ -252,7 +252,7 @@ fn install_checked(rel: &Release) -> Result<(), String> {
     if !got.eq_ignore_ascii_case(want) {
         return Err(format!("{name}: SHA-256 {got}, the release says {want}"));
     }
-    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    let me = proto::exe::current_exe().map_err(|e| e.to_string())?;
     replace(&me, &program).map_err(|e| format!("replacing {}: {e}", me.display()))?;
     // The running server or client starts the new program: the mark says
     // so, and touching the settings file makes it look.

@@ -63,6 +63,8 @@ const SECRET_GROUP_LEN: usize = 5;
 const QUIT_WAIT: Duration = Duration::from_secs(3);
 
 fn main() -> ExitCode {
+    // Remembered before an update can replace the program's file.
+    let _ = proto::exe::current_exe();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--verbose") {
         args.retain(|a| a != "--verbose");
@@ -385,7 +387,15 @@ fn log_to_file_without_console() {
         if let Some(dir) = log.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        if let Ok(f) = std::fs::File::create(&log) {
+        // Started again (`start_again`): after what the one before wrote.
+        let again = std::env::var_os(RESTARTED).is_some();
+        let opened = std::fs::File::options()
+            .create(true)
+            .write(true)
+            .append(again)
+            .truncate(!again)
+            .open(&log);
+        if let Ok(f) = opened {
             let h = f.into_raw_handle();
             unsafe {
                 SetStdHandle(STD_ERROR_HANDLE, h);
@@ -485,7 +495,7 @@ fn watch_settings(
 /// Starts this program again as `floe COMMAND`: every setting is in the file
 /// now, as the settings window saved it.
 fn start_again(command: &str) -> ExitCode {
-    let mut cmd = std::process::Command::new(match std::env::current_exe() {
+    let mut cmd = std::process::Command::new(match proto::exe::current_exe() {
         Ok(exe) => exe,
         Err(e) => return fail(&format!("cannot start again: {e}")),
     });
@@ -493,12 +503,17 @@ fn start_again(command: &str) -> ExitCode {
     if proto::status::verbose() {
         cmd.arg("--verbose");
     }
-    // Started without the console it had: its output goes to the log file.
+    // Started without the console it had: its output goes to the log file,
+    // added after what this one wrote there, which may write more.
     let log = live::log_path();
     if let Some(dir) = log.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    if let Ok(f) = std::fs::File::create(&log) {
+    if let Ok(f) = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(&log)
+    {
         if let Ok(f2) = f.try_clone() {
             cmd.stdout(f2);
         }

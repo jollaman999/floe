@@ -120,7 +120,7 @@ pub(crate) enum Entry {
 /// Starts this program again as `floe info`, the info window.
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 pub(crate) fn open_info() {
-    let started = std::env::current_exe().and_then(|exe| {
+    let started = proto::exe::current_exe().and_then(|exe| {
         std::process::Command::new(exe)
             .arg("info")
             .stdin(std::process::Stdio::null())
@@ -137,7 +137,7 @@ pub(crate) fn open_settings() {
     // With the command and options this one runs with, so the window shows
     // what runs.
     let running = settings_args(std::env::args().skip(1));
-    let started = std::env::current_exe().and_then(|exe| {
+    let started = proto::exe::current_exe().and_then(|exe| {
         std::process::Command::new(exe)
             .arg("settings")
             .args(running)
