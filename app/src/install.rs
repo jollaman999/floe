@@ -368,7 +368,7 @@ fn do_install(role: &str) -> Result<PathBuf, String> {
     }
     if role == "server" {
         let rules = format!(
-            "Remove-NetFirewallRule -DisplayName 'Floe TCP','Floe UDP' -ErrorAction SilentlyContinue; New-NetFirewallRule -DisplayName 'Floe TCP' -Direction Inbound -Program '{0}' -Protocol TCP -Action Allow; New-NetFirewallRule -DisplayName 'Floe UDP' -Direction Inbound -Program '{0}' -Protocol UDP -Action Allow",
+            "Remove-NetFirewallRule -DisplayName 'Floe server (TCP)','Floe server (UDP)' -ErrorAction SilentlyContinue; New-NetFirewallRule -DisplayName 'Floe server (TCP)' -Direction Inbound -Program '{0}' -Protocol TCP -Action Allow; New-NetFirewallRule -DisplayName 'Floe server (UDP)' -Direction Inbound -Program '{0}' -Protocol UDP -Action Allow",
             bin.display()
         );
         println!("floe: asking Windows to allow the server through the firewall");
@@ -394,13 +394,13 @@ fn do_uninstall(purge: bool) -> Vec<(&'static str, std::io::Result<()>)> {
     }
     // Asks for UAC only when a server installed rules.
     if powershell(
-        "if (-not (Get-NetFirewallRule -DisplayName 'Floe TCP','Floe UDP' -ErrorAction SilentlyContinue)) { exit 1 }",
+        "if (-not (Get-NetFirewallRule -DisplayName 'Floe server (TCP)','Floe server (UDP)' -ErrorAction SilentlyContinue)) { exit 1 }",
         false,
     )
     .unwrap_or(false)
     {
         let _ = powershell(
-            "Remove-NetFirewallRule -DisplayName 'Floe TCP','Floe UDP' -ErrorAction SilentlyContinue",
+            "Remove-NetFirewallRule -DisplayName 'Floe server (TCP)','Floe server (UDP)' -ErrorAction SilentlyContinue",
             true,
         );
     }
