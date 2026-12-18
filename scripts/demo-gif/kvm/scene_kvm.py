@@ -3,7 +3,8 @@
 # starts recording and says READY (the file OUT/ready); the host then plays
 # the input on the Windows server (kvm/plan.py). Everything that happens
 # here after that is the Floe client obeying that server; this script only
-# watches the client's log for the cursor entering and leaving.
+# watches the client's log for the cursor entering and leaving (three times:
+# text, an image, files).
 # Writes OUT/take.mkv and OUT/marks.txt ("NAME SECONDS", seconds from the
 # first recorded frame): dialog, ready, enter, leave, end.
 # usage: scene_kvm.py OUT
@@ -103,18 +104,33 @@ if not wait_count("connected to", 1, 40):
 time.sleep(1.0)
 mark("connected")
 
+# Three windows, bottom to top: the text editor, Writer and Files. Each
+# shows a bit of its title bar, which the Windows side clicks to bring it up.
+WRITER = "libreoffice-writer"
+FILES = "org.gnome.Nautilus"
+EDITOR_AT, WRITER_AT, FILES_AT = (40, 50), (300, 150), (370, 230)
+os.makedirs(os.path.expanduser("~/Documents"), exist_ok=True)
 subprocess.Popen(["gnome-text-editor", "--standalone", "--new-window"],
                  stdout=open("/tmp/editor.log", "w"), stderr=subprocess.STDOUT)
 e = wait_window(EDITOR)
 time.sleep(1.0)
-e = window(EDITOR)
-d("movewin", e["title"], *EDITOR_AT)
+d("movewin", window(EDITOR)["title"], *EDITOR_AT)
+subprocess.Popen(["libreoffice", "--writer", "--norestore", "--nologo"],
+                 stdout=open("/tmp/writer.log", "w"), stderr=subprocess.STDOUT)
+o = wait_window(WRITER, timeout=90)
+time.sleep(3.0)
+d("movewin", window(WRITER)["title"], *WRITER_AT)
+subprocess.Popen(["nautilus", "--new-window", os.path.expanduser("~/Documents")],
+                 stdout=open("/tmp/nautilus.log", "w"), stderr=subprocess.STDOUT)
+n = wait_window(FILES)
+time.sleep(2.0)
+d("movewin", window(FILES)["title"], *FILES_AT)
 time.sleep(1.0)
-e = window(EDITOR)
+for name, w in (("editor", window(EDITOR)), ("writer", window(WRITER)), ("files", window(FILES))):
+    print(name, w["x"], w["y"], w["w"], w["h"], flush=True)
 mark("editor")
-print("editor", e["x"], e["y"], e["w"], e["h"], flush=True)
 # The pointer waits out of the way; the host's input moves it from here.
-d("move", 1270, 790, 0.3)
+d("move", 1279, 799, 0.3)
 time.sleep(0.5)
 open(f"{OUT}/ready", "w").write("ready\n")
 mark("ready")
@@ -124,10 +140,10 @@ if not wait_count("enter at", 1, 90):
     stop()
     sys.exit("scene: the cursor never entered")
 mark("enter")
-if not wait_count("leave", 1, 60):
+if not wait_count("floe client: leave", 3, 90):
     mark("fail")
     stop()
-    sys.exit("scene: the cursor never left")
+    sys.exit("scene: the cursor did not come back three times")
 mark("leave")
 time.sleep(3.0)
 mark("end")

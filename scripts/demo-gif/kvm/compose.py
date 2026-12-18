@@ -31,6 +31,10 @@ TEXT = {
         "c": ["Type and copy on the Windows computer, the server",
               "Push the cursor off the edge: it carries on across the Ubuntu screen, 1000 Hz, no lag",
               "The keyboard follows it, and the copied text pastes there",
+              "Copy an image on Windows...",
+              "...and paste it as a picture on Ubuntu",
+              "Select files in Explorer and copy them...",
+              "...and paste them into a folder on Ubuntu",
               "Push it back and the cursor returns to Windows"],
     },
     "ko": {
@@ -39,6 +43,10 @@ TEXT = {
         "c": ["서버인 Windows 컴퓨터에서 입력하고 복사합니다",
               "커서를 화면 가장자리 밖으로 밀면 Ubuntu 화면으로 이어집니다. 1000Hz, 지연 없이",
               "키보드도 따라오고, 복사한 글이 그대로 붙여넣어집니다",
+              "Windows에서 이미지를 복사하고...",
+              "...Ubuntu에 그림으로 붙여넣습니다",
+              "탐색기에서 파일을 골라 복사하고...",
+              "...Ubuntu의 폴더에 붙여넣습니다",
               "다시 밀면 커서는 Windows로 돌아갑니다"],
     },
     "ja": {
@@ -47,6 +55,10 @@ TEXT = {
         "c": ["サーバーの Windows で入力してコピーします",
               "カーソルを端から押し出すと Ubuntu の画面に続きます。1000Hz、遅延なし",
               "キーボードもついてきて、コピーしたテキストがそのまま貼り付きます",
+              "Windows で画像をコピーして...",
+              "...Ubuntu に画像として貼り付けます",
+              "エクスプローラーでファイルを選んでコピーして...",
+              "...Ubuntu のフォルダーに貼り付けます",
               "押し戻すとカーソルは Windows に戻ります"],
     },
     "zh-CN": {
@@ -55,6 +67,10 @@ TEXT = {
         "c": ["在服务器 Windows 上输入并复制",
               "把光标推出屏幕边缘,它会接着出现在 Ubuntu 屏幕上,1000Hz,零延迟",
               "键盘也跟着过去,复制的文字直接粘贴",
+              "在 Windows 上复制一张图片...",
+              "...在 Ubuntu 上粘贴成图片",
+              "在资源管理器中选中文件并复制...",
+              "...粘贴到 Ubuntu 的文件夹中",
               "推回来,光标就回到 Windows"],
     },
 }[LANG]
@@ -137,8 +153,11 @@ def main():
     bg = os.path.join(d, "bg.png")
     background(bg)
     ass = os.path.join(d, "kvm.ass")
-    cap = [(pm["start"] / 1000, pm["copied"] / 1000 + 0.3), (pm["copied"] / 1000 + 0.3, pm["paste"] / 1000 - 0.4),
-           (pm["paste"] / 1000 - 0.4, pm["leave"] / 1000), (pm["leave"] / 1000, pm["end"] / 1000)]
+    m = {k: v / 1000 for k, v in pm.items()}
+    cap = [(m["start"], m["copied"] + 0.3), (m["copied"] + 0.3, m["paste"] - 0.4), (m["paste"] - 0.4, m["leave"]),
+           (m["leave"], m["img_paste"] - 0.5), (m["img_paste"] - 0.5, m["img_leave"] + 0.5),
+           (m["img_leave"] + 0.5, m["files_paste"] - 0.6), (m["files_paste"] - 0.6, m["files_leave"]),
+           (m["files_leave"], m["end"])]
     fs = 21 if LANG == "en" else 20
     with open(ass, "w") as f:
         f.write(f"[Script Info]\nScriptType: v4.00+\nPlayResX: {CW}\nPlayResY: {CH}\nWrapStyle: 0\n\n"

@@ -51,6 +51,12 @@ How it works:
   overshoot, corrections; typing; Ctrl+A, Ctrl+C, Ctrl+V). The guest's agent
   plays it with `SendInput` (`guest.py`), so the server sees ordinary mouse and
   keyboard input.
+* The film has three round trips, each copying something different on Windows
+  and pasting it on Ubuntu: text (Notepad to the text editor), an image (Paint to
+  LibreOffice Writer) and three files (File Explorer to Files). `guest.py prep`
+  stacks Notepad, Paint and Explorer, and `scene_kvm.py` stacks the editor,
+  Writer and Files, each with a bit of its title bar showing for the cursor to
+  click. Both sides must run the same Floe version.
 * `cap.py` records the guest's screen with the QEMU monitor's `screendump`.
 * `compose.py` lines the two recordings up on the moment the cursor crosses,
   puts them in monitor bezels with a keyboard and mouse drawing, the labels and

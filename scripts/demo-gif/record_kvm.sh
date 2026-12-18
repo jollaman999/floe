@@ -60,6 +60,7 @@ trap cleanup EXIT
 HOST=${KVM_HOST:-$(pc "docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' $VM")}
 # 0. the VM's helpers: the queue server and the screen recorder, and the exe
 for f in srv.py agent.ps1 cap.py; do pcin "cat > $SHARED/$f" < "$HERE/kvm/$f"; done
+pcin "cat > $SHARED/floe-256.png" < "$HERE/../../assets/floe-256.png"
 # FLOE_EXE is a local file to upload, or "-" when floe.exe is already in the shared folder
 [ "$EXE" = - ] || pcin "cat > $SHARED/floe.exe" < "$EXE"
 pc "docker exec $VM bash -c 'pkill -f [s]rv.py; true'; docker exec -d $VM python3 /shared/srv.py 8077; mkdir -p $SHARED/q"

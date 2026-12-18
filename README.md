@@ -9,7 +9,7 @@
 <p align="center">English | <a href="README.ko.md">한국어</a> | <a href="README.ja.md">日本語</a> | <a href="README.zh-CN.md">简体中文</a></p>
 
 <p align="center">
-  <img src="docs/kvm.gif" alt="One mouse and keyboard on a Windows computer carry on across an Ubuntu computer: the cursor crosses the edge, text is typed and pasted there, and the cursor comes back" width="900" />
+  <img src="docs/kvm.gif" alt="One mouse and keyboard on a Windows computer carry on across an Ubuntu computer: text, an image and files copied on Windows are pasted on Ubuntu, and the cursor comes back" width="900" />
 </p>
 
 <p align="center">

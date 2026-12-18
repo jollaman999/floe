@@ -107,45 +107,100 @@ class Plan:
             self.t += pace - 40
 
 
+# Where the windows are (see guest.py prep and scene_kvm.py). Windows: Notepad on
+# top, Paint under it and File Explorer at the bottom, each with a bit of its
+# title bar showing to click. Ubuntu (x + 1280 in the one coordinate system):
+# the text editor at the bottom of the stack, then Writer, then Files on top.
+NOTEPAD_TEXT_AT = (260, 230)
+PAINT_TITLE = (700, 165)
+EXPLORER_TITLE = (1000, 277)
+EXPLORER_BLANK = (1050, 560)
+EDITOR_TITLE = (W + 420, 70)
+WRITER_TITLE = (W + 870, 165)
+FILES_BLANK = (W + 1130, 500)
+
+
 def build(notepad_text, ubuntu_text):
     rng.seed(11)
     p = Plan((260, 640))
-    p.rest(0.9)
+    p.rest(0.7)
     p.mark("start")
     p.move(900, 250)                              # a wander across the desktop
-    p.rest(0.35)
-    p.move(330, 520)
+    p.rest(0.25)
+    p.move(NOTEPAD_TEXT_AT[0] + 40, NOTEPAD_TEXT_AT[1] + 60)
+    p.move(*NOTEPAD_TEXT_AT)                      # onto Notepad's text area
+    p.rest(0.15)
+    p.click()
     p.rest(0.3)
-    p.move(430, 300)                              # onto Notepad's text area
+    p.mark("type")
+    p.type(notepad_text)
+    p.rest(0.2)
+    p.key(VK["a"], ctrl=True)
+    p.rest(0.2)
+    p.key(VK["c"], ctrl=True)
+    p.mark("copied")
+    p.rest(0.4)
+    p.move(1150, 420)
+    p.move(*EDITOR_TITLE)                         # across the edge, onto the editor
+    p.rest(0.2)
+    p.click()
+    p.rest(0.25)
+    p.mark("paste")
+    p.key(VK["v"], ctrl=True)
+    p.rest(0.7)
+    p.key(VK["\n"])
+    p.type(ubuntu_text, pace=70)
+    p.rest(0.5)
+    p.mark("leave")
+    p.move(W + 150, 600)
+    p.move(980, 520)                              # back on Windows
+    # the image: Paint
+    p.move(*PAINT_TITLE)
+    p.rest(0.1)
+    p.click()
+    p.rest(0.5)
+    p.key(VK["a"], ctrl=True)
+    p.rest(0.2)
+    p.key(VK["c"], ctrl=True)
+    p.mark("img_copied")
+    p.rest(0.6)
+    p.move(1150, 380)
+    p.move(*WRITER_TITLE)                         # across, onto Writer
     p.rest(0.2)
     p.click()
     p.rest(0.4)
-    p.mark("type")
-    p.type(notepad_text)
-    p.rest(0.3)
+    p.mark("img_paste")
+    p.key(VK["v"], ctrl=True)
+    p.rest(1.3)
+    p.mark("img_leave")
+    p.move(W + 150, 520)
+    p.move(1000, 560)                             # back on Windows
+    # the files: File Explorer
+    p.move(*EXPLORER_TITLE)
+    p.rest(0.1)
+    p.click()
+    p.rest(0.4)
+    p.move(*EXPLORER_BLANK)
+    p.click()
+    p.rest(0.2)
     p.key(VK["a"], ctrl=True)
     p.rest(0.25)
     p.key(VK["c"], ctrl=True)
-    p.mark("copied")
-    p.rest(0.7)
-    p.move(1150, 420)
-    p.move(W + 560, 250)                          # across the edge, onto the editor
-    p.rest(0.25)
-    p.click()
+    p.mark("files_copied")
+    p.rest(1.4)                                   # the files cross the file channel first
+    p.move(1150, 450)
+    p.move(*FILES_BLANK)                          # across, into Files
     p.rest(0.3)
-    p.mark("paste")
+    p.click()
+    p.rest(0.6)
+    p.mark("files_paste")
     p.key(VK["v"], ctrl=True)
-    p.rest(1.0)
-    p.key(VK["\n"])
-    p.rest(0.2)
-    p.type(ubuntu_text)
-    p.rest(0.8)
-    p.mark("leave")
-    p.move(W + 250, 620)
-    p.move(W + 40, 560)
-    p.move(980, 500, overshoot=False)             # back on Windows
+    p.rest(1.6)
+    p.mark("files_leave")
+    p.move(W + 200, 640)
+    p.move(980, 560)                              # back on Windows
     p.move(640, 420)
-    p.rest(1.0)
+    p.rest(0.7)
     p.mark("end")
     return p
 

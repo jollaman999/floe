@@ -9,7 +9,7 @@
 <p align="center"><a href="README.md">English</a> | <a href="README.ko.md">한국어</a> | <a href="README.ja.md">日本語</a> | 简体中文</p>
 
 <p align="center">
-  <img src="docs/kvm.zh-CN.gif" alt="一套鼠标键盘从 Windows 电脑延伸到 Ubuntu 电脑:光标越过边缘,在那里输入并粘贴,然后回来" width="900" />
+  <img src="docs/kvm.zh-CN.gif" alt="一套鼠标键盘从 Windows 电脑延伸到 Ubuntu 电脑：在 Windows 上复制的文字、图片和文件粘贴到 Ubuntu，然后光标回来" width="900" />
 </p>
 
 <p align="center">

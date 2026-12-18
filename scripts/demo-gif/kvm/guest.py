@@ -14,7 +14,7 @@ UBUNTU_TEXT = "Hello Floe"
 
 INPUT_CS = r"""
 using System; using System.Diagnostics; using System.Runtime.InteropServices; using System.Threading;
-public static class P {
+public static class P2 {
   [StructLayout(LayoutKind.Sequential)] struct MI { public int dx, dy; public uint data, flags, time; public IntPtr extra; }
   [StructLayout(LayoutKind.Sequential)] struct KI { public ushort vk, scan; public uint flags, time; public IntPtr extra; }
   [StructLayout(LayoutKind.Explicit)] struct U { [FieldOffset(0)] public MI mi; [FieldOffset(0)] public KI ki; }
@@ -26,6 +26,22 @@ public static class P {
   [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int hh, bool r);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint ms);
+  delegate bool EnumProc(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc p, IntPtr l);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h, System.Text.StringBuilder s, int n);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+  // the first visible window whose title contains part
+  public static IntPtr Find(string part) {
+    IntPtr found = IntPtr.Zero;
+    EnumWindows(delegate(IntPtr h, IntPtr l) {
+      if (!IsWindowVisible(h)) return true;
+      System.Text.StringBuilder sb = new System.Text.StringBuilder(256);
+      GetWindowText(h, sb, 256);
+      if (sb.ToString().Contains(part)) { found = h; return false; }
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
   static void Send(uint type, int dx, int dy, uint data, uint flags, ushort vk) {
     IN[] a = new IN[1]; a[0].type = type;
     if (type == 0) { a[0].u.mi.dx = dx; a[0].u.mi.dy = dy; a[0].u.mi.data = data; a[0].u.mi.flags = flags; }
@@ -57,34 +73,52 @@ public static class P {
 }
 """
 
-HEAD = "if (-not ('P' -as [type])) { Add-Type -TypeDefinition @'\n" + INPUT_CS + "'@ }\n"
+HEAD = "if (-not ('P2' -as [type])) { Add-Type -TypeDefinition @'\n" + INPUT_CS + "'@ }\n"
 
 
 def prep(secret, port):
+    base = "http://host.lan:8077"
     return HEAD + f"""
-[P]::NoAccel()
+[P2]::NoAccel()
 Get-Process floe -ErrorAction SilentlyContinue | Stop-Process -Force
-Get-Process notepad -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-Process notepad, mspaint -ErrorAction SilentlyContinue | Stop-Process -Force
+foreach ($demoWin in (New-Object -ComObject Shell.Application).Windows()) {{ try {{ $demoWin.Quit() }} catch {{ }} }}
 # Notepad would reopen the text of the last take; the server reads no settings file
 $demoNp = Join-Path $env:LOCALAPPDATA 'Packages\\Microsoft.WindowsNotepad_8wekyb3d8bbwe\\LocalState'
 Remove-Item (Join-Path $demoNp 'TabState\\*'), (Join-Path $demoNp 'WindowState\\*') -Force -ErrorAction SilentlyContinue
 Remove-Item (Join-Path $env:APPDATA 'floe\\floe.conf') -Force -ErrorAction SilentlyContinue
-New-Item -ItemType Directory -Force C:\\floe | Out-Null
-Invoke-WebRequest -UseBasicParsing -Uri http://host.lan:8077/file/floe.exe -OutFile C:\\floe\\floe.exe
+New-Item -ItemType Directory -Force C:\\floe\\share | Out-Null
+Invoke-WebRequest -UseBasicParsing -Uri {base}/file/floe.exe -OutFile C:\\floe\\floe.exe
+Invoke-WebRequest -UseBasicParsing -Uri {base}/file/floe-256.png -OutFile C:\\floe\\icon.png
 $floeArgs = 'server --secret {secret} --side right --listen 0.0.0.0:{port}'
 Start-Process cmd -ArgumentList "/c C:\\floe\\floe.exe $floeArgs > C:\\floe\\server.log 2>&1" -WindowStyle Hidden
-$demoNotepad = Start-Process notepad -PassThru
-Start-Sleep -Seconds 3
-$demoHandle = (Get-Process notepad | Where-Object {{ $_.MainWindowHandle -ne 0 }} | Select-Object -First 1).MainWindowHandle
-[void][P]::MoveWindow($demoHandle, 120, 110, 640, 400, $true)
-[void][P]::SetForegroundWindow($demoHandle)
-Start-Sleep -Milliseconds 500
-# whatever Notepad restored from the last take: select all, delete
+# Notepad first, alone, so that what it restored can be cleared safely
+Start-Process notepad
+Start-Sleep -Seconds 4
+$demoNote = [P2]::Find('Notepad')
+[void][P2]::MoveWindow($demoNote, 60, 60, 560, 300, $true)
+[void][P2]::SetForegroundWindow($demoNote)
+Start-Sleep -Milliseconds 600
 [int[]]$demoT = @(0, 30, 70, 100, 150, 190); [int[]]$demoK = @(1, 1, 1, 1, 1, 1)
 [int[]]$demoA = @(17, 65, 65, 17, 46, 46); [int[]]$demoB = @(1, 1, 0, 0, 1, 0)
-[P]::Play($demoT, $demoK, $demoA, $demoB)
-[P]::SetCursorPos(260, 640) | Out-Null
-Invoke-WebRequest -UseBasicParsing -Method Put -Uri http://host.lan:8077/put/prep.done -Body prepared | Out-Null
+[P2]::Play($demoT, $demoK, $demoA, $demoB)
+# the files File Explorer will show
+Get-ChildItem C:\\floe\\share -Force | Remove-Item -Force -Recurse
+Copy-Item C:\\floe\\icon.png C:\\floe\\share\\logo.png
+Set-Content -Path C:\\floe\\share\\notes.txt -Value 'Floe: one mouse and keyboard, several computers.'
+Set-Content -Path C:\\floe\\share\\todo.txt -Value ('1. Cross the screen edge', '2. Paste on the other computer')
+Start-Process explorer.exe 'C:\\floe\\share'
+Start-Sleep -Seconds 4
+$demoExpl = [P2]::Find('share')
+[void][P2]::MoveWindow($demoExpl, 460, 260, 700, 420, $true)
+Start-Process mspaint.exe 'C:\\floe\\icon.png'
+Start-Sleep -Seconds 7
+$demoPaint = [P2]::Find('icon.png')
+[void][P2]::MoveWindow($demoPaint, 260, 150, 640, 420, $true)
+# bottom to top: File Explorer, Paint, Notepad
+foreach ($demoH in ($demoExpl, $demoPaint, $demoNote)) {{ [void][P2]::SetForegroundWindow($demoH); Start-Sleep -Milliseconds 400 }}
+[P2]::SetCursorPos(260, 640) | Out-Null
+Invoke-WebRequest -UseBasicParsing -Method Put -Uri {base}/put/prep.done -Body prepared | Out-Null
 """
 
 
@@ -97,7 +131,7 @@ def arm():
 
 
 def go():
-    return "[P]::Play($global:v0, $global:v1, $global:v2, $global:v3)\n" \
+    return "[P2]::Play($global:v0, $global:v1, $global:v2, $global:v3)\n" \
         "Invoke-WebRequest -UseBasicParsing -Method Put -Uri http://host.lan:8077/put/play.done -Body done | Out-Null\n"
 
 
