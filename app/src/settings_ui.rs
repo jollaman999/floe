@@ -2272,8 +2272,9 @@ struct InfoApp {
     styled: bool,
     single: Option<std::net::TcpListener>,
     live: Option<(Instant, Option<(String, String, Option<String>)>)>,
-    /// Height of what the window showed when it was last fitted.
+    /// Height last asked for, and when.
     fitted_h: f32,
+    asked_at: Option<Instant>,
 }
 
 impl eframe::App for InfoApp {
@@ -2340,14 +2341,25 @@ impl eframe::App for InfoApp {
             ui.min_rect().bottom()
         });
         // As tall as what it shows: no empty space below.
-        let bottom = panel.inner;
-        if (self.fitted_h - bottom).abs() > 2.0 {
-            let w = ctx.input(|i| i.viewport().inner_rect.map_or(480.0, |r| r.width()));
+        // Checked against the window's real height, again after a while: a
+        // resize asked for before the window is shown can be dropped.
+        let want = panel.inner + 8.0;
+        let inner = ctx.input(|i| i.viewport().inner_rect);
+        let again = (self.fitted_h - want).abs() > 0.5
+            || self
+                .asked_at
+                .is_none_or(|t| t.elapsed() > Duration::from_millis(500));
+        if let Some(r) = inner
+            && (r.height() - want).abs() > 2.0
+            && again
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-                w,
-                bottom + 8.0,
+                r.width(),
+                want,
             )));
-            self.fitted_h = bottom;
+            self.fitted_h = want;
+            self.asked_at = Some(Instant::now());
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
 }
@@ -2381,7 +2393,8 @@ pub fn run_info() -> ExitCode {
     let mut viewport = egui::ViewportBuilder::default()
         .with_app_id(APP_ID)
         .with_title(TITLE)
-        .with_inner_size([480.0, 420.0]);
+        .with_inner_size([480.0, 420.0])
+        .with_resizable(false);
     if let Some(icon) = window_icon() {
         viewport = viewport.with_icon(icon);
     }
@@ -2391,6 +2404,7 @@ pub fn run_info() -> ExitCode {
         single: Some(single),
         live: None,
         fitted_h: 0.0,
+        asked_at: None,
     };
     let r = eframe::run_native(
         TITLE,
