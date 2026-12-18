@@ -2582,11 +2582,7 @@ pub fn tray_labels() -> [String; tray::LABEL_COUNT] {
     .map(|k| k.text(lang).to_string())
 }
 
-/// Direct3D through wgpu on Windows, where resizing an OpenGL window
-/// stutters; OpenGL elsewhere.
-#[cfg(windows)]
-const RENDERER: eframe::Renderer = eframe::Renderer::Wgpu;
-#[cfg(not(windows))]
+/// OpenGL everywhere: wgpu on Windows flashed the window white.
 const RENDERER: eframe::Renderer = eframe::Renderer::Glow;
 
 /// The port one open info window holds on the loopback interface.
