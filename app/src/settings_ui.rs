@@ -1123,6 +1123,8 @@ pub struct SettingsApp {
     /// Height of everything the window shows, and the one it was fitted to.
     content_h: f32,
     fitted_for: Option<(Role, usize)>,
+    last_h: f32,
+    same_frames: u32,
     /// The form as last drawn, and when it last changed.
     last_form: Form,
     changed_at: Option<Instant>,
@@ -1217,6 +1219,8 @@ impl SettingsApp {
             changed_at: None,
             content_h: 0.0,
             fitted_for: None,
+            last_h: 0.0,
+            same_frames: 0,
             monitors: Vec::new(),
             monitors_as_one: false,
             monitors_read: false,
@@ -1463,20 +1467,32 @@ impl SettingsApp {
         if h <= 0.0 || self.fitted_for == Some(key) {
             return;
         }
+        // Fitted again until the height stays the same a few frames (fonts
+        // and the layout settle after the window opens), then left alone.
+        if (h - self.last_h).abs() < 1.0 {
+            self.same_frames += 1;
+        } else {
+            self.same_frames = 0;
+            self.last_h = h;
+        }
+        ctx.request_repaint();
         let (monitor, inner) = ctx.input(|i| (i.viewport().monitor_size, i.viewport().inner_rect));
         let (Some(monitor), Some(inner)) = (monitor, inner) else {
             ctx.request_repaint();
             return;
         };
         // The central panel's margins around the scrolled content.
-        let want = (h + 16.0).min(monitor.y - 120.0);
+        let want = (h + 16.0).min(monitor.y - 60.0);
         if (inner.height() - want).abs() > 2.0 {
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
                 inner.width(),
                 want,
             )));
         }
-        self.fitted_for = Some(key);
+        if self.same_frames >= 5 {
+            self.fitted_for = Some(key);
+            self.same_frames = 0;
+        }
     }
 
     /// Brings the window to the front when another `floe settings` asked.
@@ -2514,13 +2530,14 @@ impl eframe::App for InfoApp {
                         }
                     }
                 });
-                ui.min_rect().bottom()
+                // Where the content ends: the next widget would go here.
+                ui.cursor().min.y
             });
         // As tall as what it shows: no empty space below.
         // Checked against the window's real height, again after a while: a
         // resize asked for before the window is shown can be dropped.
         // A little room below, as at the bottom of the settings window.
-        let want = panel.inner + 20.0;
+        let want = panel.inner + 12.0;
         let inner = ctx.input(|i| i.viewport().inner_rect);
         let again = (self.fitted_h - want).abs() > 0.5
             || self
