@@ -546,10 +546,23 @@ pub(crate) struct MotionTarget {
 
 type Motions = Arc<Mutex<HashMap<u64, MotionTarget>>>;
 
+/// Once the cursor on a client stops, its last position goes out again this
+/// long after the last move, each time. Motion goes over UDP and a position
+/// lost on the way is only made up for by the next one, so without these the
+/// cursor would rest short of where it was put until the mouse moves again.
+/// Positions are absolute: one that arrives twice changes nothing.
+const RESEND_AFTER: [Duration; 3] = [
+    Duration::from_millis(4),
+    Duration::from_millis(20),
+    Duration::from_millis(60),
+];
+
 /// Motion sender for the capture. [`MotionOut::send`] only hands the position,
 /// with the session [`MotionOut::select`] chose, to a thread of its own that
 /// sends it, so the low-level hook that calls it never waits on the socket.
-/// When positions come faster than they go out, only the newest is sent.
+/// When positions come faster than they go out, only the newest is sent. When
+/// they stop, the last one is sent again at [`RESEND_AFTER`], unless a session
+/// is selected first; after that the thread waits without a timeout.
 pub(crate) struct MotionOut {
     shared: Arc<MotionShared>,
     current: Option<u64>,
@@ -561,10 +574,22 @@ struct PeerSlot {
     addr: Mutex<SocketAddr>,
 }
 
+/// A position for session `id`, queued while selection `selection` held.
+#[derive(Clone, Copy)]
+struct Queued {
+    id: u64,
+    at: (i32, i32),
+    selection: u64,
+}
+
 #[derive(Default)]
 struct Pending {
-    /// Session and position not sent yet.
-    pos: Option<(u64, (i32, i32))>,
+    /// Position not sent yet.
+    pos: Option<Queued>,
+    /// Counts [`MotionOut::select`] calls. A position queued under an older
+    /// one is not sent again: the cursor entered or left a screen since, and
+    /// a position from before that must not follow the Enter.
+    selection: u64,
     stop: bool,
 }
 
@@ -574,6 +599,12 @@ struct MotionShared {
     ready: Condvar,
     sent: AtomicU64,
     errors: AtomicU64,
+    /// Re-sends of a last position, for tests.
+    #[cfg(test)]
+    resent: AtomicU64,
+    /// Times the thread woke from waiting, for tests.
+    #[cfg(test)]
+    wakes: AtomicU64,
 }
 
 impl MotionOut {
@@ -583,38 +614,7 @@ impl MotionOut {
             let shared = shared.clone();
             thread::Builder::new()
                 .name("motion".into())
-                .spawn(move || {
-                    loop {
-                        let (id, (x, y)) = {
-                            let mut p = lock(&shared.pending);
-                            while p.pos.is_none() && !p.stop {
-                                p = shared.ready.wait(p).unwrap_or_else(|e| e.into_inner());
-                            }
-                            match p.pos.take() {
-                                Some(pos) => pos,
-                                None => return,
-                            }
-                        };
-                        let mut targets = lock(&targets);
-                        let sent = match targets.get_mut(&id) {
-                            Some(t) => {
-                                if t.peer.changed.swap(false, Ordering::AcqRel) {
-                                    let addr = *lock(&t.peer.addr);
-                                    t.sender.set_peer(addr);
-                                }
-                                t.sender.send(x, y).is_ok()
-                            }
-                            None => false,
-                        };
-                        drop(targets);
-                        if sent {
-                            shared.sent.fetch_add(1, Ordering::Relaxed);
-                            status.count_motion();
-                        } else {
-                            shared.errors.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                })?
+                .spawn(move || motion_loop(&shared, &targets, &status))?
         };
         Ok(MotionOut {
             shared,
@@ -626,6 +626,7 @@ impl MotionOut {
     /// Later motion goes to the client of session `id`.
     pub fn select(&mut self, id: u64) {
         self.current = Some(id);
+        lock(&self.shared.pending).selection += 1;
     }
 
     /// Queues (x, y) for the selected client, replacing a position not sent yet.
@@ -634,11 +635,17 @@ impl MotionOut {
             self.shared.errors.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        lock(&self.shared.pending).pos = Some((id, (x, y)));
+        let mut p = lock(&self.shared.pending);
+        p.pos = Some(Queued {
+            id,
+            at: (x, y),
+            selection: p.selection,
+        });
+        drop(p);
         self.shared.ready.notify_one();
     }
 
-    /// Motion datagrams sent so far.
+    /// Motion datagrams sent so far, not counting re-sends.
     pub fn sent(&self) -> u64 {
         self.shared.sent.load(Ordering::Relaxed)
     }
@@ -646,6 +653,76 @@ impl MotionOut {
     /// Motion datagrams that could not be sent so far.
     pub fn send_errors(&self) -> u64 {
         self.shared.errors.load(Ordering::Relaxed)
+    }
+}
+
+/// The thread of [`MotionOut`]: sends each queued position, then the last one
+/// again at [`RESEND_AFTER`] while nothing newer comes.
+fn motion_loop(shared: &MotionShared, targets: &Motions, status: &Status) {
+    // The last position sent, when it went out first, and how many times it
+    // went out again.
+    let mut last: Option<(Queued, Instant, usize)> = None;
+    loop {
+        let (q, again) = {
+            let mut p = lock(&shared.pending);
+            loop {
+                if let Some(q) = p.pos.take() {
+                    break (q, false);
+                }
+                if p.stop {
+                    return;
+                }
+                let due = last
+                    .filter(|(q, _, n)| q.selection == p.selection && *n < RESEND_AFTER.len())
+                    .map(|(q, at, n)| (q, at + RESEND_AFTER[n]));
+                match due {
+                    Some((q, due)) => {
+                        let now = Instant::now();
+                        if now >= due {
+                            break (q, true);
+                        }
+                        p = match shared.ready.wait_timeout(p, due - now) {
+                            Ok((p, _)) => p,
+                            Err(e) => e.into_inner().0,
+                        };
+                    }
+                    None => {
+                        last = None;
+                        p = shared.ready.wait(p).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+                #[cfg(test)]
+                shared.wakes.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        let mut targets = lock(targets);
+        let sent = targets.get_mut(&q.id).map(|t| {
+            if t.peer.changed.swap(false, Ordering::AcqRel) {
+                let addr = *lock(&t.peer.addr);
+                t.sender.set_peer(addr);
+            }
+            t.sender.send(q.at.0, q.at.1).is_ok()
+        });
+        drop(targets);
+        match &mut last {
+            Some((_, _, n)) if again => *n += 1,
+            _ => last = Some((q, Instant::now(), 0)),
+        }
+        match (sent, again) {
+            (Some(true), false) => {
+                shared.sent.fetch_add(1, Ordering::Relaxed);
+                status.count_motion();
+            }
+            (Some(true), true) => {
+                #[cfg(test)]
+                shared.resent.fetch_add(1, Ordering::Relaxed);
+            }
+            // The session ended: there is no cursor to put right.
+            (None, true) => last = None,
+            (Some(false), _) | (None, false) => {
+                shared.errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 }
 
@@ -657,6 +734,142 @@ impl Drop for MotionOut {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod motion_tests {
+    use super::*;
+    use proto::MotionReceiver;
+
+    const SECRET: &str = "0123456789abcdef0123456789abcdef";
+
+    /// A [`MotionOut`] whose session 1 sends to `to`, with the client end of
+    /// its connection.
+    fn motion_out(to: SocketAddr) -> (MotionOut, Conn) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client =
+            thread::spawn(move || Conn::client(TcpStream::connect(addr).unwrap(), SECRET).unwrap());
+        let server = Conn::server(listener.accept().unwrap().0, SECRET).unwrap();
+        let client = client.join().unwrap();
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let target = MotionTarget {
+            sender: server.motion_sender(udp, to),
+            peer: Arc::new(PeerSlot {
+                changed: AtomicBool::new(false),
+                addr: Mutex::new(to),
+            }),
+        };
+        let targets = Motions::default();
+        lock(&targets).insert(1, target);
+        let mut out = MotionOut::start(targets, Arc::new(Status::new())).unwrap();
+        out.select(1);
+        (out, client)
+    }
+
+    /// A socket for the client end, which gives up waiting after `wait`.
+    fn client_socket(wait: Duration) -> UdpSocket {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(wait)).unwrap();
+        sock
+    }
+
+    /// Moves along x from 0 to 49, one step a millisecond, like a mouse.
+    fn stroke(out: &mut MotionOut) {
+        for x in 0..50 {
+            out.send(x, 7);
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Every motion that arrives until none has for `rx`'s read timeout.
+    fn arrivals(rx: &mut MotionReceiver) -> Vec<proto::Motion> {
+        let mut got = Vec::new();
+        while let Ok((m, _)) = rx.recv() {
+            got.push(m);
+        }
+        got
+    }
+
+    #[test]
+    fn a_resting_cursor_goes_out_again_three_times_then_nothing() {
+        let sock = client_socket(Duration::from_millis(300));
+        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let mut rx = client.motion_receiver(sock);
+        stroke(&mut out);
+        let got = arrivals(&mut rx);
+        let last: Vec<_> = got.iter().filter(|m| (m.x, m.y) == (49, 7)).collect();
+        assert_eq!(last.len(), 1 + RESEND_AFTER.len(), "{got:?}");
+        assert!(
+            got.ends_with(&last.iter().map(|m| **m).collect::<Vec<_>>()),
+            "{got:?}"
+        );
+        // Each at least its delay after the first, by the sender's clock.
+        for (m, after) in last[1..].iter().zip(RESEND_AFTER) {
+            let gap = Duration::from_micros(u64::from(m.t_us.wrapping_sub(last[0].t_us)));
+            assert!(gap >= after, "{gap:?} < {after:?}");
+        }
+        // A test thread slept past 4 ms mid-stroke shows as more re-sends.
+        let resent = out.shared.resent.load(Ordering::Relaxed);
+        assert!(resent >= 3, "{resent}");
+        assert_eq!(out.sent() + resent, got.len() as u64);
+        assert_eq!(out.send_errors(), 0);
+
+        // Then the thread sleeps until the next move: no wakeups at rest.
+        let wakes = out.shared.wakes.load(Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(out.shared.wakes.load(Ordering::Relaxed), wakes);
+        assert_eq!(out.shared.resent.load(Ordering::Relaxed), resent);
+
+        // The next stroke goes out as before.
+        out.send(60, 7);
+        let (m, _) = rx.recv().unwrap();
+        assert_eq!((m.x, m.y), (60, 7));
+    }
+
+    #[test]
+    fn a_new_selection_calls_off_the_re_sends() {
+        let sock = client_socket(Duration::from_millis(300));
+        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let mut rx = client.motion_receiver(sock);
+        out.send(5, 7);
+        // As an Enter does: no position from before it follows.
+        out.select(1);
+        let got = arrivals(&mut rx);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(out.shared.resent.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_lost_last_position_is_made_up_for() {
+        let client_sock = client_socket(Duration::from_millis(300));
+        let to = client_sock.local_addr().unwrap();
+        let link = UdpSocket::bind("127.0.0.1:0").unwrap();
+        link.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let (mut out, client) = motion_out(link.local_addr().unwrap());
+        // The link drops the first datagram with the stroke's last position.
+        let mut peek = MotionFilter::new(client.udp_rx_key());
+        let link = thread::spawn(move || {
+            let mut dropped = 0;
+            let mut buf = [0u8; MOTION_PACKET_LEN];
+            while let Ok(n) = link.recv(&mut buf) {
+                let m = peek.open(&buf[..n]).unwrap();
+                if (m.x, m.y) == (49, 7) && dropped == 0 {
+                    dropped += 1;
+                    continue;
+                }
+                link.send_to(&buf[..n], to).unwrap();
+            }
+            dropped
+        });
+        let mut rx = client.motion_receiver(client_sock);
+        stroke(&mut out);
+        let got = arrivals(&mut rx);
+        assert_eq!(link.join().unwrap(), 1);
+        let end = got.last().map(|m| (m.x, m.y));
+        assert_eq!(end, Some((49, 7)), "{got:?}");
     }
 }
 

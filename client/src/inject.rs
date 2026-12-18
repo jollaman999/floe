@@ -238,6 +238,10 @@ pub struct Ignored {
 pub struct State {
     screen: Screen,
     entered: bool,
+    /// Where the last `MoveTo` put the cursor since the Enter. The server
+    /// sends a resting cursor's position again in case it was lost: when it
+    /// was not, there is nothing to inject.
+    at: Option<(i32, i32)>,
     keys: BTreeSet<u32>,
     buttons: BTreeSet<u32>,
     pub ignored: Ignored,
@@ -248,6 +252,7 @@ impl State {
         State {
             screen,
             entered: false,
+            at: None,
             keys: BTreeSet::new(),
             buttons: BTreeSet::new(),
             ignored: Ignored::default(),
@@ -256,6 +261,7 @@ impl State {
 
     pub fn set_screen(&mut self, screen: Screen) {
         self.screen = screen;
+        self.at = None;
     }
 
     pub fn screen(&self) -> &Screen {
@@ -266,8 +272,13 @@ impl State {
         self.entered
     }
 
-    fn move_to(&self, x: i32, y: i32, out: &mut Vec<Op>) {
+    /// Moves the cursor to (x, y), unless it is there already.
+    fn move_to(&mut self, x: i32, y: i32, out: &mut Vec<Op>) {
         let (x, y) = self.screen.map(x, y);
+        if self.at == Some((x, y)) {
+            return;
+        }
+        self.at = Some((x, y));
         out.push(Op::MoveTo {
             x: x as f32,
             y: y as f32,
@@ -303,10 +314,12 @@ impl State {
         match cmd {
             Cmd::Enter { x, y } => {
                 self.entered = true;
+                self.at = None;
                 self.move_to(x, y, out);
             }
             Cmd::Leave | Cmd::Disconnected => {
                 self.entered = false;
+                self.at = None;
                 self.release_all(out);
             }
             _ if !self.entered => self.ignored.outside += 1,
@@ -456,6 +469,43 @@ mod tests {
         );
         assert_eq!(st.ignored.outside, 4);
         assert!(!st.entered());
+    }
+
+    #[test]
+    fn a_position_sent_again_is_not_injected_again() {
+        let mut st = State::new(one());
+        let out = run(
+            &mut st,
+            &[
+                Cmd::Enter { x: 10, y: 20 },
+                Cmd::Motion { x: 10, y: 20 },
+                Cmd::Motion { x: 11, y: 21 },
+                Cmd::Motion { x: 11, y: 21 },
+                // Both land on the right edge.
+                Cmd::Motion { x: 1919, y: 21 },
+                Cmd::Motion { x: 1930, y: 21 },
+                Cmd::Leave,
+                Cmd::Enter { x: 1919, y: 21 },
+                Cmd::Motion { x: 1919, y: 21 },
+            ],
+        );
+        assert_eq!(
+            out,
+            vec![
+                Op::MoveTo { x: 10.0, y: 20.0 },
+                Op::MoveTo { x: 11.0, y: 21.0 },
+                Op::MoveTo { x: 1919.0, y: 21.0 },
+                // An Enter always moves, wherever the cursor was left.
+                Op::MoveTo { x: 1919.0, y: 21.0 },
+            ]
+        );
+        // A new screen layout may have moved the cursor: the next position
+        // goes in even when it is the same.
+        let back = [Cmd::Motion { x: 11, y: 21 }];
+        assert_eq!(run(&mut st, &back), vec![Op::MoveTo { x: 11.0, y: 21.0 }]);
+        st.set_screen(one());
+        assert_eq!(run(&mut st, &back), vec![Op::MoveTo { x: 11.0, y: 21.0 }]);
+        assert_eq!(run(&mut st, &back), vec![]);
     }
 
     #[test]
