@@ -240,6 +240,7 @@ fn run_server(args: &[String]) -> ExitCode {
     if let Err(e) = config::server_config(args) {
         return fail(&e);
     }
+    let _ = STARTED_WITH.set(("server".into(), args.to_vec()));
     let args = args.to_vec();
     // After the first run the settings file alone: what the settings window
     // saved is all there.
@@ -255,6 +256,7 @@ fn run_client(args: &[String]) -> ExitCode {
     if let Err(e) = config::client_config(args) {
         return fail(&e);
     }
+    let _ = STARTED_WITH.set(("client".into(), args.to_vec()));
     let args = args.to_vec();
     with_tray(tray::Role::Client, "client", move |s, first| {
         let a = if first { args.clone() } else { Vec::new() };
@@ -414,6 +416,33 @@ fn ending(status: &Status, reload: &AtomicBool, exit: &AtomicBool) -> bool {
 /// one before may still show as running for a moment.
 const RESTARTED: &str = "FLOE_RESTARTED";
 
+/// The command and the options this process was started with.
+static STARTED_WITH: std::sync::OnceLock<(String, Vec<String>)> = std::sync::OnceLock::new();
+/// Set once the settings file was read again: from then on it holds
+/// everything, and the startup options no longer apply.
+static SETTINGS_RELOADED: AtomicBool = AtomicBool::new(false);
+
+/// The options to start `command` again with: the startup ones while they
+/// still apply (an update before any settings change, same role), else none.
+fn options_again(command: &str) -> Vec<String> {
+    options_for(
+        STARTED_WITH.get(),
+        SETTINGS_RELOADED.load(Ordering::Acquire),
+        command,
+    )
+}
+
+fn options_for(
+    started: Option<&(String, Vec<String>)>,
+    reloaded: bool,
+    command: &str,
+) -> Vec<String> {
+    match started {
+        Some((c, args)) if c == command && !reloaded => args.clone(),
+        _ => Vec::new(),
+    }
+}
+
 /// Without a console (the Start menu entry, autostart) the output goes to the
 /// log file, so a failure leaves a trace. Windows only: on Linux the desktop
 /// session keeps it.
@@ -531,6 +560,7 @@ fn watch_settings(
                     return;
                 }
                 drop(cmd);
+                SETTINGS_RELOADED.store(true, Ordering::Release);
                 reload.store(true, Ordering::Release);
                 status.request_quit();
             }
@@ -544,7 +574,9 @@ fn start_again(command: &str) -> ExitCode {
         Ok(exe) => exe,
         Err(e) => return fail(&format!("cannot start again: {e}")),
     });
-    cmd.arg(command).env(RESTARTED, "1");
+    cmd.arg(command)
+        .args(options_again(command))
+        .env(RESTARTED, "1");
     if proto::status::verbose() {
         cmd.arg("--verbose");
     }
@@ -583,6 +615,19 @@ mod tests {
         assert_eq!(letters.len(), 30);
         assert!(letters.bytes().all(|c| ALPHABET[..31].contains(&c)), "{a}");
         assert_eq!(a.split('-').count(), 6);
+    }
+
+    #[test]
+    fn an_update_starts_again_with_the_startup_options_until_the_settings_take_over() {
+        let started = (
+            "server".to_string(),
+            vec!["--side".to_string(), "right".to_string()],
+        );
+        let opts = |reloaded, command| options_for(Some(&started), reloaded, command);
+        assert_eq!(opts(false, "server"), ["--side", "right"]);
+        assert!(opts(true, "server").is_empty());
+        assert!(opts(false, "client").is_empty());
+        assert!(options_for(None, false, "server").is_empty());
     }
 
     #[test]
