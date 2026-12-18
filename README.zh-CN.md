@@ -47,20 +47,20 @@ floe 指的是漂在海面上的一块平坦的浮冰。每台电脑是一块浮
 
 ## 有何不同
 
-| | Synergy 及其分支 | Lan Mouse | Floe |
+| | Deskflow（及基于它的 Synergy） | Lan Mouse | Floe |
 |---|---|---|---|
 | 光标移动 | TCP，有序：一个包迟到，它后面的所有移动都要等 | UDP | UDP：每个包都带着光标此刻的位置，所以迟到或丢失的包会被下一个包直接越过 |
 | 繁忙的桌面 | 移动堆积，到达得很晚 | 文档未说明 | 客户端跟不上时，只把最新的位置交给桌面 |
 | 按键、按钮 | TCP | UDP，随移动一起发送 | TCP，有序，所以不会丢键，也不会重复 |
-| 加密 | 可选的 TLS | DTLS；需要逐台设备手动授权其证书指纹 | 始终加密：只有持有相同配对密钥的电脑才能连接，每次连接都生成新密钥，按键（TCP）和光标移动（UDP）都用 ChaCha20-Poly1305 加密 |
-| 剪贴板 | 文本、HTML、图片 | 在路线图中 | 文本、HTML、图片，双向 |
-| 文件 | 因分支而异 | 文档未说明 | 在文件管理器之间复制粘贴，用 SHA-256 校验 |
-| Wayland 上的 Linux | 取决于分支 | GNOME 45+、KDE Plasma 6.1+、Sway、Hyprland 及其他 wlroots 桌面 | GNOME 45+、KDE Plasma 6，以及 Sway、Hyprland 等 wlroots 桌面 |
+| 加密 | TLS，默认开启 | DTLS；需要逐台设备手动授权其证书指纹 | 始终加密：只有持有相同配对密钥的电脑才能连接（采用 CPace，所以录下的连接无从用来猜出密钥），每次连接都生成新密钥，按键（TCP）和光标移动（UDP）都用 ChaCha20-Poly1305 加密 |
+| 剪贴板 | 文本和图片 | 在路线图中 | 文本、HTML、图片，双向 |
+| 文件 | Deskflow 没有；Synergy 4（抢先体验，付费档）增加了文件传输 | 文档未说明 | 在文件管理器之间复制粘贴，或拖过屏幕边缘；用 SHA-256 校验 |
+| Wayland 上的 Linux | GNOME 46+、KDE Plasma 6.1+（剪贴板仅 GNOME 50、Plasma 6.7.1 起支持）；wlroots 桌面上没有服务端 | GNOME 45+、KDE Plasma 6.1+、Sway、Hyprland 及其他 wlroots 桌面 | GNOME 45+、KDE Plasma 6，以及 Sway、Hyprland 等 wlroots 桌面，服务端和客户端 |
 | X11 上的 Linux | 服务端和客户端 | 仅接收端 | 服务端和客户端 |
 | 屏幕布局 | 屏幕环绕彼此 | 每个客户端位于左、右、上或下 | 在设置窗口中按实际摆放拖动（错开或尺寸不同也照样）；客户端之间也可以相邻 |
-| 许可证 | GPL-2.0 | GPL-3.0 | Apache-2.0 |
+| 许可证 | GPL-2.0（Synergy：商业） | GPL-3.0 | Apache-2.0 |
 
-Lan Mouse 的内容依据其 README，截至 2026 年 12 月。
+Deskflow 和 Lan Mouse 的内容依据各自的 README、发布说明和维护者的帖子，截至 2026 年 12 月。Synergy 是 Deskflow 的商业构建；较老的分支 Input Leap（2026 年已归档）和 Barrier（不再维护）未列入。
 
 ## 主要功能
 

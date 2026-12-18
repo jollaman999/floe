@@ -53,20 +53,20 @@ moving freely and smoothly across machines.
 
 ## How it differs
 
-| | Synergy and its forks | Lan Mouse | Floe |
+| | Deskflow (and Synergy, built on it) | Lan Mouse | Floe |
 |---|---|---|---|
 | Cursor moves | TCP, in order: one late packet holds up every move behind it | UDP | UDP: each packet carries where the cursor is now, so a late or lost one is simply passed over by the next |
 | A busy desktop | Moves pile up and arrive late | Not documented | The client hands the desktop only the newest position when it falls behind |
 | Keys, buttons | TCP | UDP, with the motion | TCP, in order, so no key is lost or repeated |
-| Encryption | Optional TLS | DTLS; you authorize each device's certificate fingerprint | Always on: only computers holding the same pairing secret connect; each connection makes its own key, and keys (TCP) and cursor moves (UDP) are both encrypted with ChaCha20-Poly1305 |
-| Clipboard | Text, HTML, images | On its roadmap | Text, HTML, images, both ways |
-| Files | Varies by fork | Not documented | Copy and paste between file managers, checked with SHA-256 |
-| Linux on Wayland | Depends on the fork | GNOME 45+, KDE Plasma 6.1+, Sway, Hyprland and other wlroots desktops | GNOME 45+, KDE Plasma 6, and wlroots desktops such as Sway and Hyprland |
+| Encryption | TLS, on by default | DTLS; you authorize each device's certificate fingerprint | Always on: only computers holding the same pairing secret connect (CPace, so a recorded connection gives nothing to guess it with); each connection makes its own key, and keys (TCP) and cursor moves (UDP) are both encrypted with ChaCha20-Poly1305 |
+| Clipboard | Text and images | On its roadmap | Text, HTML and images, both ways |
+| Files | Not in Deskflow; Synergy 4 (early access, paid tiers) adds file transfer | Not documented | Copy and paste, or drag across the edge, between file managers; checked with SHA-256 |
+| Linux on Wayland | GNOME 46+ and KDE Plasma 6.1+ (clipboard only from GNOME 50 and Plasma 6.7.1); no server on wlroots desktops | GNOME 45+, KDE Plasma 6.1+, Sway, Hyprland and other wlroots desktops | GNOME 45+, KDE Plasma 6, and wlroots desktops such as Sway and Hyprland, server and client |
 | Linux on X11 | Server and client | Receiving side only | Server and client |
 | Screen layout | Screens around each other | Each client left, right, above or below | Dragged in the settings window as the monitors really sit, offset or of different sizes; clients can sit beside clients |
-| License | GPL-2.0 | GPL-3.0 | Apache-2.0 |
+| License | GPL-2.0 (Synergy: commercial) | GPL-3.0 | Apache-2.0 |
 
-Lan Mouse details are from its README as of December 2026.
+Deskflow and Lan Mouse details are from their READMEs, release notes and maintainers' posts as of December 2026. Synergy is the commercial build of Deskflow; the older forks Input Leap (archived in 2026) and Barrier (no longer maintained) are left out.
 
 ## Features
 
