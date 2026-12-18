@@ -145,11 +145,22 @@ struct Out {
     active: Option<u64>,
 }
 
+/// Folders are made, written and removed outside this lock: `cancel_incoming`
+/// takes it on the hub and clipboard threads, which must not wait for a large
+/// folder.
 #[derive(Default)]
 struct In {
+    /// The copy being received, while the read thread is not working on it.
     current: Option<Incoming>,
+    /// The id of the copy being received, also while the read thread has
+    /// `current` out to work on it.
+    receiving: Option<u64>,
     /// The copy received last, whose folder goes when the next one starts.
     last: Option<u64>,
+    /// Bumped by every `cancel_incoming`. The read thread drops a copy it
+    /// took out to work on when this moved on meanwhile, so nothing is
+    /// written into a folder after it was called off.
+    cancels: u64,
 }
 
 struct Chan {
@@ -175,6 +186,14 @@ struct Shared {
     wake: Condvar,
     incoming: Mutex<In>,
     chan: Mutex<Option<Chan>>,
+    /// Held through a whole attach or detach, so that two at once cannot
+    /// each close the channel before and then both put theirs in place,
+    /// leaving one running that nothing stops.
+    swap: Mutex<()>,
+    /// Run by the read thread after writing a piece, before it puts the copy
+    /// back: lets a test call the copy off right then.
+    #[cfg(test)]
+    after_write: Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
 
 /// File copy for one side. Copies go over the file channel last given to
@@ -195,6 +214,9 @@ impl Files {
                 wake: Condvar::new(),
                 incoming: Mutex::new(In::default()),
                 chan: Mutex::new(None),
+                swap: Mutex::new(()),
+                #[cfg(test)]
+                after_write: Mutex::new(None),
             }),
         }
     }
@@ -202,7 +224,8 @@ impl Files {
     /// Uses `conn`, a file channel whose stream `socket` is a clone of, in
     /// place of the one before (which is closed).
     pub fn attach(&self, conn: Conn, socket: TcpStream) -> io::Result<()> {
-        self.detach();
+        let _swap = lock(&self.shared.swap);
+        self.close();
         let (reader, writer) = conn.split();
         let stop = Arc::new(AtomicBool::new(false));
         lock(&self.shared.out).job = None;
@@ -228,6 +251,12 @@ impl Files {
 
     /// Closes the file channel, calling off copies on their way both ways.
     pub fn detach(&self) {
+        let _swap = lock(&self.shared.swap);
+        self.close();
+    }
+
+    /// [`Files::detach`] for a caller holding `swap`.
+    fn close(&self) {
         let old = lock(&self.shared.chan).take();
         if let Some(c) = old {
             {
@@ -276,12 +305,21 @@ impl Files {
         self.shared.wake.notify_all();
     }
 
-    /// Drops the copy being received, if any, with its folder.
+    /// Drops the copy being received, if any, with its folder. Returns at
+    /// once: the folder is removed on another thread.
     pub fn cancel_incoming(&self) {
-        let taken = lock(&self.shared.incoming).current.take();
+        let (id, taken) = {
+            let mut st = lock(&self.shared.incoming);
+            st.cancels += 1;
+            (st.receiving.take(), st.current.take())
+        };
+        if let Some(id) = id {
+            note(&format!("copy {id:016x} called off"));
+        }
+        // When the read thread has the copy out, it removes the folder itself
+        // once it sees `cancels` moved on.
         if let Some(inc) = taken {
-            note(&format!("copy {:016x} called off", inc.id()));
-            inc.abort();
+            discard(inc);
         }
     }
 
@@ -305,6 +343,27 @@ impl Drop for Files {
     }
 }
 
+/// Drops `inc` and removes its folder on a thread of its own, so the caller
+/// does not wait for a large folder; in place if no thread can be started.
+fn discard(inc: Incoming) {
+    let slot = Arc::new(Mutex::new(Some(inc)));
+    let theirs = slot.clone();
+    let spawned = thread::Builder::new()
+        .name("files-rm".into())
+        .spawn(move || {
+            let taken = lock(&theirs).take();
+            if let Some(inc) = taken {
+                inc.abort();
+            }
+        });
+    if spawned.is_err() {
+        let taken = lock(&slot).take();
+        if let Some(inc) = taken {
+            inc.abort();
+        }
+    }
+}
+
 fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
     let mut last_note = Instant::now();
     loop {
@@ -319,8 +378,18 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
         };
         match msg {
             Msg::FileOffer { transfer_id, files } => {
-                let mut st = lock(&s.incoming);
-                if let Some(inc) = st.current.take() {
+                // Taken out under the lock; removed and made outside it.
+                let (old, prev, cancels) = {
+                    let mut st = lock(&s.incoming);
+                    st.receiving = None;
+                    let prev = if files.is_empty() {
+                        None
+                    } else {
+                        st.last.take()
+                    };
+                    (st.current.take(), prev, st.cancels)
+                };
+                if let Some(inc) = old {
                     note(&format!("copy {:016x} replaced", inc.id()));
                     inc.abort();
                 }
@@ -328,17 +397,25 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
                     note(&format!("copy {transfer_id:016x} called off by the peer"));
                     continue;
                 }
-                if let Some(prev) = st.last.take() {
+                if let Some(prev) = prev {
                     transfer::remove_dir(&s.root.join(dir_name(prev)));
                 }
                 match Incoming::start(&s.root, transfer_id, &files) {
                     Ok(inc) => {
+                        let mut st = lock(&s.incoming);
+                        if st.cancels != cancels {
+                            drop(st);
+                            note(&format!("copy {transfer_id:016x} called off"));
+                            inc.abort();
+                            continue;
+                        }
                         let (_, total) = inc.progress();
                         note(&format!(
                             "receiving copy {transfer_id:016x}: {} entries, {}",
                             inc.entries().len(),
                             mib(total)
                         ));
+                        st.receiving = Some(transfer_id);
                         st.current = Some(inc);
                         last_note = Instant::now();
                     }
@@ -351,35 +428,69 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
                 offset,
                 data,
             } => {
-                let mut st = lock(&s.incoming);
-                let Some(inc) = st.current.as_mut().filter(|i| i.id() == transfer_id) else {
-                    continue;
+                let (mut inc, cancels) = {
+                    let mut st = lock(&s.incoming);
+                    if st.current.as_ref().map(Incoming::id) != Some(transfer_id) {
+                        continue;
+                    }
+                    (st.current.take().expect("checked above"), st.cancels)
                 };
-                if let Err(e) = inc.push(index, offset, &data) {
-                    note(&format!("copy {transfer_id:016x} dropped: {e}"));
-                    if let Some(inc) = st.current.take() {
+                let written = inc.push(index, offset, &data);
+                #[cfg(test)]
+                if let Some(hook) = lock(&s.after_write).as_mut() {
+                    hook();
+                }
+                let mut st = lock(&s.incoming);
+                if st.cancels != cancels {
+                    // Called off while being written: its folder is ours to
+                    // remove, now that nothing writes to it.
+                    drop(st);
+                    inc.abort();
+                    continue;
+                }
+                match written {
+                    Err(e) => {
+                        st.receiving = None;
+                        drop(st);
+                        note(&format!("copy {transfer_id:016x} dropped: {e}"));
                         inc.abort();
                     }
-                } else if last_note.elapsed() >= PROGRESS_EVERY {
-                    let (got, total) = inc.progress();
-                    note(&format!(
-                        "copy {transfer_id:016x}: {} of {}",
-                        mib(got),
-                        mib(total)
-                    ));
-                    last_note = Instant::now();
+                    Ok(()) => {
+                        if last_note.elapsed() >= PROGRESS_EVERY {
+                            let (got, total) = inc.progress();
+                            note(&format!(
+                                "copy {transfer_id:016x}: {} of {}",
+                                mib(got),
+                                mib(total)
+                            ));
+                            last_note = Instant::now();
+                        }
+                        st.current = Some(inc);
+                    }
                 }
             }
             Msg::FileDone {
                 transfer_id,
                 sha256,
             } => {
+                let (inc, cancels) = {
+                    let mut st = lock(&s.incoming);
+                    if st.current.as_ref().map(Incoming::id) != Some(transfer_id) {
+                        continue;
+                    }
+                    (st.current.take().expect("checked above"), st.cancels)
+                };
+                let finished = inc.finish(sha256);
                 let mut st = lock(&s.incoming);
-                if st.current.as_ref().map(Incoming::id) != Some(transfer_id) {
-                    continue;
+                let called_off = st.cancels != cancels;
+                if !called_off {
+                    st.receiving = None;
                 }
-                let inc = st.current.take().expect("checked above");
-                match inc.finish(sha256) {
+                match finished {
+                    Ok(_) if called_off => {
+                        drop(st);
+                        transfer::remove_dir(&s.root.join(dir_name(transfer_id)));
+                    }
                     Ok(paths) => {
                         st.last = Some(transfer_id);
                         drop(st);
@@ -389,14 +500,21 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
                         ));
                         (s.deliver)(vec![(MIME_FILES.to_owned(), uri_list(&paths))]);
                     }
-                    Err(e) => note(&format!("copy {transfer_id:016x} dropped: {e}")),
+                    Err(e) => {
+                        drop(st);
+                        note(&format!("copy {transfer_id:016x} dropped: {e}"));
+                    }
                 }
             }
             Msg::Bye => break,
             other => note(&format!("ignoring {other:?} on the file channel")),
         }
     }
-    let taken = lock(&s.incoming).current.take();
+    let taken = {
+        let mut st = lock(&s.incoming);
+        st.receiving = None;
+        st.current.take()
+    };
     if let Some(inc) = taken {
         inc.abort();
     }
@@ -641,10 +759,10 @@ pub(crate) mod tests {
 
         a.send(vec![src.join("big.bin")]);
         let deadline = Instant::now() + Duration::from_secs(10);
-        while lock(&b.shared.incoming).current.is_none() && Instant::now() < deadline {
+        while lock(&b.shared.incoming).receiving.is_none() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(1));
         }
-        assert!(lock(&b.shared.incoming).current.is_some());
+        assert!(lock(&b.shared.incoming).receiving.is_some());
         a.send(vec![src.join("small.txt")]);
         let got = files_of(&b_rx.recv_timeout(Duration::from_secs(20)).unwrap()).unwrap();
         assert_eq!(got.len(), 1);
@@ -655,7 +773,7 @@ pub(crate) mod tests {
 
         a.send(vec![src.join("big.bin")]);
         let deadline = Instant::now() + Duration::from_secs(10);
-        while lock(&b.shared.incoming).current.is_none() && Instant::now() < deadline {
+        while lock(&b.shared.incoming).receiving.is_none() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(
@@ -663,14 +781,159 @@ pub(crate) mod tests {
             Some(vec![(crate::MIME_TEXT.to_owned(), b"newer".to_vec())])
         );
         let deadline = Instant::now() + Duration::from_secs(10);
-        while lock(&b.shared.incoming).current.is_some() && Instant::now() < deadline {
+        while lock(&b.shared.incoming).receiving.is_some() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
-        assert!(lock(&b.shared.incoming).current.is_none());
+        assert!(lock(&b.shared.incoming).receiving.is_none());
         assert!(b_rx.recv_timeout(Duration::from_millis(500)).is_err());
 
         drop(a);
         drop(b);
+    }
+
+    /// One end of a file channel as `Files::attach` takes it, and the raw
+    /// stream of the far end, to see whether the channel was closed.
+    fn channel() -> ((Conn, TcpStream), TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            Channel::peek(&s, Duration::from_secs(5)).unwrap();
+            let socket = s.try_clone().unwrap();
+            (Conn::server_for(s, "pw", Channel::Files).unwrap(), socket)
+        });
+        let s = TcpStream::connect(addr).unwrap();
+        let far = s.try_clone().unwrap();
+        let _client = Conn::client_for(s, "pw", Channel::Files).unwrap();
+        (server.join().unwrap(), far)
+    }
+
+    /// Whether `far` still sees its channel open after `wait`.
+    fn still_open(far: &TcpStream, wait: Duration) -> bool {
+        use std::io::Read;
+        far.set_read_timeout(Some(wait)).unwrap();
+        let mut b = [0u8; 256];
+        loop {
+            match (&*far).read(&mut b) {
+                Ok(0) => return false,
+                Ok(_) => continue,
+                Err(e) => {
+                    return matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn two_channels_attached_at_once_leave_one_to_close() {
+        let t = TempDir::new("attach-race");
+        let runs = 40;
+        let mut left_open = 0;
+        for i in 0..runs {
+            let f = Files::new(t.path().join(format!("in{i}")), Box::new(|_| {}));
+            let (one, far_one) = channel();
+            let (two, far_two) = channel();
+            let barrier = std::sync::Barrier::new(2);
+            thread::scope(|sc| {
+                for (conn, socket) in [one, two] {
+                    let (f, barrier) = (&f, &barrier);
+                    sc.spawn(move || {
+                        barrier.wait();
+                        f.attach(conn, socket).unwrap();
+                    });
+                }
+            });
+            f.detach();
+            let wait = Duration::from_millis(500);
+            if still_open(&far_one, wait) || still_open(&far_two, wait) {
+                left_open += 1;
+            }
+        }
+        assert_eq!(left_open, 0, "{left_open}/{runs} runs left a channel open");
+    }
+
+    #[test]
+    fn cancel_incoming_does_not_wait_for_a_large_folder_to_go() {
+        let t = TempDir::new("cancel-wait");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("small.txt"), b"small").unwrap();
+        let (a, _a_rx, b, _b_rx) = pair(&t);
+        // A received copy of many files, removed when the next copy starts.
+        let big = t.path().join("b-in").join(dir_name(7));
+        fs::create_dir_all(&big).unwrap();
+        for i in 0..20_000 {
+            fs::write(big.join(format!("f{i:05}")), b"x").unwrap();
+        }
+        lock(&b.shared.incoming).last = Some(7);
+
+        let mut longest = Duration::ZERO;
+        let mut calls = 0u32;
+        a.send(vec![src.join("small.txt")]);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while big.exists() && Instant::now() < deadline {
+            let t0 = Instant::now();
+            b.cancel_incoming();
+            longest = longest.max(t0.elapsed());
+            calls += 1;
+            thread::sleep(Duration::from_micros(200));
+        }
+        assert!(!big.exists(), "the copy before was removed");
+        eprintln!("cancel_incoming took {longest:?} at most over {calls} calls");
+        assert!(
+            longest < Duration::from_millis(20),
+            "cancel_incoming took {longest:?} at most over {calls} calls"
+        );
+    }
+
+    #[test]
+    fn a_copy_called_off_while_a_piece_is_written_is_removed_after_the_write() {
+        let t = TempDir::new("cancel-write");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("big.bin"), vec![3u8; 8 << 20]).unwrap();
+        let (a, _a_rx, b, b_rx) = pair(&t);
+        let inbox = t.path().join("b-in");
+        let copies = || fs::read_dir(&inbox).map(|d| d.count()).unwrap_or(0);
+        let (written_tx, written_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let mut once = Some((written_tx, go_rx));
+        *lock(&b.shared.after_write) = Some(Box::new(move || {
+            if let Some((written, go)) = once.take() {
+                let _ = written.send(());
+                let _ = go.recv();
+            }
+        }));
+
+        a.send(vec![src.join("big.bin")]);
+        written_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        {
+            let st = lock(&b.shared.incoming);
+            assert!(st.receiving.is_some());
+            assert!(st.current.is_none(), "the read thread has the copy out");
+        }
+        b.cancel_incoming();
+        assert!(lock(&b.shared.incoming).receiving.is_none());
+        assert_eq!(copies(), 1, "not removed under the read thread's write");
+        go_tx.send(()).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while copies() > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            copies(),
+            0,
+            "the read thread removes the folder after the write"
+        );
+        // The rest of the copy still arriving is not written anywhere.
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(copies(), 0);
+        assert!(b_rx.recv_timeout(Duration::from_millis(100)).is_err());
+        assert!(lock(&b.shared.incoming).current.is_none());
     }
 
     #[test]
