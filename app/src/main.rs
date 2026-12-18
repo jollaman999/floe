@@ -173,8 +173,12 @@ fn with_tray<E: std::fmt::Display>(
     command: &str,
     run: impl FnOnce(Arc<Status>) -> Result<(), E> + Send + 'static,
 ) -> ExitCode {
-    // Started again (the menu entry) while one runs: show its settings.
-    if std::env::var_os(RESTARTED).is_none() && live::read_parts().is_some() {
+    // One server or client at a time: one started again after a settings
+    // change waits for the one before to let go; one started by hand while
+    // another runs shows that one's settings instead.
+    let restarted = std::env::var_os(RESTARTED).is_some();
+    let lock = take_lock(if restarted { LOCK_WAIT } else { Duration::ZERO });
+    if lock.is_none() {
         eprintln!("floe: already running; opening the settings window");
         return match std::env::current_exe()
             .and_then(|exe| std::process::Command::new(exe).arg("settings").spawn())
@@ -189,6 +193,7 @@ fn with_tray<E: std::fmt::Display>(
         env!("FLOE_COMMIT")
     );
     update::clean_old();
+    let _lock = lock;
     let status = Arc::new(Status::new());
     live::publish(role, status.clone());
     let restart = Arc::new(AtomicBool::new(false));
@@ -240,6 +245,26 @@ fn with_tray<E: std::fmt::Display>(
 /// Set for a server or client started again after its settings changed: the
 /// one before may still show as running for a moment.
 const RESTARTED: &str = "FLOE_RESTARTED";
+
+/// The loopback port the running server or client holds as its lock.
+const LOCK_PORT: u16 = 24906;
+/// How long one started again waits for the one before to end.
+const LOCK_WAIT: Duration = Duration::from_secs(30);
+
+/// Takes the one-instance lock, trying for `wait`; held until the process ends.
+fn take_lock(wait: Duration) -> Option<std::net::TcpListener> {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], LOCK_PORT));
+    let until = Instant::now() + wait;
+    loop {
+        if let Ok(l) = std::net::TcpListener::bind(addr) {
+            return Some(l);
+        }
+        if Instant::now() >= until {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
 
 /// How often the settings file is looked at for a change.
 const SETTINGS_CHECK_EVERY: Duration = Duration::from_secs(1);
