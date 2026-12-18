@@ -96,18 +96,7 @@ GNOME 会在服务端询问是否允许输入捕获，在客户端询问是否�
 
 ## 工作原理
 
-```mermaid
-flowchart LR
-    subgraph server [服务端：插着鼠标的电脑]
-        capture[["捕获鼠标和键盘<br/>Windows：钩子<br/>Linux：输入捕获门户，X11 上用 XInput 2<br/>macOS：事件 tap"]]
-    end
-    subgraph client [客户端]
-        inject[["移动光标，按下按键<br/>Windows：SendInput<br/>Linux：远程桌面门户，X11 上用 XTEST<br/>macOS：CGEvent"]]
-    end
-    capture == "UDP：光标位置，最新的优先" ==> inject
-    capture -- "TCP：按键、按钮、滚轮、剪贴板" --> inject
-    capture -. "TCP：复制的文件" .-> inject
-```
+<p align="center"><img src="assets/how-it-works.zh-CN.svg" alt="Floe 的工作方式：服务端捕获鼠标和键盘，通过 UDP 发送光标，通过 TCP 发送按键、剪贴板和文件到客户端" width="860" /></p>
 
 客户端通过 TCP 连接服务端的 24900 端口。双方在不发送配对密钥的前提下互相证明自己持有
 同一个配对密钥，并派生出仅用于本次连接的密钥。光标在客户端上时，服务端把它的位置通过

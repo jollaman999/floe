@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="440" viewBox="0 0 960 440" font-family="'Segoe UI', 'Noto Sans', 'Noto Sans CJK KR', 'Noto Sans CJK JP', 'Noto Sans CJK SC', Helvetica, Arial, sans-serif">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#4a6cf0"/>
+      <stop offset="1" stop-color="#2a45c9"/>
+    </linearGradient>
+    <marker id="headthin" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 L10 5 L0 10 z" fill="#ffffff"/>
+    </marker>
+  </defs>
+
+  <rect width="960" height="440" rx="28" fill="url(#bg)"/>
+  <!-- ice floes -->
+  <ellipse cx="480" cy="396" rx="150" ry="16" fill="none" stroke="#ffffff" stroke-opacity="0.18" stroke-width="2"/>
+  <ellipse cx="480" cy="396" rx="96" ry="9" fill="#ffffff" fill-opacity="0.10"/>
+
+  <!-- server card -->
+  <rect x="32" y="36" width="300" height="368" rx="22" fill="#ffffff"/>
+  <text x="182" y="76" text-anchor="middle" font-size="26" font-weight="700" fill="#1f2f8a">Server</text>
+  <text x="182" y="100" text-anchor="middle" font-size="14" fill="#5b6694">the computer with the mouse</text>
+  <g transform="translate(118 118)">
+    <rect x="0" y="0" width="96" height="62" rx="8" fill="#e8edff" stroke="#3b5bdb" stroke-width="3"/>
+    <rect x="38" y="62" width="20" height="10" fill="#3b5bdb"/>
+    <rect x="26" y="72" width="44" height="5" rx="2.5" fill="#3b5bdb"/>
+    <rect x="108" y="30" width="22" height="34" rx="11" fill="#ffffff" stroke="#3b5bdb" stroke-width="3"/>
+    <line x1="119" y1="31" x2="119" y2="44" stroke="#3b5bdb" stroke-width="2.5"/>
+  </g>
+  <text x="182" y="232" text-anchor="middle" font-size="16" font-weight="700" fill="#1f2f8a">Catches the mouse and keyboard</text>
+  <g font-size="14" fill="#33406e">
+    <text x="60" y="270"><tspan font-weight="700">Windows</tspan><tspan x="148">hooks</tspan></text>
+    <text x="60" y="300"><tspan font-weight="700">Linux</tspan><tspan x="148">input capture portal</tspan></text>
+    <text x="60" y="330"><tspan font-weight="700">X11</tspan><tspan x="148">XInput 2</tspan></text>
+    <text x="60" y="360"><tspan font-weight="700">macOS</tspan><tspan x="148">event tap</tspan></text>
+  </g>
+
+  <!-- client card -->
+  <rect x="628" y="36" width="300" height="368" rx="22" fill="#ffffff"/>
+  <text x="778" y="76" text-anchor="middle" font-size="26" font-weight="700" fill="#1f2f8a">Client</text>
+  <text x="778" y="100" text-anchor="middle" font-size="14" fill="#5b6694">one or more, each beside the server</text>
+  <g transform="translate(730 118)">
+    <rect x="0" y="0" width="96" height="62" rx="8" fill="#e8edff" stroke="#3b5bdb" stroke-width="3"/>
+    <rect x="38" y="62" width="20" height="10" fill="#3b5bdb"/>
+    <rect x="26" y="72" width="44" height="5" rx="2.5" fill="#3b5bdb"/>
+    <path d="M40 14 L40 46 L48 38 L54 51 L59 49 L53 36 L64 36 z" fill="#ffffff" stroke="#1f2f8a" stroke-width="2.5" stroke-linejoin="round"/>
+  </g>
+  <text x="778" y="232" text-anchor="middle" font-size="16" font-weight="700" fill="#1f2f8a">Moves the cursor, presses the keys</text>
+  <g font-size="14" fill="#33406e">
+    <text x="656" y="270"><tspan font-weight="700">Windows</tspan><tspan x="744">SendInput</tspan></text>
+    <text x="656" y="300"><tspan font-weight="700">Linux</tspan><tspan x="744">remote desktop portal</tspan></text>
+    <text x="656" y="330"><tspan font-weight="700">X11</tspan><tspan x="744">XTEST</tspan></text>
+    <text x="656" y="360"><tspan font-weight="700">macOS</tspan><tspan x="744">CGEvent</tspan></text>
+  </g>
+
+  <!-- lanes -->
+  <g fill="#ffffff">
+    <rect x="446" y="92" width="68" height="26" rx="13" fill="#ffffff"/>
+    <text x="480" y="110" text-anchor="middle" font-size="14" font-weight="700" fill="#2a45c9">UDP</text>
+    <line x1="348" y1="134" x2="604" y2="134" stroke="#ffffff" stroke-width="3" stroke-linecap="round" marker-end="url(#headthin)"/>
+    <text x="480" y="162" text-anchor="middle" font-size="14">cursor position, newest wins</text>
+
+    <rect x="446" y="194" width="68" height="26" rx="13" fill="#ffffff"/>
+    <text x="480" y="212" text-anchor="middle" font-size="14" font-weight="700" fill="#2a45c9">TCP</text>
+    <line x1="348" y1="236" x2="604" y2="236" stroke="#ffffff" stroke-width="3" stroke-linecap="round" marker-end="url(#headthin)"/>
+    <text x="480" y="262" text-anchor="middle" font-size="14">keys, buttons, wheel, clipboard</text>
+
+    <rect x="446" y="294" width="68" height="26" rx="13" fill="#ffffff"/>
+    <text x="480" y="312" text-anchor="middle" font-size="14" font-weight="700" fill="#2a45c9">TCP</text>
+    <line x1="348" y1="336" x2="604" y2="336" stroke="#ffffff" stroke-width="3" stroke-linecap="round" marker-end="url(#headthin)"/>
+    <text x="480" y="362" text-anchor="middle" font-size="14">copied files</text>
+  </g>
+  <text x="480" y="60" text-anchor="middle" font-size="14" fill="#ffffff" fill-opacity="0.85">port 24900, TCP and UDP</text>
+</svg>

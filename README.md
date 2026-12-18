@@ -114,18 +114,7 @@ on the port: allow incoming on the server, and outgoing on the client.
 
 ## How it works
 
-```mermaid
-flowchart LR
-    subgraph server [Server: the computer with the mouse]
-        capture[["Catches the mouse and keyboard<br/>Windows: hooks<br/>Linux: input capture portal, on X11 XInput 2<br/>macOS: event tap"]]
-    end
-    subgraph client [Client]
-        inject[["Moves the cursor, presses the keys<br/>Windows: SendInput<br/>Linux: remote desktop portal, on X11 XTEST<br/>macOS: CGEvent"]]
-    end
-    capture == "UDP: cursor position, newest wins" ==> inject
-    capture -- "TCP: keys, buttons, wheel, clipboard" --> inject
-    capture -. "TCP: copied files" .-> inject
-```
+<p align="center"><img src="assets/how-it-works.en.svg" alt="How Floe works: the server catches the mouse and keyboard and sends the cursor over UDP, and keys, clipboard and files over TCP, to the client" width="860" /></p>
 
 The client connects to the server over TCP on port 24900. Both prove they hold
 the same pairing secret without sending it, and derive keys for this connection

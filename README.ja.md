@@ -114,18 +114,7 @@ GNOME は、サーバーでは入力キャプチャの許可を、クライア�
 
 ## 仕組み
 
-```mermaid
-flowchart LR
-    subgraph server [サーバー: マウスのあるコンピューター]
-        capture[["マウスとキーボードを捕捉<br/>Windows: フック<br/>Linux: 入力キャプチャポータル、X11 では XInput 2<br/>macOS: イベントタップ"]]
-    end
-    subgraph client [クライアント]
-        inject[["カーソルを動かし、キーを押す<br/>Windows: SendInput<br/>Linux: リモートデスクトップポータル、X11 では XTEST<br/>macOS: CGEvent"]]
-    end
-    capture == "UDP: カーソル位置、最新が優先" ==> inject
-    capture -- "TCP: キー、ボタン、ホイール、クリップボード" --> inject
-    capture -. "TCP: コピーしたファイル" .-> inject
-```
+<p align="center"><img src="assets/how-it-works.ja.svg" alt="Floe の動作: サーバーがマウスとキーボードを捕捉し、カーソルを UDP で、キー・クリップボード・ファイルを TCP でクライアントへ送る" width="860" /></p>
 
 クライアントは TCP のポート 24900 でサーバーに接続します。両者は同じペアリングの秘密を
 持っていることを、秘密を送らずに互いに証明し、この接続だけで使う鍵を導き出します。
