@@ -154,6 +154,12 @@ impl Status {
         self.quit.store(true, Ordering::Release);
     }
 
+    /// Takes back a quit request: the same status runs the next session
+    /// (settings applied in place).
+    pub fn reset_quit(&self) {
+        self.quit.store(false, Ordering::Release);
+    }
+
     pub fn quit_requested(&self) -> bool {
         self.quit.load(Ordering::Acquire)
     }

@@ -45,7 +45,11 @@ pub(crate) type Accepted = io::Result<(TcpStream, SocketAddr)>;
 /// out of the returned receiver, file channels go to the session's link.
 /// Turns file copy on for the sessions that follow, and removes old received
 /// copies.
-pub(crate) fn listen(listener: TcpListener, secret: String) -> Receiver<Accepted> {
+pub(crate) fn listen(
+    listener: TcpListener,
+    secret: String,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> Receiver<Accepted> {
     match clip::files::incoming_root() {
         Some(root) => {
             clip::files::clean_stale(&root, clip::files::STALE_AFTER);
@@ -54,12 +58,17 @@ pub(crate) fn listen(listener: TcpListener, secret: String) -> Receiver<Accepted
         }
         None => log!("no folder for received files; file copy is off"),
     }
-    dispatch(listener, secret, attach)
+    dispatch(listener, secret, stop, attach)
 }
 
 /// [`listen`] without the global state: `on_files` gets each file channel
 /// after its handshake, with a clone of its stream.
-pub(crate) fn dispatch<F>(listener: TcpListener, secret: String, on_files: F) -> Receiver<Accepted>
+pub(crate) fn dispatch<F>(
+    listener: TcpListener,
+    secret: String,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    on_files: F,
+) -> Receiver<Accepted>
 where
     F: Fn(Conn, TcpStream) + Send + Sync + 'static,
 {
@@ -69,6 +78,8 @@ where
     thread::spawn(move || {
         loop {
             let (stream, addr) = match listener.accept() {
+                // Woken to end: the listener goes with this thread.
+                _ if stop.load(std::sync::atomic::Ordering::Acquire) => return,
                 Ok(a) => a,
                 Err(e) => {
                     let _ = tx.send(Err(e));
@@ -148,9 +159,14 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (files_tx, files_rx) = mpsc::channel();
         let files_tx = Mutex::new(files_tx);
-        let incoming = dispatch(listener, "pw".into(), move |conn, socket| {
-            let _ = files_tx.lock().unwrap().send((conn, socket));
-        });
+        let incoming = dispatch(
+            listener,
+            "pw".into(),
+            Arc::default(),
+            move |conn, socket| {
+                let _ = files_tx.lock().unwrap().send((conn, socket));
+            },
+        );
 
         let file = thread::spawn(move || {
             let s = TcpStream::connect(addr).unwrap();
@@ -187,9 +203,14 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (files_tx, files_rx) = mpsc::channel();
         let files_tx = Mutex::new(files_tx);
-        let _incoming = dispatch(listener, "pw".into(), move |conn, socket| {
-            let _ = files_tx.lock().unwrap().send((conn, socket));
-        });
+        let _incoming = dispatch(
+            listener,
+            "pw".into(),
+            Arc::default(),
+            move |conn, socket| {
+                let _ = files_tx.lock().unwrap().send((conn, socket));
+            },
+        );
         let file = thread::spawn(move || {
             let s = TcpStream::connect(addr).unwrap();
             let mut c = Conn::client_for(s, "pw", Channel::Files).unwrap();

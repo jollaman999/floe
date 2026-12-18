@@ -15,6 +15,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Beside the settings file after an update: the running server or client
+/// starts the new program instead of applying the settings in place.
+pub const RESTART_MARK: &str = "restart";
+
 const LATEST_URL: &str = "https://api.github.com/repos/jollaman999/floe/releases/latest";
 const TIMEOUT: Duration = Duration::from_secs(60);
 /// Largest download taken: the program is a few MiB.
@@ -164,11 +168,13 @@ pub fn install(rel: &Release) -> Result<(), String> {
     }
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     replace(&me, &program).map_err(|e| format!("replacing {}: {e}", me.display()))?;
-    // A running server or client starts again on a settings change.
-    if let Some(p) = crate::config::path()
-        && let Ok(f) = std::fs::File::options().append(true).open(&p)
-    {
-        let _ = f.set_modified(std::time::SystemTime::now());
+    // The running server or client starts the new program: the mark says
+    // so, and touching the settings file makes it look.
+    if let Some(p) = crate::config::path() {
+        let _ = std::fs::write(p.with_file_name(RESTART_MARK), b"");
+        if let Ok(f) = std::fs::File::options().append(true).open(&p) {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
     }
     Ok(())
 }

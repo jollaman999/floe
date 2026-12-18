@@ -144,23 +144,29 @@ fn options<'a>(args: &'a [String], known: &[&str]) -> Result<Vec<(&'a str, &'a s
 }
 
 fn run_server(args: &[String]) -> ExitCode {
-    let cfg = config::server_config(args);
-    match cfg {
-        Ok(cfg) => with_tray(tray::Role::Server, "server", move |s| {
-            server::run_with(cfg, s)
-        }),
-        Err(e) => fail(&e),
+    if let Err(e) = config::server_config(args) {
+        return fail(&e);
     }
+    let args = args.to_vec();
+    // After the first run the settings file alone: what the settings window
+    // saved is all there.
+    with_tray(tray::Role::Server, "server", move |s, first| {
+        let a = if first { args.clone() } else { Vec::new() };
+        let cfg = config::server_config(&a)?;
+        server::run_with(cfg, s).map_err(|e| e.to_string())
+    })
 }
 
 fn run_client(args: &[String]) -> ExitCode {
-    let cfg = config::client_config(args);
-    match cfg {
-        Ok(cfg) => with_tray(tray::Role::Client, "client", move |s| {
-            client::run_with(cfg, s)
-        }),
-        Err(e) => fail(&e),
+    if let Err(e) = config::client_config(args) {
+        return fail(&e);
     }
+    let args = args.to_vec();
+    with_tray(tray::Role::Client, "client", move |s, first| {
+        let a = if first { args.clone() } else { Vec::new() };
+        let cfg = config::client_config(&a)?;
+        client::run_with(cfg, s).map_err(|e| e.to_string())
+    })
 }
 
 /// Runs `run` on a thread of its own, with a tray icon showing the status it
@@ -168,10 +174,10 @@ fn run_client(args: &[String]) -> ExitCode {
 /// connect, or on the desktop's permission dialog) the process ends anyway.
 /// When the settings file changes (the settings window saved), it stops the
 /// same way and starts again as `floe COMMAND`, reading the new settings.
-fn with_tray<E: std::fmt::Display>(
+fn with_tray(
     role: tray::Role,
     command: &str,
-    run: impl FnOnce(Arc<Status>) -> Result<(), E> + Send + 'static,
+    run: impl Fn(Arc<Status>, bool) -> Result<(), String> + Send + 'static,
 ) -> ExitCode {
     // One server or client at a time: one started again after a settings
     // change waits for the one before to let go; one started by hand while
@@ -197,12 +203,25 @@ fn with_tray<E: std::fmt::Display>(
     let status = Arc::new(Status::new());
     live::publish(role, status.clone());
     let restart = Arc::new(AtomicBool::new(false));
-    watch_settings(status.clone(), restart.clone());
+    let reload = Arc::new(AtomicBool::new(false));
+    watch_settings(status.clone(), restart.clone(), reload.clone());
     let (done_tx, done) = mpsc::channel();
     let worker = {
-        let status = status.clone();
+        let (status, reload) = (status.clone(), reload.clone());
         thread::Builder::new().name("floe".into()).spawn(move || {
-            let _ = done_tx.send(run(status).map_err(|e| e.to_string()));
+            let mut first = true;
+            loop {
+                let r = run(status.clone(), first);
+                first = false;
+                // Saved settings apply in this process: run again with them.
+                if reload.swap(false, Ordering::AcqRel) {
+                    status.reset_quit();
+                    eprintln!("floe: the settings changed, applying them");
+                    continue;
+                }
+                let _ = done_tx.send(r);
+                return;
+            }
         })
     };
     if let Err(e) = worker {
@@ -217,7 +236,9 @@ fn with_tray<E: std::fmt::Display>(
         match done.recv_timeout(Duration::from_millis(100)) {
             Ok(r) => break r,
             Err(RecvTimeoutError::Disconnected) => break Err("stopped unexpectedly".into()),
-            Err(RecvTimeoutError::Timeout) if status.quit_requested() => {
+            Err(RecvTimeoutError::Timeout)
+                if status.quit_requested() && !reload.load(Ordering::Acquire) =>
+            {
                 if quit_at.get_or_insert_with(Instant::now).elapsed() > QUIT_WAIT {
                     eprintln!("floe: did not stop within {QUIT_WAIT:?}, quitting anyway");
                     break Ok(());
@@ -226,9 +247,16 @@ fn with_tray<E: std::fmt::Display>(
             Err(RecvTimeoutError::Timeout) => {}
         }
     };
-    // The tray's thread is not waited for, and the process ends at once:
-    // waiting there could hold the ports past the start of the next one.
-    std::mem::forget(tray);
+    // The tray icon is taken away (or it stays as a ghost until hovered),
+    // waiting a moment at most for its thread.
+    let (gone_tx, gone) = mpsc::channel();
+    let _ = thread::Builder::new()
+        .name("tray-end".into())
+        .spawn(move || {
+            drop(tray);
+            let _ = gone_tx.send(());
+        });
+    let _ = gone.recv_timeout(Duration::from_secs(1));
     let code = if restart.load(Ordering::Acquire) {
         start_again(command)
     } else {
@@ -269,24 +297,35 @@ fn take_lock(wait: Duration) -> Option<std::net::TcpListener> {
 /// How often the settings file is looked at for a change.
 const SETTINGS_CHECK_EVERY: Duration = Duration::from_secs(1);
 
-/// Asks `status` to quit, with `restart` set, once the settings file changes.
-fn watch_settings(status: Arc<Status>, restart: Arc<AtomicBool>) {
+/// When the settings file changes, asks the running server or client to stop
+/// with `reload` set, so it runs again with them in this process; with
+/// `restart` instead when an update put a new program in place
+/// ([`update::RESTART_MARK`] beside the settings file).
+fn watch_settings(status: Arc<Status>, restart: Arc<AtomicBool>, reload: Arc<AtomicBool>) {
     let Some(path) = config::path() else {
         return;
     };
+    let mark = path.with_file_name(update::RESTART_MARK);
     let stamp = move || std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-    let first = stamp();
+    let mut last = stamp();
     let _ = thread::Builder::new()
         .name("settings".into())
         .spawn(move || {
-            while !status.quit_requested() {
+            loop {
                 thread::sleep(SETTINGS_CHECK_EVERY);
-                if stamp() != first {
-                    eprintln!("floe: the settings changed, starting again");
+                let now = stamp();
+                if now == last {
+                    continue;
+                }
+                last = now;
+                if std::fs::remove_file(&mark).is_ok() {
+                    eprintln!("floe: updated, starting the new program");
                     restart.store(true, Ordering::Release);
                     status.request_quit();
                     return;
                 }
+                reload.store(true, Ordering::Release);
+                status.request_quit();
             }
         });
 }

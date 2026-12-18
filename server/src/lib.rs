@@ -308,19 +308,35 @@ where
         hub: hub_tx,
         punchers: Arc::default(),
     });
-    {
-        let punchers = net.punchers.clone();
+    // Set as this ends, so the threads holding the ports let go of them and
+    // the next run in this process can bind them again.
+    let stop = Arc::new(AtomicBool::new(false));
+    let punch = {
+        let (punchers, stop) = (net.punchers.clone(), stop.clone());
+        udp.set_read_timeout(Some(PUNCH_POLL))?;
         thread::Builder::new()
             .name("punch".into())
-            .spawn(move || punch_loop(udp, punchers))?;
-    }
+            .spawn(move || punch_loop(udp, punchers, stop))?
+    };
     status.set_waiting();
-    let incoming = filelink::listen(listener, cfg.secret.clone());
+    let wake = listener.local_addr()?;
+    let incoming = filelink::listen(listener, cfg.secret.clone(), stop.clone());
     loop {
         if status.quit_requested() {
             log!("quit");
             let _ = net.hub.send(Event::Quit);
             let _ = hub.join();
+            stop.store(true, Ordering::Release);
+            let wake = SocketAddr::new(
+                if wake.ip().is_unspecified() {
+                    IpAddr::from([127, 0, 0, 1])
+                } else {
+                    wake.ip()
+                },
+                wake.port(),
+            );
+            let _ = TcpStream::connect_timeout(&wake, Duration::from_secs(1));
+            let _ = punch.join();
             return Ok(());
         }
         let (stream, addr) = match incoming.recv_timeout(QUIT_POLL) {
@@ -581,9 +597,12 @@ type Punchers = Arc<Mutex<HashMap<u64, Puncher>>>;
 /// server port, for clients whose UDP port differs from the server port. One
 /// thread reads them for every session, trying the keys of the sessions from
 /// the sender's address.
-fn punch_loop(socket: UdpSocket, punchers: Punchers) {
+fn punch_loop(socket: UdpSocket, punchers: Punchers, stop: Arc<AtomicBool>) {
     let mut buf = [0u8; MOTION_PACKET_LEN + 1];
     loop {
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
         let (n, src) = match socket.recv_from(&mut buf) {
             Ok(r) => r,
             Err(e)
