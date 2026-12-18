@@ -8,8 +8,9 @@
 
 <p align="center">English | <a href="README.ko.md">한국어</a> | <a href="README.ja.md">日本語</a> | <a href="README.zh-CN.md">简体中文</a></p>
 
-<!-- A demo GIF of the cursor crossing between the computers goes here,
-     as ![...](docs/demo.gif), once it is filmed. -->
+<p align="center">
+  <img src="docs/demo.gif" alt="The cursor leaves one computer, types and pastes on another, and comes back" width="720" />
+</p>
 
 **Floe shares one mouse and keyboard between multiple computers.** The
 computer the mouse and keyboard are plugged into runs the server; each of the

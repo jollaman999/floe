@@ -8,8 +8,9 @@
 
 <p align="center"><a href="README.md">English</a> | 한국어 | <a href="README.ja.md">日本語</a> | <a href="README.zh-CN.md">简体中文</a></p>
 
-<!-- 커서가 컴퓨터 사이를 넘나드는 데모 GIF는 촬영이 끝나면
-     ![...](docs/demo.gif) 형태로 여기에 들어갑니다. -->
+<p align="center">
+  <img src="docs/demo.gif" alt="커서가 한 컴퓨터를 떠나 다른 컴퓨터에서 입력하고 붙여넣은 뒤 돌아오는 모습" width="720" />
+</p>
 
 **Floe는 마우스와 키보드 하나를 여러 대의 컴퓨터에서 함께 쓰는 프로그램입니다.**
 마우스와 키보드가 꽂힌 컴퓨터가 서버가 되고, 나머지 컴퓨터는 각각 클라이언트를

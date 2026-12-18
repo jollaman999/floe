@@ -8,8 +8,9 @@
 
 <p align="center"><a href="README.md">English</a> | <a href="README.ko.md">한국어</a> | 日本語 | <a href="README.zh-CN.md">简体中文</a></p>
 
-<!-- コンピューター間をカーソルが渡るデモ GIF は、撮影が終わったら
-     ![...](docs/demo.gif) として、ここに入ります。 -->
+<p align="center">
+  <img src="docs/demo.gif" alt="カーソルが一方のコンピューターを離れ、もう一方で入力と貼り付けをして戻ってくる様子" width="720" />
+</p>
 
 **Floe は、1 組のマウスとキーボードを複数のコンピューターで共有します。**
 マウスとキーボードがつながっているコンピューターがサーバーとなり、そのほかの
