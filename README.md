@@ -103,20 +103,23 @@ on the port: allow incoming on the server, and outgoing on the client.
 ```mermaid
 flowchart LR
     subgraph server [Server: the computer with the mouse]
-        capture[["Windows: mouse and keyboard hooks, raw mouse input<br/>GNOME: input capture portal, libei"]]
+        capture[["Catches the mouse and keyboard<br/>Windows: hooks · Linux: input capture portal · macOS: event tap"]]
     end
     subgraph client [Client]
-        inject[["GNOME remote desktop portal<br/>libei"]]
+        inject[["Moves the cursor, presses the keys<br/>Windows: SendInput · Linux: remote desktop portal · macOS: CGEvent"]]
     end
     capture == "UDP: cursor position, newest wins" ==> inject
     capture -- "TCP: keys, buttons, wheel, clipboard" --> inject
+    capture -. "TCP: copied files" .-> inject
 ```
 
 The client connects to the server over TCP on port 24900. Both prove they hold
 the same pairing secret without sending it, and derive keys for this connection
-only. The server then sends cursor positions over UDP to the same port number;
-the client keeps only the newest one it has, and hands it to GNOME through the
-remote desktop portal and libei.
+only. While the cursor is on a client, the server sends its position over UDP
+to the same port number; the client keeps only the newest one it has and puts
+the cursor there through its system's own input API. Keys, buttons, the wheel
+and the clipboard go over the TCP connection, and copied files over a second
+one beside it.
 
 ## Building
 
