@@ -1284,7 +1284,22 @@ impl SettingsApp {
                 .as_ref()
                 .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(1))
         {
-            self.live = Some((Instant::now(), crate::live::read()));
+            // State and the other end only: the rate changes every second, and
+            // a title changing that often makes the window stutter while resized.
+            self.live = Some((
+                Instant::now(),
+                crate::live::read_parts().map(|(_, status, peer)| {
+                    let state = status
+                        .split(" \u{b7} ")
+                        .next()
+                        .unwrap_or(&status)
+                        .to_string();
+                    match peer {
+                        Some(p) => format!("{state} \u{b7} {p}"),
+                        None => state,
+                    }
+                }),
+            ));
         }
         let live = self
             .live

@@ -40,15 +40,6 @@ pub fn publish(role: tray::Role, status: Arc<Status>) {
     });
 }
 
-/// The status line of the running server or client, if one runs.
-pub fn read() -> Option<String> {
-    let (_, status, peer) = read_parts()?;
-    Some(match peer {
-        Some(p) => format!("{status} \u{b7} {p}"),
-        None => status,
-    })
-}
-
 /// The role (`server` or `client`), state and rate, and the other end of
 /// the running one, if one runs.
 pub fn read_parts() -> Option<(String, String, Option<String>)> {
