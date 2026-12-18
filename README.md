@@ -112,9 +112,8 @@ moving freely and smoothly across machines.
 
    On a Windows server, install asks once through UAC to let Floe through the
    firewall: TCP and UDP on the server's port (24900 unless the settings say
-   otherwise), on private and domain networks only. On a network Windows calls
-   public, make it private for clients to connect, and after changing the port,
-   install again.
+   otherwise), on private, domain and public networks alike. After changing
+   the port, install again.
 
 3. Click the tray icon (on GNOME: double-click, or the middle button) to open
    the settings window:

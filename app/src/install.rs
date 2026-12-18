@@ -407,13 +407,15 @@ fn server_port() -> u16 {
 }
 
 /// The PowerShell that lets the server at `bin` take TCP and UDP on `port`,
-/// on private and domain networks only: not on a public one, such as a café's.
+/// on every network type, public ones included: a computer Windows put on a
+/// public network must still be reachable by its clients. Only that port is
+/// opened, and only clients holding the pairing secret get past the handshake.
 #[cfg(any(windows, test))]
 fn firewall_rules(bin: &Path, port: u16) -> String {
     let rule = |proto: &str| {
         format!(
             "New-NetFirewallRule -DisplayName 'Floe server ({proto})' -Direction Inbound \
-             -Program '{}' -Protocol {proto} -LocalPort {port} -Profile Private,Domain \
+             -Program '{}' -Protocol {proto} -LocalPort {port} -Profile Any \
              -Action Allow",
             bin.display()
         )
@@ -484,7 +486,7 @@ mod firewall_tests {
     use super::*;
 
     #[test]
-    fn rules_allow_only_the_port_on_private_and_domain_networks() {
+    fn rules_allow_only_the_port_on_every_network_type() {
         let r = firewall_rules(Path::new(r"C:\Users\u\AppData\Local\floe\floe.exe"), 25000);
         assert!(
             r.starts_with(
@@ -496,7 +498,7 @@ mod firewall_tests {
             let rule = format!(
                 "New-NetFirewallRule -DisplayName 'Floe server ({proto})' -Direction Inbound \
                  -Program 'C:\\Users\\u\\AppData\\Local\\floe\\floe.exe' -Protocol {proto} \
-                 -LocalPort 25000 -Profile Private,Domain -Action Allow"
+                 -LocalPort 25000 -Profile Any -Action Allow"
             );
             assert!(r.contains(&rule), "{r}");
         }
