@@ -3,6 +3,7 @@ name = "floe"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "A low-latency KVM built for high polling rate mice"
 
 [[bin]]
 name = "floe"

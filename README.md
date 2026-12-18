@@ -1,5 +1,7 @@
 # Floe
 
+A low-latency KVM built for high polling rate mice.
+
 Floe shares one mouse and keyboard between computers over the network: the
 machine with the mouse runs the server (Windows first) and the other machine runs
 the client (Linux GNOME Wayland first), with the cursor crossing over at a screen
