@@ -21,6 +21,11 @@ use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, Unho
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
+use windows_sys::Win32::UI::Input::{
+    GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, MOUSE_VIRTUAL_DESKTOP, RAWINPUT,
+    RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT, RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEMOUSE,
+    RegisterRawInputDevices,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     EVENT_SYSTEM_FOREGROUND, GetCursorPos, GetMessageW, GetSystemMetrics, HC_ACTION, HHOOK,
@@ -28,7 +33,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     MSLLHOOKSTRUCT, PostThreadMessageW, RegisterClassExW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos, SetTimer, SetWindowsHookExW,
     UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
-    WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+    WM_APP, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WM_XBUTTONDOWN,
     WM_XBUTTONUP, WNDCLASSEXW,
 };
@@ -102,6 +107,7 @@ fn with_ctx<R>(f: impl FnOnce(&mut Ctx) -> R) -> Option<R> {
 #[derive(Default)]
 struct Stats {
     hook_moves: u64,
+    raw: u64,
     motions_logged: u64,
     errors_logged: u64,
 }
@@ -115,6 +121,9 @@ struct Ctx {
     /// Where the local cursor is held while remote.
     anchor: Anchor,
     stats: Stats,
+    /// Last position of an absolute pointing device (remote desktop, tablet),
+    /// to turn its positions into moves.
+    last_abs: Option<(i32, i32)>,
 }
 
 impl Ctx {
@@ -165,10 +174,9 @@ impl Ctx {
         match msg {
             WM_MOUSEMOVE => {
                 if self.engine.is_remote() {
+                    // Swallowed so the cursor stays on the anchor; the move
+                    // itself comes from Raw Input (`on_raw`).
                     self.stats.hook_moves += 1;
-                    if let Some((dx, dy)) = self.anchor.delta((info.pt.x, info.pt.y)) {
-                        self.engine.on_raw_motion(dx, dy, out);
-                    }
                     return true;
                 }
                 let (x, y, edge) = probe(self.side, info.pt);
@@ -194,6 +202,34 @@ impl Ctx {
         }
     }
 
+    fn on_raw(&mut self, raw: RawMove) {
+        if !self.engine.is_remote() {
+            self.last_abs = None;
+            return;
+        }
+        let (dx, dy) = match raw {
+            RawMove::Relative(dx, dy) => (dx, dy),
+            RawMove::Absolute { x, y, virtual_desk } => {
+                let area = if virtual_desk {
+                    virtual_screen()
+                } else {
+                    monitor_at((0, 0)).unwrap_or_else(virtual_screen)
+                };
+                let px = area.left + (i64::from(x) * i64::from(area.width()) / 65_535) as i32;
+                let py = area.top + (i64::from(y) * i64::from(area.height()) / 65_535) as i32;
+                match self.last_abs.replace((px, py)) {
+                    Some((lx, ly)) => (px - lx, py - ly),
+                    None => return,
+                }
+            }
+        };
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        self.stats.raw += 1;
+        self.engine.on_raw_motion(dx, dy, &mut self.out);
+    }
+
     /// Puts the cursor back on the anchor if something else moved it, since
     /// moves are measured from there.
     fn keep_anchor(&self) {
@@ -214,8 +250,10 @@ impl Ctx {
         let motions = self.motion.sent() - self.stats.motions_logged;
         let errors = self.motion.send_errors() - self.stats.errors_logged;
         let moves = self.stats.hook_moves;
+        let raw = self.stats.raw;
         self.stats = Stats {
             hook_moves: 0,
+            raw: 0,
             motions_logged: self.motion.sent(),
             errors_logged: self.motion.send_errors(),
         };
@@ -227,7 +265,9 @@ impl Ctx {
             .virtual_cursor()
             .map(|(x, y)| format!(", client cursor ({x}, {y})"))
             .unwrap_or_default();
-        log!("current rate {motions} Hz (hook moves {moves}/s, send errors {errors}){at}");
+        log!(
+            "current rate {motions} Hz (raw {raw}/s, hook moves {moves}/s, send errors {errors}){at}"
+        );
     }
 }
 
@@ -379,6 +419,17 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_INPUT => {
+            if let Some(raw) = read_raw_mouse(lparam) {
+                warp(
+                    with_ctx(|c| {
+                        c.on_raw(raw);
+                        c.flush()
+                    })
+                    .flatten(),
+                );
+            }
+        }
         WM_TIMER if wparam == STATS_TIMER => {
             let remote = with_ctx(|c| {
                 c.keep_anchor();
@@ -431,6 +482,38 @@ unsafe extern "system" fn foreground_changed(
     }
 }
 
+enum RawMove {
+    Relative(i32, i32),
+    Absolute { x: i32, y: i32, virtual_desk: bool },
+}
+
+fn read_raw_mouse(lparam: LPARAM) -> Option<RawMove> {
+    let mut raw: RAWINPUT = unsafe { zeroed() };
+    let mut size = size_of::<RAWINPUT>() as u32;
+    let n = unsafe {
+        GetRawInputData(
+            lparam as HRAWINPUT,
+            RID_INPUT,
+            &mut raw as *mut RAWINPUT as *mut c_void,
+            &mut size,
+            size_of::<RAWINPUTHEADER>() as u32,
+        )
+    };
+    if n == u32::MAX || raw.header.dwType != RIM_TYPEMOUSE {
+        return None;
+    }
+    let m = unsafe { raw.data.mouse };
+    if m.usFlags & MOUSE_MOVE_ABSOLUTE != 0 {
+        Some(RawMove::Absolute {
+            x: m.lLastX,
+            y: m.lLastY,
+            virtual_desk: m.usFlags & MOUSE_VIRTUAL_DESKTOP != 0,
+        })
+    } else {
+        Some(RawMove::Relative(m.lLastX, m.lLastY))
+    }
+}
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
@@ -441,6 +524,7 @@ struct Resources {
     hinstance: *mut c_void,
     hwnd: HWND,
     hooks: Vec<HHOOK>,
+    raw_registered: bool,
     /// Tells us when another window comes to the front.
     foreground: HWINEVENTHOOK,
 }
@@ -478,6 +562,7 @@ impl Resources {
             hinstance,
             hwnd,
             hooks: Vec::new(),
+            raw_registered: false,
             foreground: null_mut(),
         };
         if hwnd.is_null() {
@@ -486,6 +571,20 @@ impl Resources {
                 std::io::Error::last_os_error()
             ));
         }
+        let device = RAWINPUTDEVICE {
+            usUsagePage: 0x01,
+            usUsage: 0x02,
+            dwFlags: RIDEV_INPUTSINK,
+            hwndTarget: hwnd,
+        };
+        if unsafe { RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) } == 0 {
+            return Err(format!(
+                "RegisterRawInputDevices failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let mut res = res;
+        res.raw_registered = true;
         unsafe { SetTimer(hwnd, STATS_TIMER, 1000, None) };
         Ok(res)
     }
@@ -535,6 +634,15 @@ impl Drop for Resources {
             if !self.foreground.is_null() {
                 UnhookWinEvent(self.foreground);
             }
+            if self.raw_registered {
+                let device = RAWINPUTDEVICE {
+                    usUsagePage: 0x01,
+                    usUsage: 0x02,
+                    dwFlags: RIDEV_REMOVE,
+                    hwndTarget: null_mut(),
+                };
+                RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32);
+            }
             if !self.hwnd.is_null() {
                 KillTimer(self.hwnd, STATS_TIMER);
                 DestroyWindow(self.hwnd);
@@ -562,6 +670,7 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
             out: Vec::new(),
             anchor: Anchor::default(),
             stats: Stats::default(),
+            last_abs: None,
         })
     });
     if let Err(e) = res.hook() {
