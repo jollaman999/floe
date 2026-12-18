@@ -63,7 +63,7 @@ pub(crate) fn run(
 ) -> Result<(), ServerError> {
     start_time();
     let backend = Arc::new(Backend::open()?);
-    let (listener, udp) = crate::bind_ports(cfg.listen)?;
+    let (listener, udp) = crate::held_ports(cfg.listen)?;
     log!("listening on {} (tcp+udp)", listener.local_addr()?);
     let (b1, b2) = (backend.clone(), backend);
     serve(

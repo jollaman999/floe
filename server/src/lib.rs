@@ -213,7 +213,7 @@ pub fn run_watched(
         win::init_process();
         #[cfg(target_os = "macos")]
         mac::init_process()?;
-        let (listener, udp) = bind_ports(cfg.listen)?;
+        let (listener, udp) = held_ports(cfg.listen)?;
         log!("listening on {} (tcp+udp)", listener.local_addr()?);
         serve(
             listener,
@@ -247,6 +247,24 @@ fn open_clipboard() -> Result<Box<dyn Clipboard + Send>, ClipError> {
 /// How long [`bind_listener`] waits for a port still held by a server that is
 /// ending (one starting again after its settings changed).
 const BIND_WAIT: Duration = Duration::from_secs(30);
+
+/// The ports this process holds, kept across runs: settings applied in the
+/// process run the server again on clones of the same sockets, so nothing has
+/// to let go of a port and bind it again.
+static PORTS: Mutex<Option<(SocketAddr, TcpListener, UdpSocket)>> = Mutex::new(None);
+
+/// Clones of the TCP and UDP sockets on `addr`, bound the first time (or when
+/// `addr` changed).
+pub(crate) fn held_ports(addr: SocketAddr) -> io::Result<(TcpListener, UdpSocket)> {
+    let mut held = lock(&PORTS);
+    if !held.as_ref().is_some_and(|(a, _, _)| *a == addr) {
+        *held = None;
+        let (l, u) = bind_ports(addr)?;
+        *held = Some((addr, l, u));
+    }
+    let (_, l, u) = held.as_ref().expect("bound above");
+    Ok((l.try_clone()?, u.try_clone()?))
+}
 
 /// Binds TCP and UDP on `addr`, trying again for [`BIND_WAIT`] while either
 /// is in use: the server before this one lets go of both only as it ends.
