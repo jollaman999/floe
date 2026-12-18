@@ -3,7 +3,7 @@
 //! (Linux) or from known file names under the system font directories.
 //! Without one the settings window falls back to English.
 
-#![cfg_attr(windows, allow(dead_code))]
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use std::io;
 use std::path::{Path, PathBuf};

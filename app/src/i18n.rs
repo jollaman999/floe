@@ -1,6 +1,6 @@
 //! Languages of the settings window: which ones there are, the name of each in
 //! itself, and the one the desktop runs in.
-#![cfg_attr(windows, allow(dead_code))]
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 /// A language the texts are translated to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
