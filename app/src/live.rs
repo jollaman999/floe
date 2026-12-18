@@ -41,12 +41,13 @@ pub fn log_path() -> PathBuf {
     dir.join("floe.log")
 }
 
-/// Writes the status of `role` every second until `status` asks to quit,
-/// then removes the file.
+/// Writes the status of `role` every second for as long as the process runs:
+/// a quit that only runs the server or client again with new settings must
+/// not take the status away. [`clear`] removes it as the process ends.
 pub fn publish(role: tray::Role, status: Arc<Status>) {
     let _ = thread::Builder::new().name("live".into()).spawn(move || {
         let path = path();
-        while !status.quit_requested() {
+        loop {
             let view = tray::View::new(role, &status.snapshot());
             let role = match role {
                 tray::Role::Server => "server",
@@ -56,8 +57,12 @@ pub fn publish(role: tray::Role, status: Arc<Status>) {
             let _ = fs::write(&path, format!("{role}\n{}\n{peer}\n", view.status_line));
             thread::sleep(Duration::from_secs(1));
         }
-        let _ = fs::remove_file(&path);
     });
+}
+
+/// Removes the status file, as the process ends.
+pub fn clear() {
+    let _ = fs::remove_file(path());
 }
 
 /// The role (`server` or `client`), state and rate, and the other end of

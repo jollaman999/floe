@@ -264,6 +264,7 @@ fn with_tray(
             let _ = gone_tx.send(());
         });
     let _ = gone.recv_timeout(Duration::from_secs(1));
+    live::clear();
     let code = if restart.load(Ordering::Acquire) {
         let cmd = next.lock().unwrap_or_else(|e| e.into_inner()).clone();
         start_again(&cmd)
