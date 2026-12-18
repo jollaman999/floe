@@ -24,8 +24,9 @@ computers holds moves back to send them later in a batch.
 
 Status: work in progress. The server and the client each run on Windows or on
 Linux with GNOME on Wayland; a server takes several clients at once. Linux X11
-sessions (Xfce and other X11 desktops) work too, so far without clipboard and
-file sharing, and have only been tried on virtual X displays. A macOS server
+sessions (Xfce and other X11 desktops) work too, sharing text, HTML and images
+through the clipboard but not yet copied files, and have only been tried on
+virtual X displays. A macOS server
 and client are written and built and unit tested on macOS in CI, but have not
 been tried on a real Mac yet. It is a new program with its own
 protocol and does not work with Synergy, Deskflow or Input Leap.

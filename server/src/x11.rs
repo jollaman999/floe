@@ -14,7 +14,8 @@
 //! Leaving lets go of the grabs and puts the cursor just inside the edge it
 //! left by.
 //!
-//! The clipboard is not shared in an X11 session yet.
+//! The clipboard is shared through the `CLIPBOARD` selection (text, HTML and
+//! PNG; see `clip::x11`).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -102,7 +103,7 @@ pub(crate) fn run(
 }
 
 fn open_clipboard() -> Result<Box<dyn Clipboard + Send>, ClipError> {
-    Err(ClipError::Os("not implemented in X11 sessions yet".into()))
+    Ok(Box::new(clip::x11::X11Clipboard::new()?))
 }
 
 /// The X connections and what the capture uses of them.

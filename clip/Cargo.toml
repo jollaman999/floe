@@ -11,6 +11,7 @@ image = { version = "0.25", default-features = false, features = ["bmp", "png"] 
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
+x11rb = { version = "0.14", features = ["xfixes"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

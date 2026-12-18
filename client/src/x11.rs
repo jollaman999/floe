@@ -8,7 +8,8 @@
 //! wheel notches are presses of buttons 4 to 7. The layout is read again
 //! every `SCREEN_POLL`, so a monitor change reaches the server.
 //!
-//! The clipboard is not shared in an X11 session yet.
+//! The clipboard is shared through the `CLIPBOARD` selection (text, HTML and
+//! PNG; see `clip::x11`).
 
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -89,7 +90,16 @@ pub(crate) fn start(
         .is_some_and(|v| v.major_version > 1 || v.minor_version >= 5);
     let screen = read_screen(&conn, root, randr)
         .ok_or_else(|| ClientError::Injector("no monitor found".into()))?;
-    log("clipboard not shared: not implemented in X11 sessions yet");
+    let clip = match clip::x11::X11Clipboard::new()
+        .map_err(|e| e.to_string())
+        .and_then(|cb| crate::cliplink::ClipLink::start(Box::new(cb)).map_err(|e| e.to_string()))
+    {
+        Ok(link) => Some(std::sync::Arc::new(link)),
+        Err(e) => {
+            log(format!("clipboard not shared: {e}"));
+            None
+        }
+    };
     let _ = events.send(Event::Screen(screen.clone()));
     let (tx, rx) = mpsc::channel();
     let thread = thread::Builder::new()
@@ -113,13 +123,7 @@ pub(crate) fn start(
             let why = inj.run(&rx);
             let _ = inj.events.send(Event::InjectorFailed(why));
         })?;
-    Ok((
-        InjectorHandle {
-            cmds: tx,
-            clip: None,
-        },
-        thread,
-    ))
+    Ok((InjectorHandle { cmds: tx, clip }, thread))
 }
 
 /// The RandR monitors, or the root window when there are none.
