@@ -1,5 +1,5 @@
 //! X11 injector (Xfce and other X11 sessions): XTEST on a thread
-//! of its own.
+//! of its own, and motion on the motion thread (see `DirectMotion`).
 //!
 //! X11 sessions have no RemoteDesktop portal, so input goes in through the
 //! XTEST extension instead. The screen regions are the RandR monitors (the
@@ -11,8 +11,10 @@
 //! The clipboard is shared through the `CLIPBOARD` selection (text, HTML and
 //! PNG; see `clip::x11`).
 
+use std::io::{self, IoSlice};
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -21,12 +23,15 @@ use x11rb::connection::Connection;
 use x11rb::protocol::randr::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{self, ConnectionExt as _};
 use x11rb::protocol::xtest::ConnectionExt as _;
-use x11rb::rust_connection::RustConnection;
+use x11rb::reexports::x11rb_protocol::parse_display::parse_display;
+use x11rb::reexports::x11rb_protocol::xauth::get_auth;
+use x11rb::rust_connection::{DefaultStream, PollMode, RustConnection, Stream};
+use x11rb::utils::RawFdContainer;
 
 use crate::ClientError;
 use crate::inject::{
-    BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE, Cmd, Ignored, Op, Rect, Screen, State,
-    coalesce,
+    BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE, Cmd, CmdReceiver, Ignored, MoveNow, Op,
+    Rect, Screen, Shared, State, cmd_channel, coalesce,
 };
 use crate::session::{Event, InjectorHandle};
 
@@ -65,8 +70,8 @@ pub(crate) fn start(
     events: Sender<Event>,
     status: Arc<Status>,
 ) -> Result<(InjectorHandle, JoinHandle<()>), ClientError> {
-    let (conn, screen_num) = RustConnection::connect(None)
-        .map_err(|e| ClientError::Injector(format!("cannot open the X display: {e}")))?;
+    let (conn, screen_num) =
+        connect().map_err(|e| ClientError::Injector(format!("cannot open the X display: {e}")))?;
     let root = conn.setup().roots[screen_num].root;
     match conn
         .xtest_get_version(2, 2)
@@ -101,34 +106,135 @@ pub(crate) fn start(
         }
     };
     let _ = events.send(Event::Screen(screen.clone()));
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = cmd_channel();
+    let conn = Arc::new(conn);
+    let shared = Arc::new(Shared::new(
+        Injector {
+            conn: conn.clone(),
+            root,
+            state: State::new(screen),
+            wheel: Wheel::default(),
+            status,
+            moves: 0,
+            coalesced: 0,
+            stats_at: Instant::now(),
+            ignored_logged: Ignored::default(),
+            unmapped: Vec::new(),
+        },
+        &rx,
+    ));
+    let direct = shared.clone();
     let thread = thread::Builder::new()
         .name("inject".into())
         .spawn(move || {
             proto::prio::raise_current_thread("inject");
-            let mut inj = Injector {
+            let mut thread = InjectThread {
+                shared,
                 conn,
                 root,
                 randr,
-                state: State::new(screen),
-                wheel: Wheel::default(),
                 events,
-                status,
-                moves: 0,
-                coalesced: 0,
-                stats_at: Instant::now(),
-                ignored_logged: Ignored::default(),
-                unmapped: Vec::new(),
                 errors: 0,
             };
-            let why = inj.run(&rx);
-            let _ = inj.events.send(Event::InjectorFailed(why));
+            let why = thread.run(&rx);
+            let _ = thread.events.send(Event::InjectorFailed(why));
         })?;
-    Ok((InjectorHandle { cmds: tx, clip }, thread))
+    Ok((
+        InjectorHandle {
+            cmds: tx,
+            clip,
+            direct: Some(direct),
+        },
+        thread,
+    ))
+}
+
+/// The connection to the X server.
+type XConn = RustConnection<XStream>;
+
+/// The X server socket, without the `poll` before each write.
+///
+/// x11rb polls the socket for "readable or writable" before every write,
+/// and a motion is two of them (the request, then the flush) on top of the
+/// write itself. The writes do not block and a full socket says so
+/// (`WouldBlock`); x11rb then reads what came in and polls again before
+/// the next try. So the poll is only made, and waits, once a write found
+/// the socket full; until then the socket is taken to be writable.
+struct XStream {
+    inner: DefaultStream,
+    /// A write found the socket full, and no poll has waited since.
+    full: AtomicBool,
+}
+
+impl XStream {
+    fn noted(&self, r: io::Result<usize>) -> io::Result<usize> {
+        if matches!(&r, Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
+            self.full.store(true, Ordering::Relaxed);
+        }
+        r
+    }
+}
+
+impl Stream for XStream {
+    fn poll(&self, mode: PollMode) -> io::Result<()> {
+        if matches!(mode, PollMode::ReadAndWritable) && !self.full.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        self.inner.poll(mode)?;
+        if mode.writable() {
+            self.full.store(false, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    fn read(&self, buf: &mut [u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
+        self.inner.read(buf, fds)
+    }
+
+    fn write(&self, buf: &[u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
+        self.noted(self.inner.write(buf, fds))
+    }
+
+    fn write_vectored(
+        &self,
+        bufs: &[IoSlice<'_>],
+        fds: &mut Vec<RawFdContainer>,
+    ) -> io::Result<usize> {
+        self.noted(self.inner.write_vectored(bufs, fds))
+    }
+}
+
+/// `RustConnection::connect(None)` on an [`XStream`]: the display from
+/// `DISPLAY`, its first address that answers, the Xauthority cookie for it.
+fn connect() -> Result<(XConn, usize), String> {
+    let display = parse_display(None).map_err(|e| e.to_string())?;
+    let screen = usize::from(display.screen);
+    let mut error = String::from("no address to connect to");
+    for addr in display.connect_instruction() {
+        match DefaultStream::connect(&addr) {
+            Ok((stream, (family, address))) => {
+                // As x11rb does: without a cookie, try without authorization.
+                let (name, data) = get_auth(family, &address, display.display)
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                let stream = XStream {
+                    inner: stream,
+                    full: AtomicBool::new(false),
+                };
+                return RustConnection::connect_to_stream_with_auth_info(
+                    stream, screen, name, data,
+                )
+                .map(|c| (c, screen))
+                .map_err(|e| e.to_string());
+            }
+            Err(e) => error = e.to_string(),
+        }
+    }
+    Err(error)
 }
 
 /// The RandR monitors, or the root window when there are none.
-fn read_screen(conn: &RustConnection, root: xproto::Window, randr: bool) -> Option<Screen> {
+fn read_screen(conn: &XConn, root: xproto::Window, randr: bool) -> Option<Screen> {
     let mut regions = Vec::new();
     if randr && let Ok(reply) = randr::get_monitors(conn, root, true).map(|c| c.reply()) {
         match reply {
@@ -169,6 +275,16 @@ impl Fake {
             detail,
             x: 0,
             y: 0,
+        }
+    }
+
+    /// An absolute move (a relative one has detail 1).
+    fn move_to(x: f32, y: f32) -> Fake {
+        Fake {
+            kind: xproto::MOTION_NOTIFY_EVENT,
+            detail: 0,
+            x: x.round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16,
+            y: y.round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16,
         }
     }
 }
@@ -216,13 +332,7 @@ impl Wheel {
 /// The XTEST requests for `op`; empty when X has no way to inject it.
 fn fakes_of(op: &Op, wheel: &mut Wheel) -> Vec<Fake> {
     match *op {
-        Op::MoveTo { x, y } => vec![Fake {
-            kind: xproto::MOTION_NOTIFY_EVENT,
-            // Absolute (a relative move has detail 1).
-            detail: 0,
-            x: x.round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16,
-            y: y.round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16,
-        }],
+        Op::MoveTo { x, y } => vec![Fake::move_to(x, y)],
         Op::Button { code, down } => x_button(code)
             .map(|b| {
                 let kind = if down {
@@ -256,13 +366,12 @@ fn fakes_of(op: &Op, wheel: &mut Wheel) -> Vec<Fake> {
     }
 }
 
+/// What the injector thread and the motion thread share, behind one lock.
 struct Injector {
-    conn: RustConnection,
+    conn: Arc<XConn>,
     root: xproto::Window,
-    randr: bool,
     state: State,
     wheel: Wheel,
-    events: Sender<Event>,
     status: Arc<Status>,
     moves: u64,
     coalesced: u64,
@@ -270,14 +379,26 @@ struct Injector {
     ignored_logged: Ignored,
     /// Key codes and buttons already logged as having no X mapping.
     unmapped: Vec<String>,
+}
+
+/// The `inject` thread: applies the commands, follows the monitors and
+/// reads the errors the X server sends back.
+struct InjectThread {
+    shared: Arc<Shared<Injector>>,
+    /// The same connection the injector has, for the round trips made
+    /// without holding the lock.
+    conn: Arc<XConn>,
+    root: xproto::Window,
+    randr: bool,
+    events: Sender<Event>,
     /// X errors seen so far.
     errors: u64,
 }
 
-impl Injector {
+impl InjectThread {
     /// Runs until the connection side goes away or the X connection breaks;
     /// returns why.
-    fn run(&mut self, rx: &Receiver<Cmd>) -> String {
+    fn run(&mut self, rx: &CmdReceiver) -> String {
         let mut batch = Vec::new();
         let mut screen_at = Instant::now();
         loop {
@@ -293,7 +414,11 @@ impl Injector {
                 }
             }
             if !batch.is_empty() {
-                let r = self.apply(&mut batch);
+                let received = batch.len();
+                let mut inj = self.shared.lock();
+                let r = inj.apply(&mut batch);
+                rx.applied(received);
+                drop(inj);
                 batch.clear();
                 if let Err(why) = r {
                     return why;
@@ -308,10 +433,12 @@ impl Injector {
             if let Err(why) = self.read_errors() {
                 return why;
             }
-            self.log_stats();
+            self.shared.lock().log_stats();
         }
     }
 
+    /// Reads the monitors again. The round trips go without the lock, so
+    /// the motion thread does not wait for them.
     fn check_screen(&mut self) -> Result<(), String> {
         // A broken connection shows up here even while nothing is injected.
         self.conn
@@ -322,9 +449,11 @@ impl Injector {
         let Some(screen) = read_screen(&self.conn, self.root, self.randr) else {
             return Ok(());
         };
-        if *self.state.screen() != screen {
+        let mut inj = self.shared.lock();
+        if *inj.state.screen() != screen {
             log(format!("monitors changed: {screen}"));
-            self.state.set_screen(screen.clone());
+            inj.state.set_screen(screen.clone());
+            drop(inj);
             let _ = self.events.send(Event::Screen(screen));
         }
         Ok(())
@@ -346,6 +475,32 @@ impl Injector {
             }
         }
     }
+}
+
+impl Injector {
+    fn fake(&self, f: Fake) -> Result<(), String> {
+        self.conn
+            .xtest_fake_input(
+                f.kind,
+                f.detail,
+                x11rb::CURRENT_TIME,
+                self.root,
+                f.x,
+                f.y,
+                0,
+            )
+            .map(|_| ())
+            .map_err(|e| format!("X connection: {e}"))
+    }
+
+    fn flush(&self) -> Result<(), String> {
+        self.conn.flush().map_err(|e| format!("X connection: {e}"))
+    }
+
+    fn count_move(&mut self) {
+        self.moves += 1;
+        self.status.count_motion();
+    }
 
     fn apply(&mut self, batch: &mut Vec<Cmd>) -> Result<(), String> {
         self.coalesced += coalesce(batch) as u64;
@@ -364,8 +519,7 @@ impl Injector {
         let mut sent = false;
         for op in &ops {
             if matches!(op, Op::MoveTo { .. }) {
-                self.moves += 1;
-                self.status.count_motion();
+                self.count_move();
             }
             let fakes = fakes_of(op, &mut self.wheel);
             if fakes.is_empty() && !matches!(op, Op::Scroll { .. }) {
@@ -380,24 +534,12 @@ impl Injector {
                 }
             }
             for f in fakes {
-                self.conn
-                    .xtest_fake_input(
-                        f.kind,
-                        f.detail,
-                        x11rb::CURRENT_TIME,
-                        self.root,
-                        f.x,
-                        f.y,
-                        0,
-                    )
-                    .map_err(|e| format!("X connection: {e}"))?;
+                self.fake(f)?;
                 sent = true;
             }
         }
         if sent {
-            self.conn
-                .flush()
-                .map_err(|e| format!("X connection: {e}"))?;
+            self.flush()?;
         }
         Ok(())
     }
@@ -420,9 +562,72 @@ impl Injector {
     }
 }
 
+impl MoveNow for Injector {
+    /// One `FakeInput` and a flush (one write to the X server, no round
+    /// trip), as `apply` does for a lone motion. The errors the X server
+    /// sends back are left for the injector thread to read.
+    fn move_now(&mut self, x: i32, y: i32) -> bool {
+        let Some((x, y)) = self.state.motion(x, y) else {
+            return true;
+        };
+        self.count_move();
+        let sent = self
+            .fake(Fake::move_to(x as f32, y as f32))
+            .and_then(|()| self.flush());
+        self.log_stats();
+        sent.is_ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stream_polls_only_once_a_write_found_it_full() {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+        let (ours, mut peer) = UnixStream::pair().unwrap();
+        let (inner, _) = DefaultStream::from_unix_stream(ours).unwrap();
+        let s = XStream {
+            inner,
+            full: AtomicBool::new(false),
+        };
+        // Nothing to read and nothing polled: returns at once.
+        s.poll(PollMode::ReadAndWritable).unwrap();
+        let chunk = [0u8; 4096];
+        let mut fds = Vec::new();
+        let mut written = 0;
+        loop {
+            match s.write(&chunk, &mut fds) {
+                Ok(n) => written += n,
+                Err(e) => {
+                    assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+                    break;
+                }
+            }
+        }
+        assert!(s.full.load(Ordering::Relaxed));
+        let reader = thread::spawn(move || {
+            peer.set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
+            let mut buf = [0u8; 65536];
+            let mut total = 0;
+            while let Ok(n) = peer.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                total += n;
+            }
+            total
+        });
+        // Waits for the peer to make room, then writes go on.
+        s.poll(PollMode::ReadAndWritable).unwrap();
+        assert!(!s.full.load(Ordering::Relaxed));
+        written += s.write(&chunk, &mut fds).unwrap();
+        drop(s);
+        assert_eq!(reader.join().unwrap(), written);
+    }
 
     #[test]
     fn picks_x11_from_the_session_type_or_the_displays() {

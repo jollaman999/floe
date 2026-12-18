@@ -1,4 +1,5 @@
-//! Windows injector: `SendInput` on a thread of its own.
+//! Windows injector: `SendInput` on a thread of its own, and for motion on
+//! the motion thread (see `DirectMotion`).
 //!
 //! The process is made Per-Monitor-V2 DPI aware so monitor rectangles and
 //! the virtual desktop are physical pixels. The monitors are the screen
@@ -8,7 +9,7 @@
 //! again every `SCREEN_POLL`, so a monitor change reaches the server.
 
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -34,7 +35,9 @@ use proto::status::Status;
 
 use crate::ClientError;
 use crate::cliplink::ClipLink;
-use crate::inject::{Cmd, Ignored, Op, Rect, Screen, State, coalesce};
+use crate::inject::{
+    Cmd, CmdReceiver, Ignored, MoveNow, Op, Rect, Screen, Shared, State, cmd_channel, coalesce,
+};
 use crate::session::{Event, InjectorHandle};
 use crate::winmap::{self, Input, Repeating};
 
@@ -85,28 +88,40 @@ pub(crate) fn start(
     log(format!("virtual desktop {}", layout.desk));
     let clip = join_clipboard();
     let _ = events.send(Event::Screen(layout.screen.clone()));
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = cmd_channel();
+    let shared = Arc::new(Shared::new(
+        Injector {
+            state: Repeating::new(State::new(layout.screen.clone())),
+            layout,
+            events,
+            status,
+            moves: 0,
+            coalesced: 0,
+            stats_at: Instant::now(),
+            ignored_logged: Ignored::default(),
+            unmapped: Vec::new(),
+            inputs: Vec::new(),
+            failing: false,
+            failures: 0,
+        },
+        &rx,
+    ));
+    let direct = shared.clone();
     let thread = thread::Builder::new()
         .name("inject".into())
         .spawn(move || {
             proto::prio::raise_current_thread("inject");
-            let mut inj = Injector {
-                state: Repeating::new(State::new(layout.screen.clone())),
-                layout,
-                events,
-                status,
-                moves: 0,
-                coalesced: 0,
-                stats_at: Instant::now(),
-                ignored_logged: Ignored::default(),
-                unmapped: Vec::new(),
-                failing: false,
-                failures: 0,
-            };
-            let why = inj.run(&rx);
-            let _ = inj.events.send(Event::InjectorFailed(why));
+            let why = run(&shared, &rx);
+            let _ = shared.lock().events.send(Event::InjectorFailed(why));
         })?;
-    Ok((InjectorHandle { cmds: tx, clip }, thread))
+    Ok((
+        InjectorHandle {
+            cmds: tx,
+            clip,
+            direct: Some(direct),
+        },
+        thread,
+    ))
 }
 
 /// Display scale in percent of the primary monitor (100 at 96 DPI).
@@ -239,41 +254,46 @@ struct Injector {
     ignored_logged: Ignored,
     /// Key codes and buttons already logged as having no Windows mapping.
     unmapped: Vec<String>,
+    /// Kept from motion to motion, so a motion allocates nothing.
+    inputs: Vec<Input>,
     /// The last `SendInput` failed; the next success is logged.
     failing: bool,
     failures: u64,
 }
 
-impl Injector {
-    /// Runs until the connection side goes away; returns why.
-    fn run(&mut self, rx: &Receiver<Cmd>) -> String {
-        let mut batch = Vec::new();
-        let mut screen_at = Instant::now();
-        loop {
-            match rx.recv_timeout(SCREEN_POLL) {
-                Ok(c) => {
-                    batch.push(c);
-                    batch.extend(rx.try_iter());
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return "stopped".into(),
+/// The `inject` thread: runs until the connection side goes away; returns why.
+fn run(shared: &Shared<Injector>, rx: &CmdReceiver) -> String {
+    let mut batch = Vec::new();
+    let mut screen_at = Instant::now();
+    loop {
+        match rx.recv_timeout(SCREEN_POLL) {
+            Ok(c) => {
+                batch.push(c);
+                batch.extend(rx.try_iter());
             }
-            if screen_at.elapsed() >= SCREEN_POLL {
-                self.check_layout();
-                screen_at = Instant::now();
-            }
-            if !batch.is_empty() {
-                self.apply(&mut batch);
-                batch.clear();
-            }
-            self.log_stats();
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return "stopped".into(),
         }
+        if screen_at.elapsed() >= SCREEN_POLL {
+            // Read without the lock, so the motion thread does not wait.
+            if let Some(layout) = Layout::read() {
+                shared.lock().check_layout(layout);
+            }
+            screen_at = Instant::now();
+        }
+        let mut inj = shared.lock();
+        if !batch.is_empty() {
+            let received = batch.len();
+            inj.apply(&mut batch);
+            rx.applied(received);
+            batch.clear();
+        }
+        inj.log_stats();
     }
+}
 
-    fn check_layout(&mut self) {
-        let Some(layout) = Layout::read() else {
-            return;
-        };
+impl Injector {
+    fn check_layout(&mut self, layout: Layout) {
         if layout == self.layout {
             return;
         }
@@ -325,6 +345,11 @@ impl Injector {
             return;
         }
         let records: Vec<INPUT> = inputs.iter().map(to_win).collect();
+        self.send(&records);
+    }
+
+    /// `SendInput`, logging when it starts and stops failing.
+    fn send(&mut self, records: &[INPUT]) {
         let sent = unsafe {
             SendInput(
                 records.len() as u32,
@@ -369,5 +394,29 @@ impl Injector {
         self.coalesced = 0;
         self.failures = 0;
         self.stats_at = Instant::now();
+    }
+}
+
+impl MoveNow for Injector {
+    /// One `SendInput` of one absolute move, as `apply` does for a lone
+    /// motion, with no allocation. A failed `SendInput` (another desktop is
+    /// active) is logged and not retried, as in `apply`.
+    fn move_now(&mut self, x: i32, y: i32) -> bool {
+        let Some((x, y)) = self.state.state.motion(x, y) else {
+            return true;
+        };
+        self.moves += 1;
+        self.status.count_motion();
+        self.inputs.clear();
+        let op = Op::MoveTo {
+            x: x as f32,
+            y: y as f32,
+        };
+        if winmap::inputs_of(&op, &self.layout.desk, &mut self.inputs) {
+            let record = [to_win(&self.inputs[0])];
+            self.send(&record);
+        }
+        self.log_stats();
+        true
     }
 }

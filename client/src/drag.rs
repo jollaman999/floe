@@ -14,7 +14,6 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -22,7 +21,7 @@ use std::time::{Duration, Instant};
 use clip::files::{Finished, Notice, Reason};
 use proto::Msg;
 
-use crate::inject::Cmd;
+use crate::inject::{Cmd, CmdSender};
 
 /// Longest the drop waits for the files after the button went up.
 pub(crate) const HOLD_TIMEOUT: Duration = Duration::from_secs(60);
@@ -179,7 +178,7 @@ impl Tell {
 /// The drag state of one connection; see the module comment.
 pub(crate) struct Drag {
     sink: SharedSink,
-    inject: Sender<Cmd>,
+    inject: CmdSender,
     /// To the server.
     reply: Box<dyn Fn(Msg) + Send>,
     active: Option<Active>,
@@ -196,10 +195,14 @@ pub(crate) struct Drag {
 }
 
 impl Drag {
-    pub fn new(sink: SharedSink, inject: Sender<Cmd>, reply: Box<dyn Fn(Msg) + Send>) -> Drag {
+    pub fn new(
+        sink: SharedSink,
+        inject: impl Into<CmdSender>,
+        reply: Box<dyn Fn(Msg) + Send>,
+    ) -> Drag {
         Drag {
             sink,
-            inject,
+            inject: inject.into(),
             reply,
             active: None,
             waiting: None,

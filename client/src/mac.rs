@@ -211,7 +211,16 @@ pub(crate) fn start(
             inj.release();
             let _ = inj.events.send(Event::InjectorFailed(why));
         })?;
-    Ok((InjectorHandle { cmds: tx, clip }, thread))
+    // The event source is made on the inject thread and stays there, so
+    // motion is handed over to it rather than injected on the motion thread.
+    Ok((
+        InjectorHandle {
+            cmds: tx.into(),
+            clip,
+            direct: None,
+        },
+        thread,
+    ))
 }
 
 /// The pasteboard, shared with the server; `None` (logged) when it cannot be.

@@ -23,7 +23,7 @@ use std::io::{ErrorKind, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -42,7 +42,9 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 
 use crate::ClientError;
 use crate::cliplink::ClipLink;
-use crate::inject::{Cmd, Ignored, Op, Rect, Screen, State, coalesce};
+use crate::inject::{
+    Cmd, CmdReceiver, Ignored, MoveNow, Op, Rect, Screen, Shared, State, cmd_channel, coalesce,
+};
 use crate::portal;
 use crate::session::{Event, InjectorHandle};
 
@@ -199,32 +201,43 @@ pub(crate) fn start(
         }
     };
     let _ = events.send(Event::Screen(screen.clone()));
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = cmd_channel();
+    let shared = Arc::new(Shared::new(
+        Injector {
+            _conn: conn,
+            queue,
+            wl,
+            pointer,
+            keyboard,
+            mods: Mods::new(&keymap),
+            keymap,
+            state: State::new(screen),
+            wheel: Wheel::default(),
+            events,
+            status,
+            moves: 0,
+            coalesced: 0,
+            stats_at: Instant::now(),
+            ignored_logged: Ignored::default(),
+        },
+        &rx,
+    ));
+    let direct = shared.clone();
     let thread = thread::Builder::new()
         .name("inject".into())
         .spawn(move || {
             proto::prio::raise_current_thread("inject");
-            let mut inj = Injector {
-                _conn: conn,
-                queue,
-                wl,
-                pointer,
-                keyboard,
-                mods: Mods::new(&keymap),
-                keymap,
-                state: State::new(screen),
-                wheel: Wheel::default(),
-                events,
-                status,
-                moves: 0,
-                coalesced: 0,
-                stats_at: Instant::now(),
-                ignored_logged: Ignored::default(),
-            };
-            let why = inj.run(&rx);
-            let _ = inj.events.send(Event::InjectorFailed(why));
+            let why = run(&shared, &rx);
+            let _ = shared.lock().events.send(Event::InjectorFailed(why));
         })?;
-    Ok((InjectorHandle { cmds: tx, clip }, thread))
+    Ok((
+        InjectorHandle {
+            cmds: tx,
+            clip,
+            direct: Some(direct),
+        },
+        thread,
+    ))
 }
 
 /// Gives `keyboard` the keymap `text` (NUL-terminated, as `wl_keyboard`
@@ -890,37 +903,49 @@ struct Injector {
     ignored_logged: Ignored,
 }
 
-impl Injector {
-    /// Runs until the connection side goes away or the Wayland connection
-    /// breaks; returns why.
-    fn run(&mut self, rx: &Receiver<Cmd>) -> String {
-        let mut batch = Vec::new();
-        loop {
-            match rx.recv_timeout(POLL) {
-                Ok(c) => {
-                    batch.push(c);
-                    batch.extend(rx.try_iter());
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => {
-                    let _ = self.queue.flush();
-                    return "stopped".into();
-                }
+/// The `inject` thread: runs until the connection side goes away or the
+/// Wayland connection breaks; returns why.
+fn run(shared: &Shared<Injector>, rx: &CmdReceiver) -> String {
+    let mut batch = Vec::new();
+    loop {
+        let first = rx.recv_timeout(POLL);
+        let mut inj = shared.lock();
+        match first {
+            Ok(c) => {
+                batch.push(c);
+                batch.extend(rx.try_iter());
             }
-            if let Err(why) = self.read_wayland() {
-                return why;
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                let _ = inj.queue.flush();
+                return "stopped".into();
             }
-            self.check_keymap();
-            self.check_screen();
-            if !batch.is_empty() {
-                self.apply(&mut batch);
-                batch.clear();
-            }
-            if let Err(e) = self.queue.flush() {
-                return format!("Wayland connection: {e}");
-            }
-            self.log_stats();
         }
+        let received = batch.len();
+        let step = inj.step(&mut batch);
+        rx.applied(received);
+        batch.clear();
+        if let Err(why) = step {
+            return why;
+        }
+    }
+}
+
+impl Injector {
+    /// What the `inject` thread does each time it wakes up: reads the
+    /// compositor's events, then applies `batch`.
+    fn step(&mut self, batch: &mut Vec<Cmd>) -> Result<(), String> {
+        self.read_wayland()?;
+        self.check_keymap();
+        self.check_screen();
+        if !batch.is_empty() {
+            self.apply(batch);
+        }
+        if let Err(e) = self.queue.flush() {
+            return Err(format!("Wayland connection: {e}"));
+        }
+        self.log_stats();
+        Ok(())
     }
 
     /// Dispatches the events that came in, without waiting for more.
@@ -1066,6 +1091,25 @@ impl Injector {
         self.moves = 0;
         self.coalesced = 0;
         self.stats_at = Instant::now();
+    }
+}
+
+impl MoveNow for Injector {
+    /// A virtual pointer move, its frame and a flush (one write to the
+    /// compositor), as `apply` does for a lone motion. The compositor's
+    /// events are left for the injector thread to read.
+    fn move_now(&mut self, x: i32, y: i32) -> bool {
+        let Some((x, y)) = self.state.motion(x, y) else {
+            return true;
+        };
+        self.moves += 1;
+        self.status.count_motion();
+        let (x, y, w, h) = absolute(self.state.screen().bounds(), x as f32, y as f32);
+        self.pointer.motion_absolute(now_ms(), x, y, w, h);
+        self.pointer.frame();
+        let flushed = self.queue.flush().is_ok();
+        self.log_stats();
+        flushed
     }
 }
 

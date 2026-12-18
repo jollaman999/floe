@@ -4,6 +4,10 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvError, RecvTimeoutError, SendError, Sender, TryIter};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use proto::{BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT};
 
@@ -202,19 +206,156 @@ pub enum Op {
     },
 }
 
+/// The sending side of the injector's command queue.
+///
+/// A sender made by [`cmd_channel`] counts the commands sent and not yet
+/// applied, so the motion thread can tell whether a motion may skip the queue
+/// (see [`DirectMotion`]). One made from a plain `Sender` counts nothing.
+#[derive(Debug, Clone)]
+pub struct CmdSender {
+    tx: Sender<Cmd>,
+    backlog: Option<Arc<AtomicUsize>>,
+}
+
+impl CmdSender {
+    pub fn send(&self, cmd: Cmd) -> Result<(), SendError<Cmd>> {
+        // Counted before it can be applied, so the count never goes below zero.
+        if let Some(b) = &self.backlog {
+            b.fetch_add(1, Ordering::AcqRel);
+        }
+        self.tx.send(cmd).inspect_err(|_| {
+            if let Some(b) = &self.backlog {
+                b.fetch_sub(1, Ordering::AcqRel);
+            }
+        })
+    }
+}
+
+impl From<Sender<Cmd>> for CmdSender {
+    fn from(tx: Sender<Cmd>) -> CmdSender {
+        CmdSender { tx, backlog: None }
+    }
+}
+
+/// The injector thread's side of the command queue.
+#[derive(Debug)]
+pub struct CmdReceiver {
+    rx: Receiver<Cmd>,
+    backlog: Arc<AtomicUsize>,
+}
+
+impl CmdReceiver {
+    /// Only the libei injector waits without a timeout.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn recv(&self) -> Result<Cmd, RecvError> {
+        self.rx.recv()
+    }
+
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<Cmd, RecvTimeoutError> {
+        self.rx.recv_timeout(timeout)
+    }
+
+    pub fn try_iter(&self) -> TryIter<'_, Cmd> {
+        self.rx.try_iter()
+    }
+
+    /// Marks `n` received commands as applied. Call it while holding the
+    /// lock [`DirectMotion::motion`] takes, after applying them, so a motion
+    /// never goes in ahead of a command sent before it.
+    pub fn applied(&self, n: usize) {
+        self.backlog.fetch_sub(n, Ordering::AcqRel);
+    }
+
+    /// The count a [`Shared`] checks before injecting a motion itself.
+    pub fn backlog(&self) -> Arc<AtomicUsize> {
+        self.backlog.clone()
+    }
+}
+
+/// A command queue whose sender counts what waits in it.
+pub fn cmd_channel() -> (CmdSender, CmdReceiver) {
+    let (tx, rx) = mpsc::channel();
+    let backlog = Arc::new(AtomicUsize::new(0));
+    (
+        CmdSender {
+            tx,
+            backlog: Some(backlog.clone()),
+        },
+        CmdReceiver { rx, backlog },
+    )
+}
+
+/// Injects a motion on the thread that received it.
+///
+/// Handing each motion to the injector thread costs a wakeup of that thread
+/// (and a context switch) per motion, which shows in the latency tail. The
+/// motion thread injects through this instead, unless commands sent before
+/// the motion still wait in the queue.
+pub trait DirectMotion: Send + Sync {
+    /// Moves the cursor to the server position (x, y) now. False when it
+    /// did not: commands sent earlier are not applied yet, or the injector
+    /// failed. The caller then sends it as [`Cmd::Motion`], behind them.
+    fn motion(&self, x: i32, y: i32) -> bool;
+}
+
+/// What an injector does with a motion injected on the motion thread.
+pub trait MoveNow: Send {
+    /// Like applying `Cmd::Motion { x, y }` alone, without allocating;
+    /// false when the injector cannot inject any more.
+    fn move_now(&mut self, x: i32, y: i32) -> bool;
+}
+
+/// An injector that is not there yet queues every motion.
+impl<T: MoveNow> MoveNow for Option<T> {
+    fn move_now(&mut self, x: i32, y: i32) -> bool {
+        self.as_mut().is_some_and(|t| t.move_now(x, y))
+    }
+}
+
+/// An injector shared by its own thread and the motion thread.
+pub struct Shared<T> {
+    inner: Mutex<T>,
+    backlog: Arc<AtomicUsize>,
+}
+
+impl<T> Shared<T> {
+    pub fn new(inner: T, rx: &CmdReceiver) -> Shared<T> {
+        Shared {
+            inner: Mutex::new(inner),
+            backlog: rx.backlog(),
+        }
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, T> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl<T: MoveNow> DirectMotion for Shared<T> {
+    fn motion(&self, x: i32, y: i32) -> bool {
+        let mut inner = self.lock();
+        // Checked under the lock the injector thread applies commands and
+        // marks them applied under: a command sent before this motion is
+        // either applied already or still counted.
+        self.backlog.load(Ordering::Acquire) == 0 && inner.move_now(x, y)
+    }
+}
+
 /// Drops every `Motion` that is directly followed by another `Motion`: only
 /// the newest absolute position of a run matters. Returns how many were dropped.
 pub fn coalesce(cmds: &mut Vec<Cmd>) -> usize {
     let before = cmds.len();
-    let mut out: Vec<Cmd> = Vec::with_capacity(before);
-    for c in cmds.drain(..) {
-        if let (Cmd::Motion { .. }, Some(Cmd::Motion { .. })) = (c, out.last()) {
-            out.pop();
+    let mut kept = 0;
+    for i in 0..before {
+        let superseded = matches!(cmds[i], Cmd::Motion { .. })
+            && matches!(cmds.get(i + 1), Some(Cmd::Motion { .. }));
+        if !superseded {
+            cmds[kept] = cmds[i];
+            kept += 1;
         }
-        out.push(c);
     }
-    *cmds = out;
-    before - cmds.len()
+    cmds.truncate(kept);
+    before - kept
 }
 
 /// Counts of input the state machine refused.
@@ -274,15 +415,33 @@ impl State {
 
     /// Moves the cursor to (x, y), unless it is there already.
     fn move_to(&mut self, x: i32, y: i32, out: &mut Vec<Op>) {
+        if let Some((x, y)) = self.place(x, y) {
+            out.push(Op::MoveTo {
+                x: x as f32,
+                y: y as f32,
+            });
+        }
+    }
+
+    /// Where the cursor goes for the server position (x, y), in compositor
+    /// pixels, or `None` when it is there already.
+    fn place(&mut self, x: i32, y: i32) -> Option<(i32, i32)> {
         let (x, y) = self.screen.map(x, y);
         if self.at == Some((x, y)) {
-            return;
+            return None;
         }
         self.at = Some((x, y));
-        out.push(Op::MoveTo {
-            x: x as f32,
-            y: y as f32,
-        });
+        Some((x, y))
+    }
+
+    /// [`Cmd::Motion`] on its own: where to move the cursor, `None` when
+    /// nothing is to be injected (outside the screen or already there).
+    pub fn motion(&mut self, x: i32, y: i32) -> Option<(i32, i32)> {
+        if !self.entered {
+            self.ignored.outside += 1;
+            return None;
+        }
+        self.place(x, y)
     }
 
     fn release_all(&mut self, out: &mut Vec<Op>) {
@@ -400,6 +559,68 @@ mod tests {
         assert_eq!(s.map(i32::MIN, i32::MIN), (-1280, 200));
         assert_eq!(one().map(1920, 1080), (1919, 1079));
         assert_eq!(one().map(-5, 7), (0, 7));
+    }
+
+    /// Writes down the motions injected through it.
+    struct Moves(Vec<(i32, i32)>);
+
+    impl MoveNow for Moves {
+        fn move_now(&mut self, x: i32, y: i32) -> bool {
+            self.0.push((x, y));
+            true
+        }
+    }
+
+    #[test]
+    fn a_motion_goes_in_directly_only_while_nothing_sent_before_it_waits() {
+        let (tx, rx) = cmd_channel();
+        let shared = Shared::new(Moves(Vec::new()), &rx);
+        assert!(shared.motion(1, 1));
+        tx.send(Cmd::Leave).unwrap();
+        tx.clone().send(Cmd::Disconnected).unwrap();
+        assert!(!shared.motion(2, 2), "goes in behind the Leave");
+        let got: Vec<Cmd> = rx.try_iter().collect();
+        assert_eq!(got, [Cmd::Leave, Cmd::Disconnected]);
+        assert!(!shared.motion(3, 3), "received but not applied yet");
+        {
+            let _applying = shared.lock();
+            rx.applied(got.len());
+        }
+        assert!(shared.motion(4, 4));
+        assert_eq!(shared.lock().0, [(1, 1), (4, 4)]);
+        // A command that cannot be sent is not counted.
+        drop(rx);
+        assert!(tx.send(Cmd::Leave).is_err());
+        assert!(shared.motion(5, 5));
+    }
+
+    #[test]
+    fn an_injector_not_there_yet_queues_motion() {
+        let mut none: Option<Moves> = None;
+        assert!(!none.move_now(1, 1));
+        let mut some = Some(Moves(Vec::new()));
+        assert!(some.move_now(1, 1));
+    }
+
+    #[test]
+    fn a_lone_motion_is_mapped_deduped_and_only_inside() {
+        let s = Screen::new(vec![rect(-1280, 200, 1280, 1024), rect(0, 0, 1920, 1080)]).unwrap();
+        let mut st = State::new(s);
+        assert_eq!(st.motion(1300, 10), None);
+        assert_eq!(st.ignored.outside, 1);
+        let mut out = Vec::new();
+        st.handle(Cmd::Enter { x: 0, y: 200 }, &mut out);
+        assert_eq!(st.motion(1300, 10), Some((20, 10)));
+        // The same place again (a re-send): nothing to inject.
+        assert_eq!(st.motion(1300, 10), None);
+        // Clamped onto the nearest region, as `handle` does.
+        assert_eq!(st.motion(100, 50), Some((-1180, 200)));
+        let mut via_handle = Vec::new();
+        st.handle(Cmd::Motion { x: 1300, y: 10 }, &mut via_handle);
+        assert_eq!(via_handle, [Op::MoveTo { x: 20.0, y: 10.0 }]);
+        st.handle(Cmd::Leave, &mut out);
+        assert_eq!(st.motion(1301, 10), None);
+        assert_eq!(st.ignored.outside, 2);
     }
 
     #[test]

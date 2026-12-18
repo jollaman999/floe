@@ -20,7 +20,7 @@ use proto::{
 
 use crate::cliplink::ClipLink;
 use crate::drag::{self, Drag, DragCtl, SharedSink};
-use crate::inject::{Cmd, Screen};
+use crate::inject::{Cmd, CmdSender, DirectMotion, Screen};
 use crate::{ClientConfig, ClientError};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -58,7 +58,9 @@ pub(crate) enum Event {
 
 /// The running injector, seen from the connection side.
 pub(crate) struct InjectorHandle {
-    pub cmds: Sender<Cmd>,
+    pub cmds: CmdSender,
+    /// Injects motion on the motion thread, where the injector can.
+    pub direct: Option<Arc<dyn DirectMotion>>,
     /// The desktop clipboard, when the session has access to it; each
     /// connection in turn shares it with the server.
     pub clip: Option<Arc<ClipLink>>,
@@ -283,10 +285,10 @@ impl Connection {
         }
 
         let motion = {
-            let (stop, cmds) = (stop.clone(), inj.cmds.clone());
+            let (stop, cmds, direct) = (stop.clone(), inj.cmds.clone(), inj.direct.clone());
             thread::Builder::new()
                 .name("motion".into())
-                .spawn(move || motion_loop(receiver, sender, cmds, &stop))?
+                .spawn(move || motion_loop(receiver, sender, cmds, direct, &stop))?
         };
         let writer = {
             let (stop, slot) = (stop.clone(), clip_slot.clone());
@@ -411,7 +413,7 @@ pub(crate) fn command_of(m: &Msg) -> Option<Cmd> {
 fn control_loop(
     mut reader: ConnReader,
     out: &Sender<Out>,
-    cmds: &Sender<Cmd>,
+    cmds: &CmdSender,
     clip: Option<&ClipLink>,
     drag: &DragCtl,
 ) -> String {
@@ -593,7 +595,8 @@ impl MotionStats {
 fn motion_loop(
     mut rx: MotionReceiver,
     mut keepalive: MotionSender,
-    cmds: Sender<Cmd>,
+    cmds: CmdSender,
+    direct: Option<Arc<dyn DirectMotion>>,
     stop: &AtomicBool,
 ) {
     proto::prio::raise_current_thread("motion in");
@@ -618,12 +621,11 @@ fn motion_loop(
                 let (latest, superseded) = drain_newest(&mut rx, (m.x, m.y));
                 stats.accepted += 1 + superseded;
                 stats.superseded += superseded;
-                if cmds
-                    .send(Cmd::Motion {
-                        x: latest.0,
-                        y: latest.1,
-                    })
-                    .is_err()
+                // Injected right here when nothing sent before it waits for
+                // the injector thread; queued behind it otherwise.
+                let (x, y) = latest;
+                if !direct.as_ref().is_some_and(|d| d.motion(x, y))
+                    && cmds.send(Cmd::Motion { x, y }).is_err()
                 {
                     return;
                 }
@@ -678,7 +680,46 @@ fn drain_newest(rx: &mut MotionReceiver, first: (i32, i32)) -> ((i32, i32), u64)
 
 /// Reads whatever accepted datagrams are already waiting and returns the newest
 /// position with how many were passed over.
-#[cfg(not(target_os = "linux"))]
+///
+/// Windows has no `MSG_DONTWAIT`: asking how much waiting data there is
+/// (`FIONREAD`) and reading only then costs one system call per motion,
+/// where switching the socket to non-blocking and back cost three.
+#[cfg(windows)]
+fn drain_newest(rx: &mut MotionReceiver, first: (i32, i32)) -> ((i32, i32), u64) {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{FIONREAD, SOCKET, ioctlsocket};
+    let mut latest = first;
+    let mut superseded = 0;
+    let mut buf = [0u8; proto::MOTION_PACKET_LEN + 1];
+    loop {
+        let mut waiting = 0u32;
+        // SAFETY: a valid socket handle and a pointer to a live u32.
+        let r = unsafe {
+            ioctlsocket(
+                rx.socket().as_raw_socket() as SOCKET,
+                FIONREAD,
+                &mut waiting,
+            )
+        };
+        if r != 0 || waiting == 0 {
+            break;
+        }
+        // Does not block: a datagram is waiting, and this thread is its
+        // only reader.
+        let Ok(n) = rx.socket().recv(&mut buf) else {
+            break;
+        };
+        if let Some(m) = rx.accept(&buf[..n]) {
+            latest = (m.x, m.y);
+            superseded += 1;
+        }
+    }
+    (latest, superseded)
+}
+
+/// Reads whatever accepted datagrams are already waiting and returns the newest
+/// position with how many were passed over.
+#[cfg(not(any(target_os = "linux", windows)))]
 fn drain_newest(rx: &mut MotionReceiver, first: (i32, i32)) -> ((i32, i32), u64) {
     let mut latest = first;
     let mut superseded = 0;
@@ -902,7 +943,8 @@ mod tests {
             let ev_tx = ev_tx.clone();
             thread::spawn(move || {
                 let inj = InjectorHandle {
-                    cmds: cmd_tx,
+                    cmds: cmd_tx.into(),
+                    direct: None,
                     clip: Some(link),
                 };
                 serve(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx)
@@ -962,7 +1004,8 @@ mod tests {
             let status = status.clone();
             thread::spawn(move || {
                 let inj = InjectorHandle {
-                    cmds: cmd_tx,
+                    cmds: cmd_tx.into(),
+                    direct: None,
                     clip: None,
                 };
                 let r = serve(&cfg, screen(), &inj, &status, &ev_tx, &ev_rx);
@@ -1020,7 +1063,8 @@ mod tests {
             let status = status.clone();
             thread::spawn(move || {
                 let inj = InjectorHandle {
-                    cmds: cmd_tx,
+                    cmds: cmd_tx.into(),
+                    direct: None,
                     clip: None,
                 };
                 serve(&cfg, screen(), &inj, &status, &ev_tx, &ev_rx)
@@ -1064,7 +1108,8 @@ mod tests {
                     &cfg,
                     screen(),
                     &InjectorHandle {
-                        cmds: cmd_tx,
+                        cmds: cmd_tx.into(),
+                        direct: None,
                         clip: None,
                     },
                     &Status::new(),
@@ -1127,6 +1172,101 @@ mod tests {
         );
     }
 
+    /// An injector that writes down what it is given, in order.
+    struct Log(Vec<Cmd>);
+
+    impl crate::inject::MoveNow for Log {
+        fn move_now(&mut self, x: i32, y: i32) -> bool {
+            self.0.push(Cmd::Motion { x, y });
+            true
+        }
+    }
+
+    #[test]
+    fn motion_is_injected_on_the_motion_thread_in_order_with_the_commands() {
+        use crate::inject::{Shared, cmd_channel};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let udp = UdpSocket::bind(addr).unwrap();
+        let server = thread::spawn(move || fake_server(listener, udp));
+
+        let (cmd_tx, cmd_rx) = cmd_channel();
+        let shared = Arc::new(Shared::new(Log(Vec::new()), &cmd_rx));
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let cfg = ClientConfig {
+            server: addr,
+            secret: "pw".into(),
+            name: "test-desk".into(),
+        };
+        let client = {
+            let ev_tx = ev_tx.clone();
+            let direct: Arc<dyn DirectMotion> = shared.clone();
+            thread::spawn(move || {
+                serve(
+                    &cfg,
+                    screen(),
+                    &InjectorHandle {
+                        cmds: cmd_tx,
+                        direct: Some(direct),
+                        clip: None,
+                    },
+                    &Status::new(),
+                    &ev_tx,
+                    &ev_rx,
+                )
+            })
+        };
+        // The injector thread: what comes through the queue goes into the
+        // same log, under the same lock.
+        let injector = {
+            let shared = shared.clone();
+            thread::spawn(move || {
+                let mut queued_motions = 0;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !shared.lock().0.contains(&Cmd::Disconnected) && Instant::now() < deadline {
+                    if let Ok(c) = cmd_rx.recv_timeout(Duration::from_millis(100)) {
+                        queued_motions += usize::from(matches!(c, Cmd::Motion { .. }));
+                        let mut log = shared.lock();
+                        log.0.push(c);
+                        cmd_rx.applied(1);
+                    }
+                }
+                queued_motions
+            })
+        };
+        server.join().unwrap();
+        let queued_motions = injector.join().unwrap();
+        ev_tx.send(Event::Stop).unwrap();
+        assert!(client.join().unwrap().is_ok());
+
+        let got = std::mem::take(&mut shared.lock().0);
+        let motions: Vec<(i32, i32)> = got
+            .iter()
+            .filter_map(|c| match c {
+                Cmd::Motion { x, y } => Some((*x, *y)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(motions.last(), Some(&(500, 400)), "{got:?}");
+        assert!(motions.windows(2).all(|w| w[0].0 < w[1].0), "{motions:?}");
+        // Nothing queued them: the Enter was applied long before.
+        assert_eq!(queued_motions, 0, "{got:?}");
+        // Every motion came after the Enter and before the Button.
+        let at = |c: &Cmd| got.iter().position(|g| g == c).unwrap();
+        let first_motion = got.iter().position(|c| matches!(c, Cmd::Motion { .. }));
+        let last_motion = got.iter().rposition(|c| matches!(c, Cmd::Motion { .. }));
+        assert!(
+            first_motion > Some(at(&Cmd::Enter { x: 0, y: 400 })),
+            "{got:?}"
+        );
+        let button = Cmd::Button {
+            button: BUTTON_LEFT,
+            down: true,
+        };
+        assert!(last_motion < Some(at(&button)), "{got:?}");
+        assert!(at(&Cmd::Leave) < at(&Cmd::Disconnected), "{got:?}");
+    }
+
     #[test]
     fn a_server_that_sends_nothing_is_left_and_connected_again() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1143,7 +1283,8 @@ mod tests {
             let ev_tx = ev_tx.clone();
             thread::spawn(move || {
                 let inj = InjectorHandle {
-                    cmds: cmd_tx,
+                    cmds: cmd_tx.into(),
+                    direct: None,
                     clip: None,
                 };
                 serve(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx)
@@ -1223,7 +1364,8 @@ mod tests {
             let ev_tx = ev_tx.clone();
             thread::spawn(move || {
                 let inj = InjectorHandle {
-                    cmds: cmd_tx,
+                    cmds: cmd_tx.into(),
+                    direct: None,
                     clip: Some(link),
                 };
                 serve(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx)
@@ -1292,7 +1434,8 @@ mod tests {
             name: "test-desk".into(),
         };
         let inj = InjectorHandle {
-            cmds: cmd_tx,
+            cmds: cmd_tx.into(),
+            direct: None,
             clip: None,
         };
         let (done_tx, done) = mpsc::channel();

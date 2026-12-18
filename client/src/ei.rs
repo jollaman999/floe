@@ -2,7 +2,8 @@
 //! out, on two threads of its own.
 //!
 //! The `inject` thread blocks on the commands and injects each batch as soon
-//! as it arrives. The `libei` thread sleeps in `poll` on the libei socket and
+//! as it arrives; the motion thread injects motion itself (see
+//! `DirectMotion`). The `libei` thread sleeps in `poll` on the libei socket and
 //! on the portal session's [`Wake`], so pings, device changes and the end of
 //! the session are seen as they come. They share the devices and the screen
 //! under a lock. Neither wakes up while nothing happens.
@@ -11,7 +12,7 @@ use std::collections::BTreeSet;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -25,7 +26,9 @@ use reis::event::{DeviceCapability, EiEvent, EiEventConverter};
 
 use crate::ClientError;
 use crate::cliplink::ClipLink;
-use crate::inject::{Cmd, Ignored, Op, Rect, Screen, State, coalesce};
+use crate::inject::{
+    Cmd, CmdReceiver, Ignored, MoveNow, Op, Rect, Screen, Shared, State, cmd_channel, coalesce,
+};
 use crate::portal;
 use crate::session::{Event, InjectorHandle};
 
@@ -55,7 +58,10 @@ pub(crate) fn start(
         None
     };
     let ctx = ei::Context::new(UnixStream::from(fd))?;
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = cmd_channel();
+    // Empty until the libei handshake is done; motion is queued until then.
+    let shared: Arc<Shared<Option<Injector>>> = Arc::new(Shared::new(None, &rx));
+    let direct = shared.clone();
     let thread = thread::Builder::new()
         .name("inject".into())
         .spawn(move || {
@@ -121,7 +127,7 @@ pub(crate) fn start(
                 let _ = reading.join();
                 return;
             };
-            let mut inj = Injector {
+            *shared.lock() = Some(Injector {
                 ctx,
                 conn,
                 core,
@@ -131,14 +137,21 @@ pub(crate) fn start(
                 stats_at: Instant::now(),
                 ops: Vec::new(),
                 touched: Vec::new(),
-            };
-            inj.run(&rx);
+            });
+            run(&shared, &rx);
             stop.store(true, Ordering::Release);
             wake.wake();
             let _ = reading.join();
             let _ = events.send(Event::InjectorFailed("stopped".into()));
         })?;
-    Ok((InjectorHandle { cmds: tx, clip }, thread))
+    Ok((
+        InjectorHandle {
+            cmds: tx,
+            clip,
+            direct: Some(direct),
+        },
+        thread,
+    ))
 }
 
 /// The clipboard of `session`, on its connection; `None` (logged) when it
@@ -298,7 +311,8 @@ fn lock(core: &Mutex<Core>) -> MutexGuard<'_, Core> {
     core.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The `inject` thread: applies the commands.
+/// What the `inject` thread applies the commands with, shared with the
+/// motion thread.
 struct Injector {
     ctx: ei::Context,
     conn: reis::event::Connection,
@@ -473,39 +487,52 @@ fn update_screen(core: &mut Core, events: &Sender<Event>) {
     let _ = events.send(Event::Screen(screen));
 }
 
+/// The `inject` thread: runs until every command sender is gone, after
+/// applying what was queued.
+fn run(shared: &Shared<Option<Injector>>, rx: &CmdReceiver) {
+    let mut batch = Vec::new();
+    loop {
+        // Waits without limit unless a rate line is due.
+        let due = shared.lock().as_ref().and_then(Injector::stats_due);
+        let first = match due {
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            Some(left) => rx.recv_timeout(left),
+        };
+        match first {
+            Ok(c) => {
+                batch.push(c);
+                batch.extend(rx.try_iter());
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        let mut inj = shared.lock();
+        let Some(inj) = inj.as_mut() else {
+            return;
+        };
+        inj.start_window();
+        if !batch.is_empty() {
+            let received = batch.len();
+            inj.apply(&mut batch);
+            rx.applied(received);
+            batch.clear();
+        }
+        inj.log_stats();
+    }
+}
+
 impl Injector {
-    /// Runs until every command sender is gone, after applying what was queued.
-    fn run(&mut self, rx: &Receiver<Cmd>) {
-        let mut batch = Vec::new();
-        loop {
-            // Waits without limit unless a rate line is due.
-            let first = match self.stats_due() {
-                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
-                Some(left) => rx.recv_timeout(left),
-            };
-            match first {
-                Ok(c) => {
-                    batch.push(c);
-                    batch.extend(rx.try_iter());
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
-            }
-            if self.moves == 0 {
-                // The window of the next rate starts with its first move.
-                self.stats_at = Instant::now();
-                self.coalesced = 0;
-            }
-            if !batch.is_empty() {
-                self.apply(&mut batch);
-                batch.clear();
-            }
-            self.log_stats();
+    /// The window of the next rate starts with its first move.
+    fn start_window(&mut self) {
+        if self.moves == 0 {
+            self.stats_at = Instant::now();
+            self.coalesced = 0;
         }
     }
 
     fn apply(&mut self, batch: &mut Vec<Cmd>) {
-        let mut core = lock(&self.core);
+        let core = self.core.clone();
+        let mut core = lock(&core);
         let core = &mut *core;
         let Some(state) = &mut core.state else {
             return;
@@ -521,6 +548,13 @@ impl Injector {
             log(format!("ignored so far: {:?}", state.ignored));
             core.ignored_logged = state.ignored;
         }
+        self.send_ops(core);
+    }
+
+    /// Sends `self.ops` to the devices that take them, a frame on each
+    /// device used, and flushes (one write to the socket).
+    fn send_ops(&mut self, core: &mut Core) {
+        let ops = &self.ops;
         let touched = &mut self.touched;
         touched.clear();
         for op in ops.iter() {
@@ -575,7 +609,34 @@ impl Injector {
         }
         let _ = self.ctx.flush();
     }
+}
 
+impl MoveNow for Injector {
+    /// `apply` for a lone motion, with no allocation.
+    fn move_now(&mut self, x: i32, y: i32) -> bool {
+        let core = self.core.clone();
+        let mut core = lock(&core);
+        let core = &mut *core;
+        let Some(state) = &mut core.state else {
+            // No screen yet: the injector thread drops it.
+            return false;
+        };
+        let Some((x, y)) = state.motion(x, y) else {
+            return true;
+        };
+        self.start_window();
+        self.ops.clear();
+        self.ops.push(Op::MoveTo {
+            x: x as f32,
+            y: y as f32,
+        });
+        self.send_ops(core);
+        self.log_stats();
+        true
+    }
+}
+
+impl Injector {
     /// How long until the rate line is due, while there is one to log.
     fn stats_due(&self) -> Option<Duration> {
         (self.moves > 0 && proto::status::verbose())
