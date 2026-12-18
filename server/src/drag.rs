@@ -91,7 +91,7 @@ pub(crate) fn open_source() -> Box<dyn DragSource> {
     {
         if crate::x11::x11_session() {
             Box::new(crate::drag_x11::X11Source::new())
-        } else if crate::wlr::wanted() {
+        } else if crate::wlr::running() {
             // Its capture edges are layer-shell strips of their own, which
             // a drop target strip on top would cover.
             Box::new(NoSource)

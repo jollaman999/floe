@@ -253,11 +253,20 @@ pub fn run_watched(
     #[cfg(target_os = "linux")]
     {
         if x11::x11_session() {
-            x11::run(cfg, watch, status)
-        } else if wlr::wanted() {
-            wlr::run(cfg, watch, status)
-        } else {
-            linux::run(cfg, watch, status)
+            return x11::run(cfg, watch, status);
+        }
+        let backend = wlr::backend();
+        if backend == wlr::Backend::Wlr {
+            return wlr::run(cfg, watch, status);
+        }
+        // `linux::run` fails with `ServerError::Capture` only while it opens
+        // the portal session, before it listens: `serve` never does.
+        match linux::run(cfg.clone(), watch.clone(), status.clone()) {
+            Err(e) if wlr::fall_back(backend, &e) => {
+                log!("{e}; capturing through the wlroots protocols instead");
+                wlr::run(cfg, watch, status)
+            }
+            r => r,
         }
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]

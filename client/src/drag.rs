@@ -513,10 +513,16 @@ impl DragCtl {
     /// See [`Drag::cmd`]. Without a drag going on, and but for an Enter
     /// and what follows right after it: one atomic load.
     pub fn cmd(&self, cmd: Cmd) -> Option<Cmd> {
+        self.cmd_at(cmd, Instant::now)
+    }
+
+    /// [`DragCtl::cmd`] with the clock passed in, read only on the slow
+    /// path.
+    fn cmd_at(&self, cmd: Cmd, now: impl FnOnce() -> Instant) -> Option<Cmd> {
         if !self.shared.busy.load(Ordering::Acquire) && !matches!(cmd, Cmd::Enter { .. }) {
             return Some(cmd);
         }
-        self.shared.with(|d| d.cmd(cmd, Instant::now()))
+        self.shared.with(|d| d.cmd(cmd, now()))
     }
 
     pub fn files(&self, id: u64, names: &[String], dir: Option<&Path>) {
@@ -1028,6 +1034,10 @@ pub(crate) mod tests {
         assert!(r.drag.finished(&received(43)));
     }
 
+    /// How long the test waits for the timer thread to act: only a bound
+    /// against hanging, it acts as soon as it gets the CPU.
+    const THREAD_WAIT: Duration = Duration::from_secs(60);
+
     #[test]
     fn the_controller_holds_the_button_up_across_threads_and_times_out() {
         let sink = FakeSink::default();
@@ -1051,7 +1061,8 @@ pub(crate) mod tests {
         let watcher = ctl.watcher();
         let t = thread::spawn(move || watcher(&received(42)));
         assert!(t.join().unwrap());
-        assert_eq!(injected.recv_timeout(Duration::from_secs(5)).unwrap(), UP);
+        // The watcher injected it before it returned.
+        assert_eq!(injected.try_recv().unwrap(), UP);
         assert_eq!(lock(&calls).last(), Some(&Call::Dropped));
 
         // The timer thread calls a drop off that waits too long: wound back
@@ -1065,17 +1076,23 @@ pub(crate) mod tests {
                 a.held = Some((BUTTON_LEFT, Instant::now()));
             }
         });
-        assert_eq!(injected.recv_timeout(Duration::from_secs(5)).unwrap(), UP);
+        assert_eq!(injected.recv_timeout(THREAD_WAIT).unwrap(), UP);
         assert_eq!(
-            replies.recv_timeout(Duration::from_secs(5)).unwrap(),
+            replies.recv_timeout(THREAD_WAIT).unwrap(),
             Msg::DragCancel { transfer_id: 43 }
         );
+        // The timer thread clears `busy` after the reply, still holding the
+        // lock: taking it here waits for that.
+        drop(lock(&ctl.shared.drag));
         assert!(!ctl.shared.busy.load(Ordering::Acquire));
 
-        // A press right after an Enter is let go by the timer thread.
-        assert_eq!(ctl.cmd(ENTER), Some(ENTER));
-        assert_eq!(ctl.cmd(DOWN), None);
-        assert_eq!(injected.recv_timeout(Duration::from_secs(5)).unwrap(), DOWN);
+        // A press right after an Enter is let go by the timer thread. Both
+        // carry the same time so the press counts as right after the Enter
+        // however long this thread is kept off the CPU between them.
+        let now = Instant::now();
+        assert_eq!(ctl.cmd_at(ENTER, || now), Some(ENTER));
+        assert_eq!(ctl.cmd_at(DOWN, || now), None);
+        assert_eq!(injected.recv_timeout(THREAD_WAIT).unwrap(), DOWN);
 
         // Dropping it in the middle of a drag calls it off quietly.
         ctl.files(44, &names(), Some(&dir()));

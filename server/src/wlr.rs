@@ -1,6 +1,7 @@
 //! Linux server on wlroots desktops (Sway, Hyprland, river, Wayfire): input
 //! capture through the compositor's own Wayland protocols, as their portals
-//! have no InputCapture.
+//! have no InputCapture, or have one that fails to open a session (Sway with
+//! xdg-desktop-portal-hyprland installed).
 //!
 //! While a client is connected, a 1 pixel wide transparent layer-shell
 //! surface (a strip) lies on each desktop edge with a client next to it, on
@@ -16,7 +17,8 @@
 //! cursor just inside the edge it left by: through a virtual pointer when the
 //! compositor has one, and the lock's cursor hint otherwise.
 //!
-//! The clipboard is not shared on these desktops yet.
+//! The clipboard is shared through the compositor's data-control protocol
+//! (`clip::wlr`).
 
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsFd;
@@ -92,30 +94,88 @@ const REQUIRED: [&str; 3] = [
     "zwp_relative_pointer_manager_v1",
 ];
 
-/// Whether to capture through the wlroots protocols: on Wayland, when the
-/// desktop has no InputCapture portal and the compositor offers the
-/// protocols in [`REQUIRED`]. Otherwise the portal backend runs, and says
-/// what is missing when it is.
-pub(crate) fn wanted() -> bool {
-    if input_capture_portal() {
-        return false;
-    }
-    match missing_globals() {
-        Ok(missing) if missing.is_empty() => {
+/// What captures the input on a Wayland desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Backend {
+    /// The wlroots protocols ([`run`]).
+    Wlr,
+    /// The InputCapture portal. With `fallback`, the wlroots protocols take
+    /// over when it fails before capture starts (see [`fall_back`]).
+    Portal { fallback: bool },
+}
+
+/// Picks the backend (see [`choose`]) and logs why.
+pub(crate) fn backend() -> Backend {
+    let portal = input_capture_portal();
+    let missing = missing_globals();
+    let backend = choose(portal, &missing);
+    match (backend, &missing) {
+        (Backend::Wlr, _) => {
             log!("no input capture portal; the compositor offers the wlroots protocols");
-            true
         }
-        Ok(missing) => {
-            log!(
-                "no input capture portal, and the compositor lacks {}",
-                missing.join(", ")
-            );
-            false
-        }
-        Err(e) => {
+        (Backend::Portal { fallback: true }, _) => log!(
+            "input capture portal found; the compositor offers the wlroots protocols should it \
+             fail to start"
+        ),
+        (Backend::Portal { fallback: false }, _) if portal => {}
+        (Backend::Portal { .. }, Ok(missing)) => log!(
+            "no input capture portal, and the compositor lacks {}",
+            missing.join(", ")
+        ),
+        (Backend::Portal { .. }, Err(e)) => {
             log!("no input capture portal, and no Wayland compositor to ask: {e}");
-            false
         }
+    }
+    backend
+}
+
+/// The backend for a desktop whose portal has InputCapture (`portal`) and
+/// whose compositor lacks the `missing` ones of [`REQUIRED`]: the portal when
+/// there is one, with the wlroots protocols behind it when the compositor
+/// offers them; the wlroots protocols when there is no portal. With neither,
+/// the portal backend runs and says what is missing.
+fn choose(portal: bool, missing: &Result<Vec<&str>, String>) -> Backend {
+    let wlr = missing.as_ref().is_ok_and(|m| m.is_empty());
+    if portal || !wlr {
+        Backend::Portal {
+            fallback: portal && wlr,
+        }
+    } else {
+        Backend::Wlr
+    }
+}
+
+/// Whether the wlroots protocols take over from the portal `backend` that
+/// failed with `err` before capture started: when the compositor offers them
+/// and the portal broke down (a session it would not create or start, no
+/// answer), not when the user refused in its dialog.
+pub(crate) fn fall_back(backend: Backend, err: &ServerError) -> bool {
+    backend == Backend::Portal { fallback: true }
+        && matches!(err, ServerError::Capture(e) if !crate::portal::cancelled(e))
+}
+
+/// Set while [`run`] runs, for the drag source: its capture edges are
+/// layer-shell strips a drop target strip on top would cover.
+static RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the wlroots backend is the one capturing.
+pub(crate) fn running() -> bool {
+    RUNNING.load(Ordering::Acquire)
+}
+
+/// Clears [`RUNNING`] when [`run`] returns.
+struct Running;
+
+impl Running {
+    fn start() -> Running {
+        RUNNING.store(true, Ordering::Release);
+        Running
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING.store(false, Ordering::Release);
     }
 }
 
@@ -194,6 +254,7 @@ pub(crate) fn run(
         }
     );
     drop((queue, globals, conn));
+    let _running = Running::start();
     let (listener, udp) = crate::held_ports(cfg.listen)?;
     log!("listening on {} (tcp+udp)", listener.local_addr()?);
     serve(
@@ -1506,6 +1567,55 @@ mod tests {
             side,
             server_monitor,
         }
+    }
+
+    #[test]
+    fn the_portal_goes_first_with_the_wlroots_protocols_behind_it() {
+        let all: Result<Vec<&str>, String> = Ok(Vec::new());
+        let lacking = Ok(vec!["zwlr_layer_shell_v1"]);
+        let no_wayland = Err("no WAYLAND_DISPLAY".to_string());
+        assert_eq!(choose(false, &all), Backend::Wlr);
+        assert_eq!(choose(true, &all), Backend::Portal { fallback: true });
+        // GNOME: the portal alone.
+        assert_eq!(choose(true, &lacking), Backend::Portal { fallback: false });
+        assert_eq!(
+            choose(true, &no_wayland),
+            Backend::Portal { fallback: false }
+        );
+        // Neither: the portal backend says what is missing.
+        assert_eq!(choose(false, &lacking), Backend::Portal { fallback: false });
+        assert_eq!(
+            choose(false, &no_wayland),
+            Backend::Portal { fallback: false }
+        );
+    }
+
+    #[test]
+    fn a_portal_that_fails_to_start_falls_back_unless_the_user_refused() {
+        let behind = Backend::Portal { fallback: true };
+        let alone = Backend::Portal { fallback: false };
+        let capture = |m: &str| ServerError::Capture(m.into());
+        // Sway with xdg-desktop-portal-hyprland: the request ends with 2.
+        let broke = capture("CreateSession: the portal ended the request (2)");
+        assert!(fall_back(behind, &broke));
+        assert!(fall_back(
+            behind,
+            &capture("CreateSession2: org.freedesktop.DBus.Error.UnknownMethod: no such method")
+        ));
+        assert!(fall_back(behind, &capture("no answer from the portal")));
+        assert!(!fall_back(alone, &broke), "no wlroots protocols");
+        assert!(!fall_back(Backend::Wlr, &broke));
+        assert!(
+            !fall_back(behind, &capture("Start: cancelled by the user")),
+            "the user said no"
+        );
+        assert!(
+            !fall_back(
+                behind,
+                &ServerError::Io(std::io::ErrorKind::AddrInUse.into())
+            ),
+            "not the portal"
+        );
     }
 
     #[test]

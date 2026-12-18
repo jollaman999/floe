@@ -174,14 +174,23 @@ fn dict_u32_list(d: &Dict, key: &str) -> Vec<u32> {
         .collect()
 }
 
+/// How a step the user cancelled in the portal's dialog fails.
+const CANCELLED: &str = "cancelled by the user";
+
 /// A `Response` code: 0 carried out, 1 cancelled by the user, else ended some
 /// other way.
 fn check_code(step: &str, code: u32) -> Result<(), String> {
     match code {
         0 => Ok(()),
-        1 => Err(format!("{step}: cancelled by the user")),
+        1 => Err(format!("{step}: {CANCELLED}")),
         c => Err(format!("{step}: the portal ended the request ({c})")),
     }
+}
+
+/// Whether `err`, from [`Portal::open`], says the user refused in the
+/// portal's dialog.
+pub fn cancelled(err: &str) -> bool {
+    err.ends_with(CANCELLED)
 }
 
 /// A pointer barrier on the edge of one zone.
@@ -757,6 +766,16 @@ mod tests {
         );
         assert!(e.contains("too old for a Floe server on Wayland"), "{e}");
         assert!(e.contains("Ubuntu on Xorg"), "{e}");
+    }
+
+    #[test]
+    fn a_cancelled_dialog_is_told_apart_from_a_broken_portal() {
+        assert_eq!(check_code("Start", 0), Ok(()));
+        assert!(cancelled(&check_code("Start", 1).unwrap_err()));
+        let broke = check_code("CreateSession", 2).unwrap_err();
+        assert_eq!(broke, "CreateSession: the portal ended the request (2)");
+        assert!(!cancelled(&broke));
+        assert!(!cancelled("no answer from the portal"));
     }
 
     fn rect(left: i32, top: i32, w: i32, h: i32) -> Rect {
