@@ -5,9 +5,12 @@ on:
     branches: [main, "wip/**"]
   pull_request:
   workflow_dispatch:
+  release:
+    types: [published]
 
 jobs:
   build-and-test:
+    if: github.event_name != 'release'
     runs-on: macos-latest
     env:
       CARGO_TERM_COLOR: always
@@ -24,3 +27,35 @@ jobs:
         run: cargo build --all-targets
       - name: Test
         run: cargo test
+
+  release-binaries:
+    # Builds the macOS programs for a published release and adds them, and
+    # their lines in SHA256SUMS, to its assets.
+    if: github.event_name == 'release'
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    env:
+      CARGO_TERM_COLOR: always
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Build
+        run: |
+          for arch in aarch64 x86_64; do
+            FLOE_COMMIT=$(git rev-parse --short HEAD) cargo build --release -p floe --target $arch-apple-darwin
+            cp target/$arch-apple-darwin/release/floe floe-macos-$arch
+          done
+      - name: Upload
+        run: |
+          gh release download "$TAG" -p SHA256SUMS -O SHA256SUMS
+          grep -v 'floe-macos-' SHA256SUMS > sums || true
+          shasum -a 256 floe-macos-aarch64 floe-macos-x86_64 >> sums
+          mv sums SHA256SUMS
+          gh release upload "$TAG" floe-macos-aarch64 floe-macos-x86_64 SHA256SUMS --clobber
