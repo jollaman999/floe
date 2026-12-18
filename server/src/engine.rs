@@ -2,6 +2,7 @@
 //! which client screen the cursor is on and what is sent to it.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use proto::{BUTTON_FORWARD, BUTTON_LEFT, Msg};
 
@@ -97,6 +98,9 @@ pub struct Engine {
     drag: Option<Arc<DragState>>,
     /// Bit `n` set: button `n` holds a file drag carried to the client.
     drag_buttons: u32,
+    /// After a crossing in which no button was seen: until when a file drag
+    /// the source reports is still carried over (see [`LATE_DRAG`]).
+    late_drag: Option<Instant>,
     /// Keys and buttons let go on a client the cursor left for another client
     /// while still held: their releases are swallowed.
     orphan_keys: Vec<u32>,
@@ -106,6 +110,13 @@ pub struct Engine {
     source_scale_pct: u16,
     remainder: (f64, f64),
 }
+
+/// How long after a crossing a file drag the source reports is still
+/// carried over. Where the capture does not see the local press (InputCapture
+/// starts at the barrier), the compositor may tell the drop target strip
+/// about the drag only as the capture starts (KWin), a few milliseconds
+/// after the crossing.
+pub const LATE_DRAG: Duration = Duration::from_millis(300);
 
 fn bit(button: u8) -> u32 {
     1 << u32::from(button)
@@ -124,6 +135,7 @@ impl Engine {
             local_buttons: 0,
             drag: None,
             drag_buttons: 0,
+            late_drag: None,
             orphan_keys: Vec::new(),
             orphan_buttons: 0,
             source_scale_pct: 100,
@@ -257,8 +269,12 @@ impl Engine {
                 client: v,
                 server: pin,
             });
-            if let Some(m) = dragged {
-                self.carry_drag(m, out);
+            match dragged {
+                Some(m) => self.carry_drag(m, out),
+                None if self.local_buttons == 0 && self.drag.is_some() => {
+                    self.late_drag = Some(Instant::now() + LATE_DRAG);
+                }
+                None => {}
             }
             return true;
         }
@@ -287,6 +303,39 @@ impl Engine {
         self.local_buttons = 0;
     }
 
+    /// A file drag the source reported just after a crossing in which no
+    /// button was seen: carried over now, as if it had been there before
+    /// (its press is the left button's). Only before any button went down
+    /// on the client and within [`LATE_DRAG`].
+    fn carry_late_drag(&mut self, out: &mut Vec<Out>) {
+        let Some(until) = self.late_drag else {
+            return;
+        };
+        if Instant::now() > until || self.held_buttons != 0 || !self.is_remote() {
+            self.late_drag = None;
+            return;
+        }
+        if !self.drag.as_ref().is_some_and(|d| d.file_drag()) {
+            return;
+        }
+        self.late_drag = None;
+        if let Some(m) = self.drag.as_ref().and_then(|d| d.cross()) {
+            self.carry_drag(m, out);
+        }
+    }
+
+    /// The cursor leaves the client with the carried drag's button still
+    /// held: the client is told to call the drag off before that button
+    /// goes up, so the button-up does not drop.
+    fn cancel_carried(&mut self, out: &mut Vec<Out>) {
+        if self.drag_buttons == 0 {
+            return;
+        }
+        if let Some(id) = self.drag.as_ref().and_then(|d| d.local()) {
+            out.push(Out::Send(Msg::DragCancel { transfer_id: id }));
+        }
+    }
+
     /// The carried drag is over here: its buttons went up, or they are let
     /// go on the way out.
     fn end_drag(&mut self) {
@@ -299,6 +348,7 @@ impl Engine {
     /// Relative motion from Raw Input.
     pub fn on_raw_motion(&mut self, dx: i32, dy: i32, out: &mut Vec<Out>) {
         self.check_live(out);
+        self.carry_late_drag(out);
         let Mode::Remote(mut r) = self.mode else {
             return;
         };
@@ -332,6 +382,7 @@ impl Engine {
                 let Some(next) = self.seen.1.get(slot).copied().flatten() else {
                     return;
                 };
+                self.cancel_carried(out);
                 self.release_held(true, out);
                 out.push(Out::Send(Msg::Leave));
                 out.push(Out::Target(next.id));
@@ -448,6 +499,7 @@ impl Engine {
     /// Mouse button from the low-level hook (`BUTTON_*`). Returns true to swallow it.
     pub fn on_button(&mut self, button: u8, down: bool, out: &mut Vec<Out>) -> bool {
         self.check_live(out);
+        self.carry_late_drag(out);
         if !(BUTTON_LEFT..=BUTTON_FORWARD).contains(&button) {
             return self.is_remote();
         }
@@ -494,6 +546,7 @@ impl Engine {
     /// Wheel in `WHEEL_DELTA` units, positive dy = up, positive dx = right.
     pub fn on_wheel(&mut self, dx: i32, dy: i32, out: &mut Vec<Out>) -> bool {
         self.check_live(out);
+        self.carry_late_drag(out);
         if !self.is_remote() {
             return false;
         }
@@ -540,6 +593,8 @@ impl Engine {
         let Mode::Remote(r) = self.mode else {
             return;
         };
+        self.late_drag = None;
+        self.cancel_carried(out);
         self.release_held(false, out);
         self.orphan_keys.clear();
         self.orphan_buttons = 0;
@@ -1011,6 +1066,121 @@ pub(crate) mod tests {
         out.clear();
         assert!(e.on_button(BUTTON_LEFT, false, &mut out));
         assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn a_file_drag_reported_just_after_a_plain_crossing_is_carried_late() {
+        let d = drag_state(true);
+        let mut e = single(RIGHT, CLIENT).with_drag(d.clone());
+        let mut out = Vec::new();
+        // The capture saw no button, the source no drag yet: a plain crossing.
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        assert_eq!(out.len(), 2, "{out:?}");
+        out.clear();
+        // The strip hears of the drag as the capture starts.
+        d.set_files(vec!["/src/a.txt".into()]);
+        e.on_raw_motion(5, 0, &mut out);
+        assert_eq!(
+            out[..2],
+            [
+                Out::Send(Msg::DragFiles {
+                    transfer_id: 100,
+                    names: vec!["a.txt".into()]
+                }),
+                Out::Send(Msg::Button {
+                    button: BUTTON_LEFT,
+                    down: true
+                }),
+            ],
+            "{out:?}"
+        );
+        assert!(matches!(out[2..], [Out::Motion(..)]), "{out:?}");
+        out.clear();
+        // Its release is the drop on the client.
+        assert!(e.on_button(BUTTON_LEFT, false, &mut out));
+        assert_eq!(
+            out,
+            [Out::Send(Msg::Button {
+                button: BUTTON_LEFT,
+                down: false
+            })]
+        );
+    }
+
+    #[test]
+    fn a_late_file_drag_is_not_carried_after_the_window_or_a_press() {
+        // Too late.
+        let d = drag_state(true);
+        let mut e = single(RIGHT, CLIENT).with_drag(d.clone());
+        let mut out = Vec::new();
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        e.late_drag = Some(Instant::now() - Duration::from_millis(1));
+        d.set_files(vec!["/src/a.txt".into()]);
+        out.clear();
+        e.on_raw_motion(5, 0, &mut out);
+        assert!(matches!(out[..], [Out::Motion(..)]), "{out:?}");
+        assert!(d.file_drag(), "not taken");
+
+        // A button pressed on the client first: that press is the user's.
+        let d = drag_state(true);
+        let mut e = single(RIGHT, CLIENT).with_drag(d.clone());
+        let mut out = Vec::new();
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        assert!(e.on_button(BUTTON_RIGHT, true, &mut out));
+        d.set_files(vec!["/src/a.txt".into()]);
+        out.clear();
+        e.on_raw_motion(5, 0, &mut out);
+        assert!(matches!(out[..], [Out::Motion(..)]), "{out:?}");
+
+        // A crossing with a local button held never waits for one.
+        let d = drag_state(true);
+        let mut e = single(RIGHT, CLIENT).with_drag(d.clone());
+        assert!(!e.on_button(BUTTON_LEFT, true, &mut out));
+        assert!(e.late_drag.is_none());
+    }
+
+    #[test]
+    fn coming_back_with_the_drag_button_held_calls_the_drag_off_first() {
+        for to_another_client in [false, true] {
+            let d = drag_state(true);
+            let mut e = if to_another_client {
+                row().0
+            } else {
+                single(RIGHT, CLIENT)
+            }
+            .with_drag(d.clone());
+            let mut out = Vec::new();
+            assert!(!e.on_button(BUTTON_LEFT, true, &mut out));
+            d.set_files(vec!["/src/a.txt".into()]);
+            assert!(e.on_local_move(&hit(1919, 540), &mut out));
+            out.clear();
+            if to_another_client {
+                e.on_raw_motion(4000, 0, &mut out);
+            } else {
+                e.on_raw_motion(-1, 0, &mut out);
+            }
+            let cancel = out
+                .iter()
+                .position(|o| *o == Out::Send(Msg::DragCancel { transfer_id: 100 }));
+            let up = out.iter().position(|o| {
+                *o == Out::Send(Msg::Button {
+                    button: BUTTON_LEFT,
+                    down: false,
+                })
+            });
+            assert!(
+                cancel.is_some() && cancel < up,
+                "cancel before the button-up, to another client {to_another_client}: {out:?}"
+            );
+            // Its release afterwards goes nowhere.
+            out.clear();
+            e.on_button(BUTTON_LEFT, false, &mut out);
+            assert!(
+                !out.iter()
+                    .any(|o| matches!(o, Out::Send(Msg::Button { .. }))),
+                "{out:?}"
+            );
+        }
     }
 
     #[test]

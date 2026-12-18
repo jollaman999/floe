@@ -89,7 +89,17 @@ pub(crate) fn open_source() -> Box<dyn DragSource> {
     }
     #[cfg(target_os = "linux")]
     {
-        Box::new(NoSource)
+        if crate::x11::x11_session() {
+            Box::new(crate::drag_x11::X11Source::new())
+        } else if crate::wlr::wanted() {
+            // Its capture edges are layer-shell strips of their own, which
+            // a drop target strip on top would cover.
+            Box::new(NoSource)
+        } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            Box::new(crate::drag_wayland::WaylandSource::new())
+        } else {
+            Box::new(NoSource)
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -181,6 +191,11 @@ impl DragState {
     /// Tells `ender` from now on when a crossed drag is over.
     pub fn set_ender(&self, ender: Option<Ender>) {
         *lock(&self.ender) = ender;
+    }
+
+    /// The crossed drag whose local drag is not over yet.
+    pub fn local(&self) -> Option<u64> {
+        lock(&self.inner).local
     }
 
     /// The crossed drag is over on the client side (dropped there, called

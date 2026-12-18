@@ -45,7 +45,11 @@ mod cliplink;
 mod drag;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod drag_mac;
+#[cfg(target_os = "linux")]
+mod drag_wayland;
 mod drag_win;
+#[cfg(target_os = "linux")]
+mod drag_x11;
 mod edge;
 mod engine;
 mod filelink;

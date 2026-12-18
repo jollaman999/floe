@@ -91,7 +91,13 @@ pub(crate) fn open_sink() -> Box<dyn DragSink> {
     }
     #[cfg(target_os = "linux")]
     {
-        Box::new(NoSink)
+        if crate::x11::x11_session() {
+            Box::new(crate::drag_x11::X11Sink::new())
+        } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            Box::new(crate::drag_wayland::WaylandSink::new())
+        } else {
+            Box::new(NoSink)
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -831,6 +837,31 @@ pub(crate) mod tests {
         r.begin();
         r.drag.close();
         assert!(!r.drag.active());
+        assert!(r.replies().is_empty());
+    }
+
+    #[test]
+    fn coming_back_over_a_window_that_takes_files_drops_nothing() {
+        // The files are in and the cursor is over a window that would take
+        // them when the server's cursor comes back with the button held:
+        // the server calls the drag off before that button goes up.
+        let mut r = rig();
+        let now = Instant::now();
+        r.begin();
+        assert!(r.drag.finished(&received(42)));
+        r.drag.server_cancel(42);
+        assert!(!r.drag.active());
+        assert_eq!(r.drag.cmd(UP, now), Some(UP), "a plain button-up now");
+        assert_eq!(r.drag.cmd(Cmd::Leave, now), Some(Cmd::Leave));
+        assert_eq!(
+            r.calls(),
+            [
+                Call::Begin(vec![dir().join("a.txt"), dir().join("folder")]),
+                Call::Cancel
+            ],
+            "cancelled before the button-up, never dropped"
+        );
+        assert!(r.injected().is_empty(), "nothing held to let go");
         assert!(r.replies().is_empty());
     }
 

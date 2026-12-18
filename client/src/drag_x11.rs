@@ -1,0 +1,658 @@
+//! File drag sink in an X11 session: an XDND drag source of Floe's own.
+//!
+//! [`X11Sink::begin`] maps a small `InputOnly` override-redirect window under
+//! the cursor and returns once it is there; the drag's button-down is
+//! injected after that (`press_after_begin`), so it lands on that window and
+//! the automatic grab that comes with it is Floe's. The window then moves
+//! off screen (it stays mapped: the grab lasts while it is viewable) and the
+//! drag runs the XDND protocol toward the window under the pointer as the
+//! injected pointer moves: `XdndEnter`, `XdndPosition` (one at a time, each
+//! answered by `XdndStatus`), `XdndLeave`. Floe owns the `XdndSelection` and
+//! hands out the `text/uri-list` of the dragged paths. The injected
+//! button-up drops (`XdndDrop`) when the window under the pointer accepted
+//! the drag, and then waits for its `XdndFinished`; a cancelled drag sends
+//! `XdndLeave` and lets the button-up through without a drop.
+//!
+//! [`format_uri_list`] is shared with the Wayland sink.
+
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use x11rb::connection::Connection;
+use x11rb::protocol::Event as XEvent;
+use x11rb::protocol::xproto::{self, ConnectionExt as _};
+use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
+
+use crate::drag::DragSink;
+
+/// Longest wait for the drag window to be mapped under the cursor.
+const READY_WAIT: Duration = Duration::from_secs(2);
+/// Longest wait for the button-down after `begin`.
+const PRESS_WAIT: Duration = Duration::from_secs(5);
+/// Longest wait for an `XdndStatus` before the drop is decided anyway.
+const STATUS_WAIT: Duration = Duration::from_secs(1);
+/// Longest wait for the drop target's `XdndFinished` (it may copy first).
+const FINISH_WAIT: Duration = Duration::from_secs(120);
+/// Longest wait for the button-up after a cancel.
+const RELEASE_WAIT: Duration = Duration::from_secs(3);
+/// Longest wait on the X connection before commands are looked at.
+const POLL: Duration = Duration::from_millis(20);
+/// The size of the window the press lands on.
+const PAD: u16 = 16;
+/// XDND protocol version spoken.
+const XDND_VERSION: u32 = 5;
+
+fn log(msg: impl AsRef<str>) {
+    eprintln!("{} client: {}", crate::APP, msg.as_ref());
+}
+
+/// `paths` as a `text/uri-list` (RFC 2483): `file://` URIs with every byte
+/// outside the unreserved set and `/` escaped, each line ending in CRLF.
+pub(crate) fn format_uri_list(paths: &[PathBuf]) -> String {
+    let mut out = String::new();
+    for p in paths {
+        out.push_str("file://");
+        for &b in p.as_os_str().as_bytes() {
+            if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+                out.push(char::from(b));
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out.push_str("\r\n");
+    }
+    out
+}
+
+/// What `cancel` tells the drag thread.
+enum Cmd {
+    Cancel,
+}
+
+/// The X11 drag sink; see the module comment.
+#[derive(Default)]
+pub(crate) struct X11Sink {
+    /// The drag going on, until it ends or is cancelled.
+    cmds: Option<Sender<Cmd>>,
+}
+
+impl X11Sink {
+    pub fn new() -> X11Sink {
+        X11Sink::default()
+    }
+}
+
+impl DragSink for X11Sink {
+    fn begin(&mut self, paths: Vec<PathBuf>) -> Result<(), String> {
+        if paths.is_empty() {
+            return Err("no files to drag".into());
+        }
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let (tx, rx) = mpsc::channel();
+        thread::Builder::new()
+            .name("drag-x11".into())
+            .spawn(move || match Drag::open(paths) {
+                Ok(mut d) => d.run(&ready_tx, &rx),
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                }
+            })
+            .map_err(|e| format!("cannot start the drag thread: {e}"))?;
+        match ready_rx.recv_timeout(READY_WAIT) {
+            Ok(Ok(())) => {
+                self.cmds = Some(tx);
+                Ok(())
+            }
+            Ok(Err(e)) => Err(e),
+            Err(_) => {
+                let _ = tx.send(Cmd::Cancel);
+                Err("the drag window did not come up under the cursor".into())
+            }
+        }
+    }
+
+    fn cancel(&mut self) {
+        if let Some(tx) = self.cmds.take() {
+            let _ = tx.send(Cmd::Cancel);
+        }
+    }
+
+    fn dropped(&mut self) {
+        // The button-up drops by itself; the thread ends after the target
+        // finished.
+        self.cmds = None;
+    }
+
+    fn press_after_begin(&self) -> bool {
+        true
+    }
+}
+
+struct Atoms {
+    aware: u32,
+    proxy: u32,
+    enter: u32,
+    position: u32,
+    status: u32,
+    leave: u32,
+    drop: u32,
+    finished: u32,
+    selection: u32,
+    copy: u32,
+    uri_list: u32,
+    targets: u32,
+}
+
+impl Atoms {
+    fn new(c: &RustConnection) -> Result<Atoms, String> {
+        let names = [
+            "XdndAware",
+            "XdndProxy",
+            "XdndEnter",
+            "XdndPosition",
+            "XdndStatus",
+            "XdndLeave",
+            "XdndDrop",
+            "XdndFinished",
+            "XdndSelection",
+            "XdndActionCopy",
+            "text/uri-list",
+            "TARGETS",
+        ];
+        let cookies: Vec<_> = names
+            .iter()
+            .map(|n| c.intern_atom(false, n.as_bytes()))
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())?;
+        let mut a = Vec::with_capacity(names.len());
+        for cookie in cookies {
+            a.push(cookie.reply().map_err(|e| e.to_string())?.atom);
+        }
+        Ok(Atoms {
+            aware: a[0],
+            proxy: a[1],
+            enter: a[2],
+            position: a[3],
+            status: a[4],
+            leave: a[5],
+            drop: a[6],
+            finished: a[7],
+            selection: a[8],
+            copy: a[9],
+            uri_list: a[10],
+            targets: a[11],
+        })
+    }
+}
+
+/// The window the drag is over, as XDND sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Target {
+    /// The XDND-aware window.
+    window: u32,
+    /// Where its messages go: its `XdndProxy`, or itself.
+    to: u32,
+    version: u32,
+}
+
+/// Where the drag is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Mapped under the cursor, waiting for the button-down.
+    Armed,
+    /// The button is down: XDND toward the window under the pointer.
+    Dragging,
+    /// Dropped: waiting for the target's `XdndFinished`.
+    Dropped,
+    /// Called off: waiting for the button-up, which must not drop.
+    Cancelled,
+}
+
+struct Drag {
+    conn: RustConnection,
+    root: u32,
+    win: u32,
+    atoms: Atoms,
+    list: Vec<u8>,
+    phase: Phase,
+    /// The button that started the drag.
+    button: u8,
+    target: Option<Target>,
+    /// The target accepted the drop at the last position.
+    accepted: bool,
+    /// A position was sent and its status has not come yet.
+    awaiting: Option<Instant>,
+    /// The newest position not sent yet: root x, y and time.
+    pending: Option<(i16, i16, u32)>,
+    /// The button went up while a status was awaited: decide on it then.
+    release: Option<u32>,
+}
+
+impl Drag {
+    fn open(paths: Vec<PathBuf>) -> Result<Drag, String> {
+        let (conn, screen) =
+            RustConnection::connect(None).map_err(|e| format!("cannot open the X display: {e}"))?;
+        let root = conn.setup().roots[screen].root;
+        let atoms = Atoms::new(&conn)?;
+        let win = conn.generate_id().map_err(|e| e.to_string())?;
+        Ok(Drag {
+            conn,
+            root,
+            win,
+            atoms,
+            list: format_uri_list(&paths).into_bytes(),
+            phase: Phase::Armed,
+            button: 0,
+            target: None,
+            accepted: false,
+            awaiting: None,
+            pending: None,
+            release: None,
+        })
+    }
+
+    /// Maps the press window centred on the pointer and waits until it is
+    /// the window under it.
+    fn arm(&self) -> Result<(), String> {
+        let e = |e: &dyn std::fmt::Display| e.to_string();
+        let p = self
+            .conn
+            .query_pointer(self.root)
+            .map_err(|x| e(&x))?
+            .reply()
+            .map_err(|x| e(&x))?;
+        let half = (PAD / 2) as i16;
+        let mask = xproto::EventMask::BUTTON_PRESS
+            | xproto::EventMask::BUTTON_RELEASE
+            | xproto::EventMask::POINTER_MOTION
+            | xproto::EventMask::STRUCTURE_NOTIFY;
+        self.conn
+            .create_window(
+                0,
+                self.win,
+                self.root,
+                p.root_x - half,
+                p.root_y - half,
+                PAD,
+                PAD,
+                0,
+                xproto::WindowClass::INPUT_ONLY,
+                0,
+                &xproto::CreateWindowAux::new()
+                    .override_redirect(1)
+                    .event_mask(mask),
+            )
+            .map_err(|x| e(&x))?;
+        self.conn.map_window(self.win).map_err(|x| e(&x))?;
+        self.conn.flush().map_err(|x| e(&x))?;
+        let deadline = Instant::now() + READY_WAIT;
+        while Instant::now() < deadline {
+            let under = self
+                .conn
+                .query_pointer(self.root)
+                .map_err(|x| e(&x))?
+                .reply()
+                .map_err(|x| e(&x))?
+                .child;
+            if under == self.win {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        Err("the drag window is not under the cursor".into())
+    }
+
+    fn run(&mut self, ready: &SyncSender<Result<(), String>>, cmds: &Receiver<Cmd>) {
+        let armed = self.arm();
+        let ok = armed.is_ok();
+        let _ = ready.send(armed);
+        if ok {
+            self.events(cmds);
+        }
+        let _ = self.conn.destroy_window(self.win);
+        let _ = self.conn.flush();
+    }
+
+    fn events(&mut self, cmds: &Receiver<Cmd>) {
+        let started = Instant::now();
+        let mut since = Instant::now();
+        loop {
+            match cmds.try_recv() {
+                Ok(Cmd::Cancel) => self.cancel(&mut since),
+                Err(TryRecvError::Empty) => {}
+                // The sink forgot this drag (dropped): run it to its end.
+                Err(TryRecvError::Disconnected) => {}
+            }
+            let waited = since.elapsed();
+            match self.phase {
+                Phase::Armed if started.elapsed() >= PRESS_WAIT => {
+                    log("drag: the button-down did not come; drag called off");
+                    return;
+                }
+                Phase::Cancelled if waited >= RELEASE_WAIT => return,
+                Phase::Dropped if waited >= FINISH_WAIT => {
+                    log("drag: the drop target did not finish in time");
+                    return;
+                }
+                _ => {}
+            }
+            if let Some(t) = self.awaiting
+                && t.elapsed() >= STATUS_WAIT
+            {
+                self.awaiting = None;
+                if let Some(time) = self.release.take() {
+                    self.drop_or_leave(time, &mut since);
+                } else {
+                    self.send_pending();
+                }
+            }
+            let ev = match self.conn.poll_for_event() {
+                Ok(Some(ev)) => ev,
+                Ok(None) => {
+                    if self.phase == Phase::Dragging
+                        && self.awaiting.is_none()
+                        && self.pending.is_some()
+                    {
+                        self.send_pending();
+                    }
+                    let _ = self.conn.flush();
+                    wait_readable(&self.conn, POLL);
+                    continue;
+                }
+                Err(e) => {
+                    log(format!("drag: X connection lost: {e}"));
+                    return;
+                }
+            };
+            match ev {
+                XEvent::ButtonPress(e) if self.phase == Phase::Armed && e.event == self.win => {
+                    self.press(e.detail, e.time);
+                }
+                XEvent::MotionNotify(e) if self.phase == Phase::Dragging => {
+                    self.pending = Some((e.root_x, e.root_y, e.time));
+                }
+                XEvent::ButtonRelease(e)
+                    if e.detail == self.button || self.phase == Phase::Cancelled =>
+                {
+                    match self.phase {
+                        Phase::Dragging => {
+                            if let Some((x, y, t)) = self.pending.take() {
+                                self.pending = Some((x, y, t));
+                                self.send_pending();
+                            }
+                            if self.awaiting.is_some() {
+                                self.release = Some(e.time);
+                            } else {
+                                self.drop_or_leave(e.time, &mut since);
+                            }
+                        }
+                        Phase::Cancelled => return,
+                        _ => {}
+                    }
+                }
+                XEvent::ClientMessage(e) => {
+                    let d = e.data.as_data32();
+                    if e.type_ == self.atoms.status && Some(d[0]) == self.target.map(|t| t.window) {
+                        self.accepted = d[1] & 1 != 0;
+                        self.awaiting = None;
+                        if let Some(time) = self.release.take() {
+                            self.drop_or_leave(time, &mut since);
+                        }
+                    } else if e.type_ == self.atoms.finished && self.phase == Phase::Dropped {
+                        let accepted = d[1] & 1 != 0;
+                        log(format!(
+                            "drag: dropped; the target {} it",
+                            if accepted { "took" } else { "declined" }
+                        ));
+                        return;
+                    }
+                }
+                XEvent::SelectionRequest(e) => self.answer(&e),
+                XEvent::SelectionClear(_) if self.phase == Phase::Dropped => return,
+                _ => {}
+            }
+        }
+    }
+
+    /// The button went down on the press window: the drag starts.
+    fn press(&mut self, button: u8, time: u32) {
+        if !(1..=3).contains(&button) {
+            return;
+        }
+        self.button = button;
+        let _ = self
+            .conn
+            .set_selection_owner(self.win, self.atoms.selection, time);
+        // Off screen, still viewable: the grab stays, and the window is not
+        // what the pointer is over.
+        let aux = xproto::ConfigureWindowAux::new()
+            .x(-(i32::from(PAD)) * 4)
+            .y(-(i32::from(PAD)) * 4)
+            .width(1)
+            .height(1);
+        let _ = self.conn.configure_window(self.win, &aux);
+        let _ = self.conn.flush();
+        self.phase = Phase::Dragging;
+        if let Ok(Ok(p)) = self.conn.query_pointer(self.root).map(|c| c.reply()) {
+            self.pending = Some((p.root_x, p.root_y, time));
+        }
+    }
+
+    fn cancel(&mut self, since: &mut Instant) {
+        match self.phase {
+            Phase::Armed => {
+                // No button yet: nothing to undo but the window.
+                self.phase = Phase::Cancelled;
+            }
+            Phase::Dragging => {
+                self.leave();
+                self.phase = Phase::Cancelled;
+            }
+            Phase::Dropped | Phase::Cancelled => {}
+        }
+        *since = Instant::now();
+    }
+
+    /// The window that takes drops at root `(x, y)`: the deepest window
+    /// there marked `XdndAware`, above Floe's own.
+    fn find_target(&self, x: i16, y: i16) -> Option<Target> {
+        let mut w = self.root;
+        let mut found = None;
+        for _ in 0..32 {
+            let child = self
+                .conn
+                .translate_coordinates(self.root, w, x, y)
+                .ok()?
+                .reply()
+                .ok()?
+                .child;
+            if child == x11rb::NONE || child == self.win {
+                break;
+            }
+            w = child;
+            if let Some(version) = self.aware(w) {
+                found = Some((w, version));
+                break;
+            }
+        }
+        let (window, version) = found?;
+        let to = self
+            .conn
+            .get_property(
+                false,
+                window,
+                self.atoms.proxy,
+                xproto::AtomEnum::WINDOW,
+                0,
+                1,
+            )
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().and_then(|mut v| v.next()))
+            .filter(|&p| p != x11rb::NONE)
+            .unwrap_or(window);
+        Some(Target {
+            window,
+            to,
+            version: version.min(XDND_VERSION),
+        })
+    }
+
+    /// The XDND version `w` speaks, when it is XDND-aware.
+    fn aware(&self, w: u32) -> Option<u32> {
+        let r = self
+            .conn
+            .get_property(false, w, self.atoms.aware, xproto::AtomEnum::ATOM, 0, 1)
+            .ok()?
+            .reply()
+            .ok()?;
+        let v = r.value32()?.next()?;
+        (v >= 3).then_some(v)
+    }
+
+    fn message(&self, t: Target, kind: u32, data: [u32; 5]) {
+        let ev = xproto::ClientMessageEvent::new(32, t.window, kind, data);
+        let _ = self
+            .conn
+            .send_event(false, t.to, xproto::EventMask::NO_EVENT, ev);
+    }
+
+    fn leave(&mut self) {
+        if let Some(t) = self.target.take() {
+            self.message(t, self.atoms.leave, [self.win, 0, 0, 0, 0]);
+        }
+        self.accepted = false;
+        self.awaiting = None;
+        let _ = self.conn.flush();
+    }
+
+    /// Sends the newest position, entering the window under it first.
+    fn send_pending(&mut self) {
+        let Some((x, y, time)) = self.pending.take() else {
+            return;
+        };
+        let now = self.find_target(x, y);
+        if now.map(|t| t.window) != self.target.map(|t| t.window) {
+            self.leave();
+            if let Some(t) = now {
+                self.message(
+                    t,
+                    self.atoms.enter,
+                    [self.win, t.version << 24, self.atoms.uri_list, 0, 0],
+                );
+                self.target = Some(t);
+            }
+        }
+        if let Some(t) = self.target {
+            let at = ((x as u16 as u32) << 16) | (y as u16 as u32);
+            self.message(
+                t,
+                self.atoms.position,
+                [self.win, 0, at, time, self.atoms.copy],
+            );
+            self.awaiting = Some(Instant::now());
+        }
+        let _ = self.conn.flush();
+    }
+
+    /// The button went up: drop when the target accepted, else leave.
+    fn drop_or_leave(&mut self, time: u32, since: &mut Instant) {
+        match self.target {
+            Some(t) if self.accepted => {
+                self.message(t, self.atoms.drop, [self.win, 0, time, 0, 0]);
+                let _ = self.conn.flush();
+                self.phase = Phase::Dropped;
+            }
+            _ => {
+                log("drag: let go where nothing takes files; no drop");
+                self.leave();
+                self.phase = Phase::Cancelled;
+            }
+        }
+        *since = Instant::now();
+    }
+
+    /// Answers a request for the `XdndSelection`: the uri list, or which
+    /// formats there are.
+    fn answer(&self, e: &xproto::SelectionRequestEvent) {
+        let property = if e.property == x11rb::NONE {
+            e.target
+        } else {
+            e.property
+        };
+        let ok = if e.selection != self.atoms.selection {
+            false
+        } else if e.target == self.atoms.uri_list {
+            self.conn
+                .change_property8(
+                    xproto::PropMode::REPLACE,
+                    e.requestor,
+                    property,
+                    self.atoms.uri_list,
+                    &self.list,
+                )
+                .is_ok()
+        } else if e.target == self.atoms.targets {
+            self.conn
+                .change_property32(
+                    xproto::PropMode::REPLACE,
+                    e.requestor,
+                    property,
+                    xproto::AtomEnum::ATOM,
+                    &[self.atoms.targets, self.atoms.uri_list],
+                )
+                .is_ok()
+        } else {
+            false
+        };
+        let notify = xproto::SelectionNotifyEvent {
+            response_type: xproto::SELECTION_NOTIFY_EVENT,
+            sequence: 0,
+            time: e.time,
+            requestor: e.requestor,
+            selection: e.selection,
+            target: e.target,
+            property: if ok { property } else { x11rb::NONE },
+        };
+        let _ = self
+            .conn
+            .send_event(false, e.requestor, xproto::EventMask::NO_EVENT, notify);
+        let _ = self.conn.flush();
+    }
+}
+
+/// Waits until the X connection has something to read, at most `max`.
+fn wait_readable(conn: &RustConnection, max: Duration) {
+    use rustix::event::{PollFd, PollFlags, Timespec};
+    let mut fds = [PollFd::new(conn.stream(), PollFlags::IN)];
+    let t = Timespec::try_from(max).unwrap_or(Timespec {
+        tv_sec: 0,
+        tv_nsec: 20_000_000,
+    });
+    let _ = rustix::event::poll(&mut fds, Some(&t));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    fn uri_lists_escape_what_needs_it() {
+        let paths = [
+            PathBuf::from("/home/u/a b.txt"),
+            PathBuf::from("/tmp/café/#1%"),
+            PathBuf::from(OsString::from_vec(b"/x/\xff".to_vec())),
+        ];
+        assert_eq!(
+            format_uri_list(&paths),
+            "file:///home/u/a%20b.txt\r\nfile:///tmp/caf%C3%A9/%231%25\r\nfile:///x/%FF\r\n"
+        );
+        assert_eq!(format_uri_list(&[]), "");
+    }
+}

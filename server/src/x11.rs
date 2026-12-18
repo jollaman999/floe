@@ -14,6 +14,13 @@
 //! Leaving lets go of the grabs and puts the cursor just inside the edge it
 //! left by.
 //!
+//! A file manager dragging files holds the pointer grab for the whole drag,
+//! so a file drag that crosses (see `drag_x11`) cannot be grabbed: then the
+//! capture goes remote without the pointer grab. Raw motion, raw buttons and
+//! (when the keyboard cannot be grabbed either) raw keys drive the client,
+//! and every move puts the cursor back on the edge it crossed, over Floe's
+//! drop target strip, which declines the drop when the button goes up.
+//!
 //! The clipboard is shared through the `CLIPBOARD` selection (text, HTML and
 //! PNG; see `clip::x11`).
 
@@ -167,12 +174,15 @@ impl X {
         })
     }
 
-    /// Asks for raw motion and buttons from every master device, and for key
+    /// Asks for raw motion, buttons and keys from every master device, and for key
     /// releases that are not sent for auto repeat.
     fn select_input(&self) -> Result<(), String> {
+        // Raw keys are used only while remote without the grabs.
         let mask = xinput::XIEventMask::RAW_MOTION
             | xinput::XIEventMask::RAW_BUTTON_PRESS
-            | xinput::XIEventMask::RAW_BUTTON_RELEASE;
+            | xinput::XIEventMask::RAW_BUTTON_RELEASE
+            | xinput::XIEventMask::RAW_KEY_PRESS
+            | xinput::XIEventMask::RAW_KEY_RELEASE;
         self.raw
             .xinput_xi_select_events(
                 self.root,
@@ -252,6 +262,17 @@ impl X {
         Ok((i32::from(p.root_x), i32::from(p.root_y)))
     }
 
+    /// The core buttons 1 to 5 held now (bit n for button n).
+    fn buttons(&self) -> u32 {
+        let Ok(Ok(p)) = self.conn.query_pointer(self.root).map(|c| c.reply()) else {
+            return 0;
+        };
+        let mask = u32::from(u16::from(p.mask));
+        (1..=5)
+            .filter(|n| mask & (1 << (7 + n)) != 0)
+            .fold(0, |acc, n| acc | (1 << n))
+    }
+
     fn warp(&self, (x, y): (i32, i32)) {
         let c = |v: i32| v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
         let _ = self
@@ -261,7 +282,7 @@ impl X {
 
     /// Grabs the pointer and the keyboard, hides the cursor and puts it at
     /// `at`. On failure nothing stays grabbed.
-    fn grab(&self, at: (i32, i32)) -> Result<(), String> {
+    fn grab(&self, at: (i32, i32)) -> Result<(), GrabError> {
         let mask = xproto::EventMask::BUTTON_PRESS
             | xproto::EventMask::BUTTON_RELEASE
             | xproto::EventMask::POINTER_MOTION;
@@ -277,13 +298,28 @@ impl X {
                 self.blank,
                 x11rb::CURRENT_TIME,
             )
-            .map_err(|e| e.to_string())?
+            .map_err(|e| GrabError::Other(e.to_string()))?
             .reply()
-            .map_err(|e| e.to_string())?
+            .map_err(|e| GrabError::Other(e.to_string()))?
             .status;
         if pointer != xproto::GrabStatus::SUCCESS {
-            return Err(format!("the pointer: {pointer:?}"));
+            return Err(GrabError::Pointer(pointer));
         }
+        if let Err(e) = self.grab_keyboard() {
+            let _ = self.conn.ungrab_pointer(x11rb::CURRENT_TIME);
+            let _ = self.conn.flush();
+            return Err(GrabError::Other(e));
+        }
+        self.warp(at);
+        if self.xfixes {
+            let _ = self.conn.xfixes_hide_cursor(self.root);
+        }
+        let _ = self.conn.flush();
+        Ok(())
+    }
+
+    /// Grabs the keyboard alone.
+    fn grab_keyboard(&self) -> Result<(), String> {
         let keyboard = self
             .conn
             .grab_keyboard(
@@ -297,22 +333,23 @@ impl X {
             .and_then(|c| c.reply().map_err(|e| e.to_string()))
             .map(|r| r.status);
         match keyboard {
-            Ok(s) if s == xproto::GrabStatus::SUCCESS => {}
-            other => {
-                let _ = self.conn.ungrab_pointer(x11rb::CURRENT_TIME);
-                let _ = self.conn.flush();
-                return Err(match other {
-                    Ok(s) => format!("the keyboard: {s:?}"),
-                    Err(e) => format!("the keyboard: {e}"),
-                });
-            }
+            Ok(s) if s == xproto::GrabStatus::SUCCESS => Ok(()),
+            Ok(s) => Err(format!("the keyboard: {s:?}")),
+            Err(e) => Err(format!("the keyboard: {e}")),
         }
+    }
+
+    /// Hides the cursor and puts it at `at`, with no pointer grab: for a
+    /// file drag whose file manager holds the pointer. Grabs the keyboard
+    /// when it can; true when it did.
+    fn hold_ungrabbed(&self, at: (i32, i32)) -> bool {
+        let keyboard = self.grab_keyboard().is_ok();
         self.warp(at);
         if self.xfixes {
             let _ = self.conn.xfixes_hide_cursor(self.root);
         }
         let _ = self.conn.flush();
-        Ok(())
+        keyboard
     }
 
     /// Lets go of the grabs, shows the cursor and puts it at `to`. Waits
@@ -474,11 +511,57 @@ pub(crate) fn start_capture(p: CaptureParams) -> Result<Box<dyn Capture>, Server
     }
 }
 
+/// Why grabbing failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GrabError {
+    /// The pointer grab: another program holds it, or the like.
+    Pointer(xproto::GrabStatus),
+    Other(String),
+}
+
+impl std::fmt::Display for GrabError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GrabError::Pointer(s) => write!(f, "the pointer: {s:?}"),
+            GrabError::Other(e) => f.write_str(e),
+        }
+    }
+}
+
+/// Whether a crossing whose grab failed with `err` goes remote anyway,
+/// without the pointer grab: only a file drag that crossed, whose file
+/// manager holds the pointer.
+fn hold_without_grab(err: &GrabError, carrying: bool) -> bool {
+    carrying && *err == GrabError::Pointer(xproto::GrabStatus::ALREADY_GRABBED)
+}
+
+/// Remote without the pointer grab: a file manager holds it for its drag.
+#[derive(Debug, Clone, Copy)]
+struct Ungrabbed {
+    /// Where the cursor is kept: on the edge it crossed, over Floe's strip.
+    edge: (i32, i32),
+    /// Where it is held once the pointer can be grabbed again.
+    center: (i32, i32),
+    /// The keyboard is grabbed (else raw keys go to the client).
+    keyboard: bool,
+    /// X buttons held (bit n for button n), from the raw events.
+    buttons: u32,
+    /// The last try to grab the pointer again.
+    tried: Option<Instant>,
+}
+
+/// How often the pointer grab is tried again after the file drag ended.
+const REGRAB_EVERY: Duration = Duration::from_millis(100);
+
 /// What to do with the local cursor after an event.
 #[derive(Debug, Clone, Copy)]
 enum CursorAction {
     /// Grab, hide the cursor and hold it at the point.
     Hold((i32, i32)),
+    /// A file drag crossed: as `Hold`, but when the pointer cannot be
+    /// grabbed (the file manager holds it) the cursor is held at the edge
+    /// point `.1` without the grab.
+    HoldDrag((i32, i32), (i32, i32)),
     /// Let go and put the cursor at the point.
     Release((i32, i32)),
 }
@@ -503,6 +586,8 @@ struct Ctx {
     held: Option<(i32, i32)>,
     /// When the last grab failed.
     grab_failed: Option<Instant>,
+    /// Remote without the pointer grab, while a file manager drags.
+    ungrabbed: Option<Ungrabbed>,
     x_errors: u64,
     stats: Stats,
 }
@@ -519,6 +604,11 @@ impl Ctx {
                     if dx != 0 || dy != 0 {
                         self.engine.on_raw_motion(dx, dy, out);
                     }
+                    if let Some(u) = self.ungrabbed {
+                        self.x.warp(u.edge);
+                        let _ = self.x.conn.flush();
+                        self.regrab();
+                    }
                 } else if self.grab_failed.is_none_or(|t| t.elapsed() >= GRAB_RETRY) {
                     let at = self.x.pointer()?;
                     if let Some(desk) = desktop(&self.monitors) {
@@ -530,14 +620,42 @@ impl Ctx {
                     }
                 }
             }
-            // Only buttons held while local matter here: the engine does not
-            // cross over during a drag. While remote the grab reports them.
+            // While local, buttons held matter (the engine does not cross
+            // with one held, but for a file drag). While remote the grab
+            // reports them, or these do when there is no pointer grab.
             XEvent::XinputRawButtonPress(e) | XEvent::XinputRawButtonRelease(e)
-                if !self.engine.is_remote() =>
+                if !self.engine.is_remote() || self.ungrabbed.is_some() =>
             {
-                if let Some(Press::Button(b)) = press_of(e.detail) {
-                    let down = e.event_type == xinput::RAW_BUTTON_PRESS_EVENT;
-                    self.engine.on_button(b, down, out);
+                let down = e.event_type == xinput::RAW_BUTTON_PRESS_EVENT;
+                if let Some(u) = &mut self.ungrabbed
+                    && !(4..=7).contains(&e.detail)
+                    && e.detail < 32
+                {
+                    if down {
+                        u.buttons |= 1 << e.detail;
+                    } else {
+                        u.buttons &= !(1 << e.detail);
+                    }
+                }
+                match press_of(e.detail) {
+                    Some(Press::Button(b)) => {
+                        self.engine.on_button(b, down, out);
+                    }
+                    Some(Press::Wheel(dx, dy)) if down && self.engine.is_remote() => {
+                        self.engine.on_wheel(dx, dy, out);
+                    }
+                    _ => {}
+                }
+                if !down {
+                    self.regrab();
+                }
+            }
+            XEvent::XinputRawKeyPress(e) | XEvent::XinputRawKeyRelease(e)
+                if self.ungrabbed.is_some_and(|u| !u.keyboard) =>
+            {
+                if let Some(code) = e.detail.checked_sub(u32::from(KEYCODE_OFFSET)) {
+                    let down = e.event_type == xinput::RAW_KEY_PRESS_EVENT;
+                    self.engine.on_evdev_key(code, down, out);
                 }
             }
             XEvent::ButtonPress(e) => match press_of(u32::from(e.detail)) {
@@ -581,10 +699,66 @@ impl Ctx {
         Ok(())
     }
 
+    /// Remote without the pointer grab and the file drag over (no button
+    /// held): grabs the pointer again once the file manager let it go, and
+    /// holds the cursor as usual.
+    fn regrab(&mut self) {
+        let Some(u) = &mut self.ungrabbed else {
+            return;
+        };
+        if u.buttons != 0 || u.tried.is_some_and(|t| t.elapsed() < REGRAB_EVERY) {
+            return;
+        }
+        u.tried = Some(Instant::now());
+        let center = u.center;
+        if self.x.grab(center).is_ok() {
+            self.ungrabbed = None;
+            self.held = Some(center);
+            self.moves = Accum::default();
+            log!("file drag over: the pointer is grabbed again");
+        }
+    }
+
     /// Carries out queued outputs and the cursor actions they lead to.
     fn flush_all(&mut self) {
         while let Some(action) = self.flush() {
             match action {
+                CursorAction::HoldDrag(at, edge) => match self.x.grab(at) {
+                    Ok(()) => {
+                        self.held = Some(at);
+                        self.moves = Accum::default();
+                        self.grab_failed = None;
+                    }
+                    Err(e) if hold_without_grab(&e, true) => {
+                        let keyboard = self.x.hold_ungrabbed(edge);
+                        self.ungrabbed = Some(Ungrabbed {
+                            edge,
+                            center: at,
+                            keyboard,
+                            buttons: self.x.buttons(),
+                            tried: None,
+                        });
+                        self.moves = Accum::default();
+                        log!(
+                            "file drag: the file manager holds the pointer; remote without the \
+                             pointer grab{}, cursor kept at ({}, {})",
+                            if keyboard {
+                                ""
+                            } else {
+                                " or the keyboard grab"
+                            },
+                            edge.0,
+                            edge.1
+                        );
+                    }
+                    Err(e) => {
+                        if self.grab_failed.is_none() {
+                            log!("cannot grab {e} (another program holds it), staying here");
+                        }
+                        self.grab_failed = Some(Instant::now());
+                        self.engine.release(&mut self.out);
+                    }
+                },
                 CursorAction::Hold(at) => match self.x.grab(at) {
                     Ok(()) => {
                         self.held = Some(at);
@@ -601,6 +775,7 @@ impl Ctx {
                 },
                 CursorAction::Release(to) => {
                     self.held = None;
+                    self.ungrabbed = None;
                     self.x.release(to);
                 }
             }
@@ -610,9 +785,12 @@ impl Ctx {
     /// Carries out queued outputs; returns what to do with the cursor.
     fn flush(&mut self) -> Option<CursorAction> {
         let mut action = None;
+        let mut edge = None;
+        let mut carrying = false;
         for out in self.out.drain(..) {
             match out {
                 Out::Send(msg) => {
+                    carrying |= matches!(msg, Msg::DragFiles { .. });
                     let _ = self.events.send(Event::Send(msg));
                 }
                 Out::Motion(x, y) => self.motion.send(x, y),
@@ -636,6 +814,7 @@ impl Ctx {
                         at.1
                     );
                     action = Some(CursorAction::Hold(at));
+                    edge = Some(server);
                 }
                 Out::Left { reason, warp } => {
                     let _ = self.events.send(Event::Send(Msg::Leave));
@@ -648,7 +827,12 @@ impl Ctx {
                 }
             }
         }
-        action
+        match (action, edge) {
+            (Some(CursorAction::Hold(at)), Some(edge)) if carrying => {
+                Some(CursorAction::HoldDrag(at, edge))
+            }
+            _ => action,
+        }
     }
 
     /// Picks up a changed monitor layout while local.
@@ -744,6 +928,7 @@ fn capture_thread(
         moves: Accum::default(),
         held: None,
         grab_failed: None,
+        ungrabbed: None,
         x_errors: 0,
         stats: Stats::default(),
     };
@@ -783,6 +968,16 @@ mod tests {
 
     fn v(integral: i32, frac: u32) -> xinput::Fp3232 {
         xinput::Fp3232 { integral, frac }
+    }
+
+    #[test]
+    fn only_a_file_drag_held_by_another_program_goes_remote_ungrabbed() {
+        let taken = GrabError::Pointer(xproto::GrabStatus::ALREADY_GRABBED);
+        assert!(hold_without_grab(&taken, true));
+        assert!(!hold_without_grab(&taken, false), "no file drag crossed");
+        let frozen = GrabError::Pointer(xproto::GrabStatus::FROZEN);
+        assert!(!hold_without_grab(&frozen, true));
+        assert!(!hold_without_grab(&GrabError::Other("x".into()), true));
     }
 
     #[test]
