@@ -112,6 +112,11 @@ pub fn without_files(formats: Formats) -> Formats {
         .collect()
 }
 
+/// A new copy id, for [`Files::send_as`].
+pub fn copy_id() -> u64 {
+    new_id()
+}
+
 fn new_id() -> u64 {
     use ring::rand::{SecureRandom, SystemRandom};
     let mut b = [0u8; 8];
@@ -260,7 +265,6 @@ impl Files {
         self.close();
         let (reader, writer) = conn.split();
         let stop = Arc::new(AtomicBool::new(false));
-        lock(&self.shared.out).job = None;
         let r = {
             let (s, stop) = (self.shared.clone(), stop.clone());
             thread::Builder::new()
@@ -300,6 +304,16 @@ impl Files {
             self.shared.wake.notify_all();
             c.close();
         }
+        // A copy the writer never took goes with the channel: say so, or
+        // whoever waits for it waits for nothing.
+        let queued = lock(&self.shared.out).job.take();
+        if let Some(Job::Send { id, .. }) = queued {
+            note(&format!("copy {id:016x} not sent: the file channel closed"));
+            self.shared.finished(&Finished::SendFailed {
+                id,
+                why: "the file channel closed".into(),
+            });
+        }
         self.cancel_incoming();
     }
 
@@ -312,11 +326,17 @@ impl Files {
     /// there is no file channel; listing and reading happen on the channel's
     /// thread.
     pub fn send(&self, paths: Vec<PathBuf>) -> Option<u64> {
+        let id = new_id();
+        self.send_as(id, paths).then_some(id)
+    }
+
+    /// [`Files::send`] as copy `id`, from [`copy_id`]; false when there is
+    /// no file channel.
+    pub fn send_as(&self, id: u64, paths: Vec<PathBuf>) -> bool {
         if !self.attached() {
             note("files copied, but there is no file channel to the peer; not sent");
-            return None;
+            return false;
         }
-        let id = new_id();
         let mut out = lock(&self.shared.out);
         out.generation += 1;
         if let Some(Job::Send { id: old, .. }) = out.job.replace(Job::Send { id, paths }) {
@@ -329,7 +349,7 @@ impl Files {
             drop(out);
         }
         self.shared.wake.notify_all();
-        Some(id)
+        true
     }
 
     /// Calls `watcher` with every copy that ends from now on, in place of the
@@ -1166,6 +1186,54 @@ pub(crate) mod tests {
                 // It may have gone out whole before the call.
                 Finished::Sent { id: i } if i == id => break,
                 other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_copy_still_queued_when_the_channel_goes_is_heard_as_failed() {
+        let t = TempDir::new("queued");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("big.bin"), vec![1u8; 64 << 20]).unwrap();
+        fs::write(src.join("small.txt"), b"small").unwrap();
+        let wait = Duration::from_secs(10);
+        for replace in [true, false] {
+            let f = Files::new(t.path().join("in"), Box::new(|_| {}));
+            let sent = watched(&f, false);
+            // Nobody reads the far end, so the big copy fills the socket and
+            // the writer blocks in it.
+            let (conn, _far) = channel();
+            f.attach(conn.0, conn.1).unwrap();
+            let big = f.send(vec![src.join("big.bin")]).unwrap();
+            let started = Instant::now();
+            while lock(&f.shared.out).active != Some(big) {
+                assert!(started.elapsed() < wait, "the big copy never started");
+                thread::sleep(Duration::from_millis(5));
+            }
+            thread::sleep(Duration::from_millis(300));
+            let small = f.send(vec![src.join("small.txt")]).unwrap();
+            assert!(
+                matches!(lock(&f.shared.out).job, Some(Job::Send { id, .. }) if id == small),
+                "the small copy waits behind the big one"
+            );
+            if replace {
+                let (other, _other_far) = channel();
+                f.attach(other.0, other.1).unwrap();
+            } else {
+                f.detach();
+            }
+            let mut heard = Vec::new();
+            while let Ok(e) = sent.recv_timeout(Duration::from_secs(2)) {
+                heard.push(e);
+            }
+            for id in [big, small] {
+                assert!(
+                    heard
+                        .iter()
+                        .any(|e| matches!(e, Finished::SendFailed { id: i, .. } if *i == id)),
+                    "replace {replace}: copy {id:x} not heard as failed in {heard:?}"
+                );
             }
         }
     }

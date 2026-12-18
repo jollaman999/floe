@@ -1,26 +1,26 @@
-//! The local clipboard, shared with the peer over one connection at a time.
+//! The local clipboard, shared with the clients through the hub.
 //!
-//! Changes another program makes go to the connected peer as `ClipOffer`.
-//! Offers from the peer are put on the clipboard by a thread of their own, so a
-//! slow clipboard (an image to convert, another program holding it) does not
-//! hold up the connection; when several arrive meanwhile only the newest is
-//! put.
+//! Changes another program makes go to the hub as `ClipOffer`. Offers from a
+//! client are put on the clipboard by a thread of their own, so a slow
+//! clipboard (an image to convert, another program holding it) does not hold
+//! up the connection; when several arrive meanwhile only the newest is put.
 //!
-//! With [`ClipLink::enable_files`], files copied in a file manager go to the
-//! peer as files over a file channel (see `clip::files`) instead of in
-//! `ClipOffer`, and files the peer copied are put on the clipboard when they
-//! have all come in.
+//! With [`ClipLink::use_files`], files copied in a file manager go to every
+//! client as files over its file channel (see `clip::files` and
+//! [`FileShare`]) instead of in `ClipOffer`, and files a client copied are put
+//! on the clipboard when they have all come in. The file share lives apart
+//! from this link, so file drags work without a clipboard too.
 
 use std::io;
-use std::net::TcpStream;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
-use clip::files::{self, Files};
+use clip::files;
 use clip::{Clipboard, Formats};
-use proto::{Conn, Msg};
+use proto::Msg;
+
+use crate::filelink::FileShare;
 
 fn note(msg: &str) {
     log!("{msg}");
@@ -51,7 +51,7 @@ impl Inner {
     }
 }
 
-type FilesSlot = Mutex<Option<Arc<Files>>>;
+type FilesSlot = Mutex<Option<Arc<FileShare>>>;
 
 pub(crate) struct ClipLink {
     inner: Arc<Inner>,
@@ -91,43 +91,22 @@ impl ClipLink {
         })
     }
 
-    /// Shares copied files too, receiving them into folders under `root`.
-    /// Does nothing when on already.
-    pub fn enable_files(&self, root: PathBuf) {
-        let mut slot = lock(&self.files);
-        if slot.is_some() {
-            return;
-        }
-        let inner = self.inner.clone();
-        *slot = Some(Arc::new(Files::new(
-            root,
-            Box::new(move |formats| inner.queue(formats)),
-        )));
+    /// Shares copied files through `share` too, and puts the copies it
+    /// receives on the clipboard, until this link is dropped.
+    pub fn use_files(&self, share: Arc<FileShare>) {
+        let inner = Arc::downgrade(&self.inner);
+        share.deliver_to(Some(Arc::new(move |formats| {
+            if let Some(inner) = inner.upgrade() {
+                inner.queue(formats);
+            }
+        })));
+        *lock(&self.files) = Some(share);
     }
 
-    /// Copies files over `conn`, a file channel whose stream `socket` is a
-    /// clone of, from now on; closes the one before. Dropped when files are
-    /// off.
-    pub fn attach_files(&self, conn: Conn, socket: TcpStream) {
-        let Some(f) = lock(&self.files).clone() else {
-            note("file channel dropped: file copy is off");
-            return;
-        };
-        if let Err(e) = f.attach(conn, socket) {
-            note(&format!("file channel: {e}"));
-        }
-    }
-
-    /// The file copy, when on.
-    pub fn files(&self) -> Option<Arc<Files>> {
-        lock(&self.files).clone()
-    }
-
-    /// Closes the file channel, if any.
-    pub fn detach_files(&self) {
-        let f = lock(&self.files).clone();
-        if let Some(f) = f {
-            f.detach();
+    /// Stops sharing files through the share given to `use_files`.
+    fn stop_files(&self) {
+        if let Some(share) = lock(&self.files).take() {
+            share.deliver_to(None);
         }
     }
 
@@ -139,13 +118,14 @@ impl ClipLink {
         let files = self.files.clone();
         lock(&self.inner.clipboard).watch(Box::new(move |formats| {
             let shared = lock(&files).clone();
-            let formats = match shared {
-                Some(f) => match f.route(formats) {
-                    Some(rest) => rest,
-                    None => return,
-                },
-                None => files::without_files(formats),
-            };
+            if let Some(f) = &shared {
+                match files::files_of(&formats) {
+                    Some(paths) => return f.send_to_all(paths),
+                    // Newer than copies on their way.
+                    None => f.cancel_all(),
+                }
+            }
+            let formats = files::without_files(formats);
             if formats.is_empty() {
                 return;
             }
@@ -198,7 +178,7 @@ impl Drop for ClipLink {
             let _ = t.join();
         }
         self.disconnect();
-        self.detach_files();
+        self.stop_files();
     }
 }
 

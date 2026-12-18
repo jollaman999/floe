@@ -1,20 +1,21 @@
 //! The server port carries two kinds of connection (`proto::Channel`): the
 //! control channel of a session, and the file channel the client opens next
 //! to it for copying files. [`listen`] tells them apart and hands control
-//! connections to the session loop; a file channel goes to the clipboard link
-//! of the running session ([`bind`]), or waits for it.
+//! connections to the session loop. A file channel first names the session it
+//! belongs to (the client sends back the `Welcome` its control channel got),
+//! then goes to that client's place in a [`FileShare`].
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use proto::{Channel, Conn};
-
-use crate::cliplink::ClipLink;
+use clip::Formats;
+use clip::files::{Files, Finished};
+use proto::{Channel, Conn, Msg, PROTOCOL_VERSION, ProtoError};
 
 /// Longest wait for the first bytes, and for the handshake of a file channel.
 const FIRST_BYTES_TIMEOUT: Duration = Duration::from_secs(5);
@@ -30,25 +31,6 @@ const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
 /// Pause before accepting again after accept failed, for example when the
 /// process ran out of descriptors: those in use come free again.
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
-
-/// The session's link and a file channel that came before it.
-#[derive(Default)]
-struct Slot {
-    /// Where received files go; `None` until [`listen`] runs.
-    root: Option<PathBuf>,
-    link: Option<Weak<ClipLink>>,
-    pending: Option<(Conn, TcpStream)>,
-}
-
-static SLOT: Mutex<Slot> = Mutex::new(Slot {
-    root: None,
-    link: None,
-    pending: None,
-});
-
-fn slot() -> MutexGuard<'static, Slot> {
-    lock(&SLOT)
-}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -185,36 +167,33 @@ impl Drop for Ticket {
     }
 }
 
-/// Accepts on `listener` from a thread of its own: control connections come
-/// out of the returned receiver, file channels go to the session's link.
-/// Turns file copy on for the sessions that follow, and removes old received
-/// copies.
-pub(crate) fn listen(
-    listener: TcpListener,
-    secret: String,
-    stop: Arc<std::sync::atomic::AtomicBool>,
-) -> Receiver<Accepted> {
+/// The folder received files go into, with old received copies removed;
+/// `None` turns file copy off.
+pub(crate) fn incoming_root() -> Option<PathBuf> {
     match clip::files::incoming_root() {
         Some(root) => {
             clip::files::clean_stale(&root, clip::files::STALE_AFTER);
             log!("received files go to {}", root.display());
-            slot().root = Some(root);
+            Some(root)
         }
-        None => log!("no folder for received files; file copy is off"),
+        None => {
+            log!("no folder for received files; file copy is off");
+            None
+        }
     }
-    dispatch(listener, secret, stop, attach)
 }
 
-/// [`listen`] without the global state: `on_files` gets each file channel
-/// after its handshake, with a clone of its stream.
-pub(crate) fn dispatch<F>(
+/// Accepts on `listener` from a thread of its own: control connections come
+/// out of the returned receiver, and `on_files` gets each file channel after
+/// its handshake, with the session it named and a clone of its stream.
+pub(crate) fn listen<F>(
     listener: TcpListener,
     secret: String,
     stop: Arc<std::sync::atomic::AtomicBool>,
     on_files: F,
 ) -> Receiver<Accepted>
 where
-    F: Fn(Conn, TcpStream) + Send + Sync + 'static,
+    F: Fn(u64, Conn, TcpStream) + Send + Sync + 'static,
 {
     let (tx, rx) = mpsc::channel();
     let on_files = Arc::new(on_files);
@@ -265,10 +244,10 @@ where
                         });
                     }
                     Ok(Some(Channel::Files)) => match file_channel(stream, &secret) {
-                        Ok((conn, socket)) => {
+                        Ok((session, conn, socket)) => {
                             if ticket.finish() {
-                                log!("file channel from {addr}");
-                                on_files(conn, socket);
+                                log!("file channel from {addr} for session {session}");
+                                on_files(session, conn, socket);
                             } else {
                                 log!("file channel from {addr} took too long; closed");
                             }
@@ -287,46 +266,179 @@ where
     rx
 }
 
-fn file_channel(stream: TcpStream, secret: &str) -> Result<(Conn, TcpStream), proto::ProtoError> {
+/// Runs the handshake of a file channel and reads the session it names.
+fn file_channel(stream: TcpStream, secret: &str) -> Result<(u64, Conn, TcpStream), ProtoError> {
     let socket = stream.try_clone()?;
     stream.set_read_timeout(Some(FIRST_BYTES_TIMEOUT))?;
-    let conn = Conn::server_for(stream, secret, Channel::Files)?;
+    let mut conn = Conn::server_for(stream, secret, Channel::Files)?;
+    let session = session_of(conn.recv()?)?;
     conn.set_read_timeout(None)?;
     socket.set_read_timeout(None)?;
-    Ok((conn, socket))
+    Ok((session, conn, socket))
 }
 
-fn attach(conn: Conn, socket: TcpStream) {
-    let mut s = slot();
-    match s.link.as_ref().and_then(Weak::upgrade) {
-        Some(link) => {
-            drop(s);
-            link.attach_files(conn, socket);
+/// The session the first message on a file channel names.
+pub(crate) fn session_of(first: Msg) -> Result<u64, ProtoError> {
+    match first {
+        Msg::Welcome {
+            version: PROTOCOL_VERSION,
+            session_id,
+        } => Ok(session_id),
+        _ => Err(ProtoError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the file channel did not name its session",
+        ))),
+    }
+}
+
+/// What a client sends after copying files is told, by [`FileShare::watch`].
+pub(crate) type Watcher = Arc<dyn Fn(&Finished) -> bool + Send + Sync>;
+/// Where a copy received from a client goes, by [`FileShare::deliver_to`].
+pub(crate) type Deliver = Arc<dyn Fn(Formats) + Send + Sync>;
+
+#[derive(Default)]
+struct Peers {
+    /// The file copy of each client with a file channel, by session.
+    files: HashMap<u64, Arc<Files>>,
+    watcher: Option<Watcher>,
+}
+
+/// File copy with every client, each over its own file channel. Received
+/// copies all go into folders under one root.
+pub(crate) struct FileShare {
+    root: PathBuf,
+    peers: Mutex<Peers>,
+    deliver: Arc<Mutex<Option<Deliver>>>,
+}
+
+impl FileShare {
+    pub(crate) fn new(root: PathBuf) -> FileShare {
+        FileShare {
+            root,
+            peers: Mutex::default(),
+            deliver: Arc::default(),
         }
-        None => s.pending = Some((conn, socket)),
+    }
+
+    /// Received copies go to `deliver` (the clipboard) from now on; with
+    /// `None` they are only logged.
+    pub(crate) fn deliver_to(&self, deliver: Option<Deliver>) {
+        *lock(&self.deliver) = deliver;
+    }
+
+    /// Calls `watcher` with every copy that ends, with any client.
+    pub(crate) fn watch(&self, watcher: Option<Watcher>) {
+        let mut p = lock(&self.peers);
+        for f in p.files.values() {
+            match &watcher {
+                Some(w) => f.watch(boxed(w)),
+                None => f.unwatch(),
+            }
+        }
+        p.watcher = watcher;
+    }
+
+    /// Copies files with the client of `session` over `conn`, a file channel
+    /// whose stream `socket` is a clone of, from now on; closes its one
+    /// before.
+    pub(crate) fn attach(&self, session: u64, conn: Conn, socket: TcpStream) {
+        let f = {
+            let mut p = lock(&self.peers);
+            let watcher = p.watcher.clone();
+            let deliver = self.deliver.clone();
+            p.files
+                .entry(session)
+                .or_insert_with(|| {
+                    let f = Files::new(
+                        self.root.clone(),
+                        Box::new(move |formats| match lock(&deliver).clone() {
+                            Some(d) => d(formats),
+                            None => log!("received files not put anywhere: no clipboard"),
+                        }),
+                    );
+                    if let Some(w) = &watcher {
+                        f.watch(boxed(w));
+                    }
+                    Arc::new(f)
+                })
+                .clone()
+        };
+        if let Err(e) = f.attach(conn, socket) {
+            log!("file channel of session {session}: {e}");
+        }
+    }
+
+    /// Closes the file channel of the client of `session`, calling off its
+    /// copies.
+    pub(crate) fn forget(&self, session: u64) {
+        let gone = lock(&self.peers).files.remove(&session);
+        // Dropped outside the lock: closing waits for the channel's threads.
+        drop(gone);
+    }
+
+    /// Closes every file channel.
+    pub(crate) fn close_all(&self) {
+        let all: Vec<Arc<Files>> = lock(&self.peers).files.drain().map(|(_, f)| f).collect();
+        drop(all);
+    }
+
+    /// The file copy with the client of `session`, if it has a channel.
+    pub(crate) fn of(&self, session: u64) -> Option<Arc<Files>> {
+        lock(&self.peers).files.get(&session).cloned()
+    }
+
+    fn all(&self) -> Vec<Arc<Files>> {
+        lock(&self.peers).files.values().cloned().collect()
+    }
+
+    /// Whether any client has a file channel.
+    pub(crate) fn any_attached(&self) -> bool {
+        self.all().iter().any(|f| f.attached())
+    }
+
+    /// Sends files copied here to every client.
+    pub(crate) fn send_to_all(&self, paths: Vec<std::path::PathBuf>) {
+        let all = self.all();
+        if all.is_empty() {
+            log!("files copied, but no client has a file channel; not sent");
+        }
+        for f in all {
+            f.send(paths.clone());
+        }
+    }
+
+    /// A newer clipboard change: calls off copies on their way, both ways.
+    pub(crate) fn cancel_all(&self) {
+        for f in self.all() {
+            f.cancel_outgoing();
+            f.cancel_incoming();
+        }
+    }
+
+    /// A client offered a newer clipboard: calls off copies coming in.
+    pub(crate) fn cancel_incoming(&self) {
+        for f in self.all() {
+            f.cancel_incoming();
+        }
+    }
+
+    /// Calls off copy `id` wherever it is being sent.
+    pub(crate) fn cancel_sending(&self, id: u64) {
+        for f in self.all() {
+            f.cancel_sending(id);
+        }
     }
 }
 
-/// Shares copied files through `link` for the session it belongs to, when
-/// [`listen`] turned file copy on.
-pub(crate) fn bind(link: &Arc<ClipLink>) {
-    let mut s = slot();
-    let Some(root) = s.root.clone() else {
-        return;
-    };
-    link.enable_files(root);
-    s.link = Some(Arc::downgrade(link));
-    if let Some((conn, socket)) = s.pending.take() {
-        drop(s);
-        link.attach_files(conn, socket);
+impl Drop for FileShare {
+    fn drop(&mut self) {
+        self.close_all();
     }
 }
 
-/// Ends [`bind`] at the end of the session.
-pub(crate) fn unbind() {
-    let mut s = slot();
-    s.link = None;
-    s.pending = None;
+fn boxed(w: &Watcher) -> clip::files::Watcher {
+    let w = w.clone();
+    Box::new(move |f| w(f))
 }
 
 #[cfg(test)]
@@ -334,28 +446,55 @@ mod tests {
     use super::*;
     use std::io;
 
+    /// What a client sends first on a file channel for session `id`.
+    fn named(id: u64) -> Msg {
+        Msg::Welcome {
+            version: PROTOCOL_VERSION,
+            session_id: id,
+        }
+    }
+
+    #[test]
+    fn a_file_channel_that_does_not_name_its_session_is_closed() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (files_tx, files_rx) = mpsc::channel();
+        let files_tx = Mutex::new(files_tx);
+        let _incoming = listen(listener, "pw".into(), Arc::default(), move |s, _, _| {
+            let _ = files_tx.lock().unwrap().send(s);
+        });
+        let s = TcpStream::connect(addr).unwrap();
+        let mut c = Conn::client_for(s, "pw", Channel::Files).unwrap();
+        c.send(&Msg::Bye).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert!(c.recv().is_err(), "closed");
+        assert!(files_rx.recv_timeout(Duration::from_millis(100)).is_err());
+    }
+
     #[test]
     fn control_and_file_channels_are_told_apart() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (files_tx, files_rx) = mpsc::channel();
         let files_tx = Mutex::new(files_tx);
-        let incoming = dispatch(
+        let incoming = listen(
             listener,
             "pw".into(),
             Arc::default(),
-            move |conn, socket| {
-                let _ = files_tx.lock().unwrap().send((conn, socket));
+            move |session, conn, socket| {
+                let _ = files_tx.lock().unwrap().send((session, conn, socket));
             },
         );
 
         let file = thread::spawn(move || {
             let s = TcpStream::connect(addr).unwrap();
             let mut c = Conn::client_for(s, "pw", Channel::Files).unwrap();
+            c.send(&named(7)).unwrap();
             c.send(&proto::Msg::Bye).unwrap();
             c
         });
-        let (mut conn, _socket) = files_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (session, mut conn, _socket) = files_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(session, 7);
         assert_eq!(conn.recv().unwrap(), proto::Msg::Bye);
         let _client = file.join().unwrap();
 
@@ -384,24 +523,25 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (files_tx, files_rx) = mpsc::channel();
         let files_tx = Mutex::new(files_tx);
-        let _incoming = dispatch(
+        let _incoming = listen(
             listener,
             "pw".into(),
             Arc::default(),
-            move |conn, socket| {
-                let _ = files_tx.lock().unwrap().send((conn, socket));
+            move |session, conn, socket| {
+                let _ = files_tx.lock().unwrap().send((session, conn, socket));
             },
         );
         let file = thread::spawn(move || {
             let s = TcpStream::connect(addr).unwrap();
             let mut c = Conn::client_for(s, "pw", Channel::Files).unwrap();
+            c.send(&named(1)).unwrap();
             // Longer than every timeout used while the channel was set up,
             // with the server already waiting to read.
             thread::sleep(FIRST_BYTES_TIMEOUT + Duration::from_secs(1));
             c.send(&proto::Msg::Bye).unwrap();
             c
         });
-        let (conn, _socket) = files_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (_, conn, _socket) = files_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let (mut reader, _writer) = conn.split();
         assert_eq!(reader.recv().unwrap(), proto::Msg::Bye);
         let _client = file.join().unwrap();
@@ -435,7 +575,7 @@ mod tests {
     fn a_ninth_pending_connection_from_one_address_is_closed_at_once() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let _incoming = dispatch(listener, "pw".into(), Arc::default(), |_, _| {});
+        let _incoming = listen(listener, "pw".into(), Arc::default(), |_, _, _| {});
         // Connected, and saying nothing.
         let _idle: Vec<TcpStream> = (0..8).map(|_| TcpStream::connect(addr).unwrap()).collect();
         let mut ninth = TcpStream::connect(addr).unwrap();
@@ -498,12 +638,12 @@ mod tests {
         }
         let (files_tx, files_rx) = mpsc::channel();
         let files_tx = Mutex::new(files_tx);
-        let _incoming = dispatch(
+        let _incoming = listen(
             listener,
             "pw".into(),
             Arc::default(),
-            move |conn, socket| {
-                let _ = files_tx.lock().unwrap().send((conn, socket));
+            move |session, conn, socket| {
+                let _ = files_tx.lock().unwrap().send((session, conn, socket));
             },
         );
         thread::sleep(Duration::from_millis(500));
@@ -513,6 +653,7 @@ mod tests {
             .unwrap();
         let client = Conn::client_for(stream, "pw", Channel::Files);
         assert!(client.is_ok(), "{:?}", client.err());
+        client.unwrap().send(&named(1)).unwrap();
         assert!(files_rx.recv_timeout(Duration::from_secs(5)).is_ok());
     }
 }

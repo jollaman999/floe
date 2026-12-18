@@ -19,12 +19,13 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use clip::{ClipError, Clipboard, Formats};
 use proto::status::Status;
@@ -340,11 +341,14 @@ where
         );
     }
     let (hub_tx, hub_rx) = mpsc::channel();
+    let files_root = filelink::incoming_root();
     let hub = {
         let tx = hub_tx.clone();
         let status = status.clone();
         thread::Builder::new().name("hub".into()).spawn(move || {
-            Hub::new(plan, tx, watch, status, start_capture, open_clipboard).run(&hub_rx)
+            let mut hub = Hub::new(plan, tx, watch, status, start_capture, open_clipboard);
+            hub.files_root = files_root;
+            hub.run(&hub_rx)
         })?
     };
     let net = Arc::new(Net {
@@ -365,7 +369,15 @@ where
     };
     status.set_waiting();
     let wake = listener.local_addr()?;
-    let incoming = filelink::listen(listener, cfg.secret.clone(), stop.clone());
+    let files_to = Mutex::new(net.hub.clone());
+    let incoming = filelink::listen(
+        listener,
+        cfg.secret.clone(),
+        stop.clone(),
+        move |session, conn, socket| {
+            let _ = lock(&files_to).send(Event::Files(session, conn, socket));
+        },
+    );
     loop {
         if status.quit_requested() {
             log!("quit");
@@ -436,8 +448,11 @@ pub(crate) enum Event {
     ClipFrom(u64, u32, Formats),
     /// To the hub: release local input, say Leave and Bye, and end.
     Quit,
-    /// To the hub: a file drag went over to a client as transfer `id`.
-    DragCrossed(u64),
+    /// To the hub: a file drag of these files went over to a client as
+    /// transfer `id`; they go out once its `DragFiles` does.
+    DragCrossed(u64, Vec<PathBuf>),
+    /// To the hub: a file channel for session `id`.
+    Files(u64, Conn, TcpStream),
     /// To the hub: the drag that crossed as transfer `id` is over on the
     /// client side; the local drag has to end.
     DragEnded(u64),
@@ -501,6 +516,9 @@ pub(crate) struct CaptureParams {
     pub engine: engine::Engine,
     pub motion: MotionOut,
     pub events: mpsc::Sender<Event>,
+    /// The file drag the engine carries, for a test to report a drag on.
+    #[cfg(test)]
+    pub drag: Arc<drag::DragState>,
 }
 
 /// A running input capture. `stop` returns once local input is no longer captured.
@@ -635,17 +653,10 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn session_id() -> u64 {
-    let t = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    t ^ (u64::from(std::process::id()) << 32)
-}
-
-/// Reads `Hello`, answers `Welcome` and returns the client screen size, name
-/// and display scale in percent.
-fn greet(conn: &mut Conn) -> Result<(edge::Size, String, u16), ServerError> {
+/// Reads `Hello`, answers `Welcome` with session `id`, which the client's
+/// file channel names, and returns the client screen size, name and display
+/// scale in percent.
+fn greet(conn: &mut Conn, id: u64) -> Result<(edge::Size, String, u16), ServerError> {
     let (version, w, h, name, scale_pct) = match conn.recv()? {
         Msg::Hello {
             version,
@@ -671,7 +682,7 @@ fn greet(conn: &mut Conn) -> Result<(edge::Size, String, u16), ServerError> {
     }
     conn.send(&Msg::Welcome {
         version: PROTOCOL_VERSION,
-        session_id: session_id(),
+        session_id: id,
     })?;
     let scale_pct = if (50..=400).contains(&scale_pct) {
         scale_pct
@@ -764,7 +775,8 @@ pub(crate) fn session(
     stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     let mut conn = Conn::server(stream, &net.secret)?;
     conn.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    let (client_size, name, scale_pct) = greet(&mut conn)?;
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let (client_size, name, scale_pct) = greet(&mut conn, id)?;
     conn.set_read_timeout(None)?;
     if !ticket.finish() {
         return Err(io::Error::new(io::ErrorKind::TimedOut, "the handshake took too long").into());
@@ -776,7 +788,6 @@ pub(crate) fn session(
         changed: AtomicBool::new(false),
         addr: Mutex::new(default_peer),
     });
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let motion = MotionTarget {
         sender: conn.motion_sender(net.udp.try_clone()?, default_peer),
         peer: peer.clone(),
@@ -945,6 +956,18 @@ struct Member {
     socket: TcpStream,
 }
 
+/// A file channel that came before its session joined the hub.
+struct EarlyFiles {
+    session: u64,
+    at: Instant,
+    conn: Conn,
+    socket: TcpStream,
+}
+
+/// How long [`EarlyFiles`] waits for its session, and how many wait at most.
+const EARLY_FILES_WAIT: Duration = Duration::from_secs(10);
+const MAX_EARLY_FILES: usize = 16;
+
 /// Keeps track of the connected clients: which placement each takes, which one
 /// gets the captured input, the input capture and the clipboard.
 struct Hub<F, C> {
@@ -958,6 +981,16 @@ struct Hub<F, C> {
     target: Option<u64>,
     capture: Option<Box<dyn Capture>>,
     clip: Option<Arc<cliplink::ClipLink>>,
+    /// Where received files go; `None` turns file copy off.
+    files_root: Option<PathBuf>,
+    /// File copy with the clients, while any is connected; apart from the
+    /// clipboard, so file drags work without one.
+    files: Option<Arc<filelink::FileShare>>,
+    /// File channels that came before their session joined.
+    early_files: Vec<EarlyFiles>,
+    /// The files of the drag that crossed last, by transfer, until its
+    /// `DragFiles` goes to a client.
+    dragged: Option<(u64, Vec<PathBuf>)>,
     tx: mpsc::Sender<Event>,
     watch: Arc<layout::Watch>,
     status: Arc<Status>,
@@ -991,6 +1024,10 @@ where
             target: None,
             capture: None,
             clip: None,
+            files_root: None,
+            files: None,
+            early_files: Vec::new(),
+            dragged: None,
             tx,
             watch,
             status,
@@ -1022,12 +1059,14 @@ where
                 }
                 Event::ClipLocal(_) => {}
                 Event::ClipFrom(id, seq, formats) => self.clip_from(id, seq, formats),
-                Event::DragCrossed(id) => {
+                Event::DragCrossed(id, paths) => {
                     log!("files dragged to the client as copy {id:016x}");
+                    self.dragged = Some((id, paths));
                     if let Some(s) = &mut self.source {
                         s.crossed();
                     }
                 }
+                Event::Files(session, conn, socket) => self.files_from(session, conn, socket),
                 Event::DragEnded(id) => {
                     log!("drag of copy {id:016x} over: ending the local drag");
                     if let Some(s) = &mut self.source {
@@ -1041,7 +1080,10 @@ where
                             "client {:?} called off the drag of copy {id:016x}",
                             self.name_of(session)
                         );
-                        if let Some(f) = self.clip.as_ref().and_then(|l| l.files()) {
+                        if self.dragged.as_ref().is_some_and(|(d, _)| *d == id) {
+                            self.dragged = None;
+                        }
+                        if let Some(f) = &self.files {
                             f.cancel_sending(id);
                         }
                         self.drag.end_local();
@@ -1105,10 +1147,15 @@ where
     }
 
     fn to_target(&mut self, msg: Msg) {
-        let Some(target) = self.target else {
-            return;
+        let dragged = match &msg {
+            Msg::DragFiles { transfer_id, .. } => Some(*transfer_id),
+            _ => None,
         };
-        let Some(m) = self.members.iter().find(|m| m.id == target) else {
+        let target = self.target;
+        let Some(m) = self.members.iter().find(|m| Some(m.id) == target) else {
+            if let Some(id) = dragged {
+                self.drag_not_sent(id, "no client to send them to".into());
+            }
             return;
         };
         let cursor = match &msg {
@@ -1120,9 +1167,64 @@ where
             log!("cursor on client {:?} at ({x}, {y})", m.name);
         }
         let _ = m.tx.send(Event::Send(msg));
+        let id = m.id;
         if let Some(c) = cursor {
             self.watch.update(|s| s.cursor = c);
         }
+        if let Some(transfer) = dragged {
+            self.send_dragged(id, transfer);
+        }
+    }
+
+    /// The `DragFiles` of transfer `id` went to the client of `session`:
+    /// sends the dragged files to that client, and only to it.
+    fn send_dragged(&mut self, session: u64, id: u64) {
+        let paths = match self.dragged.take() {
+            Some((d, paths)) if d == id => paths,
+            other => {
+                self.dragged = other;
+                return self.drag_not_sent(id, "its files are not known".into());
+            }
+        };
+        let sent = self
+            .files
+            .as_ref()
+            .and_then(|f| f.of(session))
+            .is_some_and(|f| f.send_as(id, paths));
+        if !sent {
+            let why = format!("client {:?} has no file channel", self.name_of(session));
+            self.drag_not_sent(id, why);
+        }
+    }
+
+    /// The files of drag `id` cannot go. Queued behind what the capture sent
+    /// with the drag, so the client hears `DragCancel` after `DragFiles`.
+    fn drag_not_sent(&self, id: u64, why: String) {
+        let _ = self.tx.send(Event::DragSent(id, Err(why)));
+    }
+
+    /// A file channel for `session`: its client's from now on, or kept until
+    /// the session joins.
+    fn files_from(&mut self, session: u64, conn: Conn, socket: TcpStream) {
+        if self.members.iter().any(|m| m.id == session) {
+            match &self.files {
+                Some(f) => f.attach(session, conn, socket),
+                None => log!("file channel of session {session} closed: file copy is off"),
+            }
+            return;
+        }
+        self.early_files
+            .retain(|e| e.at.elapsed() < EARLY_FILES_WAIT);
+        if self.early_files.len() >= MAX_EARLY_FILES {
+            log!("file channel of session {session} closed: too many wait for their session");
+            return;
+        }
+        self.early_files.push(EarlyFiles {
+            session,
+            at: Instant::now(),
+            conn,
+            socket,
+        });
     }
 
     fn join(&mut self, j: Joined) {
@@ -1184,11 +1286,22 @@ where
             socket: j.socket.keep(),
         });
         self.settle();
+        let (early, rest) = std::mem::take(&mut self.early_files)
+            .into_iter()
+            .partition(|e| e.session == j.id);
+        self.early_files = rest;
+        for e in early {
+            self.files_from(e.session, e.conn, e.socket);
+        }
     }
 
     /// Forgets member `i`; its session ends on its own.
     fn remove(&mut self, i: usize) {
         let m = self.members.remove(i);
+        if let Some(f) = &self.files {
+            f.forget(m.id);
+        }
+        self.early_files.retain(|e| e.session != m.id);
         if let Some(s) = m.slot {
             self.shared.live.set(s, None);
         }
@@ -1215,6 +1328,8 @@ where
                             .with_drag(self.drag.clone()),
                         motion,
                         events: self.tx.clone(),
+                        #[cfg(test)]
+                        drag: self.drag.clone(),
                     })
                 });
             match started {
@@ -1236,28 +1351,38 @@ where
         }
         if self.members.is_empty() {
             if let Some(link) = self.clip.take() {
-                self.drag.set_starter(None);
-                if let Some(f) = link.files() {
-                    f.unwatch();
-                }
-                filelink::unbind();
                 link.disconnect();
-                link.detach_files();
             }
-        } else if self.clip.is_none() {
-            match (self.open_clipboard)()
-                .map_err(|e| e.to_string())
-                .and_then(|cb| cliplink::ClipLink::start(cb).map_err(|e| e.to_string()))
+            if let Some(f) = self.files.take() {
+                self.drag.set_starter(None);
+                f.watch(None);
+                f.close_all();
+            }
+            self.early_files.clear();
+            self.dragged = None;
+        } else {
+            if self.files.is_none()
+                && let Some(root) = &self.files_root
             {
-                Ok(link) => {
-                    let tx = self.tx.clone();
-                    link.connect(move |m| tx.send(Event::ClipLocal(m)).is_ok());
-                    let link = Arc::new(link);
-                    filelink::bind(&link);
-                    self.drag_files_through(&link);
-                    self.clip = Some(link);
+                let f = Arc::new(filelink::FileShare::new(root.clone()));
+                self.drag_files_through(&f);
+                self.files = Some(f);
+            }
+            if self.clip.is_none() {
+                match (self.open_clipboard)()
+                    .map_err(|e| e.to_string())
+                    .and_then(|cb| cliplink::ClipLink::start(cb).map_err(|e| e.to_string()))
+                {
+                    Ok(link) => {
+                        let tx = self.tx.clone();
+                        link.connect(move |m| tx.send(Event::ClipLocal(m)).is_ok());
+                        if let Some(f) = &self.files {
+                            link.use_files(f.clone());
+                        }
+                        self.clip = Some(Arc::new(link));
+                    }
+                    Err(e) => log!("clipboard not shared: {e}"),
                 }
-                Err(e) => log!("clipboard not shared: {e}"),
             }
         }
         if self.members.is_empty() {
@@ -1311,14 +1436,11 @@ where
         self.drag.set_files(Vec::new());
     }
 
-    /// Sends the files of crossing drags through `link`'s file copy, and
-    /// hears how each copy ends.
-    fn drag_files_through(&self, link: &Arc<cliplink::ClipLink>) {
-        let Some(files) = link.files() else {
-            return;
-        };
+    /// Sends the files of crossing drags through `files`, and hears how
+    /// each copy ends.
+    fn drag_files_through(&self, files: &Arc<filelink::FileShare>) {
         let tx = self.tx.clone();
-        files.watch(Box::new(move |f| {
+        files.watch(Some(Arc::new(move |f| {
             let event = match f {
                 clip::files::Finished::Sent { id } => Event::DragSent(*id, Ok(())),
                 clip::files::Finished::SendFailed { id, why } => {
@@ -1328,12 +1450,17 @@ where
             };
             let _ = tx.send(event);
             false
-        }));
-        let weak = Arc::downgrade(&files);
+        })));
+        let weak = Arc::downgrade(files);
         let tx = self.tx.clone();
         self.drag.set_starter(Some(Box::new(move |paths| {
-            let id = weak.upgrade()?.send(paths)?;
-            let _ = tx.send(Event::DragCrossed(id));
+            // Which client the drag goes to is known once its DragFiles
+            // reaches the hub (see `send_dragged`): the files go from there.
+            if !weak.upgrade()?.any_attached() {
+                return None;
+            }
+            let id = clip::files::copy_id();
+            let _ = tx.send(Event::DragCrossed(id, paths));
             Some(id)
         })));
     }
@@ -1441,6 +1568,8 @@ mod tests {
         Local(i32, i32),
         Raw(i32, i32),
         Key(u32, u32, bool),
+        /// The drag source reports these files dragged over an edge.
+        Drag(Vec<std::path::PathBuf>),
     }
 
     fn apply(e: &mut Engine, input: Input, out: &mut Vec<Out>) {
@@ -1453,6 +1582,7 @@ mod tests {
             Input::Key(vk, scan, down) => {
                 e.on_key(vk, scan, false, down, out);
             }
+            Input::Drag(_) => {}
         }
     }
 
@@ -1495,10 +1625,12 @@ mod tests {
     fn scripted(stopped: Arc<AtomicU32>, script: mpsc::Receiver<Input>) -> Factory {
         let script = Mutex::new(script);
         fake(stopped, move |p, stop| {
+            let drag = p.drag.clone();
             let (mut e, mut motion, mut out) = (p.engine, p.motion, Vec::new());
             while !stop.load(Ordering::Acquire) {
                 let input = lock(&script).recv_timeout(Duration::from_millis(10));
                 match input {
+                    Ok(Input::Drag(paths)) => drag.set_files(paths),
                     Ok(i) => apply(&mut e, i, &mut out),
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => break,
@@ -1550,6 +1682,11 @@ mod tests {
 
     /// Connects as `name` with a `w`x`h` screen and reads Welcome.
     fn hello(addr: SocketAddr, name: &str, w: u32, h: u32) -> Conn {
+        hello_session(addr, name, w, h).0
+    }
+
+    /// [`hello`], with the session id Welcome gave.
+    fn hello_session(addr: SocketAddr, name: &str, w: u32, h: u32) -> (Conn, u64) {
         let stream = TcpStream::connect(addr).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -1564,8 +1701,10 @@ mod tests {
                 scale_pct: 100,
             })
             .unwrap();
-        assert!(matches!(client.recv().unwrap(), Msg::Welcome { .. }));
-        client
+        match client.recv().unwrap() {
+            Msg::Welcome { session_id, .. } => (client, session_id),
+            other => panic!("expected Welcome, got {other:?}"),
+        }
     }
 
     /// The next message other than a ping, within 5 seconds.
@@ -2307,6 +2446,237 @@ mod tests {
         }
         eprintln!("offers that came: {:?}", String::from_utf8_lossy(&fills));
         assert_eq!(fills, b"d", "older offers were queued");
+    }
+
+    /// A folder in the temp folder, removed again when dropped.
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Scratch {
+            static N: AtomicU64 = AtomicU64::new(0);
+            let p = std::env::temp_dir().join(format!(
+                "floe-server-test-{tag}-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&p).unwrap();
+            Scratch(p)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The copies a test client's file channel received, each as its id and
+    /// the (name, contents) of its top-level files, read as it came in.
+    type Copies = mpsc::Receiver<(u64, Vec<(String, Vec<u8>)>)>;
+
+    /// Opens a file channel for session `session` as the client does, and
+    /// receives into `dir`.
+    fn file_channel(
+        addr: SocketAddr,
+        session: u64,
+        dir: &std::path::Path,
+    ) -> (clip::files::Files, Copies) {
+        let s = TcpStream::connect(addr).unwrap();
+        let socket = s.try_clone().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut conn = Conn::client_for(s, SECRET, proto::Channel::Files).unwrap();
+        conn.set_read_timeout(None).unwrap();
+        conn.send(&Msg::Welcome {
+            version: PROTOCOL_VERSION,
+            session_id: session,
+        })
+        .unwrap();
+        let files = clip::files::Files::new(dir.to_path_buf(), Box::new(|_| {}));
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        files.watch(Box::new(move |f| {
+            if let clip::files::Finished::Received { id, paths } = f {
+                let got = paths
+                    .iter()
+                    .map(|p| {
+                        let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                        (name, std::fs::read(p).unwrap_or_default())
+                    })
+                    .collect();
+                let _ = lock(&tx).send((*id, got));
+            }
+            true
+        }));
+        files.attach(conn, socket).unwrap();
+        (files, rx)
+    }
+
+    /// b | server | a, sharing a fake clipboard, or with a clipboard that
+    /// fails to open when `clipboard` is false. Both open a file channel, a
+    /// first, unless `a_channel` is false.
+    struct Two {
+        src: std::path::PathBuf,
+        fake: cliplink::tests::FakeClipboard,
+        script: mpsc::Sender<Input>,
+        a: Got,
+        a_files: Option<(clip::files::Files, Copies)>,
+        b_files: (clip::files::Files, Copies),
+        _b: Got,
+        _t: Scratch,
+    }
+
+    fn two_clients(tag: &str, clipboard: bool, a_channel: bool) -> Two {
+        use cliplink::tests::{Boxed, FakeClipboard};
+        let t = Scratch::new(tag);
+        let src = t.0.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let fake = FakeClipboard::default();
+        let f = fake.clone();
+        let (script, inputs) = mpsc::channel();
+        let cfg = config(vec![
+            Placement {
+                name: Some("a".into()),
+                ..Placement::unnamed(Side::Right)
+            },
+            Placement {
+                name: Some("b".into()),
+                ..Placement::unnamed(Side::Left)
+            },
+        ]);
+        let (addr, watch) = start(cfg, scripted(Arc::default(), inputs), move || {
+            if !clipboard {
+                return no_clipboard();
+            }
+            Ok(Box::new(Boxed(f.clone())) as Box<dyn Clipboard + Send>)
+        });
+        let (a, a_id) = hello_session(addr, "a", 1920, 1080);
+        let (b, b_id) = hello_session(addr, "b", 1920, 1080);
+        let (a, _) = answering(a);
+        let (b, _) = answering(b);
+        wait_for("two clients", || watch.get().clients.len() == 2);
+        let a_files = a_channel.then(|| file_channel(addr, a_id, &t.0.join("a")));
+        // Before b's, and given time to be taken in first.
+        thread::sleep(Duration::from_millis(300));
+        let b_files = file_channel(addr, b_id, &t.0.join("b"));
+        Two {
+            src,
+            fake,
+            script,
+            a,
+            a_files,
+            b_files,
+            _b: b,
+            _t: t,
+        }
+    }
+
+    impl Two {
+        /// Drags a new file `name` from the server onto a.
+        fn drag_onto_a(&self, name: &str) -> u64 {
+            let path = self.src.join(name);
+            std::fs::write(&path, name.as_bytes()).unwrap();
+            self.script.send(Input::Drag(vec![path])).unwrap();
+            self.script.send(Input::Local(1919, 300)).unwrap();
+            wait_got(&self.a, 5, |m| match m {
+                Msg::DragFiles { transfer_id, names } => {
+                    assert_eq!(names, [name]);
+                    Some(transfer_id)
+                }
+                _ => None,
+            })
+            .1
+        }
+    }
+
+    #[test]
+    fn files_copied_on_the_server_go_to_every_client() {
+        use clip::files::{MIME_FILES, uri_list};
+        let two = two_clients("copy-to-all", true, true);
+        let (a_files, b_files) = (&two.a_files.as_ref().unwrap().1, &two.b_files.1);
+        let one = two.src.join("one.txt");
+        std::fs::write(&one, b"copied").unwrap();
+        let copied = vec![(MIME_FILES.to_owned(), uri_list(&[one]))];
+        let want = vec![("one.txt".to_owned(), b"copied".to_vec())];
+        // Copied again until both have it: a channel may still be on its way.
+        let (mut on_a, mut on_b) = (false, false);
+        for _ in 0..20 {
+            two.fake.change(copied.clone());
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < deadline && !(on_a && on_b) {
+                if let Ok((_, got)) = a_files.recv_timeout(Duration::from_millis(10)) {
+                    assert_eq!(got, want);
+                    on_a = true;
+                }
+                if let Ok((_, got)) = b_files.try_recv() {
+                    assert_eq!(got, want);
+                    on_b = true;
+                }
+            }
+            if on_a && on_b {
+                break;
+            }
+        }
+        assert!(on_a, "a did not get the copied files");
+        assert!(on_b, "b did not get the copied files");
+    }
+
+    #[test]
+    fn dragged_files_go_only_to_the_client_under_the_cursor() {
+        let two = two_clients("drag-to-one", true, true);
+        let id = two.drag_onto_a("dragged.txt");
+        let (got_id, got) = two
+            .a_files
+            .as_ref()
+            .unwrap()
+            .1
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a did not get the dragged files");
+        assert_eq!(got_id, id);
+        assert_eq!(
+            got,
+            vec![("dragged.txt".to_owned(), b"dragged.txt".to_vec())]
+        );
+        assert!(
+            two.b_files
+                .1
+                .recv_timeout(Duration::from_millis(500))
+                .is_err(),
+            "b got the dragged files"
+        );
+    }
+
+    #[test]
+    fn dragged_files_go_without_a_clipboard_too() {
+        let two = two_clients("drag-no-clipboard", false, true);
+        let id = two.drag_onto_a("dragged.txt");
+        let (got_id, got) = two
+            .a_files
+            .as_ref()
+            .unwrap()
+            .1
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a did not get the dragged files");
+        assert_eq!(got_id, id);
+        assert_eq!(
+            got,
+            vec![("dragged.txt".to_owned(), b"dragged.txt".to_vec())]
+        );
+    }
+
+    #[test]
+    fn a_drag_onto_a_client_without_a_file_channel_is_called_off_at_once() {
+        let two = two_clients("drag-no-channel", true, false);
+        let id = two.drag_onto_a("dragged.txt");
+        wait_got(&two.a, 5, |m| {
+            matches!(m, Msg::DragCancel { transfer_id } if transfer_id == id).then_some(())
+        });
+        assert!(
+            two.b_files
+                .1
+                .recv_timeout(Duration::from_millis(500))
+                .is_err(),
+            "b got the dragged files"
+        );
     }
 
     #[test]

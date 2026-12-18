@@ -306,7 +306,7 @@ impl Connection {
                 m => out.send(Out::Send(m)).is_ok(),
             });
             if link.files_enabled() {
-                crate::filelink::open(cfg, link);
+                crate::filelink::open(cfg, link, session_id);
             }
         }
         let control = {

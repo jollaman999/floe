@@ -24,7 +24,9 @@ pub enum Msg {
         /// the cursor there as far as on the server, measured in what is shown.
         scale_pct: u16,
     },
-    /// Server -> client, reply to `Hello`.
+    /// Server -> client, reply to `Hello`. Also client -> server as the first
+    /// message on a file channel, with the `session_id` of the control
+    /// channel it goes with, so the server knows whose it is.
     Welcome {
         version: u16,
         session_id: u64,

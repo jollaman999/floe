@@ -136,9 +136,7 @@ fn accept_loop(
                     let r = stream
                         .try_clone()
                         .map_err(proto::ProtoError::from)
-                        .and_then(|socket| {
-                            Conn::server_for(stream, &secret, Channel::Files).map(|c| (c, socket))
-                        });
+                        .and_then(|socket| file_channel(stream, socket, &secret));
                     match r {
                         Ok((conn, socket)) => match files.attach(conn, socket) {
                             Ok(()) => say(&format!("file channel from {from}")),
@@ -157,6 +155,24 @@ fn accept_loop(
         }
     });
     rx
+}
+
+/// Runs the handshake of a file channel and reads the session it names (one
+/// session here, so it is not checked), as the server does. The read timeout
+/// `Channel::peek` set is cleared after, or an idle channel would close.
+fn file_channel(
+    stream: TcpStream,
+    socket: TcpStream,
+    secret: &str,
+) -> Result<(Conn, TcpStream), proto::ProtoError> {
+    let mut conn = Conn::server_for(stream, secret, Channel::Files)?;
+    match conn.recv()? {
+        Msg::Welcome { .. } => {}
+        other => say(&format!("file channel named no session: got {other:?}")),
+    }
+    conn.set_read_timeout(None)?;
+    socket.set_read_timeout(None)?;
+    Ok((conn, socket))
 }
 
 fn serve(
