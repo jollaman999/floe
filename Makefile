@@ -9,9 +9,9 @@
 #               Wayland and OpenGL libraries, which a static program cannot load.
 # make release  publish the release of the version in Cargo.toml, once its
 #               tag is on HEAD and pushed: builds floe-linux-x86_64 (glibc
-#               2.35 and newer) and floe-windows-x86_64.exe (only Windows' own
-#               DLLs, the C runtime linked in) into dist/ in a Debian 12
-#               container (Docker), wraps the Linux program into a .deb and an
+#               2.31 and newer, RHEL 9 included) in a Debian 11 container and
+#               floe-windows-x86_64.exe (only Windows' own DLLs, the C runtime
+#               linked in) in a Debian 12 one (Docker), both into dist/, wraps the Linux program into a .deb and an
 #               .rpm (packaging/linux/build.sh, needs dpkg-deb and rpmbuild),
 #               takes the macOS programs CI built for the tag, writes and signs
 #               SHA256SUMS, and creates the GitHub release with all of them.
@@ -19,6 +19,7 @@
 
 COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null)
 IMAGE := floe-release:$(shell sha256sum scripts/release/Dockerfile | cut -c1-12)
+LINUX_IMAGE := floe-release-linux:$(shell sha256sum scripts/release/linux/Dockerfile | cut -c1-12)
 DIST := dist
 
 .PHONY: all build update test static release release-check sign clean image packages
@@ -40,10 +41,16 @@ IN_DOCKER = docker run --rm -u $$(id -u):$$(id -g) -e HOME=/tmp \
 	-e CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static" \
 	-e CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS="-C target-feature=+crt-static" \
 	-v "$(CURDIR)":/src:ro -v "$(CURDIR)/target/release-docker":/out -w /src $(IMAGE)
+# The same in the Linux release container, with its own target directory, as
+# its glibc is older than the other container's.
+IN_LINUX_DOCKER = docker run --rm -u $$(id -u):$$(id -g) -e HOME=/tmp \
+	-e CARGO_HOME=/out/cargo -e CARGO_TARGET_DIR=/out -e FLOE_COMMIT=$(COMMIT) \
+	-v "$(CURDIR)":/src:ro -v "$(CURDIR)/target/release-docker-linux":/out -w /src $(LINUX_IMAGE)
 
 image:
 	docker image inspect $(IMAGE) >/dev/null 2>&1 || docker build -t $(IMAGE) scripts/release
-	mkdir -p $(DIST) target/release-docker
+	docker image inspect $(LINUX_IMAGE) >/dev/null 2>&1 || docker build -t $(LINUX_IMAGE) scripts/release/linux
+	mkdir -p $(DIST) target/release-docker target/release-docker-linux
 
 static: image
 	$(IN_DOCKER) cargo build --release -p floe --target x86_64-unknown-linux-musl
@@ -122,8 +129,9 @@ sign:
 # at once. Nothing goes up unsigned.
 release: release-check image
 	rm -f $(addprefix $(DIST)/,$(RELEASE_FILES) SHA256SUMS SHA256SUMS.sig)
-	$(IN_DOCKER) sh -c 'cargo build --release -p floe && cargo build --release -p floe --target x86_64-pc-windows-gnu'
-	cp target/release-docker/release/floe $(DIST)/floe-linux-x86_64
+	$(IN_LINUX_DOCKER) cargo build --release -p floe
+	$(IN_DOCKER) cargo build --release -p floe --target x86_64-pc-windows-gnu
+	cp target/release-docker-linux/release/floe $(DIST)/floe-linux-x86_64
 	cp target/release-docker/x86_64-pc-windows-gnu/release/floe.exe $(DIST)/floe-windows-x86_64.exe
 	packaging/linux/build.sh $(VERSION) $(DIST)/floe-linux-x86_64 $(DIST)
 	@export GH_TOKEN=$$(gh auth token -u $(GH_USER)) || exit 1; \

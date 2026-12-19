@@ -127,11 +127,11 @@ at the median and at the 99th percentile.
    | System | File |
    |---|---|
    | Windows 10 and 11 (x86_64) | `floe-windows-x86_64.exe` |
-   | Linux x86_64 (glibc 2.35 or newer) | `floe-linux-x86_64` |
+   | Linux x86_64 (glibc 2.31 or newer) | `floe-linux-x86_64` |
    | macOS on Apple silicon | `floe-macos-aarch64` |
    | macOS on Intel | `floe-macos-x86_64` |
    | Ubuntu, Debian (x86_64) | `floe_X.Y.Z_amd64.deb` |
-   | RHEL 10, Rocky Linux 10, Fedora, openSUSE (x86_64) | `floe-X.Y.Z-1.x86_64.rpm` |
+   | RHEL 9+, Rocky Linux 9+, Fedora, openSUSE (x86_64) | `floe-X.Y.Z-1.x86_64.rpm` |
 
    `SHA256SUMS` in the release lists their checksums. Use the same Floe
    version on every computer: different versions may not connect.
@@ -143,7 +143,7 @@ at the median and at the 99th percentile.
    | macOS, Linux x86_64 ([Homebrew](https://brew.sh)) | `brew install jollaman999/floe/floe` |
    | Windows ([Scoop](https://scoop.sh)) | `scoop bucket add floe https://github.com/jollaman999/scoop-floe`, then `scoop install floe` |
    | Ubuntu, Debian (the `.deb` above) | `sudo apt install ./floe_X.Y.Z_amd64.deb` |
-   | RHEL 10, Rocky Linux 10, Fedora (the `.rpm` above) | `sudo dnf install ./floe-X.Y.Z-1.x86_64.rpm` |
+   | RHEL 9+, Rocky Linux 9+, Fedora (the `.rpm` above) | `sudo dnf install ./floe-X.Y.Z-1.x86_64.rpm` |
    | openSUSE (the `.rpm` above) | `sudo zypper install --allow-unsigned-rpm ./floe-X.Y.Z-1.x86_64.rpm` |
 
    Installed that way, run `floe` in place of the file names below. A `.deb`
@@ -236,8 +236,9 @@ make release         # build, sign and publish the release (see below)
 ```
 
 `make release` publishes the release of the version in `Cargo.toml` once its
-tag `vX.Y.Z` is on HEAD and pushed. It builds the Linux and Windows programs in
-a Debian 12 container, so the Linux program runs on glibc 2.35 and newer, takes
+tag `vX.Y.Z` is on HEAD and pushed. It builds the Windows program in a Debian 12
+container and the Linux one in a Debian 11 container, so the Linux program runs
+on glibc 2.31 and newer, takes
 the macOS programs CI builds for the tag, and signs `SHA256SUMS` (first line
 `# floe vX.Y.Z`) into `SHA256SUMS.sig` with the release key
 (`RELEASE_SIGNING_KEY`, by default `~/floe/floe-jolla.key`). It needs Docker,

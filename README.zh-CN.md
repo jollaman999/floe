@@ -112,11 +112,11 @@ Lan Mouse 0.71 毫秒，Deskflow 1.82 毫秒）：光标在 Floe 客户端上移
    | 系统 | 文件 |
    |---|---|
    | Windows 10 和 11（x86_64） | `floe-windows-x86_64.exe` |
-   | Linux x86_64（glibc 2.35 或更高版本） | `floe-linux-x86_64` |
+   | Linux x86_64（glibc 2.31 或更高版本） | `floe-linux-x86_64` |
    | Apple 芯片的 macOS | `floe-macos-aarch64` |
    | Intel 的 macOS | `floe-macos-x86_64` |
    | Ubuntu、Debian（x86_64） | `floe_X.Y.Z_amd64.deb` |
-   | RHEL 10、Rocky Linux 10、Fedora、openSUSE（x86_64） | `floe-X.Y.Z-1.x86_64.rpm` |
+   | RHEL 9+、Rocky Linux 9+、Fedora、openSUSE（x86_64） | `floe-X.Y.Z-1.x86_64.rpm` |
 
    发布页中的 `SHA256SUMS` 列出了这些文件的校验和。每台电脑上请使用相同版本的 Floe：
    版本不同可能无法连接。
@@ -128,7 +128,7 @@ Lan Mouse 0.71 毫秒，Deskflow 1.82 毫秒）：光标在 Floe 客户端上移
    | macOS、Linux x86_64（[Homebrew](https://brew.sh)） | `brew install jollaman999/floe/floe` |
    | Windows（[Scoop](https://scoop.sh)） | `scoop bucket add floe https://github.com/jollaman999/scoop-floe`，然后 `scoop install floe` |
    | Ubuntu、Debian（上面的 `.deb`） | `sudo apt install ./floe_X.Y.Z_amd64.deb` |
-   | RHEL 10、Rocky Linux 10、Fedora（上面的 `.rpm`） | `sudo dnf install ./floe-X.Y.Z-1.x86_64.rpm` |
+   | RHEL 9+、Rocky Linux 9+、Fedora（上面的 `.rpm`） | `sudo dnf install ./floe-X.Y.Z-1.x86_64.rpm` |
    | openSUSE（上面的 `.rpm`） | `sudo zypper install --allow-unsigned-rpm ./floe-X.Y.Z-1.x86_64.rpm` |
 
    用这种方式安装时，请把下文中的文件名换成 `floe`。用 `.deb` 或 `.rpm` 安装的，
@@ -205,7 +205,7 @@ make release         # build, sign and publish the release (see below)
 ```
 
 `make release` 在 `Cargo.toml` 中版本的标签 `vX.Y.Z` 位于 HEAD 并已推送后发布该版本。
-Linux 和 Windows 程序在 Debian 12 容器中构建，因此 Linux 程序可在 glibc 2.35 及更高版本上运行；
+Windows 程序在 Debian 12 容器中构建，Linux 程序在 Debian 11 容器中构建，因此 Linux 程序可在 glibc 2.31 及更高版本上运行；
 macOS 程序取自 CI 为该标签构建的结果。随后用发布密钥（`RELEASE_SIGNING_KEY`，默认为
 `~/floe/floe-jolla.key`）为 `SHA256SUMS`（第一行为 `# floe vX.Y.Z`）签名，生成
 `SHA256SUMS.sig`。需要 Docker、`gh`，以及通过 `RELEASE_NOTES=<文件>` 提供的发布说明。

@@ -99,7 +99,7 @@ Test before pushing: `scoop install ./floe.json` on Windows.
 
 `floe-kvm-bin` installs the prebuilt Linux binary to `/usr/bin/floe` and the license
 to `/usr/share/licenses/floe-kvm-bin/`. It depends on `glibc` and `gcc-libs`; the
-binary needs glibc 2.35 or newer, which Arch always has. The `.SRCINFO` is kept
+binary needs glibc 2.31 or newer, which Arch always has. The `.SRCINFO` is kept
 by hand in step with the `PKGBUILD` (`bump.sh` rewrites both).
 
 The name `floe-bin` is taken on the AUR by another program called floe (a file

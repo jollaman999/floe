@@ -124,11 +124,11 @@ Floe가 가장 낮습니다.
    | 시스템 | 파일 |
    |---|---|
    | Windows 10, 11 (x86_64) | `floe-windows-x86_64.exe` |
-   | Linux x86_64 (glibc 2.35 이상) | `floe-linux-x86_64` |
+   | Linux x86_64 (glibc 2.31 이상) | `floe-linux-x86_64` |
    | Apple 실리콘 Mac | `floe-macos-aarch64` |
    | Intel Mac | `floe-macos-x86_64` |
    | Ubuntu, Debian (x86_64) | `floe_X.Y.Z_amd64.deb` |
-   | RHEL 10, Rocky Linux 10, Fedora, openSUSE (x86_64) | `floe-X.Y.Z-1.x86_64.rpm` |
+   | RHEL 9+, Rocky Linux 9+, Fedora, openSUSE (x86_64) | `floe-X.Y.Z-1.x86_64.rpm` |
 
    릴리즈의 `SHA256SUMS`에 각 파일의 체크섬이 있습니다. 모든 컴퓨터에서 같은
    버전의 Floe를 쓰세요. 버전이 다르면 연결되지 않을 수 있습니다.
@@ -140,7 +140,7 @@ Floe가 가장 낮습니다.
    | macOS, Linux x86_64 ([Homebrew](https://brew.sh)) | `brew install jollaman999/floe/floe` |
    | Windows ([Scoop](https://scoop.sh)) | `scoop bucket add floe https://github.com/jollaman999/scoop-floe` 다음 `scoop install floe` |
    | Ubuntu, Debian (위의 `.deb`) | `sudo apt install ./floe_X.Y.Z_amd64.deb` |
-   | RHEL 10, Rocky Linux 10, Fedora (위의 `.rpm`) | `sudo dnf install ./floe-X.Y.Z-1.x86_64.rpm` |
+   | RHEL 9+, Rocky Linux 9+, Fedora (위의 `.rpm`) | `sudo dnf install ./floe-X.Y.Z-1.x86_64.rpm` |
    | openSUSE (위의 `.rpm`) | `sudo zypper install --allow-unsigned-rpm ./floe-X.Y.Z-1.x86_64.rpm` |
 
    이렇게 설치했다면 아래의 파일 이름 대신 `floe`를 실행합니다. `.deb`나
@@ -231,8 +231,8 @@ make release         # build, sign and publish the release (see below)
 ```
 
 `make release`는 `Cargo.toml`의 버전 태그 `vX.Y.Z`가 HEAD에 있고 push된 뒤에
-릴리즈를 올립니다. Linux와 Windows 프로그램은 Debian 12 컨테이너에서 빌드하므로
-Linux 프로그램은 glibc 2.35 이상에서 실행되고, macOS 프로그램은 CI가 그 태그로
+릴리즈를 올립니다. Windows 프로그램은 Debian 12, Linux 프로그램은 Debian 11 컨테이너에서
+빌드하므로 Linux 프로그램은 glibc 2.31 이상에서 실행되고, macOS 프로그램은 CI가 그 태그로
 빌드한 것을 받습니다. 그다음 `SHA256SUMS`(첫 줄 `# floe vX.Y.Z`)를 릴리즈
 키(`RELEASE_SIGNING_KEY`, 기본값 `~/floe/floe-jolla.key`)로 서명해
 `SHA256SUMS.sig`를 만듭니다. Docker와 `gh`, `RELEASE_NOTES=<파일>`로 준 릴리즈

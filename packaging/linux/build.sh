@@ -53,7 +53,7 @@ Version: $ver
 Architecture: amd64
 Maintainer: jollaman999 <7971489+jollaman999@users.noreply.github.com>
 Installed-Size: $size
-Depends: libc6 (>= 2.35), libgcc-s1
+Depends: libc6 (>= 2.31), libgcc-s1
 Section: utils
 Priority: optional
 Homepage: https://github.com/jollaman999/floe
@@ -63,7 +63,7 @@ EOF
 mkdir -p "$out"
 dpkg-deb --root-owner-group -Zxz --build "$deb" "$out/floe_${ver}_amd64.deb" >/dev/null
 
-# Fedora, openSUSE and other RPM systems
+# RHEL, Rocky Linux, Fedora, openSUSE and other RPM systems
 cat > "$tmp/floe.spec" <<EOF
 Name: floe
 Version: $ver
@@ -72,7 +72,7 @@ Summary: $summary
 License: Apache-2.0
 URL: https://github.com/jollaman999/floe
 BuildArch: x86_64
-Requires: glibc >= 2.35
+Requires: glibc >= 2.31
 %global debug_package %{nil}
 %global __os_install_post %{nil}
 %define _buildhost floe-release
