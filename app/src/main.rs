@@ -2,6 +2,10 @@
 //! client (the computer the cursor crosses over to), or make a pairing
 //! secret for the two.
 
+// A Windows GUI program: no console window of its own, not even for a
+// moment; typed in a console, it writes there (see `attach_parent_console`).
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -72,7 +76,7 @@ fn main() -> ExitCode {
         unsafe { std::env::remove_var(REOPEN) };
     }
     #[cfg(windows)]
-    close_own_console();
+    attach_parent_console();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--verbose") {
         args.retain(|a| a != "--verbose");
@@ -109,45 +113,36 @@ fn main() -> ExitCode {
     }
 }
 
-/// Started from Explorer (a double-click), Floe gets a console window of
-/// its own that would stay empty beside the settings window: it is let go,
-/// and the window closes. A console shared with the cmd or PowerShell Floe
-/// was typed in stays, for its output, and so does a hidden one (`conhost
-/// --headless`, CREATE_NO_WINDOW), which the programs Floe starts share.
-///
-/// The standard handles that were the console's go to NUL: let go, their
-/// numbers are free for the next handle opened (a pipe to `reg`), and
-/// printing to one ended Floe with "failed printing to stdout: Access is
-/// denied".
+/// Typed in a cmd or PowerShell, Floe (a GUI program, so without a console
+/// of its own) attaches to that console and writes its output there, unless
+/// the output was sent elsewhere (`> file`, a pipe). Started from Explorer,
+/// the Start menu or at login there is none: the output then goes to the log
+/// file (`log_to_file_without_console`), and nothing is printed through a
+/// standard handle that is not set.
 #[cfg(windows)]
-fn close_own_console() {
+fn attach_parent_console() {
     use std::os::windows::io::IntoRawHandle;
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Console::{
-        FreeConsole, GetConsoleMode, GetConsoleProcessList, GetConsoleWindow, GetStdHandle,
-        STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+        SetStdHandle,
     };
-    let mut pids = [0u32; 2];
-    let ids = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
-    // SAFETY: plain calls; `pids` has room for the 2 ids it is said to, and
-    // the NUL handle stays open for the process.
+    // SAFETY: plain calls; the console handle stays open for the process.
     unsafe {
-        if GetConsoleWindow().is_null() || GetConsoleProcessList(pids.as_mut_ptr(), 2) != 1 {
+        let ids = [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
+        let given = ids.map(|id| GetStdHandle(id));
+        let set = |h: HANDLE| !h.is_null() && h != INVALID_HANDLE_VALUE;
+        // All sent elsewhere already: no console needed, and attaching to
+        // one would put console handles in their place.
+        if given.into_iter().all(set) || AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
             return;
         }
-        let on_console = ids.map(|id| {
-            let mut mode = 0;
-            GetConsoleMode(GetStdHandle(id), &mut mode) != 0
-        });
-        FreeConsole();
-        let nul = std::fs::File::options()
-            .read(true)
-            .write(true)
-            .open("NUL")
-            .map_or(std::ptr::null_mut(), |f| f.into_raw_handle());
-        for (id, console) in ids.into_iter().zip(on_console) {
-            if console {
-                SetStdHandle(id, nul);
-            }
+        let Ok(out) = std::fs::File::options().write(true).open("CONOUT$") else {
+            return;
+        };
+        let console = out.into_raw_handle();
+        for (id, h) in ids.into_iter().zip(given) {
+            SetStdHandle(id, if set(h) { h } else { console });
         }
     }
 }
