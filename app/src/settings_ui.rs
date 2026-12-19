@@ -2846,9 +2846,14 @@ fn header(ui: &mut egui::Ui) {
 /// A right-click menu on a text field: cut, copy and paste, through the
 /// system clipboard, on the field's selection.
 fn text_menu(r: egui::Response, [cut, copy, paste]: [&str; 3]) -> egui::Response {
-    // A right click moves the cursor and drops the selection: the state of
-    // the frame before is put back, so the menu acts on what was selected.
+    // A right click moves the cursor and drops the selection as the button
+    // goes down: the state from before it went down is put back once the
+    // click is done, so the menu acts on what was selected. Not kept while
+    // the button is down, or the moved cursor would be what is put back.
     let saved = r.id.with("selection-before-right-click");
+    let right_down = r
+        .ctx
+        .input(|i| i.pointer.secondary_down() || i.pointer.secondary_pressed());
     if r.secondary_clicked() {
         if let Some(state) = r
             .ctx
@@ -2856,7 +2861,7 @@ fn text_menu(r: egui::Response, [cut, copy, paste]: [&str; 3]) -> egui::Response
         {
             state.store(&r.ctx, r.id);
         }
-    } else if let Some(state) = egui::TextEdit::load_state(&r.ctx, r.id) {
+    } else if !right_down && let Some(state) = egui::TextEdit::load_state(&r.ctx, r.id) {
         r.ctx.data_mut(|d| d.insert_temp(saved, state));
     }
     r.context_menu(|ui| {
