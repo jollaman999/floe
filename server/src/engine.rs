@@ -564,12 +564,20 @@ impl Engine {
         }
         let pos = self.held_keys.iter().position(|h| h.vk == vk);
         if down {
-            if pos.is_none() {
-                let code = keymap::to_evdev(vk, scan, extended);
-                self.held_keys.push(Held { vk, code });
-                if let Some(code) = code {
-                    out.push(Out::Send(Msg::Key { code, down: true }));
+            // A press of a key already down is the system's auto repeat: it is
+            // sent again. A Windows client passes it on, since nothing repeats
+            // injected keys there; Linux and macOS clients drop it and let the
+            // desktop repeat.
+            let code = match pos {
+                Some(i) => self.held_keys[i].code,
+                None => {
+                    let code = keymap::to_evdev(vk, scan, extended);
+                    self.held_keys.push(Held { vk, code });
+                    code
                 }
+            };
+            if let Some(code) = code {
+                out.push(Out::Send(Msg::Key { code, down: true }));
             }
             return true;
         }
@@ -600,6 +608,12 @@ impl Engine {
             return true;
         }
         let held = EVDEV_HELD | code;
+        if let Some(i) = self.orphan_keys.iter().position(|&k| k == held) {
+            if !down {
+                self.orphan_keys.remove(i);
+            }
+            return true;
+        }
         let pos = self.held_keys.iter().position(|h| h.vk == held);
         match (down, pos) {
             (true, None) => {
@@ -610,8 +624,11 @@ impl Engine {
                 out.push(Out::Send(Msg::Key { code, down: true }));
                 true
             }
-            // Auto repeat: the client repeats on its own.
-            (true, Some(_)) => true,
+            // Auto repeat: sent again, as in `on_key`.
+            (true, Some(_)) => {
+                out.push(Out::Send(Msg::Key { code, down: true }));
+                true
+            }
             (false, Some(i)) => {
                 self.held_keys.remove(i);
                 out.push(Out::Send(Msg::Key { code, down: false }));
@@ -1325,22 +1342,20 @@ pub(crate) mod tests {
         out.clear();
         assert!(e.on_key(VK_A, 0x1E, false, true, &mut out));
         assert!(e.on_key(VK_A, 0x1E, false, true, &mut out));
+        assert!(e.on_key(VK_A, 0x1E, false, true, &mut out));
         assert!(e.on_key(VK_A, 0x1E, false, false, &mut out));
         // Control went down locally, so its release goes to the local system.
         assert!(!e.on_key(VK_LCONTROL, 0x1D, false, false, &mut out));
+        let key = |code, down| Out::Send(Msg::Key { code, down });
+        // The repeats go out as presses (a Windows client injects them), the
+        // release once.
         assert_eq!(
             out,
-            [
-                Out::Send(Msg::Key {
-                    code: 30,
-                    down: true
-                }),
-                Out::Send(Msg::Key {
-                    code: 30,
-                    down: false
-                }),
-            ]
+            [key(30, true), key(30, true), key(30, true), key(30, false)]
         );
+        out.clear();
+        e.release(&mut out);
+        assert!(!out.contains(&key(30, false)));
     }
 
     #[test]
@@ -1687,13 +1702,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn evdev_keys_are_forwarded_once_and_released_on_leave() {
+    fn evdev_keys_and_their_repeats_are_forwarded_and_released_on_leave() {
         let mut e = single(RIGHT, CLIENT);
         let mut out = Vec::new();
         assert!(!e.on_evdev_key(30, true, &mut out));
         assert!(e.on_local_move(&hit(1919, 540), &mut out));
         out.clear();
         assert!(e.on_evdev_key(29, true, &mut out));
+        assert!(e.on_evdev_key(30, true, &mut out));
         assert!(e.on_evdev_key(30, true, &mut out));
         assert!(e.on_evdev_key(30, true, &mut out));
         assert!(e.on_evdev_key(30, false, &mut out));
@@ -1706,6 +1722,8 @@ pub(crate) mod tests {
             out,
             [
                 key(29, true),
+                key(30, true),
+                key(30, true),
                 key(30, true),
                 key(30, false),
                 key(54, true),
@@ -1941,6 +1959,37 @@ pub(crate) mod tests {
                 down: true
             })]
         );
+    }
+
+    #[test]
+    fn evdev_keys_held_when_switching_clients_stay_off_the_new_one() {
+        let (mut e, _s) = row();
+        let mut out = Vec::new();
+        assert!(e.on_local_move(&hit(1919, 300), &mut out));
+        e.on_raw_motion(1919, 0, &mut out);
+        assert!(e.on_evdev_key(30, true, &mut out));
+        out.clear();
+        e.on_raw_motion(1, 0, &mut out);
+        let key = |code, down| Out::Send(Msg::Key { code, down });
+        assert_eq!(
+            out,
+            [
+                key(30, false),
+                Out::Send(Msg::Leave),
+                Out::Target(20),
+                Out::Send(Msg::Enter { x: 0, y: 300 }),
+            ]
+        );
+        out.clear();
+        // Still held: its repeats and release go nowhere.
+        assert!(e.on_evdev_key(30, true, &mut out));
+        assert!(e.on_evdev_key(30, true, &mut out));
+        assert!(e.on_evdev_key(30, false, &mut out));
+        assert!(out.is_empty());
+        // Pressed again on B: B gets it.
+        assert!(e.on_evdev_key(30, true, &mut out));
+        assert!(e.on_evdev_key(30, false, &mut out));
+        assert_eq!(out, [key(30, true), key(30, false)]);
     }
 
     #[test]
