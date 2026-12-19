@@ -61,6 +61,7 @@ pub const MIME_FILES: &str = "text/uri-list";
 pub const MAX_ENTRIES: usize = 100_000;
 /// Received folders older than this are removed at start.
 pub const STALE_AFTER: Duration = Duration::from_secs(24 * 3600);
+/// How often a copy coming in is told to the tray ([`Notice::Receiving`]).
 const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 /// Most refusals waiting to go out at once; more are dropped (each is
 /// for a copy the peer sends, one at a time).
@@ -167,6 +168,27 @@ fn new_id() -> u64 {
 
 fn mib(n: u64) -> String {
     notice::size_text(n)
+}
+
+/// The tenths of a copy the log was told of: a progress line goes there
+/// each time the copy passes another tenth.
+#[derive(Default)]
+struct Tenths(u64);
+
+impl Tenths {
+    /// Whether `done` of `total` bytes passed a tenth not told yet.
+    fn passed(&mut self, done: u64, total: u64) -> bool {
+        let now = if total == 0 {
+            10
+        } else {
+            (u128::from(done) * 10 / u128::from(total)).min(10) as u64
+        };
+        if now <= self.0 {
+            return false;
+        }
+        self.0 = now;
+        true
+    }
 }
 
 /// Called with what to put on the clipboard when a copy has come in.
@@ -643,6 +665,7 @@ struct Coming {
     items: usize,
     /// Bytes written since the free space was looked at last.
     unchecked: u64,
+    logged: Tenths,
 }
 
 fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
@@ -650,6 +673,7 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
     let mut coming = Coming {
         items: 0,
         unchecked: 0,
+        logged: Tenths::default(),
     };
     loop {
         let msg = match reader.recv() {
@@ -713,6 +737,7 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
                         coming = Coming {
                             items: inc.items(),
                             unchecked: 0,
+                            logged: Tenths::default(),
                         };
                         note(&format!(
                             "receiving copy {transfer_id:016x}: {} entries, {}",
@@ -782,12 +807,14 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
                         let (got, total) = inc.progress();
                         st.current = Some(inc);
                         drop(st);
-                        if last_note.elapsed() >= PROGRESS_EVERY {
+                        if coming.logged.passed(got, total) {
                             note(&format!(
                                 "copy {transfer_id:016x}: {} of {}",
                                 mib(got),
                                 mib(total)
                             ));
+                        }
+                        if last_note.elapsed() >= PROGRESS_EVERY {
                             last_note = Instant::now();
                             s.notice(Notice::Receiving {
                                 id: transfer_id,
@@ -964,7 +991,7 @@ fn send_job(
         mib(total)
     ));
     let started = Instant::now();
-    let mut last_note = Instant::now();
+    let mut logged = Tenths::default();
     let r = send(
         id,
         &entries,
@@ -974,9 +1001,8 @@ fn send_job(
         },
         &|| stop.load(Ordering::Acquire) || lock(&s.out).generation != generation,
         &mut |sent| {
-            if last_note.elapsed() >= PROGRESS_EVERY {
+            if logged.passed(sent, total) {
                 note(&format!("copy {id:016x}: {} of {}", mib(sent), mib(total)));
-                last_note = Instant::now();
             }
         },
     );
@@ -1112,6 +1138,24 @@ pub(crate) mod tests {
         a.attach(client, socket).unwrap();
         b.attach(server, server_socket).unwrap();
         (a, a_rx, b, b_rx)
+    }
+
+    #[test]
+    fn progress_is_logged_once_per_tenth_passed() {
+        let mut t = Tenths::default();
+        let logged: Vec<u64> = [0, 5, 10, 19, 20, 55, 56, 99, 100, 100]
+            .into_iter()
+            .filter(|&done| t.passed(done, 100))
+            .collect();
+        assert_eq!(logged, [10, 20, 55, 99, 100]);
+        // A large copy: no overflow, and nothing past the end.
+        let mut t = Tenths::default();
+        assert!(!t.passed(u64::MAX / 11, u64::MAX));
+        assert!(t.passed(u64::MAX / 10 + 1, u64::MAX));
+        assert!(t.passed(u64::MAX, u64::MAX));
+        assert!(!t.passed(u64::MAX, u64::MAX));
+        // An empty copy is done at once.
+        assert!(Tenths::default().passed(0, 0));
     }
 
     #[test]

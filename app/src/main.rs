@@ -22,6 +22,8 @@ mod install;
 mod layout;
 mod layout_conf;
 mod live;
+#[cfg(any(windows, target_os = "macos", test))]
+mod logfile;
 mod notify;
 mod settings_ui;
 mod update;
@@ -575,15 +577,15 @@ fn options_for(
 
 /// Without a console (the Start menu entry, autostart) the output goes to the
 /// log file, so a failure leaves a trace. Windows only: on Linux the desktop
-/// session keeps it.
+/// session keeps it, on macOS the launch agent sends it to the log file. The
+/// log file is kept in bounds while it runs (`logfile`).
 fn log_to_file_without_console() {
+    #[cfg(target_os = "macos")]
+    logfile::follow_std();
     #[cfg(windows)]
     {
-        use std::os::windows::io::IntoRawHandle;
-        use windows_sys::Win32::System::Console::{
-            GetConsoleWindow, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
-        };
-        // SAFETY: plain calls; the handle stays open for the process.
+        use windows_sys::Win32::System::Console::GetConsoleWindow;
+        // SAFETY: a plain call.
         if !unsafe { GetConsoleWindow() }.is_null() {
             return;
         }
@@ -601,11 +603,7 @@ fn log_to_file_without_console() {
             .truncate(!again)
             .open(&log);
         if let Ok(f) = opened {
-            let h = f.into_raw_handle();
-            unsafe {
-                SetStdHandle(STD_ERROR_HANDLE, h);
-                SetStdHandle(STD_OUTPUT_HANDLE, h);
-            }
+            logfile::write_to(f);
         }
     }
 }
