@@ -35,7 +35,7 @@ use crate::stream::Feed;
 
 /// Longest a drop waiting for its files hears nothing of them (the button
 /// went up, or the last part came) before it is called off.
-pub const HOLD_TIMEOUT: Duration = Duration::from_secs(60);
+pub const HOLD_TIMEOUT: Duration = clip::files::STALL;
 /// Longest a drag on a sink that streams waits for what its copy holds
 /// before it begins anyway, as one whose drop waits for the files.
 pub const ENTRIES_WAIT: Duration = Duration::from_secs(1);
@@ -1466,7 +1466,18 @@ pub(crate) mod tests {
 
     /// What copy 42 (`names()`) holds: `size` bytes in `a.txt`, and a folder.
     fn entries(size: u64) -> Arc<[Entry]> {
-        use crate::stream::tests::{file, folder};
+        let file = |name: &str, size| Entry {
+            name: name.into(),
+            size,
+            dir: false,
+            src: None,
+        };
+        let folder = |name: &str| Entry {
+            name: name.into(),
+            size: 0,
+            dir: true,
+            src: None,
+        };
         Arc::from(vec![
             file("a.txt", size),
             folder("folder"),

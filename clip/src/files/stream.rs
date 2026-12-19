@@ -3,15 +3,15 @@
 //! of it that is still being written ([`Reader`]).
 //!
 //! The copy is written into `<incoming>/<id>/` in the order of its entries,
-//! each file from its start to its end (see `clip::files`), so what is on
+//! each file from its start to its end (see [`super`]), so what is on
 //! disk of a file is the part that is in. A [`Reader`] reads that and, when
 //! it runs out before the file's size, waits for more until the copy is in,
-//! fails, or nothing of it came for [`crate::sink::HOLD_TIMEOUT`]. It holds
+//! fails, or nothing of it came for [`super::STALL`]. It holds
 //! back the last [`TAIL`] bytes of every file until the whole copy is in and
 //! its SHA-256 matches (the file copy checks one SHA-256 for the whole copy,
 //! not one per file), and fails there when it does not: a target that read
 //! a file to its end read a checked file. The folder
-//! stays while a [`Feed`] of it lives (`clip::files::keep`), so the target
+//! stays while a [`Feed`] of it lives ([`super::keep`]), so the target
 //! can read to the end after the drag ended.
 
 use std::fs::File;
@@ -20,9 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use clip::files::{Entry, Keep};
-
-use crate::sink::HOLD_TIMEOUT;
+use super::{Entry, Keep, STALL};
 
 /// How often a [`Reader`] waiting for bytes looks at its file again.
 const POLL: Duration = Duration::from_millis(50);
@@ -70,7 +68,7 @@ impl Feed {
     /// The feed of copy `id` of `entries` coming into `dir`; keeps `dir`
     /// in place while it lives.
     pub fn new(id: u64, dir: PathBuf, entries: Arc<[Entry]>) -> Arc<Feed> {
-        Feed::with_stall(id, dir, entries, HOLD_TIMEOUT)
+        Feed::with_stall(id, dir, entries, STALL)
     }
 
     pub(crate) fn with_stall(
@@ -79,10 +77,10 @@ impl Feed {
         entries: Arc<[Entry]>,
         stall: Duration,
     ) -> Arc<Feed> {
-        let total = clip::files::list::total_size(&entries);
+        let total = super::list::total_size(&entries);
         Arc::new(Feed {
             id,
-            _keep: clip::files::keep(&dir),
+            _keep: super::keep(&dir),
             dir,
             entries,
             total,
@@ -128,7 +126,7 @@ impl Feed {
     }
 
     /// Waits until the copy is in (`Ok`) or not coming (`Err` with why).
-    /// Gives up when nothing of it came for [`crate::sink::HOLD_TIMEOUT`].
+    /// Gives up when nothing of it came for [`super::STALL`].
     pub fn wait(&self) -> Result<(), String> {
         let mut g = lock(&self.inner);
         loop {
@@ -165,19 +163,19 @@ impl Feed {
         }
     }
 
-    /// A part of the copy came.
-    pub(crate) fn progress(&self) {
+    /// A part of the copy came. The drag core calls it.
+    pub fn progress(&self) {
         lock(&self.inner).last = Instant::now();
         self.changed.notify_all();
     }
 
-    /// The copy is in and checked.
-    pub(crate) fn done(&self) {
+    /// The copy is in and checked. The drag core calls it.
+    pub fn done(&self) {
         self.set(State::Done);
     }
 
-    /// The copy is not coming.
-    pub(crate) fn fail(&self, why: &str) {
+    /// The copy is not coming. The drag core calls it.
+    pub fn fail(&self, why: &str) {
         self.set(State::Failed(why.to_owned()));
     }
 
@@ -582,10 +580,10 @@ pub(crate) mod tests {
     fn the_folder_stays_while_a_feed_of_it_lives() {
         let t = TempDir::new("stream-keep");
         let wire = [("a.bin".to_string(), 1)];
-        let coming = clip::files::Incoming::start(&t.0, 42, &wire).unwrap();
+        let coming = crate::files::Incoming::start(&t.0, 42, &wire).unwrap();
         let dir = t.0.join("000000000000002a");
         let feed = Feed::new(42, dir.clone(), Arc::from(vec![file("a.bin", 1)]));
-        clip::files::Incoming::start(&t.0, 43, &wire)
+        crate::files::Incoming::start(&t.0, 43, &wire)
             .unwrap()
             .abort();
         assert!(!t.0.join("000000000000002b").exists(), "others go");

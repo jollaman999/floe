@@ -3,8 +3,8 @@
 //!
 //! A [`source::DragSource`] (one per OS) learns which files the user drags
 //! toward another screen. A [`sink::DragSink`] (one per OS) starts a native
-//! drag of files that come from another screen; [`stream`] lets it drop a
-//! large copy before the files are in.
+//! drag of files that come from another screen; [`stream`] (from
+//! `clip::files`) lets it drop a large copy before the files are in.
 
 use std::fmt;
 use std::str::FromStr;
@@ -15,7 +15,8 @@ mod sink_win;
 pub mod source;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod source_win;
-pub mod stream;
+
+pub use clip::files::stream;
 
 #[cfg(windows)]
 pub use sink_win::WinSink;

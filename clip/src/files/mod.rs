@@ -43,7 +43,10 @@ pub mod hdrop;
 pub mod list;
 pub mod notice;
 pub mod space;
+pub mod stream;
 mod transfer;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod virtual_win;
 
 pub use list::{
     Entry, check_name, gnome_copied_files, parse_gnome_copied_files, parse_uri_list, uri_list,
@@ -61,6 +64,9 @@ pub const MIME_FILES: &str = "text/uri-list";
 pub const MAX_ENTRIES: usize = 100_000;
 /// Received folders older than this are removed at start.
 pub const STALE_AFTER: Duration = Duration::from_secs(24 * 3600);
+/// Longest a copy read while it comes ([`stream`]) hears nothing of it
+/// before its readers give up; a drop waiting for its files waits as long.
+pub const STALL: Duration = Duration::from_secs(60);
 /// How often a copy coming in is told to the tray ([`Notice::Receiving`]).
 const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 /// Most refusals waiting to go out at once; more are dropped (each is
