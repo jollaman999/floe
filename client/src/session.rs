@@ -12,6 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use clip::Formats;
+use dnd::sink::{Drag, DragCtl, SharedSink};
 use proto::status::Status;
 use proto::{
     ClipJoiner, ClipSender, Conn, ConnReader, ConnWriter, MotionReceiver, MotionSender, Msg,
@@ -19,7 +20,7 @@ use proto::{
 };
 
 use crate::cliplink::ClipLink;
-use crate::drag::{self, Drag, DragCtl, SharedSink};
+use crate::drag;
 use crate::inject::{Cmd, CmdSender, DirectMotion, Screen};
 use crate::{ClientConfig, ClientError};
 use proto::sock::PrivateClone;
