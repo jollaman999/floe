@@ -11,6 +11,81 @@ use std::time::{Duration, Instant};
 
 use crate::config;
 
+/// A copy of Floe that a package manager put in place and keeps up to date:
+/// Install leaves the program where it is and only starts it at login, and
+/// updates come from that package manager.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+pub struct Managed {
+    /// The package manager, named as a user knows it.
+    pub by: &'static str,
+    /// The command that updates Floe there.
+    pub update: &'static str,
+    /// Where the program stays across updates: start at login runs it.
+    pub program: PathBuf,
+    /// Whether the package gives Floe its app menu entry and icon.
+    pub has_menu: bool,
+}
+
+/// The package manager this running Floe came from, if any.
+pub fn managed() -> Option<Managed> {
+    managed_at(&proto::exe::current_exe().ok()?)
+}
+
+/// The package manager a Floe at `exe` came from, told by where it is:
+/// a .deb or .rpm puts it in /usr, Homebrew in its Cellar, Scoop and winget
+/// under their own folders.
+fn managed_at(exe: &Path) -> Option<Managed> {
+    let path = exe.to_string_lossy();
+    // ASCII lower case keeps byte offsets, so they index `path` too.
+    let lower = path.to_ascii_lowercase();
+    if let Some(i) = path.find("/Cellar/floe/") {
+        // <prefix>/Cellar/floe/<version>/bin/floe, linked as <prefix>/bin/floe.
+        return Some(Managed {
+            by: "Homebrew",
+            update: "brew upgrade floe",
+            program: PathBuf::from(format!("{}/bin/floe", &path[..i])),
+            has_menu: false,
+        });
+    }
+    if path.starts_with("/usr/") {
+        return Some(Managed {
+            by: "the system package manager",
+            update: "sudo apt upgrade floe, or sudo dnf upgrade floe",
+            program: exe.to_path_buf(),
+            has_menu: true,
+        });
+    }
+    const SCOOP: &str = r"\scoop\apps\floe\";
+    if let Some(i) = lower.find(SCOOP) {
+        // ...\scoop\apps\floe\<version>\floe.exe, kept as ...\floe\current\.
+        let start = i + SCOOP.len();
+        let rest = path[start..].find('\\').map_or("", |j| &path[start + j..]);
+        return Some(Managed {
+            by: "Scoop",
+            update: "scoop update floe",
+            program: PathBuf::from(format!("{}current{rest}", &path[..start])),
+            has_menu: false,
+        });
+    }
+    if lower.contains(r"\microsoft\winget\packages\") {
+        return Some(Managed {
+            by: "winget",
+            update: "winget upgrade jollaman999.Floe",
+            program: exe.to_path_buf(),
+            has_menu: false,
+        });
+    }
+    None
+}
+
+/// The program that starts at login: the package's when a package manager
+/// keeps Floe, else the copy Install put in its fixed place.
+#[cfg(any(target_os = "linux", windows))]
+fn program() -> PathBuf {
+    managed().map_or_else(paths::bin, |m| m.program)
+}
+
 /// `floe install [server|client]`: the role is the argument, or read from the
 /// settings file (`side` or `client.*` keys: server; `server`: client).
 pub fn install(args: &[String]) -> ExitCode {
@@ -106,7 +181,7 @@ fn already(role: &str, running: Option<Option<String>>) -> Option<Started> {
 #[cfg(any(target_os = "linux", windows))]
 fn start_program(role: &str) -> Started {
     use std::process::Stdio;
-    let mut cmd = Command::new(paths::bin());
+    let mut cmd = Command::new(program());
     // Marked as started again: its log goes on after the lines of the one
     // it replaces (Install again) instead of wiping them.
     cmd.arg(role)
@@ -154,7 +229,7 @@ fn start_program(role: &str) -> Started {
     }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return Started::Failed(format!("{}: {e}", paths::bin().display())),
+        Err(e) => return Started::Failed(format!("{}: {e}", program().display())),
     };
     // One that cannot start (no desktop session, say) ends within a moment.
     let until = Instant::now() + START_WATCH;
@@ -201,10 +276,14 @@ pub fn uninstall(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Whether Floe is installed: the program is in its fixed place.
+/// Whether Floe is installed: the program is in its fixed place, or, kept
+/// by a package manager, it starts at login.
 pub fn installed() -> bool {
     #[cfg(any(target_os = "linux", windows))]
     {
+        if managed().is_some() {
+            return autostart_enabled();
+        }
         paths::bin().exists()
     }
     #[cfg(not(any(target_os = "linux", windows)))]
@@ -401,10 +480,10 @@ pub fn set_autostart(role: &str, on: bool) -> Result<(), String> {
     if !on {
         return remove(&path).map_err(|e| format!("autostart entry: {e}"));
     }
-    let bin = if paths::bin().exists() {
-        paths::bin()
-    } else {
-        std::env::current_exe().map_err(|e| e.to_string())?
+    let bin = match managed() {
+        Some(m) => m.program,
+        None if paths::bin().exists() => paths::bin(),
+        None => std::env::current_exe().map_err(|e| e.to_string())?,
     };
     if let Some(d) = path.parent() {
         fs::create_dir_all(d).map_err(|e| format!("autostart folder: {e}"))?;
@@ -439,6 +518,10 @@ fn refresh_icon_cache(icon: &Path) {
 /// hidden menu entry named after the windows' class, and the icon.
 #[cfg(target_os = "linux")]
 pub fn ensure_window_icon() {
+    // A user entry of the same name would hide the package's menu entry.
+    if managed().is_some_and(|m| m.has_menu) {
+        return;
+    }
     let menu = paths::menu();
     let icon = paths::icon();
     if menu.exists() && icon.exists() {
@@ -456,9 +539,22 @@ pub fn ensure_window_icon() {
 
 #[cfg(target_os = "linux")]
 fn do_install(role: &str) -> Result<PathBuf, String> {
-    let bin = paths::bin();
     let e = |what: &str, err: std::io::Error| format!("{what}: {err}");
-    copy_self(&bin).map_err(|err| e("copying the program", err))?;
+    let managed = managed();
+    if let Some(m) = &managed
+        && m.has_menu
+    {
+        set_autostart(role, true)?;
+        return Ok(m.program.clone());
+    }
+    let bin = match managed {
+        Some(m) => m.program,
+        None => {
+            let bin = paths::bin();
+            copy_self(&bin).map_err(|err| e("copying the program", err))?;
+            bin
+        }
+    };
     let icon = paths::icon();
     if let Some(d) = icon.parent() {
         fs::create_dir_all(d).map_err(|err| e("icon folder", err))?;
@@ -476,12 +572,16 @@ fn do_install(role: &str) -> Result<PathBuf, String> {
 
 #[cfg(target_os = "linux")]
 fn do_uninstall(purge: bool) -> Vec<(&'static str, std::io::Result<()>)> {
-    let mut out = vec![
-        ("autostart entry", remove(&paths::autostart())),
-        ("menu entry", remove(&paths::menu())),
-        ("icon", remove(&paths::icon())),
-        ("program", remove(&paths::bin())),
-    ];
+    let managed = managed();
+    let mut out = vec![("autostart entry", remove(&paths::autostart()))];
+    // A package's program, menu entry and icon go with the package.
+    if !managed.as_ref().is_some_and(|m| m.has_menu) {
+        out.push(("menu entry", remove(&paths::menu())));
+        out.push(("icon", remove(&paths::icon())));
+    }
+    if managed.is_none() {
+        out.push(("program", remove(&paths::bin())));
+    }
     if purge {
         out.push(("remembered permissions", remove_dir(&paths::state())));
         out.push(("received files", remove_dir(&paths::cache())));
@@ -557,10 +657,10 @@ pub fn autostart_enabled() -> bool {
 #[cfg(windows)]
 pub fn set_autostart(role: &str, on: bool) -> Result<(), String> {
     let args: Vec<String> = if on {
-        let bin = if paths::bin().exists() {
-            paths::bin()
-        } else {
-            std::env::current_exe().map_err(|e| e.to_string())?
+        let bin = match managed() {
+            Some(m) => m.program,
+            None if paths::bin().exists() => paths::bin(),
+            None => std::env::current_exe().map_err(|e| e.to_string())?,
         };
         // Started without a console window at login.
         let run = format!("conhost.exe --headless \"{}\" {role}", bin.display());
@@ -592,8 +692,14 @@ pub fn set_autostart(role: &str, on: bool) -> Result<(), String> {
 
 #[cfg(windows)]
 fn do_install(role: &str) -> Result<PathBuf, String> {
-    let bin = paths::bin();
-    copy_self(&bin).map_err(|e| format!("copying the program: {e}"))?;
+    let bin = match managed() {
+        Some(m) => m.program,
+        None => {
+            let bin = paths::bin();
+            copy_self(&bin).map_err(|e| format!("copying the program: {e}"))?;
+            bin
+        }
+    };
     set_autostart(role, true)?;
     let link = format!(
         "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{0}'); $s.TargetPath='conhost.exe'; $s.Arguments='--headless \"{1}\" {2}'; $s.IconLocation='{1},0'; $s.Save()",
@@ -660,10 +766,11 @@ fn do_uninstall(purge: bool) -> Vec<(&'static str, std::io::Result<()>)> {
         return vec![("running Floe", Err(std::io::Error::other(e)))];
     }
     let _ = set_autostart("", false);
-    let mut out = vec![
-        ("Start menu entry", remove(&paths::shortcut())),
-        ("program", remove(&paths::bin())),
-    ];
+    let mut out = vec![("Start menu entry", remove(&paths::shortcut()))];
+    // A package's program goes with the package.
+    if managed().is_none() {
+        out.push(("program", remove(&paths::bin())));
+    }
     if purge {
         out.push(("received files", remove_dir(&paths::dir())));
         if let Some(dir) = config::path().and_then(|p| p.parent().map(Path::to_path_buf)) {
@@ -759,6 +866,39 @@ mod firewall_tests {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_package_install_is_told_by_where_the_program_is() {
+        let m = |p: &str| managed_at(Path::new(p));
+        let deb = m("/usr/bin/floe").unwrap();
+        assert!(deb.has_menu);
+        assert_eq!(deb.program, Path::new("/usr/bin/floe"));
+        let brew = m("/home/linuxbrew/.linuxbrew/Cellar/floe/0.1.2/bin/floe").unwrap();
+        assert_eq!(brew.by, "Homebrew");
+        assert_eq!(
+            brew.program,
+            Path::new("/home/linuxbrew/.linuxbrew/bin/floe")
+        );
+        let mac = m("/opt/homebrew/Cellar/floe/0.1.2/bin/floe").unwrap();
+        assert_eq!(mac.program, Path::new("/opt/homebrew/bin/floe"));
+        let scoop = m(r"C:\Users\u\scoop\apps\floe\0.1.2\floe.exe").unwrap();
+        assert_eq!(scoop.by, "Scoop");
+        assert_eq!(
+            scoop.program,
+            Path::new(r"C:\Users\u\scoop\apps\floe\current\floe.exe")
+        );
+        let winget = m(r"C:\Users\u\AppData\Local\Microsoft\WinGet\Packages\jollaman999.Floe_Microsoft.Winget.Source_8wekyb3d8bbwe\floe.exe").unwrap();
+        assert_eq!(winget.by, "winget");
+        assert!(!winget.has_menu);
+        for own in [
+            "/home/u/.local/bin/floe",
+            "/home/u/Downloads/floe-linux-x86_64",
+            r"C:\Users\u\AppData\Local\floe\floe.exe",
+            r"C:\Users\u\Downloads\floe-windows-x86_64.exe",
+        ] {
+            assert_eq!(m(own), None, "{own}");
+        }
+    }
 
     #[test]
     fn desktop_entries_run_the_role() {

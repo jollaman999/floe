@@ -220,6 +220,12 @@ pub fn install(rel: &Release) -> Result<(), String> {
 }
 
 fn install_checked(rel: &Release) -> Result<(), String> {
+    if let Some(m) = crate::install::managed() {
+        return Err(format!(
+            "this Floe was installed with {}: update it there ({})",
+            m.by, m.update
+        ));
+    }
     let name = asset_name().ok_or("no release for this system")?;
     let agent = agent();
     if CHECK_SIGNATURE && rel.sig_url.is_none() {
