@@ -66,6 +66,7 @@ mod mac_logic;
 mod pointer;
 #[cfg(target_os = "linux")]
 mod portal;
+mod sink;
 #[cfg(windows)]
 mod win;
 #[cfg(target_os = "linux")]
@@ -488,13 +489,13 @@ pub(crate) struct CaptureParams {
     pub engine: engine::Engine,
     pub motion: MotionOut,
     pub events: mpsc::Sender<Event>,
+    /// Where files dragged over from a client to the server go: the capture
+    /// starts the drop there and lets its button go, and a test stands in
+    /// for it.
+    pub sink: SinkSlot,
     /// The file drag the engine carries, for a test to report a drag on.
     #[cfg(test)]
     pub drag: Arc<drag::DragState>,
-    /// Where files dragged over from a client to the server go, for a test
-    /// to stand in for the drop on the server.
-    #[cfg(test)]
-    pub sink: SinkSlot,
 }
 
 /// The drop on the server of a file drag that came over from a client, as
@@ -508,7 +509,7 @@ pub(crate) trait SinkFiles: Send + Sync {
 }
 
 /// The sink, while the server has one.
-pub(crate) type SinkSlot = Arc<Mutex<Option<Arc<dyn SinkFiles>>>>;
+pub(crate) type SinkSlot = Arc<Mutex<Option<Arc<dyn sink::ServerSink>>>>;
 
 /// A running input capture. `stop` returns once local input is no longer captured.
 pub(crate) trait Capture {
@@ -1418,7 +1419,8 @@ struct Hub<F, C> {
     /// Drags carried off a client, by copy id; read by the file channels'
     /// watcher, which takes their copies in.
     relays: Arc<Mutex<HashMap<u64, Relay>>>,
-    /// Where files dragged over from a client to the server go.
+    /// Where files dragged over from a client to the server go, shared with
+    /// the capture.
     sink: SinkSlot,
     /// The drag source, while the capture runs.
     source: Option<Box<dyn dnd::source::DragSource>>,
@@ -1458,15 +1460,18 @@ where
         open_clipboard: C,
     ) -> Self {
         let live = Arc::new(layout::Live::new(plan.len()));
+        let drag = drag::DragState::new();
+        let sinking = drag.clone();
+        let sink = sink::open_server_sink(log_line, Box::new(move |on| sinking.set_sinking(on)));
         Hub {
             shared: layout::Shared {
                 plan: Arc::new(plan),
                 live,
             },
-            drag: drag::DragState::new(),
+            drag,
             remote: drag::RemoteDrag::new(),
             relays: Arc::default(),
-            sink: Arc::default(),
+            sink: Arc::new(Mutex::new(sink)),
             source: None,
             motions: Arc::default(),
             members: Vec::new(),
@@ -2057,10 +2062,9 @@ where
                             .with_remote_drag(self.remote.clone()),
                         motion,
                         events: self.tx.clone(),
+                        sink: self.sink.clone(),
                         #[cfg(test)]
                         drag: self.drag.clone(),
-                        #[cfg(test)]
-                        sink: self.sink.clone(),
                     })
                 });
             match started {
@@ -2337,7 +2341,7 @@ mod tests {
         Drag(Vec<std::path::PathBuf>),
         Button(u8, bool),
         /// Files dragged over from a client to the server go here.
-        Sink(Arc<dyn SinkFiles>),
+        Sink(Arc<dyn sink::ServerSink>),
     }
 
     fn apply(e: &mut Engine, input: Input, out: &mut Vec<Out>) {
@@ -3524,6 +3528,12 @@ mod tests {
         fn cancel(&self, id: u64) {
             let _ = lock(&self.0).send((id, None));
         }
+    }
+
+    impl sink::ServerSink for FakeSink {
+        fn start(&self, _id: u64, _names: Vec<String>, _buttons: u32) {}
+
+        fn up(&self, _button: u8) {}
     }
 
     type Sunk = mpsc::Receiver<(u64, Option<Vec<(String, Vec<u8>)>>)>;

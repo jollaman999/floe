@@ -23,7 +23,8 @@ use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTUP,
+    INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_XDOWN,
     MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
 };
 use windows_sys::Win32::UI::Input::{
@@ -50,7 +51,7 @@ use crate::edge::Rect;
 use crate::engine::{Engine, Out};
 use crate::layout::{self, Entry, Plan, Root};
 use crate::pointer::{self, Anchor};
-use crate::{Capture, CaptureParams, Event, MotionOut, ServerError};
+use crate::{Capture, CaptureParams, Event, MotionOut, ServerError, SinkSlot};
 
 /// Posted to the capture thread to end it.
 const WM_STOP: u32 = WM_APP + 1;
@@ -69,10 +70,17 @@ const WM_VEIL: u32 = WM_APP + 4;
 /// carried to the client (wparam: bit `n` for button `n`, as
 /// [`Engine::drag_buttons`]); see [`let_go_of_carried_drag`].
 const WM_DRAG_UP: u32 = WM_APP + 5;
+/// Asks the capture thread to hand the server sink its queued calls, after
+/// the hook that queued them put the cursor where they belong.
+const WM_SINK: u32 = WM_APP + 6;
 /// In `dwExtraInfo` of the input Floe puts in with `SendInput` ("Floe" in
 /// ASCII). The hooks pass it on untouched: it is not the user's, and the
 /// engine must not see it.
 const INJECTED: usize = 0x466C_6F65;
+/// In `dwExtraInfo` of the buttons the server sink puts in (see
+/// [`put_sink_button`]): passed on like [`INJECTED`], but its button-ups
+/// land wherever the cursor is, not only on the veil.
+const INJECTED_SINK: usize = 0x466C_6F66;
 /// The `SendInput` up of each button: button, flags, `mouseData`.
 const BUTTON_UPS: [(u8, u32, u32); 5] = [
     (BUTTON_LEFT, MOUSEEVENTF_LEFTUP, 0),
@@ -80,6 +88,14 @@ const BUTTON_UPS: [(u8, u32, u32); 5] = [
     (BUTTON_RIGHT, MOUSEEVENTF_RIGHTUP, 0),
     (BUTTON_BACK, MOUSEEVENTF_XUP, XBUTTON1 as u32),
     (BUTTON_FORWARD, MOUSEEVENTF_XUP, XBUTTON2 as u32),
+];
+/// The `SendInput` down of each button, as [`BUTTON_UPS`].
+const BUTTON_DOWNS: [(u8, u32, u32); 5] = [
+    (BUTTON_LEFT, MOUSEEVENTF_LEFTDOWN, 0),
+    (BUTTON_MIDDLE, MOUSEEVENTF_MIDDLEDOWN, 0),
+    (BUTTON_RIGHT, MOUSEEVENTF_RIGHTDOWN, 0),
+    (BUTTON_BACK, MOUSEEVENTF_XDOWN, XBUTTON1 as u32),
+    (BUTTON_FORWARD, MOUSEEVENTF_XDOWN, XBUTTON2 as u32),
 ];
 const STATS_TIMER: usize = 1;
 
@@ -177,6 +193,11 @@ struct Ctx {
     last_pt: Option<(i32, i32)>,
     /// Lines for the `capture-log` thread to log.
     log: mpsc::Sender<String>,
+    /// Drops here the files of a drag from a client, if this server can.
+    sink: SinkSlot,
+    /// `Out::SinkStart` and `Out::SinkUp` for the sink, handed on at
+    /// [`WM_SINK`].
+    sink_out: Vec<Out>,
 }
 
 impl Ctx {
@@ -253,7 +274,12 @@ impl Ctx {
                     self.anchor.release();
                     warp = Some(to);
                 }
-                Out::SinkStart { .. } | Out::SinkUp(_) => {}
+                // From the message loop: the hook puts the cursor at the
+                // border first, where the sink's drag has to begin.
+                call @ (Out::SinkStart { .. } | Out::SinkUp(_)) => {
+                    self.sink_out.push(call);
+                    unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_SINK, 0, 0) };
+                }
             }
         }
         warp
@@ -562,9 +588,9 @@ fn warp(to: Option<(i32, i32)>) {
     }
 }
 
-/// Input marked [`INJECTED`] goes on without the engine seeing it, but for a
-/// button-up of ours no longer over the veil (see [`let_go_of_carried_drag`]),
-/// which is dropped.
+/// Input marked [`INJECTED`] or [`INJECTED_SINK`] goes on without the engine
+/// seeing it, but for an [`INJECTED`] button-up no longer over the veil (see
+/// [`let_go_of_carried_drag`]), which is dropped.
 unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
@@ -592,6 +618,7 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
             }
         }
         if info.dwExtraInfo != INJECTED
+            && info.dwExtraInfo != INJECTED_SINK
             && let Some((swallow, to)) = with_ctx(|c| {
                 let s = c.on_mouse(wparam as u32, info);
                 (s, c.flush())
@@ -722,6 +749,53 @@ fn let_go_of_carried_drag(buttons: u32) {
             "file drag: did not put the button-up (buttons {buttons:#x}) in here: {why}"
         )),
     });
+}
+
+/// Puts `button` in down or up for the server sink, marked
+/// [`INJECTED_SINK`] so the hooks pass it on without the engine seeing it.
+pub(crate) fn put_sink_button(button: u8, down: bool) -> Result<(), String> {
+    let table = if down { &BUTTON_DOWNS } else { &BUTTON_UPS };
+    let Some(&(_, flags, data)) = table.iter().find(|&&(b, ..)| b == button) else {
+        return Err(format!("no such button {button}"));
+    };
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: data,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: INJECTED_SINK,
+            },
+        },
+    };
+    if unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) } == 1 {
+        Ok(())
+    } else {
+        Err(format!("SendInput: {}", std::io::Error::last_os_error()))
+    }
+}
+
+/// Hands the server sink the calls the hook queued for it. The sink runs
+/// them on a thread of its own: its drag window is made there, not on this
+/// thread, which every mouse move and key waits for.
+fn hand_on_sink_calls() {
+    let Some((slot, calls)) = with_ctx(|c| (c.sink.clone(), std::mem::take(&mut c.sink_out)))
+    else {
+        return;
+    };
+    let Some(sink) = crate::lock(&slot).clone() else {
+        return;
+    };
+    for call in calls {
+        match call {
+            Out::SinkStart { id, names, buttons } => sink.start(id, names, buttons),
+            Out::SinkUp(button) => sink.up(button),
+            _ => {}
+        }
+    }
 }
 
 /// The window class of `hwnd`, for the log.
@@ -1174,6 +1248,8 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
             last_abs: None,
             last_pt: None,
             log: log_tx.clone(),
+            sink: p.sink,
+            sink_out: Vec::new(),
         })
     });
     if let Err(e) = res.hook() {
@@ -1197,6 +1273,10 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
         }
         if msg.hwnd.is_null() && msg.message == WM_DRAG_UP {
             let_go_of_carried_drag(msg.wParam as u32);
+            continue;
+        }
+        if msg.hwnd.is_null() && msg.message == WM_SINK {
+            hand_on_sink_calls();
             continue;
         }
         if msg.hwnd.is_null() && msg.message == WM_VEIL {

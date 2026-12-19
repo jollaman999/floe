@@ -1,0 +1,670 @@
+//! Dropping on the server the files of a drag that came over from a client.
+//!
+//! The engine lets the cursor leave a client with a button held when that
+//! client reports a file drag over the side it leaves through, and puts out
+//! `Out::SinkStart`: the copy id and top-level names of the drag, and the
+//! buttons held. The client sends the files over its file channel; the hub
+//! hands them on with [`SinkFiles::files`] once they are in and checked.
+//!
+//! The server never saw the press: the capture swallowed it while the cursor
+//! was on the client. [`ServerSink::start`] starts a drag here with the
+//! [`dnd::sink::Drag`] core the clients use, through a [`Host`] that puts the
+//! press in on this computer. The release of the real button is swallowed by
+//! the engine and comes as [`ServerSink::up`]: the drop happens then when the
+//! files are in, else when they come (up to [`dnd::sink::HOLD_TIMEOUT`]).
+//! [`SinkFiles::cancel`] calls it off without a drop.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
+
+use clip::files::{Finished, Watcher};
+use dnd::Log;
+use dnd::sink::{Drag, DragCtl, DragSink, Host, Input};
+use proto::Msg;
+
+use crate::SinkFiles;
+
+/// The server's side of a file drag from a client; see the module comment.
+/// The capture calls `start` and `up`, the hub the [`SinkFiles`] calls: the
+/// files come in, or the copy is called off (no drop, only the button goes
+/// up). Calls return at once.
+pub(crate) trait ServerSink: SinkFiles {
+    /// A drag of copy `id`, the top-level items `names`, came over with
+    /// `buttons` (bit `n`: button `n`) held: starts it here.
+    fn start(&self, id: u64, names: Vec<String>, buttons: u32);
+
+    /// The real `button` of the drag went up (the engine swallowed it).
+    fn up(&self, button: u8);
+}
+
+/// Told `true` when a drag of the sink begins here and `false` when it ends
+/// (dropped or called off): the server's own drag source must not carry it
+/// back to a client meanwhile.
+pub(crate) type Sinking = Box<dyn Fn(bool) + Send + Sync>;
+
+/// The server sink of this system, telling `sinking` when its drag goes on;
+/// `None` when it has none (no dropping on the server).
+pub(crate) fn open_server_sink(log: Log, sinking: Sinking) -> Option<Arc<dyn ServerSink>> {
+    #[cfg(windows)]
+    {
+        let host = WinHost { log };
+        let sink = Box::new(dnd::WinSink::new(log));
+        match Dropper::new(sink, host, clip::files::incoming_root(), sinking)
+            .and_then(Queued::start)
+        {
+            Ok(q) => Some(Arc::new(q)),
+            Err(e) => {
+                log(format_args!("file drag from a client: off: {e}"));
+                None
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (log, sinking);
+        None
+    }
+}
+
+/// How many copies called off before their drag came [`Dropper`] keeps.
+const CALLED_OFF_MAX: usize = 8;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The lowest button held in `buttons` (bit `n`: button `n`).
+fn lowest(buttons: u32) -> Option<u8> {
+    (buttons != 0).then(|| buttons.trailing_zeros() as u8)
+}
+
+fn bit(button: u8) -> u32 {
+    1u32.checked_shl(u32::from(button)).unwrap_or(0)
+}
+
+/// A [`DragSink`] that says whether its drag goes on.
+struct Tracked {
+    inner: Box<dyn DragSink>,
+    dragging: Arc<AtomicBool>,
+    sinking: Sinking,
+}
+
+impl Tracked {
+    fn set(&self, on: bool) {
+        self.dragging.store(on, Ordering::Release);
+        (self.sinking)(on);
+    }
+}
+
+impl DragSink for Tracked {
+    fn begin(&mut self, paths: Vec<PathBuf>) -> Result<(), String> {
+        let r = self.inner.begin(paths);
+        self.set(r.is_ok());
+        r
+    }
+
+    fn cancel(&mut self) {
+        self.inner.cancel();
+        self.set(false);
+    }
+
+    fn dropped(&mut self) {
+        self.inner.dropped();
+        self.set(false);
+    }
+
+    fn press_after_begin(&self) -> bool {
+        self.inner.press_after_begin()
+    }
+}
+
+/// The drop on this computer: [`Drag`] with `H` putting the buttons in.
+/// Calls block (the sink's `begin` waits for its window).
+struct Dropper<H> {
+    ctl: DragCtl,
+    watcher: Watcher,
+    host: H,
+    /// Where received copies go; `None`: file copy is off.
+    root: Option<PathBuf>,
+    /// Bit `n`: button `n` was put in down here and is not up yet.
+    pressed: u32,
+    dragging: Arc<AtomicBool>,
+    /// The copy whose drag came last.
+    started: Option<u64>,
+    /// Copies called off before their drag came, newest last: the hub's
+    /// calls and the capture's are not in step.
+    called_off: VecDeque<u64>,
+}
+
+impl<H: Host + Clone + 'static> Dropper<H> {
+    fn new(
+        sink: Box<dyn DragSink>,
+        host: H,
+        root: Option<PathBuf>,
+        sinking: Sinking,
+    ) -> Result<Self, String> {
+        let dragging = Arc::new(AtomicBool::new(false));
+        let tracked: Box<dyn DragSink> = Box::new(Tracked {
+            inner: sink,
+            dragging: dragging.clone(),
+            sinking,
+        });
+        let told = host.clone();
+        // The core tells the server of a drag it calls off; here, only the log.
+        let reply = Box::new(move |m: Msg| {
+            if let Msg::DragCancel { transfer_id } = m {
+                told.log(format_args!(
+                    "file drag from a client: drop of copy {transfer_id:016x} called off here"
+                ));
+            }
+        });
+        let ctl = DragCtl::start(Drag::new(
+            Arc::new(Mutex::new(tracked)),
+            host.clone(),
+            reply,
+        ))
+        .map_err(|e| format!("starting the drag timer: {e}"))?;
+        let watcher = ctl.watcher();
+        Ok(Dropper {
+            ctl,
+            watcher,
+            host,
+            root,
+            pressed: 0,
+            dragging,
+            started: None,
+            called_off: VecDeque::new(),
+        })
+    }
+
+    fn log(&self, args: fmt::Arguments<'_>) {
+        self.host.log(args);
+    }
+
+    fn start(&mut self, id: u64, names: Vec<String>, buttons: u32) {
+        if let Some(i) = self.called_off.iter().position(|&c| c == id) {
+            self.called_off.remove(i);
+            self.log(format_args!(
+                "file drag from a client: copy {id:016x} was called off before its drag came; not started"
+            ));
+            return;
+        }
+        let Some(button) = lowest(buttons) else {
+            self.log(format_args!(
+                "file drag from a client: copy {id:016x} came without a button held"
+            ));
+            return;
+        };
+        self.log(format_args!(
+            "file drag from a client: copy {id:016x} ({} items) came over with button {button} (buttons {buttons:#x})",
+            names.len()
+        ));
+        let dir = self
+            .root
+            .as_ref()
+            .map(|r| r.join(clip::files::dir_name(id)));
+        self.started = Some(id);
+        self.ctl.files(id, &names, dir.as_deref());
+        match self.ctl.cmd(Input::Button { button, down: true }) {
+            // The core put the press in itself.
+            None => self.pressed |= bit(button),
+            Some(_) if self.dragging.load(Ordering::Acquire) => {
+                self.host.button(button, true);
+                self.pressed |= bit(button);
+            }
+            Some(_) => self.log(format_args!(
+                "file drag from a client: copy {id:016x} is not dragged here; button {button} stays up"
+            )),
+        }
+    }
+
+    fn files(&mut self, id: u64, paths: Vec<PathBuf>) {
+        if !(self.watcher)(&Finished::Received { id, paths }) {
+            self.log(format_args!(
+                "file drag from a client: files of copy {id:016x} in before its drag, or without one"
+            ));
+        }
+    }
+
+    fn cancel(&mut self, id: u64) {
+        if self.started == Some(id) {
+            self.ctl.server_cancel(id);
+            return;
+        }
+        if self.called_off.len() == CALLED_OFF_MAX {
+            self.called_off.pop_front();
+        }
+        self.called_off.push_back(id);
+    }
+
+    fn up(&mut self, button: u8) {
+        if self.pressed & bit(button) == 0 {
+            self.log(format_args!(
+                "file drag from a client: button {button} went up but was not put in down here"
+            ));
+            return;
+        }
+        self.pressed &= !bit(button);
+        if let Some(Input::Button { button, down }) = self.ctl.cmd(Input::Button {
+            button,
+            down: false,
+        }) {
+            // No drag holds it (called off, or never begun): let it go.
+            self.host.button(button, down);
+        }
+    }
+}
+
+enum Call {
+    Start {
+        id: u64,
+        names: Vec<String>,
+        buttons: u32,
+    },
+    Files {
+        id: u64,
+        paths: Vec<PathBuf>,
+    },
+    Cancel(u64),
+    Up(u8),
+}
+
+/// A [`Dropper`] on a thread of its own, so that the capture hook and the
+/// hub never wait for it; calls run in the order they are made.
+struct Queued {
+    calls: Mutex<Sender<Call>>,
+}
+
+impl Queued {
+    fn start<H: Host + Clone + 'static>(mut d: Dropper<H>) -> Result<Queued, String> {
+        let (tx, rx) = mpsc::channel();
+        thread::Builder::new()
+            .name("server-sink".into())
+            .spawn(move || {
+                for call in rx {
+                    match call {
+                        Call::Start { id, names, buttons } => d.start(id, names, buttons),
+                        Call::Files { id, paths } => d.files(id, paths),
+                        Call::Cancel(id) => d.cancel(id),
+                        Call::Up(button) => d.up(button),
+                    }
+                }
+            })
+            .map_err(|e| format!("starting the sink thread: {e}"))?;
+        Ok(Queued {
+            calls: Mutex::new(tx),
+        })
+    }
+
+    fn call(&self, call: Call) {
+        let _ = lock(&self.calls).send(call);
+    }
+}
+
+impl SinkFiles for Queued {
+    fn files(&self, id: u64, paths: Vec<PathBuf>) {
+        self.call(Call::Files { id, paths });
+    }
+
+    fn cancel(&self, id: u64) {
+        self.call(Call::Cancel(id));
+    }
+}
+
+impl ServerSink for Queued {
+    fn start(&self, id: u64, names: Vec<String>, buttons: u32) {
+        self.call(Call::Start { id, names, buttons });
+    }
+
+    fn up(&self, button: u8) {
+        self.call(Call::Up(button));
+    }
+}
+
+/// Puts the buttons in on Windows, marked so the capture hook passes them on.
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct WinHost {
+    log: Log,
+}
+
+#[cfg(windows)]
+impl Host for WinHost {
+    fn button(&self, button: u8, down: bool) {
+        let what = if down { "down" } else { "up" };
+        match crate::win::put_sink_button(button, down) {
+            Ok(()) => (self.log)(format_args!(
+                "file drag from a client: put button {button} {what} in"
+            )),
+            Err(e) => (self.log)(format_args!(
+                "file drag from a client: putting button {button} {what} in: {e}"
+            )),
+        }
+    }
+
+    fn log(&self, args: fmt::Arguments<'_>) {
+        (self.log)(args);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proto::{BUTTON_LEFT, BUTTON_RIGHT};
+    use std::sync::mpsc::Receiver;
+    use std::time::{Duration, Instant};
+
+    /// What the fake sink was asked to do.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum SinkCall {
+        Begin(Vec<PathBuf>),
+        Cancel,
+        Dropped,
+    }
+
+    struct FakeSink {
+        calls: Arc<Mutex<Vec<SinkCall>>>,
+        press_after: bool,
+    }
+
+    impl DragSink for FakeSink {
+        fn begin(&mut self, paths: Vec<PathBuf>) -> Result<(), String> {
+            lock(&self.calls).push(SinkCall::Begin(paths));
+            Ok(())
+        }
+
+        fn cancel(&mut self) {
+            lock(&self.calls).push(SinkCall::Cancel);
+        }
+
+        fn dropped(&mut self) {
+            lock(&self.calls).push(SinkCall::Dropped);
+        }
+
+        fn press_after_begin(&self) -> bool {
+            self.press_after
+        }
+    }
+
+    /// Records the buttons put in.
+    #[derive(Clone)]
+    struct FakeHost(Sender<(u8, bool)>);
+
+    impl Host for FakeHost {
+        fn button(&self, button: u8, down: bool) {
+            let _ = self.0.send((button, down));
+        }
+
+        fn log(&self, args: fmt::Arguments<'_>) {
+            eprintln!("{args}");
+        }
+    }
+
+    const DOWN: (u8, bool) = (BUTTON_LEFT, true);
+    const UP: (u8, bool) = (BUTTON_LEFT, false);
+    const LEFT: u32 = 1 << BUTTON_LEFT;
+
+    struct Rig {
+        d: Dropper<FakeHost>,
+        calls: Arc<Mutex<Vec<SinkCall>>>,
+        put: Receiver<(u8, bool)>,
+        told: Arc<Mutex<Vec<bool>>>,
+    }
+
+    /// A [`Sinking`] that records what it is told.
+    fn recorder() -> (Arc<Mutex<Vec<bool>>>, Sinking) {
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let t = told.clone();
+        (told, Box::new(move |on| lock(&t).push(on)))
+    }
+
+    fn root() -> PathBuf {
+        PathBuf::from("/in")
+    }
+
+    fn names() -> Vec<String> {
+        vec!["a.txt".into(), "folder".into()]
+    }
+
+    fn paths() -> Vec<PathBuf> {
+        let dir = root().join(clip::files::dir_name(42));
+        vec![dir.join("a.txt"), dir.join("folder")]
+    }
+
+    fn rig(press_after: bool) -> Rig {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (tx, put) = mpsc::channel();
+        let sink = Box::new(FakeSink {
+            calls: calls.clone(),
+            press_after,
+        });
+        let (told, sinking) = recorder();
+        let d = Dropper::new(sink, FakeHost(tx), Some(root()), sinking).unwrap();
+        Rig {
+            d,
+            calls,
+            put,
+            told,
+        }
+    }
+
+    impl Rig {
+        fn calls(&self) -> Vec<SinkCall> {
+            lock(&self.calls).clone()
+        }
+
+        fn put(&self) -> Vec<(u8, bool)> {
+            self.put.try_iter().collect()
+        }
+
+        /// What the sink last told of its drag, which it keeps too.
+        fn dragging(&self) -> bool {
+            let told = lock(&self.told).last() == Some(&true);
+            assert_eq!(told, self.d.dragging.load(Ordering::Acquire));
+            told
+        }
+
+        /// Starts copy 42 with the left button: the drag begins under the
+        /// cursor and the press goes in.
+        fn start(&mut self) {
+            self.d.start(42, names(), LEFT);
+            assert_eq!(self.calls(), [SinkCall::Begin(paths())]);
+            assert_eq!(self.put(), [DOWN]);
+            assert!(self.dragging());
+        }
+    }
+
+    #[test]
+    fn files_in_before_the_release_drop_at_the_release() {
+        for press_after in [true, false] {
+            let mut r = rig(press_after);
+            r.start();
+            r.d.files(42, paths());
+            assert!(r.put().is_empty(), "no drop before the release");
+            assert!(r.dragging());
+            r.d.up(BUTTON_LEFT);
+            assert_eq!(r.put(), [UP]);
+            assert_eq!(r.calls().last(), Some(&SinkCall::Dropped));
+            assert!(!r.dragging());
+            // Once.
+            r.d.up(BUTTON_LEFT);
+            assert!(r.put().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_release_before_the_files_waits_for_them() {
+        let mut r = rig(true);
+        r.start();
+        r.d.up(BUTTON_LEFT);
+        assert!(r.put().is_empty(), "held back");
+        assert!(r.dragging());
+        // Another copy changes nothing.
+        r.d.files(7, Vec::new());
+        assert!(r.put().is_empty());
+        r.d.files(42, paths());
+        assert_eq!(r.put(), [UP]);
+        assert_eq!(
+            r.calls(),
+            [SinkCall::Begin(paths()), SinkCall::Dropped],
+            "dropped"
+        );
+        assert!(!r.dragging());
+    }
+
+    #[test]
+    fn files_in_before_the_drag_came_are_matched() {
+        let mut r = rig(true);
+        r.d.files(42, paths());
+        r.start();
+        r.d.up(BUTTON_LEFT);
+        assert_eq!(r.put(), [UP]);
+        assert_eq!(r.calls().last(), Some(&SinkCall::Dropped));
+    }
+
+    #[test]
+    fn a_cancel_drops_nothing_and_lets_the_button_go() {
+        // Before the release: the drag ends, the release later only lets go.
+        let mut r = rig(true);
+        r.start();
+        r.d.cancel(7);
+        assert!(r.dragging(), "another copy");
+        r.d.cancel(42);
+        assert_eq!(r.calls(), [SinkCall::Begin(paths()), SinkCall::Cancel]);
+        assert!(!r.dragging());
+        assert!(r.put().is_empty(), "the real button is still down");
+        r.d.up(BUTTON_LEFT);
+        assert_eq!(r.put(), [UP]);
+        r.d.files(42, paths());
+        assert!(r.put().is_empty());
+        assert_eq!(r.calls(), [SinkCall::Begin(paths()), SinkCall::Cancel]);
+
+        // After the release: the held button goes up at the cancel.
+        let mut r = rig(true);
+        r.start();
+        r.d.up(BUTTON_LEFT);
+        assert!(r.put().is_empty());
+        r.d.cancel(42);
+        assert_eq!(r.put(), [UP]);
+        assert_eq!(r.calls(), [SinkCall::Begin(paths()), SinkCall::Cancel]);
+        r.d.files(42, paths());
+        assert!(r.put().is_empty());
+    }
+
+    #[test]
+    fn a_cancel_before_the_drag_came_keeps_it_from_starting() {
+        let mut r = rig(true);
+        r.d.cancel(42);
+        r.d.start(42, names(), LEFT);
+        assert!(r.calls().is_empty(), "begun");
+        assert!(r.put().is_empty(), "pressed");
+        assert!(lock(&r.told).is_empty(), "dragging");
+        r.d.up(BUTTON_LEFT);
+        assert!(r.put().is_empty(), "never pressed here");
+        // The cancel counts once.
+        r.start();
+        r.d.files(42, paths());
+        r.d.up(BUTTON_LEFT);
+        assert_eq!(r.put(), [UP]);
+
+        // A cancel of another copy changes nothing.
+        let mut r = rig(true);
+        r.d.cancel(7);
+        r.start();
+    }
+
+    #[test]
+    fn a_drag_that_cannot_start_presses_nothing() {
+        for bad in [vec!["../x".to_string()], Vec::new()] {
+            let mut r = rig(true);
+            r.d.start(42, bad.clone(), LEFT);
+            assert!(r.calls().is_empty(), "{bad:?}");
+            assert!(r.put().is_empty(), "{bad:?}");
+            r.d.up(BUTTON_LEFT);
+            assert!(r.put().is_empty(), "{bad:?}: never pressed here");
+            assert!(lock(&r.told).is_empty(), "{bad:?}: never dragging");
+        }
+        // File copy off.
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (tx, put) = mpsc::channel();
+        let sink = Box::new(FakeSink {
+            calls: calls.clone(),
+            press_after: true,
+        });
+        let (_, sinking) = recorder();
+        let mut d = Dropper::new(sink, FakeHost(tx), None, sinking).unwrap();
+        d.start(42, names(), LEFT);
+        assert!(lock(&calls).is_empty());
+        assert!(put.try_iter().next().is_none());
+    }
+
+    #[test]
+    fn the_lowest_held_button_carries_the_drag() {
+        let mut r = rig(true);
+        r.d.start(42, names(), 0);
+        assert!(r.calls().is_empty(), "no button");
+        r.d.start(42, names(), (1 << BUTTON_RIGHT) | LEFT);
+        assert_eq!(r.put(), [DOWN]);
+        r.d.up(BUTTON_RIGHT);
+        assert!(r.put().is_empty(), "the right button was never put in");
+        r.d.files(42, paths());
+        r.d.up(BUTTON_LEFT);
+        assert_eq!(r.put(), [UP]);
+    }
+
+    #[test]
+    fn the_queued_sink_runs_the_calls_in_order() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (tx, put) = mpsc::channel();
+        let sink = Box::new(FakeSink {
+            calls: calls.clone(),
+            press_after: true,
+        });
+        let (told, sinking) = recorder();
+        let d = Dropper::new(sink, FakeHost(tx), Some(root()), sinking).unwrap();
+        let q: Arc<dyn ServerSink> = Arc::new(Queued::start(d).unwrap());
+        q.start(42, names(), LEFT);
+        q.up(BUTTON_LEFT);
+        q.files(42, paths());
+        let wait = Duration::from_secs(60);
+        assert_eq!(put.recv_timeout(wait).unwrap(), DOWN);
+        assert_eq!(put.recv_timeout(wait).unwrap(), UP);
+        // The sink hears of the drop right after the button went in.
+        let until = Instant::now() + wait;
+        while lock(&told).len() < 2 && Instant::now() < until {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(*lock(&calls), [SinkCall::Begin(paths()), SinkCall::Dropped]);
+        assert_eq!(*lock(&told), [true, false]);
+    }
+
+    #[test]
+    fn the_queued_sink_keeps_a_cancel_that_came_before_the_drag() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (tx, put) = mpsc::channel();
+        let sink = Box::new(FakeSink {
+            calls: calls.clone(),
+            press_after: true,
+        });
+        let (told, sinking) = recorder();
+        let d = Dropper::new(sink, FakeHost(tx), Some(root()), sinking).unwrap();
+        let q: Arc<dyn ServerSink> = Arc::new(Queued::start(d).unwrap());
+        // The hub calls copy 42 off before the capture hands its drag on.
+        q.cancel(42);
+        q.start(42, names(), LEFT);
+        q.up(BUTTON_LEFT);
+        q.start(43, names(), LEFT);
+        let wait = Duration::from_secs(60);
+        assert_eq!(put.recv_timeout(wait).unwrap(), DOWN);
+        let other = root().join(clip::files::dir_name(43));
+        let other = vec![other.join("a.txt"), other.join("folder")];
+        assert_eq!(*lock(&calls), [SinkCall::Begin(other)], "only 43 began");
+        assert_eq!(*lock(&told), [true]);
+        assert!(put.try_iter().next().is_none());
+    }
+}

@@ -125,7 +125,6 @@ impl DragState {
     /// server (`true`), or that is over. Meanwhile the drag a source sees is
     /// that one, which must not go back out to a client: its reports are
     /// ignored.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_sinking(&self, on: bool) {
         let mut inner = lock(&self.inner);
         self.sinking.store(on, Ordering::Release);
