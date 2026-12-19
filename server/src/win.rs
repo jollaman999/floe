@@ -111,6 +111,10 @@ thread_local! {
     /// low-level keyboard hook in front of it (see [`rehook_keyboard`]).
     static KBD_HOOK: std::cell::Cell<(HHOOK, *mut c_void)> =
         const { std::cell::Cell::new((null_mut(), null_mut())) };
+    /// The mouse hook, and the module it was installed for: put in again
+    /// when Windows took it out (see [`Ctx::mouse_hook_lost`]).
+    static MOUSE_HOOK: std::cell::Cell<(HHOOK, *mut c_void)> =
+        const { std::cell::Cell::new((null_mut(), null_mut())) };
     /// The veil: an almost transparent window over the monitor the server's
     /// cursor is held on while remote, with no cursor shape, so the cursor
     /// does not show there (and the windows below see no hovering). It never
@@ -346,6 +350,23 @@ impl Ctx {
 
     /// At most one line per second, only while something happens and only when
     /// verbose logging is on.
+    /// Whether the mouse hook stopped seeing moves while remote: none came in
+    /// the last second, yet the cursor is no longer where the last one left
+    /// it. Not while the user does not move the mouse, when it stays there.
+    fn mouse_hook_lost(&self) -> bool {
+        if !MOVES_FROM_HOOK || !self.engine.is_remote() || self.stats.hook_moves > 0 {
+            return false;
+        }
+        let Some(last) = self.last_pt else {
+            return false;
+        };
+        let mut p = POINT { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut p) } == 0 {
+            return false;
+        }
+        (p.x, p.y) != last
+    }
+
     fn log_stats(&mut self) {
         let motions = self.motion.sent() - self.stats.motions_logged;
         let errors = self.motion.send_errors() - self.stats.errors_logged;
@@ -567,6 +588,9 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_TIMER if wparam == STATS_TIMER => {
             let remote = with_ctx(|c| {
+                if c.mouse_hook_lost() {
+                    rehook_mouse();
+                }
                 c.keep_anchor();
                 c.log_stats();
                 c.engine.is_remote()
@@ -600,6 +624,29 @@ fn rehook_keyboard() {
     if !old.is_null() {
         unsafe { UnhookWindowsHookEx(old) };
     }
+}
+
+/// Installs the mouse hook again and removes the old one, which Windows
+/// took out already (a hook that does not answer within LowLevelHooksTimeout
+/// is removed without a word, as while a UAC prompt was up, say).
+fn rehook_mouse() {
+    let (old, hinstance) = MOUSE_HOOK.with(|k| k.get());
+    if hinstance.is_null() {
+        return;
+    }
+    let new = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), hinstance, 0) };
+    if new.is_null() {
+        log!(
+            "the mouse hook is gone and could not be put back: {}",
+            std::io::Error::last_os_error()
+        );
+        return;
+    }
+    MOUSE_HOOK.with(|k| k.set((new, hinstance)));
+    if !old.is_null() {
+        unsafe { UnhookWindowsHookEx(old) };
+    }
+    log!("the mouse hook was gone; put back");
 }
 
 /// Another window came to the front: it may have hooked the keyboard.
@@ -784,7 +831,6 @@ struct Resources {
     class: Vec<u16>,
     hinstance: *mut c_void,
     hwnd: HWND,
-    hooks: Vec<HHOOK>,
     raw_registered: bool,
     /// Tells us when another window comes to the front.
     foreground: HWINEVENTHOOK,
@@ -823,7 +869,6 @@ impl Resources {
             class,
             hinstance,
             hwnd,
-            hooks: Vec::new(),
             raw_registered: false,
             foreground: null_mut(),
         };
@@ -865,7 +910,7 @@ impl Resources {
             if id == WH_KEYBOARD_LL {
                 KBD_HOOK.with(|k| k.set((h, self.hinstance)));
             } else {
-                self.hooks.push(h);
+                MOUSE_HOOK.with(|k| k.set((h, self.hinstance)));
             }
         }
         self.foreground = unsafe {
@@ -886,8 +931,9 @@ impl Resources {
 impl Drop for Resources {
     fn drop(&mut self) {
         unsafe {
-            for h in self.hooks.drain(..) {
-                UnhookWindowsHookEx(h);
+            let (mouse, _) = MOUSE_HOOK.with(|k| k.replace((null_mut(), null_mut())));
+            if !mouse.is_null() {
+                UnhookWindowsHookEx(mouse);
             }
             let (kbd, _) = KBD_HOOK.with(|k| k.replace((null_mut(), null_mut())));
             if !kbd.is_null() {
