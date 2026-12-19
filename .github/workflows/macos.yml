@@ -28,8 +28,9 @@ jobs:
         run: cargo test
       - name: Install and uninstall
         # Installs as a user does, through launchd. The runner gives Floe no
-        # Accessibility permission, so the client may end at once: this checks
-        # what install puts in place and loads, and that uninstall takes it away.
+        # Accessibility permission, so the client waits for it: this checks
+        # what install puts in place and loads, that the client says what it
+        # waits for, and that uninstall takes it away.
         run: |
           set -x
           job="gui/$(id -u)/io.github.jollaman999.floe"
@@ -44,6 +45,7 @@ jobs:
           cat "$plist"
           sleep 3
           launchctl print "$job"
+          grep "waiting for Accessibility" "$HOME/.local/state/floe/floe.log"
           # Install again loads the agent again.
           target/debug/floe install client
           launchctl print "$job"

@@ -89,6 +89,13 @@ fn main() -> ExitCode {
         Command::Pair => pair(rest),
         Command::Server => run_server(rest),
         Command::Client => run_client(rest),
+        Command::AccessCheck => {
+            if access_given() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
         Command::Unknown => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
@@ -151,6 +158,8 @@ enum Command {
     Pair,
     Server,
     Client,
+    /// Not in the usage: see [`watch_access`].
+    AccessCheck,
     Unknown,
 }
 
@@ -168,7 +177,65 @@ fn command(first: Option<&str>) -> Command {
         Some("pair") => Command::Pair,
         Some("server") => Command::Server,
         Some("client") => Command::Client,
+        Some(ACCESS_CHECK) => Command::AccessCheck,
         Some(_) => Command::Unknown,
+    }
+}
+
+/// The command a process of this program is started with to look whether
+/// the Accessibility permission is given; it ends with success when it is.
+const ACCESS_CHECK: &str = "access-check";
+/// How often [`watch_access`] looks.
+#[cfg(target_os = "macos")]
+const ACCESS_POLL: Duration = Duration::from_secs(2);
+
+/// Whether this process has the Accessibility permission (macOS; given
+/// elsewhere).
+fn access_given() -> bool {
+    #[cfg(target_os = "macos")]
+    return client::may_post_input();
+    #[cfg(not(target_os = "macos"))]
+    true
+}
+
+/// While the server or client waits for the Accessibility permission (see
+/// `Status::wait_for_permission`), a new process of this program looks for
+/// it every [`ACCESS_POLL`]: the waiting one keeps seeing the permission as
+/// it was when it first asked. Once it is given, this process starts again
+/// as after an update (`restart`), and the new one has it. Ends when the
+/// wait ends otherwise.
+#[cfg(target_os = "macos")]
+fn watch_access(status: Arc<Status>, restart: Arc<AtomicBool>) {
+    let watch = move || {
+        let Ok(exe) = proto::exe::current_exe() else {
+            return;
+        };
+        loop {
+            thread::sleep(ACCESS_POLL);
+            if !status.waits_for_permission() {
+                return;
+            }
+            // Settings being applied: the wait starts over.
+            if status.quit_requested() {
+                continue;
+            }
+            let given = std::process::Command::new(&exe)
+                .arg(ACCESS_CHECK)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if given && status.waits_for_permission() {
+                eprintln!("floe: Accessibility allowed, starting again");
+                restart.store(true, Ordering::Release);
+                status.request_quit();
+                return;
+            }
+        }
+    };
+    if let Err(e) = thread::Builder::new().name("access".into()).spawn(watch) {
+        eprintln!("floe: cannot watch for the Accessibility permission: {e}");
     }
 }
 
@@ -334,10 +401,18 @@ fn with_tray(
         .map_err(|e| eprintln!("floe: no tray icon: {e}"))
         .ok();
     let mut quit_at: Option<Instant> = None;
+    // Whether the wait for a permission was told, once per process.
+    let mut told = false;
     let result = loop {
         // macOS: the main thread runs the AppKit event loop the file drags need.
         #[cfg(target_os = "macos")]
         server::pump_main(Duration::from_millis(100));
+        if !told && status.waits_for_permission() {
+            told = true;
+            notify::permission_missing();
+            #[cfg(target_os = "macos")]
+            watch_access(status.clone(), restart.clone());
+        }
         let wait = if cfg!(target_os = "macos") { 1 } else { 100 };
         match done.recv_timeout(Duration::from_millis(wait)) {
             Ok(r) => break r,
@@ -732,6 +807,8 @@ mod tests {
         assert_eq!(command(Some("--version")), Command::Version);
         assert_eq!(command(Some("install")), Command::Install);
         assert_eq!(command(Some("client")), Command::Client);
+        assert_eq!(command(Some("access-check")), Command::AccessCheck);
+        assert!(!USAGE.contains("access-check"));
         assert_eq!(command(Some("bogus")), Command::Unknown);
         assert_eq!(command(Some("")), Command::Unknown);
         assert!(USAGE.contains("with no arguments, open the settings window"));

@@ -126,6 +126,13 @@ impl From<proto::ProtoError> for ClientError {
     }
 }
 
+/// Whether this process may post input now (macOS: the Accessibility
+/// permission), without asking for it.
+#[cfg(target_os = "macos")]
+pub fn may_post_input() -> bool {
+    mac::access_granted(false)
+}
+
 /// Runs the client: opens the injector, then connects to the server and
 /// reconnects 2 seconds after each disconnect. Blocks; returns only when the
 /// injector cannot go on (portal refused or closed, libei disconnected).
@@ -139,6 +146,11 @@ pub fn run(cfg: ClientConfig) -> Result<(), ClientError> {
 pub fn run_with(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientError> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
+        // macOS: without the permission to post input, waits for it.
+        #[cfg(target_os = "macos")]
+        if !mac::wait_for_access(&status) {
+            return Ok(());
+        }
         status.set_connecting(&cfg.server.to_string());
         let (events_tx, events) = std::sync::mpsc::channel();
         #[cfg(target_os = "linux")]

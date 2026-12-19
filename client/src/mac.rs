@@ -130,17 +130,23 @@ const POLL: Duration = Duration::from_millis(100);
 const SCREEN_EVERY: Duration = Duration::from_secs(1);
 const STATS_EVERY: Duration = Duration::from_secs(1);
 
-/// What to do when the needed permission is missing.
-const ACCESS_HINT: &str = "allow Floe (or the terminal it runs in) under System Settings > \
-     Privacy & Security > Accessibility, then start it again";
+/// What the status says while the needed permission is missing.
+pub(crate) const ACCESS_WAIT: &str = "waiting for Accessibility: allow Floe (or the terminal it \
+     runs in) under System Settings > Privacy & Security > Accessibility; it goes on by itself";
+/// How often the permission is looked at again while it is missing.
+pub(crate) const ACCESS_POLL: Duration = Duration::from_secs(2);
 
 fn log(msg: impl AsRef<str>) {
     eprintln!("{} client: {}", crate::APP, msg.as_ref());
 }
 
-/// Whether this process may post input; when not, macOS shows its dialog
-/// that leads to the setting.
-fn access_granted() -> bool {
+/// Whether this process may post input; when not and `prompt`, macOS shows
+/// its dialog that leads to the setting.
+pub(crate) fn access_granted(prompt: bool) -> bool {
+    if !prompt {
+        // SAFETY: no options: only looks, without the dialog.
+        return unsafe { AXIsProcessTrustedWithOptions(null()) } != 0;
+    }
     // SAFETY: a dictionary of CF constants, released after the call.
     unsafe {
         let keys = [kAXTrustedCheckOptionPrompt];
@@ -186,17 +192,29 @@ fn screen() -> Option<Screen> {
     Screen::new(regions)
 }
 
-/// Checks the permission, reads the screen and starts the injector thread.
-/// The screen layout arrives as [`Event::Screen`]. The thread ends when every
-/// command sender is dropped, after applying what was queued. Each absolute
-/// move it posts is counted in `status`.
+/// Waits for the permission to post input (see
+/// [`Status::wait_for_permission`]); false when a quit came first.
+pub(crate) fn wait_for_access(status: &Status) -> bool {
+    status.wait_for_permission(ACCESS_WAIT, ACCESS_POLL, |prompt| {
+        let granted = access_granted(prompt);
+        if granted && !prompt {
+            log("Accessibility allowed, going on");
+        } else if !granted && prompt {
+            log(ACCESS_WAIT);
+        }
+        granted
+    })
+}
+
+/// Reads the screen and starts the injector thread, once
+/// [`wait_for_access`] got the permission. The screen layout arrives as
+/// [`Event::Screen`]. The thread ends when every command sender is dropped,
+/// after applying what was queued. Each absolute move it posts is counted in
+/// `status`.
 pub(crate) fn start(
     events: Sender<Event>,
     status: Arc<Status>,
 ) -> Result<(InjectorHandle, JoinHandle<()>), ClientError> {
-    if !access_granted() {
-        return Err(ClientError::Injector(ACCESS_HINT.into()));
-    }
     let screen = screen().ok_or_else(|| ClientError::Injector("no active display".into()))?;
     log(format!("screen area {screen}"));
     let _ = events.send(Event::Screen(screen.clone()));

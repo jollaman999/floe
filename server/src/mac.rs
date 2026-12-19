@@ -21,6 +21,7 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use proto::status::Status;
 use proto::{BUTTON_LEFT, BUTTON_RIGHT, Msg};
 
 use crate::edge::Rect;
@@ -185,23 +186,39 @@ const EVENTS: [u32; 14] = [
 const LOOP_SLICE: f64 = 0.1;
 const HOUSEKEEPING_EVERY: Duration = Duration::from_secs(1);
 
-/// What to do when the needed permission is missing.
+/// What to do when the event tap cannot be made.
 const ACCESS_HINT: &str = "allow Floe (or the terminal it runs in) under System Settings > \
      Privacy & Security > Accessibility and Input Monitoring, then start it again";
 
-/// Checks the Accessibility permission the event tap needs; without it, asks
-/// macOS to offer it to the user and says where to turn it on.
-pub(crate) fn init_process() -> Result<(), ServerError> {
-    if access_granted() {
-        Ok(())
-    } else {
-        Err(ServerError::Capture(ACCESS_HINT.into()))
-    }
+/// What the status says while the needed permission is missing.
+const ACCESS_WAIT: &str = "waiting for Accessibility: allow Floe (or the terminal it runs in) \
+     under System Settings > Privacy & Security > Accessibility, and Input Monitoring too; it \
+     goes on by itself";
+/// How often the permission is looked at again while it is missing.
+const ACCESS_POLL: Duration = Duration::from_secs(2);
+
+/// Waits for the Accessibility permission the event tap needs (see
+/// [`Status::wait_for_permission`]): macOS offers it to the user once, the
+/// status says where to turn it on. False when a quit came first.
+pub(crate) fn init_process(status: &Status) -> bool {
+    status.wait_for_permission(ACCESS_WAIT, ACCESS_POLL, |prompt| {
+        let granted = access_granted(prompt);
+        if granted && !prompt {
+            log!("Accessibility allowed, going on");
+        } else if !granted && prompt {
+            log!("{ACCESS_WAIT}");
+        }
+        granted
+    })
 }
 
-/// Whether this process may watch and post input; when not, macOS shows its
-/// dialog that leads to the setting.
-fn access_granted() -> bool {
+/// Whether this process may watch and post input; when not and `prompt`,
+/// macOS shows its dialog that leads to the setting.
+pub(crate) fn access_granted(prompt: bool) -> bool {
+    if !prompt {
+        // SAFETY: no options: only looks, without the dialog.
+        return unsafe { AXIsProcessTrustedWithOptions(null()) } != 0;
+    }
     // SAFETY: a dictionary of CF constants, released after the call.
     unsafe {
         let keys = [kAXTrustedCheckOptionPrompt];

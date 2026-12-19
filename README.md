@@ -202,6 +202,8 @@ at the median and at the 99th percentile.
    settings window with `~/.local/bin/floe settings`, and uninstall with
    `~/.local/bin/floe uninstall`.
 
+   Until it is allowed, Floe waits rather than ending: a notification says
+   where to allow it, and once it is allowed Floe starts again by itself.
    The macOS programs of the releases after 0.1.3 are signed with Floe's own
    certificate, so an update keeps the permission. 0.1.3 and earlier were not
    signed: on the first update from one of them macOS no longer counts the

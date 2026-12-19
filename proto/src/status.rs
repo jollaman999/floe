@@ -1,6 +1,7 @@
 //! What a running server or client shows outside: the link state, who is on the
-//! other end, the current motion rate, and a quit request. The server or client
-//! writes it, the tray reads it; both hold an `Arc<Status>`.
+//! other end, the current motion rate, a permission it waits for, and a quit
+//! request. The server or client writes it, the tray reads it; both hold an
+//! `Arc<Status>`.
 //!
 //! The rate is motions per second while the cursor moves: the server counts
 //! the motion datagrams it sends, the client the absolute moves it injects.
@@ -72,7 +73,12 @@ pub struct Status {
     link: Mutex<Link>,
     rate: Mutex<RateWindow>,
     quit: AtomicBool,
+    /// Set by [`Status::wait_for_permission`] while it waits.
+    permission: AtomicBool,
 }
+
+/// How often [`Status::wait_for_permission`] looks for a quit request.
+const QUIT_POLL: Duration = Duration::from_millis(100);
 
 /// 0: not decided yet, 1: quiet, 2: verbose.
 static VERBOSE: AtomicU8 = AtomicU8::new(0);
@@ -104,6 +110,7 @@ impl Status {
     }
 
     fn set(&self, state: LinkState, peer: Option<&str>, error: &str) {
+        self.permission.store(false, Ordering::Release);
         let mut link = lock(&self.link);
         link.state = state;
         if let Some(p) = peer {
@@ -162,6 +169,43 @@ impl Status {
 
     pub fn quit_requested(&self) -> bool {
         self.quit.load(Ordering::Acquire)
+    }
+
+    /// Waits for a permission the system has to give: `granted(true)` asks
+    /// for it once (macOS shows its dialog that leads to the setting), then
+    /// `granted(false)` looks again every `every`. Meanwhile the status is an
+    /// error saying `missing`, and [`Status::waits_for_permission`] is true
+    /// until the next state is set. True once granted, false when a quit was
+    /// requested first.
+    pub fn wait_for_permission(
+        &self,
+        missing: &str,
+        every: Duration,
+        mut granted: impl FnMut(bool) -> bool,
+    ) -> bool {
+        if granted(true) {
+            return true;
+        }
+        self.set_error(missing);
+        self.permission.store(true, Ordering::Release);
+        let mut looked = Instant::now();
+        loop {
+            if self.quit_requested() {
+                return false;
+            }
+            std::thread::sleep(QUIT_POLL.min(every));
+            if looked.elapsed() >= every {
+                looked = Instant::now();
+                if granted(false) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    /// Whether [`Status::wait_for_permission`] is waiting.
+    pub fn waits_for_permission(&self) -> bool {
+        self.permission.load(Ordering::Acquire)
     }
 }
 
@@ -307,6 +351,53 @@ mod tests {
         let end = t0 + Duration::from_secs(2);
         assert_eq!(w.read(end), Rate::Unknown);
         assert_eq!(w.read(end + Duration::from_secs(5)), Rate::Unknown);
+    }
+
+    #[test]
+    fn a_permission_is_asked_for_once_and_looked_at_again_until_given() {
+        let s = Status::new();
+        let mut asked = Vec::new();
+        let given = s.wait_for_permission("allow it", MS, |prompt| {
+            asked.push(prompt);
+            asked.len() == 4
+        });
+        assert!(given);
+        assert_eq!(asked, [true, false, false, false]);
+        let snap = s.snapshot();
+        assert_eq!(
+            (snap.state, snap.error.as_str()),
+            (LinkState::Error, "allow it")
+        );
+        assert!(s.waits_for_permission());
+        s.set_waiting();
+        assert!(!s.waits_for_permission());
+        assert_eq!(s.snapshot().error, "");
+    }
+
+    #[test]
+    fn a_permission_given_at_once_changes_nothing() {
+        let s = Status::new();
+        assert!(s.wait_for_permission("allow it", MS, |_| true));
+        assert!(!s.waits_for_permission());
+        assert_eq!(s.snapshot().state, LinkState::Waiting);
+    }
+
+    #[test]
+    fn a_quit_ends_the_wait_for_a_permission() {
+        let s = std::sync::Arc::new(Status::new());
+        let quit = {
+            let s = s.clone();
+            std::thread::spawn(move || {
+                while !s.waits_for_permission() {
+                    std::thread::sleep(MS);
+                }
+                s.request_quit();
+            })
+        };
+        let started = Instant::now();
+        assert!(!s.wait_for_permission("allow it", Duration::from_secs(2), |_| false));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        quit.join().unwrap();
     }
 
     #[test]

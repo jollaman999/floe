@@ -237,7 +237,9 @@ pub fn run_watched(
         #[cfg(windows)]
         win::init_process();
         #[cfg(target_os = "macos")]
-        mac::init_process()?;
+        if !mac::init_process(&status) {
+            return Ok(());
+        }
         let (listener, udp) = held_ports(cfg.listen)?;
         log!("listening on {} (tcp+udp)", listener.local_addr()?);
         serve(

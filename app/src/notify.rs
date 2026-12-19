@@ -1,6 +1,8 @@
 //! Desktop notifications about file copies, in the settings' language: a
 //! copy or drag not sent and why, one coming in and how far it is, one
 //! received and ready to paste, one that failed and why, a drag called off.
+//! Also one that does not depend on `notify`: the server or client waits for
+//! the Accessibility permission on macOS.
 //!
 //! The file copy says what happened as a [`Notice`] (see
 //! `clip::files::notice`); a thread of its own here turns it into a
@@ -101,6 +103,15 @@ impl Planner {
     fn shown_for(&mut self, id: u64) -> bool {
         let c = self.coming.take();
         c.is_some_and(|c| c.id == id && c.shown.is_some())
+    }
+
+    /// The server or client waits for the Accessibility permission.
+    pub fn permission(&self) -> Show {
+        Show::Note {
+            title: M::NeedsAccess.text(self.lang).to_owned(),
+            body: M::NeedsAccessBody.text(self.lang).to_owned(),
+            kind: Kind::Failed,
+        }
     }
 
     fn note(&self, title: M, body: String, kind: Kind) -> Option<Show> {
@@ -215,11 +226,33 @@ enum M {
     Lost,
     Timeout,
     CalledOff,
+    NeedsAccess,
+    NeedsAccessBody,
 }
 
 impl M {
     fn all(self) -> [&'static str; 8] {
         match self {
+            M::NeedsAccess => [
+                "Floe is waiting for Accessibility",
+                "Floe가 손쉬운 사용 권한을 기다립니다",
+                "Floe はアクセシビリティの許可を待っています",
+                "Floe 正在等待辅助功能权限",
+                "Floe 正在等待輔助使用權限",
+                "Floe wartet auf Bedienungshilfen",
+                "Floe attend l'autorisation Accessibilité",
+                "Floe espera el permiso de Accesibilidad",
+            ],
+            M::NeedsAccessBody => [
+                "Allow Floe under System Settings > Privacy & Security > Accessibility. It goes on by itself once allowed.",
+                "시스템 설정 > 개인정보 보호 및 보안 > 손쉬운 사용에서 Floe를 허용하세요. 허용하면 저절로 이어서 동작합니다.",
+                "システム設定 > プライバシーとセキュリティ > アクセシビリティで Floe を許可してください。許可すると自動で動き出します。",
+                "请在“系统设置 > 隐私与安全性 > 辅助功能”中允许 Floe。允许后会自动继续运行。",
+                "請在「系統設定 > 隱私權與安全性 > 輔助使用」中允許 Floe。允許後會自動繼續執行。",
+                "Erlauben Sie Floe unter Systemeinstellungen > Datenschutz & Sicherheit > Bedienungshilfen. Danach läuft Floe von selbst weiter.",
+                "Autorisez Floe dans Réglages Système > Confidentialité et sécurité > Accessibilité. Floe reprend tout seul une fois autorisé.",
+                "Permita Floe en Ajustes del Sistema > Privacidad y seguridad > Accesibilidad. Continúa solo en cuanto lo permita.",
+            ],
             M::NotSent => [
                 "Files not sent",
                 "파일을 보내지 않았습니다",
@@ -464,6 +497,7 @@ pub fn reason_text(why: &Reason, lang: Lang) -> String {
 enum Msg {
     Notice(Notice),
     Settings { on: bool, lang: Lang },
+    Permission,
 }
 
 static TO_THREAD: Mutex<Option<Sender<Msg>>> = Mutex::new(None);
@@ -513,6 +547,14 @@ pub fn apply_settings() {
     }
 }
 
+/// Says that the server or client waits for the Accessibility permission,
+/// whatever `notify` is: without the permission it does nothing at all.
+pub fn permission_missing() {
+    if let Some(tx) = lock(&TO_THREAD).as_ref() {
+        let _ = tx.send(Msg::Permission);
+    }
+}
+
 /// Shows notifications on one system.
 pub trait Backend {
     fn show(&mut self, s: &Show);
@@ -533,6 +575,7 @@ fn run(rx: Receiver<Msg>, mut backend: Box<dyn Backend>) {
                 }
             }
             Msg::Notice(_) => {}
+            Msg::Permission => backend.show(&planner.permission()),
         }
     }
 }
@@ -888,6 +931,8 @@ mod tests {
             M::Lost,
             M::Timeout,
             M::CalledOff,
+            M::NeedsAccess,
+            M::NeedsAccessBody,
         ];
         for m in all {
             let en = m.text(Lang::En);
@@ -904,6 +949,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_permission_notice_is_in_the_settings_language() {
+        let mut p = Planner::new(Lang::En, PACE);
+        p.set_lang(Lang::Ko);
+        assert_eq!(
+            p.permission(),
+            Show::Note {
+                title: "Floe가 손쉬운 사용 권한을 기다립니다".into(),
+                body: "시스템 설정 > 개인정보 보호 및 보안 > 손쉬운 사용에서 Floe를 허용하세요. 허용하면 저절로 이어서 동작합니다.".into(),
+                kind: Kind::Failed,
+            }
+        );
     }
 
     #[test]
