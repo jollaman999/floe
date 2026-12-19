@@ -181,6 +181,12 @@ mod imp {
                 log,
             }
         }
+
+        /// The monitors in the order [`Edge::server_monitor`] numbers them
+        /// (`EnumDisplayMonitors`), as the strips are placed on them.
+        pub fn monitors() -> Vec<Rect> {
+            list_monitors()
+        }
     }
 
     impl Drop for WinSource {

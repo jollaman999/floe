@@ -21,6 +21,7 @@ use proto::{
 
 use crate::cliplink::ClipLink;
 use crate::drag;
+use crate::drag_out::{self, DragOut};
 use crate::inject::{Cmd, CmdSender, DirectMotion, Screen};
 use crate::{ClientConfig, ClientError};
 use proto::sock::PrivateClone;
@@ -321,13 +322,29 @@ impl Connection {
                 crate::filelink::open(cfg, link, session_id);
             }
         }
+        let mut drag_out = {
+            let out = out_tx.clone();
+            DragOut::new(
+                drag_out::system(),
+                Box::new(move |m| {
+                    let _ = out.send(Out::Send(m));
+                }),
+            )
+        };
         let control = {
             let (cmds, events) = (inj.cmds.clone(), events_tx.clone());
             let (stop, clip, drag) = (stop.clone(), inj.clip.clone(), drag.clone());
             thread::Builder::new()
                 .name("control".into())
                 .spawn(move || {
-                    let reason = control_loop(reader, &out_tx, &cmds, clip.as_deref(), &drag);
+                    let reason = control_loop(
+                        reader,
+                        &out_tx,
+                        &cmds,
+                        clip.as_deref(),
+                        &drag,
+                        &mut drag_out,
+                    );
                     stop.store(true, Ordering::Relaxed);
                     let _ = events.send(Event::ConnEnded {
                         id,
@@ -429,6 +446,7 @@ fn control_loop(
     cmds: &CmdSender,
     clip: Option<&ClipLink>,
     drag: &DragCtl,
+    drag_out: &mut DragOut,
 ) -> String {
     let mut ignored_kinds: Vec<&'static str> = Vec::new();
     let mut joiner = ClipJoiner::new();
@@ -483,6 +501,9 @@ fn control_loop(
             }
             (m, _) => m,
         };
+        if drag_out.msg(&msg, &clip) {
+            continue;
+        }
         match &msg {
             Msg::DragFiles { transfer_id, names } => {
                 let dir = clip
@@ -1251,6 +1272,57 @@ mod tests {
                     down: true
                 },
                 Cmd::Leave,
+                Cmd::Disconnected,
+            ]
+        );
+    }
+
+    #[test]
+    fn drag_messages_reach_the_drag_out_before_the_button_up_behind_them() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _udp = UdpSocket::bind(addr).unwrap();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let cfg = ClientConfig {
+            server: addr,
+            secret: "pw".into(),
+            name: "test-desk".into(),
+        };
+        let client = {
+            let ev_tx = ev_tx.clone();
+            thread::spawn(move || {
+                let inj = InjectorHandle {
+                    cmds: cmd_tx.into(),
+                    direct: None,
+                    clip: None,
+                };
+                serve(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx)
+            })
+        };
+        let mut conn = accept(&listener);
+        conn.send(&Msg::DragEdges { sides: 0b0001 }).unwrap();
+        // No drag is over a border here (and no source on this system):
+        // the crossing is called off, before the button-up goes in.
+        conn.send(&Msg::DragSend { transfer_id: 5 }).unwrap();
+        conn.send(&Msg::Button {
+            button: BUTTON_LEFT,
+            down: false,
+        })
+        .unwrap();
+        conn.send(&Msg::Ping { t_us: 2 }).unwrap();
+        assert_eq!(conn.recv().unwrap(), Msg::DragCancel { transfer_id: 5 });
+        assert_eq!(conn.recv().unwrap(), Msg::Pong { t_us: 2 });
+        ev_tx.send(Event::Stop).unwrap();
+        assert!(client.join().unwrap().is_ok());
+        let got: Vec<Cmd> = cmd_rx.try_iter().collect();
+        assert_eq!(
+            got,
+            vec![
+                Cmd::Button {
+                    button: BUTTON_LEFT,
+                    down: false
+                },
                 Cmd::Disconnected,
             ]
         );
