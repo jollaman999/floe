@@ -191,8 +191,16 @@ impl Ctx {
                             (m.bottom - m.top).max(0) as u32,
                         );
                     }
+                    // The veil goes up and the cursor goes blank before the
+                    // cursor is put on the anchor, here in the hook, on the
+                    // thread the veil belongs to: shown later from the
+                    // message loop, the cursor was seen in the middle of the
+                    // monitor for a moment on its way to the client.
+                    let veil = monitor_at(server).unwrap_or_else(virtual_screen);
+                    VEIL_AT.with(|v| v.set(veil));
+                    show_veil(veil);
+                    unsafe { SetCursor(null_mut()) };
                     warp = Some(at);
-                    VEIL_AT.with(|v| v.set(monitor_at(server).unwrap_or_else(virtual_screen)));
                     unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_VEIL, 1, 0) };
                     // Not from inside a hook callback: the message loop does it.
                     unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_REHOOK, 0, 0) };
