@@ -23,6 +23,7 @@ use dnd::source::{CursorState, DragSource, Edge, OnFiles, names_of};
 use proto::Msg;
 
 use crate::Side;
+use crate::layout::{Plan, Present};
 
 /// Starts sending `paths` to the client; returns the transfer id, `None`
 /// when they cannot be sent (no file channel).
@@ -99,6 +100,8 @@ pub(crate) struct DragState {
     away: AtomicBool,
     /// How many times the cursor went over to a client.
     crossings: AtomicU64,
+    /// A drag that came over from a client is being dropped on the server.
+    sinking: AtomicBool,
     inner: Mutex<Inner>,
     starter: Mutex<Option<Starter>>,
     ender: Mutex<Option<Ender>>,
@@ -110,11 +113,26 @@ impl DragState {
     }
 
     /// What a source reports: the files of a drag over an edge, or none.
+    /// Ignored while [`DragState::set_sinking`] is on.
     pub fn set_files(&self, paths: Vec<PathBuf>) {
         let mut inner = lock(&self.inner);
-        let over = !paths.is_empty();
+        let over = !paths.is_empty() && !self.sinking.load(Ordering::Acquire);
         inner.paths = over.then_some(paths);
         self.over.store(over, Ordering::Release);
+    }
+
+    /// A drag that came over from a client starts being dropped on the
+    /// server (`true`), or that is over. Meanwhile the drag a source sees is
+    /// that one, which must not go back out to a client: its reports are
+    /// ignored.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn set_sinking(&self, on: bool) {
+        let mut inner = lock(&self.inner);
+        self.sinking.store(on, Ordering::Release);
+        if on {
+            inner.paths = None;
+            self.over.store(false, Ordering::Release);
+        }
     }
 
     /// The callback for [`DragSource::start`].
@@ -224,7 +242,6 @@ impl CursorState for DragState {
 
 /// The side a side number of `Msg::DragOver` and `Msg::DragEdges` stands
 /// for (0 left, 1 right, 2 top, 3 bottom); `None` for any other number.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn side_of(n: u8) -> Option<Side> {
     match n {
         0 => Some(Side::Left),
@@ -236,7 +253,6 @@ pub(crate) fn side_of(n: u8) -> Option<Side> {
 }
 
 /// The side number of `side` in `Msg::DragOver` and `Msg::DragEdges`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn side_number(side: Side) -> u8 {
     match side {
         Side::Left => 0,
@@ -244,6 +260,24 @@ pub(crate) fn side_number(side: Side) -> u8 {
         Side::Top => 2,
         Side::Bottom => 3,
     }
+}
+
+/// The sides of the screen of the client in `slot` that lead to another
+/// screen, as `Msg::DragEdges` has them (bit [`side_number`] set): the side
+/// back to the screen it is placed next to (the server, or a client that
+/// is not connected leads back to the server too) and each side with a
+/// connected client next to it.
+pub(crate) fn drag_edges(plan: &Plan, live: &[Option<Present>], slot: usize) -> u8 {
+    let Some(p) = plan.placements().get(slot) else {
+        return 0;
+    };
+    let mut sides = 1 << side_number(p.side.opposite());
+    for (i, c) in plan.placements().iter().enumerate() {
+        if plan.parent(i) == Some(slot) && live.get(i).copied().flatten().is_some() {
+            sides |= 1 << side_number(c.side);
+        }
+    }
+    sides
 }
 
 #[derive(Default)]
@@ -286,7 +320,6 @@ impl RemoteDrag {
     /// What client `session` reports: a file drag of `names` over `side`
     /// (a side number), or none when `names` is empty. Ignored, returning
     /// false, unless the cursor is on that client and `side` is a side.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_over(&self, session: u64, side: u8, names: Vec<String>) -> bool {
         let Some(side) = side_of(side) else {
             return false;
@@ -304,6 +337,15 @@ impl RemoteDrag {
     /// Whether a file drag is reported over a side; no lock.
     pub fn file_drag(&self) -> bool {
         self.over.load(Ordering::Acquire)
+    }
+
+    /// Client `session` went away: a drag it reported is forgotten.
+    pub fn forget(&self, session: u64) {
+        let mut inner = lock(&self.inner);
+        if inner.on == Some(session) {
+            inner.over = None;
+            self.over.store(false, Ordering::Release);
+        }
     }
 
     /// The cursor crosses `side` of the screen of `session` with a button
@@ -475,5 +517,79 @@ mod tests {
         r.set_on(None);
         assert!(!r.file_drag());
         assert!(!r.set_over(7, 2, names(&["a"])));
+    }
+
+    #[test]
+    fn a_remote_drag_of_a_client_that_went_away_is_forgotten() {
+        let r = RemoteDrag::new();
+        r.set_on(Some(7));
+        assert!(r.set_over(7, 1, names(&["a"])));
+        r.forget(8);
+        assert!(r.file_drag(), "another client went away");
+        r.forget(7);
+        assert!(!r.file_drag());
+        assert_eq!(r.cross(7, Side::Right), None);
+    }
+
+    #[test]
+    fn the_source_is_not_heard_while_a_drag_from_a_client_is_dropped() {
+        let d = DragState::new();
+        d.set_starter(Some(Box::new(|_| Some(5))));
+        d.set_files(paths(&["x"]));
+        d.set_sinking(true);
+        assert!(!d.file_drag(), "the drag over the edge is dropped");
+        d.set_files(paths(&["x"]));
+        assert!(!d.file_drag());
+        assert_eq!(d.cross(), None);
+        d.set_sinking(false);
+        d.set_files(paths(&["x"]));
+        assert!(d.file_drag());
+        assert!(d.cross().is_some());
+    }
+
+    #[test]
+    fn drag_edges_are_the_sides_that_lead_to_another_screen() {
+        use crate::edge::{Align, Size};
+        use crate::layout::{Monitors, Placement};
+        let at = |name: &str, of: Option<&str>, side: Side| Placement {
+            name: Some(name.into()),
+            of: of.map(String::from),
+            side,
+            align: Align::Proportional,
+            offset: 0,
+            server_monitor: None,
+        };
+        // c above a | server | a | b, d below b.
+        let plan = Plan::new(vec![
+            at("a", None, Side::Right),
+            at("b", Some("a"), Side::Right),
+            at("c", Some("a"), Side::Top),
+            at("d", Some("b"), Side::Bottom),
+        ])
+        .unwrap();
+        let present = |id| {
+            Some(Present {
+                id,
+                size: Size { w: 100, h: 100 },
+                scale_pct: 100,
+                monitors: Monitors::default(),
+            })
+        };
+        let (left, right, top, bottom) = (1, 2, 4, 8);
+        let all = [present(1), present(2), present(3), present(4)];
+        assert_eq!(drag_edges(&plan, &all, 0), left | right | top);
+        assert_eq!(drag_edges(&plan, &all, 1), left | bottom);
+        assert_eq!(drag_edges(&plan, &all, 2), bottom);
+        assert_eq!(drag_edges(&plan, &all, 3), top);
+        assert_eq!(drag_edges(&plan, &all, 4), 0, "no such placement");
+
+        // Screens that are not connected lead nowhere; the way back always
+        // leads somewhere (to the server when the screen there is gone).
+        let some = [present(1), present(2), None, None];
+        assert_eq!(drag_edges(&plan, &some, 0), left | right);
+        assert_eq!(drag_edges(&plan, &some, 1), left);
+        let none = [None, None, None, None];
+        assert_eq!(drag_edges(&plan, &none, 0), left);
+        assert_eq!(drag_edges(&plan, &none, 3), top);
     }
 }

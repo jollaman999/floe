@@ -177,7 +177,6 @@ impl Engine {
     /// Lets the cursor leave a client with a button held while `remote`
     /// has a file drag that client reports over the side it leaves by,
     /// carrying the drag to the server or to the next client.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn with_remote_drag(mut self, remote: Arc<RemoteDrag>) -> Self {
         self.remote = remote;
         self
@@ -443,12 +442,19 @@ impl Engine {
             Step::Cross(side, at) => (side, at),
         };
         let hop = layout::hop(&self.plan, &self.seen.1, r.slot, side, at);
-        if matches!(hop, Hop::Stay) {
-            if at != r.v {
-                self.moved(r, at, out);
+        let next = match hop {
+            Hop::Stay => {
+                if at != r.v {
+                    self.moved(r, at, out);
+                }
+                return;
             }
-            return;
-        }
+            Hop::Server => None,
+            Hop::Client { slot, .. } => match self.seen.1.get(slot).copied().flatten() {
+                Some(next) => Some(next),
+                None => return,
+            },
+        };
         let dragged = if self.held_buttons != 0 && self.drag_buttons == 0 {
             match self.remote.cross(r.id, side) {
                 Some(names) => Some((clip::files::copy_id(), names)),
@@ -482,7 +488,7 @@ impl Engine {
                 self.sink_buttons = buttons;
             }
             Hop::Client { slot, v } => {
-                let Some(next) = self.seen.1.get(slot).copied().flatten() else {
+                let Some(next) = next else {
                     return;
                 };
                 let carried = self.held_buttons;

@@ -425,6 +425,12 @@ pub(crate) enum Event {
     DragSent(u64, Result<(), String>),
     /// To the hub: client `session` called off the drag of transfer `id`.
     DragCancelFrom(u64, u64),
+    /// To the hub: client `session` reports a file drag of these top-level
+    /// items over a side of its screen (a side number), or none.
+    DragOverFrom(u64, u8, Vec<String>),
+    /// To the hub: the copy `id` of a drag relayed from a client came in
+    /// whole (its top-level items) or did not.
+    RelayIn(u64, Result<Vec<PathBuf>, String>),
 }
 
 /// A session that finished the handshake, as the hub keeps it.
@@ -485,7 +491,24 @@ pub(crate) struct CaptureParams {
     /// The file drag the engine carries, for a test to report a drag on.
     #[cfg(test)]
     pub drag: Arc<drag::DragState>,
+    /// Where files dragged over from a client to the server go, for a test
+    /// to stand in for the drop on the server.
+    #[cfg(test)]
+    pub sink: SinkSlot,
 }
+
+/// The drop on the server of a file drag that came over from a client, as
+/// the hub tells it about the drag's copy (the server's drag sink).
+pub(crate) trait SinkFiles: Send + Sync {
+    /// Copy `id` is in; `paths` are its top-level items, the sink's to
+    /// remove from now on.
+    fn files(&self, id: u64, paths: Vec<PathBuf>);
+    /// Copy `id` is not coming.
+    fn cancel(&self, id: u64);
+}
+
+/// The sink, while the server has one.
+pub(crate) type SinkSlot = Arc<Mutex<Option<Arc<dyn SinkFiles>>>>;
 
 /// A running input capture. `stop` returns once local input is no longer captured.
 pub(crate) trait Capture {
@@ -1247,6 +1270,10 @@ pub(crate) fn session(
                         let _ = hub.send(Event::DragCancelFrom(id, transfer_id));
                         continue;
                     }
+                    Ok(Msg::DragOver { side, names }) => {
+                        let _ = hub.send(Event::DragOverFrom(id, side, names));
+                        continue;
+                    }
                     Ok(other) => {
                         log!("ignoring {}", msg_name(&other));
                         continue;
@@ -1339,6 +1366,33 @@ struct Member {
     tx: mpsc::Sender<Event>,
     clip: Arc<ClipSlot>,
     socket: TcpStream,
+    /// The `DragEdges` sides it was sent last.
+    edges: Option<u8>,
+}
+
+/// A file drag carried off a client, to the server or to another client.
+/// The source client sends its files here as the copy of the drag's id;
+/// the hub takes the copy off the clipboard's way and passes it on.
+#[derive(Debug, Clone, Copy)]
+struct Relay {
+    /// The session of the client the drag came from.
+    source: u64,
+    /// The session of the client the drag went to; `None` = the server.
+    /// A drag to a client is known by the `DragFiles` the capture sends
+    /// along with its `DragSend`, long before the source can have sent a
+    /// byte of the copy.
+    to: Option<u64>,
+    stage: Stage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// The copy is coming in from the source.
+    Coming,
+    /// The copy is in and on its way to the client the drag went to.
+    Going,
+    /// Called off before the copy was in: it is removed when it comes.
+    Dropped,
 }
 
 /// A file channel that came before its session joined the hub.
@@ -1359,6 +1413,13 @@ struct Hub<F, C> {
     shared: layout::Shared,
     /// The file drag the source reports, shared with the engine.
     drag: Arc<drag::DragState>,
+    /// The file drags clients report, shared with the engine.
+    remote: Arc<drag::RemoteDrag>,
+    /// Drags carried off a client, by copy id; read by the file channels'
+    /// watcher, which takes their copies in.
+    relays: Arc<Mutex<HashMap<u64, Relay>>>,
+    /// Where files dragged over from a client to the server go.
+    sink: SinkSlot,
     /// The drag source, while the capture runs.
     source: Option<Box<dyn dnd::source::DragSource>>,
     motions: Motions,
@@ -1403,6 +1464,9 @@ where
                 live,
             },
             drag: drag::DragState::new(),
+            remote: drag::RemoteDrag::new(),
+            relays: Arc::default(),
+            sink: Arc::default(),
             source: None,
             motions: Arc::default(),
             members: Vec::new(),
@@ -1432,8 +1496,10 @@ where
                 Event::Target(id) => self.target = Some(id),
                 Event::Joined(j) => self.join(*j),
                 Event::Gone(id) => {
+                    self.remote.forget(id);
                     if let Some(i) = self.members.iter().position(|m| m.id == id) {
                         self.remove(i);
+                        self.relays_gone(id);
                         self.settle();
                     }
                 }
@@ -1460,7 +1526,16 @@ where
                 }
                 Event::DragSent(id, r) => self.drag_sent(id, r),
                 Event::DragCancelFrom(session, id) => {
-                    if self.drag.end(id) {
+                    if let Some(r) = self.relay(id) {
+                        let by_source = session == r.source;
+                        if by_source || r.to == Some(session) {
+                            log!(
+                                "client {:?} called off the drag of copy {id:016x}",
+                                self.name_of(session)
+                            );
+                            self.call_off_relay(id, !by_source, by_source);
+                        }
+                    } else if self.drag.end(id) {
                         log!(
                             "client {:?} called off the drag of copy {id:016x}",
                             self.name_of(session)
@@ -1474,6 +1549,21 @@ where
                         self.drag.end_local();
                     }
                 }
+                Event::DragOverFrom(session, side, names) => {
+                    let n = names.len();
+                    if self.remote.set_over(session, side, names) {
+                        log!(
+                            "client {:?}: file drag of {n} item(s) at side {side}",
+                            self.name_of(session)
+                        );
+                    } else {
+                        log!(
+                            "ignoring DragOver from client {:?}: the cursor is not on it",
+                            self.name_of(session)
+                        );
+                    }
+                }
+                Event::RelayIn(id, r) => self.relay_in(id, r),
                 Event::Clip | Event::ClipAcked(_) | Event::Closed(_) => {}
             }
         }
@@ -1481,9 +1571,236 @@ where
         self.settle();
     }
 
+    fn relay(&self, id: u64) -> Option<Relay> {
+        lock(&self.relays).get(&id).copied()
+    }
+
+    fn set_stage(&self, id: u64, stage: Stage) {
+        if let Some(r) = lock(&self.relays).get_mut(&id) {
+            r.stage = stage;
+        }
+    }
+
+    fn forget_relay(&self, id: u64) {
+        lock(&self.relays).remove(&id);
+    }
+
+    /// Sends `msg` to the client of `session`, if it is connected.
+    fn send_to(&self, session: u64, msg: Msg) {
+        if let Some(m) = self.members.iter().find(|m| m.id == session) {
+            let _ = m.tx.send(Event::Send(msg));
+        }
+    }
+
+    /// Removes the received copy `id`, on a thread of its own.
+    fn remove_copy(&self, id: u64) {
+        let Some(root) = &self.files_root else {
+            return;
+        };
+        let dir = root.join(clip::files::dir_name(id));
+        thread::spawn(move || match std::fs::remove_dir_all(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => log!("removing {}: {e}", dir.display()),
+        });
+    }
+
+    /// `DragSend` of copy `id` went to the client of `session`: the drag
+    /// is carried off it, and its files come here as that copy.
+    fn relay_from(&self, session: u64, id: u64) {
+        log!(
+            "files dragged off client {:?} as copy {id:016x}",
+            self.name_of(session)
+        );
+        lock(&self.relays).insert(
+            id,
+            Relay {
+                source: session,
+                to: None,
+                stage: Stage::Coming,
+            },
+        );
+    }
+
+    /// The `DragFiles` of relayed copy `id` went to the client of
+    /// `session`: the copy goes there once it is in. Called off at once
+    /// when the source has no file channel to send it on.
+    fn relay_to(&self, session: u64, id: u64) {
+        let source = {
+            let mut relays = lock(&self.relays);
+            let Some(r) = relays.get_mut(&id) else {
+                return;
+            };
+            r.to = Some(session);
+            r.source
+        };
+        let attached = self
+            .files
+            .as_ref()
+            .and_then(|f| f.of(source))
+            .is_some_and(|f| f.attached());
+        if !attached {
+            let why = format!("client {:?} has no file channel", self.name_of(source));
+            // Behind what the capture sent with the drag, as `drag_not_sent`.
+            let _ = self.tx.send(Event::RelayIn(id, Err(why)));
+        }
+    }
+
+    /// Relayed copy `id` came in from its source, or did not.
+    fn relay_in(&mut self, id: u64, r: Result<Vec<PathBuf>, String>) {
+        let Some(relay) = self.relay(id) else {
+            // Taken by the watcher just as the relay was forgotten.
+            if r.is_ok() {
+                self.remove_copy(id);
+            }
+            return;
+        };
+        match (r, relay.stage) {
+            (Ok(_), Stage::Dropped) => {
+                log!(
+                    "dragged files (copy {id:016x}) came in after the drag was called off; removed"
+                );
+                self.forget_relay(id);
+                self.remove_copy(id);
+            }
+            (Err(_), Stage::Dropped) => self.forget_relay(id),
+            (_, Stage::Going) => {}
+            (Err(why), Stage::Coming) => {
+                log!("dragged files (copy {id:016x}) not received: {why}; drag called off");
+                self.forget_relay(id);
+                self.call_off_receiver(id, relay.to);
+            }
+            (Ok(paths), Stage::Coming) => match relay.to {
+                Some(session) => self.relay_on(id, session, paths),
+                None => self.relay_to_server(id, paths),
+            },
+        }
+    }
+
+    /// Tells the side relayed copy `id` went to that it is not coming.
+    fn call_off_receiver(&self, id: u64, to: Option<u64>) {
+        match to {
+            Some(session) => self.send_to(session, Msg::DragCancel { transfer_id: id }),
+            None => {
+                let sink = lock(&self.sink).clone();
+                if let Some(sink) = sink {
+                    sink.cancel(id);
+                }
+            }
+        }
+    }
+
+    /// Sends relayed copy `id`, now in, on to the client of `session` under
+    /// the same id (store and forward); the drag there drops it once in.
+    fn relay_on(&self, id: u64, session: u64, paths: Vec<PathBuf>) {
+        let sent = self
+            .files
+            .as_ref()
+            .and_then(|f| f.of(session))
+            .is_some_and(|f| f.send_as(id, paths));
+        if sent {
+            log!(
+                "dragged files (copy {id:016x}) in: passing them on to client {:?}",
+                self.name_of(session)
+            );
+            self.set_stage(id, Stage::Going);
+            return;
+        }
+        log!(
+            "dragged files (copy {id:016x}) not passed on: client {:?} has no file channel; drag called off",
+            self.name_of(session)
+        );
+        self.forget_relay(id);
+        self.send_to(session, Msg::DragCancel { transfer_id: id });
+        self.remove_copy(id);
+    }
+
+    /// Relayed copy `id`, now in, is for a drop on the server: it goes to
+    /// the sink, or is removed without one.
+    fn relay_to_server(&self, id: u64, paths: Vec<PathBuf>) {
+        self.forget_relay(id);
+        let sink = lock(&self.sink).clone();
+        match sink {
+            Some(sink) => {
+                log!("dragged files (copy {id:016x}) in: dropping them on the server");
+                sink.files(id, paths);
+            }
+            None => {
+                log!(
+                    "dragged files (copy {id:016x}) in, but this server cannot drop them; removed"
+                );
+                self.remove_copy(id);
+            }
+        }
+    }
+
+    /// Relayed copy `id` is called off: tells its source and the side it
+    /// went to, as asked, and lets go of the copy.
+    fn call_off_relay(&self, id: u64, tell_source: bool, tell_receiver: bool) {
+        let Some(r) = self.relay(id) else {
+            return;
+        };
+        if tell_source {
+            self.send_to(r.source, Msg::DragCancel { transfer_id: id });
+        }
+        if tell_receiver {
+            self.call_off_receiver(id, r.to);
+        }
+        match r.stage {
+            Stage::Coming => self.set_stage(id, Stage::Dropped),
+            Stage::Going => {
+                self.forget_relay(id);
+                if let Some(f) = r.to.and_then(|s| self.files.as_ref()?.of(s)) {
+                    f.cancel_sending(id);
+                }
+                self.remove_copy(id);
+            }
+            Stage::Dropped => {}
+        }
+    }
+
+    /// Client `session` went away: drags relayed from it whose copy is not
+    /// all in are called off where they went, and drags relayed to it at
+    /// their source.
+    fn relays_gone(&self, session: u64) {
+        let ids: Vec<(u64, Relay)> = lock(&self.relays)
+            .iter()
+            .filter(|(_, r)| r.source == session || r.to == Some(session))
+            .map(|(id, r)| (*id, *r))
+            .collect();
+        for (id, r) in ids {
+            if r.source == session {
+                // A copy all in still goes on.
+                if r.stage != Stage::Going {
+                    self.call_off_relay(id, false, true);
+                    self.forget_relay(id);
+                }
+            } else {
+                self.call_off_relay(id, true, false);
+            }
+        }
+    }
+
     /// The copy of a dragged file list ended: a failed one calls the drag
     /// off on the client, which would otherwise wait for it.
     fn drag_sent(&mut self, id: u64, r: Result<(), String>) {
+        if let Some(relay) = self.relay(id) {
+            if relay.stage != Stage::Going {
+                return;
+            }
+            self.forget_relay(id);
+            match r {
+                Ok(()) => log!("dragged files (copy {id:016x}) passed on"),
+                Err(why) => {
+                    log!("dragged files (copy {id:016x}) not passed on: {why}; drag called off");
+                    if let Some(to) = relay.to {
+                        self.send_to(to, Msg::DragCancel { transfer_id: id });
+                    }
+                }
+            }
+            self.remove_copy(id);
+            return;
+        }
         if !self.drag.end(id) {
             return;
         }
@@ -1532,14 +1849,35 @@ where
     }
 
     fn to_target(&mut self, msg: Msg) {
-        let dragged = match &msg {
-            Msg::DragFiles { transfer_id, .. } => Some(*transfer_id),
-            _ => None,
-        };
         let target = self.target;
+        let (mut dragged, mut relayed, mut called_off) = (None, None, None);
+        match &msg {
+            Msg::DragFiles { transfer_id, .. } if self.relay(*transfer_id).is_some() => {
+                relayed = Some(*transfer_id);
+            }
+            Msg::DragFiles { transfer_id, .. } => dragged = Some(*transfer_id),
+            Msg::DragCancel { transfer_id } if self.relay(*transfer_id).is_some() => {
+                called_off = Some(*transfer_id);
+            }
+            Msg::DragSend { transfer_id } => {
+                if let Some(session) = target {
+                    self.relay_from(session, *transfer_id);
+                }
+            }
+            _ => {}
+        }
+        // The capture called off the relayed drag where it went (the
+        // cursor left with its button held): so is it at its source.
+        if let Some(id) = called_off {
+            self.call_off_relay(id, true, false);
+        }
         let Some(m) = self.members.iter().find(|m| Some(m.id) == target) else {
             if let Some(id) = dragged {
                 self.drag_not_sent(id, "no client to send them to".into());
+            }
+            if let Some(id) = relayed {
+                log!("dragged files (copy {id:016x}) have no client to go to; drag called off");
+                self.call_off_relay(id, true, false);
             }
             return;
         };
@@ -1558,6 +1896,9 @@ where
         }
         if let Some(transfer) = dragged {
             self.send_dragged(id, transfer);
+        }
+        if let Some(transfer) = relayed {
+            self.relay_to(id, transfer);
         }
     }
 
@@ -1670,6 +2011,7 @@ where
             tx: j.tx,
             clip: j.clip,
             socket: j.socket.keep(),
+            edges: None,
         });
         self.settle();
         let (early, rest) = std::mem::take(&mut self.early_files)
@@ -1711,11 +2053,14 @@ where
                 .and_then(|motion| {
                     (self.start_capture)(CaptureParams {
                         engine: engine::Engine::new(self.shared.clone())
-                            .with_drag(self.drag.clone()),
+                            .with_drag(self.drag.clone())
+                            .with_remote_drag(self.remote.clone()),
                         motion,
                         events: self.tx.clone(),
                         #[cfg(test)]
                         drag: self.drag.clone(),
+                        #[cfg(test)]
+                        sink: self.sink.clone(),
                     })
                 });
             match started {
@@ -1746,6 +2091,7 @@ where
             }
             self.early_files.clear();
             self.dragged = None;
+            lock(&self.relays).clear();
         } else {
             if self.files.is_none()
                 && let Some(root) = &self.files_root
@@ -1788,6 +2134,24 @@ where
             })
             .collect();
         self.watch.update(|s| s.clients = clients);
+        self.send_edges();
+    }
+
+    /// Tells each placed client which sides of its screen lead to another
+    /// screen, when that changed: a drag of files there may go over. A
+    /// client that is not placed is told nothing: the cursor never leaves it.
+    fn send_edges(&mut self) {
+        let live = self.shared.live.read();
+        for m in &mut self.members {
+            let Some(slot) = m.slot else {
+                continue;
+            };
+            let sides = drag::drag_edges(&self.shared.plan, &live, slot);
+            if m.edges != Some(sides) {
+                m.edges = Some(sides);
+                let _ = m.tx.send(Event::Send(Msg::DragEdges { sides }));
+            }
+        }
     }
 
     /// Starts the drag source next to the clients' borders, with the
@@ -1826,16 +2190,24 @@ where
     /// each copy ends.
     fn drag_files_through(&self, files: &Arc<filelink::FileShare>) {
         let tx = self.tx.clone();
+        let relays = self.relays.clone();
         files.watch(Some(Arc::new(move |f| {
-            let event = match f {
-                clip::files::Finished::Sent { id } => Event::DragSent(*id, Ok(())),
-                clip::files::Finished::SendFailed { id, why } => {
-                    Event::DragSent(*id, Err(why.clone()))
+            use clip::files::Finished;
+            let relayed = |id: &u64| lock(&relays).contains_key(id);
+            let (event, take) = match f {
+                Finished::Sent { id } => (Event::DragSent(*id, Ok(())), false),
+                Finished::SendFailed { id, why } => (Event::DragSent(*id, Err(why.clone())), false),
+                // The copy of a drag off a client: not for the clipboard.
+                Finished::Received { id, paths } if relayed(id) => {
+                    (Event::RelayIn(*id, Ok(paths.clone())), true)
+                }
+                Finished::ReceiveFailed { id, why } if relayed(id) => {
+                    (Event::RelayIn(*id, Err(why.clone())), false)
                 }
                 _ => return false,
             };
             let _ = tx.send(event);
-            false
+            take
         })));
         let weak = Arc::downgrade(files);
         let tx = self.tx.clone();
@@ -1907,7 +2279,7 @@ mod tests {
     use super::*;
     use crate::engine::{Engine, Out};
     use crate::layout::{Cursor, Watch};
-    use proto::MotionReceiver;
+    use proto::{BUTTON_LEFT, MotionReceiver};
     use std::sync::atomic::AtomicU32;
 
     const SECRET: &str = "0123456789abcdef0123456789abcdef";
@@ -1963,6 +2335,9 @@ mod tests {
         Key(u32, u32, bool),
         /// The drag source reports these files dragged over an edge.
         Drag(Vec<std::path::PathBuf>),
+        Button(u8, bool),
+        /// Files dragged over from a client to the server go here.
+        Sink(Arc<dyn SinkFiles>),
     }
 
     fn apply(e: &mut Engine, input: Input, out: &mut Vec<Out>) {
@@ -1975,7 +2350,10 @@ mod tests {
             Input::Key(vk, scan, down) => {
                 e.on_key(vk, scan, false, down, out);
             }
-            Input::Drag(_) => {}
+            Input::Button(button, down) => {
+                e.on_button(button, down, out);
+            }
+            Input::Drag(_) | Input::Sink(_) => {}
         }
     }
 
@@ -2018,12 +2396,13 @@ mod tests {
     fn scripted(stopped: Arc<AtomicU32>, script: mpsc::Receiver<Input>) -> Factory {
         let script = Mutex::new(script);
         fake(stopped, move |p, stop| {
-            let drag = p.drag.clone();
+            let (drag, sink) = (p.drag.clone(), p.sink.clone());
             let (mut e, mut motion, mut out) = (p.engine, p.motion, Vec::new());
             while !stop.load(Ordering::Acquire) {
                 let input = lock(&script).recv_timeout(Duration::from_millis(10));
                 match input {
                     Ok(Input::Drag(paths)) => drag.set_files(paths),
+                    Ok(Input::Sink(f)) => *lock(&sink) = Some(f),
                     Ok(i) => apply(&mut e, i, &mut out),
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => break,
@@ -2101,12 +2480,12 @@ mod tests {
         }
     }
 
-    /// The next message other than a ping, within 5 seconds.
+    /// The next message other than a ping or `DragEdges`, within 5 seconds.
     fn next(c: &mut Conn) -> Msg {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             match c.recv().unwrap() {
-                Msg::Ping { .. } => {}
+                Msg::Ping { .. } | Msg::DragEdges { .. } => {}
                 m => return m,
             }
         }
@@ -2929,17 +3308,21 @@ mod tests {
         (files, rx)
     }
 
-    /// b | server | a, sharing a fake clipboard, or with a clipboard that
+    /// server | a | b, sharing a fake clipboard, or with a clipboard that
     /// fails to open when `clipboard` is false. Both open a file channel, a
     /// first, unless `a_channel` is false.
     struct Two {
+        addr: SocketAddr,
         src: std::path::PathBuf,
         fake: cliplink::tests::FakeClipboard,
         script: mpsc::Sender<Input>,
         a: Got,
+        a_id: u64,
+        a_say: Arc<Mutex<ConnWriter>>,
         a_files: Option<(clip::files::Files, Copies)>,
         b_files: (clip::files::Files, Copies),
-        _b: Got,
+        b: Got,
+        b_say: Arc<Mutex<ConnWriter>>,
         _t: Scratch,
     }
 
@@ -2958,7 +3341,8 @@ mod tests {
             },
             Placement {
                 name: Some("b".into()),
-                ..Placement::unnamed(Side::Left)
+                of: Some("a".into()),
+                ..Placement::unnamed(Side::Right)
             },
         ]);
         let (addr, watch) = start(cfg, scripted(Arc::default(), inputs), move || {
@@ -2969,21 +3353,25 @@ mod tests {
         });
         let (a, a_id) = hello_session(addr, "a", 1920, 1080);
         let (b, b_id) = hello_session(addr, "b", 1920, 1080);
-        let (a, _) = answering(a);
-        let (b, _) = answering(b);
+        let (a, a_say) = answering(a);
+        let (b, b_say) = answering(b);
         wait_for("two clients", || watch.get().clients.len() == 2);
         let a_files = a_channel.then(|| file_channel(addr, a_id, &t.0.join("a")));
         // Before b's, and given time to be taken in first.
         thread::sleep(Duration::from_millis(300));
         let b_files = file_channel(addr, b_id, &t.0.join("b"));
         Two {
+            addr,
             src,
             fake,
             script,
             a,
+            a_id,
+            a_say,
             a_files,
             b_files,
-            _b: b,
+            b,
+            b_say,
             _t: t,
         }
     }
@@ -3014,6 +3402,140 @@ mod tests {
                 }
             }
         }
+    }
+
+    impl Two {
+        fn say_a(&self, m: Msg) {
+            lock(&self.a_say).send(&m).unwrap();
+        }
+
+        fn say_b(&self, m: Msg) {
+            lock(&self.b_say).send(&m).unwrap();
+        }
+
+        /// A new file `name` in the source folder, its name its contents.
+        fn file(&self, name: &str) -> std::path::PathBuf {
+            let path = self.src.join(name);
+            std::fs::write(&path, name.as_bytes()).unwrap();
+            path
+        }
+
+        /// Puts the cursor on a and holds the left button down there.
+        fn press_on_a(&self) {
+            self.script.send(Input::Local(1919, 300)).unwrap();
+            wait_got(&self.a, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
+            self.script.send(Input::Button(BUTTON_LEFT, true)).unwrap();
+            let down = Msg::Button {
+                button: BUTTON_LEFT,
+                down: true,
+            };
+            wait_got(&self.a, 5, |m| (m == down).then_some(()));
+        }
+
+        /// a reports a drag of `name` at its side `side`, and the cursor
+        /// goes on that way by `dx` until a is told to send the files:
+        /// their copy id. Until the hub has the report, the cursor stays
+        /// on the edge, as a user's would.
+        fn drag_off_a(&self, side: u8, name: &str, dx: i32) -> u64 {
+            self.say_a(Msg::DragOver {
+                side,
+                names: vec![name.into()],
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                self.script.send(Input::Raw(dx, 0)).unwrap();
+                match self.a.recv_timeout(Duration::from_millis(100)) {
+                    Ok((_, Ok(Msg::DragSend { transfer_id }))) => return transfer_id,
+                    Ok((_, Ok(_))) => {}
+                    Ok((_, Err(e))) => panic!("the connection ended: {e}"),
+                    Err(_) => assert!(Instant::now() < deadline, "no DragSend in 5 s"),
+                }
+            }
+        }
+
+        /// a's drag of `dragged.txt` carried on to b, which was told: its
+        /// copy id.
+        fn relayed_to_b(&self) -> u64 {
+            self.press_on_a();
+            let id = self.drag_off_a(1, "dragged.txt", 3000);
+            wait_got(&self.b, 5, |m| {
+                matches!(m, Msg::DragFiles { transfer_id, .. } if transfer_id == id).then_some(())
+            });
+            id
+        }
+    }
+
+    /// The next message `got` got other than `DragEdges`, within 5 seconds.
+    fn next_got(got: &Got) -> Msg {
+        wait_got(got, 5, |m| {
+            (!matches!(m, Msg::DragEdges { .. })).then_some(m)
+        })
+        .1
+    }
+
+    /// Panics if `got` gets a message `f` picks within `ms` milliseconds.
+    fn none_within(got: &Got, ms: u64, f: impl Fn(&Msg) -> bool) {
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match got.recv_timeout(left) {
+                Ok((_, Ok(m))) => assert!(!f(&m), "got {m:?}"),
+                Ok((_, Err(e))) => panic!("the connection ended: {e}"),
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// The folder the server receives copy `id` into.
+    fn server_copy(id: u64) -> std::path::PathBuf {
+        clip::files::incoming_root()
+            .unwrap()
+            .join(clip::files::dir_name(id))
+    }
+
+    /// Opens a file channel for session `session` that the test writes on
+    /// itself.
+    fn raw_file_channel(addr: SocketAddr, session: u64) -> Conn {
+        let s = TcpStream::connect(addr).unwrap();
+        let mut conn = Conn::client_for(s, SECRET, proto::Channel::Files).unwrap();
+        conn.send(&Msg::Welcome {
+            version: PROTOCOL_VERSION,
+            session_id: session,
+        })
+        .unwrap();
+        conn
+    }
+
+    /// A drop on the server that reports what the hub tells it.
+    struct FakeSink(Mutex<mpsc::Sender<(u64, Option<Vec<(String, Vec<u8>)>>)>>);
+
+    impl SinkFiles for FakeSink {
+        fn files(&self, id: u64, paths: Vec<std::path::PathBuf>) {
+            let got = paths
+                .iter()
+                .map(|p| {
+                    let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                    (name, std::fs::read(p).unwrap_or_default())
+                })
+                .collect();
+            let _ = lock(&self.0).send((id, Some(got)));
+        }
+
+        fn cancel(&self, id: u64) {
+            let _ = lock(&self.0).send((id, None));
+        }
+    }
+
+    type Sunk = mpsc::Receiver<(u64, Option<Vec<(String, Vec<u8>)>>)>;
+
+    /// Gives the server a fake drop sink: what it is told comes out of the
+    /// receiver.
+    fn with_sink(two: &Two) -> Sunk {
+        let (tx, rx) = mpsc::channel();
+        two.script
+            .send(Input::Sink(Arc::new(FakeSink(Mutex::new(tx)))))
+            .unwrap();
+        rx
     }
 
     #[test]
@@ -3105,6 +3627,262 @@ mod tests {
                 .is_err(),
             "b got the dragged files"
         );
+    }
+
+    #[test]
+    fn a_file_drag_off_a_goes_through_the_server_to_b_as_the_same_copy() {
+        let two = two_clients("relay-to-b", true, true);
+        let path = two.file("dragged.txt");
+        two.press_on_a();
+        let id = two.drag_off_a(1, "dragged.txt", 3000);
+        let up = Msg::Button {
+            button: BUTTON_LEFT,
+            down: false,
+        };
+        assert_eq!(next_got(&two.a), up);
+        assert_eq!(next_got(&two.a), Msg::Leave);
+        wait_got(&two.b, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
+        assert_eq!(
+            next_got(&two.b),
+            Msg::DragFiles {
+                transfer_id: id,
+                names: vec!["dragged.txt".into()]
+            }
+        );
+        assert_eq!(
+            next_got(&two.b),
+            Msg::Button {
+                button: BUTTON_LEFT,
+                down: true
+            }
+        );
+
+        assert!(two.a_files.as_ref().unwrap().0.send_as(id, vec![path]));
+        let (got_id, got) = two
+            .b_files
+            .1
+            .recv_timeout(Duration::from_secs(10))
+            .expect("b did not get the dragged files");
+        assert_eq!(got_id, id);
+        assert_eq!(
+            got,
+            vec![("dragged.txt".to_owned(), b"dragged.txt".to_vec())]
+        );
+        // b has it all, so the server had it: then it removed its copy.
+        let copy = server_copy(id);
+        wait_for("the copy on the server to go", || !copy.exists());
+        thread::sleep(Duration::from_millis(300));
+        assert!(
+            lock(&two.fake.sets).is_empty(),
+            "the dragged files went on the clipboard"
+        );
+        none_within(&two.a, 300, |m| matches!(m, Msg::DragCancel { .. }));
+        none_within(&two.b, 0, |m| matches!(m, Msg::DragCancel { .. }));
+    }
+
+    #[test]
+    fn a_file_drag_off_a_onto_the_server_goes_to_the_sink_and_not_on_the_clipboard() {
+        let two = two_clients("relay-to-sink", true, true);
+        let sunk = with_sink(&two);
+        let path = two.file("dragged.txt");
+        two.press_on_a();
+        let id = two.drag_off_a(0, "dragged.txt", -100);
+        let up = Msg::Button {
+            button: BUTTON_LEFT,
+            down: false,
+        };
+        assert_eq!(next_got(&two.a), up);
+        assert_eq!(next_got(&two.a), Msg::Leave);
+
+        assert!(two.a_files.as_ref().unwrap().0.send_as(id, vec![path]));
+        let got = sunk
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the sink did not get the dragged files");
+        assert_eq!(
+            got,
+            (
+                id,
+                Some(vec![("dragged.txt".to_owned(), b"dragged.txt".to_vec())])
+            )
+        );
+        thread::sleep(Duration::from_millis(300));
+        assert!(server_copy(id).exists(), "the sink's copy was removed");
+        assert!(
+            lock(&two.fake.sets).is_empty(),
+            "the dragged files went on the clipboard"
+        );
+        let _ = std::fs::remove_dir_all(server_copy(id));
+    }
+
+    #[test]
+    fn a_file_drag_off_a_onto_a_server_without_a_sink_is_removed_once_in() {
+        let two = two_clients("relay-no-sink", true, true);
+        let path = two.file("dragged.txt");
+        two.press_on_a();
+        let id = two.drag_off_a(0, "dragged.txt", -100);
+        let (sent_tx, sent) = mpsc::channel();
+        let sent_tx = Mutex::new(sent_tx);
+        let a_files = &two.a_files.as_ref().unwrap().0;
+        a_files.watch(Box::new(move |f| {
+            if let clip::files::Finished::Sent { id } = f {
+                let _ = lock(&sent_tx).send(*id);
+            }
+            false
+        }));
+        assert!(a_files.send_as(id, vec![path]));
+        assert_eq!(sent.recv_timeout(Duration::from_secs(10)), Ok(id));
+        thread::sleep(Duration::from_millis(300));
+        let copy = server_copy(id);
+        wait_for("the copy on the server to go", || !copy.exists());
+        assert!(
+            lock(&two.fake.sets).is_empty(),
+            "the dragged files went on the clipboard"
+        );
+    }
+
+    #[test]
+    fn a_failed_upload_from_a_calls_the_drag_off_where_it_went() {
+        // To b.
+        let two = two_clients("relay-upload-fails", true, false);
+        let mut a_files = raw_file_channel(two.addr, two.a_id);
+        thread::sleep(Duration::from_millis(300));
+        let id = two.relayed_to_b();
+        none_within(&two.b, 300, |m| matches!(m, Msg::DragCancel { .. }));
+        a_files
+            .send(&Msg::FileOffer {
+                transfer_id: id,
+                files: Vec::new(),
+            })
+            .unwrap();
+        wait_got(&two.b, 5, |m| {
+            (m == Msg::DragCancel { transfer_id: id }).then_some(())
+        });
+
+        // To the server.
+        let two = two_clients("relay-upload-fails-sink", true, false);
+        let sunk = with_sink(&two);
+        let mut a_files = raw_file_channel(two.addr, two.a_id);
+        thread::sleep(Duration::from_millis(300));
+        two.press_on_a();
+        let id = two.drag_off_a(0, "dragged.txt", -100);
+        assert!(sunk.recv_timeout(Duration::from_millis(300)).is_err());
+        a_files
+            .send(&Msg::FileOffer {
+                transfer_id: id,
+                files: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(sunk.recv_timeout(Duration::from_secs(5)), Ok((id, None)));
+    }
+
+    #[test]
+    fn a_relayed_drag_off_a_client_without_a_file_channel_is_called_off_at_once() {
+        let two = two_clients("relay-no-channel", true, false);
+        let id = two.relayed_to_b();
+        wait_got(&two.b, 5, |m| {
+            (m == Msg::DragCancel { transfer_id: id }).then_some(())
+        });
+    }
+
+    #[test]
+    fn a_going_away_calls_its_relayed_drag_off_on_b() {
+        let two = two_clients("relay-a-gone", true, true);
+        let id = two.relayed_to_b();
+        none_within(&two.b, 300, |m| matches!(m, Msg::DragCancel { .. }));
+        lock(&two.a_say).shutdown().unwrap();
+        wait_got(&two.b, 5, |m| {
+            (m == Msg::DragCancel { transfer_id: id }).then_some(())
+        });
+    }
+
+    #[test]
+    fn b_going_away_calls_the_relayed_drag_off_on_a() {
+        let two = two_clients("relay-b-gone", true, true);
+        let id = two.relayed_to_b();
+        none_within(&two.a, 300, |m| matches!(m, Msg::DragCancel { .. }));
+        lock(&two.b_say).shutdown().unwrap();
+        wait_got(&two.a, 5, |m| {
+            (m == Msg::DragCancel { transfer_id: id }).then_some(())
+        });
+    }
+
+    #[test]
+    fn b_calling_the_relayed_drag_off_calls_it_off_on_a_and_drops_the_copy() {
+        let two = two_clients("relay-b-cancels", true, true);
+        let path = two.file("dragged.txt");
+        let id = two.relayed_to_b();
+        two.say_b(Msg::DragCancel { transfer_id: id });
+        wait_got(&two.a, 5, |m| {
+            (m == Msg::DragCancel { transfer_id: id }).then_some(())
+        });
+        // A copy a sends all the same goes neither to b nor on the
+        // clipboard, and the server lets go of it.
+        assert!(two.a_files.as_ref().unwrap().0.send_as(id, vec![path]));
+        assert!(
+            two.b_files.1.recv_timeout(Duration::from_secs(1)).is_err(),
+            "b got the dragged files"
+        );
+        let copy = server_copy(id);
+        wait_for("the copy on the server to go", || !copy.exists());
+        assert!(
+            lock(&two.fake.sets).is_empty(),
+            "the dragged files went on the clipboard"
+        );
+    }
+
+    #[test]
+    fn leaving_b_with_the_relayed_drag_held_calls_it_off_on_a() {
+        let two = two_clients("relay-cursor-leaves", true, true);
+        let id = two.relayed_to_b();
+        two.script.send(Input::Raw(-3000, 0)).unwrap();
+        wait_got(&two.b, 5, |m| {
+            (m == Msg::DragCancel { transfer_id: id }).then_some(())
+        });
+        wait_got(&two.a, 5, |m| {
+            (m == Msg::DragCancel { transfer_id: id }).then_some(())
+        });
+    }
+
+    #[test]
+    fn a_drag_report_from_a_client_without_the_cursor_is_ignored() {
+        let two = two_clients("relay-not-under-cursor", true, true);
+        two.press_on_a();
+        // b reports a drag at the side a would leave by.
+        two.say_b(Msg::DragOver {
+            side: 1,
+            names: vec!["x".into()],
+        });
+        thread::sleep(Duration::from_millis(300));
+        for _ in 0..5 {
+            two.script.send(Input::Raw(3000, 0)).unwrap();
+        }
+        none_within(&two.a, 500, |m| {
+            matches!(m, Msg::DragSend { .. } | Msg::Leave)
+        });
+        none_within(&two.b, 0, |m| matches!(m, Msg::Enter { .. }));
+        // The same report from a lets the drag go.
+        two.drag_off_a(1, "x", 3000);
+    }
+
+    #[test]
+    fn each_client_is_told_which_sides_lead_to_another_screen() {
+        let two = two_clients("drag-edges", false, true);
+        let (left, right) = (1, 2);
+        let edges = |want: u8| move |m: Msg| (m == Msg::DragEdges { sides: want }).then_some(());
+        wait_got(&two.a, 5, edges(left | right));
+        wait_got(&two.b, 5, edges(left));
+        lock(&two.b_say).shutdown().unwrap();
+        wait_got(&two.a, 5, edges(left));
+    }
+
+    #[test]
+    fn a_calling_its_relayed_drag_off_calls_it_off_on_b() {
+        let two = two_clients("relay-a-cancels", true, true);
+        let id = two.relayed_to_b();
+        two.say_a(Msg::DragCancel { transfer_id: id });
+        wait_got(&two.b, 5, |m| {
+            (m == Msg::DragCancel { transfer_id: id }).then_some(())
+        });
     }
 
     #[test]
