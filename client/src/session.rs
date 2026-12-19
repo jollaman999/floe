@@ -32,6 +32,13 @@ pub(crate) const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 /// The first one goes right after `Welcome`.
 const KEEPALIVE_EVERY: Duration = Duration::from_secs(2);
 const MOTION_POLL: Duration = Duration::from_millis(500);
+/// How long the motion thread waits while the pointer moves on this screen.
+/// Waking every millisecond keeps the processor out of its deepest idle state
+/// between motions: leaving that state took 0.66 ms on a measured client, and
+/// at a 125 Hz mouse, where motions come 8 ms apart, every motion paid it.
+const MOTION_POLL_MOVING: Duration = Duration::from_millis(1);
+/// How long after the last motion the motion thread keeps waking that often.
+const MOVING_FOR: Duration = Duration::from_secs(1);
 const STATS_EVERY: Duration = Duration::from_secs(1);
 /// How often the main loop looks for a quit request.
 const QUIT_POLL: Duration = Duration::from_millis(100);
@@ -592,6 +599,38 @@ impl MotionStats {
     }
 }
 
+/// How long the motion thread waits for the next datagram: briefly while the
+/// pointer moves here, long otherwise, so an idle client or one whose pointer
+/// is on another screen does not wake a thousand times a second.
+fn motion_wait(last_motion: Option<Instant>, now: Instant) -> Duration {
+    match last_motion {
+        Some(t) if now.saturating_duration_since(t) < MOVING_FOR => MOTION_POLL_MOVING,
+        _ => MOTION_POLL,
+    }
+}
+
+/// Whether a datagram is waiting, after at most `wait`.
+///
+/// Linux waits in `poll`, on a high-resolution timer: the socket's receive
+/// timeout counts whole timer ticks plus one, so 1 ms became about 2 ms, long
+/// enough for the processor to reach a deep idle state again.
+#[cfg(target_os = "linux")]
+fn ready_within(rx: &MotionReceiver, wait: Duration) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let mut fds = [PollFd::new(rx.socket(), PollFlags::IN)];
+    let timeout = Timespec {
+        tv_sec: 0,
+        tv_nsec: wait.subsec_nanos().into(),
+    };
+    matches!(poll(&mut fds, Some(&timeout)), Ok(n) if n > 0)
+}
+
+/// Elsewhere the socket's receive timeout does the waiting.
+#[cfg(not(target_os = "linux"))]
+fn ready_within(_: &MotionReceiver, _: Duration) -> bool {
+    true
+}
+
 fn motion_loop(
     mut rx: MotionReceiver,
     mut keepalive: MotionSender,
@@ -608,6 +647,9 @@ fn motion_loop(
     let mut stats = MotionStats::default();
     let mut interval_start = Instant::now();
     let (mut stale_seen, mut bad_seen) = (0, 0);
+    let mut last_motion = None;
+    #[cfg(not(target_os = "linux"))]
+    let mut wait = MOTION_POLL;
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
         if now >= next_keepalive {
@@ -616,8 +658,27 @@ fn motion_loop(
             }
             next_keepalive = now + KEEPALIVE_EVERY;
         }
-        match rx.recv() {
+        let want = motion_wait(last_motion, now);
+        let arrived = if want == MOTION_POLL {
+            true
+        } else {
+            ready_within(&rx, want)
+        };
+        #[cfg(not(target_os = "linux"))]
+        if want != wait {
+            if let Err(e) = rx.socket().set_read_timeout(Some(want)) {
+                log(format!("motion socket: {e}"));
+            }
+            wait = want;
+        }
+        let got = if arrived {
+            rx.recv()
+        } else {
+            Err(io::ErrorKind::TimedOut.into())
+        };
+        match got {
             Ok((m, _)) => {
+                last_motion = Some(Instant::now());
                 let (latest, superseded) = drain_newest(&mut rx, (m.x, m.y));
                 stats.accepted += 1 + superseded;
                 stats.superseded += superseded;
@@ -738,6 +799,17 @@ fn drain_newest(rx: &mut MotionReceiver, first: (i32, i32)) -> ((i32, i32), u64)
 mod tests {
     use super::*;
     use crate::inject::Rect;
+
+    #[test]
+    fn the_motion_thread_wakes_often_only_while_the_pointer_moves() {
+        let now = Instant::now();
+        assert_eq!(motion_wait(None, now), MOTION_POLL);
+        assert_eq!(motion_wait(Some(now), now), MOTION_POLL_MOVING);
+        let recent = now - Duration::from_millis(500);
+        assert_eq!(motion_wait(Some(recent), now), MOTION_POLL_MOVING);
+        let idle = now - MOVING_FOR;
+        assert_eq!(motion_wait(Some(idle), now), MOTION_POLL);
+    }
     use proto::{BUTTON_LEFT, MotionDrop, MotionFilter};
     use std::net::TcpListener;
     use std::sync::mpsc;
