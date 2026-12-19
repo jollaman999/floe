@@ -403,6 +403,9 @@ fn kind(m: &Msg) -> &'static str {
         Msg::Bye => "Bye",
         Msg::DragFiles { .. } => "DragFiles",
         Msg::DragCancel { .. } => "DragCancel",
+        Msg::DragEdges { .. } => "DragEdges",
+        Msg::DragOver { .. } => "DragOver",
+        Msg::DragSend { .. } => "DragSend",
     }
 }
 

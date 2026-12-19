@@ -124,7 +124,8 @@ pub enum Msg {
         t_us: u64,
     },
     Bye,
-    /// Server -> client: files are being dragged onto the client screen.
+    /// Server -> the receiving client: files are being dragged onto the
+    /// client screen. The files come from the server or from another client.
     /// `names` are the top-level names of the dragged items, in order; the
     /// files themselves come on the file channel as copy `transfer_id`.
     DragFiles {
@@ -133,6 +134,24 @@ pub enum Msg {
     },
     /// Either way: the drag of copy `transfer_id` is called off.
     DragCancel {
+        transfer_id: u64,
+    },
+    /// Server -> client: which sides of the client screen lead to another
+    /// screen, as bits: 0 left, 1 right, 2 top, 3 bottom. Sent again when
+    /// the layout or the connected clients change.
+    DragEdges {
+        sides: u8,
+    },
+    /// Client -> server: a file drag is over the strip on `side` (0 left,
+    /// 1 right, 2 top, 3 bottom). `names` are the top-level names of the
+    /// dragged items, in order; an empty list means the drag left.
+    DragOver {
+        side: u8,
+        names: Vec<String>,
+    },
+    /// Server -> the source client: the drag crossed over. Send its files now
+    /// as copy `transfer_id` and end the local drag.
+    DragSend {
         transfer_id: u64,
     },
 }
@@ -156,6 +175,13 @@ const TAG_CLIP_PART: u8 = 16;
 const TAG_CLIP_ACK: u8 = 17;
 const TAG_DRAG_FILES: u8 = 18;
 const TAG_DRAG_CANCEL: u8 = 19;
+const TAG_DRAG_EDGES: u8 = 20;
+const TAG_DRAG_OVER: u8 = 21;
+const TAG_DRAG_SEND: u8 = 22;
+
+/// Sides in `DragOver` are 0..=3; `DragEdges` has one bit for each.
+const SIDES: u8 = 4;
+const ALL_SIDES: u8 = (1 << SIDES) - 1;
 
 fn check_part(len: usize) -> Result<(), ProtoError> {
     if len > CLIP_PART_MAX {
@@ -163,6 +189,20 @@ fn check_part(len: usize) -> Result<(), ProtoError> {
             len,
             max: CLIP_PART_MAX,
         });
+    }
+    Ok(())
+}
+
+fn check_side(side: u8) -> Result<(), ProtoError> {
+    if side >= SIDES {
+        return Err(ProtoError::BadSide(side));
+    }
+    Ok(())
+}
+
+fn check_sides(sides: u8) -> Result<(), ProtoError> {
+    if sides & !ALL_SIDES != 0 {
+        return Err(ProtoError::BadSide(sides));
     }
     Ok(())
 }
@@ -338,6 +378,27 @@ impl Msg {
                 e.u64(*transfer_id);
                 e
             }
+            Msg::DragEdges { sides } => {
+                check_sides(*sides)?;
+                let mut e = Enc::new(TAG_DRAG_EDGES);
+                e.u8(*sides);
+                e
+            }
+            Msg::DragOver { side, names } => {
+                check_side(*side)?;
+                let mut e = Enc::new(TAG_DRAG_OVER);
+                e.u8(*side);
+                e.count(names.len())?;
+                for name in names {
+                    e.str(name)?;
+                }
+                e
+            }
+            Msg::DragSend { transfer_id } => {
+                let mut e = Enc::new(TAG_DRAG_SEND);
+                e.u64(*transfer_id);
+                e
+            }
         };
         if e.0.len() > MAX_FRAME_LEN {
             return Err(ProtoError::TooLarge {
@@ -481,6 +542,24 @@ impl Msg {
             TAG_DRAG_CANCEL => Msg::DragCancel {
                 transfer_id: d.u64()?,
             },
+            TAG_DRAG_EDGES => {
+                let sides = d.u8()?;
+                check_sides(sides)?;
+                Msg::DragEdges { sides }
+            }
+            TAG_DRAG_OVER => {
+                let side = d.u8()?;
+                check_side(side)?;
+                let n = d.count()?;
+                let mut names = Vec::new();
+                for _ in 0..n {
+                    names.push(d.string()?);
+                }
+                Msg::DragOver { side, names }
+            }
+            TAG_DRAG_SEND => Msg::DragSend {
+                transfer_id: d.u64()?,
+            },
             t => return Err(ProtoError::UnknownTag(t)),
         };
         d.finish()?;
@@ -578,6 +657,19 @@ mod tests {
                 names: Vec::new(),
             },
             Msg::DragCancel { transfer_id: 7 },
+            Msg::DragEdges { sides: 0 },
+            Msg::DragEdges { sides: 0b1111 },
+            Msg::DragOver {
+                side: 3,
+                names: vec!["a.txt".into(), "\u{d3f4}\u{b354}/".into(), String::new()],
+            },
+            Msg::DragOver {
+                side: 0,
+                names: Vec::new(),
+            },
+            Msg::DragSend {
+                transfer_id: u64::MAX,
+            },
         ]
     }
 
@@ -590,7 +682,7 @@ mod tests {
             tags.insert(buf[0]);
             assert_eq!(&Msg::decode(&buf).unwrap(), m);
         }
-        assert_eq!(tags.len(), 19, "a sample of every variant");
+        assert_eq!(tags.len(), 22, "a sample of every variant");
     }
 
     #[test]
@@ -680,6 +772,71 @@ mod tests {
         );
         let buf = Msg::DragCancel { transfer_id: 2 }.encode().unwrap();
         assert_eq!(buf, [TAG_DRAG_CANCEL, 0, 0, 0, 0, 0, 0, 0, 2]);
+        let buf = Msg::DragEdges { sides: 0b1010 }.encode().unwrap();
+        assert_eq!(buf, [TAG_DRAG_EDGES, 0b1010]);
+        let buf = Msg::DragOver {
+            side: 2,
+            names: vec!["ab".into()],
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(buf, [TAG_DRAG_OVER, 2, 0, 0, 0, 1, 0, 0, 0, 2, b'a', b'b']);
+        let buf = Msg::DragSend { transfer_id: 3 }.encode().unwrap();
+        assert_eq!(buf, [TAG_DRAG_SEND, 0, 0, 0, 0, 0, 0, 0, 3]);
+    }
+
+    #[test]
+    fn an_empty_drag_over_says_the_drag_left() {
+        let left = Msg::DragOver {
+            side: 1,
+            names: Vec::new(),
+        };
+        let buf = left.encode().unwrap();
+        assert_eq!(buf, [TAG_DRAG_OVER, 1, 0, 0, 0, 0]);
+        assert_eq!(Msg::decode(&buf).unwrap(), left);
+    }
+
+    #[test]
+    fn a_side_past_the_bottom_is_rejected() {
+        for side in 0..4 {
+            let m = Msg::DragOver {
+                side,
+                names: vec!["a".into()],
+            };
+            assert_eq!(Msg::decode(&m.encode().unwrap()).unwrap(), m);
+        }
+        for side in [4, 5, 0x80, u8::MAX] {
+            assert!(matches!(
+                Msg::DragOver {
+                    side,
+                    names: Vec::new(),
+                }
+                .encode(),
+                Err(ProtoError::BadSide(s)) if s == side
+            ));
+            assert!(matches!(
+                Msg::decode(&[TAG_DRAG_OVER, side, 0, 0, 0, 0]),
+                Err(ProtoError::BadSide(s)) if s == side
+            ));
+        }
+    }
+
+    #[test]
+    fn sides_past_the_bottom_bit_are_rejected() {
+        for sides in 0..=0b1111 {
+            let m = Msg::DragEdges { sides };
+            assert_eq!(Msg::decode(&m.encode().unwrap()).unwrap(), m);
+        }
+        for sides in [0b1_0000, 0b1_1111, 0x80, u8::MAX] {
+            assert!(matches!(
+                Msg::DragEdges { sides }.encode(),
+                Err(ProtoError::BadSide(s)) if s == sides
+            ));
+            assert!(matches!(
+                Msg::decode(&[TAG_DRAG_EDGES, sides]),
+                Err(ProtoError::BadSide(s)) if s == sides
+            ));
+        }
     }
 
     #[test]
