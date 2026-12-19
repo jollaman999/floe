@@ -10,6 +10,10 @@
 //! own and holds the drop until the files are in. The local drag lives on
 //! (the local system never sees the release) until the source ends it at
 //! [`DragSource::end_drag`].
+//!
+//! The other way round, a client reports a file drag over a side of its
+//! screen; [`RemoteDrag`] has it, and the engine lets the cursor leave that
+//! client through that side with the button held.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,6 +21,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use dnd::source::{CursorState, DragSource, Edge, OnFiles, names_of};
 use proto::Msg;
+
+use crate::Side;
 
 /// Starts sending `paths` to the client; returns the transfer id, `None`
 /// when they cannot be sent (no file channel).
@@ -216,6 +222,107 @@ impl CursorState for DragState {
     }
 }
 
+/// The side a side number of `Msg::DragOver` and `Msg::DragEdges` stands
+/// for (0 left, 1 right, 2 top, 3 bottom); `None` for any other number.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn side_of(n: u8) -> Option<Side> {
+    match n {
+        0 => Some(Side::Left),
+        1 => Some(Side::Right),
+        2 => Some(Side::Top),
+        3 => Some(Side::Bottom),
+        _ => None,
+    }
+}
+
+/// The side number of `side` in `Msg::DragOver` and `Msg::DragEdges`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn side_number(side: Side) -> u8 {
+    match side {
+        Side::Left => 0,
+        Side::Right => 1,
+        Side::Top => 2,
+        Side::Bottom => 3,
+    }
+}
+
+#[derive(Default)]
+struct RemoteInner {
+    /// The session whose screen the cursor is on.
+    on: Option<u64>,
+    /// The side and names of the drag that session reported last.
+    over: Option<(Side, Vec<String>)>,
+}
+
+/// A file drag a client reports over a side of its screen
+/// (`Msg::DragOver`), written by the hub and read by the engine. The
+/// engine lets the cursor leave that client with a button held only
+/// through a side such a drag is over.
+#[derive(Default)]
+pub(crate) struct RemoteDrag {
+    /// `inner.over` is `Some`: lets the engine look without the lock.
+    over: AtomicBool,
+    inner: Mutex<RemoteInner>,
+}
+
+impl RemoteDrag {
+    pub fn new() -> Arc<RemoteDrag> {
+        Arc::new(RemoteDrag::default())
+    }
+
+    /// The engine moved the cursor onto the screen of session `on`, or
+    /// back to the server (`None`): a drag reported by another session is
+    /// forgotten.
+    pub fn set_on(&self, on: Option<u64>) {
+        let mut inner = lock(&self.inner);
+        if inner.on == on {
+            return;
+        }
+        inner.on = on;
+        inner.over = None;
+        self.over.store(false, Ordering::Release);
+    }
+
+    /// What client `session` reports: a file drag of `names` over `side`
+    /// (a side number), or none when `names` is empty. Ignored, returning
+    /// false, unless the cursor is on that client and `side` is a side.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn set_over(&self, session: u64, side: u8, names: Vec<String>) -> bool {
+        let Some(side) = side_of(side) else {
+            return false;
+        };
+        let mut inner = lock(&self.inner);
+        if inner.on != Some(session) {
+            return false;
+        }
+        let over = !names.is_empty();
+        inner.over = over.then_some((side, names));
+        self.over.store(over, Ordering::Release);
+        true
+    }
+
+    /// Whether a file drag is reported over a side; no lock.
+    pub fn file_drag(&self) -> bool {
+        self.over.load(Ordering::Acquire)
+    }
+
+    /// The cursor crosses `side` of the screen of `session` with a button
+    /// held: the names of the drag reported over that side, which goes over
+    /// with the cursor (a new one has to be reported again), or `None` when
+    /// there is none there (then the cursor does not cross).
+    pub fn cross(&self, session: u64, side: Side) -> Option<Vec<String>> {
+        if !self.file_drag() {
+            return None;
+        }
+        let mut inner = lock(&self.inner);
+        if inner.on != Some(session) || inner.over.as_ref().map(|o| o.0) != Some(side) {
+            return None;
+        }
+        self.over.store(false, Ordering::Release);
+        inner.over.take().map(|o| o.1)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,5 +415,65 @@ mod tests {
         d.set_files(paths(&["x"]));
         d.buttons_up();
         assert!(!d.file_drag());
+    }
+
+    #[test]
+    fn side_numbers_go_both_ways() {
+        for side in [Side::Left, Side::Right, Side::Top, Side::Bottom] {
+            assert_eq!(side_of(side_number(side)), Some(side));
+        }
+        assert_eq!(side_of(0), Some(Side::Left));
+        assert_eq!(side_of(1), Some(Side::Right));
+        assert_eq!(side_of(2), Some(Side::Top));
+        assert_eq!(side_of(3), Some(Side::Bottom));
+        assert_eq!(side_of(4), None);
+    }
+
+    fn names(n: &[&str]) -> Vec<String> {
+        n.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_remote_drag_counts_only_from_the_client_the_cursor_is_on() {
+        let r = RemoteDrag::new();
+        assert!(
+            !r.set_over(7, 1, names(&["a"])),
+            "the cursor is on the server"
+        );
+        r.set_on(Some(7));
+        assert!(!r.set_over(8, 1, names(&["a"])), "another client");
+        assert!(!r.file_drag());
+        assert!(!r.set_over(7, 4, names(&["a"])), "not a side");
+        assert!(!r.file_drag());
+        assert!(r.set_over(7, 1, names(&["a", "b"])));
+        assert!(r.file_drag());
+        assert_eq!(r.cross(8, Side::Right), None, "not that client");
+        assert_eq!(r.cross(7, Side::Left), None, "not that side");
+        assert_eq!(r.cross(7, Side::Right), Some(names(&["a", "b"])));
+        assert!(!r.file_drag());
+        assert_eq!(r.cross(7, Side::Right), None, "the drag went over once");
+    }
+
+    #[test]
+    fn a_remote_drag_that_leaves_or_whose_client_the_cursor_leaves_is_forgotten() {
+        let r = RemoteDrag::new();
+        r.set_on(Some(7));
+        assert!(r.set_over(7, 2, names(&["a"])));
+        assert!(r.set_over(7, 2, Vec::new()));
+        assert!(!r.file_drag());
+        assert_eq!(r.cross(7, Side::Top), None);
+
+        assert!(r.set_over(7, 2, names(&["a"])));
+        r.set_on(Some(7));
+        assert!(r.file_drag(), "still on that client");
+        r.set_on(Some(8));
+        assert!(!r.file_drag());
+        r.set_on(Some(7));
+        assert_eq!(r.cross(7, Side::Top), None);
+
+        assert!(r.set_over(7, 2, names(&["a"])));
+        r.set_on(None);
+        assert!(!r.file_drag());
+        assert!(!r.set_over(7, 2, names(&["a"])));
     }
 }

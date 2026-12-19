@@ -253,6 +253,7 @@ impl Ctx {
                     self.anchor.release();
                     warp = Some(to);
                 }
+                Out::SinkStart { .. } | Out::SinkUp(_) => {}
             }
         }
         warp

@@ -633,6 +633,7 @@ impl Capturer {
                         log!("releasing the capture: {e}");
                     }
                 }
+                Out::SinkStart { .. } | Out::SinkUp(_) => {}
             }
         }
     }

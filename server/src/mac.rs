@@ -424,6 +424,7 @@ impl Ctx {
                     );
                     action = Some(CursorAction::Release(warp));
                 }
+                Out::SinkStart { .. } | Out::SinkUp(_) => {}
             }
         }
         action

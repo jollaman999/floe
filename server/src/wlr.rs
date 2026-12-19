@@ -866,6 +866,7 @@ impl State {
                     );
                     self.let_go(warp);
                 }
+                Out::SinkStart { .. } | Out::SinkUp(_) => {}
             }
         }
         self.out.clear();

@@ -1950,6 +1950,7 @@ mod tests {
                     y: client.1,
                 })),
                 Out::Left { .. } => events.send(Event::Send(Msg::Leave)),
+                Out::SinkStart { .. } | Out::SinkUp(_) => Ok(()),
             };
         }
     }
