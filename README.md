@@ -10,7 +10,6 @@
 
 <p align="center">
   <a href="https://github.com/jollaman999/floe/releases/latest"><img src="https://img.shields.io/github/v/release/jollaman999/floe" alt="Latest release" /></a>
-  <a href="https://github.com/jollaman999/floe/releases"><img src="https://img.shields.io/github/downloads/jollaman999/floe/total" alt="Downloads" /></a>
   <a href="https://github.com/jollaman999/homebrew-floe"><img src="https://img.shields.io/badge/Homebrew-jollaman999%2Ffloe-FBB040?logo=homebrew&logoColor=white" alt="Homebrew tap" /></a>
   <a href="https://github.com/jollaman999/scoop-floe"><img src="https://img.shields.io/scoop/v/floe?bucket=https%3A%2F%2Fgithub.com%2Fjollaman999%2Fscoop-floe&label=Scoop" alt="Scoop bucket" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/jollaman999/floe" alt="License" /></a>
