@@ -22,7 +22,7 @@ mod install;
 mod layout;
 mod layout_conf;
 mod live;
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, unix))]
 mod logfile;
 mod notify;
 mod settings_ui;
@@ -97,8 +97,14 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Command::Start => start(),
-        Command::Settings => settings_ui::run(rest),
-        Command::Info => settings_ui::run_info(),
+        Command::Settings => {
+            logfile::follow_std(false);
+            settings_ui::run(rest)
+        }
+        Command::Info => {
+            logfile::follow_std(false);
+            settings_ui::run_info()
+        }
         Command::Install => install::install(rest),
         Command::Uninstall => install::uninstall(rest),
         Command::Pair => pair(rest),
@@ -578,10 +584,11 @@ fn options_for(
 /// Without a console (the Start menu entry, autostart) the output goes to the
 /// log file, so a failure leaves a trace. Windows only: on Linux the desktop
 /// session keeps it, on macOS the launch agent sends it to the log file. The
-/// log file is kept in bounds while it runs (`logfile`).
+/// log file is kept in bounds while it runs (`logfile`), on Unix when the
+/// output was sent there (the launch agent, `start_again`, `floe install`).
 fn log_to_file_without_console() {
-    #[cfg(target_os = "macos")]
-    logfile::follow_std();
+    #[cfg(unix)]
+    logfile::follow_std(true);
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Console::GetConsoleWindow;
