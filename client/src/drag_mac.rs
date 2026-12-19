@@ -11,12 +11,22 @@
 //! operation any more, the panel moves under the cursor (no program gets the
 //! button-up there) and an Escape ends the session.
 //!
+//! A copy still coming in (`begin_streamed`) is dragged as file promises
+//! (`NSFilePromiseProvider`), one per file, so the drop goes at once: the
+//! program the files land in names a folder for each, and the file is
+//! written there as it comes (see `promise_mac`). A user who cancels the
+//! last file of a drop still being written in Finder calls the copy off
+//! (`stop_copies_with`). A copy with a folder in it is not promised: it
+//! drops the old way, once all of it is in.
+//!
 //! AppKit windows and drags live on the main thread and its event loop: the
 //! work is sent there through the main dispatch queue, and the main thread
 //! has to run `server::pump_main` (or another AppKit event loop).
 //!
 //! The parts that need no macOS calls are outside `imp`, so their tests run
 //! on every platform.
+
+use clip::files::Entry;
 
 /// The size of the window the drag starts from, in points: the press lands
 /// on it.
@@ -60,24 +70,105 @@ fn operations(cancelled: bool) -> usize {
     }
 }
 
+/// A file a drag promises instead of a path: entry `index` of the copy,
+/// `size` bytes, named `name`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Promise {
+    index: usize,
+    name: String,
+    size: u64,
+}
+
+/// The files a drag of a copy of `entries` promises, one per entry. An
+/// error for a copy with a folder in it: folders are not promised, so its
+/// drop waits for the files and hands their paths over instead.
+fn promises(entries: &[Entry]) -> Result<Vec<Promise>, String> {
+    if entries.is_empty() {
+        return Err("no files".into());
+    }
+    entries
+        .iter()
+        .enumerate()
+        .map(|(index, e)| {
+            if e.dir {
+                return Err(format!("{} is a folder; folders are not promised", e.name));
+            }
+            crate::promise_mac::checked_name(&e.name)?;
+            Ok(Promise {
+                index,
+                name: e.name.clone(),
+                size: e.size,
+            })
+        })
+        .collect()
+}
+
+/// Where a promised file of a drop is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fill {
+    /// Not asked for yet.
+    Waiting,
+    Writing,
+    /// Cancelled in Finder while written.
+    Cancelled,
+    /// Written, or failed.
+    Ended,
+}
+
+/// The drop target asks for file `i`: true when it waited, and is written
+/// now. A file is written once.
+fn fill_asked(fills: &mut [Fill], i: usize) -> bool {
+    match fills.get_mut(i) {
+        Some(f @ Fill::Waiting) => {
+            *f = Fill::Writing;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// File `i` is written, or failed.
+fn fill_ended(fills: &mut [Fill], i: usize) {
+    if let Some(f @ Fill::Writing) = fills.get_mut(i) {
+        *f = Fill::Ended;
+    }
+}
+
+/// The user cancelled file `i` in Finder. True when that leaves no file of
+/// the drop being written: nothing reads the copy any more, so it can stop.
+/// Files not asked for yet do not keep it going. A cancel that comes after
+/// the file ended changes nothing.
+fn fill_cancelled(fills: &mut [Fill], i: usize) -> bool {
+    match fills.get_mut(i) {
+        Some(f @ Fill::Writing) => *f = Fill::Cancelled,
+        _ => return false,
+    }
+    !fills.contains(&Fill::Writing)
+}
+
 #[cfg(target_os = "macos")]
-pub(crate) use imp::MacDragSink;
+pub(crate) use imp::{MacDragSink, stop_copies_with};
 
 #[cfg(target_os = "macos")]
 mod imp {
     use std::cell::RefCell;
-    use std::ffi::{CStr, c_char, c_void};
+    use std::ffi::{CStr, OsStr, c_char, c_void};
     use std::os::unix::ffi::OsStrExt;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::ptr::null_mut;
     use std::sync::Arc;
     use std::sync::Once;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc;
+    use std::sync::{Mutex, MutexGuard, mpsc};
+    use std::thread;
     use std::time::Duration;
 
-    use super::{COVER_WINDOW, CocoaRect, ICON, START_WINDOW, around, operations};
+    use super::{
+        COVER_WINDOW, CocoaRect, Fill, ICON, Promise, START_WINDOW, around, fill_asked,
+        fill_cancelled, fill_ended, operations, promises,
+    };
     use dnd::sink::DragSink;
+    use dnd::stream::{Feed, State};
 
     type Id = *mut c_void;
     type Sel = *mut c_void;
@@ -131,6 +222,8 @@ mod imp {
         fn objc_registerClassPair(class: Class);
         fn class_addMethod(class: Class, name: Sel, imp: *const c_void, types: *const c_char)
         -> u8;
+        fn objc_getProtocol(name: *const c_char) -> *mut c_void;
+        fn class_addProtocol(class: Class, protocol: *mut c_void) -> u8;
         fn objc_autoreleasePoolPush() -> *mut c_void;
         fn objc_autoreleasePoolPop(pool: *mut c_void);
     }
@@ -138,6 +231,18 @@ mod imp {
     // Linked for the classes used by name (NSWindow, NSDraggingItem, ...).
     #[link(name = "AppKit", kind = "framework")]
     unsafe extern "C" {}
+
+    #[link(name = "Foundation", kind = "framework")]
+    unsafe extern "C" {
+        static NSCocoaErrorDomain: Id;
+        static NSLocalizedDescriptionKey: Id;
+    }
+
+    // libclosure, in libSystem.
+    unsafe extern "C" {
+        fn _Block_copy(block: *const c_void) -> *mut c_void;
+        fn _Block_release(block: *const c_void);
+    }
 
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
@@ -229,6 +334,23 @@ mod imp {
     const HID_EVENT_TAP: u32 = 0;
     /// The class of the view the drag starts from.
     const VIEW_CLASS: &CStr = c"FloeDragSourceView";
+    /// The class of the object promised files are asked from.
+    const DELEGATE_CLASS: &CStr = c"FloeFilePromiseDelegate";
+    /// How long after a drop its promised files can still be asked for: the
+    /// program they land in asks right at the drop.
+    const ASK_WAIT: Duration = Duration::from_secs(30);
+    /// Most drags whose promised files can be asked for at once.
+    const PROMISED_MAX: usize = 4;
+    /// NSUTF8StringEncoding.
+    const UTF8: usize = 4;
+    /// NSUserCancelledError: the program the file was for shows no error.
+    const USER_CANCELLED: isize = 3072;
+    /// NSFileWriteUnknownError.
+    const WRITE_UNKNOWN: isize = 512;
+    /// The type of a promised file whose name says no other.
+    const ANY_DATA: &str = "public.data";
+    /// The name of a promised file the drag does not know (any more).
+    const UNKNOWN_NAME: &str = "file";
     /// How long `begin` waits for the main thread to start the drag.
     const BEGIN_WAIT: Duration = Duration::from_secs(1);
     /// How long `cancel` waits for the main thread to refuse the drop.
@@ -248,15 +370,60 @@ mod imp {
         eprintln!("{} client: {}", crate::APP, msg.as_ref());
     }
 
+    fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+        m.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What a drag carries.
+    enum Items {
+        /// Files that are at these paths by the drop.
+        Paths(Vec<PathBuf>),
+        /// Files of a copy still coming, promised: each is written where the
+        /// drop lands as it comes.
+        Promises(Arc<Feed>, Vec<Promise>),
+    }
+
     /// The drag going on, on the main thread.
     struct Current {
         window: Id,
         view: Id,
-        /// The paths to drag, until the press starts the session.
-        waiting: Option<Vec<PathBuf>>,
+        /// What to drag, until the press starts the session.
+        waiting: Option<Items>,
         cancelled: bool,
         /// Tells this drag from a later one for the delayed cleanup.
         generation: u64,
+        /// Its session drags promised files (see [`PROMISED`]).
+        promised: bool,
+    }
+
+    /// The files a drag promised, what its delegate answers from.
+    struct Promised {
+        feed: Arc<Feed>,
+        files: Vec<Promise>,
+        fills: Mutex<Vec<Fill>>,
+    }
+
+    /// The drag of `generation` promised `promised`, asked for through
+    /// `delegate`, an object retained here.
+    struct Kept {
+        generation: u64,
+        delegate: usize,
+        promised: Arc<Promised>,
+    }
+
+    /// The drags whose promised files can be asked for, oldest first.
+    static PROMISED: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+
+    type Stop = Arc<dyn Fn() + Send + Sync>;
+
+    /// Calls off the copy being received (see [`stop_copies_with`]).
+    static STOP_COPY: Mutex<Option<Stop>> = Mutex::new(None);
+
+    /// Has a copy whose dropped files were all cancelled in Finder called
+    /// off by `stop`, which calls off the copy being received. Without it,
+    /// such a copy goes on coming in for nothing.
+    pub(crate) fn stop_copies_with(stop: impl Fn() + Send + Sync + 'static) {
+        *lock(&STOP_COPY) = Some(Arc::new(stop));
     }
 
     thread_local! {
@@ -363,12 +530,16 @@ mod imp {
             }
         });
         if let Some(cur) = current {
+            let dropped = !cur.cancelled && operation != 0;
             if cur.cancelled {
                 log("file drag cancelled");
             } else if operation == 0 {
                 log("file drag ended without a drop");
             } else {
                 log("file drag dropped");
+            }
+            if cur.promised {
+                forget_later(cur.generation, dropped);
             }
             // SAFETY: on the main thread; the window of the drag that ended.
             unsafe { close(cur.window) };
@@ -378,19 +549,404 @@ mod imp {
     /// The press (or a first move with it) on the panel: starts the drag
     /// from it.
     unsafe extern "C" fn mouse_down(this: Id, _sel: Sel, event: Id) {
-        let paths = CURRENT.with(|c| {
+        let taken = CURRENT.with(|c| {
             let mut c = c.borrow_mut();
             let cur = c.as_mut().filter(|c| c.view == this && !c.cancelled)?;
-            cur.waiting.take().map(|p| (p, cur.window))
+            cur.waiting.take().map(|i| (i, cur.window, cur.generation))
         });
-        let Some((paths, window)) = paths else {
+        let Some((items, window, generation)) = taken else {
             return;
         };
         // SAFETY: on the main thread, inside the event.
-        if let Err(e) = unsafe { start_session(this, window, &paths, event) } {
-            log(format!("file drag not started: {e}"));
-            // SAFETY: as above.
-            unsafe { end_current() };
+        match unsafe { start_session(this, window, &items, generation, event) } {
+            Ok(promised) => CURRENT.with(|c| {
+                if let Some(cur) = c
+                    .borrow_mut()
+                    .as_mut()
+                    .filter(|c| c.generation == generation)
+                {
+                    cur.promised = promised;
+                }
+            }),
+            Err(e) => {
+                log(format!("file drag not started: {e}"));
+                // SAFETY: as above.
+                unsafe { end_current() };
+            }
+        }
+    }
+
+    /// Lets go of the files drag `generation` promised: at once when it
+    /// dropped nothing, else after [`ASK_WAIT`].
+    fn forget_later(generation: u64, dropped: bool) {
+        if dropped {
+            on_main_after(ASK_WAIT, move || forget(generation));
+        } else {
+            forget(generation);
+        }
+    }
+
+    /// Lets go of the files drag `generation` promised, and of their
+    /// delegate: asking for them fails from now on. Files being written go
+    /// on.
+    fn forget(generation: u64) {
+        let gone = {
+            let mut kept = lock(&PROMISED);
+            kept.iter()
+                .position(|k| k.generation == generation)
+                .map(|i| kept.remove(i))
+        };
+        if let Some(k) = gone {
+            release(k.delegate);
+        }
+    }
+
+    /// Keeps the files a drag promised, and their delegate, while they can
+    /// be asked for; lets go of the oldest beyond [`PROMISED_MAX`].
+    fn remember(k: Kept) {
+        let old = {
+            let mut kept = lock(&PROMISED);
+            kept.push(k);
+            (kept.len() > PROMISED_MAX).then(|| kept.remove(0))
+        };
+        if let Some(k) = old {
+            release(k.delegate);
+        }
+    }
+
+    fn release(delegate: usize) {
+        let _pool = Pool::new();
+        // SAFETY: retained by `start_session` and let go once, as it left
+        // `PROMISED`.
+        unsafe { msg!((); delegate as Id, c"release") };
+    }
+
+    /// The files promised through `delegate`.
+    fn promised_by(delegate: Id) -> Option<Arc<Promised>> {
+        lock(&PROMISED)
+            .iter()
+            .find(|k| k.delegate == delegate as usize)
+            .map(|k| k.promised.clone())
+    }
+
+    /// An `NSString` of `s`, autoreleased.
+    ///
+    /// # Safety
+    /// Calls into Foundation; keep a pool alive around it.
+    unsafe fn ns_string(s: &str) -> Id {
+        unsafe {
+            let o = msg!(Id; class(c"NSString"), c"alloc");
+            let o = msg!(Id; o, c"initWithBytes:length:encoding:",
+                s.as_ptr() as *const c_void => *const c_void, s.len() => usize, UTF8 => usize);
+            if o.is_null() {
+                return o;
+            }
+            msg!(Id; o, c"autorelease")
+        }
+    }
+
+    /// The uniform type of a file named `name`, from its extension.
+    ///
+    /// # Safety
+    /// Calls into Foundation; keep a pool alive around it.
+    unsafe fn file_type(name: &str) -> Id {
+        let ext = Path::new(name).extension().and_then(OsStr::to_str);
+        unsafe {
+            // UniformTypeIdentifiers, which AppKit loads on macOS 11 and
+            // later.
+            let types = class(c"UTType");
+            if let Some(ext) = ext
+                && !types.is_null()
+            {
+                let e = ns_string(ext);
+                let t = if e.is_null() {
+                    null_mut()
+                } else {
+                    msg!(Id; types, c"typeWithFilenameExtension:", e => Id)
+                };
+                if !t.is_null() {
+                    let id = msg!(Id; t, c"identifier");
+                    if !id.is_null() {
+                        return id;
+                    }
+                }
+            }
+            ns_string(ANY_DATA)
+        }
+    }
+
+    /// Where a file URL points.
+    ///
+    /// # Safety
+    /// Calls into Foundation; keep a pool alive around it.
+    unsafe fn url_path(url: Id) -> Option<PathBuf> {
+        if url.is_null() {
+            return None;
+        }
+        let p = unsafe { msg!(*const c_char; url, c"fileSystemRepresentation") };
+        if p.is_null() {
+            return None;
+        }
+        // SAFETY: a C string that lives as long as the URL.
+        let bytes = unsafe { CStr::from_ptr(p) }.to_bytes();
+        Some(PathBuf::from(OsStr::from_bytes(bytes)))
+    }
+
+    /// Which file of its drag a promise provider is for.
+    ///
+    /// # Safety
+    /// Calls into Foundation; `provider` made by `start_session`.
+    unsafe fn slot(provider: Id) -> Option<usize> {
+        unsafe {
+            let n = msg!(Id; provider, c"userInfo");
+            if n.is_null() {
+                return None;
+            }
+            Some(msg!(usize; n, c"unsignedLongValue"))
+        }
+    }
+
+    /// The `NSError` a promised file that was not written ends with.
+    ///
+    /// # Safety
+    /// Calls into Foundation; keep a pool alive around it.
+    unsafe fn ns_error(why: &str) -> Id {
+        unsafe {
+            let (code, info) = if why == crate::promise_mac::CANCELLED {
+                (USER_CANCELLED, null_mut())
+            } else {
+                let s = ns_string(why);
+                let info = if s.is_null() {
+                    null_mut()
+                } else {
+                    msg!(Id; class(c"NSDictionary"), c"dictionaryWithObject:forKey:",
+                        s => Id, NSLocalizedDescriptionKey => Id)
+                };
+                (WRITE_UNKNOWN, info)
+            };
+            msg!(Id; class(c"NSError"), c"errorWithDomain:code:userInfo:",
+                NSCocoaErrorDomain => Id, code => isize, info => Id)
+        }
+    }
+
+    /// The start of a block literal (the clang Blocks ABI) of a
+    /// `void (^)(NSError *)`.
+    #[repr(C)]
+    struct ErrorBlock {
+        isa: *const c_void,
+        flags: i32,
+        reserved: i32,
+        invoke: unsafe extern "C" fn(*mut ErrorBlock, Id),
+    }
+
+    /// The completion handler of a promised file, copied off the stack:
+    /// called once, then let go. One dropped uncalled says the file was not
+    /// written, so the program the file was for does not wait for ever.
+    struct Completion {
+        block: *mut ErrorBlock,
+        called: bool,
+    }
+
+    // SAFETY: a block copied to the heap may be called and released on any
+    // thread.
+    unsafe impl Send for Completion {}
+
+    impl Completion {
+        /// # Safety
+        /// `block` is a `void (^)(NSError *)`.
+        unsafe fn copy(block: *const ErrorBlock) -> Completion {
+            Completion {
+                // SAFETY: as the caller says.
+                block: unsafe { _Block_copy(block.cast()) }.cast(),
+                called: false,
+            }
+        }
+
+        /// Tells how the file went: `Err` with why it was not written.
+        fn call(&mut self, r: Result<(), String>) {
+            if self.called || self.block.is_null() {
+                return;
+            }
+            self.called = true;
+            let _pool = Pool::new();
+            // SAFETY: a copied block of that type, called once.
+            unsafe {
+                let error = match r {
+                    Ok(()) => null_mut(),
+                    Err(e) => ns_error(&e),
+                };
+                ((*self.block).invoke)(self.block, error);
+            }
+        }
+    }
+
+    impl Drop for Completion {
+        fn drop(&mut self) {
+            self.call(Err("the file was not written".into()));
+            if !self.block.is_null() {
+                // SAFETY: copied by `Completion::copy`.
+                unsafe { _Block_release(self.block.cast()) };
+            }
+        }
+    }
+
+    /// What the drop target asks of a promise provider: its drag's files,
+    /// which of them, and the folder and name to write it as.
+    ///
+    /// # Safety
+    /// Calls into Foundation, inside a delegate call.
+    unsafe fn asked(
+        delegate: Id,
+        provider: Id,
+        url: Id,
+    ) -> Result<(Arc<Promised>, usize, PathBuf, String), String> {
+        let p = promised_by(delegate).ok_or("the drag of this file is over")?;
+        let i = unsafe { slot(provider) }
+            .filter(|&i| i < p.files.len())
+            .ok_or("not a file of this drag")?;
+        let to = unsafe { url_path(url) }.ok_or("no path to write the file to")?;
+        let dir = to
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .ok_or_else(|| format!("no folder in {}", to.display()))?
+            .to_path_buf();
+        let name = to
+            .file_name()
+            .and_then(OsStr::to_str)
+            .map_or_else(|| p.files[i].name.clone(), str::to_owned);
+        if !fill_asked(&mut lock(&p.fills), i) {
+            return Err(format!("{} is written already", p.files[i].name));
+        }
+        Ok((p, i, dir, name))
+    }
+
+    /// `filePromiseProvider:fileNameForType:`.
+    unsafe extern "C" fn promise_name(this: Id, _sel: Sel, provider: Id, _type: Id) -> Id {
+        let name = promised_by(this).and_then(|p| {
+            // SAFETY: a provider made by `start_session`.
+            let i = unsafe { slot(provider) }?;
+            p.files.get(i).map(|f| f.name.clone())
+        });
+        // SAFETY: inside the delegate call, under AppKit's pool.
+        unsafe { ns_string(name.as_deref().unwrap_or(UNKNOWN_NAME)) }
+    }
+
+    /// `filePromiseProvider:writePromiseToURL:completionHandler:`: writes
+    /// the file on a thread of its own as it comes.
+    unsafe extern "C" fn write_promise(
+        this: Id,
+        _sel: Sel,
+        provider: Id,
+        url: Id,
+        handler: *const ErrorBlock,
+    ) {
+        // SAFETY: the handler AppKit passes, copied to outlive this call.
+        let mut done = unsafe { Completion::copy(handler) };
+        // SAFETY: inside the delegate call.
+        match unsafe { asked(this, provider, url) } {
+            Err(e) => {
+                log(format!("file drop: {e}"));
+                done.call(Err(e));
+            }
+            Ok((p, i, dir, name)) => {
+                let spawned = {
+                    let p = p.clone();
+                    thread::Builder::new()
+                        .name("promise".into())
+                        .spawn(move || write(&p, i, &dir, &name, done))
+                };
+                // The handler went with the thread and was told.
+                if let Err(e) = spawned {
+                    log(format!("file drop: no thread to write a file: {e}"));
+                    fill_ended(&mut lock(&p.fills), i);
+                }
+            }
+        }
+    }
+
+    /// Writes promised file `i` of `p` as `name` in `dir` while it comes,
+    /// then tells the drop target through `done`.
+    fn write(p: &Arc<Promised>, i: usize, dir: &Path, name: &str, mut done: Completion) {
+        let f = &p.files[i];
+        let feed = &p.feed;
+        log(format!(
+            "file drop: {} goes into {} as it comes",
+            f.name,
+            dir.display()
+        ));
+        let on_cancel = {
+            let p = p.clone();
+            move || cancelled(&p, i)
+        };
+        let r = feed
+            .reader(f.index)
+            .map_err(|e| e.to_string())
+            .and_then(|source| {
+                crate::promise_mac::fill(dir, name, f.size, source, || feed.wait(), on_cancel)
+            });
+        fill_ended(&mut lock(&p.fills), i);
+        match &r {
+            Ok(to) => log(format!("file drop: {} written", to.display())),
+            Err(e) => log(format!("file drop: {} not written: {e}", f.name)),
+        }
+        done.call(r.map(|_| ()));
+    }
+
+    /// The user cancelled promised file `i` of `p` in Finder: the copy is
+    /// called off when no other file of the drop is written.
+    fn cancelled(p: &Promised, i: usize) {
+        let last = fill_cancelled(&mut lock(&p.fills), i);
+        if !last || p.feed.state() != State::Coming {
+            return;
+        }
+        let stop = lock(&STOP_COPY).clone();
+        let id = p.feed.id();
+        match stop {
+            Some(stop) => {
+                log(format!(
+                    "file drop: copy {id:016x} cancelled in Finder; calling it off"
+                ));
+                stop();
+            }
+            None => log(format!(
+                "file drop: copy {id:016x} cancelled in Finder; it cannot be called off here"
+            )),
+        }
+    }
+
+    /// The class of the object promised files are asked from, made once.
+    ///
+    /// # Safety
+    /// Calls into the Objective-C runtime.
+    unsafe fn delegate_class() -> Class {
+        static MADE: Once = Once::new();
+        unsafe {
+            MADE.call_once(|| {
+                let cls = objc_allocateClassPair(class(c"NSObject"), DELEGATE_CLASS.as_ptr(), 0);
+                if cls.is_null() {
+                    return;
+                }
+                let name: unsafe extern "C" fn(Id, Sel, Id, Id) -> Id = promise_name;
+                let write: unsafe extern "C" fn(Id, Sel, Id, Id, *const ErrorBlock) = write_promise;
+                class_addMethod(
+                    cls,
+                    sel(c"filePromiseProvider:fileNameForType:"),
+                    name as *const c_void,
+                    c"@@:@@".as_ptr(),
+                );
+                class_addMethod(
+                    cls,
+                    sel(c"filePromiseProvider:writePromiseToURL:completionHandler:"),
+                    write as *const c_void,
+                    c"v@:@@@?".as_ptr(),
+                );
+                let protocol = objc_getProtocol(c"NSFilePromiseProviderDelegate".as_ptr());
+                if !protocol.is_null() {
+                    class_addProtocol(cls, protocol);
+                }
+                objc_registerClassPair(cls);
+            });
+            class(DELEGATE_CLASS)
         }
     }
 
@@ -478,11 +1034,11 @@ mod imp {
     }
 
     /// Puts the panel the drag starts from under the cursor; the press on
-    /// it starts the drag of `paths`.
+    /// it starts the drag of `items`.
     ///
     /// # Safety
     /// Main thread only.
-    unsafe fn start(paths: Vec<PathBuf>) -> Result<(), String> {
+    unsafe fn start(items: Items) -> Result<(), String> {
         let _pool = Pool::new();
         unsafe {
             app();
@@ -535,9 +1091,10 @@ mod imp {
                 *c.borrow_mut() = Some(Current {
                     window,
                     view,
-                    waiting: Some(paths),
+                    waiting: Some(items),
                     cancelled: false,
                     generation,
+                    promised: false,
                 })
             });
             drop_unpressed_later(generation);
@@ -562,55 +1119,145 @@ mod imp {
         });
     }
 
-    /// Starts the dragging session of `paths` from `view` (in `window`) with
-    /// the press `event`.
+    /// Adds a dragging item of pasteboard writer `writer` to `items`, its
+    /// image the icon of `path` at `frame`.
+    ///
+    /// # Safety
+    /// Calls into AppKit; keep a pool alive around it.
+    unsafe fn add_item(items: Id, writer: Id, path: &Path, frame: NSRect) {
+        unsafe {
+            let item = msg!(Id; class(c"NSDraggingItem"), c"alloc");
+            let item = msg!(Id; item, c"initWithPasteboardWriter:", writer => Id);
+            if item.is_null() {
+                return;
+            }
+            // The file is still on its way: its icon comes from its name.
+            let s = path_string(path);
+            let image = if s.is_null() {
+                null_mut()
+            } else {
+                let workspace = msg!(Id; class(c"NSWorkspace"), c"sharedWorkspace");
+                msg!(Id; workspace, c"iconForFile:", s => Id)
+            };
+            msg!((); item, c"setDraggingFrame:contents:", frame => NSRect, image => Id);
+            msg!((); items, c"addObject:", item => Id);
+            msg!((); item, c"release");
+        }
+    }
+
+    /// Adds a file promise to `items` for each of `files` of the copy of
+    /// `feed`, asked for through a new delegate, which is returned
+    /// retained.
+    ///
+    /// # Safety
+    /// Calls into AppKit; keep a pool alive around it.
+    unsafe fn add_promises(
+        items: Id,
+        feed: &Feed,
+        files: &[Promise],
+        frame: NSRect,
+    ) -> Result<Id, String> {
+        unsafe {
+            let cls = delegate_class();
+            if cls.is_null() {
+                return Err("cannot make the file promise delegate class".into());
+            }
+            let delegate = msg!(Id; cls, c"new");
+            if delegate.is_null() {
+                return Err("cannot make the file promise delegate".into());
+            }
+            let providers = class(c"NSFilePromiseProvider");
+            for (slot, f) in files.iter().enumerate() {
+                let Some(entry) = feed.entries().get(f.index) else {
+                    continue;
+                };
+                let provider = msg!(Id; providers, c"alloc");
+                let provider = msg!(Id; provider, c"initWithFileType:delegate:",
+                    file_type(&f.name) => Id, delegate => Id);
+                if provider.is_null() {
+                    continue;
+                }
+                let n = msg!(Id; class(c"NSNumber"), c"numberWithUnsignedLong:", slot => usize);
+                msg!((); provider, c"setUserInfo:", n => Id);
+                add_item(items, provider, &feed.path(entry), frame);
+                msg!((); provider, c"release");
+            }
+            Ok(delegate)
+        }
+    }
+
+    /// Starts the dragging session of `what` from `view` (in `window`) with
+    /// the press `event`. True when it drags promised files, kept as drag
+    /// `generation`'s.
     ///
     /// # Safety
     /// Main thread only, inside the event.
     unsafe fn start_session(
         view: Id,
         window: Id,
-        paths: &[PathBuf],
+        what: &Items,
+        generation: u64,
         event: Id,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let _pool = Pool::new();
         unsafe {
             let at = msg!(NSPoint; event, c"locationInWindow");
             let icon_frame: NSRect = around((at.x, at.y), ICON).into();
-            let workspace = msg!(Id; class(c"NSWorkspace"), c"sharedWorkspace");
-            let items = msg!(Id; class(c"NSMutableArray"), c"arrayWithCapacity:",
-                paths.len() => usize);
-            for path in paths {
-                let s = path_string(path);
-                if s.is_null() {
-                    continue;
+            let items = msg!(Id; class(c"NSMutableArray"), c"array");
+            let mut promised = false;
+            match what {
+                Items::Paths(paths) => {
+                    for path in paths {
+                        let s = path_string(path);
+                        if s.is_null() {
+                            continue;
+                        }
+                        let url = msg!(Id; class(c"NSURL"), c"fileURLWithPath:", s => Id);
+                        add_item(items, url, path, icon_frame);
+                    }
                 }
-                let url = msg!(Id; class(c"NSURL"), c"fileURLWithPath:", s => Id);
-                let item = msg!(Id; class(c"NSDraggingItem"), c"alloc");
-                let item = msg!(Id; item, c"initWithPasteboardWriter:", url => Id);
-                if item.is_null() {
-                    continue;
+                Items::Promises(feed, files) => {
+                    let delegate = add_promises(items, feed, files, icon_frame)?;
+                    remember(Kept {
+                        generation,
+                        delegate: delegate as usize,
+                        promised: Arc::new(Promised {
+                            feed: feed.clone(),
+                            files: files.clone(),
+                            fills: Mutex::new(vec![Fill::Waiting; files.len()]),
+                        }),
+                    });
+                    promised = true;
                 }
-                // The file is still on its way: its icon comes from its name.
-                let image = msg!(Id; workspace, c"iconForFile:", s => Id);
-                msg!((); item, c"setDraggingFrame:contents:",
-                    icon_frame => NSRect, image => Id);
-                msg!((); items, c"addObject:", item => Id);
-                msg!((); item, c"release");
             }
-            if msg!(usize; items, c"count") == 0 {
-                return Err("no path to drag".into());
-            }
-            let session = msg!(Id; view, c"beginDraggingSessionWithItems:event:source:",
-                items => Id, event => Id, view => Id);
+            let count = msg!(usize; items, c"count");
+            let session = if count == 0 {
+                null_mut()
+            } else {
+                msg!(Id; view, c"beginDraggingSessionWithItems:event:source:",
+                    items => Id, event => Id, view => Id)
+            };
             if session.is_null() {
-                return Err("macOS did not start the drag".into());
+                if promised {
+                    forget(generation);
+                }
+                return Err(if count == 0 {
+                    "nothing to drag".into()
+                } else {
+                    "macOS did not start the drag".into()
+                });
             }
             msg!((); session, c"setAnimatesToStartingPositionsOnCancelOrFail:", 0u8 => u8);
             // The drop goes to the window under the cursor, not this one.
             msg!((); window, c"setIgnoresMouseEvents:", 1u8 => u8);
-            log(format!("file drag started with {} item(s)", paths.len()));
-            Ok(())
+            if promised {
+                log(format!(
+                    "file drag started with {count} promised file(s); they are written where they land as they come"
+                ));
+            } else {
+                log(format!("file drag started with {count} item(s)"));
+            }
+            Ok(promised)
         }
     }
 
@@ -621,6 +1268,10 @@ mod imp {
     /// Main thread only.
     unsafe fn end_current() {
         if let Some(cur) = CURRENT.with(|c| c.borrow_mut().take()) {
+            if cur.promised {
+                // It may have dropped.
+                forget_later(cur.generation, true);
+            }
             // SAFETY: on the main thread; made by `start`.
             unsafe { close(cur.window) };
         }
@@ -691,14 +1342,10 @@ mod imp {
         pub(crate) fn new() -> MacDragSink {
             MacDragSink { _private: () }
         }
-    }
 
-    impl DragSink for MacDragSink {
-        fn press_after_begin(&self) -> bool {
-            true
-        }
-
-        fn begin(&mut self, paths: Vec<PathBuf>) -> Result<(), String> {
+        /// Puts the panel the drag of `items` starts from under the cursor,
+        /// on the main thread.
+        fn begin_with(&mut self, items: Items) -> Result<(), String> {
             let (tx, rx) = mpsc::channel();
             // Set when `begin` gave up waiting, so a late start does not
             // leave a drag nobody follows.
@@ -710,7 +1357,7 @@ mod imp {
                         return;
                     }
                     // SAFETY: on the main thread.
-                    let r = unsafe { start(paths) };
+                    let r = unsafe { start(items) };
                     if r.is_ok() && tx.send(Ok(())).is_err() {
                         // SAFETY: as above.
                         unsafe {
@@ -729,6 +1376,27 @@ mod imp {
                     Err("the main thread runs no AppKit event loop".into())
                 }
             }
+        }
+    }
+
+    impl DragSink for MacDragSink {
+        fn press_after_begin(&self) -> bool {
+            true
+        }
+
+        fn begin(&mut self, paths: Vec<PathBuf>) -> Result<(), String> {
+            self.begin_with(Items::Paths(paths))
+        }
+
+        fn streams(&self) -> bool {
+            true
+        }
+
+        /// Drags the files of `feed` as file promises; `paths` are where
+        /// they come in, which the promises do not hand over.
+        fn begin_streamed(&mut self, _paths: Vec<PathBuf>, feed: Arc<Feed>) -> Result<(), String> {
+            let files = promises(feed.entries())?;
+            self.begin_with(Items::Promises(feed, files))
         }
 
         fn cancel(&mut self) {
@@ -816,6 +1484,97 @@ mod imp {
             assert!(r.is_err());
             assert!(at.elapsed() < BEGIN_WAIT * 3);
         }
+
+        fn file(name: &str, dir: bool) -> clip::files::Entry {
+            clip::files::Entry {
+                name: name.into(),
+                size: 10,
+                dir,
+                src: None,
+            }
+        }
+
+        #[test]
+        fn a_copy_with_a_folder_is_not_promised_and_files_are() {
+            let mut sink = MacDragSink::new();
+            assert!(sink.streams());
+            let dir = std::env::temp_dir().join("floe-promise-sink-test");
+            let feed = Feed::new(
+                1,
+                dir.clone(),
+                Arc::from(vec![file("d", true), file("d/a", false)]),
+            );
+            let r = sink.begin_streamed(vec![dir.join("d")], feed);
+            assert!(r.as_ref().is_err_and(|e| e.contains("folder")), "{r:?}");
+            // Files go on to the main thread, which runs no loop here.
+            let feed = Feed::new(2, dir.clone(), Arc::from(vec![file("a.txt", false)]));
+            let r = sink.begin_streamed(vec![dir.join("a.txt")], feed);
+            assert!(r.as_ref().is_err_and(|e| e.contains("event loop")), "{r:?}");
+        }
+
+        #[test]
+        fn the_delegate_class_answers_for_promised_files() {
+            // SAFETY: runtime queries; no object is made.
+            unsafe {
+                let cls = delegate_class();
+                assert!(!cls.is_null());
+                for name in [
+                    c"filePromiseProvider:fileNameForType:",
+                    c"filePromiseProvider:writePromiseToURL:completionHandler:",
+                ] {
+                    let yes = msg!(u8; cls, c"instancesRespondToSelector:", sel(name) => Sel);
+                    assert_ne!(yes, 0, "{name:?}");
+                }
+                assert!(!class(c"NSFilePromiseProvider").is_null());
+            }
+        }
+
+        /// The UTF-8 of an `NSString`.
+        unsafe fn text(s: Id) -> String {
+            unsafe {
+                let p = msg!(*const c_char; s, c"UTF8String");
+                CStr::from_ptr(p).to_string_lossy().into_owned()
+            }
+        }
+
+        #[test]
+        fn a_file_type_comes_from_the_extension() {
+            let _pool = Pool::new();
+            // SAFETY: Foundation calls with a pool.
+            unsafe {
+                assert_eq!(text(file_type("README")), ANY_DATA);
+                if !class(c"UTType").is_null() {
+                    assert_eq!(text(file_type("a b.txt")), "public.plain-text");
+                }
+                assert!(!file_type("x.zzz-floe").is_null());
+            }
+        }
+
+        #[test]
+        fn a_cancel_tells_no_error_and_a_failure_tells_why() {
+            let _pool = Pool::new();
+            // SAFETY: Foundation calls with a pool.
+            unsafe {
+                let e = ns_error(crate::promise_mac::CANCELLED);
+                assert_eq!(msg!(isize; e, c"code"), USER_CANCELLED);
+                let e = ns_error("no room left");
+                assert_eq!(msg!(isize; e, c"code"), WRITE_UNKNOWN);
+                let why = msg!(Id; e, c"localizedDescription");
+                assert_eq!(text(why), "no room left");
+            }
+        }
+
+        #[test]
+        fn a_file_url_gives_its_path() {
+            let _pool = Pool::new();
+            let path = Path::new("/tmp/floe drop/a b.txt");
+            // SAFETY: Foundation calls with a pool.
+            unsafe {
+                let url = msg!(Id; class(c"NSURL"), c"fileURLWithPath:", path_string(path) => Id);
+                assert_eq!(url_path(url).as_deref(), Some(path));
+                assert_eq!(url_path(null_mut()), None);
+            }
+        }
     }
 }
 
@@ -850,5 +1609,88 @@ mod tests {
         assert_eq!(operations(true), DRAG_NONE);
         assert_eq!(operations(false) & DRAG_COPY, DRAG_COPY);
         assert_ne!(operations(false), DRAG_NONE);
+    }
+
+    fn entry(name: &str, size: u64, dir: bool) -> Entry {
+        Entry {
+            name: name.into(),
+            size,
+            dir,
+            src: None,
+        }
+    }
+
+    #[test]
+    fn files_are_promised_one_each_in_order() {
+        let got = promises(&[entry("a.txt", 3, false), entry("big.iso", 9 << 30, false)]);
+        assert_eq!(
+            got,
+            Ok(vec![
+                Promise {
+                    index: 0,
+                    name: "a.txt".into(),
+                    size: 3
+                },
+                Promise {
+                    index: 1,
+                    name: "big.iso".into(),
+                    size: 9 << 30
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn a_folder_or_a_bad_name_is_not_promised() {
+        let folder = promises(&[
+            entry("a.txt", 3, false),
+            entry("d", 0, true),
+            entry("d/b", 1, false),
+        ]);
+        assert!(
+            folder.as_ref().is_err_and(|e| e.contains("folder")),
+            "{folder:?}"
+        );
+        assert!(promises(&[]).is_err());
+        for bad in ["..", "x/y", ""] {
+            assert!(promises(&[entry(bad, 1, false)]).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_is_written_once() {
+        let mut f = [Fill::Waiting, Fill::Waiting];
+        assert!(fill_asked(&mut f, 1));
+        assert!(!fill_asked(&mut f, 1));
+        assert!(!fill_asked(&mut f, 2));
+        assert_eq!(f, [Fill::Waiting, Fill::Writing]);
+        fill_ended(&mut f, 1);
+        assert!(!fill_asked(&mut f, 1));
+        assert_eq!(f, [Fill::Waiting, Fill::Ended]);
+    }
+
+    #[test]
+    fn the_copy_stops_with_the_last_file_written_cancelled() {
+        let mut f = [Fill::Writing, Fill::Writing, Fill::Waiting];
+        // Another is still written: the copy goes on.
+        assert!(!fill_cancelled(&mut f, 0));
+        assert_eq!(f[0], Fill::Cancelled);
+        // Twice, or after it ended: nothing more.
+        assert!(!fill_cancelled(&mut f, 0));
+        // The last one written: one not asked for does not keep it going.
+        assert!(fill_cancelled(&mut f, 1));
+        assert_eq!(f, [Fill::Cancelled, Fill::Cancelled, Fill::Waiting]);
+        // A cancelled file that then fails stays cancelled.
+        fill_ended(&mut f, 1);
+        assert_eq!(f[1], Fill::Cancelled);
+    }
+
+    #[test]
+    fn a_cancel_after_the_file_ended_stops_nothing() {
+        let mut f = [Fill::Writing];
+        fill_ended(&mut f, 0);
+        assert!(!fill_cancelled(&mut f, 0));
+        assert_eq!(f, [Fill::Ended]);
+        assert!(!fill_cancelled(&mut f, 5));
     }
 }

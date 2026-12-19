@@ -28,7 +28,9 @@
 //!
 //! On macOS the injector posts Quartz events instead, the screen is every
 //! active display together, and the pasteboard is shared (text, HTML and
-//! PNG; not files).
+//! PNG). Files come over too, but copied ones are not put on the
+//! pasteboard: dragged ones are dropped as file promises, written where they
+//! land while they come.
 
 use std::fmt;
 use std::io;
@@ -61,6 +63,8 @@ mod mac;
 mod mac_logic;
 #[cfg(target_os = "linux")]
 pub mod portal;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod promise_mac;
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 mod session;
 #[cfg(windows)]
@@ -163,9 +167,17 @@ pub fn run_with(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientErro
         };
         #[cfg(target_os = "macos")]
         let (inj, injector) = mac::start(events_tx.clone(), status.clone())?;
-        #[cfg(target_os = "linux")]
         if let Some(link) = &inj.clip {
             filelink::enable(link);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(files) = inj.clip.as_ref().and_then(|l| l.files()) {
+            let files = Arc::downgrade(&files);
+            drag_mac::stop_copies_with(move || {
+                if let Some(f) = files.upgrade() {
+                    f.cancel_incoming();
+                }
+            });
         }
         let screen = session::wait_screen(&events)?;
         let r = session::serve(&cfg, screen, &inj, &status, &events_tx, &events);
