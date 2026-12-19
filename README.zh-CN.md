@@ -60,18 +60,9 @@ Deskflow 和 Lan Mouse 的内容于 2026 年 12 月对照其源代码（Deskflow
 
 ### 光标延迟
 
-<p align="center"><img src="docs/latency.svg" alt="Floe、Deskflow 和 Lan Mouse 的光标延迟：1000 Hz 和 125 Hz 鼠标，干净网络、1% 丢包加 2 ms 抖动、客户端 CPU 繁忙" width="860" /></p>
-
-在一台电脑上测量，每个工具的服务端和客户端各自运行在容器中（方法和脚本见
-`scripts/bench`）。在干净的网络上，三者的中位数相差不到 0.05 毫秒。Floe 领先的
-地方在丢包时的长尾：Floe 不会等在丢失或迟到的数据包后面，而 Deskflow 要等待 TCP
-重传（这里最长 216 毫秒），Lan Mouse 的光标则会落后丢失的数据包所带的那段相对
-位移。在干净的网络上 Lan Mouse 的长尾最短；用 125 Hz 鼠标时，Deskflow 的中位数
-慢约 0.6 毫秒。
-
 <p align="center"><img src="docs/latency-windows.svg" alt="从 Windows 11 服务端到 Ubuntu 26.04 GNOME 客户端，Floe、Deskflow 和 Lan Mouse 的光标延迟：1000 Hz 和 125 Hz 鼠标，干净网络、1% 丢包加 2 ms 抖动" width="860" /></p>
 
-我们也在两台电脑之间做了测量：Windows 11 服务端和 Ubuntu 26.04 GNOME（Wayland）
+我们在两台电脑之间做了测量：Windows 11 服务端和 Ubuntu 26.04 GNOME（Wayland）
 客户端接在同一个 2.5 Gbit 有线局域网上，各工具使用各自的官方构建。用 1000 Hz
 鼠标、在干净的网络上，三者的中位数相差不到 0.3 毫秒，Floe 与 Lan Mouse 的差距在
 两台电脑时钟对齐的误差以内。用 125 Hz 鼠标时 Floe 的中位数最低（Floe 0.62 毫秒，

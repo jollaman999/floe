@@ -67,19 +67,9 @@ Deskflow と Lan Mouse に関する内容は、2026 年 12 月にソースコー
 
 ### カーソルの遅延
 
-<p align="center"><img src="docs/latency.svg" alt="Floe、Deskflow、Lan Mouse のカーソルの遅延。1000 Hz と 125 Hz のマウス、きれいなネットワーク、損失 1% と揺らぎ 2 ms、忙しいクライアント CPU" width="860" /></p>
-
-1 台の PC で、ツールごとにサーバーとクライアントをそれぞれコンテナで動かして
-測りました(方法とスクリプトは `scripts/bench`)。きれいなネットワークでは、3 つの
-中央値の差は 0.05 ms 以内です。Floe が勝るのは、パケットが失われたときの裾です。
-Floe は失われたり遅れたりしたパケットの後ろで待ちませんが、Deskflow は TCP の
-再送を待ち(ここでは最大 216 ms)、Lan Mouse は失われたパケットが運んでいた
-相対移動の分だけカーソルが遅れます。きれいなネットワークの裾は Lan Mouse が
-最も短く、125 Hz のマウスでは Deskflow の中央値が約 0.6 ms 遅くなります。
-
 <p align="center"><img src="docs/latency-windows.svg" alt="Windows 11 サーバーから Ubuntu 26.04 GNOME クライアントへの Floe、Deskflow、Lan Mouse のカーソルの遅延。1000 Hz と 125 Hz のマウス、きれいなネットワーク、損失 1% と揺らぎ 2 ms" width="860" /></p>
 
-2 台のコンピューターの間でも測りました。Windows 11 のサーバーと Ubuntu 26.04
+2 台のコンピューターの間で測りました。Windows 11 のサーバーと Ubuntu 26.04
 GNOME(Wayland)のクライアントを同じ 2.5 Gbit の有線 LAN につなぎ、各ツールの
 公式ビルドを使っています。1000 Hz のマウスときれいなネットワークでは 3 つの
 中央値の差は 0.3 ms 以内で、Floe と Lan Mouse の差は 2 台の時計を合わせる誤差の

@@ -67,19 +67,9 @@ Deskflow and Lan Mouse cells were checked against their source code (Deskflow v1
 
 ### Cursor latency
 
-<p align="center"><img src="docs/latency.svg" alt="Cursor latency of Floe, Deskflow and Lan Mouse at 1000 Hz and 125 Hz, on a clean network, with 1% loss and 2 ms jitter, and with a busy client CPU" width="860" /></p>
-
-Measured on one PC, each tool's server and client in its own container
-(method and script in `scripts/bench`). On a clean network the three are
-within 0.05 ms of each other at the median. Floe pulls ahead in the tail when
-packets are lost: it waits behind no lost or late packet, while Deskflow's TCP
-waits for the resend (up to 216 ms here) and Lan Mouse's cursor falls behind by
-the relative move a lost packet carried. On a clean network Lan Mouse has the
-shortest tail, and with a 125 Hz mouse Deskflow's median is about 0.6 ms later.
-
 <p align="center"><img src="docs/latency-windows.svg" alt="Cursor latency of Floe, Deskflow and Lan Mouse from a Windows 11 server to an Ubuntu 26.04 GNOME client at 1000 Hz and 125 Hz, on a clean network and with 1% loss and 2 ms jitter" width="860" /></p>
 
-Measured again between two computers: a Windows 11 server and an Ubuntu 26.04
+Measured between two computers: a Windows 11 server and an Ubuntu 26.04
 GNOME (Wayland) client on the same 2.5 Gbit wired LAN, with each tool's own
 builds. With a 1000 Hz mouse on a clean network the three medians are within
 0.3 ms, and Floe and Lan Mouse are within the clock-sync error of each other.

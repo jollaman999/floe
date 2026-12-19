@@ -2,7 +2,7 @@
 
 Measures how long a mouse move on the server takes to show up as a cursor move
 on the client, for Floe, Deskflow and Lan Mouse, on one machine, in throwaway
-Docker containers. It draws the chart in `docs/latency.svg`.
+Docker containers, and draws a chart of the results.
 
 ```sh
 scripts/bench/run.sh                       # everything, about 25 minutes
@@ -12,8 +12,7 @@ scripts/bench/run.sh --tools "floe deskflow" --conds clean --rates 1000 --runs 3
 Needs Docker and Python 3 on the host, and network access the first time (the
 image downloads the release builds). Results go to `target/bench/<time>/`:
 one folder per run with the raw `inject.txt` and `observe.txt`, the tool logs,
-the versions, `summary.json` and `latency.svg`. Copy the SVG to
-`docs/latency.svg` to update the README chart.
+the versions, `summary.json` and the chart `latency.svg`.
 
 Options: `--tools` (`floe deskflow lanmouse`), `--conds` (`clean lossy busy`),
 `--rates` (`1000 125`), `--runs N` (5), `--out DIR`, `--no-build`, `--keep`
