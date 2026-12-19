@@ -1,10 +1,11 @@
 //! `floe install` and `floe uninstall`: the program in a fixed place, started
-//! at login as the server or the client, an entry in the app menu, and on a
-//! Windows server the firewall rules (asked for once through UAC).
+//! at login as the server or the client (a launch agent on macOS), an entry in
+//! the app menu (Linux and Windows), and on a Windows server the firewall
+//! rules (asked for once through UAC).
 
 use std::fs;
 use std::path::{Path, PathBuf};
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use std::process::Command;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -15,7 +16,10 @@ use crate::config;
 /// Install leaves the program where it is and only starts it at login, and
 /// updates come from that package manager.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", windows)),
+    allow(dead_code)
+)]
 pub struct Managed {
     /// The package manager, named as a user knows it.
     pub by: &'static str,
@@ -24,6 +28,7 @@ pub struct Managed {
     /// Where the program stays across updates: start at login runs it.
     pub program: PathBuf,
     /// Whether the package gives Floe its app menu entry and icon.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub has_menu: bool,
 }
 
@@ -81,7 +86,7 @@ fn managed_at(exe: &Path) -> Option<Managed> {
 
 /// The program that starts at login: the package's when a package manager
 /// keeps Floe, else the copy Install put in its fixed place.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn program() -> PathBuf {
     managed().map_or_else(paths::bin, |m| m.program)
 }
@@ -250,7 +255,7 @@ fn start_program(role: &str) -> Started {
     Started::Now
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn start_program(_role: &str) -> Started {
     Started::Failed("not available on this system yet".into())
 }
@@ -279,14 +284,14 @@ pub fn uninstall(args: &[String]) -> ExitCode {
 /// Whether Floe is installed: the program is in its fixed place, or, kept
 /// by a package manager, it starts at login.
 pub fn installed() -> bool {
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
         if managed().is_some() {
             return autostart_enabled();
         }
         paths::bin().exists()
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         false
     }
@@ -421,7 +426,7 @@ fn remove_dir(p: &Path) -> std::io::Result<()> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod paths {
     use std::path::PathBuf;
 
@@ -437,14 +442,24 @@ mod paths {
     pub fn bin() -> PathBuf {
         home().join(".local/bin/floe")
     }
+    #[cfg(target_os = "linux")]
     pub fn icon() -> PathBuf {
         xdg("XDG_DATA_HOME", ".local/share").join("icons/hicolor/256x256/apps/floe.png")
     }
+    #[cfg(target_os = "linux")]
     pub fn menu() -> PathBuf {
         xdg("XDG_DATA_HOME", ".local/share").join("applications/floe.desktop")
     }
+    #[cfg(target_os = "linux")]
     pub fn autostart() -> PathBuf {
         xdg("XDG_CONFIG_HOME", ".config").join("autostart/floe.desktop")
+    }
+    /// The launch agent that starts Floe at login.
+    #[cfg(target_os = "macos")]
+    pub fn agent() -> PathBuf {
+        home()
+            .join("Library/LaunchAgents")
+            .join(format!("{}.plist", super::AGENT_LABEL))
     }
     pub fn state() -> PathBuf {
         xdg("XDG_STATE_HOME", ".local/state").join("floe")
@@ -792,23 +807,211 @@ fn do_uninstall(purge: bool) -> Vec<(&'static str, std::io::Result<()>)> {
     out
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+/// The launch agent's name, as launchd and `launchctl` know it.
+#[cfg(any(target_os = "macos", test))]
+const AGENT_LABEL: &str = "io.github.jollaman999.floe";
+
+/// The launch agent that runs `bin ROLE` at login, its output added to `log`.
+/// Its processes stay when the first one ends: a server or client that starts
+/// again (a role change, an update) does so as a new process and lets the old
+/// one end, which launchd would otherwise take with it.
+#[cfg(any(target_os = "macos", test))]
+fn launch_agent(bin: &Path, role: &str, log: &Path) -> String {
+    let x = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+    let bin = x(&bin.to_string_lossy());
+    let log = x(&log.to_string_lossy());
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>{AGENT_LABEL}</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>{bin}</string>
+		<string>{role}</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>AbandonProcessGroup</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>{log}</string>
+	<key>StandardErrorPath</key>
+	<string>{log}</string>
+</dict>
+</plist>
+"#
+    )
+}
+
+/// The user's launchd domain, where the launch agent is loaded.
+#[cfg(target_os = "macos")]
+fn agent_domain() -> String {
+    unsafe extern "C" {
+        fn getuid() -> u32;
+    }
+    // SAFETY: getuid has no preconditions and cannot fail.
+    format!("gui/{}", unsafe { getuid() })
+}
+
+/// Runs `launchctl` with `args`: its output, or what went wrong.
+#[cfg(target_os = "macos")]
+fn launchctl(args: &[&str]) -> Result<String, String> {
+    let out = Command::new("launchctl")
+        .args(args)
+        .output()
+        .map_err(|e| format!("launchctl: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    if out.status.success() {
+        Ok(text)
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr);
+        Err(format!(
+            "launchctl {}: {}",
+            args.first().unwrap_or(&""),
+            err.trim()
+        ))
+    }
+}
+
+/// How a job that is no longer running ended, from `launchctl print`: its
+/// last exit code, or `None` while it runs or has not ended.
+#[cfg(any(target_os = "macos", test))]
+fn agent_ended(print: &str) -> Option<String> {
+    let field = |name: &str| {
+        print.lines().find_map(|l| {
+            let (k, v) = l.trim().split_once(" = ")?;
+            (k == name).then(|| v.trim().to_string())
+        })
+    };
+    if field("state").as_deref() == Some("running") {
+        return None;
+    }
+    field("last exit code").filter(|c| !c.starts_with('('))
+}
+
+/// Whether Floe starts at login.
+#[cfg(target_os = "macos")]
+pub fn autostart_enabled() -> bool {
+    paths::agent().exists()
+}
+
+/// Makes Floe start at login as `role`, or not. Turned off, the launch agent
+/// is only taken away: Floe running now goes on until it quits.
+#[cfg(target_os = "macos")]
+pub fn set_autostart(role: &str, on: bool) -> Result<(), String> {
+    let path = paths::agent();
+    if !on {
+        return remove(&path).map_err(|e| format!("launch agent: {e}"));
+    }
+    let bin = match managed() {
+        Some(m) => m.program,
+        None if paths::bin().exists() => paths::bin(),
+        None => std::env::current_exe().map_err(|e| e.to_string())?,
+    };
+    if let Some(d) = path.parent() {
+        fs::create_dir_all(d).map_err(|e| format!("launch agent folder: {e}"))?;
+    }
+    let log = crate::live::log_path();
+    if let Some(d) = log.parent() {
+        let _ = fs::create_dir_all(d);
+    }
+    fs::write(&path, launch_agent(&bin, role, &log)).map_err(|e| format!("launch agent: {e}"))
+}
+
+/// Starts the installed program as `role` through launchd, as at login: no
+/// terminal holds it, and macOS asks for the permissions for Floe itself.
+#[cfg(target_os = "macos")]
+fn start_program(role: &str) -> Started {
+    if let Err(e) = set_autostart(role, true) {
+        return Started::Failed(e);
+    }
+    let domain = agent_domain();
+    let job = format!("{domain}/{AGENT_LABEL}");
+    // Loaded by an install before: loaded again to start it.
+    let _ = launchctl(&["bootout", &job]);
+    let agent = paths::agent();
+    if let Err(e) = launchctl(&["bootstrap", &domain, &agent.to_string_lossy()]) {
+        return Started::Failed(e);
+    }
+    // One that cannot start (no permission, say) ends within a moment.
+    let until = Instant::now() + START_WATCH;
+    while Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+        if let Some(code) = launchctl(&["print", &job])
+            .ok()
+            .as_deref()
+            .and_then(agent_ended)
+        {
+            return Started::Failed(format!(
+                "it ended at once (exit code {code}); see {}",
+                crate::live::log_path().display()
+            ));
+        }
+    }
+    Started::Now
+}
+
+#[cfg(target_os = "macos")]
+fn do_install(role: &str) -> Result<PathBuf, String> {
+    let bin = match managed() {
+        Some(m) => m.program,
+        None => {
+            let bin = paths::bin();
+            copy_self(&bin).map_err(|e| format!("copying the program: {e}"))?;
+            bin
+        }
+    };
+    set_autostart(role, true)?;
+    Ok(bin)
+}
+
+#[cfg(target_os = "macos")]
+fn do_uninstall(purge: bool) -> Vec<(&'static str, std::io::Result<()>)> {
+    // Asked to quit first, so it lets go of the input; taking the agent away
+    // would end it at once.
+    let _ = stop_running();
+    let _ = launchctl(&["bootout", &format!("{}/{AGENT_LABEL}", agent_domain())]);
+    let mut out = vec![("launch agent", remove(&paths::agent()))];
+    // A package's program goes with the package.
+    if managed().is_none() {
+        out.push(("program", remove(&paths::bin())));
+    }
+    if purge {
+        out.push(("received files", remove_dir(&paths::cache())));
+        out.push(("log", remove_dir(&paths::state())));
+        if let Some(dir) = config::path().and_then(|p| p.parent().map(Path::to_path_buf)) {
+            out.push(("settings", remove_dir(&dir)));
+        }
+    }
+    out
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub fn autostart_enabled() -> bool {
     false
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub fn set_autostart(_role: &str, _on: bool) -> Result<(), String> {
     Err("not available on this system yet".into())
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn do_install(_role: &str) -> Result<PathBuf, String> {
     let _ = copy_self;
     Err("not available on this system yet".into())
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn do_uninstall(_purge: bool) -> Vec<(&'static str, std::io::Result<()>)> {
     let _ = (remove, remove_dir);
     vec![(
@@ -860,6 +1063,54 @@ mod firewall_tests {
         }
         // Passed inside double quotes to the elevated PowerShell.
         assert!(!r.contains('"'), "{r}");
+    }
+}
+
+#[cfg(test)]
+mod agent_tests {
+    use super::*;
+
+    #[test]
+    fn the_launch_agent_runs_the_role_at_login() {
+        let a = launch_agent(
+            Path::new("/Users/u/.local/bin/floe"),
+            "server",
+            Path::new("/Users/u/.local/state/floe/floe.log"),
+        );
+        assert!(
+            a.contains("<string>io.github.jollaman999.floe</string>"),
+            "{a}"
+        );
+        assert!(
+            a.contains(
+                "<array>\n\t\t<string>/Users/u/.local/bin/floe</string>\n\t\t<string>server</string>\n\t</array>"
+            ),
+            "{a}"
+        );
+        assert!(a.contains("<key>RunAtLoad</key>\n\t<true/>"), "{a}");
+        assert!(
+            a.contains("<key>AbandonProcessGroup</key>\n\t<true/>"),
+            "{a}"
+        );
+        assert!(
+            a.contains("<key>StandardErrorPath</key>\n\t<string>/Users/u/.local/state/floe/floe.log</string>"),
+            "{a}"
+        );
+        let odd = launch_agent(Path::new("/Users/a&b/<x>/floe"), "client", Path::new("/l"));
+        assert!(
+            odd.contains("<string>/Users/a&amp;b/&lt;x&gt;/floe</string>"),
+            "{odd}"
+        );
+    }
+
+    #[test]
+    fn an_agent_that_ended_is_told_from_launchctl_print() {
+        let running = "gui/501/io.github.jollaman999.floe = {\n\tstate = running\n\tpid = 812\n\tlast exit code = (never exited)\n}";
+        assert_eq!(agent_ended(running), None);
+        let never = "\tstate = spawn scheduled\n\tlast exit code = (never exited)\n";
+        assert_eq!(agent_ended(never), None);
+        let ended = "\tstate = not running\n\tlast exit code = 1\n";
+        assert_eq!(agent_ended(ended).as_deref(), Some("1"));
     }
 }
 

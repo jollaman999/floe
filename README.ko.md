@@ -158,11 +158,18 @@ Floe가 가장 낮습니다.
      ```
 
      파일 관리자에서 더블 클릭하면 프로그램이 실행되지 않을 수 있습니다.
-   - macOS: macOS에서는 아직 설치를 지원하지 않습니다. 파일에 실행 권한을
-     주고(`chmod +x`) 터미널에서 `./floe-macos-aarch64`(Intel Mac은
-     `floe-macos-x86_64`)를 실행하면 설정 창이 열립니다. 설정을 마친 뒤 터미널에서
-     `./floe-macos-aarch64 server` 또는 `client`로 시작합니다. 로그인할 때
-     자동으로 시작되지는 않습니다.
+   - macOS: 실행 권한을 주고, 브라우저가 내려받은 파일에 붙이는 격리 표시를
+     지운 뒤 터미널에서 실행합니다. 격리 표시가 붙은 채로는 Apple 공증을 받지 않은
+     프로그램을 macOS가 실행하지 않습니다.
+
+     ```sh
+     chmod +x floe-macos-aarch64
+     xattr -d com.apple.quarantine floe-macos-aarch64
+     ./floe-macos-aarch64
+     ```
+
+     Intel Mac에서는 파일 이름이 `floe-macos-x86_64`입니다. `curl`로 받은 파일에는
+     격리 표시가 없어 `xattr`가 `No such xattr`라고 하는데, 무시해도 됩니다.
 
 3. 설정 창이 열립니다.
 
@@ -183,6 +190,11 @@ Floe가 가장 낮습니다.
    방화벽을 통과하도록 한 번 허용해야 합니다. 허용 대상은 서버 포트(설정에서
    바꾸지 않았다면 24900번)의 TCP와 UDP이고, 개인·도메인·공용 네트워크 모두에서
    허용됩니다. 포트를 바꾼 뒤에는 **다시 설치**를 누르세요.
+   macOS에서는 Floe가 `~/.local/bin/floe`에 복사되고, 런치 에이전트
+   (`~/Library/LaunchAgents/io.github.jollaman999.floe.plist`)로 로그인할 때
+   시작됩니다. 이제 터미널 안에서 돌지 않으므로, macOS가 물으면 시스템 설정 >
+   개인정보 보호 및 보안 > 손쉬운 사용에서 `floe` 자체를 허용하고, 서버라면 입력
+   모니터링도 허용하세요.
 
    터미널에서는 `floe install server` 또는 `floe install client`로 같은 일을
    합니다(`floe` 자리에는 내려받은 파일 이름을 씁니다).

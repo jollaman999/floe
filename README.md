@@ -161,11 +161,19 @@ at the median and at the 99th percentile.
      ```
 
      Double-clicking it in a file manager may not run programs.
-   - macOS: Install is not available on macOS yet. Make the file executable
-     (`chmod +x`) and run `./floe-macos-aarch64` (`floe-macos-x86_64` on
-     Intel) from a terminal for the settings window. Once it is set, start it
-     from a terminal with `./floe-macos-aarch64 server` or `client`; it does
-     not start at login.
+   - macOS: make it executable, take away the quarantine mark a browser puts
+     on a download (macOS refuses to start a program that carries it and is
+     not notarized by Apple), and run it from a terminal:
+
+     ```sh
+     chmod +x floe-macos-aarch64
+     xattr -d com.apple.quarantine floe-macos-aarch64
+     ./floe-macos-aarch64
+     ```
+
+     On an Intel Mac the file is `floe-macos-x86_64`. A file fetched with
+     `curl` carries no such mark, and `xattr` then says `No such xattr`,
+     which can be ignored.
 
 3. The settings window opens:
 
@@ -186,6 +194,11 @@ at the median and at the 99th percentile.
    through UAC to let Floe through the firewall: TCP and UDP on the server's
    port (24900 unless the settings say otherwise), on private, domain and
    public networks alike. After changing the port, press **Install again**.
+   On macOS, Floe goes to `~/.local/bin/floe` and starts at login through a
+   launch agent (`~/Library/LaunchAgents/io.github.jollaman999.floe.plist`);
+   it no longer runs inside the terminal, so allow `floe` itself under System
+   Settings > Privacy & Security > Accessibility, and on a server Input
+   Monitoring too, when macOS asks.
 
    From a terminal the same is `floe install server` or `floe install client`
    (with the downloaded file's name for `floe`).

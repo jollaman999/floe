@@ -26,6 +26,29 @@ jobs:
         run: cargo build --all-targets
       - name: Test
         run: cargo test
+      - name: Install and uninstall
+        # Installs as a user does, through launchd. The runner gives Floe no
+        # Accessibility permission, so the client may end at once: this checks
+        # what install puts in place and loads, and that uninstall takes it away.
+        run: |
+          set -x
+          job="gui/$(id -u)/io.github.jollaman999.floe"
+          plist="$HOME/Library/LaunchAgents/io.github.jollaman999.floe.plist"
+          target/debug/floe install client
+          test -x "$HOME/.local/bin/floe"
+          plutil -lint "$plist"
+          cat "$plist"
+          launchctl print "$job"
+          # Install again loads the agent again.
+          target/debug/floe install client
+          launchctl print "$job"
+          target/debug/floe uninstall
+          test ! -e "$HOME/.local/bin/floe"
+          test ! -e "$plist"
+          if launchctl print "$job"; then echo "still loaded after uninstall"; exit 1; fi
+      - name: Floe log
+        if: always()
+        run: cat "$HOME/.local/state/floe/floe.log" || true
 
   release-binaries:
     # Builds the macOS programs for a pushed release tag and keeps them as

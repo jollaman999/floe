@@ -145,9 +145,17 @@ Lan Mouse 0.71 毫秒，Deskflow 1.82 毫秒）：光标在 Floe 客户端上移
      ```
 
      在文件管理器中双击可能不会运行程序。
-   - macOS：macOS 上暂时还不能安装。给文件加上可执行权限（`chmod +x`），在终端中运行
-     `./floe-macos-aarch64`（Intel 上为 `floe-macos-x86_64`）即可打开设置窗口。设置好后，
-     在终端中用 `./floe-macos-aarch64 server` 或 `client` 启动；它不会在登录时启动。
+   - macOS：加上可执行权限，去掉浏览器给下载文件加的隔离属性，再在终端中运行。带着隔离属性时，
+     macOS 不会启动未经 Apple 公证的程序。
+
+     ```sh
+     chmod +x floe-macos-aarch64
+     xattr -d com.apple.quarantine floe-macos-aarch64
+     ./floe-macos-aarch64
+     ```
+
+     Intel 的 Mac 上文件名为 `floe-macos-x86_64`。用 `curl` 下载的文件没有隔离属性，
+     此时 `xattr` 会提示 `No such xattr`，可以忽略。
 
 3. 设置窗口会打开：
 
@@ -163,6 +171,10 @@ Lan Mouse 0.71 毫秒，Deskflow 1.82 毫秒）：光标在 Floe 客户端上移
    时也会启动（可以用**登录时启动**打开或关闭）。在 Windows 服务端上，安装时会通过 UAC
    请求一次授权，让 Floe 通过防火墙：放行服务端端口（设置中没有改动时为 24900）上的 TCP
    和 UDP，专用、域和公用网络都适用。更改端口后，请点击**重新安装**。
+   在 macOS 上，Floe 会被复制到 `~/.local/bin/floe`，登录时通过启动代理
+   （`~/Library/LaunchAgents/io.github.jollaman999.floe.plist`）启动。它不再在终端里运行，
+   所以当 macOS 询问时，请在系统设置 > 隐私与安全性 > 辅助功能中允许 `floe` 本身，服务端还要
+   允许输入监控。
 
    在终端中，`floe install server` 或 `floe install client` 的作用相同（把 `floe` 换成
    下载的文件名）。

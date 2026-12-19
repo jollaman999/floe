@@ -161,11 +161,19 @@ Lan Mouse 0.71 ms、Deskflow 1.82 ms)。Floe のクライアントはカーソ�
 
      ファイルマネージャーでダブルクリックしても、プログラムが実行されないことが
      あります。
-   - macOS: macOS ではまだインストールできません。ファイルを実行可能にして
-     (`chmod +x`)、ターミナルで `./floe-macos-aarch64`(Intel では
-     `floe-macos-x86_64`)を実行すると、設定ウィンドウが開きます。設定が済んだら、
-     ターミナルで `./floe-macos-aarch64 server` または `client` として起動します。
-     ログイン時には起動しません。
+   - macOS: 実行可能にし、ブラウザーがダウンロードしたファイルに付ける隔離属性を
+     外してから、ターミナルで実行します。隔離属性が付いたままでは、Apple の公証を
+     受けていないプログラムを macOS は起動しません。
+
+     ```sh
+     chmod +x floe-macos-aarch64
+     xattr -d com.apple.quarantine floe-macos-aarch64
+     ./floe-macos-aarch64
+     ```
+
+     Intel の Mac ではファイル名が `floe-macos-x86_64` です。`curl` で取得した
+     ファイルには隔離属性がなく、`xattr` は `No such xattr` と答えますが、
+     無視してかまいません。
 
 3. 設定ウィンドウが開きます。
 
@@ -187,6 +195,11 @@ Lan Mouse 0.71 ms、Deskflow 1.82 ms)。Floe のクライアントはカーソ�
    一度だけ求められます。許可されるのは、サーバーのポート(設定で変えていなければ
    24900)の TCP と UDP で、プライベート、ドメイン、パブリックのどのネットワークでも
    許可されます。ポートを変更したあとは、**再インストール**を押してください。
+   macOS では Floe は `~/.local/bin/floe` にコピーされ、ログイン時には
+   LaunchAgent(`~/Library/LaunchAgents/io.github.jollaman999.floe.plist`)から
+   起動します。ターミナルの中では動かなくなるので、macOS に求められたら、
+   システム設定 > プライバシーとセキュリティ > アクセシビリティで `floe` 自体を
+   許可し、サーバーでは入力監視も許可してください。
 
    ターミナルからは `floe install server` または `floe install client` で同じことが
    できます(`floe` はダウンロードしたファイルの名前に置き換えます)。
