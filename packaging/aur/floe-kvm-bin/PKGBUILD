@@ -13,7 +13,7 @@ provides=("floe-kvm=${pkgver}")
 conflicts=("${_name}")
 source_x86_64=("${pkgname}-${pkgver}-linux-x86_64::${url}/releases/download/v${pkgver}/floe-linux-x86_64"
                "LICENSE-${pkgver}::https://raw.githubusercontent.com/jollaman999/floe/v${pkgver}/LICENSE")
-sha256sums_x86_64=('141ec5180bed31c0580e87200505ff6c7e403b235716546711f5e99df199591e'
+sha256sums_x86_64=('cbeec99da9d2089e9d8bf1f6472199801f777819fef348067d1571982e35fda6'
                    'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30')
 
 package() {

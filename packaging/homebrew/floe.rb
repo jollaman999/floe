@@ -17,7 +17,7 @@ class Floe < Formula
   on_linux do
     on_intel do
       url "https://github.com/jollaman999/floe/releases/download/v0.1.3/floe-linux-x86_64"
-      sha256 "141ec5180bed31c0580e87200505ff6c7e403b235716546711f5e99df199591e"
+      sha256 "cbeec99da9d2089e9d8bf1f6472199801f777819fef348067d1571982e35fda6"
     end
   end
 
