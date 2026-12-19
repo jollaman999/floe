@@ -183,10 +183,30 @@ fn already(role: &str, running: Option<Option<String>>) -> Option<Started> {
     }
 }
 
+/// Starts this program, where it is (a downloaded file, say), as `role`
+/// with its tray icon, on its own as [`start`] does. Not when a server or
+/// client already runs here.
+pub fn start_here(role: &str) -> Started {
+    if let Some(s) = already(role, running()) {
+        return s;
+    }
+    match proto::exe::current_exe() {
+        Ok(exe) => spawn_detached(&exe, role),
+        Err(e) => Started::Failed(e.to_string()),
+    }
+}
+
 #[cfg(any(target_os = "linux", windows))]
 fn start_program(role: &str) -> Started {
+    spawn_detached(&program(), role)
+}
+
+/// Starts `program` as `role`: no console, no terminal, not ended with the
+/// window or command that started it.
+#[cfg(any(unix, windows))]
+fn spawn_detached(program: &Path, role: &str) -> Started {
     use std::process::Stdio;
-    let mut cmd = Command::new(program());
+    let mut cmd = Command::new(program);
     // Marked as started again: its log goes on after the lines of the one
     // it replaces (Install again) instead of wiping them.
     cmd.arg(role)
@@ -234,7 +254,7 @@ fn start_program(role: &str) -> Started {
     }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return Started::Failed(format!("{}: {e}", program().display())),
+        Err(e) => return Started::Failed(format!("{}: {e}", program.display())),
     };
     // One that cannot start (no desktop session, say) ends within a moment.
     let until = Instant::now() + START_WATCH;

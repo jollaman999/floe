@@ -186,7 +186,10 @@ at the median and at the 99th percentile.
    - On a client, **Connection**: the server's address, and the name the server
      places its screen by (the host name when left empty).
 
-   Changes are saved on their own and apply at once.
+   Changes are saved on their own and apply at once. As soon as they are
+   enough to run (the pairing secret, and on a server a client's place, on a
+   client the server's address), Floe starts with a tray icon. The downloaded
+   file run again later starts the same way, the settings window beside it.
 
 4. Under **Install**, press **Install**. Floe is copied to its place and starts
    right away with a tray icon, and at every login from then on (**Start at

@@ -28,7 +28,9 @@ mod update;
 
 const USAGE: &str = "usage:
   floe
-      with no arguments, open the settings window (as floe settings)
+      with no arguments, run the server or client the settings are set up for,
+      with its tray icon, and open the settings window; until the settings are
+      enough to run, only the settings window, which then starts it
   floe pair [--save]
       print a new pairing secret; give the same one to the server and the client.
       --save also writes it to the settings file
@@ -92,6 +94,7 @@ fn main() -> ExitCode {
             println!("{USAGE}");
             ExitCode::SUCCESS
         }
+        Command::Start => start(),
         Command::Settings => settings_ui::run(rest),
         Command::Info => settings_ui::run_info(),
         Command::Install => install::install(rest),
@@ -152,6 +155,8 @@ fn attach_parent_console() {
 enum Command {
     Version,
     Help,
+    /// No arguments: see [`start`].
+    Start,
     Settings,
     Info,
     Install,
@@ -164,12 +169,12 @@ enum Command {
     Unknown,
 }
 
-/// The command `first` names. None (started with no arguments, as by a
-/// double-click on the downloaded file) opens the settings window, where
-/// Floe is set up and installed.
+/// The command `first` names. None is a start with no arguments, as by a
+/// double-click on the downloaded file (see [`start`]).
 fn command(first: Option<&str>) -> Command {
     match first {
-        None | Some("settings") => Command::Settings,
+        None => Command::Start,
+        Some("settings") => Command::Settings,
         Some("--version") => Command::Version,
         Some("--help" | "-h") => Command::Help,
         Some("info") => Command::Info,
@@ -302,6 +307,36 @@ fn options<'a>(args: &'a [String], known: &[&str]) -> Result<Vec<(&'a str, &'a s
         out.push((key.as_str(), value.as_str()));
     }
     Ok(out)
+}
+
+/// Started with no arguments, as by a double-click on the downloaded file:
+/// when the settings are enough to run the role they are set up for, that
+/// role runs with its tray icon and the settings window opens beside it.
+/// Else only the settings window opens, where Floe is set up, and it starts
+/// the server or client once the settings are enough.
+fn start() -> ExitCode {
+    let cfg = config::path()
+        .and_then(|p| config::load_keeping_secret(&p).ok())
+        .map(|(c, _)| c)
+        .unwrap_or_default();
+    let server = settings_ui::role_of(&cfg, cfg!(windows)) == settings_ui::Role::Server;
+    let ready = if server {
+        config::server_config(&[]).is_ok()
+    } else {
+        config::client_config(&[]).is_ok()
+    };
+    if !ready {
+        return settings_ui::run_until_ready();
+    }
+    let _ = TO_REOPEN.set(settings_ui::OpenWindows {
+        settings: true,
+        info: false,
+    });
+    if server {
+        run_server(&[])
+    } else {
+        run_client(&[])
+    }
 }
 
 fn run_server(args: &[String]) -> ExitCode {
@@ -816,7 +851,7 @@ mod tests {
 
     #[test]
     fn no_arguments_open_the_settings_window() {
-        assert_eq!(command(None), Command::Settings);
+        assert_eq!(command(None), Command::Start);
         assert_eq!(command(Some("settings")), Command::Settings);
         assert_eq!(command(Some("--help")), Command::Help);
         assert_eq!(command(Some("-h")), Command::Help);
@@ -827,7 +862,7 @@ mod tests {
         assert!(!USAGE.contains("access-check"));
         assert_eq!(command(Some("bogus")), Command::Unknown);
         assert_eq!(command(Some("")), Command::Unknown);
-        assert!(USAGE.contains("with no arguments, open the settings window"));
+        assert!(USAGE.contains("with no arguments, run the server or client"));
     }
 
     #[test]

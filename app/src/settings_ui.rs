@@ -1510,6 +1510,9 @@ pub struct SettingsApp {
     styled: bool,
     /// A text field had the keyboard in the last frame, or a list was open.
     esc_taken: bool,
+    /// Opened by running the program with no arguments, before the settings
+    /// were enough to run: see [`SettingsApp::start_when_ready`].
+    start_when_ready: bool,
 }
 
 impl SettingsApp {
@@ -1593,6 +1596,7 @@ impl SettingsApp {
             fonts_for: None,
             styled: false,
             esc_taken: false,
+            start_when_ready: false,
         }
     }
 
@@ -1773,9 +1777,27 @@ impl SettingsApp {
             return;
         }
         self.changed_at = None;
-        if self.can_save() {
-            self.save();
+        if self.can_save() && self.save() {
+            self.start_when_ready();
         }
+    }
+
+    /// Opened by running the program with no arguments: once the settings
+    /// saved are enough to run the role shown and nothing runs here, that
+    /// role starts, from this program, with its tray icon. Once.
+    fn start_when_ready(&mut self) {
+        if !self.start_when_ready {
+            return;
+        }
+        let (role, ready) = match self.form.role {
+            Role::Server => ("server", config::server_config(&[]).is_ok()),
+            Role::Client => ("client", config::client_config(&[]).is_ok()),
+        };
+        if !ready {
+            return;
+        }
+        self.start_when_ready = false;
+        self.install_note = Some(started_note(self.lang, crate::install::start_here(role)));
     }
 
     /// Sizes the window for the role on show: a client has no layout.
@@ -3166,16 +3188,25 @@ fn install_note(
     installed: Result<PathBuf, String>,
     started: Option<crate::install::Started>,
 ) -> String {
-    use crate::install::Started;
     let mut note = match installed {
         Ok(at) => format!("{}: {}", T::InstallDone.text(lang), at.display()),
         Err(e) => e,
     };
-    let then = match started {
-        None => return note,
-        Some(Started::Now) => T::StartedNow.text(lang).to_string(),
-        Some(Started::Running) => T::AlreadyRunning.text(lang).to_string(),
-        Some(Started::RunningAs(r)) => {
+    let Some(started) = started else {
+        return note;
+    };
+    note.push('\n');
+    note.push_str(&started_note(lang, started));
+    note
+}
+
+/// Whether the server or client was started, for the note under Install.
+fn started_note(lang: Lang, started: crate::install::Started) -> String {
+    use crate::install::Started;
+    match started {
+        Started::Now => T::StartedNow.text(lang).to_string(),
+        Started::Running => T::AlreadyRunning.text(lang).to_string(),
+        Started::RunningAs(r) => {
             let role = if r == "server" {
                 T::RoleServer
             } else {
@@ -3183,11 +3214,8 @@ fn install_note(
             };
             T::RunningAs.text(lang).replace("{role}", role.text(lang))
         }
-        Some(Started::Failed(e)) => T::NotStarted.text(lang).replace("{e}", &e),
-    };
-    note.push('\n');
-    note.push_str(&then);
-    note
+        Started::Failed(e) => T::NotStarted.text(lang).replace("{e}", &e),
+    }
 }
 
 /// `WAYLAND_DISPLAY` as this process got it, when the settings window took
@@ -3201,6 +3229,16 @@ pub fn hidden_wayland_display() -> Option<&'static std::ffi::OsString> {
 }
 
 pub fn run(args: &[String]) -> ExitCode {
+    run_settings(args, false)
+}
+
+/// The settings window of the program run with no arguments, whose settings
+/// are not enough to run yet: it starts the server or client once they are.
+pub fn run_until_ready() -> ExitCode {
+    run_settings(&[], true)
+}
+
+fn run_settings(args: &[String], start_when_ready: bool) -> ExitCode {
     let Some(single) = single_window() else {
         eprintln!("floe settings: the settings window is open already");
         return ExitCode::SUCCESS;
@@ -3244,6 +3282,7 @@ pub fn run(args: &[String]) -> ExitCode {
     let mut open = |path: Option<PathBuf>| {
         let mut app = SettingsApp::with_running(path, running.clone());
         app.single = single.take();
+        app.start_when_ready = start_when_ready;
         let role = app.form.role;
         eframe::run_native(
             TITLE,
