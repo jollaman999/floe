@@ -9,8 +9,16 @@
 //! [`PRESS_WAIT`] for a `DragFiles` behind it. When the button goes up, the drop waits
 //! until every file is in and its SHA-256 checked: the button-up is held
 //! back until then and injected after. Escape, the cursor leaving, the copy
-//! failing, [`HOLD_TIMEOUT`] passing or `Msg::DragCancel` from the server
-//! call the drag off instead.
+//! failing, nothing of the files coming for [`HOLD_TIMEOUT`] while the drop
+//! waits, or `Msg::DragCancel` from the server call the drag off instead.
+//!
+//! On a sink that can ([`DragSink::streams`]), a drag drops as soon as the
+//! button goes up instead, whatever the size of its copy: the target reads
+//! the files while they still come, through a [`Feed`]. The sink needs what
+//! the copy holds (names, sizes, folders) when the drag begins; the file
+//! copy tells it when the copy starts coming in (`Finished::Receiving`), and
+//! the drag waits up to [`ENTRIES_WAIT`] for it, holding its press back
+//! meanwhile. Without it by then, the drag begins as one whose drop waits.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -20,11 +28,17 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use clip::files::{Finished, Notice, Reason};
+use clip::files::{Entry, Finished, Notice, Reason};
 use proto::Msg;
 
-/// Longest the drop waits for the files after the button went up.
+use crate::stream::Feed;
+
+/// Longest a drop waiting for its files hears nothing of them (the button
+/// went up, or the last part came) before it is called off.
 pub const HOLD_TIMEOUT: Duration = Duration::from_secs(60);
+/// Longest a drag on a sink that streams waits for what its copy holds
+/// before it begins anyway, as one whose drop waits for the files.
+pub const ENTRIES_WAIT: Duration = Duration::from_secs(1);
 /// Evdev code of Escape.
 const KEY_ESC: u32 = 1;
 /// Copies that ended before their `DragFiles` came, kept to match it.
@@ -56,6 +70,24 @@ pub trait DragSink: Send {
 
     /// The held button-up was just injected: the drop happens.
     fn dropped(&mut self) {}
+
+    /// True when the sink can drop a copy before it is all in
+    /// ([`DragSink::begin_streamed`]). The core then waits up to
+    /// [`ENTRIES_WAIT`] for what each copy holds before it begins the drag.
+    fn streams(&self) -> bool {
+        false
+    }
+
+    /// As `begin`, for a copy still coming into
+    /// `feed.dir()` (the folder of `paths`): the button-up is injected as
+    /// soon as it comes, followed by `dropped`, and the target reads the
+    /// files while `feed` says they come. The core tells `feed` when the copy
+    /// is in or failed. Only called when [`DragSink::streams`]; an error and
+    /// the core begins the drag with `begin` instead.
+    fn begin_streamed(&mut self, paths: Vec<PathBuf>, feed: Arc<Feed>) -> Result<(), String> {
+        let _ = (paths, feed);
+        Err("this sink cannot drop files before they are in".into())
+    }
 
     /// True when the drag's button-down must land on a window of the
     /// sink's own: the core calls `begin` first (it returns once that
@@ -132,15 +164,31 @@ pub trait Host: Send {
 }
 
 /// The drag going on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 struct Active {
     id: u64,
     /// The sink's `begin` went through (else it waits for the press).
     begun: bool,
     /// The copy is in and checked.
     done: bool,
-    /// The button whose up is held back, and until when.
+    /// The button whose up is held back, and until when (moved on by every
+    /// part of the copy that comes).
     held: Option<(u8, Instant)>,
+    /// The copy of a drag begun with `begin_streamed`: it drops at once.
+    feed: Option<Arc<Feed>>,
+}
+
+/// A drag on a sink that streams, waiting for what its copy holds.
+struct Sizing {
+    paths: Vec<PathBuf>,
+    dir: PathBuf,
+    /// Its press, held back until it begins.
+    press: Option<u8>,
+    /// Buttons after that press, held back in order (the button-up of a
+    /// drop let go of before the drag began, say): they go in as they came
+    /// once it began.
+    after: Vec<(u8, bool)>,
+    until: Instant,
 }
 
 /// Why a drag is called off.
@@ -184,8 +232,16 @@ pub struct Drag {
     /// To the server.
     reply: Box<dyn Fn(Msg) + Send>,
     active: Option<Active>,
-    /// The paths of an active drag that waits for its press to begin.
-    waiting: Option<Vec<PathBuf>>,
+    /// The paths of an active drag that waits for its press to begin, and
+    /// its feed when it drops at once.
+    waiting: Option<(Vec<PathBuf>, Option<Arc<Feed>>)>,
+    /// The active drag waits for what its copy holds.
+    sizing: Option<Sizing>,
+    /// What copies coming in hold, newest last, until a drag takes one or
+    /// it ends: that may come before `DragFiles`.
+    heard: VecDeque<(u64, Arc<[Entry]>)>,
+    /// Copies dropped before they were in, still coming.
+    flowing: VecDeque<Arc<Feed>>,
     /// Until when a button-down counts as following an Enter right away.
     after_enter: Option<Instant>,
     /// A button-down that followed an Enter, held until `DragFiles` comes
@@ -208,6 +264,9 @@ impl Drag {
             reply,
             active: None,
             waiting: None,
+            sizing: None,
+            heard: VecDeque::new(),
+            flowing: VecDeque::new(),
             after_enter: None,
             press: None,
             early: VecDeque::new(),
@@ -236,14 +295,39 @@ impl Drag {
         }
     }
 
-    /// Starts the sink's drag of the active one: `Err` calls it off.
-    fn begin(&mut self, paths: Vec<PathBuf>) -> Result<(), String> {
-        let r = lock(&self.sink).begin(paths);
+    /// Starts the sink's drag of the active one, dropping at once when
+    /// `feed`: `Err` calls it off.
+    fn begin(&mut self, paths: Vec<PathBuf>, feed: Option<Arc<Feed>>) -> Result<(), String> {
+        let streamed = feed
+            .as_ref()
+            .map(|f| lock(&self.sink).begin_streamed(paths.clone(), f.clone()));
+        let (r, feed) = match (streamed, feed) {
+            (Some(Ok(())), feed) => (Ok(()), feed),
+            (Some(Err(e)), Some(f)) => {
+                self.host.log(format_args!(
+                    "drag of copy {:016x} cannot drop before its files are in: {e}; its drop waits for them",
+                    f.id()
+                ));
+                (lock(&self.sink).begin(paths), None)
+            }
+            _ => (lock(&self.sink).begin(paths), None),
+        };
         match (&r, self.active.as_mut()) {
             (Ok(()), Some(a)) => {
                 a.begun = true;
-                self.host
-                    .log(format_args!("drag of copy {:016x} started", a.id));
+                let id = a.id;
+                match feed {
+                    Some(f) => {
+                        let size = clip::files::notice::size_text(f.total());
+                        a.feed = Some(f);
+                        self.host.log(format_args!(
+                            "drag of copy {id:016x} started; {size}: it drops as soon as the button goes up"
+                        ));
+                    }
+                    None => self
+                        .host
+                        .log(format_args!("drag of copy {id:016x} started")),
+                }
             }
             (Err(e), Some(a)) => {
                 let id = a.id;
@@ -257,20 +341,65 @@ impl Drag {
         r
     }
 
+    /// Begins the active drag with its press, if it came, before or after
+    /// the sink's `begin` as [`DragSink::press_after_begin`] says.
+    fn start(&mut self, paths: Vec<PathBuf>, press: Option<u8>, feed: Option<Arc<Feed>>) {
+        let after = lock(&self.sink).press_after_begin();
+        match (press, after) {
+            (Some(button), true) => {
+                let _ = self.begin(paths, feed);
+                self.button(button, true);
+            }
+            (Some(button), false) => {
+                self.button(button, true);
+                let _ = self.begin(paths, feed);
+            }
+            (None, true) => {
+                let _ = self.begin(paths, feed);
+            }
+            (None, false) => self.waiting = Some((paths, feed)),
+        }
+    }
+
+    /// Begins the drag that waited for what its copy holds: dropping at
+    /// once with `entries`, as one whose drop waits without. The buttons it
+    /// held back go through [`Drag::cmd`] after, in order.
+    fn listed(&mut self, entries: Option<Arc<[Entry]>>, now: Instant) {
+        let Some(s) = self.sizing.take() else {
+            return;
+        };
+        let Some(id) = self.active.as_ref().map(|a| a.id) else {
+            return;
+        };
+        let feed = entries.map(|e| Feed::new(id, s.dir.clone(), e));
+        self.start(s.paths, s.press, feed);
+        for (button, down) in s.after {
+            if let Some(Input::Button { button, down }) =
+                self.cmd(Input::Button { button, down }, now)
+            {
+                self.button(button, down);
+            }
+        }
+    }
+
     /// `Msg::DragFiles`: copy `id` of `names` is on its way into `dir`
     /// (`None`: file copy is off here). The drag's button-down comes next,
     /// or came right before; it is injected before or after the sink's
     /// `begin` as [`DragSink::press_after_begin`] says.
     pub fn files(&mut self, id: u64, names: &[String], dir: Option<&Path>) {
+        self.files_at(id, names, dir, Instant::now());
+    }
+
+    fn files_at(&mut self, id: u64, names: &[String], dir: Option<&Path>, now: Instant) {
         if self.active.is_some() {
             self.call_off(Why::Here, "a new drag came");
         }
         self.after_enter = None;
         let paths = match dir {
-            Some(d) => paths_in(d, names),
+            Some(d) => paths_in(d, names).map(|p| (p, d)),
             None => Err("file copy is off".into()),
         };
-        let paths = match paths {
+        let (paths, dir) = match paths {
             Ok(p) => p,
             Err(e) => {
                 self.host
@@ -285,35 +414,41 @@ impl Drag {
             begun: false,
             done: false,
             held: None,
+            feed: None,
         });
         let press = self.press.take().map(|(b, _)| b);
-        let after = lock(&self.sink).press_after_begin();
-        match (press, after) {
-            (Some(button), true) => {
-                let _ = self.begin(paths);
-                self.button(button, true);
+        if lock(&self.sink).streams() {
+            match self.heard.iter().position(|(h, _)| *h == id) {
+                Some(i) => {
+                    let (_, entries) = self.heard.remove(i).expect("found above");
+                    let feed = Feed::new(id, dir.to_path_buf(), entries);
+                    self.start(paths, press, Some(feed));
+                }
+                None => {
+                    self.sizing = Some(Sizing {
+                        paths,
+                        dir: dir.to_path_buf(),
+                        press,
+                        after: Vec::new(),
+                        until: now + ENTRIES_WAIT,
+                    });
+                }
             }
-            (Some(button), false) => {
-                self.button(button, true);
-                let _ = self.begin(paths);
-            }
-            (None, true) => {
-                let _ = self.begin(paths);
-            }
-            (None, false) => self.waiting = Some(paths),
+        } else {
+            self.start(paths, press, None);
         }
         if self.active.is_none() {
             return;
         }
         if let Some(i) = self.early.iter().position(|(e, _)| *e == id) {
             let (_, ok) = self.early.remove(i).expect("found above");
-            self.copied(id, ok);
+            self.copied(id, ok, now);
         }
     }
 
     /// `Msg::DragCancel` from the server.
     pub fn server_cancel(&mut self, id: u64) {
-        if self.active.is_some_and(|a| a.id == id) {
+        if self.active.as_ref().is_some_and(|a| a.id == id) {
             self.call_off(Why::Quiet, "called off by the server");
         }
     }
@@ -333,7 +468,7 @@ impl Drag {
             self.after_enter = Some(now + PRESS_WAIT);
             return Some(cmd);
         }
-        let Some(mut a) = self.active else {
+        let Some(mut a) = self.active.clone() else {
             if let (Input::Button { button, down: true }, Some(until)) = (input, after_enter) {
                 self.press = Some((button, until));
                 return None;
@@ -341,10 +476,23 @@ impl Drag {
             return Some(cmd);
         };
         match input {
+            Input::Button { button, down } if self.sizing.is_some() => {
+                let s = self.sizing.as_mut().expect("checked above");
+                match (s.press, down) {
+                    (None, true) => s.press = Some(button),
+                    (Some(_), _) => s.after.push((button, down)),
+                    (None, false) => {
+                        // Its press never came: nothing to drop.
+                        self.call_off(Why::Here, "the button went up before the drag began");
+                        return Some(cmd);
+                    }
+                }
+                None
+            }
             Input::Button { button, down: true } if !a.begun => {
                 self.button(button, true);
-                if let Some(paths) = self.waiting.take() {
-                    let _ = self.begin(paths);
+                if let Some((paths, feed)) = self.waiting.take() {
+                    let _ = self.begin(paths, feed);
                 }
                 None
             }
@@ -359,6 +507,10 @@ impl Drag {
             } if a.held.is_none() => {
                 if a.done {
                     self.drop_now(button);
+                    return None;
+                }
+                if a.feed.is_some() {
+                    self.drop_streamed(button);
                     return None;
                 }
                 self.host.log(format_args!(
@@ -392,20 +544,44 @@ impl Drag {
         }
     }
 
-    /// The file copy says how copy `id` ended. True when it is this drag's
-    /// (it is then not put on the clipboard).
+    /// The file copy says how copy `id` goes, or how it ended. True when it
+    /// ended and it is this drag's or one dropped before it was in (it is
+    /// then not put on the clipboard).
     pub fn finished(&mut self, f: &Finished) -> bool {
         let (id, ok) = match f {
+            Finished::Receiving { id, entries, .. } => {
+                self.receiving(*id, entries, Instant::now());
+                return false;
+            }
             Finished::Received { id, .. } => (*id, true),
             Finished::ReceiveFailed { id, .. } => (*id, false),
             _ => return false,
         };
-        if self.active.is_some_and(|a| a.id == id) {
+        self.heard.retain(|(h, _)| *h != id);
+        if let Some(i) = self.flowing.iter().position(|f| f.id() == id) {
+            let feed = self.flowing.remove(i).expect("found above");
+            match f {
+                Finished::ReceiveFailed { why, .. } => {
+                    self.host.log(format_args!(
+                        "files of copy {id:016x}, dropped before they were in, did not come: {why}"
+                    ));
+                    feed.fail(why);
+                }
+                _ => {
+                    self.host.log(format_args!(
+                        "files of copy {id:016x} in: the drop reads them to the end"
+                    ));
+                    feed.done();
+                }
+            }
+            return true;
+        }
+        if self.active.as_ref().is_some_and(|a| a.id == id) {
             if let Finished::ReceiveFailed { why, .. } = f {
                 self.host
                     .log(format_args!("files of the drag of copy {id:016x}: {why}"));
             }
-            self.copied(id, ok);
+            self.copied(id, ok, Instant::now());
             return true;
         }
         if self.early.len() == EARLY_MAX {
@@ -415,18 +591,43 @@ impl Drag {
         false
     }
 
-    /// When [`Drag::tick`] has something to do.
-    pub fn deadline(&self) -> Option<Instant> {
-        let held = self.active.and_then(|a| a.held).map(|(_, t)| t);
-        let press = self.press.map(|(_, t)| t);
-        match (held, press) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+    /// Copy `id` of `entries` is coming in: a part of it came at `now`.
+    pub fn receiving(&mut self, id: u64, entries: &Arc<[Entry]>, now: Instant) {
+        if let Some(f) = self.flowing.iter().find(|f| f.id() == id) {
+            f.progress();
+            return;
+        }
+        let Some(a) = self.active.as_mut().filter(|a| a.id == id) else {
+            if !self.heard.iter().any(|(h, _)| *h == id) {
+                if self.heard.len() == EARLY_MAX {
+                    self.heard.pop_front();
+                }
+                self.heard.push_back((id, entries.clone()));
+            }
+            return;
+        };
+        if let Some((button, _)) = a.held {
+            a.held = Some((button, now + HOLD_TIMEOUT));
+        }
+        if let Some(f) = &a.feed {
+            f.progress();
+        }
+        if self.sizing.is_some() {
+            self.listed(Some(entries.clone()), now);
         }
     }
 
-    /// Injects a held press whose `DragFiles` did not come, and calls the
-    /// drag off when the drop waited too long.
+    /// When [`Drag::tick`] has something to do.
+    pub fn deadline(&self) -> Option<Instant> {
+        let held = self.active.as_ref().and_then(|a| a.held).map(|(_, t)| t);
+        let press = self.press.map(|(_, t)| t);
+        let sizing = self.sizing.as_ref().map(|s| s.until);
+        [held, press, sizing].into_iter().flatten().min()
+    }
+
+    /// Injects a held press whose `DragFiles` did not come, begins a drag
+    /// whose entries did not come, and calls the drag off when the drop heard
+    /// nothing of its files for too long.
     pub fn tick(&mut self, now: Instant) {
         if self.press.is_some_and(|(_, t)| now >= t) {
             self.let_press_go();
@@ -434,15 +635,26 @@ impl Drag {
         if self.after_enter.is_some_and(|t| now >= t) {
             self.after_enter = None;
         }
+        if self.sizing.as_ref().is_some_and(|s| now >= s.until) {
+            if let Some(a) = &self.active {
+                self.host.log(format_args!(
+                    "drag of copy {:016x}: what it holds did not come in {} s; its drop waits for the files",
+                    a.id,
+                    ENTRIES_WAIT.as_secs()
+                ));
+            }
+            self.listed(None, now);
+        }
         if self
             .active
+            .as_ref()
             .and_then(|a| a.held)
             .is_some_and(|(_, t)| now >= t)
         {
             let secs = HOLD_TIMEOUT.as_secs();
             self.call_off_as(
                 Why::Here,
-                &format!("the files took longer than {secs} s"),
+                &format!("no part of the files came for {secs} s"),
                 Tell::Always(Reason::Timeout { secs }),
             );
         }
@@ -459,21 +671,31 @@ impl Drag {
                 Tell::Held(Reason::ConnectionLost),
             );
         }
+        // Their end is not heard any more.
+        for f in self.flowing.drain(..) {
+            f.fail(&Reason::ConnectionLost.to_string());
+        }
+        self.heard.clear();
     }
 
-    fn copied(&mut self, id: u64, ok: bool) {
-        let Some(mut a) = self.active.filter(|a| a.id == id) else {
+    fn copied(&mut self, id: u64, ok: bool, now: Instant) {
+        let Some(mut a) = self.active.clone().filter(|a| a.id == id) else {
             return;
         };
         if !ok {
             self.call_off_as(Why::Here, "the files did not come", Tell::Never);
             return;
         }
+        if let Some(f) = &a.feed {
+            f.done();
+        }
         match a.held {
             Some((button, _)) => self.drop_now(button),
             None => {
                 a.done = true;
                 self.active = Some(a);
+                // In whole before its entries were heard: nothing to stream.
+                self.listed(None, now);
             }
         }
     }
@@ -486,6 +708,28 @@ impl Drag {
             .log(format_args!("files of copy {:016x} in: dropping", a.id));
         self.button(button, false);
         lock(&self.sink).dropped();
+    }
+
+    /// Drops the active drag, begun with `begin_streamed`, while its files
+    /// still come.
+    fn drop_streamed(&mut self, button: u8) {
+        let Some(a) = self.active.take() else {
+            return;
+        };
+        self.host.log(format_args!(
+            "drop of copy {:016x} goes now; the files follow",
+            a.id
+        ));
+        self.button(button, false);
+        lock(&self.sink).dropped();
+        if let Some(f) = a.feed {
+            if self.flowing.len() == EARLY_MAX
+                && let Some(old) = self.flowing.pop_front()
+            {
+                old.fail("too many drops of copies still coming");
+            }
+            self.flowing.push_back(f);
+        }
     }
 
     fn call_off(&mut self, why: Why, reason: &str) {
@@ -503,6 +747,19 @@ impl Drag {
         ));
         if let Some(why) = tell.reason(a.held.is_some()) {
             clip::files::report(&Notice::DragCalledOff { id: a.id, why });
+        }
+        if let Some(f) = &a.feed {
+            f.fail(&format!("the drag was called off: {reason}"));
+        }
+        if let Some(s) = self.sizing.take() {
+            // Held while the drag waited for its entries: they go in as
+            // they came.
+            if let Some(button) = s.press {
+                self.button(button, true);
+            }
+            for (button, down) in s.after {
+                self.button(button, down);
+            }
         }
         if a.begun {
             lock(&self.sink).cancel();
@@ -652,16 +909,22 @@ pub(crate) mod tests {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) enum Call {
         Begin(Vec<PathBuf>),
+        /// `begin_streamed`, with the size of the copy.
+        Streamed(Vec<PathBuf>, u64),
         Cancel,
         Dropped,
     }
 
-    /// Records its calls; refuses `begin` when `refuse` is set.
+    /// Records its calls; refuses `begin` when `refuse` is set. Streams when
+    /// `streams`, refusing that when `refuse_stream`; keeps the last feed.
     #[derive(Clone, Default)]
     pub(crate) struct FakeSink {
         pub calls: Arc<Mutex<Vec<Call>>>,
         pub refuse: bool,
         pub press_after: bool,
+        pub streams: bool,
+        pub refuse_stream: bool,
+        pub feed: Arc<Mutex<Option<Arc<Feed>>>>,
     }
 
     impl DragSink for FakeSink {
@@ -670,6 +933,19 @@ pub(crate) mod tests {
             if self.refuse {
                 return Err("refused".into());
             }
+            Ok(())
+        }
+
+        fn streams(&self) -> bool {
+            self.streams
+        }
+
+        fn begin_streamed(&mut self, paths: Vec<PathBuf>, feed: Arc<Feed>) -> Result<(), String> {
+            lock(&self.calls).push(Call::Streamed(paths, feed.total()));
+            if self.refuse_stream {
+                return Err("no virtual files".into());
+            }
+            *lock(&self.feed) = Some(feed);
             Ok(())
         }
 
@@ -1178,5 +1454,361 @@ pub(crate) mod tests {
         let late = Reason::Timeout { secs: 60 };
         assert_eq!(Tell::Always(late.clone()).reason(false), Some(late));
         assert_eq!(Tell::Never.reason(true), None, "the file copy tells it");
+    }
+
+    fn streaming() -> FakeSink {
+        FakeSink {
+            streams: true,
+            press_after: true,
+            ..FakeSink::default()
+        }
+    }
+
+    /// What copy 42 (`names()`) holds: `size` bytes in `a.txt`, and a folder.
+    fn entries(size: u64) -> Arc<[Entry]> {
+        use crate::stream::tests::{file, folder};
+        Arc::from(vec![
+            file("a.txt", size),
+            folder("folder"),
+            file("folder/b", 0),
+        ])
+    }
+
+    fn ids(r: &Rig) -> Vec<&'static str> {
+        r.calls()
+            .iter()
+            .map(|c| match c {
+                Call::Begin(_) => "begin",
+                Call::Streamed(..) => "streamed",
+                Call::Cancel => "cancel",
+                Call::Dropped => "dropped",
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_streamed_copy_drops_as_soon_as_the_button_goes_up() {
+        let sink = streaming();
+        let feed = sink.feed.clone();
+        let mut r = rig_with(sink);
+        let now = Instant::now();
+        r.drag.files_at(42, &names(), Some(&dir()), now);
+        assert!(r.calls().is_empty(), "waits for what it holds");
+        assert_eq!(r.drag.deadline(), Some(now + ENTRIES_WAIT));
+        assert_eq!(r.drag.cmd(DOWN, now), None, "the press waits with it");
+        assert!(r.injected().is_empty());
+
+        r.drag.receiving(7, &entries(9), now);
+        assert!(r.calls().is_empty(), "another copy");
+        r.drag.receiving(42, &entries(7), now);
+        assert_eq!(
+            r.calls(),
+            [Call::Streamed(
+                vec![dir().join("a.txt"), dir().join("folder")],
+                7
+            )]
+        );
+        assert_eq!(r.injected(), [DOWN], "after the begin");
+        let f = lock(&feed).clone().unwrap();
+        assert_eq!(f.dir(), dir());
+        assert_eq!(f.entries().len(), 3);
+
+        assert_eq!(r.drag.cmd(UP, now), None, "injected by the drag");
+        assert_eq!(r.injected(), [UP], "at once");
+        assert_eq!(ids(&r), ["streamed", "dropped"]);
+        assert!(!r.drag.active());
+        assert_eq!(r.drag.deadline(), None, "nothing to time out");
+        assert_eq!(f.state(), crate::stream::State::Coming);
+
+        // The copy ends after the drop: the feed hears it, the clipboard
+        // does not get it.
+        assert!(r.drag.finished(&received(42)));
+        assert_eq!(f.state(), crate::stream::State::Done);
+        assert!(r.replies().is_empty());
+    }
+
+    #[test]
+    fn a_streamed_copy_failing_after_the_drop_fails_its_feed() {
+        let sink = streaming();
+        let feed = sink.feed.clone();
+        let mut r = rig_with(sink);
+        let now = Instant::now();
+        // The entries came before DragFiles: the drag begins at once.
+        r.drag.receiving(42, &entries(7), now);
+        r.drag.files_at(42, &names(), Some(&dir()), now);
+        assert_eq!(ids(&r), ["streamed"]);
+        assert_eq!(r.drag.cmd(DOWN, now), Some(DOWN), "after the begin");
+        assert_eq!(r.drag.cmd(UP, now), None);
+        assert_eq!(r.injected(), [UP]);
+        let f = lock(&feed).clone().unwrap();
+        r.drag.receiving(42, &entries(7), now);
+        assert!(r.drag.finished(&Finished::ReceiveFailed {
+            id: 42,
+            why: "the file channel closed".into()
+        }));
+        assert_eq!(
+            f.state(),
+            crate::stream::State::Failed("the file channel closed".into())
+        );
+        assert!(!r.drag.finished(&received(42)), "forgotten");
+    }
+
+    #[test]
+    fn a_sink_that_streams_drops_every_copy_at_once_whatever_its_size() {
+        for size in [0, 5, 1 << 40] {
+            let mut r = rig_with(streaming());
+            let now = Instant::now();
+            r.drag.files_at(42, &names(), Some(&dir()), now);
+            r.drag.receiving(42, &entries(size), now);
+            assert_eq!(
+                r.calls(),
+                [Call::Streamed(
+                    vec![dir().join("a.txt"), dir().join("folder")],
+                    size
+                )]
+            );
+            assert_eq!(r.drag.cmd(DOWN, now), Some(DOWN));
+            assert_eq!(r.drag.cmd(UP, now), None);
+            assert_eq!(r.injected(), [UP], "size {size}: at once");
+            assert_eq!(ids(&r), ["streamed", "dropped"]);
+        }
+
+        // In whole before the button-up: dropped at once as well.
+        let mut r = rig_with(streaming());
+        let now = Instant::now();
+        r.drag.files_at(42, &names(), Some(&dir()), now);
+        r.drag.receiving(42, &entries(5), now);
+        assert!(r.drag.finished(&received(42)));
+        assert_eq!(r.drag.cmd(DOWN, now), Some(DOWN));
+        assert_eq!(r.drag.cmd(UP, now), None);
+        assert_eq!(r.injected(), [UP]);
+        assert_eq!(ids(&r), ["streamed", "dropped"]);
+    }
+
+    #[test]
+    fn a_sink_that_does_not_stream_holds_the_drop_whatever_the_size() {
+        let mut r = rig();
+        let now = Instant::now();
+        r.drag.receiving(42, &entries(1 << 40), now);
+        r.drag.files_at(42, &names(), Some(&dir()), now);
+        assert_eq!(r.drag.cmd(DOWN, now), None);
+        assert_eq!(ids(&r), ["begin"]);
+        assert_eq!(r.drag.cmd(UP, now), None, "held back");
+        assert_eq!(r.injected(), [DOWN]);
+        assert_eq!(r.drag.deadline(), Some(now + HOLD_TIMEOUT));
+        assert!(r.drag.finished(&received(42)));
+        assert_eq!(r.injected(), [UP]);
+    }
+
+    #[test]
+    fn a_drag_whose_entries_do_not_come_begins_as_one_that_waits() {
+        for streams in [false, true] {
+            let mut r = rig_with(FakeSink {
+                streams,
+                ..FakeSink::default()
+            });
+            let now = Instant::now();
+            assert_eq!(r.drag.cmd(ENTER, now), Some(ENTER));
+            assert_eq!(r.drag.cmd(DOWN, now), None);
+            r.drag.files_at(42, &names(), Some(&dir()), now);
+            if !streams {
+                // Begins right away, as it always did.
+                assert_eq!(r.injected(), [DOWN]);
+                assert_eq!(ids(&r), ["begin"]);
+                continue;
+            }
+            assert!(r.injected().is_empty(), "the press waits for the entries");
+            r.drag.tick(now + ENTRIES_WAIT - Duration::from_millis(1));
+            assert!(r.calls().is_empty());
+            r.drag.tick(now + ENTRIES_WAIT);
+            assert_eq!(r.injected(), [DOWN], "before the begin");
+            assert_eq!(ids(&r), ["begin"]);
+            // Entries that come late change nothing.
+            r.drag.receiving(42, &entries(7), now + ENTRIES_WAIT);
+            assert_eq!(r.drag.cmd(UP, now), None, "held back");
+            assert!(r.injected().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_sink_that_cannot_stream_this_copy_begins_it_as_one_that_waits() {
+        let mut r = rig_with(FakeSink {
+            refuse_stream: true,
+            ..streaming()
+        });
+        let now = Instant::now();
+        r.drag.files_at(42, &names(), Some(&dir()), now);
+        r.drag.receiving(42, &entries(7), now);
+        assert_eq!(ids(&r), ["streamed", "begin"]);
+        assert!(r.drag.active());
+        assert_eq!(r.drag.cmd(DOWN, now), Some(DOWN));
+        assert_eq!(r.drag.cmd(UP, now), None);
+        assert!(r.injected().is_empty(), "waits for the files");
+    }
+
+    #[test]
+    fn a_drag_called_off_while_it_waits_for_its_entries_lets_its_press_go() {
+        let sink = streaming();
+        let mut r = rig_with(sink);
+        let now = Instant::now();
+        r.drag.files_at(42, &names(), Some(&dir()), now);
+        assert_eq!(r.drag.cmd(DOWN, now), None);
+        assert_eq!(r.drag.cmd(Cmd::Leave, now), Some(Cmd::Leave));
+        assert_eq!(r.injected(), [DOWN]);
+        assert!(r.calls().is_empty(), "never begun: nothing to cancel");
+        assert_eq!(r.replies(), [Msg::DragCancel { transfer_id: 42 }]);
+        assert_eq!(r.drag.deadline(), None);
+    }
+
+    #[test]
+    fn a_streamed_copy_called_off_before_the_drop_fails_its_feed() {
+        let sink = streaming();
+        let feed = sink.feed.clone();
+        let mut r = rig_with(sink);
+        let now = Instant::now();
+        r.drag.receiving(42, &entries(7), now);
+        r.drag.files_at(42, &names(), Some(&dir()), now);
+        let esc = Cmd::Key {
+            code: KEY_ESC,
+            down: true,
+        };
+        assert_eq!(r.drag.cmd(esc, now), Some(esc));
+        assert_eq!(ids(&r), ["streamed", "cancel"]);
+        let f = lock(&feed).clone().unwrap();
+        assert!(matches!(f.state(), crate::stream::State::Failed(_)));
+        assert!(!r.drag.finished(&received(42)), "to the clipboard");
+    }
+
+    #[test]
+    fn a_drop_that_keeps_hearing_of_its_files_waits_past_the_timeout() {
+        let mut r = rig();
+        let now = Instant::now();
+        r.begin();
+        assert_eq!(r.drag.cmd(UP, now), None);
+        let later = now + HOLD_TIMEOUT - Duration::from_secs(10);
+        // Another copy coming does not count.
+        r.drag.receiving(7, &entries(1), later);
+        assert_eq!(r.drag.deadline(), Some(now + HOLD_TIMEOUT));
+        r.drag.receiving(42, &entries(1), later);
+        assert_eq!(r.drag.deadline(), Some(later + HOLD_TIMEOUT));
+        r.drag.tick(now + HOLD_TIMEOUT);
+        assert!(r.drag.active(), "a part came 10 s before");
+        r.drag.tick(later + HOLD_TIMEOUT - Duration::from_millis(1));
+        assert!(r.drag.active());
+        r.drag.tick(later + HOLD_TIMEOUT);
+        assert!(!r.drag.active(), "nothing came for the whole time");
+        assert_eq!(r.injected(), [UP]);
+        assert_eq!(r.calls().last(), Some(&Call::Cancel));
+        assert_eq!(r.replies(), [Msg::DragCancel { transfer_id: 42 }]);
+    }
+
+    #[test]
+    fn the_controller_hands_the_watcher_s_progress_to_the_drag() {
+        let sink = streaming();
+        let calls = sink.calls.clone();
+        let (inject, injected) = mpsc::channel();
+        let ctl = DragCtl::start(Drag::new(
+            Arc::new(Mutex::new(Box::new(sink))),
+            inject,
+            Box::new(|_| {}),
+        ))
+        .unwrap();
+        let watcher = ctl.watcher();
+        ctl.files(42, &names(), Some(&dir()));
+        assert_eq!(ctl.cmd(DOWN), None);
+        let coming = Finished::Receiving {
+            id: 42,
+            entries: entries(7),
+            got: 0,
+            total: 7,
+        };
+        assert!(!watcher(&coming), "not an end");
+        assert!(matches!(lock(&calls)[..], [Call::Streamed(..)]));
+        assert_eq!(injected.try_recv().unwrap(), DOWN);
+        assert_eq!(ctl.cmd(UP), None);
+        assert_eq!(injected.try_recv().unwrap(), UP);
+        assert!(watcher(&received(42)), "off the clipboard");
+    }
+
+    #[test]
+    fn a_button_up_while_the_entries_are_awaited_drops_once_they_come() {
+        let mut r = rig_with(streaming());
+        let now = Instant::now();
+        r.drag.files_at(42, &names(), Some(&dir()), now);
+        assert_eq!(r.drag.cmd(DOWN, now), None);
+        assert_eq!(r.drag.cmd(UP, now), None, "held, not a click");
+        assert!(r.injected().is_empty());
+        assert!(r.drag.active());
+        assert!(r.replies().is_empty());
+        r.drag.receiving(42, &entries(7), now);
+        assert_eq!(r.injected(), [DOWN, UP], "in order, at once");
+        assert_eq!(ids(&r), ["streamed", "dropped"]);
+        assert!(!r.drag.active());
+        assert!(r.drag.finished(&received(42)));
+        assert!(r.replies().is_empty());
+    }
+
+    #[test]
+    fn a_button_up_while_entries_never_come_waits_for_the_files() {
+        for refuse_stream in [false, true] {
+            let mut r = rig_with(FakeSink {
+                refuse_stream,
+                ..streaming()
+            });
+            let now = Instant::now();
+            r.drag.files_at(42, &names(), Some(&dir()), now);
+            assert_eq!(r.drag.cmd(DOWN, now), None);
+            assert_eq!(r.drag.cmd(UP, now), None);
+            let then = now + ENTRIES_WAIT;
+            if refuse_stream {
+                // The entries come, but the sink cannot take them.
+                r.drag.receiving(42, &entries(7), now);
+                assert_eq!(ids(&r), ["streamed", "begin"]);
+            } else {
+                r.drag.tick(then);
+                assert_eq!(ids(&r), ["begin"]);
+            }
+            assert_eq!(r.injected(), [DOWN], "the up is held for the files");
+            assert!(r.drag.active());
+            assert!(r.drag.deadline().is_some());
+            assert!(r.drag.finished(&received(42)));
+            assert_eq!(r.injected(), [UP]);
+            assert_eq!(r.calls().last(), Some(&Call::Dropped));
+            assert!(r.replies().is_empty());
+        }
+    }
+
+    #[test]
+    fn buttons_while_the_entries_are_awaited_keep_their_order() {
+        let right_down = Cmd::Button {
+            button: BUTTON_RIGHT,
+            down: true,
+        };
+        // Pressed twice: down, up, down. Then called off, or begun.
+        for call_off in [false, true] {
+            let mut r = rig_with(streaming());
+            let now = Instant::now();
+            r.drag.files_at(42, &names(), Some(&dir()), now);
+            assert_eq!(r.drag.cmd(DOWN, now), None);
+            assert_eq!(r.drag.cmd(UP, now), None);
+            assert_eq!(r.drag.cmd(DOWN, now), None);
+            assert_eq!(r.drag.cmd(right_down, now), None);
+            assert!(r.injected().is_empty(), "none slips ahead");
+            if call_off {
+                assert_eq!(r.drag.cmd(Cmd::Leave, now), Some(Cmd::Leave));
+            } else {
+                r.drag.receiving(42, &entries(7), now);
+                assert_eq!(ids(&r), ["streamed", "dropped"]);
+            }
+            assert_eq!(r.injected(), [DOWN, UP, DOWN, right_down]);
+        }
+
+        // An up without a press before it is no drag.
+        let mut r = rig_with(streaming());
+        let now = Instant::now();
+        r.drag.files_at(42, &names(), Some(&dir()), now);
+        assert_eq!(r.drag.cmd(UP, now), Some(UP));
+        assert!(!r.drag.active());
+        assert_eq!(r.replies(), [Msg::DragCancel { transfer_id: 42 }]);
     }
 }

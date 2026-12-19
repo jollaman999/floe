@@ -4,6 +4,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use proto::{FILE_CHUNK_MAX, Msg};
 use ring::digest::{Context, SHA256};
@@ -338,8 +339,83 @@ pub(crate) fn remove_mark(dir: &Path) {
     }
 }
 
-/// Removes `dir` and everything in it, if it is there.
+/// A copy folder something still reads from where it is, with how many
+/// [`Keep`]s hold it and whether removing it waits for them.
+struct Kept {
+    dir: PathBuf,
+    holders: usize,
+    remove: bool,
+}
+
+/// The folders [`keep`] holds.
+static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+
+/// Holds a copy folder in place while it lives: see [`keep`].
+#[derive(Debug)]
+pub struct Keep {
+    dir: PathBuf,
+}
+
+/// Keeps the copy folder `dir` in place while the returned [`Keep`] lives:
+/// a drop whose target reads the files from there after the drag ended.
+/// [`remove_dir`] of it meanwhile (a newer copy, the copy failing) waits
+/// and removes it once the last `Keep` of it goes.
+pub fn keep(dir: &Path) -> Keep {
+    let mut kept = super::lock(&KEPT);
+    match kept.iter_mut().find(|k| k.dir == dir) {
+        Some(k) => k.holders += 1,
+        None => kept.push(Kept {
+            dir: dir.to_path_buf(),
+            holders: 1,
+            remove: false,
+        }),
+    }
+    Keep {
+        dir: dir.to_path_buf(),
+    }
+}
+
+impl Drop for Keep {
+    fn drop(&mut self) {
+        let remove = {
+            let mut kept = super::lock(&KEPT);
+            let Some(i) = kept.iter().position(|k| k.dir == self.dir) else {
+                return;
+            };
+            kept[i].holders -= 1;
+            if kept[i].holders > 0 {
+                return;
+            }
+            kept.swap_remove(i).remove
+        };
+        if remove {
+            // Off the thread letting go: that may be a drag's, and the
+            // folder may be large.
+            let dir = self.dir.clone();
+            let spawned = std::thread::Builder::new()
+                .name("files-rm".into())
+                .spawn(move || remove_now(&dir));
+            if spawned.is_err() {
+                remove_now(&self.dir);
+            }
+        }
+    }
+}
+
+/// Removes `dir` and everything in it, if it is there; once nothing
+/// [`keep`]s it.
 pub fn remove_dir(dir: &Path) {
+    {
+        let mut kept = super::lock(&KEPT);
+        if let Some(k) = kept.iter_mut().find(|k| k.dir == dir) {
+            k.remove = true;
+            return;
+        }
+    }
+    remove_now(dir);
+}
+
+fn remove_now(dir: &Path) {
     match fs::remove_dir_all(dir) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -413,6 +489,33 @@ mod tests {
             }
         }
         Err("no FileDone".into())
+    }
+
+    #[test]
+    fn a_kept_folder_is_removed_only_once_the_last_keep_goes() {
+        let t = TempDir::new("keep");
+        let dir = t.path().join(dir_name(9));
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub/f"), b"x").unwrap();
+        let first = keep(&dir);
+        let second = keep(&dir);
+        remove_dir(&dir);
+        assert!(dir.join("sub/f").exists(), "kept");
+        drop(first);
+        assert!(dir.exists(), "still kept by the second");
+        drop(second);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while dir.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!dir.exists(), "removed when let go");
+
+        // Kept but never asked to go: it stays.
+        fs::create_dir_all(&dir).unwrap();
+        drop(keep(&dir));
+        assert!(dir.exists());
+        remove_dir(&dir);
+        assert!(!dir.exists(), "nothing keeps it now");
     }
 
     #[test]

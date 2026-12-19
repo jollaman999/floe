@@ -30,7 +30,7 @@ pub enum Reason {
     Checksum,
     /// The file channel closed or failed.
     ConnectionLost,
-    /// A drop waited longer than `secs` for its files.
+    /// A drop waiting for its files heard nothing of them for `secs`.
     Timeout { secs: u64 },
     /// Called off: a newer clipboard change, or the peer.
     CalledOff,
@@ -83,7 +83,7 @@ impl fmt::Display for Reason {
             Reason::NoChannel => f.write_str("no file channel to the peer"),
             Reason::Checksum => f.write_str(WHY_SHA),
             Reason::ConnectionLost => f.write_str(WHY_CLOSED),
-            Reason::Timeout { secs } => write!(f, "the files took longer than {secs} s"),
+            Reason::Timeout { secs } => write!(f, "no part of the files came for {secs} s"),
             Reason::CalledOff => f.write_str(WHY_CALLED_OFF),
             Reason::Other(s) => f.write_str(s),
         }

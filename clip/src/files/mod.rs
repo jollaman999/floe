@@ -49,7 +49,7 @@ pub use list::{
     Entry, check_name, gnome_copied_files, parse_gnome_copied_files, parse_uri_list, uri_list,
 };
 pub use notice::{Notice, Reason, Reporter, report, report_to};
-pub use transfer::{Incoming, SendEnd, SendError, dir_name, send};
+pub use transfer::{Incoming, Keep, SendEnd, SendError, dir_name, keep, send};
 
 use notice::{WHY_CALLED_OFF, WHY_CHANNEL_FAILED, WHY_CLOSED, WHY_PEER_CALLED_OFF, WHY_REFUSED};
 use proto::sock::PrivateClone;
@@ -208,6 +208,15 @@ pub enum Finished {
     /// Copy `id` was not received: refused, called off on either side,
     /// replaced by a newer one, or broken.
     ReceiveFailed { id: u64, why: String },
+    /// Not an end: copy `id` of `entries` is coming in, `got` of `total`
+    /// bytes are in. Told when it starts (`got` 0) and then about once a
+    /// second while bytes come; what the watcher returns does not matter.
+    Receiving {
+        id: u64,
+        entries: Arc<[Entry]>,
+        got: u64,
+        total: u64,
+    },
 }
 
 /// Called with every copy that ends. For [`Finished::Received`] it returns
@@ -663,6 +672,7 @@ fn discard(inc: Incoming) {
 /// What the read thread knows of the copy coming in besides [`Incoming`].
 struct Coming {
     items: usize,
+    entries: Arc<[Entry]>,
     /// Bytes written since the free space was looked at last.
     unchecked: u64,
     logged: Tenths,
@@ -672,6 +682,7 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
     let mut last_note = Instant::now();
     let mut coming = Coming {
         items: 0,
+        entries: Arc::from(Vec::new()),
         unchecked: 0,
         logged: Tenths::default(),
     };
@@ -736,6 +747,7 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
                         let (_, total) = inc.progress();
                         coming = Coming {
                             items: inc.items(),
+                            entries: Arc::from(inc.entries()),
                             unchecked: 0,
                             logged: Tenths::default(),
                         };
@@ -751,6 +763,12 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
                         s.notice(Notice::Receiving {
                             id: transfer_id,
                             items: coming.items,
+                            got: 0,
+                            total,
+                        });
+                        s.finished(&Finished::Receiving {
+                            id: transfer_id,
+                            entries: coming.entries.clone(),
                             got: 0,
                             total,
                         });
@@ -819,6 +837,12 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
                             s.notice(Notice::Receiving {
                                 id: transfer_id,
                                 items: coming.items,
+                                got,
+                                total,
+                            });
+                            s.finished(&Finished::Receiving {
+                                id: transfer_id,
+                                entries: coming.entries.clone(),
                                 got,
                                 total,
                             });
@@ -1413,7 +1437,9 @@ pub(crate) mod tests {
         let (tx, rx) = mpsc::channel();
         let tx = Mutex::new(tx);
         f.watch(Box::new(move |e| {
-            let _ = lock(&tx).send(e.clone());
+            if !matches!(e, Finished::Receiving { .. }) {
+                let _ = lock(&tx).send(e.clone());
+            }
             take
         }));
         rx
