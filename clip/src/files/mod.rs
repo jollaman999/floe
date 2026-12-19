@@ -246,8 +246,15 @@ pub enum Finished {
 pub type Watcher = Box<dyn Fn(&Finished) -> bool + Send + Sync>;
 
 enum Job {
-    Send { id: u64, paths: Vec<PathBuf> },
-    Cancel { id: u64 },
+    /// `drag` when it is a drag's, which a newer clipboard change leaves.
+    Send {
+        id: u64,
+        paths: Vec<PathBuf>,
+        drag: bool,
+    },
+    Cancel {
+        id: u64,
+    },
 }
 
 #[derive(Default)]
@@ -257,6 +264,8 @@ struct Out {
     job: Option<Job>,
     /// The copy being sent.
     active: Option<u64>,
+    /// The copy being sent is a drag's.
+    dragging: bool,
     /// Copies of the peer's this side refused or stopped, to tell it with an
     /// empty `FileOffer` of each.
     refuse: Vec<u64>,
@@ -640,12 +649,19 @@ impl Files {
     /// thread.
     pub fn send(&self, paths: Vec<PathBuf>) -> Option<u64> {
         let id = new_id();
-        self.send_as(id, paths).then_some(id)
+        self.queue(id, paths, false).then_some(id)
     }
 
-    /// [`Files::send`] as copy `id`, from [`copy_id`]; false when there is
-    /// no file channel.
+    /// [`Files::send`] as copy `id`, from [`copy_id`], for a drag: a newer
+    /// clipboard change does not call it off. False when there is no file
+    /// channel.
     pub fn send_as(&self, id: u64, paths: Vec<PathBuf>) -> bool {
+        self.queue(id, paths, true)
+    }
+
+    /// Queues copy `id` of `paths`, a drag's when `drag`; false when there
+    /// is no file channel.
+    fn queue(&self, id: u64, paths: Vec<PathBuf>, drag: bool) -> bool {
         if !self.attached() {
             note("files copied, but there is no file channel to the peer; not sent");
             self.shared.notice(Notice::NotSent {
@@ -655,7 +671,7 @@ impl Files {
         }
         let mut out = lock(&self.shared.out);
         out.generation += 1;
-        if let Some(Job::Send { id: old, .. }) = out.job.replace(Job::Send { id, paths }) {
+        if let Some(Job::Send { id: old, .. }) = out.job.replace(Job::Send { id, paths, drag }) {
             drop(out);
             self.shared.finished(&Finished::SendFailed {
                 id: old,
@@ -684,14 +700,37 @@ impl Files {
         self.shared.root.join(dir_name(id))
     }
 
-    /// Calls off the copy being sent, if any.
+    /// A newer clipboard change: calls off the copy being sent, if any,
+    /// unless it is a drag's.
     pub fn cancel_outgoing(&self) {
+        self.call_off(|id, drag| {
+            if drag {
+                note(&format!(
+                    "copy {id:016x} is a drag's: a newer clipboard change leaves it"
+                ));
+            }
+            !drag
+        });
+    }
+
+    /// Calls off copy `id` if it is the one being sent or about to be,
+    /// whatever it is for.
+    pub fn cancel_sending(&self, id: u64) {
+        self.call_off(|current, _| current == id);
+    }
+
+    /// Calls off the copy being sent or about to be, if any, when `which`
+    /// says so of its id and whether it is a drag's.
+    fn call_off(&self, which: impl FnOnce(u64, bool) -> bool) {
         let mut out = lock(&self.shared.out);
-        let (id, pending) = match (&out.job, out.active) {
-            (Some(Job::Send { id, .. }), _) => (*id, true),
-            (_, Some(id)) => (id, false),
+        let (id, drag, pending) = match (&out.job, out.active) {
+            (Some(Job::Send { id, drag, .. }), _) => (*id, *drag, true),
+            (_, Some(id)) => (id, out.dragging, false),
             _ => return,
         };
+        if !which(id, drag) {
+            return;
+        }
         out.generation += 1;
         out.job = Some(Job::Cancel { id });
         drop(out);
@@ -702,21 +741,6 @@ impl Files {
                 id,
                 why: WHY_CALLED_OFF.into(),
             });
-        }
-    }
-
-    /// Calls off copy `id` if it is the one being sent or about to be.
-    pub fn cancel_sending(&self, id: u64) {
-        let current = {
-            let out = lock(&self.shared.out);
-            match (&out.job, out.active) {
-                (Some(Job::Send { id, .. }), _) => Some(*id),
-                (_, Some(id)) => Some(id),
-                _ => None,
-            }
-        };
-        if current == Some(id) {
-            self.cancel_outgoing();
         }
     }
 
@@ -780,7 +804,8 @@ impl Files {
 
     /// What of a local clipboard change goes to the peer as `ClipOffer`: a
     /// file list is sent as files here, and `None` returned; anything else
-    /// calls off copies on their way (it is newer) and is returned.
+    /// calls off copies on their way for the clipboard (it is newer; a
+    /// drag's goes on) and is returned.
     pub fn route(&self, formats: Formats) -> Option<Formats> {
         if let Some(paths) = files_of(&formats) {
             self.send(paths);
@@ -1125,11 +1150,16 @@ fn write_loop(s: &Shared, mut writer: ConnWriter, stop: &AtomicBool) {
                     files: Vec::new(),
                 })
                 .map_err(|e| e.to_string()),
-            Some((Job::Send { id, paths }, generation)) => {
-                lock(&s.out).active = Some(id);
+            Some((Job::Send { id, paths, drag }, generation)) => {
+                {
+                    let mut out = lock(&s.out);
+                    out.active = Some(id);
+                    out.dragging = drag;
+                }
                 let r = send_job(s, &mut writer, id, &paths, generation, stop);
                 let mut out = lock(&s.out);
                 out.active = None;
+                out.dragging = false;
                 out.refused = None;
                 drop(out);
                 r
@@ -1681,6 +1711,87 @@ pub(crate) mod tests {
                 // It may have gone out whole before the call.
                 Finished::Sent { id: i } if i == id => break,
                 other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_newer_clipboard_change_leaves_a_drag_being_sent() {
+        let t = TempDir::new("drag-send");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("big.bin"), vec![1u8; 64 << 20]).unwrap();
+        let wait = Duration::from_secs(20);
+        let text = || vec![(crate::MIME_TEXT.to_owned(), b"newer".to_vec())];
+        // How copy `id` ends once the far end reads again.
+        let ends = |f: &Files, far: TcpStream, sent: &mpsc::Receiver<Finished>, id: u64| {
+            let drain = thread::spawn(move || {
+                use std::io::Read;
+                let mut b = vec![0u8; 1 << 16];
+                while matches!((&far).read(&mut b), Ok(n) if n > 0) {}
+            });
+            let end = loop {
+                match sent.recv_timeout(wait).unwrap() {
+                    e @ (Finished::Sent { id: i } | Finished::SendFailed { id: i, .. })
+                        if i == id =>
+                    {
+                        break e;
+                    }
+                    _ => continue,
+                }
+            };
+            f.detach();
+            drain.join().unwrap();
+            end
+        };
+        for case in [
+            "clipboard",
+            "drag",
+            "drag-cancel",
+            "drag-refused",
+            "drag-closed",
+        ] {
+            let f = Files::new(t.path().join(format!("in-{case}")), Box::new(|_| {}));
+            let sent = watched(&f, false);
+            // Nobody reads the far end yet, so the copy fills the socket and
+            // stays the one being sent.
+            let (conn, far) = channel();
+            f.attach(conn.0, conn.1).unwrap();
+            let id = if case == "clipboard" {
+                f.send(vec![src.join("big.bin")]).unwrap()
+            } else {
+                let id = copy_id();
+                assert!(f.send_as(id, vec![src.join("big.bin")]));
+                id
+            };
+            let started = Instant::now();
+            while lock(&f.shared.out).active != Some(id) {
+                assert!(started.elapsed() < wait, "{case}: the copy never started");
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(f.route(text()), Some(text()), "{case}");
+            match case {
+                "drag-cancel" => f.cancel_sending(id),
+                "drag-refused" => assert!(f.shared.refused_by_peer(id)),
+                "drag-closed" => {
+                    f.detach();
+                    let end = sent.recv_timeout(wait).unwrap();
+                    assert!(
+                        matches!(end, Finished::SendFailed { id: i, .. } if i == id),
+                        "{case}: {end:?}"
+                    );
+                    continue;
+                }
+                _ => {}
+            }
+            let end = ends(&f, far, &sent, id);
+            if case == "drag" {
+                assert_eq!(end, Finished::Sent { id }, "{case}");
+            } else {
+                assert!(
+                    matches!(end, Finished::SendFailed { id: i, .. } if i == id),
+                    "{case}: {end:?}"
+                );
             }
         }
     }

@@ -425,8 +425,9 @@ impl FileShare {
         }
     }
 
-    /// A newer clipboard change: calls off copies on their way, both ways
-    /// (coming in, only those for the clipboard that no paste reads).
+    /// A newer clipboard change: calls off copies for the clipboard on their
+    /// way, both ways (coming in, only those no paste reads); a drag's goes
+    /// on.
     pub(crate) fn cancel_all(&self) {
         for f in self.all() {
             f.cancel_outgoing();
@@ -651,6 +652,68 @@ mod tests {
             "the ninth connection is still open: {r:?} after {took:?}"
         );
         assert!(took < Duration::from_secs(1), "{took:?}");
+    }
+
+    #[test]
+    fn a_newer_clipboard_change_calls_off_a_clipboard_copy_but_not_a_drag() {
+        let dir = std::env::temp_dir().join(format!(
+            "floe-filelink-test-cancel-all-{}-{:x}",
+            std::process::id(),
+            clip::files::copy_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = dir.join("big.bin");
+        std::fs::write(&big, vec![1u8; 64 << 20]).unwrap();
+        let wait = Duration::from_secs(20);
+        for drag in [true, false] {
+            let share = FileShare::new(dir.join(format!("in-{drag}")));
+            let (tx, ended) = mpsc::channel();
+            let tx = Mutex::new(tx);
+            share.watch(Some(Arc::new(move |f: &Finished| {
+                if matches!(f, Finished::Sent { .. } | Finished::SendFailed { .. }) {
+                    let _ = lock(&tx).send(f.clone());
+                }
+                false
+            })));
+            // Nobody reads the far end yet, so the copy cannot be all sent
+            // before the clipboard changes.
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let accept = thread::spawn(move || {
+                let (s, _) = listener.accept().unwrap();
+                Channel::peek(&s, Duration::from_secs(5)).unwrap();
+                let socket = s.try_clone().unwrap();
+                (Conn::server_for(s, "pw", Channel::Files).unwrap(), socket)
+            });
+            let s = TcpStream::connect(addr).unwrap();
+            let far = s.try_clone().unwrap();
+            let _client = Conn::client_for(s, "pw", Channel::Files).unwrap();
+            let (conn, socket) = accept.join().unwrap();
+            share.attach(1, conn, socket);
+            if drag {
+                let id = clip::files::copy_id();
+                assert!(share.of(1).unwrap().send_as(id, vec![big.clone()]));
+            } else {
+                share.send_to_all(vec![big.clone()]);
+            }
+            share.cancel_all();
+            let drain = thread::spawn(move || {
+                let mut b = vec![0u8; 1 << 16];
+                while matches!(io::Read::read(&mut &far, &mut b), Ok(n) if n > 0) {}
+            });
+            let end = ended.recv_timeout(wait).unwrap();
+            share.close_all();
+            drain.join().unwrap();
+            if drag {
+                assert!(matches!(end, Finished::Sent { .. }), "drag: {end:?}");
+            } else {
+                assert!(
+                    matches!(end, Finished::SendFailed { .. }),
+                    "clipboard: {end:?}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Runs out of file descriptors while a client connects, then checks that
