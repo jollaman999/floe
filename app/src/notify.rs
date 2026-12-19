@@ -212,9 +212,12 @@ impl Planner {
                     Some(*id),
                 )
             }
-            Notice::DragCalledOff { why, .. } => {
-                self.note(M::DragCalledOff, reason_text(why, lang), Kind::Failed, None)
-            }
+            Notice::DragCalledOff { id, why } => self.note(
+                M::DragCalledOff,
+                reason_text(why, lang),
+                Kind::Failed,
+                Some(*id),
+            ),
         }
     }
 }
@@ -721,8 +724,21 @@ fn toast_value(pct: u8) -> String {
 /// The name Windows shows Floe's toasts under, in the registry and for the
 /// process: the name `floe install` gives the Start menu entry and the
 /// login entry.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub const APP_USER_MODEL_ID: &str = "Floe";
+
+/// The icon of Floe's toasts: the one `floe install` leaves (`installed`),
+/// else one next to the program (`beside`), whichever is a file first.
+#[cfg(any(windows, test))]
+fn toast_icon(
+    installed: std::path::PathBuf,
+    beside: Option<std::path::PathBuf>,
+    is_file: impl Fn(&std::path::Path) -> bool,
+) -> Option<std::path::PathBuf> {
+    std::iter::once(installed)
+        .chain(beside)
+        .find(|p| is_file(p))
+}
 
 /// Makes [`APP_USER_MODEL_ID`] the process's, before any window opens.
 #[cfg(windows)]
@@ -861,7 +877,9 @@ mod backend {
     };
     use windows::core::{HSTRING, PCWSTR};
 
-    use super::{APP_USER_MODEL_ID, Backend, Call, Kind, OnScreen, Show, toast_value, toast_xml};
+    use super::{
+        APP_USER_MODEL_ID, Backend, Call, Kind, OnScreen, Show, toast_icon, toast_value, toast_xml,
+    };
 
     /// The group of a copy's toast; its tag is the copy's id.
     const GROUP: &str = "files";
@@ -896,14 +914,17 @@ mod backend {
 
     /// Names [`APP_USER_MODEL_ID`] for Windows, which shows no toast of a
     /// program it does not know: `HKCU\Software\Classes\AppUserModelId\Floe`
-    /// with the name shown and, when there is one next to the program, the
-    /// icon.
+    /// with the name shown and, when there is one, the icon (see
+    /// [`toast_icon`]).
     fn register() -> Result<(), String> {
         let key = format!(r"Software\Classes\AppUserModelId\{APP_USER_MODEL_ID}");
-        let icon = proto::exe::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("floe.ico")))
-            .filter(|p| p.is_file());
+        let icon = toast_icon(
+            crate::install::icon(),
+            proto::exe::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("floe.ico"))),
+            |p| p.is_file(),
+        );
         let mut h = HKEY::default();
         // SAFETY: the strings live through the calls; `h` is closed below.
         let r = unsafe {
@@ -1480,6 +1501,83 @@ mod tests {
         o.calls(&note(Kind::Progress(1), a), true);
         assert_eq!(o.calls(&Show::Close, true), [Call::Remove(ID)]);
         assert_eq!(o.calls(&Show::Close, true), []);
+    }
+
+    /// The toasts left in the notification list after `calls`, as Windows
+    /// keeps them: one shown with the tag of a copy takes the place of the
+    /// one with that tag.
+    fn left(list: &mut Vec<(Option<u64>, String)>, calls: &[Call], s: &Show) {
+        let title = match s {
+            Show::Note { title, .. } => title.clone(),
+            Show::Close => String::new(),
+        };
+        for call in calls {
+            match *call {
+                Call::New(None) => list.push((None, title.clone())),
+                Call::New(Some(c)) | Call::Replace(c) => {
+                    list.retain(|(t, _)| *t != Some(c));
+                    list.push((Some(c), title.clone()));
+                }
+                Call::Update(_) => {}
+                Call::Remove(c) => list.retain(|(t, _)| *t != Some(c)),
+            }
+        }
+    }
+
+    #[test]
+    fn a_drag_called_off_leaves_one_toast_with_what_came_last() {
+        let t0 = Instant::now();
+        let s = |secs: u64| t0 + Duration::from_secs(secs);
+        let off = Notice::DragCalledOff {
+            id: ID,
+            why: Reason::CalledOff,
+        };
+        let lost = Notice::NotReceived {
+            id: ID,
+            why: Reason::ConnectionLost,
+        };
+        let called_off = Notice::NotReceived {
+            id: ID,
+            why: Reason::CalledOff,
+        };
+        for (after, last) in [
+            (vec![off.clone(), called_off.clone()], "Files not received"),
+            (vec![called_off, off.clone()], "Drag called off"),
+            (vec![off.clone(), lost], "Files not received"),
+            (vec![off], "Drag called off"),
+        ] {
+            let mut p = Planner::new(Lang::En, PACE_LINUX);
+            let mut o = OnScreen::default();
+            let mut list = Vec::new();
+            let mut notices = vec![receiving(0, 2000), receiving(1000, 2000)];
+            notices.extend(after.iter().cloned());
+            for (i, n) in notices.iter().enumerate() {
+                if let Some(show) = p.plan(n, s(i as u64)) {
+                    let calls = o.calls(&show, true);
+                    left(&mut list, &calls, &show);
+                }
+            }
+            assert_eq!(list, [(Some(ID), last.to_owned())], "{after:?}");
+        }
+    }
+
+    #[test]
+    fn toasts_take_the_installed_icon_else_the_one_beside_the_program() {
+        use std::path::{Path, PathBuf};
+        let installed = PathBuf::from(r"C:\Users\u\AppData\Local\floe\floe.ico");
+        let beside = PathBuf::from(r"C:\Users\u\Downloads\floe.ico");
+        let icon = |there: &[&PathBuf], beside: Option<PathBuf>| {
+            toast_icon(installed.clone(), beside, |p: &Path| {
+                there.iter().any(|t| t.as_path() == p)
+            })
+        };
+        assert_eq!(
+            icon(&[&installed, &beside], Some(beside.clone())),
+            Some(installed.clone())
+        );
+        assert_eq!(icon(&[&beside], Some(beside.clone())), Some(beside.clone()));
+        assert_eq!(icon(&[&installed], None), Some(installed.clone()));
+        assert_eq!(icon(&[], Some(beside.clone())), None);
     }
 
     #[test]

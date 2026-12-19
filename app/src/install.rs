@@ -639,12 +639,26 @@ mod paths {
     pub fn bin() -> PathBuf {
         dir().join("floe.exe")
     }
+    pub fn icon() -> PathBuf {
+        dir().join("floe.ico")
+    }
     pub fn shortcut() -> PathBuf {
         std::env::var_os("APPDATA")
             .map_or_else(std::env::temp_dir, PathBuf::from)
             .join(r"Microsoft\Windows\Start Menu\Programs\Floe.lnk")
     }
 }
+
+/// Where `install` leaves the icon Windows shows Floe's toasts with
+/// (notify.rs).
+#[cfg(windows)]
+pub fn icon() -> PathBuf {
+    paths::icon()
+}
+
+/// Floe's icon, for Windows to show its toasts with.
+#[cfg(any(windows, test))]
+const ICON: &[u8] = include_bytes!("../../assets/floe.ico");
 
 #[cfg(windows)]
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
@@ -736,14 +750,17 @@ fn do_install(role: &str) -> Result<PathBuf, String> {
         }
     };
     set_autostart(role, true)?;
-    let link = format!(
-        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{0}'); $s.TargetPath='conhost.exe'; $s.Arguments='--headless \"{1}\" {2}'; $s.IconLocation='{1},0'; $s.Save()",
-        paths::shortcut().display(),
-        bin.display(),
-        role
-    );
-    if !powershell(&link, false).unwrap_or(false) {
-        eprintln!("floe: no Start menu entry (PowerShell failed)");
+    let icon = paths::icon();
+    let wrote = icon
+        .parent()
+        .map_or(Ok(()), fs::create_dir_all)
+        .and_then(|()| fs::write(&icon, ICON));
+    if let Err(e) = wrote {
+        eprintln!("floe: no icon for the notifications: {e}");
+    }
+    let root = std::env::var("SystemRoot").ok();
+    if let Err(e) = save_shortcut(&shortcut(&bin, role, root.as_deref()), &paths::shortcut()) {
+        eprintln!("floe: no Start menu entry: {e}");
     }
     if role == "server" {
         let port = server_port();
@@ -761,6 +778,91 @@ fn do_install(role: &str) -> Result<PathBuf, String> {
         }
     }
     Ok(bin)
+}
+
+/// The Start menu entry: it runs `bin ROLE` through conhost, without a
+/// console window, shows the program's icon, and carries the app id of
+/// Floe's windows and toasts (notify.rs), so that the taskbar groups and
+/// pins them as one.
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+struct Shortcut {
+    target: String,
+    args: String,
+    icon: String,
+    app_id: &'static str,
+}
+
+/// The Start menu entry for `bin` as `role`; `system_root` is `SystemRoot`.
+#[cfg(any(windows, test))]
+fn shortcut(bin: &Path, role: &str, system_root: Option<&str>) -> Shortcut {
+    Shortcut {
+        target: format!(
+            r"{}\System32\conhost.exe",
+            system_root.unwrap_or(r"C:\Windows")
+        ),
+        args: format!("--headless \"{}\" {role}", bin.display()),
+        icon: bin.display().to_string(),
+        app_id: crate::notify::APP_USER_MODEL_ID,
+    }
+}
+
+/// Writes `s` as the shortcut file `at`.
+#[cfg(windows)]
+fn save_shortcut(s: &Shortcut, at: &Path) -> windows::core::Result<()> {
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    // SAFETY: no reserved pointer. A thread whose COM was set up in another
+    // mode keeps it: the shell link works in either.
+    let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let r = write_shortcut(s, at);
+    if init.is_ok() {
+        // SAFETY: once for the CoInitializeEx that went through, after
+        // `write_shortcut` let go of its objects.
+        unsafe { CoUninitialize() };
+    }
+    r
+}
+
+#[cfg(windows)]
+fn write_shortcut(s: &Shortcut, at: &Path) -> windows::core::Result<()> {
+    use std::mem::ManuallyDrop;
+    use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+    use windows::Win32::System::Com::StructuredStorage::{
+        PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
+    };
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
+    use windows::Win32::System::Variant::VT_LPWSTR;
+    use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+    use windows::Win32::UI::Shell::{IShellLinkW, SHStrDupW, ShellLink};
+    use windows::core::{HSTRING, Interface};
+    // SAFETY: COM is set up (`save_shortcut`); the strings live through the
+    // calls; the app id's string is allocated as PROPVARIANT's drop frees it.
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        link.SetPath(&HSTRING::from(s.target.as_str()))?;
+        link.SetArguments(&HSTRING::from(s.args.as_str()))?;
+        link.SetIconLocation(&HSTRING::from(s.icon.as_str()), 0)?;
+        // What InitPropVariantFromString makes: System.AppUserModel.ID is a
+        // VT_LPWSTR.
+        let id = PROPVARIANT {
+            Anonymous: PROPVARIANT_0 {
+                Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
+                    vt: VT_LPWSTR,
+                    wReserved1: 0,
+                    wReserved2: 0,
+                    wReserved3: 0,
+                    Anonymous: PROPVARIANT_0_0_0 {
+                        pwszVal: SHStrDupW(&HSTRING::from(s.app_id))?,
+                    },
+                }),
+            },
+        };
+        let store: IPropertyStore = link.cast()?;
+        store.SetValue(&PKEY_AppUserModel_ID, &id)?;
+        store.Commit()?;
+        link.cast::<IPersistFile>()?
+            .Save(&HSTRING::from(at.as_os_str()), true)
+    }
 }
 
 /// The port the server listens on, as the settings file says, else the default.
@@ -831,6 +933,7 @@ fn do_uninstall(purge: bool) -> Vec<(&'static str, std::io::Result<()>)> {
     let _ = set_autostart("", false);
     let mut out = vec![("Start menu entry", remove(&paths::shortcut()))];
     out.push(("notification name", forget_app_id()));
+    out.push(("notification icon", remove(&paths::icon())));
     // A package's program goes with the package.
     if managed().is_none() {
         out.push(("program", remove(&paths::bin())));
@@ -1112,6 +1215,36 @@ mod firewall_tests {
         }
         // Passed inside double quotes to the elevated PowerShell.
         assert!(!r.contains('"'), "{r}");
+    }
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn the_start_menu_entry_runs_the_role_under_floes_app_id() {
+        let bin = Path::new(r"C:\Users\u\AppData\Local\floe\floe.exe");
+        assert_eq!(
+            shortcut(bin, "client", Some(r"D:\Win")),
+            Shortcut {
+                target: r"D:\Win\System32\conhost.exe".into(),
+                args: r#"--headless "C:\Users\u\AppData\Local\floe\floe.exe" client"#.into(),
+                icon: r"C:\Users\u\AppData\Local\floe\floe.exe".into(),
+                app_id: "Floe",
+            }
+        );
+        assert_eq!(
+            shortcut(bin, "server", None).target,
+            r"C:\Windows\System32\conhost.exe"
+        );
+    }
+
+    #[test]
+    fn the_toast_icon_is_an_icon_file() {
+        // ICONDIR: reserved 0, type 1 (icon), then the number of images.
+        assert_eq!(ICON[..4], [0, 0, 1, 0]);
+        assert!(u16::from_le_bytes([ICON[4], ICON[5]]) > 0);
     }
 }
 
