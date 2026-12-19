@@ -199,7 +199,9 @@ Lan Mouse 0.71 ms、Deskflow 1.82 ms)。Floe のクライアントはカーソ�
    LaunchAgent(`~/Library/LaunchAgents/io.github.jollaman999.floe.plist`)から
    起動します。ターミナルの中では動かなくなるので、macOS に求められたら、
    システム設定 > プライバシーとセキュリティ > アクセシビリティで `floe` 自体を
-   許可し、サーバーでは入力監視も許可してください。
+   許可し、サーバーでは入力監視も許可してください。macOS にはまだトレイアイコンが
+   ないので、設定ウィンドウは `~/.local/bin/floe settings` で開き、アンインストールは
+   `~/.local/bin/floe uninstall` で行います。
 
    ターミナルからは `floe install server` または `floe install client` で同じことが
    できます(`floe` はダウンロードしたファイルの名前に置き換えます)。

@@ -194,7 +194,8 @@ Floe가 가장 낮습니다.
    (`~/Library/LaunchAgents/io.github.jollaman999.floe.plist`)로 로그인할 때
    시작됩니다. 이제 터미널 안에서 돌지 않으므로, macOS가 물으면 시스템 설정 >
    개인정보 보호 및 보안 > 손쉬운 사용에서 `floe` 자체를 허용하고, 서버라면 입력
-   모니터링도 허용하세요.
+   모니터링도 허용하세요. macOS에는 아직 트레이 아이콘이 없으므로 설정 창은
+   `~/.local/bin/floe settings`로 열고, 제거는 `~/.local/bin/floe uninstall`로 합니다.
 
    터미널에서는 `floe install server` 또는 `floe install client`로 같은 일을
    합니다(`floe` 자리에는 내려받은 파일 이름을 씁니다).

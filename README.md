@@ -198,7 +198,9 @@ at the median and at the 99th percentile.
    launch agent (`~/Library/LaunchAgents/io.github.jollaman999.floe.plist`);
    it no longer runs inside the terminal, so allow `floe` itself under System
    Settings > Privacy & Security > Accessibility, and on a server Input
-   Monitoring too, when macOS asks.
+   Monitoring too, when macOS asks. macOS has no tray icon yet: open the
+   settings window with `~/.local/bin/floe settings`, and uninstall with
+   `~/.local/bin/floe uninstall`.
 
    From a terminal the same is `floe install server` or `floe install client`
    (with the downloaded file's name for `floe`).

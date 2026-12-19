@@ -174,7 +174,8 @@ Lan Mouse 0.71 毫秒，Deskflow 1.82 毫秒）：光标在 Floe 客户端上移
    在 macOS 上，Floe 会被复制到 `~/.local/bin/floe`，登录时通过启动代理
    （`~/Library/LaunchAgents/io.github.jollaman999.floe.plist`）启动。它不再在终端里运行，
    所以当 macOS 询问时，请在系统设置 > 隐私与安全性 > 辅助功能中允许 `floe` 本身，服务端还要
-   允许输入监控。
+   允许输入监控。macOS 上暂时没有托盘图标：用 `~/.local/bin/floe settings` 打开设置窗口，
+   用 `~/.local/bin/floe uninstall` 卸载。
 
    在终端中，`floe install server` 或 `floe install client` 的作用相同（把 `floe` 换成
    下载的文件名）。
