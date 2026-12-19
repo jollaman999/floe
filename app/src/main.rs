@@ -65,6 +65,12 @@ const QUIT_WAIT: Duration = Duration::from_secs(3);
 fn main() -> ExitCode {
     // Remembered before an update can replace the program's file.
     let _ = proto::exe::current_exe();
+    // For this process only: the windows it opens do not get it.
+    if let Some(w) = std::env::var_os(REOPEN) {
+        let _ = TO_REOPEN.set(settings_ui::OpenWindows::parse(&w.to_string_lossy()));
+        // SAFETY: no other thread exists yet in this process.
+        unsafe { std::env::remove_var(REOPEN) };
+    }
     #[cfg(windows)]
     close_own_console();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -400,6 +406,9 @@ fn with_tray(
     let tray = tray::spawn(role, status.clone(), exit.clone())
         .map_err(|e| eprintln!("floe: no tray icon: {e}"))
         .ok();
+    if let Some(w) = TO_REOPEN.get() {
+        settings_ui::reopen(*w);
+    }
     let mut quit_at: Option<Instant> = None;
     // Whether the wait for a permission was told, once per process.
     let mut told = false;
@@ -444,11 +453,13 @@ fn with_tray(
         // The info window that installed the update would go on saying it
         // starts again, and the windows run the old program: they close, and
         // open from the new one's tray.
-        if updated.load(Ordering::Acquire) {
-            settings_ui::close_windows();
-        }
+        let open = if updated.load(Ordering::Acquire) {
+            settings_ui::close_windows()
+        } else {
+            settings_ui::OpenWindows::default()
+        };
         let cmd = next.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        start_again(&cmd)
+        start_again(&cmd, open)
     } else {
         if !handed_over.load(Ordering::Acquire) {
             settings_ui::close_windows();
@@ -498,6 +509,12 @@ fn ending(status: &Status, reload: &AtomicBool, exit: &AtomicBool) -> bool {
 /// Set for a server or client started again after its settings changed: the
 /// one before may still show as running for a moment.
 const RESTARTED: &str = "FLOE_RESTARTED";
+/// Set for a server or client started again after an update: the windows
+/// the one before closed (`settings`, `info`), which it opens again, as they
+/// ran the program before the update.
+const REOPEN: &str = "FLOE_REOPEN";
+/// What [`REOPEN`] said when this process started.
+static TO_REOPEN: std::sync::OnceLock<settings_ui::OpenWindows> = std::sync::OnceLock::new();
 
 /// The command and the options this process was started with.
 static STARTED_WITH: std::sync::OnceLock<(String, Vec<String>)> = std::sync::OnceLock::new();
@@ -663,8 +680,9 @@ fn watch_settings(
 }
 
 /// Starts this program again as `floe COMMAND`: every setting is in the file
-/// now, as the settings window saved it.
-fn start_again(command: &str) -> ExitCode {
+/// now, as the settings window saved it. After an update the new one opens
+/// `reopen` again, the windows this one closed.
+fn start_again(command: &str, reopen: settings_ui::OpenWindows) -> ExitCode {
     let mut cmd = std::process::Command::new(match proto::exe::current_exe() {
         Ok(exe) => exe,
         Err(e) => return fail(&format!("cannot start again: {e}")),
@@ -672,6 +690,9 @@ fn start_again(command: &str) -> ExitCode {
     cmd.arg(command)
         .args(options_again(command))
         .env(RESTARTED, "1");
+    if reopen != settings_ui::OpenWindows::default() {
+        cmd.env(REOPEN, reopen.text());
+    }
     if proto::status::verbose() {
         cmd.arg("--verbose");
     }

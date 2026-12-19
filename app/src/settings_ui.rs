@@ -2767,13 +2767,85 @@ fn answer(l: &std::net::TcpListener, ctx: &egui::Context) {
     }
 }
 
-/// Closes the open settings and info windows, as the server or client quits.
-pub fn close_windows() {
-    for port in [SINGLE_PORT, INFO_PORT] {
-        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-        if let Ok(mut s) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)) {
-            let _ = std::io::Write::write_all(&mut s, b"q");
+/// The settings and info windows that were open.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OpenWindows {
+    pub settings: bool,
+    pub info: bool,
+}
+
+impl OpenWindows {
+    /// As an environment variable says them: `settings`, `info`, or both
+    /// with a comma.
+    pub fn parse(s: &str) -> OpenWindows {
+        let has = |w: &str| s.split(',').any(|p| p == w);
+        OpenWindows {
+            settings: has("settings"),
+            info: has("info"),
         }
+    }
+
+    pub fn text(self) -> String {
+        let mut v = Vec::new();
+        if self.settings {
+            v.push("settings");
+        }
+        if self.info {
+            v.push("info");
+        }
+        v.join(",")
+    }
+}
+
+/// Closes the open settings and info windows, as the server or client
+/// quits, and says which were open.
+pub fn close_windows() -> OpenWindows {
+    let close = |port: u16| {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)) {
+            Ok(mut s) => {
+                let _ = std::io::Write::write_all(&mut s, b"q");
+                true
+            }
+            Err(_) => false,
+        }
+    };
+    OpenWindows {
+        settings: close(SINGLE_PORT),
+        info: close(INFO_PORT),
+    }
+}
+
+/// Longest wait in [`reopen`] for a closing window to let go of its port.
+const REOPEN_WAIT: Duration = Duration::from_secs(5);
+
+/// Opens `windows` again, from this program, once the ones closed before
+/// it started again let go of their ports; on a thread of its own.
+pub fn reopen(windows: OpenWindows) {
+    if windows == OpenWindows::default() {
+        return;
+    }
+    let free = |port: u16| {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let until = Instant::now() + REOPEN_WAIT;
+        while std::net::TcpListener::bind(addr).is_err() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let opened = std::thread::Builder::new()
+        .name("reopen".into())
+        .spawn(move || {
+            if windows.info {
+                free(INFO_PORT);
+                tray::open_info();
+            }
+            if windows.settings {
+                free(SINGLE_PORT);
+                tray::open_settings();
+            }
+        });
+    if let Err(e) = opened {
+        eprintln!("floe: cannot open the windows again: {e}");
     }
 }
 
@@ -3233,6 +3305,42 @@ mod tests {
             notify: true,
             max_copy: String::new(),
         }
+    }
+
+    #[test]
+    fn the_windows_to_open_again_go_through_the_environment() {
+        for w in [
+            OpenWindows::default(),
+            OpenWindows {
+                settings: true,
+                info: false,
+            },
+            OpenWindows {
+                settings: false,
+                info: true,
+            },
+            OpenWindows {
+                settings: true,
+                info: true,
+            },
+        ] {
+            assert_eq!(OpenWindows::parse(&w.text()), w);
+        }
+        assert_eq!(
+            OpenWindows {
+                settings: true,
+                info: true
+            }
+            .text(),
+            "settings,info"
+        );
+        assert_eq!(
+            OpenWindows::parse("info,bogus"),
+            OpenWindows {
+                settings: false,
+                info: true
+            }
+        );
     }
 
     #[test]
