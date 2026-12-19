@@ -81,6 +81,8 @@ fn main() -> ExitCode {
     }
     #[cfg(windows)]
     attach_parent_console();
+    #[cfg(windows)]
+    notify::set_app_id();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--verbose") {
         args.retain(|a| a != "--verbose");

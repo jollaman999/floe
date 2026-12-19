@@ -794,6 +794,34 @@ fn firewall_rules(bin: &Path, port: u16) -> String {
     )
 }
 
+/// Takes away the name Windows shows Floe's notifications under, written
+/// by a server or client as it starts (notify.rs).
+#[cfg(windows)]
+fn forget_app_id() -> std::io::Result<()> {
+    let key = format!(
+        r"HKCU\Software\Classes\AppUserModelId\{}",
+        crate::notify::APP_USER_MODEL_ID
+    );
+    if !hidden("reg")
+        .args(["query", &key])
+        .output()?
+        .status
+        .success()
+    {
+        return Ok(());
+    }
+    if hidden("reg")
+        .args(["delete", &key, "/f"])
+        .output()?
+        .status
+        .success()
+    {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("reg failed"))
+    }
+}
+
 #[cfg(windows)]
 fn do_uninstall(purge: bool) -> Vec<(&'static str, std::io::Result<()>)> {
     // A running floe.exe cannot be removed: it quits first.
@@ -802,6 +830,7 @@ fn do_uninstall(purge: bool) -> Vec<(&'static str, std::io::Result<()>)> {
     }
     let _ = set_autostart("", false);
     let mut out = vec![("Start menu entry", remove(&paths::shortcut()))];
+    out.push(("notification name", forget_app_id()));
     // A package's program goes with the package.
     if managed().is_none() {
         out.push(("program", remove(&paths::bin())));

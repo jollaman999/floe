@@ -7,13 +7,14 @@
 //! The file copy says what happened as a [`Notice`] (see
 //! `clip::files::notice`); a thread of its own here turns it into a
 //! notification, so the copy's threads never wait for the desktop. One
-//! notification stands for the copy going on: progress updates it in place
-//! and the end replaces it. Progress is shown no more often than [`PACE`]
-//! allows. `notify = off` in the settings turns them off.
+//! notification stands for the copy going on: where the system can, progress
+//! updates it in place and the end replaces it; elsewhere it shows at the
+//! start and at the end only (see [`OnScreen`]). Progress is shown no more
+//! often than [`PACE`] allows. `notify = off` in the settings turns them off.
 //!
 //! Linux sends them to `org.freedesktop.Notifications` on the session bus,
-//! Windows shows them as balloons of the tray icon, macOS through
-//! `osascript`.
+//! Windows shows them as toasts (balloons of the tray icon where toasts
+//! cannot be shown), macOS through `osascript`.
 
 use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -42,6 +43,11 @@ pub enum Show {
         title: String,
         body: String,
         kind: Kind,
+        /// The copy it is about, if any.
+        copy: Option<u64>,
+        /// For progress: the items and size, without the percent, to go
+        /// beside a progress bar. Empty otherwise.
+        amount: String,
     },
     /// Takes the one shown away.
     Close,
@@ -56,18 +62,13 @@ pub struct Pace {
     pub step: u8,
 }
 
-/// Linux updates one notification in place: once a second. A Windows
-/// balloon or a macOS banner is a new one each time (and stays in the
-/// notification list): every 10 % or 25 %.
+/// Once a second: Linux and Windows toasts update one notification in
+/// place. A macOS banner or a Windows balloon would be a new one each time
+/// (staying in the notification list), so there only the first is shown,
+/// at the start (see [`OnScreen`]).
 pub const PACE: Pace = Pace {
     gap: Duration::from_secs(1),
-    step: if cfg!(target_os = "macos") {
-        25
-    } else if cfg!(windows) {
-        10
-    } else {
-        1
-    },
+    step: 1,
 };
 
 /// The copy coming in, as far as shown.
@@ -111,14 +112,18 @@ impl Planner {
             title: M::NeedsAccess.text(self.lang).to_owned(),
             body: M::NeedsAccessBody.text(self.lang).to_owned(),
             kind: Kind::Failed,
+            copy: None,
+            amount: String::new(),
         }
     }
 
-    fn note(&self, title: M, body: String, kind: Kind) -> Option<Show> {
+    fn note(&self, title: M, body: String, kind: Kind, copy: Option<u64>) -> Option<Show> {
         Some(Show::Note {
             title: title.text(self.lang).to_owned(),
             body,
             kind,
+            copy,
+            amount: String::new(),
         })
     }
 
@@ -126,7 +131,9 @@ impl Planner {
     pub fn plan(&mut self, n: &Notice, now: Instant) -> Option<Show> {
         let lang = self.lang;
         match n {
-            Notice::NotSent { why } => self.note(M::NotSent, reason_text(why, lang), Kind::Failed),
+            Notice::NotSent { why } => {
+                self.note(M::NotSent, reason_text(why, lang), Kind::Failed, None)
+            }
             Notice::Receiving {
                 id,
                 items,
@@ -157,15 +164,18 @@ impl Planner {
                     shown: Some((pct, now)),
                     ..c
                 });
+                let (items, size) = (items_text(*items, lang), size_text(*total));
                 let body = fill(
                     M::Progress.text(lang),
-                    &[
-                        ("{a}", &items_text(*items, lang)),
-                        ("{b}", &size_text(*total)),
-                        ("{n}", &pct.to_string()),
-                    ],
+                    &[("{a}", &items), ("{b}", &size), ("{n}", &pct.to_string())],
                 );
-                self.note(M::Receiving, body, Kind::Progress(pct))
+                Some(Show::Note {
+                    title: M::Receiving.text(lang).to_owned(),
+                    body,
+                    kind: Kind::Progress(pct),
+                    copy: Some(*id),
+                    amount: fill(M::Amount.text(lang), &[("{a}", &items), ("{b}", &size)]),
+                })
             }
             Notice::Received {
                 id,
@@ -186,7 +196,7 @@ impl Planner {
                         ("{k}", paste_key(lang)),
                     ],
                 );
-                self.note(M::Received, body, Kind::Done)
+                self.note(M::Received, body, Kind::Done, Some(*id))
             }
             Notice::NotReceived { id, why } => {
                 let shown = self.shown_for(*id);
@@ -195,10 +205,15 @@ impl Planner {
                 if *why == Reason::CalledOff && !shown {
                     return None;
                 }
-                self.note(M::NotReceived, reason_text(why, lang), Kind::Failed)
+                self.note(
+                    M::NotReceived,
+                    reason_text(why, lang),
+                    Kind::Failed,
+                    Some(*id),
+                )
             }
             Notice::DragCalledOff { why, .. } => {
-                self.note(M::DragCalledOff, reason_text(why, lang), Kind::Failed)
+                self.note(M::DragCalledOff, reason_text(why, lang), Kind::Failed, None)
             }
         }
     }
@@ -214,6 +229,7 @@ enum M {
     NotReceived,
     DragCalledOff,
     Progress,
+    Amount,
     ReceivedBody,
     ItemOne,
     ItemMany,
@@ -312,6 +328,16 @@ impl M {
                 "{a}, {b}: {n} %",
                 "{a}, {b} : {n} %",
                 "{a}, {b}: {n} %",
+            ],
+            M::Amount => [
+                "{a}, {b}",
+                "{a}, {b}",
+                "{a}、{b}",
+                "{a}，{b}",
+                "{a}，{b}",
+                "{a}, {b}",
+                "{a}, {b}",
+                "{a}, {b}",
             ],
             M::ReceivedBody => [
                 "{a}, {b}. Paste with {k} or in a file manager.",
@@ -414,14 +440,14 @@ impl M {
                 "Se perdió la conexión.",
             ],
             M::Timeout => [
-                "The files took longer than {n} s.",
-                "파일이 {n}초 안에 오지 않았습니다.",
-                "ファイルが {n} 秒以内に届きませんでした。",
-                "文件在 {n} 秒内未到达。",
-                "檔案未在 {n} 秒內送達。",
-                "Die Dateien brauchten länger als {n} s.",
-                "Les fichiers ont mis plus de {n} s.",
-                "Los archivos tardaron más de {n} s.",
+                "No part of the files came for {n} s.",
+                "{n}초 동안 파일이 한 조각도 오지 않았습니다.",
+                "{n} 秒間、ファイルのデータが少しも届きませんでした。",
+                "{n} 秒内没有收到任何文件数据。",
+                "{n} 秒內沒有收到任何檔案資料。",
+                "{n} s lang kam kein Teil der Dateien an.",
+                "Aucune partie des fichiers n'est arrivée pendant {n} s.",
+                "No llegó ninguna parte de los archivos durante {n} s.",
             ],
             M::CalledOff => [
                 "Called off.",
@@ -580,6 +606,137 @@ fn run(rx: Receiver<Msg>, mut backend: Box<dyn Backend>) {
     }
 }
 
+/// What a backend that shows one notification per copy does.
+#[cfg(any(windows, target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Call {
+    /// Shows a new notification, for this copy if any.
+    New(Option<u64>),
+    /// Updates the progress of this copy's notification in place.
+    Update(u64),
+    /// Shows the end of this copy in place of its progress.
+    Replace(u64),
+    /// Takes this copy's notification away.
+    Remove(u64),
+}
+
+/// The copy whose progress is on screen, for a backend that shows one
+/// notification per copy.
+#[cfg(any(windows, target_os = "macos", test))]
+#[derive(Debug, Default)]
+pub struct OnScreen(Option<u64>);
+
+#[cfg(any(windows, target_os = "macos", test))]
+impl OnScreen {
+    /// What to do to show `s`. `in_place`: a notification can be updated
+    /// and replaced (Windows toasts), so a copy's progress is updated and
+    /// its end takes the progress's place. Otherwise each one is new and
+    /// stays in the notification list (macOS banners, Windows balloons): a
+    /// copy's progress is shown once, at its start, and its end once more.
+    pub fn calls(&mut self, s: &Show, in_place: bool) -> Vec<Call> {
+        match s {
+            Show::Close => self.0.take().map(Call::Remove).into_iter().collect(),
+            Show::Note {
+                kind: Kind::Progress(_),
+                copy: Some(c),
+                ..
+            } if self.0 == Some(*c) => {
+                if in_place {
+                    vec![Call::Update(*c)]
+                } else {
+                    Vec::new()
+                }
+            }
+            Show::Note {
+                kind: Kind::Progress(_),
+                copy,
+                ..
+            } => {
+                let mut out = Vec::new();
+                // A copy that went without its end shown: its progress
+                // would stay in the list.
+                if let (true, Some(old)) = (in_place, self.0) {
+                    out.push(Call::Remove(old));
+                }
+                self.0 = *copy;
+                out.push(Call::New(*copy));
+                out
+            }
+            Show::Note { copy: Some(c), .. } if self.0 == Some(*c) => {
+                self.0 = None;
+                vec![if in_place {
+                    Call::Replace(*c)
+                } else {
+                    Call::New(Some(*c))
+                }]
+            }
+            Show::Note { copy, .. } => vec![Call::New(*copy)],
+        }
+    }
+}
+
+/// `s` as XML text, in an element or a quoted attribute.
+#[cfg(any(windows, test))]
+fn xml_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The XML of a Windows toast. Progress has a bar whose value and status
+/// (`progressValue`, `progressStatus`) are filled in from the toast's data,
+/// so that it can be updated in place, and makes no sound.
+#[cfg(any(windows, test))]
+fn toast_xml(title: &str, body: &str, kind: Kind) -> String {
+    let title = xml_text(title);
+    match kind {
+        Kind::Progress(_) => format!(
+            "<toast><visual><binding template=\"ToastGeneric\"><text>{title}</text>\
+             <progress value=\"{{progressValue}}\" status=\"{{progressStatus}}\"/>\
+             </binding></visual><audio silent=\"true\"/></toast>"
+        ),
+        Kind::Done | Kind::Failed => format!(
+            "<toast><visual><binding template=\"ToastGeneric\"><text>{title}</text>\
+             <text>{}</text></binding></visual></toast>",
+            xml_text(body)
+        ),
+    }
+}
+
+/// The value of a toast's progress bar, 0 to 1.
+#[cfg(any(windows, test))]
+fn toast_value(pct: u8) -> String {
+    format!("{:.2}", f64::from(pct.min(100)) / 100.0)
+}
+
+/// The name Windows shows Floe's toasts under, in the registry and for the
+/// process: the name `floe install` gives the Start menu entry and the
+/// login entry.
+#[cfg(windows)]
+pub const APP_USER_MODEL_ID: &str = "Floe";
+
+/// Makes [`APP_USER_MODEL_ID`] the process's, before any window opens.
+#[cfg(windows)]
+pub fn set_app_id() {
+    use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+    use windows::core::HSTRING;
+    // SAFETY: the string lives through the call.
+    if let Err(e) =
+        unsafe { SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(APP_USER_MODEL_ID)) }
+    {
+        eprintln!("floe: no app id for the process: {e}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod backend {
     use std::collections::HashMap;
@@ -670,7 +827,9 @@ mod backend {
                     conn.call_method(Some(DEST), PATH, Some(DEST), "CloseNotification", &(id,))
                         .map(|_| ())
                 }
-                Show::Note { title, body, kind } => conn
+                Show::Note {
+                    title, body, kind, ..
+                } => conn
                     .call_method(
                         Some(DEST),
                         PATH,
@@ -691,27 +850,238 @@ mod backend {
 
 #[cfg(windows)]
 mod backend {
-    use super::{Backend, Kind, Show};
+    use windows::Data::Xml::Dom::XmlDocument;
+    use windows::UI::Notifications::{
+        NotificationData, ToastNotification, ToastNotificationManager, ToastNotifier,
+    };
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+        RegCreateKeyExW, RegSetValueExW,
+    };
+    use windows::core::{HSTRING, PCWSTR};
 
-    /// Balloons of the tray icon.
-    pub struct Balloons;
+    use super::{APP_USER_MODEL_ID, Backend, Call, Kind, OnScreen, Show, toast_value, toast_xml};
 
-    pub fn open() -> Box<dyn Backend + Send> {
-        Box::new(Balloons)
+    /// The group of a copy's toast; its tag is the copy's id.
+    const GROUP: &str = "files";
+
+    /// Toasts, or balloons of the tray icon where toasts cannot be shown.
+    pub struct Windows {
+        toasts: Option<Toasts>,
+        screen: OnScreen,
     }
 
-    impl Backend for Balloons {
-        fn show(&mut self, s: &Show) {
-            match s {
-                Show::Close => {
-                    tray::balloon("", "", false, false);
+    pub fn open() -> Box<dyn Backend + Send> {
+        let toasts = Toasts::open()
+            .map_err(|e| eprintln!("floe: no toasts, notifications go to the tray icon: {e}"))
+            .ok();
+        Box::new(Windows {
+            toasts,
+            screen: OnScreen::default(),
+        })
+    }
+
+    struct Toasts {
+        notifier: ToastNotifier,
+        /// Of the last progress data; Windows drops data older than shown.
+        seq: u32,
+        /// An update or removal failed and was logged.
+        failed: bool,
+    }
+
+    fn tag(copy: u64) -> HSTRING {
+        HSTRING::from(format!("{copy:016x}"))
+    }
+
+    /// Names [`APP_USER_MODEL_ID`] for Windows, which shows no toast of a
+    /// program it does not know: `HKCU\Software\Classes\AppUserModelId\Floe`
+    /// with the name shown and, when there is one next to the program, the
+    /// icon.
+    fn register() -> Result<(), String> {
+        let key = format!(r"Software\Classes\AppUserModelId\{APP_USER_MODEL_ID}");
+        let icon = proto::exe::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("floe.ico")))
+            .filter(|p| p.is_file());
+        let mut h = HKEY::default();
+        // SAFETY: the strings live through the calls; `h` is closed below.
+        let r = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                &HSTRING::from(key.as_str()),
+                None,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut h,
+                None,
+            )
+        };
+        if r != ERROR_SUCCESS {
+            return Err(format!("registry key {key}: {r:?}"));
+        }
+        let set = |name: &str, value: &str| {
+            let bytes: Vec<u8> = value
+                .encode_utf16()
+                .chain([0])
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            // SAFETY: `h` is open; the name and data live through the call.
+            let r = unsafe { RegSetValueExW(h, &HSTRING::from(name), None, REG_SZ, Some(&bytes)) };
+            if r == ERROR_SUCCESS {
+                Ok(())
+            } else {
+                Err(format!("registry value {name}: {r:?}"))
+            }
+        };
+        let mut r = set("DisplayName", "Floe");
+        if let (Ok(()), Some(icon)) = (&r, icon) {
+            r = set("IconUri", &icon.to_string_lossy());
+        }
+        // SAFETY: opened above, closed once.
+        unsafe {
+            let _ = RegCloseKey(h);
+        }
+        r
+    }
+
+    impl Toasts {
+        fn open() -> Result<Toasts, String> {
+            register()?;
+            let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(
+                APP_USER_MODEL_ID,
+            ))
+            .map_err(|e| e.to_string())?;
+            Ok(Toasts {
+                notifier,
+                seq: 0,
+                failed: false,
+            })
+        }
+
+        /// The data of a progress toast: the bar's value and status.
+        fn data(&mut self, pct: u8, amount: &str) -> windows::core::Result<NotificationData> {
+            let data = NotificationData::new()?;
+            let values = data.Values()?;
+            values.Insert(
+                &HSTRING::from("progressValue"),
+                &HSTRING::from(toast_value(pct)),
+            )?;
+            values.Insert(&HSTRING::from("progressStatus"), &HSTRING::from(amount))?;
+            self.seq = self.seq.wrapping_add(1);
+            data.SetSequenceNumber(self.seq)?;
+            Ok(data)
+        }
+
+        fn show(&mut self, s: &Show, copy: Option<u64>) -> windows::core::Result<()> {
+            let Show::Note {
+                title,
+                body,
+                kind,
+                amount,
+                ..
+            } = s
+            else {
+                return Ok(());
+            };
+            let xml = XmlDocument::new()?;
+            xml.LoadXml(&HSTRING::from(toast_xml(title, body, *kind)))?;
+            let toast = ToastNotification::CreateToastNotification(&xml)?;
+            if let Some(c) = copy {
+                toast.SetTag(&tag(c))?;
+                toast.SetGroup(&HSTRING::from(GROUP))?;
+            }
+            if let Kind::Progress(pct) = kind {
+                toast.SetData(&self.data(*pct, amount)?)?;
+            }
+            self.notifier.Show(&toast)
+        }
+
+        fn update(&mut self, s: &Show, copy: u64) -> windows::core::Result<()> {
+            let Show::Note {
+                kind: Kind::Progress(pct),
+                amount,
+                ..
+            } = s
+            else {
+                return Ok(());
+            };
+            let data = self.data(*pct, amount)?;
+            // Not found: taken away from the list by the user; the end
+            // still shows.
+            self.notifier
+                .UpdateWithTagAndGroup(&data, &tag(copy), &HSTRING::from(GROUP))
+                .map(|_| ())
+        }
+
+        fn remove(&self, copy: u64) -> windows::core::Result<()> {
+            ToastNotificationManager::History()?.RemoveGroupedTagWithId(
+                &tag(copy),
+                &HSTRING::from(GROUP),
+                &HSTRING::from(APP_USER_MODEL_ID),
+            )
+        }
+
+        /// Does `call`; an error of a toast shown means none can be.
+        fn call(&mut self, call: Call, s: &Show) -> Result<(), String> {
+            let (r, fatal) = match call {
+                Call::New(copy) => (self.show(s, copy), true),
+                Call::Replace(copy) => (self.show(s, Some(copy)), true),
+                Call::Update(copy) => (self.update(s, copy), false),
+                Call::Remove(copy) => (self.remove(copy), false),
+            };
+            match r {
+                Ok(()) => Ok(()),
+                Err(e) if fatal => Err(e.to_string()),
+                Err(e) => {
+                    if !self.failed {
+                        eprintln!("floe: toast not updated: {e}");
+                    }
+                    self.failed = true;
+                    Ok(())
                 }
-                Show::Note { title, body, kind } => {
-                    let progress = matches!(kind, Kind::Progress(_));
-                    if !tray::balloon(title, body, *kind == Kind::Failed, progress) {
-                        eprintln!("floe: notification not shown (no tray icon): {title}: {body}");
+            }
+        }
+    }
+
+    fn balloon(call: Call, s: &Show) {
+        match (call, s) {
+            (Call::Remove(_), _) => {
+                tray::balloon("", "", false, false);
+            }
+            (Call::Update(_), _) | (_, Show::Close) => {}
+            (
+                Call::New(_) | Call::Replace(_),
+                Show::Note {
+                    title, body, kind, ..
+                },
+            ) => {
+                let progress = matches!(kind, Kind::Progress(_));
+                if !tray::balloon(title, body, *kind == Kind::Failed, progress) {
+                    eprintln!("floe: notification not shown (no tray icon): {title}: {body}");
+                }
+            }
+        }
+    }
+
+    impl Backend for Windows {
+        fn show(&mut self, s: &Show) {
+            let in_place = self.toasts.is_some();
+            for call in self.screen.calls(s, in_place) {
+                if let Some(t) = &mut self.toasts {
+                    match t.call(call, s) {
+                        Ok(()) => continue,
+                        Err(e) => {
+                            eprintln!(
+                                "floe: no toasts from now on, notifications go to the tray icon: {e}"
+                            );
+                            self.toasts = None;
+                        }
                     }
                 }
+                balloon(call, s);
             }
         }
     }
@@ -719,13 +1089,18 @@ mod backend {
 
 #[cfg(target_os = "macos")]
 mod backend {
-    use super::{Backend, Show};
+    use super::{Backend, Call, OnScreen, Show};
 
-    /// `osascript -e 'display notification ...'`.
-    pub struct Script;
+    /// `osascript -e 'display notification ...'`. A banner cannot be
+    /// updated or taken back: a copy shows one at its start and one at its
+    /// end.
+    #[derive(Default)]
+    pub struct Script {
+        screen: OnScreen,
+    }
 
     pub fn open() -> Box<dyn Backend + Send> {
-        Box::new(Script)
+        Box::new(Script::default())
     }
 
     /// `s` as an AppleScript string literal.
@@ -735,22 +1110,27 @@ mod backend {
 
     impl Backend for Script {
         fn show(&mut self, s: &Show) {
-            // A banner cannot be taken back.
             let Show::Note { title, body, .. } = s else {
+                self.screen.calls(s, false);
                 return;
             };
-            let script = format!(
-                "display notification {} with title {}",
-                quoted(body),
-                quoted(title)
-            );
-            let r = std::process::Command::new("/usr/bin/osascript")
-                .args(["-e", &script])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .status();
-            if let Err(e) = r {
-                eprintln!("floe: notification not shown: {e}");
+            for call in self.screen.calls(s, false) {
+                if !matches!(call, Call::New(_)) {
+                    continue;
+                }
+                let script = format!(
+                    "display notification {} with title {}",
+                    quoted(body),
+                    quoted(title)
+                );
+                let r = std::process::Command::new("/usr/bin/osascript")
+                    .args(["-e", &script])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .status();
+                if let Err(e) = r {
+                    eprintln!("floe: notification not shown: {e}");
+                }
             }
         }
     }
@@ -825,6 +1205,8 @@ mod tests {
                 title: "Receiving files".into(),
                 body: "3 items, 10.0 GiB: 10%".into(),
                 kind: Kind::Progress(10),
+                copy: Some(ID),
+                amount: "3 items, 10.0 GiB".into(),
             })
         );
         // Half a second after the last one: not shown, though a step on.
@@ -880,6 +1262,8 @@ mod tests {
                     paste_key(Lang::En)
                 ),
                 kind: Kind::Done,
+                copy: Some(ID),
+                amount: String::new(),
             })
         );
         // Dropped by a drag: the progress goes, nothing else.
@@ -919,6 +1303,7 @@ mod tests {
             M::NotReceived,
             M::DragCalledOff,
             M::Progress,
+            M::Amount,
             M::ReceivedBody,
             M::ItemOne,
             M::ItemMany,
@@ -961,6 +1346,8 @@ mod tests {
                 title: "Floe가 손쉬운 사용 권한을 기다립니다".into(),
                 body: "시스템 설정 > 개인정보 보호 및 보안 > 손쉬운 사용에서 Floe를 허용하세요. 허용하면 저절로 이어서 동작합니다.".into(),
                 kind: Kind::Failed,
+                copy: None,
+                amount: String::new(),
             }
         );
     }
@@ -1000,7 +1387,11 @@ mod tests {
         );
         assert_eq!(
             reason_text(&Reason::Timeout { secs: 60 }, Lang::Fr),
-            "Les fichiers ont mis plus de 60 s."
+            "Aucune partie des fichiers n'est arrivée pendant 60 s."
+        );
+        assert_eq!(
+            reason_text(&Reason::Timeout { secs: 30 }, Lang::Ko),
+            "30초 동안 파일이 한 조각도 오지 않았습니다."
         );
         assert_eq!(
             reason_text(&Reason::Other("disk on fire".into()), Lang::Es),
@@ -1026,6 +1417,8 @@ mod tests {
                     paste_key(Lang::Ko)
                 ),
                 kind: Kind::Done,
+                copy: Some(1),
+                amount: String::new(),
             })
         );
         assert_eq!(
@@ -1038,6 +1431,108 @@ mod tests {
             .as_deref(),
             Some("상대 컴퓨터와 파일 연결이 없습니다.")
         );
+    }
+
+    fn note(kind: Kind, copy: Option<u64>) -> Show {
+        Show::Note {
+            title: "t".into(),
+            body: "b".into(),
+            kind,
+            copy,
+            amount: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_toast_is_updated_in_place_and_replaced_by_the_end() {
+        let (a, b) = (Some(ID), Some(ID + 1));
+        let mut o = OnScreen::default();
+        assert_eq!(o.calls(&note(Kind::Progress(1), a), true), [Call::New(a)]);
+        assert_eq!(
+            o.calls(&note(Kind::Progress(2), a), true),
+            [Call::Update(ID)]
+        );
+        assert_eq!(
+            o.calls(&note(Kind::Progress(3), a), true),
+            [Call::Update(ID)]
+        );
+        assert_eq!(o.calls(&note(Kind::Done, a), true), [Call::Replace(ID)]);
+        // The end of a copy whose progress was never shown: a new one.
+        assert_eq!(o.calls(&note(Kind::Failed, b), true), [Call::New(b)]);
+        // Not about a copy: a new one, the progress on screen stays.
+        o.calls(&note(Kind::Progress(1), a), true);
+        assert_eq!(o.calls(&note(Kind::Failed, None), true), [Call::New(None)]);
+        assert_eq!(
+            o.calls(&note(Kind::Progress(4), a), true),
+            [Call::Update(ID)]
+        );
+        // Another copy's progress takes the place of one left without its
+        // end.
+        assert_eq!(
+            o.calls(&note(Kind::Progress(1), b), true),
+            [Call::Remove(ID), Call::New(b)]
+        );
+        assert_eq!(
+            o.calls(&note(Kind::Failed, b), true),
+            [Call::Replace(ID + 1)]
+        );
+        // Dropped by a drag: the progress goes.
+        o.calls(&note(Kind::Progress(1), a), true);
+        assert_eq!(o.calls(&Show::Close, true), [Call::Remove(ID)]);
+        assert_eq!(o.calls(&Show::Close, true), []);
+    }
+
+    #[test]
+    fn a_banner_shows_the_start_and_the_end_of_a_copy_only() {
+        let a = Some(ID);
+        let mut o = OnScreen::default();
+        assert_eq!(o.calls(&note(Kind::Progress(1), a), false), [Call::New(a)]);
+        for pct in [2, 50, 99] {
+            assert_eq!(o.calls(&note(Kind::Progress(pct), a), false), []);
+        }
+        assert_eq!(o.calls(&note(Kind::Done, a), false), [Call::New(a)]);
+        // A newer copy's start: the old one is not taken away.
+        o.calls(&note(Kind::Progress(1), a), false);
+        assert_eq!(
+            o.calls(&note(Kind::Progress(1), Some(ID + 1)), false),
+            [Call::New(Some(ID + 1))]
+        );
+        // A balloon can be taken away; a macOS banner ignores it.
+        assert_eq!(o.calls(&Show::Close, false), [Call::Remove(ID + 1)]);
+    }
+
+    #[test]
+    fn toast_xml_escapes_its_text() {
+        assert_eq!(
+            toast_xml("a & b", "x < y \"q\" 'z' 파일 > 1", Kind::Failed),
+            "<toast><visual><binding template=\"ToastGeneric\"><text>a &amp; b</text>\
+             <text>x &lt; y &quot;q&quot; &apos;z&apos; 파일 &gt; 1</text></binding></visual></toast>"
+        );
+        assert_eq!(
+            toast_xml("파일 받는 중 <&>", "ignored", Kind::Progress(5)),
+            "<toast><visual><binding template=\"ToastGeneric\"><text>파일 받는 중 &lt;&amp;&gt;</text>\
+             <progress value=\"{progressValue}\" status=\"{progressStatus}\"/>\
+             </binding></visual><audio silent=\"true\"/></toast>"
+        );
+        assert_eq!(xml_text("&amp;"), "&amp;amp;");
+        assert_eq!(toast_value(0), "0.00");
+        assert_eq!(toast_value(37), "0.37");
+        assert_eq!(toast_value(100), "1.00");
+        assert_eq!(toast_value(200), "1.00");
+    }
+
+    #[test]
+    fn progress_says_its_amount_apart_for_a_bar() {
+        let t0 = Instant::now();
+        let mut p = Planner::new(Lang::ZhCn, PACE);
+        p.plan(&receiving(0, 2048), t0);
+        let Some(Show::Note { amount, body, .. }) =
+            p.plan(&receiving(1024, 2048), t0 + Duration::from_secs(1))
+        else {
+            panic!("no progress");
+        };
+        assert_eq!(amount, "3 项，2.0 KiB");
+        assert_eq!(body, "3 项，2.0 KiB：50%");
     }
 
     /// Sends real notifications to the session bus: the ones a copy of
