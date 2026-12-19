@@ -25,7 +25,7 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
     MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_XDOWN,
-    MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
+    MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VK_ESCAPE,
 };
 use windows_sys::Win32::UI::Input::{
     GetRawInputBuffer, GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, MOUSE_VIRTUAL_DESKTOP,
@@ -195,9 +195,32 @@ struct Ctx {
     log: mpsc::Sender<String>,
     /// Drops here the files of a drag from a client, if this server can.
     sink: SinkSlot,
-    /// `Out::SinkStart` and `Out::SinkUp` for the sink, handed on at
-    /// [`WM_SINK`].
-    sink_out: Vec<Out>,
+    /// Calls for the sink, handed on at [`WM_SINK`] in the order queued.
+    sink_out: Vec<SinkCall>,
+}
+
+/// A call for the server sink, queued by the hooks.
+enum SinkCall {
+    /// `Out::SinkStart`.
+    Start {
+        id: u64,
+        names: Vec<String>,
+        buttons: u32,
+    },
+    /// `Out::SinkUp`.
+    Up(u8),
+    /// The cursor went over to a client.
+    Leave,
+    /// Escape went down on the server.
+    Escape,
+    /// The capture stopped.
+    Stop,
+}
+
+/// Queues `call` for the sink and asks the message loop to hand it on.
+fn queue_sink(sink_out: &mut Vec<SinkCall>, call: SinkCall) {
+    sink_out.push(call);
+    unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_SINK, 0, 0) };
 }
 
 impl Ctx {
@@ -262,6 +285,9 @@ impl Ctx {
                     }
                     // Not from inside a hook callback: the message loop does it.
                     unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_REHOOK, 0, 0) };
+                    // A drop the sink still holds would land on the server
+                    // wherever the cursor is when its files come.
+                    queue_sink(&mut self.sink_out, SinkCall::Leave);
                 }
                 Out::Left { reason, warp: to } => {
                     self.last_pt = None;
@@ -276,10 +302,10 @@ impl Ctx {
                 }
                 // From the message loop: the hook puts the cursor at the
                 // border first, where the sink's drag has to begin.
-                call @ (Out::SinkStart { .. } | Out::SinkUp(_)) => {
-                    self.sink_out.push(call);
-                    unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_SINK, 0, 0) };
+                Out::SinkStart { id, names, buttons } => {
+                    queue_sink(&mut self.sink_out, SinkCall::Start { id, names, buttons });
                 }
+                Out::SinkUp(button) => queue_sink(&mut self.sink_out, SinkCall::Up(button)),
             }
         }
         warp
@@ -644,6 +670,11 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                 let s = c
                     .engine
                     .on_key(info.vkCode, info.scanCode, extended, down, &mut c.out);
+                // Windows' drag loop ends at Escape; the sink's drag would
+                // keep its button down.
+                if down && info.vkCode == u32::from(VK_ESCAPE) && !c.engine.is_remote() {
+                    queue_sink(&mut c.sink_out, SinkCall::Escape);
+                }
                 (s, c.flush())
             })
         {
@@ -791,9 +822,11 @@ fn hand_on_sink_calls() {
     };
     for call in calls {
         match call {
-            Out::SinkStart { id, names, buttons } => sink.start(id, names, buttons),
-            Out::SinkUp(button) => sink.up(button),
-            _ => {}
+            SinkCall::Start { id, names, buttons } => sink.start(id, names, buttons),
+            SinkCall::Up(button) => sink.up(button),
+            SinkCall::Leave => sink.leave(),
+            SinkCall::Escape => sink.escape(),
+            SinkCall::Stop => sink.stop(),
         }
     }
 }
@@ -1295,8 +1328,13 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
     let released = with_ctx(|c| {
         let was_remote = c.engine.is_remote();
         c.engine.release(&mut c.out);
-        (was_remote, c.flush())
+        let to = c.flush();
+        // Nothing swallows the release of a sink drag's button any more.
+        c.sink_out.push(SinkCall::Stop);
+        (was_remote, to)
     });
+    // The loop is gone: the calls it was asked to hand on go now.
+    hand_on_sink_calls();
     CTX.with(|c| c.borrow_mut().take());
     let (was_remote, to) = released.unwrap_or((false, None));
     warp(to);

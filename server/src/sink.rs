@@ -12,7 +12,9 @@
 //! press in on this computer. The release of the real button is swallowed by
 //! the engine and comes as [`ServerSink::up`]: the drop happens then when the
 //! files are in, else when they come (up to [`dnd::sink::HOLD_TIMEOUT`]).
-//! [`SinkFiles::cancel`] calls it off without a drop.
+//! [`SinkFiles::cancel`] calls it off without a drop, and so do the cursor
+//! leaving for a client ([`ServerSink::leave`]), Escape here
+//! ([`ServerSink::escape`]) and the capture stopping ([`ServerSink::stop`]).
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -40,6 +42,21 @@ pub(crate) trait ServerSink: SinkFiles {
 
     /// The real `button` of the drag went up (the engine swallowed it).
     fn up(&self, button: u8);
+
+    /// The cursor left the server for a client: a drop still to come would
+    /// land wherever the cursor is then. Calls the drag off. Does nothing by
+    /// default.
+    fn leave(&self) {}
+
+    /// Escape went down here: the system's drag ends, and so does this one.
+    /// Does nothing by default.
+    fn escape(&self) {}
+
+    /// The capture stopped: the engine no longer swallows the release of
+    /// the drag's button, which would drop before the files are in. Calls
+    /// the drag off and lets go of the buttons put in down for it. Does
+    /// nothing by default.
+    fn stop(&self) {}
 }
 
 /// Told `true` when a drag of the sink begins here and `false` when it ends
@@ -73,6 +90,8 @@ pub(crate) fn open_server_sink(log: Log, sinking: Sinking) -> Option<Arc<dyn Ser
 
 /// How many copies called off before their drag came [`Dropper`] keeps.
 const CALLED_OFF_MAX: usize = 8;
+/// Evdev code of Escape, as [`Input::Key`] takes it.
+const KEY_ESC: u32 = 1;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -258,6 +277,42 @@ impl<H: Host + Clone + 'static> Dropper<H> {
             self.host.button(button, down);
         }
     }
+
+    fn leave(&mut self) {
+        if self.dragging.load(Ordering::Acquire) {
+            self.log(format_args!(
+                "file drag from a client: the cursor left the server before the drop"
+            ));
+        }
+        let _ = self.ctl.cmd(Input::Leave);
+    }
+
+    fn escape(&mut self) {
+        if self.dragging.load(Ordering::Acquire) {
+            self.log(format_args!("file drag from a client: Escape here"));
+        }
+        let _ = self.ctl.cmd(Input::Key {
+            code: KEY_ESC,
+            down: true,
+        });
+    }
+
+    fn stop(&mut self) {
+        if self.dragging.load(Ordering::Acquire) || self.pressed != 0 {
+            self.log(format_args!(
+                "file drag from a client: the capture stopped (buttons put in down {:#x}): calling the drag off",
+                self.pressed
+            ));
+        }
+        // Off first, so that the button-ups after it do not drop.
+        let _ = self.ctl.cmd(Input::Leave);
+        for button in 0..u32::BITS as u8 {
+            if self.pressed & bit(button) != 0 {
+                self.host.button(button, false);
+            }
+        }
+        self.pressed = 0;
+    }
 }
 
 enum Call {
@@ -272,6 +327,9 @@ enum Call {
     },
     Cancel(u64),
     Up(u8),
+    Leave,
+    Escape,
+    Stop,
 }
 
 /// A [`Dropper`] on a thread of its own, so that the capture hook and the
@@ -292,6 +350,9 @@ impl Queued {
                         Call::Files { id, paths } => d.files(id, paths),
                         Call::Cancel(id) => d.cancel(id),
                         Call::Up(button) => d.up(button),
+                        Call::Leave => d.leave(),
+                        Call::Escape => d.escape(),
+                        Call::Stop => d.stop(),
                     }
                 }
             })
@@ -323,6 +384,18 @@ impl ServerSink for Queued {
 
     fn up(&self, button: u8) {
         self.call(Call::Up(button));
+    }
+
+    fn leave(&self) {
+        self.call(Call::Leave);
+    }
+
+    fn escape(&self) {
+        self.call(Call::Escape);
+    }
+
+    fn stop(&self) {
+        self.call(Call::Stop);
     }
 }
 
@@ -615,6 +688,119 @@ mod tests {
         r.d.files(42, paths());
         r.d.up(BUTTON_LEFT);
         assert_eq!(r.put(), [UP]);
+    }
+
+    #[test]
+    fn the_cursor_leaving_while_the_drop_waits_calls_it_off() {
+        let mut r = rig(true);
+        r.start();
+        r.d.up(BUTTON_LEFT);
+        assert!(r.put().is_empty(), "held back");
+        r.d.leave();
+        assert_eq!(r.put(), [UP], "the held button goes up");
+        assert_eq!(r.calls(), [SinkCall::Begin(paths()), SinkCall::Cancel]);
+        assert!(!r.dragging());
+        // The files coming later drop nothing.
+        r.d.files(42, paths());
+        assert!(r.put().is_empty());
+        assert_eq!(r.calls(), [SinkCall::Begin(paths()), SinkCall::Cancel]);
+
+        // Without a drag going on: nothing.
+        let mut r = rig(true);
+        r.d.leave();
+        assert!(r.put().is_empty());
+        assert!(r.calls().is_empty());
+        assert!(lock(&r.told).is_empty());
+    }
+
+    #[test]
+    fn escape_calls_the_drag_off() {
+        // While the drop waits: the held button goes up, nothing drops.
+        let mut r = rig(true);
+        r.start();
+        r.d.up(BUTTON_LEFT);
+        r.d.escape();
+        assert_eq!(r.put(), [UP]);
+        assert_eq!(r.calls(), [SinkCall::Begin(paths()), SinkCall::Cancel]);
+        assert!(!r.dragging());
+        r.d.files(42, paths());
+        assert!(r.put().is_empty());
+        assert_eq!(r.calls(), [SinkCall::Begin(paths()), SinkCall::Cancel]);
+
+        // With the button still down: it goes up when the user lets go.
+        let mut r = rig(true);
+        r.start();
+        r.d.escape();
+        assert_eq!(r.calls(), [SinkCall::Begin(paths()), SinkCall::Cancel]);
+        assert!(!r.dragging());
+        assert!(r.put().is_empty(), "the real button is still down");
+        r.d.files(42, paths());
+        r.d.up(BUTTON_LEFT);
+        assert_eq!(r.put(), [UP]);
+        assert_eq!(r.calls(), [SinkCall::Begin(paths()), SinkCall::Cancel]);
+    }
+
+    #[test]
+    fn the_capture_stopping_calls_the_drag_off_and_lets_go() {
+        // With the button still down: it goes up now, after the call-off.
+        let mut r = rig(true);
+        r.start();
+        r.d.stop();
+        assert_eq!(r.put(), [UP]);
+        assert_eq!(r.calls(), [SinkCall::Begin(paths()), SinkCall::Cancel]);
+        assert!(!r.dragging());
+        // Its release, should one still come, puts nothing in.
+        r.d.up(BUTTON_LEFT);
+        r.d.files(42, paths());
+        assert!(r.put().is_empty());
+        assert_eq!(r.calls(), [SinkCall::Begin(paths()), SinkCall::Cancel]);
+
+        // While the drop waits: the held button goes up, once.
+        let mut r = rig(true);
+        r.start();
+        r.d.up(BUTTON_LEFT);
+        r.d.stop();
+        assert_eq!(r.put(), [UP]);
+        assert_eq!(r.calls(), [SinkCall::Begin(paths()), SinkCall::Cancel]);
+        assert!(!r.dragging());
+
+        // Without a drag going on: nothing.
+        let mut r = rig(true);
+        r.d.stop();
+        assert!(r.put().is_empty());
+        assert!(r.calls().is_empty());
+    }
+
+    #[test]
+    fn the_queued_sink_hands_on_leave_escape_and_stop() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (tx, put) = mpsc::channel();
+        let sink = Box::new(FakeSink {
+            calls: calls.clone(),
+            press_after: true,
+        });
+        let (told, sinking) = recorder();
+        let d = Dropper::new(sink, FakeHost(tx), Some(root()), sinking).unwrap();
+        let q: Arc<dyn ServerSink> = Arc::new(Queued::start(d).unwrap());
+        let wait = Duration::from_secs(60);
+        for n in 0..3 {
+            q.start(42, names(), LEFT);
+            q.up(BUTTON_LEFT);
+            match n {
+                0 => q.leave(),
+                1 => q.escape(),
+                _ => q.stop(),
+            }
+            assert_eq!(put.recv_timeout(wait).unwrap(), DOWN, "{n}");
+            assert_eq!(put.recv_timeout(wait).unwrap(), UP, "{n}");
+            let until = Instant::now() + wait;
+            while lock(&told).len() < 2 * (n + 1) && Instant::now() < until {
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(lock(&calls).last(), Some(&SinkCall::Cancel), "{n}");
+            assert_eq!(lock(&told).last(), Some(&false), "{n}");
+        }
+        assert!(!lock(&calls).contains(&SinkCall::Dropped));
     }
 
     #[test]
