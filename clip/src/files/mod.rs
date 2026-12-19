@@ -49,7 +49,7 @@ pub use list::{
     Entry, check_name, gnome_copied_files, parse_gnome_copied_files, parse_uri_list, uri_list,
 };
 pub use notice::{Notice, Reason, Reporter, report, report_to};
-pub use transfer::{Incoming, Keep, SendEnd, SendError, dir_name, keep, send};
+pub use transfer::{Incoming, Keep, SendEnd, SendError, dir_name, keep, remove_dir, send};
 
 use notice::{WHY_CALLED_OFF, WHY_CHANNEL_FAILED, WHY_CLOSED, WHY_PEER_CALLED_OFF, WHY_REFUSED};
 use proto::sock::PrivateClone;

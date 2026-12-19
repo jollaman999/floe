@@ -4,14 +4,18 @@
 //! client reports a file drag over the side it leaves through, and puts out
 //! `Out::SinkStart`: the copy id and top-level names of the drag, and the
 //! buttons held. The client sends the files over its file channel; the hub
-//! hands them on with [`SinkFiles::files`] once they are in and checked.
+//! tells how they come with [`SinkFiles::coming`] and hands them on with
+//! [`SinkFiles::files`] once they are in and checked.
 //!
 //! The server never saw the press: the capture swallowed it while the cursor
 //! was on the client. [`ServerSink::start`] starts a drag here with the
 //! [`dnd::sink::Drag`] core the clients use, through a [`Host`] that puts the
 //! press in on this computer. The release of the real button is swallowed by
-//! the engine and comes as [`ServerSink::up`]: the drop happens then when the
-//! files are in, else when they come (up to [`dnd::sink::HOLD_TIMEOUT`]).
+//! the engine and comes as [`ServerSink::up`]. On a sink that streams
+//! ([`DragSink::streams`]) the drop happens then, whatever the size of the
+//! copy, and the target reads the files while they still come; the drag
+//! ends there. Otherwise the drop happens when the files are in, and is
+//! called off when nothing of them came for [`dnd::sink::HOLD_TIMEOUT`].
 //! [`SinkFiles::cancel`] calls it off without a drop, and so do the cursor
 //! leaving for a client ([`ServerSink::leave`]), Escape here
 //! ([`ServerSink::escape`]) and the capture stopping ([`ServerSink::stop`]).
@@ -24,9 +28,10 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
-use clip::files::{Finished, Watcher};
+use clip::files::{Finished, Reason, Watcher};
 use dnd::Log;
 use dnd::sink::{Drag, DragCtl, DragSink, Host, Input};
+use dnd::stream::Feed;
 use proto::Msg;
 
 use crate::SinkFiles;
@@ -60,8 +65,9 @@ pub(crate) trait ServerSink: SinkFiles {
 }
 
 /// Told `true` when a drag of the sink begins here and `false` when it ends
-/// (dropped or called off): the server's own drag source must not carry it
-/// back to a client meanwhile.
+/// (dropped or called off; a drop that goes before the files are in ends it
+/// too, while the target still reads them): the server's own drag source
+/// must not carry it back to a client meanwhile.
 pub(crate) type Sinking = Box<dyn Fn(bool) + Send + Sync>;
 
 /// The server sink of this system, telling `sinking` when its drag goes on;
@@ -123,6 +129,16 @@ impl Tracked {
 impl DragSink for Tracked {
     fn begin(&mut self, paths: Vec<PathBuf>) -> Result<(), String> {
         let r = self.inner.begin(paths);
+        self.set(r.is_ok());
+        r
+    }
+
+    fn streams(&self) -> bool {
+        self.inner.streams()
+    }
+
+    fn begin_streamed(&mut self, paths: Vec<PathBuf>, feed: Arc<Feed>) -> Result<(), String> {
+        let r = self.inner.begin_streamed(paths, feed);
         self.set(r.is_ok());
         r
     }
@@ -250,9 +266,17 @@ impl<H: Host + Clone + 'static> Dropper<H> {
         }
     }
 
+    fn coming(&mut self, f: Finished) {
+        (self.watcher)(&f);
+    }
+
     fn cancel(&mut self, id: u64) {
         if self.started == Some(id) {
             self.ctl.server_cancel(id);
+            (self.watcher)(&Finished::ReceiveFailed {
+                id,
+                why: Reason::CalledOff.to_string(),
+            });
             return;
         }
         if self.called_off.len() == CALLED_OFF_MAX {
@@ -325,6 +349,7 @@ enum Call {
         id: u64,
         paths: Vec<PathBuf>,
     },
+    Coming(Finished),
     Cancel(u64),
     Up(u8),
     Leave,
@@ -348,6 +373,7 @@ impl Queued {
                     match call {
                         Call::Start { id, names, buttons } => d.start(id, names, buttons),
                         Call::Files { id, paths } => d.files(id, paths),
+                        Call::Coming(f) => d.coming(f),
                         Call::Cancel(id) => d.cancel(id),
                         Call::Up(button) => d.up(button),
                         Call::Leave => d.leave(),
@@ -370,6 +396,10 @@ impl Queued {
 impl SinkFiles for Queued {
     fn files(&self, id: u64, paths: Vec<PathBuf>) {
         self.call(Call::Files { id, paths });
+    }
+
+    fn coming(&self, f: Finished) {
+        self.call(Call::Coming(f));
     }
 
     fn cancel(&self, id: u64) {
@@ -464,6 +494,41 @@ mod tests {
         }
     }
 
+    /// A sink that drops at once: begins only with `begin_streamed` and
+    /// keeps the feed it got.
+    struct StreamSink {
+        calls: Arc<Mutex<Vec<SinkCall>>>,
+        feed: Arc<Mutex<Option<Arc<Feed>>>>,
+    }
+
+    impl DragSink for StreamSink {
+        fn begin(&mut self, _paths: Vec<PathBuf>) -> Result<(), String> {
+            Err("this test sink only streams".into())
+        }
+
+        fn streams(&self) -> bool {
+            true
+        }
+
+        fn begin_streamed(&mut self, paths: Vec<PathBuf>, feed: Arc<Feed>) -> Result<(), String> {
+            lock(&self.calls).push(SinkCall::Begin(paths));
+            *lock(&self.feed) = Some(feed);
+            Ok(())
+        }
+
+        fn cancel(&mut self) {
+            lock(&self.calls).push(SinkCall::Cancel);
+        }
+
+        fn dropped(&mut self) {
+            lock(&self.calls).push(SinkCall::Dropped);
+        }
+
+        fn press_after_begin(&self) -> bool {
+            true
+        }
+    }
+
     /// Records the buttons put in.
     #[derive(Clone)]
     struct FakeHost(Sender<(u8, bool)>);
@@ -550,6 +615,162 @@ mod tests {
             assert_eq!(self.put(), [DOWN]);
             assert!(self.dragging());
         }
+    }
+
+    /// What copy 42 of [`names`] holds, as the file copy tells it.
+    fn receiving(got: u64) -> Finished {
+        let entries = vec![
+            clip::files::Entry {
+                name: "a.txt".into(),
+                size: 5,
+                dir: false,
+                src: None,
+            },
+            clip::files::Entry {
+                name: "folder".into(),
+                size: 0,
+                dir: true,
+                src: None,
+            },
+        ];
+        Finished::Receiving {
+            id: 42,
+            entries: Arc::from(entries),
+            got,
+            total: 5,
+        }
+    }
+
+    struct StreamRig {
+        d: Dropper<FakeHost>,
+        calls: Arc<Mutex<Vec<SinkCall>>>,
+        feed: Arc<Mutex<Option<Arc<Feed>>>>,
+        put: Receiver<(u8, bool)>,
+        told: Arc<Mutex<Vec<bool>>>,
+    }
+
+    fn stream_rig() -> StreamRig {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let feed = Arc::new(Mutex::new(None));
+        let (tx, put) = mpsc::channel();
+        let sink = Box::new(StreamSink {
+            calls: calls.clone(),
+            feed: feed.clone(),
+        });
+        let (told, sinking) = recorder();
+        let d = Dropper::new(sink, FakeHost(tx), Some(root()), sinking).unwrap();
+        StreamRig {
+            d,
+            calls,
+            feed,
+            put,
+            told,
+        }
+    }
+
+    impl StreamRig {
+        fn put(&self) -> Vec<(u8, bool)> {
+            self.put.try_iter().collect()
+        }
+
+        fn feed(&self) -> Arc<Feed> {
+            lock(&self.feed).clone().expect("begun with a feed")
+        }
+
+        /// Starts copy 42 with the left button and lets it go, the copy
+        /// told as coming before or after the drag came: the drop goes at
+        /// once.
+        fn dropped(&mut self, told_first: bool) {
+            if told_first {
+                self.d.coming(receiving(0));
+                self.d.start(42, names(), LEFT);
+            } else {
+                self.d.start(42, names(), LEFT);
+                assert!(
+                    lock(&self.calls).is_empty(),
+                    "begun before the copy was told"
+                );
+                assert!(self.put().is_empty(), "pressed before the drag began");
+                self.d.coming(receiving(0));
+            }
+            assert_eq!(*lock(&self.calls), [SinkCall::Begin(paths())]);
+            assert_eq!(self.put(), [DOWN]);
+            assert_eq!(*lock(&self.told), [true]);
+            assert_eq!(self.feed().dir(), root().join(clip::files::dir_name(42)));
+            self.d.up(BUTTON_LEFT);
+            assert_eq!(self.put(), [UP], "the drop waited");
+            assert_eq!(
+                *lock(&self.calls),
+                [SinkCall::Begin(paths()), SinkCall::Dropped]
+            );
+            assert_eq!(*lock(&self.told), [true, false], "still sinking");
+            assert_eq!(self.feed().state(), dnd::stream::State::Coming);
+        }
+    }
+
+    #[test]
+    fn a_streaming_sink_drops_at_the_release_and_the_copy_comes_after() {
+        for told_first in [true, false] {
+            let mut r = stream_rig();
+            r.dropped(told_first);
+            r.d.coming(receiving(3));
+            assert_eq!(r.feed().state(), dnd::stream::State::Coming);
+            r.d.files(42, paths());
+            assert_eq!(r.feed().state(), dnd::stream::State::Done, "{told_first}");
+            assert!(r.put().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_cancel_after_a_streamed_drop_stops_its_target_reading() {
+        let mut r = stream_rig();
+        r.dropped(true);
+        r.d.cancel(7);
+        assert_eq!(r.feed().state(), dnd::stream::State::Coming, "another copy");
+        r.d.cancel(42);
+        assert!(
+            matches!(r.feed().state(), dnd::stream::State::Failed(_)),
+            "{:?}",
+            r.feed().state()
+        );
+        assert!(r.put().is_empty());
+        assert_eq!(
+            *lock(&r.calls),
+            [SinkCall::Begin(paths()), SinkCall::Dropped]
+        );
+    }
+
+    #[test]
+    fn the_queued_sink_drops_a_streamed_copy_at_the_release() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let feed = Arc::new(Mutex::new(None));
+        let (tx, put) = mpsc::channel();
+        let sink = Box::new(StreamSink {
+            calls: calls.clone(),
+            feed: feed.clone(),
+        });
+        let (told, sinking) = recorder();
+        let d = Dropper::new(sink, FakeHost(tx), Some(root()), sinking).unwrap();
+        let q: Arc<dyn ServerSink> = Arc::new(Queued::start(d).unwrap());
+        q.coming(receiving(0));
+        q.start(42, names(), LEFT);
+        q.up(BUTTON_LEFT);
+        let wait = Duration::from_secs(60);
+        assert_eq!(put.recv_timeout(wait).unwrap(), DOWN);
+        assert_eq!(put.recv_timeout(wait).unwrap(), UP, "no files needed");
+        let until = Instant::now() + wait;
+        while lock(&told).len() < 2 && Instant::now() < until {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(*lock(&told), [true, false]);
+        assert_eq!(*lock(&calls), [SinkCall::Begin(paths()), SinkCall::Dropped]);
+        let feed = lock(&feed).clone().expect("begun with a feed");
+        q.files(42, paths());
+        let until = Instant::now() + wait;
+        while feed.state() == dnd::stream::State::Coming && Instant::now() < until {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(feed.state(), dnd::stream::State::Done);
     }
 
     #[test]

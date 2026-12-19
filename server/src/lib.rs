@@ -432,6 +432,9 @@ pub(crate) enum Event {
     /// To the hub: the copy `id` of a drag relayed from a client came in
     /// whole (its top-level items) or did not.
     RelayIn(u64, Result<Vec<PathBuf>, String>),
+    /// To the hub: the copy of a drag relayed from a client is coming in
+    /// (a [`clip::files::Finished::Receiving`]).
+    RelayComing(clip::files::Finished),
 }
 
 /// A session that finished the handshake, as the hub keeps it.
@@ -504,6 +507,10 @@ pub(crate) trait SinkFiles: Send + Sync {
     /// Copy `id` is in; `paths` are its top-level items, the sink's to
     /// remove from now on.
     fn files(&self, id: u64, paths: Vec<PathBuf>);
+    /// Copy `id` is coming in: `f` is its [`clip::files::Finished::Receiving`],
+    /// told as it starts (with what it holds) and as parts come. A sink
+    /// that streams drops the copy before it is in with this.
+    fn coming(&self, f: clip::files::Finished);
     /// Copy `id` is not coming.
     fn cancel(&self, id: u64);
 }
@@ -1569,6 +1576,7 @@ where
                     }
                 }
                 Event::RelayIn(id, r) => self.relay_in(id, r),
+                Event::RelayComing(f) => self.relay_coming(f),
                 Event::Clip | Event::ClipAcked(_) | Event::Closed(_) => {}
             }
         }
@@ -1597,17 +1605,15 @@ where
         }
     }
 
-    /// Removes the received copy `id`, on a thread of its own.
+    /// Removes the received copy `id`, on a thread of its own; once
+    /// nothing keeps it (a drop whose target still reads it, see
+    /// [`clip::files::keep`]).
     fn remove_copy(&self, id: u64) {
         let Some(root) = &self.files_root else {
             return;
         };
         let dir = root.join(clip::files::dir_name(id));
-        thread::spawn(move || match std::fs::remove_dir_all(&dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => log!("removing {}: {e}", dir.display()),
-        });
+        thread::spawn(move || clip::files::remove_dir(&dir));
     }
 
     /// `DragSend` of copy `id` went to the client of `session`: the drag
@@ -1679,6 +1685,25 @@ where
                 Some(session) => self.relay_on(id, session, paths),
                 None => self.relay_to_server(id, paths),
             },
+        }
+    }
+
+    /// Relayed copy `id` is coming in: a drop on the server hears how, so
+    /// that it can go before the copy is in. A drag to a client is known
+    /// here by then (see [`Relay::to`]).
+    fn relay_coming(&self, f: clip::files::Finished) {
+        let clip::files::Finished::Receiving { id, .. } = &f else {
+            return;
+        };
+        let Some(relay) = self.relay(*id) else {
+            return;
+        };
+        if relay.to.is_some() || relay.stage != Stage::Coming {
+            return;
+        }
+        let sink = lock(&self.sink).clone();
+        if let Some(sink) = sink {
+            sink.coming(f);
         }
     }
 
@@ -2207,6 +2232,9 @@ where
                 }
                 Finished::ReceiveFailed { id, why } if relayed(id) => {
                     (Event::RelayIn(*id, Err(why.clone())), false)
+                }
+                Finished::Receiving { id, .. } if relayed(id) => {
+                    (Event::RelayComing(f.clone()), false)
                 }
                 _ => return false,
             };
@@ -3510,8 +3538,12 @@ mod tests {
         conn
     }
 
-    /// A drop on the server that reports what the hub tells it.
-    struct FakeSink(Mutex<mpsc::Sender<(u64, Option<Vec<(String, Vec<u8>)>>)>>);
+    /// A drop on the server that reports what the hub tells it: the copies
+    /// in or not coming, and apart, how they come.
+    struct FakeSink {
+        sunk: Mutex<mpsc::Sender<(u64, Option<Vec<(String, Vec<u8>)>>)>>,
+        coming: Mutex<mpsc::Sender<clip::files::Finished>>,
+    }
 
     impl SinkFiles for FakeSink {
         fn files(&self, id: u64, paths: Vec<std::path::PathBuf>) {
@@ -3522,11 +3554,15 @@ mod tests {
                     (name, std::fs::read(p).unwrap_or_default())
                 })
                 .collect();
-            let _ = lock(&self.0).send((id, Some(got)));
+            let _ = lock(&self.sunk).send((id, Some(got)));
+        }
+
+        fn coming(&self, f: clip::files::Finished) {
+            let _ = lock(&self.coming).send(f);
         }
 
         fn cancel(&self, id: u64) {
-            let _ = lock(&self.0).send((id, None));
+            let _ = lock(&self.sunk).send((id, None));
         }
     }
 
@@ -3541,11 +3577,20 @@ mod tests {
     /// Gives the server a fake drop sink: what it is told comes out of the
     /// receiver.
     fn with_sink(two: &Two) -> Sunk {
+        with_sink_told(two).0
+    }
+
+    /// [`with_sink`], with how the copies come out of the second receiver.
+    fn with_sink_told(two: &Two) -> (Sunk, mpsc::Receiver<clip::files::Finished>) {
         let (tx, rx) = mpsc::channel();
+        let (coming_tx, coming) = mpsc::channel();
         two.script
-            .send(Input::Sink(Arc::new(FakeSink(Mutex::new(tx)))))
+            .send(Input::Sink(Arc::new(FakeSink {
+                sunk: Mutex::new(tx),
+                coming: Mutex::new(coming_tx),
+            })))
             .unwrap();
-        rx
+        (rx, coming)
     }
 
     #[test]
@@ -3748,6 +3793,78 @@ mod tests {
             lock(&two.fake.sets).is_empty(),
             "the dragged files went on the clipboard"
         );
+    }
+
+    #[test]
+    fn a_copy_coming_off_a_for_a_drop_on_the_server_is_told_to_the_sink() {
+        let two = two_clients("relay-coming-sink", true, true);
+        let (sunk, coming) = with_sink_told(&two);
+        let path = two.file("dragged.txt");
+        two.press_on_a();
+        let id = two.drag_off_a(0, "dragged.txt", -100);
+        assert!(two.a_files.as_ref().unwrap().0.send_as(id, vec![path]));
+        match coming.recv_timeout(Duration::from_secs(10)) {
+            Ok(clip::files::Finished::Receiving {
+                id: got_id,
+                entries,
+                got,
+                total,
+            }) => {
+                assert_eq!(got_id, id);
+                let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+                assert_eq!(names, ["dragged.txt"]);
+                assert_eq!((got, total), (0, b"dragged.txt".len() as u64));
+            }
+            other => panic!("the sink was not told the copy comes: {other:?}"),
+        }
+        let (got_id, got) = sunk
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the sink did not get the dragged files");
+        assert_eq!(got_id, id);
+        assert!(got.is_some());
+        let _ = std::fs::remove_dir_all(server_copy(id));
+
+        // A drag that went on to b is not the sink's.
+        let two = two_clients("relay-coming-to-b", true, true);
+        let (sunk, coming) = with_sink_told(&two);
+        let path = two.file("dragged.txt");
+        let id = two.relayed_to_b();
+        assert!(two.a_files.as_ref().unwrap().0.send_as(id, vec![path]));
+        let (got_id, _) = two
+            .b_files
+            .1
+            .recv_timeout(Duration::from_secs(10))
+            .expect("b did not get the dragged files");
+        assert_eq!(got_id, id);
+        assert!(coming.try_recv().is_err(), "told the sink");
+        assert!(sunk.try_recv().is_err(), "the sink got b's files");
+    }
+
+    #[test]
+    fn a_copy_the_server_removes_stays_while_a_drop_reads_it() {
+        let two = two_clients("relay-kept", true, true);
+        let path = two.file("dragged.txt");
+        two.press_on_a();
+        let id = two.drag_off_a(0, "dragged.txt", -100);
+        let copy = server_copy(id);
+        // As a drop on the server whose target still reads the copy.
+        let kept = clip::files::keep(&copy);
+        let (sent_tx, sent) = mpsc::channel();
+        let sent_tx = Mutex::new(sent_tx);
+        let a_files = &two.a_files.as_ref().unwrap().0;
+        a_files.watch(Box::new(move |f| {
+            if let clip::files::Finished::Sent { id } = f {
+                let _ = lock(&sent_tx).send(*id);
+            }
+            false
+        }));
+        assert!(a_files.send_as(id, vec![path]));
+        assert_eq!(sent.recv_timeout(Duration::from_secs(10)), Ok(id));
+        // No sink here: the hub removes the copy once in.
+        thread::sleep(Duration::from_millis(1000));
+        assert!(copy.join("dragged.txt").exists(), "removed while kept");
+        drop(kept);
+        wait_for("the copy on the server to go", || !copy.exists());
     }
 
     #[test]
