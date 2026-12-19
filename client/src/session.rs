@@ -633,6 +633,21 @@ fn ready_within(_: &MotionReceiver, _: Duration) -> bool {
     true
 }
 
+/// Most positions of those that came at once that are injected together:
+/// each costs about a third of a millisecond in `SendInput` on Windows, and
+/// the newest must not wait for all of a burst held up on the network.
+const PATH_POINTS: usize = 6;
+
+/// Keeps `most` of `path`, evenly spread and the newest last.
+fn thin_path(path: &mut Vec<(i32, i32)>, most: usize) {
+    let n = path.len();
+    if n <= most || most == 0 {
+        return;
+    }
+    let kept: Vec<(i32, i32)> = (1..=most).map(|k| path[k * n / most - 1]).collect();
+    *path = kept;
+}
+
 fn motion_loop(
     mut rx: MotionReceiver,
     mut keepalive: MotionSender,
@@ -650,6 +665,8 @@ fn motion_loop(
     let mut interval_start = Instant::now();
     let (mut stale_seen, mut bad_seen) = (0, 0);
     let mut last_motion = None;
+    // Positions read at once, kept between reads.
+    let mut path = Vec::new();
     #[cfg(not(target_os = "linux"))]
     let mut wait = MOTION_POLL;
     while !stop.load(Ordering::Relaxed) {
@@ -681,15 +698,23 @@ fn motion_loop(
         match got {
             Ok((m, _)) => {
                 last_motion = Some(Instant::now());
-                let (latest, superseded) = drain_newest(&mut rx, (m.x, m.y));
+                let (latest, superseded) = drain_newest(&mut rx, (m.x, m.y), &mut path);
                 stats.accepted += 1 + superseded;
                 stats.superseded += superseded;
                 // Injected right here when nothing sent before it waits for
-                // the injector thread; queued behind it otherwise.
+                // the injector thread; queued behind it otherwise. Positions
+                // that came at once (held up on a wireless network, say) go
+                // in together, so a stroke keeps its shape.
                 let (x, y) = latest;
-                if !direct.as_ref().is_some_and(|d| d.motion(x, y))
-                    && cmds.send(Cmd::Motion { x, y }).is_err()
-                {
+                let injected = direct.as_ref().is_some_and(|d| {
+                    if superseded == 0 {
+                        d.motion(x, y)
+                    } else {
+                        thin_path(&mut path, PATH_POINTS);
+                        d.path(&path)
+                    }
+                });
+                if !injected && cmds.send(Cmd::Motion { x, y }).is_err() {
                     return;
                 }
             }
@@ -720,14 +745,21 @@ fn motion_loop(
 }
 
 /// Reads whatever accepted datagrams are already waiting and returns the newest
-/// position with how many were passed over.
+/// position with how many were passed over; `path` gets every position, the
+/// first and the newest included.
 ///
 /// `MSG_DONTWAIT` reads without waiting while the socket stays blocking for
 /// the next wait in [`motion_loop`]: one `recvfrom` per waiting datagram and
 /// one that finds none, where switching the socket to non-blocking and back
 /// cost two more system calls per motion.
 #[cfg(target_os = "linux")]
-fn drain_newest(rx: &mut MotionReceiver, first: (i32, i32)) -> ((i32, i32), u64) {
+fn drain_newest(
+    rx: &mut MotionReceiver,
+    first: (i32, i32),
+    path: &mut Vec<(i32, i32)>,
+) -> ((i32, i32), u64) {
+    path.clear();
+    path.push(first);
     use rustix::net::{RecvFlags, recv};
     let mut latest = first;
     let mut superseded = 0;
@@ -735,6 +767,7 @@ fn drain_newest(rx: &mut MotionReceiver, first: (i32, i32)) -> ((i32, i32), u64)
     while let Ok((n, _)) = recv(rx.socket(), &mut buf[..], RecvFlags::DONTWAIT) {
         if let Some(m) = rx.accept(&buf[..n]) {
             latest = (m.x, m.y);
+            path.push(latest);
             superseded += 1;
         }
     }
@@ -742,13 +775,20 @@ fn drain_newest(rx: &mut MotionReceiver, first: (i32, i32)) -> ((i32, i32), u64)
 }
 
 /// Reads whatever accepted datagrams are already waiting and returns the newest
-/// position with how many were passed over.
+/// position with how many were passed over; `path` gets every position, the
+/// first and the newest included.
 ///
 /// Windows has no `MSG_DONTWAIT`: asking how much waiting data there is
 /// (`FIONREAD`) and reading only then costs one system call per motion,
 /// where switching the socket to non-blocking and back cost three.
 #[cfg(windows)]
-fn drain_newest(rx: &mut MotionReceiver, first: (i32, i32)) -> ((i32, i32), u64) {
+fn drain_newest(
+    rx: &mut MotionReceiver,
+    first: (i32, i32),
+    path: &mut Vec<(i32, i32)>,
+) -> ((i32, i32), u64) {
+    path.clear();
+    path.push(first);
     use std::os::windows::io::AsRawSocket;
     use windows_sys::Win32::Networking::WinSock::{FIONREAD, SOCKET, ioctlsocket};
     let mut latest = first;
@@ -774,6 +814,7 @@ fn drain_newest(rx: &mut MotionReceiver, first: (i32, i32)) -> ((i32, i32), u64)
         };
         if let Some(m) = rx.accept(&buf[..n]) {
             latest = (m.x, m.y);
+            path.push(latest);
             superseded += 1;
         }
     }
@@ -781,9 +822,16 @@ fn drain_newest(rx: &mut MotionReceiver, first: (i32, i32)) -> ((i32, i32), u64)
 }
 
 /// Reads whatever accepted datagrams are already waiting and returns the newest
-/// position with how many were passed over.
+/// position with how many were passed over; `path` gets every position, the
+/// first and the newest included.
 #[cfg(not(any(target_os = "linux", windows)))]
-fn drain_newest(rx: &mut MotionReceiver, first: (i32, i32)) -> ((i32, i32), u64) {
+fn drain_newest(
+    rx: &mut MotionReceiver,
+    first: (i32, i32),
+    path: &mut Vec<(i32, i32)>,
+) -> ((i32, i32), u64) {
+    path.clear();
+    path.push(first);
     let mut latest = first;
     let mut superseded = 0;
     if rx.socket().set_nonblocking(true).is_err() {
@@ -791,6 +839,7 @@ fn drain_newest(rx: &mut MotionReceiver, first: (i32, i32)) -> ((i32, i32), u64)
     }
     while let Ok((m, _)) = rx.recv() {
         latest = (m.x, m.y);
+        path.push(latest);
         superseded += 1;
     }
     let _ = rx.socket().set_nonblocking(false);
@@ -801,6 +850,19 @@ fn drain_newest(rx: &mut MotionReceiver, first: (i32, i32)) -> ((i32, i32), u64)
 mod tests {
     use super::*;
     use crate::inject::Rect;
+
+    #[test]
+    fn a_burst_keeps_a_few_positions_evenly_spread_and_the_newest() {
+        let mut p: Vec<(i32, i32)> = (0..300).map(|i| (i, 0)).collect();
+        super::thin_path(&mut p, 6);
+        assert_eq!(
+            p,
+            [(49, 0), (99, 0), (149, 0), (199, 0), (249, 0), (299, 0)]
+        );
+        let mut few = vec![(1, 1), (2, 2)];
+        super::thin_path(&mut few, 6);
+        assert_eq!(few, [(1, 1), (2, 2)]);
+    }
 
     #[test]
     fn the_motion_thread_wakes_often_only_while_the_pointer_moves() {
@@ -853,12 +915,19 @@ mod tests {
         }
         let (first, _) = rx.recv().unwrap();
         assert_eq!((first.seq, first.x), (0, 10));
-        assert_eq!(drain_newest(&mut rx, (first.x, first.y)), ((14, 1), 3));
+        let mut path = Vec::new();
+        assert_eq!(
+            drain_newest(&mut rx, (first.x, first.y), &mut path),
+            ((14, 1), 3)
+        );
+        assert_eq!(path.len(), 4);
+        assert_eq!(path.last(), Some(&(14, 1)));
         assert_eq!((rx.dropped_stale(), rx.dropped_bad()), (2, 1));
 
         // Nothing waiting: the drain returns at once with the position given.
         let t = Instant::now();
-        assert_eq!(drain_newest(&mut rx, (14, 1)), ((14, 1), 0));
+        assert_eq!(drain_newest(&mut rx, (14, 1), &mut path), ((14, 1), 0));
+        assert_eq!(path, [(14, 1)]);
         assert!(
             t.elapsed() < Duration::from_millis(100),
             "{:?}",
@@ -887,7 +956,10 @@ mod tests {
         tx.send_to(&key.seal(5, 0, 15, 1), to).unwrap();
         let (m, _) = rx.recv().unwrap();
         assert_eq!((m.seq, m.x), (6, 16));
-        assert_eq!(drain_newest(&mut rx, (m.x, m.y)), ((16, 1), 0));
+        assert_eq!(
+            drain_newest(&mut rx, (m.x, m.y), &mut Vec::new()),
+            ((16, 1), 0)
+        );
         assert_eq!((rx.dropped_stale(), rx.dropped_bad()), (4, 1));
     }
 

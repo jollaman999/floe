@@ -311,6 +311,13 @@ pub trait DirectMotion: Send + Sync {
     /// did not: commands sent earlier are not applied yet, or the injector
     /// failed. The caller then sends it as [`Cmd::Motion`], behind them.
     fn motion(&self, x: i32, y: i32) -> bool;
+
+    /// Like [`DirectMotion::motion`] for positions that came at once, oldest
+    /// first: by default only the newest, where the injector draws the path
+    /// through all of them in one go (see [`MoveNow::path_now`]).
+    fn path(&self, points: &[(i32, i32)]) -> bool {
+        points.last().is_none_or(|&(x, y)| self.motion(x, y))
+    }
 }
 
 /// What an injector does with a motion injected on the motion thread.
@@ -318,12 +325,24 @@ pub trait MoveNow: Send {
     /// Like applying `Cmd::Motion { x, y }` alone, without allocating;
     /// false when the injector cannot inject any more.
     fn move_now(&mut self, x: i32, y: i32) -> bool;
+
+    /// Positions that came at once, oldest first, moved through now. By
+    /// default the newest alone, as before; an injector that posts them in
+    /// one go keeps the path a program draws (a stroke in a paint program)
+    /// without moving the newest any later.
+    fn path_now(&mut self, points: &[(i32, i32)]) -> bool {
+        points.last().is_none_or(|&(x, y)| self.move_now(x, y))
+    }
 }
 
 /// An injector that is not there yet queues every motion.
 impl<T: MoveNow> MoveNow for Option<T> {
     fn move_now(&mut self, x: i32, y: i32) -> bool {
         self.as_mut().is_some_and(|t| t.move_now(x, y))
+    }
+
+    fn path_now(&mut self, points: &[(i32, i32)]) -> bool {
+        self.as_mut().is_some_and(|t| t.path_now(points))
     }
 }
 
@@ -353,6 +372,11 @@ impl<T: MoveNow> DirectMotion for Shared<T> {
         // marks them applied under: a command sent before this motion is
         // either applied already or still counted.
         self.backlog.load(Ordering::Acquire) == 0 && inner.move_now(x, y)
+    }
+
+    fn path(&self, points: &[(i32, i32)]) -> bool {
+        let mut inner = self.lock();
+        self.backlog.load(Ordering::Acquire) == 0 && inner.path_now(points)
     }
 }
 
