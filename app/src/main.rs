@@ -310,12 +310,14 @@ fn with_tray(
     // Asked to quit by `floe install` run again, which starts the program it
     // put in place: the settings window it may run in stays open.
     let handed_over = Arc::new(AtomicBool::new(false));
+    // Started again for an update: the windows still run the old program.
+    let updated = Arc::new(AtomicBool::new(false));
     watch_settings(
         status.clone(),
         restart.clone(),
         reload.clone(),
         next.clone(),
-        [exit.clone(), handed_over.clone()],
+        [exit.clone(), handed_over.clone(), updated.clone()],
     );
     let (done_tx, done) = mpsc::channel();
     let worker = {
@@ -364,6 +366,12 @@ fn with_tray(
     live.stop();
     live::clear();
     let code = if restart.load(Ordering::Acquire) {
+        // The info window that installed the update would go on saying it
+        // starts again, and the windows run the old program: they close, and
+        // open from the new one's tray.
+        if updated.load(Ordering::Acquire) {
+            settings_ui::close_windows();
+        }
         let cmd = next.lock().unwrap_or_else(|e| e.into_inner()).clone();
         start_again(&cmd)
     } else {
@@ -463,6 +471,7 @@ fn log_to_file_without_console() {
         }
         // Started again (`start_again`): after what the one before wrote.
         let again = std::env::var_os(RESTARTED).is_some();
+        keep_last_log(&log, again);
         let opened = std::fs::File::options()
             .create(true)
             .write(true)
@@ -476,6 +485,16 @@ fn log_to_file_without_console() {
                 SetStdHandle(STD_OUTPUT_HANDLE, h);
             }
         }
+    }
+}
+
+/// A new start keeps the log of the one before beside its own, as
+/// `floe.log.old`: that one may have ended without a word, and its last lines
+/// tell how. One started again writes after them instead.
+#[cfg(any(windows, test))]
+fn keep_last_log(log: &std::path::Path, again: bool) {
+    if !again {
+        let _ = std::fs::rename(log, log.with_file_name("floe.log.old"));
     }
 }
 
@@ -507,13 +526,13 @@ const SETTINGS_CHECK_EVERY: Duration = Duration::from_secs(1);
 /// `restart` instead when an update put a new program in place
 /// ([`update::RESTART_MARK`] beside the settings file); with `exit` and
 /// `handed_over` when install was run again and starts the program itself
-/// ([`install::QUIT_MARK`]).
+/// ([`install::QUIT_MARK`]); `updated` says the restart is for an update.
 fn watch_settings(
     status: Arc<Status>,
     restart: Arc<AtomicBool>,
     reload: Arc<AtomicBool>,
     command: Arc<std::sync::Mutex<String>>,
-    [exit, handed_over]: [Arc<AtomicBool>; 2],
+    [exit, handed_over, updated]: [Arc<AtomicBool>; 3],
 ) {
     let Some(path) = config::path() else {
         return;
@@ -541,6 +560,7 @@ fn watch_settings(
                 }
                 if std::fs::remove_file(&mark).is_ok() {
                     eprintln!("floe: updated, starting the new program");
+                    updated.store(true, Ordering::Release);
                     restart.store(true, Ordering::Release);
                     status.request_quit();
                     return;
@@ -605,6 +625,30 @@ fn start_again(command: &str) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_start_keeps_the_log_before_and_a_restart_writes_after_it() {
+        let dir = std::env::temp_dir().join(format!("floe-log-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("floe.log");
+        let old = dir.join("floe.log.old");
+        let read = |p: &std::path::Path| std::fs::read_to_string(p).unwrap();
+        std::fs::write(&log, "first").unwrap();
+        keep_last_log(&log, false);
+        assert_eq!(read(&old), "first");
+        assert!(!log.exists());
+        std::fs::write(&log, "second").unwrap();
+        keep_last_log(&log, true);
+        assert_eq!(read(&log), "second");
+        assert_eq!(read(&old), "first");
+        // The one before that goes.
+        keep_last_log(&log, false);
+        assert_eq!(read(&old), "second");
+        // Nothing to keep on the first start.
+        keep_last_log(&log, false);
+        assert_eq!(read(&old), "second");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn secrets_are_long_random_and_readable() {
