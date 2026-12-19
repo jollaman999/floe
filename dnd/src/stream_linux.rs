@@ -1,10 +1,12 @@
 //! A drop of files still coming in, on Linux: the copy of a [`Feed`]
 //! mounted as files of their full size ([`crate::stream_fs`]) for the drag
-//! to carry, and kept mounted until the target is done reading it.
+//! (or the clipboard, for a paste) to carry, and kept mounted until the
+//! target is done reading it.
 //!
 //! The drag carries `<root>/<id>/<name>`, `<root>` being
 //! `$XDG_RUNTIME_DIR/floe/stream` (else `$XDG_CACHE_HOME/floe/stream` or
-//! `~/.cache/floe/stream`). A read there reads the file of the copy as far as
+//! `~/.cache/floe/stream`); the clipboard `<root>/paste/<id>/<name>`
+//! ([`PASTE`]). A read there reads the file of the copy as far as
 //! it came and waits for the rest ([`crate::stream::Reader`]), so a file
 //! manager copying it out shows the copy coming in, and fails when it stops
 //! coming or does not check out.
@@ -62,6 +64,11 @@ pub fn root() -> Option<PathBuf> {
         .map(|b| b.join("floe").join("stream"))
 }
 
+/// The folder in [`root`] where copies on the clipboard are mounted, apart
+/// from those of drags: one copy can be both, and two mounts cannot share a
+/// folder.
+pub const PASTE: &str = "paste";
+
 /// The FUSE mount helper (`fusermount3`, else `fusermount`), as `fuser`
 /// looks for it.
 fn helper() -> Option<PathBuf> {
@@ -93,10 +100,15 @@ fn mount_name(name: &str) -> bool {
     name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Unmounts the mounts in `root` whose program is gone (they fail with
-/// `ENOTCONN`) and removes their folders, and the empty folders of mounts
-/// gone already. Those of a program still running stay.
+/// Unmounts the mounts in `root` and in its [`PASTE`] whose program is gone
+/// (they fail with `ENOTCONN`) and removes their folders, and the empty
+/// folders of mounts gone already. Those of a program still running stay.
 pub fn clear_stale(root: &Path, log: Log) {
+    clear_stale_in(root, log);
+    clear_stale_in(&root.join(PASTE), log);
+}
+
+fn clear_stale_in(root: &Path, log: Log) {
     let Ok(dir) = fs::read_dir(root) else {
         return;
     };
@@ -325,7 +337,8 @@ impl Mount {
         Mount::at(&root, paths, feed)
     }
 
-    fn at(root: &Path, paths: &[PathBuf], feed: Arc<Feed>) -> Result<Mount, String> {
+    /// [`Mount::new`] under `root` in place of [`root`].
+    pub fn at(root: &Path, paths: &[PathBuf], feed: Arc<Feed>) -> Result<Mount, String> {
         let names = paths
             .iter()
             .map(|p| {
@@ -810,6 +823,33 @@ mod tests {
         assert!(!dir.exists());
     }
 
+    #[test]
+    fn a_copy_mounted_for_a_drag_and_for_a_paste_is_mounted_twice_apart() {
+        if !can_mount() {
+            return;
+        }
+        let t = TempDir::new("mount-both");
+        let root = t.0.join("stream");
+        let body = data(70_000, 4);
+        let feed = copy(&t, vec![file("a.bin", body.len() as u64)]);
+        fs::write(feed.dir().join("a.bin"), &body).unwrap();
+        feed.done();
+        let path = [feed.dir().join("a.bin")];
+        let drag = Mount::at(&root, &path, feed.clone()).unwrap();
+        let paste = Mount::at(&root.join(PASTE), &path, feed.clone()).unwrap();
+        let p = paste.paths()[0].clone();
+        assert_eq!(p, root.join(PASTE).join("000000000000002a").join("a.bin"));
+        drop(drag);
+        assert!(mounted(p.parent().unwrap()), "the paste's stays");
+        assert!(fs::read(&p).unwrap() == body);
+        let drag = Mount::at(&root, &path, feed.clone()).unwrap();
+        let d = drag.paths()[0].clone();
+        drop(paste);
+        assert!(!mounted(p.parent().unwrap()));
+        assert!(mounted(d.parent().unwrap()), "the drag's stays");
+        assert!(fs::read(&d).unwrap() == body);
+    }
+
     /// Run by `a_mount_left_by_a_run_gone_is_cleared` in a process of its
     /// own: mounts in `FLOE_STREAM_TEST_ROOT` and waits to be killed.
     #[test]
@@ -822,8 +862,13 @@ mod tests {
         let dir = root.with_file_name("000000000000002a");
         fs::create_dir_all(&dir).unwrap();
         let feed = Feed::new(42, dir.clone(), Arc::from(vec![file("a.bin", 10)]));
-        let m = Mount::at(&root, &[dir.join("a.bin")], feed).unwrap();
-        println!("mounted {}", m.paths()[0].display());
+        let m = Mount::at(&root, &[dir.join("a.bin")], feed.clone()).unwrap();
+        let p = Mount::at(&root.join(PASTE), &[dir.join("a.bin")], feed).unwrap();
+        println!(
+            "mounted {} {}",
+            m.paths()[0].display(),
+            p.paths()[0].display()
+        );
         std::io::stdout().flush().unwrap();
         thread::sleep(Duration::from_secs(60));
     }
@@ -855,11 +900,14 @@ mod tests {
         child.wait().unwrap();
         assert!(up, "the child mounted");
         let dir = root.join("000000000000002a");
-        assert!(mounted(&dir));
-        assert_eq!(
-            fs::metadata(&dir).unwrap_err().kind(),
-            io::ErrorKind::NotConnected
-        );
+        let pasted = root.join(PASTE).join("000000000000002a");
+        for d in [&dir, &pasted] {
+            assert!(mounted(d));
+            assert_eq!(
+                fs::metadata(d).unwrap_err().kind(),
+                io::ErrorKind::NotConnected
+            );
+        }
 
         let live = TempDir::new("mount-live");
         let d = live.0.join("000000000000002b");
@@ -871,6 +919,8 @@ mod tests {
         clear_stale(&root, quiet);
         assert!(!mounted(&dir), "the dead mount went");
         assert!(!dir.exists());
+        assert!(!mounted(&pasted), "the dead mount of a paste went");
+        assert!(!pasted.exists());
         assert!(
             !root.join("00000000000000ff").exists(),
             "an empty folder went"

@@ -9,8 +9,11 @@
 //! With [`ClipLink::enable_files`], files copied in a file manager go to the
 //! peer as files over a file channel (see `clip::files`) instead of in
 //! `ClipOffer`, and files the peer copied are put on the clipboard when they
-//! have all come in.
+//! have all come in. On Linux with FUSE they go there as they start coming
+//! in instead, mounted ([`MountPaste`]), so a paste copies them as they
+//! come.
 
+use std::collections::VecDeque;
 use std::io;
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -18,12 +21,28 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
-use clip::files::{self, Files};
+use clip::files::{self, Files, Paste};
 use clip::{Clipboard, Formats};
 use proto::{Conn, Msg};
 
+#[cfg(target_os = "linux")]
+use clip::files::Answer;
+#[cfg(target_os = "linux")]
+use dnd::stream::Feed;
+#[cfg(target_os = "linux")]
+use dnd::stream_linux::Mount;
+#[cfg(target_os = "linux")]
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::sync::Weak;
+
 fn note(msg: &str) {
     eprintln!("{} client: {msg}", crate::APP);
+}
+
+#[cfg(target_os = "linux")]
+fn log(args: std::fmt::Arguments<'_>) {
+    note(&args.to_string());
 }
 
 /// `formats` without the ones that carry no bytes.
@@ -35,24 +54,217 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Offers from the peer waiting for the clipboard.
+/// What the setter thread does, in the order asked.
+enum Job {
+    /// Puts these: what the peer offered, or a copy that came in.
+    Set(Formats),
+    /// Mounts a copy coming in, in the folder given, and puts its paths
+    /// ([`MountPaste`]).
+    #[cfg(target_os = "linux")]
+    Offer(Arc<Feed>, Answer, PathBuf),
+    /// Lets go of the mount of copy `id`, if the clipboard holds its paths.
+    #[cfg(target_os = "linux")]
+    Withdraw(u64),
+}
+
+/// Jobs waiting for the clipboard.
 #[derive(Default)]
 struct Incoming {
-    latest: Option<Formats>,
+    jobs: VecDeque<Job>,
     closed: bool,
+}
+
+impl Incoming {
+    /// Adds `job` last. A set drops the sets waiting: it puts over them.
+    fn push(&mut self, job: Job) {
+        if matches!(job, Job::Set(_)) {
+            self.jobs.retain(|j| !matches!(j, Job::Set(_)));
+        }
+        self.jobs.push_back(job);
+    }
 }
 
 struct Inner {
     clipboard: Mutex<Box<dyn Clipboard + Send>>,
     incoming: Mutex<Incoming>,
     wake: Condvar,
+    /// The mount whose paths the clipboard holds, if any.
+    #[cfg(target_os = "linux")]
+    held: Arc<Mutex<Holding<Mount>>>,
 }
 
 impl Inner {
     /// Hands `formats` to the setter thread.
     fn queue(&self, formats: Formats) {
-        lock(&self.incoming).latest = Some(formats);
+        self.ask(Job::Set(formats));
+    }
+
+    fn ask(&self, job: Job) {
+        lock(&self.incoming).push(job);
         self.wake.notify_one();
+    }
+
+    /// Puts `formats` on the clipboard, in place of a copy it held.
+    fn set(&self, formats: Formats) {
+        let r = lock(&self.clipboard).set(formats);
+        match r {
+            Ok(()) => (self.releaser())(),
+            Err(e) => note(&format!("setting the clipboard: {e}")),
+        }
+    }
+
+    /// What lets go of the mount the clipboard held, for when something
+    /// else goes there.
+    #[cfg(target_os = "linux")]
+    fn releaser(&self) -> impl FnMut() + Send + 'static {
+        let held = self.held.clone();
+        move || {
+            let before = lock(&held).changed();
+            let_go(before);
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn releaser(&self) -> impl FnMut() + Send + 'static {
+        || {}
+    }
+}
+
+/// The clipboard as one that takes a copy before it is in, on Linux: the
+/// copy is mounted as it comes ([`dnd::stream_linux`]) and its paths go on
+/// the clipboard, so a paste copies its files as they come, the file manager
+/// showing its own progress. Asks go to the setter thread, in order with
+/// the sets.
+///
+/// The mount stays while the clipboard holds its paths, the copy in or not
+/// ([`Holding`]); another set, or a change another program makes, lets it
+/// go ([`Mount::keep`]: it goes once its files are read). Taking a copy
+/// off lets go of its mount only: its paths stay on the clipboard. An empty
+/// text put in their place could put over what the user copied since, as
+/// [`Clipboard`] cannot read the clipboard to tell, and a change another
+/// program made may not have come here (`clip::gate` drops one too large to
+/// send, or with no format it knows).
+#[cfg(target_os = "linux")]
+struct MountPaste {
+    inner: Weak<Inner>,
+    /// Where copies are mounted.
+    root: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl Paste for MountPaste {
+    fn offer(&self, feed: Arc<Feed>) -> Answer {
+        let Some(inner) = self.inner.upgrade() else {
+            return Answer::given(Err("the clipboard is gone".into()));
+        };
+        let answer = Answer::new();
+        inner.ask(Job::Offer(feed, answer.clone(), self.root.clone()));
+        answer
+    }
+
+    fn withdraw(&self, id: u64) {
+        if let Some(inner) = self.inner.upgrade() {
+            inner.ask(Job::Withdraw(id));
+        }
+    }
+}
+
+/// The mount of the copy whose paths the clipboard holds, if any.
+#[cfg(target_os = "linux")]
+struct Holding<M> {
+    now: Option<(u64, M)>,
+}
+
+#[cfg(target_os = "linux")]
+impl<M> Default for Holding<M> {
+    fn default() -> Self {
+        Holding { now: None }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<M> Holding<M> {
+    /// The paths of copy `id`, mounted by `m`, went on the clipboard.
+    /// Returns the mount before, to let go of.
+    fn put(&mut self, id: u64, m: M) -> Option<M> {
+        self.now.replace((id, m)).map(|(_, m)| m)
+    }
+
+    /// Something else went on the clipboard: returns the mount to let go
+    /// of.
+    fn changed(&mut self) -> Option<M> {
+        self.now.take().map(|(_, m)| m)
+    }
+
+    /// Copy `id` is to go off the clipboard: returns its mount when the
+    /// clipboard holds it.
+    fn withdraw(&mut self, id: u64) -> Option<M> {
+        match self.now {
+            Some((held, _)) if held == id => self.changed(),
+            _ => None,
+        }
+    }
+}
+
+/// Leaves `mount`, if any, to go once its files are read.
+#[cfg(target_os = "linux")]
+fn let_go(mount: Option<Mount>) {
+    if let Some(m) = mount {
+        m.keep(log);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Inner {
+    /// Mounts `feed` under `root` and puts its paths on the clipboard.
+    fn offer(&self, feed: Arc<Feed>, answer: Answer, root: &Path) {
+        if !answer.wanted() {
+            return;
+        }
+        let id = feed.id();
+        let tops: Vec<PathBuf> = feed
+            .entries()
+            .iter()
+            .filter(|e| !e.name.contains('/'))
+            .map(|e| feed.path(e))
+            .collect();
+        let mount = match Mount::at(root, &tops, feed) {
+            Ok(m) => m,
+            Err(e) => {
+                answer.give(Err(format!("cannot mount it: {e}")));
+                return;
+            }
+        };
+        let paths = vec![(files::MIME_FILES.to_owned(), files::uri_list(mount.paths()))];
+        let r = lock(&self.clipboard).set(paths);
+        if let Err(e) = r {
+            // Dropping the mount unmounts it.
+            answer.give(Err(e.to_string()));
+            return;
+        }
+        let before = lock(&self.held).put(id, mount);
+        let_go(before);
+        if !answer.give(Ok(())) {
+            // Given up on: it goes on the clipboard once in, as any copy.
+            self.withdraw(id);
+        }
+    }
+
+    /// Lets go of the mount of copy `id`, if the clipboard holds its
+    /// paths; they stay there ([`MountPaste`]).
+    fn withdraw(&self, id: u64) {
+        let mount = lock(&self.held).withdraw(id);
+        let_go(mount);
+    }
+}
+
+/// Leaves the mount the clipboard held to go once its files are read: a
+/// paste may be copying them.
+#[cfg(target_os = "linux")]
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let mount = lock(&self.held).changed();
+        let_go(mount);
     }
 }
 
@@ -81,6 +293,8 @@ impl ClipLink {
             clipboard: Mutex::new(clipboard),
             incoming: Mutex::new(Incoming::default()),
             wake: Condvar::new(),
+            #[cfg(target_os = "linux")]
+            held: Arc::default(),
         });
         let setter = {
             let inner = inner.clone();
@@ -105,9 +319,35 @@ impl ClipLink {
         }
         let inner = self.inner.clone();
         let paste = lock(&self.inner.clipboard).paste();
+        let paste = paste.or_else(|| self.mount_paste());
         let f = Files::new(root, Box::new(move |formats| inner.queue(formats)));
         f.paste_to(paste);
         *slot = Some(Arc::new(f));
+    }
+
+    /// Copies mounted as they come, for the clipboard to hold
+    /// ([`MountPaste`]), when FUSE is there.
+    #[cfg(target_os = "linux")]
+    fn mount_paste(&self) -> Option<Arc<dyn Paste>> {
+        if !dnd::stream_linux::ready(log) {
+            note("no FUSE here: received files go on the clipboard once they are in");
+            return None;
+        }
+        let root = dnd::stream_linux::root()?.join(dnd::stream_linux::PASTE);
+        Some(self.mount_paste_in(root))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn mount_paste_in(&self, root: PathBuf) -> Arc<dyn Paste> {
+        Arc::new(MountPaste {
+            inner: Arc::downgrade(&self.inner),
+            root,
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn mount_paste(&self) -> Option<Arc<dyn Paste>> {
+        None
     }
 
     pub fn files_enabled(&self) -> bool {
@@ -146,7 +386,9 @@ impl ClipLink {
     pub fn connect(&self, mut send: impl FnMut(Msg) -> bool + Send + 'static) {
         let seq = self.seq.clone();
         let files = self.files.clone();
+        let mut release = self.inner.releaser();
         lock(&self.inner.clipboard).watch(Box::new(move |formats| {
+            release();
             let shared = lock(&files).clone();
             let formats = match shared {
                 Some(f) => match f.route(formats) {
@@ -183,7 +425,8 @@ impl ClipLink {
 
     /// Stops sending local changes; drops the `send` given to `connect`.
     pub fn disconnect(&self) {
-        lock(&self.inner.clipboard).watch(Box::new(|_| {}));
+        let mut release = self.inner.releaser();
+        lock(&self.inner.clipboard).watch(Box::new(move |_| release()));
     }
 
     /// Puts what the peer offered on the clipboard, soon; returns at once.
@@ -217,20 +460,24 @@ impl Drop for ClipLink {
 
 fn set_loop(inner: &Inner) {
     loop {
-        let formats = {
+        let job = {
             let mut q = lock(&inner.incoming);
             loop {
                 if q.closed {
                     return;
                 }
-                if let Some(f) = q.latest.take() {
-                    break f;
+                if let Some(j) = q.jobs.pop_front() {
+                    break j;
                 }
                 q = inner.wake.wait(q).unwrap_or_else(|e| e.into_inner());
             }
         };
-        if let Err(e) = lock(&inner.clipboard).set(formats) {
-            note(&format!("setting the clipboard: {e}"));
+        match job {
+            Job::Set(formats) => inner.set(formats),
+            #[cfg(target_os = "linux")]
+            Job::Offer(feed, answer, root) => inner.offer(feed, answer, &root),
+            #[cfg(target_os = "linux")]
+            Job::Withdraw(id) => inner.withdraw(id),
         }
     }
 }
@@ -250,14 +497,24 @@ pub(crate) mod tests {
         /// When set, each `set` reports its start here and waits for a go.
         pub hold: Arc<Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>>,
         pub dropped: Arc<Mutex<bool>>,
+        /// What the clipboard holds.
+        pub now: Arc<Mutex<Formats>>,
     }
 
     impl FakeClipboard {
         /// Another program changed the clipboard.
         pub fn change(&self, formats: Formats) {
+            *lock(&self.now) = formats.clone();
             if let Some(cb) = lock(&self.watcher).as_mut() {
                 cb(formats);
             }
+        }
+
+        /// Another program changed the clipboard, and the change was not
+        /// reported, as the gate drops those too large or of no format it
+        /// knows.
+        pub fn change_unseen(&self, formats: Formats) {
+            *lock(&self.now) = formats;
         }
 
         pub fn wait_sets(&self, n: usize) -> Vec<Formats> {
@@ -283,6 +540,7 @@ pub(crate) mod tests {
                 started.send(()).unwrap();
                 go.recv().unwrap();
             }
+            *lock(&self.0.now) = formats.clone();
             lock(&self.0.sets).push(formats);
             Ok(())
         }
@@ -415,5 +673,372 @@ pub(crate) mod tests {
             "text/plain;charset=utf-8 5 B, image/png 300 B"
         );
         assert_eq!(describe(&[]), "");
+    }
+
+    #[test]
+    fn jobs_keep_their_order_and_a_set_drops_the_sets_waiting() {
+        let mut q = Incoming::default();
+        q.push(Job::Set(text("a")));
+        #[cfg(target_os = "linux")]
+        q.push(Job::Withdraw(1));
+        q.push(Job::Set(text("b")));
+        #[cfg(target_os = "linux")]
+        q.push(Job::Withdraw(2));
+        q.push(Job::Set(text("c")));
+        let got: Vec<String> = q
+            .jobs
+            .iter()
+            .map(|j| match j {
+                Job::Set(f) => format!("set {}", String::from_utf8_lossy(&f[0].1)),
+                #[cfg(target_os = "linux")]
+                Job::Withdraw(id) => format!("withdraw {id}"),
+                #[cfg(target_os = "linux")]
+                Job::Offer(..) => "offer".into(),
+            })
+            .collect();
+        #[cfg(target_os = "linux")]
+        assert_eq!(got, ["withdraw 1", "withdraw 2", "set c"]);
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(got, ["set c"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    mod mount_paste {
+        use super::*;
+        use std::fs;
+        use std::io::{Read, Write};
+        use std::path::Path;
+        use std::process::{Command, Stdio};
+        use std::sync::atomic::AtomicU64;
+        use std::time::Instant;
+
+        use clip::files::MIME_FILES;
+        use dnd::stream::Feed;
+
+        /// A folder removed again when dropped.
+        struct TempDir(PathBuf);
+
+        impl TempDir {
+            fn new(tag: &str) -> TempDir {
+                static N: AtomicU64 = AtomicU64::new(0);
+                let p = std::env::temp_dir().join(format!(
+                    "floe-client-paste-{tag}-{}-{}",
+                    std::process::id(),
+                    N.fetch_add(1, Ordering::Relaxed)
+                ));
+                fs::create_dir_all(&p).unwrap();
+                TempDir(p)
+            }
+        }
+
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn data(n: usize, seed: u8) -> Vec<u8> {
+            (0..n)
+                .map(|i| ((i % 251) as u8).wrapping_add(seed))
+                .collect()
+        }
+
+        /// A copy `id` of one file `a.bin` of `size` bytes coming into `t`.
+        fn copy(t: &TempDir, id: u64, size: u64) -> Arc<Feed> {
+            let dir = t.0.join(format!("{id:016x}"));
+            fs::create_dir_all(&dir).unwrap();
+            let entry = files::Entry {
+                name: "a.bin".into(),
+                size,
+                dir: false,
+                src: None,
+            };
+            Feed::new(id, dir, Arc::from(vec![entry]))
+        }
+
+        fn mounted(dir: &Path) -> bool {
+            let mounts = fs::read_to_string("/proc/self/mounts").unwrap();
+            let dir = dir.to_str().unwrap();
+            mounts.lines().any(|l| l.split(' ').nth(1) == Some(dir))
+        }
+
+        fn can_mount() -> bool {
+            let helper = std::env::var_os("PATH").is_some_and(|p| {
+                std::env::split_paths(&p).any(|d| d.join("fusermount3").is_file())
+            });
+            if Path::new("/dev/fuse").exists() && helper {
+                return true;
+            }
+            eprintln!("no /dev/fuse or fusermount3 here: FUSE mount test skipped");
+            false
+        }
+
+        /// Waits up to 20 s for `f`.
+        fn until(f: impl Fn() -> bool) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < deadline {
+                if f() {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            f()
+        }
+
+        fn paths(p: &Path) -> Formats {
+            vec![(MIME_FILES.to_owned(), files::uri_list(&[p.to_path_buf()]))]
+        }
+
+        #[test]
+        fn the_clipboard_holds_one_mount_and_lets_go_of_it_once() {
+            let mut h = Holding::default();
+            assert_eq!(h.put(1, 'a'), None);
+            assert_eq!(h.put(2, 'b'), Some('a'), "the one before");
+            assert_eq!(h.withdraw(1), None, "not held");
+            assert_eq!(h.withdraw(2), Some('b'));
+            assert_eq!(h.withdraw(2), None, "once");
+            h.put(3, 'c');
+            assert_eq!(h.changed(), Some('c'));
+            assert_eq!(h.changed(), None);
+        }
+
+        #[test]
+        fn an_offer_given_up_on_is_not_mounted() {
+            let t = TempDir::new("given-up");
+            let root = t.0.join("stream");
+            let feed = copy(&t, 41, 10);
+            let fake = FakeClipboard::default();
+            let (started_tx, started) = mpsc::channel();
+            let (go, go_rx) = mpsc::channel();
+            *lock(&fake.hold) = Some((started_tx, go_rx));
+            let link = ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap();
+            let paste = link.mount_paste_in(root.clone());
+
+            link.offer(1, text("A"));
+            started.recv_timeout(Duration::from_secs(5)).unwrap();
+            let answer = paste.offer(feed);
+            assert!(answer.wait(Duration::from_millis(20)).is_err());
+            go.send(()).unwrap();
+            link.offer(2, text("B"));
+            started.recv_timeout(Duration::from_secs(5)).unwrap();
+            go.send(()).unwrap();
+            assert_eq!(fake.wait_sets(2), vec![text("A"), text("B")]);
+            assert!(!root.exists(), "nothing mounted");
+        }
+
+        /// Writes `body` into `path` in pieces, telling `feed` of each.
+        fn write_slowly(feed: &Feed, path: &Path, body: &[u8]) {
+            let mut f = fs::File::create_new(path).unwrap();
+            for piece in body.chunks(256 << 10) {
+                f.write_all(piece).unwrap();
+                feed.progress();
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        #[test]
+        fn a_paste_copies_a_copy_as_it_comes_and_its_mount_stays_until_the_clipboard_changes() {
+            if !can_mount() {
+                return;
+            }
+            let t = TempDir::new("cp");
+            let root = t.0.join("stream");
+            let body = data(3 * 1024 * 1024 + 17, 1);
+            let feed = copy(&t, 42, body.len() as u64);
+            let fake = FakeClipboard::default();
+            let link = ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap();
+            let (sent, send) = collector();
+            link.connect(send);
+            let paste = link.mount_paste_in(root.clone());
+
+            assert_eq!(
+                paste.offer(feed.clone()).wait(Duration::from_secs(5)),
+                Ok(())
+            );
+            let dir = root.join("000000000000002a");
+            let path = dir.join("a.bin");
+            assert_eq!(fake.wait_sets(1), vec![paths(&path)]);
+            assert!(mounted(&dir));
+            assert_eq!(fs::metadata(&path).unwrap().len(), body.len() as u64);
+            assert!(!feed.reading(), "nobody pastes yet");
+
+            let out = t.0.join("out.bin");
+            let mut cp = Command::new("cp").arg(&path).arg(&out).spawn().unwrap();
+            let writer = {
+                let (feed, body) = (feed.clone(), body.clone());
+                thread::spawn(move || {
+                    write_slowly(&feed, &feed.dir().join("a.bin"), &body);
+                    thread::sleep(Duration::from_millis(300));
+                    feed.done();
+                })
+            };
+            assert!(until(|| feed.reading()), "a paste reads it");
+            assert_eq!(cp.try_wait().unwrap(), None, "cp waits for the file");
+            assert!(cp.wait().unwrap().success());
+            writer.join().unwrap();
+            assert!(fs::read(&out).unwrap() == body, "same bytes");
+
+            thread::sleep(dnd::stream_linux::QUIET + Duration::from_secs(1));
+            assert!(mounted(&dir), "kept while the clipboard holds its paths");
+            fake.change(text("newer"));
+            assert!(
+                until(|| !mounted(&dir)),
+                "let go once the clipboard changed"
+            );
+            assert!(until(|| !dir.exists()));
+            assert_eq!(lock(&sent).len(), 1, "the change went to the peer");
+        }
+
+        #[test]
+        fn a_copy_that_does_not_check_out_fails_the_paste_and_goes_off() {
+            if !can_mount() {
+                return;
+            }
+            let t = TempDir::new("bad");
+            let root = t.0.join("stream");
+            let body = data(1024 * 1024, 5);
+            let feed = copy(&t, 43, body.len() as u64);
+            // Every byte is in; the check fails.
+            fs::write(feed.dir().join("a.bin"), &body).unwrap();
+            let fake = FakeClipboard::default();
+            let link = ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap();
+            let paste = link.mount_paste_in(root.clone());
+
+            assert_eq!(
+                paste.offer(feed.clone()).wait(Duration::from_secs(5)),
+                Ok(())
+            );
+            let dir = root.join("000000000000002b");
+            let path = dir.join("a.bin");
+            assert_eq!(fake.wait_sets(1), vec![paths(&path)]);
+            let failing = {
+                let feed = feed.clone();
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(300));
+                    feed.fail("SHA-256 does not match");
+                })
+            };
+            let cp = Command::new("cp")
+                .arg(&path)
+                .arg(t.0.join("out.bin"))
+                .stderr(Stdio::piped())
+                .output()
+                .unwrap();
+            failing.join().unwrap();
+            assert!(!cp.status.success());
+            let err = String::from_utf8_lossy(&cp.stderr);
+            assert!(err.contains("Input/output error"), "{err}");
+
+            paste.withdraw(7);
+            thread::sleep(Duration::from_millis(100));
+            assert_eq!(lock(&fake.sets).len(), 1, "another copy: nothing");
+            assert!(mounted(&dir), "still held");
+            paste.withdraw(43);
+            assert!(until(|| !mounted(&dir)), "let go, failed");
+            paste.withdraw(43);
+            thread::sleep(Duration::from_millis(100));
+            assert_eq!(lock(&fake.sets).len(), 1, "the paths stay");
+
+            // A copy in whole, read, then a change while no peer is on.
+            let body = data(70_000, 9);
+            let feed = copy(&t, 44, body.len() as u64);
+            fs::write(feed.dir().join("a.bin"), &body).unwrap();
+            feed.done();
+            assert_eq!(paste.offer(feed).wait(Duration::from_secs(5)), Ok(()));
+            let dir = root.join("000000000000002c");
+            assert_eq!(fake.wait_sets(2)[1], paths(&dir.join("a.bin")));
+            assert!(fs::read(dir.join("a.bin")).unwrap() == body);
+            link.disconnect();
+            fake.change(text("newer"));
+            assert!(
+                until(|| !mounted(&dir)),
+                "let go once the clipboard changed"
+            );
+            assert!(until(|| !dir.exists()));
+        }
+
+        #[test]
+        fn a_copy_taken_off_leaves_what_the_clipboard_holds() {
+            if !can_mount() {
+                return;
+            }
+            let t = TempDir::new("off");
+            let root = t.0.join("stream");
+            let feed = copy(&t, 45, 10);
+            let fake = FakeClipboard::default();
+            let link = ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap();
+            let (sent, send) = collector();
+            link.connect(send);
+            let paste = link.mount_paste_in(root.clone());
+
+            assert_eq!(
+                paste.offer(feed.clone()).wait(Duration::from_secs(5)),
+                Ok(())
+            );
+            let dir = root.join("000000000000002d");
+            assert_eq!(fake.wait_sets(1), vec![paths(&dir.join("a.bin"))]);
+            let big = text("copied by hand, more than a message takes");
+            fake.change_unseen(big.clone());
+            feed.fail("called off");
+            paste.withdraw(45);
+            assert!(until(|| !mounted(&dir)), "let go");
+            thread::sleep(Duration::from_millis(100));
+            assert_eq!(*lock(&fake.now), big, "left as it is");
+            assert_eq!(lock(&fake.sets).len(), 1);
+            assert!(lock(&sent).is_empty());
+        }
+
+        #[test]
+        fn a_mount_held_when_the_link_goes_stays_until_its_files_are_read() {
+            if !can_mount() {
+                return;
+            }
+            let t = TempDir::new("gone");
+            let root = t.0.join("stream");
+            let body = data(2 * 1024 * 1024 + 5, 3);
+            let dir = t.0.join("000000000000002e");
+            fs::create_dir_all(&dir).unwrap();
+            let entries: Vec<files::Entry> = ["a.bin", "b.bin"]
+                .into_iter()
+                .map(|name| files::Entry {
+                    name: name.into(),
+                    size: body.len() as u64,
+                    dir: false,
+                    src: None,
+                })
+                .collect();
+            let feed = Feed::new(46, dir, Arc::from(entries));
+            let fake = FakeClipboard::default();
+            let link = ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap();
+            let paste = link.mount_paste_in(root.clone());
+
+            assert_eq!(
+                paste.offer(feed.clone()).wait(Duration::from_secs(5)),
+                Ok(())
+            );
+            let dir = root.join("000000000000002e");
+            // A paste copying the files one by one is at the first.
+            let mut first = fs::File::open(dir.join("a.bin")).unwrap();
+            drop(link);
+            assert!(*lock(&fake.dropped), "the link is gone");
+            drop(fake);
+            let writer = {
+                let (feed, body) = (feed.clone(), body.clone());
+                thread::spawn(move || {
+                    for name in ["a.bin", "b.bin"] {
+                        write_slowly(&feed, &feed.dir().join(name), &body);
+                    }
+                    feed.done();
+                })
+            };
+            let mut got = Vec::new();
+            first.read_to_end(&mut got).unwrap();
+            assert!(got == body, "same bytes");
+            drop(first);
+            let next = fs::read(dir.join("b.bin"));
+            writer.join().unwrap();
+            assert!(next.is_ok_and(|b| b == body), "the next file is there");
+            assert!(until(|| !mounted(&dir)), "let go once read");
+        }
     }
 }
