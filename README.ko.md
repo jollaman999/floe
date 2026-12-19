@@ -197,6 +197,11 @@ Floe가 가장 낮습니다.
    모니터링도 허용하세요. macOS에는 아직 트레이 아이콘이 없으므로 설정 창은
    `~/.local/bin/floe settings`로 열고, 제거는 `~/.local/bin/floe uninstall`로 합니다.
 
+   0.1.3 다음 릴리스부터 macOS 프로그램은 Floe 자체 인증서로 서명되어 업데이트해도
+   권한이 유지됩니다. 0.1.3 이하는 서명되지 않았으므로, 그 버전에서 처음 업데이트할
+   때는 macOS가 예전 항목을 인정하지 않습니다. 손쉬운 사용 목록에서 `floe`를
+   지우고(− 버튼) 다시 허용하세요.
+
    터미널에서는 `floe install server` 또는 `floe install client`로 같은 일을
    합니다(`floe` 자리에는 내려받은 파일 이름을 씁니다).
 

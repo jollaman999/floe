@@ -177,6 +177,10 @@ Lan Mouse 0.71 毫秒，Deskflow 1.82 毫秒）：光标在 Floe 客户端上移
    允许输入监控。macOS 上暂时没有托盘图标：用 `~/.local/bin/floe settings` 打开设置窗口，
    用 `~/.local/bin/floe uninstall` 卸载。
 
+   0.1.3 之后的版本中，macOS 程序使用 Floe 自己的证书签名，更新后权限依然保留。
+   0.1.3 及更早的版本没有签名，从这些版本第一次更新时，macOS 不再认可原来的条目：
+   请在辅助功能列表中删除 `floe`（− 按钮），然后重新允许。
+
    在终端中，`floe install server` 或 `floe install client` 的作用相同（把 `floe` 换成
    下载的文件名）。
 

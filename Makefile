@@ -13,7 +13,9 @@
 #               floe-windows-x86_64.exe (only Windows' own DLLs, the C runtime
 #               linked in) in a Debian 12 one (Docker), both into dist/, wraps the Linux program into a .deb and an
 #               .rpm (packaging/linux/build.sh, needs dpkg-deb and rpmbuild),
-#               takes the macOS programs CI built for the tag, writes and signs
+#               takes the macOS programs CI built for the tag and signs them
+#               with Floe's own certificate (rcodesign, fetched into
+#               target/tools when it is not installed), writes and signs
 #               SHA256SUMS, and creates the GitHub release with all of them.
 #               RELEASE_NOTES names the notes file.
 
@@ -22,7 +24,7 @@ IMAGE := floe-release:$(shell sha256sum scripts/release/Dockerfile | cut -c1-12)
 LINUX_IMAGE := floe-release-linux:$(shell sha256sum scripts/release/linux/Dockerfile | cut -c1-12)
 DIST := dist
 
-.PHONY: all build update test static release release-check sign clean image packages
+.PHONY: all build update test static release release-check sign sign-macos clean image packages
 
 all: build
 
@@ -74,6 +76,40 @@ LINUX_PACKAGES := floe_$(VERSION)_amd64.deb floe-$(VERSION)-1.x86_64.rpm
 RELEASE_FILES := floe-linux-x86_64 floe-windows-x86_64.exe floe-macos-aarch64 floe-macos-x86_64 $(LINUX_PACKAGES)
 SIGN = FLOE_COMMIT=$(COMMIT) cargo run -q --release -p floe --example releasesign --
 
+# The macOS programs are signed with Floe's own certificate, self-signed
+# (RSA, made once with openssl, with the code signing purpose), and its key,
+# both kept on this computer like the release key. macOS ties the
+# Accessibility permission to that certificate rather than to the program's
+# hash, so an update keeps the permission; another certificate makes every
+# Mac user allow Floe again. It is not Apple's: the download warning stays.
+MACOS_SIGNING_KEY ?= $(HOME)/floe/floe-codesign.key
+MACOS_SIGNING_CERT ?= $(HOME)/floe/floe-codesign.crt
+MACOS_IDENTIFIER := io.github.jollaman999.floe
+# rcodesign signs Mach-O programs on Linux. When none is installed, the one
+# of apple-codesign RCODESIGN_VERSION is fetched into target/tools, checked
+# against RCODESIGN_SHA256 (x86_64 Linux only).
+RCODESIGN_VERSION := 0.29.0
+RCODESIGN_SHA256 := dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002
+RCODESIGN_NAME := apple-codesign-$(RCODESIGN_VERSION)-x86_64-unknown-linux-musl
+RCODESIGN ?= $(or $(shell command -v rcodesign 2>/dev/null),target/tools/rcodesign)
+
+target/tools/rcodesign:
+	@if [ "$$(uname -sm)" != "Linux x86_64" ]; then \
+		echo "no rcodesign: install it (apple-codesign, https://github.com/indygreg/apple-platform-rs) and give its path as RCODESIGN=" >&2; \
+		exit 1; \
+	fi
+	mkdir -p target/tools
+	curl -fsSL -o target/tools/$(RCODESIGN_NAME).tar.gz \
+		https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F$(RCODESIGN_VERSION)/$(RCODESIGN_NAME).tar.gz
+	@echo "$(RCODESIGN_SHA256)  target/tools/$(RCODESIGN_NAME).tar.gz" | sha256sum -c --quiet || { \
+		rm -f target/tools/$(RCODESIGN_NAME).tar.gz; \
+		echo "the rcodesign download is not the one checked before (RCODESIGN_SHA256)" >&2; \
+		exit 1; \
+	}
+	tar -xzf target/tools/$(RCODESIGN_NAME).tar.gz -C target/tools --strip-components=1 $(RCODESIGN_NAME)/rcodesign
+	rm -f target/tools/$(RCODESIGN_NAME).tar.gz
+	target/tools/rcodesign --version
+
 # release-check looks at everything a release needs before anything is
 # built: the signing key, the version, the tag, the notes and the tools the
 # Linux packages are built with. The tag is v
@@ -82,7 +118,8 @@ SIGN = FLOE_COMMIT=$(COMMIT) cargo run -q --release -p floe --example releasesig
 # commit tagged with another v tag is refused first, as either the version
 # was not moved or the tag is on the wrong commit. Last, the signing tool
 # refuses a key that is not the one the program checks releases against.
-release-check:
+# The macOS signing certificate has to be there, valid, and the key's.
+release-check: $(RCODESIGN)
 	@if [ ! -f "$(RELEASE_SIGNING_KEY)" ]; then \
 		echo "no signing key at $(RELEASE_SIGNING_KEY): a release is not made unsigned; set RELEASE_SIGNING_KEY to where the key is" >&2; \
 		exit 1; \
@@ -112,7 +149,16 @@ release-check:
 	fi; \
 	for t in dpkg-deb rpmbuild; do \
 		command -v $$t >/dev/null || { echo "$$t is needed to build the Linux packages" >&2; exit 1; }; \
-	done
+	done; \
+	for f in "$(MACOS_SIGNING_KEY)" "$(MACOS_SIGNING_CERT)"; do \
+		[ -f "$$f" ] || { echo "no $$f: the macOS programs are signed with it; set MACOS_SIGNING_KEY and MACOS_SIGNING_CERT to where they are" >&2; exit 1; }; \
+	done; \
+	openssl x509 -in "$(MACOS_SIGNING_CERT)" -noout -checkend 0 >/dev/null || { \
+		echo "$(MACOS_SIGNING_CERT) has expired" >&2; exit 1; }; \
+	if [ "$$(openssl pkey -in "$(MACOS_SIGNING_KEY)" -pubout)" != "$$(openssl x509 -in "$(MACOS_SIGNING_CERT)" -noout -pubkey)" ]; then \
+		echo "$(MACOS_SIGNING_KEY) is not the key of $(MACOS_SIGNING_CERT)" >&2; \
+		exit 1; \
+	fi
 	$(SIGN) --check "$(RELEASE_SIGNING_KEY)" $(TAG)
 
 # sign signs $(DIST)/SHA256SUMS into $(DIST)/SHA256SUMS.sig as $(TAG); its
@@ -121,9 +167,21 @@ release-check:
 sign:
 	$(SIGN) "$(RELEASE_SIGNING_KEY)" $(DIST)/SHA256SUMS $(TAG) || { rm -f $(DIST)/SHA256SUMS; exit 1; }
 
+# sign-macos signs $(DIST)/floe-macos-aarch64 and floe-macos-x86_64 in place
+# with the macOS certificate, under the identifier the permission is given
+# to, and checks the signatures. A program left unsigned is taken away.
+sign-macos: $(RCODESIGN)
+	@for arch in aarch64 x86_64; do \
+		f=$(DIST)/floe-macos-$$arch; \
+		$(RCODESIGN) sign --pem-file "$(MACOS_SIGNING_CERT)" --pem-file "$(MACOS_SIGNING_KEY)" \
+			--binary-identifier $(MACOS_IDENTIFIER) "$$f" \
+			&& $(RCODESIGN) verify "$$f" || { rm -f "$$f"; echo "$$f not signed" >&2; exit 1; }; \
+	done
+
 # release builds the Linux and Windows programs and the .deb and .rpm of the
 # Linux one while CI builds the macOS ones for the tag, waits for that run and
-# takes its two programs, writes SHA256SUMS for all six files with the
+# takes its two programs, signs those (sign-macos), writes SHA256SUMS for all
+# six files with the
 # version line "# floe vX.Y.Z" first (a comment, so sha256sum -c and shasum -c
 # read the file as before), signs it, and creates the release with everything
 # at once. Nothing goes up unsigned.
@@ -149,6 +207,7 @@ release: release-check image
 	for arch in aarch64 x86_64; do \
 		gh run download $$run -R $(REPO) -n floe-macos-$$arch -D $(DIST) || exit 1; \
 	done
+	$(MAKE) --no-print-directory sign-macos
 	{ printf '# floe %s\n' $(TAG) && cd $(DIST) && sha256sum $(RELEASE_FILES); } > $(DIST)/SHA256SUMS || { rm -f $(DIST)/SHA256SUMS; exit 1; }
 	$(MAKE) --no-print-directory sign
 	@cat $(DIST)/SHA256SUMS
