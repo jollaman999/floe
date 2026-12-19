@@ -134,6 +134,12 @@ impl DragState {
         }
     }
 
+    /// A drag that came over from a client is being dropped here (see
+    /// [`DragState::set_sinking`]).
+    pub fn sinking(&self) -> bool {
+        self.sinking.load(Ordering::Acquire)
+    }
+
     /// The callback for [`DragSource::start`].
     pub fn on_files(self: &Arc<Self>) -> OnFiles {
         let me = self.clone();

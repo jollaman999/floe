@@ -116,6 +116,17 @@ pub struct Engine {
     /// Bit `n` set: button `n` holds a file drag that came over from a
     /// client to the server; its release is the drop there.
     sink_buttons: u32,
+    /// Bit `n` set: the release of button `n` was a drop that may still wait
+    /// for its files. Until the sink says its drag is over, clicks of that
+    /// button are swallowed: the drag loop would take the release as the drop.
+    /// Cleared when the drop is over, the cursor leaves or a new drag comes.
+    sink_dropped: u32,
+    /// Bit `n` set: a press of button `n` was swallowed while a drop waited;
+    /// its release is swallowed too.
+    sink_clicks: u32,
+    /// A press was swallowed while a drop waited, not yet told (see
+    /// [`Engine::take_waiting_click`]).
+    waiting_click: bool,
     /// After a crossing in which no button was seen: until when a file drag
     /// the source reports is still carried over (see [`LATE_DRAG`]).
     late_drag: Option<Instant>,
@@ -158,6 +169,9 @@ impl Engine {
             relayed: None,
             remote: RemoteDrag::new(),
             sink_buttons: 0,
+            sink_dropped: 0,
+            sink_clicks: 0,
+            waiting_click: false,
             late_drag: None,
             orphan_keys: Vec::new(),
             orphan_buttons: 0,
@@ -250,6 +264,12 @@ impl Engine {
         self.drag_buttons
     }
 
+    /// A press was swallowed while a file drag from a client waited for its
+    /// files to be dropped, since the last call.
+    pub fn take_waiting_click(&mut self) -> bool {
+        std::mem::take(&mut self.waiting_click)
+    }
+
     /// Virtual cursor position on the client while remote.
     pub fn virtual_cursor(&self) -> Option<(i32, i32)> {
         match self.mode {
@@ -331,6 +351,8 @@ impl Engine {
             if let Some(d) = &self.drag {
                 d.set_away(true);
             }
+            // Leaving calls a drop that waits off.
+            self.sink_dropped = 0;
             match dragged {
                 Some(m) => self.carry_drag(m, self.dragging_buttons(), out),
                 None if self.local_buttons == 0 && self.drag.is_some() => {
@@ -486,6 +508,8 @@ impl Engine {
                 out.push(Out::SinkStart { id, names, buttons });
                 self.local_buttons |= buttons;
                 self.sink_buttons = buttons;
+                self.sink_dropped = 0;
+                self.sink_clicks &= !buttons;
             }
             Hop::Client { slot, v } => {
                 let Some(next) = next else {
@@ -648,6 +672,9 @@ impl Engine {
         }
         let b = bit(button);
         if !self.is_remote() {
+            if self.sink_dropped != 0 && !self.drag.as_ref().is_some_and(|d| d.sinking()) {
+                self.sink_dropped = 0;
+            }
             if down {
                 self.local_buttons |= b;
             } else {
@@ -659,9 +686,21 @@ impl Engine {
                 }
                 if self.sink_buttons & b != 0 {
                     self.sink_buttons &= !b;
+                    self.sink_dropped |= b;
                     out.push(Out::SinkUp(button));
                     return true;
                 }
+                if self.sink_clicks & b != 0 {
+                    self.sink_clicks &= !b;
+                    return true;
+                }
+            }
+            if self.sink_dropped & b != 0 {
+                if down {
+                    self.sink_clicks |= b;
+                    self.waiting_click = true;
+                }
+                return true;
             }
             return false;
         }
@@ -1175,6 +1214,120 @@ pub(crate) mod tests {
         assert!(!e.on_button(BUTTON_LEFT, false, &mut out));
         assert!(out.is_empty(), "{out:?}");
         assert!(e.on_local_move(&hit(1919, 540), &mut out));
+    }
+
+    #[test]
+    fn clicks_of_the_drop_button_are_swallowed_while_the_drop_waits() {
+        let d = DragState::new();
+        let r = RemoteDrag::new();
+        let mut e = single(RIGHT, CLIENT)
+            .with_drag(d.clone())
+            .with_remote_drag(r.clone());
+        let mut out = Vec::new();
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        assert!(e.on_button(BUTTON_LEFT, true, &mut out));
+        assert!(r.set_over(1, 0, vec!["a.txt".into()]));
+        e.on_raw_motion(-5, 0, &mut out);
+        assert!(!e.is_remote());
+        d.set_sinking(true);
+        out.clear();
+        assert!(e.on_button(BUTTON_LEFT, false, &mut out), "the drop");
+        assert_eq!(out, [Out::SinkUp(BUTTON_LEFT)]);
+        out.clear();
+        assert!(!e.take_waiting_click());
+        // The files are not in yet: the drag loop must not see a release.
+        for _ in 0..2 {
+            assert!(e.on_button(BUTTON_LEFT, true, &mut out), "press swallowed");
+            assert!(e.take_waiting_click());
+            assert!(
+                e.on_button(BUTTON_LEFT, false, &mut out),
+                "release swallowed"
+            );
+            assert!(!e.take_waiting_click(), "told once a click");
+        }
+        assert!(out.is_empty(), "{out:?}");
+        // Another button is not the drop's.
+        assert!(!e.on_button(BUTTON_RIGHT, true, &mut out));
+        assert!(!e.on_button(BUTTON_RIGHT, false, &mut out));
+        assert!(!e.take_waiting_click());
+        assert!(out.is_empty(), "{out:?}");
+        // A press swallowed keeps its release swallowed when the drop ends
+        // in between.
+        assert!(e.on_button(BUTTON_LEFT, true, &mut out));
+        d.set_sinking(false);
+        assert!(e.on_button(BUTTON_LEFT, false, &mut out));
+        // Dropped (or called off): clicks go to the system again.
+        assert!(!e.on_button(BUTTON_LEFT, true, &mut out));
+        assert!(!e.on_button(BUTTON_LEFT, false, &mut out));
+        d.set_sinking(true);
+        assert!(!e.on_button(BUTTON_LEFT, true, &mut out), "not the drop's");
+        assert!(!e.on_button(BUTTON_LEFT, false, &mut out));
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    /// The engine of `clicks_of_the_drop_button_...` after `button` of a file
+    /// drag from a client went up on the server, its drop waiting.
+    fn waiting_drop(
+        e: Engine,
+        d: &Arc<DragState>,
+        r: &Arc<RemoteDrag>,
+        button: u8,
+        out: &mut Vec<Out>,
+    ) -> Engine {
+        let mut e = e;
+        assert!(e.on_local_move(&hit(1919, 540), out));
+        assert!(e.on_button(button, true, out));
+        assert!(r.set_over(1, 0, vec!["a.txt".into()]));
+        e.on_raw_motion(-5, 0, out);
+        assert!(!e.is_remote());
+        d.set_sinking(true);
+        out.clear();
+        assert!(e.on_button(button, false, out), "the drop");
+        assert_eq!(*out, [Out::SinkUp(button)]);
+        out.clear();
+        e
+    }
+
+    #[test]
+    fn a_click_after_a_drop_ended_is_not_swallowed_in_the_next_drop() {
+        let d = DragState::new();
+        let r = RemoteDrag::new();
+        let e = single(RIGHT, CLIENT)
+            .with_drag(d.clone())
+            .with_remote_drag(r.clone());
+        let mut out = Vec::new();
+        let e = waiting_drop(e, &d, &r, BUTTON_LEFT, &mut out);
+        // Dropped; the left button is not pressed on the server again.
+        d.set_sinking(false);
+        let mut e = waiting_drop(e, &d, &r, BUTTON_RIGHT, &mut out);
+        assert!(!e.on_button(BUTTON_LEFT, true, &mut out), "not the drop's");
+        assert!(!e.on_button(BUTTON_LEFT, false, &mut out));
+        assert!(!e.take_waiting_click());
+        assert!(e.on_button(BUTTON_RIGHT, true, &mut out), "the drop's");
+        assert!(e.on_button(BUTTON_RIGHT, false, &mut out));
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn leaving_ends_the_swallowing_of_a_waiting_drop() {
+        let d = DragState::new();
+        let r = RemoteDrag::new();
+        let e = single(RIGHT, CLIENT)
+            .with_drag(d.clone())
+            .with_remote_drag(r.clone());
+        let mut out = Vec::new();
+        let mut e = waiting_drop(e, &d, &r, BUTTON_LEFT, &mut out);
+        // Over to the client and back without a drag, before the sink
+        // calls the drop off.
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        e.on_raw_motion(-5, 0, &mut out);
+        assert!(!e.is_remote());
+        out.clear();
+        assert!(d.sinking());
+        assert!(!e.on_button(BUTTON_LEFT, true, &mut out));
+        assert!(!e.on_button(BUTTON_LEFT, false, &mut out));
+        assert!(!e.take_waiting_click());
+        assert!(out.is_empty(), "{out:?}");
     }
 
     #[test]

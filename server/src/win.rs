@@ -647,6 +647,12 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
             && info.dwExtraInfo != INJECTED_SINK
             && let Some((swallow, to)) = with_ctx(|c| {
                 let s = c.on_mouse(wparam as u32, info);
+                if c.engine.take_waiting_click() {
+                    c.log(
+                        "file drag from a client: a click while the drop waits for the files, swallowed"
+                            .into(),
+                    );
+                }
                 (s, c.flush())
             })
         {
