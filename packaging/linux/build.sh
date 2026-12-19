@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# Usage: packaging/linux/build.sh VERSION BINARY OUTDIR
+# Wraps the Linux release binary into floe_VERSION_amd64.deb and
+# floe-VERSION-1.x86_64.rpm in OUTDIR: the program as /usr/bin/floe, a menu
+# entry and the icons. The binary goes in unchanged. Needs dpkg-deb and
+# rpmbuild. make release runs it.
+set -euo pipefail
+
+ver="${1:?usage: build.sh VERSION BINARY OUTDIR}"
+ver="${ver#v}"
+bin="${2:?usage: build.sh VERSION BINARY OUTDIR}"
+out="${3:?usage: build.sh VERSION BINARY OUTDIR}"
+[[ "$ver" =~ ^[0-9]+(\.[0-9]+)*$ ]] || { echo "bad version: $ver" >&2; exit 1; }
+for t in dpkg-deb rpmbuild; do
+    command -v "$t" >/dev/null || { echo "$t is needed to build the Linux packages" >&2; exit 1; }
+done
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+summary="Low-latency, pixel-precise KVM built for high polling rate mice"
+description="Floe shares one mouse and keyboard between computers: move the cursor past
+the edge of one screen and it carries on across the next. Text, HTML, images
+and files copied on one computer can be pasted on another."
+tmp="$(mktemp -d)"
+trap 'rm -rf -- "$tmp"' EXIT
+
+# The files both packages install.
+stage="$tmp/stage"
+install -Dm755 "$bin" "$stage/usr/bin/floe"
+install -Dm644 /dev/stdin "$stage/usr/share/applications/floe.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Floe
+Comment=Share one mouse and keyboard between computers
+Exec=floe
+Icon=floe
+Terminal=false
+Categories=Utility;
+StartupWMClass=floe
+EOF
+for s in 16 24 32 48 64 128 256 512; do
+    install -Dm644 "$root/assets/floe-$s.png" "$stage/usr/share/icons/hicolor/${s}x${s}/apps/floe.png"
+done
+
+# Debian and Ubuntu
+deb="$tmp/deb"
+mkdir -p "$deb/DEBIAN"
+cp -a "$stage/." "$deb/"
+install -Dm644 "$root/LICENSE" "$deb/usr/share/doc/floe/copyright"
+size="$(du -sk --exclude=DEBIAN "$deb" | cut -f1)"
+cat > "$deb/DEBIAN/control" <<EOF
+Package: floe
+Version: $ver
+Architecture: amd64
+Maintainer: jollaman999 <7971489+jollaman999@users.noreply.github.com>
+Installed-Size: $size
+Depends: libc6 (>= 2.35), libgcc-s1
+Section: utils
+Priority: optional
+Homepage: https://github.com/jollaman999/floe
+Description: $summary
+$(printf '%s\n' "$description" | sed 's/^/ /')
+EOF
+mkdir -p "$out"
+dpkg-deb --root-owner-group -Zxz --build "$deb" "$out/floe_${ver}_amd64.deb" >/dev/null
+
+# Fedora, openSUSE and other RPM systems
+cat > "$tmp/floe.spec" <<EOF
+Name: floe
+Version: $ver
+Release: 1
+Summary: $summary
+License: Apache-2.0
+URL: https://github.com/jollaman999/floe
+BuildArch: x86_64
+Requires: glibc >= 2.35
+%global debug_package %{nil}
+%global __os_install_post %{nil}
+%define _buildhost floe-release
+
+%description
+$description
+
+%install
+cp -a "$stage/." %{buildroot}/
+install -Dm644 "$root/LICENSE" %{buildroot}/usr/share/licenses/floe/LICENSE
+
+%files
+/usr/bin/floe
+/usr/share/applications/floe.desktop
+/usr/share/icons/hicolor/*/apps/floe.png
+%dir /usr/share/licenses/floe
+%license /usr/share/licenses/floe/LICENSE
+EOF
+rpmbuild -bb --quiet --define "_topdir $tmp/rpm" "$tmp/floe.spec" >/dev/null
+cp "$tmp/rpm/RPMS/x86_64/floe-$ver-1.x86_64.rpm" "$out/"
+echo "$out/floe_${ver}_amd64.deb"
+echo "$out/floe-$ver-1.x86_64.rpm"

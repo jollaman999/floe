@@ -3,6 +3,7 @@
 Manifests for installing Floe from a package manager. They describe the release
 assets of https://github.com/jollaman999/floe/releases (`floe-windows-x86_64.exe`,
 `floe-linux-x86_64`, `floe-macos-aarch64`, `floe-macos-x86_64`, `SHA256SUMS`).
+The release also carries a `.deb` and an `.rpm` (see Linux packages below).
 Nothing here is submitted automatically: each target below is a separate,
 manual step done by a maintainer.
 
@@ -11,7 +12,8 @@ manual step done by a maintainer.
 | `winget/` | Windows Package Manager | pull request to `microsoft/winget-pkgs` |
 | `scoop/floe.json` | Scoop | a Scoop bucket repository |
 | `aur/floe-kvm-bin/` | Arch User Repository | `ssh://aur@aur.archlinux.org/floe-kvm-bin.git` |
-| `homebrew/floe.rb` | Homebrew (macOS) | a tap repository, `homebrew-floe` |
+| `homebrew/floe.rb` | Homebrew (macOS, Linux x86_64) | a tap repository, `homebrew-floe` |
+| `linux/build.sh` | apt, dnf, zypper | the `.deb` and `.rpm` on the release itself |
 
 The release binaries are single executables, not installers. Windows and Linux
 run as is; the macOS binaries are not yet tried on a real Mac (see the main
@@ -27,6 +29,19 @@ Windows), opens the winget pull request, and pushes the AUR package when the
 AUR takes this machine's SSH key. A step already done is skipped, and a failed
 step does not stop the others: run `make packages` again to retry. The winget
 pull request still needs a reviewer to merge it.
+
+## Linux packages
+
+`make release` runs `packaging/linux/build.sh X.Y.Z dist/floe-linux-x86_64 dist`
+after building the Linux program. It wraps that program, unchanged, into
+`floe_X.Y.Z_amd64.deb` and `floe-X.Y.Z-1.x86_64.rpm`, with `/usr/bin/floe`, a
+menu entry and the icons, and the release attaches both and lists them in
+`SHA256SUMS`. It needs `dpkg-deb` and `rpmbuild` on the machine that runs
+`make release` (`release-check` stops early without them). Users install with
+`sudo apt install ./floe_X.Y.Z_amd64.deb` or `sudo dnf install ./floe-X.Y.Z-1.x86_64.rpm`
+(openSUSE: `sudo zypper install --allow-unsigned-rpm ./floe-X.Y.Z-1.x86_64.rpm`,
+as the package is not signed) and update by installing the next release's
+package the same way. There is no apt or dnf repository.
 
 ## Bumping to a new version
 
@@ -110,12 +125,12 @@ the `PKGBUILD` without a new version, raise `pkgrel` by hand in both files.
 
 ## Homebrew
 
-`homebrew/floe.rb` is a formula with `on_arm` and `on_intel` blocks that
-download the matching macOS binary and install it as `floe`. The test runs
-`floe --version`.
+`homebrew/floe.rb` is a formula that downloads the matching macOS binary
+(`on_arm`, `on_intel`) or the Linux x86_64 one and installs it as `floe`. The
+test runs `floe --version`.
 
 1. The tap is `jollaman999/homebrew-floe`: copy the file to `Formula/floe.rb`
-   there and push. Its workflow installs the formula on a macOS runner, runs
+   there and push. Its workflow installs the formula on macOS and Linux runners, runs
    `brew test`, `floe --version` and `brew audit --strict --online`.
 2. Users install with `brew install jollaman999/floe/floe`.
 

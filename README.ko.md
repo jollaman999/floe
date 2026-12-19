@@ -127,6 +127,8 @@ Floe가 가장 낮습니다.
    | Linux x86_64 (glibc 2.35 이상) | `floe-linux-x86_64` |
    | Apple 실리콘 Mac | `floe-macos-aarch64` |
    | Intel Mac | `floe-macos-x86_64` |
+   | Ubuntu, Debian (x86_64) | `floe_X.Y.Z_amd64.deb` |
+   | Fedora, openSUSE (x86_64) | `floe-X.Y.Z-1.x86_64.rpm` |
 
    릴리즈의 `SHA256SUMS`에 각 파일의 체크섬이 있습니다. 모든 컴퓨터에서 같은
    버전의 Floe를 쓰세요. 버전이 다르면 연결되지 않을 수 있습니다.
@@ -135,10 +137,15 @@ Floe가 가장 낮습니다.
 
    | 시스템 | 명령 |
    |---|---|
-   | macOS ([Homebrew](https://brew.sh)) | `brew install jollaman999/floe/floe` |
+   | macOS, Linux x86_64 ([Homebrew](https://brew.sh)) | `brew install jollaman999/floe/floe` |
    | Windows ([Scoop](https://scoop.sh)) | `scoop bucket add floe https://github.com/jollaman999/scoop-floe` 다음 `scoop install floe` |
+   | Ubuntu, Debian (위의 `.deb`) | `sudo apt install ./floe_X.Y.Z_amd64.deb` |
+   | Fedora (위의 `.rpm`) | `sudo dnf install ./floe-X.Y.Z-1.x86_64.rpm` |
+   | openSUSE (위의 `.rpm`) | `sudo zypper install --allow-unsigned-rpm ./floe-X.Y.Z-1.x86_64.rpm` |
 
-   이렇게 설치했다면 아래의 파일 이름 대신 `floe`를 실행합니다.
+   이렇게 설치했다면 아래의 파일 이름 대신 `floe`를 실행합니다. `.deb`나
+   `.rpm`으로 설치했다면 새 릴리즈의 패키지를 내려받아 같은 방법으로 설치해서
+   업데이트합니다.
 
 2. 내려받은 프로그램을 실행합니다.
 

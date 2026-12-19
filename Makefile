@@ -11,9 +11,11 @@
 #               tag is on HEAD and pushed: builds floe-linux-x86_64 (glibc
 #               2.35 and newer) and floe-windows-x86_64.exe (only Windows' own
 #               DLLs, the C runtime linked in) into dist/ in a Debian 12
-#               container (Docker), takes the macOS programs CI built for the
-#               tag, writes and signs SHA256SUMS, and creates the GitHub
-#               release with all of them. RELEASE_NOTES names the notes file.
+#               container (Docker), wraps the Linux program into a .deb and an
+#               .rpm (packaging/linux/build.sh, needs dpkg-deb and rpmbuild),
+#               takes the macOS programs CI built for the tag, writes and signs
+#               SHA256SUMS, and creates the GitHub release with all of them.
+#               RELEASE_NOTES names the notes file.
 
 COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null)
 IMAGE := floe-release:$(shell sha256sum scripts/release/Dockerfile | cut -c1-12)
@@ -60,11 +62,14 @@ REPO := jollaman999/floe
 GH_USER ?= jollaman999
 VERSION := $(shell sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$$/\1/p' Cargo.toml)
 TAG := v$(VERSION)
-RELEASE_FILES := floe-linux-x86_64 floe-windows-x86_64.exe floe-macos-aarch64 floe-macos-x86_64
+# The Linux packages packaging/linux/build.sh makes from floe-linux-x86_64.
+LINUX_PACKAGES := floe_$(VERSION)_amd64.deb floe-$(VERSION)-1.x86_64.rpm
+RELEASE_FILES := floe-linux-x86_64 floe-windows-x86_64.exe floe-macos-aarch64 floe-macos-x86_64 $(LINUX_PACKAGES)
 SIGN = FLOE_COMMIT=$(COMMIT) cargo run -q --release -p floe --example releasesign --
 
 # release-check looks at everything a release needs before anything is
-# built: the signing key, the version, the tag and the notes. The tag is v
+# built: the signing key, the version, the tag, the notes and the tools the
+# Linux packages are built with. The tag is v
 # and the version in Cargo.toml, the version the programs say they are. It
 # has to be on HEAD and pushed, as CI builds the macOS programs from it; a
 # commit tagged with another v tag is refused first, as either the version
@@ -97,7 +102,10 @@ release-check:
 	if [ -z "$(RELEASE_NOTES)" ] || [ ! -f "$(RELEASE_NOTES)" ]; then \
 		echo "RELEASE_NOTES names no file: give the release notes as make release RELEASE_NOTES=<file>" >&2; \
 		exit 1; \
-	fi
+	fi; \
+	for t in dpkg-deb rpmbuild; do \
+		command -v $$t >/dev/null || { echo "$$t is needed to build the Linux packages" >&2; exit 1; }; \
+	done
 	$(SIGN) --check "$(RELEASE_SIGNING_KEY)" $(TAG)
 
 # sign signs $(DIST)/SHA256SUMS into $(DIST)/SHA256SUMS.sig as $(TAG); its
@@ -106,16 +114,18 @@ release-check:
 sign:
 	$(SIGN) "$(RELEASE_SIGNING_KEY)" $(DIST)/SHA256SUMS $(TAG) || { rm -f $(DIST)/SHA256SUMS; exit 1; }
 
-# release builds the Linux and Windows programs while CI builds the macOS
-# ones for the tag, waits for that run and takes its two programs, writes
-# SHA256SUMS for all four with the version line "# floe vX.Y.Z" first (a
-# comment, so sha256sum -c and shasum -c read the file as before), signs it,
-# and creates the release with everything at once. Nothing goes up unsigned.
+# release builds the Linux and Windows programs and the .deb and .rpm of the
+# Linux one while CI builds the macOS ones for the tag, waits for that run and
+# takes its two programs, writes SHA256SUMS for all six files with the
+# version line "# floe vX.Y.Z" first (a comment, so sha256sum -c and shasum -c
+# read the file as before), signs it, and creates the release with everything
+# at once. Nothing goes up unsigned.
 release: release-check image
 	rm -f $(addprefix $(DIST)/,$(RELEASE_FILES) SHA256SUMS SHA256SUMS.sig)
 	$(IN_DOCKER) sh -c 'cargo build --release -p floe && cargo build --release -p floe --target x86_64-pc-windows-gnu'
 	cp target/release-docker/release/floe $(DIST)/floe-linux-x86_64
 	cp target/release-docker/x86_64-pc-windows-gnu/release/floe.exe $(DIST)/floe-windows-x86_64.exe
+	packaging/linux/build.sh $(VERSION) $(DIST)/floe-linux-x86_64 $(DIST)
 	@export GH_TOKEN=$$(gh auth token -u $(GH_USER)) || exit 1; \
 	sha=$$(git rev-parse HEAD); run=; tries=0; \
 	while :; do \
