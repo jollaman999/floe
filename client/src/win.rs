@@ -365,6 +365,7 @@ impl Injector {
             return;
         }
         self.failures += 1;
+        self.state.state.forget_position();
         if !self.failing {
             log(format!(
                 "SendInput took {sent} of {} inputs: {} (another desktop such as \

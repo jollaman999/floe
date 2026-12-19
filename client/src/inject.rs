@@ -449,6 +449,14 @@ impl State {
         Some((x, y))
     }
 
+    /// Forgets where the cursor was put: an injection that failed (another
+    /// desktop such as a UAC prompt was active) did not put it there, so the
+    /// same position sent again is injected again.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn forget_position(&mut self) {
+        self.at = None;
+    }
+
     /// [`Cmd::Motion`] on its own: where to move the cursor, `None` when
     /// nothing is to be injected (outside the screen or already there).
     pub fn motion(&mut self, x: i32, y: i32) -> Option<(i32, i32)> {
@@ -674,6 +682,16 @@ mod tests {
         );
         let mut none = vec![Cmd::Leave];
         assert_eq!(coalesce(&mut none), 0);
+    }
+
+    #[test]
+    fn a_position_is_injected_again_once_forgotten() {
+        let mut st = State::new(one());
+        run(&mut st, &[Cmd::Enter { x: 10, y: 20 }]);
+        assert_eq!(st.motion(11, 21), Some((11, 21)));
+        assert_eq!(st.motion(11, 21), None);
+        st.forget_position();
+        assert_eq!(st.motion(11, 21), Some((11, 21)));
     }
 
     #[test]
