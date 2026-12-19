@@ -77,6 +77,7 @@ sed -E -i \
     -e "s|$dl|$newdl|" \
     -e "/floe-macos-aarch64\"/{n;s|(sha256 \")[0-9a-f]{64}|\1$arm|;}" \
     -e "/floe-macos-x86_64\"/{n;s|(sha256 \")[0-9a-f]{64}|\1$x86|;}" \
+    -e "/floe-linux-x86_64\"/{n;s|(sha256 \")[0-9a-f]{64}|\1$lin|;}" \
     "$here/homebrew/floe.rb"
 
 echo "bumped to $ver"

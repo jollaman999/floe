@@ -14,8 +14,19 @@ class Floe < Formula
     end
   end
 
+  on_linux do
+    on_intel do
+      url "https://github.com/jollaman999/floe/releases/download/v0.1.2/floe-linux-x86_64"
+      sha256 "d6f60dbe7ac74fc01c860e334d5ab6dede321f8dfc900743ab83372d464f7326"
+    end
+  end
+
   def install
-    binary = Hardware::CPU.arm? ? "floe-macos-aarch64" : "floe-macos-x86_64"
+    binary = if OS.mac?
+      Hardware::CPU.arm? ? "floe-macos-aarch64" : "floe-macos-x86_64"
+    else
+      "floe-linux-x86_64"
+    end
     bin.install binary => "floe"
   end
 
