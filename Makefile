@@ -57,7 +57,7 @@ static: image
 	cp target/release-docker/x86_64-unknown-linux-musl/release/floe $(DIST)/floe-linux-x86_64-static
 
 # RELEASE_SIGNING_KEY is the private half of the release key, the PKCS#8 PEM
-# file `openssl genpkey -algorithm ed25519` writes (here a link to the key
+# file `openssl genpkey -algorithm ed25519` writes (here a copy of the key
 # tunnel-manager's releases are signed with). It is read by
 # app/examples/releasesign.rs and nothing else, on this computer only, and is
 # never copied into the tree or anywhere else.
