@@ -19,7 +19,7 @@ COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null)
 IMAGE := floe-release:$(shell sha256sum scripts/release/Dockerfile | cut -c1-12)
 DIST := dist
 
-.PHONY: all build update test static release release-check sign clean image
+.PHONY: all build update test static release release-check sign clean image packages
 
 all: build
 
@@ -137,6 +137,13 @@ release: release-check image
 	@GH_TOKEN=$$(gh auth token -u $(GH_USER)) gh release create $(TAG) -R $(REPO) --verify-tag \
 		--title "Floe $(TAG)" --notes-file "$(RELEASE_NOTES)" \
 		$(addprefix $(DIST)/,$(RELEASE_FILES) SHA256SUMS SHA256SUMS.sig)
+	$(MAKE) --no-print-directory packages
+
+# packages puts the release $(TAG) into the Homebrew tap, the Scoop bucket,
+# winget (a pull request) and the AUR, and commits the manifests under
+# packaging/; see packaging/publish.sh. Run it alone to retry a failed step.
+packages:
+	GH_USER=$(GH_USER) packaging/publish.sh $(VERSION)
 
 clean:
 	cargo clean

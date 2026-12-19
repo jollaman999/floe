@@ -17,6 +17,17 @@ The release binaries are single executables, not installers. Windows and Linux
 run as is; the macOS binaries are not yet tried on a real Mac (see the main
 README), so test the Homebrew formula on a Mac before publishing the tap.
 
+## Publishing a release
+
+`make release` ends with `make packages`, which runs `packaging/publish.sh X.Y.Z`
+on this machine once the release is up. It rewrites the manifests with
+`bump.sh` and commits them here, pushes the formula to the Homebrew tap and the
+manifest to the Scoop bucket (their workflows install them on macOS and
+Windows), opens the winget pull request, and pushes the AUR package when the
+AUR takes this machine's SSH key. A step already done is skipped, and a failed
+step does not stop the others: run `make packages` again to retry. The winget
+pull request still needs a reviewer to merge it.
+
 ## Bumping to a new version
 
 After the release `vX.Y.Z` is published with its `SHA256SUMS`:

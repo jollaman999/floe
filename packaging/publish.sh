@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# Usage: packaging/publish.sh VERSION      (VERSION without the leading v, e.g. 0.1.3)
+# Run after the release vVERSION is published (make release runs it). It
+#  1. rewrites the manifests with bump.sh, commits them here and pushes,
+#  2. pushes the formula to the Homebrew tap (its CI installs it on macOS),
+#  3. pushes the manifest to the Scoop bucket (its CI installs it on Windows),
+#  4. opens a pull request with the winget manifests on microsoft/winget-pkgs,
+#  5. pushes the AUR package when the AUR takes this machine's SSH key.
+# A step that is already done (same files, or an open pull request) is skipped.
+# A failed step does not stop the others; the script exits 1 when any failed.
+set -uo pipefail
+
+ver="${1:?usage: publish.sh VERSION}"
+ver="${ver#v}"
+[[ "$ver" =~ ^[0-9]+(\.[0-9]+)*([-.][0-9A-Za-z.]+)?$ ]] || { echo "bad version: $ver" >&2; exit 1; }
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+root="$(cd "$here/.." && pwd)"
+owner=jollaman999
+pkg=jollaman999.Floe
+GH_TOKEN="$(gh auth token -u "${GH_USER:-$owner}")" || { echo "no gh login for ${GH_USER:-$owner}" >&2; exit 1; }
+export GH_TOKEN
+name="$(git -C "$root" config user.name)"
+email="$(git -C "$root" config user.email)"
+# The SSH host of this repository's remote, so the tap and the bucket are
+# pushed with the same key (an alias such as github.com-jolla included).
+origin="$(git -C "$root" remote get-url origin)"
+tmp="$(mktemp -d)"
+trap 'rm -rf -- "$tmp"' EXIT
+failed=()
+
+step() { printf '\n== %s\n' "$1"; }
+fail() { echo "FAILED: $1" >&2; failed+=("$1"); }
+commit_as() { git -c user.name="$name" -c user.email="$email" "$@"; }
+
+step "manifests in this repository"
+if "$here/bump.sh" "$ver"; then
+    manifests=(packaging/winget packaging/scoop packaging/aur packaging/homebrew)
+    if [ -n "$(git -C "$root" status --porcelain -- "${manifests[@]}")" ]; then
+        git -C "$root" add -- "${manifests[@]}" &&
+            commit_as -C "$root" commit -q -m "build: update the winget, Scoop, AUR and Homebrew manifests to v$ver" &&
+            git -C "$root" push -q origin HEAD &&
+            echo "committed and pushed" || fail "manifest commit"
+    else
+        echo "already at $ver"
+    fi
+else
+    fail "bump.sh"
+fi
+
+# push_copy REPO SRC DEST: copies SRC to DEST in REPO and pushes it if it changed.
+push_copy() {
+    local repo="$1" src="$2" dest="$3" dir="$tmp/$1"
+    local url="${origin%/*}/$repo.git"
+    git clone -q --depth 1 "$url" "$dir" || return 1
+    mkdir -p "$(dirname "$dir/$dest")" && cp "$src" "$dir/$dest" || return 1
+    if [ -z "$(git -C "$dir" status --porcelain)" ]; then
+        echo "already at $ver"
+        return 0
+    fi
+    git -C "$dir" add -- "$dest" &&
+        commit_as -C "$dir" commit -q -m "feat: update Floe to $ver" &&
+        git -C "$dir" push -q origin HEAD &&
+        echo "pushed; its CI installs it: https://github.com/$owner/$repo/actions"
+}
+
+step "Homebrew tap"
+push_copy homebrew-floe "$here/homebrew/floe.rb" Formula/floe.rb || fail "Homebrew tap"
+
+step "Scoop bucket"
+push_copy scoop-floe "$here/scoop/floe.json" bucket/floe.json || fail "Scoop bucket"
+
+winget() {
+    local up=microsoft/winget-pkgs fork="$owner/winget-pkgs" dir="manifests/j/jollaman999/Floe"
+    local branch="$pkg-$ver" open title base basetree tree commit
+    if gh api "repos/$up/contents/$dir/$ver" --silent 2>/dev/null; then
+        echo "winget-pkgs already has $ver"
+        return 0
+    fi
+    open="$(gh pr list -R "$up" --state open --search "$pkg $ver in:title" --json url --jq '.[0].url // empty')" || return 1
+    if [ -n "$open" ]; then
+        echo "already open: $open"
+        return 0
+    fi
+    gh repo view "$fork" --json name --jq .name >/dev/null 2>&1 ||
+        gh repo fork "$up" --clone=false --default-branch-only >/dev/null || return 1
+    gh repo sync "$fork" --source "$up" >/dev/null || return 1
+    if gh api "repos/$up/contents/$dir" --silent 2>/dev/null; then
+        title="Update: $pkg to $ver"
+    else
+        title="New package: $pkg version $ver"
+    fi
+    base="$(gh api "repos/$up/git/ref/heads/master" --jq .object.sha)" || return 1
+    basetree="$(gh api "repos/$fork/git/commits/$base" --jq .tree.sha)" || return 1
+    python3 -I - "$here/winget" "$dir/$ver" "$basetree" > "$tmp/tree.json" <<'EOF' || return 1
+import json, os, sys
+src, dest, base = sys.argv[1:4]
+tree = [{"path": f"{dest}/{f}", "mode": "100644", "type": "blob",
+         "content": open(os.path.join(src, f), encoding="utf-8").read()}
+        for f in sorted(os.listdir(src)) if f.endswith(".yaml")]
+print(json.dumps({"base_tree": base, "tree": tree}))
+EOF
+    tree="$(gh api "repos/$fork/git/trees" --input "$tmp/tree.json" --jq .sha)" || return 1
+    commit="$(gh api "repos/$fork/git/commits" -f message="$title" -f tree="$tree" -f "parents[]=$base" --jq .sha)" || return 1
+    if gh api "repos/$fork/git/ref/heads/$branch" --silent 2>/dev/null; then
+        gh api -X PATCH "repos/$fork/git/refs/heads/$branch" -f sha="$commit" -F force=true --silent || return 1
+    else
+        gh api "repos/$fork/git/refs" -f ref="refs/heads/$branch" -f sha="$commit" --silent || return 1
+    fi
+    cat > "$tmp/body.md" <<EOF
+## 📖 Description
+$title: the portable exe from the GitHub release https://github.com/$owner/floe/releases/tag/v$ver.
+
+## ✅ Checklist
+
+- [ ] Signed the [Contributor License Agreement](https://cla.opensource.microsoft.com)
+- [ ] Linked to an issue (if applicable)
+
+## 📦 Manifest Checklist
+
+- [x] Checked that there aren't other open [pull requests](https://github.com/microsoft/winget-pkgs/pulls) for the same manifest update/change
+- [x] This PR only modifies one (1) manifest
+- [ ] Validated manifest locally with \`winget validate --manifest <path>\` ([validation guide](https://github.com/microsoft/winget-pkgs/blob/master/doc/ValidationFailureGuide.md))
+- [ ] Tested manifest locally with \`winget install --manifest <path>\`
+- [ ] Manifest conforms to the [1.28 schema](https://github.com/microsoft/winget-pkgs/tree/master/doc/manifest/schema/1.28.0)
+EOF
+    gh pr create -R "$up" --head "$owner:$branch" --base master --title "$title" --body-file "$tmp/body.md"
+}
+
+step "winget"
+winget || fail "winget"
+
+aur() {
+    local dir="$tmp/aur" msg
+    if ! timeout 20 ssh -n -o BatchMode=yes -o ConnectTimeout=10 aur@aur.archlinux.org help >/dev/null 2>&1; then
+        echo "skipped: the AUR does not take this machine's SSH key (add it to an AUR account)"
+        return 0
+    fi
+    git clone -q ssh://aur@aur.archlinux.org/floe-kvm-bin.git "$dir" || return 1
+    if git -C "$dir" rev-parse -q --verify HEAD >/dev/null; then msg="Update to $ver"; else msg="Initial import: floe-kvm-bin $ver"; fi
+    cp "$here/aur/floe-kvm-bin/PKGBUILD" "$here/aur/floe-kvm-bin/.SRCINFO" "$dir/" || return 1
+    if [ -z "$(git -C "$dir" status --porcelain)" ]; then
+        echo "already at $ver"
+        return 0
+    fi
+    git -C "$dir" add PKGBUILD .SRCINFO &&
+        commit_as -C "$dir" commit -q -m "$msg" &&
+        git -C "$dir" push -q origin HEAD &&
+        echo "pushed floe-kvm-bin $ver"
+}
+
+step "AUR"
+aur || fail "AUR"
+
+if [ ${#failed[@]} -gt 0 ]; then
+    printf '\nfailed: %s\nrun packaging/publish.sh %s again after fixing them\n' "${failed[*]}" "$ver" >&2
+    exit 1
+fi
+printf '\nall package managers are at %s\n' "$ver"
