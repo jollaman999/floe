@@ -15,8 +15,11 @@ mod sink_win;
 pub mod source;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod source_win;
-
 pub use clip::files::stream;
+#[cfg(target_os = "linux")]
+pub mod stream_fs;
+#[cfg(target_os = "linux")]
+pub mod stream_linux;
 
 #[cfg(windows)]
 pub use sink_win::WinSink;

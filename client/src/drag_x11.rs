@@ -13,10 +13,15 @@
 //! the drag, and then waits for its `XdndFinished`; a cancelled drag sends
 //! `XdndLeave` and lets the button-up through without a drop.
 //!
+//! A copy still coming in drops at once (`begin_streamed`): the drag
+//! carries its files as mounted by [`dnd::stream_linux`], which the target
+//! reads as they come.
+//!
 //! [`format_uri_list`] is shared with the Wayland sink.
 
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -28,6 +33,8 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 use dnd::sink::DragSink;
+use dnd::stream::Feed;
+use dnd::stream_linux::Mount;
 
 /// Longest wait for the drag window to be mapped under the cursor.
 const READY_WAIT: Duration = Duration::from_secs(2);
@@ -74,15 +81,19 @@ enum Cmd {
 }
 
 /// The X11 drag sink; see the module comment.
-#[derive(Default)]
 pub(crate) struct X11Sink {
     /// The drag going on, until it ends or is cancelled.
     cmds: Option<Sender<Cmd>>,
+    /// Copies still coming in can be mounted to drop at once.
+    streams: bool,
 }
 
 impl X11Sink {
     pub fn new() -> X11Sink {
-        X11Sink::default()
+        X11Sink {
+            cmds: None,
+            streams: dnd::stream_linux::ready(|args| log(args.to_string())),
+        }
     }
 }
 
@@ -125,6 +136,17 @@ impl DragSink for X11Sink {
         // The button-up drops by itself; the thread ends after the target
         // finished.
         self.cmds = None;
+    }
+
+    fn streams(&self) -> bool {
+        self.streams
+    }
+
+    fn begin_streamed(&mut self, paths: Vec<PathBuf>, feed: Arc<Feed>) -> Result<(), String> {
+        let mount = Mount::new(&paths, feed)?;
+        self.begin(mount.paths().to_vec())?;
+        mount.keep(|args| log(args.to_string()));
+        Ok(())
     }
 
     fn press_after_begin(&self) -> bool {

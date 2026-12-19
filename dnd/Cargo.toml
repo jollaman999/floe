@@ -8,6 +8,9 @@ license.workspace = true
 proto.workspace = true
 clip = { path = "../clip" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+fuser = { version = "0.22", default-features = false }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",

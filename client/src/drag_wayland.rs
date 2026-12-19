@@ -13,12 +13,14 @@
 //! the drag. The injected button-up drops it; the target reads the list and
 //! `dnd_finished` ends it (a `cancelled` right after is the compositor
 //! retiring the source). [`WaylandSink::cancel`] destroys the data source,
-//! which ends the drag without a drop.
+//! which ends the drag without a drop. A copy still coming in drops at
+//! once (`begin_streamed`) as in the X11 sink.
 
 use std::fs::File;
 use std::io::Write;
 use std::os::fd::AsFd;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -37,6 +39,8 @@ use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_l
 
 use crate::drag_x11::format_uri_list;
 use dnd::sink::DragSink;
+use dnd::stream::Feed;
+use dnd::stream_linux::Mount;
 
 const URI_LIST: &str = "text/uri-list";
 /// Longest wait for the surface to be under the cursor.
@@ -60,14 +64,18 @@ enum Cmd {
 }
 
 /// The Wayland drag sink; see the module comment.
-#[derive(Default)]
 pub(crate) struct WaylandSink {
     cmds: Option<Sender<Cmd>>,
+    /// Copies still coming in can be mounted to drop at once.
+    streams: bool,
 }
 
 impl WaylandSink {
     pub fn new() -> WaylandSink {
-        WaylandSink::default()
+        WaylandSink {
+            cmds: None,
+            streams: dnd::stream_linux::ready(|args| log(args.to_string())),
+        }
     }
 }
 
@@ -109,6 +117,17 @@ impl DragSink for WaylandSink {
 
     fn dropped(&mut self) {
         self.cmds = None;
+    }
+
+    fn streams(&self) -> bool {
+        self.streams
+    }
+
+    fn begin_streamed(&mut self, paths: Vec<PathBuf>, feed: Arc<Feed>) -> Result<(), String> {
+        let mount = Mount::new(&paths, feed)?;
+        self.begin(mount.paths().to_vec())?;
+        mount.keep(|args| log(args.to_string()));
+        Ok(())
     }
 
     fn press_after_begin(&self) -> bool {
