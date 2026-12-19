@@ -17,8 +17,9 @@ pub fn dir_name(id: u64) -> String {
 }
 
 /// The mark beside the folder `dir` of a copy while it is not complete:
-/// `<id>.part`. A folder that still has one after the program ended (it was
-/// stopped mid-copy) is removed at the next start (see `super::clean_stale`).
+/// `<id>.part`. A folder that still has one and has not changed for
+/// [`super::UNFINISHED_AFTER`] (it was stopped mid-copy) is removed at a
+/// start (see `super::clean_stale`).
 pub(crate) fn part_mark(dir: &Path) -> PathBuf {
     dir.with_extension("part")
 }

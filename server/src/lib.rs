@@ -2461,17 +2461,47 @@ mod tests {
         Err(ClipError::Closed)
     }
 
-    /// Serves `cfg` on a loopback port; returns the address and the watch.
+    /// A loopback TCP listener and a UDP socket on the same port, as the
+    /// server has them. The port the system picks for TCP may be taken for
+    /// UDP (by another test process); then another one is tried.
+    fn loopback_ports() -> (TcpListener, UdpSocket) {
+        for _ in 0..100 {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            match UdpSocket::bind(listener.local_addr().unwrap()) {
+                Ok(udp) => return (listener, udp),
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse => {}
+                Err(e) => panic!("binding udp: {e}"),
+            }
+        }
+        panic!("no loopback port free for both tcp and udp");
+    }
+
+    /// Serves `cfg` on a loopback port, with file copy off; returns the
+    /// address and the watch.
     fn start<C>(cfg: ServerConfig, capture: Factory, clipboard: C) -> (SocketAddr, Arc<Watch>)
     where
         C: Fn() -> Result<Box<dyn Clipboard + Send>, ClipError> + Send + 'static,
     {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let udp = UdpSocket::bind(listener.local_addr().unwrap()).unwrap();
+        start_in(None, cfg, capture, clipboard)
+    }
+
+    /// [`start`], receiving files into `files_root` (file copy off if
+    /// `None`).
+    fn start_in<C>(
+        files_root: Option<std::path::PathBuf>,
+        cfg: ServerConfig,
+        capture: Factory,
+        clipboard: C,
+    ) -> (SocketAddr, Arc<Watch>)
+    where
+        C: Fn() -> Result<Box<dyn Clipboard + Send>, ClipError> + Send + 'static,
+    {
+        let (listener, udp) = loopback_ports();
         let addr = listener.local_addr().unwrap();
         let watch = Arc::new(Watch::default());
         let w = watch.clone();
         thread::spawn(move || {
+            filelink::TEST_ROOT.set(files_root);
             serve(
                 listener,
                 udp,
@@ -2638,8 +2668,7 @@ mod tests {
     }
 
     fn net() -> (Net, TcpListener, mpsc::Receiver<Event>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let udp = UdpSocket::bind(listener.local_addr().unwrap()).unwrap();
+        let (listener, udp) = loopback_ports();
         let (hub, rx) = mpsc::channel();
         let net = Net {
             udp,
@@ -2834,8 +2863,7 @@ mod tests {
 
     #[test]
     fn a_client_greeting_while_the_server_quits_is_closed() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let udp = UdpSocket::bind(listener.local_addr().unwrap()).unwrap();
+        let (listener, udp) = loopback_ports();
         let addr = listener.local_addr().unwrap();
         let status = Arc::new(Status::new());
         let st = status.clone();
@@ -3347,6 +3375,8 @@ mod tests {
     struct Two {
         addr: SocketAddr,
         src: std::path::PathBuf,
+        /// Where the server receives files.
+        server_root: std::path::PathBuf,
         fake: cliplink::tests::FakeClipboard,
         script: mpsc::Sender<Input>,
         a: Got,
@@ -3378,7 +3408,9 @@ mod tests {
                 ..Placement::unnamed(Side::Right)
             },
         ]);
-        let (addr, watch) = start(cfg, scripted(Arc::default(), inputs), move || {
+        let server_root = t.0.join("server");
+        let root = Some(server_root.clone());
+        let (addr, watch) = start_in(root, cfg, scripted(Arc::default(), inputs), move || {
             if !clipboard {
                 return no_clipboard();
             }
@@ -3396,6 +3428,7 @@ mod tests {
         Two {
             addr,
             src,
+            server_root,
             fake,
             script,
             a,
@@ -3438,6 +3471,11 @@ mod tests {
     }
 
     impl Two {
+        /// The folder the server receives copy `id` into.
+        fn server_copy(&self, id: u64) -> std::path::PathBuf {
+            self.server_root.join(clip::files::dir_name(id))
+        }
+
         fn say_a(&self, m: Msg) {
             lock(&self.a_say).send(&m).unwrap();
         }
@@ -3517,13 +3555,6 @@ mod tests {
                 Err(_) => return,
             }
         }
-    }
-
-    /// The folder the server receives copy `id` into.
-    fn server_copy(id: u64) -> std::path::PathBuf {
-        clip::files::incoming_root()
-            .unwrap()
-            .join(clip::files::dir_name(id))
     }
 
     /// Opens a file channel for session `session` that the test writes on
@@ -3725,7 +3756,7 @@ mod tests {
             vec![("dragged.txt".to_owned(), b"dragged.txt".to_vec())]
         );
         // b has it all, so the server had it: then it removed its copy.
-        let copy = server_copy(id);
+        let copy = two.server_copy(id);
         wait_for("the copy on the server to go", || !copy.exists());
         thread::sleep(Duration::from_millis(300));
         assert!(
@@ -3762,12 +3793,12 @@ mod tests {
             )
         );
         thread::sleep(Duration::from_millis(300));
-        assert!(server_copy(id).exists(), "the sink's copy was removed");
+        assert!(two.server_copy(id).exists(), "the sink's copy was removed");
         assert!(
             lock(&two.fake.sets).is_empty(),
             "the dragged files went on the clipboard"
         );
-        let _ = std::fs::remove_dir_all(server_copy(id));
+        let _ = std::fs::remove_dir_all(two.server_copy(id));
     }
 
     #[test]
@@ -3788,7 +3819,7 @@ mod tests {
         assert!(a_files.send_as(id, vec![path]));
         assert_eq!(sent.recv_timeout(Duration::from_secs(10)), Ok(id));
         thread::sleep(Duration::from_millis(300));
-        let copy = server_copy(id);
+        let copy = two.server_copy(id);
         wait_for("the copy on the server to go", || !copy.exists());
         assert!(
             lock(&two.fake.sets).is_empty(),
@@ -3823,7 +3854,7 @@ mod tests {
             .expect("the sink did not get the dragged files");
         assert_eq!(got_id, id);
         assert!(got.is_some());
-        let _ = std::fs::remove_dir_all(server_copy(id));
+        let _ = std::fs::remove_dir_all(two.server_copy(id));
 
         // A drag that went on to b is not the sink's.
         let two = two_clients("relay-coming-to-b", true, true);
@@ -3847,7 +3878,7 @@ mod tests {
         let path = two.file("dragged.txt");
         two.press_on_a();
         let id = two.drag_off_a(0, "dragged.txt", -100);
-        let copy = server_copy(id);
+        let copy = two.server_copy(id);
         // As a drop on the server whose target still reads the copy.
         let kept = clip::files::keep(&copy);
         let (sent_tx, sent) = mpsc::channel();
@@ -3950,7 +3981,7 @@ mod tests {
             two.b_files.1.recv_timeout(Duration::from_secs(1)).is_err(),
             "b got the dragged files"
         );
-        let copy = server_copy(id);
+        let copy = two.server_copy(id);
         wait_for("the copy on the server to go", || !copy.exists());
         assert!(
             lock(&two.fake.sets).is_empty(),

@@ -11,8 +11,9 @@
 //! [`incoming_root`]), checks the size and SHA-256, and puts the received
 //! items on its clipboard as a file list; pasting makes the file manager
 //! copy them from there. The folder of the copy before is removed when a new
-//! one starts, and folders older than [`STALE_AFTER`] or never completed when
-//! the program starts ([`clean_stale`]).
+//! one starts, and folders older than [`STALE_AFTER`], or never completed and
+//! left alone for [`UNFINISHED_AFTER`], when the program starts
+//! ([`clean_stale`]).
 //!
 //! There is no fixed limit on the size of a copy: the receiver takes one
 //! only when it leaves a margin free where it lands, and not over the
@@ -73,6 +74,10 @@ pub const MIME_FILES: &str = "text/uri-list";
 pub const MAX_ENTRIES: usize = 100_000;
 /// Received folders older than this are removed at start.
 pub const STALE_AFTER: Duration = Duration::from_secs(24 * 3600);
+/// Folders of copies never completed in which nothing changed for this long
+/// are removed at start. One that changed since may still be coming in, into
+/// another program sharing the folder.
+pub const UNFINISHED_AFTER: Duration = Duration::from_secs(3600);
 /// Longest a copy read while it comes ([`stream`]) hears nothing of it
 /// before its readers give up; a drop waiting for its files waits as long.
 pub const STALL: Duration = Duration::from_secs(60);
@@ -115,9 +120,9 @@ fn copy_name(name: &str) -> bool {
 
 /// Removes the copy folders in `root` (named by [`dir_name`]) last changed
 /// more than `age` ago, and those never completed (a `.part` mark beside
-/// them: the program stopped while one came in) whatever their age, with
-/// their marks; anything else in `root` stays. For the start of the program,
-/// when no copy is coming in.
+/// them: the program stopped while one came in) in which nothing changed for
+/// [`UNFINISHED_AFTER`], with their marks; anything else in `root` stays. For
+/// the start of the program; another one may be receiving into `root`.
 pub fn clean_stale(root: &Path, age: Duration) {
     let Ok(dir) = fs::read_dir(root) else {
         return;
@@ -132,6 +137,10 @@ pub fn clean_stale(root: &Path, age: Duration) {
             && copy_name(stem)
         {
             let folder = root.join(stem);
+            let left = now.checked_sub(UNFINISHED_AFTER);
+            if left.is_none_or(|t| changed_since(&e.path(), &folder, t)) {
+                continue;
+            }
             note(&format!("removing unfinished copy {}", folder.display()));
             transfer::remove_dir(&folder);
             transfer::remove_mark(&folder);
@@ -143,11 +152,43 @@ pub fn clean_stale(root: &Path, age: Duration) {
             .ok()
             .and_then(|t| now.duration_since(t).ok())
             .is_some_and(|d| d > age);
-        if copy_name(name) && old && e.file_type().is_ok_and(|t| t.is_dir()) {
+        let unfinished = || transfer::part_mark(&e.path()).exists();
+        if copy_name(name) && old && e.file_type().is_ok_and(|t| t.is_dir()) && !unfinished() {
             note(&format!("removing old copy {}", e.path().display()));
             transfer::remove_dir(&e.path());
         }
     }
+}
+
+/// Whether the mark `mark`, the folder `folder` or anything in it changed
+/// after `since`. Links are not followed.
+fn changed_since(mark: &Path, folder: &Path, since: SystemTime) -> bool {
+    let after = |m: fs::Metadata| m.modified().is_ok_and(|t| t > since);
+    if [mark, folder]
+        .iter()
+        .any(|p| fs::symlink_metadata(p).is_ok_and(after))
+    {
+        return true;
+    }
+    let mut dirs = vec![folder.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        let Ok(list) = fs::read_dir(&d) else {
+            continue;
+        };
+        for e in list.flatten() {
+            let Ok(m) = e.metadata() else {
+                continue;
+            };
+            let dir = m.is_dir();
+            if after(m) {
+                return true;
+            }
+            if dir {
+                dirs.push(e.path());
+            }
+        }
+    }
+    false
 }
 
 /// The local paths of the [`MIME_FILES`] format in `formats`, if any.
@@ -2236,19 +2277,77 @@ pub(crate) mod tests {
         drop(f);
     }
 
+    /// Sets the last change of `paths` to `ago` before now.
+    fn changed_ago(ago: Duration, paths: &[PathBuf]) {
+        let t = SystemTime::now() - ago;
+        for p in paths {
+            fs::File::open(p).unwrap().set_modified(t).unwrap();
+        }
+    }
+
+    /// `<root>/<id>` with a file `sub/f` in it and its `.part` mark, all
+    /// changed now: the folder, `sub`, `sub/f` and the mark.
+    fn unfinished(root: &Path, id: u64) -> [PathBuf; 4] {
+        let dir = root.join(dir_name(id));
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub").join("f"), b"half").unwrap();
+        let mark = transfer::part_mark(&dir);
+        fs::write(&mark, b"").unwrap();
+        [
+            dir.clone(),
+            dir.join("sub"),
+            dir.join("sub").join("f"),
+            mark,
+        ]
+    }
+
     #[test]
-    fn copies_never_completed_are_cleaned_at_start_whatever_their_age() {
+    fn copies_never_completed_and_left_alone_are_cleaned_at_start() {
         let t = TempDir::new("unfinished");
         let root = t.path();
+        let old = UNFINISHED_AFTER + Duration::from_secs(600);
         // A copy the program stopped in the middle of, and a finished one.
-        fs::create_dir_all(root.join(dir_name(1)).join("half")).unwrap();
-        fs::write(root.join(format!("{}.part", dir_name(1))), b"").unwrap();
+        changed_ago(old, &unfinished(root, 1));
         fs::create_dir_all(root.join(dir_name(2))).unwrap();
         // A mark whose folder is gone, and a file named like one but not ours.
-        fs::write(root.join(format!("{}.part", dir_name(3))), b"").unwrap();
+        let gone = root.join(format!("{}.part", dir_name(3)));
+        fs::write(&gone, b"").unwrap();
+        changed_ago(old, &[gone]);
         fs::write(root.join("notours.part"), b"").unwrap();
+        changed_ago(old, &[root.join("notours.part")]);
         clean_stale(root, Duration::from_secs(3600));
         assert_eq!(listing(root), vec![dir_name(2), "notours.part".to_string()]);
+    }
+
+    #[test]
+    fn copies_never_completed_that_still_change_stay() {
+        let t = TempDir::new("coming");
+        let root = t.path();
+        let old = UNFINISHED_AFTER + Duration::from_secs(600);
+        let recent = UNFINISHED_AFTER - Duration::from_secs(600);
+        // Coming in now, into another program.
+        unfinished(root, 4);
+        // A file deep in it written to of late.
+        let [dir, sub, file, mark] = unfinished(root, 5);
+        changed_ago(old, &[dir, sub, mark]);
+        changed_ago(recent, &[file]);
+        // Nothing changed for long: the program receiving it is gone.
+        changed_ago(old, &unfinished(root, 6));
+        // Only the mark is new: the copy is starting again.
+        let [dir, sub, file, mark] = unfinished(root, 7);
+        changed_ago(old, &[dir, sub, file]);
+        changed_ago(recent, &[mark]);
+        // A missing mark tells no copy is coming in, whatever the age.
+        let done = root.join(dir_name(8));
+        fs::create_dir_all(&done).unwrap();
+        clean_stale(root, Duration::from_secs(3600));
+        let mut want = Vec::new();
+        for id in [4, 5, 7] {
+            want.push(dir_name(id));
+            want.push(format!("{}.part", dir_name(id)));
+        }
+        want.push(dir_name(8));
+        assert_eq!(listing(root), want);
     }
 
     /// `bytes` read from `from` and written to `to` until either closes; the

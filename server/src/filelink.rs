@@ -168,10 +168,23 @@ impl Drop for Ticket {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What [`incoming_root`] gives on this thread in tests, in place of the
+    /// user's folder: tests run at once must not share one. `None` turns
+    /// file copy off.
+    pub(crate) static TEST_ROOT: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// The folder received files go into, with old received copies removed;
 /// `None` turns file copy off.
 pub(crate) fn incoming_root() -> Option<PathBuf> {
-    match clip::files::incoming_root() {
+    #[cfg(not(test))]
+    let root = clip::files::incoming_root();
+    #[cfg(test)]
+    let root = TEST_ROOT.with_borrow(Clone::clone);
+    match root {
         Some(root) => {
             clip::files::clean_stale(&root, clip::files::STALE_AFTER);
             log!("received files go to {}", root.display());
