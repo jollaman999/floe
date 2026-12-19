@@ -1840,12 +1840,11 @@ impl SettingsApp {
             return;
         };
         let [w, h] = window_size(role);
-        // Room for the title bar and a task bar or panel.
-        let size = egui::vec2(w.min(monitor.x - 40.0), h.min(monitor.y - FIT_MARGIN));
+        let size = egui::vec2(w.min(monitor.x - 40.0), h.min(tallest(monitor.y)));
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
         let outer = ctx.input(|i| i.viewport().outer_rect);
         if let Some(outer) = outer
-            && (outer.top() < 0.0 || outer.top() + size.y + 80.0 > monitor.y)
+            && (outer.top() < 0.0 || outer.top() + size.y + BOTTOM_ROOM > monitor.y)
         {
             let x = ((monitor.x - size.x) / 2.0).max(0.0);
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, TOP_GAP)));
@@ -1875,7 +1874,7 @@ impl SettingsApp {
         };
         // Room for the title bar and a task bar or panel, as in `fit_role`;
         // the central panel's margins around the scrolled content.
-        let most = monitor.y - FIT_MARGIN;
+        let most = tallest(monitor.y);
         let want = (h + 16.0).min(most);
         if self.fitted_for == Some(key) {
             // Grown since: the content scrolls while there is room for it.
@@ -1913,9 +1912,10 @@ impl SettingsApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
         let monitor = ctx.input(|i| i.viewport().monitor_size);
         if let (Some(outer), Some(monitor)) = (outer, monitor) {
-            // Put at TOP_GAP, the tallest window ends FIT_MARGIN - TOP_GAP
-            // above the bottom of the monitor, clear of a task bar.
-            if outer.top() + h > monitor.y - (FIT_MARGIN - TOP_GAP) {
+            // Moved up to TOP_GAP when its bottom would come within
+            // BOTTOM_ROOM of the monitor's: at most FIT_SHARE of the
+            // monitor high, it fits there, clear of a task bar.
+            if outer.top() + h + BOTTOM_ROOM > monitor.y {
                 ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
                     outer.left(),
                     TOP_GAP,
@@ -2670,9 +2670,18 @@ pub const CLIENT_WINDOW_SIZE: [f32; 2] = [700.0, 520.0];
 /// How long a change rests before it is saved.
 const SETTLE: Duration = Duration::from_millis(1500);
 
-/// How much shorter than its monitor the settings window is at most: room
-/// for the title bar and a task bar or panel.
-const FIT_MARGIN: f32 = 120.0;
+/// The tallest the settings window gets, as a share of its monitor's height
+/// in points (the resolution over the display scale): what does not fit
+/// scrolls, rather than the window filling the screen.
+const FIT_SHARE: f32 = 0.8;
+/// Room below a window for a task bar or panel.
+const BOTTOM_ROOM: f32 = 80.0;
+
+/// The tallest the settings window gets on a monitor `monitor_h` points
+/// high.
+fn tallest(monitor_h: f32) -> f32 {
+    monitor_h * FIT_SHARE
+}
 /// How far from the top of the monitor a window too tall for where it was
 /// is put.
 const TOP_GAP: f32 = 40.0;
