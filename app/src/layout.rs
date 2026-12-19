@@ -444,6 +444,25 @@ pub fn check_name(screens: &[Screen], name: &str) -> Result<String, String> {
     Ok(name.to_string())
 }
 
+/// Renames screen `i` to `name`, checked as [`check_name`] does (its own
+/// name aside), and the screens laid against it with it.
+pub fn rename(screens: &mut [Screen], i: usize, name: &str) -> Result<(), String> {
+    let Some(old) = screens.get(i).map(|s| s.name.clone()) else {
+        return Ok(());
+    };
+    if name.trim() == old {
+        return Ok(());
+    }
+    let name = check_name(screens, name)?;
+    for s in screens.iter_mut() {
+        if s.of == Of::Client(old.clone()) {
+            s.of = Of::Client(name.clone());
+        }
+    }
+    screens[i].name = name;
+    Ok(())
+}
+
 /// Adds a screen called `name` at the first free place: an open side of the
 /// server (right, left, top, bottom; the first monitor's sides first), else to
 /// the right of the last screen.
@@ -907,6 +926,22 @@ mod tests {
         assert_eq!(chain[1].of, of("b"));
         remove(&mut chain, 9);
         assert_eq!(chain.len(), 2);
+    }
+
+    #[test]
+    fn renaming_carries_the_screens_laid_against_it() {
+        let mut chain = vec![
+            screen("a", Of::Server, place(Side::Right, Align::Top, 0, None)),
+            screen("b", of("a"), place(Side::Bottom, Align::Top, 50, None)),
+        ];
+        assert_eq!(rename(&mut chain, 0, " desk "), Ok(()));
+        assert_eq!(chain[0].name, "desk");
+        assert_eq!(chain[1].of, of("desk"));
+        assert_eq!(rename(&mut chain, 0, "desk"), Ok(()));
+        assert!(rename(&mut chain, 0, "b").unwrap_err().contains("taken"));
+        assert!(rename(&mut chain, 1, "").is_err());
+        assert_eq!(chain[0].name, "desk");
+        assert_eq!(rename(&mut chain, 9, "x"), Ok(()));
     }
 
     #[test]

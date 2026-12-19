@@ -64,6 +64,8 @@ enum T {
     NewName,
     Add,
     Remove,
+    Rename,
+    Cancel,
     SelectedSummary,
     OfSummary,
     Unplaced,
@@ -178,6 +180,8 @@ impl T {
             NewName => ("name", "이름"),
             Add => ("Add", "추가"),
             Remove => ("Remove", "삭제"),
+            Rename => ("Rename", "이름 바꾸기"),
+            Cancel => ("Cancel", "취소"),
             SelectedSummary => (
                 "The screen the rows below are about (click a box)",
                 "아래 줄이 다루는 칸 (칸을 누르면 바뀜)",
@@ -441,6 +445,22 @@ impl T {
             NewName => ["名前", "名称", "名稱", "Name", "nom", "nombre"],
             Add => ["追加", "添加", "新增", "Hinzufügen", "Ajouter", "Añadir"],
             Remove => ["削除", "删除", "刪除", "Entfernen", "Supprimer", "Quitar"],
+            Rename => [
+                "名前を変更",
+                "重命名",
+                "重新命名",
+                "Umbenennen",
+                "Renommer",
+                "Renombrar",
+            ],
+            Cancel => [
+                "キャンセル",
+                "取消",
+                "取消",
+                "Abbrechen",
+                "Annuler",
+                "Cancelar",
+            ],
             SelectedSummary => [
                 "下の行が扱う枠（枠をクリックで切替）",
                 "下面各行对应的方块（点方块切换）",
@@ -1504,6 +1524,10 @@ pub struct SettingsApp {
     /// The name typed for a new screen, and why it was refused.
     new_name: String,
     name_error: Option<String>,
+    /// The screen being renamed, the name typed for it, and why it was
+    /// refused.
+    renaming: Option<(usize, String)>,
+    rename_error: Option<String>,
     lang: Lang,
     system: Lang,
     fonts_for: Option<Lang>,
@@ -1591,6 +1615,8 @@ impl SettingsApp {
             screen_boxes: Vec::new(),
             new_name: String::new(),
             name_error: None,
+            renaming: None,
+            rename_error: None,
             lang: Lang::En,
             system: crate::i18n::detect(),
             fonts_for: None,
@@ -2283,6 +2309,8 @@ impl SettingsApp {
                 let selected = &mut self.selected;
                 let new_name = &mut self.new_name;
                 let name_error = &mut self.name_error;
+                let renaming = &mut self.renaming;
+                let rename_error = &mut self.rename_error;
                 let form = &mut self.form;
                 grid(ui, "layout", |ui, w| {
                     let shown_error = name_error.clone();
@@ -2316,20 +2344,61 @@ impl SettingsApp {
                     if form.screens.is_empty() {
                         return;
                     }
-                    row(ui, w, "name", t(T::SelectedSummary), None, |ui| {
-                        egui::ComboBox::from_id_salt("selected")
-                            .width(INPUT_WIDTH - 80.0)
-                            .selected_text(form.screens[*selected].name.as_str())
-                            .show_ui(ui, |ui| {
-                                for (i, s) in screens_now.iter().enumerate() {
-                                    ui.selectable_value(selected, i, s.name.as_str());
+                    // Another screen chosen: its name is not the one typed.
+                    if renaming.as_ref().is_some_and(|(i, _)| *i != *selected) {
+                        *renaming = None;
+                        *rename_error = None;
+                    }
+                    let shown_error = rename_error.clone();
+                    row(
+                        ui,
+                        w,
+                        "name",
+                        t(T::SelectedSummary),
+                        shown_error.as_deref(),
+                        |ui| {
+                            if let Some((_, text)) = renaming.as_mut() {
+                                let edit = egui::TextEdit::singleline(text)
+                                    .desired_width(INPUT_WIDTH - 170.0);
+                                let r =
+                                    text_menu(ui.add(edit), [t(T::Cut), t(T::Copy), t(T::Paste)]);
+                                typing |= r.has_focus();
+                                let enter =
+                                    r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                let done = ui.button(t(T::Rename)).clicked() || enter;
+                                let cancel = ui.button(t(T::Cancel)).clicked();
+                                if done {
+                                    let typed = text.clone();
+                                    match layout::rename(&mut form.screens, *selected, &typed) {
+                                        Ok(()) => {
+                                            *renaming = None;
+                                            *rename_error = None;
+                                        }
+                                        Err(e) => *rename_error = Some(e),
+                                    }
+                                } else if cancel {
+                                    *renaming = None;
+                                    *rename_error = None;
                                 }
-                            });
-                        if ui.button(t(T::Remove)).clicked() {
-                            layout::remove(&mut form.screens, *selected);
-                            *selected = (*selected).min(form.screens.len().saturating_sub(1));
-                        }
-                    });
+                                return;
+                            }
+                            egui::ComboBox::from_id_salt("selected")
+                                .width(INPUT_WIDTH - 170.0)
+                                .selected_text(form.screens[*selected].name.as_str())
+                                .show_ui(ui, |ui| {
+                                    for (i, s) in screens_now.iter().enumerate() {
+                                        ui.selectable_value(selected, i, s.name.as_str());
+                                    }
+                                });
+                            if ui.button(t(T::Rename)).clicked() {
+                                *renaming = Some((*selected, form.screens[*selected].name.clone()));
+                            }
+                            if ui.button(t(T::Remove)).clicked() {
+                                layout::remove(&mut form.screens, *selected);
+                                *selected = (*selected).min(form.screens.len().saturating_sub(1));
+                            }
+                        },
+                    );
                     if form.screens.is_empty() {
                         return;
                     }
