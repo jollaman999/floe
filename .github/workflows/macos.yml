@@ -34,10 +34,15 @@ jobs:
           set -x
           job="gui/$(id -u)/io.github.jollaman999.floe"
           plist="$HOME/Library/LaunchAgents/io.github.jollaman999.floe.plist"
+          # A client with somewhere to connect keeps running and retrying.
+          mkdir -p "$HOME/.config/floe"
+          printf 'secret = abcde-fghjk-mnpqr-stuvw-xyz23-45678\nserver = 127.0.0.1:24900\n' \
+            > "$HOME/.config/floe/floe.conf"
           target/debug/floe install client
           test -x "$HOME/.local/bin/floe"
           plutil -lint "$plist"
           cat "$plist"
+          sleep 3
           launchctl print "$job"
           # Install again loads the agent again.
           target/debug/floe install client
