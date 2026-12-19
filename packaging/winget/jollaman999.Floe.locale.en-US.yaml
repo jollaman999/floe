@@ -10,7 +10,7 @@ PackageUrl: https://github.com/jollaman999/floe
 License: Apache-2.0
 LicenseUrl: https://github.com/jollaman999/floe/blob/HEAD/LICENSE
 ShortDescription: A low-latency, pixel-precise KVM built for high polling rate mice.
-Description: Floe shares one mouse and keyboard between multiple computers. Move the cursor past the edge of the server's screen and it carries on across the screen of the computer placed there; text, HTML and images copied on one computer can be pasted on another.
+Description: Floe shares one mouse and keyboard between multiple computers. Move the cursor past the edge of the server's screen and it carries on across the screen of the computer placed there; text, HTML, images and files copied on one computer can be pasted on another, and files can be dragged across.
 Moniker: floe
 Tags:
 - kvm
