@@ -2247,10 +2247,11 @@ impl SettingsApp {
                     ui.label(key_label("secret", lang));
                 });
                 let edit = egui::TextEdit::singleline(&mut self.form.secret)
-                    .password(!self.show_secret)
                     .font(egui::TextStyle::Monospace)
                     .desired_width(300.0);
-                typing |= text_menu(ui.add(edit), [t(T::Cut), t(T::Copy), t(T::Paste)]).has_focus();
+                let hidden = !self.show_secret;
+                typing |=
+                    text_menu(ui, edit, hidden, [t(T::Cut), t(T::Copy), t(T::Paste)]).has_focus();
                 let show = if self.show_secret {
                     t(T::Hide)
                 } else {
@@ -2324,7 +2325,8 @@ impl SettingsApp {
                             let edit = egui::TextEdit::singleline(new_name)
                                 .hint_text(t(T::NewName))
                                 .desired_width(INPUT_WIDTH - 70.0);
-                            let r = text_menu(ui.add(edit), [t(T::Cut), t(T::Copy), t(T::Paste)]);
+                            let r =
+                                text_menu(ui, edit, false, [t(T::Cut), t(T::Copy), t(T::Paste)]);
                             typing |= r.has_focus();
                             let enter =
                                 r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -2360,8 +2362,12 @@ impl SettingsApp {
                             if let Some((_, text)) = renaming.as_mut() {
                                 let edit = egui::TextEdit::singleline(text)
                                     .desired_width(INPUT_WIDTH - 170.0);
-                                let r =
-                                    text_menu(ui.add(edit), [t(T::Cut), t(T::Copy), t(T::Paste)]);
+                                let r = text_menu(
+                                    ui,
+                                    edit,
+                                    false,
+                                    [t(T::Cut), t(T::Copy), t(T::Paste)],
+                                );
                                 typing |= r.has_focus();
                                 let enter =
                                     r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -2514,7 +2520,7 @@ impl SettingsApp {
                         let edit = egui::TextEdit::singleline(&mut form.port)
                             .hint_text(proto::DEFAULT_PORT.to_string())
                             .desired_width(INPUT_WIDTH);
-                        typing |= text_menu(ui.add(edit), [t(T::Cut), t(T::Copy), t(T::Paste)])
+                        typing |= text_menu(ui, edit, false, [t(T::Cut), t(T::Copy), t(T::Paste)])
                             .has_focus();
                     });
                 }
@@ -2524,7 +2530,7 @@ impl SettingsApp {
                         let edit = egui::TextEdit::singleline(&mut form.server)
                             .hint_text("HOST[:PORT]")
                             .desired_width(INPUT_WIDTH);
-                        typing |= text_menu(ui.add(edit), [t(T::Cut), t(T::Copy), t(T::Paste)])
+                        typing |= text_menu(ui, edit, false, [t(T::Cut), t(T::Copy), t(T::Paste)])
                             .has_focus();
                     });
                     let e = error_of("name");
@@ -2532,7 +2538,7 @@ impl SettingsApp {
                         let edit = egui::TextEdit::singleline(&mut form.name)
                             .hint_text(host_name())
                             .desired_width(INPUT_WIDTH);
-                        typing |= text_menu(ui.add(edit), [t(T::Cut), t(T::Copy), t(T::Paste)])
+                        typing |= text_menu(ui, edit, false, [t(T::Cut), t(T::Copy), t(T::Paste)])
                             .has_focus();
                     });
                 }
@@ -2550,8 +2556,8 @@ impl SettingsApp {
                     let edit = egui::TextEdit::singleline(&mut form.max_copy)
                         .hint_text("64G")
                         .desired_width(INPUT_WIDTH);
-                    typing |=
-                        text_menu(ui.add(edit), [t(T::Cut), t(T::Copy), t(T::Paste)]).has_focus();
+                    typing |= text_menu(ui, edit, false, [t(T::Cut), t(T::Copy), t(T::Paste)])
+                        .has_focus();
                 });
             });
         });
@@ -2852,41 +2858,186 @@ fn header(ui: &mut egui::Ui) {
     });
 }
 
-/// A right-click menu on a text field: cut, copy and paste, through the
-/// system clipboard, on the field's selection.
-fn text_menu(r: egui::Response, [cut, copy, paste]: [&str; 3]) -> egui::Response {
-    // A right click moves the cursor and drops the selection as the button
-    // goes down: the state from before it went down is put back once the
-    // click is done, so the menu acts on what was selected. Not kept while
-    // the button is down, or the moved cursor would be what is put back.
-    let saved = r.id.with("selection-before-right-click");
-    let right_down = r
-        .ctx
-        .input(|i| i.pointer.secondary_down() || i.pointer.secondary_pressed());
-    if r.secondary_clicked() {
-        if let Some(state) = r
-            .ctx
-            .data_mut(|d| d.get_temp::<egui::text_edit::TextEditState>(saved))
-        {
-            state.store(&r.ctx, r.id);
-        }
-    } else if !right_down && let Some(state) = egui::TextEdit::load_state(&r.ctx, r.id) {
-        r.ctx.data_mut(|d| d.insert_temp(saved, state));
+/// A text field with a right-click menu: cut, copy and paste, through the
+/// system clipboard, on the field's selection. `password` hides the text and,
+/// as with egui's own shortcuts, keeps it off the clipboard.
+fn text_menu(
+    ui: &mut egui::Ui,
+    edit: egui::TextEdit<'_>,
+    password: bool,
+    [cut, copy, paste]: [&str; 3],
+) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    let (right_down, right_pressed, other_down) = ctx.input(|i| {
+        let p = &i.pointer;
+        (
+            p.secondary_down() || p.secondary_pressed(),
+            p.secondary_pressed(),
+            p.primary_down() || p.middle_down(),
+        )
+    });
+    // The field a right press is held on. Held long or moved, the press
+    // becomes a drag, which egui would carry the cursor along with frame
+    // after frame: the drag is called off before the field sees it.
+    let held = egui::Id::NULL.with("text-field-under-right-press");
+    if !right_down {
+        ctx.data_mut(|d| d.remove::<egui::Id>(held));
+    } else if !right_pressed
+        && let Some(id) = ctx.data(|d| d.get_temp::<egui::Id>(held))
+        && ctx.is_being_dragged(id)
+    {
+        ctx.stop_dragging();
     }
+    let (out, text) = edit.password(password).show_returning_text(ui);
+    let mut r = out.response.response;
+    let composing = ime_composing(&r);
+    // The selection the menu acts on. A right press makes egui put the
+    // cursor at the pointer, and a click on the menu takes the focus, which
+    // drops the selection before the menu's code runs.
+    let kept = r.id.with("selection-before-right-click");
+    let now = out.state.cursor.char_range();
+    if right_down {
+        let before = ctx
+            .data(|d| d.get_temp::<Option<egui::text::CCursorRange>>(kept))
+            .flatten();
+        let ours = (r.is_pointer_button_down_on() || r.secondary_clicked())
+            && !other_down
+            && !composing
+            && !r.changed();
+        if ours && right_pressed {
+            ctx.data_mut(|d| d.insert_temp(held, r.id));
+        }
+        if ours
+            && let Some(before) = before
+            && now != Some(before)
+        {
+            let mut state = out.state.clone();
+            state.cursor.set_char_range(Some(before));
+            state.store(&ctx, r.id);
+            // Run the pass again, so the moved cursor is never painted;
+            // only as the button goes down, as egui warns of a pass run
+            // again frame after frame.
+            if right_pressed {
+                ctx.request_discard("keep a text field's selection under a right click");
+            }
+        }
+    } else if r.has_focus() || !r.context_menu_opened() {
+        ctx.data_mut(|d| d.insert_temp(kept, now));
+    }
+
+    let mut picked = None;
     r.context_menu(|ui| {
-        for (label, cmd) in [
-            (cut, egui::ViewportCommand::RequestCut),
-            (copy, egui::ViewportCommand::RequestCopy),
-            (paste, egui::ViewportCommand::RequestPaste),
+        for (label, action) in [
+            (cut, MenuAction::Cut),
+            (copy, MenuAction::Copy),
+            (paste, MenuAction::Paste),
         ] {
             if ui.button(label).clicked() {
-                r.request_focus();
-                ui.ctx().send_viewport_cmd(cmd);
+                picked = Some(action);
                 ui.close();
             }
         }
     });
+    let Some(action) = picked else {
+        return r;
+    };
+    let range = ctx
+        .data(|d| d.get_temp::<Option<egui::text::CCursorRange>>(kept))
+        .flatten()
+        .unwrap_or_default();
+    let mut cursor = range;
+    match action {
+        MenuAction::Copy => {
+            if let Some(s) = selection_text(text.as_str(), range)
+                && !password
+            {
+                ctx.copy_text(s);
+            }
+        }
+        MenuAction::Cut => {
+            if let Some(s) = selection_text(text.as_str(), range) {
+                if !password {
+                    ctx.copy_text(s);
+                }
+                let (rest, at) = cut_selection(text.as_str(), range);
+                text.replace_with(&rest);
+                cursor = egui::text::CCursorRange::one(egui::text::CCursor::new(at));
+                r.mark_changed();
+            }
+        }
+        MenuAction::Paste => {
+            // egui cannot read the clipboard: eframe reads it and hands it
+            // to the focused field as a paste, onto the selection put back
+            // below.
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+        }
+    }
+    let mut state = egui::TextEdit::load_state(&ctx, r.id).unwrap_or_default();
+    state.cursor.set_char_range(Some(cursor));
+    state.store(&ctx, r.id);
+    ctx.data_mut(|d| d.insert_temp(kept, Some(cursor)));
+    r.request_focus();
     r
+}
+
+/// What a text field's menu was asked to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuAction {
+    Cut,
+    Copy,
+    Paste,
+}
+
+/// Whether an input method is composing in the field of `r`, as its events
+/// have said so far.
+fn ime_composing(r: &egui::Response) -> bool {
+    let key = r.id.with("ime-composing");
+    let mut composing = r.ctx.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+    if r.has_focus() {
+        r.ctx.input(|i| {
+            for e in &i.events {
+                match e {
+                    egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
+                        composing = !text.is_empty();
+                    }
+                    egui::Event::Ime(egui::ImeEvent::Commit(_)) => composing = false,
+                    _ => {}
+                }
+            }
+        });
+    } else {
+        composing = false;
+    }
+    r.ctx.data_mut(|d| d.insert_temp(key, composing));
+    composing
+}
+
+/// The characters of `text` in `range`, the order of its ends aside, or
+/// `None` when it selects nothing.
+fn selection_text(text: &str, range: egui::text::CCursorRange) -> Option<String> {
+    let (from, to) = char_span(text, range);
+    (from < to).then(|| text.chars().skip(from).take(to - from).collect())
+}
+
+/// `text` without the characters in `range`, and the character index the
+/// cursor goes to: where they were.
+fn cut_selection(text: &str, range: egui::text::CCursorRange) -> (String, usize) {
+    let (from, to) = char_span(text, range);
+    let rest = text
+        .chars()
+        .enumerate()
+        .filter(|&(i, _)| i < from || i >= to)
+        .map(|(_, c)| c)
+        .collect();
+    (rest, from)
+}
+
+/// The ends of `range` as character indices into `text`, the lower first,
+/// no further than its end.
+fn char_span(text: &str, range: egui::text::CCursorRange) -> (usize, usize) {
+    let n = text.chars().count();
+    let [a, b] = range.sorted_cursors();
+    (a.index.0.min(n), b.index.0.min(n))
 }
 
 /// What another Floe asks of an open window through its one-window port:
@@ -3992,5 +4143,472 @@ mod tests {
                 assert!(!n.contains('{'), "{lang:?}: {n}");
             }
         }
+    }
+
+    fn range(a: usize, b: usize) -> egui::text::CCursorRange {
+        egui::text::CCursorRange::two(egui::text::CCursor::new(a), egui::text::CCursor::new(b))
+    }
+
+    #[test]
+    fn the_menu_copies_and_cuts_the_selected_characters() {
+        let text = "héllo wörld 한글";
+        assert_eq!(selection_text(text, range(1, 5)).as_deref(), Some("éllo"));
+        // Selected from right to left: the same characters.
+        assert_eq!(
+            selection_text(text, range(14, 7)).as_deref(),
+            Some("örld 한글")
+        );
+        assert_eq!(selection_text(text, range(12, 13)).as_deref(), Some("한"));
+        assert_eq!(selection_text(text, range(4, 4)), None);
+        // Past the end, as after the text got shorter.
+        assert_eq!(selection_text(text, range(13, 40)).as_deref(), Some("글"));
+        assert_eq!(selection_text(text, range(20, 30)), None);
+
+        assert_eq!(
+            cut_selection(text, range(1, 5)),
+            ("h wörld 한글".to_string(), 1)
+        );
+        assert_eq!(cut_selection(text, range(14, 6)), ("héllo ".to_string(), 6));
+        assert_eq!(
+            cut_selection(text, range(12, 13)),
+            ("héllo wörld 글".to_string(), 12)
+        );
+        assert_eq!(cut_selection(text, range(3, 3)), (text.to_string(), 3));
+        assert_eq!(cut_selection("", range(0, 2)), (String::new(), 0));
+    }
+
+    /// One text field with [`text_menu`] in a window egui runs without a
+    /// screen. The clipboard requests come back as eframe's glow integration
+    /// sends them: in the input two frames on.
+    struct Field {
+        ctx: egui::Context,
+        text: String,
+        password: bool,
+        time: f64,
+        next: Vec<egui::Event>,
+        after: Vec<egui::Event>,
+        pointer: egui::Pos2,
+        rect: egui::Rect,
+        id: egui::Id,
+    }
+
+    /// What one frame showed and asked for.
+    struct Frame {
+        /// The selection when the last pass began and when it ended.
+        before: Option<(usize, usize)>,
+        after: Option<(usize, usize)>,
+        focused: bool,
+        discard: bool,
+        passes: usize,
+        /// Whether the shapes sent to the screen have a selection in them.
+        painted: bool,
+        /// Where the painted selection starts and ends on the screen.
+        span: Option<(f32, f32)>,
+        /// Whether egui painted its warning on discards in a row.
+        warned: bool,
+        copied: Vec<String>,
+    }
+
+    /// Whether `shape` has text with its selection painted in `fill`.
+    fn has_selection(shape: &egui::Shape, fill: egui::Color32) -> bool {
+        match shape {
+            egui::Shape::Vec(v) => v.iter().any(|s| has_selection(s, fill)),
+            egui::Shape::Text(t) => t
+                .galley
+                .rows
+                .iter()
+                .any(|r| r.row.visuals.mesh.vertices.iter().any(|v| v.color == fill)),
+            _ => false,
+        }
+    }
+
+    /// Widens `span` to the selection painted in `fill` in `shape`.
+    fn selection_span(shape: &egui::Shape, fill: egui::Color32, span: &mut Option<(f32, f32)>) {
+        match shape {
+            egui::Shape::Vec(v) => v.iter().for_each(|s| selection_span(s, fill, span)),
+            egui::Shape::Text(t) => {
+                for r in &t.galley.rows {
+                    for v in r
+                        .row
+                        .visuals
+                        .mesh
+                        .vertices
+                        .iter()
+                        .filter(|v| v.color == fill)
+                    {
+                        let x = t.pos.x + r.pos.x + v.pos.x;
+                        let (a, b) = span.get_or_insert((x, x));
+                        *a = a.min(x);
+                        *b = b.max(x);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether `shape` has text with `needle` in it.
+    fn has_text(shape: &egui::Shape, needle: &str) -> bool {
+        match shape {
+            egui::Shape::Vec(v) => v.iter().any(|s| has_text(s, needle)),
+            egui::Shape::Text(t) => t.galley.text().contains(needle),
+            _ => false,
+        }
+    }
+
+    impl Field {
+        fn new(text: &str, password: bool) -> Field {
+            let mut f = Field {
+                ctx: egui::Context::default(),
+                text: text.into(),
+                password,
+                time: 0.0,
+                next: Vec::new(),
+                after: Vec::new(),
+                pointer: egui::Pos2::ZERO,
+                rect: egui::Rect::NOTHING,
+                id: egui::Id::NULL,
+            };
+            f.frame(Vec::new());
+            f.frame(Vec::new());
+            f
+        }
+
+        fn selection(&self) -> Option<(usize, usize)> {
+            let s = egui::TextEdit::load_state(&self.ctx, self.id)?;
+            let r = s.cursor.char_range()?;
+            Some((r.secondary.index.0, r.primary.index.0))
+        }
+
+        fn frame(&mut self, mut events: Vec<egui::Event>) -> Frame {
+            let mut ev = std::mem::take(&mut self.next);
+            ev.append(&mut events);
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                time: Some(self.time),
+                focused: true,
+                events: ev,
+                ..Default::default()
+            };
+            self.time += 1.0 / 60.0;
+            let (text, password) = (&mut self.text, self.password);
+            let mut pass = (None, None, false, egui::Rect::NOTHING, egui::Id::NULL);
+            let mut out = self.ctx.run_ui(raw, |ui| {
+                let id = ui.next_auto_id();
+                let range = |ctx: &egui::Context| {
+                    let s = egui::TextEdit::load_state(ctx, id)?;
+                    let r = s.cursor.char_range()?;
+                    Some((r.secondary.index.0, r.primary.index.0))
+                };
+                let before = range(ui.ctx());
+                let edit = egui::TextEdit::singleline(text);
+                let r = text_menu(ui, edit, password, ["cut", "copy", "paste"]);
+                pass = (before, range(ui.ctx()), r.has_focus(), r.rect, r.id);
+            });
+            out.textures_delta.clear();
+            let (before, after, focused, rect, id) = pass;
+            self.rect = rect;
+            self.id = id;
+            self.next = std::mem::take(&mut self.after);
+            let root = &out.viewport_output[&egui::ViewportId::ROOT];
+            for c in &root.commands {
+                if *c == egui::ViewportCommand::RequestPaste {
+                    self.after.push(egui::Event::Paste("XY".into()));
+                }
+            }
+            let fill = self.ctx.global_style().visuals.selection.bg_fill;
+            Frame {
+                before,
+                after,
+                focused,
+                discard: out.platform_output.requested_discard(),
+                passes: out.platform_output.num_completed_passes,
+                painted: out.shapes.iter().any(|c| has_selection(&c.shape, fill)),
+                span: out.shapes.iter().fold(None, |mut span, c| {
+                    selection_span(&c.shape, fill, &mut span);
+                    span
+                }),
+                warned: out
+                    .shapes
+                    .iter()
+                    .any(|c| has_text(&c.shape, "PERF WARNING")),
+                copied: out
+                    .platform_output
+                    .commands
+                    .iter()
+                    .filter_map(|c| match c {
+                        egui::OutputCommand::CopyText(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+            }
+        }
+
+        fn button(&mut self, button: egui::PointerButton, pressed: bool) -> Frame {
+            let pos = self.pointer;
+            self.frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ])
+        }
+
+        fn move_to(&mut self, pos: egui::Pos2) -> Frame {
+            self.pointer = pos;
+            self.frame(vec![egui::Event::PointerMoved(pos)])
+        }
+
+        /// Drags from `from` to `to` with the left button.
+        fn select(&mut self, from: f32, to: f32) {
+            let y = self.rect.center().y;
+            self.move_to(egui::pos2(from, y));
+            self.button(egui::PointerButton::Primary, true);
+            self.move_to(egui::pos2((from + to) / 2.0, y));
+            self.move_to(egui::pos2(to, y));
+            self.button(egui::PointerButton::Primary, false);
+            self.frame(Vec::new());
+        }
+
+        /// Right-clicks the field at `x`; every frame of it.
+        fn right_click(&mut self, x: f32) -> Vec<Frame> {
+            let y = self.rect.center().y;
+            let mut v = vec![self.move_to(egui::pos2(x, y))];
+            v.push(self.button(egui::PointerButton::Secondary, true));
+            v.push(self.frame(Vec::new()));
+            v.push(self.frame(Vec::new()));
+            v.push(self.button(egui::PointerButton::Secondary, false));
+            v.push(self.frame(Vec::new()));
+            v
+        }
+
+        /// Clicks the menu's entry `n` (cut, copy, paste); the frames from
+        /// the release on.
+        fn pick(&mut self, n: usize) -> Vec<Frame> {
+            let field = self.rect;
+            let mut items: Vec<egui::Rect> = self
+                .ctx
+                .interactive_rects_last_pass()
+                .into_iter()
+                .filter(|r| *r != field && r.top() >= field.top() && r.height() < 40.0)
+                .collect();
+            items.sort_by(|a, b| a.top().total_cmp(&b.top()));
+            assert_eq!(items.len(), 3, "{items:?}");
+            self.move_to(items[n].center());
+            self.frame(Vec::new());
+            self.button(egui::PointerButton::Primary, true);
+            let mut v = vec![self.button(egui::PointerButton::Primary, false)];
+            for _ in 0..4 {
+                v.push(self.frame(Vec::new()));
+            }
+            v
+        }
+    }
+
+    #[test]
+    fn a_right_click_keeps_the_selection_and_the_menu_acts_on_it() {
+        let mut f = Field::new("hello wörld 한글", false);
+        let left = f.rect.left();
+        // Right to left, so the selection's ends come reversed.
+        f.select(left + 70.0, left + 20.0);
+        let sel = f.selection().unwrap();
+        assert!(sel.0 > sel.1, "{sel:?}");
+        let (from, to) = (sel.1, sel.0);
+        let chosen: String = f.text.chars().skip(from).take(to - from).collect();
+
+        let frames = f.right_click(left + 40.0);
+        assert_eq!(frames[1].passes, 2, "the press's first pass is thrown away");
+        for (i, fr) in frames.iter().enumerate() {
+            assert_eq!(
+                fr.before,
+                Some(sel),
+                "frame {i} started on another selection"
+            );
+            assert_eq!(fr.after, Some(sel), "frame {i}");
+            assert!(fr.focused, "frame {i}");
+            assert!(fr.painted, "frame {i}: no selection on the screen");
+            assert!(!fr.discard, "frame {i}: its last pass was thrown away");
+        }
+
+        let frames = f.pick(1);
+        assert_eq!(frames[0].copied, vec![chosen.clone()]);
+        for (i, fr) in frames.iter().enumerate().skip(1) {
+            assert_eq!(fr.after, Some(sel), "frame {i}");
+            assert!(fr.focused, "frame {i}");
+            assert!(fr.painted, "frame {i}");
+            assert!(fr.copied.is_empty(), "frame {i}");
+        }
+        assert_eq!(f.text, "hello wörld 한글");
+
+        f.right_click(left + 40.0);
+        let frames = f.pick(0);
+        assert_eq!(frames[0].copied, vec![chosen.clone()]);
+        let rest: String = f.text.clone();
+        let expect: String = "hello wörld 한글"
+            .chars()
+            .enumerate()
+            .filter(|&(i, _)| i < from || i >= to)
+            .map(|(_, c)| c)
+            .collect();
+        assert_eq!(rest, expect);
+        assert_eq!(f.selection(), Some((from, from)));
+        assert!(frames.last().unwrap().focused);
+
+        f.right_click(left + 10.0);
+        f.pick(2);
+        let mut expect: Vec<char> = expect.chars().collect();
+        expect.splice(from..from, "XY".chars());
+        assert_eq!(f.text, expect.into_iter().collect::<String>());
+        assert_eq!(f.selection(), Some((from + 2, from + 2)));
+    }
+
+    #[test]
+    fn a_paste_from_the_menu_takes_the_place_of_the_selection() {
+        let mut f = Field::new("abcdefgh", false);
+        let left = f.rect.left();
+        f.select(left + 10.0, left + 40.0);
+        let (a, b) = f.selection().unwrap();
+        assert!(a < b, "{a} {b}");
+        f.right_click(left + 20.0);
+        f.pick(2);
+        let mut expect: Vec<char> = "abcdefgh".chars().collect();
+        expect.splice(a..b, "XY".chars());
+        assert_eq!(f.text, expect.into_iter().collect::<String>());
+    }
+
+    #[test]
+    fn the_menu_keeps_a_hidden_secret_off_the_clipboard() {
+        let mut f = Field::new("secret-words", true);
+        let left = f.rect.left();
+        f.select(left + 10.0, left + 50.0);
+        let (a, b) = f.selection().unwrap();
+        assert!(a < b);
+        f.right_click(left + 20.0);
+        let frames = f.pick(1);
+        assert!(frames.iter().all(|fr| fr.copied.is_empty()));
+        assert_eq!(f.text, "secret-words");
+        f.right_click(left + 20.0);
+        let frames = f.pick(0);
+        assert!(frames.iter().all(|fr| fr.copied.is_empty()));
+        let expect: String = "secret-words"
+            .chars()
+            .enumerate()
+            .filter(|&(i, _)| i < a || i >= b)
+            .map(|(_, c)| c)
+            .collect();
+        assert_eq!(f.text, expect);
+    }
+
+    #[test]
+    fn a_right_click_leaves_a_composing_input_method_to_egui() {
+        let mut f = Field::new("abcdefgh", false);
+        let left = f.rect.left();
+        f.select(left + 10.0, left + 40.0);
+        f.frame(vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: "\u{d55c}".into(),
+            active_range_chars: None,
+        })]);
+        let frames = f.right_click(left + 20.0);
+        assert!(frames.iter().all(|fr| fr.passes == 1));
+        let (a, b) = f.selection().unwrap();
+        assert_eq!(a, b, "egui put the cursor at the pointer");
+    }
+
+    #[test]
+    fn a_right_click_on_a_field_without_focus_brings_back_no_old_selection() {
+        let mut f = Field::new("abcdefgh", false);
+        let left = f.rect.left();
+        f.select(left + 10.0, left + 40.0);
+        f.move_to(egui::pos2(700.0, 500.0));
+        f.button(egui::PointerButton::Primary, true);
+        f.button(egui::PointerButton::Primary, false);
+        f.frame(Vec::new());
+        assert!(!f.frame(Vec::new()).focused);
+        for (i, fr) in f.right_click(left + 20.0).iter().enumerate() {
+            assert!(!fr.painted, "frame {i}");
+        }
+        let (a, b) = f.selection().unwrap();
+        assert_eq!(a, b);
+    }
+
+    /// Checks the frames of a right button held on a field with `sel`
+    /// selected: the selection stays, no frame is run again right after
+    /// another, and egui has nothing to warn about.
+    fn check_held(frames: &[Frame], sel: (usize, usize)) {
+        for (i, fr) in frames.iter().enumerate() {
+            assert_eq!(fr.before, Some(sel), "frame {i} started elsewhere");
+            assert_eq!(fr.after, Some(sel), "frame {i}");
+            assert!(fr.painted, "frame {i}: no selection on the screen");
+            assert_eq!(
+                fr.span, frames[0].span,
+                "frame {i}: another selection painted"
+            );
+            assert!(!fr.discard, "frame {i}: its last pass was thrown away");
+            assert!(!fr.warned, "frame {i}: egui warned of discards");
+            if i > 0 {
+                assert!(
+                    fr.passes == 1 || frames[i - 1].passes == 1,
+                    "frames {} and {i} were both run again",
+                    i - 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_right_drag_on_the_field_keeps_the_selection_for_the_menu() {
+        let mut f = Field::new("hello wörld 한글", false);
+        let left = f.rect.left();
+        f.select(left + 70.0, left + 20.0);
+        let sel = f.selection().unwrap();
+        let (from, to) = (sel.1, sel.0);
+        let chosen: String = f.text.chars().skip(from).take(to - from).collect();
+        let y = f.rect.center().y;
+
+        let mut frames = vec![f.move_to(egui::pos2(left + 40.0, y))];
+        frames.push(f.button(egui::PointerButton::Secondary, true));
+        for k in 1..=6 {
+            frames.push(f.move_to(egui::pos2(left + 40.0 + 10.0 * k as f32, y)));
+        }
+        frames.push(f.button(egui::PointerButton::Secondary, false));
+        frames.push(f.frame(Vec::new()));
+        check_held(&frames, sel);
+
+        f.right_click(left + 40.0);
+        let frames = f.pick(1);
+        assert_eq!(frames[0].copied, vec![chosen]);
+        assert_eq!(f.text, "hello wörld 한글");
+    }
+
+    #[test]
+    fn a_long_right_press_on_the_field_keeps_the_selection_for_the_menu() {
+        let mut f = Field::new("hello wörld 한글", false);
+        let left = f.rect.left();
+        f.select(left + 70.0, left + 20.0);
+        let sel = f.selection().unwrap();
+        let (from, to) = (sel.1, sel.0);
+        let chosen: String = f.text.chars().skip(from).take(to - from).collect();
+        let y = f.rect.center().y;
+
+        let mut frames = vec![f.move_to(egui::pos2(left + 40.0, y))];
+        frames.push(f.button(egui::PointerButton::Secondary, true));
+        // 70 frames of 1/60 s: past the time a press can still be a click.
+        for _ in 0..70 {
+            frames.push(f.frame(Vec::new()));
+        }
+        frames.push(f.button(egui::PointerButton::Secondary, false));
+        frames.push(f.frame(Vec::new()));
+        check_held(&frames, sel);
+
+        f.right_click(left + 40.0);
+        let frames = f.pick(1);
+        assert_eq!(frames[0].copied, vec![chosen]);
+        assert_eq!(f.text, "hello wörld 한글");
     }
 }
