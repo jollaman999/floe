@@ -124,7 +124,12 @@ $title: the portable exe from the GitHub release https://github.com/$owner/floe/
 - [ ] Tested manifest locally with \`winget install --manifest <path>\`
 - [ ] Manifest conforms to the [1.28 schema](https://github.com/microsoft/winget-pkgs/tree/master/doc/manifest/schema/1.28.0)
 EOF
-    gh pr create -R "$up" --head "$owner:$branch" --base master --title "$title" --body-file "$tmp/body.md"
+    local url
+    url="$(gh pr create -R "$up" --head "$owner:$branch" --base master --title "$title" --body-file "$tmp/body.md")" || return 1
+    echo "$url"
+    # The CLA bot asks on every pull request, even after an earlier agreement.
+    gh pr comment "$url" --body "@microsoft-github-policy-service agree" >/dev/null || return 1
+    echo "agreed to the Microsoft CLA on it"
 }
 
 step "winget"
