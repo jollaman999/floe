@@ -76,6 +76,18 @@ Deskflow와 Lan Mouse 항목은 2026년 12월에 소스 코드(Deskflow v1.27.0,
 네트워크의 꼬리는 Lan Mouse가 가장 짧고, 125Hz 마우스에서는 Deskflow 중앙값이 약
 0.6ms 늦습니다.
 
+<p align="center"><img src="docs/latency-windows.svg" alt="Windows 11 서버에서 Ubuntu 26.04 GNOME 클라이언트로 가는 Floe, Deskflow, Lan Mouse의 커서 지연. 1000Hz와 125Hz 마우스, 깨끗한 네트워크, 손실 1%와 흔들림 2ms" width="860" /></p>
+
+두 컴퓨터 사이에서도 쟀습니다. Windows 11 서버와 Ubuntu 26.04 GNOME(Wayland)
+클라이언트가 같은 2.5Gbit 유선 LAN에 있고, 도구마다 자체 빌드를 썼습니다.
+1000Hz 마우스와 깨끗한 네트워크에서는 세 도구의 중앙값 차이가 0.3ms 안쪽이고,
+Floe와 Lan Mouse의 차이는 두 컴퓨터의 시계를 맞춘 오차 범위 안입니다. 125Hz
+마우스에서는 Floe의 중앙값이 가장 낮습니다(Floe 0.62ms, Lan Mouse 0.71ms,
+Deskflow 1.82ms). Floe 클라이언트는 커서가 그 위에서 움직이는 동안 1ms마다
+깨어나서, 8ms 간격의 이동 사이에 프로세서가 깊은 절전 상태로 내려가지 않게
+합니다. 손실 1%와 흔들림 2ms에서는 두 마우스 모두 중앙값과 99번째 백분위수에서
+Floe가 가장 낮습니다.
+
 ## 주요 기능
 
 - 화면 가장자리 넘나들기: 커서를 정해 둔 가장자리 너머로 그대로 옆으로 넘기면

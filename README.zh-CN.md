@@ -69,6 +69,16 @@ Deskflow 和 Lan Mouse 的内容于 2026 年 12 月对照其源代码（Deskflow
 位移。在干净的网络上 Lan Mouse 的长尾最短；用 125 Hz 鼠标时，Deskflow 的中位数
 慢约 0.6 毫秒。
 
+<p align="center"><img src="docs/latency-windows.svg" alt="从 Windows 11 服务端到 Ubuntu 26.04 GNOME 客户端，Floe、Deskflow 和 Lan Mouse 的光标延迟：1000 Hz 和 125 Hz 鼠标，干净网络、1% 丢包加 2 ms 抖动" width="860" /></p>
+
+我们也在两台电脑之间做了测量：Windows 11 服务端和 Ubuntu 26.04 GNOME（Wayland）
+客户端接在同一个 2.5 Gbit 有线局域网上，各工具使用各自的官方构建。用 1000 Hz
+鼠标、在干净的网络上，三者的中位数相差不到 0.3 毫秒，Floe 与 Lan Mouse 的差距在
+两台电脑时钟对齐的误差以内。用 125 Hz 鼠标时 Floe 的中位数最低（Floe 0.62 毫秒，
+Lan Mouse 0.71 毫秒，Deskflow 1.82 毫秒）：光标在 Floe 客户端上移动时，客户端每
+毫秒醒来一次，这样在两次移动之间的 8 毫秒里处理器不会进入深度休眠。在 1% 丢包加
+2 ms 抖动下，两种鼠标的中位数和第 99 百分位数都是 Floe 最低。
+
 ## 主要功能
 
 - 在屏幕边缘切换：把光标直接移过设定的那条边，就会进入相邻的电脑；再从那条边移回来，
