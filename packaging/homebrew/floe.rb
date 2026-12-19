@@ -1,7 +1,6 @@
 class Floe < Formula
   desc "Low-latency, pixel-precise KVM built for high polling rate mice"
   homepage "https://github.com/jollaman999/floe"
-  version "0.1.2"
   license "Apache-2.0"
 
   on_macos do

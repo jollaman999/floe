@@ -59,8 +59,8 @@ case as winget does.
 hash from the release's `SHA256SUMS`. The exe is stored as `floe.exe` through the
 `#/floe.exe` URL suffix.
 
-1. Create a bucket repository (for example `jollaman999/scoop-floe`) and put
-   the file at `bucket/floe.json`.
+1. The bucket is `jollaman999/scoop-floe`: copy the file to `bucket/floe.json`
+   there and push.
 2. Users install with `scoop bucket add floe https://github.com/jollaman999/scoop-floe`
    then `scoop install floe`.
 3. After that the bucket's `Excavator` workflow or `bin/checkver.ps1 -App floe -Update`
@@ -99,11 +99,10 @@ the `PKGBUILD` without a new version, raise `pkgrel` by hand in both files.
 download the matching macOS binary and install it as `floe`. The test runs
 `floe --version`.
 
-1. Create a tap repository named `homebrew-floe` (for example
-   `jollaman999/homebrew-floe`) and put the file at `Formula/floe.rb`.
-2. Check it on a Mac: `brew install --build-from-source ./floe.rb`,
-   `brew test floe`, `brew audit --strict --new --online floe`.
-3. Users install with `brew install jollaman999/floe/floe`.
+1. The tap is `jollaman999/homebrew-floe`: copy the file to `Formula/floe.rb`
+   there and push. Its workflow installs the formula on a macOS runner, runs
+   `brew test`, `floe --version` and `brew audit --strict --online`.
+2. Users install with `brew install jollaman999/floe/floe`.
 
 A formula in the main `homebrew-core` repository needs a source build and some
 notability, so a tap is the route for now.

@@ -71,9 +71,9 @@ awk -v ver="$ver" -v lin="$lin" -v lic="$lic" '
 cat "$tmp/SRCINFO.new" > "$here/aur/floe-bin/.SRCINFO"
 rm -f -- "$tmp/SRCINFO.new"
 
-# Homebrew: version line, urls, and the sha256 line right after each url
+# Homebrew: urls, and the sha256 line right after each url (Homebrew reads the
+# version from the url; a version line fails brew audit as redundant)
 sed -E -i \
-    -e "s|^( *version \")[^\"]*|\1$ver|" \
     -e "s|$dl|$newdl|" \
     -e "/floe-macos-aarch64\"/{n;s|(sha256 \")[0-9a-f]{64}|\1$arm|;}" \
     -e "/floe-macos-x86_64\"/{n;s|(sha256 \")[0-9a-f]{64}|\1$x86|;}" \
