@@ -22,6 +22,7 @@ use crate::cliplink::ClipLink;
 use crate::drag::{self, Drag, DragCtl, SharedSink};
 use crate::inject::{Cmd, CmdSender, DirectMotion, Screen};
 use crate::{ClientConfig, ClientError};
+use proto::sock::PrivateClone;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest wait for the handshake and the `Welcome` reply.
@@ -223,8 +224,8 @@ impl Connection {
         id: u64,
     ) -> Result<Connection, ClientError> {
         let stream = TcpStream::connect_timeout(&cfg.server, CONNECT_TIMEOUT)?;
-        let control_stream = stream.try_clone()?;
-        let timeouts = stream.try_clone()?;
+        let control_stream = stream.try_clone_private()?;
+        let timeouts = stream.try_clone_private()?;
         // The handshake reads from `stream`, and Welcome comes through the
         // reader `conn` keeps: each gets the timeout on its own handle, as on
         // Windows every handle of a socket keeps a timeout of its own.
@@ -269,7 +270,7 @@ impl Connection {
             IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
         };
         let udp = UdpSocket::bind(SocketAddr::new(local, 0))?;
-        let receiver = conn.motion_receiver(udp.try_clone()?);
+        let receiver = conn.motion_receiver(udp.try_clone_private()?);
         let sender = conn.motion_sender(udp, cfg.server);
         let (reader, writer) = conn.split();
         reader.set_read_timeout(Some(SERVER_SILENCE))?;

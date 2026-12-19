@@ -8,6 +8,7 @@ use proto::{Channel, Conn, Msg, PROTOCOL_VERSION};
 
 use crate::ClientConfig;
 use crate::cliplink::ClipLink;
+use proto::sock::PrivateClone;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -46,7 +47,7 @@ pub(crate) fn open(cfg: &ClientConfig, link: &ClipLink, session: u64) {
 
 fn connect(cfg: &ClientConfig, session: u64) -> Result<(Conn, TcpStream), proto::ProtoError> {
     let stream = TcpStream::connect_timeout(&cfg.server, CONNECT_TIMEOUT)?;
-    let socket = stream.try_clone()?;
+    let socket = stream.try_clone_private()?;
     // On the handles the handshake reads and writes through: on Windows each
     // handle keeps its own timeouts.
     stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;

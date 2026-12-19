@@ -52,6 +52,7 @@ pub use notice::{Notice, Reason, Reporter, report, report_to};
 pub use transfer::{Incoming, SendEnd, SendError, dir_name, send};
 
 use notice::{WHY_CALLED_OFF, WHY_CHANNEL_FAILED, WHY_CLOSED, WHY_PEER_CALLED_OFF, WHY_REFUSED};
+use proto::sock::PrivateClone;
 use space::FreeSpace;
 
 /// A list of local files on the clipboard, as `text/uri-list`.
@@ -427,7 +428,7 @@ impl Files {
         self.close();
         let (reader, writer) = conn.split();
         let stop = Arc::new(AtomicBool::new(false));
-        let closer = socket.try_clone()?;
+        let closer = socket.try_clone_private()?;
         let r = {
             let (s, stop) = (self.shared.clone(), stop.clone());
             thread::Builder::new()

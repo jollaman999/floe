@@ -35,6 +35,7 @@ use proto::{
 };
 
 use crate::layout::Plan;
+use proto::sock::PrivateClone;
 
 macro_rules! log {
     ($($arg:tt)*) => {
@@ -302,7 +303,7 @@ pub(crate) fn held_ports(addr: SocketAddr) -> io::Result<(TcpListener, UdpSocket
         *held = Some((addr, l, u));
     }
     let (_, l, u) = held.as_ref().expect("bound above");
-    Ok((l.try_clone()?, u.try_clone()?))
+    Ok((l.try_clone_private()?, u.try_clone_private()?))
 }
 
 /// Binds TCP and UDP on `addr`, trying again for [`BIND_WAIT`] while either
@@ -363,7 +364,7 @@ where
         })?
     };
     let net = Arc::new(Net {
-        udp: udp.try_clone()?,
+        udp: udp.try_clone_private()?,
         secret: cfg.secret.clone(),
         hub: hub_tx,
         punchers: Arc::default(),
@@ -1175,7 +1176,7 @@ pub(crate) fn session(
 ) -> Result<(), ServerError> {
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let hub = &net.hub;
-    let control = stream.try_clone()?;
+    let control = stream.try_clone_private()?;
     // The handshake reads from `stream`, and Hello comes through the reader
     // `conn` keeps: each gets the timeout on its own handle, as on Windows
     // every handle of a socket keeps a timeout of its own.
@@ -1196,7 +1197,7 @@ pub(crate) fn session(
         addr: Mutex::new(default_peer),
     });
     let motion = MotionTarget {
-        sender: conn.motion_sender(net.udp.try_clone()?, default_peer),
+        sender: conn.motion_sender(net.udp.try_clone_private()?, default_peer),
         peer: peer.clone(),
     };
     let punchers = net.punchers.clone();
@@ -1222,7 +1223,7 @@ pub(crate) fn session(
         tx: tx.clone(),
         clip: clip.clone(),
         motion,
-        socket: Hangup(Some(control.try_clone()?)),
+        socket: Hangup(Some(control.try_clone_private()?)),
     }));
     if hub.send(joined).is_err() {
         // The run that accepted it is over (the settings were applied again,

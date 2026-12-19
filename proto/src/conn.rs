@@ -14,6 +14,7 @@ use crate::crypto::{
 use crate::error::ProtoError;
 use crate::motion::{MotionKey, MotionReceiver, MotionSender};
 use crate::msg::Msg;
+use crate::sock::PrivateClone;
 use crate::{MAX_FRAME_LEN, PROTOCOL_VERSION};
 
 const MAGIC: [u8; 4] = *b"FLOE";
@@ -374,7 +375,7 @@ impl Conn {
         udp_tx: LessSafeKey,
         udp_rx: LessSafeKey,
     ) -> Result<Conn, ProtoError> {
-        let read_half = stream.try_clone()?;
+        let read_half = stream.try_clone_private()?;
         Ok(Conn {
             reader: ConnReader {
                 stream: BufReader::new(Heard {

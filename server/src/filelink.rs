@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use clip::Formats;
 use clip::files::{Files, Finished};
+use proto::sock::PrivateClone;
 use proto::{Channel, Conn, Msg, PROTOCOL_VERSION, ProtoError};
 
 /// Longest wait for the first bytes, and for the handshake of a file channel.
@@ -105,7 +106,7 @@ impl Ticket {
             ip,
             phase: Arc::new((Mutex::new(Phase::Handshake), Condvar::new())),
         };
-        let socket = stream.try_clone().ok()?;
+        let socket = stream.try_clone_private().ok()?;
         let phase = ticket.phase.clone();
         let end = Instant::now() + HANDSHAKE_DEADLINE;
         thread::Builder::new()
@@ -268,7 +269,7 @@ where
 
 /// Runs the handshake of a file channel and reads the session it names.
 fn file_channel(stream: TcpStream, secret: &str) -> Result<(u64, Conn, TcpStream), ProtoError> {
-    let socket = stream.try_clone()?;
+    let socket = stream.try_clone_private()?;
     stream.set_read_timeout(Some(FIRST_BYTES_TIMEOUT))?;
     let mut conn = Conn::server_for(stream, secret, Channel::Files)?;
     let session = session_of(conn.recv()?)?;
