@@ -14,7 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use clip::Formats;
-use clip::files::{Files, Finished};
+use clip::files::{Files, Finished, Paste};
 use proto::sock::PrivateClone;
 use proto::{Channel, Conn, Msg, PROTOCOL_VERSION, ProtoError};
 
@@ -310,6 +310,8 @@ pub(crate) struct FileShare {
     root: PathBuf,
     peers: Mutex<Peers>,
     deliver: Arc<Mutex<Option<Deliver>>>,
+    /// The clipboard, when it takes copies before they are in.
+    paste: Mutex<Option<Arc<dyn Paste>>>,
 }
 
 impl FileShare {
@@ -318,6 +320,7 @@ impl FileShare {
             root,
             peers: Mutex::default(),
             deliver: Arc::default(),
+            paste: Mutex::default(),
         }
     }
 
@@ -325,6 +328,16 @@ impl FileShare {
     /// `None` they are only logged.
     pub(crate) fn deliver_to(&self, deliver: Option<Deliver>) {
         *lock(&self.deliver) = deliver;
+    }
+
+    /// Received copies go on `paste` as they start coming in, from now on
+    /// (see `clip::files::paste`); with `None` once they are in.
+    pub(crate) fn paste_to(&self, paste: Option<Arc<dyn Paste>>) {
+        let p = lock(&self.peers);
+        for f in p.files.values() {
+            f.paste_to(paste.clone());
+        }
+        *lock(&self.paste) = paste;
     }
 
     /// Calls `watcher` with every copy that ends, with any client.
@@ -360,6 +373,7 @@ impl FileShare {
                     if let Some(w) = &watcher {
                         f.watch(boxed(w));
                     }
+                    f.paste_to(lock(&self.paste).clone());
                     Arc::new(f)
                 })
                 .clone()
@@ -411,7 +425,8 @@ impl FileShare {
         }
     }
 
-    /// A newer clipboard change: calls off copies on their way, both ways.
+    /// A newer clipboard change: calls off copies on their way, both ways
+    /// (coming in, only those for the clipboard that no paste reads).
     pub(crate) fn cancel_all(&self) {
         for f in self.all() {
             f.cancel_outgoing();
@@ -419,7 +434,8 @@ impl FileShare {
         }
     }
 
-    /// A client offered a newer clipboard: calls off copies coming in.
+    /// A client offered a newer clipboard: calls off copies coming in for
+    /// the clipboard that no paste reads.
     pub(crate) fn cancel_incoming(&self) {
         for f in self.all() {
             f.cancel_incoming();

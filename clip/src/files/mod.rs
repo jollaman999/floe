@@ -21,9 +21,14 @@
 //! filling up leaves no room for. A refused or stopped copy is answered with
 //! an empty `FileOffer` of its id, which stops the sender.
 //!
+//! On a side whose clipboard can offer files before they are in (see
+//! [`paste`]), a received copy goes on the clipboard as soon as it starts
+//! coming in instead, and a paste reads it while it comes.
+//!
 //! A newer clipboard change on either side calls off a copy still on its way,
-//! so it cannot land on top of what was copied after it. What happens to a
-//! copy is told to the user through [`notice`].
+//! so it cannot land on top of what was copied after it; not a copy coming in
+//! for a drag, nor one a paste reads already. What happens to a copy is told
+//! to the user through [`notice`].
 
 use std::collections::VecDeque;
 use std::fs;
@@ -42,6 +47,7 @@ use crate::Formats;
 pub mod hdrop;
 pub mod list;
 pub mod notice;
+pub mod paste;
 pub mod space;
 pub mod stream;
 mod transfer;
@@ -52,11 +58,14 @@ pub use list::{
     Entry, check_name, gnome_copied_files, parse_gnome_copied_files, parse_uri_list, uri_list,
 };
 pub use notice::{Notice, Reason, Reporter, report, report_to};
+pub use paste::{Answer, Paste};
 pub use transfer::{Incoming, Keep, SendEnd, SendError, dir_name, keep, remove_dir, send};
 
 use notice::{WHY_CALLED_OFF, WHY_CHANNEL_FAILED, WHY_CLOSED, WHY_PEER_CALLED_OFF, WHY_REFUSED};
+use paste::{Landed, Pasting};
 use proto::sock::PrivateClone;
 use space::FreeSpace;
+use stream::Feed;
 
 /// A list of local files on the clipboard, as `text/uri-list`.
 pub const MIME_FILES: &str = "text/uri-list";
@@ -69,6 +78,8 @@ pub const STALE_AFTER: Duration = Duration::from_secs(24 * 3600);
 pub const STALL: Duration = Duration::from_secs(60);
 /// How often a copy coming in is told to the tray ([`Notice::Receiving`]).
 const PROGRESS_EVERY: Duration = Duration::from_secs(1);
+/// Longest a copy starting to come in waits for the clipboard to take it.
+const OFFER_WAIT: Duration = Duration::from_secs(5);
 /// Most refusals waiting to go out at once; more are dropped (each is
 /// for a copy the peer sends, one at a time).
 const REFUSE_MAX: usize = 16;
@@ -216,7 +227,7 @@ pub enum Finished {
     ReceiveFailed { id: u64, why: String },
     /// Not an end: copy `id` of `entries` is coming in, `got` of `total`
     /// bytes are in. Told when it starts (`got` 0) and then about once a
-    /// second while bytes come; what the watcher returns does not matter.
+    /// second while bytes come.
     Receiving {
         id: u64,
         entries: Arc<[Entry]>,
@@ -226,9 +237,12 @@ pub enum Finished {
 }
 
 /// Called with every copy that ends. For [`Finished::Received`] it returns
-/// true to take the copy, which then does not go on the clipboard; what it
-/// returns for the others does not matter. Runs on the channel's threads, so
-/// it must not wait for long.
+/// true to take the copy, which then does not go on the clipboard. For
+/// [`Finished::Receiving`] it returns true when the copy is a drag's: it
+/// then does not go on the clipboard while it comes (and is taken off when
+/// it went before the watcher knew), and a newer clipboard change does not
+/// call it off. What it returns for the others does not matter. Runs on the
+/// channel's threads, so it must not wait for long.
 pub type Watcher = Box<dyn Fn(&Finished) -> bool + Send + Sync>;
 
 enum Job {
@@ -265,6 +279,8 @@ struct In {
     receiving: Option<u64>,
     /// The copy received last, whose folder goes when the next one starts.
     last: Option<u64>,
+    /// The copy being received is a drag's (the watcher said so).
+    drag: bool,
     /// Bumped by every `cancel_incoming`. The read thread drops a copy it
     /// took out to work on when this moved on meanwhile, so nothing is
     /// written into a folder after it was called off.
@@ -295,6 +311,11 @@ struct Shared {
     incoming: Mutex<In>,
     chan: Mutex<Option<Chan>>,
     watcher: Mutex<Option<Arc<Watcher>>>,
+    /// The clipboard, when it can take a copy before it is in.
+    paste: Mutex<Option<Arc<dyn Paste>>>,
+    /// The copy on that clipboard while it comes in. Taken after
+    /// `incoming` when both are; never held while asking `paste`.
+    pasting: Mutex<Pasting>,
     /// Held through a whole attach or detach, so that two at once cannot
     /// each close the channel before and then both put theirs in place,
     /// leaving one running that nothing stops.
@@ -316,7 +337,89 @@ impl Shared {
     /// Tells the watcher, if any, that a copy ended; true when it took it.
     fn finished(&self, f: &Finished) -> bool {
         let w = lock(&self.watcher).clone();
-        w.is_some_and(|w| w(f))
+        let took = w.is_some_and(|w| w(f));
+        if let Finished::ReceiveFailed { id, why } = f {
+            let off = lock(&self.pasting).failed(*id, why);
+            if off {
+                self.withdraw(*id);
+            }
+        }
+        took
+    }
+
+    /// Asks the clipboard to take copy `id` off, if it holds it.
+    fn withdraw(&self, id: u64) {
+        let paste = lock(&self.paste).clone();
+        if let Some(p) = paste {
+            p.withdraw(id);
+        }
+    }
+
+    /// Copy `id` of `entries` starts coming in; the watcher said whether it
+    /// is a drag's. Else it goes on the clipboard at once, when that can
+    /// take it (see [`paste`]). Called on the read thread, outside locks.
+    fn coming(&self, id: u64, entries: &Arc<[Entry]>, drag: bool) {
+        if drag {
+            self.mark_drag(id);
+            return;
+        }
+        let Some(paste) = lock(&self.paste).clone() else {
+            return;
+        };
+        let feed = Feed::new(id, self.root.join(dir_name(id)), entries.clone());
+        // Asked under the locks, so a call-off before it finds the copy gone
+        // and an ask to take it off comes after.
+        let (answer, before) = {
+            let st = lock(&self.incoming);
+            if st.receiving != Some(id) {
+                note(&format!(
+                    "copy {id:016x} called off before it went on the clipboard"
+                ));
+                return;
+            }
+            let mut p = lock(&self.pasting);
+            let answer = paste.offer(feed.clone());
+            (answer, p.start(feed))
+        };
+        if let Some((old, on)) = before {
+            old.fail(notice::WHY_REPLACED);
+            if on {
+                paste.withdraw(old.id());
+            }
+        }
+        match answer.wait(OFFER_WAIT) {
+            Ok(()) => note(&format!(
+                "copy {id:016x} on the clipboard while it comes in: a paste reads it as it comes"
+            )),
+            Err(e) => {
+                lock(&self.pasting).forget(id);
+                note(&format!(
+                    "copy {id:016x} not on the clipboard while it comes in: {e}; it goes there once in"
+                ));
+            }
+        }
+    }
+
+    /// A part of copy `id` came; the watcher said whether it is a drag's.
+    fn part(&self, id: u64, drag: bool) {
+        if drag {
+            self.mark_drag(id);
+        }
+        let off = lock(&self.pasting).part(id, drag);
+        if off {
+            note(&format!(
+                "copy {id:016x} is a drag's: taken off the clipboard"
+            ));
+            self.withdraw(id);
+        }
+    }
+
+    /// Copy `id`, being received, is a drag's.
+    fn mark_drag(&self, id: u64) {
+        let mut st = lock(&self.incoming);
+        if st.receiving == Some(id) {
+            st.drag = true;
+        }
     }
 
     /// Tells the user, through the reporter.
@@ -447,6 +550,8 @@ impl Files {
                 incoming: Mutex::new(In::default()),
                 chan: Mutex::new(None),
                 watcher: Mutex::new(None),
+                paste: Mutex::new(None),
+                pasting: Mutex::new(Pasting::default()),
                 swap: Mutex::new(()),
                 #[cfg(test)]
                 after_write: Mutex::new(None),
@@ -522,7 +627,7 @@ impl Files {
             note(&format!("copy {id:016x} not sent: {WHY_CLOSED}"));
             self.shared.not_sent(id, Reason::ConnectionLost);
         }
-        self.cancel_incoming();
+        self.drop_incoming(|_, _| true);
     }
 
     pub fn attached(&self) -> bool {
@@ -615,12 +720,51 @@ impl Files {
         }
     }
 
-    /// Drops the copy being received, if any, with its folder. Returns at
-    /// once: the folder is removed on another thread.
+    /// Puts copies on `paste` as soon as they start coming in, from the next
+    /// one on; with `None`, once they are in (through `deliver`).
+    pub fn paste_to(&self, paste: Option<Arc<dyn Paste>>) {
+        *lock(&self.shared.paste) = paste;
+    }
+
+    /// A newer clipboard change: drops the copy being received, if any,
+    /// with its folder, unless it is a drag's or a paste reads it already.
+    /// Returns at once: the folder is removed on another thread.
     pub fn cancel_incoming(&self) {
+        self.drop_incoming(|st, pasting| {
+            let Some(id) = st.receiving else {
+                return true;
+            };
+            if st.drag {
+                note(&format!(
+                    "copy {id:016x} is a drag's: a newer clipboard change leaves it"
+                ));
+                return false;
+            }
+            if pasting.read(id) {
+                note(&format!(
+                    "copy {id:016x} is being pasted: a newer clipboard change leaves it"
+                ));
+                return false;
+            }
+            true
+        });
+    }
+
+    /// Drops copy `id` with its folder if it is the one being received,
+    /// whatever it is for. Returns at once, as [`Files::cancel_incoming`].
+    pub fn cancel_copy(&self, id: u64) {
+        self.drop_incoming(|st, _| st.receiving == Some(id));
+    }
+
+    /// Drops the copy being received, if any, when `drop` says so of it.
+    fn drop_incoming(&self, drop: impl FnOnce(&In, &Pasting) -> bool) {
         let (id, taken) = {
             let mut st = lock(&self.shared.incoming);
+            if !drop(&st, &lock(&self.shared.pasting)) {
+                return;
+            }
             st.cancels += 1;
+            st.drag = false;
             (st.receiving.take(), st.current.take())
         };
         if let Some(id) = id {
@@ -710,6 +854,7 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
                 let (old, prev, cancels) = {
                     let mut st = lock(&s.incoming);
                     st.receiving = None;
+                    st.drag = false;
                     let prev = if files.is_empty() {
                         None
                     } else {
@@ -772,12 +917,13 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
                             got: 0,
                             total,
                         });
-                        s.finished(&Finished::Receiving {
+                        let drag = s.finished(&Finished::Receiving {
                             id: transfer_id,
                             entries: coming.entries.clone(),
                             got: 0,
                             total,
                         });
+                        s.coming(transfer_id, &coming.entries, drag);
                     }
                     Err(why) => {
                         note(&format!("copy {transfer_id:016x} refused: {why}"));
@@ -846,12 +992,13 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
                                 got,
                                 total,
                             });
-                            s.finished(&Finished::Receiving {
+                            let drag = s.finished(&Finished::Receiving {
                                 id: transfer_id,
                                 entries: coming.entries.clone(),
                                 got,
                                 total,
                             });
+                            s.part(transfer_id, drag);
                         }
                     }
                 }
@@ -873,6 +1020,7 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
                 let called_off = st.cancels != cancels;
                 if !called_off {
                     st.receiving = None;
+                    st.drag = false;
                 }
                 match finished {
                     Ok(_) if called_off => {
@@ -886,9 +1034,19 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
                             id: transfer_id,
                             paths: paths.clone(),
                         });
+                        // Checked: a paste reading it gets its last bytes.
+                        let landed = lock(&s.pasting).received(transfer_id, taken);
+                        if landed == Landed::TakeOff {
+                            s.withdraw(transfer_id);
+                        }
                         if taken {
                             note(&format!(
                                 "copy {transfer_id:016x} received, SHA-256 matches: {} item(s) dropped",
+                                paths.len()
+                            ));
+                        } else if landed == Landed::On {
+                            note(&format!(
+                                "copy {transfer_id:016x} received, SHA-256 matches: {} item(s) on the clipboard since it began",
                                 paths.len()
                             ));
                         } else {
@@ -1443,9 +1601,10 @@ pub(crate) mod tests {
         let (tx, rx) = mpsc::channel();
         let tx = Mutex::new(tx);
         f.watch(Box::new(move |e| {
-            if !matches!(e, Finished::Receiving { .. }) {
-                let _ = lock(&tx).send(e.clone());
+            if matches!(e, Finished::Receiving { .. }) {
+                return false;
             }
+            let _ = lock(&tx).send(e.clone());
             take
         }));
         rx
@@ -2136,5 +2295,347 @@ pub(crate) mod tests {
             started.elapsed().as_secs_f64()
         );
         assert!(matches!(last, Some(Notice::Received { total, .. }) if total == size));
+    }
+
+    /// A clipboard that takes copies before they are in, keeping what it is
+    /// asked.
+    #[derive(Default)]
+    struct FakePaste {
+        offered: Mutex<Vec<Arc<Feed>>>,
+        withdrawn: Mutex<Vec<u64>>,
+    }
+
+    impl Paste for FakePaste {
+        fn offer(&self, feed: Arc<Feed>) -> Answer {
+            lock(&self.offered).push(feed);
+            Answer::given(Ok(()))
+        }
+
+        fn withdraw(&self, id: u64) {
+            lock(&self.withdrawn).push(id);
+        }
+    }
+
+    /// The parts of [`pasting`].
+    struct Pasted {
+        f: Files,
+        paste: Arc<FakePaste>,
+        /// The copy the watcher says is a drag's.
+        drag: Arc<Mutex<Option<u64>>>,
+        delivered: mpsc::Receiver<Formats>,
+        says: mpsc::Receiver<Notice>,
+        sender: Conn,
+    }
+
+    impl Pasted {
+        fn offer(&mut self, id: u64, size: u64) {
+            self.sender
+                .send(&Msg::FileOffer {
+                    transfer_id: id,
+                    files: vec![("a.bin".into(), size)],
+                })
+                .unwrap();
+        }
+
+        /// Sends `data` of file 0 of copy `id` from `offset`, in chunks.
+        fn part(&mut self, id: u64, offset: u64, data: &[u8]) {
+            for (i, c) in data.chunks(50_000).enumerate() {
+                let at = offset + i as u64 * 50_000;
+                self.sender.send(&chunk(id, 0, at, c)).unwrap();
+            }
+        }
+
+        fn receiving(&self) -> Option<u64> {
+            lock(&self.f.shared.incoming).receiving
+        }
+
+        /// Waits until copy `id` is coming in and the clipboard heard of it.
+        fn wait_coming(&mut self, id: u64) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while self.receiving() != Some(id) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(self.receiving(), Some(id));
+            // Past the watcher and the clipboard: the next message.
+            self.sender.send(&Msg::Ping { t_us: 0 }).unwrap();
+            thread::sleep(Duration::from_millis(100));
+        }
+
+        fn feed(&self, id: u64) -> Arc<Feed> {
+            lock(&self.paste.offered)
+                .iter()
+                .find(|f| f.id() == id)
+                .cloned()
+                .unwrap()
+        }
+    }
+
+    /// A `Files` putting copies on a fake clipboard as they start, receiving
+    /// from a sender driven by hand.
+    fn pasting(t: &TempDir) -> Pasted {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let socket = s.try_clone().unwrap();
+            (Conn::server_for(s, "pw", Channel::Files).unwrap(), socket)
+        });
+        let sender =
+            Conn::client_for(TcpStream::connect(addr).unwrap(), "pw", Channel::Files).unwrap();
+        let (conn, socket) = server.join().unwrap();
+        let (tx, delivered) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let f = Files::new(
+            t.path().join("in"),
+            Box::new(move |formats| {
+                let _ = lock(&tx).send(formats);
+            }),
+        );
+        let says = f.notices();
+        f.set_room(fixed(u64::MAX), None);
+        let paste = Arc::new(FakePaste::default());
+        f.paste_to(Some(paste.clone()));
+        let drag = Arc::new(Mutex::new(None));
+        let d = drag.clone();
+        f.watch(Box::new(move |e| match e {
+            Finished::Receiving { id, .. } | Finished::Received { id, .. } => {
+                *lock(&d) == Some(*id)
+            }
+            _ => false,
+        }));
+        f.attach(conn, socket).unwrap();
+        Pasted {
+            f,
+            paste,
+            drag,
+            delivered,
+            says,
+            sender,
+        }
+    }
+
+    fn done(id: u64, data: &[u8]) -> Msg {
+        Msg::FileDone {
+            transfer_id: id,
+            sha256: sha(data).try_into().unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_copy_goes_on_the_clipboard_as_it_starts_and_is_read_whole_once_checked() {
+        let t = TempDir::new("paste-now");
+        let mut p = pasting(&t);
+        let body: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        p.offer(1, body.len() as u64);
+        p.part(1, 0, &body[..100_000]);
+        p.wait_coming(1);
+        let feed = p.feed(1);
+        assert_eq!(feed.dir(), p.f.dir_of(1));
+        let reader = {
+            let mut r = feed.reader(0).unwrap();
+            thread::spawn(move || {
+                let mut got = Vec::new();
+                std::io::Read::read_to_end(&mut r, &mut got).map(|_| got)
+            })
+        };
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(feed.state(), stream::State::Coming);
+        p.part(1, 100_000, &body[100_000..]);
+        p.sender.send(&done(1, &body)).unwrap();
+        assert!(reader.join().unwrap().unwrap() == body, "read whole");
+        assert_eq!(feed.state(), stream::State::Done);
+        assert!(matches!(
+            next_notice(&p.says),
+            Notice::Received {
+                id: 1,
+                dropped: false,
+                ..
+            }
+        ));
+        assert!(
+            p.delivered
+                .recv_timeout(Duration::from_millis(200))
+                .is_err(),
+            "on the clipboard already: its paths do not go there"
+        );
+        assert!(lock(&p.paste.withdrawn).is_empty(), "it stays");
+
+        // One whose SHA-256 does not match: its readers fail, and it goes off.
+        p.offer(2, 10);
+        p.sender.send(&chunk(2, 0, 0, &[7u8; 10])).unwrap();
+        p.wait_coming(2);
+        let feed = p.feed(2);
+        let mut r = feed.reader(0).unwrap();
+        p.sender.send(&done(2, b"something else")).unwrap();
+        let mut got = Vec::new();
+        assert!(std::io::Read::read_to_end(&mut r, &mut got).is_err());
+        assert!(got.is_empty(), "nothing of an unchecked end");
+        assert!(matches!(feed.state(), stream::State::Failed(_)));
+        assert!(matches!(
+            next_notice(&p.says),
+            Notice::NotReceived { id: 2, .. }
+        ));
+        assert_eq!(*lock(&p.paste.withdrawn), [2]);
+    }
+
+    #[test]
+    fn a_newer_clipboard_change_calls_off_only_a_clipboard_copy_nobody_reads() {
+        let t = TempDir::new("paste-cancel");
+        let mut p = pasting(&t);
+
+        // On the clipboard, nobody reads it: called off and taken off.
+        p.offer(1, 100);
+        p.wait_coming(1);
+        p.f.cancel_incoming();
+        assert!(matches!(
+            next_notice(&p.says),
+            Notice::NotReceived {
+                id: 1,
+                why: Reason::CalledOff
+            }
+        ));
+        assert!(matches!(p.feed(1).state(), stream::State::Failed(_)));
+        assert_eq!(*lock(&p.paste.withdrawn), [1]);
+
+        // A paste reads it: it comes in whole.
+        p.offer(2, 4);
+        p.wait_coming(2);
+        let mut r = p.feed(2).reader(0).unwrap();
+        p.f.cancel_incoming();
+        assert_eq!(p.receiving(), Some(2), "goes on");
+        p.sender.send(&chunk(2, 0, 0, b"abcd")).unwrap();
+        p.sender.send(&done(2, b"abcd")).unwrap();
+        let mut got = Vec::new();
+        std::io::Read::read_to_end(&mut r, &mut got).unwrap();
+        assert_eq!(got, b"abcd");
+        assert!(matches!(
+            next_notice(&p.says),
+            Notice::Received { id: 2, .. }
+        ));
+
+        // A drag's: never on the clipboard, and a newer change leaves it.
+        *lock(&p.drag) = Some(3);
+        p.offer(3, 100);
+        p.wait_coming(3);
+        assert_eq!(lock(&p.paste.offered).len(), 2, "not offered");
+        p.f.cancel_incoming();
+        assert_eq!(p.receiving(), Some(3), "goes on");
+        // Only the copy named is called off by id.
+        p.f.cancel_copy(4);
+        assert_eq!(p.receiving(), Some(3));
+        p.f.cancel_copy(3);
+        assert!(matches!(
+            next_notice(&p.says),
+            Notice::NotReceived {
+                id: 3,
+                why: Reason::CalledOff
+            }
+        ));
+        assert_eq!(p.receiving(), None);
+        assert_eq!(*lock(&p.paste.withdrawn), [1], "nothing more taken off");
+    }
+
+    #[test]
+    fn a_copy_called_off_as_it_starts_does_not_stay_on_the_clipboard() {
+        let t = TempDir::new("paste-cancel-start");
+        let mut p = pasting(&t);
+        // The watcher hears copy 1 start and holds the read thread there,
+        // before the copy is offered to the clipboard.
+        let (heard_tx, heard_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let hold = Mutex::new(Some((heard_tx, go_rx)));
+        p.f.watch(Box::new(move |e| {
+            if let Finished::Receiving { id: 1, got: 0, .. } = e
+                && let Some((heard, go)) = lock(&hold).take()
+            {
+                let _ = heard.send(());
+                let _ = go.recv();
+            }
+            false
+        }));
+        p.offer(1, 100);
+        heard_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        p.f.cancel_incoming();
+        assert!(matches!(
+            next_notice(&p.says),
+            Notice::NotReceived {
+                id: 1,
+                why: Reason::CalledOff
+            }
+        ));
+        go_tx.send(()).unwrap();
+        // Past the clipboard: the next message.
+        p.sender.send(&Msg::Ping { t_us: 0 }).unwrap();
+        thread::sleep(Duration::from_millis(200));
+        let offered = lock(&p.paste.offered).iter().any(|f| f.id() == 1);
+        let withdrawn = lock(&p.paste.withdrawn).contains(&1);
+        assert!(
+            !offered || withdrawn,
+            "a copy called off stays on the clipboard"
+        );
+        assert!(!lock(&p.f.shared.pasting).read(1));
+        assert!(
+            !lock(&p.f.shared.pasting).failed(1, "x"),
+            "not held as on the clipboard"
+        );
+    }
+
+    #[test]
+    fn a_drag_copy_is_left_by_a_newer_change_without_a_clipboard_that_pastes() {
+        let t = TempDir::new("drag-cancel");
+        let mut p = pasting(&t);
+        p.f.paste_to(None);
+        *lock(&p.drag) = Some(1);
+        p.offer(1, 100);
+        p.wait_coming(1);
+        p.f.cancel_incoming();
+        assert_eq!(p.receiving(), Some(1), "a drag's goes on");
+        *lock(&p.drag) = None;
+        p.offer(2, 100);
+        p.wait_coming(2);
+        p.f.cancel_incoming();
+        assert_eq!(p.receiving(), None, "a clipboard copy is called off");
+        assert!(lock(&p.paste.offered).is_empty());
+    }
+
+    #[test]
+    fn a_copy_found_to_be_a_drags_late_goes_off_the_clipboard_once() {
+        let t = TempDir::new("paste-drag-late");
+        let mut p = pasting(&t);
+        let body = vec![5u8; 3000];
+        p.offer(1, body.len() as u64);
+        p.sender.send(&chunk(1, 0, 0, &body[..1000])).unwrap();
+        p.wait_coming(1);
+        assert!(lock(&p.paste.withdrawn).is_empty());
+        // Its drag is heard of now; the next part told says so.
+        *lock(&p.drag) = Some(1);
+        thread::sleep(PROGRESS_EVERY);
+        p.sender
+            .send(&chunk(1, 0, 1000, &body[1000..2000]))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while lock(&p.paste.withdrawn).is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(*lock(&p.paste.withdrawn), [1]);
+        p.f.cancel_incoming();
+        assert_eq!(p.receiving(), Some(1), "a drag's goes on");
+        p.sender.send(&chunk(1, 0, 2000, &body[2000..])).unwrap();
+        p.sender.send(&done(1, &body)).unwrap();
+        assert!(matches!(
+            next_notice(&p.says),
+            Notice::Received {
+                id: 1,
+                dropped: true,
+                ..
+            }
+        ));
+        assert_eq!(p.feed(1).state(), stream::State::Done);
+        assert_eq!(*lock(&p.paste.withdrawn), [1], "once");
+        assert!(
+            p.delivered
+                .recv_timeout(Duration::from_millis(200))
+                .is_err()
+        );
     }
 }

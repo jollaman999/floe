@@ -414,15 +414,15 @@ mod imp {
     /// The drags whose promised files can be asked for, oldest first.
     static PROMISED: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 
-    type Stop = Arc<dyn Fn() + Send + Sync>;
+    type Stop = Arc<dyn Fn(u64) + Send + Sync>;
 
     /// Calls off the copy being received (see [`stop_copies_with`]).
     static STOP_COPY: Mutex<Option<Stop>> = Mutex::new(None);
 
     /// Has a copy whose dropped files were all cancelled in Finder called
-    /// off by `stop`, which calls off the copy being received. Without it,
-    /// such a copy goes on coming in for nothing.
-    pub(crate) fn stop_copies_with(stop: impl Fn() + Send + Sync + 'static) {
+    /// off by `stop`, which calls off the copy of the id it is given.
+    /// Without it, such a copy goes on coming in for nothing.
+    pub(crate) fn stop_copies_with(stop: impl Fn(u64) + Send + Sync + 'static) {
         *lock(&STOP_COPY) = Some(Arc::new(stop));
     }
 
@@ -906,7 +906,7 @@ mod imp {
                 log(format!(
                     "file drop: copy {id:016x} cancelled in Finder; calling it off"
                 ));
-                stop();
+                stop(id);
             }
             None => log(format!(
                 "file drop: copy {id:016x} cancelled in Finder; it cannot be called off here"

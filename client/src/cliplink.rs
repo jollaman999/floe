@@ -104,10 +104,10 @@ impl ClipLink {
             return;
         }
         let inner = self.inner.clone();
-        *slot = Some(Arc::new(Files::new(
-            root,
-            Box::new(move |formats| inner.queue(formats)),
-        )));
+        let paste = lock(&self.inner.clipboard).paste();
+        let f = Files::new(root, Box::new(move |formats| inner.queue(formats)));
+        f.paste_to(paste);
+        *slot = Some(Arc::new(f));
     }
 
     pub fn files_enabled(&self) -> bool {

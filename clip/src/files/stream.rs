@@ -17,6 +17,7 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -61,6 +62,8 @@ pub struct Feed {
     changed: Condvar,
     /// How long nothing may come before readers give up.
     stall: Duration,
+    /// A target began reading the copy.
+    read: AtomicBool,
     _keep: Keep,
 }
 
@@ -90,6 +93,7 @@ impl Feed {
             }),
             changed: Condvar::new(),
             stall,
+            read: AtomicBool::new(false),
         })
     }
 
@@ -146,21 +150,36 @@ impl Feed {
         }
     }
 
-    /// A reader of file entry `index` from its start.
+    /// A reader of file entry `index` from its start. A target taking one
+    /// begins reading the copy ([`Feed::reading`]).
     pub fn reader(self: &Arc<Self>, index: usize) -> io::Result<Reader> {
         match self.entries.get(index) {
-            Some(e) if !e.dir => Ok(Reader {
-                feed: self.clone(),
-                path: self.path(e),
-                size: e.size,
-                pos: 0,
-                file: None,
-            }),
+            Some(e) if !e.dir => {
+                self.read_begins();
+                Ok(Reader {
+                    feed: self.clone(),
+                    path: self.path(e),
+                    size: e.size,
+                    pos: 0,
+                    file: None,
+                })
+            }
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("entry {index} of copy {:016x} is not a file", self.id),
             )),
         }
+    }
+
+    /// A target began reading the copy: took a [`Feed::reader`], or said it
+    /// is about to (a background copy starting).
+    pub fn read_begins(&self) {
+        self.read.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether a target began reading the copy.
+    pub fn reading(&self) -> bool {
+        self.read.load(Ordering::SeqCst)
     }
 
     /// A part of the copy came. The drag core calls it.
@@ -393,7 +412,9 @@ pub(crate) mod tests {
         let feed = Feed::new(42, dir.clone(), entries);
         assert_eq!(feed.total(), body.len() as u64);
         assert!(feed.reader(0).is_err(), "a folder");
+        assert!(!feed.reading(), "nothing read yet");
         let mut r = feed.reader(1).unwrap();
+        assert!(feed.reading(), "a file taken");
         assert_eq!(r.path(), dir.join("d").join("big.bin"));
 
         // The file appears only after the reader started, and comes in

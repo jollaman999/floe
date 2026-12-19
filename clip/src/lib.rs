@@ -68,6 +68,12 @@ pub trait Clipboard {
     /// constants are skipped, and none of them left is
     /// [`ClipError::NoUsableFormat`].
     fn set(&mut self, formats: Formats) -> Result<(), ClipError>;
+
+    /// The clipboard as one that takes a received copy of files before it
+    /// is in (see [`files::paste`]), when it can.
+    fn paste(&self) -> Option<std::sync::Arc<dyn files::Paste>> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

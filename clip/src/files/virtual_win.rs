@@ -718,9 +718,11 @@ mod imp {
             _bind: *mut c_void,
         ) -> HRESULT {
             // SAFETY: see `this`.
-            unsafe { Self::this(this) }
-                .started
-                .store(true, Ordering::SeqCst);
+            let me = unsafe { Self::this(this) };
+            me.started.store(true, Ordering::SeqCst);
+            if let Some(c) = &me.contents {
+                c.feed.read_begins();
+            }
             S_OK
         }
 

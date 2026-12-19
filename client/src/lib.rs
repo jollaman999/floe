@@ -173,9 +173,9 @@ pub fn run_with(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientErro
         #[cfg(target_os = "macos")]
         if let Some(files) = inj.clip.as_ref().and_then(|l| l.files()) {
             let files = Arc::downgrade(&files);
-            drag_mac::stop_copies_with(move || {
+            drag_mac::stop_copies_with(move |id| {
                 if let Some(f) = files.upgrade() {
-                    f.cancel_incoming();
+                    f.cancel_copy(id);
                 }
             });
         }

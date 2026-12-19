@@ -7,17 +7,28 @@
 //! image as both `PNG` and `CF_DIB` (Windows makes the other bitmap formats
 //! from that). Copied files are read from `CF_HDROP`, and put as `CF_HDROP`
 //! with `Preferred DropEffect` set to copy. Changes this window made are not
-//! reported.
+//! reported, nor those of the OLE clipboard window of its thread.
+//!
+//! A received copy goes on the clipboard as it starts coming in ([`Paste`],
+//! see [`files::paste`]): the thread is an OLE single-threaded apartment,
+//! and puts virtual files (`FileGroupDescriptorW`, `FileContents` and
+//! `Preferred DropEffect` copy) with `OleSetClipboard`. Pasting reads them
+//! through this thread while they come; the clipboard holds them until
+//! something else goes there, and `OleFlushClipboard` is never called, as
+//! that would read every file whole first.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::fmt;
 use std::io;
 use std::ptr::{null, null_mut};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HWND, LPARAM, LRESULT, S_OK, WPARAM};
 use windows_sys::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
     GetClipboardOwner, GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW,
@@ -27,15 +38,21 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows_sys::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
+use windows_sys::Win32::System::Ole::{
+    CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT, OleInitialize, OleIsCurrentClipboard,
+    OleSetClipboard, OleUninitialize,
+};
+use windows_sys::Win32::UI::Shell::CFSTR_FILEDESCRIPTORW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE,
-    MSG, PostMessageW, PostQuitMessage, RegisterClassW, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY,
-    WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    GetWindowThreadProcessId, HWND_MESSAGE, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WNDCLASSW,
 };
 
 use crate::convert::{from_cf_html, text_to_utf16, to_cf_html, utf16_to_text};
-use crate::files::{self, MIME_FILES, hdrop};
+use crate::files::stream::Feed;
+use crate::files::virtual_win::{Contents, Offered, descriptor};
+use crate::files::{self, Answer, MIME_FILES, Paste, hdrop};
 use crate::{
     ClipError, Clipboard, Formats, Gate, MIME_HTML, MIME_PNG, MIME_TEXT, OnChange, bitmap,
 };
@@ -49,6 +66,8 @@ const DIB_MAX: usize = bitmap::MAX_IMAGE_PIXELS as usize * 4 + 4096;
 const HDROP_MAX: usize = 16 << 20;
 /// `DROPEFFECT_COPY`, for `Preferred DropEffect`.
 const DROPEFFECT_COPY: u32 = 1;
+/// Tells the window that [`Shared::asks`] holds something.
+const WM_ASK: u32 = WM_APP + 1;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -58,11 +77,67 @@ fn os_err(what: &str) -> ClipError {
     ClipError::Os(format!("{what}: {}", io::Error::last_os_error()))
 }
 
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn log(args: fmt::Arguments<'_>) {
+    eprintln!("clip: {args}");
+}
+
+/// What another thread asks of the window's.
+enum Ask {
+    /// Put the files of the copy on the clipboard, as virtual files.
+    Offer(Arc<Feed>, Answer),
+    /// Take copy `id` off the clipboard, if it holds it.
+    Withdraw(u64),
+}
+
 struct Shared {
     gate: Gate,
     html: u32,
     png: u32,
     drop_effect: u32,
+    /// `FileGroupDescriptorW`.
+    group: u32,
+    /// The window, 0 while there is none.
+    window: AtomicUsize,
+    /// The window's thread is an OLE apartment.
+    ole: AtomicBool,
+    /// In order; the window takes them on [`WM_ASK`].
+    asks: Mutex<VecDeque<Ask>>,
+}
+
+impl Shared {
+    /// Hands `ask` to the window's thread; false when it cannot be.
+    fn ask(&self, ask: Ask) -> bool {
+        let hwnd = self.window.load(Ordering::SeqCst);
+        if hwnd == 0 {
+            return false;
+        }
+        lock(&self.asks).push_back(ask);
+        // SAFETY: plain call; a window of this process, or one gone (the
+        // call then fails).
+        unsafe { PostMessageW(hwnd as HWND, WM_ASK, 0, 0) != 0 }
+    }
+}
+
+/// The clipboard as a [`Paste`]: asks go to the window's thread.
+struct WinPaste(Arc<Shared>);
+
+impl Paste for WinPaste {
+    fn offer(&self, feed: Arc<Feed>) -> Answer {
+        let answer = Answer::new();
+        if self.0.ask(Ask::Offer(feed, answer.clone())) {
+            answer
+        } else {
+            Answer::given(Err("the clipboard window is gone".into()))
+        }
+    }
+
+    fn withdraw(&self, id: u64) {
+        self.0.ask(Ask::Withdraw(id));
+    }
 }
 
 /// The window's state, on its thread.
@@ -74,6 +149,11 @@ struct Window {
 
 thread_local! {
     static WINDOW: RefCell<Option<Window>> = const { RefCell::new(None) };
+    /// The shared state, for the asks.
+    static SHARED: RefCell<Option<Arc<Shared>>> = const { RefCell::new(None) };
+    /// The copy put on the clipboard last, while it may hold it. Borrowed
+    /// only for a moment, never across an OLE call.
+    static OFFERED: RefCell<Option<(u64, Offered)>> = const { RefCell::new(None) };
 }
 
 /// The Windows clipboard. Dropping it closes the window and ends its thread.
@@ -87,14 +167,15 @@ pub struct WinClipboard {
 impl WinClipboard {
     pub fn new() -> Result<Self, ClipError> {
         // SAFETY: NUL-terminated names.
-        let (html, png, drop_effect) = unsafe {
+        let (html, png, drop_effect, group) = unsafe {
             (
                 RegisterClipboardFormatW(wide("HTML Format").as_ptr()),
                 RegisterClipboardFormatW(wide("PNG").as_ptr()),
                 RegisterClipboardFormatW(wide("Preferred DropEffect").as_ptr()),
+                RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW),
             )
         };
-        if html == 0 || png == 0 || drop_effect == 0 {
+        if html == 0 || png == 0 || drop_effect == 0 || group == 0 {
             return Err(os_err("RegisterClipboardFormatW"));
         }
         let shared = Arc::new(Shared {
@@ -102,6 +183,10 @@ impl WinClipboard {
             html,
             png,
             drop_effect,
+            group,
+            window: AtomicUsize::new(0),
+            ole: AtomicBool::new(false),
+            asks: Mutex::new(VecDeque::new()),
         });
         let (tx, rx) = mpsc::channel();
         let s = shared.clone();
@@ -139,6 +224,36 @@ impl Drop for WinClipboard {
 }
 
 fn window_thread(shared: Arc<Shared>, tx: mpsc::Sender<Result<usize, ClipError>>) {
+    // SAFETY: once on this thread, undone when it ends.
+    let hr = unsafe { OleInitialize(null()) };
+    let ole = hr >= 0;
+    if !ole {
+        log(format_args!(
+            "OleInitialize failed: {hr:#010x}; received files go on the clipboard once in"
+        ));
+    }
+    shared.ole.store(ole, Ordering::SeqCst);
+    SHARED.with(|s| *s.borrow_mut() = Some(shared.clone()));
+    run_window(shared.clone(), tx);
+    shared.window.store(0, Ordering::SeqCst);
+    let left: Vec<Ask> = lock(&shared.asks).drain(..).collect();
+    for ask in left {
+        if let Ask::Offer(_, answer) = ask {
+            answer.give(Err("the clipboard window closed".into()));
+        }
+    }
+    if ole {
+        let ours = OFFERED.with(|o| o.borrow_mut().take());
+        if let Some((_, offered)) = ours {
+            take_off(&offered);
+        }
+        // SAFETY: the OleInitialize above went through.
+        unsafe { OleUninitialize() };
+    }
+    SHARED.with(|s| s.borrow_mut().take());
+}
+
+fn run_window(shared: Arc<Shared>, tx: mpsc::Sender<Result<usize, ClipError>>) {
     let class = wide("ClipboardListener");
     // SAFETY: the class and window live on this thread until it ends; every
     // pointer passed is valid for the call.
@@ -176,6 +291,7 @@ fn window_thread(shared: Arc<Shared>, tx: mpsc::Sender<Result<usize, ClipError>>
             let _ = tx.send(Err(os_err("CreateWindowExW")));
             return;
         }
+        shared.window.store(hwnd as usize, Ordering::SeqCst);
         WINDOW.with(|w| {
             *w.borrow_mut() = Some(Window {
                 shared,
@@ -200,11 +316,16 @@ fn window_thread(shared: Arc<Shared>, tx: mpsc::Sender<Result<usize, ClipError>>
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_CLIPBOARDUPDATE => {
+            let_go_when_off();
             WINDOW.with(|w| {
                 if let Some(w) = w.borrow_mut().as_mut() {
                     w.changed();
                 }
             });
+            0
+        }
+        WM_ASK => {
+            serve_asks();
             0
         }
         WM_DESTROY => {
@@ -305,6 +426,20 @@ struct Raw {
 }
 
 impl Window {
+    /// Whether `owner` is this window, or another of its thread (the OLE
+    /// clipboard window, owning what `OleSetClipboard` put).
+    fn own(&self, owner: HWND) -> bool {
+        if owner == self.hwnd {
+            return true;
+        }
+        // SAFETY: plain calls; a window gone gives 0.
+        !owner.is_null()
+            && unsafe {
+                GetWindowThreadProcessId(owner, null_mut())
+                    == GetWindowThreadProcessId(self.hwnd, null_mut())
+            }
+    }
+
     fn changed(&mut self) {
         // SAFETY: plain calls.
         let (seq, owner) = unsafe { (GetClipboardSequenceNumber(), GetClipboardOwner()) };
@@ -312,7 +447,7 @@ impl Window {
             return;
         }
         self.last_seq = seq;
-        if owner == self.hwnd {
+        if self.own(owner) {
             return;
         }
         let generation = self.shared.gate.begin_read();
@@ -387,9 +522,123 @@ fn convert(raw: Raw) -> Formats {
     formats
 }
 
+/// Carries out what other threads asked, in order, on the window's thread.
+fn serve_asks() {
+    let Some(shared) = SHARED.with(|s| s.borrow().clone()) else {
+        return;
+    };
+    loop {
+        let ask = lock(&shared.asks).pop_front();
+        match ask {
+            None => return,
+            Some(Ask::Offer(feed, answer)) => {
+                if !answer.wanted() {
+                    continue;
+                }
+                let id = feed.id();
+                match put_files(&shared, feed) {
+                    Ok(offered) if answer.give(Ok(())) => {
+                        let before = OFFERED.with(|o| o.borrow_mut().replace((id, offered)));
+                        drop(before);
+                    }
+                    // Given up on meanwhile.
+                    Ok(offered) => take_off(&offered),
+                    Err(e) => {
+                        answer.give(Err(e));
+                    }
+                }
+            }
+            Some(Ask::Withdraw(id)) => withdraw(id),
+        }
+    }
+}
+
+/// Puts the files of `feed` on the clipboard as virtual files read while
+/// they come.
+fn put_files(shared: &Shared, feed: Arc<Feed>) -> Result<Offered, String> {
+    if !shared.ole.load(Ordering::SeqCst) {
+        return Err("no OLE on the clipboard thread".into());
+    }
+    let group = descriptor(feed.entries())?;
+    let paths: Vec<std::path::PathBuf> = files::list::top_level(feed.entries())
+        .into_iter()
+        .map(|n| feed.dir().join(n))
+        .collect();
+    let formats = vec![
+        (shared.group as u16, group),
+        (
+            shared.drop_effect as u16,
+            DROPEFFECT_COPY.to_le_bytes().to_vec(),
+        ),
+    ];
+    let offered = Offered::new(formats, Some(Contents::new(feed)?), "clipboard", log);
+    // SAFETY: a live data object of this thread; OLE takes a reference.
+    let hr = unsafe { OleSetClipboard(offered.as_raw()) };
+    if hr < 0 {
+        return Err(format!("OleSetClipboard failed: {hr:#010x}"));
+    }
+    shared
+        .gate
+        .peer_set(&[(MIME_FILES.to_owned(), files::uri_list(&paths))]);
+    Ok(offered)
+}
+
+/// Empties the clipboard if it holds `offered`.
+fn take_off(offered: &Offered) {
+    // SAFETY: a live data object; emptying lets OLE give up its reference.
+    unsafe {
+        if OleIsCurrentClipboard(offered.as_raw()) == S_OK {
+            let hr = OleSetClipboard(null_mut());
+            if hr < 0 {
+                log(format_args!(
+                    "taking files off the clipboard: OleSetClipboard failed: {hr:#010x}"
+                ));
+            }
+        }
+    }
+}
+
+/// Takes copy `id` off the clipboard, if it holds it, and lets go of it.
+fn withdraw(id: u64) {
+    let ours = OFFERED.with(|o| {
+        let mut o = o.borrow_mut();
+        if o.as_ref().is_some_and(|(i, _)| *i == id) {
+            o.take()
+        } else {
+            None
+        }
+    });
+    if let Some((_, offered)) = ours {
+        take_off(&offered);
+    }
+}
+
+/// Lets go of the copy put last once the clipboard no longer holds it: its
+/// folder may go when no paste reads it either.
+fn let_go_when_off() {
+    let raw = OFFERED.with(|o| o.borrow().as_ref().map(|(_, o)| o.as_raw()));
+    let Some(raw) = raw else {
+        return;
+    };
+    // SAFETY: alive while `OFFERED` holds it, which nothing changes before
+    // the call returns.
+    if unsafe { OleIsCurrentClipboard(raw) } == S_OK {
+        return;
+    }
+    let gone = OFFERED.with(|o| o.borrow_mut().take());
+    drop(gone);
+}
+
 impl Clipboard for WinClipboard {
     fn watch(&mut self, on_change: OnChange) {
         self.shared.gate.watch(on_change);
+    }
+
+    fn paste(&self) -> Option<Arc<dyn Paste>> {
+        self.shared
+            .ole
+            .load(Ordering::SeqCst)
+            .then(|| Arc::new(WinPaste(self.shared.clone())) as Arc<dyn Paste>)
     }
 
     fn set(&mut self, formats: Formats) -> Result<(), ClipError> {

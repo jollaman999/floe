@@ -545,13 +545,13 @@ impl Drag {
     }
 
     /// The file copy says how copy `id` goes, or how it ended. True when it
-    /// ended and it is this drag's or one dropped before it was in (it is
-    /// then not put on the clipboard).
+    /// is this drag's or one dropped before it was in (it is then not put on
+    /// the clipboard, and a newer clipboard change leaves it).
     pub fn finished(&mut self, f: &Finished) -> bool {
         let (id, ok) = match f {
             Finished::Receiving { id, entries, .. } => {
                 self.receiving(*id, entries, Instant::now());
-                return false;
+                return self.ours(*id);
             }
             Finished::Received { id, .. } => (*id, true),
             Finished::ReceiveFailed { id, .. } => (*id, false),
@@ -589,6 +589,12 @@ impl Drag {
         }
         self.early.push_back((id, ok));
         false
+    }
+
+    /// Whether copy `id` is this drag's or one dropped before it was in.
+    fn ours(&self, id: u64) -> bool {
+        self.active.as_ref().is_some_and(|a| a.id == id)
+            || self.flowing.iter().any(|f| f.id() == id)
     }
 
     /// Copy `id` of `entries` is coming in: a part of it came at `now`.
@@ -1733,11 +1739,25 @@ pub(crate) mod tests {
             got: 0,
             total: 7,
         };
-        assert!(!watcher(&coming), "not an end");
+        assert!(watcher(&coming), "the drag's: kept off the clipboard");
         assert!(matches!(lock(&calls)[..], [Call::Streamed(..)]));
         assert_eq!(injected.try_recv().unwrap(), DOWN);
         assert_eq!(ctl.cmd(UP), None);
         assert_eq!(injected.try_recv().unwrap(), UP);
+        let part = Finished::Receiving {
+            id: 42,
+            entries: entries(7),
+            got: 3,
+            total: 7,
+        };
+        assert!(watcher(&part), "dropped, still coming: still the drag's");
+        let other = Finished::Receiving {
+            id: 43,
+            entries: entries(7),
+            got: 0,
+            total: 7,
+        };
+        assert!(!watcher(&other), "another copy is not");
         assert!(watcher(&received(42)), "off the clipboard");
     }
 

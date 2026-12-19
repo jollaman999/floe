@@ -100,6 +100,7 @@ impl ClipLink {
                 inner.queue(formats);
             }
         })));
+        share.paste_to(lock(&self.inner.clipboard).paste());
         *lock(&self.files) = Some(share);
     }
 
@@ -107,6 +108,7 @@ impl ClipLink {
     fn stop_files(&self) {
         if let Some(share) = lock(&self.files).take() {
             share.deliver_to(None);
+            share.paste_to(None);
         }
     }
 

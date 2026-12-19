@@ -2233,8 +2233,9 @@ where
                 Finished::ReceiveFailed { id, why } if relayed(id) => {
                     (Event::RelayIn(*id, Err(why.clone())), false)
                 }
+                // A drag's: not for the clipboard while it comes either.
                 Finished::Receiving { id, .. } if relayed(id) => {
-                    (Event::RelayComing(f.clone()), false)
+                    (Event::RelayComing(f.clone()), true)
                 }
                 _ => return false,
             };
