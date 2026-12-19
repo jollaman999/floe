@@ -45,8 +45,6 @@ mod drag;
 mod drag_mac;
 #[cfg(target_os = "linux")]
 mod drag_wayland;
-#[cfg_attr(not(windows), allow(dead_code))]
-mod drag_win;
 #[cfg(target_os = "linux")]
 mod drag_x11;
 #[cfg(target_os = "linux")]

@@ -35,8 +35,8 @@ use wayland_client::{
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
-use crate::drag::DragSink;
 use crate::drag_x11::format_uri_list;
+use dnd::sink::DragSink;
 
 const URI_LIST: &str = "text/uri-list";
 /// Longest wait for the surface to be under the cursor.

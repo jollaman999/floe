@@ -1,0 +1,103 @@
+//! Dragging files from one screen onto another: the parts the server and the
+//! client share.
+//!
+//! A [`source::DragSource`] (one per OS) learns which files the user drags
+//! toward another screen. A [`sink::DragSink`] (one per OS) starts a native
+//! drag of files that come from another screen.
+
+use std::fmt;
+use std::str::FromStr;
+
+pub mod sink;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod sink_win;
+pub mod source;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod source_win;
+
+#[cfg(windows)]
+pub use sink_win::WinSink;
+#[cfg(windows)]
+pub use source_win::WinSource;
+
+/// Where a log line goes: each program has its own prefix.
+pub type Log = fn(fmt::Arguments<'_>);
+
+/// Where the client screen sits relative to the server screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl FromStr for Side {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "left" => Ok(Side::Left),
+            "right" => Ok(Side::Right),
+            "top" => Ok(Side::Top),
+            "bottom" => Ok(Side::Bottom),
+            _ => Err(format!(
+                "unknown side {s:?}, expected left/right/top/bottom"
+            )),
+        }
+    }
+}
+
+impl Side {
+    /// The side across: left for right, top for bottom.
+    pub fn opposite(self) -> Side {
+        match self {
+            Side::Left => Side::Right,
+            Side::Right => Side::Left,
+            Side::Top => Side::Bottom,
+            Side::Bottom => Side::Top,
+        }
+    }
+}
+
+impl fmt::Display for Side {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Side::Left => "left",
+            Side::Right => "right",
+            Side::Top => "top",
+            Side::Bottom => "bottom",
+        })
+    }
+}
+
+/// Screen rectangle in pixels; `right` and `bottom` are exclusive (like Win32 `RECT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl Rect {
+    pub fn width(&self) -> i32 {
+        self.right - self.left
+    }
+
+    pub fn height(&self) -> i32 {
+        self.bottom - self.top
+    }
+
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        (self.left..self.right).contains(&x) && (self.top..self.bottom).contains(&y)
+    }
+
+    /// The pixel inside the rectangle closest to (x, y).
+    pub fn clamp(&self, x: i32, y: i32) -> (i32, i32) {
+        (
+            x.clamp(self.left, (self.right - 1).max(self.left)),
+            y.clamp(self.top, (self.bottom - 1).max(self.top)),
+        )
+    }
+}

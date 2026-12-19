@@ -23,9 +23,8 @@
 //! The parts that need no macOS calls are outside `imp`, so their tests run
 //! on every platform.
 
-use crate::Side;
-use crate::drag::Edge;
-use crate::edge::Rect;
+use dnd::source::Edge;
+use dnd::{Rect, Side};
 
 /// How wide the strip along the edge is, in points.
 const STRIP: f64 = 1.0;
@@ -173,9 +172,8 @@ mod imp {
     use std::time::{Duration, Instant};
 
     use super::{CocoaRect, STRIP, Watch, around, edge_screens, strip};
-    use crate::Side;
-    use crate::drag::{DragSource, Edge, OnFiles};
-    use crate::edge::Rect;
+    use dnd::source::{DragSource, Edge, OnFiles};
+    use dnd::{Rect, Side};
 
     type Id = *mut c_void;
     type Sel = *mut c_void;

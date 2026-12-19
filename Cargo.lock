@@ -434,6 +434,7 @@ name = "client"
 version = "0.1.3"
 dependencies = [
  "clip",
+ "dnd",
  "proto",
  "reis",
  "ring",
@@ -652,6 +653,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab8ecd87370524b461f8557c119c405552c396ed91fc0a8eec68679eab26f94a"
 dependencies = [
  "libloading",
+]
+
+[[package]]
+name = "dnd"
+version = "0.1.3"
+dependencies = [
+ "clip",
+ "proto",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2657,6 +2667,7 @@ name = "server"
 version = "0.1.3"
 dependencies = [
  "clip",
+ "dnd",
  "proto",
  "reis",
  "rustix 1.1.6",

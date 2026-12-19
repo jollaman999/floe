@@ -77,7 +77,7 @@ mod imp {
     use std::time::Duration;
 
     use super::{COVER_WINDOW, CocoaRect, ICON, START_WINDOW, around, operations};
-    use crate::drag::DragSink;
+    use dnd::sink::DragSink;
 
     type Id = *mut c_void;
     type Sel = *mut c_void;

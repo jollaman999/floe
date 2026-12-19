@@ -11,92 +11,16 @@
 //! (the local system never sees the release) until the source ends it at
 //! [`DragSource::end_drag`].
 
-use std::ops::Deref;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use dnd::source::{CursorState, DragSource, Edge, OnFiles, names_of};
 use proto::Msg;
-
-use crate::Side;
-
-/// Called by a source with the files of a drag; see [`DragSource::start`].
-/// Also tells the source where the cursor is ([`OnFiles::away`]), for
-/// drags it loses sight of on the way out.
-pub(crate) struct OnFiles {
-    report: Box<dyn Fn(Vec<PathBuf>) + Send + Sync>,
-    state: Arc<DragState>,
-}
-
-impl Deref for OnFiles {
-    type Target = dyn Fn(Vec<PathBuf>) + Send + Sync;
-
-    fn deref(&self) -> &Self::Target {
-        &*self.report
-    }
-}
-
-impl OnFiles {
-    /// Whether the cursor is on a client now.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn away(&self) -> bool {
-        self.state.away.load(Ordering::Acquire)
-    }
-
-    /// How many times the cursor went over to a client, with a drag or
-    /// without: a source sees a change even when the cursor is back by the
-    /// time it looks.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn crossings(&self) -> u64 {
-        self.state.crossings.load(Ordering::Acquire)
-    }
-}
 
 /// Starts sending `paths` to the client; returns the transfer id, `None`
 /// when they cannot be sent (no file channel).
 pub(crate) type Starter = Box<dyn Fn(Vec<PathBuf>) -> Option<u64> + Send + Sync>;
-
-/// A server border that leads to a client: where a source puts its drop
-/// target. Same meaning as `layout::Root`: `side` of the server desktop, on
-/// monitor number `server_monitor` of the OS monitor list when `Some`, else
-/// the outer border of the whole desktop on that side.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Edge {
-    pub side: Side,
-    pub server_monitor: Option<usize>,
-}
-
-/// Learns which files the user drags toward a client screen.
-///
-/// The hub calls [`open_source`] and then `start` when the input capture
-/// starts, `crossed` when a drag went over to a client, `end_drag` when that
-/// drag is over there, and `stop` when the capture stops; all on the hub
-/// thread, so they must return quickly.
-pub(crate) trait DragSource: Send {
-    /// Watches `edges` for a drag of files from another program. While a
-    /// file drag is over an edge, calls `on_files(paths)` with its local
-    /// paths (absolute, non-empty). When that drag leaves the edge again, is
-    /// dropped or called off locally, calls `on_files(vec![])`. `on_files`
-    /// may be called from any thread; the last call counts. It also tells
-    /// when the cursor goes over to a client and comes back. An error
-    /// leaves file drag off.
-    fn start(&mut self, edges: Vec<Edge>, on_files: OnFiles) -> Result<(), String>;
-
-    /// The cursor crossed to a client with the drag last reported. The
-    /// local button-up that follows goes to the client, not to the local
-    /// system, so the local drag stays alive until [`DragSource::end_drag`].
-    fn crossed(&mut self) {}
-
-    /// The drag that crossed is over on the client side: its button went
-    /// up there (the drop), it was called off there or here, or the cursor
-    /// came back. The source ends the local drag by declining it on its own
-    /// drop target, never letting it fall onto another window. Called once
-    /// per crossed drag.
-    fn end_drag(&mut self);
-
-    /// Stops watching and removes what `start` made.
-    fn stop(&mut self);
-}
 
 /// File drag off.
 #[cfg_attr(windows, allow(dead_code))]
@@ -116,7 +40,7 @@ impl DragSource for NoSource {
 pub(crate) fn open_source() -> Box<dyn DragSource> {
     #[cfg(windows)]
     {
-        Box::new(crate::drag_win::WinSource::new())
+        Box::new(dnd::WinSource::new(crate::log_line))
     }
     #[cfg(target_os = "linux")]
     {
@@ -174,26 +98,6 @@ pub(crate) struct DragState {
     ender: Mutex<Option<Ender>>,
 }
 
-/// The top-level names the client sees for `paths`, as the file copy names
-/// them: each item's file name, a later one with the name of an earlier one
-/// (case aside) left out.
-pub(crate) fn names_of(paths: &[PathBuf]) -> Vec<String> {
-    let mut seen: Vec<String> = Vec::new();
-    let mut out = Vec::new();
-    for name in paths
-        .iter()
-        .filter_map(|p| Path::file_name(p))
-        .map(|n| n.to_string_lossy().into_owned())
-    {
-        let key = name.to_ascii_lowercase();
-        if !seen.contains(&key) {
-            seen.push(key);
-            out.push(name);
-        }
-    }
-    out
-}
-
 impl DragState {
     pub fn new() -> Arc<DragState> {
         Arc::new(DragState::default())
@@ -210,10 +114,7 @@ impl DragState {
     /// The callback for [`DragSource::start`].
     pub fn on_files(self: &Arc<Self>) -> OnFiles {
         let me = self.clone();
-        OnFiles {
-            report: Box::new(move |paths| me.set_files(paths)),
-            state: self.clone(),
-        }
+        OnFiles::new(Box::new(move |paths| me.set_files(paths)), self.clone())
     }
 
     /// The engine moved the cursor onto a client (`true`) or back.
@@ -305,6 +206,16 @@ impl DragState {
     }
 }
 
+impl CursorState for DragState {
+    fn away(&self) -> bool {
+        self.away.load(Ordering::Acquire)
+    }
+
+    fn crossings(&self) -> u64 {
+        self.crossings.load(Ordering::Acquire)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,15 +226,6 @@ mod tests {
             .iter()
             .map(|n| PathBuf::from("/src").join(n))
             .collect()
-    }
-
-    #[test]
-    fn names_follow_the_file_copy() {
-        assert_eq!(
-            names_of(&paths(&["a.txt", "Dir", "A.TXT", "b"])),
-            ["a.txt", "Dir", "b"]
-        );
-        assert!(names_of(&[PathBuf::from("/")]).is_empty());
     }
 
     #[test]

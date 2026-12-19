@@ -15,8 +15,7 @@
 //! [`POLL_MS`]): shown all the time, they would take clicks at the screen
 //! border, such as on a scroll bar or the taskbar.
 
-use crate::Side;
-use crate::edge::Rect;
+use crate::{Rect, Side};
 
 /// Thickness of each strip, in pixels. The cursor stops on the last pixel of
 /// the border, so one would do; two leave room for rounding.
@@ -97,7 +96,7 @@ fn want_strips(down: bool, armed: &mut bool) -> bool {
 }
 
 #[cfg(windows)]
-pub(crate) use imp::WinSource;
+pub use imp::WinSource;
 
 #[cfg(windows)]
 mod imp {
@@ -142,8 +141,8 @@ mod imp {
     use windows_sys::core::{BOOL, GUID, HRESULT};
 
     use super::{POLL_MS, effect, strips, want_strips};
-    use crate::drag::{DragSource, Edge, OnFiles};
-    use crate::edge::Rect;
+    use crate::source::{DragSource, Edge, OnFiles};
+    use crate::{Log, Rect};
 
     /// Posted to the strip thread: the drag crossed, take the strips down.
     const WM_CROSSED: u32 = WM_APP + 1;
@@ -168,16 +167,18 @@ mod imp {
     }
 
     /// The Windows [`DragSource`].
-    pub(crate) struct WinSource {
+    pub struct WinSource {
         shared: Arc<Shared>,
         worker: Option<Worker>,
+        log: Log,
     }
 
     impl WinSource {
-        pub(crate) fn new() -> WinSource {
+        pub fn new(log: Log) -> WinSource {
             WinSource {
                 shared: Arc::default(),
                 worker: None,
+                log,
             }
         }
     }
@@ -229,7 +230,7 @@ mod imp {
             // the button-up that would end it goes to the client.
             let tid = self.shared.source_thread.load(Ordering::SeqCst);
             if tid != 0 {
-                cancel_drag(tid, false);
+                cancel_drag(tid, false, self.log);
             }
         }
 
@@ -239,7 +240,7 @@ mod imp {
             // capture, so no Escape reaches a program that is done.
             let tid = self.shared.source_thread.swap(0, Ordering::SeqCst);
             if tid != 0 {
-                cancel_drag(tid, true);
+                cancel_drag(tid, true, self.log);
             }
         }
 
@@ -257,7 +258,7 @@ mod imp {
     /// then cancels, so nothing is dropped on any window. Posted to the window
     /// holding the mouse capture (the drag's), else to the thread unless
     /// `only_captured`.
-    fn cancel_drag(tid: u32, only_captured: bool) {
+    fn cancel_drag(tid: u32, only_captured: bool, log: Log) {
         let mut gui: GUITHREADINFO = unsafe { zeroed() };
         gui.cbSize = size_of::<GUITHREADINFO>() as u32;
         // SAFETY: `gui` is a GUITHREADINFO with its size set.
@@ -284,19 +285,19 @@ mod imp {
             }
         };
         if posted {
-            log!(
+            log(format_args!(
                 "file drag: called off the drag on this computer (Escape to {})",
                 if capture.is_null() {
                     "its thread"
                 } else {
                     "its capture window"
                 }
-            );
+            ));
         } else {
-            log!(
+            log(format_args!(
                 "file drag: could not cancel the drag on this computer: {}",
                 std::io::Error::last_os_error()
-            );
+            ));
         }
     }
 

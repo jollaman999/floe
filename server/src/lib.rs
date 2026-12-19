@@ -20,7 +20,6 @@ use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
-use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -51,7 +50,6 @@ mod drag_escape;
 mod drag_mac;
 #[cfg(target_os = "linux")]
 mod drag_wayland;
-mod drag_win;
 #[cfg(target_os = "linux")]
 mod drag_x11;
 mod edge;
@@ -78,56 +76,9 @@ mod x11;
 #[cfg(target_os = "macos")]
 pub use drag_mac::pump_main;
 
+pub use dnd::Side;
 pub use edge::Align;
 pub use layout::Placement;
-
-/// Where the client screen sits relative to the server screen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Side {
-    Left,
-    Right,
-    Top,
-    Bottom,
-}
-
-impl FromStr for Side {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_ascii_lowercase().as_str() {
-            "left" => Ok(Side::Left),
-            "right" => Ok(Side::Right),
-            "top" => Ok(Side::Top),
-            "bottom" => Ok(Side::Bottom),
-            _ => Err(format!(
-                "unknown side {s:?}, expected left/right/top/bottom"
-            )),
-        }
-    }
-}
-
-impl Side {
-    /// The side across: left for right, top for bottom.
-    pub fn opposite(self) -> Side {
-        match self {
-            Side::Left => Side::Right,
-            Side::Right => Side::Left,
-            Side::Top => Side::Bottom,
-            Side::Bottom => Side::Top,
-        }
-    }
-}
-
-impl fmt::Display for Side {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Side::Left => "left",
-            Side::Right => "right",
-            Side::Top => "top",
-            Side::Bottom => "bottom",
-        })
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -1409,7 +1360,7 @@ struct Hub<F, C> {
     /// The file drag the source reports, shared with the engine.
     drag: Arc<drag::DragState>,
     /// The drag source, while the capture runs.
-    source: Option<Box<dyn drag::DragSource>>,
+    source: Option<Box<dyn dnd::source::DragSource>>,
     motions: Motions,
     members: Vec<Member>,
     target: Option<u64>,
@@ -1848,7 +1799,7 @@ where
             .plan
             .roots()
             .into_iter()
-            .map(|r| drag::Edge {
+            .map(|r| dnd::source::Edge {
                 side: r.side,
                 server_monitor: r.server_monitor,
             })

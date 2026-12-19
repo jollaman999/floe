@@ -27,7 +27,7 @@ use x11rb::protocol::xproto::{self, ConnectionExt as _};
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-use crate::drag::DragSink;
+use dnd::sink::DragSink;
 
 /// Longest wait for the drag window to be mapped under the cursor.
 const READY_WAIT: Duration = Duration::from_secs(2);

@@ -35,9 +35,8 @@ use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-use crate::Side;
-use crate::drag::{DragSource, Edge, OnFiles};
-use crate::edge::Rect;
+use dnd::source::{DragSource, Edge, OnFiles};
+use dnd::{Rect, Side};
 
 /// How thick a drop target strip is, in pixels. The capture crosses on the
 /// outermost pixel; a drag has to be over a strip a little before that.

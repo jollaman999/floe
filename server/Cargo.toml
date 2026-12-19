@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 proto.workspace = true
 clip = { path = "../clip" }
+dnd = { path = "../dnd" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 reis = { version = "0.7", default-features = false }

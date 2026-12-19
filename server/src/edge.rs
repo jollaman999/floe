@@ -4,37 +4,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::Side;
-
-/// Screen rectangle in pixels; `right` and `bottom` are exclusive (like Win32 `RECT`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Rect {
-    pub left: i32,
-    pub top: i32,
-    pub right: i32,
-    pub bottom: i32,
-}
-
-impl Rect {
-    pub fn width(&self) -> i32 {
-        self.right - self.left
-    }
-
-    pub fn height(&self) -> i32 {
-        self.bottom - self.top
-    }
-
-    pub fn contains(&self, x: i32, y: i32) -> bool {
-        (self.left..self.right).contains(&x) && (self.top..self.bottom).contains(&y)
-    }
-
-    /// The pixel inside the rectangle closest to (x, y).
-    pub fn clamp(&self, x: i32, y: i32) -> (i32, i32) {
-        (
-            x.clamp(self.left, (self.right - 1).max(self.left)),
-            y.clamp(self.top, (self.bottom - 1).max(self.top)),
-        )
-    }
-}
+pub use dnd::Rect;
 
 /// Client screen size in client pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

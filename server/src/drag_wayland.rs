@@ -83,11 +83,11 @@ use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, event
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
-use crate::Side;
-use crate::drag::{DragSource, Edge, OnFiles};
 use crate::drag_escape::DragEscape;
 use crate::drag_x11::{STRIP, parse_uri_list};
 use crate::engine::LATE_DRAG;
+use dnd::Side;
+use dnd::source::{DragSource, Edge, OnFiles};
 
 const URI_LIST: &str = "text/uri-list";
 /// Longest wait on the Wayland connection before commands are looked at.

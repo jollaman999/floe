@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 proto.workspace = true
 clip = { path = "../clip" }
+dnd = { path = "../dnd" }
 
 [dev-dependencies]
 ring.workspace = true

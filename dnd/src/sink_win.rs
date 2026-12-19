@@ -78,7 +78,7 @@ impl Hold {
 }
 
 #[cfg(windows)]
-pub(crate) use imp::WinSink;
+pub use imp::WinSink;
 
 #[cfg(windows)]
 mod imp {
@@ -121,7 +121,8 @@ mod imp {
     use windows_sys::core::{BOOL, GUID, HRESULT};
 
     use super::{ARM_WAIT, GRIP, Hold, Step};
-    use crate::drag::DragSink;
+    use crate::Log;
+    use crate::sink::DragSink;
 
     const IID_IUNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_c000_000000000046);
     const IID_IDATAOBJECT: GUID = GUID::from_u128(0x0000010e_0000_0000_c000_000000000046);
@@ -129,19 +130,16 @@ mod imp {
     /// Largest format another program may store with `SetData`.
     const SET_DATA_MAX: usize = 16 << 20;
 
-    fn log(msg: impl AsRef<str>) {
-        eprintln!("{} client: {}", crate::APP, msg.as_ref());
-    }
-
     /// The Windows [`DragSink`].
-    pub(crate) struct WinSink {
+    pub struct WinSink {
         /// The drag going on: its cancel flag and thread.
         current: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
+        log: Log,
     }
 
     impl WinSink {
-        pub(crate) fn new() -> WinSink {
-            WinSink { current: None }
+        pub fn new(log: Log) -> WinSink {
+            WinSink { current: None, log }
         }
     }
 
@@ -163,9 +161,10 @@ mod imp {
             let cancelled = Arc::new(AtomicBool::new(false));
             let (tx, rx) = mpsc::sync_channel(1);
             let flag = cancelled.clone();
+            let log = self.log;
             let thread = thread::Builder::new()
                 .name("drag-sink".into())
-                .spawn(move || drag_thread(names, flag, tx))
+                .spawn(move || drag_thread(names, flag, tx, log))
                 .map_err(|e| format!("starting the drag thread: {e}"))?;
             match rx.recv() {
                 Ok(Ok(())) => {
@@ -306,6 +305,7 @@ mod imp {
         paths: Vec<String>,
         cancelled: Arc<AtomicBool>,
         ready: mpsc::SyncSender<Result<(), String>>,
+        log: Log,
     ) {
         // SAFETY: once on this thread, undone at the end of it.
         let hr = unsafe { OleInitialize(null()) };
@@ -348,11 +348,11 @@ mod imp {
             };
             match hr {
                 DRAGDROP_S_DROP if effect != 0 => {
-                    log(format!("file drag: dropped {} item(s)", paths.len()))
+                    log(format_args!("file drag: dropped {} item(s)", paths.len()))
                 }
-                DRAGDROP_S_DROP => log("file drag: let go where nothing takes files"),
-                DRAGDROP_S_CANCEL => log("file drag: cancelled"),
-                _ => log(format!("file drag: DoDragDrop failed: {hr:#010x}")),
+                DRAGDROP_S_DROP => log(format_args!("file drag: let go where nothing takes files")),
+                DRAGDROP_S_CANCEL => log(format_args!("file drag: cancelled")),
+                _ => log(format_args!("file drag: DoDragDrop failed: {hr:#010x}")),
             }
             // SAFETY: the references `create` made.
             unsafe {
@@ -360,7 +360,9 @@ mod imp {
                 DropSource::release(source as *mut c_void);
             }
         } else if !cancelled.load(Ordering::SeqCst) {
-            log("file drag: the button-down never came; no drag");
+            log(format_args!(
+                "file drag: the button-down never came; no drag"
+            ));
         }
         // SAFETY: what this thread made, taken down on it.
         unsafe {

@@ -19,6 +19,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use clip::files::{Finished, Notice, Reason};
+use dnd::sink::{DragSink, paths_in};
 use proto::Msg;
 
 use crate::inject::{Cmd, CmdSender};
@@ -41,35 +42,6 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Starts and ends the native drag on this system.
-///
-/// When `begin` runs, Enter is injected, and so is the button-down of the
-/// drag unless [`DragSink::press_after_begin`]; the cursor goes on moving as
-/// usual. Calls never overlap; `cancel` only follows a `begin` that went
-/// through.
-pub(crate) trait DragSink: Send {
-    /// Starts a drag at the cursor carrying `paths`. They do not exist yet:
-    /// they do, complete and checked, by the time the held button-up is
-    /// injected. Returns at once (the drag runs on a thread or loop of the
-    /// sink's own); an error calls the drag off.
-    fn begin(&mut self, paths: Vec<PathBuf>) -> Result<(), String>;
-
-    /// Ends the drag without a drop. The held button-up, if any, is injected
-    /// right after this returns and must not drop.
-    fn cancel(&mut self);
-
-    /// The held button-up was just injected: the drop happens.
-    fn dropped(&mut self) {}
-
-    /// True when the drag's button-down must land on a window of the
-    /// sink's own: the core calls `begin` first (it returns once that
-    /// window is under the cursor) and injects the button-down after it.
-    /// False: the button-down is injected first, then `begin` runs.
-    fn press_after_begin(&self) -> bool {
-        false
-    }
-}
-
 /// Refuses every drag; the server is told it is off.
 #[cfg_attr(windows, allow(dead_code))]
 pub(crate) struct NoSink;
@@ -86,7 +58,7 @@ impl DragSink for NoSink {
 pub(crate) fn open_sink() -> Box<dyn DragSink> {
     #[cfg(windows)]
     {
-        Box::new(crate::drag_win::WinSink::new())
+        Box::new(dnd::WinSink::new(|args| log(args.to_string())))
     }
     #[cfg(target_os = "linux")]
     {
@@ -110,24 +82,6 @@ pub(crate) fn open_sink() -> Box<dyn DragSink> {
 
 /// The sink, kept across connections.
 pub(crate) type SharedSink = Arc<Mutex<Box<dyn DragSink>>>;
-
-/// The paths `names` (top-level names from `DragFiles`) are received at
-/// under `dir`; an error when one could leave `dir`.
-pub(crate) fn paths_in(dir: &Path, names: &[String]) -> Result<Vec<PathBuf>, String> {
-    if names.is_empty() {
-        return Err("no files".into());
-    }
-    names
-        .iter()
-        .map(|n| {
-            clip::files::check_name(n)?;
-            if n.contains('/') {
-                return Err(format!("{n:?} is not a top-level name"));
-            }
-            Ok(dir.join(n))
-        })
-        .collect()
-}
 
 /// The drag going on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
