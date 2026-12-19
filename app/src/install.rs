@@ -86,7 +86,7 @@ fn managed_at(exe: &Path) -> Option<Managed> {
 
 /// The program that starts at login: the package's when a package manager
 /// keeps Floe, else the copy Install put in its fixed place.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", windows))]
 fn program() -> PathBuf {
     managed().map_or_else(paths::bin, |m| m.program)
 }
