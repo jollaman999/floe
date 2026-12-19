@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="931" height="611" viewBox="0 0 931 611" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="Cursor latency of Floe, Deskflow and Lan Mouse from a Windows server">
-<rect x="0.5" y="0.5" width="930" height="610" rx="10" fill="#ffffff" stroke="#d0d7de"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="931" height="574" viewBox="0 0 931 574" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="Cursor latency of Floe, Deskflow and Lan Mouse from a Windows server">
+<rect x="0.5" y="0.5" width="930" height="573" rx="10" fill="#ffffff" stroke="#d0d7de"/>
 <text x="24" y="40" font-size="20" font-weight="600" fill="#191919">Cursor latency from a Windows server, mouse move to client cursor (lower is better)</text>
 <text x="24" y="62" font-size="13" fill="#666666">Per-event time from injecting a motion on the server to the client cursor reaching it, in milliseconds</text>
 <rect x="24" y="80" width="12" height="12" rx="2" fill="#257de0"/>
@@ -113,7 +113,5 @@
 <text x="24" y="484" font-size="11.5" fill="#666666">Server: Intel Core i9-9900K, Windows 11 Pro 26H2 (build 26300.10251), each tool's Windows build.</text>
 <text x="24" y="504" font-size="11.5" fill="#666666">Client: Intel N100, Ubuntu 26.04.1 LTS, GNOME Shell 50.1 (Wayland), each tool's Linux build, input through the desktop portal (libei); screen 1920x1080.</text>
 <text x="24" y="524" font-size="11.5" fill="#666666">Network: the same 2.5 Gbit wired LAN; clean, or with 1% loss and 0 to 4 ms of delay (2 ms jitter) added on the client's link in both directions.</text>
-<text x="24" y="544" font-size="11.5" fill="#666666">Method: scripted 800 px strokes of relative moves, 10 per run, 3 runs per bar; the bars pool every event of those runs. A real-time Wayland client timestamps</text>
-<text x="24" y="561" font-size="11.5" fill="#666666">every cursor move; UDP ping-pong before and after each run maps the two clocks (within ±0.07 ms, drift corrected).</text>
-<text x="24" y="581" font-size="11.5" fill="#666666">Lan Mouse sends relative moves, so a lost one leaves the cursor behind for the rest of the stroke, which counts as latency here.</text>
+<text x="24" y="544" font-size="11.5" fill="#666666">Lan Mouse sends relative moves, so a lost one leaves the cursor behind for the rest of the stroke, which counts as latency here.</text>
 </svg>
