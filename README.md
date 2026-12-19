@@ -131,7 +131,7 @@ at the median and at the 99th percentile.
    | macOS on Apple silicon | `floe-macos-aarch64` |
    | macOS on Intel | `floe-macos-x86_64` |
    | Ubuntu, Debian (x86_64) | `floe_X.Y.Z_amd64.deb` |
-   | Fedora, openSUSE (x86_64) | `floe-X.Y.Z-1.x86_64.rpm` |
+   | RHEL 10, Rocky Linux 10, Fedora, openSUSE (x86_64) | `floe-X.Y.Z-1.x86_64.rpm` |
 
    `SHA256SUMS` in the release lists their checksums. Use the same Floe
    version on every computer: different versions may not connect.
@@ -143,7 +143,7 @@ at the median and at the 99th percentile.
    | macOS, Linux x86_64 ([Homebrew](https://brew.sh)) | `brew install jollaman999/floe/floe` |
    | Windows ([Scoop](https://scoop.sh)) | `scoop bucket add floe https://github.com/jollaman999/scoop-floe`, then `scoop install floe` |
    | Ubuntu, Debian (the `.deb` above) | `sudo apt install ./floe_X.Y.Z_amd64.deb` |
-   | Fedora (the `.rpm` above) | `sudo dnf install ./floe-X.Y.Z-1.x86_64.rpm` |
+   | RHEL 10, Rocky Linux 10, Fedora (the `.rpm` above) | `sudo dnf install ./floe-X.Y.Z-1.x86_64.rpm` |
    | openSUSE (the `.rpm` above) | `sudo zypper install --allow-unsigned-rpm ./floe-X.Y.Z-1.x86_64.rpm` |
 
    Installed that way, run `floe` in place of the file names below. A `.deb`

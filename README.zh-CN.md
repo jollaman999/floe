@@ -116,7 +116,7 @@ Lan Mouse 0.71 毫秒，Deskflow 1.82 毫秒）：光标在 Floe 客户端上移
    | Apple 芯片的 macOS | `floe-macos-aarch64` |
    | Intel 的 macOS | `floe-macos-x86_64` |
    | Ubuntu、Debian（x86_64） | `floe_X.Y.Z_amd64.deb` |
-   | Fedora、openSUSE（x86_64） | `floe-X.Y.Z-1.x86_64.rpm` |
+   | RHEL 10、Rocky Linux 10、Fedora、openSUSE（x86_64） | `floe-X.Y.Z-1.x86_64.rpm` |
 
    发布页中的 `SHA256SUMS` 列出了这些文件的校验和。每台电脑上请使用相同版本的 Floe：
    版本不同可能无法连接。
@@ -128,7 +128,7 @@ Lan Mouse 0.71 毫秒，Deskflow 1.82 毫秒）：光标在 Floe 客户端上移
    | macOS、Linux x86_64（[Homebrew](https://brew.sh)） | `brew install jollaman999/floe/floe` |
    | Windows（[Scoop](https://scoop.sh)） | `scoop bucket add floe https://github.com/jollaman999/scoop-floe`，然后 `scoop install floe` |
    | Ubuntu、Debian（上面的 `.deb`） | `sudo apt install ./floe_X.Y.Z_amd64.deb` |
-   | Fedora（上面的 `.rpm`） | `sudo dnf install ./floe-X.Y.Z-1.x86_64.rpm` |
+   | RHEL 10、Rocky Linux 10、Fedora（上面的 `.rpm`） | `sudo dnf install ./floe-X.Y.Z-1.x86_64.rpm` |
    | openSUSE（上面的 `.rpm`） | `sudo zypper install --allow-unsigned-rpm ./floe-X.Y.Z-1.x86_64.rpm` |
 
    用这种方式安装时，请把下文中的文件名换成 `floe`。用 `.deb` 或 `.rpm` 安装的，

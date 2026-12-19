@@ -129,7 +129,7 @@ Lan Mouse 0.71 ms、Deskflow 1.82 ms)。Floe のクライアントはカーソ�
    | Apple シリコンの macOS | `floe-macos-aarch64` |
    | Intel の macOS | `floe-macos-x86_64` |
    | Ubuntu、Debian (x86_64) | `floe_X.Y.Z_amd64.deb` |
-   | Fedora、openSUSE (x86_64) | `floe-X.Y.Z-1.x86_64.rpm` |
+   | RHEL 10、Rocky Linux 10、Fedora、openSUSE (x86_64) | `floe-X.Y.Z-1.x86_64.rpm` |
 
    リリースの `SHA256SUMS` に各ファイルのチェックサムが載っています。すべての
    コンピューターで同じバージョンの Floe を使ってください。バージョンが違うと接続
@@ -142,7 +142,7 @@ Lan Mouse 0.71 ms、Deskflow 1.82 ms)。Floe のクライアントはカーソ�
    | macOS、Linux x86_64 ([Homebrew](https://brew.sh)) | `brew install jollaman999/floe/floe` |
    | Windows ([Scoop](https://scoop.sh)) | `scoop bucket add floe https://github.com/jollaman999/scoop-floe` のあと `scoop install floe` |
    | Ubuntu、Debian (上の `.deb`) | `sudo apt install ./floe_X.Y.Z_amd64.deb` |
-   | Fedora (上の `.rpm`) | `sudo dnf install ./floe-X.Y.Z-1.x86_64.rpm` |
+   | RHEL 10、Rocky Linux 10、Fedora (上の `.rpm`) | `sudo dnf install ./floe-X.Y.Z-1.x86_64.rpm` |
    | openSUSE (上の `.rpm`) | `sudo zypper install --allow-unsigned-rpm ./floe-X.Y.Z-1.x86_64.rpm` |
 
    この方法でインストールした場合は、以下のファイル名の代わりに `floe` を実行します。
