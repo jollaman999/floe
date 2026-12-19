@@ -22,6 +22,10 @@ use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
     SetProcessDpiAwarenessContext,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
+};
 use windows_sys::Win32::UI::Input::{
     GetRawInputBuffer, GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, MOUSE_VIRTUAL_DESKTOP,
     RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT, RIDEV_INPUTSINK, RIDEV_REMOVE,
@@ -29,17 +33,17 @@ use windows_sys::Win32::UI::Input::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    EVENT_SYSTEM_FOREGROUND, GetCursorPos, GetMessageW, GetSystemMetrics, HC_ACTION, HHOOK,
-    HWND_MESSAGE, HWND_TOPMOST, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, LLKHF_UP, LWA_ALPHA,
-    MA_NOACTIVATE, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, RegisterClassExW,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor, SetCursorPos, SetLayeredWindowAttributes, SetTimer,
-    SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, UnregisterClassW,
+    EVENT_SYSTEM_FOREGROUND, GetClassNameW, GetCursorPos, GetMessageW, GetSystemMetrics, HC_ACTION,
+    HHOOK, HWND_MESSAGE, HWND_TOPMOST, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, LLKHF_UP,
+    LWA_ALPHA, MA_NOACTIVATE, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
+    RegisterClassExW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor, SetCursorPos, SetLayeredWindowAttributes,
+    SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, UnregisterClassW,
     WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_INPUT, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WM_XBUTTONDOWN,
     WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    WS_POPUP, WindowFromPoint, XBUTTON1, XBUTTON2,
 };
 
 use crate::edge::Rect;
@@ -61,6 +65,22 @@ const RECENTER_AT: i32 = 200;
 const MOVES_FROM_HOOK: bool = true;
 /// Shows (wparam 1) or hides (0) the veil that hides the server's cursor.
 const WM_VEIL: u32 = WM_APP + 4;
+/// Asks the capture thread to let go here of the buttons of a file drag
+/// carried to the client (wparam: bit `n` for button `n`, as
+/// [`Engine::drag_buttons`]); see [`let_go_of_carried_drag`].
+const WM_DRAG_UP: u32 = WM_APP + 5;
+/// In `dwExtraInfo` of the input Floe puts in with `SendInput` ("Floe" in
+/// ASCII). The hooks pass it on untouched: it is not the user's, and the
+/// engine must not see it.
+const INJECTED: usize = 0x466C_6F65;
+/// The `SendInput` up of each button: button, flags, `mouseData`.
+const BUTTON_UPS: [(u8, u32, u32); 5] = [
+    (BUTTON_LEFT, MOUSEEVENTF_LEFTUP, 0),
+    (BUTTON_MIDDLE, MOUSEEVENTF_MIDDLEUP, 0),
+    (BUTTON_RIGHT, MOUSEEVENTF_RIGHTUP, 0),
+    (BUTTON_BACK, MOUSEEVENTF_XUP, XBUTTON1 as u32),
+    (BUTTON_FORWARD, MOUSEEVENTF_XUP, XBUTTON2 as u32),
+];
 const STATS_TIMER: usize = 1;
 
 type HookProc = unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT;
@@ -206,6 +226,19 @@ impl Ctx {
                     unsafe { SetCursor(null_mut()) };
                     warp = Some(at);
                     unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_VEIL, 1, 0) };
+                    // A file drag came along: its button is let go here
+                    // once the cursor is on the anchor under the veil.
+                    let carried = self.engine.drag_buttons();
+                    if carried != 0 {
+                        unsafe {
+                            PostThreadMessageW(
+                                GetCurrentThreadId(),
+                                WM_DRAG_UP,
+                                carried as WPARAM,
+                                0,
+                            )
+                        };
+                    }
                     // Not from inside a hook callback: the message loop does it.
                     unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_REHOOK, 0, 0) };
                 }
@@ -528,13 +561,41 @@ fn warp(to: Option<(i32, i32)>) {
     }
 }
 
+/// Input marked [`INJECTED`] goes on without the engine seeing it, but for a
+/// button-up of ours no longer over the veil (see [`let_go_of_carried_drag`]),
+/// which is dropped.
 unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
-        if let Some((swallow, to)) = with_ctx(|c| {
-            let s = c.on_mouse(wparam as u32, info);
-            (s, c.flush())
-        }) {
+        if info.dwExtraInfo == INJECTED
+            && matches!(
+                wparam as u32,
+                WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP
+            )
+        {
+            // The cursor may have come back to the server between putting
+            // the up in and Windows taking it: then the up would land on a
+            // real window there, the files with it.
+            let veil = VEIL.with(|v| v.get());
+            let under = unsafe { WindowFromPoint(info.pt) };
+            if veil.is_null() || under != veil {
+                with_ctx(|c| {
+                    c.log(format!(
+                        "file drag: dropped our own button-up: the cursor at ({}, {}) is no longer over the veil (window {under:?} \"{}\")",
+                        info.pt.x,
+                        info.pt.y,
+                        class_of(under)
+                    ))
+                });
+                return 1;
+            }
+        }
+        if info.dwExtraInfo != INJECTED
+            && let Some((swallow, to)) = with_ctx(|c| {
+                let s = c.on_mouse(wparam as u32, info);
+                (s, c.flush())
+            })
+        {
             warp(to);
             if swallow {
                 return 1;
@@ -544,17 +605,20 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
     unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
 }
 
+/// Input marked [`INJECTED`] goes on without the engine seeing it.
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
         let down = info.flags & LLKHF_UP == 0;
         let extended = info.flags & LLKHF_EXTENDED != 0;
-        if let Some((swallow, to)) = with_ctx(|c| {
-            let s = c
-                .engine
-                .on_key(info.vkCode, info.scanCode, extended, down, &mut c.out);
-            (s, c.flush())
-        }) {
+        if info.dwExtraInfo != INJECTED
+            && let Some((swallow, to)) = with_ctx(|c| {
+                let s = c
+                    .engine
+                    .on_key(info.vkCode, info.scanCode, extended, down, &mut c.out);
+                (s, c.flush())
+            })
+        {
             warp(to);
             if swallow {
                 return 1;
@@ -562,6 +626,108 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         }
     }
     unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+}
+
+/// The cursor went over to the client carrying a file drag whose buttons
+/// are still down here. The server's cursor was seen next to the client's:
+/// Windows' drag loop (`DoDragDrop`) presumably holds the mouse capture and
+/// sets the cursor itself, which the veil cannot hide, and the hook swallows
+/// the real button-up, which goes to the client, so the drag here would go
+/// on until the cursor comes back. Escape (see `WinSource::crossed`) may not
+/// end it. Puts that up in now, marked [`INJECTED`], so the drag loop ends
+/// over the veil, which takes no drop, and lets go of the capture. Only while
+/// the veil is the window under the cursor: over any other window the files
+/// could be dropped there.
+///
+/// The hooks pass the marked up on without the engine seeing it: to the
+/// engine the buttons are still held on the client, and the user's own
+/// release later goes to the client as before.
+fn let_go_of_carried_drag(buttons: u32) {
+    let at = with_ctx(|c| {
+        if !c.engine.is_remote() {
+            return Err("the cursor is back on the server".to_string());
+        }
+        let mut p = POINT { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut p) } == 0 {
+            return Err(format!(
+                "no cursor position: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let veil = VEIL.with(|v| v.get());
+        let under = unsafe { WindowFromPoint(p) };
+        if veil.is_null() || under != veil {
+            let anchor = c
+                .anchor
+                .held()
+                .map_or("none".to_string(), |(x, y)| format!("({x}, {y})"));
+            return Err(format!(
+                "the window under the cursor at ({}, {}) is {under:?} \"{}\", not the veil (anchor {anchor})",
+                p.x,
+                p.y,
+                class_of(under)
+            ));
+        }
+        Ok((p.x, p.y))
+    });
+    let result = match at {
+        None => return,
+        Some(Err(why)) => Err(why),
+        Some(Ok(at)) => {
+            let inputs: Vec<INPUT> = BUTTON_UPS
+                .iter()
+                .filter(|&&(button, ..)| buttons & (1u32 << button) != 0)
+                .map(|&(_, flags, data)| INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dx: 0,
+                            dy: 0,
+                            mouseData: data,
+                            dwFlags: flags,
+                            time: 0,
+                            dwExtraInfo: INJECTED,
+                        },
+                    },
+                })
+                .collect();
+            let n = unsafe {
+                SendInput(
+                    inputs.len() as u32,
+                    inputs.as_ptr(),
+                    size_of::<INPUT>() as i32,
+                )
+            };
+            if n as usize == inputs.len() {
+                Ok(at)
+            } else {
+                Err(format!(
+                    "SendInput put in {n} of {}: {}",
+                    inputs.len(),
+                    std::io::Error::last_os_error()
+                ))
+            }
+        }
+    };
+    with_ctx(|c| match result {
+        Ok((x, y)) => {
+            if proto::status::verbose() {
+                c.log(format!(
+                    "file drag: put the button-up (buttons {buttons:#x}) in here over the veil at ({x}, {y}), so the drag on this computer ends"
+                ));
+            }
+        }
+        Err(why) => c.log(format!(
+            "file drag: did not put the button-up (buttons {buttons:#x}) in here: {why}"
+        )),
+    });
+}
+
+/// The window class of `hwnd`, for the log.
+fn class_of(hwnd: HWND) -> String {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -1026,6 +1192,10 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
         }
         if msg.hwnd.is_null() && msg.message == WM_REHOOK {
             rehook_keyboard();
+            continue;
+        }
+        if msg.hwnd.is_null() && msg.message == WM_DRAG_UP {
+            let_go_of_carried_drag(msg.wParam as u32);
             continue;
         }
         if msg.hwnd.is_null() && msg.message == WM_VEIL {

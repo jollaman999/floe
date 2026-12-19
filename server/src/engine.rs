@@ -214,6 +214,13 @@ impl Engine {
         matches!(self.mode, Mode::Remote(_))
     }
 
+    /// Bit `n` set: button `n` holds a file drag carried to the client, still
+    /// down there. Its release is the client's: the up the hook sees for it
+    /// goes to the client.
+    pub fn drag_buttons(&self) -> u32 {
+        self.drag_buttons
+    }
+
     /// Virtual cursor position on the client while remote.
     pub fn virtual_cursor(&self) -> Option<(i32, i32)> {
         match self.mode {
@@ -1028,6 +1035,7 @@ pub(crate) mod tests {
         // Moving a window: no file drag, no crossing.
         assert!(!e.on_local_move(&hit(1919, 540), &mut out));
         assert!(out.is_empty());
+        assert_eq!(e.drag_buttons(), 0);
 
         d.set_files(vec!["/src/a.txt".into(), "/src/b".into()]);
         assert!(e.on_local_move(&hit(1919, 540), &mut out));
@@ -1051,6 +1059,12 @@ pub(crate) mod tests {
         );
         assert_eq!(d.crossed(), Some(100));
         assert!(!d.file_drag(), "the drag is the client's now");
+        assert_eq!(e.drag_buttons(), bit(BUTTON_LEFT));
+        out.clear();
+        // Another button pressed and let go on the client is not the drag's.
+        assert!(e.on_button(BUTTON_RIGHT, true, &mut out));
+        assert!(e.on_button(BUTTON_RIGHT, false, &mut out));
+        assert_eq!(e.drag_buttons(), bit(BUTTON_LEFT));
         out.clear();
         // The release is the client's, where the drop waits for the files.
         assert!(e.on_button(BUTTON_LEFT, false, &mut out));
@@ -1061,6 +1075,7 @@ pub(crate) mod tests {
                 down: false
             })]
         );
+        assert_eq!(e.drag_buttons(), 0);
         out.clear();
         // Nothing held is let go again when the cursor comes back.
         e.on_raw_motion(-1, 0, &mut out);
@@ -1077,6 +1092,7 @@ pub(crate) mod tests {
         assert!(e.on_local_move(&hit(1919, 540), &mut out));
         assert!(f.away());
         assert_eq!(f.crossings(), 1);
+        assert_eq!(e.drag_buttons(), 0, "nothing carried");
         e.on_raw_motion(-1, 0, &mut out);
         assert!(!e.is_remote());
         assert!(!f.away());
