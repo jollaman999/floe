@@ -103,7 +103,6 @@ pub(crate) fn start(
             inputs: Vec::new(),
             failing: false,
             failures: 0,
-            input_us: PATH_INPUT_US_START,
         },
         &rx,
     ));
@@ -260,8 +259,6 @@ struct Injector {
     /// The last `SendInput` failed; the next success is logged.
     failing: bool,
     failures: u64,
-    /// What one input costs `SendInput` here, in microseconds, averaged.
-    input_us: f64,
 }
 
 /// The `inject` thread: runs until the connection side goes away; returns why.
@@ -353,7 +350,6 @@ impl Injector {
 
     /// `SendInput`, logging when it starts and stops failing.
     fn send(&mut self, records: &[INPUT]) {
-        let started = Instant::now();
         let sent = unsafe {
             SendInput(
                 records.len() as u32,
@@ -361,10 +357,6 @@ impl Injector {
                 size_of::<INPUT>() as i32,
             )
         };
-        if !records.is_empty() {
-            let each = started.elapsed().as_secs_f64() * 1e6 / records.len() as f64;
-            self.input_us += (each - self.input_us) / 32.0;
-        }
         if sent as usize == records.len() {
             if self.failing {
                 log("SendInput works again");
@@ -406,12 +398,6 @@ impl Injector {
     }
 }
 
-/// How much later the newest position of a burst may go in than alone, so
-/// that some of the positions before it go in with it.
-const PATH_BUDGET_US: f64 = 1000.0;
-/// What one input is taken to cost before it was measured.
-const PATH_INPUT_US_START: f64 = 350.0;
-
 impl MoveNow for Injector {
     /// One `SendInput` of one absolute move, as `apply` does for a lone
     /// motion, with no allocation. A failed `SendInput` (another desktop is
@@ -430,37 +416,6 @@ impl MoveNow for Injector {
         if winmap::inputs_of(&op, &self.layout.desk, &mut self.inputs) {
             let record = [to_win(&self.inputs[0])];
             self.send(&record);
-        }
-        self.log_stats();
-        true
-    }
-
-    /// The newest position and as many before it, evenly spread, as
-    /// `SendInput` takes in [`PATH_BUDGET_US`] beyond the newest alone, in
-    /// one call: a stroke keeps more of its shape, and the newest is at most
-    /// that much later than alone.
-    fn path_now(&mut self, points: &[(i32, i32)]) -> bool {
-        let extra = (PATH_BUDGET_US / self.input_us.max(1.0)) as usize;
-        let n = points.len();
-        let keep = (extra + 1).clamp(1, n);
-        let mut records = Vec::with_capacity(keep);
-        for &(x, y) in (1..=keep).map(|k| &points[k * n / keep - 1]) {
-            let Some((x, y)) = self.state.state.motion(x, y) else {
-                continue;
-            };
-            self.inputs.clear();
-            let op = Op::MoveTo {
-                x: x as f32,
-                y: y as f32,
-            };
-            if winmap::inputs_of(&op, &self.layout.desk, &mut self.inputs) {
-                records.push(to_win(&self.inputs[0]));
-                self.moves += 1;
-                self.status.count_motion();
-            }
-        }
-        if !records.is_empty() {
-            self.send(&records);
         }
         self.log_stats();
         true
