@@ -7,14 +7,17 @@
 //! the side and the names; an empty list when the drag leaves. When the
 //! cursor crosses, the server sends `Msg::DragSend`: the files go out on the
 //! file channel as that copy, and the drag here is called off, since its
-//! button-up (sent next by the server) must not drop it on any window here.
+//! button-up (sent next by the server) must not drop it on any window here:
+//! the strips stay up and refuse it until the buttons are up. A
+//! `Msg::DragCancel` for that copy stops sending it.
 //!
 //! The drag this client's own sink started (files coming from the server,
 //! `Msg::DragFiles`) is not reported.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use dnd::source::{CursorState, DragSource, Edge, OnFiles, names_of};
 use dnd::{Rect, Side};
@@ -26,6 +29,9 @@ use crate::cliplink::ClipLink;
 const SIDES: [Side; 4] = [Side::Left, Side::Right, Side::Top, Side::Bottom];
 /// Folders of the sink's drags kept to tell them apart.
 const SINK_DIRS_MAX: usize = 4;
+/// How long after a drag was seen at a border a crossing with none over it
+/// still ends that drag here.
+const RECENT: Duration = Duration::from_secs(2);
 
 fn log(msg: impl AsRef<str>) {
     eprintln!("{} client: {}", crate::APP, msg.as_ref());
@@ -90,6 +96,36 @@ fn edges(sides: u8, monitors: &[Rect]) -> Vec<Edge> {
     out
 }
 
+/// `path` as compared with the sink's folders: the real path when it
+/// exists, without the `\\?\` prefix, `/` for separators, lower case
+/// (Windows paths are case-insensitive), no separator at the end.
+fn path_key(path: &Path) -> String {
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = real.to_string_lossy();
+    let s = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s.into_owned()
+    };
+    s.replace('\\', "/")
+        .to_lowercase()
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// Whether every one of `paths` is in one of `dirs` (the sink's folders).
+fn from_sink(paths: &[PathBuf], dirs: &[PathBuf]) -> bool {
+    let paths: Vec<String> = paths.iter().map(|p| path_key(p)).collect();
+    dirs.iter().map(|d| path_key(d)).any(|d| {
+        !d.is_empty()
+            && paths
+                .iter()
+                .all(|p| p.strip_prefix(&d).is_some_and(|r| r.starts_with('/')))
+    })
+}
+
 /// What the drag needs from the file copy.
 pub(crate) trait Outbox {
     /// Sends the files at `paths` as copy `id`; false when they cannot go
@@ -99,6 +135,9 @@ pub(crate) trait Outbox {
     /// Where copy `id` from the server is received; `None` when file copy
     /// is off.
     fn dir_of(&self, id: u64) -> Option<PathBuf>;
+
+    /// Stops sending copy `id`, if it is the one going out.
+    fn cancel(&self, id: u64);
 }
 
 impl Outbox for Option<&ClipLink> {
@@ -111,6 +150,12 @@ impl Outbox for Option<&ClipLink> {
 
     fn dir_of(&self, id: u64) -> Option<PathBuf> {
         self.and_then(ClipLink::files).map(|f| f.dir_of(id))
+    }
+
+    fn cancel(&self, id: u64) {
+        if let Some(f) = self.and_then(ClipLink::files) {
+            f.cancel_sending(id);
+        }
     }
 }
 
@@ -128,8 +173,10 @@ pub(crate) fn system() -> System {
     {
         System {
             source: Box::new(|| {
-                Some(Box::new(dnd::WinSource::new(|args| log(args.to_string())))
-                    as Box<dyn DragSource>)
+                Some(
+                    Box::new(dnd::WinSource::holding(|args| log(args.to_string())))
+                        as Box<dyn DragSource>,
+                )
             }),
             monitors: Box::new(dnd::WinSource::monitors),
         }
@@ -148,6 +195,8 @@ pub(crate) fn system() -> System {
 struct Seen {
     /// The file drag over a border now: its side and local paths.
     over: Option<(Side, Vec<PathBuf>)>,
+    /// The side the last file drag was seen at, and when.
+    last: Option<(Side, Instant)>,
     /// The folders the sink's drags carry their files from, newest last.
     sink_dirs: VecDeque<PathBuf>,
     /// The cursor is not on this screen.
@@ -176,18 +225,15 @@ impl Shared {
     /// The source on `side` reports the drag over it (`paths` empty: gone).
     /// Sent with the lock held, so reports of two sides go out in order.
     fn report(&self, side: Side, paths: Vec<PathBuf>) {
-        let mut seen = lock(&self.seen);
-        if !paths.is_empty()
-            && seen
-                .sink_dirs
-                .iter()
-                .any(|d| paths.iter().all(|p| p.starts_with(d)))
-        {
+        // The file system is asked without the lock.
+        let dirs: Vec<PathBuf> = lock(&self.seen).sink_dirs.iter().cloned().collect();
+        if !paths.is_empty() && from_sink(&paths, &dirs) {
             log(format!(
                 "file drag at the {side} border is the one from the server: not reported"
             ));
             return;
         }
+        let mut seen = lock(&self.seen);
         let names = names_of(&paths);
         if names.is_empty() {
             if seen.over.as_ref().is_some_and(|(s, _)| *s == side) {
@@ -205,6 +251,7 @@ impl Shared {
             names.len()
         ));
         seen.over = Some((side, paths));
+        seen.last = Some((side, Instant::now()));
         (self.send)(Msg::DragOver {
             side: number(side),
             names,
@@ -223,6 +270,8 @@ pub(crate) struct DragOut {
     edges: Vec<Edge>,
     /// The side whose drag crossed, until the source is told it is over.
     crossed: Option<Side>,
+    /// The copy the last crossed drag is being sent as.
+    sending: Option<u64>,
     /// This system has no source; logged once.
     no_source: bool,
 }
@@ -242,6 +291,7 @@ impl DragOut {
             sources: Vec::new(),
             edges: Vec::new(),
             crossed: None,
+            sending: None,
             no_source: false,
         }
     }
@@ -265,6 +315,17 @@ impl DragOut {
                         seen.sink_dirs.pop_front();
                     }
                     seen.sink_dirs.push_back(dir);
+                }
+                false
+            }
+            Msg::DragCancel { transfer_id } => {
+                if self.sending == Some(*transfer_id) {
+                    self.sending = None;
+                    log(format!(
+                        "file drag of copy {transfer_id:016x} called off over there: \
+                         stopped sending it"
+                    ));
+                    files.cancel(*transfer_id);
                 }
                 false
             }
@@ -331,28 +392,48 @@ impl DragOut {
 
     /// `Msg::DragSend`: the drag over a border crossed as copy `id`.
     fn send(&mut self, id: u64, files: &dyn Outbox) {
-        let over = lock(&self.shared.seen).over.take();
-        let Some((side, paths)) = over else {
-            log(format!(
-                "file drag crossed as copy {id:016x}, but none is over a border here: called off"
-            ));
-            (self.shared.send)(Msg::DragCancel { transfer_id: id });
-            return;
+        let (over, last) = {
+            let mut seen = lock(&self.shared.seen);
+            (seen.over.take(), seen.last)
         };
-        let n = paths.len();
-        if files.send_as(id, paths) {
-            log(format!(
-                "file drag crossed the {side} border: sending {n} item(s) as copy {id:016x}"
-            ));
-        } else {
-            log(format!(
-                "file drag crossed the {side} border, but file copy is off or has no \
-                 channel: called off copy {id:016x}"
-            ));
-            (self.shared.send)(Msg::DragCancel { transfer_id: id });
-        }
+        let side = match over {
+            Some((side, paths)) => {
+                let n = paths.len();
+                if files.send_as(id, paths) {
+                    log(format!(
+                        "file drag crossed the {side} border: sending {n} item(s) as copy {id:016x}"
+                    ));
+                    self.sending = Some(id);
+                } else {
+                    log(format!(
+                        "file drag crossed the {side} border, but file copy is off or has no \
+                         channel: called off copy {id:016x}"
+                    ));
+                    (self.shared.send)(Msg::DragCancel { transfer_id: id });
+                }
+                Some(side)
+            }
+            None => {
+                // It may have left the strip just before: its button-up
+                // still comes, so the drag last seen is ended all the same.
+                let side = last.filter(|(_, at)| at.elapsed() < RECENT).map(|(s, _)| s);
+                log(format!(
+                    "file drag crossed as copy {id:016x}, but none is over a border here: \
+                     called off{}",
+                    match side {
+                        Some(s) => format!(", ending the drag last seen at the {s} border"),
+                        None => String::new(),
+                    }
+                ));
+                (self.shared.send)(Msg::DragCancel { transfer_id: id });
+                side
+            }
+        };
         // The cursor is on the other screen either way: the drag here ends.
         self.end_crossed();
+        let Some(side) = side else {
+            return;
+        };
         if let Some((_, s)) = self.sources.iter_mut().find(|(s, _)| *s == side) {
             s.crossed();
             self.crossed = Some(side);
@@ -497,6 +578,7 @@ mod tests {
     struct FakeFiles {
         refuse: bool,
         sent: Mutex<Vec<(u64, Vec<PathBuf>)>>,
+        cancelled: Mutex<Vec<u64>>,
     }
 
     impl Outbox for FakeFiles {
@@ -510,6 +592,10 @@ mod tests {
 
         fn dir_of(&self, id: u64) -> Option<PathBuf> {
             Some(PathBuf::from(format!("/incoming/{id:x}")))
+        }
+
+        fn cancel(&self, id: u64) {
+            lock(&self.cancelled).push(id);
         }
     }
 
@@ -709,6 +795,91 @@ mod tests {
 
         r.report(0, &["/home/u/a"]);
         assert_eq!(r.to_server(), vec![over(0, &["a"])]);
+    }
+
+    #[test]
+    fn a_crossing_just_after_the_drag_left_still_ends_it_here() {
+        let mut r = rig();
+        r.msg(Msg::DragEdges { sides: 0b0011 });
+        r.report(1, &["/d/a"]);
+        r.report(1, &[]);
+        r.to_server();
+        r.msg(Msg::DragSend { transfer_id: 4 });
+        assert_eq!(r.to_server(), vec![Msg::DragCancel { transfer_id: 4 }]);
+        assert!(lock(&r.files.sent).is_empty());
+        assert_eq!(r.calls(1).last(), Some(&Call::Crossed));
+        assert!(!r.calls(0).contains(&Call::Crossed));
+        r.msg(Msg::Enter { x: 0, y: 0 });
+        assert_eq!(r.calls(1).last(), Some(&Call::EndDrag));
+    }
+
+    #[test]
+    fn a_call_off_from_the_server_stops_sending_that_copy_only() {
+        let mut r = rig();
+        r.msg(Msg::DragEdges { sides: 0b0001 });
+        r.report(0, &["/d/a"]);
+        r.msg(Msg::DragSend { transfer_id: 7 });
+        assert!(
+            !r.msg(Msg::DragCancel { transfer_id: 99 }),
+            "the sink's drags still get it"
+        );
+        assert!(lock(&r.files.cancelled).is_empty());
+        assert!(!r.msg(Msg::DragCancel { transfer_id: 7 }));
+        assert_eq!(*lock(&r.files.cancelled), vec![7]);
+        r.msg(Msg::DragCancel { transfer_id: 7 });
+        assert_eq!(*lock(&r.files.cancelled), vec![7], "once");
+    }
+
+    #[test]
+    fn sink_paths_compare_as_windows_paths() {
+        let dirs = [PathBuf::from(r"C:\Users\U\AppData\Local\floe\incoming\2A")];
+        let p = |s: &str| vec![PathBuf::from(s)];
+        assert!(from_sink(
+            &p(r"\\?\c:\users\u\appdata\local\floe\incoming\2a\a.txt"),
+            &dirs
+        ));
+        assert!(from_sink(
+            &p("C:/Users/U/AppData/Local/floe/incoming/2a/Dir/"),
+            &dirs
+        ));
+        assert!(!from_sink(
+            &p(r"C:\Users\U\AppData\Local\floe\incoming\2ab\a"),
+            &dirs
+        ));
+        assert!(!from_sink(
+            &[
+                PathBuf::from(r"C:\Users\U\AppData\Local\floe\incoming\2a\a"),
+                PathBuf::from(r"C:\Users\U\Desktop\b"),
+            ],
+            &dirs
+        ));
+        assert!(from_sink(
+            &p(r"\\?\UNC\host\share\in\1\x"),
+            &[PathBuf::from(r"\\host\Share\in\1")]
+        ));
+        assert!(!from_sink(&p(r"C:\a"), &[]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sink_paths_compare_by_where_they_really_are() {
+        let root = std::env::temp_dir().join(format!("floe-drag-out-{}", std::process::id()));
+        let real = root.join("real");
+        let link = root.join("link");
+        let file = real.join("2a").join("a.txt");
+        std::fs::create_dir_all(real.join("2a")).unwrap();
+        std::fs::write(&file, b"x").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let got = (
+            from_sink(std::slice::from_ref(&file), &[link.join("2a")]),
+            from_sink(std::slice::from_ref(&file), &[link.join("2b")]),
+        );
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::fs::remove_dir(real.join("2a")).unwrap();
+        std::fs::remove_dir(&real).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        assert_eq!(got, (true, false));
     }
 
     #[test]

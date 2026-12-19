@@ -14,6 +14,12 @@
 //! The strips show only while a button is down (looked at every
 //! [`POLL_MS`]): shown all the time, they would take clicks at the screen
 //! border, such as on a scroll bar or the taskbar.
+//!
+//! On a client ([`WinSource::holding`]) the button-up that ends a crossed
+//! drag is injected here after the crossing. There the strips stay up,
+//! refusing, until the buttons are up (and [`HOLD_POLLS`] more polls), so
+//! that button-up drops nothing on the window under the border even when it
+//! comes before the drag takes the Escape.
 
 use crate::{Rect, Side};
 
@@ -22,6 +28,9 @@ use crate::{Rect, Side};
 const STRIP: i32 = 2;
 /// How often the mouse buttons are looked at, in milliseconds.
 const POLL_MS: u32 = 40;
+/// Holding strips stay up this many polls after the buttons of a crossed
+/// drag went up, for the drop that button-up makes to land on them.
+const HOLD_POLLS: u32 = 2;
 
 const DROPEFFECT_NONE: u32 = 0;
 const DROPEFFECT_COPY: u32 = 1;
@@ -95,6 +104,26 @@ fn want_strips(down: bool, armed: &mut bool) -> bool {
     *armed
 }
 
+/// Holding strips ([`WinSource::holding`]): whether they should be up, and
+/// whether the crossing is over. Up while a button is down; after a
+/// crossing, also for [`HOLD_POLLS`] polls once no button is down. `up_polls`
+/// counts those polls.
+fn hold_strips(down: bool, crossed: bool, up_polls: &mut u32) -> (bool, bool) {
+    if down {
+        *up_polls = 0;
+        return (true, false);
+    }
+    if !crossed {
+        return (false, false);
+    }
+    *up_polls += 1;
+    if *up_polls > HOLD_POLLS {
+        *up_polls = 0;
+        return (false, true);
+    }
+    (true, false)
+}
+
 #[cfg(windows)]
 pub use imp::WinSource;
 
@@ -140,7 +169,7 @@ mod imp {
     };
     use windows_sys::core::{BOOL, GUID, HRESULT};
 
-    use super::{POLL_MS, effect, strips, want_strips};
+    use super::{POLL_MS, effect, hold_strips, strips, want_strips};
     use crate::source::{DragSource, Edge, OnFiles};
     use crate::{Log, Rect};
 
@@ -171,6 +200,8 @@ mod imp {
         shared: Arc<Shared>,
         worker: Option<Worker>,
         log: Log,
+        /// Strips stay up after a crossing until the buttons are up.
+        hold: bool,
     }
 
     impl WinSource {
@@ -179,7 +210,18 @@ mod imp {
                 shared: Arc::default(),
                 worker: None,
                 log,
+                hold: false,
             }
+        }
+
+        /// For a client, where the button-up after a crossing is injected
+        /// on this computer: the strips stay up and refuse the drag after
+        /// [`DragSource::crossed`] until the buttons are up, instead of
+        /// going down at once.
+        pub fn holding(log: Log) -> WinSource {
+            let mut s = WinSource::new(log);
+            s.hold = true;
+            s
         }
 
         /// The monitors in the order [`Edge::server_monitor`] numbers them
@@ -206,9 +248,10 @@ mod imp {
             }
             let (tx, rx) = mpsc::sync_channel(1);
             let shared = self.shared.clone();
+            let hold = self.hold;
             let thread = thread::Builder::new()
                 .name("drag-source".into())
-                .spawn(move || strip_thread(edges, on_files, shared, tx))
+                .spawn(move || strip_thread(edges, hold, on_files, shared, tx))
                 .map_err(|e| format!("starting the drag thread: {e}"))?;
             match rx.recv() {
                 Ok(Ok(thread_id)) => {
@@ -313,6 +356,10 @@ mod imp {
         windows: Vec<HWND>,
         shown: bool,
         armed: bool,
+        /// See [`WinSource::holding`].
+        hold: bool,
+        /// Polls since the buttons of a crossed drag went up (holding).
+        up_polls: u32,
     }
 
     impl Strips {
@@ -358,10 +405,19 @@ mod imp {
             // cover swapped buttons, since this reads the physical ones.
             let down = unsafe { GetAsyncKeyState(VK_LBUTTON as i32) < 0 }
                 || unsafe { GetAsyncKeyState(VK_RBUTTON as i32) < 0 };
-            if !down {
-                shared.crossed.store(false, Ordering::SeqCst);
-            }
-            let want = want_strips(down, &mut self.armed);
+            let want = if self.hold {
+                let crossed = shared.crossed.load(Ordering::SeqCst);
+                let (want, over) = hold_strips(down, crossed, &mut self.up_polls);
+                if over {
+                    shared.crossed.store(false, Ordering::SeqCst);
+                }
+                want
+            } else {
+                if !down {
+                    shared.crossed.store(false, Ordering::SeqCst);
+                }
+                want_strips(down, &mut self.armed)
+            };
             if want && !self.shown {
                 self.show();
             } else if !want && self.shown {
@@ -372,6 +428,7 @@ mod imp {
 
     fn strip_thread(
         edges: Vec<(crate::Side, Option<usize>)>,
+        hold: bool,
         on_files: OnFiles,
         shared: Arc<Shared>,
         ready: mpsc::SyncSender<Result<u32, String>>,
@@ -400,6 +457,8 @@ mod imp {
             windows: Vec::new(),
             shown: false,
             armed: true,
+            hold,
+            up_polls: 0,
             edges,
         };
         let mut failure = None;
@@ -464,8 +523,13 @@ mod imp {
                         continue;
                     }
                     if msg.hwnd.is_null() && msg.message == WM_CROSSED {
-                        strips.armed = false;
-                        strips.hide();
+                        if strips.hold {
+                            // Up (and refusing) while the button is down.
+                            strips.poll(&shared);
+                        } else {
+                            strips.armed = false;
+                            strips.hide();
+                        }
                         continue;
                     }
                     unsafe { DispatchMessageW(&msg) };
@@ -912,5 +976,27 @@ mod tests {
         assert!(!want_strips(false, &mut armed));
         assert!(armed);
         assert!(want_strips(true, &mut armed));
+    }
+
+    #[test]
+    fn holding_strips_stay_up_after_a_crossing_until_the_buttons_are_up() {
+        let mut up = 0;
+        assert_eq!(hold_strips(false, false, &mut up), (false, false));
+        assert_eq!(hold_strips(true, false, &mut up), (true, false));
+        // Crossed: up while the button is down, and refusing.
+        assert_eq!(hold_strips(true, true, &mut up), (true, false));
+        assert_eq!(hold_strips(true, true, &mut up), (true, false));
+        // The injected button-up: still up for HOLD_POLLS polls.
+        for _ in 0..HOLD_POLLS {
+            assert_eq!(hold_strips(false, true, &mut up), (true, false));
+        }
+        assert_eq!(hold_strips(false, true, &mut up), (false, true));
+        assert_eq!(up, 0);
+        // The next press shows them again, no release needed first.
+        assert_eq!(hold_strips(true, false, &mut up), (true, false));
+        // A press again during the grace starts the count over.
+        assert_eq!(hold_strips(false, true, &mut up), (true, false));
+        assert_eq!(hold_strips(true, true, &mut up), (true, false));
+        assert_eq!(up, 0);
     }
 }
