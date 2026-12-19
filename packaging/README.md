@@ -10,7 +10,7 @@ manual step done by a maintainer.
 |-----------|-----------------|---------------|
 | `winget/` | Windows Package Manager | pull request to `microsoft/winget-pkgs` |
 | `scoop/floe.json` | Scoop | a Scoop bucket repository |
-| `aur/floe-bin/` | Arch User Repository | `ssh://aur@aur.archlinux.org/floe-bin.git` |
+| `aur/floe-kvm-bin/` | Arch User Repository | `ssh://aur@aur.archlinux.org/floe-kvm-bin.git` |
 | `homebrew/floe.rb` | Homebrew (macOS) | a tap repository, `homebrew-floe` |
 
 The release binaries are single executables, not installers. Windows and Linux
@@ -70,21 +70,25 @@ Test before pushing: `scoop install ./floe.json` on Windows.
 
 ## AUR
 
-`floe-bin` installs the prebuilt Linux binary to `/usr/bin/floe` and the license
-to `/usr/share/licenses/floe-bin/`. It depends on `glibc` and `gcc-libs`; the
+`floe-kvm-bin` installs the prebuilt Linux binary to `/usr/bin/floe` and the license
+to `/usr/share/licenses/floe-kvm-bin/`. It depends on `glibc` and `gcc-libs`; the
 binary needs glibc 2.35 or newer, which Arch always has. The `.SRCINFO` is kept
 by hand in step with the `PKGBUILD` (`bump.sh` rewrites both).
+
+The name `floe-bin` is taken on the AUR by another program called floe (a file
+transfer tool) that also installs `/usr/bin/floe`, so this package is
+`floe-kvm-bin` and conflicts with `floe`.
 
 First submission:
 
 ```sh
-git clone ssh://aur@aur.archlinux.org/floe-bin.git
-cp packaging/aur/floe-bin/PKGBUILD packaging/aur/floe-bin/.SRCINFO floe-bin/
-cd floe-bin
+git clone ssh://aur@aur.archlinux.org/floe-kvm-bin.git
+cp packaging/aur/floe-kvm-bin/PKGBUILD packaging/aur/floe-kvm-bin/.SRCINFO floe-kvm-bin/
+cd floe-kvm-bin
 makepkg --printsrcinfo | diff - .SRCINFO    # must print nothing
 makepkg -si                                 # test build and install
 git add PKGBUILD .SRCINFO
-git commit -m "Initial import: floe-bin 0.1.1"
+git commit -m "Initial import: floe-kvm-bin 0.1.2"
 git push
 ```
 

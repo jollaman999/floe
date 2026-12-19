@@ -56,19 +56,19 @@ sed -E -i \
     -e "s|^pkgrel=.*|pkgrel=1|" \
     -e "s|^(sha256sums_x86_64=\(')[0-9a-f]{64}'|\1$lin'|" \
     -e "s|^( +')[0-9a-f]{64}'\)|\1$lic')|" \
-    "$here/aur/floe-bin/PKGBUILD"
+    "$here/aur/floe-kvm-bin/PKGBUILD"
 awk -v ver="$ver" -v lin="$lin" -v lic="$lic" '
     /^\tpkgver = /   { print "\tpkgver = " ver; next }
     /^\tpkgrel = /   { print "\tpkgrel = 1"; next }
-    /^\tprovides = / { print "\tprovides = floe=" ver; next }
-    /^\tsource_x86_64 = floe-bin-/ {
-        print "\tsource_x86_64 = floe-bin-" ver "-linux-x86_64::https://github.com/jollaman999/floe/releases/download/v" ver "/floe-linux-x86_64"; next }
+    /^\tprovides = / { print "\tprovides = floe-kvm=" ver; next }
+    /^\tsource_x86_64 = floe-kvm-bin-/ {
+        print "\tsource_x86_64 = floe-kvm-bin-" ver "-linux-x86_64::https://github.com/jollaman999/floe/releases/download/v" ver "/floe-linux-x86_64"; next }
     /^\tsource_x86_64 = LICENSE-/ {
         print "\tsource_x86_64 = LICENSE-" ver "::https://raw.githubusercontent.com/jollaman999/floe/v" ver "/LICENSE"; next }
     /^\tsha256sums_x86_64 = / { n++; print "\tsha256sums_x86_64 = " (n == 1 ? lin : lic); next }
     { print }
-' "$here/aur/floe-bin/.SRCINFO" > "$tmp/SRCINFO.new"
-cat "$tmp/SRCINFO.new" > "$here/aur/floe-bin/.SRCINFO"
+' "$here/aur/floe-kvm-bin/.SRCINFO" > "$tmp/SRCINFO.new"
+cat "$tmp/SRCINFO.new" > "$here/aur/floe-kvm-bin/.SRCINFO"
 rm -f -- "$tmp/SRCINFO.new"
 
 # Homebrew: urls, and the sha256 line right after each url (Homebrew reads the
