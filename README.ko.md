@@ -9,6 +9,14 @@
 <p align="center"><a href="README.md">English</a> | 한국어 | <a href="README.ja.md">日本語</a> | <a href="README.zh-CN.md">简体中文</a></p>
 
 <p align="center">
+  <a href="https://github.com/jollaman999/floe/releases/latest"><img src="https://img.shields.io/github/v/release/jollaman999/floe" alt="Latest release" /></a>
+  <a href="https://github.com/jollaman999/floe/releases"><img src="https://img.shields.io/github/downloads/jollaman999/floe/total" alt="Downloads" /></a>
+  <a href="https://github.com/jollaman999/homebrew-floe"><img src="https://img.shields.io/badge/Homebrew-jollaman999%2Ffloe-FBB040?logo=homebrew&logoColor=white" alt="Homebrew tap" /></a>
+  <a href="https://github.com/jollaman999/scoop-floe"><img src="https://img.shields.io/scoop/v/floe?bucket=https%3A%2F%2Fgithub.com%2Fjollaman999%2Fscoop-floe&label=Scoop" alt="Scoop bucket" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/jollaman999/floe" alt="License" /></a>
+</p>
+
+<p align="center">
   <img src="docs/kvm.ko.gif" alt="Windows 컴퓨터의 마우스와 키보드 하나로 Ubuntu 컴퓨터까지 씁니다. 설정 창에서 화면을 배치하고, 어긋난 가장자리를 넘고, 텍스트·이미지·파일을 복사해 붙여넣고 끌어 넘깁니다" width="900" />
 </p>
 
@@ -123,6 +131,15 @@ Floe가 가장 낮습니다.
 
    릴리즈의 `SHA256SUMS`에 각 파일의 체크섬이 있습니다. 모든 컴퓨터에서 같은
    버전의 Floe를 쓰세요. 버전이 다르면 연결되지 않을 수 있습니다.
+
+   패키지 관리자로 설치해도 됩니다. 그러면 `floe` 명령으로 실행됩니다.
+
+   | 시스템 | 명령 |
+   |---|---|
+   | macOS ([Homebrew](https://brew.sh)) | `brew install jollaman999/floe/floe` |
+   | Windows ([Scoop](https://scoop.sh)) | `scoop bucket add floe https://github.com/jollaman999/scoop-floe` 다음 `scoop install floe` |
+
+   이렇게 설치했다면 아래의 파일 이름 대신 `floe`를 실행합니다.
 
 2. 내려받은 프로그램을 실행합니다.
 

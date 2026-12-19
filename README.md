@@ -9,6 +9,14 @@
 <p align="center">English | <a href="README.ko.md">한국어</a> | <a href="README.ja.md">日本語</a> | <a href="README.zh-CN.md">简体中文</a></p>
 
 <p align="center">
+  <a href="https://github.com/jollaman999/floe/releases/latest"><img src="https://img.shields.io/github/v/release/jollaman999/floe" alt="Latest release" /></a>
+  <a href="https://github.com/jollaman999/floe/releases"><img src="https://img.shields.io/github/downloads/jollaman999/floe/total" alt="Downloads" /></a>
+  <a href="https://github.com/jollaman999/homebrew-floe"><img src="https://img.shields.io/badge/Homebrew-jollaman999%2Ffloe-FBB040?logo=homebrew&logoColor=white" alt="Homebrew tap" /></a>
+  <a href="https://github.com/jollaman999/scoop-floe"><img src="https://img.shields.io/scoop/v/floe?bucket=https%3A%2F%2Fgithub.com%2Fjollaman999%2Fscoop-floe&label=Scoop" alt="Scoop bucket" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/jollaman999/floe" alt="License" /></a>
+</p>
+
+<p align="center">
   <img src="docs/kvm.gif" alt="One mouse and keyboard on a Windows computer carry on across an Ubuntu computer: the screens are laid out in the settings window, the cursor crosses an offset edge, and text, an image and files are copied, pasted and dragged across" width="900" />
 </p>
 
@@ -126,6 +134,15 @@ at the median and at the 99th percentile.
 
    `SHA256SUMS` in the release lists their checksums. Use the same Floe
    version on every computer: different versions may not connect.
+
+   Or install it with a package manager, which puts `floe` on the path:
+
+   | System | Command |
+   |---|---|
+   | macOS ([Homebrew](https://brew.sh)) | `brew install jollaman999/floe/floe` |
+   | Windows ([Scoop](https://scoop.sh)) | `scoop bucket add floe https://github.com/jollaman999/scoop-floe`, then `scoop install floe` |
+
+   Installed that way, run `floe` in place of the file names below.
 
 2. Run it:
 

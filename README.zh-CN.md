@@ -9,6 +9,14 @@
 <p align="center"><a href="README.md">English</a> | <a href="README.ko.md">한국어</a> | <a href="README.ja.md">日本語</a> | 简体中文</p>
 
 <p align="center">
+  <a href="https://github.com/jollaman999/floe/releases/latest"><img src="https://img.shields.io/github/v/release/jollaman999/floe" alt="Latest release" /></a>
+  <a href="https://github.com/jollaman999/floe/releases"><img src="https://img.shields.io/github/downloads/jollaman999/floe/total" alt="Downloads" /></a>
+  <a href="https://github.com/jollaman999/homebrew-floe"><img src="https://img.shields.io/badge/Homebrew-jollaman999%2Ffloe-FBB040?logo=homebrew&logoColor=white" alt="Homebrew tap" /></a>
+  <a href="https://github.com/jollaman999/scoop-floe"><img src="https://img.shields.io/scoop/v/floe?bucket=https%3A%2F%2Fgithub.com%2Fjollaman999%2Fscoop-floe&label=Scoop" alt="Scoop bucket" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/jollaman999/floe" alt="License" /></a>
+</p>
+
+<p align="center">
   <img src="docs/kvm.zh-CN.gif" alt="一套鼠标键盘从 Windows 电脑延伸到 Ubuntu 电脑：在设置窗口中摆放屏幕，越过错开的边缘，复制粘贴并拖动文字、图片和文件" width="900" />
 </p>
 
@@ -111,6 +119,15 @@ Lan Mouse 0.71 毫秒，Deskflow 1.82 毫秒）：光标在 Floe 客户端上移
 
    发布页中的 `SHA256SUMS` 列出了这些文件的校验和。每台电脑上请使用相同版本的 Floe：
    版本不同可能无法连接。
+
+   也可以用包管理器安装，安装后直接运行 `floe` 命令：
+
+   | 系统 | 命令 |
+   |---|---|
+   | macOS（[Homebrew](https://brew.sh)） | `brew install jollaman999/floe/floe` |
+   | Windows（[Scoop](https://scoop.sh)） | `scoop bucket add floe https://github.com/jollaman999/scoop-floe`，然后 `scoop install floe` |
+
+   用这种方式安装时，请把下文中的文件名换成 `floe`。
 
 2. 运行下载的程序：
 

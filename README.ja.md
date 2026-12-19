@@ -9,6 +9,14 @@
 <p align="center"><a href="README.md">English</a> | <a href="README.ko.md">한국어</a> | 日本語 | <a href="README.zh-CN.md">简体中文</a></p>
 
 <p align="center">
+  <a href="https://github.com/jollaman999/floe/releases/latest"><img src="https://img.shields.io/github/v/release/jollaman999/floe" alt="Latest release" /></a>
+  <a href="https://github.com/jollaman999/floe/releases"><img src="https://img.shields.io/github/downloads/jollaman999/floe/total" alt="Downloads" /></a>
+  <a href="https://github.com/jollaman999/homebrew-floe"><img src="https://img.shields.io/badge/Homebrew-jollaman999%2Ffloe-FBB040?logo=homebrew&logoColor=white" alt="Homebrew tap" /></a>
+  <a href="https://github.com/jollaman999/scoop-floe"><img src="https://img.shields.io/scoop/v/floe?bucket=https%3A%2F%2Fgithub.com%2Fjollaman999%2Fscoop-floe&label=Scoop" alt="Scoop bucket" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/jollaman999/floe" alt="License" /></a>
+</p>
+
+<p align="center">
   <img src="docs/kvm.ja.gif" alt="Windows コンピューターのマウスとキーボードで Ubuntu コンピューターも操作します。設定ウィンドウで画面を配置し、ずれた端を越え、テキスト・画像・ファイルをコピーして貼り付け、ドラッグして渡します" width="900" />
 </p>
 
@@ -125,6 +133,15 @@ Lan Mouse 0.71 ms、Deskflow 1.82 ms)。Floe のクライアントはカーソ�
    リリースの `SHA256SUMS` に各ファイルのチェックサムが載っています。すべての
    コンピューターで同じバージョンの Floe を使ってください。バージョンが違うと接続
    できないことがあります。
+
+   パッケージマネージャーでもインストールできます。その場合は `floe` コマンドで動きます。
+
+   | システム | コマンド |
+   |---|---|
+   | macOS ([Homebrew](https://brew.sh)) | `brew install jollaman999/floe/floe` |
+   | Windows ([Scoop](https://scoop.sh)) | `scoop bucket add floe https://github.com/jollaman999/scoop-floe` のあと `scoop install floe` |
+
+   この方法でインストールした場合は、以下のファイル名の代わりに `floe` を実行します。
 
 2. ダウンロードしたプログラムを実行します。
 
