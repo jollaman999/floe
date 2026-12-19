@@ -105,9 +105,11 @@ pub struct Engine {
     /// while still held: their releases are swallowed.
     orphan_keys: Vec<u32>,
     orphan_buttons: u32,
-    /// Display scale in percent where the moves come from (the server monitor
-    /// the cursor left), and the part of a pixel not moved yet after scaling.
+    /// Display scale in percent and size in pixels where the moves come from
+    /// (the server monitor the cursor left), and the part of a pixel not
+    /// moved yet after scaling.
     source_scale_pct: u16,
+    source_size: Option<(u32, u32)>,
     remainder: (f64, f64),
 }
 
@@ -139,6 +141,7 @@ impl Engine {
             orphan_keys: Vec::new(),
             orphan_buttons: 0,
             source_scale_pct: 100,
+            source_size: None,
             remainder: (0.0, 0.0),
         }
     }
@@ -151,29 +154,48 @@ impl Engine {
     }
 
     /// Display scale in percent of the screen the moves for
-    /// [`Engine::on_raw_motion`] are measured on. Moves are scaled by the
-    /// client's scale over this one, so the cursor crosses as much of what is
-    /// shown on the client as it would on the server.
+    /// [`Engine::on_raw_motion`] are measured on, for scaling them when its
+    /// size is not known (see [`Engine::set_source_size`]): by the client's
+    /// scale over this one, so the cursor crosses as much of what is shown on
+    /// the client as it would on the server.
     pub fn set_source_scale_pct(&mut self, pct: u16) {
         self.source_scale_pct = pct.clamp(50, 400);
         self.remainder = (0.0, 0.0);
     }
 
-    /// (dx, dy) in the current client's pixels.
-    fn scaled(&mut self, slot: usize, dx: i32, dy: i32) -> (i32, i32) {
-        let client = self
-            .seen
-            .1
-            .get(slot)
-            .copied()
-            .flatten()
-            .map_or(100, |p| p.scale_pct);
-        if client == self.source_scale_pct {
+    /// Size in pixels of the screen the moves for [`Engine::on_raw_motion`]
+    /// are measured on (the server monitor the cursor left). Moves are then
+    /// scaled by the size of the client monitor the cursor is on over this
+    /// one, across and down apart: the cursor crosses any screen with the
+    /// same hand movement as this one.
+    pub fn set_source_size(&mut self, w: u32, h: u32) {
+        self.source_size = (w > 0 && h > 0).then_some((w, h));
+        self.remainder = (0.0, 0.0);
+    }
+
+    /// (dx, dy) in the current client's pixels, the cursor at `v` there.
+    fn scaled(&mut self, slot: usize, v: (i32, i32), dx: i32, dy: i32) -> (i32, i32) {
+        let Some(client) = self.seen.1.get(slot).copied().flatten() else {
+            return (dx, dy);
+        };
+        let (fx, fy) = match self.source_size {
+            Some((sw, sh)) => {
+                let (w, h) = client.monitors.at(v).map_or(
+                    (client.size.w.max(1) as u32, client.size.h.max(1) as u32),
+                    |m| (m.w, m.h),
+                );
+                (f64::from(w) / f64::from(sw), f64::from(h) / f64::from(sh))
+            }
+            None => {
+                let f = f64::from(client.scale_pct) / f64::from(self.source_scale_pct);
+                (f, f)
+            }
+        };
+        if fx == 1.0 && fy == 1.0 {
             return (dx, dy);
         }
-        let f = f64::from(client) / f64::from(self.source_scale_pct);
-        let x = f64::from(dx) * f + self.remainder.0;
-        let y = f64::from(dy) * f + self.remainder.1;
+        let x = f64::from(dx) * fx + self.remainder.0;
+        let y = f64::from(dy) * fy + self.remainder.1;
         let (ix, iy) = (x.trunc(), y.trunc());
         self.remainder = (x - ix, y - iy);
         (ix as i32, iy as i32)
@@ -355,7 +377,7 @@ impl Engine {
         let Mode::Remote(mut r) = self.mode else {
             return;
         };
-        let (dx, dy) = self.scaled(r.slot, dx, dy);
+        let (dx, dy) = self.scaled(r.slot, r.v, dx, dy);
         if dx == 0 && dy == 0 {
             return;
         }
@@ -618,7 +640,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::Side;
     use crate::edge::{Align, Layout, Rect};
-    use crate::layout::{Placement, Shared};
+    use crate::layout::{Monitors, Placement, Shared};
     use proto::{BUTTON_RIGHT, WHEEL_DELTA};
 
     const MON: Rect = Rect {
@@ -662,6 +684,7 @@ pub(crate) mod tests {
                 id: 1,
                 size: client,
                 scale_pct: 100,
+                monitors: Monitors::default(),
             }),
         );
         Engine::new(s)
@@ -786,6 +809,59 @@ pub(crate) mod tests {
             Mode::Local => panic!("not remote"),
         };
         assert_eq!(at, (start.0 + 3, start.1));
+    }
+
+    /// Where the virtual cursor is on the client.
+    fn at(e: &Engine) -> (i32, i32) {
+        match e.mode {
+            Mode::Remote(r) => r.v,
+            Mode::Local => panic!("not remote"),
+        }
+    }
+
+    #[test]
+    fn moves_are_scaled_by_the_client_size_over_the_server_monitor_size() {
+        // A 2560x1600 server monitor and a 2560x1440 client: as far across,
+        // nine tenths down.
+        let (mut e, _) = entered();
+        e.set_source_size(2560, 1600);
+        let start = at(&e);
+        e.on_raw_motion(100, 100, &mut Vec::new());
+        assert_eq!(at(&e), (start.0 + 100, start.1 + 90));
+        // The client's size, not its display scale.
+        e.set_source_scale_pct(150);
+        let start = at(&e);
+        e.on_raw_motion(-10, -10, &mut Vec::new());
+        assert_eq!(at(&e), (start.0 - 10, start.1 - 9));
+    }
+
+    #[test]
+    fn moves_are_scaled_by_the_client_monitor_the_cursor_is_on() {
+        let s = shared(vec![Placement::unnamed(Side::Right)]);
+        let m = |x, y, w, h| proto::Monitor { x, y, w, h };
+        s.live.set(
+            0,
+            Some(Present {
+                id: 1,
+                size: Size { w: 4480, h: 1440 },
+                scale_pct: 100,
+                monitors: Monitors::new(&[m(0, 0, 2560, 1440), m(2560, 0, 1920, 1080)]),
+            }),
+        );
+        let mut e = Engine::new(s);
+        let mut out = Vec::new();
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        e.set_source_size(1920, 1080);
+        let start = at(&e);
+        assert_eq!(start.0, 0);
+        // On the 2560x1440 monitor a 1920x1080 move is a third more.
+        e.on_raw_motion(0, -30, &mut out);
+        assert_eq!(at(&e), (0, start.1 - 40));
+        e.on_raw_motion(1920, 0, &mut out);
+        assert_eq!(at(&e).0, 2560);
+        // On the 1920x1080 one it is as it was.
+        e.on_raw_motion(10, 10, &mut out);
+        assert_eq!(at(&e), (2570, start.1 - 30));
     }
 
     #[test]
@@ -1365,6 +1441,7 @@ pub(crate) mod tests {
                 id: 10,
                 size: FHD,
                 scale_pct: 100,
+                monitors: Monitors::default(),
             }),
         );
         s.live.set(
@@ -1373,6 +1450,7 @@ pub(crate) mod tests {
                 id: 20,
                 size: Size { w: 1280, h: 720 },
                 scale_pct: 100,
+                monitors: Monitors::default(),
             }),
         );
         (Engine::new(s.clone()), s)
@@ -1512,6 +1590,7 @@ pub(crate) mod tests {
                 id: 21,
                 size: Size { w: 1280, h: 720 },
                 scale_pct: 100,
+                monitors: Monitors::default(),
             }),
         );
         e.on_raw_motion(3, 0, &mut out);
@@ -1567,6 +1646,7 @@ pub(crate) mod tests {
                 id: 1,
                 size: small,
                 scale_pct: 100,
+                monitors: Monitors::default(),
             }),
         );
         s.live.set(
@@ -1575,6 +1655,7 @@ pub(crate) mod tests {
                 id: 2,
                 size: small,
                 scale_pct: 100,
+                monitors: Monitors::default(),
             }),
         );
         let mut e = Engine::new(s.clone());

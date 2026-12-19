@@ -108,6 +108,21 @@ impl Screen {
         self.bounds
     }
 
+    /// The regions from the top left of [`Screen::bounds`], as `Hello` lists
+    /// them (the first [`proto::MAX_MONITORS`]).
+    pub fn monitors(&self) -> Vec<proto::Monitor> {
+        self.regions
+            .iter()
+            .take(proto::MAX_MONITORS)
+            .map(|r| proto::Monitor {
+                x: r.x - self.bounds.x,
+                y: r.y - self.bounds.y,
+                w: r.w,
+                h: r.h,
+            })
+            .collect()
+    }
+
     /// The same screen with display scale `pct` percent.
     pub fn with_scale_pct(mut self, pct: u16) -> Screen {
         self.scale_pct = pct;
@@ -541,6 +556,11 @@ mod tests {
             "3200x1224 (regions 1920x1080+0+0 1280x1024+-1280+200)"
         );
         assert_eq!(one().to_string(), "1920x1080");
+        let m = |x, y, w, h| proto::Monitor { x, y, w, h };
+        assert_eq!(
+            s.monitors(),
+            [m(1280, 0, 1920, 1080), m(0, 200, 1280, 1024)]
+        );
         assert!(Screen::new(vec![rect(0, 0, 0, 10)]).is_none());
         assert!(Screen::new(Vec::new()).is_none());
     }

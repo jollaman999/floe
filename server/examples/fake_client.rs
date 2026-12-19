@@ -81,6 +81,7 @@ fn run(
         screen_h: h,
         name: "fake-client".into(),
         scale_pct: 100,
+        monitors: vec![proto::Monitor { x: 0, y: 0, w, h }],
     })?;
     let welcome = conn.recv()?;
     log(start, &format!("got {welcome:?}"));

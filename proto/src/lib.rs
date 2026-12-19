@@ -55,11 +55,12 @@ pub use motion::{
     MOTION_PACKET_LEN, Motion, MotionDrop, MotionFilter, MotionKey, MotionReceiver, MotionSender,
 };
 pub use msg::{
-    BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, Msg, WHEEL_DELTA,
+    BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, MAX_MONITORS, Monitor,
+    Msg, WHEEL_DELTA,
 };
 
 /// Protocol version sent in the handshake and in `Hello` / `Welcome`.
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;
 
 /// Default port for both the TCP control channel and the UDP motion channel.
 pub const DEFAULT_PORT: u16 = 24900;

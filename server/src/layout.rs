@@ -288,6 +288,42 @@ pub struct Present {
     pub size: Size,
     /// Its display scale in percent.
     pub scale_pct: u16,
+    pub monitors: Monitors,
+}
+
+/// A client's monitors as its `Hello` listed them, in its screen's pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Monitors {
+    n: u8,
+    list: [proto::Monitor; proto::MAX_MONITORS],
+}
+
+impl Monitors {
+    /// The first [`proto::MAX_MONITORS`] of `list` that have an area.
+    pub fn new(list: &[proto::Monitor]) -> Monitors {
+        let mut m = Monitors::default();
+        for r in list.iter().filter(|r| r.w > 0 && r.h > 0) {
+            if usize::from(m.n) == proto::MAX_MONITORS {
+                break;
+            }
+            m.list[usize::from(m.n)] = *r;
+            m.n += 1;
+        }
+        m
+    }
+
+    pub fn len(&self) -> usize {
+        usize::from(self.n)
+    }
+
+    /// The monitor (x, y) is on.
+    pub fn at(&self, (x, y): (i32, i32)) -> Option<proto::Monitor> {
+        self.list[..self.len()].iter().copied().find(|m| {
+            let (x, y) = (i64::from(x), i64::from(y));
+            let (mx, my) = (i64::from(m.x), i64::from(m.y));
+            x >= mx && y >= my && x < mx + i64::from(m.w) && y < my + i64::from(m.h)
+        })
+    }
 }
 
 /// Which placements have a connected client, shared between the session
@@ -441,6 +477,7 @@ mod tests {
             id,
             size,
             scale_pct: 100,
+            monitors: Monitors::default(),
         })
     }
 

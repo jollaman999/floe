@@ -240,6 +240,7 @@ impl Connection {
             screen_h: b.h,
             name: cfg.name.clone(),
             scale_pct: screen.scale_pct(),
+            monitors: screen.monitors(),
         })?;
         let session_id = match conn.recv()? {
             Msg::Welcome {
@@ -1199,7 +1200,13 @@ mod tests {
                 screen_w: 1280,
                 screen_h: 800,
                 name: "test-desk".into(),
-                scale_pct: 100
+                scale_pct: 100,
+                monitors: vec![proto::Monitor {
+                    x: 0,
+                    y: 0,
+                    w: 1280,
+                    h: 800
+                }],
             }
         );
         assert_eq!(pong, Msg::Pong { t_us: 99 });

@@ -482,6 +482,7 @@ pub(crate) struct Joined {
     name: String,
     size: edge::Size,
     scale_pct: u16,
+    monitors: layout::Monitors,
     tx: mpsc::Sender<Event>,
     clip: Arc<ClipSlot>,
     motion: MotionTarget,
@@ -1063,18 +1064,26 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// What a client's `Hello` said.
+struct Greeting {
+    size: edge::Size,
+    name: String,
+    scale_pct: u16,
+    monitors: layout::Monitors,
+}
+
 /// Reads `Hello`, answers `Welcome` with session `id`, which the client's
-/// file channel names, and returns the client screen size, name and display
-/// scale in percent.
-fn greet(conn: &mut Conn, id: u64) -> Result<(edge::Size, String, u16), ServerError> {
-    let (version, w, h, name, scale_pct) = match conn.recv()? {
+/// file channel names, and returns what the client said of itself.
+fn greet(conn: &mut Conn, id: u64) -> Result<Greeting, ServerError> {
+    let (version, w, h, name, scale_pct, monitors) = match conn.recv()? {
         Msg::Hello {
             version,
             screen_w,
             screen_h,
             name,
             scale_pct,
-        } => (version, screen_w, screen_h, name, scale_pct),
+            monitors,
+        } => (version, screen_w, screen_h, name, scale_pct, monitors),
         other => {
             return Err(ServerError::Protocol(format!(
                 "expected Hello, got {other:?}"
@@ -1099,12 +1108,21 @@ fn greet(conn: &mut Conn, id: u64) -> Result<(edge::Size, String, u16), ServerEr
     } else {
         100
     };
-    log!("client {name:?} screen {w}x{h}, scale {scale_pct}%");
+    let monitors = layout::Monitors::new(&monitors);
+    log!(
+        "client {name:?} screen {w}x{h}, scale {scale_pct}%, {} monitor(s)",
+        monitors.len()
+    );
     let size = edge::Size {
         w: w as i32,
         h: h as i32,
     };
-    Ok((size, name, scale_pct))
+    Ok(Greeting {
+        size,
+        name,
+        scale_pct,
+        monitors,
+    })
 }
 
 /// What [`punch_loop`] needs to learn one client's motion address.
@@ -1186,7 +1204,12 @@ pub(crate) fn session(
     let mut conn = Conn::server(stream, &net.secret)?;
     conn.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let (client_size, name, scale_pct) = greet(&mut conn, id)?;
+    let Greeting {
+        size: client_size,
+        name,
+        scale_pct,
+        monitors,
+    } = greet(&mut conn, id)?;
     conn.set_read_timeout(None)?;
     if !ticket.finish() {
         return Err(io::Error::new(io::ErrorKind::TimedOut, "the handshake took too long").into());
@@ -1222,6 +1245,7 @@ pub(crate) fn session(
         name: name.clone(),
         size: client_size,
         scale_pct,
+        monitors,
         tx: tx.clone(),
         clip: clip.clone(),
         motion,
@@ -1674,6 +1698,7 @@ where
                         id: j.id,
                         size: j.size,
                         scale_pct: j.scale_pct,
+                        monitors: j.monitors,
                     }),
                 );
             }
@@ -2112,6 +2137,7 @@ mod tests {
                 screen_h: h,
                 name: name.into(),
                 scale_pct: 100,
+                monitors: Vec::new(),
             })
             .unwrap();
         match client.recv().unwrap() {
@@ -2268,6 +2294,7 @@ mod tests {
                     screen_h: 10,
                     name: String::new(),
                     scale_pct: 100,
+                    monitors: Vec::new(),
                 },
                 "version",
             ),
@@ -2278,6 +2305,7 @@ mod tests {
                     screen_h: 10,
                     name: String::new(),
                     scale_pct: 100,
+                    monitors: Vec::new(),
                 },
                 "screen size",
             ),
@@ -2471,6 +2499,7 @@ mod tests {
                 screen_h: 100,
                 name: String::new(),
                 scale_pct: 100,
+                monitors: Vec::new(),
             })
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);

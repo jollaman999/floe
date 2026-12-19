@@ -33,6 +33,12 @@ fn handshake_then_hello_welcome_enter_key() {
         screen_h: 1440,
         name: "laptop".into(),
         scale_pct: 100,
+        monitors: vec![proto::Monitor {
+            x: 0,
+            y: 0,
+            w: 2560,
+            h: 1440,
+        }],
     };
     client.send(&hello).unwrap();
     assert_eq!(server.recv().unwrap(), hello);

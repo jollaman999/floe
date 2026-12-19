@@ -185,6 +185,12 @@ impl Ctx {
                     self.last_pt = Some(at);
                     let pct = monitor_scale_pct(at);
                     self.engine.set_source_scale_pct(pct);
+                    if let Some(m) = monitor_at(at) {
+                        self.engine.set_source_size(
+                            (m.right - m.left).max(0) as u32,
+                            (m.bottom - m.top).max(0) as u32,
+                        );
+                    }
                     warp = Some(at);
                     VEIL_AT.with(|v| v.set(monitor_at(server).unwrap_or_else(virtual_screen)));
                     unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_VEIL, 1, 0) };

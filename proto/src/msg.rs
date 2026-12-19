@@ -11,6 +11,19 @@ pub const BUTTON_FORWARD: u8 = 5;
 /// One wheel notch in `Msg::Wheel`.
 pub const WHEEL_DELTA: i32 = 120;
 
+/// Most monitors a client lists in `Msg::Hello`.
+pub const MAX_MONITORS: usize = 16;
+
+/// A client monitor in `Msg::Hello`, in the client's pixels from the top
+/// left of the box around all of its monitors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Monitor {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+}
+
 /// Control channel message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Msg {
@@ -23,6 +36,9 @@ pub enum Msg {
         /// The client's display scale in percent (100 = no scaling), to move
         /// the cursor there as far as on the server, measured in what is shown.
         scale_pct: u16,
+        /// Its monitors, at most [`MAX_MONITORS`]: moves are scaled by the size
+        /// of the one the cursor is on over the server monitor's.
+        monitors: Vec<Monitor>,
     },
     /// Server -> client, reply to `Hello`. Also client -> server as the first
     /// message on a file channel, with the `session_id` of the control
@@ -172,6 +188,7 @@ impl Msg {
                 screen_h,
                 name,
                 scale_pct,
+                monitors,
             } => {
                 let mut e = Enc::new(TAG_HELLO);
                 e.u16(*version);
@@ -179,6 +196,19 @@ impl Msg {
                 e.u32(*screen_h);
                 e.str(name)?;
                 e.u16(*scale_pct);
+                if monitors.len() > MAX_MONITORS {
+                    return Err(ProtoError::TooLarge {
+                        len: monitors.len(),
+                        max: MAX_MONITORS,
+                    });
+                }
+                e.count(monitors.len())?;
+                for m in monitors {
+                    e.i32(m.x);
+                    e.i32(m.y);
+                    e.u32(m.w);
+                    e.u32(m.h);
+                }
                 e
             }
             Msg::Welcome {
@@ -327,13 +357,37 @@ impl Msg {
         }
         let mut d = Dec::new(buf);
         let msg = match d.u8()? {
-            TAG_HELLO => Msg::Hello {
-                version: d.u16()?,
-                screen_w: d.u32()?,
-                screen_h: d.u32()?,
-                name: d.string()?,
-                scale_pct: d.u16()?,
-            },
+            TAG_HELLO => {
+                let version = d.u16()?;
+                let screen_w = d.u32()?;
+                let screen_h = d.u32()?;
+                let name = d.string()?;
+                let scale_pct = d.u16()?;
+                let n = d.count()?;
+                if n > MAX_MONITORS {
+                    return Err(ProtoError::TooLarge {
+                        len: n,
+                        max: MAX_MONITORS,
+                    });
+                }
+                let mut monitors = Vec::with_capacity(n);
+                for _ in 0..n {
+                    monitors.push(Monitor {
+                        x: d.i32()?,
+                        y: d.i32()?,
+                        w: d.u32()?,
+                        h: d.u32()?,
+                    });
+                }
+                Msg::Hello {
+                    version,
+                    screen_w,
+                    screen_h,
+                    name,
+                    scale_pct,
+                    monitors,
+                }
+            }
             TAG_WELCOME => Msg::Welcome {
                 version: d.u16()?,
                 session_id: d.u64()?,
@@ -446,6 +500,20 @@ mod tests {
                 screen_h: 1440,
                 name: "desk-\u{d55c}".into(),
                 scale_pct: 150,
+                monitors: vec![
+                    Monitor {
+                        x: 0,
+                        y: 0,
+                        w: 2560,
+                        h: 1440,
+                    },
+                    Monitor {
+                        x: 2560,
+                        y: 360,
+                        w: 1920,
+                        h: 1080,
+                    },
+                ],
             },
             Msg::Welcome {
                 version: 1,
@@ -536,6 +604,33 @@ mod tests {
         .encode()
         .unwrap();
         assert_eq!(buf, [TAG_KEY, 0, 0, 1, 2, 1]);
+    }
+
+    #[test]
+    fn a_hello_with_too_many_monitors_is_refused() {
+        let hello = |n| Msg::Hello {
+            version: 1,
+            screen_w: 10,
+            screen_h: 10,
+            name: String::new(),
+            scale_pct: 100,
+            monitors: vec![Monitor::default(); n],
+        };
+        let ok = hello(MAX_MONITORS).encode().unwrap();
+        assert_eq!(Msg::decode(&ok).unwrap(), hello(MAX_MONITORS));
+        assert!(matches!(
+            hello(MAX_MONITORS + 1).encode(),
+            Err(ProtoError::TooLarge { .. })
+        ));
+        // Said by a peer that does not hold to the limit.
+        let mut too_many = ok.clone();
+        let at = too_many.len() - MAX_MONITORS * 16 - 4;
+        too_many[at..at + 4].copy_from_slice(&(MAX_MONITORS as u32 + 1).to_be_bytes());
+        too_many.extend_from_slice(&[0; 16]);
+        assert!(matches!(
+            Msg::decode(&too_many),
+            Err(ProtoError::TooLarge { .. })
+        ));
     }
 
     #[test]
