@@ -4,7 +4,7 @@
 //!
 //! | Desktop | Mark |
 //! |---------|------|
-//! | Linux (KDE's, which KeePassXC puts on every desktop) | [`KDE_HINT`] with the bytes `secret` |
+//! | Linux (KDE's, which KeePassXC puts on every desktop) | [`KDE_HINT`] with the bytes `secret`, none, or none that can be read |
 //! | Windows | [`WIN_EXCLUDE`] or [`WIN_VIEWER_IGNORE`] there, or [`WIN_HISTORY`] or [`WIN_CLOUD`] holding the DWORD 0 |
 //! | macOS (nspasteboard.org) | [`MAC_CONCEALED`] or [`MAC_TRANSIENT`] there |
 //!
@@ -38,11 +38,14 @@ pub fn kde_hint(types: &[String]) -> Option<&String> {
     types.iter().find(|t| t.eq_ignore_ascii_case(KDE_HINT))
 }
 
-/// Whether `value`, read as [`KDE_HINT`], marks a secret.
+/// Whether `value`, read as [`KDE_HINT`], marks a secret: `secret`, or
+/// nothing. A program that offers the type and gives no value is taken to
+/// mean it, as one that cannot be read is: a copy kept back rather than a
+/// password sent.
 pub fn kde_secret(value: &[u8]) -> bool {
     let v = value.trim_ascii_end();
-    let v = v.strip_suffix(b"\0").unwrap_or(v);
-    v.trim_ascii().eq_ignore_ascii_case(b"secret")
+    let v = v.strip_suffix(b"\0").unwrap_or(v).trim_ascii();
+    v.is_empty() || v.eq_ignore_ascii_case(b"secret")
 }
 
 /// The mark among `present`, the [`WINDOWS`] formats the clipboard holds
@@ -90,7 +93,11 @@ mod tests {
         for v in [&b"secret"[..], b"secret\n", b"secret\0", b"SECRET"] {
             assert!(kde_secret(v), "{v:?}");
         }
-        for v in [&b""[..], b"public", b"secrets", b"not secret"] {
+        // Offered with no value: taken for a secret, as an unreadable one.
+        for v in [&b""[..], b"\0", b" \n"] {
+            assert!(kde_secret(v), "{v:?}");
+        }
+        for v in [&b"public"[..], b"secrets", b"not secret"] {
             assert!(!kde_secret(v), "{v:?}");
         }
     }
