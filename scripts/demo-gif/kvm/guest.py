@@ -1,8 +1,8 @@
 # Writes the PowerShell the Windows VM's agent runs (agent.ps1 takes any .ps1
 # dropped in its queue folder):
 #   guest.py prep    Notepad in place, pointer acceleration off, the Floe server running
-#   guest.py arm     loads plan.py's events (and writes their marks to MARKS.json)
-#   guest.py go      plays them at the server's mouse and keyboard
+#   guest.py arm     starts demo_input with plan.py's events (and writes their marks to MARKS.json)
+#   guest.py go      lets it play them at the server's mouse and keyboard
 # usage: guest.py prep SECRET PORT LANG | guest.py arm MARKS.json | guest.py go
 import os, sys
 
@@ -12,82 +12,36 @@ import plan
 NOTEPAD_TEXT = "Typed on Windows"
 UBUNTU_TEXT = "Hello Floe"
 
-INPUT_CS = r"""
-using System; using System.Diagnostics; using System.Runtime.InteropServices; using System.Threading;
-public static class P2 {
-  [StructLayout(LayoutKind.Sequential)] struct MI { public int dx, dy; public uint data, flags, time; public IntPtr extra; }
-  [StructLayout(LayoutKind.Sequential)] struct KI { public ushort vk, scan; public uint flags, time; public IntPtr extra; }
-  [StructLayout(LayoutKind.Explicit)] struct U { [FieldOffset(0)] public MI mi; [FieldOffset(0)] public KI ki; }
-  [StructLayout(LayoutKind.Sequential)] struct IN { public uint type; public U u; }
-  [DllImport("user32.dll", SetLastError=true)] static extern uint SendInput(uint n, IN[] i, int cb);
-  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
-  [DllImport("user32.dll")] public static extern bool SystemParametersInfo(uint a, uint b, int[] c, uint d);
-  [DllImport("user32.dll")] public static extern bool SystemParametersInfo(uint a, uint b, IntPtr c, uint d);
-  [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int hh, bool r);
-  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
-  [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
-  public static void Park() { SetWindowPos(Slot0, IntPtr.Zero, 3000, 20, 0, 0, 0x0001 | 0x0010); }
-  public static IntPtr Slot0;                       // the settings window, kept off screen until it is shown
-  [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint ms);
-  delegate bool EnumProc(IntPtr h, IntPtr l);
-  [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc p, IntPtr l);
-  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h, System.Text.StringBuilder s, int n);
-  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
-  // the first visible window whose title contains part
-  public static IntPtr Find(string part) {
-    IntPtr found = IntPtr.Zero;
-    EnumWindows(delegate(IntPtr h, IntPtr l) {
-      if (!IsWindowVisible(h)) return true;
-      System.Text.StringBuilder sb = new System.Text.StringBuilder(256);
-      GetWindowText(h, sb, 256);
-      if (sb.ToString().Contains(part)) { found = h; return false; }
-      return true;
-    }, IntPtr.Zero);
-    return found;
-  }
-  static void Send(uint type, int dx, int dy, uint data, uint flags, ushort vk) {
-    IN[] a = new IN[1]; a[0].type = type;
-    if (type == 0) { a[0].u.mi.dx = dx; a[0].u.mi.dy = dy; a[0].u.mi.data = data; a[0].u.mi.flags = flags; }
-    else { a[0].u.ki.vk = vk; a[0].u.ki.flags = flags; }
-    SendInput(1, a, Marshal.SizeOf(typeof(IN)));
-  }
-  public static void NoAccel() {
-    SystemParametersInfo(0x0004, 0, new int[] {0, 0, 0}, 0);
-    SystemParametersInfo(0x0071, 0, (IntPtr)10, 0);
-  }
-  public static void Play(int[] t, int[] k, int[] a, int[] b) {
-    timeBeginPeriod(1);
-    Thread.CurrentThread.Priority = ThreadPriority.Highest;
-    Stopwatch sw = Stopwatch.StartNew();
-    for (int i = 0; i < t.Length; i++) {
-      while (true) {
-        double left = t[i] - sw.Elapsed.TotalMilliseconds;
-        if (left <= 0) break;
-        if (left > 2.5) Thread.Sleep(1); else Thread.SpinWait(50);
-      }
-      switch (k[i]) {
-        case 0: Send(0, a[i], b[i], 0, 0x0001, 0); break;
-        case 1: Send(1, 0, 0, 0, b[i] == 1 ? 0u : 2u, (ushort)a[i]); break;
-        case 2: Send(0, 0, 0, 0, a[i] == 1 ? 0x0002u : 0x0004u, 0); break;
-        case 3: SetCursorPos(a[i], b[i]); break;
-        case 4: SetWindowPos(Slot0, IntPtr.Zero, a[i], b[i], 0, 0, 0x0001 | 0x0040); SetForegroundWindow(Slot0); break;
-        case 5: SetWindowPos(Slot0, IntPtr.Zero, 3000, 20, 0, 0, 0x0001 | 0x0010); break;
-      }
-    }
-  }
-}
-"""
+# The guest's hands: server/examples/demo_input.rs, built for Windows next to
+# floe.exe (kvm/vm.md). A program rather than C# through Add-Type, which
+# antivirus programs stop.
+IN = "C:\\floe\\demo_input.exe"
 
-HEAD = "if (-not ('P2' -as [type])) { Add-Type -TypeDefinition @'\n" + INPUT_CS + "'@ }\n"
+
+def events(ev):
+    """An EVENTS file for demo_input play: one `ms kind a b` per line."""
+    return "".join(f"{t} {k} {a} {b}\n" for t, k, a, b in ev)
+
+
+def write(path, text):
+    return f"Set-Content -Path {path} -Encoding ASCII -Value @'\n{text}'@\n"
+
+
+CLEAR_FILE = "C:\\floe\\clear.txt"
+CLEAR = events([(0, 1, 17, 1), (30, 1, 65, 1), (70, 1, 65, 0), (100, 1, 17, 0), (150, 1, 46, 1), (190, 1, 46, 0)])
+EVENTS_FILE = "C:\\floe\\events.txt"
+GO_FILE = "C:\\floe\\go"
 
 
 def prep(secret, port, lang):
     base = "http://host.lan:8077"
-    return HEAD + f"""
-[P2]::NoAccel()
+    return f"""
 # a throwaway VM: nothing in the way of the client's connection
 netsh advfirewall set allprofiles state off | Out-Null
-Get-Process floe -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-Process floe, demo_input -ErrorAction SilentlyContinue | Stop-Process -Force
+New-Item -ItemType Directory -Force C:\\floe | Out-Null
+Invoke-WebRequest -UseBasicParsing -Uri {base}/file/demo_input.exe -OutFile {IN}
+& {IN} noaccel
 Get-Process notepad, mspaint -ErrorAction SilentlyContinue | Stop-Process -Force
 foreach ($demoWin in (New-Object -ComObject Shell.Application).Windows()) {{ try {{ $demoWin.Quit() }} catch {{ }} }}
 # Notepad would reopen the text of the last take; the server reads only the secret from its settings file
@@ -107,13 +61,12 @@ $demoPsi.CreateNoWindow = $true
 # Notepad first, alone, so that what it restored can be cleared safely
 Start-Process notepad
 Start-Sleep -Seconds 4
-$demoNote = [P2]::Find('Notepad')
-[void][P2]::MoveWindow($demoNote, 60, 60, 560, 300, $true)
-[void][P2]::SetForegroundWindow($demoNote)
+$demoNote = & {IN} find Notepad
+& {IN} move $demoNote 60 60 560 300
+& {IN} front $demoNote
 Start-Sleep -Milliseconds 600
-[int[]]$demoT = @(0, 30, 70, 100, 150, 190); [int[]]$demoK = @(1, 1, 1, 1, 1, 1)
-[int[]]$demoA = @(17, 65, 65, 17, 46, 46); [int[]]$demoB = @(1, 1, 0, 0, 1, 0)
-[P2]::Play($demoT, $demoK, $demoA, $demoB)
+# Ctrl+A, Delete: what Notepad restored
+{write(CLEAR_FILE, CLEAR)}& {IN} play {CLEAR_FILE} 0
 # the second File Explorer window: two files to drag over to Ubuntu
 New-Item -ItemType Directory -Force C:\\floe\\drag | Out-Null
 Get-ChildItem C:\\floe\\drag -Force | Remove-Item -Force -Recurse
@@ -121,8 +74,8 @@ Invoke-WebRequest -UseBasicParsing -Uri {base}/file/floe-128.png -OutFile C:\\fl
 Set-Content -Path C:\\floe\\drag\\memo.txt -Value 'Dragged across the edge from Windows.'
 Start-Process explorer.exe 'C:\\floe\\drag'
 Start-Sleep -Seconds 4
-$demoDrag = [P2]::Find('drag')
-[void][P2]::MoveWindow($demoDrag, 620, 440, 640, 340, $true)
+$demoDrag = & {IN} find drag
+& {IN} move $demoDrag 620 440 640 340
 # the files File Explorer will show
 Get-ChildItem C:\\floe\\share -Force | Remove-Item -Force -Recurse
 Copy-Item C:\\floe\\icon.png C:\\floe\\share\\logo.png
@@ -130,12 +83,12 @@ Set-Content -Path C:\\floe\\share\\notes.txt -Value 'Floe: one mouse and keyboar
 Set-Content -Path C:\\floe\\share\\todo.txt -Value ('1. Cross the screen edge', '2. Paste on the other computer')
 Start-Process explorer.exe 'C:\\floe\\share'
 Start-Sleep -Seconds 4
-$demoExpl = [P2]::Find('share')
-[void][P2]::MoveWindow($demoExpl, 460, 260, 700, 420, $true)
+$demoExpl = & {IN} find share
+& {IN} move $demoExpl 460 260 700 420
 Start-Process mspaint.exe 'C:\\floe\\icon.png'
 Start-Sleep -Seconds 7
-$demoPaint = [P2]::Find('icon.png')
-[void][P2]::MoveWindow($demoPaint, 260, 150, 640, 420, $true)
+$demoPaint = & {IN} find icon.png
+& {IN} move $demoPaint 260 150 640 420
 # the settings window, in a config and status folder of its own so that it
 # does not touch the running server; Mesa's software OpenGL next to floe.exe
 # lets it draw in this VM (llvmpipe on one thread: with its worker threads the
@@ -157,26 +110,32 @@ $demoPsi2.EnvironmentVariables['GALLIUM_DRIVER'] = 'llvmpipe'
 $demoPsi2.EnvironmentVariables['LP_NUM_THREADS'] = '0'
 [void][Diagnostics.Process]::Start($demoPsi2)
 Start-Sleep -Seconds 8
-[P2]::Slot0 = [P2]::Find('Floe')
-[P2]::Park()
+# the settings window, which the play shows and parks again
+$global:demoSlot = & {IN} find Floe
+& {IN} park $global:demoSlot
 # bottom to top: File Explorer, Paint, Notepad
-foreach ($demoH in ($demoDrag, $demoExpl, $demoPaint, $demoNote)) {{ [void][P2]::SetForegroundWindow($demoH); Start-Sleep -Milliseconds 400 }}
-[P2]::SetCursorPos(260, 640) | Out-Null
+foreach ($demoH in ($demoDrag, $demoExpl, $demoPaint, $demoNote)) {{ & {IN} front $demoH; Start-Sleep -Milliseconds 400 }}
+& {IN} cursor 260 640
 Invoke-WebRequest -UseBasicParsing -Method Put -Uri {base}/put/prep.done -Body prepared | Out-Null
 """
 
 
 def arm():
-    """Loads the events (the type from prep stays defined in the agent's session)."""
+    """Starts demo_input with the events, waiting for the go (prep found the settings window)."""
     p = plan.build(NOTEPAD_TEXT, UBUNTU_TEXT)
-    cols = [[e[i] for e in p.ev] for i in range(4)]
-    arrays = "\n".join(f"$global:v{i} = [int[]]({','.join(map(str, c))})" for i, c in enumerate(cols))
-    return arrays + "\nInvoke-WebRequest -UseBasicParsing -Method Put -Uri http://host.lan:8077/put/arm.done -Body armed | Out-Null\n"
+    return write(EVENTS_FILE, events(p.ev)) + f"""Remove-Item {GO_FILE} -Force -ErrorAction SilentlyContinue
+$global:demoPlayer = Start-Process -FilePath {IN} -ArgumentList 'play', '{EVENTS_FILE}', $global:demoSlot, '{GO_FILE}' -WindowStyle Hidden -PassThru
+Start-Sleep -Milliseconds 500
+if ($global:demoPlayer.HasExited) {{ throw "demo_input play ended before the go: exit $($global:demoPlayer.ExitCode)" }}
+Invoke-WebRequest -UseBasicParsing -Method Put -Uri http://host.lan:8077/put/arm.done -Body armed | Out-Null
+"""
 
 
 def go():
-    return "[P2]::Play($global:v0, $global:v1, $global:v2, $global:v3)\n" \
-        "Invoke-WebRequest -UseBasicParsing -Method Put -Uri http://host.lan:8077/put/play.done -Body done | Out-Null\n"
+    return f"""New-Item -ItemType File -Force {GO_FILE} | Out-Null
+$global:demoPlayer.WaitForExit()
+Invoke-WebRequest -UseBasicParsing -Method Put -Uri http://host.lan:8077/put/play.done -Body done | Out-Null
+"""
 
 
 if __name__ == "__main__":

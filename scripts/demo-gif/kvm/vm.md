@@ -40,12 +40,13 @@ The install takes about 20 minutes and ends at the desktop (1280x800). Then:
 
 ## Record
 
-Build `floe.exe` for Windows (`cargo build --release --target x86_64-pc-windows-gnu -p floe`)
-and a Linux `floe`, put the repo's `scripts/demo-gif` on the PC that hosts the VM, and
-run there:
+Build `floe.exe` for Windows (`cargo build --release --target x86_64-pc-windows-gnu -p floe`),
+the guest's input player `demo_input.exe` (`cargo build --release --target
+x86_64-pc-windows-gnu -p server --example demo_input`, in `examples/`) and a Linux
+`floe`, put the repo's `scripts/demo-gif` on the PC that hosts the VM, and run there:
 
 ```sh
-KVM_SSH=local DEMO_LANG=ko ./record_kvm.sh floe.exe floe-linux docs/kvm.ko.gif
+KVM_SSH=local DEMO_LANG=ko ./record_kvm.sh floe.exe demo_input.exe floe-linux docs/kvm.ko.gif
 ```
 
 (`KVM_SSH=user@host` runs it from another PC instead, but then the Ubuntu
@@ -62,9 +63,10 @@ How it works:
 * The Ubuntu container runs the real client; the Windows guest runs the real
   server. Nothing is faked on either side.
 * `plan.py` makes one timed event list (a person's mouse at 1000 Hz: flicks,
-  overshoot, corrections; typing; Ctrl+A, Ctrl+C, Ctrl+V). The guest's agent
-  plays it with `SendInput` (`guest.py`), so the server sees ordinary mouse and
-  keyboard input.
+  overshoot, corrections; typing; Ctrl+A, Ctrl+C, Ctrl+V). The guest plays it
+  with `SendInput` (`guest.py` runs `demo_input.exe`, which also places the
+  windows), so the server sees ordinary mouse and keyboard input. No C# through
+  PowerShell's `Add-Type`: antivirus programs stop the DLL it compiles.
 * The film has three round trips, each copying something different on Windows
   and pasting it on Ubuntu: text (Notepad to the text editor), an image (Paint to
   LibreOffice Writer) and three files (File Explorer to Files). `guest.py prep`

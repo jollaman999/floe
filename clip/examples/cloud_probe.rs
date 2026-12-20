@@ -236,18 +236,21 @@ fn main() {
             let a_bin = placed.paths()[1].clone();
             // Neither reads the file: a read would fill it again.
             let on_disk = move || {
-                let o = ps(&format!(
-                    "Add-Type -Namespace W -Name F -MemberDefinition '[DllImport(\"kernel32.dll\", CharSet = CharSet.Unicode)] public static extern uint GetCompressedFileSizeW(string p, out uint high);'; \
-                     $h = 0; $l = [W.F]::GetCompressedFileSizeW('{p}', [ref]$h); \
-                     \"$((Get-Item -LiteralPath '{p}').Attributes); on disk $([uint64]$h * 4294967296 + $l) bytes\"",
-                    p = a_bin.display()
-                ))
-                .output()
-                .unwrap();
-                println!(
-                    "probe: placeholder a.bin: {}",
-                    String::from_utf8_lossy(&o.stdout).trim()
-                );
+                use std::os::windows::ffi::OsStrExt;
+                use windows_sys::Win32::Storage::FileSystem::{
+                    GetCompressedFileSizeW, GetFileAttributesW, INVALID_FILE_SIZE,
+                };
+                let wide: Vec<u16> = a_bin.as_os_str().encode_wide().chain([0]).collect();
+                let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+                let mut high = 0u32;
+                let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) };
+                let e = std::io::Error::last_os_error();
+                let size = if low == INVALID_FILE_SIZE && e.raw_os_error() != Some(0) {
+                    format!("unknown ({e})")
+                } else {
+                    format!("{} bytes", (u64::from(high) << 32) | u64::from(low))
+                };
+                println!("probe: placeholder a.bin: attributes 0x{attrs:08x}; on disk {size}");
             };
             on_disk();
             thread::sleep(Duration::from_secs(4));

@@ -1,9 +1,11 @@
 #!/bin/bash
 # Records the README's hero GIF: a Windows computer running the Floe server
 # next to an Ubuntu 26.04 GNOME computer running the client, side by side.
-# usage: [DEMO_LANG=en|ko|ja|zh-CN] record_kvm.sh FLOE_EXE FLOE_LINUX GIF
+# usage: [DEMO_LANG=en|ko|ja|zh-CN] record_kvm.sh FLOE_EXE INPUT_EXE FLOE_LINUX GIF
 #   FLOE_EXE    floe.exe (x86_64-pc-windows-gnu) to upload to the VM's shared folder,
 #               or - when it is there already
+#   INPUT_EXE   demo_input.exe (server's example, x86_64-pc-windows-gnu) that plays the
+#               input in the guest, likewise
 #   FLOE_LINUX  the floe binary for Linux x86_64 (glibc <= 2.43)
 #   GIF         where to write the GIF
 # The Windows side is a dockur/windows VM (Windows 11 Enterprise Evaluation);
@@ -19,9 +21,10 @@
 #   OUT_DIR, SCREEN (1280x800), GIF_FPS, GIF_COLORS as for record.sh
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
-EXE=${1:?usage: record_kvm.sh FLOE_EXE FLOE_LINUX GIF}
-BIN=$(realpath "${2:?usage: record_kvm.sh FLOE_EXE FLOE_LINUX GIF}")
-GIF=$(realpath -m "${3:?usage: record_kvm.sh FLOE_EXE FLOE_LINUX GIF}")
+EXE=${1:?usage: record_kvm.sh FLOE_EXE INPUT_EXE FLOE_LINUX GIF}
+INPUT=${2:?usage: record_kvm.sh FLOE_EXE INPUT_EXE FLOE_LINUX GIF}
+BIN=$(realpath "${3:?usage: record_kvm.sh FLOE_EXE INPUT_EXE FLOE_LINUX GIF}")
+GIF=$(realpath -m "${4:?usage: record_kvm.sh FLOE_EXE INPUT_EXE FLOE_LINUX GIF}")
 SSH=${KVM_SSH:?KVM_SSH is user@host of the PC with the Windows VM}
 VM=${KVM_CONTAINER:-floe-kvm-win}
 SHARED=${KVM_SHARED:-'$HOME/floe-kvm/shared'}
@@ -58,12 +61,13 @@ cleanup() {
 trap cleanup EXIT
 
 HOST=${KVM_HOST:-$(pc "docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' $VM")}
-# 0. the VM's helpers: the queue server and the screen recorder, and the exe
+# 0. the VM's helpers: the queue server and the screen recorder, and the exes
 for f in srv.py agent.ps1 cap.py; do pcin "cat > $SHARED/$f" < "$HERE/kvm/$f"; done
 pcin "cat > $SHARED/floe-256.png" < "$HERE/../../assets/floe-256.png"
 pcin "cat > $SHARED/floe-128.png" < "$HERE/../../assets/floe-128.png"
 # FLOE_EXE is a local file to upload, or "-" when floe.exe is already in the shared folder
 [ "$EXE" = - ] || pcin "cat > $SHARED/floe.exe" < "$EXE"
+[ "$INPUT" = - ] || pcin "cat > $SHARED/demo_input.exe" < "$INPUT"
 pc "docker exec $VM bash -c 'pkill -f [s]rv.py; true'; docker exec -d $VM python3 /shared/srv.py 8077; mkdir -p $SHARED/q"
 
 # 1. the guest: the server, Notepad in place
