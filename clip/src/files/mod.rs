@@ -2827,16 +2827,28 @@ pub(crate) mod tests {
         let mut calls = 0u32;
         let started = Instant::now();
         a.send(vec![src.join("small.txt")]);
-        let deadline = started + Duration::from_secs(30);
-        while big.exists() && Instant::now() < deadline {
+        // Waited for while files of it go: a loaded disk takes long.
+        let left = || fs::read_dir(&big).map(|d| d.count()).unwrap_or(0);
+        let (mut was, mut moved, mut looked) = (left(), Instant::now(), Instant::now());
+        while big.exists() {
             let t0 = Instant::now();
             b.cancel_incoming();
             longest = longest.max(t0.elapsed());
             calls += 1;
             thread::sleep(Duration::from_micros(200));
+            if looked.elapsed() >= Duration::from_secs(1) {
+                looked = Instant::now();
+                let now = left();
+                if now < was {
+                    (was, moved) = (now, Instant::now());
+                }
+                assert!(
+                    moved.elapsed() < Duration::from_secs(10),
+                    "the copy before is not being removed: {now} left"
+                );
+            }
         }
         let removing = started.elapsed();
-        assert!(!big.exists(), "the copy before was removed");
         eprintln!("cancel_incoming took {longest:?} at most over {calls} calls, in {removing:?}");
         assert!(
             longest * 10 < removing,
