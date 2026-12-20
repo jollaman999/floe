@@ -485,42 +485,11 @@ impl WlrClipboard {
     /// clipboard of its first seat. Fails when the compositor offers no
     /// data-control protocol.
     pub fn new() -> Result<Self, ClipError> {
-        let conn = Connection::connect_to_env().map_err(os)?;
-        let (globals, mut queue) = registry_queue_init::<State>(&conn).map_err(os)?;
-        let qh = queue.handle();
-        let manager = match globals.bind(&qh, 1..=1, ()) {
-            Ok(m) => Manager::Ext(m),
-            Err(_) => Manager::Wlr(
-                globals
-                    .bind(&qh, 1..=2, ())
-                    .map_err(|_| os("the compositor has no data-control protocol (ext or wlr)"))?,
-            ),
-        };
-        let seat: wl_seat::WlSeat = globals
-            .bind(&qh, 1..=1, ())
-            .map_err(|_| os("the compositor has no seat"))?;
         let gate = Arc::new(Gate::new());
-        let mut state = State {
-            conn: conn.clone(),
-            gate: gate.clone(),
-            offers: HashMap::new(),
-            own: None,
-            starting: true,
-            ended: None,
-        };
-        let device = manager.device(&seat, &qh);
-        // The selection held now comes in this round trip.
-        queue.roundtrip(&mut state).map_err(os)?;
-        state.starting = false;
-        let protocol = manager.name();
+        let mut owner = Owner::connect(gate.clone())?;
+        let protocol = owner.manager.name();
         let stop = Arc::new(AtomicBool::new(false));
         let (sets, rx) = mpsc::channel();
-        let mut owner = Owner {
-            queue,
-            state,
-            manager,
-            device,
-        };
         let stop2 = stop.clone();
         let thread = thread::Builder::new()
             .name("wlr-clipboard".into())
@@ -586,6 +555,43 @@ struct Owner {
 }
 
 impl Owner {
+    /// Connects to the compositor (`WAYLAND_DISPLAY`) and takes the
+    /// clipboard of its first seat, reporting to `gate`.
+    fn connect(gate: Arc<Gate>) -> Result<Self, ClipError> {
+        let conn = Connection::connect_to_env().map_err(os)?;
+        let (globals, mut queue) = registry_queue_init::<State>(&conn).map_err(os)?;
+        let qh = queue.handle();
+        let manager = match globals.bind(&qh, 1..=1, ()) {
+            Ok(m) => Manager::Ext(m),
+            Err(_) => Manager::Wlr(
+                globals
+                    .bind(&qh, 1..=2, ())
+                    .map_err(|_| os("the compositor has no data-control protocol (ext or wlr)"))?,
+            ),
+        };
+        let seat: wl_seat::WlSeat = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|_| os("the compositor has no seat"))?;
+        let mut state = State {
+            conn: conn.clone(),
+            gate,
+            offers: HashMap::new(),
+            own: None,
+            starting: true,
+            ended: None,
+        };
+        let device = manager.device(&seat, &qh);
+        // The selection held now comes in this round trip.
+        queue.roundtrip(&mut state).map_err(os)?;
+        state.starting = false;
+        Ok(Owner {
+            queue,
+            state,
+            manager,
+            device,
+        })
+    }
+
     fn run(&mut self, sets: &Receiver<Formats>, stop: &AtomicBool) {
         while !stop.load(Ordering::Acquire) {
             match sets.recv_timeout(TICK) {
@@ -631,6 +637,12 @@ impl Owner {
     /// side's source is still the selection.
     fn take(&mut self, items: Formats) {
         if items.is_empty() {
+            // Another program may have taken the selection, the source's
+            // `cancelled` not read yet: emptying would drop what it put.
+            if let Err(e) = self.queue.roundtrip(&mut self.state) {
+                eprintln!("clip: emptying the clipboard: {e}");
+                return;
+            }
             if let Some((own, _)) = self.state.own.take() {
                 self.device.unset_selection();
                 own.destroy();
@@ -655,5 +667,89 @@ impl Owner {
         if let Err(e) = self.queue.flush() {
             eprintln!("clip: setting the clipboard: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Mutex, MutexGuard};
+    use std::time::Instant;
+
+    /// Held by a test that uses the compositor's clipboard, which the
+    /// tests share.
+    fn compositor() -> MutexGuard<'static, ()> {
+        static COMPOSITOR: Mutex<()> = Mutex::new(());
+        COMPOSITOR.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn text(t: &str) -> Formats {
+        vec![(MIME_TEXT.to_owned(), t.as_bytes().to_vec())]
+    }
+
+    /// Dispatches the events of `owner` for `wait`.
+    fn pump_for(owner: &mut Owner, wait: Duration) {
+        let end = Instant::now() + wait;
+        while Instant::now() < end {
+            owner.pump().unwrap();
+            thread::sleep(TICK);
+        }
+    }
+
+    /// What is put right after the clipboard was emptied stays offered,
+    /// and is given to a program that pastes it. Needs a compositor with
+    /// data-control (`WAYLAND_DISPLAY`).
+    #[test]
+    fn what_is_put_right_after_emptying_stays_offered() {
+        let _compositor = compositor();
+        let mut watcher = match WlrClipboard::new() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("no data-control here ({e}): wlroots clipboard test skipped");
+                return;
+            }
+        };
+        let seen: Arc<Mutex<Vec<Formats>>> = Arc::default();
+        let s = seen.clone();
+        watcher.watch(Box::new(move |f| s.lock().unwrap().push(f)));
+        let mut clip = WlrClipboard::new().unwrap();
+        let first = text("first");
+        let second = text("second");
+        clip.set(first.clone()).unwrap();
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(clip.clear(crate::fingerprint(&first).unwrap()), Ok(true));
+        clip.set(second.clone()).unwrap();
+        thread::sleep(Duration::from_millis(800));
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.last(), Some(&second), "{seen:?}");
+    }
+
+    /// Emptying the clipboard leaves it to another program that took it
+    /// since, its change not read yet. Needs a compositor with
+    /// data-control (`WAYLAND_DISPLAY`).
+    #[test]
+    fn emptying_leaves_the_clipboard_another_program_took() {
+        let _compositor = compositor();
+        let mut owner = match Owner::connect(Arc::new(Gate::new())) {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("no data-control here ({e}): wlroots clipboard test skipped");
+                return;
+            }
+        };
+        owner.take(text("mine"));
+        pump_for(&mut owner, Duration::from_millis(200));
+        assert!(owner.state.own.is_some());
+        let mut other = Owner::connect(Arc::new(Gate::new())).unwrap();
+        other.take(text("theirs"));
+        other.queue.roundtrip(&mut other.state).unwrap();
+        assert!(other.state.own.is_some());
+        // The compositor took the selection from `owner`, which has not
+        // read so yet.
+        owner.take(Formats::new());
+        pump_for(&mut owner, Duration::from_millis(300));
+        pump_for(&mut other, Duration::from_millis(300));
+        assert!(other.state.own.is_some(), "left to the other program");
+        assert!(owner.state.own.is_none());
     }
 }

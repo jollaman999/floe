@@ -496,6 +496,33 @@ mod tests {
         assert_eq!(got.lock().unwrap().len(), 3);
     }
 
+    /// What is put right after the pasteboard was emptied stays, and
+    /// emptying leaves what another program put since, its change not
+    /// read yet. Ignored: it takes the pasteboard of whoever runs it. CI
+    /// runs it.
+    #[test]
+    #[ignore]
+    fn emptying_keeps_what_comes_after_and_what_another_program_put() {
+        let got: Arc<Mutex<Vec<Formats>>> = Arc::default();
+        let mut cb = MacClipboard::new().unwrap();
+        let g = got.clone();
+        cb.watch(Box::new(move |f| g.lock().unwrap().push(f)));
+        let text = |t: &str| vec![(MIME_TEXT.to_owned(), t.as_bytes().to_vec())];
+        let first = text("first");
+        cb.set(first.clone()).unwrap();
+        assert_eq!(cb.clear(crate::fingerprint(&first).unwrap()), Ok(true));
+        cb.set(text("second")).unwrap();
+        thread::sleep(POLL * 4);
+        assert!(matches!(read().unwrap().0, Read::Formats(f) if f == text("second")));
+        assert!(got.lock().unwrap().is_empty(), "nothing reported");
+
+        let mine = text("mine");
+        cb.set(mine.clone()).unwrap();
+        put_raw(&[("public.utf8-plain-text", b"theirs")]);
+        assert_eq!(cb.clear(crate::fingerprint(&mine).unwrap()), Ok(false));
+        assert!(matches!(read().unwrap().0, Read::Formats(f) if f == text("theirs")));
+    }
+
     /// Ignored: it takes the pasteboard of whoever runs it. CI runs it.
     #[test]
     #[ignore]

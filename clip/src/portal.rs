@@ -34,7 +34,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use zbus::blocking::{Connection, MessageIterator};
 use zbus::message::Type;
@@ -66,6 +66,10 @@ pub(crate) const GNOME_FILES: &str = "x-special/gnome-copied-files";
 pub(crate) const MATE_FILES: &str = "x-special/mate-copied-files";
 /// Largest file list read.
 pub(crate) const FILES_MAX: usize = 4 << 20;
+/// Longest a `SetSelection` waits for its owner change: an owner change
+/// coming before it, sooner than this after the call, was made before the
+/// call and is overtaken by it (see [`Owning`]).
+const OVERTAKEN: Duration = Duration::from_secs(1);
 
 fn types_of(canonical: &str) -> &'static [&'static str] {
     match canonical {
@@ -118,6 +122,66 @@ struct Shared {
     /// A read failed and was logged; the next failures are not, until a
     /// read works (see [`read_failed`]).
     read_failing: AtomicBool,
+    owning: Mutex<Owning>,
+}
+
+/// Whether this session owns the clipboard, as its owner changes tell.
+///
+/// Each `SetSelection` offering types is told back as an owner change
+/// with `session_is_owner`. An owner change that is not this session's
+/// and comes while one is awaited was made before that call: emptying
+/// the clipboard right before putting the next copy is told only after
+/// (GNOME also puts back the last text it kept, as another owner). It is
+/// dropped, not read as a change another program made.
+///
+/// Emptying while another program owns the clipboard empties what that
+/// program put (KDE), so it is emptied only while this session owns it.
+#[derive(Default)]
+struct Owning {
+    /// `SetSelection` calls offering types not told back yet.
+    awaited: u32,
+    /// When the last of them was made.
+    since: Option<Instant>,
+    owner: bool,
+}
+
+impl Owning {
+    /// A `SetSelection` offering types is made at `now`.
+    fn set(&mut self, now: Instant) {
+        self.awaited += 1;
+        self.since = Some(now);
+        self.owner = true;
+    }
+
+    /// The `SetSelection` failed.
+    fn failed(&mut self) {
+        self.awaited = self.awaited.saturating_sub(1);
+    }
+
+    /// This session emptied the clipboard.
+    fn emptied(&mut self) {
+        self.owner = false;
+    }
+
+    /// An owner change came at `now`; returns whether it is to be taken
+    /// as the clipboard's state, not one overtaken by a `SetSelection`.
+    fn changed(&mut self, is_owner: bool, now: Instant) -> bool {
+        if is_owner {
+            self.awaited = self.awaited.saturating_sub(1);
+            self.owner = true;
+            return true;
+        }
+        if self.awaited > 0
+            && self
+                .since
+                .is_some_and(|t| now.duration_since(t) < OVERTAKEN)
+        {
+            return false;
+        }
+        self.awaited = 0;
+        self.owner = false;
+        true
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -168,6 +232,7 @@ impl PortalClipboard {
             latest: AtomicU64::new(0),
             unread: Mutex::new(None),
             read_failing: AtomicBool::new(false),
+            owning: Mutex::new(Owning::default()),
         });
         let s = shared.clone();
         thread::Builder::new()
@@ -247,7 +312,9 @@ impl Clipboard for PortalClipboard {
         };
         // In place before the call, so a transfer asked for right after finds it.
         *lock(&s.offered) = offered;
+        lock(&s.owning).set(Instant::now());
         if let Err(e) = set_selection(s, types) {
+            lock(&s.owning).failed();
             lock(&s.offered).clear();
             return Err(e);
         }
@@ -259,10 +326,12 @@ impl Clipboard for PortalClipboard {
         if s.closed.load(Ordering::Relaxed) {
             return Err(ClipError::Closed);
         }
-        if !s.gate.peer_clear(fp) {
+        // Another program took it, its change not read yet.
+        if !lock(&s.owning).owner || !s.gate.peer_clear(fp) {
             return Ok(false);
         }
         set_selection(s, Vec::new())?;
+        lock(&s.owning).emptied();
         lock(&s.offered).clear();
         Ok(true)
     }
@@ -463,7 +532,7 @@ fn signals(iter: MessageIterator, s: Arc<Shared>) {
                 mime_types,
                 is_owner,
             } if ours(&session) => {
-                if is_owner {
+                if !lock(&s.owning).changed(is_owner, Instant::now()) || is_owner {
                     continue;
                 }
                 *lock(&s.unread) = None;
@@ -560,10 +629,9 @@ fn read_change(s: &Shared, offered: &[String], generation: u64) {
 }
 
 /// Logs that reading the clipboard as `mime` failed, unless a read failed
-/// before and none worked since. On GNOME a read fails ("Internal error")
-/// each time Floe empties its clipboard for the peer and puts the peer's
-/// next copy right after: the owner change between the two is signalled
-/// after Floe took the clipboard again, and reading it then fails.
+/// before and none worked since. On GNOME reading a change fails
+/// ("Internal error") once the clipboard changed again, as it does when
+/// Floe took it since.
 fn read_failed(s: &Shared, mime: &str, e: &io::Error) {
     if !s.read_failing.swap(true, Ordering::Relaxed) {
         eprintln!(
@@ -754,6 +822,39 @@ mod tests {
     }
     use super::*;
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn owner_changes_a_set_overtook_are_dropped() {
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let mut o = Owning::default();
+        assert!(!o.owner);
+        // Emptied, then the next copy put right after: the emptying and
+        // GNOME putting back its text are told after the second call.
+        o.set(ms(0));
+        assert!(o.changed(true, ms(5)));
+        o.emptied();
+        assert!(!o.owner);
+        o.set(ms(100));
+        assert!(!o.changed(false, ms(105)), "the emptying");
+        assert!(!o.changed(false, ms(110)), "GNOME's text put back");
+        assert!(o.owner);
+        assert!(o.changed(true, ms(115)));
+        // Another program copies.
+        assert!(o.changed(false, ms(2000)));
+        assert!(!o.owner);
+        // A set whose owner change never comes holds changes back only
+        // for a while.
+        o.set(ms(3000));
+        assert!(!o.changed(false, ms(3100)));
+        assert!(o.changed(false, ms(3000) + OVERTAKEN));
+        assert!(!o.owner);
+        assert!(o.changed(false, ms(5000)), "nothing awaited any more");
+        // A failed call is not awaited.
+        o.set(ms(6000));
+        o.failed();
+        assert!(o.changed(false, ms(6001)));
+    }
 
     fn dict(items: &[(&str, Value)]) -> Dict {
         items
