@@ -58,105 +58,207 @@ pub fn send(
     cancelled: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(u64),
 ) -> Result<SendEnd, SendError> {
-    let files = entries.iter().map(Entry::wire).collect();
-    out(&Msg::FileOffer {
-        transfer_id: id,
-        files,
-    })
-    .map_err(SendError::Channel)?;
-    let mut hash = Context::new(&SHA256);
-    let mut sent = 0u64;
+    let mut going = Outgoing::new(id, entries.to_vec());
     let mut buf = vec![0u8; FILE_CHUNK_MAX];
-    for (index, e) in entries.iter().enumerate() {
-        if e.dir {
-            continue;
+    loop {
+        if going.offered() && cancelled() {
+            return Ok(SendEnd::Cancelled);
         }
-        let r = send_file(
+        let before = going.sent();
+        match going.step(&mut buf, out)? {
+            Step::Done => return Ok(SendEnd::Done),
+            Step::Wait => std::thread::sleep(WAIT),
+            Step::More => {}
+        }
+        if going.sent() > before {
+            progress(going.sent());
+        }
+    }
+}
+
+/// How long a copy that could not open a file for too many open files
+/// waits before it tries again.
+pub const WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Whether `e` says the process or the system has too many files open
+/// (`EMFILE`, `ENFILE`; `ERROR_TOO_MANY_OPEN_FILES` on Windows): another
+/// copy closing one makes room.
+pub fn too_many_open(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    let codes: &[i32] = &[23, 24];
+    #[cfg(windows)]
+    let codes: &[i32] = &[4];
+    #[cfg(not(any(unix, windows)))]
+    let codes: &[i32] = &[];
+    e.raw_os_error().is_some_and(|c| codes.contains(&c))
+}
+
+/// What [`Outgoing::step`] sent.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Step {
+    /// The offer or a piece: more is to come.
+    More,
+    /// Nothing: its next file cannot be opened now for too many open files
+    /// ([`too_many_open`]). To be stepped again a little later.
+    Wait,
+    /// `FileDone`: the copy is out whole.
+    Done,
+}
+
+/// A copy going out one message at a time, so that the pieces of several
+/// copies can take turns on one channel: the offer, then a piece of a file
+/// each [`Outgoing::step`], then `FileDone`.
+pub struct Outgoing {
+    id: u64,
+    entries: Vec<Entry>,
+    offered: bool,
+    /// The entry being sent, its file once open, and how much of it went.
+    cur: usize,
+    file: Option<File>,
+    offset: u64,
+    hash: Context,
+    sent: u64,
+}
+
+impl Outgoing {
+    pub fn new(id: u64, entries: Vec<Entry>) -> Outgoing {
+        Outgoing {
             id,
-            index as u32,
-            e,
-            &mut buf,
-            &mut hash,
-            out,
-            cancelled,
-            &mut |n| {
-                sent += n;
-                progress(sent)
-            },
-        );
-        match r {
-            Ok(SendEnd::Done) => {}
-            Ok(SendEnd::Cancelled) => return Ok(SendEnd::Cancelled),
+            entries,
+            offered: false,
+            cur: 0,
+            file: None,
+            offset: 0,
+            hash: Context::new(&SHA256),
+            sent: 0,
+        }
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Whether its offer went out: the peer knows of the copy.
+    pub fn offered(&self) -> bool {
+        self.offered
+    }
+
+    /// Bytes of its files sent so far.
+    pub fn sent(&self) -> u64 {
+        self.sent
+    }
+
+    /// Bytes of its files in all.
+    pub fn total(&self) -> u64 {
+        list::total_size(&self.entries)
+    }
+
+    /// Sends the next message of the copy through `out`, reading into `buf`
+    /// (at most `FILE_CHUNK_MAX` of it is used). A file that cannot be read
+    /// or changed size calls the copy off with an empty `FileOffer`; it is
+    /// not to be stepped again after that, nor after [`Step::Done`].
+    pub fn step(
+        &mut self,
+        buf: &mut [u8],
+        out: &mut dyn FnMut(&Msg) -> Result<(), String>,
+    ) -> Result<Step, SendError> {
+        if !self.offered {
+            let files = self.entries.iter().map(Entry::wire).collect();
+            out(&Msg::FileOffer {
+                transfer_id: self.id,
+                files,
+            })
+            .map_err(SendError::Channel)?;
+            self.offered = true;
+            return Ok(Step::More);
+        }
+        let len = buf.len().min(FILE_CHUNK_MAX);
+        match self.piece(&mut buf[..len], out) {
             Err(SendError::Source(why)) => {
+                self.file = None;
                 out(&Msg::FileOffer {
-                    transfer_id: id,
+                    transfer_id: self.id,
                     files: Vec::new(),
                 })
                 .map_err(SendError::Channel)?;
-                return Err(SendError::Source(why));
+                Err(SendError::Source(why))
             }
-            Err(e) => return Err(e),
+            r => r,
         }
     }
-    let digest = hash.finish();
-    let mut sha256 = [0u8; 32];
-    sha256.copy_from_slice(digest.as_ref());
-    out(&Msg::FileDone {
-        transfer_id: id,
-        sha256,
-    })
-    .map_err(SendError::Channel)?;
-    Ok(SendEnd::Done)
-}
 
-#[allow(clippy::too_many_arguments)]
-fn send_file(
-    id: u64,
-    index: u32,
-    e: &Entry,
-    buf: &mut [u8],
-    hash: &mut Context,
-    out: &mut dyn FnMut(&Msg) -> Result<(), String>,
-    cancelled: &dyn Fn() -> bool,
-    progress: &mut dyn FnMut(u64),
-) -> Result<SendEnd, SendError> {
-    let src = e
-        .src
-        .as_deref()
-        .ok_or_else(|| SendError::Source(format!("{}: no source", e.name)))?;
-    let source =
-        |what: &str, err: io::Error| SendError::Source(format!("{}: {what}: {err}", src.display()));
-    let mut f = File::open(src).map_err(|err| source("open", err))?;
-    let mut offset = 0u64;
-    while offset < e.size {
-        if cancelled() {
-            return Ok(SendEnd::Cancelled);
-        }
-        let want = (e.size - offset).min(buf.len() as u64) as usize;
-        let n = match f.read(&mut buf[..want]) {
-            Ok(0) => {
-                return Err(SendError::Source(format!(
-                    "{}: ended at {offset} of {} bytes",
-                    src.display(),
-                    e.size
-                )));
+    /// Sends the next piece, or `FileDone` when no file has bytes left.
+    fn piece(
+        &mut self,
+        buf: &mut [u8],
+        out: &mut dyn FnMut(&Msg) -> Result<(), String>,
+    ) -> Result<Step, SendError> {
+        while let Some(e) = self.entries.get(self.cur) {
+            if e.dir {
+                self.cur += 1;
+                continue;
             }
-            Ok(n) => n,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(source("read", err)),
-        };
-        hash.update(&buf[..n]);
-        out(&Msg::FileChunk {
-            transfer_id: id,
-            index,
-            offset,
-            data: buf[..n].to_vec(),
+            let src = e
+                .src
+                .as_deref()
+                .ok_or_else(|| SendError::Source(format!("{}: no source", e.name)))?;
+            let source = |what: &str, err: io::Error| {
+                SendError::Source(format!("{}: {what}: {err}", src.display()))
+            };
+            let f = match &mut self.file {
+                Some(f) => f,
+                None => match File::open(src) {
+                    Ok(f) => {
+                        self.offset = 0;
+                        self.file.insert(f)
+                    }
+                    Err(err) if too_many_open(&err) => return Ok(Step::Wait),
+                    Err(err) => return Err(source("open", err)),
+                },
+            };
+            if self.offset >= e.size {
+                self.file = None;
+                self.cur += 1;
+                continue;
+            }
+            let want = (e.size - self.offset).min(buf.len() as u64) as usize;
+            let n = loop {
+                match f.read(&mut buf[..want]) {
+                    Ok(0) => {
+                        return Err(SendError::Source(format!(
+                            "{}: ended at {} of {} bytes",
+                            src.display(),
+                            self.offset,
+                            e.size
+                        )));
+                    }
+                    Ok(n) => break n,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(source("read", err)),
+                }
+            };
+            self.hash.update(&buf[..n]);
+            out(&Msg::FileChunk {
+                transfer_id: self.id,
+                index: self.cur as u32,
+                offset: self.offset,
+                data: buf[..n].to_vec(),
+            })
+            .map_err(SendError::Channel)?;
+            self.offset += n as u64;
+            self.sent += n as u64;
+            return Ok(Step::More);
+        }
+        let digest = std::mem::replace(&mut self.hash, Context::new(&SHA256)).finish();
+        let mut sha256 = [0u8; 32];
+        sha256.copy_from_slice(digest.as_ref());
+        out(&Msg::FileDone {
+            transfer_id: self.id,
+            sha256,
         })
         .map_err(SendError::Channel)?;
-        offset += n as u64;
-        progress(n as u64);
+        Ok(Step::Done)
     }
-    Ok(SendEnd::Done)
 }
 
 /// A copy being received into `root/<id>/`. The sender is held to its
@@ -173,6 +275,12 @@ pub struct Incoming {
     hash: Context,
     received: u64,
     total: u64,
+    /// The last file it tried to make could not be, for too many open
+    /// files ([`too_many_open`]).
+    busy: bool,
+    /// The file of the entry being written was made; it may be closed
+    /// meanwhile ([`Incoming::rest`]).
+    made: bool,
 }
 
 impl Incoming {
@@ -204,6 +312,8 @@ impl Incoming {
             hash: Context::new(&SHA256),
             received: 0,
             total,
+            busy: false,
+            made: false,
         };
         if let Err(e) = made {
             let why = format!("making {}: {e}", me.dir.display());
@@ -241,21 +351,41 @@ impl Incoming {
             }
             if self.file.is_none() {
                 let path = target(&self.dir, &e.name);
-                let f = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&path)
-                    .map_err(|err| format!("creating {}: {err}", path.display()))?;
+                // Made before and closed by `rest`: written on at its end.
+                let opened = if self.made {
+                    OpenOptions::new().append(true).open(&path)
+                } else {
+                    OpenOptions::new().write(true).create_new(true).open(&path)
+                };
+                self.busy = opened.as_ref().is_err_and(too_many_open);
+                let f = opened.map_err(|err| format!("creating {}: {err}", path.display()))?;
                 self.file = Some(f);
-                self.written = 0;
+                if !self.made {
+                    self.made = true;
+                    self.written = 0;
+                }
             }
             if self.written < e.size {
                 return Ok(());
             }
             self.file = None;
+            self.made = false;
             self.cur += 1;
         }
         Ok(())
+    }
+
+    /// Closes the file being written, if any, to let another copy open one
+    /// (too many open files); the next piece opens it again.
+    pub fn rest(&mut self) {
+        self.file = None;
+    }
+
+    /// Whether the last [`Incoming::push`] failed only for too many open
+    /// files: nothing of the piece was written, and the same piece may be
+    /// pushed again once a file was closed.
+    pub fn busy(&self) -> bool {
+        self.busy
     }
 
     /// Writes one `FileChunk`; it must be the next piece of the copy.
@@ -571,6 +701,87 @@ mod tests {
             assert_eq!(&fs::read(target(&dir, n)).unwrap(), data, "{n}");
         }
         assert!(dir.join("d/hollow").is_dir());
+    }
+
+    #[test]
+    fn copies_stepped_in_turn_each_come_out_the_same() {
+        let t = TempDir::new("turns");
+        let (paths, files) = sample(&t.path().join("src"));
+        let entries = list::expand(&paths).unwrap();
+        let mut going = [
+            Outgoing::new(1, entries.clone()),
+            Outgoing::new(2, list::expand(&paths[1..2]).unwrap()),
+        ];
+        let mut ended = [false; 2];
+        let mut buf = vec![0u8; FILE_CHUNK_MAX];
+        let mut msgs = Vec::new();
+        while ended.contains(&false) {
+            for (g, end) in going.iter_mut().zip(ended.iter_mut()) {
+                if !*end {
+                    let mut out = |m: &Msg| {
+                        msgs.push(m.clone());
+                        Ok(())
+                    };
+                    *end = g.step(&mut buf, &mut out).unwrap() == Step::Done;
+                }
+            }
+        }
+        let id_of = |m: &Msg| match m {
+            Msg::FileOffer { transfer_id, .. }
+            | Msg::FileChunk { transfer_id, .. }
+            | Msg::FileDone { transfer_id, .. } => *transfer_id,
+            m => panic!("unexpected {m:?}"),
+        };
+        let ids: Vec<u64> = msgs.iter().map(id_of).collect();
+        assert_eq!(ids[..4], [1, 2, 1, 2], "the offers, then a piece each");
+        let root = t.path().join("incoming");
+        for (id, names) in [(1u64, vec!["a.txt", "d", "z.bin"]), (2, vec!["d"])] {
+            let of: Vec<Msg> = msgs.iter().filter(|m| id_of(m) == id).cloned().collect();
+            let dir = root.join(dir_name(id));
+            let got = receive(&root, &of).unwrap();
+            assert_eq!(got, names.iter().map(|n| dir.join(n)).collect::<Vec<_>>());
+            for (n, data) in &files {
+                if id == 1 || n.starts_with("d/") {
+                    assert_eq!(&fs::read(target(&dir, n)).unwrap(), data, "{id}: {n}");
+                }
+            }
+        }
+        assert_eq!(going[0].sent(), going[1].sent() + 5 + 1000);
+    }
+
+    #[test]
+    fn a_copy_whose_file_is_closed_between_pieces_comes_out_the_same() {
+        let t = TempDir::new("rest");
+        let (paths, files) = sample(&t.path().join("src"));
+        let entries = list::expand(&paths).unwrap();
+        let (msgs, _) = sent(&entries, 5);
+        let root = t.path().join("incoming");
+        let mut inc = None;
+        for m in &msgs {
+            match m {
+                Msg::FileOffer { transfer_id, files } => {
+                    inc = Some(Incoming::start(&root, *transfer_id, files).unwrap())
+                }
+                Msg::FileChunk {
+                    index,
+                    offset,
+                    data,
+                    ..
+                } => {
+                    let i = inc.as_mut().unwrap();
+                    i.push(*index, *offset, data).unwrap();
+                    i.rest();
+                }
+                Msg::FileDone { sha256, .. } => {
+                    inc.take().unwrap().finish(*sha256).unwrap();
+                }
+                m => panic!("unexpected {m:?}"),
+            }
+        }
+        let dir = root.join(dir_name(5));
+        for (n, data) in &files {
+            assert_eq!(&fs::read(target(&dir, n)).unwrap(), data, "{n}");
+        }
     }
 
     #[test]

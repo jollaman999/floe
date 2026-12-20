@@ -116,6 +116,12 @@ pub(crate) fn serve(
             Ok(conn) => {
                 status.set_connected(&server);
                 let r = wait_conn(&conn, id, &mut screen, status, events);
+                if status.quit_requested()
+                    && let Some(files) = inj.clip.as_ref().and_then(|l| l.files())
+                {
+                    // Copies on their way are told as dropped for the quit.
+                    files.quit();
+                }
                 let reason = conn.close();
                 let _ = inj.cmds.send(Cmd::Disconnected);
                 match r {

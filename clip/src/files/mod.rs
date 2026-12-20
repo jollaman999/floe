@@ -6,6 +6,12 @@
 //! to the peer as `ClipOffer` and sends the files themselves, at once, over a
 //! file channel: a TCP connection of its own (`proto::Channel::Files`), so a
 //! large file does not hold up keys and pings on the control channel.
+//! Copies made one after another (a drag while another copy goes, say) go
+//! at once: each is offered at once, and those with a slot (a few, see
+//! [`COPIES_START`], and small ones besides) send their pieces in turn on
+//! the channel; the others wait for a slot. While pieces come, the
+//! receiver holds every copy offered as going, so one waiting for its turn
+//! is not given up as stalled.
 //!
 //! The receiver writes them into `<incoming>/<transfer id>/` (see
 //! [`incoming_root`]), checks the size and SHA-256, and puts the received
@@ -19,17 +25,20 @@
 //! only when it leaves a margin free where it lands, and not over the
 //! `max_copy_size` set (see [`space`]); it refuses one otherwise, and stops
 //! one whose sender sends more than its offer declared or that the volume
-//! filling up leaves no room for. A refused or stopped copy is answered with
+//! filling up leaves no room for; the room counts what is still to come of
+//! the copies coming in with it. A refused or stopped copy is answered with
 //! an empty `FileOffer` of its id, which stops the sender.
 //!
 //! On a side whose clipboard can offer files before they are in (see
 //! [`paste`]), a received copy goes on the clipboard as soon as it starts
 //! coming in instead, and a paste reads it while it comes.
 //!
-//! A newer clipboard change on either side calls off a copy still on its way,
-//! so it cannot land on top of what was copied after it; not a copy coming in
-//! for a drag, nor one a paste reads already. What happens to a copy is told
-//! to the user through [`notice`].
+//! A newer clipboard change on either side calls off the copies still on
+//! their way, so they cannot land on top of what was copied after them; not
+//! a copy coming in for a drag, nor one a paste reads already (a newer copy
+//! of files on the sender calls off the ones before it whatever reads them).
+//! A copy called off on either side leaves the others going. What happens
+//! to a copy is told to the user through [`notice`].
 
 use std::collections::VecDeque;
 use std::fs;
@@ -62,9 +71,13 @@ pub use list::{
 };
 pub use notice::{Notice, Reason, Reporter, report, report_to};
 pub use paste::{Answer, Paste};
-pub use transfer::{Incoming, Keep, SendEnd, SendError, dir_name, keep, remove_dir, send};
+pub use transfer::{
+    Incoming, Keep, Outgoing, SendEnd, SendError, Step, dir_name, keep, remove_dir, send,
+};
 
-use notice::{WHY_CALLED_OFF, WHY_CHANNEL_FAILED, WHY_CLOSED, WHY_PEER_CALLED_OFF, WHY_REFUSED};
+use notice::{
+    WHY_CALLED_OFF, WHY_CHANNEL_FAILED, WHY_CLOSED, WHY_PEER_CALLED_OFF, WHY_QUIT, WHY_REFUSED,
+};
 use paste::{Landed, Pasting};
 use proto::sock::PrivateClone;
 use space::FreeSpace;
@@ -87,11 +100,28 @@ pub const STALL: Duration = Duration::from_secs(60);
 const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 /// Longest a copy starting to come in waits for the clipboard to take it.
 const OFFER_WAIT: Duration = Duration::from_secs(5);
-/// Most refusals waiting to go out at once; more are dropped (each is
-/// for a copy the peer sends, one at a time).
-const REFUSE_MAX: usize = 16;
+/// Copies (not small ones) sent at once to begin with, the fewest and the
+/// most: how many is found while they go (see `Slots`). The others are
+/// offered at once and wait for a slot.
+pub const COPIES_START: usize = 4;
+pub const COPIES_MIN: usize = 1;
+pub const COPIES_MAX: usize = 32;
+/// A copy smaller than this takes no slot of those: it is one of
+/// [`SMALL_AT_ONCE`] instead, so that small copies do not wait behind large
+/// ones.
+pub const SMALL: u64 = 1 << 20;
+/// Most small copies sent at once.
+pub const SMALL_AT_ONCE: usize = 64;
+/// How often the number of copies sent at once is looked at again.
+const PACE_EVERY: Duration = Duration::from_secs(3);
+/// One more copy at once is kept when all of them then go this much faster.
+const PACE_GAIN: f64 = 1.05;
+/// Windows to wait after a try of one more that did not pay.
+const PACE_REST: u32 = 3;
+/// Most refusals waiting to go out at once; more are dropped.
+const REFUSE_MAX: usize = 1024;
 /// Copies that went out last, kept to know a late refusal of one of them.
-const SENT_KEPT: usize = 4;
+const SENT_KEPT: usize = 256;
 
 fn note(msg: &str) {
     eprintln!("clip: files: {msg}");
@@ -265,8 +295,8 @@ pub enum Finished {
     /// Copy `id` came in whole and its SHA-256 matches; `paths` are its
     /// top-level items.
     Received { id: u64, paths: Vec<PathBuf> },
-    /// Copy `id` was not received: refused, called off on either side,
-    /// replaced by a newer one, or broken.
+    /// Copy `id` was not received: refused, called off on either side
+    /// (also for a newer one), or broken.
     ReceiveFailed { id: u64, why: String },
     /// Not an end: copy `id` of `entries` is coming in, `got` of `total`
     /// bytes are in. Told when it starts (`got` 0) and then about once a
@@ -288,33 +318,57 @@ pub enum Finished {
 /// channel's threads, so it must not wait for long.
 pub type Watcher = Box<dyn Fn(&Finished) -> bool + Send + Sync>;
 
-enum Job {
-    /// `drag` when it is a drag's, which a newer clipboard change leaves.
-    Send {
-        id: u64,
-        paths: Vec<PathBuf>,
-        drag: bool,
-    },
-    Cancel {
-        id: u64,
-    },
+/// A copy waiting for its turn to be sent; `drag` when it is a drag's,
+/// which a newer clipboard change leaves.
+struct Queued {
+    id: u64,
+    paths: Vec<PathBuf>,
+    drag: bool,
+}
+
+/// Why a copy being sent is to stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    /// Called off here, for this reason: the peer is told.
+    Off(&'static str),
+    /// The peer refused or stopped it.
+    Refused,
+}
+
+/// A copy the writer sends.
+struct Active {
+    id: u64,
+    drag: bool,
+    stop: Option<Stop>,
 }
 
 #[derive(Default)]
 struct Out {
-    /// Bumped by every new job; a send stops when it moves on.
-    generation: u64,
-    job: Option<Job>,
-    /// The copy being sent.
-    active: Option<u64>,
-    /// The copy being sent is a drag's.
-    dragging: bool,
+    /// The file channel is there and has not failed or closed: copies may
+    /// be queued.
+    open: bool,
+    /// Copies the writer did not take yet, oldest first.
+    queue: VecDeque<Queued>,
+    /// The copies the writer has: offered, and sent piece by piece in turn
+    /// once they have a slot.
+    active: Vec<Active>,
+    /// Copies (not small ones) that may be sent at once now, and how many
+    /// are; small ones being sent.
+    slots: usize,
+    running: usize,
+    running_small: usize,
+    /// In place of the copies at once the writer finds.
+    #[cfg(test)]
+    fixed_slots: Option<usize>,
+    /// The most there were of `running`, `running_small` and `slots`.
+    #[cfg(test)]
+    peak: (usize, usize, usize),
     /// Copies of the peer's this side refused or stopped, to tell it with an
     /// empty `FileOffer` of each.
     refuse: Vec<u64>,
-    /// The copy being sent, when the peer refused it: it then stops as
-    /// refused, not called off.
-    refused: Option<u64>,
+    /// Copies of ours called off before they started, to tell the peer the
+    /// same way: it may wait for one (a drag's).
+    called_off: Vec<u64>,
     /// The copies that went out last, whole or in part, newest last: an
     /// empty `FileOffer` of one is the peer's word on it, coming late.
     sent: VecDeque<u64>,
@@ -335,24 +389,83 @@ fn went_out(out: &mut Out, id: u64) {
     out.sent.push_back(id);
 }
 
+/// A copy being received.
+struct Taking {
+    id: u64,
+    /// Tells this copy from one of the same id before it.
+    serial: u64,
+    /// `None` while it starts and while the read thread writes into it.
+    inc: Option<Incoming>,
+    /// A drag's (the watcher said so).
+    drag: bool,
+    items: usize,
+    entries: Arc<[Entry]>,
+    got: u64,
+    total: u64,
+    /// Bytes written since the free space was looked at last.
+    unchecked: u64,
+    logged: Tenths,
+    /// When its progress was told last.
+    told: Instant,
+}
+
+impl Taking {
+    /// Copy `id` starting to come in, before its folder is made.
+    fn starting(id: u64, serial: u64) -> Taking {
+        Taking {
+            id,
+            serial,
+            inc: None,
+            drag: false,
+            items: 0,
+            entries: Arc::from(Vec::new()),
+            got: 0,
+            total: 0,
+            unchecked: 0,
+            logged: Tenths::default(),
+            told: Instant::now(),
+        }
+    }
+}
+
 /// Folders are made, written and removed outside this lock: `cancel_incoming`
 /// takes it on the hub and clipboard threads, which must not wait for a large
 /// folder.
 #[derive(Default)]
 struct In {
-    /// The copy being received, while the read thread is not working on it.
-    current: Option<Incoming>,
-    /// The id of the copy being received, also while the read thread has
-    /// `current` out to work on it.
-    receiving: Option<u64>,
-    /// The copy received last, whose folder goes when the next one starts.
-    last: Option<u64>,
-    /// The copy being received is a drag's (the watcher said so).
-    drag: bool,
-    /// Bumped by every `cancel_incoming`. The read thread drops a copy it
-    /// took out to work on when this moved on meanwhile, so nothing is
-    /// written into a folder after it was called off.
-    cancels: u64,
+    /// The copies being received, oldest first, also those offered that
+    /// wait for their turn on the sender. A copy called off is taken out;
+    /// the read thread, finding it gone after working on it, removes what
+    /// it wrote.
+    copies: Vec<Taking>,
+    /// When the copies coming in were last told to be going (see `piece`).
+    swept: Option<Instant>,
+    /// The copies received since one started last, whose folders go when
+    /// the next one starts.
+    last: Vec<u64>,
+    /// The serial of the copy that started last.
+    serials: u64,
+}
+
+impl In {
+    fn find(&self, id: u64) -> Option<&Taking> {
+        self.copies.iter().find(|t| t.id == id)
+    }
+
+    /// Where copy `id` is in `copies` if it is the one numbered `serial`.
+    fn position(&self, id: u64, serial: u64) -> Option<usize> {
+        self.copies
+            .iter()
+            .position(|t| t.id == id && t.serial == serial)
+    }
+
+    /// The bytes still to come of the copies other than `id`.
+    fn others_left(&self, id: u64) -> u64 {
+        self.copies
+            .iter()
+            .filter(|t| t.id != id)
+            .fold(0u64, |n, t| n.saturating_add(t.total.saturating_sub(t.got)))
+    }
 }
 
 struct Chan {
@@ -388,10 +501,15 @@ struct Shared {
     /// each close the channel before and then both put theirs in place,
     /// leaving one running that nothing stops.
     swap: Mutex<()>,
+    /// This program is ending ([`quit_all`]): copies dropped as the channel
+    /// closes are told as dropped for that.
+    quitting: AtomicBool,
+    /// The clipboard's answer the read thread waits for, if any.
+    asking: Mutex<Option<Answer>>,
     /// Run by the read thread after writing a piece, before it puts the copy
     /// back: lets a test call the copy off right then.
     #[cfg(test)]
-    after_write: Mutex<Option<Box<dyn FnMut() + Send>>>,
+    after_write: Mutex<Option<Box<dyn FnMut(u64) + Send>>>,
     /// Gets the notices in place of the process's reporter.
     #[cfg(test)]
     reporter: Mutex<Option<Reporter>>,
@@ -399,6 +517,9 @@ struct Shared {
     /// process's.
     #[cfg(test)]
     room: Mutex<Option<(FreeSpace, Option<u64>)>>,
+    /// In place of [`STALL`] for the copies put on the clipboard.
+    #[cfg(test)]
+    stall: Mutex<Option<Duration>>,
 }
 
 impl Shared {
@@ -428,8 +549,9 @@ impl Shared {
 
     /// Copy `id` of `entries` starts coming in; the watcher said whether it
     /// is a drag's. Else it goes on the clipboard at once, when that can
-    /// take it (see [`paste`]). Called on the read thread, outside locks.
-    fn coming(&self, id: u64, entries: &Arc<[Entry]>, drag: bool) {
+    /// take it (see [`paste`]). Called on the read thread of the channel
+    /// `stop` closes, outside locks.
+    fn coming(&self, id: u64, entries: &Arc<[Entry]>, drag: bool, stop: &AtomicBool) {
         if drag {
             self.mark_drag(id);
             return;
@@ -437,12 +559,21 @@ impl Shared {
         let Some(paste) = lock(&self.paste).clone() else {
             return;
         };
-        let feed = Feed::new(id, self.root.join(dir_name(id)), entries.clone());
+        let dir = self.root.join(dir_name(id));
+        #[cfg(test)]
+        let feed = match *lock(&self.stall) {
+            Some(stall) => Feed::with_stall(id, dir, entries.clone(), stall),
+            None => Feed::new(id, dir, entries.clone()),
+        };
+        #[cfg(not(test))]
+        let feed = Feed::new(id, dir, entries.clone());
         // Asked under the locks, so a call-off before it finds the copy gone
-        // and an ask to take it off comes after.
-        let (answer, before) = {
+        // and an ask to take it off comes after. A copy on the clipboard
+        // before it goes off it but goes on coming in: one a newer
+        // clipboard copy replaces was called off by its sender already.
+        let answer = {
             let st = lock(&self.incoming);
-            if st.receiving != Some(id) {
+            if st.find(id).is_none() {
                 note(&format!(
                     "copy {id:016x} called off before it went on the clipboard"
                 ));
@@ -450,15 +581,22 @@ impl Shared {
             }
             let mut p = lock(&self.pasting);
             let answer = paste.offer(feed.clone());
-            (answer, p.start(feed))
+            p.start(feed);
+            answer
         };
-        if let Some((old, on)) = before {
-            old.fail(notice::WHY_REPLACED);
-            if on {
-                paste.withdraw(old.id());
+        // Closing the channel gives the wait up, so that it does not wait
+        // for this thread: under the lock it takes the answer with, after
+        // it set `stop`.
+        {
+            let mut asking = lock(&self.asking);
+            if stop.load(Ordering::Acquire) {
+                answer.give_up();
             }
+            *asking = Some(answer.clone());
         }
-        match answer.wait(OFFER_WAIT) {
+        let answered = answer.wait(OFFER_WAIT);
+        *lock(&self.asking) = None;
+        match answered {
             Ok(()) => note(&format!(
                 "copy {id:016x} on the clipboard while it comes in: a paste reads it as it comes"
             )),
@@ -497,8 +635,8 @@ impl Shared {
     /// Copy `id`, being received, is a drag's.
     fn mark_drag(&self, id: u64) {
         let mut st = lock(&self.incoming);
-        if st.receiving == Some(id) {
-            st.drag = true;
+        if let Some(t) = st.copies.iter_mut().find(|t| t.id == id) {
+            t.drag = true;
         }
     }
 
@@ -568,8 +706,9 @@ impl Shared {
     }
 
     /// Whether a copy of `files` may come in: at most [`MAX_ENTRIES`], and
-    /// room for it (see [`space::check`]). Returns its size.
-    fn admit(&self, files: &[(String, u64)]) -> Result<u64, Reason> {
+    /// room for it besides the `others` bytes still to come of the copies
+    /// coming in with it (see [`space::check`]). Returns its size.
+    fn admit(&self, files: &[(String, u64)], others: u64) -> Result<u64, Reason> {
         if files.len() > MAX_ENTRIES {
             return Err(Reason::TooMany);
         }
@@ -583,16 +722,18 @@ impl Shared {
         };
         fs::create_dir_all(&self.root).map_err(|e| at("making", e))?;
         let free = free(&self.root).map_err(|e| at("free space of", e))?;
-        space::check(total, total, free, limit)?;
+        space::check(total, total.saturating_add(others), free, limit)?;
         Ok(total)
     }
 
-    /// Whether what is left of a copy of `total` bytes, `got` in, still fits.
-    fn still_fits(&self, got: u64, total: u64) -> Result<(), Reason> {
+    /// Whether what is left of a copy of `total` bytes, `got` in, still
+    /// fits besides the `others` bytes still to come of the other copies.
+    fn still_fits(&self, got: u64, total: u64, others: u64) -> Result<(), Reason> {
         let (free, limit) = self.room();
         let free = free(&self.root)
             .map_err(|e| Reason::Other(format!("free space of {}: {e}", self.root.display())))?;
-        space::check(total, total - got.min(total), free, limit)
+        let left = (total - got.min(total)).saturating_add(others);
+        space::check(total, left, free, limit)
     }
 
     /// Tells the peer that its copy `id` was refused or stopped here.
@@ -611,29 +752,29 @@ impl Shared {
     /// ours, the peer refused or stopped it; stops it here and returns true.
     fn refused_by_peer(&self, id: u64) -> bool {
         let mut out = lock(&self.out);
-        let queued = matches!(&out.job, Some(Job::Send { id: j, .. }) if *j == id);
-        let active = out.active == Some(id);
-        if !queued && !active && !out.sent.contains(&id) {
-            return false;
-        }
-        note(&format!("copy {id:016x} {WHY_REFUSED}"));
-        if active {
-            // `send_job` sees it and says so as it stops.
-            out.refused = Some(id);
-            out.generation += 1;
+        if let Some(a) = out.active.iter_mut().find(|a| a.id == id) {
+            note(&format!("copy {id:016x} {WHY_REFUSED}"));
+            // The writer sees it and says so as it stops.
+            a.stop = Some(Stop::Refused);
+            drop(out);
+            self.wake.notify_all();
             return true;
         }
-        if queued {
-            out.job = None;
-            out.generation += 1;
+        if let Some(i) = out.queue.iter().position(|q| q.id == id) {
+            note(&format!("copy {id:016x} {WHY_REFUSED}"));
+            out.queue.remove(i);
             drop(out);
             self.stopped_by_peer(id);
-        } else {
+            return true;
+        }
+        if out.sent.contains(&id) {
             // Gone out already, and dropped there after all.
+            note(&format!("copy {id:016x} {WHY_REFUSED}"));
             drop(out);
             self.unshared(id);
+            return true;
         }
-        true
+        false
     }
 }
 
@@ -672,12 +813,16 @@ impl Files {
                 paste: Mutex::new(None),
                 pasting: Mutex::new(Pasting::default()),
                 swap: Mutex::new(()),
+                quitting: AtomicBool::new(false),
+                asking: Mutex::new(None),
                 #[cfg(test)]
                 after_write: Mutex::new(None),
                 #[cfg(test)]
                 reporter: Mutex::new(None),
                 #[cfg(test)]
                 room: Mutex::new(None),
+                #[cfg(test)]
+                stall: Mutex::new(None),
             }),
         };
         let mut all = lock(&ALL);
@@ -691,7 +836,10 @@ impl Files {
     /// place of the one before (which is closed).
     pub fn attach(&self, conn: Conn, socket: TcpStream) -> io::Result<()> {
         let _swap = lock(&self.shared.swap);
-        self.close();
+        close(&self.shared);
+        // Before the threads start: a channel failing at once marks itself
+        // gone after this.
+        lock(&self.shared.out).open = true;
         let (reader, writer) = conn.split();
         let stop = Arc::new(AtomicBool::new(false));
         let closer = socket.try_clone_private()?;
@@ -724,52 +872,33 @@ impl Files {
     /// Closes the file channel, calling off copies on their way both ways.
     pub fn detach(&self) {
         let _swap = lock(&self.shared.swap);
-        self.close();
+        close(&self.shared);
     }
 
-    /// [`Files::detach`] for a caller holding `swap`.
-    fn close(&self) {
-        let old = lock(&self.shared.chan).take();
-        if let Some(c) = old {
-            {
-                // Under the lock the writer checks `stop` with, so it cannot
-                // miss the wake-up.
-                let _out = lock(&self.shared.out);
-                c.stop.store(true, Ordering::Release);
-            }
-            self.shared.wake.notify_all();
-            c.close();
-        }
-        // A copy the writer never took goes with the channel: say so, or
-        // whoever waits for it waits for nothing.
-        let queued = {
-            let mut out = lock(&self.shared.out);
-            out.refuse.clear();
-            out.job.take()
-        };
-        if let Some(Job::Send { id, .. }) = queued {
-            note(&format!("copy {id:016x} not sent: {WHY_CLOSED}"));
-            self.shared.not_sent(id, Reason::ConnectionLost);
-        }
-        drop_incoming(&self.shared, |_, _| true);
+    /// [`Files::detach`] as this program ends: the copies on their way are
+    /// told as dropped for that ([`Reason::Quit`]), not as the connection
+    /// lost. See [`quit_all`].
+    pub fn quit(&self) {
+        quit(&self.shared);
     }
 
+    /// Whether there is a file channel that has not failed or closed.
     pub fn attached(&self) -> bool {
-        lock(&self.shared.chan).is_some()
+        lock(&self.shared.chan).is_some() && lock(&self.shared.out).open
     }
 
-    /// Sends the files and folders at `paths` to the peer, calling off a copy
-    /// still being sent. Returns at once with the id of the copy, `None` when
-    /// there is no file channel; listing and reading happen on the channel's
-    /// thread.
+    /// Sends the files and folders at `paths` to the peer, calling off the
+    /// copies for the clipboard still on their way (not a drag's). Returns
+    /// at once with the id of the copy, `None` when there is no file
+    /// channel; listing and reading happen on the channel's thread.
     pub fn send(&self, paths: Vec<PathBuf>) -> Option<u64> {
         let id = new_id();
         self.queue(id, paths, false).then_some(id)
     }
 
-    /// [`Files::send`] as copy `id`, from [`copy_id`], for a drag: a newer
-    /// clipboard change does not call it off. False when there is no file
-    /// channel.
+    /// [`Files::send`] as copy `id`, from [`copy_id`], for a drag: it calls
+    /// off no other copy, and a newer clipboard change does not call it
+    /// off. False when there is no file channel.
     pub fn send_as(&self, id: u64, paths: Vec<PathBuf>) -> bool {
         self.queue(id, paths, true)
     }
@@ -777,7 +906,12 @@ impl Files {
     /// Queues copy `id` of `paths`, a drag's when `drag`; false when there
     /// is no file channel.
     fn queue(&self, id: u64, paths: Vec<PathBuf>, drag: bool) -> bool {
-        if !self.attached() {
+        // Looked at under `out`, which the writer marks the channel gone
+        // under as it takes what is queued: nothing queued after is left.
+        let open = lock(&self.shared.chan).is_some() && lock(&self.shared.out).open;
+        let mut out = lock(&self.shared.out);
+        if !open || !out.open {
+            drop(out);
             note("files copied, but there is no file channel to the peer; not sent");
             if !drag {
                 crate::files_not_shared(&paths);
@@ -787,21 +921,33 @@ impl Files {
             });
             return false;
         }
-        let mut out = lock(&self.shared.out);
-        out.generation += 1;
+        let mut replaced = Vec::new();
         if !drag {
             out.clip = Some((id, crate::gate::files_fingerprint(&paths)));
+            // The copies for the clipboard before it: the ones being sent
+            // stop and the peer is told, before this one's offer.
+            out.queue.retain(|q| {
+                if q.drag {
+                    return true;
+                }
+                replaced.push(q.id);
+                false
+            });
+            for a in out.active.iter_mut() {
+                if !a.drag && a.stop.is_none() {
+                    a.stop = Some(Stop::Off(notice::WHY_REPLACED));
+                }
+            }
         }
-        if let Some(Job::Send { id: old, .. }) = out.job.replace(Job::Send { id, paths, drag }) {
-            drop(out);
+        out.queue.push_back(Queued { id, paths, drag });
+        drop(out);
+        self.shared.wake.notify_all();
+        for old in replaced {
             self.shared.finished(&Finished::SendFailed {
                 id: old,
                 why: notice::WHY_REPLACED.into(),
             });
-        } else {
-            drop(out);
         }
-        self.shared.wake.notify_all();
         true
     }
 
@@ -821,8 +967,8 @@ impl Files {
         self.shared.root.join(dir_name(id))
     }
 
-    /// A newer clipboard change: calls off the copy being sent, if any,
-    /// unless it is a drag's.
+    /// A newer clipboard change: calls off the copies being sent or about to
+    /// be, but a drag's.
     pub fn cancel_outgoing(&self) {
         self.call_off(|id, drag| {
             if drag {
@@ -834,30 +980,34 @@ impl Files {
         });
     }
 
-    /// Calls off copy `id` if it is the one being sent or about to be,
-    /// whatever it is for.
+    /// Calls off copy `id` if it is being sent or about to be, whatever it
+    /// is for.
     pub fn cancel_sending(&self, id: u64) {
         self.call_off(|current, _| current == id);
     }
 
-    /// Calls off the copy being sent or about to be, if any, when `which`
-    /// says so of its id and whether it is a drag's.
-    fn call_off(&self, which: impl FnOnce(u64, bool) -> bool) {
+    /// Calls off the copies being sent or about to be of which `which` says
+    /// so, from their id and whether they are a drag's.
+    fn call_off(&self, mut which: impl FnMut(u64, bool) -> bool) {
         let mut out = lock(&self.shared.out);
-        let (id, drag, pending) = match (&out.job, out.active) {
-            (Some(Job::Send { id, drag, .. }), _) => (*id, *drag, true),
-            (_, Some(id)) => (id, out.dragging, false),
-            _ => return,
-        };
-        if !which(id, drag) {
-            return;
+        let mut pending = Vec::new();
+        out.queue.retain(|q| {
+            if !which(q.id, q.drag) {
+                return true;
+            }
+            pending.push(q.id);
+            false
+        });
+        out.called_off.extend_from_slice(&pending);
+        for a in out.active.iter_mut() {
+            if a.stop.is_none() && which(a.id, a.drag) {
+                a.stop = Some(Stop::Off(WHY_CALLED_OFF));
+            }
         }
-        out.generation += 1;
-        out.job = Some(Job::Cancel { id });
         drop(out);
         self.shared.wake.notify_all();
         // A copy being sent says so itself when it stops.
-        if pending {
+        for id in pending {
             self.shared.finished(&Finished::SendFailed {
                 id,
                 why: WHY_CALLED_OFF.into(),
@@ -871,39 +1021,36 @@ impl Files {
         *lock(&self.shared.paste) = paste;
     }
 
-    /// A newer clipboard change: drops the copy being received, if any,
-    /// with its folder, unless it is a drag's or a paste reads it already,
-    /// and has the peer stop sending it. Returns at once: the folder is
-    /// removed on another thread.
+    /// A newer clipboard change: drops the copies being received with their
+    /// folders, but a drag's and one a paste reads already, and has the
+    /// peer stop sending them. Returns at once: the folders are removed on
+    /// another thread.
     pub fn cancel_incoming(&self) {
-        let mut dropped = None;
-        drop_incoming(&self.shared, |st, pasting| {
-            let Some(id) = st.receiving else {
-                return true;
-            };
-            if st.drag {
+        let dropped = drop_incoming(&self.shared, |t, pasting| {
+            if t.drag {
                 note(&format!(
-                    "copy {id:016x} is a drag's: a newer clipboard change leaves it"
+                    "copy {:016x} is a drag's: a newer clipboard change leaves it",
+                    t.id
                 ));
                 return false;
             }
-            if pasting.read(id) {
+            if pasting.read(t.id) {
                 note(&format!(
-                    "copy {id:016x} is being pasted: a newer clipboard change leaves it"
+                    "copy {:016x} is being pasted: a newer clipboard change leaves it",
+                    t.id
                 ));
                 return false;
             }
-            dropped = Some(id);
             true
         });
-        if let Some(id) = dropped {
+        for id in dropped {
             self.shared.refuse(id);
         }
     }
 
-    /// Drops copy `id` with its folder if it is the one being received,
-    /// whatever it is for, and has the peer stop sending it. Returns at
-    /// once, as [`Files::cancel_incoming`].
+    /// Drops copy `id` with its folder if it is being received, whatever it
+    /// is for, and has the peer stop sending it; the other copies coming
+    /// in go on. Returns at once, as [`Files::cancel_incoming`].
     pub fn cancel_copy(&self, id: u64) {
         drop_copy(&self.shared, id);
     }
@@ -929,38 +1076,124 @@ impl Drop for Files {
     }
 }
 
+/// [`Files::quit`] of every [`Files`] of this process: for the program
+/// ending by the user's word, before it goes. Every one, also those of
+/// another server or client in the same process (tests).
+pub fn quit_all() {
+    let all: Vec<Arc<Shared>> = lock(&ALL).iter().filter_map(Weak::upgrade).collect();
+    for s in all {
+        quit(&s);
+    }
+}
+
+fn quit(s: &Shared) {
+    s.quitting.store(true, Ordering::Release);
+    let _swap = lock(&s.swap);
+    close(s);
+}
+
+/// Closes the file channel of `s`, for a caller holding `swap`.
+fn close(s: &Shared) {
+    let old = lock(&s.chan).take();
+    if let Some(c) = old {
+        {
+            // Under the lock the writer checks `stop` with, so it cannot
+            // miss the wake-up.
+            let mut out = lock(&s.out);
+            out.open = false;
+            c.stop.store(true, Ordering::Release);
+        }
+        s.wake.notify_all();
+        // The read thread may wait for the clipboard to take a copy.
+        if let Some(a) = lock(&s.asking).take() {
+            a.give_up();
+        }
+        c.close();
+    }
+    // Copies the writer never took go with the channel: say so, or
+    // whoever waits for them waits for nothing.
+    let queued: Vec<u64> = {
+        let mut out = lock(&s.out);
+        out.refuse.clear();
+        out.called_off.clear();
+        out.queue.drain(..).map(|q| q.id).collect()
+    };
+    let (why, reason) = if s.quitting.load(Ordering::Acquire) {
+        (WHY_QUIT, Reason::Quit)
+    } else {
+        (WHY_CLOSED, Reason::ConnectionLost)
+    };
+    for &id in &queued {
+        note(&format!("copy {id:016x} not sent: {why}"));
+        s.finished(&Finished::SendFailed {
+            id,
+            why: why.into(),
+        });
+    }
+    if !queued.is_empty() {
+        s.notice(Notice::NotSent { why: reason });
+    }
+    drop_incoming(s, |_, _| true);
+}
+
 /// Drops copy `id` with its folder if `s` receives it, and tells the peer,
 /// which stops sending it.
 fn drop_copy(s: &Shared, id: u64) {
-    let mut dropped = false;
-    drop_incoming(s, |st, _| {
-        dropped = st.receiving == Some(id);
-        dropped
-    });
-    if dropped {
+    for id in drop_incoming(s, |t, _| t.id == id) {
         s.refuse(id);
     }
 }
 
-/// Drops the copy `s` receives, if any, when `drop` says so of it.
-fn drop_incoming(s: &Shared, drop: impl FnOnce(&In, &Pasting) -> bool) {
-    let (id, taken) = {
+/// Drops the copies `s` receives of which `pick` says so; returns their ids.
+fn drop_incoming(s: &Shared, mut pick: impl FnMut(&Taking, &Pasting) -> bool) -> Vec<u64> {
+    let dropped: Vec<Taking> = {
         let mut st = lock(&s.incoming);
-        if !drop(&st, &lock(&s.pasting)) {
-            return;
+        let pasting = lock(&s.pasting);
+        let mut dropped = Vec::new();
+        let mut i = 0;
+        while i < st.copies.len() {
+            if pick(&st.copies[i], &pasting) {
+                dropped.push(st.copies.remove(i));
+            } else {
+                i += 1;
+            }
         }
-        st.cancels += 1;
-        st.drag = false;
-        (st.receiving.take(), st.current.take())
+        dropped
     };
-    if let Some(id) = id {
-        note(&format!("copy {id:016x} called off"));
-        s.not_received(id, Reason::CalledOff);
+    let mut ids = Vec::with_capacity(dropped.len());
+    for t in dropped {
+        note(&format!("copy {:016x} called off", t.id));
+        s.not_received(t.id, Reason::CalledOff);
+        ids.push(t.id);
+        // When the read thread has the copy out, it removes the folder
+        // itself once it finds the copy gone.
+        if let Some(inc) = t.inc {
+            discard(inc);
+        }
     }
-    // When the read thread has the copy out, it removes the folder itself
-    // once it sees `cancels` moved on.
-    if let Some(inc) = taken {
-        discard(inc);
+    ids
+}
+
+/// Removes the copy folders `dirs` on a thread of their own, so that a
+/// large one does not hold up the caller (the read thread); in place if no
+/// thread can be started.
+fn remove_later(dirs: Vec<PathBuf>) {
+    if dirs.is_empty() {
+        return;
+    }
+    let slot = Arc::new(Mutex::new(dirs));
+    let theirs = slot.clone();
+    let spawned = thread::Builder::new()
+        .name("files-rm".into())
+        .spawn(move || {
+            for d in std::mem::take(&mut *lock(&theirs)) {
+                transfer::remove_dir(&d);
+            }
+        });
+    if spawned.is_err() {
+        for d in std::mem::take(&mut *lock(&slot)) {
+            transfer::remove_dir(&d);
+        }
     }
 }
 
@@ -985,23 +1218,7 @@ fn discard(inc: Incoming) {
     }
 }
 
-/// What the read thread knows of the copy coming in besides [`Incoming`].
-struct Coming {
-    items: usize,
-    entries: Arc<[Entry]>,
-    /// Bytes written since the free space was looked at last.
-    unchecked: u64,
-    logged: Tenths,
-}
-
 fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
-    let mut last_note = Instant::now();
-    let mut coming = Coming {
-        items: 0,
-        entries: Arc::from(Vec::new()),
-        unchecked: 0,
-        logged: Tenths::default(),
-    };
     loop {
         let msg = match reader.recv() {
             Ok(m) => m,
@@ -1013,415 +1230,808 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
             }
         };
         match msg {
-            Msg::FileOffer { transfer_id, files }
-                if files.is_empty() && s.refused_by_peer(transfer_id) => {}
-            Msg::FileOffer { transfer_id, files } => {
-                // Taken out under the lock; removed and made outside it.
-                let (old, prev, cancels) = {
-                    let mut st = lock(&s.incoming);
-                    st.receiving = None;
-                    st.drag = false;
-                    let prev = if files.is_empty() {
-                        None
-                    } else {
-                        st.last.take()
-                    };
-                    (st.current.take(), prev, st.cancels)
-                };
-                if let Some(inc) = old {
-                    let id = inc.id();
-                    note(&format!("copy {id:016x} replaced"));
-                    inc.abort();
-                    if id != transfer_id {
-                        s.finished(&Finished::ReceiveFailed {
-                            id,
-                            why: notice::WHY_REPLACED.into(),
-                        });
-                    }
-                }
-                if files.is_empty() {
-                    note(&format!("copy {transfer_id:016x} {WHY_PEER_CALLED_OFF}"));
-                    let why = Reason::of(WHY_PEER_CALLED_OFF);
-                    s.not_received(transfer_id, why);
-                    continue;
-                }
-                if let Some(prev) = prev {
-                    transfer::remove_dir(&s.root.join(dir_name(prev)));
-                }
-                let started = s.admit(&files).and_then(|_| {
-                    Incoming::start(&s.root, transfer_id, &files).map_err(Reason::Other)
-                });
-                match started {
-                    Ok(inc) => {
-                        let mut st = lock(&s.incoming);
-                        if st.cancels != cancels {
-                            drop(st);
-                            note(&format!("copy {transfer_id:016x} called off"));
-                            inc.abort();
-                            s.not_received(transfer_id, Reason::CalledOff);
-                            continue;
-                        }
-                        let (_, total) = inc.progress();
-                        coming = Coming {
-                            items: inc.items(),
-                            entries: Arc::from(inc.entries()),
-                            unchecked: 0,
-                            logged: Tenths::default(),
-                        };
-                        note(&format!(
-                            "receiving copy {transfer_id:016x}: {} entries, {}",
-                            inc.entries().len(),
-                            mib(total)
-                        ));
-                        st.receiving = Some(transfer_id);
-                        st.current = Some(inc);
-                        drop(st);
-                        last_note = Instant::now();
-                        s.notice(Notice::Receiving {
-                            id: transfer_id,
-                            items: coming.items,
-                            got: 0,
-                            total,
-                        });
-                        let drag = s.finished(&Finished::Receiving {
-                            id: transfer_id,
-                            entries: coming.entries.clone(),
-                            got: 0,
-                            total,
-                        });
-                        s.coming(transfer_id, &coming.entries, drag);
-                    }
-                    Err(why) => {
-                        note(&format!("copy {transfer_id:016x} refused: {why}"));
-                        s.refuse(transfer_id);
-                        s.not_received(transfer_id, why);
-                    }
+            Msg::FileOffer { transfer_id, files } if files.is_empty() => {
+                if !s.refused_by_peer(transfer_id) {
+                    called_off_by_peer(s, transfer_id);
                 }
             }
+            Msg::FileOffer { transfer_id, files } => offered(s, transfer_id, &files, stop),
             Msg::FileChunk {
                 transfer_id,
                 index,
                 offset,
                 data,
-            } => {
-                let (mut inc, cancels) = {
-                    let mut st = lock(&s.incoming);
-                    if st.current.as_ref().map(Incoming::id) != Some(transfer_id) {
-                        continue;
-                    }
-                    (st.current.take().expect("checked above"), st.cancels)
-                };
-                let mut written = inc.push(index, offset, &data).map_err(Reason::Other);
-                coming.unchecked += data.len() as u64;
-                if written.is_ok() && coming.unchecked >= space::CHECK_EVERY {
-                    coming.unchecked = 0;
-                    let (got, total) = inc.progress();
-                    written = s.still_fits(got, total);
-                }
-                #[cfg(test)]
-                if let Some(hook) = lock(&s.after_write).as_mut() {
-                    hook();
-                }
-                let mut st = lock(&s.incoming);
-                if st.cancels != cancels {
-                    // Called off while being written: its folder is ours to
-                    // remove, now that nothing writes to it.
-                    drop(st);
-                    inc.abort();
-                    continue;
-                }
-                match written {
-                    Err(why) => {
-                        st.receiving = None;
-                        drop(st);
-                        note(&format!("copy {transfer_id:016x} dropped: {why}"));
-                        inc.abort();
-                        s.refuse(transfer_id);
-                        s.not_received(transfer_id, why);
-                    }
-                    Ok(()) => {
-                        let (got, total) = inc.progress();
-                        st.current = Some(inc);
-                        drop(st);
-                        if coming.logged.passed(got, total) {
-                            note(&format!(
-                                "copy {transfer_id:016x}: {} of {}",
-                                mib(got),
-                                mib(total)
-                            ));
-                        }
-                        if last_note.elapsed() >= PROGRESS_EVERY {
-                            last_note = Instant::now();
-                            s.notice(Notice::Receiving {
-                                id: transfer_id,
-                                items: coming.items,
-                                got,
-                                total,
-                            });
-                            let drag = s.finished(&Finished::Receiving {
-                                id: transfer_id,
-                                entries: coming.entries.clone(),
-                                got,
-                                total,
-                            });
-                            s.part(transfer_id, drag);
-                        }
-                    }
-                }
-            }
+            } => piece(s, transfer_id, index, offset, &data),
             Msg::FileDone {
                 transfer_id,
                 sha256,
-            } => {
-                let (inc, cancels) = {
-                    let mut st = lock(&s.incoming);
-                    if st.current.as_ref().map(Incoming::id) != Some(transfer_id) {
-                        continue;
-                    }
-                    (st.current.take().expect("checked above"), st.cancels)
-                };
-                let (_, total) = inc.progress();
-                let finished = inc.finish(sha256);
-                let mut st = lock(&s.incoming);
-                let called_off = st.cancels != cancels;
-                if !called_off {
-                    st.receiving = None;
-                    st.drag = false;
-                }
-                match finished {
-                    Ok(_) if called_off => {
-                        drop(st);
-                        transfer::remove_dir(&s.root.join(dir_name(transfer_id)));
-                    }
-                    Ok(paths) => {
-                        st.last = Some(transfer_id);
-                        drop(st);
-                        let taken = s.finished(&Finished::Received {
-                            id: transfer_id,
-                            paths: paths.clone(),
-                        });
-                        // Checked: a paste reading it gets its last bytes.
-                        let (landed, pasted) = {
-                            let mut p = lock(&s.pasting);
-                            let read = p.read(transfer_id);
-                            (p.received(transfer_id, taken), read)
-                        };
-                        let pasted = pasted && landed == Landed::On;
-                        stream::given_up(&s.root.join(dir_name(transfer_id)));
-                        if landed == Landed::TakeOff {
-                            s.withdraw(transfer_id);
-                        }
-                        if taken {
-                            note(&format!(
-                                "copy {transfer_id:016x} received, SHA-256 matches: {} item(s) dropped",
-                                paths.len()
-                            ));
-                        } else if landed == Landed::On {
-                            note(&format!(
-                                "copy {transfer_id:016x} received, SHA-256 matches: {} item(s) on the clipboard since it began",
-                                paths.len()
-                            ));
-                        } else {
-                            note(&format!(
-                                "copy {transfer_id:016x} received, SHA-256 matches: {} item(s) on the clipboard",
-                                paths.len()
-                            ));
-                            (s.deliver)(vec![(MIME_FILES.to_owned(), uri_list(&paths))]);
-                        }
-                        s.notice(Notice::Received {
-                            id: transfer_id,
-                            items: paths.len(),
-                            total,
-                            dropped: taken,
-                            pasted,
-                        });
-                    }
-                    Err(e) => {
-                        drop(st);
-                        note(&format!("copy {transfer_id:016x} dropped: {e}"));
-                        s.not_received(transfer_id, Reason::of(&e));
-                    }
-                }
-            }
+            } => done(s, transfer_id, sha256),
             Msg::Bye => break,
             other => note(&format!("ignoring {other:?} on the file channel")),
         }
     }
-    let taken = {
-        let mut st = lock(&s.incoming);
-        st.receiving = None;
-        st.current.take()
+    // The channel is gone both ways: the writer stops, and copies queued
+    // from now on are not.
+    {
+        let mut out = lock(&s.out);
+        out.open = false;
+        stop.store(true, Ordering::Release);
+    }
+    s.wake.notify_all();
+    let left = std::mem::take(&mut lock(&s.incoming).copies);
+    let why = if s.quitting.load(Ordering::Acquire) {
+        Reason::Quit
+    } else {
+        Reason::ConnectionLost
     };
-    if let Some(inc) = taken {
-        let id = inc.id();
-        inc.abort();
-        s.not_received(id, Reason::ConnectionLost);
+    for t in left {
+        note(&format!("copy {:016x} not received: {why}", t.id));
+        if let Some(inc) = t.inc {
+            inc.abort();
+        }
+        s.not_received(t.id, why.clone());
     }
 }
 
-/// Sends the refusals waiting in `s`, as an empty `FileOffer` each.
-fn send_refusals(s: &Shared, writer: &mut ConnWriter) -> Result<(), String> {
-    let ids = std::mem::take(&mut lock(&s.out).refuse);
-    for transfer_id in ids {
-        writer
-            .send(&Msg::FileOffer {
-                transfer_id,
-                files: Vec::new(),
-            })
-            .map_err(|e| e.to_string())?;
+/// An empty `FileOffer` of copy `id` the peer sends: it called the copy
+/// off. The other copies coming in go on.
+fn called_off_by_peer(s: &Shared, id: u64) {
+    let taken = {
+        let mut st = lock(&s.incoming);
+        let i = st.copies.iter().position(|t| t.id == id);
+        i.map(|i| st.copies.remove(i))
+    };
+    note(&format!("copy {id:016x} {WHY_PEER_CALLED_OFF}"));
+    // Also one not coming in: dropped here already, or called off before
+    // its offer went, which a drop may wait for.
+    if let Some(inc) = taken.and_then(|t| t.inc) {
+        inc.abort();
     }
-    Ok(())
+    s.not_received(id, Reason::of(WHY_PEER_CALLED_OFF));
+}
+
+/// The offer of copy `id`: it starts coming in, beside the copies coming
+/// in already, if there is room for it.
+fn offered(s: &Shared, id: u64, files: &[(String, u64)], stop: &AtomicBool) {
+    // Taken in under the lock as starting, so a call-off finds it; its
+    // folder is made outside.
+    let (serial, others, prev, again) = {
+        let mut st = lock(&s.incoming);
+        let again = st.copies.iter().position(|t| t.id == id);
+        let again = again.map(|i| st.copies.remove(i));
+        st.serials += 1;
+        let serial = st.serials;
+        let others = st.others_left(id);
+        st.copies.push(Taking::starting(id, serial));
+        (serial, others, std::mem::take(&mut st.last), again)
+    };
+    // Offered again: what came of it before goes.
+    if let Some(inc) = again.and_then(|t| t.inc) {
+        note(&format!("copy {id:016x} offered again"));
+        inc.abort();
+    }
+    remove_later(prev.iter().map(|p| s.root.join(dir_name(*p))).collect());
+    let started = s
+        .admit(files, others)
+        .and_then(|_| Incoming::start(&s.root, id, files).map_err(Reason::Other));
+    let mut st = lock(&s.incoming);
+    let Some(i) = st.position(id, serial) else {
+        // Called off meanwhile, and told so.
+        drop(st);
+        if let Ok(inc) = started {
+            inc.abort();
+        }
+        return;
+    };
+    let inc = match started {
+        Ok(inc) => inc,
+        Err(why) => {
+            st.copies.remove(i);
+            drop(st);
+            note(&format!("copy {id:016x} refused: {why}"));
+            s.refuse(id);
+            s.not_received(id, why);
+            return;
+        }
+    };
+    let (_, total) = inc.progress();
+    let (items, entries) = (inc.items(), Arc::<[Entry]>::from(inc.entries()));
+    note(&format!(
+        "receiving copy {id:016x}: {} entries, {}",
+        entries.len(),
+        mib(total)
+    ));
+    let t = &mut st.copies[i];
+    t.items = items;
+    t.entries = entries.clone();
+    t.total = total;
+    t.told = Instant::now();
+    t.inc = Some(inc);
+    drop(st);
+    s.notice(Notice::Receiving {
+        id,
+        items,
+        got: 0,
+        total,
+    });
+    let drag = s.finished(&Finished::Receiving {
+        id,
+        entries: entries.clone(),
+        got: 0,
+        total,
+    });
+    s.coming(id, &entries, drag, stop);
+}
+
+/// A piece of copy `id`, written if the copy is coming in.
+fn piece(s: &Shared, id: u64, index: u32, offset: u64, data: &[u8]) {
+    let (mut inc, serial, check, others) = {
+        let mut st = lock(&s.incoming);
+        let others = st.others_left(id);
+        let Some(t) = st.copies.iter_mut().find(|t| t.id == id) else {
+            return;
+        };
+        let Some(inc) = t.inc.take() else {
+            return;
+        };
+        t.unchecked += data.len() as u64;
+        let check = t.unchecked >= space::CHECK_EVERY;
+        if check {
+            t.unchecked = 0;
+        }
+        (inc, t.serial, check, others)
+    };
+    let mut written = inc.push(index, offset, data);
+    let since = Instant::now();
+    if written.is_err() && inc.busy() {
+        note(&format!(
+            "copy {id:016x} waits: too many files open to make its next one"
+        ));
+    }
+    while written.is_err() && inc.busy() && since.elapsed() < STALL {
+        // The other copies close theirs (they open them again with their
+        // next piece), else something else of the program holds them.
+        lock(&s.incoming)
+            .copies
+            .iter_mut()
+            .filter_map(|t| t.inc.as_mut())
+            .for_each(Incoming::rest);
+        written = inc.push(index, offset, data);
+        if written.is_err() && inc.busy() {
+            thread::sleep(transfer::WAIT);
+            written = inc.push(index, offset, data);
+        }
+    }
+    let mut written = written.map_err(Reason::Other);
+    if written.is_ok() && check {
+        let (got, total) = inc.progress();
+        written = s.still_fits(got, total, others);
+    }
+    #[cfg(test)]
+    if let Some(hook) = lock(&s.after_write).as_mut() {
+        hook(id);
+    }
+    let mut st = lock(&s.incoming);
+    let Some(i) = st.position(id, serial) else {
+        // Called off while being written: its folder is ours to remove,
+        // now that nothing writes to it.
+        drop(st);
+        inc.abort();
+        return;
+    };
+    if let Err(why) = written {
+        st.copies.remove(i);
+        drop(st);
+        note(&format!("copy {id:016x} dropped: {why}"));
+        inc.abort();
+        s.refuse(id);
+        s.not_received(id, why);
+        return;
+    }
+    let (got, total) = inc.progress();
+    let t = &mut st.copies[i];
+    t.inc = Some(inc);
+    t.got = got;
+    let logged = t.logged.passed(got, total);
+    let tell = t.told.elapsed() >= PROGRESS_EVERY;
+    if tell {
+        t.told = Instant::now();
+    }
+    let (items, entries) = (t.items, t.entries.clone());
+    let mut told = Vec::new();
+    if tell {
+        told.push((id, items, entries, got, total));
+    }
+    // While pieces come, every copy offered is going, also one that waits
+    // for its turn on the sender: tell it, so that nothing waiting for it
+    // gives up on it as stalled.
+    if st.swept.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY) {
+        st.swept = Some(Instant::now());
+        for t in st.copies.iter_mut() {
+            if t.id != id && !t.entries.is_empty() && t.told.elapsed() >= PROGRESS_EVERY {
+                t.told = Instant::now();
+                told.push((t.id, t.items, t.entries.clone(), t.got, t.total));
+            }
+        }
+    }
+    drop(st);
+    if logged {
+        note(&format!("copy {id:016x}: {} of {}", mib(got), mib(total)));
+    }
+    for (id, items, entries, got, total) in told {
+        s.notice(Notice::Receiving {
+            id,
+            items,
+            got,
+            total,
+        });
+        let drag = s.finished(&Finished::Receiving {
+            id,
+            entries,
+            got,
+            total,
+        });
+        s.part(id, drag);
+    }
+}
+
+/// The end of copy `id`: checked, and put where it goes.
+fn done(s: &Shared, id: u64, sha256: [u8; 32]) {
+    let (inc, serial) = {
+        let mut st = lock(&s.incoming);
+        let Some(t) = st.copies.iter_mut().find(|t| t.id == id) else {
+            return;
+        };
+        let Some(inc) = t.inc.take() else {
+            return;
+        };
+        (inc, t.serial)
+    };
+    let (_, total) = inc.progress();
+    let finished = inc.finish(sha256);
+    let mut st = lock(&s.incoming);
+    let Some(i) = st.position(id, serial) else {
+        // Called off while it was checked, and told so; a copy that failed
+        // the check is removed already.
+        drop(st);
+        if finished.is_ok() {
+            transfer::remove_dir(&s.root.join(dir_name(id)));
+        }
+        return;
+    };
+    st.copies.remove(i);
+    let paths = match finished {
+        Ok(paths) => paths,
+        Err(e) => {
+            drop(st);
+            note(&format!("copy {id:016x} dropped: {e}"));
+            s.not_received(id, Reason::of(&e));
+            return;
+        }
+    };
+    st.last.push(id);
+    drop(st);
+    let taken = s.finished(&Finished::Received {
+        id,
+        paths: paths.clone(),
+    });
+    // Checked: a paste reading it gets its last bytes.
+    let (landed, pasted) = {
+        let mut p = lock(&s.pasting);
+        let read = p.read(id);
+        (p.received(id, taken), read)
+    };
+    let pasted = pasted && landed == Landed::On;
+    stream::given_up(&s.root.join(dir_name(id)));
+    if landed == Landed::TakeOff {
+        s.withdraw(id);
+    }
+    if taken {
+        note(&format!(
+            "copy {id:016x} received, SHA-256 matches: {} item(s) dropped",
+            paths.len()
+        ));
+    } else if landed == Landed::On {
+        note(&format!(
+            "copy {id:016x} received, SHA-256 matches: {} item(s) on the clipboard since it began",
+            paths.len()
+        ));
+    } else {
+        note(&format!(
+            "copy {id:016x} received, SHA-256 matches: {} item(s) on the clipboard",
+            paths.len()
+        ));
+        (s.deliver)(vec![(MIME_FILES.to_owned(), uri_list(&paths))]);
+    }
+    s.notice(Notice::Received {
+        id,
+        items: paths.len(),
+        total,
+        dropped: taken,
+        pasted,
+    });
+}
+
+/// A copy the writer has: offered at once, its pieces sent once it has a
+/// slot ([`Slots`]; a small one, one of [`SMALL_AT_ONCE`]).
+struct Going {
+    out: Outgoing,
+    total: u64,
+    /// Smaller than [`SMALL`].
+    small: bool,
+    /// Has a slot: its pieces go.
+    running: bool,
+    /// Could not open a file for too many open files: tries again then.
+    retry: Option<Instant>,
+    logged: Tenths,
+    started: Instant,
+}
+
+/// A change of the copies sent at once, with the speed of all of them in
+/// the window before and in the one that ended (bytes a second).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Change {
+    from: usize,
+    to: usize,
+    before: f64,
+    after: f64,
+}
+
+/// How many copies (not small ones) are sent at once. While copies wait
+/// for a slot, one more is tried every [`PACE_EVERY`] and kept only when
+/// all of them then go at least [`PACE_GAIN`] faster; a try that does not
+/// pay is taken back, and the next waits a few windows. None is tried
+/// while the channel is full most of the time (the link or the receiver
+/// writing to its disk holds the copies up, not their number), and too many
+/// open files lowers the most there may be.
+struct Slots {
+    now: usize,
+    /// The most there may be, lowered when files could not be opened.
+    ceiling: usize,
+    /// The number before the one being tried, and the speed with it.
+    trying: Option<(usize, f64)>,
+    /// Windows left before the next try.
+    rest: u32,
+    since: Instant,
+    bytes: u64,
+    /// Time spent waiting for the channel to take pieces.
+    blocked: Duration,
+    /// The speed of the window before.
+    last: f64,
+}
+
+impl Slots {
+    fn new(at: Instant) -> Slots {
+        Slots {
+            now: COPIES_START,
+            ceiling: COPIES_MAX,
+            trying: None,
+            rest: 0,
+            since: at,
+            bytes: 0,
+            blocked: Duration::ZERO,
+            last: 0.0,
+        }
+    }
+
+    /// `n` bytes went out; the channel took `blocked` to take them.
+    fn sent(&mut self, n: u64, blocked: Duration) {
+        self.bytes += n;
+        self.blocked += blocked;
+    }
+
+    /// A copy could not open a file for too many open files while
+    /// `running` copies had slots: no more than one less from now on.
+    fn starved(&mut self, running: usize) {
+        let most = running.saturating_sub(1).max(COPIES_MIN);
+        if most < self.ceiling {
+            self.ceiling = most;
+            self.now = self.now.min(most);
+            self.trying = None;
+        }
+    }
+
+    /// Ends the window at `at` once it is [`PACE_EVERY`] long; `waiting`
+    /// when copies wait for a slot. Returns the change made, if any.
+    fn look(&mut self, at: Instant, waiting: bool) -> Option<Change> {
+        let dt = at.saturating_duration_since(self.since);
+        if dt < PACE_EVERY {
+            return None;
+        }
+        let speed = self.bytes as f64 / dt.as_secs_f64();
+        let full = self.blocked.as_secs_f64() >= dt.as_secs_f64() / 2.0;
+        let before = self.last;
+        self.since = at;
+        self.bytes = 0;
+        self.blocked = Duration::ZERO;
+        self.last = speed;
+        let from = self.now;
+        if let Some((back, base)) = self.trying.take() {
+            if speed < base * PACE_GAIN {
+                self.now = back;
+                self.rest = PACE_REST;
+            }
+        } else if self.rest > 0 {
+            self.rest -= 1;
+            return None;
+        }
+        if self.now == from && waiting && !full && speed > 0.0 && self.now < self.ceiling {
+            self.trying = Some((self.now, speed));
+            self.now += 1;
+        }
+        (self.now != from).then_some(Change {
+            from,
+            to: self.now,
+            before,
+            after: speed,
+        })
+    }
+}
+
+/// What the writer is to do before its next piece.
+#[derive(Default)]
+struct Work {
+    /// Copies to tell the peer of with an empty `FileOffer`: of its, refused;
+    /// of ours, called off before they started.
+    refuse: Vec<u64>,
+    /// Copies of ours that stop, and why.
+    stopped: Vec<(u64, Stop)>,
+    /// Copies of ours that start.
+    start: Vec<Queued>,
+}
+
+/// Takes what there is for the writer to do; when there is nothing, waits
+/// for it up to `wait` (`None`: as long as it takes). `None` when the
+/// channel is to close.
+fn take_work(s: &Shared, stop: &AtomicBool, wait: Option<Duration>) -> Option<Work> {
+    let until = wait.map(|w| Instant::now() + w);
+    let mut out = lock(&s.out);
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut w = Work {
+            refuse: std::mem::take(&mut out.refuse),
+            ..Work::default()
+        };
+        w.refuse.append(&mut out.called_off);
+        let mut i = 0;
+        while i < out.active.len() {
+            match out.active[i].stop {
+                Some(why) => {
+                    let id = out.active.remove(i).id;
+                    // Among the sent at once: a refusal coming now is told
+                    // by `refused_by_peer`.
+                    went_out(&mut out, id);
+                    w.stopped.push((id, why));
+                }
+                None => i += 1,
+            }
+        }
+        while let Some(q) = out.queue.pop_front() {
+            out.active.push(Active {
+                id: q.id,
+                drag: q.drag,
+                stop: None,
+            });
+            w.start.push(q);
+        }
+        let left = until.map(|u| u.saturating_duration_since(Instant::now()));
+        let some = !w.refuse.is_empty() || !w.stopped.is_empty() || !w.start.is_empty();
+        if some || left.is_some_and(|l| l.is_zero()) {
+            return Some(w);
+        }
+        out = match left {
+            Some(l) => {
+                s.wake
+                    .wait_timeout(out, l)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0
+            }
+            None => s.wake.wait(out).unwrap_or_else(|e| e.into_inner()),
+        };
+    }
+}
+
+/// An empty `FileOffer` of copy `id`: it is refused or called off.
+fn empty_offer(id: u64) -> Msg {
+    Msg::FileOffer {
+        transfer_id: id,
+        files: Vec::new(),
+    }
 }
 
 fn write_loop(s: &Shared, mut writer: ConnWriter, stop: &AtomicBool) {
+    let mut going = Vec::new();
+    let r = send_all(s, &mut writer, stop, &mut going);
+    let quit = s.quitting.load(Ordering::Acquire);
+    if let Err(e) = &r {
+        if !stop.load(Ordering::Acquire) {
+            note(&format!("{WHY_CHANNEL_FAILED}: {e}"));
+        }
+        let _ = writer.shutdown();
+    }
+    // The copies still on their way go with the channel, and those queued
+    // for it: none is queued after, and whoever waits for one hears.
+    let queued: Vec<u64> = {
+        let mut out = lock(&s.out);
+        out.open = false;
+        out.active.clear();
+        out.refuse.clear();
+        out.called_off.clear();
+        out.queue.drain(..).map(|q| q.id).collect()
+    };
+    let why = if quit { WHY_QUIT } else { WHY_CLOSED };
+    let failed = r.is_err();
+    for id in going
+        .iter()
+        .map(|g| g.out.id())
+        .chain(queued.iter().copied())
+    {
+        note(&format!("copy {id:016x} not sent: {why}"));
+        s.finished(&Finished::SendFailed {
+            id,
+            why: why.into(),
+        });
+    }
+    if !queued.is_empty() && !failed {
+        s.notice(Notice::NotSent {
+            why: if quit {
+                Reason::Quit
+            } else {
+                Reason::ConnectionLost
+            },
+        });
+    }
+}
+
+/// Sends the copies queued, a piece of each that has a slot in turn, and
+/// the refusals, until the channel is to close or fails (`Err`).
+fn send_all(
+    s: &Shared,
+    writer: &mut ConnWriter,
+    stop: &AtomicBool,
+    going: &mut Vec<Going>,
+) -> Result<(), String> {
+    let mut buf = vec![0u8; proto::FILE_CHUNK_MAX];
+    let mut turn = 0;
+    let mut slots = Slots::new(Instant::now());
+    let mut wait = None;
     loop {
-        let job = {
-            let mut out = lock(&s.out);
-            loop {
-                if stop.load(Ordering::Acquire) {
-                    return;
-                }
-                if !out.refuse.is_empty() {
-                    break None;
-                }
-                if let Some(j) = out.job.take() {
-                    break Some((j, out.generation));
-                }
-                out = s.wake.wait(out).unwrap_or_else(|e| e.into_inner());
-            }
+        let Some(w) = take_work(s, stop, wait) else {
+            return Ok(());
         };
-        let r = match job {
-            None => send_refusals(s, &mut writer),
-            Some((Job::Cancel { id }, _)) => writer
-                .send(&Msg::FileOffer {
-                    transfer_id: id,
-                    files: Vec::new(),
-                })
-                .map_err(|e| e.to_string()),
-            Some((Job::Send { id, paths, drag }, generation)) => {
+        for id in w.refuse {
+            writer.send(&empty_offer(id)).map_err(|e| e.to_string())?;
+        }
+        for (id, why) in w.stopped {
+            let Some(i) = going.iter().position(|g| g.out.id() == id) else {
+                continue;
+            };
+            going.remove(i);
+            match why {
+                Stop::Refused => {
+                    note(&format!("copy {id:016x} stopped: {WHY_REFUSED}"));
+                    s.stopped_by_peer(id);
+                }
+                Stop::Off(why) => {
+                    note(&format!("copy {id:016x} {why}"));
+                    s.finished(&Finished::SendFailed {
+                        id,
+                        why: why.into(),
+                    });
+                    // Also when its offer did not go yet: the peer may wait
+                    // for it (a drag's).
+                    writer.send(&empty_offer(id)).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        for q in w.start {
+            if let Some(g) = start(s, q) {
+                going.push(g);
+            }
+        }
+        // Every copy is offered at once, so that the peer can drop or paste
+        // it while it waits for a slot.
+        for g in going.iter_mut().filter(|g| !g.out.offered()) {
+            g.out
+                .step(&mut buf, &mut |m| writer.send(m).map_err(|e| e.to_string()))
+                .map_err(|e| match e {
+                    SendError::Channel(e) | SendError::Source(e) => e,
+                })?;
+        }
+        let now = Instant::now();
+        #[cfg(test)]
+        if let Some(n) = lock(&s.out).fixed_slots {
+            slots.now = n;
+        }
+        give_slots(going, slots.now);
+        let waiting = going.iter().any(|g| !g.running && !g.small);
+        if let Some(c) = slots.look(now, waiting) {
+            note(&format!(
+                "concurrent copies {} -> {}: {}/s -> {}/s",
+                c.from,
+                c.to,
+                mib(c.before as u64),
+                mib(c.after as u64)
+            ));
+        }
+        {
+            let mut out = lock(&s.out);
+            out.slots = slots.now;
+            out.running = going.iter().filter(|g| g.running && !g.small).count();
+            out.running_small = going.iter().filter(|g| g.running && g.small).count();
+            #[cfg(test)]
+            {
+                out.peak.0 = out.peak.0.max(out.running);
+                out.peak.1 = out.peak.1.max(out.running_small);
+                out.peak.2 = out.peak.2.max(out.slots);
+            }
+        }
+        // The next copy with a slot whose turn it is, and that may go now.
+        let ready = |g: &Going| g.running && g.retry.is_none_or(|t| t <= now);
+        let n = going.len();
+        let Some(i) = (0..n)
+            .map(|k| (turn + k) % n.max(1))
+            .find(|&i| ready(&going[i]))
+        else {
+            // Nothing may go now: wait for work, or for a copy to try again.
+            wait = going.iter().filter_map(|g| g.retry).min().map(|t| {
+                t.saturating_duration_since(now)
+                    .max(Duration::from_millis(1))
+            });
+            continue;
+        };
+        wait = Some(Duration::ZERO);
+        let g = &mut going[i];
+        let id = g.out.id();
+        let before = g.out.sent();
+        let mut blocked = Duration::ZERO;
+        let r = g.out.step(&mut buf, &mut |m| {
+            let t = Instant::now();
+            let r = writer.send(m).map_err(|e| e.to_string());
+            blocked += t.elapsed();
+            r
+        });
+        slots.sent(g.out.sent() - before, blocked);
+        match r {
+            Ok(Step::More) => {
+                let sent = g.out.sent();
+                if g.logged.passed(sent, g.total) {
+                    note(&format!(
+                        "copy {id:016x}: {} of {}",
+                        mib(sent),
+                        mib(g.total)
+                    ));
+                }
+                g.retry = None;
+                turn = i + 1;
+            }
+            Ok(Step::Wait) => {
+                if g.retry.is_none() {
+                    note(&format!(
+                        "copy {id:016x} waits: too many files open to open its next one"
+                    ));
+                }
+                g.retry = Some(now + transfer::WAIT);
+                if !g.small {
+                    let running = going.iter().filter(|g| g.running && !g.small).count();
+                    slots.starved(running);
+                }
+                turn = i + 1;
+            }
+            Ok(Step::Done) => {
+                let g = going.remove(i);
+                sent_whole(s, &g);
+                turn = i;
+            }
+            Err(SendError::Source(e)) => {
+                going.remove(i);
                 {
                     let mut out = lock(&s.out);
-                    out.active = Some(id);
-                    out.dragging = drag;
+                    out.active.retain(|a| a.id != id);
+                    went_out(&mut out, id);
                 }
-                let r = send_job(s, &mut writer, id, &paths, generation, stop);
-                let mut out = lock(&s.out);
-                out.active = None;
-                out.dragging = false;
-                out.refused = None;
-                drop(out);
-                r
+                note(&format!("copy {id:016x} called off: {e}"));
+                s.not_sent(id, Reason::Other(e));
+                turn = i;
             }
-        };
-        if let Err(e) = r {
-            if !stop.load(Ordering::Acquire) {
-                note(&format!("{WHY_CHANNEL_FAILED}: {e}"));
+            Err(SendError::Channel(e)) => {
+                going.remove(i);
+                let why = if s.quitting.load(Ordering::Acquire) {
+                    Reason::Quit
+                } else {
+                    Reason::ConnectionLost
+                };
+                s.not_sent(id, why);
+                return Err(e);
             }
-            let _ = writer.shutdown();
-            return;
         }
     }
 }
 
-/// Lists and sends one copy; `Err` only when the channel failed.
-fn send_job(
-    s: &Shared,
-    writer: &mut ConnWriter,
-    id: u64,
-    paths: &[PathBuf],
-    generation: u64,
-    stop: &AtomicBool,
-) -> Result<(), String> {
-    let entries = match list::expand(paths) {
+/// Gives slots to the copies waiting for one, oldest first: `slots` to
+/// copies that are not small, [`SMALL_AT_ONCE`] to small ones. A copy keeps
+/// its slot until it ends, also when there are fewer slots by then.
+fn give_slots(going: &mut [Going], slots: usize) {
+    let mut big = going.iter().filter(|g| g.running && !g.small).count();
+    let mut small = going.iter().filter(|g| g.running && g.small).count();
+    for g in going.iter_mut().filter(|g| !g.running) {
+        if g.small && small < SMALL_AT_ONCE {
+            g.running = true;
+            small += 1;
+        } else if !g.small && big < slots {
+            g.running = true;
+            big += 1;
+        }
+    }
+}
+
+/// Lists copy `q` to start sending it; `None`, said so, when there is
+/// nothing to send in it.
+fn start(s: &Shared, q: Queued) -> Option<Going> {
+    let listed = match list::expand(&q.paths) {
         Ok(e) if e.is_empty() => {
             note("nothing to send in the copied files");
-            s.not_sent(id, Reason::Other("nothing to send".into()));
-            return Ok(());
+            Err(Reason::Other("nothing to send".into()))
         }
-        Ok(e) => e,
+        Ok(e) => Ok(e),
         Err(e) => {
             note(&format!("copied files not sent: {e}"));
-            let why = if list::is_too_many(&e) {
+            Err(if list::is_too_many(&e) {
                 Reason::TooMany
             } else {
                 Reason::Other(e.to_string())
-            };
-            s.not_sent(id, why);
-            return Ok(());
+            })
+        }
+    };
+    let entries = match listed {
+        Ok(e) => e,
+        Err(why) => {
+            lock(&s.out).active.retain(|a| a.id != q.id);
+            s.not_sent(q.id, why);
+            return None;
         }
     };
     let total = list::total_size(&entries);
     note(&format!(
-        "sending copy {id:016x}: {} entries, {}",
+        "sending copy {:016x}: {} entries, {}",
+        q.id,
         entries.len(),
         mib(total)
     ));
-    let started = Instant::now();
-    let mut logged = Tenths::default();
-    let r = send(
-        id,
-        &entries,
-        &mut |m| {
-            send_refusals(s, writer)?;
-            writer.send(m).map_err(|e| e.to_string())
-        },
-        &|| stop.load(Ordering::Acquire) || lock(&s.out).generation != generation,
-        &mut |sent| {
-            if logged.passed(sent, total) {
-                note(&format!("copy {id:016x}: {} of {}", mib(sent), mib(total)));
-            }
-        },
-    );
-    match r {
-        Ok(SendEnd::Done) => {
-            let secs = started.elapsed().as_secs_f64().max(1e-3);
-            note(&format!(
-                "copy {id:016x} sent in {secs:.1} s ({}/s)",
-                mib((total as f64 / secs) as u64)
-            ));
-            // No longer active and among the sent at once: a refusal coming
-            // now is told by `refused_by_peer`, one that came before is here.
-            let refused = {
-                let mut out = lock(&s.out);
-                out.active = None;
-                went_out(&mut out, id);
-                out.refused.take() == Some(id)
-            };
-            s.finished(&Finished::Sent { id });
-            if refused {
-                note(&format!("copy {id:016x} sent, but {WHY_REFUSED}"));
-                s.unshared(id);
-            }
-            Ok(())
-        }
-        Ok(SendEnd::Cancelled) => {
-            let refused = {
-                let mut out = lock(&s.out);
-                went_out(&mut out, id);
-                out.refused == Some(id)
-            };
-            if refused {
-                note(&format!("copy {id:016x} stopped: {WHY_REFUSED}"));
-                s.stopped_by_peer(id);
-            } else {
-                note(&format!("copy {id:016x} called off"));
-                s.finished(&Finished::SendFailed {
-                    id,
-                    why: WHY_CALLED_OFF.into(),
-                });
-            }
-            Ok(())
-        }
-        Err(SendError::Source(e)) => {
-            went_out(&mut lock(&s.out), id);
-            note(&format!("copy {id:016x} called off: {e}"));
-            s.not_sent(id, Reason::Other(e));
-            Ok(())
-        }
-        Err(SendError::Channel(e)) => {
-            s.not_sent(id, Reason::ConnectionLost);
-            Err(e)
-        }
+    Some(Going {
+        out: Outgoing::new(q.id, entries),
+        total,
+        small: total < SMALL,
+        running: false,
+        retry: None,
+        logged: Tenths::default(),
+        started: Instant::now(),
+    })
+}
+
+/// Copy `g` went out whole.
+fn sent_whole(s: &Shared, g: &Going) {
+    let id = g.out.id();
+    let secs = g.started.elapsed().as_secs_f64().max(1e-3);
+    note(&format!(
+        "copy {id:016x} sent in {secs:.1} s ({}/s)",
+        mib((g.total as f64 / secs) as u64)
+    ));
+    // No longer active and among the sent at once: a refusal coming now is
+    // told by `refused_by_peer`, one that came before is here.
+    let refused = {
+        let mut out = lock(&s.out);
+        let i = out.active.iter().position(|a| a.id == id);
+        let a = i.map(|i| out.active.remove(i));
+        went_out(&mut out, id);
+        a.is_some_and(|a| a.stop == Some(Stop::Refused))
+    };
+    s.finished(&Finished::Sent { id });
+    if refused {
+        note(&format!("copy {id:016x} sent, but {WHY_REFUSED}"));
+        s.unshared(id);
     }
 }
 
@@ -1568,6 +2178,10 @@ pub(crate) mod tests {
         a.send(vec![src.join("folder")]);
         let next = files_of(&b_rx.recv_timeout(Duration::from_secs(10)).unwrap()).unwrap();
         assert_eq!(fs::read(next[0].join("inner/three.txt")).unwrap(), b"third");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while dir.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
         assert!(!dir.exists(), "the copy before is removed");
 
         assert_eq!(
@@ -1587,10 +2201,10 @@ pub(crate) mod tests {
 
         a.send(vec![src.join("big.bin")]);
         let deadline = Instant::now() + Duration::from_secs(10);
-        while lock(&b.shared.incoming).receiving.is_none() && Instant::now() < deadline {
+        while lock(&b.shared.incoming).copies.is_empty() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(1));
         }
-        assert!(lock(&b.shared.incoming).receiving.is_some());
+        assert!(!lock(&b.shared.incoming).copies.is_empty());
         a.send(vec![src.join("small.txt")]);
         let got = files_of(&b_rx.recv_timeout(Duration::from_secs(20)).unwrap()).unwrap();
         assert_eq!(got.len(), 1);
@@ -1601,7 +2215,7 @@ pub(crate) mod tests {
 
         a.send(vec![src.join("big.bin")]);
         let deadline = Instant::now() + Duration::from_secs(10);
-        while lock(&b.shared.incoming).receiving.is_none() && Instant::now() < deadline {
+        while lock(&b.shared.incoming).copies.is_empty() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(
@@ -1609,10 +2223,10 @@ pub(crate) mod tests {
             Some(vec![(crate::MIME_TEXT.to_owned(), b"newer".to_vec())])
         );
         let deadline = Instant::now() + Duration::from_secs(10);
-        while lock(&b.shared.incoming).receiving.is_some() && Instant::now() < deadline {
+        while !lock(&b.shared.incoming).copies.is_empty() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
-        assert!(lock(&b.shared.incoming).receiving.is_none());
+        assert!(lock(&b.shared.incoming).copies.is_empty());
         assert!(b_rx.recv_timeout(Duration::from_millis(500)).is_err());
 
         drop(a);
@@ -1697,7 +2311,7 @@ pub(crate) mod tests {
         for i in 0..20_000 {
             fs::write(big.join(format!("f{i:05}")), b"x").unwrap();
         }
-        lock(&b.shared.incoming).last = Some(7);
+        lock(&b.shared.incoming).last.push(7);
 
         let mut longest = Duration::ZERO;
         let mut calls = 0u32;
@@ -1735,7 +2349,7 @@ pub(crate) mod tests {
         let (written_tx, written_rx) = mpsc::channel();
         let (go_tx, go_rx) = mpsc::channel::<()>();
         let mut once = Some((written_tx, go_rx));
-        *lock(&b.shared.after_write) = Some(Box::new(move || {
+        *lock(&b.shared.after_write) = Some(Box::new(move |_| {
             if let Some((written, go)) = once.take() {
                 let _ = written.send(());
                 let _ = go.recv();
@@ -1746,11 +2360,14 @@ pub(crate) mod tests {
         written_rx.recv_timeout(Duration::from_secs(10)).unwrap();
         {
             let st = lock(&b.shared.incoming);
-            assert!(st.receiving.is_some());
-            assert!(st.current.is_none(), "the read thread has the copy out");
+            assert_eq!(st.copies.len(), 1);
+            assert!(
+                st.copies[0].inc.is_none(),
+                "the read thread has the copy out"
+            );
         }
         b.cancel_incoming();
-        assert!(lock(&b.shared.incoming).receiving.is_none());
+        assert!(lock(&b.shared.incoming).copies.is_empty());
         assert_eq!(copies(), 1, "not removed under the read thread's write");
         go_tx.send(()).unwrap();
 
@@ -1767,7 +2384,7 @@ pub(crate) mod tests {
         thread::sleep(Duration::from_millis(300));
         assert_eq!(copies(), 0);
         assert!(b_rx.recv_timeout(Duration::from_millis(100)).is_err());
-        assert!(lock(&b.shared.incoming).current.is_none());
+        assert!(lock(&b.shared.incoming).copies.is_empty());
     }
 
     #[test]
@@ -1776,7 +2393,7 @@ pub(crate) mod tests {
         let f = Files::new(t.path().join("in"), Box::new(|_| panic!("delivered")));
         assert!(!f.attached());
         assert_eq!(f.send(vec![t.path().to_path_buf()]), None);
-        assert!(lock(&f.shared.out).job.is_none());
+        assert!(lock(&f.shared.out).queue.is_empty());
     }
 
     /// Calls `f`'s watcher into a channel; takes received copies when `take`.
@@ -1847,7 +2464,7 @@ pub(crate) mod tests {
         let id = a.send(vec![src.join("big.bin")]).unwrap();
         // Once the receiver has the offer, call it off from there.
         let started = Instant::now();
-        while lock(&b.shared.incoming).receiving != Some(id) {
+        while lock(&b.shared.incoming).find(id).is_none() {
             assert!(started.elapsed() < wait, "the offer never came");
             thread::sleep(Duration::from_millis(5));
         }
@@ -1879,7 +2496,7 @@ pub(crate) mod tests {
         let wait = Duration::from_secs(10);
         let id = a.send(vec![src.join("big.bin")]).unwrap();
         let started = Instant::now();
-        while lock(&b.shared.incoming).receiving != Some(id) {
+        while lock(&b.shared.incoming).find(id).is_none() {
             assert!(started.elapsed() < wait, "the offer never came");
             thread::sleep(Duration::from_millis(5));
         }
@@ -1919,8 +2536,12 @@ pub(crate) mod tests {
     fn receiving_other_than(f: &Files, not: Option<u64>) -> u64 {
         let started = Instant::now();
         loop {
-            let now = lock(&f.shared.incoming).receiving;
-            if let Some(id) = now.filter(|id| Some(*id) != not) {
+            let now = lock(&f.shared.incoming)
+                .copies
+                .iter()
+                .map(|t| t.id)
+                .find(|id| Some(*id) != not);
+            if let Some(id) = now {
                 return id;
             }
             assert!(
@@ -2099,7 +2720,7 @@ pub(crate) mod tests {
                 id
             };
             let started = Instant::now();
-            while lock(&f.shared.out).active != Some(id) {
+            while !lock(&f.shared.out).active.iter().any(|a| a.id == id) {
                 assert!(started.elapsed() < wait, "{case}: the copy never started");
                 thread::sleep(Duration::from_millis(5));
             }
@@ -2147,15 +2768,15 @@ pub(crate) mod tests {
             f.attach(conn.0, conn.1).unwrap();
             let big = f.send(vec![src.join("big.bin")]).unwrap();
             let started = Instant::now();
-            while lock(&f.shared.out).active != Some(big) {
+            while !lock(&f.shared.out).active.iter().any(|a| a.id == big) {
                 assert!(started.elapsed() < wait, "the big copy never started");
                 thread::sleep(Duration::from_millis(5));
             }
             thread::sleep(Duration::from_millis(300));
             let small = f.send(vec![src.join("small.txt")]).unwrap();
             assert!(
-                matches!(lock(&f.shared.out).job, Some(Job::Send { id, .. }) if id == small),
-                "the small copy waits behind the big one"
+                lock(&f.shared.out).queue.iter().any(|q| q.id == small),
+                "the small copy waits for the writer, stuck in the big one"
             );
             if replace {
                 let (other, _other_far) = channel();
@@ -2358,6 +2979,10 @@ pub(crate) mod tests {
         );
         quiet(&a_says);
         // Nothing of either refused copy is left, marks included.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !listing(&t.path().join("b-in")).is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(
             listing(&t.path().join("b-in")),
             Vec::<String>::new(),
@@ -2519,50 +3144,77 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn offers_one_after_another_never_pile_up_on_disk() {
+    fn copies_offered_at_once_all_wait_and_go_with_the_channel() {
         let t = TempDir::new("pileup");
         let (f, says, mut sender) = hostile(&t);
         let inbox = t.path().join("in");
-        for id in 1..=20u64 {
+        let n = 40u64;
+        for id in 1..=n {
             sender
                 .send(&Msg::FileOffer {
                     transfer_id: id,
                     files: vec![("f".into(), 1 << 20)],
                 })
                 .unwrap();
-            sender.send(&chunk(id, 0, 0, &[1u8; 1000])).unwrap();
-            loop {
-                if let Notice::Receiving { id: i, .. } =
-                    says.recv_timeout(Duration::from_secs(5)).unwrap()
-                    && i == id
-                {
-                    break;
-                }
-            }
         }
-        // Each offer replaced the unfinished one before it: one folder and
-        // its mark.
-        sender.send(&Msg::Ping { t_us: 0 }).unwrap();
-        thread::sleep(Duration::from_millis(200));
-        assert_eq!(
-            listing(&inbox),
-            vec![dir_name(20), format!("{}.part", dir_name(20))]
-        );
-        // The channel going removes the unfinished copy.
+        sender.send(&chunk(1, 0, 0, &[1u8; 1000])).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // The first piece is written once every offer before it was taken.
+        while lock(&f.shared.incoming)
+            .copies
+            .first()
+            .is_none_or(|t| t.got == 0)
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        // None refused: each waits for its pieces, a folder and a mark each.
+        assert_eq!(lock(&f.shared.incoming).copies.len(), n as usize);
+        assert_eq!(listing(&inbox).len(), 2 * n as usize);
+        // The channel going removes every unfinished copy.
         drop(sender);
         let deadline = Instant::now() + Duration::from_secs(5);
         while !listing(&inbox).is_empty() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(listing(&inbox), Vec::<String>::new());
-        assert!(matches!(
+        let mut lost: Vec<u64> = (0..n)
+            .map(|_| match next_notice(&says) {
+                Notice::NotReceived {
+                    id,
+                    why: Reason::ConnectionLost,
+                } => id,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        lost.sort();
+        assert_eq!(lost, (1..=n).collect::<Vec<_>>());
+        drop(f);
+    }
+
+    #[test]
+    fn copies_this_side_quits_are_told_apart_from_a_lost_connection() {
+        let t = TempDir::new("quit");
+        let (f, says, mut sender) = hostile(&t);
+        sender
+            .send(&Msg::FileOffer {
+                transfer_id: 1,
+                files: vec![("f".into(), 1 << 20)],
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock(&f.shared.incoming).copies.is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        f.quit();
+        assert_eq!(
             next_notice(&says),
             Notice::NotReceived {
-                id: 20,
-                why: Reason::ConnectionLost
+                id: 1,
+                why: Reason::Quit
             }
-        ));
-        drop(f);
+        );
+        assert!(!f.attached());
     }
 
     /// Sets the last change of `paths` to `ago` before now.
@@ -2843,8 +3495,9 @@ pub(crate) mod tests {
             }
         }
 
+        /// The copy that started coming in last, if any is.
         fn receiving(&self) -> Option<u64> {
-            lock(&self.f.shared.incoming).receiving
+            lock(&self.f.shared.incoming).copies.last().map(|t| t.id)
         }
 
         /// Waits until copy `id` is coming in and the clipboard heard of it.
@@ -3169,7 +3822,12 @@ pub(crate) mod tests {
         p.offer(2, 100);
         p.wait_coming(2);
         p.f.cancel_incoming();
-        assert_eq!(p.receiving(), None, "a clipboard copy is called off");
+        assert_eq!(
+            p.receiving(),
+            Some(1),
+            "a clipboard copy is called off, the drag's coming with it goes on"
+        );
+        assert_eq!(lock(&p.f.shared.incoming).copies.len(), 1);
         assert!(lock(&p.paste.offered).is_empty());
     }
 
@@ -3212,5 +3870,592 @@ pub(crate) mod tests {
                 .recv_timeout(Duration::from_millis(200))
                 .is_err()
         );
+    }
+
+    /// The ends of copies `ids` that `rx` tells, sent or not, received or
+    /// not, in the order of `ids`.
+    fn ends_of(rx: &mpsc::Receiver<Finished>, ids: &[u64]) -> Vec<Finished> {
+        let mut ends: Vec<Option<Finished>> = vec![None; ids.len()];
+        while ends.iter().any(Option::is_none) {
+            let e = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            let id = match &e {
+                Finished::Sent { id }
+                | Finished::SendFailed { id, .. }
+                | Finished::Received { id, .. }
+                | Finished::ReceiveFailed { id, .. } => *id,
+                Finished::Receiving { .. } => continue,
+            };
+            if let Some(i) = ids.iter().position(|x| *x == id)
+                && ends[i].is_none()
+            {
+                ends[i] = Some(e);
+            }
+        }
+        ends.into_iter().flatten().collect()
+    }
+
+    /// Waits until `f` receives every copy of `ids` and `ready` says so of
+    /// what it knows of them.
+    fn coming_in(f: &Files, ids: &[u64], ready: impl Fn(&Taking) -> bool) {
+        let started = Instant::now();
+        loop {
+            {
+                let st = lock(&f.shared.incoming);
+                if ids.iter().all(|id| st.find(*id).is_some_and(&ready)) {
+                    return;
+                }
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "the copies never came"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn two_copies_sent_at_once_take_turns_and_both_arrive_whole() {
+        let t = TempDir::new("two-at-once");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        let one: Vec<u8> = (0..16u32 << 20).map(|i| (i % 251) as u8).collect();
+        let two: Vec<u8> = (0..3u32 << 20).map(|i| (i % 241) as u8).collect();
+        fs::write(src.join("one.bin"), &one).unwrap();
+        fs::write(src.join("two.bin"), &two).unwrap();
+        let (a, _a_rx, b, _b_rx) = pair(&t);
+        let sent = watched(&a, false);
+        let got = watched(&b, true);
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let o = order.clone();
+        *lock(&b.shared.after_write) = Some(Box::new(move |id| lock(&o).push(id)));
+        let (x, y) = (copy_id(), copy_id());
+        assert!(a.send_as(x, vec![src.join("one.bin")]));
+        assert!(a.send_as(y, vec![src.join("two.bin")]));
+        assert_eq!(
+            ends_of(&sent, &[x, y]),
+            [Finished::Sent { id: x }, Finished::Sent { id: y }]
+        );
+        let ends = ends_of(&got, &[x, y]);
+        for (end, (id, name, body)) in ends
+            .iter()
+            .zip([(x, "one.bin", &one), (y, "two.bin", &two)])
+        {
+            let path = b.dir_of(id).join(name);
+            assert_eq!(
+                *end,
+                Finished::Received {
+                    id,
+                    paths: vec![path.clone()]
+                }
+            );
+            assert_eq!(sha(&fs::read(&path).unwrap()), sha(body), "{name}");
+        }
+        // Their pieces took turns: the small one did not wait for the large
+        // one to end, nor went whole before it went on.
+        let order = lock(&order).clone();
+        let turns = order.windows(2).filter(|w| w[0] != w[1]).count();
+        let pieces = two.len() / proto::FILE_CHUNK_MAX;
+        println!("{} pieces written, {turns} turns", order.len());
+        assert!(turns >= pieces, "{turns} turns in {} pieces", order.len());
+    }
+
+    #[test]
+    fn a_copy_called_off_on_either_side_leaves_the_one_going_with_it() {
+        let t = TempDir::new("one-of-two");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("big.bin"), vec![8u8; 64 << 20]).unwrap();
+        let small: Vec<u8> = (0..4u32 << 20).map(|i| (i % 239) as u8).collect();
+        fs::write(src.join("small.bin"), &small).unwrap();
+        for side in ["sender", "receiver"] {
+            let u = TempDir::new(&format!("one-of-two-{side}"));
+            let (a, _a_rx, b, _b_rx) = pair(&u);
+            let sent = watched(&a, false);
+            let got = watched(&b, true);
+            let (x, y) = (copy_id(), copy_id());
+            assert!(a.send_as(x, vec![src.join("big.bin")]));
+            assert!(a.send_as(y, vec![src.join("small.bin")]));
+            coming_in(&b, &[x, y], |_| true);
+            match side {
+                "sender" => a.cancel_sending(x),
+                _ => b.cancel_copy(x),
+            }
+            let why = if side == "sender" {
+                WHY_CALLED_OFF
+            } else {
+                WHY_REFUSED
+            };
+            assert_eq!(
+                ends_of(&sent, &[x, y]),
+                [
+                    Finished::SendFailed {
+                        id: x,
+                        why: why.into()
+                    },
+                    Finished::Sent { id: y }
+                ],
+                "{side}"
+            );
+            let ends = ends_of(&got, &[x, y]);
+            assert!(
+                matches!(&ends[0], Finished::ReceiveFailed { id, .. } if *id == x),
+                "{side}: {:?}",
+                ends[0]
+            );
+            let path = b.dir_of(y).join("small.bin");
+            assert_eq!(
+                ends[1],
+                Finished::Received {
+                    id: y,
+                    paths: vec![path.clone()]
+                },
+                "{side}"
+            );
+            assert_eq!(sha(&fs::read(&path).unwrap()), sha(&small), "{side}");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while b.dir_of(x).exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!b.dir_of(x).exists(), "{side}: what came of it is removed");
+        }
+    }
+
+    #[test]
+    fn a_newer_clipboard_copy_replaces_one_still_coming_but_not_a_drag() {
+        let t = TempDir::new("clip-replaces");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        let big: Vec<u8> = (0..32u32 << 20).map(|i| (i % 233) as u8).collect();
+        fs::write(src.join("big.bin"), &big).unwrap();
+        fs::write(src.join("small.txt"), b"small").unwrap();
+        let (a, _a_rx, b, b_rx) = pair(&t);
+        let sent = watched(&a, false);
+        let got = watched(&b, false);
+        let drag = copy_id();
+        assert!(a.send_as(drag, vec![src.join("big.bin")]));
+        let first = a.send(vec![src.join("big.bin")]).unwrap();
+        coming_in(&b, &[drag, first], |_| true);
+        let second = a.send(vec![src.join("small.txt")]).unwrap();
+        assert_eq!(
+            ends_of(&sent, &[drag, first, second]),
+            [
+                Finished::Sent { id: drag },
+                Finished::SendFailed {
+                    id: first,
+                    why: notice::WHY_REPLACED.into()
+                },
+                Finished::Sent { id: second }
+            ]
+        );
+        let ends = ends_of(&got, &[drag, first, second]);
+        assert!(matches!(&ends[0], Finished::Received { id, .. } if *id == drag));
+        assert!(matches!(&ends[1], Finished::ReceiveFailed { id, .. } if *id == first));
+        assert!(matches!(&ends[2], Finished::Received { id, .. } if *id == second));
+        assert_eq!(
+            sha(&fs::read(b.dir_of(drag).join("big.bin")).unwrap()),
+            sha(&big)
+        );
+        // Not taken by the watcher: both that came in went to the clipboard.
+        let mut delivered: Vec<PathBuf> = (0..2)
+            .flat_map(|_| files_of(&b_rx.recv_timeout(Duration::from_secs(10)).unwrap()).unwrap())
+            .collect();
+        delivered.sort();
+        let mut want = vec![
+            b.dir_of(drag).join("big.bin"),
+            b.dir_of(second).join("small.txt"),
+        ];
+        want.sort();
+        assert_eq!(delivered, want);
+    }
+
+    #[test]
+    fn a_newer_clipboard_change_on_the_receiver_leaves_a_drag_coming_with_a_clipboard_copy() {
+        let t = TempDir::new("change-leaves-drag");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        let big: Vec<u8> = (0..32u32 << 20).map(|i| (i % 229) as u8).collect();
+        fs::write(src.join("big.bin"), &big).unwrap();
+        let (a, _a_rx, b, _b_rx) = pair(&t);
+        let sent = watched(&a, false);
+        let drag = copy_id();
+        let (tx, got) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        b.watch(Box::new(move |e| {
+            if let Finished::Receiving { id, .. } = e {
+                return *id == drag;
+            }
+            let _ = lock(&tx).send(e.clone());
+            true
+        }));
+        assert!(a.send_as(drag, vec![src.join("big.bin")]));
+        let clip = a.send(vec![src.join("big.bin")]).unwrap();
+        coming_in(&b, &[drag], |t| t.drag);
+        coming_in(&b, &[clip], |t| t.inc.is_some() || t.total > 0);
+        b.cancel_incoming();
+        assert_eq!(
+            ends_of(&sent, &[drag, clip]),
+            [
+                Finished::Sent { id: drag },
+                Finished::SendFailed {
+                    id: clip,
+                    why: WHY_REFUSED.into()
+                }
+            ]
+        );
+        let ends = ends_of(&got, &[drag, clip]);
+        assert!(matches!(&ends[0], Finished::Received { id, .. } if *id == drag));
+        assert!(matches!(&ends[1], Finished::ReceiveFailed { id, .. } if *id == clip));
+        assert_eq!(
+            sha(&fs::read(b.dir_of(drag).join("big.bin")).unwrap()),
+            sha(&big)
+        );
+    }
+
+    #[test]
+    fn a_late_empty_offer_calls_off_only_its_copy() {
+        let t = TempDir::new("late-empty");
+        let mut p = pasting(&t);
+        p.offer(1, 100);
+        p.wait_coming(1);
+        p.offer(2, 4);
+        p.wait_coming(2);
+        // One of a copy not coming in leaves the others: it is told, as a
+        // drop may wait for it.
+        p.sender.send(&empty_offer(3)).unwrap();
+        assert_eq!(
+            next_notice(&p.says),
+            Notice::NotReceived {
+                id: 3,
+                why: Reason::CalledOff
+            }
+        );
+        assert_eq!(lock(&p.f.shared.incoming).copies.len(), 2);
+        p.sender.send(&empty_offer(1)).unwrap();
+        assert_eq!(
+            next_notice(&p.says),
+            Notice::NotReceived {
+                id: 1,
+                why: Reason::CalledOff
+            }
+        );
+        assert_eq!(lock(&p.f.shared.incoming).copies.len(), 1);
+        assert_eq!(p.receiving(), Some(2));
+        assert!(matches!(p.feed(1).state(), stream::State::Failed(_)));
+        p.sender.send(&chunk(2, 0, 0, b"abcd")).unwrap();
+        p.sender.send(&done(2, b"abcd")).unwrap();
+        assert!(matches!(
+            next_notice(&p.says),
+            Notice::Received { id: 2, .. }
+        ));
+        assert_eq!(p.feed(2).state(), stream::State::Done);
+        assert!(
+            lock(&p.paste.withdrawn).is_empty(),
+            "the clipboard holds the second, offered after the first"
+        );
+        assert!(
+            p.delivered
+                .recv_timeout(Duration::from_millis(200))
+                .is_err(),
+            "on the clipboard since it began"
+        );
+    }
+
+    #[test]
+    fn the_room_for_a_copy_counts_what_is_left_of_the_others_coming_in() {
+        let t = TempDir::new("room-sum");
+        let mut p = pasting(&t);
+        let mib = 1u64 << 20;
+        // Room for a copy of 1 MiB and the margin, not for two.
+        let free = space::MARGIN_MIN + mib + mib / 2;
+        p.f.set_room(fixed(free), None);
+        p.offer(1, mib);
+        p.wait_coming(1);
+        p.offer(2, mib);
+        assert_eq!(
+            next_notice(&p.says),
+            Notice::NotReceived {
+                id: 2,
+                why: Reason::NoSpace {
+                    needs: space::MARGIN_MIN + 2 * mib,
+                    free
+                }
+            }
+        );
+        assert_eq!(p.receiving(), Some(1), "the first goes on");
+        // Once the first is in, another fits.
+        let body = vec![3u8; mib as usize];
+        p.part(1, 0, &body);
+        p.sender.send(&done(1, &body)).unwrap();
+        assert!(matches!(
+            next_notice(&p.says),
+            Notice::Received { id: 1, .. }
+        ));
+        p.offer(3, mib);
+        p.wait_coming(3);
+    }
+
+    #[test]
+    fn copies_past_the_slots_are_offered_at_once_and_wait_their_turn() {
+        let t = TempDir::new("most-at-once");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("big.bin"), vec![9u8; 2 << 20]).unwrap();
+        let f = Files::new(t.path().join("in"), Box::new(|_| {}));
+        let sent = watched(&f, false);
+        lock(&f.shared.out).fixed_slots = Some(3);
+        // Nobody reads the far end yet, so the writer is stuck with the
+        // copies it took.
+        let (conn, far) = channel();
+        f.attach(conn.0, conn.1).unwrap();
+        let ids: Vec<u64> = (0..10).map(|_| copy_id()).collect();
+        for &id in &ids {
+            assert!(f.send_as(id, vec![src.join("big.bin")]));
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let taken = || {
+            let out = lock(&f.shared.out);
+            (out.active.len(), out.running)
+        };
+        while taken() != (10, 3) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(taken(), (10, 3), "all taken and offered, three going");
+        // One called off while it waits: the peer is told.
+        let last = ids[9];
+        f.cancel_sending(last);
+        let drain = thread::spawn(move || {
+            use std::io::Read;
+            let mut b = vec![0u8; 1 << 16];
+            while matches!((&far).read(&mut b), Ok(n) if n > 0) {}
+        });
+        let ends = ends_of(&sent, &ids);
+        let mut want: Vec<Finished> = ids.iter().map(|&id| Finished::Sent { id }).collect();
+        want[9] = Finished::SendFailed {
+            id: last,
+            why: WHY_CALLED_OFF.into(),
+        };
+        assert_eq!(ends, want);
+        assert_eq!(lock(&f.shared.out).peak.0, 3, "never more than the slots");
+        f.detach();
+        drain.join().unwrap();
+    }
+
+    #[test]
+    fn many_small_copies_and_a_few_large_ones_at_once_all_arrive_whole() {
+        let t = TempDir::new("many");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        let mut copies = Vec::new();
+        let mut make = |name: String, len: usize, seed: u32| {
+            let body: Vec<u8> = (0..len as u32)
+                .map(|i| (i.wrapping_mul(seed) >> 3) as u8)
+                .collect();
+            fs::write(src.join(&name), &body).unwrap();
+            copies.push((copy_id(), name, sha(&body)));
+        };
+        for i in 0..200u32 {
+            make(format!("small{i:03}.bin"), 1000 + 97 * i as usize, i + 7);
+        }
+        for i in 0..20u32 {
+            make(format!("mid{i:02}.bin"), (2 << 20) + i as usize, i + 301);
+        }
+        for i in 0..3u32 {
+            make(format!("large{i}.bin"), 24 << 20, i + 503);
+        }
+        let (a, _a_rx, b, _b_rx) = pair(&t);
+        let sent = watched(&a, false);
+        let got = watched(&b, true);
+        let started = Instant::now();
+        for (id, name, _) in &copies {
+            assert!(a.send_as(*id, vec![src.join(name)]));
+        }
+        let ids: Vec<u64> = copies.iter().map(|c| c.0).collect();
+        let ends = ends_of(&sent, &ids);
+        assert!(
+            ends.iter().all(|e| matches!(e, Finished::Sent { .. })),
+            "{ends:?}"
+        );
+        for ((id, name, digest), end) in copies.iter().zip(ends_of(&got, &ids)) {
+            let path = b.dir_of(*id).join(name);
+            assert_eq!(
+                end,
+                Finished::Received {
+                    id: *id,
+                    paths: vec![path.clone()]
+                }
+            );
+            assert_eq!(&sha(&fs::read(&path).unwrap()), digest, "{name}");
+        }
+        let (big, small, slots) = lock(&a.shared.out).peak;
+        println!(
+            "{} copies in {:.1} s; at once at most {big} (slots up to {slots}) and {small} small",
+            copies.len(),
+            started.elapsed().as_secs_f64()
+        );
+        assert!(
+            big <= slots && slots <= COPIES_MAX,
+            "{big} going, {slots} slots"
+        );
+        assert!(small <= SMALL_AT_ONCE, "{small} small going");
+        assert!(small > 1, "small copies went at once beside the others");
+    }
+
+    #[test]
+    fn a_copy_waiting_its_turn_longer_than_the_stall_is_not_given_up() {
+        let t = TempDir::new("wait-turn");
+        let mut p = pasting(&t);
+        let stall = Duration::from_millis(1500);
+        *lock(&p.f.shared.stall) = Some(stall);
+        let body: Vec<u8> = (0..400_000u32).map(|i| (i % 211) as u8).collect();
+        p.offer(1, body.len() as u64);
+        p.wait_coming(1);
+        // Offered while the first goes, on the clipboard, and read at once.
+        p.offer(2, 4);
+        p.wait_coming(2);
+        let reader = {
+            let mut r = p.feed(2).reader(0).unwrap();
+            thread::spawn(move || {
+                let mut got = Vec::new();
+                std::io::Read::read_to_end(&mut r, &mut got).map(|_| got)
+            })
+        };
+        // Nothing of it comes for over twice the stall while the first does.
+        let waited = Instant::now();
+        for (i, c) in body.chunks(10_000).enumerate() {
+            p.sender.send(&chunk(1, 0, i as u64 * 10_000, c)).unwrap();
+            thread::sleep(Duration::from_millis(100));
+        }
+        p.sender.send(&done(1, &body)).unwrap();
+        assert!(waited.elapsed() > 2 * stall);
+        assert!(!reader.is_finished(), "still waiting, not given up");
+        p.sender.send(&chunk(2, 0, 0, b"abcd")).unwrap();
+        p.sender.send(&done(2, b"abcd")).unwrap();
+        assert_eq!(reader.join().unwrap().unwrap(), b"abcd");
+    }
+
+    #[test]
+    fn the_copies_at_once_follow_what_makes_them_go_faster() {
+        // A link on which `n` copies at once go `speed(n)` bytes a second
+        // and the channel is full (`full`) or not.
+        let run = |speed: &dyn Fn(usize) -> f64, full: bool, windows: u32| {
+            let t0 = Instant::now();
+            let mut s = Slots::new(t0);
+            let mut seen = Vec::new();
+            for w in 1..=windows {
+                let n = s.now;
+                let secs = PACE_EVERY.as_secs_f64();
+                let blocked = if full { PACE_EVERY } else { Duration::ZERO };
+                s.sent((speed(n) * secs) as u64, blocked);
+                if let Some(c) = s.look(t0 + PACE_EVERY * w, true) {
+                    println!(
+                        "{} -> {}: {} -> {}",
+                        c.from,
+                        c.to,
+                        mib(c.before as u64),
+                        mib(c.after as u64)
+                    );
+                }
+                seen.push(s.now);
+            }
+            seen
+        };
+        let mb = 1e6;
+        // Each copy goes 10 MB/s up to 7 at once, no faster past that.
+        let fast = run(&|n| n.min(7) as f64 * 10.0 * mb, false, 40);
+        println!("fast: {fast:?}");
+        assert_eq!(fast.iter().max(), Some(&8), "tried one past what pays");
+        assert!(fast[10..].iter().all(|n| (7..=8).contains(n)), "{fast:?}");
+        // A link that is full whatever the number: none is tried.
+        let slow = run(&|_| 2.0 * mb, true, 20);
+        assert!(slow.iter().all(|n| *n == COPIES_START), "{slow:?}");
+        // One more at once going no faster is taken back.
+        let flat = run(&|_| 50.0 * mb, false, 20);
+        println!("flat: {flat:?}");
+        assert!(
+            flat.iter()
+                .all(|n| (COPIES_START..=COPIES_START + 1).contains(n))
+        );
+        assert_eq!(*flat.last().unwrap(), COPIES_START, "{flat:?}");
+        // Too many files open: never more than one less than were going.
+        let mut s = Slots::new(Instant::now());
+        s.starved(3);
+        assert_eq!((s.now, s.ceiling), (2, 2));
+        s.starved(1);
+        assert_eq!((s.now, s.ceiling), (COPIES_MIN, COPIES_MIN));
+    }
+
+    #[test]
+    fn closing_does_not_wait_for_a_clipboard_that_does_not_answer() {
+        /// Takes every ask and never answers.
+        struct Silent;
+        impl Paste for Silent {
+            fn offer(&self, _: Arc<Feed>) -> Answer {
+                Answer::new()
+            }
+            fn withdraw(&self, _: u64) {}
+        }
+        let t = TempDir::new("silent-paste");
+        let (f, _says, mut sender) = hostile(&t);
+        f.paste_to(Some(Arc::new(Silent)));
+        sender
+            .send(&Msg::FileOffer {
+                transfer_id: 1,
+                files: vec![("a.bin".into(), 100)],
+            })
+            .unwrap();
+        thread::sleep(Duration::from_millis(300));
+        assert!(lock(&f.shared.asking).is_some(), "waits for the clipboard");
+        let t0 = Instant::now();
+        f.detach();
+        let took = t0.elapsed();
+        println!("detach took {took:?}");
+        assert!(took < Duration::from_millis(500), "detach took {took:?}");
+    }
+
+    #[test]
+    fn a_channel_that_fails_takes_its_queue_with_it_and_takes_no_more() {
+        let t = TempDir::new("chan-fails");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("big.bin"), vec![5u8; 64 << 20]).unwrap();
+        let big = || vec![src.join("big.bin")];
+        let f = Files::new(t.path().join("in"), Box::new(|_| {}));
+        let sent = watched(&f, false);
+        // Nobody reads the far end: the writer gets stuck in the first copy.
+        let (conn, far) = channel();
+        f.attach(conn.0, conn.1).unwrap();
+        let first = copy_id();
+        assert!(f.send_as(first, big()));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !lock(&f.shared.out).active.iter().any(|a| a.id == first) && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(300));
+        let second = copy_id();
+        assert!(f.send_as(second, big()));
+        assert!(lock(&f.shared.out).queue.iter().any(|q| q.id == second));
+        // The peer goes.
+        far.shutdown(Shutdown::Both).unwrap();
+        drop(far);
+        let ends = ends_of(&sent, &[first, second]);
+        assert!(
+            ends.iter()
+                .all(|e| matches!(e, Finished::SendFailed { .. })),
+            "{ends:?}"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while f.attached() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!f.attached(), "the channel is gone");
+        assert!(!f.send_as(copy_id(), big()), "nothing is queued for it");
+        assert!(lock(&f.shared.out).queue.is_empty());
+        // Attached again, copies go on the new channel.
+        let (conn, _far) = channel();
+        f.attach(conn.0, conn.1).unwrap();
+        assert!(f.attached());
+        assert!(f.send_as(copy_id(), big()));
     }
 }

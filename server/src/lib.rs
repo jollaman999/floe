@@ -1844,6 +1844,10 @@ where
     /// Releases local input, passes on what the capture sent on its way out
     /// (key releases and Leave), says Bye to every client and forgets them.
     fn quit(&mut self, rx: &mpsc::Receiver<Event>) {
+        // Copies on their way are told as dropped for the quit.
+        if let Some(f) = &self.files {
+            f.quit_all();
+        }
         if let Some(c) = self.capture.take() {
             c.stop();
         }

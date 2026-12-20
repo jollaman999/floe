@@ -28,6 +28,8 @@ pub enum Reason {
     Checksum,
     /// The file channel closed or failed.
     ConnectionLost,
+    /// This program was ended by the user's word while the copy went.
+    Quit,
     /// A drop waiting for its files heard nothing of them for `secs`.
     Timeout { secs: u64 },
     /// Called off: a newer clipboard change, or the peer.
@@ -39,6 +41,7 @@ pub enum Reason {
 /// Text the copy code passes in [`super::Finished`] and the log, read back
 /// by [`Reason::of`].
 pub(crate) const WHY_CLOSED: &str = "the file channel closed";
+pub(crate) const WHY_QUIT: &str = "Floe was quit here";
 pub(crate) const WHY_CHANNEL_FAILED: &str = "file channel failed";
 pub(crate) const WHY_CALLED_OFF: &str = "called off";
 pub(crate) const WHY_PEER_CALLED_OFF: &str = "called off by the peer";
@@ -51,6 +54,7 @@ impl Reason {
     pub fn of(why: &str) -> Reason {
         match why {
             WHY_CLOSED => Reason::ConnectionLost,
+            WHY_QUIT => Reason::Quit,
             WHY_CALLED_OFF | WHY_PEER_CALLED_OFF | WHY_REPLACED => Reason::CalledOff,
             WHY_SHA => Reason::Checksum,
             w if w.starts_with(WHY_CHANNEL_FAILED) => Reason::ConnectionLost,
@@ -79,6 +83,7 @@ impl fmt::Display for Reason {
             Reason::NoChannel => f.write_str("no file channel to the peer"),
             Reason::Checksum => f.write_str(WHY_SHA),
             Reason::ConnectionLost => f.write_str(WHY_CLOSED),
+            Reason::Quit => f.write_str(WHY_QUIT),
             Reason::Timeout { secs } => write!(f, "no part of the files came for {secs} s"),
             Reason::CalledOff => f.write_str(WHY_CALLED_OFF),
             Reason::Other(s) => f.write_str(s),
@@ -177,7 +182,12 @@ mod tests {
 
     #[test]
     fn reasons_read_back_from_what_the_copy_code_logs() {
-        for r in [Reason::ConnectionLost, Reason::CalledOff, Reason::Checksum] {
+        for r in [
+            Reason::ConnectionLost,
+            Reason::Quit,
+            Reason::CalledOff,
+            Reason::Checksum,
+        ] {
             assert_eq!(Reason::of(&r.to_string()), r);
         }
         assert_eq!(

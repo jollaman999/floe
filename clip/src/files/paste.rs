@@ -7,7 +7,8 @@
 //!
 //! A copy found to be a drag's only after it went on the clipboard is taken
 //! off again, as is one that failed, each only if the clipboard still holds
-//! it. A copy that is in stays on the clipboard: later pastes read it from
+//! it. A copy offered after another takes the clipboard; the one before
+//! goes on coming in, for a paste reading it. A copy that is in stays on the clipboard: later pastes read it from
 //! its folder, kept while the clipboard holds it. A newer clipboard change
 //! calls off a copy still coming in only while no paste reads it
 //! ([`Pasting::read`]).
@@ -78,6 +79,16 @@ impl Answer {
         true
     }
 
+    /// Gives the ask up if it is still waiting: [`Answer::wait`] returns at
+    /// once, and an answer given later is to be undone.
+    pub fn give_up(&self) {
+        let mut s = lock(&self.0.0);
+        if matches!(*s, Said::Waiting) {
+            *s = Said::GaveUp;
+            self.0.1.notify_all();
+        }
+    }
+
     /// Waits up to `limit` for the answer; past it, the ask is given up.
     pub fn wait(&self, limit: Duration) -> Result<(), String> {
         let until = Instant::now() + limit;
@@ -111,13 +122,16 @@ struct Pasted {
     feed: Arc<Feed>,
     /// Found to be a drag's, and taken off the clipboard.
     drag: bool,
+    /// What the clipboard was given last: no copy offered after it.
+    on: bool,
 }
 
 /// How a copy that came in whole goes on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Landed {
-    /// It is not on the clipboard (never was, or was taken off as a
-    /// drag's): its paths go there, unless the watcher took it.
+    /// It is not on the clipboard (never was, was taken off as a drag's,
+    /// or another copy went there after it): its paths go there, unless
+    /// the watcher took it.
     Off,
     /// On the clipboard, and stays.
     On,
@@ -125,43 +139,49 @@ pub(crate) enum Landed {
     TakeOff,
 }
 
-/// The copy on the clipboard while it comes in, if any. Says what to do;
-/// the caller asks the [`Paste`].
+/// The copies offered on the clipboard while they come in, still coming.
+/// Says what to do; the caller asks the [`Paste`].
 #[derive(Default)]
 pub(crate) struct Pasting {
-    now: Option<Pasted>,
+    now: Vec<Pasted>,
 }
 
 impl Pasting {
-    /// `feed`'s copy, starting to come in, goes on the clipboard. Returns
-    /// the one before, if any, still coming: it is to fail and go off.
-    pub fn start(&mut self, feed: Arc<Feed>) -> Option<(Arc<Feed>, bool)> {
-        self.now
-            .replace(Pasted { feed, drag: false })
-            .map(|p| (p.feed, !p.drag))
+    /// `feed`'s copy, starting to come in, goes on the clipboard. The ones
+    /// offered before it are no longer what the clipboard holds, but go on
+    /// coming in: a paste may read them, or they turn out to be a drag's.
+    pub fn start(&mut self, feed: Arc<Feed>) {
+        let id = feed.id();
+        self.now.retain(|p| p.feed.id() != id);
+        for p in &mut self.now {
+            p.on = false;
+        }
+        self.now.push(Pasted {
+            feed,
+            drag: false,
+            on: true,
+        });
     }
 
     /// Copy `id` did not go on the clipboard after all.
     pub fn forget(&mut self, id: u64) {
-        if self.of(id) {
-            self.now = None;
-        }
+        self.now.retain(|p| p.feed.id() != id);
     }
 
-    fn of(&self, id: u64) -> bool {
-        self.now.as_ref().is_some_and(|p| p.feed.id() == id)
+    fn of(&self, id: u64) -> Option<usize> {
+        self.now.iter().position(|p| p.feed.id() == id)
     }
 
     /// A part of copy `id` came; the watcher says whether it is a drag's.
     /// True when it is to be taken off the clipboard now.
     pub fn part(&mut self, id: u64, drag: bool) -> bool {
-        let Some(p) = self.now.as_mut().filter(|p| p.feed.id() == id) else {
+        let Some(p) = self.now.iter_mut().find(|p| p.feed.id() == id) else {
             return false;
         };
         p.feed.progress();
         if drag && !p.drag {
             p.drag = true;
-            return true;
+            return p.on;
         }
         false
     }
@@ -169,12 +189,12 @@ impl Pasting {
     /// Copy `id` is in and its SHA-256 matches; `taken` when the watcher
     /// took it. Only for a checked copy: its readers get the last bytes.
     pub fn received(&mut self, id: u64, taken: bool) -> Landed {
-        if !self.of(id) {
+        let Some(i) = self.of(id) else {
             return Landed::Off;
-        }
-        let p = self.now.take().expect("checked above");
+        };
+        let p = self.now.remove(i);
         p.feed.done();
-        match (p.drag, taken) {
+        match (p.drag || !p.on, taken) {
             (true, _) => Landed::Off,
             (false, true) => Landed::TakeOff,
             (false, false) => Landed::On,
@@ -184,20 +204,20 @@ impl Pasting {
     /// Copy `id` is not coming, for `why`. True when it is to be taken off
     /// the clipboard.
     pub fn failed(&mut self, id: u64, why: &str) -> bool {
-        if !self.of(id) {
+        let Some(i) = self.of(id) else {
             return false;
-        }
-        let p = self.now.take().expect("checked above");
+        };
+        let p = self.now.remove(i);
         p.feed.fail(why);
-        !p.drag
+        p.on && !p.drag
     }
 
     /// Whether a paste reads copy `id` off the clipboard: a newer clipboard
     /// change then leaves it to come in whole.
     pub fn read(&self, id: u64) -> bool {
         self.now
-            .as_ref()
-            .is_some_and(|p| p.feed.id() == id && !p.drag && p.feed.reading())
+            .iter()
+            .any(|p| p.feed.id() == id && !p.drag && p.feed.reading())
     }
 }
 
@@ -219,7 +239,7 @@ mod tests {
         let t = TempDir::new("paste-in");
         let mut p = Pasting::default();
         let f = feed(&t, 1);
-        assert!(p.start(f.clone()).is_none());
+        p.start(f.clone());
         assert!(!p.part(1, false));
         assert!(!p.part(2, true), "another copy");
         assert_eq!(f.state(), State::Coming);
@@ -283,16 +303,28 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_starting_replaces_the_one_before() {
+    fn a_copy_starting_takes_the_clipboard_and_the_one_before_goes_on() {
         let t = TempDir::new("paste-replace");
         let mut p = Pasting::default();
         let (f, g) = (feed(&t, 1), feed(&t, 2));
         p.start(f.clone());
-        let (old, on) = p.start(g).unwrap();
-        assert_eq!(old.id(), 1);
-        assert!(on, "still on the clipboard");
+        f.read_begins();
+        p.start(g.clone());
+        assert!(p.read(1), "a paste still reads the one before");
+        assert!(!p.part(1, true), "off the clipboard already");
+        assert!(!p.failed(3, "x"), "another copy");
+        assert_eq!(f.state(), State::Coming, "not failed");
         assert_eq!(p.received(1, false), Landed::Off);
+        assert_eq!(f.state(), State::Done, "its readers get the end");
         assert_eq!(p.received(2, false), Landed::On);
+
+        // One that fails after another went on is not taken off.
+        let (h, k) = (feed(&t, 3), feed(&t, 4));
+        p.start(h.clone());
+        p.start(k);
+        assert!(!p.failed(3, "called off"));
+        assert_eq!(h.state(), State::Failed("called off".into()));
+        assert!(p.failed(4, "called off"));
     }
 
     #[test]

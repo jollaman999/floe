@@ -82,7 +82,9 @@ pub enum Msg {
     /// File channel: the start of copy `transfer_id`, as (name, size) pairs.
     /// A name is a relative path with `/` between parts; one that ends in `/`
     /// is a folder (size 0). Folders come before what is in them. An empty
-    /// list cancels `transfer_id` and whatever the receiver was taking.
+    /// list cancels `transfer_id` only: several copies may be on their way
+    /// at once, their `FileChunk`s taking turns, and one may be offered well
+    /// before its first piece comes (it waits for its turn on the sender).
     FileOffer {
         transfer_id: u64,
         files: Vec<(String, u64)>,

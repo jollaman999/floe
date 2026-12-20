@@ -9,7 +9,8 @@
 //! notification, so the copy's threads never wait for the desktop. One
 //! notification stands for the copy going on: where the system can, progress
 //! updates it in place and the end replaces it; elsewhere it shows at the
-//! start and at the end only (see [`OnScreen`]). Progress is shown no more
+//! start and at the end only (see [`OnScreen`]). Copies coming in at once
+//! show their progress one after the other. Progress is shown no more
 //! often than [`PACE`] allows (`PACE_LINUX` on Linux). `notify = off` in
 //! the settings turns them off.
 //!
@@ -86,20 +87,46 @@ pub const PACE_LINUX: Pace = Pace {
     step: 1,
 };
 
-/// The copy coming in, as far as shown.
+/// The copy coming in whose progress is shown, as far as shown.
 #[derive(Debug, Clone, Copy)]
 struct Coming {
     id: u64,
     started: Instant,
     /// The percent last shown and when.
     shown: Option<(u8, Instant)>,
+    /// When its progress was told last.
+    heard: Instant,
 }
+
+/// How long the copy whose progress is shown keeps the notification from
+/// other copies coming in at the same time while nothing of it is heard.
+const HOLD: Duration = Duration::from_secs(10);
+/// A failure told for the same reason as the one told last less than this
+/// before it is not told again (many copies failing at once, the
+/// connection lost, say), unless its own progress was on screen.
+const COALESCE: Duration = Duration::from_secs(3);
 
 /// Turns notices into what to show.
 pub struct Planner {
     lang: Lang,
     pace: Pace,
     coming: Option<Coming>,
+    /// The other copies heard coming in (or waiting for their turn), and
+    /// when last.
+    others: Vec<(u64, Instant)>,
+    /// The reason of the copy not sent told last, and when.
+    not_sent: Option<(Reason, Instant)>,
+    /// The same for one not received.
+    not_received: Option<(Reason, Instant)>,
+}
+
+/// Whether a failure for `why` at `now` repeats the one in `last`; keeps it
+/// as the last.
+fn repeats(last: &mut Option<(Reason, Instant)>, why: &Reason, now: Instant) -> bool {
+    let again =
+        matches!(last, Some((w, at)) if w == why && now.saturating_duration_since(*at) < COALESCE);
+    *last = Some((why.clone(), now));
+    again
 }
 
 impl Planner {
@@ -108,6 +135,9 @@ impl Planner {
             lang,
             pace,
             coming: None,
+            others: Vec::new(),
+            not_sent: None,
+            not_received: None,
         }
     }
 
@@ -117,8 +147,13 @@ impl Planner {
 
     /// Whether the progress of copy `id` is on screen; forgets it.
     fn shown_for(&mut self, id: u64) -> bool {
-        let c = self.coming.take();
-        c.is_some_and(|c| c.id == id && c.shown.is_some())
+        match self.coming {
+            Some(c) if c.id == id => {
+                self.coming = None;
+                c.shown.is_some()
+            }
+            _ => false,
+        }
     }
 
     /// The text of the button that calls off a copy coming in.
@@ -152,6 +187,9 @@ impl Planner {
         let lang = self.lang;
         match n {
             Notice::NotSent { why } => {
+                if repeats(&mut self.not_sent, why, now) {
+                    return None;
+                }
                 self.note(M::NotSent, reason_text(why, lang), Kind::Failed, None)
             }
             Notice::Receiving {
@@ -160,12 +198,22 @@ impl Planner {
                 got,
                 total,
             } => {
+                self.others
+                    .retain(|(o, at)| o != id && now.saturating_duration_since(*at) < HOLD);
                 let c = match self.coming {
-                    Some(c) if c.id == *id => c,
+                    Some(c) if c.id == *id => Coming { heard: now, ..c },
+                    // Copies coming in at once show their progress one
+                    // after the other: the first until it ends, unless it
+                    // went quiet. The others are counted in it.
+                    Some(c) if now.saturating_duration_since(c.heard) < HOLD => {
+                        self.others.push((*id, now));
+                        return None;
+                    }
                     _ => Coming {
                         id: *id,
                         started: now,
                         shown: None,
+                        heard: now,
                     },
                 };
                 self.coming = Some(c);
@@ -185,10 +233,15 @@ impl Planner {
                     ..c
                 });
                 let (items, size) = (items_text(*items, lang), size_text(*total));
-                let body = fill(
+                let mut body = fill(
                     M::Progress.text(lang),
                     &[("{a}", &items), ("{b}", &size), ("{n}", &pct.to_string())],
                 );
+                if !self.others.is_empty() {
+                    let more = self.others.len().to_string();
+                    body.push(' ');
+                    body.push_str(&fill(M::More.text(lang), &[("{n}", &more)]));
+                }
                 Some(Show::Note {
                     title: M::Receiving.text(lang).to_owned(),
                     body,
@@ -204,6 +257,7 @@ impl Planner {
                 dropped,
                 pasted,
             } => {
+                self.others.retain(|(o, _)| o != id);
                 let shown = self.shown_for(*id);
                 if *dropped {
                     // The drop shows it; only the progress goes.
@@ -227,10 +281,14 @@ impl Planner {
                 self.note(M::Received, body, Kind::Done, Some(*id))
             }
             Notice::NotReceived { id, why } => {
+                self.others.retain(|(o, _)| o != id);
                 let shown = self.shown_for(*id);
                 // A copy called off (a newer one, or the other computer)
                 // that was never on screen needs no word.
                 if *why == Reason::CalledOff && !shown {
+                    return None;
+                }
+                if repeats(&mut self.not_received, why, now) && !shown {
                     return None;
                 }
                 self.note(
@@ -273,6 +331,8 @@ enum M {
     Lost,
     Timeout,
     CalledOff,
+    Quit,
+    More,
     NeedsAccess,
     NeedsAccessBody,
     Cancel,
@@ -491,6 +551,26 @@ impl M {
                 "Annuler",
                 "Cancelar",
             ],
+            M::Quit => [
+                "Floe was quit on this computer.",
+                "이 컴퓨터에서 Floe를 종료했습니다.",
+                "このコンピューターで Floe を終了しました。",
+                "已在这台电脑上退出 Floe。",
+                "已在這台電腦上結束 Floe。",
+                "Floe wurde auf diesem Computer beendet.",
+                "Floe a été quitté sur cet ordinateur.",
+                "Floe se cerró en este equipo.",
+            ],
+            M::More => [
+                "And {n} more coming in.",
+                "그 밖에 {n}개 받는 중.",
+                "ほかに {n} 件を受信中。",
+                "另有 {n} 个正在接收。",
+                "另有 {n} 個正在接收。",
+                "Dazu {n} weitere im Empfang.",
+                "Et {n} de plus en cours de réception.",
+                "Y {n} más en camino.",
+            ],
             M::CalledOff => [
                 "Called off.",
                 "취소되었습니다.",
@@ -555,6 +635,7 @@ pub fn reason_text(why: &Reason, lang: Lang) -> String {
         Reason::Checksum => t(M::Checksum),
         Reason::ConnectionLost => t(M::Lost),
         Reason::Timeout { secs } => fill(M::Timeout.text(lang), &[("{n}", &secs.to_string())]),
+        Reason::Quit => t(M::Quit),
         Reason::CalledOff => t(M::CalledOff),
         Reason::Other(s) => s.clone(),
     }
@@ -2312,6 +2393,120 @@ mod tests {
     }
 
     #[test]
+    fn copies_coming_in_at_once_show_their_progress_one_after_the_other() {
+        let t0 = Instant::now();
+        let s = |ms: u64| t0 + Duration::from_millis(ms);
+        let other = ID + 1;
+        let of = |id: u64, got: u64| Notice::Receiving {
+            id,
+            items: 1,
+            got,
+            total: 100,
+        };
+        let copy = |s: Option<Show>| match s {
+            Some(Show::Note { copy, .. }) => copy,
+            _ => None,
+        };
+        let mut p = Planner::new(Lang::En, PACE);
+        p.plan(&of(ID, 0), s(0));
+        assert_eq!(p.plan(&of(other, 0), s(100)), None);
+        assert_eq!(p.plan(&of(other, 30), s(1100)), None, "the first holds it");
+        assert_eq!(copy(p.plan(&of(ID, 20), s(1200))), Some(ID));
+        // The other one ending says so without taking the first's place.
+        let off = Notice::NotReceived {
+            id: other,
+            why: Reason::Checksum,
+        };
+        assert_eq!(copy(p.plan(&off, s(1300))), Some(other));
+        assert_eq!(copy(p.plan(&of(ID, 40), s(2300))), Some(ID), "still shown");
+        // Once the first ends, the next one's progress shows.
+        let done = Notice::Received {
+            id: ID,
+            items: 1,
+            total: 100,
+            dropped: true,
+            pasted: false,
+        };
+        assert_eq!(p.plan(&done, s(2400)), Some(Show::Close));
+        let third = ID + 2;
+        assert_eq!(p.plan(&of(third, 10), s(2500)), None);
+        assert_eq!(copy(p.plan(&of(third, 50), s(3500))), Some(third));
+        // One gone quiet for long leaves the notification to another.
+        let fourth = ID + 3;
+        assert_eq!(p.plan(&of(fourth, 10), s(3600)), None);
+        let later = 3500 + HOLD.as_millis() as u64;
+        assert_eq!(p.plan(&of(fourth, 20), s(later)), None, "starts over");
+        assert_eq!(copy(p.plan(&of(fourth, 30), s(later + 1000))), Some(fourth));
+    }
+
+    #[test]
+    fn many_copies_at_once_are_counted_in_one_progress_and_fail_in_one_note() {
+        let t0 = Instant::now();
+        let s = |ms: u64| t0 + Duration::from_millis(ms);
+        let of = |id: u64, got: u64| Notice::Receiving {
+            id,
+            items: 1,
+            got,
+            total: 100,
+        };
+        let mut p = Planner::new(Lang::En, PACE);
+        p.plan(&of(ID, 0), s(0));
+        for i in 1..=5 {
+            assert_eq!(p.plan(&of(ID + i, 0), s(10 * i)), None);
+        }
+        assert_eq!(
+            body(p.plan(&of(ID, 30), s(1000))).as_deref(),
+            Some("1 item, 100 B: 30% And 5 more coming in.")
+        );
+        // One of them in: one fewer.
+        let done = Notice::Received {
+            id: ID + 1,
+            items: 1,
+            total: 100,
+            dropped: true,
+            pasted: false,
+        };
+        assert_eq!(p.plan(&done, s(1100)), None);
+        assert_eq!(
+            body(p.plan(&of(ID, 60), s(2100))).as_deref(),
+            Some("1 item, 100 B: 60% And 4 more coming in.")
+        );
+        // The connection goes: the one shown says so, the others once.
+        let lost = |id| Notice::NotReceived {
+            id,
+            why: Reason::ConnectionLost,
+        };
+        let told: Vec<Option<u64>> = [ID, ID + 2, ID + 3, ID + 4, ID + 5]
+            .iter()
+            .enumerate()
+            .filter_map(|(i, id)| p.plan(&lost(*id), s(3000 + i as u64)))
+            .map(|n| match n {
+                Show::Note { copy, .. } => copy,
+                Show::Close => None,
+            })
+            .collect();
+        assert_eq!(told, [Some(ID)], "one note for five");
+        // Later, or for another reason, it is told again.
+        assert!(
+            p.plan(&lost(ID + 9), s(3000 + COALESCE.as_millis() as u64 + 10))
+                .is_some()
+        );
+        let quit = Notice::NotReceived {
+            id: ID + 10,
+            why: Reason::Quit,
+        };
+        assert_eq!(
+            body(p.plan(&quit, s(9000))).as_deref(),
+            Some("Floe was quit on this computer.")
+        );
+        let not_sent = Notice::NotSent {
+            why: Reason::ConnectionLost,
+        };
+        assert!(p.plan(&not_sent, s(9000)).is_some());
+        assert_eq!(p.plan(&not_sent, s(9100)), None);
+    }
+
+    #[test]
     fn every_text_is_there_in_every_language_with_its_blanks() {
         let all = [
             M::NotSent,
@@ -2333,6 +2528,8 @@ mod tests {
             M::Lost,
             M::Timeout,
             M::CalledOff,
+            M::Quit,
+            M::More,
             M::NeedsAccess,
             M::NeedsAccessBody,
             M::Cancel,

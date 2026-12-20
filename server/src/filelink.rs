@@ -404,6 +404,14 @@ impl FileShare {
         drop(gone);
     }
 
+    /// Closes every file channel as the program ends: the copies on their
+    /// way are told as dropped for that (see `Files::quit`).
+    pub(crate) fn quit_all(&self) {
+        for f in self.all() {
+            f.quit();
+        }
+    }
+
     /// Closes every file channel.
     pub(crate) fn close_all(&self) {
         let all: Vec<Arc<Files>> = lock(&self.peers).files.drain().map(|(_, f)| f).collect();
