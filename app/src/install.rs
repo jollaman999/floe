@@ -378,11 +378,74 @@ fn install_and_start(role: &str) -> (Result<PathBuf, String>, Option<Started>) {
     let started = match stopped {
         Err(e) => Some(Started::Failed(e)),
         // Started again even when installing failed: it ran before.
-        Ok(true) => Some(start_program(role)),
-        Ok(false) if installed.is_ok() => Some(start_program(role)),
-        Ok(false) => None,
+        Ok(s) if s.current || s.older || installed.is_ok() => Some(start_reopening(role, s.older)),
+        Ok(_) => None,
     };
     (installed, started)
+}
+
+/// Starts the program put in place as `role`, closing first the settings
+/// and info windows other processes have open: they run the program from
+/// before. The one started opens them again ([`REOPEN_MARK`]). With
+/// `older`, a Floe from before 0.2.0 ran: its windows close too.
+fn start_reopening(role: &str, older: bool) -> Started {
+    let mark = put_reopen(crate::settings_ui::close_other_windows(older));
+    let started = start_program(role);
+    if started != Started::Now
+        && let Some(m) = mark
+    {
+        let _ = fs::remove_file(m);
+    }
+    started
+}
+
+/// Beside the settings file: the windows install run again closed, which
+/// the server or client it starts opens again (`settings`, `info`).
+pub const REOPEN_MARK: &str = "reopen";
+/// A reopen mark written longer ago than this is from a start that did not
+/// come: it opens nothing.
+const REOPEN_MARK_AGE: Duration = Duration::from_secs(60);
+
+/// Leaves the reopen mark for `open`, when a window was: where.
+fn put_reopen(open: crate::settings_ui::OpenWindows) -> Option<PathBuf> {
+    if open == crate::settings_ui::OpenWindows::default() {
+        return None;
+    }
+    let mark = config::path()?.with_file_name(REOPEN_MARK);
+    if let Some(dir) = mark.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    match fs::write(&mark, open.text()) {
+        Ok(()) => Some(mark),
+        Err(e) => {
+            eprintln!("floe: the closed windows will not open again: {e}");
+            None
+        }
+    }
+}
+
+/// The windows install run again asked the server or client it started to
+/// open again, the mark taken away as read.
+pub fn take_reopen() -> crate::settings_ui::OpenWindows {
+    config::path().map_or_else(Default::default, |p| {
+        take_reopen_at(&p.with_file_name(REOPEN_MARK), std::time::SystemTime::now())
+    })
+}
+
+/// [`take_reopen`] of the mark at `mark`, at `now`.
+fn take_reopen_at(mark: &Path, now: std::time::SystemTime) -> crate::settings_ui::OpenWindows {
+    let Ok(text) = fs::read_to_string(mark) else {
+        return Default::default();
+    };
+    let fresh = fs::metadata(mark)
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| now.duration_since(t).unwrap_or_default() < REOPEN_MARK_AGE);
+    let _ = fs::remove_file(mark);
+    if fresh {
+        crate::settings_ui::OpenWindows::parse(text.trim())
+    } else {
+        Default::default()
+    }
 }
 
 /// Beside the settings file: the running server or client quits without
@@ -392,12 +455,24 @@ pub const QUIT_MARK: &str = "quit";
 /// every second and may then take a few seconds to let go of the input.
 const STOP_WAIT: Duration = Duration::from_secs(10);
 
-/// Asks the running server or client to quit and waits for it: whether one
+/// What [`stop_running`] asked to quit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Stopped {
+    /// A server or client holding the one-instance lock.
+    current: bool,
+    /// One of a Floe from before 0.2.0 (see `compat`).
+    older: bool,
+}
+
+/// Asks the running server or client to quit and waits for it: which one
 /// ran, or why it is still running. One of a Floe from before 0.2.0, which
 /// holds a port in place of the lock, is asked as well (see `compat`).
-fn stop_running() -> Result<bool, String> {
-    let stopped = stop_lock_holder()?;
-    Ok(crate::compat::stop_older()? || stopped)
+fn stop_running() -> Result<Stopped, String> {
+    let current = stop_lock_holder()?;
+    Ok(Stopped {
+        current,
+        older: crate::compat::stop_older()?,
+    })
 }
 
 /// [`stop_running`] for the one holding the one-instance lock.
@@ -1622,6 +1697,42 @@ mod start_tests {
         );
         // Running, its role not said yet.
         assert_eq!(already("server", Some(None)), Some(Started::Running));
+    }
+
+    #[test]
+    fn a_reopen_mark_opens_the_windows_once_and_only_while_fresh() {
+        use crate::settings_ui::OpenWindows;
+        use std::time::SystemTime;
+        let dir = std::env::temp_dir().join(format!("floe-reopen-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mark = dir.join(REOPEN_MARK);
+        let now = SystemTime::now();
+        assert_eq!(take_reopen_at(&mark, now), OpenWindows::default());
+
+        fs::write(&mark, "settings,info\n").unwrap();
+        let both = OpenWindows {
+            settings: true,
+            info: true,
+        };
+        assert_eq!(take_reopen_at(&mark, now), both);
+        assert!(!mark.exists(), "taken away as read");
+        assert_eq!(take_reopen_at(&mark, now), OpenWindows::default());
+
+        // Left by a start that did not come: taken away, nothing opened.
+        fs::write(&mark, "info").unwrap();
+        let later = now + REOPEN_MARK_AGE + Duration::from_secs(1);
+        assert_eq!(take_reopen_at(&mark, later), OpenWindows::default());
+        assert!(!mark.exists());
+        fs::write(&mark, "info").unwrap();
+        let soon = now + REOPEN_MARK_AGE - Duration::from_secs(5);
+        assert_eq!(
+            take_reopen_at(&mark, soon),
+            OpenWindows {
+                settings: false,
+                info: true,
+            }
+        );
+        fs::remove_dir(&dir).unwrap();
     }
 }
 

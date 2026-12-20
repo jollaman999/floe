@@ -440,9 +440,13 @@ fn with_tray(
         env!("CARGO_PKG_VERSION"),
         env!("FLOE_COMMIT")
     );
-    if older_quit {
+    // Its windows run that program: closed, and opened from this one.
+    let older_windows = if older_quit {
         eprintln!("floe: the Floe of an older version running here quit to let this one start");
-    }
+        settings_ui::close_older_windows()
+    } else {
+        settings_ui::OpenWindows::default()
+    };
     update::clean_old();
     notify::start();
     if lock.as_ref().is_some_and(|l| l._file.is_some()) {
@@ -483,9 +487,15 @@ fn with_tray(
     let tray = tray::spawn(role, status.clone(), exit.clone())
         .map_err(|e| eprintln!("floe: no tray icon: {e}"))
         .ok();
-    if let Some(w) = TO_REOPEN.get() {
-        settings_ui::reopen(*w);
-    }
+    // Also the windows install run again closed, as it started this one.
+    settings_ui::reopen(
+        TO_REOPEN
+            .get()
+            .copied()
+            .unwrap_or_default()
+            .with(install::take_reopen())
+            .with(older_windows),
+    );
     let mut quit_at: Option<Instant> = None;
     // Whether the wait for a permission was told, once per process.
     let mut told = false;

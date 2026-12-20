@@ -3699,6 +3699,12 @@ struct Single {
     wake: Option<(std::net::TcpListener, String)>,
 }
 
+/// The windows this process opened ([`single_window`]).
+static OWN_WINDOWS: std::sync::Mutex<OpenWindows> = std::sync::Mutex::new(OpenWindows {
+    settings: false,
+    info: false,
+});
+
 /// Takes the one-window lock `name` and listens for other Floes, or asks
 /// the window holding it to come to the front and returns `None`.
 fn single_window(name: &str) -> Option<Single> {
@@ -3710,6 +3716,13 @@ fn single_window(name: &str) -> Option<Single> {
         }
     };
     if single.is_some() {
+        let mut own = OWN_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+        if name == SETTINGS_WINDOW {
+            own.settings = true;
+        } else {
+            own.info = true;
+        }
+        drop(own);
         // So that a Floe from before 0.2.0 opens no second one (see `compat`).
         crate::compat::hold(if name == SETTINGS_WINDOW {
             crate::compat::SETTINGS
@@ -3831,6 +3844,14 @@ impl OpenWindows {
         }
     }
 
+    /// The windows open in `self` or in `other`.
+    pub fn with(self, other: OpenWindows) -> OpenWindows {
+        OpenWindows {
+            settings: self.settings || other.settings,
+            info: self.info || other.info,
+        }
+    }
+
     pub fn text(self) -> String {
         let mut v = Vec::new();
         if self.settings {
@@ -3853,6 +3874,60 @@ pub fn close_windows() -> OpenWindows {
     OpenWindows {
         settings: close(SETTINGS_WINDOW),
         info: close(INFO_WINDOW),
+    }
+}
+
+/// Closes the settings and info windows other processes of this user have
+/// open, as install run again starts the program it put in place, and says
+/// which to open again from that: they run the program from before. With
+/// `older`, a Floe from before 0.2.0 ran: its windows close too. A window
+/// of this process stays and is not opened again: it runs the program
+/// installed.
+pub fn close_other_windows(older: bool) -> OpenWindows {
+    let own = *OWN_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    let open = match crate::live::dir() {
+        Some(dir) => close_others_in(&dir, own),
+        None => OpenWindows::default(),
+    };
+    let open = if older {
+        open.with(close_older_windows_beside(own))
+    } else {
+        open
+    };
+    OpenWindows {
+        settings: open.settings && !own.settings,
+        info: open.info && !own.info,
+    }
+}
+
+/// [`close_other_windows`] of this version's windows, open in `dir`,
+/// leaving the `own` ones.
+fn close_others_in(dir: &Path, own: OpenWindows) -> OpenWindows {
+    let close = |name: &str, own: bool| !own && is_open(dir, name) && poke(dir, name, b'q');
+    OpenWindows {
+        settings: close(SETTINGS_WINDOW, own.settings),
+        info: close(INFO_WINDOW, own.info),
+    }
+}
+
+/// Closes the settings and info windows of a Floe from before 0.2.0 that
+/// quit for this one (see `compat`), and says which were open.
+pub fn close_older_windows() -> OpenWindows {
+    close_older_windows_beside(OpenWindows::default())
+}
+
+/// [`close_older_windows`] beside the `own` windows of this process. A
+/// window of this version, which holds the old port as well, is left to
+/// [`close_others_in`].
+fn close_older_windows_beside(own: OpenWindows) -> OpenWindows {
+    let dir = crate::live::dir();
+    let close = |name: &str, port: u16, own: bool| {
+        (own || !dir.as_ref().is_some_and(|d| is_open(d, name)))
+            && crate::compat::close_window(port)
+    };
+    OpenWindows {
+        settings: close(SETTINGS_WINDOW, crate::compat::SETTINGS, own.settings),
+        info: close(INFO_WINDOW, crate::compat::INFO, own.info),
     }
 }
 
@@ -5435,6 +5510,60 @@ mod tests {
         }
         std::fs::remove_dir(&dir).unwrap();
         std::fs::remove_dir(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn install_closes_the_windows_of_other_processes_and_leaves_its_own() {
+        let dir = std::env::temp_dir()
+            .join(format!("floe-close-others-{}", std::process::id()))
+            .join("own");
+        let settings = single_in(&dir, SETTINGS_WINDOW).unwrap();
+        let info = single_in(&dir, INFO_WINDOW).unwrap();
+        let own = OpenWindows {
+            settings: true,
+            info: false,
+        };
+        assert_eq!(
+            close_others_in(&dir, own),
+            OpenWindows {
+                settings: false,
+                info: true,
+            }
+        );
+        assert_eq!(wait_heard(&info), Some(b'q'), "the other one closes");
+        assert_eq!(wait_heard(&settings), None, "this one stays");
+        drop(info);
+        // None open but this process's own.
+        assert_eq!(close_others_in(&dir, own), OpenWindows::default());
+        drop(settings);
+        for name in [SETTINGS_WINDOW, INFO_WINDOW] {
+            for ext in ["lock", "port"] {
+                std::fs::remove_file(dir.join(format!("{name}.{ext}"))).unwrap();
+            }
+        }
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::remove_dir(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn open_windows_join() {
+        let s = OpenWindows {
+            settings: true,
+            info: false,
+        };
+        let i = OpenWindows {
+            settings: false,
+            info: true,
+        };
+        assert_eq!(
+            s.with(i),
+            OpenWindows {
+                settings: true,
+                info: true,
+            }
+        );
+        assert_eq!(s.with(OpenWindows::default()), s);
+        assert_eq!(OpenWindows::default().with(i), i);
     }
 
     /// [`heard`] within a second.

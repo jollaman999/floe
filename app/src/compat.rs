@@ -7,11 +7,16 @@
 //! it running; and a server or client asks an older one of this user that
 //! runs to quit before it starts (see [`take_server_port`]).
 //!
+//! Such a Floe's settings and info windows close when told `q` on their
+//! port, as its server or client told them as it quit: install run again
+//! closes them so (see [`close_window`]), and the newer program opens them
+//! again.
+//!
 //! Needed only while a Floe from before 0.2.0 may run beside this one:
 //! through 0.2.x. Remove this module and its callers in 0.3.0.
 
 use std::fs;
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::thread;
@@ -34,6 +39,9 @@ const MARK_WAIT: Duration = Duration::from_secs(3);
 /// How long an older Floe that took the mark is given to quit, as
 /// `install` gives one: it may take a few seconds to let go of the input.
 const QUIT_WAIT: Duration = Duration::from_secs(10);
+/// How long an older Floe's window is given to close: it looks at its port
+/// on every frame, at least twice a second.
+const WINDOW_WAIT: Duration = Duration::from_secs(2);
 /// An older Floe writes its status file every second: one written longer
 /// ago than this is from one that is gone.
 const STALE: Duration = Duration::from_secs(3);
@@ -43,6 +51,14 @@ static HELD: Mutex<Vec<TcpListener>> = Mutex::new(Vec::new());
 
 fn keep(l: TcpListener) {
     HELD.lock().unwrap_or_else(|e| e.into_inner()).push(l);
+}
+
+/// Whether this process holds `port`.
+fn held_here(port: u16) -> bool {
+    HELD.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|l| l.local_addr().is_ok_and(|a| a.port() == port))
 }
 
 fn bind(port: u16) -> Option<TcpListener> {
@@ -114,6 +130,24 @@ pub fn stop_older() -> Result<bool, String> {
         return Ok(false);
     };
     Ok(matches!(older.stop()?, Stopped::Quit(_)))
+}
+
+/// Asks the window of an older Floe that holds `port` ([`INFO`] or
+/// [`SETTINGS`]) to close, as its server or client did as it quit, and
+/// waits a moment for it to let go: whether one held it. Not when this
+/// process holds the port.
+pub fn close_window(port: u16) -> bool {
+    if held_here(port) || bind(port).is_some() {
+        return false;
+    }
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(300)) else {
+        return false;
+    };
+    let _ = std::io::Write::write_all(&mut s, b"q");
+    drop(s);
+    drop(bind_within(port, WINDOW_WAIT));
+    true
 }
 
 /// An older Floe's server or client of this user, if one runs.
@@ -405,6 +439,55 @@ mod tests {
         stop.store(true, Ordering::Release);
         fake.join().unwrap();
         clean(&dir);
+    }
+
+    /// What an older Floe's window does with `l`: closes when told `q`,
+    /// letting go of it; comes to the front (nothing here) when told
+    /// anything else. Ends when `stop` is set.
+    fn fake_window(l: TcpListener, stop: Arc<AtomicBool>) -> thread::JoinHandle<Vec<u8>> {
+        l.set_nonblocking(true).unwrap();
+        thread::spawn(move || {
+            let mut told = Vec::new();
+            while !stop.load(Ordering::Acquire) {
+                if let Ok((mut s, _)) = l.accept() {
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+                    let mut b = [0u8; 1];
+                    if matches!(std::io::Read::read(&mut s, &mut b), Ok(1)) {
+                        told.push(b[0]);
+                        if b[0] == b'q' {
+                            break;
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            drop(l);
+            told
+        })
+    }
+
+    #[test]
+    fn an_older_window_is_told_to_close_and_let_go() {
+        let (l, port) = free_port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let window = fake_window(l, stop.clone());
+        assert!(close_window(port), "one held it");
+        assert!(bind(port).is_some(), "let go");
+        stop.store(true, Ordering::Release);
+        assert_eq!(window.join().unwrap(), b"q");
+        // None open: nothing to close.
+        assert!(!close_window(port));
+    }
+
+    #[test]
+    fn a_window_port_this_process_holds_is_not_told() {
+        let (l, port) = free_port();
+        keep(l);
+        let at = Instant::now();
+        assert!(!close_window(port));
+        assert!(at.elapsed() < Duration::from_millis(500), "not waited for");
+        assert!(bind(port).is_none(), "still held");
     }
 
     #[test]
