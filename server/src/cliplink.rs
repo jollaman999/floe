@@ -156,11 +156,11 @@ impl Inner {
 /// The mount stays while the clipboard holds its paths, the copy in or not
 /// ([`Holding`]); another set, or a change another program makes, lets it
 /// go ([`Mount::keep`]: it goes once its files are read). Taking a copy
-/// off lets go of its mount only: its paths stay on the clipboard. An empty
-/// text put in their place could put over what the user copied since, as
-/// [`Clipboard`] cannot read the clipboard to tell, and a change another
-/// program made may not have come here (`clip::gate` drops one too large to
-/// send, or with no format it knows).
+/// off (it failed, was called off, or is a drag's) lets go of its mount and
+/// empties the clipboard if it still holds the copy's paths, nothing having
+/// changed it since ([`Clipboard::clear`]): pasted once the mount is gone,
+/// they would be files that are not there. What another program put on the
+/// clipboard since stays.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct MountPaste {
     inner: Weak<Inner>,
@@ -252,8 +252,7 @@ impl Inner {
                 return;
             }
         };
-        let paths = vec![(files::MIME_FILES.to_owned(), files::uri_list(mount.paths()))];
-        let r = lock(&self.clipboard).set(paths);
+        let r = lock(&self.clipboard).set(listed(&mount));
         if let Err(e) = r {
             // Dropping the mount unmounts it.
             answer.give(Err(e.to_string()));
@@ -268,11 +267,30 @@ impl Inner {
     }
 
     /// Lets go of the mount of copy `id`, if the clipboard holds its
-    /// paths; they stay there ([`MountPaste`]).
+    /// paths, and empties the clipboard if nothing changed it since
+    /// ([`MountPaste`]).
     fn withdraw(&self, id: u64) {
-        let mount = lock(&self.held).withdraw(id);
-        let_go(mount);
+        let Some(mount) = lock(&self.held).withdraw(id) else {
+            return;
+        };
+        if let Some(fp) = clip::fingerprint(&listed(&mount)) {
+            let r = lock(&self.clipboard).clear(fp);
+            match r {
+                Ok(true) => note(&format!("copy {id:016x} taken off the clipboard")),
+                Ok(false) => note(&format!(
+                    "copy {id:016x} left on the clipboard: it changed since"
+                )),
+                Err(e) => note(&format!("taking copy {id:016x} off the clipboard: {e}")),
+            }
+        }
+        let_go(Some(mount));
     }
+}
+
+/// The paths of `mount`, as they go on the clipboard.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn listed(mount: &Mount) -> Formats {
+    vec![(files::MIME_FILES.to_owned(), files::uri_list(mount.paths()))]
 }
 
 /// Leaves the mount the clipboard held to go once its files are read: a
@@ -1084,9 +1102,14 @@ pub(crate) mod tests {
             assert!(mounted(&dir), "still held");
             paste.withdraw(43);
             assert!(until(|| !mounted(&dir)), "let go, failed");
+            assert_eq!(
+                fake.wait_sets(2),
+                vec![paths(&path), Formats::new()],
+                "its paths taken off"
+            );
             paste.withdraw(43);
             thread::sleep(Duration::from_millis(100));
-            assert_eq!(lock(&fake.sets).len(), 1, "the paths stay");
+            assert_eq!(lock(&fake.sets).len(), 2, "once");
 
             // A copy in whole, read, then a change while no peer is on.
             let body = data(70_000, 9);
@@ -1095,7 +1118,7 @@ pub(crate) mod tests {
             feed.done();
             assert_eq!(paste.offer(feed).wait(Duration::from_secs(5)), Ok(()));
             let dir = root.join("000000000000002c");
-            assert_eq!(fake.wait_sets(2)[1], paths(&dir.join("a.bin")));
+            assert_eq!(fake.wait_sets(3)[2], paths(&dir.join("a.bin")));
             assert!(fs::read(dir.join("a.bin")).unwrap() == body);
             link.disconnect();
             fake.change(text("newer"));

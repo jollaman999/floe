@@ -273,8 +273,13 @@ impl Owner {
         }
     }
 
-    /// Takes the selection for `items`; none leaves it with no owner, empty.
+    /// Takes the selection for `items`; none leaves it with no owner, empty,
+    /// unless another program took it since.
     fn take(&mut self, items: Formats) {
+        if items.is_empty() && !self.owns() {
+            self.offered = items;
+            return;
+        }
         let owner = if items.is_empty() {
             x11rb::NONE
         } else {
@@ -318,9 +323,24 @@ impl Owner {
                 }
             }
             Event::SelectionRequest(req) => self.answer(&req),
-            Event::SelectionClear(_) => self.offered.clear(),
+            Event::SelectionClear(_) => {
+                // Emptying the clipboard sends one too, read only after
+                // what was put next took the selection again: it stays.
+                if !self.owns() {
+                    self.offered.clear();
+                }
+            }
             _ => {}
         }
+    }
+
+    /// Whether this side's window owns the selection now.
+    fn owns(&self) -> bool {
+        self.conn
+            .get_selection_owner(self.atoms.clipboard)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|r| r.owner == self.window)
     }
 
     /// The bytes offered as `target`.
@@ -602,6 +622,14 @@ fn fetch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, MutexGuard};
+
+    /// Held by a test that uses the X server's clipboard, which the tests
+    /// share.
+    fn display() -> MutexGuard<'static, ()> {
+        static DISPLAY: Mutex<()> = Mutex::new(());
+        DISPLAY.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     #[test]
     fn copied_files_are_offered_as_gnome_and_mate_files_uris_and_paths() {
@@ -656,5 +684,72 @@ mod tests {
             None
         );
         assert_eq!(parse_files(false, b""), None);
+    }
+
+    /// What is put right after the clipboard was emptied stays offered: the
+    /// `SelectionClear` that emptying sends this side, read after, does not
+    /// take it away. Needs an X server (`DISPLAY`).
+    #[test]
+    fn what_is_put_right_after_emptying_stays_offered() {
+        let _display = display();
+        let mut clip = match X11Clipboard::new() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("no X server here ({e}): X11 clipboard test skipped");
+                return;
+            }
+        };
+        let first = vec![(MIME_TEXT.to_owned(), b"first".to_vec())];
+        let second = vec![(MIME_TEXT.to_owned(), b"second".to_vec())];
+        clip.set(first.clone()).unwrap();
+        assert_eq!(clip.clear(crate::fingerprint(&first).unwrap()), Ok(true));
+        clip.set(second.clone()).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        let reader = open().unwrap();
+        let Read::Formats(got) = read(&reader).unwrap() else {
+            panic!("read as a secret");
+        };
+        assert_eq!(got, second);
+    }
+
+    /// Emptying the clipboard leaves it to another program that took it
+    /// since, its change not read yet. Needs an X server (`DISPLAY`).
+    #[test]
+    fn emptying_leaves_the_clipboard_another_program_took() {
+        let _display = display();
+        let (conn, window, atoms) = match open() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("no X server here ({e}): X11 clipboard test skipped");
+                return;
+            }
+        };
+        let mut owner = Owner {
+            conn,
+            window,
+            atoms,
+            reader: open().unwrap(),
+            gate: Arc::new(Gate::new()),
+            offered: Formats::new(),
+        };
+        owner.take(vec![(MIME_TEXT.to_owned(), b"mine".to_vec())]);
+        assert!(owner.owns());
+        let (other, other_window, other_atoms) = open().unwrap();
+        let clipboard = other_atoms.clipboard;
+        other
+            .set_selection_owner(other_window, clipboard, x11rb::CURRENT_TIME)
+            .unwrap();
+        let owner_now = || {
+            other
+                .get_selection_owner(clipboard)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .owner
+        };
+        assert_eq!(owner_now(), other_window);
+        owner.take(Formats::new());
+        assert_eq!(owner_now(), other_window, "left to the other program");
+        assert!(owner.offered.is_empty());
     }
 }
