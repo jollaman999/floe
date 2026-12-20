@@ -24,9 +24,12 @@ pub fn dir_name(id: u64) -> String {
 
 /// The mark beside the folder `dir` of a copy while it is not complete, or
 /// asked to go while something still reads it ([`remove_dir`]):
-/// `<id>.part`. It goes with the folder. A folder that still has one and has
-/// not changed for [`super::UNFINISHED_AFTER`] (the program stopped before
-/// it was complete or removed) is removed at a start (see
+/// `<id>.part`, holding the name of the computer that made it
+/// ([`super::this_computer`]; empty when not known). It goes with the
+/// folder. A folder that still has one and has not changed for
+/// [`super::UNFINISHED_AFTER`] (the program stopped before it was complete
+/// or removed), or any such one made on this computer after
+/// [`super::receiving_alone`], is removed at a start (see
 /// `super::clean_stale`).
 pub(crate) fn part_mark(dir: &Path) -> PathBuf {
     dir.with_extension("part")
@@ -412,7 +415,7 @@ impl Incoming {
         let dir = root.join(dir_name(id));
         let made = (|| -> io::Result<()> {
             fs::create_dir_all(root)?;
-            File::create(part_mark(&dir))?;
+            fs::write(part_mark(&dir), mark_text())?;
             if dir.exists() {
                 fs::remove_dir_all(&dir)?;
             }
@@ -691,12 +694,23 @@ pub fn remove_kept_asked() {
     }
 }
 
+/// What a mark made here holds: this computer's name, if known.
+fn mark_text() -> &'static [u8] {
+    super::this_computer().unwrap_or_default().as_bytes()
+}
+
 /// Makes the mark of the copy folder `dir`, if missing.
 fn put_mark(dir: &Path) {
     let mark = part_mark(dir);
-    let made = OpenOptions::new().write(true).create(true).open(&mark);
-    if let Err(e) = made {
-        eprintln!("clip: files: marking {}: {e}", mark.display());
+    let made = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&mark)
+        .and_then(|mut f| f.write_all(mark_text()));
+    match made {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => eprintln!("clip: files: marking {}: {e}", mark.display()),
     }
 }
 
@@ -838,7 +852,8 @@ mod tests {
         fs::create_dir_all(&done).unwrap();
         let held = keep(&done);
         remove_dir(&done);
-        assert!(done.exists() && part_mark(&done).exists());
+        assert!(done.exists());
+        assert_eq!(fs::read(part_mark(&done)).unwrap(), mark_text());
         drop(held);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while part_mark(&done).exists() && std::time::Instant::now() < deadline {
@@ -1186,7 +1201,10 @@ mod tests {
         let five = 5u64 << 30;
         let mut inc = Incoming::start(&root, 7, &[("a".into(), five), ("b".into(), 3)]).unwrap();
         assert_eq!(inc.progress(), (0, five + 3));
-        assert!(part_mark(&root.join(dir_name(7))).exists());
+        assert_eq!(
+            fs::read(part_mark(&root.join(dir_name(7)))).unwrap(),
+            mark_text()
+        );
         inc.push(0, 0, b"abc").unwrap();
         assert!(inc.push(0, 10, b"x").unwrap_err().contains("out of order"));
         inc.abort();

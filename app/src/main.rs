@@ -417,6 +417,9 @@ fn with_tray(
     );
     update::clean_old();
     notify::start();
+    if lock.as_ref().is_some_and(|l| l._file.is_some()) {
+        clip::files::receiving_alone();
+    }
     let _lock = lock;
     let status = Arc::new(Status::new());
     let live = live::publish(role, status.clone());

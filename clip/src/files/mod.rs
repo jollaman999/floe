@@ -18,8 +18,8 @@
 //! items on its clipboard as a file list; pasting makes the file manager
 //! copy them from there. The folder of the copy before is removed when a new
 //! one starts, and folders older than [`STALE_AFTER`], or never completed and
-//! left alone for [`UNFINISHED_AFTER`], when the program starts
-//! ([`clean_stale`]).
+//! left alone for [`UNFINISHED_AFTER`] (those of this computer at once
+//! after [`receiving_alone`]), when the program starts ([`clean_stale`]).
 //!
 //! There is no fixed limit on the size of a copy: the receiver takes one
 //! only when it leaves a margin free where it lands, and not over the
@@ -92,7 +92,8 @@ pub const MAX_ENTRIES: usize = 100_000;
 pub const STALE_AFTER: Duration = Duration::from_secs(24 * 3600);
 /// Folders of copies never completed in which nothing changed for this long
 /// are removed at start. One that changed since may still be coming in, into
-/// another program sharing the folder.
+/// another program sharing the folder; after [`receiving_alone`], none on
+/// this computer is.
 pub const UNFINISHED_AFTER: Duration = Duration::from_secs(3600);
 /// Longest a copy read while it comes ([`stream`]) hears nothing of it
 /// before its readers give up; a drop waiting for its files waits as long.
@@ -160,12 +161,75 @@ fn copy_name(name: &str) -> bool {
     name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Set by [`receiving_alone`], until the next [`clean_stale`].
+static ALONE: AtomicBool = AtomicBool::new(false);
+
+/// Tells that no other program of this user on this computer receives into
+/// [`incoming_root`] (this one holds the user's one-instance lock): the
+/// next [`clean_stale`] removes at once the copies never completed whose
+/// mark this computer made, as what received them is gone (it was killed).
+/// Those of another computer sharing the folder (a home on the network)
+/// keep to [`UNFINISHED_AFTER`].
+pub fn receiving_alone() {
+    ALONE.store(true, Ordering::Release);
+}
+
+/// This computer's name, which the `.part` marks made here hold:
+/// `COMPUTERNAME` on Windows, the host name elsewhere; `None` when empty.
+pub(crate) fn this_computer() -> Option<&'static str> {
+    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        #[cfg(windows)]
+        let name = std::env::var("COMPUTERNAME").ok();
+        #[cfg(unix)]
+        let name = host_name();
+        name.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty())
+    })
+    .as_deref()
+}
+
+/// The host name, from `gethostname`.
+#[cfg(unix)]
+fn host_name() -> Option<String> {
+    unsafe extern "C" {
+        fn gethostname(name: *mut std::ffi::c_char, len: usize) -> std::ffi::c_int;
+    }
+    let mut buf = [0u8; 256];
+    // SAFETY: buf is writable for its whole length.
+    if unsafe { gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0)?;
+    String::from_utf8(buf[..end].to_vec()).ok()
+}
+
+/// The name the mark `mark` holds, if any.
+fn mark_computer(mark: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut name = String::new();
+    fs::File::open(mark)
+        .and_then(|f| f.take(256).read_to_string(&mut name))
+        .ok()?;
+    Some(name.trim().to_owned()).filter(|n| !n.is_empty())
+}
+
 /// Removes the copy folders in `root` (named by [`dir_name`]) last changed
 /// more than `age` ago, and those never completed (a `.part` mark beside
 /// them: the program stopped while one came in) in which nothing changed for
-/// [`UNFINISHED_AFTER`], with their marks; anything else in `root` stays. For
-/// the start of the program; another one may be receiving into `root`.
+/// [`UNFINISHED_AFTER`], or whose mark this computer made after
+/// [`receiving_alone`], with their marks; anything else in `root` stays.
+/// For the start of the program; another one may be receiving into `root`.
 pub fn clean_stale(root: &Path, age: Duration) {
+    let here = ALONE
+        .swap(false, Ordering::AcqRel)
+        .then(this_computer)
+        .flatten();
+    clean(root, age, here);
+}
+
+/// [`clean_stale`]; copies never completed whose mark holds `here`, this
+/// computer's name when nothing else on it receives, go whatever their age.
+fn clean(root: &Path, age: Duration, here: Option<&str>) {
     let Ok(dir) = fs::read_dir(root) else {
         return;
     };
@@ -180,7 +244,8 @@ pub fn clean_stale(root: &Path, age: Duration) {
         {
             let folder = root.join(stem);
             let left = now.checked_sub(UNFINISHED_AFTER);
-            if left.is_none_or(|t| changed_since(&e.path(), &folder, t)) {
+            let ours = here.is_some_and(|h| mark_computer(&e.path()).as_deref() == Some(h));
+            if !ours && left.is_none_or(|t| changed_since(&e.path(), &folder, t)) {
                 continue;
             }
             note(&format!("removing unfinished copy {}", folder.display()));
@@ -3459,6 +3524,52 @@ pub(crate) mod tests {
         }
         want.push(dir_name(8));
         assert_eq!(listing(root), want);
+    }
+
+    #[test]
+    fn copies_never_completed_here_go_at_once_when_receiving_alone() {
+        let t = TempDir::new("unfinished-alone");
+        let root = t.path();
+        let old = UNFINISHED_AFTER + Duration::from_secs(600);
+        let recent = UNFINISHED_AFTER - Duration::from_secs(600);
+        // Coming in when the program was killed, a moment ago and earlier.
+        unfinished(root, 11);
+        let [dir, sub, file, mark] = unfinished(root, 12);
+        changed_ago(recent, &[dir, sub, mark]);
+        changed_ago(old, &[file]);
+        for id in [11, 12] {
+            fs::write(transfer::part_mark(&root.join(dir_name(id))), b"pc-a\n").unwrap();
+        }
+        // Coming in on another computer sharing the folder.
+        let [.., mark] = unfinished(root, 15);
+        fs::write(&mark, b"pc-b").unwrap();
+        // A mark made before marks held a name: 16 stays.
+        unfinished(root, 16);
+        // Received, and old received.
+        fs::create_dir_all(root.join(dir_name(13))).unwrap();
+        let old_done = root.join(dir_name(14));
+        fs::create_dir_all(&old_done).unwrap();
+        changed_ago(STALE_AFTER + Duration::from_secs(600), &[old_done]);
+        let mut want = Vec::new();
+        for id in [11, 12, 13, 15, 16] {
+            want.push(dir_name(id));
+            if id != 13 {
+                want.push(format!("{}.part", dir_name(id)));
+            }
+        }
+        clean(root, STALE_AFTER, None);
+        assert_eq!(listing(root), want, "another may receive");
+        clean(root, STALE_AFTER, Some("pc-a"));
+        want.retain(|n| !n.starts_with(&dir_name(11)) && !n.starts_with(&dir_name(12)));
+        assert_eq!(listing(root), want);
+        assert_eq!(want.len(), 5);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn this_computer_is_the_kernels_host_name() {
+        let kernel = fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+        assert_eq!(this_computer(), Some(kernel.trim()));
     }
 
     #[test]
