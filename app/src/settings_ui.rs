@@ -65,6 +65,7 @@ enum T {
     Add,
     Remove,
     Rename,
+    RenameDone,
     Cancel,
     SelectedSummary,
     OfSummary,
@@ -180,7 +181,8 @@ impl T {
             NewName => ("name", "이름"),
             Add => ("Add", "추가"),
             Remove => ("Remove", "삭제"),
-            Rename => ("Rename", "이름 바꾸기"),
+            Rename => ("Edit name", "이름 수정"),
+            RenameDone => ("Done editing", "수정 완료"),
             Cancel => ("Cancel", "취소"),
             SelectedSummary => (
                 "The screen the rows below are about (click a box)",
@@ -446,12 +448,20 @@ impl T {
             Add => ["追加", "添加", "新增", "Hinzufügen", "Ajouter", "Añadir"],
             Remove => ["削除", "删除", "刪除", "Entfernen", "Supprimer", "Quitar"],
             Rename => [
-                "名前を変更",
-                "重命名",
-                "重新命名",
-                "Umbenennen",
-                "Renommer",
-                "Renombrar",
+                "名前を編集",
+                "编辑名称",
+                "編輯名稱",
+                "Namen bearbeiten",
+                "Modifier le nom",
+                "Editar nombre",
+            ],
+            RenameDone => [
+                "編集完了",
+                "完成编辑",
+                "完成編輯",
+                "Bearbeiten fertig",
+                "Modification terminée",
+                "Edición terminada",
             ],
             Cancel => [
                 "キャンセル",
@@ -2371,7 +2381,7 @@ impl SettingsApp {
                                 typing |= r.has_focus();
                                 let enter =
                                     r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                let done = ui.button(t(T::Rename)).clicked() || enter;
+                                let done = ui.button(t(T::RenameDone)).clicked() || enter;
                                 let cancel = ui.button(t(T::Cancel)).clicked();
                                 if done {
                                     let typed = text.clone();
@@ -2849,10 +2859,8 @@ fn header(ui: &mut egui::Ui) {
         }
         ui.label(egui::RichText::new("Floe").size(30.0).strong());
         ui.label(
-            egui::RichText::new(
-                "Low-latency, pixel-precise KVM built for high polling rate mice.",
-            )
-            .weak(),
+            egui::RichText::new("Low-latency, pixel-precise KVM built for high polling rate mice.")
+                .weak(),
         );
         ui.add_space(8.0);
     });
