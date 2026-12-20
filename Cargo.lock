@@ -663,7 +663,9 @@ dependencies = [
  "clip",
  "fuser",
  "proto",
+ "rustix 1.1.6",
  "windows-sys 0.61.2",
+ "x11rb 0.14.0",
 ]
 
 [[package]]

@@ -10,6 +10,8 @@ clip = { path = "../clip" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = { version = "0.22", default-features = false }
+rustix = { version = "1", default-features = false, features = ["std", "event"] }
+x11rb = { version = "0.14", features = ["randr", "xfixes", "xinput", "xtest"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

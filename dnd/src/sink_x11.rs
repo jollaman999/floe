@@ -14,7 +14,7 @@
 //! `XdndLeave` and lets the button-up through without a drop.
 //!
 //! A copy still coming in drops at once (`begin_streamed`): the drag
-//! carries its files as mounted by [`dnd::stream_linux`], which the target
+//! carries its files as mounted by [`crate::stream_linux`], which the target
 //! reads as they come.
 //!
 //! [`format_uri_list`] is shared with the Wayland sink.
@@ -32,9 +32,10 @@ use x11rb::protocol::xproto::{self, ConnectionExt as _};
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-use dnd::sink::DragSink;
-use dnd::stream::Feed;
-use dnd::stream_linux::Mount;
+use crate::Log;
+use crate::sink::DragSink;
+use crate::stream::Feed;
+use crate::stream_linux::Mount;
 
 /// Longest wait for the drag window to be mapped under the cursor.
 const READY_WAIT: Duration = Duration::from_secs(2);
@@ -53,13 +54,9 @@ const PAD: u16 = 16;
 /// XDND protocol version spoken.
 const XDND_VERSION: u32 = 5;
 
-fn log(msg: impl AsRef<str>) {
-    eprintln!("{} client: {}", crate::APP, msg.as_ref());
-}
-
 /// `paths` as a `text/uri-list` (RFC 2483): `file://` URIs with every byte
 /// outside the unreserved set and `/` escaped, each line ending in CRLF.
-pub(crate) fn format_uri_list(paths: &[PathBuf]) -> String {
+pub fn format_uri_list(paths: &[PathBuf]) -> String {
     let mut out = String::new();
     for p in paths {
         out.push_str("file://");
@@ -81,7 +78,8 @@ enum Cmd {
 }
 
 /// The X11 drag sink; see the module comment.
-pub(crate) struct X11Sink {
+pub struct X11Sink {
+    log: Log,
     /// The drag going on, until it ends or is cancelled.
     cmds: Option<Sender<Cmd>>,
     /// Copies still coming in can be mounted to drop at once.
@@ -89,10 +87,11 @@ pub(crate) struct X11Sink {
 }
 
 impl X11Sink {
-    pub fn new() -> X11Sink {
+    pub fn new(log: Log) -> X11Sink {
         X11Sink {
+            log,
             cmds: None,
-            streams: dnd::stream_linux::ready(|args| log(args.to_string())),
+            streams: crate::stream_linux::ready(log),
         }
     }
 }
@@ -104,9 +103,10 @@ impl DragSink for X11Sink {
         }
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (tx, rx) = mpsc::channel();
+        let log = self.log;
         thread::Builder::new()
             .name("drag-x11".into())
-            .spawn(move || match Drag::open(paths) {
+            .spawn(move || match Drag::open(paths, log) {
                 Ok(mut d) => d.run(&ready_tx, &rx),
                 Err(e) => {
                     let _ = ready_tx.send(Err(e));
@@ -145,7 +145,7 @@ impl DragSink for X11Sink {
     fn begin_streamed(&mut self, paths: Vec<PathBuf>, feed: Arc<Feed>) -> Result<(), String> {
         let mount = Mount::new(&paths, feed)?;
         self.begin(mount.paths().to_vec())?;
-        mount.keep(|args| log(args.to_string()));
+        mount.keep(self.log);
         Ok(())
     }
 
@@ -235,6 +235,7 @@ enum Phase {
 }
 
 struct Drag {
+    log: Log,
     conn: RustConnection,
     root: u32,
     win: u32,
@@ -255,13 +256,14 @@ struct Drag {
 }
 
 impl Drag {
-    fn open(paths: Vec<PathBuf>) -> Result<Drag, String> {
+    fn open(paths: Vec<PathBuf>, log: Log) -> Result<Drag, String> {
         let (conn, screen) =
             RustConnection::connect(None).map_err(|e| format!("cannot open the X display: {e}"))?;
         let root = conn.setup().roots[screen].root;
         let atoms = Atoms::new(&conn)?;
         let win = conn.generate_id().map_err(|e| e.to_string())?;
         Ok(Drag {
+            log,
             conn,
             root,
             win,
@@ -352,12 +354,14 @@ impl Drag {
             let waited = since.elapsed();
             match self.phase {
                 Phase::Armed if started.elapsed() >= PRESS_WAIT => {
-                    log("drag: the button-down did not come; drag called off");
+                    (self.log)(format_args!(
+                        "drag: the button-down did not come; drag called off"
+                    ));
                     return;
                 }
                 Phase::Cancelled if waited >= RELEASE_WAIT => return,
                 Phase::Dropped if waited >= FINISH_WAIT => {
-                    log("drag: the drop target did not finish in time");
+                    (self.log)(format_args!("drag: the drop target did not finish in time"));
                     return;
                 }
                 _ => {}
@@ -386,7 +390,7 @@ impl Drag {
                     continue;
                 }
                 Err(e) => {
-                    log(format!("drag: X connection lost: {e}"));
+                    (self.log)(format_args!("drag: X connection lost: {e}"));
                     return;
                 }
             };
@@ -426,7 +430,7 @@ impl Drag {
                         }
                     } else if e.type_ == self.atoms.finished && self.phase == Phase::Dropped {
                         let accepted = d[1] & 1 != 0;
-                        log(format!(
+                        (self.log)(format_args!(
                             "drag: dropped; the target {} it",
                             if accepted { "took" } else { "declined" }
                         ));
@@ -590,7 +594,9 @@ impl Drag {
                 self.phase = Phase::Dropped;
             }
             _ => {
-                log("drag: let go where nothing takes files; no drop");
+                (self.log)(format_args!(
+                    "drag: let go where nothing takes files; no drop"
+                ));
                 self.leave();
                 self.phase = Phase::Cancelled;
             }

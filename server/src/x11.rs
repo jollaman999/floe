@@ -16,7 +16,7 @@
 //! left by.
 //!
 //! A file manager dragging files holds the pointer grab for the whole drag,
-//! so a file drag that crosses (see `drag_x11`) cannot be grabbed: then the
+//! so a file drag that crosses (see `dnd::source_x11`) cannot be grabbed: then the
 //! capture goes remote without the pointer grab. Raw motion, raw buttons and
 //! (when the keyboard cannot be grabbed either) raw keys drive the client,
 //! and every move puts the cursor back on the edge it crossed, over Floe's

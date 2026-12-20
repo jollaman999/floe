@@ -52,7 +52,7 @@ pub(crate) fn open_source() -> Box<dyn DragSource> {
     #[cfg(target_os = "linux")]
     {
         if crate::x11::x11_session() {
-            Box::new(crate::drag_x11::X11Source::new())
+            Box::new(dnd::source_x11::X11Source::new(crate::log_line))
         } else if crate::wlr::running() {
             // Its capture edges are layer-shell strips of their own, which
             // a drop target strip on top would cover.

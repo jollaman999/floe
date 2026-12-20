@@ -35,12 +35,12 @@ use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-use dnd::source::{DragSource, Edge, OnFiles};
-use dnd::{Rect, Side};
+use crate::source::{DragSource, Edge, OnFiles};
+use crate::{Log, Rect, Side};
 
 /// How thick a drop target strip is, in pixels. The capture crosses on the
 /// outermost pixel; a drag has to be over a strip a little before that.
-pub(crate) const STRIP: i32 = 2;
+pub const STRIP: i32 = 2;
 /// Longest wait on the X connection before commands are looked at.
 const POLL: Duration = Duration::from_millis(20);
 /// How long the strips stay up after the last button went up, so that the
@@ -62,7 +62,7 @@ const LIST_MAX: u32 = 1 << 20;
 /// lines end in CRLF (a bare LF is taken too), `#` starts a comment line,
 /// the host is empty or `localhost`, `%XX` escapes are decoded. Other URIs
 /// and relative paths are left out.
-pub(crate) fn parse_uri_list(data: &[u8]) -> Vec<PathBuf> {
+pub fn parse_uri_list(data: &[u8]) -> Vec<PathBuf> {
     data.split(|&b| b == b'\n')
         .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
         .filter(|l| !l.is_empty() && l[0] != b'#')
@@ -108,7 +108,7 @@ fn strip_prefix_ignore_case<'a>(s: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> 
 /// `side` border of monitor `server_monitor`, or of every monitor that lies
 /// on the outer border of the desktop on that side when it is `None`.
 /// Thickness `thick`, inside the monitor.
-pub(crate) fn strips(edges: &[Edge], monitors: &[Rect], thick: i32) -> Vec<Rect> {
+pub fn strips(edges: &[Edge], monitors: &[Rect], thick: i32) -> Vec<Rect> {
     let mut out: Vec<Rect> = Vec::new();
     let outer = |side: Side, m: &Rect| match side {
         Side::Left => monitors.iter().all(|o| o.left >= m.left),
@@ -156,15 +156,17 @@ enum Cmd {
 }
 
 /// The X11 drag source; see the module comment.
-pub(crate) struct X11Source {
+pub struct X11Source {
+    log: Log,
     stop: Arc<AtomicBool>,
     cmds: Option<Sender<Cmd>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl X11Source {
-    pub fn new() -> X11Source {
+    pub fn new(log: Log) -> X11Source {
         X11Source {
+            log,
             stop: Arc::new(AtomicBool::new(false)),
             cmds: None,
             thread: None,
@@ -181,7 +183,7 @@ impl X11Source {
 impl DragSource for X11Source {
     fn start(&mut self, edges: Vec<Edge>, on_files: OnFiles) -> Result<(), String> {
         self.stop();
-        let x = Xdnd::open(&edges)?;
+        let x = Xdnd::open(&edges, self.log)?;
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         self.stop = stop.clone();
@@ -293,6 +295,7 @@ struct Over {
 
 /// The X side of the source thread.
 struct Xdnd {
+    log: Log,
     conn: RustConnection,
     root: u32,
     atoms: Atoms,
@@ -302,7 +305,7 @@ struct Xdnd {
 }
 
 impl Xdnd {
-    fn open(edges: &[Edge]) -> Result<Xdnd, String> {
+    fn open(edges: &[Edge], log: Log) -> Result<Xdnd, String> {
         let (conn, screen) =
             RustConnection::connect(None).map_err(|e| format!("cannot open the X display: {e}"))?;
         let root = conn.setup().roots[screen].root;
@@ -329,6 +332,7 @@ impl Xdnd {
             return Err("no screen border leads to a client".into());
         }
         let mut x = Xdnd {
+            log,
             conn,
             root,
             atoms,
@@ -426,7 +430,9 @@ impl Xdnd {
                 .xtest_fake_input(kind, code, x11rb::CURRENT_TIME, self.root, 0, 0, 0);
         }
         let _ = self.conn.flush();
-        log!("file drag: came back with the button held; Escape ends the local drag");
+        (self.log)(format_args!(
+            "file drag: came back with the button held; Escape ends the local drag"
+        ));
     }
 
     fn client_message(&self, to: u32, kind: u32, data: [u32; 5]) {
@@ -556,7 +562,7 @@ impl Xdnd {
                     continue;
                 }
                 Err(e) => {
-                    log!("file drag: X connection lost: {e}");
+                    (self.log)(format_args!("file drag: X connection lost: {e}"));
                     return;
                 }
             };
@@ -654,11 +660,14 @@ impl Xdnd {
                             let paths = parse_uri_list(&list);
                             if !paths.is_empty() && !declining {
                                 o.reported = true;
-                                log!("file drag at the edge: {} item(s)", paths.len());
+                                (self.log)(format_args!(
+                                    "file drag at the edge: {} item(s)",
+                                    paths.len()
+                                ));
                                 on_files(paths);
                             }
                         }
-                        Err(why) => log!("file drag: {why}"),
+                        Err(why) => (self.log)(format_args!("file drag: {why}")),
                     }
                 }
                 XEvent::SelectionNotify(_) => {

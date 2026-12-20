@@ -51,8 +51,6 @@ mod drag_escape;
 mod drag_mac;
 #[cfg(target_os = "linux")]
 mod drag_wayland;
-#[cfg(target_os = "linux")]
-mod drag_x11;
 mod edge;
 mod engine;
 mod filelink;

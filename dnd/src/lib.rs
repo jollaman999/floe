@@ -14,9 +14,13 @@ use std::str::FromStr;
 pub mod sink;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod sink_win;
+#[cfg(target_os = "linux")]
+pub mod sink_x11;
 pub mod source;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod source_win;
+#[cfg(target_os = "linux")]
+pub mod source_x11;
 pub use clip::files::stream;
 #[cfg(target_os = "linux")]
 pub mod stream_fs;
