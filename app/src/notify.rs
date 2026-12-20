@@ -12,8 +12,10 @@
 //! updates it in place and the end replaces it; elsewhere it shows at the
 //! start and at the end only (see [`OnScreen`]). Copies coming in at once
 //! show their progress one after the other. Progress is shown no more
-//! often than [`PACE`] allows (`PACE_LINUX` on Linux). `notify = off` in
-//! the settings turns them off.
+//! often than [`PACE`] allows (`PACE_LINUX` on Linux). Copies that fail one
+//! after the other for the same reason are told in one notification, which
+//! says how many there were (see [`COALESCE`]). `notify = off` in the
+//! settings turns them off.
 //!
 //! Linux sends them to `org.freedesktop.Notifications` on the session bus,
 //! Windows shows them as toasts (balloons of the tray icon where toasts
@@ -53,9 +55,49 @@ pub enum Show {
         /// For progress: the items and size, without the percent, to go
         /// beside a progress bar. Empty otherwise.
         amount: String,
+        /// The failures it begins: more of them for the same reason are
+        /// counted in its text ([`Show::Again`]).
+        group: Option<Group>,
+    },
+    /// Shows `body` in place of the text of the note that began `group`'s
+    /// failures: more of them came.
+    Again {
+        group: Group,
+        title: String,
+        body: String,
     },
     /// Takes the one shown away.
     Close,
+}
+
+/// Failures told in one note, as they are counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Group {
+    NotSent,
+    NotReceived,
+}
+
+impl Group {
+    fn title(self) -> M {
+        match self {
+            Group::NotSent => M::NotSent,
+            Group::NotReceived => M::NotReceived,
+        }
+    }
+}
+
+impl Show {
+    /// The title, text and kind it shows, if any.
+    #[cfg(any(target_os = "linux", windows, target_os = "macos", test))]
+    fn text(&self) -> Option<(&str, &str, Kind)> {
+        match self {
+            Show::Note {
+                title, body, kind, ..
+            } => Some((title, body, *kind)),
+            Show::Again { title, body, .. } => Some((title, body, Kind::Failed)),
+            Show::Close => None,
+        }
+    }
 }
 
 /// How often the progress of a copy is shown: first `first` after the copy
@@ -103,10 +145,45 @@ struct Coming {
 /// How long the copy whose progress is shown keeps the notification from
 /// other copies coming in at the same time while nothing of it is heard.
 const HOLD: Duration = Duration::from_secs(10);
-/// A failure told for the same reason as the one told last less than this
-/// before it is not told again (many copies failing at once, the
-/// connection lost, say), unless its own progress was on screen.
+/// A failure for the same reason as the one before it, less than this
+/// after it, is not told in a note of its own (many copies failing at once,
+/// the connection lost, say), unless its own progress was on screen: the
+/// note told for the first says how many there were.
 const COALESCE: Duration = Duration::from_secs(3);
+/// How often that note's count is updated at most: as often as the progress
+/// of a copy on Linux (`PACE_LINUX`). Where an update pops the note up
+/// again (macOS, Windows balloons), the same.
+const RECOUNT: Duration = Duration::from_secs(3);
+
+/// Failures for one reason told in one note.
+#[derive(Debug, Clone)]
+struct Run {
+    why: Reason,
+    /// When the last one came.
+    last: Instant,
+    /// How many came.
+    count: u64,
+    /// How many the note says, and since when.
+    told: u64,
+    told_at: Instant,
+}
+
+impl Run {
+    fn new(why: &Reason, now: Instant) -> Run {
+        Run {
+            why: why.clone(),
+            last: now,
+            count: 1,
+            told: 1,
+            told_at: now,
+        }
+    }
+
+    /// When its note is to say a count it does not say yet.
+    fn due(&self) -> Option<Instant> {
+        (self.count > self.told).then(|| self.told_at + RECOUNT)
+    }
+}
 
 /// Turns notices into what to show.
 pub struct Planner {
@@ -116,19 +193,26 @@ pub struct Planner {
     /// The other copies heard coming in (or waiting for their turn), and
     /// when last.
     others: Vec<(u64, Instant)>,
-    /// The reason of the copy not sent told last, and when.
-    not_sent: Option<(Reason, Instant)>,
-    /// The same for one not received.
-    not_received: Option<(Reason, Instant)>,
+    /// The copies not sent told in one note last.
+    not_sent: Option<Run>,
+    /// The same for those not received.
+    not_received: Option<Run>,
 }
 
-/// Whether a failure for `why` at `now` repeats the one in `last`; keeps it
-/// as the last.
-fn repeats(last: &mut Option<(Reason, Instant)>, why: &Reason, now: Instant) -> bool {
-    let again =
-        matches!(last, Some((w, at)) if w == why && now.saturating_duration_since(*at) < COALESCE);
-    *last = Some((why.clone(), now));
-    again
+/// Whether a failure for `why` at `now` is one more of `run`; counts it
+/// there if so, else it begins a run of its own.
+fn repeats(run: &mut Option<Run>, why: &Reason, now: Instant) -> bool {
+    match run {
+        Some(r) if r.why == *why && now.saturating_duration_since(r.last) < COALESCE => {
+            r.last = now;
+            r.count += 1;
+            true
+        }
+        _ => {
+            *run = Some(Run::new(why, now));
+            false
+        }
+    }
 }
 
 impl Planner {
@@ -172,6 +256,7 @@ impl Planner {
             kind: Kind::Failed,
             copy: None,
             amount: String::new(),
+            group: None,
         }
     }
 
@@ -184,6 +269,7 @@ impl Planner {
             kind: Kind::Failed,
             copy: None,
             amount: String::new(),
+            group: None,
         }
     }
 
@@ -195,6 +281,7 @@ impl Planner {
             kind: Kind::Failed,
             copy: None,
             amount: String::new(),
+            group: None,
         }
     }
 
@@ -205,7 +292,58 @@ impl Planner {
             kind,
             copy,
             amount: String::new(),
+            group: None,
         })
+    }
+
+    /// The note that begins `group`'s failures, for `why`.
+    fn first(&self, group: Group, why: &Reason, copy: Option<u64>) -> Option<Show> {
+        Some(Show::Note {
+            title: group.title().text(self.lang).to_owned(),
+            body: reason_text(why, self.lang),
+            kind: Kind::Failed,
+            copy,
+            amount: String::new(),
+            group: Some(group),
+        })
+    }
+
+    /// When a note of failures is to say how many there were by now, if it
+    /// is to: see [`Planner::recount`].
+    pub fn due(&self) -> Option<Instant> {
+        [&self.not_sent, &self.not_received]
+            .into_iter()
+            .filter_map(|r| r.as_ref()?.due())
+            .min()
+    }
+
+    /// What updates the notes of failures whose count is due at `now`:
+    /// more of them came since they last said, [`RECOUNT`] ago or longer.
+    pub fn recount(&mut self, now: Instant) -> Vec<Show> {
+        let lang = self.lang;
+        let mut out = Vec::new();
+        for (group, run) in [
+            (Group::NotSent, &mut self.not_sent),
+            (Group::NotReceived, &mut self.not_received),
+        ] {
+            let Some(r) = run.as_mut().filter(|r| r.due().is_some_and(|at| at <= now)) else {
+                continue;
+            };
+            r.told = r.count;
+            r.told_at = now;
+            out.push(Show::Again {
+                group,
+                title: group.title().text(lang).to_owned(),
+                body: fill(
+                    M::Times.text(lang),
+                    &[
+                        ("{n}", &r.count.to_string()),
+                        ("{a}", &reason_text(&r.why, lang)),
+                    ],
+                ),
+            });
+        }
+        out
     }
 
     /// What `n`, at `now`, shows, if anything.
@@ -216,7 +354,7 @@ impl Planner {
                 if repeats(&mut self.not_sent, why, now) {
                     return None;
                 }
-                self.note(M::NotSent, reason_text(why, lang), Kind::Failed, None)
+                self.first(Group::NotSent, why, None)
             }
             Notice::Receiving {
                 id,
@@ -274,6 +412,7 @@ impl Planner {
                     kind: Kind::Progress(pct),
                     copy: Some(*id),
                     amount: fill(M::Amount.text(lang), &[("{a}", &items), ("{b}", &size)]),
+                    group: None,
                 })
             }
             Notice::Received {
@@ -314,15 +453,14 @@ impl Planner {
                 if *why == Reason::CalledOff && !shown {
                     return None;
                 }
-                if repeats(&mut self.not_received, why, now) && !shown {
+                // One whose progress was on screen is told in its place,
+                // and the failures after it are counted there.
+                if shown {
+                    self.not_received = Some(Run::new(why, now));
+                } else if repeats(&mut self.not_received, why, now) {
                     return None;
                 }
-                self.note(
-                    M::NotReceived,
-                    reason_text(why, lang),
-                    Kind::Failed,
-                    Some(*id),
-                )
+                self.first(Group::NotReceived, why, Some(*id))
             }
             Notice::DragCalledOff { id, why } => self.note(
                 M::DragCalledOff,
@@ -377,6 +515,7 @@ enum M {
     CalledOff,
     Quit,
     More,
+    Times,
     NeedsAccess,
     NeedsAccessBody,
     ServerChanged,
@@ -677,6 +816,16 @@ impl M {
                 "Et {n} de plus en cours de réception.",
                 "Y {n} más en camino.",
             ],
+            M::Times => [
+                "{n} copies: {a}",
+                "복사 {n}개: {a}",
+                "コピー {n} 件: {a}",
+                "{n} 次复制：{a}",
+                "{n} 次複製：{a}",
+                "{n} Kopien: {a}",
+                "{n} copies : {a}",
+                "{n} copias: {a}",
+            ],
             M::CalledOff => [
                 "Called off.",
                 "취소되었습니다.",
@@ -885,21 +1034,41 @@ pub trait Backend {
 fn run(rx: Receiver<Msg>, mut backend: Box<dyn Backend>) {
     let mut planner = Planner::new(crate::i18n::detect(), backend.pace());
     let mut on = true;
-    while let Ok(m) = rx.recv() {
+    loop {
+        // Woken when a count of failures is due as well.
+        let m = match planner.due() {
+            Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                Ok(m) => Some(m),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            },
+            None => match rx.recv() {
+                Ok(m) => Some(m),
+                Err(_) => break,
+            },
+        };
         match m {
-            Msg::Settings { on: o, lang } => {
+            None => {}
+            Some(Msg::Settings { on: o, lang }) => {
                 on = o;
                 planner.set_lang(lang);
             }
-            Msg::Notice(n) if on => {
+            Some(Msg::Notice(n)) if on => {
                 if let Some(s) = planner.plan(&n, Instant::now()) {
                     backend.show(&s, planner.cancel_text());
                 }
             }
-            Msg::Notice(_) => {}
-            Msg::Permission => backend.show(&planner.permission(), planner.cancel_text()),
-            Msg::Version(m) => backend.show(&planner.version(&m), planner.cancel_text()),
-            Msg::ServerChanged => backend.show(&planner.server_changed(), planner.cancel_text()),
+            Some(Msg::Notice(_)) => {}
+            Some(Msg::Permission) => backend.show(&planner.permission(), planner.cancel_text()),
+            Some(Msg::Version(m)) => backend.show(&planner.version(&m), planner.cancel_text()),
+            Some(Msg::ServerChanged) => {
+                backend.show(&planner.server_changed(), planner.cancel_text())
+            }
+        }
+        for s in planner.recount(Instant::now()) {
+            if on {
+                backend.show(&s, planner.cancel_text());
+            }
         }
     }
 }
@@ -916,6 +1085,9 @@ pub enum Call {
     Replace(u64),
     /// Takes this copy's notification away.
     Remove(u64),
+    /// Shows the count of `group`'s failures in place of the text of the
+    /// note that began them.
+    Again(Group),
 }
 
 /// The copy whose progress is on screen, for a backend that shows one
@@ -934,6 +1106,7 @@ impl OnScreen {
     pub fn calls(&mut self, s: &Show, in_place: bool) -> Vec<Call> {
         match s {
             Show::Close => self.0.take().map(Call::Remove).into_iter().collect(),
+            Show::Again { group, .. } => vec![Call::Again(*group)],
             Show::Note {
                 kind: Kind::Progress(_),
                 copy: Some(c),
@@ -995,9 +1168,17 @@ fn xml_text(s: &str) -> String {
 /// so that it can be updated in place, and makes no sound; with `cancel`,
 /// the text and copy of a button that calls the copy off. The button
 /// activates in the foreground: the toast's `Activated` hears it while Floe
-/// runs, and nothing is registered to start Floe for it.
+/// runs, and nothing is registered to start Floe for it. With `bound`, the
+/// text of an end is filled in from the data (`noteBody`) too, so that a
+/// count of failures can update it.
 #[cfg(any(windows, test))]
-fn toast_xml(title: &str, body: &str, kind: Kind, cancel: Option<(&str, u64)>) -> String {
+fn toast_xml(
+    title: &str,
+    body: &str,
+    kind: Kind,
+    cancel: Option<(&str, u64)>,
+    bound: bool,
+) -> String {
     let title = xml_text(title);
     match kind {
         Kind::Progress(_) => format!(
@@ -1014,10 +1195,18 @@ fn toast_xml(title: &str, body: &str, kind: Kind, cancel: Option<(&str, u64)>) -
         Kind::Done | Kind::Failed => format!(
             "<toast><visual><binding template=\"ToastGeneric\"><text>{title}</text>\
              <text>{}</text></binding></visual></toast>",
-            xml_text(body)
+            if bound {
+                format!("{{{TOAST_BODY}}}")
+            } else {
+                xml_text(body)
+            }
         ),
     }
 }
+
+/// The name of the text of a toast's data that fills in its text.
+#[cfg(any(windows, test))]
+const TOAST_BODY: &str = "noteBody";
 
 /// The value of a toast's progress bar, 0 to 1.
 #[cfg(any(windows, test))]
@@ -1060,8 +1249,8 @@ pub fn set_app_id() {
 #[cfg(target_os = "linux")]
 mod backend {
     use std::collections::HashMap;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::Duration;
 
@@ -1069,7 +1258,8 @@ mod backend {
     use zbus::zvariant::Value;
 
     use super::{
-        Backend, Kind, OnCancel, PACE_LINUX, Pace, Show, cancel_arg, cancel_id, cancel_of,
+        Backend, Group, Kind, OnCancel, PACE_LINUX, Pace, Show, cancel_arg, cancel_id, cancel_of,
+        lock,
     };
 
     const DEST: &str = "org.freedesktop.Notifications";
@@ -1104,7 +1294,8 @@ mod backend {
         markup: bool,
     }
 
-    /// Where the progress of a copy stands with the server.
+    /// Where the progress of a copy, or a note of failures, stands with the
+    /// server.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(super) enum Slot {
         /// On screen as notification of this id.
@@ -1113,7 +1304,8 @@ mod backend {
         /// a new one, as an update of a closed one shows nothing on KDE
         /// Plasma.
         Expired,
-        /// The user closed it: no more of it until the copy ends.
+        /// The user closed it: no more of it until the copy ends (or the
+        /// failures).
         Dismissed,
     }
 
@@ -1122,6 +1314,8 @@ mod backend {
         conn: Option<Connection>,
         /// The copy whose progress is shown, and where it stands.
         progress: Option<(u64, Slot)>,
+        /// The notes of failures counted, and where they stand.
+        runs: Vec<(Group, Slot)>,
         /// A failure was logged already.
         failed: bool,
         server: Option<Server>,
@@ -1130,12 +1324,11 @@ mod backend {
         /// The id of the notification on screen with a cancel button; 0 for
         /// none. The only one whose button is answered.
         button: Arc<AtomicU32>,
-        /// The id of the progress on screen; 0 for none. The only one whose
-        /// closing is heard.
-        watch: Arc<AtomicU32>,
-        /// Its closing, heard: the id in the high half, the reason in the
-        /// low one; 0 for none.
-        closed: Arc<AtomicU64>,
+        /// The ids of the progress and the notes of failures on screen: the
+        /// only ones whose closing is heard.
+        watch: Arc<Mutex<Vec<u32>>>,
+        /// Their closing, heard: the id and the reason.
+        closed: Arc<Mutex<Vec<(u32, u32)>>>,
         /// The id of the progress on screen written down in [`left_path`];
         /// 0 for none.
         noted: u32,
@@ -1145,6 +1338,7 @@ mod backend {
         let mut bus = Bus {
             conn: None,
             progress: None,
+            runs: Vec::new(),
             failed: false,
             server: None,
             on_cancel,
@@ -1213,7 +1407,8 @@ mod backend {
         Close(u32),
     }
 
-    /// The calls that show `s`, with `progress` (see [`Bus::progress`]).
+    /// The calls that show `s`, with `progress` (see [`Bus::progress`]) and,
+    /// for [`Show::Again`], where the note it updates stands (`run`).
     ///
     /// A copy's progress is one notification, updated in place. Anything
     /// else is a new one: the end of the copy takes the place of its
@@ -1224,7 +1419,17 @@ mod backend {
     /// each update. So there the progress pops up once, at normal urgency,
     /// and is lowered at once, before an update can pop it up again; other
     /// servers get low urgency for progress as before.
-    pub(super) fn steps(progress: Option<(u64, Slot)>, s: &Show, gnome: bool) -> Vec<Step> {
+    ///
+    /// A note of failures is updated in place with their count; on GNOME
+    /// Shell at low urgency, so that each update does not pop it up again.
+    /// Once closed by the server, the count is a new one at low urgency;
+    /// once closed by the user, no more of it.
+    pub(super) fn steps(
+        progress: Option<(u64, Slot)>,
+        run: Option<Slot>,
+        s: &Show,
+        gnome: bool,
+    ) -> Vec<Step> {
         let new = |urgency| Step::Notify {
             replaces: 0,
             urgency,
@@ -1236,6 +1441,14 @@ mod backend {
         let mut out = Vec::new();
         match s {
             Show::Close => out.extend(shown(progress)),
+            Show::Again { .. } => match run {
+                Some(Slot::Shown(id)) => out.push(Step::Notify {
+                    replaces: id,
+                    urgency: if gnome { LOW } else { NORMAL },
+                }),
+                Some(Slot::Expired) => out.push(new(LOW)),
+                Some(Slot::Dismissed) | None => {}
+            },
             Show::Note {
                 kind: Kind::Progress(_),
                 copy: Some(c),
@@ -1280,16 +1493,21 @@ mod backend {
         id: u32,
         reason: u32,
     ) -> Option<(u64, Slot)> {
-        match progress {
-            Some((c, Slot::Shown(shown))) if id != 0 && id == shown => Some((
-                c,
+        progress.map(|(c, slot)| (c, slot_closed(slot, id, reason)))
+    }
+
+    /// `slot` once the server said that notification `id` was closed for
+    /// `reason`.
+    pub(super) fn slot_closed(slot: Slot, id: u32, reason: u32) -> Slot {
+        match slot {
+            Slot::Shown(shown) if id != 0 && id == shown => {
                 if reason == DISMISSED {
                     Slot::Dismissed
                 } else {
                     Slot::Expired
-                },
-            )),
-            p => p,
+                }
+            }
+            s => s,
         }
     }
 
@@ -1470,11 +1688,8 @@ mod backend {
                                 let Ok((id, reason)) = m.body().deserialize::<(u32, u32)>() else {
                                     continue;
                                 };
-                                if id != 0 && id == watch.load(Ordering::SeqCst) {
-                                    closed.store(
-                                        u64::from(id) << 32 | u64::from(reason),
-                                        Ordering::SeqCst,
-                                    );
+                                if id != 0 && lock(&watch).contains(&id) {
+                                    lock(&closed).push((id, reason));
                                 }
                             }
                             _ => {}
@@ -1533,17 +1748,17 @@ mod backend {
                 return;
             };
             let server = self.server(&conn);
-            let gone = self.closed.swap(0, Ordering::SeqCst);
-            if gone != 0 {
-                self.progress = closed(self.progress, (gone >> 32) as u32, gone as u32);
+            let gone = std::mem::take(&mut *lock(&self.closed));
+            for (id, reason) in gone {
+                self.progress = closed(self.progress, id, reason);
+                for (_, slot) in &mut self.runs {
+                    *slot = slot_closed(*slot, id, reason);
+                }
             }
             let key = cancel_of(s).filter(|_| server.actions).map(cancel_arg);
             let action = key.as_deref().map(|k| (k, cancel));
             let notify = |replaces: u32, urgency: u8| {
-                let Show::Note {
-                    title, body, kind, ..
-                } = s
-                else {
+                let Some((title, body, kind)) = s.text() else {
                     return Ok(replaces);
                 };
                 let body = body_text(body, server.markup);
@@ -1552,18 +1767,23 @@ mod backend {
                     PATH,
                     Some(DEST),
                     "Notify",
-                    &notify_args(replaces, title, &body, *kind, urgency, server.bar, action),
+                    &notify_args(replaces, title, &body, kind, urgency, server.bar, action),
                 )
                 .and_then(|m| m.body().deserialize::<u32>())
             };
-            let steps = steps(self.progress, s, server.gnome);
+            let group = match s {
+                Show::Note { group, .. } => *group,
+                Show::Again { group, .. } => Some(*group),
+                Show::Close => None,
+            };
+            let run = group.and_then(|g| self.runs.iter().find(|(r, _)| *r == g).map(|r| r.1));
+            let steps = steps(self.progress, run, s, server.gnome);
             let (mut id, mut r) = (0, Ok(()));
             for step in &steps {
                 r = match *step {
                     Step::Close(old) => {
                         self.progress = None;
                         self.button.store(0, Ordering::SeqCst);
-                        self.watch.store(0, Ordering::SeqCst);
                         // An error only says that it is gone already (the
                         // specification).
                         let _ = conn.call_method(
@@ -1591,10 +1811,28 @@ mod backend {
                 } = s
             {
                 self.progress = Some((*c, Slot::Shown(id)));
-                self.watch.store(id, Ordering::SeqCst);
                 let shown = if key.is_some() { id } else { 0 };
                 self.button.store(shown, Ordering::SeqCst);
             }
+            if let Some(g) = group {
+                let notified = r.is_ok() && steps.iter().any(|s| matches!(s, Step::Notify { .. }));
+                if notified || matches!(s, Show::Note { .. }) {
+                    self.runs.retain(|(r, _)| *r != g);
+                }
+                if notified {
+                    self.runs.push((g, Slot::Shown(id)));
+                }
+            }
+            *lock(&self.watch) = self
+                .progress
+                .iter()
+                .map(|p| p.1)
+                .chain(self.runs.iter().map(|r| r.1))
+                .filter_map(|slot| match slot {
+                    Slot::Shown(id) => Some(id),
+                    _ => None,
+                })
+                .collect();
             self.note_progress(&conn);
             match r {
                 Ok(()) => self.failed = false,
@@ -1624,8 +1862,8 @@ mod backend {
     use windows::core::{HSTRING, IInspectable, Interface, PCWSTR, Ref};
 
     use super::{
-        APP_USER_MODEL_ID, Backend, Call, Kind, OnCancel, OnScreen, Show, cancel_id, cancel_of,
-        toast_icon, toast_value, toast_xml,
+        APP_USER_MODEL_ID, Backend, Call, Group, Kind, OnCancel, OnScreen, Show, TOAST_BODY,
+        cancel_id, cancel_of, toast_icon, toast_value, toast_xml,
     };
 
     /// The group of a copy's toast; its tag is the copy's id.
@@ -1656,6 +1894,10 @@ mod backend {
         held: Option<(u64, ToastNotification)>,
         /// Of the last progress data; Windows drops data older than shown.
         seq: u32,
+        /// The notes of failures counted, and their tags.
+        runs: Vec<(Group, HSTRING)>,
+        /// For the tags of notes of failures about no copy.
+        notes: u64,
         /// An update or removal failed and was logged.
         failed: bool,
     }
@@ -1746,6 +1988,8 @@ mod backend {
                 on_cancel,
                 held: None,
                 seq: 0,
+                runs: Vec::new(),
+                notes: 0,
                 failed: false,
             })
         }
@@ -1764,12 +2008,23 @@ mod backend {
             Ok(data)
         }
 
+        /// The data of a note of failures: its text.
+        fn text_data(&mut self, body: &str) -> windows::core::Result<NotificationData> {
+            let data = NotificationData::new()?;
+            data.Values()?
+                .Insert(&HSTRING::from(TOAST_BODY), &HSTRING::from(body))?;
+            self.seq = self.seq.wrapping_add(1);
+            data.SetSequenceNumber(self.seq)?;
+            Ok(data)
+        }
+
         fn show(&mut self, s: &Show, copy: Option<u64>, cancel: &str) -> windows::core::Result<()> {
             let Show::Note {
                 title,
                 body,
                 kind,
                 amount,
+                group,
                 ..
             } = s
             else {
@@ -1782,14 +2037,30 @@ mod backend {
                 body,
                 *kind,
                 button.map(|c| (cancel, c)),
+                group.is_some(),
             )))?;
             let toast = ToastNotification::CreateToastNotification(&xml)?;
-            if let Some(c) = copy {
-                toast.SetTag(&tag(c))?;
+            // A note of failures has a tag to be updated by, if not its
+            // copy's.
+            let tag = copy.map(tag).or_else(|| {
+                group.map(|_| {
+                    self.notes += 1;
+                    HSTRING::from(format!("note-{}", self.notes))
+                })
+            });
+            if let Some(t) = &tag {
+                toast.SetTag(t)?;
                 toast.SetGroup(&HSTRING::from(GROUP))?;
             }
             if let Kind::Progress(pct) = kind {
                 toast.SetData(&self.data(*pct, amount)?)?;
+            }
+            if let Some(g) = *group {
+                toast.SetData(&self.text_data(body)?)?;
+                self.runs.retain(|(r, _)| *r != g);
+                if let Some(t) = tag {
+                    self.runs.push((g, t));
+                }
             }
             if let Some(c) = button {
                 let on_cancel = self.on_cancel.clone();
@@ -1823,6 +2094,28 @@ mod backend {
                 .map(|_| ())
         }
 
+        /// Puts the count of `group`'s failures (`s`) in the text of the
+        /// note that began them.
+        fn again(&mut self, s: &Show, group: Group) -> windows::core::Result<()> {
+            let Show::Again { body, .. } = s else {
+                return Ok(());
+            };
+            let Some(tag) = self
+                .runs
+                .iter()
+                .find(|(r, _)| *r == group)
+                .map(|r| r.1.clone())
+            else {
+                return Ok(());
+            };
+            let data = self.text_data(body)?;
+            // Not found: taken away from the list by the user; no more of
+            // it.
+            self.notifier
+                .UpdateWithTagAndGroup(&data, &tag, &HSTRING::from(GROUP))
+                .map(|_| ())
+        }
+
         fn remove(&mut self, copy: u64) -> windows::core::Result<()> {
             if self.held.as_ref().map(|h| h.0) == Some(copy) {
                 self.held = None;
@@ -1841,6 +2134,7 @@ mod backend {
                 Call::Replace(copy) => (self.show(s, Some(copy), cancel), true),
                 Call::Update(copy) => (self.update(s, copy), false),
                 Call::Remove(copy) => (self.remove(copy), false),
+                Call::Again(group) => (self.again(s, group), false),
             };
             match r {
                 Ok(()) => Ok(()),
@@ -1856,23 +2150,22 @@ mod backend {
         }
     }
 
+    /// A balloon in place of the one before, if any: a count of failures
+    /// is shown again.
     fn balloon(call: Call, s: &Show) {
-        match (call, s) {
-            (Call::Remove(_), _) => {
-                tray::balloon("", "", false, false);
-            }
-            (Call::Update(_), _) | (_, Show::Close) => {}
-            (
-                Call::New(_) | Call::Replace(_),
-                Show::Note {
-                    title, body, kind, ..
-                },
-            ) => {
-                let progress = matches!(kind, Kind::Progress(_));
-                if !tray::balloon(title, body, *kind == Kind::Failed, progress) {
-                    eprintln!("floe: notification not shown (no tray icon): {title}: {body}");
-                }
-            }
+        if let Call::Remove(_) = call {
+            tray::balloon("", "", false, false);
+            return;
+        }
+        if let Call::Update(_) = call {
+            return;
+        }
+        let Some((title, body, kind)) = s.text() else {
+            return;
+        };
+        let progress = matches!(kind, Kind::Progress(_));
+        if !tray::balloon(title, body, kind == Kind::Failed, progress) {
+            eprintln!("floe: notification not shown (no tray icon): {title}: {body}");
         }
     }
 
@@ -1899,17 +2192,22 @@ mod backend {
 
 #[cfg(target_os = "macos")]
 mod backend {
-    use super::{Backend, Call, OnCancel, OnScreen, Show, cancel_of};
+    use super::{Backend, Call, Group, OnCancel, OnScreen, Show, cancel_of};
 
     /// Run from Floe.app, the notification center (`center`): a copy's
     /// progress comes with a button that calls the copy off. Elsewhere, or
     /// until the user allows Floe's notifications, `osascript -e 'display
     /// notification ...'`. Neither is updated in place: a copy shows one
     /// notification at its start and one at its end, which in the
-    /// notification center takes the place of the first.
+    /// notification center takes the place of the first. A count of
+    /// failures takes the place of the note that began them in the
+    /// notification center; through `osascript` it would be one more in the
+    /// list each time, so it is not shown there.
     pub struct Mac {
         screen: OnScreen,
         center: Option<center::Center>,
+        /// The notes of failures counted, and their identifiers.
+        runs: Vec<(Group, String)>,
     }
 
     pub fn open(on_cancel: OnCancel) -> Box<dyn Backend + Send> {
@@ -1918,6 +2216,7 @@ mod backend {
         Box::new(Mac {
             screen: OnScreen::default(),
             center: center::open(on_cancel, cancel),
+            runs: Vec::new(),
         })
     }
 
@@ -1951,7 +2250,7 @@ mod backend {
             if let Some(c) = center.as_deref_mut() {
                 c.register(cancel);
             }
-            let Show::Note { title, body, .. } = s else {
+            let Some((title, body, _)) = s.text() else {
                 if let Some(c) = center {
                     for call in calls {
                         if let Call::Remove(copy) = call {
@@ -1961,16 +2260,27 @@ mod backend {
                 }
                 return;
             };
+            let group = match s {
+                Show::Note { group, .. } => *group,
+                _ => None,
+            };
             for call in calls {
-                let Call::New(copy) = call else {
-                    continue;
-                };
-                match center.as_deref_mut() {
-                    Some(c) => {
+                match (call, center.as_deref_mut()) {
+                    (Call::New(copy), Some(c)) => {
                         let button = cancel_of(s).is_some().then_some(cancel);
-                        c.post(title, body, copy, button);
+                        let id = c.post(title, body, copy, button);
+                        if let Some(g) = group {
+                            self.runs.retain(|(r, _)| *r != g);
+                            self.runs.push((g, id));
+                        }
                     }
-                    None => script(title, body),
+                    (Call::New(_), None) => script(title, body),
+                    (Call::Again(g), Some(c)) => {
+                        if let Some((_, id)) = self.runs.iter().find(|(r, _)| *r == g) {
+                            c.post_as(id, title, body, None);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -2422,18 +2732,14 @@ mod backend {
 
             /// Shows `title` and `body`, for copy `copy` if any: in place
             /// of that copy's notification, and with a cancel button
-            /// reading `button` if any.
+            /// reading `button` if any. Returns its identifier.
             pub fn post(
                 &mut self,
                 title: &str,
                 body: &str,
                 copy: Option<u64>,
                 button: Option<&str>,
-            ) {
-                let _pool = Pool::new();
-                if let Some(b) = button {
-                    self.register(b);
-                }
+            ) -> String {
                 // A copy's notifications share the identifier the cancel
                 // button hands back: the end takes the progress's place.
                 let id = match copy {
@@ -2443,6 +2749,17 @@ mod backend {
                         format!("floe-note-{}", self.count)
                     }
                 };
+                self.post_as(&id, title, body, button);
+                id
+            }
+
+            /// Shows `title` and `body` as notification `id`, in place of
+            /// the one of that identifier if any.
+            pub fn post_as(&mut self, id: &str, title: &str, body: &str, button: Option<&str>) {
+                let _pool = Pool::new();
+                if let Some(b) = button {
+                    self.register(b);
+                }
                 // SAFETY: UserNotifications calls with their arguments.
                 unsafe {
                     let content = msg!(Id; msg!(Id; class(c"UNMutableNotificationContent"), c"alloc"), c"init");
@@ -2457,7 +2774,7 @@ mod backend {
                     }
                     let request = msg!(Id; class(c"UNNotificationRequest"),
                         c"requestWithIdentifier:content:trigger:",
-                        ns_string(&id) => Id,
+                        ns_string(id) => Id,
                         content => Id,
                         std::ptr::null_mut::<c_void>() => Id);
                     msg!((); content, c"release");
@@ -2492,7 +2809,7 @@ mod backend {
 
     impl Backend for Log {
         fn show(&mut self, s: &Show, _: &str) {
-            if let Show::Note { title, body, .. } = s {
+            if let Show::Note { title, body, .. } | Show::Again { title, body, .. } = s {
                 eprintln!("floe: {title}: {body}");
             }
         }
@@ -2556,6 +2873,7 @@ mod tests {
                 kind: Kind::Progress(10),
                 copy: Some(ID),
                 amount: "3 items, 10.0 GiB".into(),
+                group: None,
             })
         );
         // Half a second after the last one: not shown, though a step on.
@@ -2618,6 +2936,7 @@ mod tests {
                 kind: Kind::Done,
                 copy: Some(ID),
                 amount: String::new(),
+                group: None,
             })
         );
         // Pasted while it came: in there, nothing more to paste.
@@ -2751,7 +3070,7 @@ mod tests {
             .filter_map(|(i, id)| p.plan(&lost(*id), s(3000 + i as u64)))
             .map(|n| match n {
                 Show::Note { copy, .. } => copy,
-                Show::Close => None,
+                _ => None,
             })
             .collect();
         assert_eq!(told, [Some(ID)], "one note for five");
@@ -2773,6 +3092,236 @@ mod tests {
         };
         assert!(p.plan(&not_sent, s(9000)).is_some());
         assert_eq!(p.plan(&not_sent, s(9100)), None);
+    }
+
+    /// Drives `p` as the notification thread does: each of `notices` at
+    /// its time, and a count of failures whenever one is due. What it
+    /// shows, and when.
+    fn drive(p: &mut Planner, notices: &[(Instant, Notice)]) -> Vec<(Instant, Show)> {
+        let mut out = Vec::new();
+        let due = |p: &mut Planner, until: Instant, out: &mut Vec<(Instant, Show)>| {
+            while let Some(at) = p.due().filter(|at| *at <= until) {
+                out.extend(p.recount(at).into_iter().map(|s| (at, s)));
+            }
+        };
+        for (at, n) in notices {
+            due(p, *at, &mut out);
+            out.extend(p.plan(n, *at).map(|s| (*at, s)));
+            out.extend(p.recount(*at).into_iter().map(|s| (*at, s)));
+        }
+        if let Some((last, _)) = notices.last() {
+            due(p, *last + Duration::from_secs(3600), &mut out);
+        }
+        out
+    }
+
+    /// The counts said by `shows` after the first note, which they are to
+    /// begin with.
+    fn counts(shows: &[(Instant, Show)], group: Group) -> Vec<(Instant, u64)> {
+        let Some((_, Show::Note { group: g, .. })) = shows.first() else {
+            panic!("no note first: {shows:?}");
+        };
+        assert_eq!(*g, Some(group));
+        shows[1..]
+            .iter()
+            .map(|(at, s)| match s {
+                Show::Again { group: g, body, .. } if *g == group => {
+                    let n = body.split(' ').next().unwrap().parse().unwrap();
+                    (*at, n)
+                }
+                other => panic!("not a count: {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn failures_for_one_reason_are_counted_in_their_first_note() {
+        let t0 = Instant::now();
+        let why = Reason::Other("256 copies coming in already".into());
+        let refused = |i: u64| Notice::NotReceived {
+            id: ID + i,
+            why: why.clone(),
+        };
+        // 300 at once, 10 ms apart: the note at once, as before, and the
+        // count once it is due.
+        let mut p = Planner::new(Lang::En, PACE);
+        let notices: Vec<_> = (0..300)
+            .map(|i| (t0 + Duration::from_millis(10 * i), refused(i)))
+            .collect();
+        let shows = drive(&mut p, &notices);
+        assert_eq!(
+            shows[0],
+            (
+                t0,
+                Show::Note {
+                    title: "Files not received".into(),
+                    body: "256 copies coming in already".into(),
+                    kind: Kind::Failed,
+                    copy: Some(ID),
+                    amount: String::new(),
+                    group: Some(Group::NotReceived),
+                }
+            )
+        );
+        assert_eq!(counts(&shows, Group::NotReceived), [(t0 + RECOUNT, 300)]);
+        assert_eq!(
+            shows[1].1,
+            Show::Again {
+                group: Group::NotReceived,
+                title: "Files not received".into(),
+                body: "300 copies: 256 copies coming in already".into(),
+            }
+        );
+
+        // 300, 2 s apart: one note whose count goes up, no more often than
+        // RECOUNT, to all of them.
+        let mut p = Planner::new(Lang::En, PACE);
+        let notices: Vec<_> = (0..300)
+            .map(|i| (t0 + Duration::from_secs(2 * i), refused(i)))
+            .collect();
+        let shows = drive(&mut p, &notices);
+        let counts = counts(&shows, Group::NotReceived);
+        assert!((190..=200).contains(&counts.len()), "{}", counts.len());
+        assert_eq!(counts.last().map(|c| c.1), Some(300));
+        for w in counts.windows(2) {
+            assert!(w[1].1 > w[0].1, "{w:?}");
+            assert!(w[1].0 - w[0].0 >= RECOUNT, "{w:?}");
+        }
+        assert!(counts[0].0 - t0 >= RECOUNT);
+
+        // In the settings' language; one alone says no count.
+        let mut p = Planner::new(Lang::Ko, PACE);
+        let shows = drive(
+            &mut p,
+            &[(t0, refused(0)), (t0 + Duration::from_secs(1), refused(1))],
+        );
+        assert!(
+            matches!(&shows[1].1, Show::Again { body, .. }
+                if body == "복사 2개: 256 copies coming in already"),
+            "{shows:?}"
+        );
+        let mut p = Planner::new(Lang::En, PACE);
+        assert_eq!(drive(&mut p, &[(t0, refused(0))]).len(), 1);
+        assert_eq!(p.due(), None);
+    }
+
+    #[test]
+    fn copies_not_sent_and_not_received_are_counted_apart() {
+        let t0 = Instant::now();
+        let s = |ms: u64| t0 + Duration::from_millis(ms);
+        let not_sent = Notice::NotSent {
+            why: Reason::NoChannel,
+        };
+        let lost = |id| Notice::NotReceived {
+            id,
+            why: Reason::ConnectionLost,
+        };
+        let mut p = Planner::new(Lang::En, PACE);
+        let shows = drive(
+            &mut p,
+            &[
+                (s(0), not_sent.clone()),
+                (s(10), lost(ID)),
+                (s(20), not_sent.clone()),
+                (s(30), lost(ID + 1)),
+                (s(40), lost(ID + 2)),
+            ],
+        );
+        let groups: Vec<_> = shows
+            .iter()
+            .map(|(_, s)| match s {
+                Show::Note { group, copy, .. } => (*group, *copy, String::new()),
+                Show::Again { group, body, .. } => (Some(*group), None, body.clone()),
+                Show::Close => (None, None, String::new()),
+            })
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                (Some(Group::NotSent), None, String::new()),
+                (Some(Group::NotReceived), Some(ID), String::new()),
+                (
+                    Some(Group::NotSent),
+                    None,
+                    "2 copies: No file connection to the other computer.".into()
+                ),
+                (
+                    Some(Group::NotReceived),
+                    None,
+                    "3 copies: The connection was lost.".into()
+                ),
+            ]
+        );
+        // Another reason begins a note of its own, and is counted there.
+        let mut p = Planner::new(Lang::En, PACE);
+        let other = |id| Notice::NotReceived {
+            id,
+            why: Reason::Checksum,
+        };
+        let shows = drive(
+            &mut p,
+            &[
+                (s(0), lost(ID)),
+                (s(10), other(ID + 1)),
+                (s(20), other(ID + 2)),
+            ],
+        );
+        assert_eq!(shows.len(), 3, "{shows:?}");
+        assert!(
+            matches!(&shows[2].1, Show::Again { body, .. } if body.starts_with("2 copies: The SHA-256"))
+        );
+    }
+
+    #[test]
+    fn a_failure_whose_progress_was_shown_begins_the_count_in_its_place() {
+        let t0 = Instant::now();
+        let s = |ms: u64| t0 + Duration::from_millis(ms);
+        let of = |id: u64, got: u64| Notice::Receiving {
+            id,
+            items: 1,
+            got,
+            total: 100,
+        };
+        let lost = |id| Notice::NotReceived {
+            id,
+            why: Reason::ConnectionLost,
+        };
+        let mut p = Planner::new(Lang::En, PACE);
+        let shows = drive(
+            &mut p,
+            &[
+                (s(0), of(ID, 0)),
+                (s(10), of(ID + 1, 0)),
+                (s(1000), of(ID, 30)),
+                (s(1500), lost(ID)),
+                (s(1501), lost(ID + 1)),
+            ],
+        );
+        let bodies: Vec<_> = shows
+            .iter()
+            .map(|(_, s)| match s {
+                Show::Note {
+                    body, copy, group, ..
+                } => (body.clone(), *copy, *group),
+                Show::Again { body, group, .. } => (body.clone(), None, Some(*group)),
+                Show::Close => (String::new(), None, None),
+            })
+            .collect();
+        assert_eq!(
+            bodies[1..],
+            [
+                (
+                    "The connection was lost.".into(),
+                    Some(ID),
+                    Some(Group::NotReceived)
+                ),
+                (
+                    "2 copies: The connection was lost.".into(),
+                    None,
+                    Some(Group::NotReceived)
+                ),
+            ]
+        );
     }
 
     #[test]
@@ -2803,6 +3352,7 @@ mod tests {
             M::CalledOff,
             M::Quit,
             M::More,
+            M::Times,
             M::NeedsAccess,
             M::NeedsAccessBody,
             M::ServerChanged,
@@ -2838,6 +3388,7 @@ mod tests {
                 kind: Kind::Failed,
                 copy: None,
                 amount: String::new(),
+                group: None,
             }
         );
     }
@@ -2906,6 +3457,7 @@ mod tests {
                     kind: Kind::Failed,
                     copy: Some(ID),
                     amount: String::new(),
+                    group: Some(Group::NotReceived),
                 }),
                 "{why:?}"
             );
@@ -2984,6 +3536,7 @@ mod tests {
                 kind: Kind::Done,
                 copy: Some(1),
                 amount: String::new(),
+                group: None,
             })
         );
         assert_eq!(
@@ -3005,6 +3558,20 @@ mod tests {
             kind,
             copy,
             amount: String::new(),
+            group: None,
+        }
+    }
+
+    /// The note that begins a count of failures of copies not received.
+    #[cfg(target_os = "linux")]
+    fn first_note(copy: u64) -> Show {
+        Show::Note {
+            title: "t".into(),
+            body: "b".into(),
+            kind: Kind::Failed,
+            copy: Some(copy),
+            amount: String::new(),
+            group: Some(Group::NotReceived),
         }
     }
 
@@ -3052,7 +3619,7 @@ mod tests {
     /// one with that tag.
     fn left(list: &mut Vec<(Option<u64>, String)>, calls: &[Call], s: &Show) {
         let title = match s {
-            Show::Note { title, .. } => title.clone(),
+            Show::Note { title, .. } | Show::Again { title, .. } => title.clone(),
             Show::Close => String::new(),
         };
         for call in calls {
@@ -3062,7 +3629,7 @@ mod tests {
                     list.retain(|(t, _)| *t != Some(c));
                     list.push((Some(c), title.clone()));
                 }
-                Call::Update(_) => {}
+                Call::Update(_) | Call::Again(_) => {}
                 Call::Remove(c) => list.retain(|(t, _)| *t != Some(c)),
             }
         }
@@ -3146,18 +3713,30 @@ mod tests {
     #[test]
     fn toast_xml_escapes_its_text() {
         assert_eq!(
-            toast_xml("a & b", "x < y \"q\" 'z' 파일 > 1", Kind::Failed, None),
+            toast_xml(
+                "a & b",
+                "x < y \"q\" 'z' 파일 > 1",
+                Kind::Failed,
+                None,
+                false
+            ),
             "<toast><visual><binding template=\"ToastGeneric\"><text>a &amp; b</text>\
              <text>x &lt; y &quot;q&quot; &apos;z&apos; 파일 &gt; 1</text></binding></visual></toast>"
         );
         assert_eq!(
-            toast_xml("파일 받는 중 <&>", "ignored", Kind::Progress(5), None),
+            toast_xml(
+                "파일 받는 중 <&>",
+                "ignored",
+                Kind::Progress(5),
+                None,
+                false
+            ),
             "<toast><visual><binding template=\"ToastGeneric\"><text>파일 받는 중 &lt;&amp;&gt;</text>\
              <progress value=\"{progressValue}\" status=\"{progressStatus}\"/>\
              </binding></visual><audio silent=\"true\"/></toast>"
         );
         assert_eq!(
-            toast_xml("t", "b", Kind::Progress(5), Some(("A <b>", 0xab))),
+            toast_xml("t", "b", Kind::Progress(5), Some(("A <b>", 0xab)), false),
             "<toast><visual><binding template=\"ToastGeneric\"><text>t</text>\
              <progress value=\"{progressValue}\" status=\"{progressStatus}\"/>\
              </binding></visual><actions><action content=\"A &lt;b&gt;\" \
@@ -3166,14 +3745,34 @@ mod tests {
         );
         // Only progress has a button.
         assert_eq!(
-            toast_xml("t", "b", Kind::Failed, Some(("x", 1))),
-            toast_xml("t", "b", Kind::Failed, None)
+            toast_xml("t", "b", Kind::Failed, Some(("x", 1)), false),
+            toast_xml("t", "b", Kind::Failed, None, false)
         );
         assert_eq!(xml_text("&amp;"), "&amp;amp;");
         assert_eq!(toast_value(0), "0.00");
         assert_eq!(toast_value(37), "0.37");
         assert_eq!(toast_value(100), "1.00");
         assert_eq!(toast_value(200), "1.00");
+    }
+
+    #[test]
+    fn a_count_of_failures_updates_their_note_wherever_it_is() {
+        let again = Show::Again {
+            group: Group::NotSent,
+            title: "t".into(),
+            body: "2 copies: b".into(),
+        };
+        for in_place in [true, false] {
+            let mut o = OnScreen::default();
+            o.calls(&note(Kind::Progress(1), Some(ID)), in_place);
+            assert_eq!(o.calls(&again, in_place), [Call::Again(Group::NotSent)]);
+            // The progress on screen stays.
+            assert_eq!(o.calls(&Show::Close, in_place), [Call::Remove(ID)]);
+        }
+        // A toast of failures takes its text from its data.
+        let xml = toast_xml("t", "a < b", Kind::Failed, None, true);
+        assert!(xml.contains("<text>{noteBody}</text>"), "{xml}");
+        assert!(!xml.contains("a &lt; b"), "{xml}");
     }
 
     #[test]
@@ -3286,15 +3885,18 @@ mod tests {
 
         // GNOME Shell: a banner at normal urgency, lowered at once; updates
         // in place at low urgency.
-        assert_eq!(steps(None, &progress(a), true), [n(0, NORMAL), Step::Lower]);
-        assert_eq!(steps(on(a, 7), &progress(a), true), [n(7, LOW)]);
+        assert_eq!(
+            steps(None, None, &progress(a), true),
+            [n(0, NORMAL), Step::Lower]
+        );
+        assert_eq!(steps(on(a, 7), None, &progress(a), true), [n(7, LOW)]);
         // Elsewhere low urgency, as before.
-        assert_eq!(steps(None, &progress(a), false), [n(0, LOW)]);
-        assert_eq!(steps(on(a, 7), &progress(a), false), [n(7, LOW)]);
+        assert_eq!(steps(None, None, &progress(a), false), [n(0, LOW)]);
+        assert_eq!(steps(on(a, 7), None, &progress(a), false), [n(7, LOW)]);
 
         // Another copy: the progress left from the one before goes.
         assert_eq!(
-            steps(on(a, 7), &progress(b), true),
+            steps(on(a, 7), None, &progress(b), true),
             [Step::Close(7), n(0, NORMAL), Step::Lower]
         );
 
@@ -3303,27 +3905,27 @@ mod tests {
         for kind in [Kind::Done, Kind::Failed] {
             for gnome in [true, false] {
                 assert_eq!(
-                    steps(on(a, 7), &note(kind, Some(a)), gnome),
+                    steps(on(a, 7), None, &note(kind, Some(a)), gnome),
                     [Step::Close(7), n(0, NORMAL)]
                 );
             }
         }
         // Not the copy coming in: its progress stays.
         assert_eq!(
-            steps(on(a, 7), &note(Kind::Failed, Some(b)), true),
+            steps(on(a, 7), None, &note(Kind::Failed, Some(b)), true),
             [n(0, NORMAL)]
         );
         assert_eq!(
-            steps(on(a, 7), &note(Kind::Failed, None), true),
+            steps(on(a, 7), None, &note(Kind::Failed, None), true),
             [n(0, NORMAL)]
         );
         assert_eq!(
-            steps(None, &note(Kind::Done, Some(a)), true),
+            steps(None, None, &note(Kind::Done, Some(a)), true),
             [n(0, NORMAL)]
         );
 
-        assert_eq!(steps(on(a, 7), &Show::Close, true), [Step::Close(7)]);
-        assert_eq!(steps(None, &Show::Close, true), []);
+        assert_eq!(steps(on(a, 7), None, &Show::Close, true), [Step::Close(7)]);
+        assert_eq!(steps(None, None, &Show::Close, true), []);
     }
 
     #[cfg(target_os = "linux")]
@@ -3346,6 +3948,34 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn linux_counts_failures_in_place_of_their_note() {
+        use backend::{LOW, NORMAL, Slot, Step, steps};
+        let n = |replaces, urgency| Step::Notify { replaces, urgency };
+        let again = Show::Again {
+            group: Group::NotReceived,
+            title: "t".into(),
+            body: "2 copies: b".into(),
+        };
+        let progress = Some((ID, Slot::Shown(3)));
+        // In place; on GNOME Shell quietly, so that it does not pop up
+        // again on each count. The progress on screen stays.
+        let shown = Some(Slot::Shown(7));
+        assert_eq!(steps(progress, shown, &again, true), [n(7, LOW)]);
+        assert_eq!(steps(progress, shown, &again, false), [n(7, NORMAL)]);
+        // Closed by the server: a new one, quietly.
+        for gnome in [true, false] {
+            assert_eq!(steps(None, Some(Slot::Expired), &again, gnome), [n(0, LOW)]);
+            // Closed by the user, or never shown: no more of it.
+            assert_eq!(steps(None, Some(Slot::Dismissed), &again, gnome), []);
+            assert_eq!(steps(None, None, &again, gnome), []);
+        }
+        // The note that begins them shows as any other.
+        let first = first_note(ID + 1);
+        assert_eq!(steps(progress, shown, &first, true), [n(0, NORMAL)]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn linux_shows_a_closed_progress_anew_unless_the_user_closed_it() {
         use backend::{LOW, NORMAL, Slot, Step, closed, steps};
         let n = |replaces, urgency| Step::Notify { replaces, urgency };
@@ -3358,23 +3988,35 @@ mod tests {
         for reason in [1, 3, 4] {
             let p = closed(on, 7, reason);
             assert_eq!(p, Some((a, Slot::Expired)), "{reason}");
-            assert_eq!(steps(p, &progress(a), true), [n(0, LOW)]);
-            assert_eq!(steps(p, &progress(a), false), [n(0, LOW)]);
+            assert_eq!(steps(p, None, &progress(a), true), [n(0, LOW)]);
+            assert_eq!(steps(p, None, &progress(a), false), [n(0, LOW)]);
             // Nothing to close at its end.
-            assert_eq!(steps(p, &note(Kind::Done, Some(a)), true), [n(0, NORMAL)]);
-            assert_eq!(steps(p, &Show::Close, true), []);
+            assert_eq!(
+                steps(p, None, &note(Kind::Done, Some(a)), true),
+                [n(0, NORMAL)]
+            );
+            assert_eq!(steps(p, None, &Show::Close, true), []);
         }
         // Closed by the user: no more progress of that copy; its end shows.
         let p = closed(on, 7, 2);
         assert_eq!(p, Some((a, Slot::Dismissed)));
-        assert_eq!(steps(p, &progress(a), true), []);
-        assert_eq!(steps(p, &note(Kind::Failed, Some(a)), true), [n(0, NORMAL)]);
+        assert_eq!(steps(p, None, &progress(a), true), []);
+        assert_eq!(
+            steps(p, None, &note(Kind::Failed, Some(a)), true),
+            [n(0, NORMAL)]
+        );
         // The next copy pops up again.
-        assert_eq!(steps(p, &progress(b), true), [n(0, NORMAL), Step::Lower]);
+        assert_eq!(
+            steps(p, None, &progress(b), true),
+            [n(0, NORMAL), Step::Lower]
+        );
 
         // Another notification closed: nothing changes.
         assert_eq!(closed(on, 8, 1), on);
         assert_eq!(closed(on, 0, 1), on);
+        assert_eq!(backend::slot_closed(Slot::Shown(7), 8, 2), Slot::Shown(7));
+        assert_eq!(backend::slot_closed(Slot::Shown(7), 7, 2), Slot::Dismissed);
+        assert_eq!(backend::slot_closed(Slot::Shown(7), 7, 1), Slot::Expired);
         assert_eq!(closed(None, 7, 1), None);
     }
 
@@ -3490,8 +4132,15 @@ mod tests {
             kind: Kind::Progress(pct),
             copy: Some(ID),
             amount: "1 item, 1.0 GiB".into(),
+            group: None,
         };
         let done = note(Kind::Done, Some(ID));
+        let first = first_note(ID + 1);
+        let again = |n: u64| Show::Again {
+            group: Group::NotReceived,
+            title: "Files not received".into(),
+            body: format!("{n} copies: b"),
+        };
         let serve = |name| {
             let notified = Arc::new(Mutex::new(Vec::new()));
             let closed = Arc::new(Mutex::new(Vec::new()));
@@ -3526,6 +4175,13 @@ mod tests {
         bus.show(&done, "Cancel");
         assert_eq!(calls(&notified), [(0, NORMAL, false, 2)]);
         assert_eq!(*lock(&closed), [1]);
+        // Failures counted in their note, quietly.
+        bus.show(&first, "Cancel");
+        bus.show(&again(2), "Cancel");
+        assert_eq!(
+            calls(&notified),
+            [(0, NORMAL, false, 3), (3, LOW, false, 3)]
+        );
         drop(bus);
         conn.release_name(DEST).unwrap();
         drop(conn);
@@ -3562,6 +4218,27 @@ mod tests {
         bus.show(&done, "Cancel");
         assert_eq!(calls(&notified), [(0, NORMAL, false, 3)]);
         assert!(lock(&closed).is_empty(), "nothing left to close");
+        // Failures counted in their note: in place while it is on screen,
+        // a new one once it expired, none once the user closed it.
+        bus.show(&first, "Cancel");
+        bus.show(&again(2), "Cancel");
+        assert_eq!(
+            calls(&notified),
+            [(0, NORMAL, false, 4), (4, NORMAL, false, 4)]
+        );
+        gone(4, 1);
+        bus.show(&again(3), "Cancel");
+        bus.show(&again(4), "Cancel");
+        assert_eq!(
+            calls(&notified),
+            [(0, LOW, false, 5), (5, NORMAL, false, 5)]
+        );
+        gone(5, 2);
+        bus.show(&again(5), "Cancel");
+        assert_eq!(calls(&notified), []);
+        // The next run of them begins anew.
+        bus.show(&first, "Cancel");
+        assert_eq!(calls(&notified), [(0, NORMAL, false, 6)]);
         drop(bus);
         conn.release_name(DEST).unwrap();
         drop(conn);
@@ -3629,6 +4306,33 @@ mod tests {
             }
             assert_eq!(shows.len(), 4, "{shows:?}");
         }
+    }
+
+    /// The notification thread with this desktop's notifications: 266
+    /// copies refused one after the other, 30 ms apart, as many as a sender
+    /// offering empty copies without end gets refused past the 256 coming
+    /// in at once. One notification says so, and its count goes up every 3
+    /// seconds to 266. In the language of `LANG`. For a throwaway session
+    /// with a notification daemon (see the report of this change); run with
+    /// `--ignored`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs a session bus with a notification daemon"]
+    fn real_refusals_are_counted_in_one_notification() {
+        let (tx, rx) = mpsc::channel();
+        let notify = thread::spawn(move || run(rx, backend::open(Arc::new(|_| {}))));
+        let why = Reason::Other("256 copies coming in already".into());
+        for id in 1..=266 {
+            let n = Notice::NotReceived {
+                id,
+                why: why.clone(),
+            };
+            tx.send(Msg::Notice(n)).unwrap();
+            thread::sleep(Duration::from_millis(30));
+        }
+        thread::sleep(RECOUNT + Duration::from_secs(1));
+        drop(tx);
+        notify.join().unwrap();
     }
 
     /// A notification that fails connects the bus again: the cancel button
@@ -3729,6 +4433,7 @@ mod tests {
                 kind: Kind::Done,
                 copy: None,
                 amount: String::new(),
+                group: None,
             })
         );
         p.set_lang(Lang::En);
