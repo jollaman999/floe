@@ -650,6 +650,7 @@ impl Engine {
     /// takes (Linux capture). Returns true to swallow it.
     #[cfg(any(not(windows), test))]
     pub fn on_evdev_key(&mut self, code: u32, down: bool, out: &mut Vec<Out>) -> bool {
+        self.check_live(out);
         if !self.is_remote() {
             return false;
         }
@@ -1943,6 +1944,59 @@ pub(crate) mod tests {
                     down: false
                 }),
             ]
+        );
+    }
+
+    #[test]
+    fn an_evdev_key_goes_to_the_session_that_took_over() {
+        let mut e = single(RIGHT, CLIENT);
+        let live = e.live.clone();
+        let mut out = Vec::new();
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        let v = e.virtual_cursor().unwrap();
+        // The client's lock screen helper connects in place of session 1.
+        live.hand_over(
+            0,
+            1,
+            Present {
+                id: 2,
+                size: CLIENT,
+                scale_pct: 100,
+                monitors: Monitors::default(),
+            },
+        );
+        out.clear();
+        assert!(e.on_evdev_key(28, true, &mut out));
+        assert!(e.on_evdev_key(28, false, &mut out));
+        assert_eq!(
+            out,
+            [
+                Out::Target(2),
+                Out::Send(Msg::Enter { x: v.0, y: v.1 }),
+                Out::Send(Msg::Key {
+                    code: 28,
+                    down: true
+                }),
+                Out::Send(Msg::Key {
+                    code: 28,
+                    down: false
+                }),
+            ]
+        );
+        // Session 2 going away with nothing in its place brings it home:
+        // the next key is the server's.
+        live.set(0, None);
+        out.clear();
+        assert!(!e.on_evdev_key(30, true, &mut out));
+        assert!(
+            matches!(
+                out[..],
+                [Out::Left {
+                    reason: LeaveReason::Gone,
+                    ..
+                }]
+            ),
+            "{out:?}"
         );
     }
 
