@@ -15,6 +15,12 @@
 //! button-up is posted onto it, behind the capture's event tap: the drag ends
 //! on Floe's own window, declined, and falls onto no other window.
 //!
+//! On a client ([`MacDragSource::holding`]) the server puts the button-up in
+//! right after the crossing, while the cursor is still on the strip: the
+//! strip declines the drop and the drag ends there by itself. Nothing is
+//! posted when it is over: a button still held then is the one of a drag the
+//! server carries in.
+//!
 //! AppKit windows live on the main thread, and their drag messages arrive
 //! through its event loop: the windows are made there (through the main
 //! dispatch queue) and the main thread has to run [`pump_main`] for the drags
@@ -841,6 +847,8 @@ mod imp {
     pub struct MacDragSource {
         windows: Arc<Mutex<Vec<Window>>>,
         shared: Option<Arc<Shared>>,
+        /// A crossed drag ends by itself (see [`MacDragSource::holding`]).
+        hold: bool,
     }
 
     impl MacDragSource {
@@ -849,7 +857,23 @@ mod imp {
             MacDragSource {
                 windows: Arc::default(),
                 shared: None,
+                hold: false,
             }
+        }
+
+        /// For a client, where the button-up after a crossing is put in on
+        /// this computer over the strip, which declines it: `end_drag`
+        /// posts no button-up of its own.
+        pub fn holding(log: Log) -> MacDragSource {
+            let mut s = MacDragSource::new(log);
+            s.hold = true;
+            s
+        }
+
+        /// The active displays in the order [`Edge::server_monitor`] numbers
+        /// them, as the strips are placed on them.
+        pub fn monitors() -> Vec<Rect> {
+            monitors()
         }
     }
 
@@ -920,6 +944,9 @@ mod imp {
         }
 
         fn end_drag(&mut self) {
+            if self.hold {
+                return;
+            }
             on_main(|| {
                 // SAFETY: on the main thread.
                 let cover = match unsafe { open_window(around(cursor(), COVER), None, COVER_LEVEL) }

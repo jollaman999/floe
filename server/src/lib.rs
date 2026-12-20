@@ -1573,7 +1573,12 @@ where
         let live = Arc::new(layout::Live::new(plan.len()));
         let drag = drag::DragState::new();
         let sinking = drag.clone();
-        let sink = sink::open_server_sink(log_line, Box::new(move |on| sinking.set_sinking(on)));
+        // A test gives the hub a fake sink, or none: never the session's own.
+        let sink = if cfg!(test) {
+            None
+        } else {
+            sink::open_server_sink(log_line, Box::new(move |on| sinking.set_sinking(on)))
+        };
         Hub {
             shared: layout::Shared {
                 plan: Arc::new(plan),

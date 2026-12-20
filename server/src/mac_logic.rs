@@ -1,15 +1,19 @@
 //! The parts of the macOS capture that need no macOS calls, so their tests
 //! run on every platform: key codes for the engine, modifier state from event
-//! flags, buttons, wheel and screen geometry.
+//! flags, buttons, wheel, screen geometry and the calls for the server sink.
 
 use proto::mac_keys;
 use proto::{BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, WHEEL_DELTA};
 
 use crate::edge::Rect;
+use crate::engine::Out;
 use crate::keymap;
+use crate::sink::ServerSink;
 
 /// macOS virtual key code of Caps Lock.
 pub const KEY_CAPS_LOCK: u16 = 0x39;
+/// macOS virtual key code of Escape.
+pub const KEY_ESCAPE: u16 = 0x35;
 
 /// The engine takes keys as the Windows low-level hook reports them: a
 /// virtual key that tells keys apart, and a scan code it turns into an evdev
@@ -125,6 +129,63 @@ pub fn button_of(number: i64) -> Option<u8> {
     })
 }
 
+/// The macOS mouse button number of `BUTTON_*`: the other way from
+/// [`button_of`].
+pub fn button_number(button: u8) -> Option<i64> {
+    (0..=4).find(|&n| button_of(n) == Some(button))
+}
+
+/// A call for the server sink, handed on once the cursor is where the event
+/// that made it left it: the sink's drag begins under the cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SinkCall {
+    /// `Out::SinkStart`.
+    Start {
+        id: u64,
+        names: Vec<String>,
+        buttons: u32,
+    },
+    /// `Out::SinkUp`.
+    Up(u8),
+    /// The cursor went over to a client: a drop the sink still holds would
+    /// land on the server wherever the cursor is when its files come.
+    Leave,
+    /// Escape went down on the server.
+    Escape,
+}
+
+impl SinkCall {
+    /// The call `out` makes, if any.
+    pub(crate) fn of(out: &Out) -> Option<SinkCall> {
+        match out {
+            Out::SinkStart { id, names, buttons } => Some(SinkCall::Start {
+                id: *id,
+                names: names.clone(),
+                buttons: *buttons,
+            }),
+            Out::SinkUp(button) => Some(SinkCall::Up(*button)),
+            Out::Entered { .. } => Some(SinkCall::Leave),
+            Out::Send(_) | Out::Motion(..) | Out::Target(_) | Out::Left { .. } => None,
+        }
+    }
+
+    /// The call of key `keycode` going down or up while the cursor is on a
+    /// client (`remote`) or not: macOS ends its drag at Escape, and the
+    /// sink's drag has to end with it.
+    pub(crate) fn of_key(keycode: u16, down: bool, remote: bool) -> Option<SinkCall> {
+        (keycode == KEY_ESCAPE && down && !remote).then_some(SinkCall::Escape)
+    }
+
+    pub(crate) fn hand_on(self, sink: &dyn ServerSink) {
+        match self {
+            SinkCall::Start { id, names, buttons } => sink.start(id, names, buttons),
+            SinkCall::Up(button) => sink.up(button),
+            SinkCall::Leave => sink.leave(),
+            SinkCall::Escape => sink.escape(),
+        }
+    }
+}
+
 /// Wheel for `Msg::Wheel` from a scroll event's line deltas
 /// (kCGScrollWheelEventFixedPtDeltaAxis1 and 2): positive axis 1 is up and
 /// positive axis 2 is left, while the message has positive dx to the right.
@@ -164,8 +225,10 @@ pub fn source_size(monitors: &[Rect], at: (i32, i32)) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{Engine, Out};
+    use crate::engine::{Engine, LeaveReason};
     use proto::Msg;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
 
     #[test]
     fn every_reachable_key_comes_out_of_the_engine_as_its_evdev_code() {
@@ -368,5 +431,128 @@ mod tests {
             e.on_raw_motion(1, 1, &mut Vec::new());
         }
         assert_eq!(at(&e), (start.0 + 1, start.1 + 1));
+    }
+
+    #[test]
+    fn a_button_number_goes_back_to_its_button() {
+        for b in [
+            BUTTON_LEFT,
+            BUTTON_RIGHT,
+            BUTTON_MIDDLE,
+            BUTTON_BACK,
+            BUTTON_FORWARD,
+        ] {
+            let n = button_number(b).unwrap();
+            assert_eq!(button_of(n), Some(b), "button {b}");
+        }
+        assert_eq!(button_number(BUTTON_LEFT), Some(0));
+        assert_eq!(button_number(BUTTON_RIGHT), Some(1));
+        assert_eq!(button_number(0), None);
+        assert_eq!(button_number(BUTTON_FORWARD + 1), None);
+    }
+
+    #[test]
+    fn the_sink_hears_of_its_drag_and_of_the_cursor_leaving() {
+        let start = Out::SinkStart {
+            id: 7,
+            names: vec!["a.txt".into()],
+            buttons: 1 << BUTTON_LEFT,
+        };
+        assert_eq!(
+            SinkCall::of(&start),
+            Some(SinkCall::Start {
+                id: 7,
+                names: vec!["a.txt".into()],
+                buttons: 1 << BUTTON_LEFT,
+            })
+        );
+        assert_eq!(
+            SinkCall::of(&Out::SinkUp(BUTTON_RIGHT)),
+            Some(SinkCall::Up(BUTTON_RIGHT))
+        );
+        let entered = Out::Entered {
+            client: (0, 5),
+            server: (1919, 5),
+        };
+        assert_eq!(SinkCall::of(&entered), Some(SinkCall::Leave));
+        for other in [
+            Out::Send(Msg::Leave),
+            Out::Motion(1, 2),
+            Out::Target(3),
+            Out::Left {
+                reason: LeaveReason::Edge,
+                warp: (0, 0),
+            },
+        ] {
+            assert_eq!(SinkCall::of(&other), None, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn only_escape_going_down_on_the_server_calls_the_sink_drag_off() {
+        assert_eq!(
+            SinkCall::of_key(KEY_ESCAPE, true, false),
+            Some(SinkCall::Escape)
+        );
+        assert_eq!(SinkCall::of_key(KEY_ESCAPE, false, false), None);
+        assert_eq!(SinkCall::of_key(KEY_ESCAPE, true, true), None);
+        assert_eq!(SinkCall::of_key(KEY_CAPS_LOCK, true, false), None);
+    }
+
+    /// Records the calls of the server sink.
+    #[derive(Default)]
+    struct Heard(Mutex<Vec<String>>);
+
+    impl Heard {
+        fn put(&self, call: String) {
+            self.0.lock().unwrap().push(call);
+        }
+    }
+
+    impl crate::SinkFiles for Heard {
+        fn files(&self, _id: u64, _paths: Vec<PathBuf>) {}
+        fn coming(&self, _f: clip::files::Finished) {}
+        fn cancel(&self, _id: u64) {}
+    }
+
+    impl ServerSink for Heard {
+        fn start(&self, id: u64, names: Vec<String>, buttons: u32) {
+            self.put(format!("start {id} {names:?} {buttons:#x}"));
+        }
+        fn up(&self, button: u8) {
+            self.put(format!("up {button}"));
+        }
+        fn leave(&self) {
+            self.put("leave".into());
+        }
+        fn escape(&self) {
+            self.put("escape".into());
+        }
+    }
+
+    #[test]
+    fn each_call_reaches_the_sink_as_its_own() {
+        let heard = Heard::default();
+        for call in [
+            SinkCall::Start {
+                id: 9,
+                names: vec!["d".into()],
+                buttons: 1 << BUTTON_LEFT,
+            },
+            SinkCall::Up(BUTTON_LEFT),
+            SinkCall::Escape,
+            SinkCall::Leave,
+        ] {
+            call.hand_on(&heard);
+        }
+        assert_eq!(
+            *heard.0.lock().unwrap(),
+            [
+                format!("start 9 [\"d\"] {:#x}", 1 << BUTTON_LEFT),
+                format!("up {BUTTON_LEFT}"),
+                "escape".to_string(),
+                "leave".to_string(),
+            ]
+        );
     }
 }

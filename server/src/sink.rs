@@ -20,6 +20,11 @@
 //! leaving for a client ([`ServerSink::leave`]), Escape here
 //! ([`ServerSink::escape`]) and the capture stopping ([`ServerSink::stop`]).
 //!
+//! On macOS the sink is the clients' (`dnd::sink_mac`): the press lands on
+//! its panel under the cursor and starts an `NSDraggingSession` there. Its
+//! buttons are posted after the capture's event tap, and a copy still coming
+//! is dragged as file promises, which drop at the release.
+//!
 //! In an X11 session the capture cannot swallow the release: the sink's
 //! drag grabs the pointer and the real release drops, whatever the core
 //! holds back; a copy not all in yet has its file list held back instead
@@ -106,7 +111,19 @@ pub(crate) fn open_server_sink(log: Log, sinking: Sinking) -> Option<Arc<dyn Ser
             log,
         )
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        let host = MacHost { log };
+        let sink = Box::new(dnd::sink_mac::MacDragSink::new(log));
+        // A copy whose promised files were all cancelled in Finder is not
+        // read by anything any more.
+        dnd::sink_mac::stop_copies_with(clip::files::cancel_copy);
+        queued(
+            Dropper::new(sink, host, clip::files::incoming_root(), sinking),
+            log,
+        )
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         let _ = (log, sinking);
         None
@@ -114,7 +131,10 @@ pub(crate) fn open_server_sink(log: Log, sinking: Sinking) -> Option<Arc<dyn Ser
 }
 
 /// `d` on a thread of its own, or `None` (logged) when it did not start.
-#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+#[cfg_attr(
+    not(any(windows, target_os = "linux", target_os = "macos")),
+    allow(dead_code)
+)]
 fn queued<H: Host + Clone + 'static>(
     d: Result<Dropper<H>, String>,
     log: Log,
@@ -475,6 +495,32 @@ impl Host for WinHost {
     fn button(&self, button: u8, down: bool) {
         let what = if down { "down" } else { "up" };
         match crate::win::put_sink_button(button, down) {
+            Ok(()) => (self.log)(format_args!(
+                "file drag from a client: put button {button} {what} in"
+            )),
+            Err(e) => (self.log)(format_args!(
+                "file drag from a client: putting button {button} {what} in: {e}"
+            )),
+        }
+    }
+
+    fn log(&self, args: fmt::Arguments<'_>) {
+        (self.log)(args);
+    }
+}
+
+/// Puts the buttons in on macOS, after the capture's event tap.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+struct MacHost {
+    log: Log,
+}
+
+#[cfg(target_os = "macos")]
+impl Host for MacHost {
+    fn button(&self, button: u8, down: bool) {
+        let what = if down { "down" } else { "up" };
+        match crate::mac::put_sink_button(button, down) {
             Ok(()) => (self.log)(format_args!(
                 "file drag from a client: put button {button} {what} in"
             )),

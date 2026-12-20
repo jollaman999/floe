@@ -9,6 +9,14 @@
 //! fields and swallowed, as are buttons, wheel and keys. Leaving attaches the
 //! cursor again at the edge it left from.
 //!
+//! A file drag that comes over from a client is dropped here by the server
+//! sink (`dnd::sink_mac`): the capture hands it `Out::SinkStart` and
+//! `Out::SinkUp` once the cursor is where the event left it, and so Escape
+//! pressed here and the cursor leaving again, which call its drag off. The
+//! buttons the sink puts in ([`put_sink_button`]) are posted after this tap,
+//! which so does not see them; the release of the real button is swallowed
+//! here by the engine and handed to the sink.
+//!
 //! The tap needs the Accessibility permission (Privacy & Security), given to
 //! the program or to the terminal it runs in.
 
@@ -28,10 +36,11 @@ use crate::edge::Rect;
 use crate::engine::{Engine, Out};
 use crate::layout::{self, Root};
 use crate::mac_logic::{
-    KEY_CAPS_LOCK, button_of, desktop, engine_key, modifier_down, monitor_at, source_size, wheel_of,
+    KEY_CAPS_LOCK, SinkCall, button_number, button_of, desktop, engine_key, modifier_down,
+    monitor_at, source_size, wheel_of,
 };
 use crate::pointer;
-use crate::{Capture, CaptureParams, Event, MotionOut, ServerError};
+use crate::{Capture, CaptureParams, Event, MotionOut, ServerError, SinkSlot};
 
 type CFTypeRef = *const c_void;
 type CFStringRef = *const c_void;
@@ -85,6 +94,15 @@ unsafe extern "C" {
     fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
     fn CGEventTapIsEnabled(tap: CFMachPortRef) -> bool;
     fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
+    fn CGEventCreate(source: *mut c_void) -> CGEventRef;
+    fn CGEventCreateMouseEvent(
+        source: *mut c_void,
+        ty: u32,
+        position: CGPoint,
+        button: u32,
+    ) -> CGEventRef;
+    fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
+    fn CGEventPost(tap: u32, event: CGEventRef);
     fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
     fn CGEventGetDoubleValueField(event: CGEventRef, field: u32) -> f64;
     fn CGEventGetFlags(event: CGEventRef) -> u64;
@@ -136,6 +154,9 @@ unsafe extern "C" {
 
 // CGEventTapLocation, CGEventTapPlacement, CGEventTapOptions.
 const HID_EVENT_TAP: u32 = 0;
+/// kCGSessionEventTap: after the capture's tap, so the events posted there
+/// do not come back to it.
+const SESSION_EVENT_TAP: u32 = 1;
 const HEAD_INSERT_EVENT_TAP: u32 = 0;
 const TAP_OPTION_DEFAULT: u32 = 0;
 
@@ -158,6 +179,7 @@ const TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
 const TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
 
 // CGEventField.
+const MOUSE_CLICK_STATE: u32 = 1;
 const MOUSE_BUTTON_NUMBER: u32 = 3;
 const MOUSE_DELTA_X: u32 = 4;
 const MOUSE_DELTA_Y: u32 = 5;
@@ -314,6 +336,11 @@ struct Ctx {
     out: Vec<Out>,
     monitors: Vec<Rect>,
     stats: Stats,
+    /// Drops here the files of a drag from a client, if this server can.
+    sink: SinkSlot,
+    /// Calls for the sink, handed on once the cursor is put where the event
+    /// left it.
+    sink_out: Vec<SinkCall>,
 }
 
 impl Ctx {
@@ -363,8 +390,15 @@ impl Ctx {
                 self.engine.on_wheel(dx, dy, out)
             }
             KEY_DOWN | KEY_UP => {
-                let (vk, scan, ext) = engine_key(int(KEYBOARD_KEYCODE) as u16);
-                self.engine.on_key(vk, scan, ext, ty == KEY_DOWN, out)
+                let keycode = int(KEYBOARD_KEYCODE) as u16;
+                let (vk, scan, ext) = engine_key(keycode);
+                let swallow = self.engine.on_key(vk, scan, ext, ty == KEY_DOWN, out);
+                if let Some(call) =
+                    SinkCall::of_key(keycode, ty == KEY_DOWN, self.engine.is_remote())
+                {
+                    self.sink_out.push(call);
+                }
+                swallow
             }
             FLAGS_CHANGED => {
                 let keycode = int(KEYBOARD_KEYCODE) as u16;
@@ -390,6 +424,9 @@ impl Ctx {
     fn flush(&mut self) -> Option<CursorAction> {
         let mut action = None;
         for out in self.out.drain(..) {
+            if let Some(call) = SinkCall::of(&out) {
+                self.sink_out.push(call);
+            }
             match out {
                 Out::Send(msg) => {
                     let _ = self.events.send(Event::Send(msg));
@@ -467,6 +504,62 @@ impl Ctx {
             .unwrap_or_default();
         log!("current rate {motions} Hz (mouse events {moves}/s, send errors {errors}){at}");
     }
+}
+
+/// Hands the calls in `calls` on to the sink, if there is one.
+fn hand_on(sink: &SinkSlot, calls: Vec<SinkCall>) {
+    if calls.is_empty() {
+        return;
+    }
+    if let Some(sink) = crate::lock(sink).clone() {
+        for call in calls {
+            call.hand_on(&*sink);
+        }
+    }
+}
+
+/// The mouse event of `button` (`BUTTON_*`) going down or up at the cursor,
+/// as a click.
+///
+/// # Safety
+/// The event returned is the caller's to release.
+unsafe fn sink_button_event(button: u8, down: bool) -> Result<CGEventRef, String> {
+    let number = button_number(button).ok_or_else(|| format!("no macOS button {button}"))?;
+    let ty = match (number, down) {
+        (0, true) => LEFT_MOUSE_DOWN,
+        (0, false) => LEFT_MOUSE_UP,
+        (1, true) => RIGHT_MOUSE_DOWN,
+        (1, false) => RIGHT_MOUSE_UP,
+        (_, true) => OTHER_MOUSE_DOWN,
+        (_, false) => OTHER_MOUSE_UP,
+    };
+    unsafe {
+        let probe = CGEventCreate(null_mut());
+        if probe.is_null() {
+            return Err("cannot read where the cursor is".into());
+        }
+        let at = CGEventGetLocation(probe);
+        CFRelease(probe);
+        let e = CGEventCreateMouseEvent(null_mut(), ty, at, number as u32);
+        if e.is_null() {
+            return Err("cannot make the mouse event".into());
+        }
+        CGEventSetIntegerValueField(e, MOUSE_BUTTON_NUMBER, number);
+        CGEventSetIntegerValueField(e, MOUSE_CLICK_STATE, 1);
+        Ok(e)
+    }
+}
+
+/// Puts `button` (`BUTTON_*`) in down or up where the cursor is, for the
+/// server sink's drag: posted after the capture's tap, which so lets it by.
+pub(crate) fn put_sink_button(button: u8, down: bool) -> Result<(), String> {
+    // SAFETY: the event is posted and released here.
+    unsafe {
+        let e = sink_button_event(button, down)?;
+        CGEventPost(SESSION_EVENT_TAP, e);
+        CFRelease(e);
+    }
+    Ok(())
 }
 
 fn point((x, y): (i32, i32)) -> CGPoint {
@@ -567,10 +660,16 @@ unsafe extern "C" fn tap_callback(
         return event;
     }
     // SAFETY: the event the tap was called with.
-    let done = with_ctx(|c| (unsafe { c.on_event(ty, event) }, c.flush()));
+    let done = with_ctx(|c| {
+        let swallow = unsafe { c.on_event(ty, event) };
+        let action = c.flush();
+        let calls = std::mem::take(&mut c.sink_out);
+        (swallow, action, calls, c.sink.clone())
+    });
     match done {
-        Some((swallow, action)) => {
+        Some((swallow, action, calls, sink)) => {
             apply(action);
+            hand_on(&sink, calls);
             if swallow { null_mut() } else { event }
         }
         None => event,
@@ -590,6 +689,7 @@ fn capture_thread(
     }
     log_screens(&monitors);
     let roots = p.engine.roots();
+    let sink = p.sink.clone();
     CTX.with(|c| {
         *c.borrow_mut() = Some(Ctx {
             roots,
@@ -599,6 +699,8 @@ fn capture_thread(
             out: Vec::new(),
             monitors,
             stats: Stats::default(),
+            sink: p.sink,
+            sink_out: Vec::new(),
         })
     });
     let mask = EVENTS.iter().fold(0u64, |m, t| m | (1u64 << t));
@@ -674,14 +776,55 @@ fn capture_thread(
     let released = with_ctx(|c| {
         let was_remote = c.engine.is_remote();
         c.engine.release(&mut c.out);
-        (was_remote, c.flush())
+        let action = c.flush();
+        (was_remote, action, std::mem::take(&mut c.sink_out))
     });
     CTX.with(|c| c.borrow_mut().take());
-    let (was_remote, action) = released.unwrap_or((false, None));
+    let (was_remote, action, calls) = released.unwrap_or((false, None, Vec::new()));
     apply(action);
+    hand_on(&sink, calls);
+    // The engine no longer swallows the release of the sink's drag button.
+    if let Some(sink) = crate::lock(&sink).clone() {
+        sink.stop();
+    }
     if was_remote {
         log!("input capture stopped while remote, local input released");
     } else {
         log!("input capture stopped");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proto::{BUTTON_FORWARD, BUTTON_MIDDLE};
+
+    #[cfg_attr(target_os = "macos", link(name = "CoreGraphics", kind = "framework"))]
+    unsafe extern "C" {
+        fn CGEventGetType(event: CGEventRef) -> u32;
+    }
+
+    #[test]
+    fn a_sink_button_is_a_click_of_that_button_at_the_cursor() {
+        let cases = [
+            (BUTTON_LEFT, true, LEFT_MOUSE_DOWN, 0),
+            (BUTTON_LEFT, false, LEFT_MOUSE_UP, 0),
+            (BUTTON_RIGHT, true, RIGHT_MOUSE_DOWN, 1),
+            (BUTTON_RIGHT, false, RIGHT_MOUSE_UP, 1),
+            (BUTTON_MIDDLE, true, OTHER_MOUSE_DOWN, 2),
+            (BUTTON_FORWARD, false, OTHER_MOUSE_UP, 4),
+        ];
+        for (button, down, ty, number) in cases {
+            // SAFETY: made and released here; nothing is posted.
+            unsafe {
+                let e = sink_button_event(button, down).unwrap();
+                assert_eq!(CGEventGetType(e), ty, "button {button} down {down}");
+                assert_eq!(CGEventGetIntegerValueField(e, MOUSE_BUTTON_NUMBER), number);
+                assert_eq!(CGEventGetIntegerValueField(e, MOUSE_CLICK_STATE), 1);
+                CFRelease(e);
+            }
+        }
+        // SAFETY: fails before making anything.
+        assert!(unsafe { sink_button_event(0, true) }.is_err());
     }
 }

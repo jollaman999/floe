@@ -203,7 +203,19 @@ pub(crate) fn system() -> System {
             };
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        System {
+            source: Box::new(|| {
+                Some(Box::new(dnd::source_mac::MacDragSource::holding(|args| {
+                    log(args.to_string())
+                })) as Box<dyn DragSource>)
+            }),
+            monitors: Box::new(dnd::source_mac::MacDragSource::monitors),
+            sink_dirs: Box::new(|_| Vec::new()),
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         System {
             source: Box::new(|| None),
