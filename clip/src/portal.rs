@@ -258,16 +258,27 @@ impl Clipboard for PortalClipboard {
         if !s.gate.peer_clear(fp) {
             return Ok(false);
         }
-        lock(&s.offered).clear();
-        // A selection of no type: nothing to paste.
         set_selection(s, Vec::new())?;
+        lock(&s.offered).clear();
         Ok(true)
     }
 }
 
-/// `Clipboard.SetSelection`: this session offers `types`.
+/// The options of `Clipboard.SetSelection` offering `types`. No types is
+/// no `mime_types` at all: GNOME refuses an empty list (the portal does
+/// not say so) and keeps offering what was there, while without the key
+/// this session stops owning the clipboard.
+fn selection_options<'a>(types: Vec<&'a str>) -> HashMap<&'static str, Value<'a>> {
+    if types.is_empty() {
+        return HashMap::new();
+    }
+    HashMap::from([("mime_types", types.into())])
+}
+
+/// `Clipboard.SetSelection`: this session offers `types`, or when there
+/// are none, stops owning the clipboard.
 fn set_selection(s: &Shared, types: Vec<&str>) -> Result<(), ClipError> {
-    let options: HashMap<&str, Value> = HashMap::from([("mime_types", types.into())]);
+    let options = selection_options(types);
     s.conn
         .call_method(
             Some(PORTAL),
@@ -686,6 +697,18 @@ pub(crate) fn read_all(fd: OwnedFd, limit: usize, wait: Duration) -> io::Result<
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn no_types_to_offer_is_a_selection_without_mime_types() {
+        assert!(super::selection_options(Vec::new()).is_empty());
+        let types = vec!["text/plain;charset=utf-8", "text/plain"];
+        let options = super::selection_options(types.clone());
+        assert_eq!(options.len(), 1);
+        assert_eq!(
+            options.get("mime_types"),
+            Some(&zbus::zvariant::Value::from(types))
+        );
+    }
 
     #[test]
     fn offered_types_are_read_bare_or_wrapped_in_a_structure() {
