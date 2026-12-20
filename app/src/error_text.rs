@@ -187,11 +187,13 @@ pub enum E {
     FaultNoFile,
     FaultEndedShort,
     FaultSaid,
+    NeedsAccess,
+    NeedsAccessInput,
 }
 
 impl E {
     #[cfg(test)]
-    const ALL: [E; 167] = [
+    const ALL: [E; 169] = [
         E::WeakSecret,
         E::NotASize,
         E::ZeroSize,
@@ -359,6 +361,8 @@ impl E {
         E::FaultNoFile,
         E::FaultEndedShort,
         E::FaultSaid,
+        E::NeedsAccess,
+        E::NeedsAccessInput,
     ];
 
     fn all(self) -> [&'static str; 8] {
@@ -2075,6 +2079,26 @@ impl E {
                 "Die Kopie, aus der sie kam, wurde nicht empfangen: {a}.",
                 "La copie d'où elle venait n'a pas été reçue : {a}.",
                 "La copia de la que venía no se recibió: {a}.",
+            ],
+            E::NeedsAccess => [
+                "Waiting for Accessibility: allow Floe (or the terminal it runs in) under System Settings > Privacy & Security > Accessibility; it goes on by itself",
+                "손쉬운 사용 권한을 기다리는 중: 시스템 설정 > 개인정보 보호 및 보안 > 손쉬운 사용에서 Floe(또는 Floe 를 실행한 터미널)를 허용하세요. 허용하면 저절로 이어집니다",
+                "アクセシビリティの許可を待っています: システム設定 > プライバシーとセキュリティ > アクセシビリティで Floe (または実行しているターミナル) を許可してください。許可すると自動で続きます",
+                "正在等待辅助功能权限：请在“系统设置 > 隐私与安全性 > 辅助功能”中允许 Floe(或运行它的终端)；允许后会自动继续",
+                "正在等待輔助使用權限：請在「系統設定 > 隱私權與安全性 > 輔助使用」中允許 Floe(或執行它的終端機)；允許後會自動繼續",
+                "Warte auf Bedienungshilfen: Floe (oder das Terminal, in dem es läuft) unter Systemeinstellungen > Datenschutz & Sicherheit > Bedienungshilfen erlauben; es geht von selbst weiter",
+                "En attente d'Accessibilité : autorisez Floe (ou le terminal où il tourne) dans Réglages Système > Confidentialité et sécurité > Accessibilité ; il reprend tout seul",
+                "Esperando Accesibilidad: permita Floe (o el terminal en que se ejecuta) en Ajustes del Sistema > Privacidad y seguridad > Accesibilidad; continúa solo",
+            ],
+            E::NeedsAccessInput => [
+                "Waiting for Accessibility: allow Floe (or the terminal it runs in) under System Settings > Privacy & Security > Accessibility, and Input Monitoring too; it goes on by itself",
+                "손쉬운 사용 권한을 기다리는 중: 시스템 설정 > 개인정보 보호 및 보안의 손쉬운 사용과 입력 모니터링에서 Floe(또는 Floe 를 실행한 터미널)를 허용하세요. 허용하면 저절로 이어집니다",
+                "アクセシビリティの許可を待っています: システム設定 > プライバシーとセキュリティのアクセシビリティと入力監視で Floe (または実行しているターミナル) を許可してください。許可すると自動で続きます",
+                "正在等待辅助功能权限：请在“系统设置 > 隐私与安全性”的“辅助功能”和“输入监控”中允许 Floe(或运行它的终端)；允许后会自动继续",
+                "正在等待輔助使用權限：請在「系統設定 > 隱私權與安全性」的「輔助使用」和「輸入監控」中允許 Floe(或執行它的終端機)；允許後會自動繼續",
+                "Warte auf Bedienungshilfen: Floe (oder das Terminal, in dem es läuft) unter Systemeinstellungen > Datenschutz & Sicherheit > Bedienungshilfen und auch unter Eingabeüberwachung erlauben; es geht von selbst weiter",
+                "En attente d'Accessibilité : autorisez Floe (ou le terminal où il tourne) dans Réglages Système > Confidentialité et sécurité > Accessibilité, ainsi que dans Surveillance de l'entrée ; il reprend tout seul",
+                "Esperando Accesibilidad: permita Floe (o el terminal en que se ejecuta) en Ajustes del Sistema > Privacidad y seguridad > Accesibilidad, y también en Monitorización de entrada; continúa solo",
             ],
         }
     }

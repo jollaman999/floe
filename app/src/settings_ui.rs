@@ -4267,6 +4267,10 @@ pub fn tray_labels_in(lang: Lang) -> [String; tray::LABEL_COUNT] {
     .map(|k| k.text(lang).to_string());
     let [a, b, c, d, e, f, g, h, i, changed, failures @ ..] = words;
     let [refused, timed_out, unreachable, closed, secret, not_floe] = failures;
+    let cannot_connect = E::CannotConnect
+        .text(lang)
+        .replace("{a}", "{peer}")
+        .replace("{b}", "{why}");
     [
         a,
         b,
@@ -4285,6 +4289,9 @@ pub fn tray_labels_in(lang: Lang) -> [String; tray::LABEL_COUNT] {
         closed,
         secret,
         not_floe,
+        E::NeedsAccess.text(lang).to_string(),
+        E::NeedsAccessInput.text(lang).to_string(),
+        cannot_connect,
     ]
 }
 
@@ -4294,7 +4301,7 @@ pub fn tray_labels_in(lang: Lang) -> [String; tray::LABEL_COUNT] {
 pub fn cannot_connect(why: proto::status::Failure, lang: Lang) -> Option<String> {
     use proto::status::Failure;
     let why = match why {
-        Failure::Other => return None,
+        Failure::Other | Failure::NeedsAccess | Failure::NeedsAccessInput => return None,
         Failure::Refused => T::WhyRefused,
         Failure::TimedOut => T::WhyTimedOut,
         Failure::Unreachable => T::WhyUnreachable,

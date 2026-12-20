@@ -201,7 +201,8 @@ const ACCESS_POLL: Duration = Duration::from_secs(2);
 /// [`Status::wait_for_permission`]): macOS offers it to the user once, the
 /// status says where to turn it on. False when a quit came first.
 pub(crate) fn init_process(status: &Status) -> bool {
-    status.wait_for_permission(ACCESS_WAIT, ACCESS_POLL, |prompt| {
+    let failure = proto::status::Failure::NeedsAccessInput;
+    status.wait_for_permission(failure, ACCESS_WAIT, ACCESS_POLL, |prompt| {
         let granted = access_granted(prompt);
         if granted && !prompt {
             log!("Accessibility allowed, going on");

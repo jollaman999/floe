@@ -279,7 +279,7 @@ fn link_line(s: &Snapshot) -> String {
 }
 
 /// Each [`Failure`] but `Other` and its code in the status file.
-const FAILURES: [(Failure, &str); 7] = [
+const FAILURES: [(Failure, &str); 9] = [
     (Failure::Refused, "refused"),
     (Failure::TimedOut, "timed-out"),
     (Failure::Unreachable, "unreachable"),
@@ -287,6 +287,8 @@ const FAILURES: [(Failure, &str); 7] = [
     (Failure::SecretMismatch, "secret-mismatch"),
     (Failure::NotFloe, "not-floe"),
     (Failure::ServerChanged, "server-changed"),
+    (Failure::NeedsAccess, "needs-access"),
+    (Failure::NeedsAccessInput, "needs-access-input"),
 ];
 
 /// The state of the whole status file `text`, as [`status_text`] wrote it;
@@ -378,18 +380,7 @@ fn running_of(text: &str, lang: Lang) -> Option<Running> {
     } else {
         None
     };
-    // A reason without words of its own: the error is the state, its
-    // first words in `lang`.
-    let as_error =
-        snap.state == LinkState::Error && snap.mismatch.is_none() && snap.failure == Failure::Other;
-    let said = |line: &str| {
-        if as_error {
-            said_in(line, &snap.peer, lang)
-        } else {
-            line.to_string()
-        }
-    };
-    let status = said(&view.status_line);
+    let status = view.status_line.clone();
     let steady = tray::View::in_labels(
         as_role,
         &Snapshot {
@@ -401,11 +392,12 @@ fn running_of(text: &str, lang: Lang) -> Option<Running> {
     let title = match short {
         Some(s) if snap.peer.is_empty() => s,
         Some(s) => format!("{s} \u{b7} {}", snap.peer),
-        None => joined(&said(&steady.status_line), steady.peer_line.as_deref()),
+        None => joined(&steady.status_line, steady.peer_line.as_deref()),
     };
-    let detail = (snap.state == LinkState::Error && view.status_line != snap.error)
+    // The error in full when the state says it in other words or cut.
+    let detail = (snap.state == LinkState::Error)
         .then(|| said_in(&snap.error, &snap.peer, lang))
-        .filter(|e| !e.is_empty());
+        .filter(|e| !e.is_empty() && *e != status);
     Some(Running {
         role,
         status,
@@ -768,6 +760,40 @@ mod tests {
     }
 
     #[test]
+    fn waiting_for_a_permission_is_said_in_the_window_language() {
+        let s = Status::new();
+        let waited = s.wait_for_permission(
+            Failure::NeedsAccessInput,
+            "waiting for Accessibility",
+            Duration::from_millis(1),
+            |prompt| {
+                if !prompt {
+                    s.request_quit();
+                }
+                false
+            },
+        );
+        assert!(!waited);
+        let text = status_text(tray::Role::Server, &s.snapshot(), "");
+        let ko = running_of(text.trim(), Lang::Ko).unwrap();
+        assert!(
+            ko.status.starts_with("손쉬운 사용 권한을 기다리는 중"),
+            "{ko:?}"
+        );
+        assert!(ko.status.contains("입력 모니터링"), "{ko:?}");
+        // A client that cannot connect for another reason: the tray's words
+        // before what the system said.
+        let c = Status::new();
+        c.set_connecting("10.0.0.1:24900");
+        c.set_error("Cannot connect to 10.0.0.1:24900: i/o error: Host is down (os error 64)");
+        let text = status_text(tray::Role::Client, &c.snapshot(), "");
+        assert_eq!(
+            running_of(text.trim(), Lang::Ja).unwrap().status,
+            "10.0.0.1:24900 に接続できません: i/o error: Host is down (os error 64)"
+        );
+    }
+
+    #[test]
     fn the_title_says_why_in_a_few_words_and_the_server_once() {
         let addr = "10.0.0.1:24900";
         let s = Status::new();
@@ -788,7 +814,10 @@ mod tests {
             run(Lang::En).title,
             "Cannot connect (closed while connecting) \u{b7} 10.0.0.1:24900"
         );
-        for (f, _) in FAILURES {
+        let connecting = FAILURES
+            .iter()
+            .filter(|(f, _)| !matches!(f, Failure::NeedsAccess | Failure::NeedsAccessInput));
+        for &(f, _) in connecting {
             let text = text(f);
             for lang in Lang::ALL {
                 let r = running_of(text.trim(), lang).unwrap();

@@ -96,7 +96,16 @@ impl View {
             (None, LinkState::Connecting) => format!("{} {}…", label(6), s.peer),
             (None, LinkState::Error) => match failure_label(s.failure) {
                 Some(i) => cut(&label(i).replace("{peer}", &s.peer), LINE_MAX),
-                None => cut(&s.error, LINE_MAX),
+                None => match proto::status::cannot_connect_why(&s.error, &s.peer) {
+                    // What the system said, after words of the language.
+                    Some(why) if !s.peer.is_empty() => cut(
+                        &label(CANNOT_CONNECT)
+                            .replace("{peer}", &s.peer)
+                            .replace("{why}", why),
+                        LINE_MAX,
+                    ),
+                    _ => cut(&s.error, LINE_MAX),
+                },
             },
         };
         let peer_line = match (role, s.state) {
@@ -274,8 +283,14 @@ fn failure_label(f: Failure) -> Option<usize> {
         Failure::Closed => 14,
         Failure::SecretMismatch => 15,
         Failure::NotFloe => 16,
+        Failure::NeedsAccess => 17,
+        Failure::NeedsAccessInput => 18,
     })
 }
+
+/// The label of a failure to connect without words of its own: `{peer}`
+/// and `{why}`, what the system said, stand in it.
+const CANNOT_CONNECT: usize = 19;
 
 /// Shows the tray icon for `role`, or says why it cannot.
 /// The tray's words, in this order: Settings, About Floe, Quit, Connected,
@@ -283,8 +298,10 @@ fn failure_label(f: Failure) -> Option<usize> {
 /// a peer refused for another version, `{peer}` standing for it, what a
 /// client shows when its server's identity changed, and when it cannot
 /// connect: refused, no answer, unreachable, closed, another secret, not
-/// Floe (`{peer}` standing for the server).
-pub const LABEL_COUNT: usize = 17;
+/// Floe (`{peer}` standing for the server); on macOS, waiting for
+/// Accessibility (a client) and for Input Monitoring too (a server); and
+/// any other failure to connect, `{why}` standing for what the system said.
+pub const LABEL_COUNT: usize = 20;
 const ENGLISH: [&str; LABEL_COUNT] = [
     "Settings",
     "About Floe",
@@ -303,6 +320,12 @@ const ENGLISH: [&str; LABEL_COUNT] = [
     "Cannot connect to {peer}: the connection was closed",
     "The secret differs from the server's: copy it from the server again",
     "Cannot connect to {peer}: it is not a Floe server",
+    "Waiting for Accessibility: allow Floe (or the terminal it runs in) under System \
+     Settings > Privacy & Security > Accessibility; it goes on by itself",
+    "Waiting for Accessibility: allow Floe (or the terminal it runs in) under System \
+     Settings > Privacy & Security > Accessibility, and Input Monitoring too; it goes on by \
+     itself",
+    "Cannot connect to {peer}: {why}",
 ];
 
 static LABELS: std::sync::OnceLock<[String; LABEL_COUNT]> = std::sync::OnceLock::new();
@@ -531,8 +554,11 @@ mod tests {
             Failure::Closed,
             Failure::SecretMismatch,
             Failure::NotFloe,
+            Failure::NeedsAccess,
+            Failure::NeedsAccessInput,
         ];
         let mut used: Vec<usize> = all.iter().filter_map(|&f| failure_label(f)).collect();
+        used.push(CANNOT_CONNECT);
         used.sort();
         assert_eq!(used, (10..LABEL_COUNT).collect::<Vec<_>>());
         for f in all {

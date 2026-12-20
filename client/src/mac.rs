@@ -195,7 +195,8 @@ fn screen() -> Option<Screen> {
 /// Waits for the permission to post input (see
 /// [`Status::wait_for_permission`]); false when a quit came first.
 pub(crate) fn wait_for_access(status: &Status) -> bool {
-    status.wait_for_permission(ACCESS_WAIT, ACCESS_POLL, |prompt| {
+    let failure = proto::status::Failure::NeedsAccess;
+    status.wait_for_permission(failure, ACCESS_WAIT, ACCESS_POLL, |prompt| {
         let granted = access_granted(prompt);
         if granted && !prompt {
             log("Accessibility allowed, going on");

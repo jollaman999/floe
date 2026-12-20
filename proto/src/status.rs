@@ -60,6 +60,11 @@ pub enum Failure {
     NotFloe,
     /// The server proved a key other than the one it was paired with.
     ServerChanged,
+    /// macOS: waiting for Accessibility to be allowed (a client).
+    NeedsAccess,
+    /// macOS: waiting for Accessibility and Input Monitoring to be allowed
+    /// (a server).
+    NeedsAccessInput,
 }
 
 /// The English error of a client that cannot connect to `server`, for
@@ -312,6 +317,7 @@ impl Status {
     /// requested first.
     pub fn wait_for_permission(
         &self,
+        failure: Failure,
         missing: &str,
         every: Duration,
         mut granted: impl FnMut(bool) -> bool,
@@ -319,7 +325,7 @@ impl Status {
         if granted(true) {
             return true;
         }
-        self.set_error(missing);
+        self.set_failed(failure, missing);
         self.permission.store(true, Ordering::Release);
         let mut looked = Instant::now();
         loop {
@@ -545,7 +551,7 @@ mod tests {
     fn a_permission_is_asked_for_once_and_looked_at_again_until_given() {
         let s = Status::new();
         let mut asked = Vec::new();
-        let given = s.wait_for_permission("allow it", MS, |prompt| {
+        let given = s.wait_for_permission(Failure::NeedsAccess, "allow it", MS, |prompt| {
             asked.push(prompt);
             asked.len() == 4
         });
@@ -565,7 +571,7 @@ mod tests {
     #[test]
     fn a_permission_given_at_once_changes_nothing() {
         let s = Status::new();
-        assert!(s.wait_for_permission("allow it", MS, |_| true));
+        assert!(s.wait_for_permission(Failure::NeedsAccess, "allow it", MS, |_| true));
         assert!(!s.waits_for_permission());
         assert_eq!(s.snapshot().state, LinkState::Waiting);
     }
@@ -583,7 +589,12 @@ mod tests {
             })
         };
         let started = Instant::now();
-        assert!(!s.wait_for_permission("allow it", Duration::from_secs(2), |_| false));
+        assert!(!s.wait_for_permission(
+            Failure::NeedsAccess,
+            "allow it",
+            Duration::from_secs(2),
+            |_| false
+        ));
         assert!(started.elapsed() < Duration::from_secs(1));
         quit.join().unwrap();
     }
