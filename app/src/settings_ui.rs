@@ -111,6 +111,9 @@ enum T {
     ClientNameSummary,
     Close,
     Saved,
+    FileChanged,
+    LoadFile,
+    KeepMine,
     NotRunning,
     ConnectionNote,
     Connected,
@@ -277,6 +280,12 @@ impl T {
             ),
             Close => ("Close", "닫기"),
             Saved => ("Saved", "저장함"),
+            FileChanged => (
+                "The settings file was changed outside this window. Your changes here are not saved yet.",
+                "설정 파일이 이 창 밖에서 바뀌었습니다. 이 창에서 고친 것은 아직 저장하지 않았습니다.",
+            ),
+            LoadFile => ("Load the file", "파일 내용 불러오기"),
+            KeepMine => ("Save mine over it", "내 것으로 덮어쓰기"),
             NotRunning => (
                 "No floe server or client is running",
                 "실행 중인 floe server·client 가 없습니다",
@@ -991,6 +1000,30 @@ impl T {
                 "Gespeichert",
                 "Enregistré",
                 "Guardado",
+            ],
+            FileChanged => [
+                "設定ファイルがこのウィンドウの外で変更されました。ここでの変更はまだ保存していません。",
+                "设置文件已在此窗口之外被更改。此处的更改尚未保存。",
+                "設定檔已在此視窗之外被變更。此處的變更尚未儲存。",
+                "Die Einstellungsdatei wurde außerhalb dieses Fensters geändert. Ihre Änderungen hier sind noch nicht gespeichert.",
+                "Le fichier de réglages a été modifié hors de cette fenêtre. Vos changements ici ne sont pas encore enregistrés.",
+                "El archivo de ajustes cambió fuera de esta ventana. Sus cambios aquí aún no se han guardado.",
+            ],
+            LoadFile => [
+                "ファイルを読み込む",
+                "载入文件",
+                "載入檔案",
+                "Datei laden",
+                "Charger le fichier",
+                "Cargar el archivo",
+            ],
+            KeepMine => [
+                "自分の変更で上書き",
+                "用我的更改覆盖",
+                "用我的變更覆寫",
+                "Meine darüber speichern",
+                "Enregistrer les miens par-dessus",
+                "Guardar los míos encima",
             ],
             NotRunning => [
                 "実行中の floe server・client はありません",
@@ -2077,6 +2110,20 @@ pub struct SettingsApp {
     form: Form,
     /// The form as the file holds it; Save is offered when they differ.
     loaded: Form,
+    /// The form as read from the file or last saved: what differs from it
+    /// is the user's, not saved yet.
+    unedited: Form,
+    /// The role and command-line options of a running server or client,
+    /// shown over the file.
+    running: Option<(Role, Config)>,
+    /// The settings file's text as this window last read or wrote it (empty
+    /// when there was none); `None` when it could not be read.
+    seen: Option<String>,
+    /// When the file was last looked at for a change made outside.
+    looked_at: Option<Instant>,
+    /// The file changed outside this window while the form had changes not
+    /// saved: nothing is saved over it until the user says which to keep.
+    outside: bool,
     error: Option<FormError>,
     /// The form a save of it failed with `error`; the error goes once the
     /// form is edited. Errors of the file as loaded stay.
@@ -2143,6 +2190,55 @@ pub struct SettingsApp {
     start_when_ready: bool,
 }
 
+/// The form of the settings file at `path` with the role and command-line
+/// options of a running server or client over it (`running`), so the window
+/// shows what runs; the form of the file alone; and why the file cannot be
+/// shown as it is, if it cannot.
+fn read_form(
+    path: Option<&Path>,
+    running: Option<(Role, Config)>,
+) -> (Form, Form, Option<FormError>) {
+    let (cfg, error) = match path {
+        // A secret not made by `floe pair` shows at its row, with the
+        // rest of the file in the form so a new one can be saved over it.
+        Some(p) => match config::load_keeping_secret(p) {
+            Ok((c, refused)) => (c, refused.map(|e| key_error("secret", e))),
+            Err(e) => (Config::default(), Some(e.into())),
+        },
+        None => (Config::default(), Some(FormError::NoFolder)),
+    };
+    let file_cfg = cfg.clone();
+    let (cfg, role) = match running {
+        Some((role, mut cli)) => {
+            // The file's layout wins over the one the command line gave:
+            // its `--side` would come back as a second, unnamed screen.
+            if cfg.side.is_some() || !cfg.clients.is_empty() {
+                cli.side = None;
+                cli.align = None;
+                cli.offset = None;
+                cli.server_monitor = None;
+            }
+            (cli.over(cfg.clone()), role)
+        }
+        None => {
+            let role = role_of(&cfg, cfg!(windows));
+            (cfg, role)
+        }
+    };
+    let form = Form::from_config(&cfg, role);
+    // A name written by hand that the window would not save shows at its
+    // row, to be fixed there.
+    let error = error.or_else(|| (role == Role::Client).then(|| form.name_error()).flatten());
+    // What the file holds, so options a running one was started with and
+    // the file lacks can be saved.
+    let loaded = Form::from_config(&file_cfg, role);
+    (form, loaded, error)
+}
+
+/// How often the settings window looks at its file for a change made
+/// outside it.
+const FILE_LOOK_EVERY: Duration = Duration::from_secs(1);
+
 impl SettingsApp {
     #[cfg(test)]
     pub fn new(path: Option<PathBuf>) -> Self {
@@ -2152,44 +2248,17 @@ impl SettingsApp {
     /// Like [`SettingsApp::new`], with the role and the command-line options of
     /// a running server or client over the file, so the window shows what runs.
     pub fn with_running(path: Option<PathBuf>, running: Option<(Role, Config)>) -> Self {
-        let (cfg, error) = match &path {
-            // A secret not made by `floe pair` shows at its row, with the
-            // rest of the file in the form so a new one can be saved over it.
-            Some(p) => match config::load_keeping_secret(p) {
-                Ok((c, refused)) => (c, refused.map(|e| key_error("secret", e))),
-                Err(e) => (Config::default(), Some(e.into())),
-            },
-            None => (Config::default(), Some(FormError::NoFolder)),
-        };
-        let file_cfg = cfg.clone();
-        let (cfg, role) = match running {
-            Some((role, mut cli)) => {
-                // The file's layout wins over the one the command line gave:
-                // its `--side` would come back as a second, unnamed screen.
-                if cfg.side.is_some() || !cfg.clients.is_empty() {
-                    cli.side = None;
-                    cli.align = None;
-                    cli.offset = None;
-                    cli.server_monitor = None;
-                }
-                (cli.over(cfg.clone()), role)
-            }
-            None => {
-                let role = role_of(&cfg, cfg!(windows));
-                (cfg, role)
-            }
-        };
-        let form = Form::from_config(&cfg, role);
-        // A name written by hand that the window would not save shows at its
-        // row, to be fixed there.
-        let error = error.or_else(|| (role == Role::Client).then(|| form.name_error()).flatten());
-        // What the file holds, so options a running one was started with and
-        // the file lacks can be saved.
-        let loaded = Form::from_config(&file_cfg, role);
+        let seen = path.as_deref().and_then(|p| read_text(p).ok());
+        let (form, loaded, error) = read_form(path.as_deref(), running.clone());
         let last_form = form.clone();
         SettingsApp {
             path,
             loaded,
+            unedited: form.clone(),
+            running,
+            seen,
+            looked_at: None,
+            outside: false,
             form,
             error,
             failed: None,
@@ -2277,6 +2346,12 @@ impl SettingsApp {
     }
 
     pub fn save(&mut self) -> bool {
+        // Not over a file changed outside since it was read: see
+        // [`Self::look_at_file`].
+        self.look_at_file();
+        if self.outside {
+            return false;
+        }
         let Some(path) = &self.path else {
             return false;
         };
@@ -2286,7 +2361,9 @@ impl SettingsApp {
         };
         match saved {
             Ok(()) => {
+                self.seen = read_text(path).ok();
                 self.loaded = self.form.clone();
+                self.unedited = self.form.clone();
                 self.error = None;
                 self.saved_at = Some(Instant::now());
                 true
@@ -2297,6 +2374,76 @@ impl SettingsApp {
                 self.saved_at = None;
                 false
             }
+        }
+    }
+
+    /// Reads the settings file again when it changed outside this window
+    /// (another settings window, `floe pair`, an editor): the form takes it
+    /// when nothing in the form waits to be saved. Else nothing is saved
+    /// over the file until the user says which to keep ([`Self::outside`]):
+    /// saving the form would put back what the file had before.
+    fn look_at_file(&mut self) {
+        if self.outside {
+            return;
+        }
+        let Some(path) = &self.path else {
+            return;
+        };
+        let Ok(text) = read_text(path) else {
+            return;
+        };
+        if self.seen.as_ref() == Some(&text) {
+            return;
+        }
+        if self.form == self.unedited {
+            self.reload();
+        } else {
+            self.outside = true;
+        }
+    }
+
+    /// [`Self::look_at_file`] once every [`FILE_LOOK_EVERY`].
+    fn follow_file(&mut self, ctx: &egui::Context) {
+        if self
+            .looked_at
+            .is_none_or(|t| t.elapsed() >= FILE_LOOK_EVERY)
+        {
+            self.looked_at = Some(Instant::now());
+            self.look_at_file();
+        }
+        ctx.request_repaint_after(FILE_LOOK_EVERY);
+    }
+
+    /// Takes the settings file as it is now into the form, dropping what
+    /// was not saved.
+    fn reload(&mut self) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        self.seen = read_text(&path).ok();
+        let (form, loaded, error) = read_form(Some(&path), self.running.clone());
+        self.unedited = form.clone();
+        self.last_form = form.clone();
+        self.form = form;
+        self.loaded = loaded;
+        self.error = error;
+        self.failed = None;
+        self.changed_at = None;
+        self.outside = false;
+        self.selected = self.selected.min(self.form.screens.len().saturating_sub(1));
+        self.drag = None;
+        self.renaming = None;
+        self.rename_error = None;
+    }
+
+    /// Saves the form over the file changed outside this window
+    /// ([`Self::outside`]).
+    fn keep_mine(&mut self) {
+        self.seen = self.path.as_deref().and_then(|p| read_text(p).ok());
+        self.outside = false;
+        if self.save() {
+            self.changed_at = None;
+            self.start_when_ready();
         }
     }
 
@@ -2404,6 +2551,9 @@ impl SettingsApp {
         let Some(at) = self.changed_at else {
             return;
         };
+        if self.outside {
+            return;
+        }
         if self.esc_taken || at.elapsed() < SETTLE {
             ctx.request_repaint_after(Duration::from_millis(200));
             return;
@@ -3433,6 +3583,44 @@ impl SettingsApp {
                 });
             });
     }
+
+    /// While the file changed outside this window and the form has changes
+    /// not saved ([`Self::outside`]), says so at the top of the window and
+    /// asks which to keep.
+    fn draw_outside(&mut self, ctx: &egui::Context) {
+        if !self.outside {
+            return;
+        }
+        let lang = self.lang;
+        let t = |k: T| k.text(lang);
+        let mut load = false;
+        let mut keep = false;
+        egui::Area::new(egui::Id::NULL.with("floe-file-changed"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 10.0])
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_max_width((ctx.content_rect().width() - 60.0).clamp(120.0, 520.0));
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(t(T::FileChanged))
+                                .color(ui.visuals().warn_fg_color)
+                                .strong(),
+                        )
+                        .wrap(),
+                    );
+                    ui.horizontal(|ui| {
+                        load = ui.button(t(T::LoadFile)).clicked();
+                        keep = ui.button(t(T::KeepMine)).clicked();
+                    });
+                });
+            });
+        if load {
+            self.reload();
+        } else if keep {
+            self.keep_mine();
+        }
+    }
 }
 
 /// Lays out the whole window in `ui`.
@@ -3443,6 +3631,7 @@ pub fn layout(app: &mut SettingsApp, ui: &mut egui::Ui) {
         ui.ctx().request_repaint();
     }
     app.forget_stale_error();
+    app.follow_file(ui.ctx());
     app.follow_language(ui.ctx());
     ROW_LANG.with(|l| l.set(app.lang));
     app.read_monitors(ui.ctx());
@@ -3459,6 +3648,7 @@ pub fn layout(app: &mut SettingsApp, ui: &mut egui::Ui) {
         app.content_h = out.content_size.y;
     });
     app.draw_notice(ui.ctx());
+    app.draw_outside(ui.ctx());
     app.fit_content(ui.ctx());
     app.esc_taken |= egui::Popup::is_any_open(ui.ctx());
 }
@@ -5282,6 +5472,50 @@ mod tests {
         assert_eq!(cfg.side, Some(Side::Left));
         assert_eq!(cfg.align, Some(Align::Center));
         assert_eq!(cfg.listen, Some("0.0.0.0:25000".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_file_changed_outside_is_taken_in_or_not_saved_over_unasked() {
+        let (path, dir) = temp_conf("outside");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = format!("role = client\nserver = example.invalid\nsecret = {SECRET}\n");
+        std::fs::write(&path, &file).unwrap();
+        let mut app = SettingsApp::new(Some(path.clone()));
+        // Nothing waits to be saved here: the form takes the file as it is.
+        std::fs::write(&path, format!("{file}name = other\n")).unwrap();
+        app.look_at_file();
+        let taken = (app.outside, app.form().name.clone());
+        // A change here not saved yet: the file is not saved over.
+        app.form_mut().notify = false;
+        std::fs::write(&path, format!("{file}name = third\n")).unwrap();
+        app.look_at_file();
+        let held = (app.outside, app.form().notify, app.form().name.clone());
+        let saved_over = app.save();
+        let untouched = config::load(&path).unwrap();
+        // Loading the file drops the change.
+        app.reload();
+        let loaded = (app.outside, app.form().notify, app.form().name.clone());
+        // Changed outside just before a save: not saved, until kept.
+        app.form_mut().notify = false;
+        std::fs::write(&path, format!("{file}name = fourth\n")).unwrap();
+        let raced = (app.save(), app.outside);
+        app.keep_mine();
+        let kept = (app.outside, config::load(&path).unwrap());
+        // What the window saved itself is no change from outside.
+        app.form_mut().notify = true;
+        let again = (app.save(), app.outside);
+        remove(&path, &dir);
+        assert_eq!(taken, (false, "other".to_string()));
+        assert_eq!(held, (true, false, "other".to_string()));
+        assert!(!saved_over);
+        assert_eq!(untouched.name.as_deref(), Some("third"));
+        assert_eq!(untouched.notify, None);
+        assert_eq!(loaded, (false, true, "third".to_string()));
+        assert_eq!(raced, (false, true));
+        assert!(!kept.0);
+        assert_eq!(kept.1.name.as_deref(), Some("third"), "the form's");
+        assert_eq!(kept.1.notify, Some(false));
+        assert_eq!(again, (true, false));
     }
 
     #[test]
