@@ -1915,6 +1915,13 @@ where
             }
             return;
         };
+        let msg = match msg {
+            Msg::DragFiles { transfer_id, names } if relayed.is_some() => Msg::DragFiles {
+                transfer_id,
+                names: relayed_names(names),
+            },
+            m => m,
+        };
         let cursor = match &msg {
             Msg::Enter { .. } => Some(layout::Cursor::Client(m.name.clone())),
             Msg::Leave => Some(layout::Cursor::Server),
@@ -2284,6 +2291,20 @@ where
     }
 }
 
+/// The top-level names a drag relayed through here goes on with: its copy
+/// lands here first, named as this system takes it, and goes on under
+/// those names (see `clip::files::list::local_top_names` and `names_of`).
+/// As they are when they do not check out: the copy is refused then.
+fn relayed_names(names: Vec<String>) -> Vec<String> {
+    match clip::files::list::local_top_names(&names) {
+        Ok(here) => {
+            let paths: Vec<PathBuf> = here.iter().map(PathBuf::from).collect();
+            clip::files::list::names_of(&paths)
+        }
+        Err(_) => names,
+    }
+}
+
 fn msg_name(m: &Msg) -> &'static str {
     match m {
         Msg::Hello { .. } => "Hello",
@@ -2319,6 +2340,25 @@ mod tests {
     use crate::layout::{Cursor, Watch};
     use proto::{BUTTON_LEFT, MotionReceiver};
     use std::sync::atomic::AtomicU32;
+
+    #[test]
+    fn a_relayed_drag_names_what_its_copy_goes_on_with() {
+        use clip::files::list::{Rules, from_wire, names_of};
+        let long = format!("{}.txt", "\u{d55c}".repeat(100));
+        let names = vec![long, "a".to_owned(), "b".to_owned()];
+        // The copy as it lands here, and as it goes on from here.
+        let offer: Vec<(String, u64)> = names.iter().map(|n| (n.clone(), 1)).collect();
+        let (landed, _) = from_wire(&offer, Rules::HERE).unwrap();
+        let paths: Vec<PathBuf> = landed.iter().map(|e| PathBuf::from(&e.name)).collect();
+        let sent = names_of(&paths);
+        assert_eq!(relayed_names(names.clone()), sent);
+        // Linux takes 255 bytes a part: 100 Hangul syllables are cut short.
+        if cfg!(target_os = "linux") {
+            assert_ne!(sent, names);
+        }
+        let bad = vec!["..".to_owned()];
+        assert_eq!(relayed_names(bad.clone()), bad);
+    }
 
     const SECRET: &str = "0123456789abcdef0123456789abcdef";
     const MON: edge::Rect = edge::Rect {
