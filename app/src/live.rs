@@ -89,9 +89,9 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// Takes the lock `name`, a file in [`dir`], trying for `wait`: `Ok(None)`
-/// while another process holds it. It is let go of when the file is dropped
-/// or the process ends, and not handed to programs this one starts.
-pub fn lock(name: &str, wait: Duration) -> io::Result<Option<File>> {
+/// while another process holds it. It is let go of when the [`Held`] is
+/// dropped or the process ends, and programs this one starts do not keep it.
+pub fn lock(name: &str, wait: Duration) -> io::Result<Option<Held>> {
     let dir = dir().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -102,13 +102,13 @@ pub fn lock(name: &str, wait: Duration) -> io::Result<Option<File>> {
 }
 
 /// [`lock`] in `dir`.
-pub fn lock_in(dir: &Path, name: &str, wait: Duration) -> io::Result<Option<File>> {
+pub fn lock_in(dir: &Path, name: &str, wait: Duration) -> io::Result<Option<Held>> {
     make_dir(dir)?;
     let f = open_private(&dir.join(name), false)?;
     let until = Instant::now() + wait;
     loop {
         match f.try_lock() {
-            Ok(()) => return Ok(Some(f)),
+            Ok(()) => return Ok(Some(Held(f))),
             Err(fs::TryLockError::WouldBlock) => {}
             Err(fs::TryLockError::Error(e)) => return Err(e),
         }
@@ -116,6 +116,26 @@ pub fn lock_in(dir: &Path, name: &str, wait: Duration) -> io::Result<Option<File
             return Ok(None);
         }
         thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A lock taken with [`lock`], let go of when dropped. It is unlocked before
+/// its file is closed: a program being started from another thread holds a
+/// copy of the descriptor from its fork until its exec, and closing alone
+/// would leave the lock held until then.
+pub struct Held(File);
+
+impl Held {
+    /// The locked file.
+    #[cfg(test)]
+    pub fn file(&self) -> &File {
+        &self.0
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
     }
 }
 
@@ -696,8 +716,11 @@ mod tests {
         );
         assert!(at.elapsed() >= Duration::from_millis(300));
         assert!(lock_in(&dir, "y.lock", Duration::ZERO).unwrap().is_some());
+        // What a program started from another thread holds until its exec.
+        let copy = first.as_ref().unwrap().file().try_clone().unwrap();
         drop(first);
         assert!(lock_in(&dir, "x.lock", Duration::ZERO).unwrap().is_some());
+        drop(copy);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

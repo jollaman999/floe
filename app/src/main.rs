@@ -745,7 +745,7 @@ const LOCK_WAIT: Duration = Duration::from_secs(30);
 /// The one-instance lock, held until dropped or the process ends.
 struct Lock {
     /// `None` when there is no folder to keep it in: then nothing is locked.
-    _file: Option<std::fs::File>,
+    _file: Option<live::Held>,
 }
 
 /// Takes the one-instance lock, trying for `wait`: `None` while another
