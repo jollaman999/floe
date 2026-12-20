@@ -128,6 +128,7 @@ enum T {
     NotifySummary,
     MaxCopySummary,
     ServerChanged,
+    Tagline,
 }
 
 impl T {
@@ -293,6 +294,10 @@ impl T {
             ServerChanged => (
                 "The server's identity changed: pair again",
                 "서버의 신원이 바뀌었습니다(다시 짝 맺기 필요)",
+            ),
+            Tagline => (
+                "Low-latency, pixel-precise KVM built for high polling rate mice.",
+                "폴링 레이트가 높은 마우스를 위해 만든, 지연이 낮고 픽셀 단위로 정확한 KVM.",
             ),
         };
         match lang {
@@ -903,6 +908,14 @@ impl T {
                 "Die Identität des Servers hat sich geändert: neu koppeln",
                 "L'identité du serveur a changé : appairez à nouveau",
                 "La identidad del servidor cambió: vuelva a emparejar",
+            ],
+            Tagline => [
+                "ポーリングレートの高いマウスのために作った、低遅延でピクセル単位に正確な KVM。",
+                "为高轮询率鼠标打造的低延迟、像素级精确的 KVM。",
+                "為高輪詢率滑鼠打造的低延遲、像素級精確的 KVM。",
+                "Pixelgenaues KVM mit geringer Latenz, gebaut für Mäuse mit hoher Abfragerate.",
+                "KVM à faible latence et précis au pixel près, conçu pour les souris à taux d'interrogation élevé.",
+                "KVM de baja latencia y precisión de píxel, hecho para ratones con alta tasa de sondeo.",
             ],
         };
         match lang {
@@ -2951,8 +2964,9 @@ fn theme_of_color_scheme(n: u32) -> Option<egui::Theme> {
 }
 
 /// Opens the settings window and returns when it closes.
-/// The Floe icon and name, centred at the top of the info window.
-fn header(ui: &mut egui::Ui) {
+/// The Floe icon and name, centred at the top of the info window, and the
+/// line under them in `lang`.
+fn header(ui: &mut egui::Ui, lang: Lang) {
     let id = egui::Id::NULL.with("floe-header-icon");
     let tex = ui.ctx().data_mut(|d| d.get_temp::<egui::TextureHandle>(id));
     let tex = tex.or_else(|| {
@@ -2975,10 +2989,7 @@ fn header(ui: &mut egui::Ui) {
             ui.add(egui::Image::new(t).fit_to_exact_size(egui::vec2(128.0, 128.0)));
         }
         ui.label(egui::RichText::new("Floe").size(30.0).strong());
-        ui.label(
-            egui::RichText::new("Low-latency, pixel-precise KVM built for high polling rate mice.")
-                .weak(),
-        );
+        ui.label(egui::RichText::new(T::Tagline.text(lang)).weak());
         ui.add_space(8.0);
     });
 }
@@ -3511,7 +3522,7 @@ impl eframe::App for InfoApp {
             let out = egui::ScrollArea::vertical()
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    header(ui);
+                    header(ui, self.lang);
                     group(ui, t(T::SectionProgram), |ui| {
                         egui::Grid::new("program").num_columns(2).show(ui, |ui| {
                             line(
@@ -4564,6 +4575,21 @@ mod tests {
                 let n = install_note(lang, at(), Some(started));
                 assert!(!n.contains('{'), "{lang:?}: {n}");
             }
+        }
+    }
+
+    #[test]
+    fn the_line_under_the_name_is_in_every_language() {
+        // English as the package says it.
+        assert_eq!(
+            T::Tagline.text(Lang::En),
+            format!("{}.", env!("CARGO_PKG_DESCRIPTION"))
+        );
+        let all: std::collections::HashSet<&str> =
+            Lang::ALL.iter().map(|&l| T::Tagline.text(l)).collect();
+        assert_eq!(all.len(), Lang::ALL.len());
+        for lang in Lang::ALL {
+            assert!(T::Tagline.text(lang).contains("KVM"), "{lang:?}");
         }
     }
 
