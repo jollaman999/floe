@@ -3278,9 +3278,24 @@ const INFO_WINDOW: &str = "floe-info";
 #[derive(Default)]
 struct Single {
     /// `None` when there is no folder to keep it in.
-    _lock: Option<std::fs::File>,
+    lock: Option<std::fs::File>,
     /// The listener, not blocking, and the key.
     wake: Option<(std::net::TcpListener, String)>,
+}
+
+impl Drop for Single {
+    fn drop(&mut self) {
+        if let Some(lock) = self.lock.take() {
+            let_go(lock);
+        }
+    }
+}
+
+/// Lets go of the lock `f` holds and closes it. Closing alone would leave
+/// it locked while a program being started from another thread holds a
+/// copy of the descriptor, from its fork until its exec.
+fn let_go(f: std::fs::File) {
+    let _ = f.unlock();
 }
 
 /// Takes the one-window lock `name` and listens for other Floes, or asks
@@ -3330,7 +3345,7 @@ fn single_in(dir: &Path, name: &str) -> Option<Single> {
         .map_err(|e| eprintln!("floe: other Floes cannot reach this window: {e}"))
         .ok();
     Some(Single {
-        _lock: Some(lock),
+        lock: Some(lock),
         wake,
     })
 }
@@ -3359,7 +3374,17 @@ fn poke(dir: &Path, name: &str, what: u8) -> bool {
 /// Whether the window `name` is open in `dir`: someone holds its lock.
 fn is_open(dir: &Path, name: &str) -> bool {
     let lock = format!("{name}.lock");
-    dir.join(&lock).exists() && matches!(crate::live::lock_in(dir, &lock, Duration::ZERO), Ok(None))
+    if !dir.join(&lock).exists() {
+        return false;
+    }
+    match crate::live::lock_in(dir, &lock, Duration::ZERO) {
+        Ok(None) => true,
+        Ok(Some(f)) => {
+            let_go(f);
+            false
+        }
+        Err(_) => false,
+    }
 }
 
 /// What another Floe of this user asked of the window holding `s`, if one
@@ -4626,6 +4651,28 @@ mod tests {
         assert!(again.is_some(), "free once the window closed");
         drop(again);
         assert!(!dir.join("other.lock").exists());
+        for f in ["w.lock", "w.port"] {
+            std::fs::remove_file(dir.join(f)).unwrap();
+        }
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::remove_dir(dir.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_window_lets_go_while_a_starting_program_holds_a_copy() {
+        let dir = std::env::temp_dir()
+            .join(format!("floe-single-copy-{}", std::process::id()))
+            .join("own");
+        let s = single_in(&dir, "w").unwrap();
+        // What a program started from another thread holds until its exec.
+        let copy = s.lock.as_ref().unwrap().try_clone().unwrap();
+        drop(s);
+        assert!(!is_open(&dir, "w"));
+        let again = single_in(&dir, "w");
+        assert!(again.is_some(), "free once the window closed");
+        drop(again);
+        drop(copy);
         for f in ["w.lock", "w.port"] {
             std::fs::remove_file(dir.join(f)).unwrap();
         }
