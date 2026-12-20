@@ -136,10 +136,10 @@ pub struct Engine {
     orphan_buttons: u32,
     /// Display scale in percent and size in pixels where the moves come from
     /// (the server monitor the cursor left), and the part of a pixel not
-    /// moved yet after scaling.
+    /// moved yet after scaling, in parts of the source size or scale.
     source_scale_pct: u16,
     source_size: Option<(u32, u32)>,
-    remainder: (f64, f64),
+    remainder: (i64, i64),
 }
 
 /// How long after a crossing a file drag the source reports is still
@@ -151,6 +151,15 @@ pub const LATE_DRAG: Duration = Duration::from_millis(300);
 
 fn bit(button: u8) -> u32 {
     1 << u32::from(button)
+}
+
+/// `d` pixels times `num / den` with `rem / den` of a pixel left from before,
+/// in whole pixels toward zero; what is left goes back to `rem`.
+fn scale(d: i32, (num, den): (u32, u32), rem: &mut i64) -> i32 {
+    let x = i128::from(d) * i128::from(num) + i128::from(*rem);
+    let den = i128::from(den);
+    *rem = (x % den) as i64;
+    (x / den).clamp(i32::MIN.into(), i32::MAX.into()) as i32
 }
 
 impl Engine {
@@ -177,7 +186,7 @@ impl Engine {
             orphan_buttons: 0,
             source_scale_pct: 100,
             source_size: None,
-            remainder: (0.0, 0.0),
+            remainder: (0, 0),
         }
     }
 
@@ -203,7 +212,7 @@ impl Engine {
     /// the client as it would on the server.
     pub fn set_source_scale_pct(&mut self, pct: u16) {
         self.source_scale_pct = pct.clamp(50, 400);
-        self.remainder = (0.0, 0.0);
+        self.remainder = (0, 0);
     }
 
     /// Size in pixels of the screen the moves for [`Engine::on_raw_motion`]
@@ -213,7 +222,7 @@ impl Engine {
     /// same hand movement as this one.
     pub fn set_source_size(&mut self, w: u32, h: u32) {
         self.source_size = (w > 0 && h > 0).then_some((w, h));
-        self.remainder = (0.0, 0.0);
+        self.remainder = (0, 0);
     }
 
     /// (dx, dy) in the current client's pixels, the cursor at `v` there.
@@ -227,21 +236,23 @@ impl Engine {
                     (client.size.w.max(1) as u32, client.size.h.max(1) as u32),
                     |m| (m.w, m.h),
                 );
-                (f64::from(w) / f64::from(sw), f64::from(h) / f64::from(sh))
+                ((w, sw), (h, sh))
             }
             None => {
-                let f = f64::from(client.scale_pct) / f64::from(self.source_scale_pct);
+                let f = (
+                    u32::from(client.scale_pct),
+                    u32::from(self.source_scale_pct),
+                );
                 (f, f)
             }
         };
-        if fx == 1.0 && fy == 1.0 {
+        if fx.0 == fx.1 && fy.0 == fy.1 {
             return (dx, dy);
         }
-        let x = f64::from(dx) * fx + self.remainder.0;
-        let y = f64::from(dy) * fy + self.remainder.1;
-        let (ix, iy) = (x.trunc(), y.trunc());
-        self.remainder = (x - ix, y - iy);
-        (ix as i32, iy as i32)
+        (
+            scale(dx, fx, &mut self.remainder.0),
+            scale(dy, fy, &mut self.remainder.1),
+        )
     }
 
     /// The clients next to the server, for probing the server borders.
@@ -1054,6 +1065,98 @@ pub(crate) mod tests {
         // On the 1920x1080 one it is as it was.
         e.on_raw_motion(10, 10, &mut out);
         assert_eq!(at(&e), (2570, start.1 - 30));
+    }
+
+    /// One client of `size` at `scale_pct` in slot 0.
+    fn scaling(size: Size, scale_pct: u16) -> Engine {
+        let s = shared(vec![Placement::unnamed(Side::Right)]);
+        s.live.set(
+            0,
+            Some(Present {
+                id: 1,
+                size,
+                scale_pct,
+                monitors: Monitors::default(),
+            }),
+        );
+        Engine::new(s)
+    }
+
+    /// Scales `moves` and checks after each that the cursor has gone the
+    /// moves so far times `fx` across and `fy` down (numerator, denominator)
+    /// to less than a pixel; returns how far it went.
+    fn follows(e: &mut Engine, moves: &[(i32, i32)], fx: (i64, i64), fy: (i64, i64)) -> (i64, i64) {
+        let (mut sent, mut went) = ((0i64, 0i64), (0i64, 0i64));
+        for (i, &(dx, dy)) in moves.iter().enumerate() {
+            let (x, y) = e.scaled(0, (0, 0), dx, dy);
+            sent = (sent.0 + i64::from(dx), sent.1 + i64::from(dy));
+            went = (went.0 + i64::from(x), went.1 + i64::from(y));
+            let off = (sent.0 * fx.0 - went.0 * fx.1, sent.1 * fy.0 - went.1 * fy.1);
+            assert!(
+                off.0.abs() < fx.1 && off.1.abs() < fy.1,
+                "move {i} {:?}: sent {sent:?}, went {went:?}",
+                (dx, dy)
+            );
+        }
+        went
+    }
+
+    #[test]
+    fn a_pixel_at_a_time_is_never_a_pixel_behind() {
+        let ones = [(1, 1); 3000];
+        let back = [(-1, -1); 3000];
+        // By the client size over the server monitor size: nine tenths down.
+        let mut e = scaling(CLIENT, 100);
+        e.set_source_size(2844, 1600);
+        let (fx, fy) = ((2560, 2844), (1440, 1600));
+        assert_eq!(follows(&mut e, &ones, fx, fy), (2700, 2700));
+        e.set_source_size(2844, 1600);
+        assert_eq!(follows(&mut e, &back, fx, fy), (-2700, -2700));
+        // By the client scale over the server scale.
+        for (client, source) in [(90, 100), (100, 150), (100, 110), (175, 100)] {
+            let mut e = scaling(CLIENT, client);
+            e.set_source_scale_pct(source);
+            let f = (i64::from(client), i64::from(source));
+            let went = 3000 * f.0 / f.1;
+            assert_eq!(follows(&mut e, &ones, f, f), (went, went));
+            e.set_source_scale_pct(source);
+            assert_eq!(follows(&mut e, &back, f, f), (-went, -went));
+        }
+    }
+
+    #[test]
+    fn scaled_moves_add_up_both_ways_and_large() {
+        let mut seed = 0x2545_f491_u32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            seed >> 8
+        };
+        let moves: Vec<(i32, i32)> = (0..20_000)
+            .map(|_| {
+                let r = next();
+                let reach = if r % 97 == 0 { 20_000 } else { 40 };
+                let d = |v: u32| (v % (2 * reach + 1)) as i32 - reach as i32;
+                (d(next()), d(next()))
+            })
+            .collect();
+        for (w, h) in [(2844, 1600), (1920, 1080), (3840, 2160), (2561, 1439)] {
+            let mut e = scaling(CLIENT, 100);
+            e.set_source_size(w, h);
+            follows(&mut e, &moves, (2560, i64::from(w)), (1440, i64::from(h)));
+        }
+        for (client, source) in [(90, 100), (100, 150), (125, 150), (175, 100)] {
+            let mut e = scaling(CLIENT, client);
+            e.set_source_scale_pct(source);
+            let f = (i64::from(client), i64::from(source));
+            follows(&mut e, &moves, f, f);
+        }
+        // Too far to count is as far as can be told.
+        let mut e = scaling(CLIENT, 100);
+        e.set_source_size(1280, 720);
+        assert_eq!(
+            e.scaled(0, (0, 0), i32::MAX, i32::MIN),
+            (i32::MAX, i32::MIN)
+        );
     }
 
     #[test]
