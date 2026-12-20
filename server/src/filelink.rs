@@ -5,8 +5,8 @@
 //! belongs to (the client sends back the `Welcome` its control channel got),
 //! then goes to that client's place in a [`FileShare`].
 //!
-//! A client's copy for the clipboard goes on to the other clients once it
-//! is all in, as a copy of their own for the clipboard, whether or not the
+//! A client's copy for the clipboard goes on to the other clients as it
+//! comes in, as a copy of their own for the clipboard, whether or not the
 //! server has a clipboard to put it on too ([`Relays`]), and never back to
 //! the client it came from.
 
@@ -19,7 +19,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use clip::Formats;
-use clip::files::{Files, Finished, Keep, Paste, dir_name, keep, remove_dir};
+use clip::files::stream::Feed;
+use clip::files::{Entry, Files, Finished, Paste, dir_name, remove_dir};
 use proto::sock::PrivateClone;
 use proto::{Channel, Conn, Identity, Msg, PROTOCOL_VERSION, ProtoError};
 
@@ -393,20 +394,24 @@ impl Peers {
 }
 
 /// Most ends kept of copies passed on whose ids are not known yet (see
-/// [`Passing::received`]).
+/// [`Passing::coming`]).
 const ENDED_KEPT: usize = 64;
 
-/// The copies clients made for the clipboard that go on to the other
-/// clients, whether or not there is a clipboard here to put them on too:
-/// each is taken in whole, then sent to each other client as a copy of its
-/// own for the clipboard (store and forward). Its folder is kept from going
-/// while it is sent ([`keep`]: a drag from its client coming in removes the
-/// copies before it), and without a clipboard here removed once every one
-/// of them ended. A newer copy, or a client's newer clipboard offer, calls
-/// the ones before off.
+/// The copies clients make for the clipboard, passed on to the other
+/// clients as copies of their own for the clipboard, whether or not there
+/// is a clipboard here to put them on too: each goes on as it comes in,
+/// read from where it lands here ([`Files::send_fed`]), and the last bytes
+/// of its files, and its end, only once it is in and its SHA-256 checked.
+/// One that does not come in is called off where it goes; one that every
+/// other client refused is called off where it comes in when there is no
+/// clipboard here to take it. Its folder is kept while it is sent (its
+/// [`Feed`] holds it: a drag from its client coming in removes the copies
+/// before it), and without a clipboard removed once every one of them
+/// ended. A newer copy, or a client's newer clipboard offer, calls the
+/// ones before off.
 #[derive(Default)]
 struct Relays {
-    /// By the id the copy came in as.
+    /// By the id the copy comes in as.
     copies: HashMap<u64, Relayed>,
     /// How many copies are being passed on whose new ids are not in
     /// `copies` yet.
@@ -421,15 +426,28 @@ struct Relayed {
     from: u64,
     /// Still coming in from it.
     coming: bool,
-    /// The copies it goes on as, by the session they go to: those not
+    /// The copies it goes on as are all queued: `going` holds those not
     /// ended.
+    passed: bool,
+    /// The copies it goes on as, by the session they go to.
     going: Vec<(u64, u64)>,
     /// Called off: what is sent of it from now on is called off too.
     off: bool,
     /// Came in with no clipboard here: its folder is removed once it went.
     owned: bool,
-    /// Holds its folder while it is sent on.
-    keep: Option<Keep>,
+    /// How it comes in, for the copies it goes on as to read; holds its
+    /// folder.
+    feed: Arc<Feed>,
+}
+
+/// What [`Passing::settle`] does with a copy.
+enum Settled {
+    Nothing,
+    /// It came in, or did not, and every copy of it ended.
+    Forget(Relayed),
+    /// Every copy of it ended while it comes in from this session, and
+    /// nothing here takes it.
+    CallOff(u64),
 }
 
 /// What the watcher of a client's file copy needs to pass its copies on
@@ -457,8 +475,8 @@ impl Passing {
     /// took (a drag's) when `took`; returns whether it is taken.
     fn heard(&self, from: u64, f: &Finished, took: bool) -> bool {
         match f {
-            Finished::Receiving { id, .. } if !took => self.coming(from, *id),
-            Finished::Received { id, paths } if !took => return self.received(from, *id, paths),
+            Finished::Receiving { id, entries, .. } if !took => self.coming(from, *id, entries),
+            Finished::Received { id, .. } if !took => return self.received(from, *id),
             Finished::ReceiveFailed { id, why } => self.not_coming(from, *id, why),
             Finished::Sent { id } | Finished::SendFailed { id, .. } => self.ended(from, *id),
             _ => {}
@@ -466,18 +484,37 @@ impl Passing {
         took
     }
 
-    /// Copy `id` for the clipboard is coming in from `from`: passed on once
-    /// in, when there is another client to pass it on to. The copies passed
-    /// on before are called off.
-    fn coming(&self, from: u64, id: u64) {
+    /// Copy `id` of `entries` for the clipboard is coming in from `from`,
+    /// or more of it came: when there is another client, it goes on to
+    /// each as it comes. The copies passed on before are called off.
+    fn coming(&self, from: u64, id: u64, entries: &Arc<[Entry]>) {
+        if let Some(c) = lock(&self.relays).copies.get(&id) {
+            c.feed.progress();
+            return;
+        }
         let Some(peers) = self.peers.upgrade() else {
             return;
         };
-        if lock(&peers).files.len() < 2 {
+        let (source, targets): (Option<Arc<Files>>, Vec<(u64, Arc<Files>)>) = {
+            let p = lock(&peers);
+            let targets = p
+                .files
+                .iter()
+                .filter(|(s, _)| **s != from)
+                .map(|(s, f)| (*s, f.clone()))
+                .collect();
+            (p.of(from), targets)
+        };
+        // A drag's whose offer says so, before the hub knows of the drag.
+        if source.is_some_and(|f| f.coming_drag(id)) {
+            return;
+        }
+        if targets.is_empty() {
             // Nobody to pass it on to; refused without a clipboard (see
             // `Peers::takes_copies`).
             return;
         }
+        let feed = Feed::new(id, self.root.join(dir_name(id)), entries.clone());
         let older = {
             let mut r = lock(&self.relays);
             if r.copies.contains_key(&id) {
@@ -489,68 +526,29 @@ impl Passing {
                 Relayed {
                     from,
                     coming: true,
+                    passed: false,
                     going: Vec::new(),
                     off: false,
                     owned: false,
-                    keep: None,
+                    feed: feed.clone(),
                 },
             );
+            r.starting += 1;
             older
         };
-        log!("copy {id:016x} of session {from} coming in: it goes on to the other clients once in");
         call_off(&peers, older);
-    }
-
-    /// Copy `id` from `from` did not come in: nothing of it went on.
-    fn not_coming(&self, from: u64, id: u64, why: &str) {
-        let mut r = lock(&self.relays);
-        if r.copies
-            .get(&id)
-            .is_some_and(|c| c.from == from && c.coming)
-        {
-            r.copies.remove(&id);
-            log!("copy {id:016x} of session {from} not passed on: {why}");
-        }
-    }
-
-    /// Copy `id` from `from` came in as `paths`: if it is to go on, it is
-    /// sent to every other client, and taken (true) when there is no
-    /// clipboard here, so that it does not go anywhere here.
-    fn received(&self, from: u64, id: u64, paths: &[PathBuf]) -> bool {
-        let dir = self.root.join(dir_name(id));
-        let taken = lock(&self.deliver).is_none();
-        {
-            let mut r = lock(&self.relays);
-            match r.copies.get_mut(&id) {
-                Some(c) if c.from == from && c.coming => {
-                    c.coming = false;
-                    c.owned = taken;
-                    c.keep = Some(keep(&dir));
-                }
-                _ => return false,
-            }
-            r.starting += 1;
-        }
-        let targets: Vec<(u64, Arc<Files>)> = self.peers.upgrade().map_or_else(Vec::new, |p| {
-            lock(&p)
-                .files
-                .iter()
-                .filter(|(s, _)| **s != from)
-                .map(|(s, f)| (*s, f.clone()))
-                .collect()
-        });
         // Sent outside the locks: sending calls off the copy sent to the
         // same client before, which this watcher hears at once.
         let mut going = Vec::new();
         for (s, f) in targets {
-            if let Some(out) = f.send(paths.to_vec()) {
+            if let Some(out) = f.send_fed(feed.clone()) {
                 log!(
-                    "copy {id:016x} of session {from} in: passing it on to session {s} as copy {out:016x}"
+                    "copy {id:016x} of session {from} coming in: passing it on to session {s} as copy {out:016x} as it comes"
                 );
                 going.push((s, out));
             }
         }
-        let (gone, called_off) = {
+        let called_off = {
             let mut r = lock(&self.relays);
             let r = &mut *r;
             r.starting -= 1;
@@ -568,42 +566,69 @@ impl Passing {
                 Some(c) => {
                     let called_off = if c.off { going.clone() } else { Vec::new() };
                     c.going = going;
-                    let gone = if c.going.is_empty() {
-                        r.copies.remove(&id)
-                    } else {
-                        None
-                    };
-                    (gone, called_off)
+                    c.passed = true;
+                    called_off
                 }
-                None => (None, Vec::new()),
+                // Forgotten meanwhile: what went goes too.
+                None => going,
             }
         };
-        if let Some(c) = gone {
-            log!("copy {id:016x} of session {from} in, and no other client took it");
-            if c.owned {
-                removed(dir, c);
-            }
-        }
-        if !called_off.is_empty()
-            && let Some(peers) = self.peers.upgrade()
-        {
+        if !called_off.is_empty() {
             call_off(&peers, vec![(id, None, called_off)]);
         }
+        self.settle(id);
+    }
+
+    /// Copy `id` from `from` did not come in: called off where it went on.
+    fn not_coming(&self, from: u64, id: u64, why: &str) {
+        let (going, feed) = {
+            let mut r = lock(&self.relays);
+            let Some(c) = r.copies.get_mut(&id).filter(|c| c.from == from && c.coming) else {
+                return;
+            };
+            c.coming = false;
+            (c.going.clone(), c.feed.clone())
+        };
+        log!("copy {id:016x} of session {from} did not come in ({why}): not passed on");
+        // Called off before the feed fails, so that each stops as called
+        // off rather than as a copy whose files could not be read.
+        if let Some(peers) = self.peers.upgrade() {
+            call_off(&peers, vec![(id, None, going)]);
+        }
+        feed.fail(why);
+        self.settle(id);
+    }
+
+    /// Copy `id` from `from` is in and checked: what goes on of it gets
+    /// its end. Taken (true), so that it goes nowhere here, when there is
+    /// no clipboard here.
+    fn received(&self, from: u64, id: u64) -> bool {
+        let taken = lock(&self.deliver).is_none();
+        {
+            let mut r = lock(&self.relays);
+            let Some(c) = r.copies.get_mut(&id).filter(|c| c.from == from && c.coming) else {
+                return false;
+            };
+            c.coming = false;
+            c.owned = taken;
+            c.feed.done();
+        }
+        log!("copy {id:016x} of session {from} in: its end goes on to the other clients");
+        self.settle(id);
         taken
     }
 
     /// Copy `id` sent to the client of `to` ended, sent whole or not.
     fn ended(&self, to: u64, id: u64) {
-        let (copy, gone) = {
+        let copy = {
             let mut r = lock(&self.relays);
             let hit = r.copies.iter_mut().find_map(|(copy, c)| {
                 let i = c.going.iter().position(|g| *g == (to, id))?;
                 c.going.remove(i);
-                Some((*copy, c.going.is_empty() && !c.coming))
+                Some(*copy)
             });
             match hit {
-                Some((copy, true)) => (copy, r.copies.remove(&copy)),
-                Some(_) => return,
+                Some(copy) => copy,
                 None => {
                     if r.starting > 0 {
                         if r.ended.len() >= ENDED_KEPT {
@@ -615,13 +640,43 @@ impl Passing {
                 }
             }
         };
-        if let Some(c) = gone {
-            log!(
-                "copy {copy:016x} of session {}: passing it on ended",
-                c.from
-            );
-            if c.owned {
-                removed(self.root.join(dir_name(copy)), c);
+        self.settle(copy);
+    }
+
+    /// Forgets copy `id` once it came in, or did not, and every copy of it
+    /// ended, removing its folder when it is the relay's; calls it off
+    /// where it comes in when every copy of it ended before and there is
+    /// no clipboard here to take it.
+    fn settle(&self, id: u64) {
+        let clipboard = lock(&self.deliver).is_some();
+        let next = {
+            let mut r = lock(&self.relays);
+            match r.copies.get(&id) {
+                Some(c) if !c.passed || !c.going.is_empty() => Settled::Nothing,
+                Some(c) if c.coming && clipboard => Settled::Nothing,
+                Some(c) if c.coming => Settled::CallOff(c.from),
+                Some(_) => r
+                    .copies
+                    .remove(&id)
+                    .map_or(Settled::Nothing, Settled::Forget),
+                None => Settled::Nothing,
+            }
+        };
+        match next {
+            Settled::Nothing => {}
+            Settled::CallOff(from) => {
+                log!(
+                    "copy {id:016x} of session {from}: no other client takes it, and there is no clipboard here; called off"
+                );
+                if let Some(peers) = self.peers.upgrade() {
+                    call_off(&peers, vec![(id, Some(from), Vec::new())]);
+                }
+            }
+            Settled::Forget(c) => {
+                log!("copy {id:016x} of session {}: passing it on ended", c.from);
+                if c.owned {
+                    removed(self.root.join(dir_name(id)), c);
+                }
             }
         }
     }
@@ -668,7 +723,7 @@ fn call_off(peers: &Mutex<Peers>, which: Vec<(u64, Option<u64>, Vec<(u64, u64)>)
 /// Lets go of the folder `dir` of copy `c` passed on, and removes it, on a
 /// thread of its own: the watcher must not wait for a large one.
 fn removed(dir: PathBuf, c: Relayed) {
-    drop(c.keep);
+    drop(c.feed);
     let slot = Arc::new(Mutex::new(Some(dir)));
     let theirs = slot.clone();
     let spawned = thread::Builder::new()
@@ -1442,25 +1497,102 @@ mod tests {
     }
 
     #[test]
-    fn without_a_clipboard_a_copy_called_off_by_its_sender_goes_nowhere() {
+    fn a_clients_copy_goes_on_while_it_comes_in_and_ends_once_checked() {
+        let t = Scratch::new("relay-stream");
+        let big = t.file("big.bin", 6 << 20, 6);
+        let share = FileShare::new(t.0.join("in"));
+        let (a, a_end) = client(&share, 1, t.0.join("a"), Duration::from_millis(10));
+        let (b, b_end) = client(&share, 2, t.0.join("b"), Duration::ZERO);
+        let coming = |id: u64| {
+            lock(&share.relays)
+                .copies
+                .get(&id)
+                .is_some_and(|c| c.coming)
+        };
+
+        let id = a.send(vec![big.clone()]).unwrap();
+        let going = next_coming(&b_end);
+        let part = b.dir_of(going).join("big.bin");
+        assert!(until(|| std::fs::metadata(&part).is_ok_and(|m| m.len() > 0)));
+        assert!(coming(id), "on b while it still comes in");
+        let paths = match next_end(&b_end) {
+            Finished::Received { id, paths } if id == going => paths,
+            f => panic!("{f:?}"),
+        };
+        assert!(!coming(id), "b's end only once the server checked a's");
+        assert!(same(&paths[0], &big));
+        assert_eq!(next_end(&a_end), Finished::Sent { id });
+        assert!(until(|| lock(&share.relays).copies.is_empty()));
+        share.close_all();
+    }
+
+    #[test]
+    fn a_copy_called_off_by_its_sender_is_called_off_where_it_goes_on() {
         let t = Scratch::new("relay-off");
         let big = t.file("big.bin", 32 << 20, 2);
         let share = FileShare::new(t.0.join("in"));
         let (a, a_end) = client(&share, 1, t.0.join("a"), Duration::from_millis(10));
-        let (_b, b_end) = client(&share, 2, t.0.join("b"), Duration::ZERO);
+        let (b, b_end) = client(&share, 2, t.0.join("b"), Duration::ZERO);
 
         let id = a.send(vec![big]).unwrap();
-        assert!(until(|| lock(&share.relays).copies.contains_key(&id)));
-        thread::sleep(Duration::from_millis(200));
+        let going = next_coming(&b_end);
+        let part = b.dir_of(going).join("big.bin");
+        assert!(until(|| std::fs::metadata(&part).is_ok_and(|m| m.len() > 0)));
         a.cancel_sending(id);
         assert!(matches!(next_end(&a_end), Finished::SendFailed { id: i, .. } if i == id));
+        assert!(
+            matches!(next_end(&b_end), Finished::ReceiveFailed { id, .. } if id == going),
+            "called off on b"
+        );
         assert!(until(|| lock(&share.relays).copies.is_empty()), "forgotten");
         let copy = share.of(1).unwrap().dir_of(id);
         assert!(until(|| !copy.exists()), "the server's copy goes");
+        assert!(until(|| !b.dir_of(going).exists()), "b's goes");
+        share.close_all();
+    }
+
+    #[test]
+    fn without_a_clipboard_a_copy_the_others_refuse_is_called_off_where_it_comes_in() {
+        let t = Scratch::new("relay-refused");
+        let big = t.file("big.bin", 32 << 20, 7);
+        let share = FileShare::new(t.0.join("in"));
+        let (a, a_end) = client(&share, 1, t.0.join("a"), Duration::from_millis(10));
+        let (b, b_end) = client(&share, 2, t.0.join("b"), Duration::ZERO);
+
+        let id = a.send(vec![big]).unwrap();
+        let going = next_coming(&b_end);
+        b.cancel_copy(going);
+        assert!(matches!(next_end(&b_end), Finished::ReceiveFailed { id, .. } if id == going));
+        assert!(
+            matches!(next_end(&a_end), Finished::SendFailed { id: i, .. } if i == id),
+            "called off on a"
+        );
+        assert!(until(|| lock(&share.relays).copies.is_empty()), "forgotten");
+        let copy = share.of(1).unwrap().dir_of(id);
+        assert!(until(|| !copy.exists()), "the server's copy goes");
+        share.close_all();
+    }
+
+    #[test]
+    fn a_drags_copy_is_not_passed_on_before_the_hub_knows_of_the_drag() {
+        let t = Scratch::new("relay-drag");
+        let small = t.file("small.txt", 100, 9);
+        let share = FileShare::new(t.0.join("in"));
+        let (a, _a_end) = client(&share, 1, t.0.join("a"), Duration::ZERO);
+        let (_b, b_end) = client(&share, 2, t.0.join("b"), Duration::ZERO);
+
+        let drag = clip::files::copy_id();
+        assert!(a.send_as(drag, vec![small.clone()]));
+        let landed = share.of(1).unwrap().dir_of(drag).join("small.txt");
+        assert!(
+            until(|| landed.exists() && same(&landed, &small)),
+            "it came in"
+        );
         assert!(
             b_end.recv_timeout(Duration::from_millis(500)).is_err(),
             "b heard nothing of it"
         );
+        assert!(lock(&share.relays).copies.is_empty());
         share.close_all();
     }
 

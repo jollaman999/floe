@@ -15,6 +15,11 @@
 //! can read to the end after the drag ended. A target that stops reading
 //! before the end (its copy cancelled) says so with [`Feed::give_up`], and
 //! the copy is called off ([`given_up`]).
+//!
+//! A copy can also be sent on to another peer as it comes in (the server
+//! passing a client's copy to the others): its readers ([`Feed::forward`])
+//! hold nothing back, as the receiver holds back the end itself and its
+//! copy ends only once this one is checked.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -172,17 +177,31 @@ impl Feed {
     /// A reader of file entry `index` from its start. A target taking one
     /// begins reading the copy ([`Feed::reading`]).
     pub fn reader(self: &Arc<Self>, index: usize) -> io::Result<Reader> {
+        let r = self.reader_of(index, TAIL)?;
+        self.read_begins();
+        Ok(r)
+    }
+
+    /// A reader of file entry `index` from its start that gives out every
+    /// byte as soon as it is in, the end of the file too: for sending the
+    /// copy on as it comes ([`super::Outgoing::fed`]), whose receiver holds
+    /// the end back itself until its copy is checked, and that ends only
+    /// once this one is. Not a target reading the copy.
+    pub fn forward(self: &Arc<Self>, index: usize) -> io::Result<Reader> {
+        self.reader_of(index, 0)
+    }
+
+    /// A reader of file entry `index` holding back its last `tail` bytes.
+    fn reader_of(self: &Arc<Self>, index: usize, tail: u64) -> io::Result<Reader> {
         match self.entries.get(index) {
-            Some(e) if !e.dir => {
-                self.read_begins();
-                Ok(Reader {
-                    feed: self.clone(),
-                    path: self.path(e),
-                    size: e.size,
-                    pos: 0,
-                    file: None,
-                })
-            }
+            Some(e) if !e.dir => Ok(Reader {
+                feed: self.clone(),
+                path: self.path(e),
+                size: e.size,
+                tail,
+                pos: 0,
+                file: None,
+            }),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("entry {index} of copy {:016x} is not a file", self.id),
@@ -239,17 +258,34 @@ impl Feed {
         self.changed.notify_all();
     }
 
+    /// Whether the copy is in and checked, without waiting: false while it
+    /// comes; an error when it is not coming, or sent nothing for too long.
+    pub fn checked(&self) -> io::Result<bool> {
+        let g = lock(&self.inner);
+        match &g.state {
+            State::Done => Ok(true),
+            State::Failed(why) => Err(io::Error::other(why.clone())),
+            State::Coming => self.stalled(&g).map(|()| false),
+        }
+    }
+
     /// Waits up to [`POLL`] for the copy to move on. Errors when nothing of
     /// it came for too long.
     fn wait_more(&self) -> io::Result<()> {
         let g = lock(&self.inner);
-        if g.state == State::Coming && g.last.elapsed() >= self.stall {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, self.stalled_text()));
-        }
+        self.stalled(&g)?;
         let _g = self
             .changed
             .wait_timeout(g, POLL)
             .unwrap_or_else(|e| e.into_inner());
+        Ok(())
+    }
+
+    /// An error when the copy, still coming, sent nothing for too long.
+    fn stalled(&self, g: &Inner) -> io::Result<()> {
+        if g.state == State::Coming && g.last.elapsed() >= self.stall {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, self.stalled_text()));
+        }
         Ok(())
     }
 
@@ -267,6 +303,9 @@ pub struct Reader {
     feed: Arc<Feed>,
     path: PathBuf,
     size: u64,
+    /// The end held back until the copy is in and checked: [`TAIL`], or
+    /// nothing for [`Feed::forward`].
+    tail: u64,
     pos: u64,
     file: Option<File>,
 }
@@ -301,54 +340,73 @@ impl Reader {
     }
 }
 
+impl Reader {
+    /// [`Read::read`] without waiting: `None` when the next bytes are not
+    /// in yet (or not to be given out yet, as the last [`TAIL`] of the
+    /// file), to be asked again a little later. Errors as `read` does, also
+    /// when nothing of the copy came for too long.
+    pub fn read_now(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        if buf.is_empty() {
+            return Ok(Some(0));
+        }
+        // Looked at before reading: a copy in before the read below has
+        // all its bytes on disk.
+        let state = self.feed.state();
+        if let State::Failed(why) = state {
+            return Err(io::Error::other(why));
+        }
+        let done = state == State::Done;
+        if self.pos >= self.size {
+            return self.not_yet(done, Some(0));
+        }
+        let open = if done {
+            self.size
+        } else {
+            self.size.saturating_sub(self.tail)
+        };
+        let want = open.saturating_sub(self.pos).min(buf.len() as u64) as usize;
+        let n = if want > 0 {
+            self.read_some(&mut buf[..want])?
+        } else {
+            0
+        };
+        if n > 0 {
+            self.pos += n as u64;
+            return Ok(Some(n));
+        }
+        if done {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "{} ends at {} of {} bytes",
+                    self.path.display(),
+                    self.pos,
+                    self.size
+                ),
+            ));
+        }
+        self.not_yet(false, None)
+    }
+
+    /// `end` once the copy is `done`; else nothing yet, unless the copy
+    /// stalled.
+    fn not_yet(&self, done: bool, end: Option<usize>) -> io::Result<Option<usize>> {
+        if done {
+            return Ok(end);
+        }
+        self.feed.stalled(&lock(&self.feed.inner))?;
+        Ok(None)
+    }
+}
+
 impl Read for Reader {
     /// Blocks until at least one byte is in. The last [`TAIL`] bytes, and
     /// the end of the file (all of an empty one), wait for the copy to be
     /// in and checked.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
         loop {
-            // Looked at before reading: a copy in before the read below has
-            // all its bytes on disk.
-            let state = self.feed.state();
-            if let State::Failed(why) = state {
-                return Err(io::Error::other(why));
-            }
-            let done = state == State::Done;
-            if self.pos >= self.size {
-                if done {
-                    return Ok(0);
-                }
-                self.feed.wait_more()?;
-                continue;
-            }
-            let open = if done {
-                self.size
-            } else {
-                self.size.saturating_sub(TAIL)
-            };
-            let want = open.saturating_sub(self.pos).min(buf.len() as u64) as usize;
-            let n = if want > 0 {
-                self.read_some(&mut buf[..want])?
-            } else {
-                0
-            };
-            if n > 0 {
-                self.pos += n as u64;
+            if let Some(n) = self.read_now(buf)? {
                 return Ok(n);
-            }
-            if done {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    format!(
-                        "{} ends at {} of {} bytes",
-                        self.path.display(),
-                        self.pos,
-                        self.size
-                    ),
-                ));
             }
             self.feed.wait_more()?;
         }

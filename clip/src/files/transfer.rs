@@ -5,12 +5,13 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use proto::{FILE_CHUNK_MAX, Msg};
 use ring::digest::{Context, SHA256};
 
 use super::list::{self, Entry};
+use super::stream::{Feed, Reader};
 use super::{MAX_ENTRIES, Reason};
 
 /// Bytes of names and sizes in one frame of an offer: a longer one goes in
@@ -80,7 +81,7 @@ pub fn send(
         let before = going.sent();
         match going.step(&mut buf, out)? {
             Step::Done => return Ok(SendEnd::Done),
-            Step::Wait => std::thread::sleep(WAIT),
+            Step::Wait | Step::Behind => std::thread::sleep(WAIT),
             Step::More => {}
         }
         if going.sent() > before {
@@ -114,6 +115,9 @@ pub enum Step {
     /// Nothing: its next file cannot be opened now for too many open files
     /// ([`too_many_open`]). To be stepped again a little later.
     Wait,
+    /// Nothing: the next bytes of a copy sent from a [`Feed`] are not in
+    /// yet ([`Outgoing::fed`]). To be stepped again a little later.
+    Behind,
     /// `FileDone`: the copy is out whole.
     Done,
 }
@@ -136,6 +140,10 @@ pub struct Outgoing {
     offset: u64,
     hash: Context,
     sent: u64,
+    /// Where its files are read from while they still come in, and the
+    /// reader of the entry being sent: see [`Outgoing::fed`].
+    feed: Option<Arc<Feed>>,
+    reader: Option<Reader>,
 }
 
 impl Outgoing {
@@ -151,7 +159,23 @@ impl Outgoing {
             offset: 0,
             hash: Context::new(&SHA256),
             sent: 0,
+            feed: None,
+            reader: None,
         }
+    }
+
+    /// Copy `id`, for the clipboard, of the copy coming in through `feed`,
+    /// sent on as it comes:
+    /// each file is read as far as it is in ([`Feed::forward`]), and a step
+    /// finding nothing more in yet is [`Step::Behind`]. `FileDone` goes
+    /// only once the copy coming in is whole and its SHA-256 checked, so
+    /// the receiver, which holds back the end of every file until its copy
+    /// is checked ([`super::stream::TAIL`]), gives no end out before; a copy
+    /// coming in that fails calls this one off.
+    pub fn fed(id: u64, feed: Arc<Feed>) -> Outgoing {
+        let mut me = Outgoing::new(id, false, feed.entries().to_vec());
+        me.feed = Some(feed);
+        me
     }
 
     pub fn id(&self) -> u64 {
@@ -190,6 +214,7 @@ impl Outgoing {
         match self.piece(&mut buf[..len], out) {
             Err(SendError::Source(why)) => {
                 self.file = None;
+                self.reader = None;
                 out(&Msg::FileOffer {
                     transfer_id: self.id,
                     drag: self.drag,
@@ -244,6 +269,9 @@ impl Outgoing {
         buf: &mut [u8],
         out: &mut dyn FnMut(&Msg) -> Result<(), String>,
     ) -> Result<Step, SendError> {
+        if self.feed.is_some() {
+            return self.fed_piece(buf, out);
+        }
         while let Some(e) = self.entries.get(self.cur) {
             if e.dir {
                 self.cur += 1;
@@ -300,6 +328,76 @@ impl Outgoing {
             self.sent += n as u64;
             return Ok(Step::More);
         }
+        self.done(out)
+    }
+
+    /// [`Outgoing::piece`] of a copy sent from its [`Feed`]: the next piece
+    /// as far as it is in, [`Step::Behind`] when none is yet.
+    fn fed_piece(
+        &mut self,
+        buf: &mut [u8],
+        out: &mut dyn FnMut(&Msg) -> Result<(), String>,
+    ) -> Result<Step, SendError> {
+        let Some(feed) = self.feed.clone() else {
+            return self.done(out);
+        };
+        while let Some(e) = self.entries.get(self.cur) {
+            if e.dir {
+                self.cur += 1;
+                continue;
+            }
+            let source = |what: &str, err: io::Error| {
+                SendError::Source(format!("{}: {what}: {err}", list::shown(&e.name)))
+            };
+            let r = match &mut self.reader {
+                Some(r) => r,
+                None => {
+                    let r = feed.forward(self.cur).map_err(|err| source("open", err))?;
+                    self.offset = 0;
+                    self.reader.insert(r)
+                }
+            };
+            if self.offset >= e.size {
+                self.reader = None;
+                self.cur += 1;
+                continue;
+            }
+            let want = (e.size - self.offset).min(buf.len() as u64) as usize;
+            let n = match r.read_now(&mut buf[..want]) {
+                Ok(Some(0)) => {
+                    return Err(SendError::Source(format!(
+                        "{}: ended at {} of {} bytes",
+                        list::shown(&e.name),
+                        self.offset,
+                        e.size
+                    )));
+                }
+                Ok(Some(n)) => n,
+                Ok(None) => return Ok(Step::Behind),
+                Err(err) => return Err(source("read", err)),
+            };
+            self.hash.update(&buf[..n]);
+            out(&Msg::FileChunk {
+                transfer_id: self.id,
+                index: self.cur as u32,
+                offset: self.offset,
+                data: buf[..n].to_vec(),
+            })
+            .map_err(SendError::Channel)?;
+            self.offset += n as u64;
+            self.sent += n as u64;
+            return Ok(Step::More);
+        }
+        // Every byte went: `FileDone` once the copy coming in is checked.
+        match feed.checked() {
+            Ok(true) => self.done(out),
+            Ok(false) => Ok(Step::Behind),
+            Err(err) => Err(SendError::Source(err.to_string())),
+        }
+    }
+
+    /// Sends `FileDone`, with the SHA-256 of every byte sent.
+    fn done(&mut self, out: &mut dyn FnMut(&Msg) -> Result<(), String>) -> Result<Step, SendError> {
         let digest = std::mem::replace(&mut self.hash, Context::new(&SHA256)).finish();
         let mut sha256 = [0u8; 32];
         sha256.copy_from_slice(digest.as_ref());
@@ -1100,6 +1198,102 @@ mod tests {
         }
         assert!(!root.join(dir_name(1)).exists());
         assert!(!t.path().join("escape").exists());
+    }
+
+    /// Steps `g` once, its messages going into `out`.
+    fn step_into(g: &mut Outgoing, buf: &mut [u8], out: &mut Vec<Msg>) -> Result<Step, SendError> {
+        g.step(buf, &mut |m| {
+            out.push(m.clone());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_copy_sent_on_as_it_comes_goes_as_far_as_it_is_in_and_ends_once_checked() {
+        for ok in [true, false] {
+            let t = TempDir::new("fed");
+            let (paths, files) = sample(&t.path().join("src"));
+            let entries = list::expand(&paths).unwrap();
+            let (msgs, _) = sent(&entries, 7);
+            let Some(Msg::FileOffer { files: offer, .. }) = msgs.first() else {
+                panic!("{:?}", msgs.first());
+            };
+            let Some(&Msg::FileDone { sha256, .. }) = msgs.last() else {
+                panic!("{:?}", msgs.last());
+            };
+            // The copy coming in here, and what goes on of it.
+            let here = t.path().join("here");
+            let mut inc = Incoming::start(&here, 7, offer).unwrap();
+            let feed = Feed::new(7, here.join(dir_name(7)), Arc::from(inc.entries()));
+            let mut going = Outgoing::fed(8, feed.clone());
+            let mut buf = vec![0u8; FILE_CHUNK_MAX];
+            let mut out = Vec::new();
+            let mut step = |g: &mut Outgoing, out: &mut Vec<Msg>| step_into(g, &mut buf, out);
+            assert_eq!(step(&mut going, &mut out).unwrap(), Step::More, "the offer");
+            assert_eq!(
+                step(&mut going, &mut out).unwrap(),
+                Step::Behind,
+                "nothing in"
+            );
+            let mut came = 0;
+            for m in &msgs {
+                let Msg::FileChunk {
+                    index,
+                    offset,
+                    data,
+                    ..
+                } = m
+                else {
+                    continue;
+                };
+                inc.push(*index, *offset, data).unwrap();
+                came += data.len() as u64;
+                while step(&mut going, &mut out).unwrap() == Step::More {}
+                assert_eq!(going.sent(), came, "as far as it is in, the end too");
+            }
+            assert_eq!(going.sent(), going.total());
+            assert_eq!(
+                step(&mut going, &mut out).unwrap(),
+                Step::Behind,
+                "FileDone waits for the check"
+            );
+            assert!(!out.iter().any(|m| matches!(m, Msg::FileDone { .. })));
+            if ok {
+                inc.finish(sha256).unwrap();
+                feed.done();
+                assert_eq!(step(&mut going, &mut out).unwrap(), Step::Done);
+                assert_eq!(
+                    out.last(),
+                    Some(&Msg::FileDone {
+                        transfer_id: 8,
+                        sha256
+                    })
+                );
+                let there = t.path().join("there");
+                receive(&there, &out).unwrap();
+                for (n, data) in &files {
+                    let got = fs::read(target(&there.join(dir_name(8)), n)).unwrap();
+                    assert_eq!(&got, data, "{n}");
+                }
+            } else {
+                inc.abort();
+                feed.fail("SHA-256 does not match");
+                let e = step(&mut going, &mut out).unwrap_err();
+                assert!(
+                    matches!(&e, SendError::Source(why) if why == "SHA-256 does not match"),
+                    "{e:?}"
+                );
+                assert_eq!(
+                    out.last(),
+                    Some(&Msg::FileOffer {
+                        transfer_id: 8,
+                        drag: false,
+                        files: Vec::new()
+                    }),
+                    "called off"
+                );
+            }
+        }
     }
 
     #[test]

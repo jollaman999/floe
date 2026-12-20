@@ -405,11 +405,14 @@ pub enum Finished {
 pub type Watcher = Box<dyn Fn(&Finished) -> bool + Send + Sync>;
 
 /// A copy waiting for its turn to be sent; `drag` when it is a drag's,
-/// which a newer clipboard change leaves.
+/// which a newer clipboard change leaves. One with a `feed` is sent from
+/// it as it comes in ([`Files::send_fed`]): `paths` are its top-level
+/// items there.
 struct Queued {
     id: u64,
     paths: Vec<PathBuf>,
     drag: bool,
+    feed: Option<Arc<Feed>>,
 }
 
 /// Why a copy being sent is to stop.
@@ -1033,19 +1036,32 @@ impl Files {
     /// channel; listing and reading happen on the channel's thread.
     pub fn send(&self, paths: Vec<PathBuf>) -> Option<u64> {
         let id = new_id();
-        self.queue(id, paths, false).then_some(id)
+        self.queue(id, paths, false, None).then_some(id)
+    }
+
+    /// [`Files::send`] of the copy coming in through `feed` (from another
+    /// peer), sent on while it still comes: see [`Outgoing::fed`]. Its
+    /// last bytes go once it is in and checked; it is called off when it
+    /// does not come in.
+    pub fn send_fed(&self, feed: Arc<Feed>) -> Option<u64> {
+        let id = new_id();
+        let paths = list::top_level(feed.entries())
+            .into_iter()
+            .map(|n| feed.dir().join(n))
+            .collect();
+        self.queue(id, paths, false, Some(feed)).then_some(id)
     }
 
     /// [`Files::send`] as copy `id`, from [`copy_id`], for a drag: it calls
     /// off no other copy, and a newer clipboard change does not call it
     /// off. False when there is no file channel.
     pub fn send_as(&self, id: u64, paths: Vec<PathBuf>) -> bool {
-        self.queue(id, paths, true)
+        self.queue(id, paths, true, None)
     }
 
-    /// Queues copy `id` of `paths`, a drag's when `drag`; false when there
-    /// is no file channel.
-    fn queue(&self, id: u64, paths: Vec<PathBuf>, drag: bool) -> bool {
+    /// Queues copy `id` of `paths`, a drag's when `drag`, sent from `feed`
+    /// when there is one; false when there is no file channel.
+    fn queue(&self, id: u64, paths: Vec<PathBuf>, drag: bool, feed: Option<Arc<Feed>>) -> bool {
         // Looked at under `out`, which the writer marks the channel gone
         // under as it takes what is queued: nothing queued after is left.
         let open = lock(&self.shared.chan).is_some() && lock(&self.shared.out).open;
@@ -1076,7 +1092,12 @@ impl Files {
                 false
             });
         }
-        out.queue.push_back(Queued { id, paths, drag });
+        out.queue.push_back(Queued {
+            id,
+            paths,
+            drag,
+            feed,
+        });
         drop(out);
         self.shared.wake.notify_all();
         for old in replaced {
@@ -1097,6 +1118,12 @@ impl Files {
     /// Stops calling the watcher.
     pub fn unwatch(&self) {
         *lock(&self.shared.watcher) = None;
+    }
+
+    /// Whether copy `id`, coming in, is a drag's: its offer or the watcher
+    /// said so.
+    pub fn coming_drag(&self, id: u64) -> bool {
+        lock(&self.shared.incoming).find(id).is_some_and(|t| t.drag)
     }
 
     /// The folder copy `id` is received into.
@@ -1581,6 +1608,7 @@ fn offered(
     t.total = total;
     t.told = Instant::now();
     t.inc = Some(inc);
+    t.drag = drag;
     drop(st);
     // Its offer says whether it is a drag's, also when the drag's
     // `DragFiles` comes after it; the watcher may know it too.
@@ -2224,6 +2252,10 @@ fn send_all(
                 g.retry = None;
                 turn = i + 1;
             }
+            Ok(Step::Behind) => {
+                g.retry = Some(now + transfer::WAIT);
+                turn = i + 1;
+            }
             Ok(Step::Wait) => {
                 if g.retry.is_none() {
                     note(&format!(
@@ -2287,6 +2319,17 @@ fn give_slots(going: &mut [Going], slots: usize) {
 /// Lists copy `q` to start sending it; `None`, said so, when there is
 /// nothing to send in it.
 fn start(s: &Shared, q: Queued) -> Option<Going> {
+    if let Some(feed) = q.feed {
+        let total = feed.total();
+        note(&format!(
+            "sending copy {:016x} as copy {:016x} comes in: {} entries, {}",
+            q.id,
+            feed.id(),
+            feed.entries().len(),
+            mib(total)
+        ));
+        return Some(going(Outgoing::fed(q.id, feed), total));
+    }
     let listed = match list::list(&q.paths) {
         Ok(l) if l.entries.is_empty() => {
             note("nothing to send in the copied files");
@@ -2327,15 +2370,20 @@ fn start(s: &Shared, q: Queued) -> Option<Going> {
         entries.len(),
         mib(total)
     ));
-    Some(Going {
-        out: Outgoing::new(q.id, q.drag, entries),
+    Some(going(Outgoing::new(q.id, q.drag, entries), total))
+}
+
+/// Copy `out` of `total` bytes, to start sending.
+fn going(out: Outgoing, total: u64) -> Going {
+    Going {
+        out,
         total,
         small: total < SMALL,
         running: false,
         retry: None,
         logged: Tenths::default(),
         started: Instant::now(),
-    })
+    }
 }
 
 /// Copy `g` went out whole.
