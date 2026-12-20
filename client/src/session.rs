@@ -212,7 +212,7 @@ pub(crate) fn serve_with(
             }
             Some(Err(e)) => {
                 log(format!("connecting to {}: {e}", cfg.server));
-                let shown = format!("Cannot connect to {server}: {e}");
+                let shown = proto::status::cannot_connect(&server, &e);
                 status.set_failed(failure_of(&e), &shown);
                 match e {
                     ClientError::Proto(ProtoError::VersionMismatch { theirs, .. }) => {

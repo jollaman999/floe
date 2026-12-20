@@ -72,8 +72,17 @@ pub enum Problem {
     /// The elevated process failed with this exit code: why is in
     /// [`log_path`], for administrators.
     Failed(u32),
-    /// Windows refused something before that, as it says.
-    Other(String),
+    /// The lock screen helper is for Windows only.
+    #[cfg_attr(windows, allow(dead_code))]
+    NotWindows,
+    /// Where this program is could not be found: what the system said.
+    NoProgram(String),
+    /// Windows did not ask for administrator approval: what it said.
+    CannotAsk(String),
+    /// The elevated program did not start.
+    NotStarted,
+    /// No settings folder: `APPDATA` is not set.
+    NoFolder,
 }
 
 impl Problem {
@@ -106,7 +115,11 @@ impl std::fmt::Display for Problem {
                 "it did not work (exit code {code}); an administrator can read why in {}",
                 log_path().display()
             ),
-            Problem::Other(e) => f.write_str(e),
+            Problem::NotWindows => f.write_str("the lock screen helper is for Windows"),
+            Problem::NoProgram(e) => write!(f, "cannot find this program: {e}"),
+            Problem::CannotAsk(e) => write!(f, "cannot ask for administrator approval: {e}"),
+            Problem::NotStarted => f.write_str("the elevated program did not start"),
+            Problem::NoFolder => f.write_str("no settings folder: set APPDATA"),
         }
     }
 }
@@ -288,9 +301,7 @@ pub fn state() -> State {
 
 #[cfg(not(windows))]
 pub fn turn_on() -> Result<(), Problem> {
-    Err(Problem::Other(
-        "the lock screen helper is for Windows".into(),
-    ))
+    Err(Problem::NotWindows)
 }
 
 #[cfg(not(windows))]
@@ -468,7 +479,7 @@ mod win {
             SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
         };
         use windows::core::PCWSTR;
-        let exe = proto::exe::current_exe().map_err(|e| Problem::Other(e.to_string()))?;
+        let exe = proto::exe::current_exe().map_err(|e| Problem::NoProgram(e.to_string()))?;
         let params = std::iter::once("service")
             .chain(args.iter().copied())
             .map(quote_arg)
@@ -490,13 +501,11 @@ mod win {
             if e.code().0 as u32 == 0x8007_0000 | CANCELLED {
                 return Err(Problem::Declined);
             }
-            return Err(Problem::Other(format!(
-                "cannot ask for administrator approval: {e}"
-            )));
+            return Err(Problem::CannotAsk(e.to_string()));
         }
         let process = info.hProcess.0;
         if process.is_null() {
-            return Err(Problem::Other("the elevated program did not start".into()));
+            return Err(Problem::NotStarted);
         }
         // SAFETY: the process handle is ours to wait on and close.
         let code = unsafe {
@@ -522,8 +531,7 @@ mod win {
     }
 
     fn user_conf() -> Result<PathBuf, Problem> {
-        crate::config::path()
-            .ok_or_else(|| Problem::Other("no settings folder: set APPDATA".into()))
+        crate::config::path().ok_or(Problem::NoFolder)
     }
 
     /// Why the helper's settings cannot be made now, as the elevated process
@@ -1198,14 +1206,16 @@ mod win {
         let say = |m: &str| eprintln!("floe agent: {m}");
         say(&format!("Floe {OWN_VERSION}"));
         let path = data_dir().join(AGENT_CONF);
-        let cfg = crate::config::load(&path).and_then(|file| {
-            crate::config::client_settings(
-                crate::config::Config::default(),
-                file,
-                Some(&path),
-                None,
-            )
-        });
+        let cfg = crate::config::load(&path)
+            .map_err(String::from)
+            .and_then(|file| {
+                crate::config::client_settings(
+                    crate::config::Config::default(),
+                    file,
+                    Some(&path),
+                    None,
+                )
+            });
         let cfg = match cfg {
             Ok(c) => c,
             Err(e) => {

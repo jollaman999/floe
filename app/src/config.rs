@@ -48,6 +48,159 @@ pub const KEY_FILE: &str = "server.key";
 /// settings file.
 pub const KNOWN_FILE: &str = "known_servers";
 
+/// Why a value, a setting or the settings file is refused. Said in English
+/// by [`std::fmt::Display`], as the command line shows it; the settings
+/// window says it in its own language. What the system or a parser said
+/// is kept as it said it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// A secret not made by `floe pair`.
+    WeakSecret,
+    /// Not a size such as 64G, or off.
+    NotASize(String),
+    /// A size of 0.
+    ZeroSize,
+    /// A size past 2^64 bytes.
+    SizeTooLarge(String),
+    /// Not an address with a port: the value and what reading it said.
+    NotAddress(String, String),
+    /// Not a whole number: the value and what reading it said.
+    NotNumber(String, String),
+    /// Not left, right, top or bottom.
+    BadSide(String),
+    /// Not proportional, top, center or bottom.
+    BadAlign(String),
+    /// A server address with a space in it.
+    NotHostPort(String),
+    /// A role other than server or client.
+    BadRole(String),
+    /// A language that is not one of the window's.
+    BadLanguage(String),
+    /// A notify value other than on or off.
+    BadNotify(String),
+    /// `client_monitor`, not taken yet.
+    ClientMonitor,
+    UnknownKey(String),
+    /// A client name that is not letters, digits and [`NAME_PUNCT`].
+    BadName(String),
+    /// `server` as a client name.
+    ServerName,
+    /// A line without `=`.
+    NoEquals(String),
+    /// A key set on line `first` already.
+    SetTwice {
+        key: String,
+        first: usize,
+    },
+    /// A key without a value.
+    NoValue(String),
+    /// What is wrong on line `.0` (from 1).
+    Line(usize, Box<Error>),
+    /// What is wrong with key or option `.0`.
+    Key(String, Box<Error>),
+    /// What is wrong in the settings file at `.0`.
+    File(PathBuf, Box<Error>),
+    /// The file at `.0` could not be read: what the system said.
+    Read(PathBuf, String),
+    /// The file at `.0` could not be written: what the system said.
+    Write(PathBuf, String),
+    /// The server's key at `.0` could not be read or made: what the system
+    /// said.
+    KeyFile(PathBuf, String),
+    /// No settings folder to keep the server's key in.
+    NoKeyFolder,
+    /// The pairing string names the key `named`, the server's is `ours`.
+    OtherKey {
+        named: String,
+        ours: String,
+    },
+    /// No secret; the settings file at the path could hold it.
+    NoSecret(Option<PathBuf>),
+    /// No client screen is placed; the settings file at the path could
+    /// place one.
+    NoSide(Option<PathBuf>),
+    /// `align`, `offset` or `server_monitor` without `side`.
+    NeedsSide(Option<PathBuf>),
+    /// `client.NAME.*` keys without `client.NAME.side`.
+    NoClientSide(String),
+    /// An offset with proportional align.
+    OffsetNeedsAlign,
+    /// The client screens do not hold together.
+    Layout(server::layout::PlanError),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::WeakSecret => f.write_str(WEAK_SECRET),
+            Error::NotASize(t) => write!(f, "{t:?} is not a size such as 64G, or off"),
+            Error::ZeroSize => f.write_str("0 takes nothing; use off for no limit"),
+            Error::SizeTooLarge(t) => write!(f, "{t:?} is too large"),
+            Error::NotAddress(v, why) | Error::NotNumber(v, why) => write!(f, "{v:?}: {why}"),
+            Error::BadSide(v) => write!(f, "unknown side {v:?}, expected left/right/top/bottom"),
+            Error::BadAlign(v) => write!(
+                f,
+                "unknown align {v:?}, expected proportional/top/center/bottom"
+            ),
+            Error::NotHostPort(v) => write!(f, "{v:?} is not HOST[:PORT]"),
+            Error::BadRole(v) => write!(f, "role: {v:?} is not server or client"),
+            Error::BadLanguage(v) => write!(
+                f,
+                "language: {v:?} is not one of system, en, ko, ja, zh-CN, zh-TW, de, fr, es"
+            ),
+            Error::BadNotify(v) => write!(f, "notify: {v:?} is not on or off"),
+            Error::ClientMonitor => f.write_str("client_monitor is not supported yet"),
+            Error::UnknownKey(k) => write!(f, "unknown key {k:?}"),
+            Error::BadName(n) => {
+                write!(f, "client name {n:?}: use letters, digits, '-', '_' or '.'")
+            }
+            Error::ServerName => f.write_str("\"server\" cannot be a client name"),
+            Error::NoEquals(t) => write!(f, "expected `key = value`, got {t:?}"),
+            Error::SetTwice { key, first } => {
+                write!(f, "{key} is already set on line {first}")
+            }
+            Error::NoValue(k) => write!(f, "{k} has no value"),
+            Error::Line(n, e) => write!(f, "line {n}: {e}"),
+            Error::Key(k, e) => write!(f, "{k}: {e}"),
+            Error::File(p, e) => write!(f, "{}: {e}", p.display()),
+            Error::Read(p, e) | Error::Write(p, e) | Error::KeyFile(p, e) => {
+                write!(f, "{}: {e}", p.display())
+            }
+            Error::NoKeyFolder => f.write_str(
+                "no settings folder to keep the server's key in: set HOME (APPDATA on Windows)",
+            ),
+            Error::OtherKey { named, ours } => write!(
+                f,
+                "secret: this pairing string names the key {named}, and this server's is {ours}: \
+                 it was made on another computer, or before this server's key was made anew. \
+                 Press New in this server's settings window (or run `floe pair --save` here) \
+                 and paste the new one on each client"
+            ),
+            Error::NoSecret(p) => write!(
+                f,
+                "--secret is required{} (make one with `floe pair --save`)",
+                or_in("secret", p.as_deref())
+            ),
+            Error::NoSide(p) => write!(f, "--side is required{}", or_in("side", p.as_deref())),
+            Error::NeedsSide(p) => write!(
+                f,
+                "align, offset and server_monitor need --side{}",
+                or_in("side", p.as_deref())
+            ),
+            Error::NoClientSide(n) => write!(f, "client.{n}.side is required"),
+            Error::OffsetNeedsAlign => f.write_str("offset needs align = top, center or bottom"),
+            Error::Layout(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+/// For the command line, which says errors as text.
+impl From<Error> for String {
+    fn from(e: Error) -> String {
+        e.to_string()
+    }
+}
+
 /// Settings read from the file or the command line; `None` = not given.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Config {
@@ -112,14 +265,12 @@ pub fn is_server_name(name: &str) -> bool {
     name.eq_ignore_ascii_case("server")
 }
 
-fn check_name(name: &str) -> Result<(), String> {
+fn check_name(name: &str) -> Result<(), Error> {
     if !name_chars_ok(name) {
-        return Err(format!(
-            "client name {name:?}: use letters, digits, '-', '_' or '.'"
-        ));
+        return Err(Error::BadName(name.to_string()));
     }
     if is_server_name(name) {
-        return Err("\"server\" cannot be a client name".into());
+        return Err(Error::ServerName);
     }
     Ok(())
 }
@@ -159,10 +310,10 @@ fn path_from(windows: bool, var: impl Fn(&str) -> Option<OsString>) -> Option<Pa
 /// key (five groups more). Nothing else is taken: the handshake (a PAKE)
 /// gives no offline guess, but a secret a person made up could still be
 /// tried online, one connection per guess.
-pub fn check_secret(s: &str) -> Result<(), String> {
+pub fn check_secret(s: &str) -> Result<(), Error> {
     let (secret, key) = split_pairing(s);
     if key.is_err() {
-        return Err(WEAK_SECRET.into());
+        return Err(Error::WeakSecret);
     }
     let letters = &crate::ALPHABET[..crate::ALPHABET.len() - 1];
     let groups: Vec<&str> = secret.split('-').collect();
@@ -173,7 +324,7 @@ pub fn check_secret(s: &str) -> Result<(), String> {
     if made_by_pair {
         Ok(())
     } else {
-        Err(WEAK_SECRET.into())
+        Err(Error::WeakSecret)
     }
 }
 
@@ -203,13 +354,11 @@ pub fn with_key(pairing: &str, key: &Fingerprint) -> String {
 
 /// The key of the server whose settings file is at `path`, made the first
 /// time and kept beside it.
-pub fn server_identity(path: Option<&Path>) -> Result<Arc<Identity>, String> {
-    let path = path
-        .ok_or("no settings folder to keep the server's key in: set HOME (APPDATA on Windows)")?
-        .with_file_name(KEY_FILE);
+pub fn server_identity(path: Option<&Path>) -> Result<Arc<Identity>, Error> {
+    let path = path.ok_or(Error::NoKeyFolder)?.with_file_name(KEY_FILE);
     Identity::load_or_create(&path)
         .map(Arc::new)
-        .map_err(|e| format!("{}: {e}", path.display()))
+        .map_err(|e| Error::KeyFile(path, e.to_string()))
 }
 
 /// Why a secret is refused.
@@ -219,41 +368,39 @@ const WEAK_SECRET: &str = "not a secret made by `floe pair`: on the server run `
 
 impl Config {
     /// Sets `key` (a file key) from `value`, checking the value.
-    fn set(&mut self, key: &str, value: &str) -> Result<(), String> {
-        fn parse<T: std::str::FromStr>(v: &str) -> Result<T, String>
-        where
-            T::Err: std::fmt::Display,
-        {
-            v.parse::<T>().map_err(|e| format!("{v:?}: {e}"))
-        }
+    fn set(&mut self, key: &str, value: &str) -> Result<(), Error> {
         match key {
             "secret" => {
                 check_secret(value)?;
                 self.secret = Some(value.to_string());
             }
-            "listen" => self.listen = Some(parse(value)?),
-            "side" => self.side = Some(value.parse()?),
-            "align" => self.align = Some(value.parse()?),
-            "offset" => self.offset = Some(parse(value)?),
-            "server_monitor" => self.server_monitor = Some(parse(value)?),
+            "listen" => {
+                self.listen = Some(
+                    value
+                        .parse()
+                        .map_err(|e| Error::NotAddress(value.into(), format!("{e}")))?,
+                )
+            }
+            "side" => self.side = Some(parse_side(value)?),
+            "align" => self.align = Some(parse_align(value)?),
+            "offset" => self.offset = Some(parse_number(value)?),
+            "server_monitor" => self.server_monitor = Some(parse_number(value)?),
             "server" => {
                 if value.chars().any(char::is_whitespace) {
-                    return Err(format!("{value:?} is not HOST[:PORT]"));
+                    return Err(Error::NotHostPort(value.to_string()));
                 }
                 self.server = Some(value.to_string());
             }
             "name" => self.name = Some(composed(value)),
             "role" => {
                 if value != "server" && value != "client" {
-                    return Err(format!("role: {value:?} is not server or client"));
+                    return Err(Error::BadRole(value.to_string()));
                 }
                 self.role = Some(value.to_string());
             }
             "language" => {
                 if crate::i18n::Lang::from_code(value).is_none() && value != "system" {
-                    return Err(format!(
-                        "language: {value:?} is not one of system, en, ko, ja, zh-CN, zh-TW, de, fr, es"
-                    ));
+                    return Err(Error::BadLanguage(value.to_string()));
                 }
                 self.language = (value != "system").then(|| value.to_string());
             }
@@ -261,19 +408,20 @@ impl Config {
                 self.notify = Some(match value {
                     "on" => true,
                     "off" => false,
-                    _ => return Err(format!("notify: {value:?} is not on or off")),
+                    _ => return Err(Error::BadNotify(value.to_string())),
                 })
             }
             "max_copy_size" => {
-                self.max_copy_size = parse_size(value).map_err(|e| format!("max_copy_size: {e}"))?
+                self.max_copy_size =
+                    parse_size(value).map_err(|e| Error::Key(key.into(), Box::new(e)))?
             }
-            "client_monitor" => return Err("client_monitor is not supported yet".into()),
+            "client_monitor" => return Err(Error::ClientMonitor),
             _ => match key
                 .strip_prefix("client.")
                 .and_then(|rest| rest.rsplit_once('.'))
             {
                 Some((name, prop)) => self.set_client(name, prop, value)?,
-                None => return Err(format!("unknown key {key:?}")),
+                None => return Err(Error::UnknownKey(key.to_string())),
             },
         }
         Ok(())
@@ -281,7 +429,7 @@ impl Config {
 
     /// Sets the `client.NAME.PROP` key. Names are taken in NFC, as the
     /// settings window saves them.
-    fn set_client(&mut self, name: &str, prop: &str, value: &str) -> Result<(), String> {
+    fn set_client(&mut self, name: &str, prop: &str, value: &str) -> Result<(), Error> {
         let name = composed(name);
         let name = name.as_str();
         check_name(name)?;
@@ -297,7 +445,7 @@ impl Config {
         };
         let c = &mut self.clients[i];
         match prop {
-            "side" => c.side = Some(value.parse()?),
+            "side" => c.side = Some(parse_side(value)?),
             "of" => {
                 let value = composed(value);
                 if !value.eq_ignore_ascii_case("server") {
@@ -305,22 +453,21 @@ impl Config {
                 }
                 c.of = Some(value);
             }
-            "align" => c.align = Some(value.parse()?),
-            "offset" => c.offset = Some(value.parse().map_err(|e| format!("{value:?}: {e}"))?),
-            "server_monitor" => {
-                c.server_monitor = Some(value.parse().map_err(|e| format!("{value:?}: {e}"))?)
-            }
-            _ => return Err(format!("unknown key \"client.{name}.{prop}\"")),
+            "align" => c.align = Some(parse_align(value)?),
+            "offset" => c.offset = Some(parse_number(value)?),
+            "server_monitor" => c.server_monitor = Some(parse_number(value)?),
+            _ => return Err(Error::UnknownKey(format!("client.{name}.{prop}"))),
         }
         Ok(())
     }
 
     /// Settings from command line `--key value` pairs.
-    pub fn from_options(opts: &[(&str, &str)]) -> Result<Self, String> {
+    pub fn from_options(opts: &[(&str, &str)]) -> Result<Self, Error> {
         let mut cfg = Config::default();
         for (opt, value) in opts {
             let key = opt.trim_start_matches("--").replace('-', "_");
-            cfg.set(&key, value).map_err(|e| format!("{opt}: {e}"))?;
+            cfg.set(&key, value)
+                .map_err(|e| Error::Key(opt.to_string(), Box::new(e)))?;
         }
         Ok(cfg)
     }
@@ -349,10 +496,26 @@ impl Config {
     }
 }
 
+fn parse_side(v: &str) -> Result<Side, Error> {
+    v.parse().map_err(|_| Error::BadSide(v.to_string()))
+}
+
+fn parse_align(v: &str) -> Result<Align, Error> {
+    v.parse().map_err(|_| Error::BadAlign(v.to_string()))
+}
+
+fn parse_number<T: std::str::FromStr>(v: &str) -> Result<T, Error>
+where
+    T::Err: std::fmt::Display,
+{
+    v.parse::<T>()
+        .map_err(|e| Error::NotNumber(v.to_string(), e.to_string()))
+}
+
 /// A size as `max_copy_size` takes it: bytes, or a number with K, M, G or
 /// T (powers of 1024; `GB`, `GiB` and lower case read the same); `off`
 /// gives `None`.
-pub fn parse_size(text: &str) -> Result<Option<u64>, String> {
+pub fn parse_size(text: &str) -> Result<Option<u64>, Error> {
     let t = text.trim();
     if t.eq_ignore_ascii_case("off") {
         return Ok(None);
@@ -366,17 +529,15 @@ pub fn parse_size(text: &str) -> Result<Option<u64>, String> {
         "M" => 20,
         "G" => 30,
         "T" => 40,
-        _ => return Err(format!("{text:?} is not a size such as 64G, or off")),
+        _ => return Err(Error::NotASize(text.to_string())),
     };
-    let n: u64 = num
-        .parse()
-        .map_err(|_| format!("{text:?} is not a size such as 64G, or off"))?;
+    let n: u64 = num.parse().map_err(|_| Error::NotASize(text.to_string()))?;
     if n == 0 {
-        return Err("0 takes nothing; use off for no limit".into());
+        return Err(Error::ZeroSize);
     }
     n.checked_mul(1u64 << shift)
         .map(Some)
-        .ok_or_else(|| format!("{text:?} is too large"))
+        .ok_or_else(|| Error::SizeTooLarge(text.to_string()))
 }
 
 /// `n` bytes as [`parse_size`] reads them back, in the largest unit that
@@ -400,14 +561,14 @@ fn line_key(line: &str) -> Option<&str> {
 }
 
 /// Reads settings file text; errors name the line (from 1).
-pub fn parse(text: &str) -> Result<Config, String> {
+pub fn parse(text: &str) -> Result<Config, Error> {
     parse_with(text, true).map(|(cfg, _)| cfg)
 }
 
 /// [`parse`] when `strict`; else a secret not made by `floe pair` is kept,
 /// with why it is refused beside the settings, so the settings window can
 /// show the rest of the file and offer a new secret instead of showing nothing.
-fn parse_with(text: &str, strict: bool) -> Result<(Config, Option<String>), String> {
+fn parse_with(text: &str, strict: bool) -> Result<(Config, Option<Error>), Error> {
     let mut cfg = Config::default();
     let mut refused = None;
     let mut seen: Vec<(String, usize)> = Vec::new();
@@ -418,21 +579,25 @@ fn parse_with(text: &str, strict: bool) -> Result<(Config, Option<String>), Stri
         if text.is_empty() {
             continue;
         }
+        let at_line = |e: Error| Error::Line(n, Box::new(e));
         let Some((key, value)) = text.split_once('=') else {
-            return Err(format!("line {n}: expected `key = value`, got {text:?}"));
+            return Err(at_line(Error::NoEquals(text.to_string())));
         };
         let (key, value) = (key.trim(), value.trim());
         if let Some((_, first)) = seen.iter().find(|(k, _)| k == key) {
-            return Err(format!("line {n}: {key} is already set on line {first}"));
+            return Err(at_line(Error::SetTwice {
+                key: key.to_string(),
+                first: *first,
+            }));
         }
         if value.is_empty() {
-            return Err(format!("line {n}: {key} has no value"));
+            return Err(at_line(Error::NoValue(key.to_string())));
         }
         if key == "secret" && !strict {
             refused = check_secret(value).err();
             cfg.secret = Some(value.to_string());
         } else {
-            cfg.set(key, value).map_err(|e| format!("line {n}: {e}"))?;
+            cfg.set(key, value).map_err(at_line)?;
         }
         seen.push((key.to_string(), n));
     }
@@ -440,21 +605,21 @@ fn parse_with(text: &str, strict: bool) -> Result<(Config, Option<String>), Stri
 }
 
 /// Settings from the file at `path`; a missing file gives no settings.
-pub fn load(path: &Path) -> Result<Config, String> {
+pub fn load(path: &Path) -> Result<Config, Error> {
     load_with(path, true).map(|(cfg, _)| cfg)
 }
 
 /// Like [`load`], but a secret not made by `floe pair` is kept, with why it
 /// is refused beside the settings (see [`parse_with`]).
-pub fn load_keeping_secret(path: &Path) -> Result<(Config, Option<String>), String> {
+pub fn load_keeping_secret(path: &Path) -> Result<(Config, Option<Error>), Error> {
     load_with(path, false)
 }
 
-fn load_with(path: &Path, strict: bool) -> Result<(Config, Option<String>), String> {
+fn load_with(path: &Path, strict: bool) -> Result<(Config, Option<Error>), Error> {
     match fs::read_to_string(path) {
-        Ok(text) => parse_with(&text, strict).map_err(|e| format!("{}: {e}", path.display())),
+        Ok(text) => parse_with(&text, strict).map_err(|e| Error::File(path.into(), Box::new(e))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok((Config::default(), None)),
-        Err(e) => Err(format!("{}: {e}", path.display())),
+        Err(e) => Err(Error::Read(path.into(), e.to_string())),
     }
 }
 
@@ -522,25 +687,19 @@ pub fn server_settings(
     file: Config,
     path: Option<&Path>,
     identity: Arc<Identity>,
-) -> Result<server::ServerConfig, String> {
+) -> Result<server::ServerConfig, Error> {
     let c = cli.over(file);
-    let pairing = c.secret.ok_or_else(|| {
-        format!(
-            "--secret is required{} (make one with `floe pair --save`)",
-            or_in("secret", path)
-        )
-    })?;
+    let pairing = c
+        .secret
+        .ok_or_else(|| Error::NoSecret(path.map(Path::to_path_buf)))?;
     let (secret, key) = split_pairing(&pairing);
     if let Ok(Some(key)) = key
         && key != identity.fingerprint()
     {
-        return Err(format!(
-            "secret: this pairing string names the key {key}, and this server's is {}: \
-             it was made on another computer, or before this server's key was made anew. \
-             Press New in this server's settings window (or run `floe pair --save` here) \
-             and paste the new one on each client",
-            identity.fingerprint()
-        ));
+        return Err(Error::OtherKey {
+            named: key.to_string(),
+            ours: identity.fingerprint().to_string(),
+        });
     }
     let secret = secret.to_string();
     let mut clients = Vec::new();
@@ -554,15 +713,10 @@ pub fn server_settings(
             server_monitor: c.server_monitor,
         });
     } else if c.align.is_some() || c.offset.is_some() || c.server_monitor.is_some() {
-        return Err(format!(
-            "align, offset and server_monitor need --side{}",
-            or_in("side", path)
-        ));
+        return Err(Error::NeedsSide(path.map(Path::to_path_buf)));
     }
     for k in &c.clients {
-        let side = k
-            .side
-            .ok_or_else(|| format!("client.{}.side is required", k.name))?;
+        let side = k.side.ok_or_else(|| Error::NoClientSide(k.name.clone()))?;
         clients.push(Placement {
             name: Some(k.name.clone()),
             of: k.of.clone().filter(|of| !of.eq_ignore_ascii_case("server")),
@@ -573,15 +727,15 @@ pub fn server_settings(
         });
     }
     if clients.is_empty() {
-        return Err(format!("--side is required{}", or_in("side", path)));
+        return Err(Error::NoSide(path.map(Path::to_path_buf)));
     }
     if clients
         .iter()
         .any(|p| p.name.is_none() && p.offset != 0 && p.align == Align::Proportional)
     {
-        return Err("offset needs align = top, center or bottom".into());
+        return Err(Error::OffsetNeedsAlign);
     }
-    server::layout::Plan::new(clients.clone())?;
+    server::layout::Plan::new(clients.clone()).map_err(Error::Layout)?;
     Ok(server::ServerConfig {
         listen: c
             .listen
@@ -646,7 +800,7 @@ pub fn client_settings(
 }
 
 /// The settings file's path and contents (none when no path can be found).
-fn file() -> Result<(Option<PathBuf>, Config), String> {
+fn file() -> Result<(Option<PathBuf>, Config), Error> {
     match path() {
         Some(p) => {
             let cfg = load(&p)?;
@@ -660,7 +814,7 @@ pub fn server_config(args: &[String]) -> Result<server::ServerConfig, String> {
     let cli = Config::from_options(&crate::options(args, SERVER_OPTIONS)?)?;
     let (path, file) = file()?;
     let identity = server_identity(path.as_deref())?;
-    server_settings(cli, file, path.as_deref(), identity)
+    Ok(server_settings(cli, file, path.as_deref(), identity)?)
 }
 
 pub fn client_config(args: &[String]) -> Result<client::ClientConfig, String> {
@@ -762,10 +916,12 @@ mod tests {
             "abcde--fghjk-mnpqr-stuvw-xyz23-4567",
         ];
         for s in refused {
-            let e = check_secret(s).unwrap_err();
+            let e = check_secret(s).unwrap_err().to_string();
             assert!(e.contains("floe pair"), "{s:?}: {e}");
         }
-        let e = Config::from_options(&[("--secret", "correcthorsebatterystaple")]).unwrap_err();
+        let e = Config::from_options(&[("--secret", "correcthorsebatterystaple")])
+            .unwrap_err()
+            .to_string();
         assert!(
             e.starts_with("--secret: not a secret made by `floe pair`"),
             "{e}"
@@ -775,13 +931,13 @@ mod tests {
     #[test]
     fn a_refused_secret_can_be_read_beside_the_rest() {
         let text = "side = left\nsecret = correcthorsebatterystaple\nlisten = 127.0.0.1:1\n";
-        let e = parse(text).unwrap_err();
+        let e = parse(text).unwrap_err().to_string();
         assert!(e.starts_with("line 2: not a secret made by"), "{e}");
         let (cfg, refused) = parse_with(text, false).unwrap();
         assert_eq!(cfg.secret.as_deref(), Some("correcthorsebatterystaple"));
         assert_eq!(cfg.side, Some(Side::Left));
         assert_eq!(cfg.listen, Some("127.0.0.1:1".parse().unwrap()));
-        assert!(refused.unwrap().contains("floe pair"));
+        assert!(refused.unwrap().to_string().contains("floe pair"));
         // A good secret is not refused, and other bad values still stop it.
         let (cfg, refused) = parse_with(&format!("secret = {SECRET}\n"), false).unwrap();
         assert_eq!((cfg.secret.as_deref(), refused), (Some(SECRET), None));
@@ -821,7 +977,7 @@ mod tests {
         ];
         for (text, want) in cases {
             match parse(text) {
-                Err(e) => assert!(e.starts_with(want), "{text:?}: {e}"),
+                Err(e) => assert!(e.to_string().starts_with(want), "{text:?}: {e}"),
                 Ok(c) => panic!("{text:?} parsed as {c:?}"),
             }
         }
@@ -876,17 +1032,20 @@ mod tests {
             Some(path),
             id(),
         )
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
         assert!(
             e.contains("--secret is required (or `secret` in /cfg/floe.conf)"),
             "{e}"
         );
         let e = server_settings(opts(&[("--secret", SECRET)]), Config::default(), None, id())
-            .unwrap_err();
+            .unwrap_err()
+            .to_string();
         assert_eq!(e, "--side is required");
         let file = parse("offset = 10\nside = right\n").unwrap();
-        let e =
-            server_settings(opts(&[("--secret", SECRET)]), file.clone(), None, id()).unwrap_err();
+        let e = server_settings(opts(&[("--secret", SECRET)]), file.clone(), None, id())
+            .unwrap_err()
+            .to_string();
         assert_eq!(e, "offset needs align = top, center or bottom");
         let cli = opts(&[("--secret", SECRET), ("--align", "bottom")]);
         assert_eq!(
@@ -896,6 +1055,7 @@ mod tests {
         assert!(
             Config::from_options(&[("--offset", "x")])
                 .unwrap_err()
+                .to_string()
                 .starts_with("--offset: ")
         );
         assert!(Config::from_options(&[("--secret", "short")]).is_err());
@@ -926,7 +1086,9 @@ mod tests {
         assert_eq!(c.name, "host");
         let c = client_settings(only, Config::default(), conf, None).unwrap();
         assert_eq!(c.name, "floe-client");
-        let e = client_settings(Config::default(), Config::default(), None, None).unwrap_err();
+        let e = client_settings(Config::default(), Config::default(), None, None)
+            .unwrap_err()
+            .to_string();
         assert_eq!(e, "--server is required");
     }
 
@@ -976,7 +1138,9 @@ mod tests {
         .unwrap();
         assert_eq!(s.secret, SECRET);
         let theirs = with_key(SECRET, &id().fingerprint());
-        let e = server_settings(opts(&[("--secret", &theirs)]), file, None, mine).unwrap_err();
+        let e = server_settings(opts(&[("--secret", &theirs)]), file, None, mine)
+            .unwrap_err()
+            .to_string();
         assert!(
             e.starts_with("secret: this pairing string names the key"),
             "{e}"
@@ -999,7 +1163,9 @@ mod tests {
             Trust::FirstUse(PathBuf::from("/cfg").join(KNOWN_FILE))
         );
         // Nowhere to note the first one: not taken without a key.
-        let e = client_settings(only(SECRET), Config::default(), None, None).unwrap_err();
+        let e = client_settings(only(SECRET), Config::default(), None, None)
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("names no server key"), "{e}");
     }
 
@@ -1197,7 +1363,7 @@ mod tests {
         ];
         for (text, want) in cases {
             match parse(text) {
-                Err(e) => assert!(e.starts_with(want), "{text:?}: {e}"),
+                Err(e) => assert!(e.to_string().starts_with(want), "{text:?}: {e}"),
                 Ok(c) => panic!("{text:?} parsed as {c:?}"),
             }
         }
@@ -1210,26 +1376,33 @@ mod tests {
             )
         };
         assert_eq!(
-            settings("client.a.of = b\n").unwrap_err(),
+            settings("client.a.of = b\n").unwrap_err().to_string(),
             "client.a.side is required"
         );
         assert_eq!(
-            settings("client.a.side = left\nclient.a.of = b\n").unwrap_err(),
+            settings("client.a.side = left\nclient.a.of = b\n")
+                .unwrap_err()
+                .to_string(),
             "client a is next to \"b\", which is not placed"
         );
         assert_eq!(
             settings(
                 "client.a.side = left\nclient.a.of = b\nclient.b.side = left\nclient.b.of = a\n"
             )
-            .unwrap_err(),
+            .unwrap_err()
+            .to_string(),
             "client a does not lead back to the server"
         );
         assert_eq!(
-            settings("align = top\nclient.a.side = left\n").unwrap_err(),
+            settings("align = top\nclient.a.side = left\n")
+                .unwrap_err()
+                .to_string(),
             "align, offset and server_monitor need --side"
         );
         assert_eq!(
-            settings("client.a.side = left\nclient.a.offset = 3\n").unwrap_err(),
+            settings("client.a.side = left\nclient.a.offset = 3\n")
+                .unwrap_err()
+                .to_string(),
             "client a: offset needs align = top, center or bottom"
         );
     }
@@ -1350,7 +1523,12 @@ mod tests {
         );
         let cfg = parse("notify = on\nmax_copy_size = off\n").unwrap();
         assert_eq!((cfg.notify, cfg.max_copy_size), (Some(true), None));
-        assert!(parse("notify = maybe\n").unwrap_err().contains("line 1"));
+        assert!(
+            parse("notify = maybe\n")
+                .unwrap_err()
+                .to_string()
+                .contains("line 1")
+        );
         assert!(parse("max_copy_size = 12X\n").is_err());
         for (text, want) in [
             ("100", Some(100)),

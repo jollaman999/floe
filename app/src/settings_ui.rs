@@ -16,6 +16,7 @@ use eframe::egui;
 use server::{Align, Side};
 
 use crate::config::{self, Config};
+use crate::error_text::E;
 use crate::layout::{self, Of, Placement, Rect, Screen};
 use crate::layout_conf;
 
@@ -43,7 +44,11 @@ fn helper_problem(p: &crate::service::Problem, lang: Lang) -> String {
         Problem::Failed(_) => T::HelperFailed
             .text(lang)
             .replace("{log}", &crate::service::log_path().display().to_string()),
-        Problem::Other(e) => e.clone(),
+        Problem::NotWindows => E::HelperNotWindows.text(lang).to_string(),
+        Problem::NoProgram(e) => E::HelperNoProgram.fill(lang, e, ""),
+        Problem::CannotAsk(e) => E::HelperCannotAsk.fill(lang, e, ""),
+        Problem::NotStarted => E::HelperNotStarted.text(lang).to_string(),
+        Problem::NoFolder => E::HelperNoFolder.text(lang).to_string(),
     }
 }
 
@@ -1366,7 +1371,7 @@ impl Form {
 
     /// The keys to write (`Some`) or take out of the file (`None`) for this
     /// role, or why the form cannot be saved.
-    pub fn changes(&self) -> Result<Vec<(String, Option<String>)>, String> {
+    pub fn changes(&self) -> Result<Vec<(String, Option<String>)>, FormError> {
         let secret = self.secret.trim();
         let mut out = vec![
             (
@@ -1393,12 +1398,12 @@ impl Form {
         let max = if max.is_empty() {
             None
         } else {
-            config::parse_size(max).map_err(|e| format!("max_copy_size: {e}"))?
+            config::parse_size(max).map_err(|e| key_error("max_copy_size", e))?
         };
         out.push(("max_copy_size".to_string(), max.map(config::size_value)));
         // Left empty, the secret in the file stays as it is.
         if !secret.is_empty() {
-            config::check_secret(secret).map_err(|e| format!("secret: {e}"))?;
+            config::check_secret(secret).map_err(|e| key_error("secret", e))?;
             out.push(("secret".to_string(), Some(secret.to_string())));
         }
         match self.role {
@@ -1409,17 +1414,17 @@ impl Form {
                     .parse::<u16>()
                     .ok()
                     .filter(|p| *p != 0)
-                    .ok_or_else(|| format!("listen: {:?} is not a port (1-65535)", self.port))?;
+                    .ok_or_else(|| FormError::NotAPort(self.port.clone()))?;
                 out.push((
                     "listen".to_string(),
                     Some(SocketAddr::new(self.listen_ip, port).to_string()),
                 ));
-                out.extend(layout_conf::changes(&self.screens)?);
+                out.extend(layout_conf::changes(&self.screens).ok_or(FormError::NoScreen)?);
             }
             Role::Client => {
                 let server = self.server.trim();
                 if server.is_empty() {
-                    return Err("server is required: the server's HOST or HOST:PORT".into());
+                    return Err(FormError::ServerRequired);
                 }
                 out.push(("server".to_string(), Some(server.to_string())));
                 if let Some(e) = self.name_error() {
@@ -1437,26 +1442,20 @@ impl Form {
 
     /// Why this computer's client name cannot be written to the file and
     /// read back the same, or `None` when it can (or is left empty).
-    fn name_error(&self) -> Option<String> {
+    fn name_error(&self) -> Option<FormError> {
         let name = &composed(self.name.trim());
-        (!name.is_empty() && !config::name_chars_ok(name))
-            .then(|| format!("name {name:?}: use letters, digits, '-', '_' or '.'"))
+        (!name.is_empty() && !config::name_chars_ok(name)).then(|| FormError::BadName(name.clone()))
     }
 
     /// Why the client name, changed from `loaded`'s, is not taken: longer
     /// than [`config::NAME_MAX`]. One that long from the file is kept.
-    fn new_name_error(&self, loaded: &Form) -> Option<String> {
+    fn new_name_error(&self, loaded: &Form) -> Option<FormError> {
         let name = &composed(self.name.trim());
         (self.role == Role::Client
             && !name.is_empty()
             && *name != composed(loaded.name.trim())
             && !config::name_ok(name))
-        .then(|| {
-            format!(
-                "name {name:?}: use up to {} letters, digits, '-', '_' or '.'",
-                config::NAME_MAX
-            )
-        })
+        .then(|| FormError::LongName(name.clone()))
     }
 }
 
@@ -1506,18 +1505,97 @@ pub fn apply(text: &str, changes: &[(String, Option<String>)]) -> String {
     out
 }
 
-fn read_text(path: &Path) -> Result<String, String> {
+/// `e` about settings key `key`.
+fn key_error(key: &str, e: config::Error) -> FormError {
+    FormError::Config(config::Error::Key(key.into(), Box::new(e)))
+}
+
+/// Why the form cannot be saved, or the settings were not read, kept as
+/// what it is and said in the window's language as it is drawn. The
+/// English is what the command line says of the same.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormError {
+    /// About the settings file or a value of the form.
+    Config(config::Error),
+    /// The client screens do not hold together.
+    Layout(config::Error),
+    /// A client without the server's address.
+    ServerRequired,
+    /// A port that is not 1-65535.
+    NotAPort(String),
+    /// A server without a client screen.
+    NoScreen,
+    /// No folder for the settings: `HOME` or `APPDATA` is not set.
+    NoFolder,
+    /// No random numbers for a new secret.
+    NoRandom,
+    /// This computer's client name has other characters than letters,
+    /// digits, `-`, `_` and `.`.
+    BadName(String),
+    /// This computer's client name, typed new, is longer than
+    /// [`config::NAME_MAX`] or has other characters.
+    LongName(String),
+}
+
+impl FormError {
+    /// What it says in `lang`.
+    pub fn text(&self, lang: Lang) -> String {
+        match self {
+            // Beside its row: named as the row is.
+            FormError::Config(config::Error::Key(k, e)) => E::Key.fill(
+                lang,
+                key_label(k, lang),
+                &crate::error_text::config(e, lang),
+            ),
+            FormError::Config(e) => crate::error_text::config(e, lang),
+            FormError::Layout(e) => E::Layout.fill(lang, &crate::error_text::config(e, lang), ""),
+            FormError::ServerRequired => E::ServerRequired.text(lang).to_string(),
+            FormError::NotAPort(p) => E::NotAPort.fill(lang, &format!("{p:?}"), ""),
+            FormError::NoScreen => E::NoScreen.text(lang).to_string(),
+            FormError::NoFolder => E::NoFolder.text(lang).to_string(),
+            FormError::NoRandom => E::NoRandom.text(lang).to_string(),
+            FormError::BadName(n) => E::ClientNameBad.fill(lang, &format!("{n:?}"), ""),
+            FormError::LongName(n) => {
+                E::ClientNameLong.fill(lang, &format!("{n:?}"), &config::NAME_MAX.to_string())
+            }
+        }
+    }
+
+    /// The key of the form row it is shown at, or `None` for one shown
+    /// under the form.
+    fn row(&self) -> Option<&'static str> {
+        use config::Error as C;
+        match self {
+            FormError::Config(C::Key(k, _)) if k == "secret" => Some("secret"),
+            FormError::Config(C::Key(k, _)) if k == "max_copy_size" => Some("max_copy_size"),
+            FormError::Config(C::OtherKey { .. }) => Some("secret"),
+            FormError::Config(_) | FormError::NoFolder | FormError::NoRandom => None,
+            FormError::Layout(_) | FormError::NoScreen => Some("layout"),
+            FormError::ServerRequired => Some("server"),
+            FormError::NotAPort(_) => Some("listen"),
+            FormError::BadName(_) | FormError::LongName(_) => Some("name"),
+        }
+    }
+}
+
+impl From<config::Error> for FormError {
+    fn from(e: config::Error) -> FormError {
+        FormError::Config(e)
+    }
+}
+
+fn read_text(path: &Path) -> Result<String, FormError> {
     match std::fs::read_to_string(path) {
         Ok(t) => Ok(t),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(e) => Err(format!("{}: {e}", path.display())),
+        Err(e) => Err(config::Error::Read(path.into(), e.to_string()).into()),
     }
 }
 
 /// Writes the form into the settings file at `path`, keeping its other lines
 /// and comments; the layout keys of a server are written anew. Nothing is
 /// written when the file would not read back.
-pub fn save(path: &Path, form: &Form) -> Result<(), String> {
+pub fn save(path: &Path, form: &Form) -> Result<(), FormError> {
     let changes = form.changes()?;
     let old = read_text(path)?;
     let base = if form.role == Role::Server {
@@ -1526,19 +1604,20 @@ pub fn save(path: &Path, form: &Form) -> Result<(), String> {
         old
     };
     let new = apply(&base, &changes);
-    let parsed = config::parse(&new).map_err(|e| format!("{}: {e}", path.display()))?;
+    let parsed = config::parse(&new).map_err(|e| config::Error::File(path.into(), Box::new(e)))?;
     // The server's own check of the layout and of the key the pairing
     // string names: one it refuses would stop the running server as it
     // starts again.
     if form.role == Role::Server {
         let identity = config::server_identity(Some(path))?;
+        // Without a secret it is saved all the same: the pairing comes later.
         match config::server_settings(Config::default(), parsed, None, identity) {
-            Err(e) if e.starts_with("secret: ") => return Err(e),
-            Err(e) if !e.contains("secret") => return Err(format!("layout: {e}")),
-            _ => {}
+            Err(e @ config::Error::OtherKey { .. }) => return Err(e.into()),
+            Err(config::Error::NoSecret(_)) | Ok(_) => {}
+            Err(e) => return Err(FormError::Layout(e)),
         }
     }
-    let at = |e: std::io::Error| format!("{}: {e}", path.display());
+    let at = |e: std::io::Error| FormError::from(config::Error::Write(path.into(), e.to_string()));
     // Makes the file, readable by its owner only, and its folder when missing.
     if let Some((key, Some(v))) = changes.iter().find(|(_, v)| v.is_some()) {
         config::save_value(path, key, v).map_err(at)?;
@@ -1993,27 +2072,12 @@ fn side_label(side: Side, lang: Lang) -> &'static str {
     }
 }
 
-/// The key of a form row an error is about, from its first word.
-fn error_key(e: &str) -> Option<&str> {
-    let first = e.split([' ', ':']).next()?;
-    [
-        "secret",
-        "listen",
-        "server",
-        "layout",
-        "name",
-        "max_copy_size",
-    ]
-    .contains(&first)
-    .then_some(first)
-}
-
 pub struct SettingsApp {
     path: Option<PathBuf>,
     form: Form,
     /// The form as the file holds it; Save is offered when they differ.
     loaded: Form,
-    error: Option<String>,
+    error: Option<FormError>,
     /// The form a save of it failed with `error`; the error goes once the
     /// form is edited. Errors of the file as loaded stay.
     failed: Option<Form>,
@@ -2092,13 +2156,10 @@ impl SettingsApp {
             // A secret not made by `floe pair` shows at its row, with the
             // rest of the file in the form so a new one can be saved over it.
             Some(p) => match config::load_keeping_secret(p) {
-                Ok((c, refused)) => (c, refused.map(|e| format!("secret: {e}"))),
-                Err(e) => (Config::default(), Some(e)),
+                Ok((c, refused)) => (c, refused.map(|e| key_error("secret", e))),
+                Err(e) => (Config::default(), Some(e.into())),
             },
-            None => (
-                Config::default(),
-                Some("no settings folder: set HOME (APPDATA on Windows)".to_string()),
-            ),
+            None => (Config::default(), Some(FormError::NoFolder)),
         };
         let file_cfg = cfg.clone();
         let (cfg, role) = match running {
@@ -2197,8 +2258,9 @@ impl SettingsApp {
     }
 
     #[cfg(test)]
-    pub fn error(&self) -> Option<&str> {
-        self.error.as_deref()
+    /// The error the window shows, in English.
+    pub fn error(&self) -> Option<String> {
+        self.error.as_ref().map(|e| e.text(Lang::En))
     }
 
     #[cfg(test)]
@@ -2751,7 +2813,7 @@ impl SettingsApp {
 
     /// `secret` with the fingerprint of this computer's server key, which
     /// is made beside the settings file the first time.
-    fn pairing_of_this_server(&self, secret: &str) -> Result<String, String> {
+    fn pairing_of_this_server(&self, secret: &str) -> Result<String, FormError> {
         let id = config::server_identity(self.path.as_deref())?;
         Ok(config::with_key(secret, &id.fingerprint()))
     }
@@ -2760,7 +2822,12 @@ impl SettingsApp {
         let lang = self.lang;
         let t = |k: T| k.text(lang);
         let error = self.error.clone();
-        let error_of = |key: &str| error.as_deref().filter(|e| error_key(e) == Some(key));
+        let error_of = |key: &str| {
+            error
+                .as_ref()
+                .filter(|e| e.row() == Some(key))
+                .map(|e| e.text(lang))
+        };
         let mut typing = false;
 
         group(ui, t(T::SectionRole), |ui| {
@@ -2820,10 +2887,12 @@ impl SettingsApp {
                 if ui.button(t(T::New)).clicked() {
                     // A server's names its key; a client's is a secret alone,
                     // and the client takes the first server that holds it.
-                    let made = crate::new_secret().and_then(|s| match self.form.role {
-                        Role::Server => self.pairing_of_this_server(&s),
-                        Role::Client => Ok(s),
-                    });
+                    let made = crate::new_secret()
+                        .map_err(|_| FormError::NoRandom)
+                        .and_then(|s| match self.form.role {
+                            Role::Server => self.pairing_of_this_server(&s),
+                            Role::Client => Ok(s),
+                        });
                     match made {
                         Ok(s) => {
                             self.form.secret = s;
@@ -3133,7 +3202,7 @@ impl SettingsApp {
             grid(ui, "connection", |ui, w| match form.role {
                 Role::Server => {
                     let e = error_of("listen");
-                    row(ui, w, "listen", t(T::ListenSummary), e, |ui| {
+                    row(ui, w, "listen", t(T::ListenSummary), e.as_deref(), |ui| {
                         let edit = egui::TextEdit::singleline(&mut form.port)
                             .hint_text(proto::DEFAULT_PORT.to_string())
                             .desired_width(INPUT_WIDTH);
@@ -3143,7 +3212,7 @@ impl SettingsApp {
                 }
                 Role::Client => {
                     let e = error_of("server");
-                    row(ui, w, "server", t(T::ServerSummary), e, |ui| {
+                    row(ui, w, "server", t(T::ServerSummary), e.as_deref(), |ui| {
                         let edit = egui::TextEdit::singleline(&mut form.server)
                             .hint_text("HOST[:PORT]")
                             .desired_width(INPUT_WIDTH);
@@ -3151,7 +3220,7 @@ impl SettingsApp {
                             .has_focus();
                     });
                     let e = error_of("name");
-                    row(ui, w, "name", t(T::ClientNameSummary), e, |ui| {
+                    row(ui, w, "name", t(T::ClientNameSummary), e.as_deref(), |ui| {
                         let edit = egui::TextEdit::singleline(&mut form.name)
                             .hint_text(host_name())
                             .desired_width(INPUT_WIDTH);
@@ -3169,13 +3238,20 @@ impl SettingsApp {
                     ui.checkbox(&mut form.notify, t(T::NotifyOn));
                 });
                 let e = error_of("max_copy_size");
-                row(ui, w, "max_copy_size", t(T::MaxCopySummary), e, |ui| {
-                    let edit = egui::TextEdit::singleline(&mut form.max_copy)
-                        .hint_text("64G")
-                        .desired_width(INPUT_WIDTH);
-                    typing |= text_menu(ui, edit, false, [t(T::Cut), t(T::Copy), t(T::Paste)])
-                        .has_focus();
-                });
+                row(
+                    ui,
+                    w,
+                    "max_copy_size",
+                    t(T::MaxCopySummary),
+                    e.as_deref(),
+                    |ui| {
+                        let edit = egui::TextEdit::singleline(&mut form.max_copy)
+                            .hint_text("64G")
+                            .desired_width(INPUT_WIDTH);
+                        typing |= text_menu(ui, edit, false, [t(T::Cut), t(T::Copy), t(T::Paste)])
+                            .has_focus();
+                    },
+                );
             });
         });
         let role = match self.form.role {
@@ -3190,7 +3266,7 @@ impl SettingsApp {
                     && let Err(e) = crate::install::set_autostart(role, self.autostart)
                 {
                     self.autostart = !self.autostart;
-                    self.install_note = Some(e);
+                    self.install_note = Some(E::AutostartFailed.fill(lang, &e, ""));
                 }
                 let installed = crate::install::installed();
                 let label = if installed {
@@ -3211,7 +3287,7 @@ impl SettingsApp {
                 if installed && ui.button(t(T::Uninstall)).clicked() {
                     self.install_note = Some(match crate::install::run_uninstall(false) {
                         Ok(()) => t(T::UninstallDone).to_string(),
-                        Err(e) => e,
+                        Err(e) => E::UninstallFailed.fill(lang, &e, ""),
                     });
                     self.autostart = crate::install::autostart_enabled();
                     self.helper = None;
@@ -3289,10 +3365,10 @@ impl SettingsApp {
             }
             ui.add_space(4.0);
         }
-        if let Some(e) = self.error.as_deref().filter(|e| error_key(e).is_none())
+        if let Some(e) = self.error.as_ref().filter(|e| e.row().is_none())
             && self.failed.is_none()
         {
-            ui.colored_label(ui.visuals().error_fg_color, e);
+            ui.colored_label(ui.visuals().error_fg_color, e.text(lang));
             ui.add_space(4.0);
         }
         self.save_when_settled(ui.ctx());
@@ -3308,15 +3384,16 @@ impl SettingsApp {
     /// strongly it shows: "Saved" for a moment after a save, then fading
     /// out; why a save failed while that stands (until a save goes through
     /// or the form is edited, which saves again).
-    fn notice(&self) -> Option<(&str, bool, f32)> {
+    fn notice(&self) -> Option<(String, bool, f32)> {
         if self.failed.is_some()
             && let Some(e) = &self.error
         {
-            return Some((e, true, 1.0));
+            return Some((e.text(self.lang), true, 1.0));
         }
         let at = self.saved_at?;
         let shown = saved_opacity(at.elapsed());
-        (self.form == self.loaded && shown > 0.0).then(|| (T::Saved.text(self.lang), false, shown))
+        (self.form == self.loaded && shown > 0.0)
+            .then(|| (T::Saved.text(self.lang).to_string(), false, shown))
     }
 
     /// Shows [`Self::notice`] at the top of the window, over the form
@@ -4266,6 +4343,9 @@ enum UpdateState {
     Available(crate::update::Release),
     Installing,
     Done,
+    /// Looking for a release failed: why, as it was said.
+    CheckFailed(String),
+    /// Installing it failed: why, as it was said.
     Failed(String),
 }
 
@@ -4309,7 +4389,7 @@ impl eframe::App for InfoApp {
             run_update(&self.update, &ctx, || match crate::update::check() {
                 Ok(Some(r)) => UpdateState::Available(r),
                 Ok(None) => UpdateState::UpToDate,
-                Err(e) => UpdateState::Failed(e),
+                Err(e) => UpdateState::CheckFailed(e),
             });
         }
         if let Some(l) = &self.single {
@@ -4452,7 +4532,12 @@ impl eframe::App for InfoApp {
                                     };
                                     ui.add(egui::Label::new(t(done)).wrap());
                                 }
+                                UpdateState::CheckFailed(e) => {
+                                    let e = E::CheckFailed.fill(self.lang, &e, "");
+                                    ui.add(egui::Label::new(egui::RichText::new(e).weak()).wrap());
+                                }
                                 UpdateState::Failed(e) => {
+                                    let e = E::UpdateFailed.fill(self.lang, &e, "");
                                     ui.add(egui::Label::new(egui::RichText::new(e).weak()).wrap());
                                 }
                             });
@@ -4668,7 +4753,7 @@ fn install_note(
 ) -> String {
     let mut note = match installed {
         Ok(at) => format!("{}: {}", T::InstallDone.text(lang), at.display()),
-        Err(e) => e,
+        Err(e) => E::InstallFailed.fill(lang, &e, ""),
     };
     let Some(started) = started else {
         return note;
@@ -4731,7 +4816,8 @@ fn run_settings(args: &[String], start_when_ready: bool) -> ExitCode {
         _ => None,
     }
     .and_then(|(role, known)| {
-        let cli = crate::options(&args[1..], known).and_then(|o| Config::from_options(&o));
+        let cli = crate::options(&args[1..], known)
+            .and_then(|o| Config::from_options(&o).map_err(String::from));
         match cli {
             Ok(c) => Some((role, c)),
             Err(e) => {
@@ -4898,7 +4984,7 @@ mod tests {
             ..server_form()
         };
         let e = bad.changes().unwrap_err();
-        assert_eq!(error_key(&e), Some("max_copy_size"), "{e}");
+        assert_eq!(e.row(), Some("max_copy_size"), "{e:?}");
     }
 
     fn temp_conf(name: &str) -> (PathBuf, PathBuf) {
@@ -5023,7 +5109,12 @@ mod tests {
             secret: "short".into(),
             ..server_form()
         };
-        assert!(e.changes().unwrap_err().starts_with("secret: "));
+        assert!(
+            e.changes()
+                .unwrap_err()
+                .text(Lang::En)
+                .starts_with("secret: ")
+        );
     }
 
     #[test]
@@ -5045,7 +5136,16 @@ mod tests {
             server: String::new(),
             ..f
         };
-        assert!(e.changes().unwrap_err().starts_with("server is required"));
+        let refused = e.changes().unwrap_err();
+        assert_eq!(refused.row(), Some("server"));
+        assert_eq!(
+            refused.text(Lang::En),
+            "server is required: the server's HOST or HOST:PORT"
+        );
+        assert_eq!(
+            refused.text(Lang::Ko),
+            "서버 주소를 넣으세요(HOST 또는 HOST:PORT)"
+        );
     }
 
     #[test]
@@ -5125,7 +5225,14 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         remove(&path, &dir);
         let e = r.unwrap_err();
-        assert!(e.contains("unknown key \"colour\""), "{e}");
+        assert_eq!(e.row(), None);
+        let en = e.text(Lang::En);
+        assert!(en.contains("unknown key \"colour\""), "{en}");
+        let ko = e.text(Lang::Ko);
+        assert!(
+            ko.ends_with("1번째 줄: 알 수 없는 키입니다: \"colour\""),
+            "{ko}"
+        );
         assert_eq!(text, "colour = blue\n", "nothing written");
     }
 
@@ -5145,7 +5252,7 @@ mod tests {
             e.starts_with("secret: not a secret made by `floe pair`"),
             "{e}"
         );
-        assert_eq!(error_key(&e), Some("secret"));
+        assert_eq!(app.error.as_ref().and_then(FormError::row), Some("secret"));
         // The rest of the file is in the form, not the defaults.
         assert_eq!(app.form().port, "25000");
         assert_eq!(app.form().screens.len(), 1);
@@ -5174,7 +5281,8 @@ mod tests {
         app.form_mut().name = "a#b".into();
         let saved = app.save();
         let cfg = config::load(&path).unwrap();
-        let e = app.error().unwrap_or_default().to_string();
+        let e = app.error.as_ref().and_then(FormError::row);
+        let ko = app.error.as_ref().map(|e| e.text(Lang::Ko));
         app.form_mut().name = "노트북".into();
         assert!(app.save(), "{:?}", app.error());
         let again = config::load(&path).unwrap();
@@ -5185,12 +5293,15 @@ mod tests {
         remove(&path, &dir);
         assert_eq!(cfg.name, None, "the name saved as {:?}", cfg.name);
         assert!(!saved);
-        assert_eq!(error_key(&e), Some("name"), "{e}");
+        assert_eq!(e, Some("name"));
+        assert_eq!(
+            ko.as_deref(),
+            Some("이름 \"a#b\": 글자, 숫자, '-', '_', '.' 로 64자까지 쓸 수 있습니다")
+        );
         assert_eq!(again.name.as_deref(), Some("노트북"));
         assert_eq!(old_cfg.unwrap().name.as_deref(), Some("my pc"));
         assert_eq!(old.form().name, "my pc");
-        let e = old.error().unwrap_or_default();
-        assert_eq!(error_key(e), Some("name"), "{e}");
+        assert_eq!(old.error.as_ref().and_then(FormError::row), Some("name"));
     }
 
     #[test]
@@ -5202,18 +5313,18 @@ mod tests {
         let file = format!("role = client\nserver = example.invalid\nsecret = {SECRET}\n");
         std::fs::write(&path, format!("{file}name = {long}\n")).unwrap();
         let mut app = SettingsApp::new(Some(path.clone()));
-        let loaded_error = app.error().map(str::to_string);
+        let loaded_error = app.error();
         app.form_mut().notify = false;
         let kept = app.save();
-        let kept_error = app.error().map(str::to_string);
+        let kept_error = app.error();
         app.form_mut().name = format!("{long}y");
         let typed = app.save();
-        let typed_error = app.error().unwrap_or_default().to_string();
+        let typed_error = app.error.as_ref().and_then(FormError::row);
         let client = config::load(&path).unwrap();
         // Left empty: the host name.
         app.form_mut().name = String::new();
         let cleared = app.save();
-        let cleared_error = app.error().map(str::to_string);
+        let cleared_error = app.error();
         let cleared_name = config::load(&path).unwrap().name;
         // A screen of the server's layout, likewise.
         std::fs::write(
@@ -5225,14 +5336,14 @@ mod tests {
         let screen = app.form().screens[0].name.clone();
         app.form_mut().notify = false;
         let server_kept = app.save();
-        let server_error = app.error().map(str::to_string);
+        let server_error = app.error();
         let server = config::load(&path).unwrap();
         let new = layout::check_name(&app.form().screens, &format!("{long}y"));
         remove(&path, &dir);
         assert_eq!(loaded_error, None);
         assert!(kept, "{kept_error:?}");
         assert!(!typed);
-        assert_eq!(error_key(&typed_error), Some("name"), "{typed_error}");
+        assert_eq!(typed_error, Some("name"));
         assert_eq!(client.name.as_deref(), Some(long.as_str()));
         assert_eq!(client.notify, Some(false));
         assert!(cleared, "{cleared_error:?}");
@@ -5261,7 +5372,7 @@ mod tests {
             e.starts_with("secret: this pairing string names the key"),
             "{e}"
         );
-        assert_eq!(error_key(&e), Some("secret"));
+        assert_eq!(app.error.as_ref().and_then(FormError::row), Some("secret"));
         app.form_mut().secret = given.clone();
         assert!(app.save(), "{:?}", app.error());
         let cfg = config::load(&path).unwrap();
@@ -5269,15 +5380,117 @@ mod tests {
         assert_eq!(cfg.secret.as_deref(), Some(given.as_str()));
     }
 
+    /// One of each form error; the match fails to build when one is added
+    /// and not given here.
+    fn form_errors() -> Vec<FormError> {
+        let all = vec![
+            key_error("secret", config::Error::WeakSecret),
+            FormError::Config(config::Error::OtherKey {
+                named: "aaaaa".into(),
+                ours: "bbbbb".into(),
+            }),
+            key_error("max_copy_size", config::Error::ZeroSize),
+            FormError::Config(config::Error::File(
+                PathBuf::from("/cfg/floe.conf"),
+                Box::new(config::Error::Line(
+                    1,
+                    Box::new(config::Error::UnknownKey("colour".into())),
+                )),
+            )),
+            FormError::Layout(config::Error::Layout(server::layout::PlanError::NoWayBack(
+                Some("desk".into()),
+            ))),
+            FormError::ServerRequired,
+            FormError::NotAPort("x".into()),
+            FormError::NoScreen,
+            FormError::NoFolder,
+            FormError::NoRandom,
+            FormError::BadName("a#b".into()),
+            FormError::LongName("x".repeat(65)),
+        ];
+        for e in &all {
+            match e {
+                FormError::Config(_)
+                | FormError::Layout(_)
+                | FormError::ServerRequired
+                | FormError::NotAPort(_)
+                | FormError::NoScreen
+                | FormError::NoFolder
+                | FormError::NoRandom
+                | FormError::BadName(_)
+                | FormError::LongName(_) => {}
+            }
+        }
+        all
+    }
+
     #[test]
     fn errors_go_to_their_row() {
-        assert_eq!(error_key("secret is required: press New"), Some("secret"));
+        let rows: Vec<Option<&str>> = form_errors().iter().map(FormError::row).collect();
         assert_eq!(
-            error_key("secret: not a secret made by `floe pair`"),
-            Some("secret")
+            rows,
+            [
+                Some("secret"),
+                Some("secret"),
+                Some("max_copy_size"),
+                None,
+                Some("layout"),
+                Some("server"),
+                Some("listen"),
+                Some("layout"),
+                None,
+                None,
+                Some("name"),
+                Some("name"),
+            ]
         );
-        assert_eq!(error_key("listen: \"x\" is not a port"), Some("listen"));
-        assert_eq!(error_key("/cfg/floe.conf: line 1: unknown key"), None);
+    }
+
+    #[test]
+    fn errors_are_said_in_every_language() {
+        assert_eq!(
+            FormError::NotAPort("x".into()).text(Lang::En),
+            "listen: \"x\" is not a port (1-65535)"
+        );
+        assert_eq!(
+            FormError::NoScreen.text(Lang::En),
+            "layout: add a client screen"
+        );
+        assert_eq!(
+            key_error("max_copy_size", config::Error::ZeroSize).text(Lang::En),
+            "max_copy_size: 0 takes nothing; use off for no limit"
+        );
+        assert_eq!(
+            key_error("max_copy_size", config::Error::ZeroSize).text(Lang::Ko),
+            "최대 복사 크기: 0 이면 아무것도 받지 않습니다. 제한을 없애려면 off 를 쓰세요"
+        );
+        for e in form_errors() {
+            let en = e.text(Lang::En);
+            for lang in Lang::ALL.into_iter().skip(1) {
+                let t = e.text(lang);
+                assert!(!t.trim().is_empty(), "{e:?} {lang:?}");
+                assert_ne!(t, en, "{e:?} {lang:?}: as in English");
+                assert!(!t.contains('{'), "{e:?} {lang:?}: {t}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_save_is_said_in_the_window_language() {
+        let (path, dir) = temp_conf("save-ko");
+        let mut app = SettingsApp::new(Some(path.clone()));
+        app.lang = Lang::Ko;
+        app.form_mut().role = Role::Client;
+        app.form_mut().server = " ".into();
+        assert!(!app.save());
+        let (said, error, _) = app.notice().unwrap();
+        remove(&path, &dir);
+        assert!(error);
+        assert_eq!(said, "서버 주소를 넣으세요(HOST 또는 HOST:PORT)");
+        assert_eq!(
+            app.error().as_deref(),
+            Some("server is required: the server's HOST or HOST:PORT")
+        );
     }
 
     #[test]
@@ -5734,10 +5947,10 @@ mod tests {
         let (_ctx, mut app) = server_app(&path);
         assert_eq!(app.notice(), None);
         assert!(app.save(), "{:?}", app.error());
-        assert_eq!(app.notice(), Some(("Saved", false, 1.0)));
+        assert_eq!(app.notice(), Some(("Saved".to_string(), false, 1.0)));
         let ago = |d: Duration| Instant::now().checked_sub(d);
         app.saved_at = ago(SAVED_SHOWN - Duration::from_millis(100));
-        assert_eq!(app.notice(), Some(("Saved", false, 1.0)));
+        assert_eq!(app.notice(), Some(("Saved".to_string(), false, 1.0)));
         app.saved_at = ago(SAVED_SHOWN + SAVED_FADE / 2);
         let (_, _, half) = app.notice().unwrap();
         assert!(half > 0.2 && half < 0.8, "{half}");
@@ -5756,7 +5969,7 @@ mod tests {
         assert_eq!(app.notice(), None);
         assert!(app.save(), "{:?}", app.error());
         remove(&path, &dir);
-        assert_eq!(app.notice(), Some(("Saved", false, 1.0)));
+        assert_eq!(app.notice(), Some(("Saved".to_string(), false, 1.0)));
     }
 
     #[test]
@@ -6052,9 +6265,12 @@ mod tests {
         assert!(ko.contains("클라이언트(으)로"), "{ko}");
         assert_eq!(
             install_note(Lang::De, Err("x".into()), Some(Started::Failed("y".into()))),
-            "x\nNicht gestartet: y"
+            "Nicht installiert: x\nNicht gestartet: y"
         );
-        assert_eq!(install_note(Lang::En, Err("x".into()), None), "x");
+        assert_eq!(
+            install_note(Lang::En, Err("x".into()), None),
+            "Not installed: x"
+        );
         // Every language fills the placeholders.
         for lang in Lang::ALL {
             for started in [

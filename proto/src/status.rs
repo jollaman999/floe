@@ -62,6 +62,21 @@ pub enum Failure {
     ServerChanged,
 }
 
+/// The English error of a client that cannot connect to `server`, for
+/// [`Status::set_failed`]: `why` is what went wrong, as the system said it.
+pub fn cannot_connect(server: &str, why: &dyn std::fmt::Display) -> String {
+    format!("Cannot connect to {server}: {why}")
+}
+
+/// The `why` of a [`cannot_connect`] error about `server`, so a window can
+/// say the words before it in its own language.
+pub fn cannot_connect_why<'a>(error: &'a str, server: &str) -> Option<&'a str> {
+    error
+        .strip_prefix("Cannot connect to ")?
+        .strip_prefix(server)?
+        .strip_prefix(": ")
+}
+
 /// How long a peer refused for another protocol version is shown after it
 /// last tried: a client tries again every few seconds, so one that stopped
 /// trying (updated, or turned off) is soon no longer shown.
@@ -428,6 +443,21 @@ mod tests {
     }
 
     const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn the_why_of_a_failure_to_connect_comes_back() {
+        let e = cannot_connect("10.0.0.1:24900", &"Connection refused (os error 111)");
+        assert_eq!(
+            e,
+            "Cannot connect to 10.0.0.1:24900: Connection refused (os error 111)"
+        );
+        assert_eq!(
+            cannot_connect_why(&e, "10.0.0.1:24900"),
+            Some("Connection refused (os error 111)")
+        );
+        assert_eq!(cannot_connect_why(&e, "10.0.0.2:24900"), None);
+        assert_eq!(cannot_connect_why("bind: in use", "10.0.0.1:24900"), None);
+    }
 
     #[test]
     fn a_changed_server_shows_until_the_next_state() {

@@ -67,10 +67,10 @@ pub fn is_client_key(key: &str) -> bool {
         .is_some_and(|(_, k)| CLIENT_KEYS.contains(&k))
 }
 
-/// The keys to write (`Some`) or take out of the file (`None`) for `screens`,
-/// or why they cannot be saved. Errors start with `layout`. Old
-/// `client.NAME.*` keys are not listed: see [`is_client_key`].
-pub fn changes(screens: &[Screen]) -> Result<Vec<(String, Option<String>)>, String> {
+/// The keys to write (`Some`) or take out of the file (`None`) for `screens`;
+/// `None` for no screen, as a server needs one. Old `client.NAME.*` keys
+/// are not listed: see [`is_client_key`].
+pub fn changes(screens: &[Screen]) -> Option<Vec<(String, Option<String>)>> {
     let offset = |p: &Placement| {
         if p.align == Align::Proportional {
             0
@@ -79,10 +79,10 @@ pub fn changes(screens: &[Screen]) -> Result<Vec<(String, Option<String>)>, Stri
         }
     };
     match screens {
-        [] => Err("layout: add a client screen".into()),
+        [] => None,
         [s] if s.of == Of::Server && s.name == DEFAULT_NAME => {
             let p = s.placement;
-            Ok(vec![
+            Some(vec![
                 ("side".into(), Some(p.side.to_string())),
                 ("align".into(), Some(p.align.to_string())),
                 ("offset".into(), Some(offset(&p).to_string())),
@@ -114,7 +114,7 @@ pub fn changes(screens: &[Screen]) -> Result<Vec<(String, Option<String>)>, Stri
                     }
                 }
             }
-            Ok(out)
+            Some(out)
         }
     }
 }
@@ -226,7 +226,7 @@ mod tests {
             }
         }
         assert_eq!(screens_from(&config::parse(&text).unwrap()), screens);
-        assert!(changes(&[]).unwrap_err().starts_with("layout: add"));
+        assert_eq!(changes(&[]), None);
     }
 
     #[test]

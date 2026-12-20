@@ -6,6 +6,7 @@
 //! that screen it is on. The cursor moves along the tree: from the server to a
 //! client next to it, from a client to the screens next to it.
 
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -103,24 +104,78 @@ pub struct Root {
     pub server_monitor: Option<usize>,
 }
 
+/// Why placements do not make a [`Plan`]. A client is named by its name,
+/// `None` for the unnamed one. Said in English by [`fmt::Display`]; the
+/// settings window says it in its own language.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanError {
+    /// No client screen is placed.
+    Empty,
+    /// A client name is empty.
+    EmptyName,
+    /// `server` names a client.
+    ServerName,
+    /// The client is placed twice.
+    Twice(Option<String>),
+    /// The unnamed client is next to another client.
+    UnnamedOf,
+    /// The client has an offset with proportional align.
+    OffsetProportional(Option<String>),
+    /// The client is next to another client and names a server monitor.
+    MonitorOf(Option<String>),
+    /// The client is next to `of`, which is not placed.
+    NotPlaced { client: Option<String>, of: String },
+    /// The screens the client is next to lead around, not to the server.
+    NoWayBack(Option<String>),
+}
+
+impl fmt::Display for PlanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = |n: &Option<String>| n.clone().unwrap_or_else(|| "(unnamed)".into());
+        match self {
+            Self::Empty => f.write_str("no client screen is placed"),
+            Self::EmptyName => f.write_str("a client name is empty"),
+            Self::ServerName => f.write_str("\"server\" cannot be a client name"),
+            Self::Twice(n) => write!(f, "client {} is placed twice", label(n)),
+            Self::UnnamedOf => f.write_str("the unnamed client can only be next to the server"),
+            Self::OffsetProportional(n) => write!(
+                f,
+                "client {}: offset needs align = top, center or bottom",
+                label(n)
+            ),
+            Self::MonitorOf(n) => write!(
+                f,
+                "client {}: server_monitor is only for a client next to the server",
+                label(n)
+            ),
+            Self::NotPlaced { client, of } => write!(
+                f,
+                "client {} is next to {of:?}, which is not placed",
+                label(client)
+            ),
+            Self::NoWayBack(n) => write!(f, "client {} does not lead back to the server", label(n)),
+        }
+    }
+}
+
 fn same_name(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
 impl Plan {
     /// Checks names, the screens they are next to and the values.
-    pub fn new(placements: Vec<Placement>) -> Result<Plan, String> {
+    pub fn new(placements: Vec<Placement>) -> Result<Plan, PlanError> {
         if placements.is_empty() {
-            return Err("no client screen is placed".into());
+            return Err(PlanError::Empty);
         }
         for (i, p) in placements.iter().enumerate() {
-            let label = p.label();
+            let label = || p.name.clone();
             if let Some(name) = &p.name {
                 if name.is_empty() {
-                    return Err("a client name is empty".into());
+                    return Err(PlanError::EmptyName);
                 }
                 if same_name(name, "server") {
-                    return Err("\"server\" cannot be a client name".into());
+                    return Err(PlanError::ServerName);
                 }
             }
             let twice = placements[..i].iter().any(|q| match (&p.name, &q.name) {
@@ -129,20 +184,16 @@ impl Plan {
                 _ => false,
             });
             if twice {
-                return Err(format!("client {label} is placed twice"));
+                return Err(PlanError::Twice(label()));
             }
             if p.name.is_none() && p.of.is_some() {
-                return Err("the unnamed client can only be next to the server".into());
+                return Err(PlanError::UnnamedOf);
             }
             if p.offset != 0 && p.align == Align::Proportional {
-                return Err(format!(
-                    "client {label}: offset needs align = top, center or bottom"
-                ));
+                return Err(PlanError::OffsetProportional(label()));
             }
             if p.of.is_some() && p.server_monitor.is_some() {
-                return Err(format!(
-                    "client {label}: server_monitor is only for a client next to the server"
-                ));
+                return Err(PlanError::MonitorOf(label()));
             }
         }
         let mut parent = Vec::with_capacity(placements.len());
@@ -157,10 +208,10 @@ impl Plan {
                     match found {
                         Some(j) => Some(j),
                         None => {
-                            return Err(format!(
-                                "client {} is next to {of:?}, which is not placed",
-                                p.label()
-                            ));
+                            return Err(PlanError::NotPlaced {
+                                client: p.name.clone(),
+                                of: of.clone(),
+                            });
                         }
                     }
                 }
@@ -172,20 +223,14 @@ impl Plan {
             for _ in 0..placements.len() {
                 match at {
                     Some(j) if j == start => {
-                        return Err(format!(
-                            "client {} does not lead back to the server",
-                            placements[start].label()
-                        ));
+                        return Err(PlanError::NoWayBack(placements[start].name.clone()));
                     }
                     Some(j) => at = parent[j],
                     None => break,
                 }
             }
             if at.is_some() {
-                return Err(format!(
-                    "client {} does not lead back to the server",
-                    placements[start].label()
-                ));
+                return Err(PlanError::NoWayBack(placements[start].name.clone()));
             }
         }
         Ok(Plan { placements, parent })
@@ -582,7 +627,7 @@ mod tests {
         ];
         for (placements, want) in cases {
             assert_eq!(
-                Plan::new(placements.clone()),
+                Plan::new(placements.clone()).map_err(|e| e.to_string()),
                 Err(want.into()),
                 "{placements:?}"
             );

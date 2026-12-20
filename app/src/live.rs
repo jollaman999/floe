@@ -378,6 +378,18 @@ fn running_of(text: &str, lang: Lang) -> Option<Running> {
     } else {
         None
     };
+    // A reason without words of its own: the error is the state, its
+    // first words in `lang`.
+    let as_error =
+        snap.state == LinkState::Error && snap.mismatch.is_none() && snap.failure == Failure::Other;
+    let said = |line: &str| {
+        if as_error {
+            said_in(line, &snap.peer, lang)
+        } else {
+            line.to_string()
+        }
+    };
+    let status = said(&view.status_line);
     let steady = tray::View::in_labels(
         as_role,
         &Snapshot {
@@ -389,18 +401,27 @@ fn running_of(text: &str, lang: Lang) -> Option<Running> {
     let title = match short {
         Some(s) if snap.peer.is_empty() => s,
         Some(s) => format!("{s} \u{b7} {}", snap.peer),
-        None => joined(&steady.status_line, steady.peer_line.as_deref()),
+        None => joined(&said(&steady.status_line), steady.peer_line.as_deref()),
     };
     let detail = (snap.state == LinkState::Error && view.status_line != snap.error)
-        .then_some(snap.error)
+        .then(|| said_in(&snap.error, &snap.peer, lang))
         .filter(|e| !e.is_empty());
     Some(Running {
         role,
-        status: view.status_line,
+        status,
         peer: view.peer_line,
         detail,
         title,
     })
+}
+
+/// `error`, as the client said it could not connect to `peer`, with the
+/// words before what the system said in `lang`; any other error as it is.
+fn said_in(error: &str, peer: &str, lang: Lang) -> String {
+    match proto::status::cannot_connect_why(error, peer) {
+        Some(why) if !peer.is_empty() => crate::error_text::E::CannotConnect.fill(lang, peer, why),
+        _ => error.to_string(),
+    }
 }
 
 /// `status`, and `peer` after it when there is one.
@@ -704,7 +725,16 @@ mod tests {
             ko.status,
             "10.0.0.1:24900에 연결할 수 없습니다: 그곳에서 연결을 받는 Floe 서버가 없습니다"
         );
-        assert_eq!(ko.detail.as_deref(), Some(error));
+        assert_eq!(
+            ko.detail.as_deref(),
+            Some(
+                "10.0.0.1:24900에 연결할 수 없습니다: i/o error: Connection refused (os error 111)"
+            )
+        );
+        assert_eq!(
+            running_of(text.trim(), Lang::En).unwrap().detail.as_deref(),
+            Some(error)
+        );
         for lang in Lang::ALL {
             let r = running_of(text.trim(), lang).unwrap();
             assert!(
@@ -714,11 +744,27 @@ mod tests {
             );
             assert!(!r.status.contains("os error"), "{lang:?}: {}", r.status);
         }
-        // Another failure: the error is the state, said once.
+        // Another failure: the error is the state, said once, its first
+        // words in the window's language.
         s.set_error(error);
         let text = status_text(tray::Role::Client, &s.snapshot(), "");
         let other = running_of(text.trim(), Lang::Ko).unwrap();
-        assert_eq!((other.status.as_str(), other.detail), (error, None));
+        assert_eq!(
+            (other.status.as_str(), other.detail),
+            (
+                "10.0.0.1:24900에 연결할 수 없습니다: i/o error: Connection refused (os error 111)",
+                None
+            )
+        );
+        let en = running_of(text.trim(), Lang::En).unwrap();
+        assert_eq!((en.status.as_str(), en.detail), (error, None));
+        // An error of another form stays as it is.
+        s.set_error("bind 0.0.0.0:24900: in use");
+        let text = status_text(tray::Role::Server, &s.snapshot(), "");
+        assert_eq!(
+            running_of(text.trim(), Lang::Ko).unwrap().status,
+            "bind 0.0.0.0:24900: in use"
+        );
     }
 
     #[test]
@@ -754,13 +800,24 @@ mod tests {
                 // The info window's lines name it once too.
                 let lines = joined(&r.status, r.peer.as_deref());
                 assert_eq!(lines.matches(addr).count(), 1, "{shown}");
-                assert_eq!(r.detail.as_deref(), Some(error), "{shown}");
+                let detail = r.detail.as_deref().unwrap_or_default();
+                assert!(
+                    detail.ends_with("Connection reset by peer (os error 104)"),
+                    "{shown}"
+                );
+                assert_eq!(detail.matches(addr).count(), 1, "{shown}");
+                if lang != Lang::En {
+                    assert!(!detail.contains("Cannot connect"), "{shown}");
+                }
             }
         }
         // A reason without words: its sentence, the server in it once.
         let r = running_of(text(Failure::Other).trim(), Lang::Ko).unwrap();
         assert_eq!(r.title.matches(addr).count(), 1, "{r:?}");
-        assert!(r.title.starts_with("Cannot connect to"), "{r:?}");
+        assert!(
+            r.title.starts_with("10.0.0.1:24900에 연결할 수 없습니다: "),
+            "{r:?}"
+        );
         // A server's state is as it was.
         let server = Status::new();
         server.set_connected("desk (10.0.0.2)");

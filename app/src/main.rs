@@ -17,6 +17,7 @@ use proto::status::Status;
 
 mod compat;
 mod config;
+mod error_text;
 mod font;
 mod i18n;
 mod install;

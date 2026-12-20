@@ -294,7 +294,7 @@ where
     F: Fn(CaptureParams) -> Result<Box<dyn Capture>, ServerError> + Send + 'static,
     C: Fn() -> Result<Box<dyn Clipboard + Send>, ClipError> + Send + 'static,
 {
-    let plan = Plan::new(cfg.clients.clone()).map_err(ServerError::Layout)?;
+    let plan = Plan::new(cfg.clients.clone()).map_err(|e| ServerError::Layout(e.to_string()))?;
     for p in plan.placements() {
         let of = p.of.as_deref().unwrap_or("the server");
         log!(
