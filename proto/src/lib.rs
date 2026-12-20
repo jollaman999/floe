@@ -46,6 +46,7 @@
 //! the server's own does not help, as the transcript it signed holds the
 //! PAKE points of the server's connection, not those of the relayed one.
 
+pub mod child;
 mod clipparts;
 mod conn;
 mod crypto;

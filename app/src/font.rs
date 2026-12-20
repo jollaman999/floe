@@ -62,13 +62,17 @@ pub fn parse_fc_match(out: &str, fc_lang: &str) -> Option<FontFile> {
 /// font covers the language.
 #[cfg(target_os = "linux")]
 fn fontconfig(lang: Lang) -> Option<FontFile> {
-    let out = std::process::Command::new("fc-match")
-        .arg("-f")
-        .arg("%{file}\n%{index}\n%{lang}")
-        .arg(format!("sans:lang={}", fc_lang(lang)))
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
+    let out = proto::child::spawn(
+        std::process::Command::new("fc-match")
+            .arg("-f")
+            .arg("%{file}\n%{index}\n%{lang}")
+            .arg(format!("sans:lang={}", fc_lang(lang)))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null()),
+    )
+    .and_then(|c| c.wait_with_output())
+    .ok()?;
     if !out.status.success() {
         return None;
     }

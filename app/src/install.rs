@@ -260,7 +260,7 @@ fn spawn_detached(program: &Path, role: &str) -> Started {
     if let Some(w) = crate::settings_ui::hidden_wayland_display() {
         cmd.env("WAYLAND_DISPLAY", w);
     }
-    let mut child = match cmd.spawn() {
+    let mut child = match proto::child::spawn(&mut cmd) {
         Ok(c) => c,
         Err(e) => return Started::Failed(format!("{}: {e}", program.display())),
     };
@@ -568,11 +568,13 @@ fn refresh_icon_cache(icon: &Path) {
     if !theme.join("icon-theme.cache").exists() {
         return;
     }
-    let rebuilt = Command::new("gtk-update-icon-cache")
-        .args(["--force", "--ignore-theme-index", "--quiet"])
-        .arg(theme)
-        .status()
-        .is_ok_and(|s| s.success());
+    let rebuilt = proto::child::spawn(
+        Command::new("gtk-update-icon-cache")
+            .args(["--force", "--ignore-theme-index", "--quiet"])
+            .arg(theme),
+    )
+    .and_then(|mut c| c.wait())
+    .is_ok_and(|s| s.success());
     if !rebuilt && let Ok(dir) = fs::File::open(theme) {
         let _ = dir.set_modified(std::time::SystemTime::now());
     }

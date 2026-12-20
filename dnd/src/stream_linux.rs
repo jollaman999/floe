@@ -287,13 +287,13 @@ fn unmount(dir: &Path, lazy: bool) -> Result<(), NotUnmounted> {
     if lazy {
         cmd.arg("-z");
     }
-    let out = cmd
-        .arg("--")
+    cmd.arg("--")
         .arg(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
+        .stderr(Stdio::piped());
+    let out = proto::child::spawn(&mut cmd)
+        .and_then(|c| c.wait_with_output())
         .map_err(|e| NotUnmounted::NoHelper(format!("cannot run {}: {e}", bin.display())))?;
     if out.status.success() {
         Ok(())

@@ -124,10 +124,11 @@ pub(crate) enum Entry {
 /// Starts this program again as `floe info`, the info window.
 pub fn open_info() {
     let started = proto::exe::current_exe().and_then(|exe| {
-        std::process::Command::new(exe)
-            .arg("info")
-            .stdin(std::process::Stdio::null())
-            .spawn()
+        proto::child::spawn(
+            std::process::Command::new(exe)
+                .arg("info")
+                .stdin(std::process::Stdio::null()),
+        )
     });
     if let Err(e) = started {
         eprintln!("floe: opening the info window: {e}");
@@ -140,11 +141,12 @@ pub fn open_settings() {
     // what runs.
     let running = settings_args(std::env::args().skip(1));
     let started = proto::exe::current_exe().and_then(|exe| {
-        std::process::Command::new(exe)
-            .arg("settings")
-            .args(running)
-            .stdin(std::process::Stdio::null())
-            .spawn()
+        proto::child::spawn(
+            std::process::Command::new(exe)
+                .arg("settings")
+                .args(running)
+                .stdin(std::process::Stdio::null()),
+        )
     });
     if let Err(e) = started {
         eprintln!("floe: opening the settings window: {e}");

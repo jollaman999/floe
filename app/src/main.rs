@@ -403,7 +403,7 @@ fn with_tray(
     if lock.is_none() {
         eprintln!("floe: already running; opening the settings window");
         return match std::env::current_exe()
-            .and_then(|exe| std::process::Command::new(exe).arg("settings").spawn())
+            .and_then(|exe| proto::child::spawn(std::process::Command::new(exe).arg("settings")))
         {
             Ok(_) => ExitCode::SUCCESS,
             Err(e) => fail(&format!("cannot open the settings window: {e}")),
@@ -860,7 +860,7 @@ fn start_again(command: &str, reopen: settings_ui::OpenWindows) -> ExitCode {
         }
         cmd.stderr(f);
     }
-    match cmd.spawn() {
+    match proto::child::spawn(&mut cmd) {
         Ok(_) => ExitCode::SUCCESS,
         Err(e) => fail(&format!("cannot start again: {e}")),
     }

@@ -474,7 +474,10 @@ pub fn mount(root: &Path, id: u64, stream: Arc<dyn Stream>) -> Result<Mounted, S
         MountOption::FSName("floe".into()),
         MountOption::Subtype("floe".into()),
     ];
-    match fuser::spawn_mount(fs, &dir, &config) {
+    let mounting = proto::child::mounting();
+    let session = fuser::spawn_mount(fs, &dir, &config);
+    drop(mounting);
+    match session {
         Ok(session) => Ok(Mounted {
             session: Some(session),
             dir,
@@ -836,5 +839,71 @@ mod tests {
         assert!(!mounted(&dir));
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&out).unwrap();
+    }
+
+    /// Mounts 200 times while eight threads start `ls` over and over, and
+    /// counts the ones that got a `/dev/fuse` descriptor: some of those
+    /// started with `Command::spawn` alone, none of those started through
+    /// `proto::child::spawn`. Takes a while: run by hand.
+    #[test]
+    #[ignore]
+    fn no_program_started_through_child_spawn_gets_a_mount_descriptor() {
+        use std::sync::atomic::AtomicBool;
+        if !can_mount() {
+            return;
+        }
+        let root = scratch("inherit");
+        let mut leaked = Vec::new();
+        for (round, guarded) in [false, true].into_iter().enumerate() {
+            let stop = Arc::new(AtomicBool::new(false));
+            let starters: Vec<_> = (0..8)
+                .map(|_| {
+                    let stop = stop.clone();
+                    thread::spawn(move || {
+                        let (mut started, mut got) = (0u64, 0u64);
+                        while !stop.load(Ordering::Relaxed) {
+                            let mut cmd = Command::new("ls");
+                            cmd.arg("-l")
+                                .arg("/proc/self/fd")
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::piped())
+                                .stderr(Stdio::null());
+                            let child = if guarded {
+                                proto::child::spawn(&mut cmd)
+                            } else {
+                                cmd.spawn()
+                            };
+                            let out = child.unwrap().wait_with_output().unwrap();
+                            started += 1;
+                            if String::from_utf8_lossy(&out.stdout).contains("/dev/fuse") {
+                                got += 1;
+                            }
+                        }
+                        (started, got)
+                    })
+                })
+                .collect();
+            for i in 0..200 {
+                let stream = FakeStream::new(vec![entry("a", 1, false)]);
+                drop(mount(&root, round as u64 * 1000 + i, stream).unwrap());
+            }
+            stop.store(true, Ordering::Relaxed);
+            let (started, got) = starters
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .fold((0, 0), |(s, g), (s1, g1)| (s + s1, g + g1));
+            eprintln!(
+                "{}: {got} of {started} programs got /dev/fuse",
+                if guarded {
+                    "proto::child::spawn"
+                } else {
+                    "Command::spawn"
+                }
+            );
+            leaked.push(got);
+        }
+        fs::remove_dir_all(&root).unwrap();
+        assert!(leaked[0] > 0, "no leak to catch here");
+        assert_eq!(leaked[1], 0);
     }
 }
