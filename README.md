@@ -109,8 +109,10 @@ is lowest at both rates, at the median and at the 99th percentile.
   What one client copies can be pasted on the server and on every other client.
   A password a password manager copies is not shared when the manager marks it
   secret (KeePassXC, the Bitwarden desktop app and the password managers built
-  into Chrome and Firefox do). Until something else is copied, the same text is
-  not shared either, even when copied again without the mark. What one side
+  into Chrome and Firefox do). What is copied in a Chrome or Firefox private
+  window is marked the same way by the browser and is not shared either (Chrome
+  on macOS excepted). Until something else is copied, the same text is not
+  shared either, even when copied again without the mark. What one side
   copied and then emptied (a password manager clearing it after a while) goes
   off the other side's clipboard too, unless something else was copied there
   since. KDE's Klipper puts an emptied clipboard back at once, so on KDE
