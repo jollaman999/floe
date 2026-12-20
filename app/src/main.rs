@@ -434,7 +434,7 @@ fn with_tray(
             notify::start();
             notify::apply_settings();
             notify::other_version_running();
-            return fail(&e);
+            return fail(&e.to_string());
         }
     };
     log_to_file_without_console();

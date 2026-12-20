@@ -35,7 +35,7 @@ const HELPER_CHECK_EVERY: Duration = Duration::from_secs(2);
 
 /// Why the lock screen helper was not turned on or off, given the settings
 /// or updated, in `lang`. What Windows itself said stays as it said it.
-fn helper_problem(p: &crate::service::Problem, lang: Lang) -> String {
+pub(crate) fn helper_problem(p: &crate::service::Problem, lang: Lang) -> String {
     use crate::service::Problem;
     match p {
         Problem::Declined => T::HelperDeclined.text(lang).to_string(),
@@ -3266,6 +3266,7 @@ impl SettingsApp {
                     && let Err(e) = crate::install::set_autostart(role, self.autostart)
                 {
                     self.autostart = !self.autostart;
+                    let e = crate::error_text::install(&e, lang);
                     self.install_note = Some(E::AutostartFailed.fill(lang, &e, ""));
                 }
                 let installed = crate::install::installed();
@@ -3287,7 +3288,9 @@ impl SettingsApp {
                 if installed && ui.button(t(T::Uninstall)).clicked() {
                     self.install_note = Some(match crate::install::run_uninstall(false) {
                         Ok(()) => t(T::UninstallDone).to_string(),
-                        Err(e) => E::UninstallFailed.fill(lang, &e, ""),
+                        Err(e) => {
+                            E::UninstallFailed.fill(lang, &crate::error_text::install(&e, lang), "")
+                        }
                     });
                     self.autostart = crate::install::autostart_enabled();
                     self.helper = None;
@@ -4344,9 +4347,9 @@ enum UpdateState {
     Installing,
     Done,
     /// Looking for a release failed: why, as it was said.
-    CheckFailed(String),
+    CheckFailed(crate::update::Error),
     /// Installing it failed: why, as it was said.
-    Failed(String),
+    Failed(crate::update::Error),
 }
 
 /// Installs release `r`, saying how it goes in `state`.
@@ -4533,10 +4536,12 @@ impl eframe::App for InfoApp {
                                     ui.add(egui::Label::new(t(done)).wrap());
                                 }
                                 UpdateState::CheckFailed(e) => {
+                                    let e = crate::error_text::update(&e, self.lang);
                                     let e = E::CheckFailed.fill(self.lang, &e, "");
                                     ui.add(egui::Label::new(egui::RichText::new(e).weak()).wrap());
                                 }
                                 UpdateState::Failed(e) => {
+                                    let e = crate::error_text::update(&e, self.lang);
                                     let e = E::UpdateFailed.fill(self.lang, &e, "");
                                     ui.add(egui::Label::new(egui::RichText::new(e).weak()).wrap());
                                 }
@@ -4748,12 +4753,12 @@ fn host_name() -> String {
 /// not), and whether it runs now.
 fn install_note(
     lang: Lang,
-    installed: Result<PathBuf, String>,
+    installed: Result<PathBuf, crate::install::Error>,
     started: Option<crate::install::Started>,
 ) -> String {
     let mut note = match installed {
         Ok(at) => format!("{}: {}", T::InstallDone.text(lang), at.display()),
-        Err(e) => E::InstallFailed.fill(lang, &e, ""),
+        Err(e) => E::InstallFailed.fill(lang, &crate::error_text::install(&e, lang), ""),
     };
     let Some(started) = started else {
         return note;
@@ -4777,7 +4782,9 @@ fn started_note(lang: Lang, started: crate::install::Started) -> String {
             };
             T::RunningAs.text(lang).replace("{role}", role.text(lang))
         }
-        Started::Failed(e) => T::NotStarted.text(lang).replace("{e}", &e),
+        Started::Failed(e) => T::NotStarted
+            .text(lang)
+            .replace("{e}", &crate::error_text::install(&e, lang)),
     }
 }
 
@@ -6263,19 +6270,35 @@ mod tests {
         );
         let ko = install_note(Lang::Ko, at(), Some(Started::RunningAs("client".into())));
         assert!(ko.contains("클라이언트(으)로"), "{ko}");
+        use crate::install::Error as I;
+        let denied = || "Permission denied (os error 13)".to_string();
         assert_eq!(
-            install_note(Lang::De, Err("x".into()), Some(Started::Failed("y".into()))),
-            "Nicht installiert: x\nNicht gestartet: y"
+            install_note(
+                Lang::De,
+                Err(I::Make(crate::install::Part::Icon, denied())),
+                Some(Started::Failed(I::DidNotQuit)),
+            ),
+            "Nicht installiert: Symbol nicht angelegt: Permission denied (os error 13)\n\
+             Nicht gestartet: das laufende Floe hat sich nicht beendet (eine ältere Version?): \
+             im Tray beenden, dann Floe neu starten"
         );
         assert_eq!(
-            install_note(Lang::En, Err("x".into()), None),
+            install_note(Lang::En, Err(I::System("x".into())), None),
             "Not installed: x"
+        );
+        assert_eq!(
+            install_note(
+                Lang::Ko,
+                Err(I::Make(crate::install::Part::CopyProgram, denied())),
+                None
+            ),
+            "설치하지 못함: 만들지 못함(프로그램 복사): Permission denied (os error 13)"
         );
         // Every language fills the placeholders.
         for lang in Lang::ALL {
             for started in [
                 Started::RunningAs("server".into()),
-                Started::Failed("e".into()),
+                Started::Failed(crate::install::Error::Unsupported),
             ] {
                 let n = install_note(lang, at(), Some(started));
                 assert!(!n.contains('{'), "{lang:?}: {n}");

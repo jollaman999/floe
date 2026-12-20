@@ -40,6 +40,9 @@ pub struct Managed {
     pub has_menu: bool,
 }
 
+/// How [`Managed::by`] names the package manager of a .deb or .rpm.
+pub const SYSTEM_PACKAGES: &str = "the system package manager";
+
 /// The package manager this running Floe came from, if any.
 pub fn managed() -> Option<Managed> {
     managed_at(&proto::exe::current_exe().ok()?)
@@ -63,7 +66,7 @@ fn managed_at(exe: &Path) -> Option<Managed> {
     }
     if path.starts_with("/usr/") {
         return Some(Managed {
-            by: "the system package manager",
+            by: SYSTEM_PACKAGES,
             update: "sudo apt upgrade floe, or sudo dnf upgrade floe",
             program: exe.to_path_buf(),
             has_menu: true,
@@ -160,6 +163,191 @@ pub fn install(args: &[String]) -> ExitCode {
 /// started to take the server's key, which the lock screen helper is given.
 const SERVER_KEY_WAIT: Duration = Duration::from_secs(15);
 
+/// A part of an installation: what was made, or could not be made or taken
+/// away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum Part {
+    CopyProgram,
+    Program,
+    OldProgram,
+    Icon,
+    IconFolder,
+    MenuEntry,
+    MenuEntryFolder,
+    AutostartEntry,
+    AutostartFolder,
+    Autostart,
+    LaunchAgent,
+    LaunchAgentFolder,
+    StartMenuEntry,
+    CopyPlaceholders,
+    NotificationName,
+    NotificationIcon,
+    RunningFloe,
+    Helper,
+    ReceivedFiles,
+    Settings,
+    Permissions,
+    Log,
+}
+
+impl Part {
+    /// Its name in English, as the command line says it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Part::CopyProgram => "copying the program",
+            Part::Program => "program",
+            Part::OldProgram => "program of Floe 0.1",
+            Part::Icon => "icon",
+            Part::IconFolder => "icon folder",
+            Part::MenuEntry => "menu entry",
+            Part::MenuEntryFolder => "menu entry folder",
+            Part::AutostartEntry => "autostart entry",
+            Part::AutostartFolder => "autostart folder",
+            Part::Autostart => "autostart",
+            Part::LaunchAgent => "launch agent",
+            Part::LaunchAgentFolder => "launch agent folder",
+            Part::StartMenuEntry => "Start menu entry",
+            Part::CopyPlaceholders => "copy placeholders",
+            Part::NotificationName => "notification name",
+            Part::NotificationIcon => "notification icon",
+            Part::RunningFloe => "running Floe",
+            Part::Helper => "lock screen helper",
+            Part::ReceivedFiles => "received files",
+            Part::Settings => "settings",
+            Part::Permissions => "remembered permissions",
+            Part::Log => "log",
+        }
+    }
+}
+
+/// Why installing, uninstalling, start at login or starting did not go.
+/// Said in English by [`std::fmt::Display`], as the command line shows it;
+/// the windows say it in their own language. What the system said is kept
+/// as it said it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum Error {
+    /// Making or writing `.0` failed: what the system said.
+    Make(Part, String),
+    /// Taking `.0` away failed.
+    Remove(Part, Box<Error>),
+    /// What the system said, alone.
+    System(String),
+    /// Where this program is is not known: what the system said.
+    NoProgram(String),
+    /// No settings folder: `HOME` or `APPDATA` is not set.
+    NoFolder,
+    /// The running Floe could not be asked to quit: what the system said.
+    AskQuit(String),
+    /// The running Floe did not quit.
+    DidNotQuit,
+    /// The Floe of an older version could not be asked to quit: what the
+    /// system said.
+    OlderAskQuit(String),
+    /// The Floe of an older version did not take the request to quit.
+    OlderNoAnswer,
+    /// The Floe of an older version did not quit.
+    OlderDidNotQuit,
+    /// The program at `.0` could not be started: what the system said.
+    Spawn(PathBuf, String),
+    /// It ended at once (`.0`, as the system said it); the log is at `.1`.
+    EndedAtOnce(String, PathBuf),
+    /// Not on this system yet.
+    Unsupported,
+    /// `reg` did not set start at login.
+    RegFailed,
+    /// Installed at `.0`, but the firewall was not allowed.
+    Firewall(PathBuf),
+    /// The lock screen helper refused.
+    Helper(crate::service::Problem),
+    /// The tool `.0` (with its first argument) failed: what it said.
+    Tool(String, String),
+    /// Something at `.0` could not be done: what the system said.
+    At(PathBuf, String),
+    /// Not a zip.
+    NotZip,
+    /// A zip64 archive.
+    Zip64,
+    /// An empty zip.
+    ZipEmpty,
+    /// The zip's central directory is broken.
+    ZipBroken,
+    /// The zip is cut short.
+    ZipShort,
+    /// The zip holds `.0`, not in Floe.app.
+    ZipOutside(String),
+    /// The zip holds the link `.0`.
+    ZipLink(String),
+    /// The download has no Floe.app/Contents/MacOS/floe.
+    NoAppProgram,
+    /// The download holds the link `.0`.
+    DownloadLink(PathBuf),
+    /// Neither the command nor the settings file says server or client.
+    NoRole,
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Make(part, e) => write!(f, "{}: {e}", part.name()),
+            Error::Remove(part, e) => write!(f, "{}: {e}", part.name()),
+            Error::System(e) | Error::NoProgram(e) => f.write_str(e),
+            Error::NoFolder => f.write_str("no settings folder: set HOME (APPDATA on Windows)"),
+            Error::AskQuit(e) => write!(f, "cannot ask the running Floe to quit: {e}"),
+            Error::DidNotQuit => f.write_str(
+                "the running Floe did not quit (an older version?): \
+                 quit it in its tray, then start Floe again",
+            ),
+            Error::OlderAskQuit(e) => write!(
+                f,
+                "cannot ask the Floe of an older version running here to quit: {e}"
+            ),
+            Error::OlderNoAnswer => f.write_str(
+                "a Floe of an older version runs here and cannot be asked \
+                 to quit: quit it in its tray, then start Floe again",
+            ),
+            Error::OlderDidNotQuit => f.write_str(
+                "the Floe of an older version running here did not quit: \
+                 quit it in its tray, then start Floe again",
+            ),
+            Error::Spawn(p, e) => write!(f, "{}: {e}", p.display()),
+            Error::EndedAtOnce(status, log) => {
+                write!(f, "it ended at once ({status}); see {}", log.display())
+            }
+            Error::Unsupported => f.write_str("not available on this system yet"),
+            Error::RegFailed => f.write_str("autostart: reg failed"),
+            Error::Firewall(at) => write!(
+                f,
+                "installed at {}, but the firewall was not allowed (UAC cancelled?): \
+                 clients cannot connect until it is; install again to ask once more",
+                at.display()
+            ),
+            Error::Helper(p) => write!(f, "{p}"),
+            Error::Tool(tool, e) => write!(f, "{tool}: {e}"),
+            Error::At(p, e) => write!(f, "{}: {e}", p.display()),
+            Error::NotZip => f.write_str("not a zip"),
+            Error::Zip64 => f.write_str("a zip64 archive is not taken"),
+            Error::ZipEmpty => f.write_str("the zip is empty"),
+            Error::ZipBroken => f.write_str("the zip's central directory is broken"),
+            Error::ZipShort => f.write_str("the zip is cut short"),
+            Error::ZipOutside(name) => write!(f, "the zip holds {name:?}, not in Floe.app"),
+            Error::ZipLink(name) => write!(f, "the zip holds a link, {name:?}"),
+            Error::NoAppProgram => f.write_str("the download has no Floe.app/Contents/MacOS/floe"),
+            Error::DownloadLink(p) => write!(f, "the download holds a link, {}", p.display()),
+            Error::NoRole => {
+                f.write_str("neither the command nor the settings file says server or client")
+            }
+        }
+    }
+}
+
+/// What making or writing `part` met.
+fn make(part: Part) -> impl Fn(std::io::Error) -> Error {
+    move |e| Error::Make(part, e.to_string())
+}
+
 /// What starting the installed program right after install did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Started {
@@ -170,7 +358,7 @@ pub enum Started {
     /// Floe already runs here as the other role, `server` or `client`.
     RunningAs(String),
     /// It could not be started, or ended at once.
-    Failed(String),
+    Failed(Error),
 }
 
 /// How long a running Floe is given to say its role in the status file.
@@ -226,7 +414,7 @@ pub fn start_here(role: &str) -> Started {
     }
     match proto::exe::current_exe() {
         Ok(exe) => spawn_detached(&exe, role),
-        Err(e) => Started::Failed(e.to_string()),
+        Err(e) => Started::Failed(Error::NoProgram(e.to_string())),
     }
 }
 
@@ -288,17 +476,14 @@ fn spawn_detached(program: &Path, role: &str) -> Started {
     }
     let mut child = match proto::child::spawn(&mut cmd) {
         Ok(c) => c,
-        Err(e) => return Started::Failed(format!("{}: {e}", program.display())),
+        Err(e) => return Started::Failed(Error::Spawn(program.to_path_buf(), e.to_string())),
     };
     // One that cannot start (no desktop session, say) ends within a moment.
     let until = Instant::now() + START_WATCH;
     while Instant::now() < until {
         std::thread::sleep(Duration::from_millis(100));
         if let Ok(Some(s)) = child.try_wait() {
-            return Started::Failed(format!(
-                "it ended at once ({s}); see {}",
-                crate::live::log_path().display()
-            ));
+            return Started::Failed(Error::EndedAtOnce(s.to_string(), crate::live::log_path()));
         }
     }
     // Waited for on a thread of its own, so it leaves no zombie behind when
@@ -311,7 +496,7 @@ fn spawn_detached(program: &Path, role: &str) -> Started {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn start_program(_role: &str) -> Started {
-    Started::Failed("not available on this system yet".into())
+    Started::Failed(Error::Unsupported)
 }
 
 /// `floe uninstall [--purge]`: takes away what `install` made; with
@@ -321,7 +506,7 @@ pub fn uninstall(args: &[String]) -> ExitCode {
     let mut failed = false;
     for (what, r) in do_uninstall(purge) {
         if let Err(e) = r {
-            eprintln!("floe: uninstall: {what}: {e}");
+            eprintln!("floe: uninstall: {}: {e}", what.name());
             failed = true;
         }
     }
@@ -358,7 +543,7 @@ pub fn installed() -> bool {
 /// Installs for `role` (`server` or `client`) and starts it: where the
 /// program went, and what starting it did (none when installing failed and
 /// nothing had to be started again).
-pub fn run_install(role: &str) -> (Result<PathBuf, String>, Option<Started>) {
+pub fn run_install(role: &str) -> (Result<PathBuf, Error>, Option<Started>) {
     install_and_start(role)
 }
 
@@ -366,7 +551,7 @@ pub fn run_install(role: &str) -> (Result<PathBuf, String>, Option<Started>) {
 /// Installed already (install run again, after a new download, a role or a
 /// port change), the running server or client is asked to quit first and
 /// the program put in place is started in its stead.
-fn install_and_start(role: &str) -> (Result<PathBuf, String>, Option<Started>) {
+fn install_and_start(role: &str) -> (Result<PathBuf, Error>, Option<Started>) {
     if !installed() {
         return match do_install(role) {
             Ok(at) => (Ok(at), Some(start(role))),
@@ -486,7 +671,7 @@ struct Stopped {
 /// Asks the running server or client to quit and waits for it: which one
 /// ran, or why it is still running. One of a Floe from before 0.2.0, which
 /// holds a port in place of the lock, is asked as well (see `compat`).
-fn stop_running() -> Result<Stopped, String> {
+fn stop_running() -> Result<Stopped, Error> {
     let current = stop_lock_holder()?;
     Ok(Stopped {
         current,
@@ -495,11 +680,11 @@ fn stop_running() -> Result<Stopped, String> {
 }
 
 /// [`stop_running`] for the one holding the one-instance lock.
-fn stop_lock_holder() -> Result<bool, String> {
+fn stop_lock_holder() -> Result<bool, Error> {
     if crate::take_lock(Duration::ZERO).is_some() {
         return Ok(false);
     }
-    let path = config::path().ok_or("no settings folder: set HOME (APPDATA on Windows)")?;
+    let path = config::path().ok_or(Error::NoFolder)?;
     let mark = path.with_file_name(QUIT_MARK);
     let asked = (|| {
         if let Some(dir) = path.parent() {
@@ -515,22 +700,20 @@ fn stop_lock_holder() -> Result<bool, String> {
     })();
     if let Err(e) = asked {
         let _ = fs::remove_file(&mark);
-        return Err(format!("cannot ask the running Floe to quit: {e}"));
+        return Err(Error::AskQuit(e.to_string()));
     }
     if crate::take_lock(STOP_WAIT).is_some() {
         return Ok(true);
     }
     // Left behind, it would end the next one at its first settings change.
     let _ = fs::remove_file(&mark);
-    Err("the running Floe did not quit (an older version?): \
-         quit it in its tray, then start Floe again"
-        .into())
+    Err(Error::DidNotQuit)
 }
 
 /// Uninstalls; the first thing that could not be removed, if any.
-pub fn run_uninstall(purge: bool) -> Result<(), String> {
+pub fn run_uninstall(purge: bool) -> Result<(), Error> {
     match do_uninstall(purge).into_iter().find(|(_, r)| r.is_err()) {
-        Some((what, Err(e))) => Err(format!("{what}: {e}")),
+        Some((what, Err(e))) => Err(Error::Remove(what, Box::new(e))),
         _ => Ok(()),
     }
 }
@@ -584,6 +767,12 @@ fn remove_dir(p: &Path) -> std::io::Result<()> {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
+}
+
+/// What the system said taking something away, as an [`Error`].
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn said(r: std::io::Result<()>) -> Result<(), Error> {
+    r.map_err(|e| Error::System(e.to_string()))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -666,20 +855,20 @@ pub fn autostart_enabled() -> bool {
 
 /// Makes Floe start at login as `role`, or not.
 #[cfg(target_os = "linux")]
-pub fn set_autostart(role: &str, on: bool) -> Result<(), String> {
+pub fn set_autostart(role: &str, on: bool) -> Result<(), Error> {
     let path = paths::autostart();
     if !on {
-        return remove(&path).map_err(|e| format!("autostart entry: {e}"));
+        return said(remove(&path)).map_err(|e| Error::Remove(Part::AutostartEntry, Box::new(e)));
     }
     let bin = match managed() {
         Some(m) => m.program,
         None if paths::bin().exists() => paths::bin(),
-        None => std::env::current_exe().map_err(|e| e.to_string())?,
+        None => std::env::current_exe().map_err(|e| Error::NoProgram(e.to_string()))?,
     };
     if let Some(d) = path.parent() {
-        fs::create_dir_all(d).map_err(|e| format!("autostart folder: {e}"))?;
+        fs::create_dir_all(d).map_err(make(Part::AutostartFolder))?;
     }
-    fs::write(&path, desktop_entry(&bin, role, true)).map_err(|e| format!("autostart entry: {e}"))
+    fs::write(&path, desktop_entry(&bin, role, true)).map_err(make(Part::AutostartEntry))
 }
 
 /// Makes the desktop see an icon just written under an icon theme folder that
@@ -731,8 +920,7 @@ pub fn ensure_window_icon() {
 }
 
 #[cfg(target_os = "linux")]
-fn do_install(role: &str) -> Result<PathBuf, String> {
-    let e = |what: &str, err: std::io::Error| format!("{what}: {err}");
+fn do_install(role: &str) -> Result<PathBuf, Error> {
     let managed = managed();
     if let Some(m) = &managed
         && m.has_menu
@@ -744,42 +932,42 @@ fn do_install(role: &str) -> Result<PathBuf, String> {
         Some(m) => m.program,
         None => {
             let bin = paths::bin();
-            copy_self(&bin).map_err(|err| e("copying the program", err))?;
+            copy_self(&bin).map_err(make(Part::CopyProgram))?;
             bin
         }
     };
     let icon = paths::icon();
     if let Some(d) = icon.parent() {
-        fs::create_dir_all(d).map_err(|err| e("icon folder", err))?;
+        fs::create_dir_all(d).map_err(make(Part::IconFolder))?;
     }
-    fs::write(&icon, include_bytes!("../../assets/floe-256.png")).map_err(|err| e("icon", err))?;
+    fs::write(&icon, include_bytes!("../../assets/floe-256.png")).map_err(make(Part::Icon))?;
     refresh_icon_cache(&icon);
     let menu = paths::menu();
     if let Some(d) = menu.parent() {
-        fs::create_dir_all(d).map_err(|err| e("menu entry folder", err))?;
+        fs::create_dir_all(d).map_err(make(Part::MenuEntryFolder))?;
     }
-    fs::write(&menu, desktop_entry(&bin, role, false)).map_err(|err| e("menu entry", err))?;
+    fs::write(&menu, desktop_entry(&bin, role, false)).map_err(make(Part::MenuEntry))?;
     set_autostart(role, true)?;
     Ok(bin)
 }
 
 #[cfg(target_os = "linux")]
-fn do_uninstall(purge: bool) -> Vec<(&'static str, std::io::Result<()>)> {
+fn do_uninstall(purge: bool) -> Vec<(Part, Result<(), Error>)> {
     let managed = managed();
-    let mut out = vec![("autostart entry", remove(&paths::autostart()))];
+    let mut out = vec![(Part::AutostartEntry, said(remove(&paths::autostart())))];
     // A package's program, menu entry and icon go with the package.
     if !managed.as_ref().is_some_and(|m| m.has_menu) {
-        out.push(("menu entry", remove(&paths::menu())));
-        out.push(("icon", remove(&paths::icon())));
+        out.push((Part::MenuEntry, said(remove(&paths::menu()))));
+        out.push((Part::Icon, said(remove(&paths::icon()))));
     }
     if managed.is_none() {
-        out.push(("program", remove(&paths::bin())));
+        out.push((Part::Program, said(remove(&paths::bin()))));
     }
     if purge {
-        out.push(("remembered permissions", remove_dir(&paths::state())));
-        out.push(("received files", remove_dir(&paths::cache())));
+        out.push((Part::Permissions, said(remove_dir(&paths::state()))));
+        out.push((Part::ReceivedFiles, said(remove_dir(&paths::cache()))));
         if let Some(dir) = config::path().and_then(|p| p.parent().map(Path::to_path_buf)) {
-            out.push(("settings", remove_dir(&dir)));
+            out.push((Part::Settings, said(remove_dir(&dir))));
         }
     }
     out
@@ -862,12 +1050,12 @@ pub fn autostart_enabled() -> bool {
 
 /// Makes Floe start at login as `role`, or not.
 #[cfg(windows)]
-pub fn set_autostart(role: &str, on: bool) -> Result<(), String> {
+pub fn set_autostart(role: &str, on: bool) -> Result<(), Error> {
     let args: Vec<String> = if on {
         let bin = match managed() {
             Some(m) => m.program,
             None if paths::bin().exists() => paths::bin(),
-            None => std::env::current_exe().map_err(|e| e.to_string())?,
+            None => std::env::current_exe().map_err(|e| Error::NoProgram(e.to_string()))?,
         };
         // Started without a console window at login.
         let run = format!("conhost.exe --headless \"{}\" {role}", bin.display());
@@ -887,23 +1075,19 @@ pub fn set_autostart(role: &str, on: bool) -> Result<(), String> {
     let ok = hidden("reg")
         .args(&args)
         .output()
-        .map_err(|e| format!("autostart: {e}"))?
+        .map_err(make(Part::Autostart))?
         .status
         .success();
-    if ok {
-        Ok(())
-    } else {
-        Err("autostart: reg failed".into())
-    }
+    if ok { Ok(()) } else { Err(Error::RegFailed) }
 }
 
 #[cfg(windows)]
-fn do_install(role: &str) -> Result<PathBuf, String> {
+fn do_install(role: &str) -> Result<PathBuf, Error> {
     let bin = match managed() {
         Some(m) => m.program,
         None => {
             let bin = paths::bin();
-            copy_self(&bin).map_err(|e| format!("copying the program: {e}"))?;
+            copy_self(&bin).map_err(make(Part::CopyProgram))?;
             bin
         }
     };
@@ -928,11 +1112,7 @@ fn do_install(role: &str) -> Result<PathBuf, String> {
              (TCP and UDP port {port}, on private, domain and public networks)"
         );
         if !powershell(&rules, true).unwrap_or(false) {
-            return Err(format!(
-                "installed at {}, but the firewall was not allowed (UAC cancelled?): \
-                 clients cannot connect until it is; install again to ask once more",
-                bin.display()
-            ));
+            return Err(Error::Firewall(bin));
         }
     }
     Ok(bin)
@@ -1083,32 +1263,32 @@ fn forget_app_id() -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
-fn do_uninstall(purge: bool) -> Vec<(&'static str, std::io::Result<()>)> {
+fn do_uninstall(purge: bool) -> Vec<(Part, Result<(), Error>)> {
     // A running floe.exe cannot be removed: it quits first.
     if let Err(e) = stop_running() {
-        return vec![("running Floe", Err(std::io::Error::other(e)))];
+        return vec![(Part::RunningFloe, Err(e))];
     }
     let _ = set_autostart("", false);
-    let mut out = vec![("Start menu entry", remove(&paths::shortcut()))];
+    let mut out = vec![(Part::StartMenuEntry, said(remove(&paths::shortcut())))];
     out.push((
-        "copy placeholders",
-        clip::files::cloud_win::remove().map_err(std::io::Error::other),
+        Part::CopyPlaceholders,
+        clip::files::cloud_win::remove().map_err(|e| Error::System(e.to_string())),
     ));
-    out.push(("notification name", forget_app_id()));
-    out.push(("notification icon", remove(&paths::icon())));
+    out.push((Part::NotificationName, said(forget_app_id())));
+    out.push((Part::NotificationIcon, said(remove(&paths::icon()))));
     // A package's program goes with the package.
     if managed().is_none() {
-        out.push(("program", remove(&paths::bin())));
+        out.push((Part::Program, said(remove(&paths::bin()))));
     }
     // Asks for UAC only when the service is there.
     out.push((
-        "lock screen helper",
-        crate::service::turn_off().map_err(|p| std::io::Error::other(p.to_string())),
+        Part::Helper,
+        crate::service::turn_off().map_err(Error::Helper),
     ));
     if purge {
-        out.push(("received files", remove_dir(&paths::dir())));
+        out.push((Part::ReceivedFiles, said(remove_dir(&paths::dir()))));
         if let Some(dir) = config::path().and_then(|p| p.parent().map(Path::to_path_buf)) {
-            out.push(("settings", remove_dir(&dir)));
+            out.push((Part::Settings, said(remove_dir(&dir))));
         }
     }
     // Asks for UAC only when a server installed rules.
@@ -1183,20 +1363,19 @@ fn agent_domain() -> String {
 
 /// Runs `launchctl` with `args`: its output, or what went wrong.
 #[cfg(target_os = "macos")]
-fn launchctl(args: &[&str]) -> Result<String, String> {
+fn launchctl(args: &[&str]) -> Result<String, Error> {
     let out = Command::new("launchctl")
         .args(args)
         .output()
-        .map_err(|e| format!("launchctl: {e}"))?;
+        .map_err(|e| Error::Tool("launchctl".into(), e.to_string()))?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     if out.status.success() {
         Ok(text)
     } else {
         let err = String::from_utf8_lossy(&out.stderr);
-        Err(format!(
-            "launchctl {}: {}",
-            args.first().unwrap_or(&""),
-            err.trim()
+        Err(Error::Tool(
+            format!("launchctl {}", args.first().unwrap_or(&"")),
+            err.trim().to_string(),
         ))
     }
 }
@@ -1226,25 +1405,25 @@ pub fn autostart_enabled() -> bool {
 /// Makes Floe start at login as `role`, or not. Turned off, the launch agent
 /// is only taken away: Floe running now goes on until it quits.
 #[cfg(target_os = "macos")]
-pub fn set_autostart(role: &str, on: bool) -> Result<(), String> {
+pub fn set_autostart(role: &str, on: bool) -> Result<(), Error> {
     let path = paths::agent();
     if !on {
-        return remove(&path).map_err(|e| format!("launch agent: {e}"));
+        return said(remove(&path)).map_err(|e| Error::Remove(Part::LaunchAgent, Box::new(e)));
     }
     let bin = match managed() {
         Some(m) => m.program,
         None if paths::bin().exists() => paths::bin(),
         None if paths::old_bin().exists() => paths::old_bin(),
-        None => std::env::current_exe().map_err(|e| e.to_string())?,
+        None => std::env::current_exe().map_err(|e| Error::NoProgram(e.to_string()))?,
     };
     if let Some(d) = path.parent() {
-        fs::create_dir_all(d).map_err(|e| format!("launch agent folder: {e}"))?;
+        fs::create_dir_all(d).map_err(make(Part::LaunchAgentFolder))?;
     }
     let log = crate::live::log_path();
     if let Some(d) = log.parent() {
         let _ = fs::create_dir_all(d);
     }
-    fs::write(&path, launch_agent(&bin, role, &log)).map_err(|e| format!("launch agent: {e}"))
+    fs::write(&path, launch_agent(&bin, role, &log)).map_err(make(Part::LaunchAgent))
 }
 
 /// Starts the installed program as `role` through launchd, as at login: no
@@ -1271,9 +1450,9 @@ fn start_program(role: &str) -> Started {
             .as_deref()
             .and_then(agent_ended)
         {
-            return Started::Failed(format!(
-                "it ended at once (exit code {code}); see {}",
-                crate::live::log_path().display()
+            return Started::Failed(Error::EndedAtOnce(
+                format!("exit code {code}"),
+                crate::live::log_path(),
             ));
         }
     }
@@ -1284,7 +1463,7 @@ fn start_program(role: &str) -> Started {
 /// started at login by the launch agent. The program Floe 0.1 installed
 /// alone goes; the launch agent that started it now starts the bundle.
 #[cfg(target_os = "macos")]
-fn do_install(role: &str) -> Result<PathBuf, String> {
+fn do_install(role: &str) -> Result<PathBuf, Error> {
     let at = match managed() {
         Some(m) => m.program,
         None => {
@@ -1295,32 +1474,32 @@ fn do_install(role: &str) -> Result<PathBuf, String> {
     set_autostart(role, true)?;
     if managed().is_none() {
         let old = paths::old_bin();
-        remove(&old).map_err(|e| format!("{}: {e}", old.display()))?;
+        remove(&old).map_err(|e| Error::At(old.clone(), e.to_string()))?;
     }
     Ok(at)
 }
 
 #[cfg(target_os = "macos")]
-fn do_uninstall(purge: bool) -> Vec<(&'static str, std::io::Result<()>)> {
+fn do_uninstall(purge: bool) -> Vec<(Part, Result<(), Error>)> {
     // Asked to quit first, so it lets go of the input; taking the agent away
     // would end it at once.
     let _ = stop_running();
     let _ = launchctl(&["bootout", &format!("{}/{AGENT_LABEL}", agent_domain())]);
-    let mut out = vec![("launch agent", remove(&paths::agent()))];
+    let mut out = vec![(Part::LaunchAgent, said(remove(&paths::agent())))];
     // A package's program goes with the package.
     if managed().is_none() {
         let app = paths::app();
         if app.exists() {
             register(&app, false);
         }
-        out.push(("program", remove_dir(&app)));
-        out.push(("program of Floe 0.1", remove(&paths::old_bin())));
+        out.push((Part::Program, said(remove_dir(&app))));
+        out.push((Part::OldProgram, said(remove(&paths::old_bin()))));
     }
     if purge {
-        out.push(("received files", remove_dir(&paths::cache())));
-        out.push(("log", remove_dir(&paths::state())));
+        out.push((Part::ReceivedFiles, said(remove_dir(&paths::cache()))));
+        out.push((Part::Log, said(remove_dir(&paths::state()))));
         if let Some(dir) = config::path().and_then(|p| p.parent().map(Path::to_path_buf)) {
-            out.push(("settings", remove_dir(&dir)));
+            out.push((Part::Settings, said(remove_dir(&dir))));
         }
     }
     out
@@ -1464,15 +1643,18 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// not seal the bundle's files. A bundle
 /// already there is replaced at once.
 #[cfg(target_os = "macos")]
-fn put_bundle(app: &Path) -> Result<(), String> {
-    let me = proto::exe::current_exe().map_err(|e| e.to_string())?;
+fn put_bundle(app: &Path) -> Result<(), Error> {
+    let me = proto::exe::current_exe().map_err(|e| Error::NoProgram(e.to_string()))?;
     let from = bundle_of(&me);
     if from.as_deref().is_some_and(|b| same_file(b, app)) {
         register(app, true);
         return Ok(());
     }
     if from.is_none() {
-        match crate::update::own_bundle(&me).and_then(|zip| replace_bundle(app, &zip)) {
+        let taken = crate::update::own_bundle(&me)
+            .map_err(|e| e.to_string())
+            .and_then(|zip| replace_bundle(app, &zip).map_err(|e| e.to_string()));
+        match taken {
             Ok(()) => {
                 eprintln!("floe: {} is the release's Floe.app", app.display());
                 return Ok(());
@@ -1483,7 +1665,7 @@ fn put_bundle(app: &Path) -> Result<(), String> {
         }
     }
     if let Some(dir) = app.parent() {
-        fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        fs::create_dir_all(dir).map_err(|e| Error::At(dir.to_path_buf(), e.to_string()))?;
     }
     let stage = staging(app, "new");
     let _ = remove_dir(&stage);
@@ -1494,7 +1676,7 @@ fn put_bundle(app: &Path) -> Result<(), String> {
     let put = made.and_then(|()| swap_in(&stage, app));
     // The old bundle, after the swap.
     let _ = remove_dir(&stage);
-    put.map_err(|e| format!("{}: {e}", app.display()))?;
+    put.map_err(|e| Error::At(app.to_path_buf(), e.to_string()))?;
     register(app, true);
     Ok(())
 }
@@ -1507,7 +1689,7 @@ const ZIP_COMMENT_MAX: usize = 0xFFFF;
 /// `Floe.app/`, none with a `..` part, none a link. Read from its central
 /// directory, which is what `ditto` unpacks by.
 #[cfg(any(target_os = "macos", test))]
-fn zip_holds_floe_app(zip: &[u8]) -> Result<(), String> {
+fn zip_holds_floe_app(zip: &[u8]) -> Result<(), Error> {
     let u16_at = |i: usize| zip.get(i..i + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
     let u32_at = |i: usize| {
         zip.get(i..i + 4)
@@ -1518,40 +1700,36 @@ fn zip_holds_floe_app(zip: &[u8]) -> Result<(), String> {
     let end = (low..=zip.len().saturating_sub(22))
         .rev()
         .find(|&i| u32_at(i) == Some(0x0605_4b50))
-        .ok_or("not a zip")?;
-    let count = u16_at(end + 10).ok_or("not a zip")?;
-    let mut at = u32_at(end + 16).ok_or("not a zip")? as usize;
+        .ok_or(Error::NotZip)?;
+    let count = u16_at(end + 10).ok_or(Error::NotZip)?;
+    let mut at = u32_at(end + 16).ok_or(Error::NotZip)? as usize;
     if count == 0xFFFF || at == 0xFFFF_FFFF as usize {
-        return Err("a zip64 archive is not taken".into());
+        return Err(Error::Zip64);
     }
     if count == 0 {
-        return Err("the zip is empty".into());
+        return Err(Error::ZipEmpty);
     }
     for _ in 0..count {
         if u32_at(at) != Some(0x0201_4b50) {
-            return Err("the zip's central directory is broken".into());
+            return Err(Error::ZipBroken);
         }
-        let field = |off: usize| {
-            u16_at(at + off)
-                .map(usize::from)
-                .ok_or("the zip is cut short")
-        };
+        let field = |off: usize| u16_at(at + off).map(usize::from).ok_or(Error::ZipShort);
         let (name_len, extra_len, comment_len) = (field(28)?, field(30)?, field(32)?);
         let made_on_unix = zip.get(at + 5) == Some(&3);
-        let mode = u32_at(at + 38).ok_or("the zip is cut short")? >> 16;
+        let mode = u32_at(at + 38).ok_or(Error::ZipShort)? >> 16;
         let name = zip
             .get(at + 46..at + 46 + name_len)
-            .ok_or("the zip is cut short")?;
+            .ok_or(Error::ZipShort)?;
         let name = String::from_utf8_lossy(name);
         let inside = name.strip_prefix("Floe.app/").is_some_and(|rest| {
             !rest.starts_with('/') && rest.split(['/', '\\']).all(|part| part != "..")
         }) && !name.contains('\\');
         if !inside {
-            return Err(format!("the zip holds {name:?}, not in Floe.app"));
+            return Err(Error::ZipOutside(name.into_owned()));
         }
         // S_IFLNK: a link could lead out of the bundle.
         if made_on_unix && mode & 0o170_000 == 0o120_000 {
-            return Err(format!("the zip holds a link, {name:?}"));
+            return Err(Error::ZipLink(name.into_owned()));
         }
         at += 46 + name_len + extra_len + comment_len;
     }
@@ -1580,19 +1758,19 @@ fn first_link(dir: &Path) -> std::io::Result<Option<PathBuf>> {
 /// Whether macOS takes the bundle `app` as Floe, signed and sealed:
 /// `codesign --verify --strict`, and the identifier Floe is signed under.
 #[cfg(target_os = "macos")]
-fn verify_bundle(app: &Path) -> Result<(), String> {
+fn verify_bundle(app: &Path) -> Result<(), Error> {
     let out = Command::new("/usr/bin/codesign")
         .args(["--verify", "--strict"])
         .arg(format!("-R=identifier \"{AGENT_LABEL}\""))
         .arg(app)
         .output()
-        .map_err(|e| format!("codesign: {e}"))?;
+        .map_err(|e| Error::Tool("codesign".into(), e.to_string()))?;
     if out.status.success() {
         return Ok(());
     }
-    Err(format!(
-        "codesign: {}",
-        String::from_utf8_lossy(&out.stderr).trim()
+    Err(Error::Tool(
+        "codesign".into(),
+        String::from_utf8_lossy(&out.stderr).trim().to_string(),
     ))
 }
 
@@ -1602,37 +1780,39 @@ fn verify_bundle(app: &Path) -> Result<(), String> {
 /// zip holds anything but Floe.app, a link, or a bundle macOS does not take
 /// as Floe signed and sealed.
 #[cfg(target_os = "macos")]
-pub fn replace_bundle(app: &Path, zip: &[u8]) -> Result<(), String> {
+pub fn replace_bundle(app: &Path, zip: &[u8]) -> Result<(), Error> {
     zip_holds_floe_app(zip)?;
     let archive = staging(app, "zip");
     let stage = staging(app, "unpacked");
     let _ = remove_dir(&stage);
     let put = (|| {
         if let Some(dir) = app.parent() {
-            fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            fs::create_dir_all(dir).map_err(|e| Error::At(dir.to_path_buf(), e.to_string()))?;
         }
-        fs::write(&archive, zip).map_err(|e| format!("{}: {e}", archive.display()))?;
+        fs::write(&archive, zip).map_err(|e| Error::At(archive.clone(), e.to_string()))?;
         let out = Command::new("/usr/bin/ditto")
             .args(["-x", "-k"])
             .arg(&archive)
             .arg(&stage)
             .output()
-            .map_err(|e| format!("ditto: {e}"))?;
+            .map_err(|e| Error::Tool("ditto".into(), e.to_string()))?;
         if !out.status.success() {
-            return Err(format!(
-                "ditto: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
+            return Err(Error::Tool(
+                "ditto".into(),
+                String::from_utf8_lossy(&out.stderr).trim().to_string(),
             ));
         }
         let new = stage.join("Floe.app");
         if !new.join("Contents/MacOS/floe").is_file() {
-            return Err("the download has no Floe.app/Contents/MacOS/floe".into());
+            return Err(Error::NoAppProgram);
         }
-        if let Some(link) = first_link(&stage).map_err(|e| format!("{}: {e}", stage.display()))? {
-            return Err(format!("the download holds a link, {}", link.display()));
+        if let Some(link) =
+            first_link(&stage).map_err(|e| Error::At(stage.clone(), e.to_string()))?
+        {
+            return Err(Error::DownloadLink(link));
         }
         verify_bundle(&new)?;
-        swap_in(&new, app).map_err(|e| format!("{}: {e}", app.display()))
+        swap_in(&new, app).map_err(|e| Error::At(app.to_path_buf(), e.to_string()))
     })();
     let _ = fs::remove_file(&archive);
     // The old bundle, after the swap.
@@ -1649,8 +1829,8 @@ pub fn replace_bundle(app: &Path, zip: &[u8]) -> Result<(), String> {
 /// the old program removed. The program in the bundle to run instead, once
 /// moved; `None` when this program is not that old one.
 #[cfg(target_os = "macos")]
-pub fn move_old_install(role: Option<&str>) -> Result<Option<PathBuf>, String> {
-    let me = proto::exe::current_exe().map_err(|e| e.to_string())?;
+pub fn move_old_install(role: Option<&str>) -> Result<Option<PathBuf>, Error> {
+    let me = proto::exe::current_exe().map_err(|e| Error::NoProgram(e.to_string()))?;
     let old = paths::old_bin();
     if managed().is_some() || bundle_of(&me).is_some() || !same_file(&me, &old) {
         return Ok(None);
@@ -1663,14 +1843,14 @@ pub fn move_old_install(role: Option<&str>) -> Result<Option<PathBuf>, String> {
         (false, _) => None,
         (true, Some(r)) => Some(r),
         (true, None) => {
-            return Err("neither the command nor the settings file says server or client".into());
+            return Err(Error::NoRole);
         }
     };
     put_bundle(&paths::app())?;
     if let Some(role) = role {
         set_autostart(role, true)?;
     }
-    remove(&old).map_err(|e| format!("{}: {e}", old.display()))?;
+    remove(&old).map_err(|e| Error::At(old.clone(), e.to_string()))?;
     Ok(Some(paths::bin()))
 }
 
@@ -1680,23 +1860,20 @@ pub fn autostart_enabled() -> bool {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-pub fn set_autostart(_role: &str, _on: bool) -> Result<(), String> {
-    Err("not available on this system yet".into())
+pub fn set_autostart(_role: &str, _on: bool) -> Result<(), Error> {
+    Err(Error::Unsupported)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn do_install(_role: &str) -> Result<PathBuf, String> {
+fn do_install(_role: &str) -> Result<PathBuf, Error> {
     let _ = copy_self;
-    Err("not available on this system yet".into())
+    Err(Error::Unsupported)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn do_uninstall(_purge: bool) -> Vec<(&'static str, std::io::Result<()>)> {
+fn do_uninstall(_purge: bool) -> Vec<(Part, Result<(), Error>)> {
     let _ = (remove, remove_dir);
-    vec![(
-        "uninstall",
-        Err(std::io::Error::other("not available on this system yet")),
-    )]
+    vec![(Part::Program, Err(Error::Unsupported))]
 }
 
 #[cfg(test)]
@@ -1786,10 +1963,10 @@ mod start_tests {
         let started = reopening(
             both,
             Some(mark.clone()),
-            || Started::Failed("no".into()),
+            || Started::Failed(Error::System("no".into())),
             |w| here = Some(w),
         );
-        assert_eq!(started, Started::Failed("no".into()));
+        assert_eq!(started, Started::Failed(Error::System("no".into())));
         assert_eq!(here, Some(both));
         assert!(!mark.exists());
 
@@ -1798,7 +1975,7 @@ mod start_tests {
         reopening(
             both,
             None,
-            || Started::Failed("no".into()),
+            || Started::Failed(Error::System("no".into())),
             |w| here = Some(w),
         );
         assert_eq!(here, Some(both));
@@ -1808,7 +1985,7 @@ mod start_tests {
         reopening(
             OpenWindows::default(),
             Some(mark.clone()),
-            || Started::Failed("no".into()),
+            || Started::Failed(Error::System("no".into())),
             |w| here = Some(w),
         );
         assert_eq!(here, None);
@@ -2166,10 +2343,10 @@ mod mac_bundle_tests {
         write_bundle(&app, &exe, b"old plist", b"old icns").unwrap();
         let unsigned = zipped_bundle(&dir.join("unsigned"), b"new icns", false, false);
         let e = replace_bundle(&app, &unsigned).unwrap_err();
-        assert!(e.contains("codesign"), "{e}");
+        assert!(e.to_string().contains("codesign"), "{e}");
         let linked = zipped_bundle(&dir.join("linked"), b"new icns", false, true);
         let e = replace_bundle(&app, &linked).unwrap_err();
-        assert!(e.contains("link"), "{e}");
+        assert!(e.to_string().contains("link"), "{e}");
         assert!(replace_bundle(&app, b"not a zip").is_err());
         // The bundle is as it was, and nothing is left beside it.
         assert_eq!(

@@ -29,7 +29,7 @@
 //! release is trusted. It says so in the log when it installs.
 
 #[path = "release_sums.rs"]
-mod release_sums;
+pub mod release_sums;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -41,7 +41,7 @@ pub const RESTART_MARK: &str = "restart";
 
 const LATEST_URL: &str = "https://api.github.com/repos/jollaman999/floe/releases/latest";
 /// Where a release that cannot be checked here can be downloaded by hand.
-const RELEASES_PAGE: &str = "https://github.com/jollaman999/floe/releases";
+pub const RELEASES_PAGE: &str = "https://github.com/jollaman999/floe/releases";
 /// Whether the signature over `SHA256SUMS` is checked: all but `dev` builds.
 const CHECK_SIGNATURE: bool = !cfg!(feature = "dev");
 /// Largest `SHA256SUMS.sig` taken: it is 64 bytes.
@@ -69,6 +69,111 @@ fn asset_for(os: &str, arch: &str, bundle: bool) -> Option<&'static str> {
         ("macos", "aarch64", true) => Some("floe-macos-aarch64.app.zip"),
         ("macos", "x86_64", true) => Some("floe-macos-x86_64.app.zip"),
         _ => None,
+    }
+}
+
+/// Why looking for or installing an update did not go. Said in English by
+/// [`std::fmt::Display`], as the log has it; the info window says it in its
+/// own language. What the network or the system said is kept as it said it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// No release is made for this system.
+    NoRelease,
+    /// No Floe.app release is made for this system.
+    NoAppRelease,
+    /// Asking for `url` failed: what was said.
+    Get(String, String),
+    /// Reading `url` failed: what was said.
+    Read(String, String),
+    /// `url` is larger than `.1` bytes.
+    TooLarge(String, u64),
+    /// The latest release names no tag.
+    NoTag,
+    /// The release `tag` has no `name` or no SHA256SUMS.
+    NoAsset { tag: String, name: String },
+    /// The release `.0` has no SHA256SUMS.sig.
+    NoSig(String),
+    /// The SHA256SUMS of release `.0` is not signed by the release key.
+    BadSig(String),
+    /// The version line of release `.0`'s SHA256SUMS is refused.
+    Version(String, release_sums::SumsError),
+    /// A package manager keeps this Floe: `by`, updated with `update`.
+    Managed {
+        by: &'static str,
+        update: &'static str,
+    },
+    /// SHA256SUMS has no line for `.0`.
+    NoSum(String),
+    /// `name` has the SHA-256 `got`, the release says `want`.
+    SumDiffers {
+        name: String,
+        got: String,
+        want: String,
+    },
+    /// Where this program is is not known: what the system said.
+    NoProgram(String),
+    /// Putting the new program at `.0` failed: what the system said.
+    Replace(PathBuf, String),
+    /// Putting the new bundle at `.0` failed.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    ReplaceBundle(PathBuf, crate::install::Error),
+    /// Reading this program at `.0` failed: what the system said.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    ReadSelf(PathBuf, String),
+    /// This program is not the release's `.0`.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    NotRelease(String, Box<Error>),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::NoRelease => f.write_str("no release for this system"),
+            Error::NoAppRelease => f.write_str("no Floe.app for this system"),
+            Error::Get(url, e) => write!(f, "cannot get {url}: {e}"),
+            Error::Read(url, e) => write!(f, "cannot read {url}: {e}"),
+            Error::TooLarge(url, limit) => write!(f, "{url} is larger than {limit} bytes"),
+            Error::NoTag => f.write_str("no tag in the latest release"),
+            Error::NoAsset { tag, name } => write!(f, "release {tag} has no {name} or SHA256SUMS"),
+            Error::NoSig(tag) => write!(
+                f,
+                "release {tag} has no SHA256SUMS.sig, so it cannot be checked and is not \
+                 installed; download it by hand from {RELEASES_PAGE}"
+            ),
+            Error::BadSig(tag) => write!(
+                f,
+                "the SHA256SUMS of release {tag} is not signed by the release key: \
+                 its SHA256SUMS.sig does not match it; not installed"
+            ),
+            Error::Version(tag, e) => write!(
+                f,
+                "release {tag}: {e}; not installed, download it by hand from {RELEASES_PAGE}"
+            ),
+            Error::Managed { by, update } => {
+                write!(
+                    f,
+                    "this Floe was installed with {by}: update it there ({update})"
+                )
+            }
+            Error::NoSum(name) => write!(f, "SHA256SUMS has no line for {name}"),
+            Error::SumDiffers { name, got, want } => {
+                write!(f, "{name}: SHA-256 {got}, the release says {want}")
+            }
+            Error::NoProgram(e) => f.write_str(e),
+            Error::Replace(p, e) => write!(f, "replacing {}: {e}", p.display()),
+            Error::ReplaceBundle(p, e) => write!(f, "replacing {}: {e}", p.display()),
+            Error::ReadSelf(p, e) => write!(f, "{}: {e}", p.display()),
+            Error::NotRelease(alone, e) => {
+                write!(f, "this program is not the release's {alone} ({e})")
+            }
+        }
+    }
+}
+
+/// For the lock screen helper's log, which says errors as text.
+impl From<Error> for String {
+    fn from(e: Error) -> String {
+        e.to_string()
     }
 }
 
@@ -101,17 +206,17 @@ fn agent() -> ureq::Agent {
         .new_agent()
 }
 
-fn get(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
+fn get(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, Error> {
     get_limited(agent, url, LIMIT)
 }
 
-fn get_limited(agent: &ureq::Agent, url: &str, limit: u64) -> Result<Vec<u8>, String> {
+fn get_limited(agent: &ureq::Agent, url: &str, limit: u64) -> Result<Vec<u8>, Error> {
     // A development build may take a release from a folder (see
     // `releases_base`).
     if !CHECK_SIGNATURE && let Some(path) = url.strip_prefix("file://") {
-        let bytes = std::fs::read(path).map_err(|e| format!("cannot read {url}: {e}"))?;
+        let bytes = std::fs::read(path).map_err(|e| Error::Read(url.into(), e.to_string()))?;
         if bytes.len() as u64 > limit {
-            return Err(format!("{url} is larger than {limit} bytes"));
+            return Err(Error::TooLarge(url.into(), limit));
         }
         return Ok(bytes);
     }
@@ -122,12 +227,12 @@ fn get_limited(agent: &ureq::Agent, url: &str, limit: u64) -> Result<Vec<u8>, St
             "application/vnd.github+json, application/octet-stream",
         )
         .call()
-        .map_err(|e| format!("cannot get {url}: {e}"))?;
+        .map_err(|e| Error::Get(url.into(), e.to_string()))?;
     resp.body_mut()
         .with_config()
         .limit(limit)
         .read_to_vec()
-        .map_err(|e| format!("cannot read {url}: {e}"))
+        .map_err(|e| Error::Read(url.into(), e.to_string()))
 }
 
 /// The string values of `"key": "..."` in `json`, in order. Enough for
@@ -162,18 +267,18 @@ pub(crate) fn version_key(v: &str) -> Vec<u64> {
 
 /// Asks GitHub for the latest release: `Some` when it is newer than this
 /// program and has a program for this system.
-pub fn check() -> Result<Option<Release>, String> {
-    let name = asset_name().ok_or("no release for this system")?;
+pub fn check() -> Result<Option<Release>, Error> {
+    let name = asset_name().ok_or(Error::NoRelease)?;
     let body = match get(&agent(), LATEST_URL) {
         // No release made yet: nothing newer.
-        Err(e) if e.contains("404") => return Ok(None),
+        Err(Error::Get(_, e)) if e.contains("404") => return Ok(None),
         r => r?,
     };
     let json = String::from_utf8_lossy(&body);
     let tag = values(&json, "tag_name")
         .first()
         .map(|s| s.to_string())
-        .ok_or("no tag in the latest release")?;
+        .ok_or(Error::NoTag)?;
     if version_key(&tag) <= version_key(env!("CARGO_PKG_VERSION")) {
         return Ok(None);
     }
@@ -184,7 +289,10 @@ pub fn check() -> Result<Option<Release>, String> {
             .map(|u| u.to_string())
     };
     let (Some(program_url), Some(sums_url)) = (find(name), find("SHA256SUMS")) else {
-        return Err(format!("release {tag} has no {name} or SHA256SUMS"));
+        return Err(Error::NoAsset {
+            tag,
+            name: name.to_string(),
+        });
     };
     Ok(Some(Release {
         version: tag.trim_start_matches('v').to_string(),
@@ -218,29 +326,21 @@ fn trust(
     tag: &str,
     key: &[u8],
     check_sig: bool,
-) -> Result<(), String> {
+) -> Result<(), Error> {
     if check_sig {
-        let sig = sig.ok_or(format!(
-            "release {tag} has no SHA256SUMS.sig, so it cannot be checked and is not \
-             installed; download it by hand from {RELEASES_PAGE}"
-        ))?;
+        let sig = sig.ok_or_else(|| Error::NoSig(tag.to_string()))?;
         if !release_sums::verify(sums, sig, key) {
-            return Err(format!(
-                "the SHA256SUMS of release {tag} is not signed by the release key: \
-                 its SHA256SUMS.sig does not match it; not installed"
-            ));
+            return Err(Error::BadSig(tag.to_string()));
         }
     }
-    release_sums::signed_version(sums, tag).map_err(|e| {
-        format!("release {tag}: {e}; not installed, download it by hand from {RELEASES_PAGE}")
-    })?;
+    release_sums::signed_version(sums, tag).map_err(|e| Error::Version(tag.to_string(), e))?;
     Ok(())
 }
 
 /// Downloads `rel`, checks it and puts it in place of this program; then
 /// asks a running server or client to start again with it. A failure goes
 /// to the log as well as back to the info window.
-pub fn install(rel: &Release) -> Result<(), String> {
+pub fn install(rel: &Release) -> Result<(), Error> {
     let r = install_checked(rel);
     if let Err(e) = &r {
         eprintln!("floe: update to {}: {e}", rel.tag);
@@ -248,14 +348,14 @@ pub fn install(rel: &Release) -> Result<(), String> {
     r
 }
 
-fn install_checked(rel: &Release) -> Result<(), String> {
+fn install_checked(rel: &Release) -> Result<(), Error> {
     if let Some(m) = crate::install::managed() {
-        return Err(format!(
-            "this Floe was installed with {}: update it there ({})",
-            m.by, m.update
-        ));
+        return Err(Error::Managed {
+            by: m.by,
+            update: m.update,
+        });
     }
-    let name = asset_name().ok_or("no release for this system")?;
+    let name = asset_name().ok_or(Error::NoRelease)?;
     let agent = agent();
     if CHECK_SIGNATURE && rel.sig_url.is_none() {
         // Said before anything is downloaded.
@@ -282,26 +382,30 @@ fn install_checked(rel: &Release) -> Result<(), String> {
     }
     let program = get(&agent, &rel.program_url)?;
     matches_sum(&String::from_utf8_lossy(&sums), name, &program)?;
-    let me = proto::exe::current_exe().map_err(|e| e.to_string())?;
+    let me = proto::exe::current_exe().map_err(|e| Error::NoProgram(e.to_string()))?;
     #[cfg(target_os = "macos")]
     if let Some(app) = crate::install::running_bundle() {
         crate::install::replace_bundle(&app, &program)
-            .map_err(|e| format!("replacing {}: {e}", app.display()))?;
+            .map_err(|e| Error::ReplaceBundle(app.clone(), e))?;
         restart_running();
         return Ok(());
     }
-    replace(&me, &program).map_err(|e| format!("replacing {}: {e}", me.display()))?;
+    replace(&me, &program).map_err(|e| Error::Replace(me.clone(), e.to_string()))?;
     restart_running();
     Ok(())
 }
 
 /// Whether `file`, named `name`, has the SHA-256 `sums` (a release's
 /// SHA256SUMS, trusted) gives it.
-fn matches_sum(sums: &str, name: &str, file: &[u8]) -> Result<(), String> {
-    let want = sum_for(sums, name).ok_or(format!("SHA256SUMS has no line for {name}"))?;
+fn matches_sum(sums: &str, name: &str, file: &[u8]) -> Result<(), Error> {
+    let want = sum_for(sums, name).ok_or_else(|| Error::NoSum(name.to_string()))?;
     let got = hex(ring::digest::digest(&ring::digest::SHA256, file).as_ref());
     if !got.eq_ignore_ascii_case(want) {
-        return Err(format!("{name}: SHA-256 {got}, the release says {want}"));
+        return Err(Error::SumDiffers {
+            name: name.to_string(),
+            got,
+            want: want.to_string(),
+        });
     }
     Ok(())
 }
@@ -328,11 +432,11 @@ fn releases_base() -> String {
 /// release's program alone (`floe-macos-ARCH`, its SHA-256 the one in
 /// SHA256SUMS): one built from source stays the program installed.
 #[cfg(target_os = "macos")]
-pub fn own_bundle(me: &Path) -> Result<Vec<u8>, String> {
+pub fn own_bundle(me: &Path) -> Result<Vec<u8>, Error> {
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
-    let name = asset_for(os, arch, true).ok_or("no Floe.app for this system")?;
-    let alone = asset_for(os, arch, false).ok_or("no release for this system")?;
+    let name = asset_for(os, arch, true).ok_or(Error::NoAppRelease)?;
+    let alone = asset_for(os, arch, false).ok_or(Error::NoRelease)?;
     let tag = format!("v{}", env!("CARGO_PKG_VERSION"));
     let base = releases_base();
     let url = |file: &str| format!("{base}/{tag}/{file}");
@@ -351,9 +455,10 @@ pub fn own_bundle(me: &Path) -> Result<Vec<u8>, String> {
         CHECK_SIGNATURE,
     )?;
     let sums = String::from_utf8_lossy(&sums).into_owned();
-    let program = std::fs::read(me).map_err(|e| format!("{}: {e}", me.display()))?;
+    let program =
+        std::fs::read(me).map_err(|e| Error::ReadSelf(me.to_path_buf(), e.to_string()))?;
     matches_sum(&sums, alone, &program)
-        .map_err(|e| format!("this program is not the release's {alone} ({e})"))?;
+        .map_err(|e| Error::NotRelease(alone.to_string(), Box::new(e)))?;
     let zip = get(&agent, &url(name))?;
     matches_sum(&sums, name, &zip)?;
     Ok(zip)
@@ -364,8 +469,8 @@ pub fn own_bundle(me: &Path) -> Result<Vec<u8>, String> {
 /// the program's SHA-256 in it. For the lock screen helper's copy of the
 /// program (service.rs), which is not taken from the user's.
 #[cfg(windows)]
-pub fn own_release() -> Result<Vec<u8>, String> {
-    let name = asset_name().ok_or("no release for this system")?;
+pub fn own_release() -> Result<Vec<u8>, Error> {
+    let name = asset_name().ok_or(Error::NoRelease)?;
     let tag = format!("v{}", env!("CARGO_PKG_VERSION"));
     let base = releases_base();
     let url = |file: &str| format!("{base}/{tag}/{file}");
@@ -492,6 +597,7 @@ mod tests {
         assert!(
             matches_sum(&sums, "floe-macos-aarch64.app.zip", b"another zip")
                 .unwrap_err()
+                .to_string()
                 .contains("the release says")
         );
         // The line of the program alone is not the bundle's.
@@ -499,6 +605,7 @@ mod tests {
         assert!(
             matches_sum(&sums, "floe-macos-x86_64.app.zip", zip)
                 .unwrap_err()
+                .to_string()
                 .contains("no line for floe-macos-x86_64.app.zip")
         );
     }
@@ -571,7 +678,11 @@ mod tests {
             k.public_key().as_ref(),
             true,
         );
-        assert!(e.unwrap_err().contains("not signed by the release key"));
+        assert!(
+            e.unwrap_err()
+                .to_string()
+                .contains("not signed by the release key")
+        );
         let mut bad = sig.as_ref().to_vec();
         bad[0] ^= 1;
         assert!(trust(SUMS, Some(&bad), "v0.2.0", k.public_key().as_ref(), true).is_err());
@@ -638,7 +749,9 @@ mod tests {
 
     #[test]
     fn missing_signature_is_refused() {
-        let e = trust(SUMS, None, "v0.2.0", &release_sums::RELEASE_KEY, true).unwrap_err();
+        let e = trust(SUMS, None, "v0.2.0", &release_sums::RELEASE_KEY, true)
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("no SHA256SUMS.sig") && e.contains(RELEASES_PAGE));
         // A development build goes on the version line alone.
         assert_eq!(

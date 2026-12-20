@@ -3,10 +3,15 @@
 //! the system or a parser said is kept as it said it, after the words of
 //! the window's language.
 
+use std::path::Path;
+
 use server::layout::PlanError;
 
 use crate::config::Error;
 use crate::i18n::Lang;
+use crate::install::{Error as InstallError, Part};
+use crate::update::Error as UpdateError;
+use crate::update::release_sums::SumsError;
 
 /// The texts, each in [`Lang::ALL`] order. `{a}` and `{b}` are filled in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,11 +77,83 @@ pub enum E {
     CannotConnect,
     ClientNameBad,
     ClientNameLong,
+    PartCopyProgram,
+    PartProgram,
+    PartOldProgram,
+    PartIcon,
+    PartIconFolder,
+    PartMenuEntry,
+    PartMenuEntryFolder,
+    PartAutostartEntry,
+    PartAutostartFolder,
+    PartAutostart,
+    PartLaunchAgent,
+    PartLaunchAgentFolder,
+    PartStartMenuEntry,
+    PartCopyPlaceholders,
+    PartNotificationName,
+    PartNotificationIcon,
+    PartRunningFloe,
+    PartHelper,
+    PartReceivedFiles,
+    PartSettings,
+    PartPermissions,
+    PartLog,
+    InstMake,
+    InstRemove,
+    InstNoProgram,
+    InstAskQuit,
+    InstDidNotQuit,
+    InstOlderAskQuit,
+    InstOlderNoAnswer,
+    InstOlderDidNotQuit,
+    InstSpawn,
+    InstEndedAtOnce,
+    InstUnsupported,
+    InstRegFailed,
+    InstFirewall,
+    InstTool,
+    InstAt,
+    InstNotZip,
+    InstZip64,
+    InstZipEmpty,
+    InstZipBroken,
+    InstZipShort,
+    InstZipOutside,
+    InstZipLink,
+    InstNoAppProgram,
+    InstDownloadLink,
+    InstNoRole,
+    UpdNoRelease,
+    UpdNoAppRelease,
+    UpdGet,
+    UpdRead,
+    UpdTooLarge,
+    UpdNoTag,
+    UpdNoAsset,
+    UpdNoSig,
+    UpdBadSig,
+    UpdVersion,
+    UpdManaged,
+    UpdSystemPackages,
+    UpdOr,
+    UpdNoSum,
+    UpdSumDiffers,
+    UpdReplace,
+    UpdNotRelease,
+    SumsNotUtf8,
+    SumsNoLine,
+    SumsLines,
+    SumsNotFirst,
+    SumsBadLine,
+    SumsNotVersion,
+    SumsTagNotVersion,
+    SumsDiffers,
 }
 
 impl E {
     #[cfg(test)]
-    const ALL: [E; 61] = [
+    const ALL: [E; 133] = [
         E::WeakSecret,
         E::NotASize,
         E::ZeroSize,
@@ -138,6 +215,78 @@ impl E {
         E::CannotConnect,
         E::ClientNameBad,
         E::ClientNameLong,
+        E::PartCopyProgram,
+        E::PartProgram,
+        E::PartOldProgram,
+        E::PartIcon,
+        E::PartIconFolder,
+        E::PartMenuEntry,
+        E::PartMenuEntryFolder,
+        E::PartAutostartEntry,
+        E::PartAutostartFolder,
+        E::PartAutostart,
+        E::PartLaunchAgent,
+        E::PartLaunchAgentFolder,
+        E::PartStartMenuEntry,
+        E::PartCopyPlaceholders,
+        E::PartNotificationName,
+        E::PartNotificationIcon,
+        E::PartRunningFloe,
+        E::PartHelper,
+        E::PartReceivedFiles,
+        E::PartSettings,
+        E::PartPermissions,
+        E::PartLog,
+        E::InstMake,
+        E::InstRemove,
+        E::InstNoProgram,
+        E::InstAskQuit,
+        E::InstDidNotQuit,
+        E::InstOlderAskQuit,
+        E::InstOlderNoAnswer,
+        E::InstOlderDidNotQuit,
+        E::InstSpawn,
+        E::InstEndedAtOnce,
+        E::InstUnsupported,
+        E::InstRegFailed,
+        E::InstFirewall,
+        E::InstTool,
+        E::InstAt,
+        E::InstNotZip,
+        E::InstZip64,
+        E::InstZipEmpty,
+        E::InstZipBroken,
+        E::InstZipShort,
+        E::InstZipOutside,
+        E::InstZipLink,
+        E::InstNoAppProgram,
+        E::InstDownloadLink,
+        E::InstNoRole,
+        E::UpdNoRelease,
+        E::UpdNoAppRelease,
+        E::UpdGet,
+        E::UpdRead,
+        E::UpdTooLarge,
+        E::UpdNoTag,
+        E::UpdNoAsset,
+        E::UpdNoSig,
+        E::UpdBadSig,
+        E::UpdVersion,
+        E::UpdManaged,
+        E::UpdSystemPackages,
+        E::UpdOr,
+        E::UpdNoSum,
+        E::UpdSumDiffers,
+        E::UpdReplace,
+        E::UpdNotRelease,
+        E::SumsNotUtf8,
+        E::SumsNoLine,
+        E::SumsLines,
+        E::SumsNotFirst,
+        E::SumsBadLine,
+        E::SumsNotVersion,
+        E::SumsTagNotVersion,
+        E::SumsDiffers,
     ];
 
     fn all(self) -> [&'static str; 8] {
@@ -795,6 +944,726 @@ impl E {
                 "nom {a} : {b} lettres, chiffres, '-', '_' ou '.' au plus",
                 "nombre {a}: hasta {b} letras, dígitos, '-', '_' o '.'",
             ],
+            E::PartCopyProgram => [
+                "copying the program",
+                "프로그램 복사",
+                "プログラムのコピー",
+                "复制程序",
+                "複製程式",
+                "Kopie des Programms",
+                "la copie du programme",
+                "la copia del programa",
+            ],
+            E::PartProgram => [
+                "program",
+                "프로그램",
+                "プログラム",
+                "程序",
+                "程式",
+                "Programm",
+                "le programme",
+                "el programa",
+            ],
+            E::PartOldProgram => [
+                "program of Floe 0.1",
+                "Floe 0.1 의 프로그램",
+                "Floe 0.1 のプログラム",
+                "Floe 0.1 的程序",
+                "Floe 0.1 的程式",
+                "Programm von Floe 0.1",
+                "le programme de Floe 0.1",
+                "el programa de Floe 0.1",
+            ],
+            E::PartIcon => [
+                "icon",
+                "아이콘",
+                "アイコン",
+                "图标",
+                "圖示",
+                "Symbol",
+                "l'icône",
+                "el icono",
+            ],
+            E::PartIconFolder => [
+                "icon folder",
+                "아이콘 폴더",
+                "アイコンのフォルダー",
+                "图标文件夹",
+                "圖示資料夾",
+                "Symbolordner",
+                "le dossier de l'icône",
+                "la carpeta del icono",
+            ],
+            E::PartMenuEntry => [
+                "menu entry",
+                "메뉴 항목",
+                "メニュー項目",
+                "菜单项",
+                "選單項目",
+                "Menüeintrag",
+                "l'entrée de menu",
+                "la entrada de menú",
+            ],
+            E::PartMenuEntryFolder => [
+                "menu entry folder",
+                "메뉴 항목 폴더",
+                "メニュー項目のフォルダー",
+                "菜单项文件夹",
+                "選單項目資料夾",
+                "Ordner des Menüeintrags",
+                "le dossier de l'entrée de menu",
+                "la carpeta de la entrada de menú",
+            ],
+            E::PartAutostartEntry => [
+                "autostart entry",
+                "자동 시작 항목",
+                "自動起動の項目",
+                "自动启动项",
+                "自動啟動項目",
+                "Autostart-Eintrag",
+                "l'entrée de démarrage automatique",
+                "la entrada de inicio automático",
+            ],
+            E::PartAutostartFolder => [
+                "autostart folder",
+                "자동 시작 폴더",
+                "自動起動のフォルダー",
+                "自动启动文件夹",
+                "自動啟動資料夾",
+                "Autostart-Ordner",
+                "le dossier de démarrage automatique",
+                "la carpeta de inicio automático",
+            ],
+            E::PartAutostart => [
+                "autostart",
+                "자동 시작",
+                "自動起動",
+                "自动启动",
+                "自動啟動",
+                "Autostart",
+                "le démarrage automatique",
+                "el inicio automático",
+            ],
+            E::PartLaunchAgent => [
+                "launch agent",
+                "실행 에이전트(launch agent)",
+                "起動エージェント(launch agent)",
+                "启动代理(launch agent)",
+                "啟動代理(launch agent)",
+                "Launch-Agent",
+                "l'agent de lancement",
+                "el agente de inicio",
+            ],
+            E::PartLaunchAgentFolder => [
+                "launch agent folder",
+                "실행 에이전트 폴더",
+                "起動エージェントのフォルダー",
+                "启动代理文件夹",
+                "啟動代理資料夾",
+                "Ordner des Launch-Agents",
+                "le dossier de l'agent de lancement",
+                "la carpeta del agente de inicio",
+            ],
+            E::PartStartMenuEntry => [
+                "Start menu entry",
+                "시작 메뉴 항목",
+                "スタートメニューの項目",
+                "开始菜单项",
+                "開始功能表項目",
+                "Startmenüeintrag",
+                "l'entrée du menu Démarrer",
+                "la entrada del menú Inicio",
+            ],
+            E::PartCopyPlaceholders => [
+                "copy placeholders",
+                "복사 자리 표시 파일",
+                "コピーのプレースホルダー",
+                "复制占位文件",
+                "複製預留位置檔案",
+                "Platzhalter der Kopien",
+                "les fichiers de substitution des copies",
+                "los marcadores de las copias",
+            ],
+            E::PartNotificationName => [
+                "notification name",
+                "알림 이름",
+                "通知の名前",
+                "通知名称",
+                "通知名稱",
+                "Name der Mitteilungen",
+                "le nom des notifications",
+                "el nombre de las notificaciones",
+            ],
+            E::PartNotificationIcon => [
+                "notification icon",
+                "알림 아이콘",
+                "通知のアイコン",
+                "通知图标",
+                "通知圖示",
+                "Symbol der Mitteilungen",
+                "l'icône des notifications",
+                "el icono de las notificaciones",
+            ],
+            E::PartRunningFloe => [
+                "running Floe",
+                "실행 중인 Floe",
+                "実行中の Floe",
+                "正在运行的 Floe",
+                "正在執行的 Floe",
+                "laufendes Floe",
+                "Floe en cours d'exécution",
+                "Floe en ejecución",
+            ],
+            E::PartHelper => [
+                "lock screen helper",
+                "잠금 화면 도우미",
+                "ロック画面ヘルパー",
+                "锁屏助手",
+                "鎖定畫面助手",
+                "Sperrbildschirm-Helfer",
+                "l'assistant de l'écran de verrouillage",
+                "el asistente de la pantalla de bloqueo",
+            ],
+            E::PartReceivedFiles => [
+                "received files",
+                "받은 파일",
+                "受け取ったファイル",
+                "收到的文件",
+                "收到的檔案",
+                "empfangene Dateien",
+                "les fichiers reçus",
+                "los archivos recibidos",
+            ],
+            E::PartSettings => [
+                "settings",
+                "설정",
+                "設定",
+                "设置",
+                "設定",
+                "Einstellungen",
+                "les réglages",
+                "los ajustes",
+            ],
+            E::PartPermissions => [
+                "remembered permissions",
+                "기억한 권한",
+                "記憶した許可",
+                "记住的权限",
+                "記住的權限",
+                "gemerkte Berechtigungen",
+                "les autorisations mémorisées",
+                "los permisos recordados",
+            ],
+            E::PartLog => [
+                "log",
+                "로그",
+                "ログ",
+                "日志",
+                "日誌",
+                "Protokoll",
+                "le journal",
+                "el registro",
+            ],
+            E::InstMake => [
+                "{a}: {b}",
+                "만들지 못함({a}): {b}",
+                "{a}を作成できません: {b}",
+                "无法创建{a}：{b}",
+                "無法建立{a}：{b}",
+                "{a} nicht angelegt: {b}",
+                "impossible de créer {a} : {b}",
+                "no se pudo crear {a}: {b}",
+            ],
+            E::InstRemove => [
+                "{a}: {b}",
+                "지우지 못함({a}): {b}",
+                "{a}を削除できません: {b}",
+                "无法删除{a}：{b}",
+                "無法刪除{a}：{b}",
+                "{a} nicht entfernt: {b}",
+                "impossible de supprimer {a} : {b}",
+                "no se pudo quitar {a}: {b}",
+            ],
+            E::InstNoProgram => [
+                "{a}",
+                "이 프로그램의 위치를 찾을 수 없습니다: {a}",
+                "このプログラムの場所がわかりません: {a}",
+                "找不到本程序的位置：{a}",
+                "找不到本程式的位置：{a}",
+                "Dieses Programm ist nicht auffindbar: {a}",
+                "impossible de trouver ce programme : {a}",
+                "no se encuentra este programa: {a}",
+            ],
+            E::InstAskQuit => [
+                "cannot ask the running Floe to quit: {a}",
+                "실행 중인 Floe 에 종료를 요청할 수 없습니다: {a}",
+                "実行中の Floe に終了を求められません: {a}",
+                "无法让正在运行的 Floe 退出：{a}",
+                "無法讓正在執行的 Floe 結束：{a}",
+                "das laufende Floe lässt sich nicht zum Beenden auffordern: {a}",
+                "impossible de demander à Floe en cours d'exécution de quitter : {a}",
+                "no se puede pedir al Floe en ejecución que se cierre: {a}",
+            ],
+            E::InstDidNotQuit => [
+                "the running Floe did not quit (an older version?): quit it in its tray, then start Floe again",
+                "실행 중인 Floe 가 종료되지 않았습니다(이전 버전인가요?). 트레이에서 종료한 뒤 Floe 를 다시 시작하세요",
+                "実行中の Floe が終了しませんでした(古いバージョン?)。トレイから終了してから Floe をもう一度起動してください",
+                "正在运行的 Floe 没有退出(是旧版本吗？)：请在托盘中退出它，再重新启动 Floe",
+                "正在執行的 Floe 沒有結束(是舊版本嗎？)：請在系統匣中結束它，再重新啟動 Floe",
+                "das laufende Floe hat sich nicht beendet (eine ältere Version?): im Tray beenden, dann Floe neu starten",
+                "Floe en cours d'exécution n'a pas quitté (une version plus ancienne ?) : quittez-le depuis la zone de notification, puis relancez Floe",
+                "el Floe en ejecución no se cerró (¿una versión anterior?): ciérrelo desde la bandeja y vuelva a iniciar Floe",
+            ],
+            E::InstOlderAskQuit => [
+                "cannot ask the Floe of an older version running here to quit: {a}",
+                "여기서 실행 중인 이전 버전 Floe 에 종료를 요청할 수 없습니다: {a}",
+                "ここで実行中の古いバージョンの Floe に終了を求められません: {a}",
+                "无法让此处运行的旧版 Floe 退出：{a}",
+                "無法讓此處執行的舊版 Floe 結束：{a}",
+                "das hier laufende Floe einer älteren Version lässt sich nicht zum Beenden auffordern: {a}",
+                "impossible de demander au Floe d'une version plus ancienne qui tourne ici de quitter : {a}",
+                "no se puede pedir al Floe de una versión anterior que se ejecuta aquí que se cierre: {a}",
+            ],
+            E::InstOlderNoAnswer => [
+                "a Floe of an older version runs here and cannot be asked to quit: quit it in its tray, then start Floe again",
+                "여기서 이전 버전 Floe 가 실행 중인데 종료를 요청할 수 없습니다. 트레이에서 종료한 뒤 Floe 를 다시 시작하세요",
+                "ここで古いバージョンの Floe が実行中で、終了を求められません。トレイから終了してから Floe をもう一度起動してください",
+                "此处运行着旧版 Floe，无法让它退出：请在托盘中退出它，再重新启动 Floe",
+                "此處執行著舊版 Floe，無法讓它結束：請在系統匣中結束它，再重新啟動 Floe",
+                "hier läuft ein Floe einer älteren Version, das sich nicht zum Beenden auffordern lässt: im Tray beenden, dann Floe neu starten",
+                "un Floe d'une version plus ancienne tourne ici et ne peut pas être prié de quitter : quittez-le depuis la zone de notification, puis relancez Floe",
+                "aquí se ejecuta un Floe de una versión anterior al que no se puede pedir que se cierre: ciérrelo desde la bandeja y vuelva a iniciar Floe",
+            ],
+            E::InstOlderDidNotQuit => [
+                "the Floe of an older version running here did not quit: quit it in its tray, then start Floe again",
+                "여기서 실행 중인 이전 버전 Floe 가 종료되지 않았습니다. 트레이에서 종료한 뒤 Floe 를 다시 시작하세요",
+                "ここで実行中の古いバージョンの Floe が終了しませんでした。トレイから終了してから Floe をもう一度起動してください",
+                "此处运行的旧版 Floe 没有退出：请在托盘中退出它，再重新启动 Floe",
+                "此處執行的舊版 Floe 沒有結束：請在系統匣中結束它，再重新啟動 Floe",
+                "das hier laufende Floe einer älteren Version hat sich nicht beendet: im Tray beenden, dann Floe neu starten",
+                "le Floe d'une version plus ancienne qui tourne ici n'a pas quitté : quittez-le depuis la zone de notification, puis relancez Floe",
+                "el Floe de una versión anterior que se ejecuta aquí no se cerró: ciérrelo desde la bandeja y vuelva a iniciar Floe",
+            ],
+            E::InstSpawn => [
+                "{a}: {b}",
+                "프로그램을 시작할 수 없습니다({a}): {b}",
+                "プログラムを起動できません({a}): {b}",
+                "无法启动程序({a})：{b}",
+                "無法啟動程式({a})：{b}",
+                "Programm {a} lässt sich nicht starten: {b}",
+                "impossible de lancer le programme {a} : {b}",
+                "no se puede iniciar el programa {a}: {b}",
+            ],
+            E::InstEndedAtOnce => [
+                "it ended at once ({a}); see {b}",
+                "곧바로 종료되었습니다({a}). 이유는 {b} 에 있습니다",
+                "すぐに終了しました({a})。{b} を確認してください",
+                "立即退出了({a})；请查看 {b}",
+                "立即結束了({a})；請查看 {b}",
+                "es hat sich sofort beendet ({a}); siehe {b}",
+                "il s'est arrêté aussitôt ({a}) ; voir {b}",
+                "terminó enseguida ({a}); vea {b}",
+            ],
+            E::InstUnsupported => [
+                "not available on this system yet",
+                "이 시스템에서는 아직 쓸 수 없습니다",
+                "このシステムではまだ使えません",
+                "此系统暂不支持",
+                "此系統暫不支援",
+                "auf diesem System noch nicht verfügbar",
+                "pas encore disponible sur ce système",
+                "aún no disponible en este sistema",
+            ],
+            E::InstRegFailed => [
+                "autostart: reg failed",
+                "자동 시작: reg 명령이 실패했습니다",
+                "自動起動: reg コマンドが失敗しました",
+                "自动启动：reg 命令失败",
+                "自動啟動：reg 命令失敗",
+                "Autostart: reg ist fehlgeschlagen",
+                "démarrage automatique : reg a échoué",
+                "inicio automático: reg falló",
+            ],
+            E::InstFirewall => [
+                "installed at {a}, but the firewall was not allowed (UAC cancelled?): clients cannot connect until it is; install again to ask once more",
+                "{a} 에 설치했지만 방화벽을 허용하지 못했습니다(UAC 를 취소했나요?). 허용할 때까지 클라이언트가 연결할 수 없습니다. 다시 설치하면 한 번 더 묻습니다",
+                "{a} にインストールしましたが、ファイアウォールが許可されませんでした(UAC を取り消しましたか?)。許可されるまでクライアントは接続できません。もう一度インストールすると再度確認します",
+                "已安装到 {a}，但防火墙未放行(取消了 UAC？)：放行前客户端无法连接；再次安装可重新询问",
+                "已安裝到 {a}，但防火牆未放行(取消了 UAC？)：放行前用戶端無法連線；再次安裝可重新詢問",
+                "installiert in {a}, aber die Firewall wurde nicht freigegeben (UAC abgebrochen?): Clients können sich erst danach verbinden; erneut installieren, um noch einmal zu fragen",
+                "installé dans {a}, mais le pare-feu n'a pas été autorisé (UAC annulé ?) : les clients ne peuvent pas se connecter avant ; réinstallez pour redemander",
+                "instalado en {a}, pero no se permitió el cortafuegos (¿se canceló UAC?): los clientes no pueden conectarse hasta entonces; instale de nuevo para volver a preguntar",
+            ],
+            E::InstTool => [
+                "{a}: {b}",
+                "{a} 명령이 실패했습니다: {b}",
+                "{a} が失敗しました: {b}",
+                "{a} 失败：{b}",
+                "{a} 失敗：{b}",
+                "{a} ist fehlgeschlagen: {b}",
+                "{a} a échoué : {b}",
+                "{a} falló: {b}",
+            ],
+            E::InstAt => [
+                "{a}: {b}",
+                "처리하지 못함({a}): {b}",
+                "処理できません({a}): {b}",
+                "无法处理 {a}：{b}",
+                "無法處理 {a}：{b}",
+                "{a} ließ sich nicht bearbeiten: {b}",
+                "impossible de traiter {a} : {b}",
+                "no se pudo tratar {a}: {b}",
+            ],
+            E::InstNotZip => [
+                "not a zip",
+                "zip 파일이 아닙니다",
+                "zip ファイルではありません",
+                "不是 zip 文件",
+                "不是 zip 檔案",
+                "keine ZIP-Datei",
+                "ce n'est pas un zip",
+                "no es un zip",
+            ],
+            E::InstZip64 => [
+                "a zip64 archive is not taken",
+                "zip64 압축 파일은 받지 않습니다",
+                "zip64 アーカイブは受け付けません",
+                "不接受 zip64 压缩包",
+                "不接受 zip64 壓縮檔",
+                "ein zip64-Archiv wird nicht angenommen",
+                "une archive zip64 n'est pas acceptée",
+                "no se acepta un archivo zip64",
+            ],
+            E::InstZipEmpty => [
+                "the zip is empty",
+                "zip 파일이 비어 있습니다",
+                "zip が空です",
+                "zip 是空的",
+                "zip 是空的",
+                "die ZIP-Datei ist leer",
+                "le zip est vide",
+                "el zip está vacío",
+            ],
+            E::InstZipBroken => [
+                "the zip's central directory is broken",
+                "zip 의 중앙 디렉터리가 깨졌습니다",
+                "zip の中央ディレクトリが壊れています",
+                "zip 的中央目录已损坏",
+                "zip 的中央目錄已損壞",
+                "das zentrale Verzeichnis der ZIP-Datei ist beschädigt",
+                "le répertoire central du zip est abîmé",
+                "el directorio central del zip está dañado",
+            ],
+            E::InstZipShort => [
+                "the zip is cut short",
+                "zip 파일이 중간에 잘렸습니다",
+                "zip が途中で切れています",
+                "zip 不完整",
+                "zip 不完整",
+                "die ZIP-Datei ist abgeschnitten",
+                "le zip est tronqué",
+                "el zip está cortado",
+            ],
+            E::InstZipOutside => [
+                "the zip holds {a}, not in Floe.app",
+                "zip 에 Floe.app 밖의 항목이 있습니다: {a}",
+                "zip に Floe.app の外の項目があります: {a}",
+                "zip 中有不在 Floe.app 里的 {a}",
+                "zip 中有不在 Floe.app 裡的 {a}",
+                "die ZIP-Datei enthält {a}, nicht in Floe.app",
+                "le zip contient {a}, hors de Floe.app",
+                "el zip contiene {a}, fuera de Floe.app",
+            ],
+            E::InstZipLink => [
+                "the zip holds a link, {a}",
+                "zip 에 링크가 있습니다: {a}",
+                "zip にリンクがあります: {a}",
+                "zip 中有链接 {a}",
+                "zip 中有連結 {a}",
+                "die ZIP-Datei enthält einen Link, {a}",
+                "le zip contient un lien, {a}",
+                "el zip contiene un enlace, {a}",
+            ],
+            E::InstNoAppProgram => [
+                "the download has no Floe.app/Contents/MacOS/floe",
+                "받은 파일에 Floe.app/Contents/MacOS/floe 가 없습니다",
+                "ダウンロードしたものに Floe.app/Contents/MacOS/floe がありません",
+                "下载内容中没有 Floe.app/Contents/MacOS/floe",
+                "下載內容中沒有 Floe.app/Contents/MacOS/floe",
+                "der Download enthält kein Floe.app/Contents/MacOS/floe",
+                "le téléchargement ne contient pas Floe.app/Contents/MacOS/floe",
+                "la descarga no contiene Floe.app/Contents/MacOS/floe",
+            ],
+            E::InstDownloadLink => [
+                "the download holds a link, {a}",
+                "받은 파일에 링크가 있습니다: {a}",
+                "ダウンロードしたものにリンクがあります: {a}",
+                "下载内容中有链接 {a}",
+                "下載內容中有連結 {a}",
+                "der Download enthält einen Link, {a}",
+                "le téléchargement contient un lien, {a}",
+                "la descarga contiene un enlace, {a}",
+            ],
+            E::InstNoRole => [
+                "neither the command nor the settings file says server or client",
+                "명령에도 설정 파일에도 server 인지 client 인지 적혀 있지 않습니다",
+                "コマンドにも設定ファイルにも server か client かが書かれていません",
+                "命令和设置文件都没有指明 server 还是 client",
+                "命令和設定檔都沒有指明 server 還是 client",
+                "weder der Befehl noch die Einstellungsdatei nennt server oder client",
+                "ni la commande ni le fichier de réglages n'indiquent server ou client",
+                "ni la orden ni el archivo de ajustes indican server o client",
+            ],
+            E::UpdNoRelease => [
+                "no release for this system",
+                "이 시스템용 릴리스가 없습니다",
+                "このシステム向けのリリースがありません",
+                "没有适用于此系统的版本",
+                "沒有適用於此系統的版本",
+                "kein Release für dieses System",
+                "aucune version publiée pour ce système",
+                "no hay versión para este sistema",
+            ],
+            E::UpdNoAppRelease => [
+                "no Floe.app for this system",
+                "이 시스템용 Floe.app 릴리스가 없습니다",
+                "このシステム向けの Floe.app がありません",
+                "没有适用于此系统的 Floe.app",
+                "沒有適用於此系統的 Floe.app",
+                "kein Floe.app für dieses System",
+                "aucun Floe.app pour ce système",
+                "no hay Floe.app para este sistema",
+            ],
+            E::UpdGet => [
+                "cannot get {a}: {b}",
+                "{a} 에서 받아 오지 못했습니다: {b}",
+                "{a} を取得できません: {b}",
+                "无法获取 {a}：{b}",
+                "無法取得 {a}：{b}",
+                "{a} lässt sich nicht abrufen: {b}",
+                "impossible d'obtenir {a} : {b}",
+                "no se puede obtener {a}: {b}",
+            ],
+            E::UpdRead => [
+                "cannot read {a}: {b}",
+                "{a} 에서 읽어 오지 못했습니다: {b}",
+                "{a} を読み込めません: {b}",
+                "无法读取 {a}：{b}",
+                "無法讀取 {a}：{b}",
+                "{a} lässt sich nicht lesen: {b}",
+                "impossible de lire {a} : {b}",
+                "no se puede leer {a}: {b}",
+            ],
+            E::UpdTooLarge => [
+                "{a} is larger than {b} bytes",
+                "{b} 바이트보다 큽니다: {a}",
+                "{a} は {b} バイトを超えています",
+                "{a} 超过 {b} 字节",
+                "{a} 超過 {b} 位元組",
+                "{a} ist größer als {b} Bytes",
+                "{a} dépasse {b} octets",
+                "{a} supera los {b} bytes",
+            ],
+            E::UpdNoTag => [
+                "no tag in the latest release",
+                "최신 릴리스에 태그가 없습니다",
+                "最新のリリースにタグがありません",
+                "最新版本没有标签",
+                "最新版本沒有標籤",
+                "das neueste Release hat kein Tag",
+                "la dernière version n'a pas d'étiquette",
+                "la última versión no tiene etiqueta",
+            ],
+            E::UpdNoAsset => [
+                "release {a} has no {b} or SHA256SUMS",
+                "릴리스 {a} 에 없는 파일이 있습니다: {b} 또는 SHA256SUMS",
+                "リリース {a} に {b} か SHA256SUMS がありません",
+                "版本 {a} 缺少 {b} 或 SHA256SUMS",
+                "版本 {a} 缺少 {b} 或 SHA256SUMS",
+                "Release {a} hat kein {b} oder kein SHA256SUMS",
+                "la version {a} n'a pas {b} ou SHA256SUMS",
+                "la versión {a} no tiene {b} o SHA256SUMS",
+            ],
+            E::UpdNoSig => [
+                "release {a} has no SHA256SUMS.sig, so it cannot be checked and is not installed; download it by hand from {b}",
+                "릴리스 {a} 에 SHA256SUMS.sig 가 없어 확인할 수 없으므로 설치하지 않습니다. {b} 에서 직접 내려받으세요",
+                "リリース {a} に SHA256SUMS.sig がなく確認できないため、インストールしません。{b} から手動でダウンロードしてください",
+                "版本 {a} 没有 SHA256SUMS.sig，无法校验，因此不安装；请从 {b} 手动下载",
+                "版本 {a} 沒有 SHA256SUMS.sig，無法驗證，因此不安裝；請從 {b} 手動下載",
+                "Release {a} hat keine SHA256SUMS.sig, lässt sich also nicht prüfen und wird nicht installiert; von Hand von {b} herunterladen",
+                "la version {a} n'a pas de SHA256SUMS.sig : elle ne peut pas être vérifiée et n'est pas installée ; téléchargez-la à la main depuis {b}",
+                "la versión {a} no tiene SHA256SUMS.sig, así que no se puede comprobar y no se instala; descárguela a mano desde {b}",
+            ],
+            E::UpdBadSig => [
+                "the SHA256SUMS of release {a} is not signed by the release key: its SHA256SUMS.sig does not match it; not installed",
+                "릴리스 {a} 의 SHA256SUMS 가 릴리스 키로 서명되지 않았습니다(SHA256SUMS.sig 가 맞지 않음). 설치하지 않습니다",
+                "リリース {a} の SHA256SUMS はリリース鍵で署名されていません(SHA256SUMS.sig が一致しません)。インストールしません",
+                "版本 {a} 的 SHA256SUMS 没有用发布密钥签名(SHA256SUMS.sig 不匹配)；不安装",
+                "版本 {a} 的 SHA256SUMS 沒有用發佈金鑰簽署(SHA256SUMS.sig 不相符)；不安裝",
+                "die SHA256SUMS von Release {a} sind nicht mit dem Release-Schlüssel signiert: ihre SHA256SUMS.sig passt nicht; nicht installiert",
+                "le SHA256SUMS de la version {a} n'est pas signé par la clé des versions : son SHA256SUMS.sig ne correspond pas ; non installé",
+                "el SHA256SUMS de la versión {a} no está firmado con la clave de versiones: su SHA256SUMS.sig no coincide; no se instala",
+            ],
+            E::UpdVersion => [
+                "release {a}: {b}; not installed, download it by hand from {c}",
+                "릴리스 {a}: {b}. 설치하지 않습니다. {c} 에서 직접 내려받으세요",
+                "リリース {a}: {b}。インストールしません。{c} から手動でダウンロードしてください",
+                "版本 {a}：{b}；不安装，请从 {c} 手动下载",
+                "版本 {a}：{b}；不安裝，請從 {c} 手動下載",
+                "Release {a}: {b}; nicht installiert, von Hand von {c} herunterladen",
+                "version {a} : {b} ; non installée, téléchargez-la à la main depuis {c}",
+                "versión {a}: {b}; no se instala, descárguela a mano desde {c}",
+            ],
+            E::UpdManaged => [
+                "this Floe was installed with {a}: update it there ({b})",
+                "이 Floe 는 {a}(으)로 설치했습니다. 그쪽에서 업데이트하세요({b})",
+                "この Floe は {a} でインストールされています。そちらで更新してください({b})",
+                "此 Floe 是通过 {a} 安装的：请在那里更新({b})",
+                "此 Floe 是透過 {a} 安裝的：請在那裡更新({b})",
+                "dieses Floe wurde mit {a} installiert: dort aktualisieren ({b})",
+                "ce Floe a été installé avec {a} : mettez-le à jour par là ({b})",
+                "este Floe se instaló con {a}: actualícelo allí ({b})",
+            ],
+            E::UpdSystemPackages => [
+                "the system package manager",
+                "시스템 패키지 관리자",
+                "システムのパッケージマネージャー",
+                "系统包管理器",
+                "系統套件管理員",
+                "der Paketverwaltung des Systems",
+                "le gestionnaire de paquets du système",
+                "el gestor de paquetes del sistema",
+            ],
+            E::UpdOr => [
+                ", or ",
+                " 또는 ",
+                " または ",
+                " 或 ",
+                " 或 ",
+                " oder ",
+                " ou ",
+                " o ",
+            ],
+            E::UpdNoSum => [
+                "SHA256SUMS has no line for {a}",
+                "SHA256SUMS 에 다음 파일의 줄이 없습니다: {a}",
+                "SHA256SUMS に {a} の行がありません",
+                "SHA256SUMS 中没有 {a} 的行",
+                "SHA256SUMS 中沒有 {a} 的行",
+                "SHA256SUMS hat keine Zeile für {a}",
+                "SHA256SUMS n'a pas de ligne pour {a}",
+                "SHA256SUMS no tiene línea para {a}",
+            ],
+            E::UpdSumDiffers => [
+                "{a}: SHA-256 {b}, the release says {c}",
+                "{a}: SHA-256 값이 다릅니다(받은 파일 {b}, 릴리스 {c})",
+                "{a}: SHA-256 が {b} ですが、リリースでは {c} です",
+                "{a}：SHA-256 为 {b}，而版本中写的是 {c}",
+                "{a}：SHA-256 為 {b}，而版本中寫的是 {c}",
+                "{a}: SHA-256 {b}, das Release nennt {c}",
+                "{a} : SHA-256 {b}, la version indique {c}",
+                "{a}: SHA-256 {b}, la versión indica {c}",
+            ],
+            E::UpdReplace => [
+                "replacing {a}: {b}",
+                "바꿔 넣지 못함({a}): {b}",
+                "{a} を置き換えられません: {b}",
+                "无法替换 {a}：{b}",
+                "無法取代 {a}：{b}",
+                "{a} lässt sich nicht ersetzen: {b}",
+                "impossible de remplacer {a} : {b}",
+                "no se puede reemplazar {a}: {b}",
+            ],
+            E::UpdNotRelease => [
+                "this program is not the release's {a} ({b})",
+                "이 프로그램은 릴리스의 {a} 파일과 다릅니다({b})",
+                "このプログラムはリリースの {a} ではありません({b})",
+                "本程序不是该版本的 {a}({b})",
+                "本程式不是該版本的 {a}({b})",
+                "dieses Programm ist nicht das {a} des Releases ({b})",
+                "ce programme n'est pas le {a} de la version ({b})",
+                "este programa no es el {a} de la versión ({b})",
+            ],
+            E::SumsNotUtf8 => [
+                "SHA256SUMS is not UTF-8",
+                "SHA256SUMS 가 UTF-8 이 아닙니다",
+                "SHA256SUMS が UTF-8 ではありません",
+                "SHA256SUMS 不是 UTF-8 编码",
+                "SHA256SUMS 不是 UTF-8 編碼",
+                "SHA256SUMS ist kein UTF-8",
+                "SHA256SUMS n'est pas en UTF-8",
+                "SHA256SUMS no está en UTF-8",
+            ],
+            E::SumsNoLine => [
+                "SHA256SUMS has no first line \"# floe {a}\" naming the version",
+                "SHA256SUMS 첫 줄에 버전을 밝히는 \"# floe {a}\" 가 없습니다",
+                "SHA256SUMS の先頭に、バージョンを示す行 \"# floe {a}\" がありません",
+                "SHA256SUMS 的第一行没有标明版本的 \"# floe {a}\"",
+                "SHA256SUMS 的第一行沒有標明版本的 \"# floe {a}\"",
+                "SHA256SUMS hat keine erste Zeile \"# floe {a}\", die die Version nennt",
+                "SHA256SUMS n'a pas de première ligne \"# floe {a}\" indiquant la version",
+                "SHA256SUMS no tiene una primera línea \"# floe {a}\" que indique la versión",
+            ],
+            E::SumsLines => [
+                "SHA256SUMS names a version on {a} lines, and a release has one",
+                "SHA256SUMS 에 버전을 밝힌 줄이 {a}개 있습니다. 릴리스에는 하나만 있어야 합니다",
+                "SHA256SUMS にバージョンを示す行が {a} 行あります。リリースでは 1 行です",
+                "SHA256SUMS 有 {a} 行标明版本，而一个版本只应有一行",
+                "SHA256SUMS 有 {a} 行標明版本，而一個版本只應有一行",
+                "SHA256SUMS nennt eine Version in {a} Zeilen, ein Release hat eine",
+                "SHA256SUMS indique une version sur {a} lignes, et une version n'en a qu'une",
+                "SHA256SUMS indica una versión en {a} líneas, y una versión tiene una",
+            ],
+            E::SumsNotFirst => [
+                "the version line of SHA256SUMS is line {a}, and a release has it first",
+                "SHA256SUMS 의 버전 줄이 {a}번째 줄에 있습니다. 릴리스에서는 첫 줄이어야 합니다",
+                "SHA256SUMS のバージョン行が {a} 行目にあります。リリースでは先頭です",
+                "SHA256SUMS 的版本行在第 {a} 行，而应在第一行",
+                "SHA256SUMS 的版本行在第 {a} 行，而應在第一行",
+                "die Versionszeile von SHA256SUMS ist Zeile {a}, ein Release hat sie zuerst",
+                "la ligne de version de SHA256SUMS est la ligne {a}, alors qu'elle vient en premier",
+                "la línea de versión de SHA256SUMS es la línea {a}, y debe ir primero",
+            ],
+            E::SumsBadLine => [
+                "the version line of SHA256SUMS, {a}, is not \"# floe \" and a version",
+                "SHA256SUMS 의 버전 줄이 \"# floe \" 와 버전으로 되어 있지 않습니다: {a}",
+                "SHA256SUMS のバージョン行が \"# floe \" とバージョンの形ではありません: {a}",
+                "SHA256SUMS 的版本行 {a} 不是 \"# floe \" 加版本号",
+                "SHA256SUMS 的版本行 {a} 不是 \"# floe \" 加版本號",
+                "die Versionszeile von SHA256SUMS, {a}, ist nicht \"# floe \" und eine Version",
+                "la ligne de version de SHA256SUMS, {a}, n'est pas \"# floe \" suivi d'une version",
+                "la línea de versión de SHA256SUMS, {a}, no es \"# floe \" y una versión",
+            ],
+            E::SumsNotVersion => [
+                "the version line of SHA256SUMS names {a}, which is not a version",
+                "SHA256SUMS 의 버전 줄에 적힌 값이 버전이 아닙니다: {a}",
+                "SHA256SUMS のバージョン行の {a} はバージョンではありません",
+                "SHA256SUMS 的版本行写的 {a} 不是版本号",
+                "SHA256SUMS 的版本行寫的 {a} 不是版本號",
+                "die Versionszeile von SHA256SUMS nennt {a}, das keine Version ist",
+                "la ligne de version de SHA256SUMS indique {a}, qui n'est pas une version",
+                "la línea de versión de SHA256SUMS indica {a}, que no es una versión",
+            ],
+            E::SumsTagNotVersion => [
+                "the tag {a} is not a version",
+                "태그가 버전이 아닙니다: {a}",
+                "タグ {a} はバージョンではありません",
+                "标签 {a} 不是版本号",
+                "標籤 {a} 不是版本號",
+                "das Tag {a} ist keine Version",
+                "l'étiquette {a} n'est pas une version",
+                "la etiqueta {a} no es una versión",
+            ],
+            E::SumsDiffers => [
+                "SHA256SUMS is signed as {a} and the release is tagged {b}",
+                "SHA256SUMS 에 서명된 버전은 {a}, 릴리스 태그는 {b} 입니다",
+                "SHA256SUMS は {a} として署名されていますが、リリースのタグは {b} です",
+                "SHA256SUMS 签名的版本是 {a}，而版本标签是 {b}",
+                "SHA256SUMS 簽署的版本是 {a}，而版本標籤是 {b}",
+                "SHA256SUMS ist als {a} signiert, das Release trägt das Tag {b}",
+                "SHA256SUMS est signé comme {a} et la version porte l'étiquette {b}",
+                "SHA256SUMS está firmado como {a} y la versión tiene la etiqueta {b}",
+            ],
         }
     }
 
@@ -806,6 +1675,11 @@ impl E {
     /// The text in `lang` with `{a}` and `{b}` filled in.
     pub fn fill(self, lang: Lang, a: &str, b: &str) -> String {
         self.text(lang).replace("{a}", a).replace("{b}", b)
+    }
+
+    /// [`E::fill`] with `{c}` too.
+    fn fill3(self, lang: Lang, a: &str, b: &str, c: &str) -> String {
+        self.fill(lang, a, b).replace("{c}", c)
     }
 }
 
@@ -878,6 +1752,127 @@ pub fn plan(e: &PlanError, lang: Lang) -> String {
             E::PlanNotPlaced.fill(lang, &name(client), &quoted(of))
         }
         PlanError::NoWayBack(n) => E::PlanNoWayBack.fill(lang, &name(n), ""),
+    }
+}
+
+/// The name of `part` in `lang`.
+fn part(p: Part, lang: Lang) -> &'static str {
+    let k = match p {
+        Part::CopyProgram => E::PartCopyProgram,
+        Part::Program => E::PartProgram,
+        Part::OldProgram => E::PartOldProgram,
+        Part::Icon => E::PartIcon,
+        Part::IconFolder => E::PartIconFolder,
+        Part::MenuEntry => E::PartMenuEntry,
+        Part::MenuEntryFolder => E::PartMenuEntryFolder,
+        Part::AutostartEntry => E::PartAutostartEntry,
+        Part::AutostartFolder => E::PartAutostartFolder,
+        Part::Autostart => E::PartAutostart,
+        Part::LaunchAgent => E::PartLaunchAgent,
+        Part::LaunchAgentFolder => E::PartLaunchAgentFolder,
+        Part::StartMenuEntry => E::PartStartMenuEntry,
+        Part::CopyPlaceholders => E::PartCopyPlaceholders,
+        Part::NotificationName => E::PartNotificationName,
+        Part::NotificationIcon => E::PartNotificationIcon,
+        Part::RunningFloe => E::PartRunningFloe,
+        Part::Helper => E::PartHelper,
+        Part::ReceivedFiles => E::PartReceivedFiles,
+        Part::Settings => E::PartSettings,
+        Part::Permissions => E::PartPermissions,
+        Part::Log => E::PartLog,
+    };
+    k.text(lang)
+}
+
+/// What an install, uninstall or start error says in `lang`.
+pub fn install(e: &InstallError, lang: Lang) -> String {
+    use InstallError as I;
+    let path = |p: &Path| p.display().to_string();
+    let one = |k: E, a: &str| k.fill(lang, a, "");
+    let text = |k: E| k.text(lang).to_string();
+    match e {
+        I::Make(p, why) => E::InstMake.fill(lang, part(*p, lang), why),
+        I::Remove(p, e) => E::InstRemove.fill(lang, part(*p, lang), &install(e, lang)),
+        I::System(why) => why.clone(),
+        I::NoProgram(why) => one(E::InstNoProgram, why),
+        I::NoFolder => text(E::NoFolder),
+        I::AskQuit(why) => one(E::InstAskQuit, why),
+        I::DidNotQuit => text(E::InstDidNotQuit),
+        I::OlderAskQuit(why) => one(E::InstOlderAskQuit, why),
+        I::OlderNoAnswer => text(E::InstOlderNoAnswer),
+        I::OlderDidNotQuit => text(E::InstOlderDidNotQuit),
+        I::Spawn(p, why) => E::InstSpawn.fill(lang, &path(p), why),
+        I::EndedAtOnce(status, log) => E::InstEndedAtOnce.fill(lang, status, &path(log)),
+        I::Unsupported => text(E::InstUnsupported),
+        I::RegFailed => text(E::InstRegFailed),
+        I::Firewall(at) => one(E::InstFirewall, &path(at)),
+        I::Helper(p) => crate::settings_ui::helper_problem(p, lang),
+        I::Tool(tool, why) => E::InstTool.fill(lang, tool, why),
+        I::At(p, why) => E::InstAt.fill(lang, &path(p), why),
+        I::NotZip => text(E::InstNotZip),
+        I::Zip64 => text(E::InstZip64),
+        I::ZipEmpty => text(E::InstZipEmpty),
+        I::ZipBroken => text(E::InstZipBroken),
+        I::ZipShort => text(E::InstZipShort),
+        I::ZipOutside(name) => one(E::InstZipOutside, &quoted(name)),
+        I::ZipLink(name) => one(E::InstZipLink, &quoted(name)),
+        I::NoAppProgram => text(E::InstNoAppProgram),
+        I::DownloadLink(p) => one(E::InstDownloadLink, &path(p)),
+        I::NoRole => text(E::InstNoRole),
+    }
+}
+
+/// What an update error says in `lang`.
+pub fn update(e: &UpdateError, lang: Lang) -> String {
+    use UpdateError as U;
+    let one = |k: E, a: &str| k.fill(lang, a, "");
+    let text = |k: E| k.text(lang).to_string();
+    match e {
+        U::NoRelease => text(E::UpdNoRelease),
+        U::NoAppRelease => text(E::UpdNoAppRelease),
+        U::Get(url, why) => E::UpdGet.fill(lang, url, why),
+        U::Read(url, why) => E::UpdRead.fill(lang, url, why),
+        U::TooLarge(url, limit) => E::UpdTooLarge.fill(lang, url, &limit.to_string()),
+        U::NoTag => text(E::UpdNoTag),
+        U::NoAsset { tag, name } => E::UpdNoAsset.fill(lang, tag, name),
+        U::NoSig(tag) => E::UpdNoSig.fill(lang, tag, crate::update::RELEASES_PAGE),
+        U::BadSig(tag) => one(E::UpdBadSig, tag),
+        U::Version(tag, e) => {
+            E::UpdVersion.fill3(lang, tag, &sums(e, lang), crate::update::RELEASES_PAGE)
+        }
+        U::Managed { by, update } => {
+            let by = if *by == crate::install::SYSTEM_PACKAGES {
+                E::UpdSystemPackages.text(lang)
+            } else {
+                by
+            };
+            let update = update.replace(E::UpdOr.text(Lang::En), E::UpdOr.text(lang));
+            E::UpdManaged.fill(lang, by, &update)
+        }
+        U::NoSum(name) => one(E::UpdNoSum, name),
+        U::SumDiffers { name, got, want } => E::UpdSumDiffers.fill3(lang, name, got, want),
+        U::NoProgram(why) => one(E::InstNoProgram, why),
+        U::Replace(p, why) => E::UpdReplace.fill(lang, &p.display().to_string(), why),
+        U::ReplaceBundle(p, e) => {
+            E::UpdReplace.fill(lang, &p.display().to_string(), &install(e, lang))
+        }
+        U::ReadSelf(p, why) => E::Read.fill(lang, &p.display().to_string(), why),
+        U::NotRelease(alone, e) => E::UpdNotRelease.fill(lang, alone, &update(e, lang)),
+    }
+}
+
+/// What a refused `SHA256SUMS` version line says in `lang`.
+fn sums(e: &SumsError, lang: Lang) -> String {
+    let one = |k: E, a: &str| k.fill(lang, a, "");
+    match e {
+        SumsError::NotUtf8 => E::SumsNotUtf8.text(lang).to_string(),
+        SumsError::NoLine(tag) => one(E::SumsNoLine, tag),
+        SumsError::Lines(n) => one(E::SumsLines, &n.to_string()),
+        SumsError::NotFirst(n) => one(E::SumsNotFirst, &n.to_string()),
+        SumsError::BadLine(line) => one(E::SumsBadLine, &quoted(line)),
+        SumsError::NotVersion(v) => one(E::SumsNotVersion, &quoted(v)),
+        SumsError::TagNotVersion(tag) => one(E::SumsTagNotVersion, &quoted(tag)),
+        SumsError::Differs { version, tag } => E::SumsDiffers.fill(lang, version, tag),
     }
 }
 
@@ -1004,6 +1999,271 @@ mod tests {
         all
     }
 
+    /// One of each install error, as [`config_errors`]. Every part shows
+    /// in one of them.
+    fn install_errors() -> Vec<InstallError> {
+        use InstallError as I;
+        let why = || "Permission denied (os error 13)".to_string();
+        let path = || PathBuf::from("/h/.local/bin/floe");
+        let parts = [
+            Part::CopyProgram,
+            Part::Program,
+            Part::OldProgram,
+            Part::Icon,
+            Part::IconFolder,
+            Part::MenuEntry,
+            Part::MenuEntryFolder,
+            Part::AutostartEntry,
+            Part::AutostartFolder,
+            Part::Autostart,
+            Part::LaunchAgent,
+            Part::LaunchAgentFolder,
+            Part::StartMenuEntry,
+            Part::CopyPlaceholders,
+            Part::NotificationName,
+            Part::NotificationIcon,
+            Part::RunningFloe,
+            Part::Helper,
+            Part::ReceivedFiles,
+            Part::Settings,
+            Part::Permissions,
+            Part::Log,
+        ];
+        for p in parts {
+            match p {
+                Part::CopyProgram
+                | Part::Program
+                | Part::OldProgram
+                | Part::Icon
+                | Part::IconFolder
+                | Part::MenuEntry
+                | Part::MenuEntryFolder
+                | Part::AutostartEntry
+                | Part::AutostartFolder
+                | Part::Autostart
+                | Part::LaunchAgent
+                | Part::LaunchAgentFolder
+                | Part::StartMenuEntry
+                | Part::CopyPlaceholders
+                | Part::NotificationName
+                | Part::NotificationIcon
+                | Part::RunningFloe
+                | Part::Helper
+                | Part::ReceivedFiles
+                | Part::Settings
+                | Part::Permissions
+                | Part::Log => {}
+            }
+        }
+        let mut all: Vec<InstallError> = parts.iter().map(|&p| I::Make(p, why())).collect();
+        all.extend([
+            I::Remove(Part::Program, Box::new(I::System(why()))),
+            I::Remove(Part::RunningFloe, Box::new(I::DidNotQuit)),
+            I::NoProgram(why()),
+            I::NoFolder,
+            I::AskQuit(why()),
+            I::DidNotQuit,
+            I::OlderAskQuit(why()),
+            I::OlderNoAnswer,
+            I::OlderDidNotQuit,
+            I::Spawn(path(), why()),
+            I::EndedAtOnce("exit status: 1".into(), PathBuf::from("/h/floe.log")),
+            I::Unsupported,
+            I::RegFailed,
+            I::Firewall(path()),
+            I::Remove(
+                Part::Helper,
+                Box::new(I::Helper(crate::service::Problem::Declined)),
+            ),
+            I::Tool("launchctl bootstrap".into(), "Input/output error".into()),
+            I::At(path(), why()),
+            I::NotZip,
+            I::Zip64,
+            I::ZipEmpty,
+            I::ZipBroken,
+            I::ZipShort,
+            I::ZipOutside("x/y".into()),
+            I::ZipLink("Floe.app/l".into()),
+            I::NoAppProgram,
+            I::DownloadLink(path()),
+            I::NoRole,
+        ]);
+        for e in &all {
+            match e {
+                I::Make(..)
+                | I::Remove(..)
+                | I::System(_)
+                | I::NoProgram(_)
+                | I::NoFolder
+                | I::AskQuit(_)
+                | I::DidNotQuit
+                | I::OlderAskQuit(_)
+                | I::OlderNoAnswer
+                | I::OlderDidNotQuit
+                | I::Spawn(..)
+                | I::EndedAtOnce(..)
+                | I::Unsupported
+                | I::RegFailed
+                | I::Firewall(_)
+                | I::Helper(_)
+                | I::Tool(..)
+                | I::At(..)
+                | I::NotZip
+                | I::Zip64
+                | I::ZipEmpty
+                | I::ZipBroken
+                | I::ZipShort
+                | I::ZipOutside(_)
+                | I::ZipLink(_)
+                | I::NoAppProgram
+                | I::DownloadLink(_)
+                | I::NoRole => {}
+            }
+        }
+        all
+    }
+
+    /// One of each update error, and of each refused version line in one.
+    fn update_errors() -> Vec<UpdateError> {
+        use UpdateError as U;
+        let url = || "https://example.invalid/SHA256SUMS".to_string();
+        let tag = || "v0.2.0".to_string();
+        let sums = vec![
+            SumsError::NotUtf8,
+            SumsError::NoLine(tag()),
+            SumsError::Lines(2),
+            SumsError::NotFirst(3),
+            SumsError::BadLine("# floe".into()),
+            SumsError::NotVersion("v0.2".into()),
+            SumsError::TagNotVersion("x".into()),
+            SumsError::Differs {
+                version: "v0.1.0".into(),
+                tag: tag(),
+            },
+        ];
+        for e in &sums {
+            match e {
+                SumsError::NotUtf8
+                | SumsError::NoLine(_)
+                | SumsError::Lines(_)
+                | SumsError::NotFirst(_)
+                | SumsError::BadLine(_)
+                | SumsError::NotVersion(_)
+                | SumsError::TagNotVersion(_)
+                | SumsError::Differs { .. } => {}
+            }
+        }
+        let mut all: Vec<UpdateError> = sums.into_iter().map(|e| U::Version(tag(), e)).collect();
+        all.extend([
+            U::NoRelease,
+            U::NoAppRelease,
+            U::Get(url(), "io: failed to lookup address information".into()),
+            U::Read(url(), "timeout".into()),
+            U::TooLarge(url(), 1024),
+            U::NoTag,
+            U::NoAsset {
+                tag: tag(),
+                name: "floe-linux-x86_64".into(),
+            },
+            U::NoSig(tag()),
+            U::BadSig(tag()),
+            U::Managed {
+                by: "Homebrew",
+                update: "brew upgrade floe",
+            },
+            U::Managed {
+                by: crate::install::SYSTEM_PACKAGES,
+                update: "sudo apt upgrade floe, or sudo dnf upgrade floe",
+            },
+            U::NoSum("floe-linux-x86_64".into()),
+            U::SumDiffers {
+                name: "floe-linux-x86_64".into(),
+                got: "ab".into(),
+                want: "cd".into(),
+            },
+            U::NoProgram("No such file or directory (os error 2)".into()),
+            U::Replace(
+                PathBuf::from("/h/floe"),
+                "Permission denied (os error 13)".into(),
+            ),
+            U::ReplaceBundle(PathBuf::from("/A/Floe.app"), InstallError::NoAppProgram),
+            U::ReadSelf(
+                PathBuf::from("/h/floe"),
+                "Permission denied (os error 13)".into(),
+            ),
+            U::NotRelease("floe-macos-aarch64".into(), Box::new(U::NoSum("x".into()))),
+        ]);
+        for e in &all {
+            match e {
+                U::NoRelease
+                | U::NoAppRelease
+                | U::Get(..)
+                | U::Read(..)
+                | U::TooLarge(..)
+                | U::NoTag
+                | U::NoAsset { .. }
+                | U::NoSig(_)
+                | U::BadSig(_)
+                | U::Version(..)
+                | U::Managed { .. }
+                | U::NoSum(_)
+                | U::SumDiffers { .. }
+                | U::NoProgram(_)
+                | U::Replace(..)
+                | U::ReplaceBundle(..)
+                | U::ReadSelf(..)
+                | U::NotRelease(..) => {}
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn install_and_update_errors_are_said_in_every_language() {
+        // The lock screen helper says its own words in English too.
+        let helper = |e: &InstallError| matches!(e, InstallError::Remove(_, b) if matches!(**b, InstallError::Helper(_)));
+        for e in install_errors().iter().filter(|e| !helper(e)) {
+            assert_eq!(install(e, Lang::En), e.to_string());
+        }
+        for e in update_errors() {
+            assert_eq!(update(&e, Lang::En), e.to_string());
+        }
+        let said = install_errors()
+            .iter()
+            .map(|e| (format!("{e:?}"), Lang::ALL.map(|l| install(e, l))))
+            .chain(
+                update_errors()
+                    .iter()
+                    .map(|e| (format!("{e:?}"), Lang::ALL.map(|l| update(e, l)))),
+            )
+            .collect::<Vec<_>>();
+        for (what, texts) in said {
+            for (lang, t) in Lang::ALL.iter().zip(&texts).skip(1) {
+                assert!(!t.trim().is_empty(), "{what} {lang:?}");
+                assert_ne!(t, &texts[0], "{what} {lang:?}: as in English");
+                assert!(!t.contains('{'), "{what} {lang:?}: {t}");
+                assert!(
+                    !t.contains("system package manager"),
+                    "{what} {lang:?}: {t}"
+                );
+                assert!(!t.contains(", or "), "{what} {lang:?}: {t}");
+            }
+        }
+        // What the system said stays after the words of the language.
+        assert_eq!(
+            install(
+                &InstallError::Remove(
+                    Part::Program,
+                    Box::new(InstallError::System(
+                        "Permission denied (os error 13)".into()
+                    ))
+                ),
+                Lang::Ko
+            ),
+            "지우지 못함(프로그램): Permission denied (os error 13)"
+        );
+    }
+
     #[test]
     fn english_is_what_the_command_line_says() {
         for e in config_errors() {
@@ -1052,7 +2312,7 @@ mod tests {
                 // but what a parser said, which the other languages say
                 // in their own words.
                 let parser = matches!(k, E::NotAddress | E::NotNumber);
-                for b in ["{a}", "{b}"] {
+                for b in ["{a}", "{b}", "{c}"] {
                     if en.contains(b) && !(parser && b == "{b}") {
                         assert!(t.contains(b), "{k:?} {lang:?} lacks {b}");
                     }

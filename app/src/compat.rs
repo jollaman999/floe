@@ -101,7 +101,7 @@ pub fn hold(port: u16) {
 /// of this user that holds it to quit first: whether one quit, or why one
 /// still runs and this one is not to start. A port held by another program
 /// or another user's Floe is not waited for (see [`hold`]).
-pub fn take_server_port() -> Result<bool, String> {
+pub fn take_server_port() -> Result<bool, crate::install::Error> {
     let Some(older) = Older::here() else {
         hold(SERVER);
         return Ok(false);
@@ -125,7 +125,7 @@ pub fn take_server_port() -> Result<bool, String> {
 /// Asks an older Floe's server or client of this user that runs to quit,
 /// as `install` does with one of this version: whether one quit, or why
 /// one still runs.
-pub fn stop_older() -> Result<bool, String> {
+pub fn stop_older() -> Result<bool, crate::install::Error> {
     let Some(older) = Older::here() else {
         return Ok(false);
     };
@@ -187,7 +187,7 @@ impl Older {
     /// status file is fresh, asks it to quit as `install` does (the quit
     /// mark beside the settings file, which it takes away as it sees the
     /// file change) and waits for it to let go.
-    fn stop(&self) -> Result<Stopped, String> {
+    fn stop(&self) -> Result<Stopped, crate::install::Error> {
         if let Some(l) = bind(self.port) {
             return Ok(Stopped::Free(l));
         }
@@ -197,7 +197,7 @@ impl Older {
         let mark = self.settings.with_file_name(crate::install::QUIT_MARK);
         ask(&mark, &self.settings).map_err(|e| {
             let _ = fs::remove_file(&mark);
-            format!("cannot ask the Floe of an older version running here to quit: {e}")
+            crate::install::Error::OlderAskQuit(e.to_string())
         })?;
         let until = Instant::now() + self.mark_wait;
         while mark.exists() {
@@ -209,19 +209,13 @@ impl Older {
             }
             if Instant::now() >= until {
                 let _ = fs::remove_file(&mark);
-                return Err("a Floe of an older version runs here and cannot be asked \
-                            to quit: quit it in its tray, then start Floe again"
-                    .into());
+                return Err(crate::install::Error::OlderNoAnswer);
             }
             thread::sleep(POLL);
         }
         bind_within(self.port, self.quit_wait)
             .map(Stopped::Quit)
-            .ok_or_else(|| {
-                "the Floe of an older version running here did not quit: \
-                 quit it in its tray, then start Floe again"
-                    .into()
-            })
+            .ok_or(crate::install::Error::OlderDidNotQuit)
     }
 }
 

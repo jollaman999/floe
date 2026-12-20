@@ -48,13 +48,68 @@ pub fn version_parts(v: &str) -> Option<[u64; 3]> {
     it.next().is_none().then_some(out)
 }
 
+/// Why the version line of a `SHA256SUMS` is refused. Said in English by
+/// [`std::fmt::Display`]; the info window says it in its own language.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SumsError {
+    /// Not UTF-8.
+    NotUtf8,
+    /// No version line; the release is tagged `.0`.
+    NoLine(String),
+    /// A version line on `.0` lines.
+    Lines(usize),
+    /// The version line is line `.0`, not the first.
+    NotFirst(usize),
+    /// The version line `.0` is not `# floe` and a version.
+    BadLine(String),
+    /// The version line names `.0`, which is not a version.
+    NotVersion(String),
+    /// The tag `.0` is not a version.
+    TagNotVersion(String),
+    /// Signed as `version`, tagged `tag`.
+    Differs { version: String, tag: String },
+}
+
+impl std::fmt::Display for SumsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SumsError::NotUtf8 => f.write_str("SHA256SUMS is not UTF-8"),
+            SumsError::NoLine(tag) => write!(
+                f,
+                "SHA256SUMS has no first line \"{VERSION_PREFIX}{tag}\" naming the version"
+            ),
+            SumsError::Lines(n) => write!(
+                f,
+                "SHA256SUMS names a version on {n} lines, and a release has one"
+            ),
+            SumsError::NotFirst(n) => write!(
+                f,
+                "the version line of SHA256SUMS is line {n}, and a release has it first"
+            ),
+            SumsError::BadLine(line) => write!(
+                f,
+                "the version line of SHA256SUMS, {line:?}, is not \"{VERSION_PREFIX}\" and a version"
+            ),
+            SumsError::NotVersion(v) => write!(
+                f,
+                "the version line of SHA256SUMS names {v:?}, which is not a version"
+            ),
+            SumsError::TagNotVersion(tag) => write!(f, "the tag {tag:?} is not a version"),
+            SumsError::Differs { version, tag } => write!(
+                f,
+                "SHA256SUMS is signed as {version} and the release is tagged {tag}"
+            ),
+        }
+    }
+}
+
 /// Reads the version line of `sums` and holds it to `tag`, the tag the
 /// release went up under; answers the version it names. Anything but one
 /// line `# floe vX.Y.Z` at the top naming the version of `tag` is refused: a
 /// comment whose first word is `floe` counts as an attempt at the line, so a
 /// line that is nearly right is refused rather than passed over.
-pub fn signed_version(sums: &[u8], tag: &str) -> Result<String, String> {
-    let text = std::str::from_utf8(sums).map_err(|_| "SHA256SUMS is not UTF-8".to_string())?;
+pub fn signed_version(sums: &[u8], tag: &str) -> Result<String, SumsError> {
+    let text = std::str::from_utf8(sums).map_err(|_| SumsError::NotUtf8)?;
     let lines: Vec<(usize, &str)> = text
         .lines()
         .enumerate()
@@ -66,40 +121,24 @@ pub fn signed_version(sums: &[u8], tag: &str) -> Result<String, String> {
         })
         .collect();
     let (number, line) = match lines.as_slice() {
-        [] => {
-            return Err(format!(
-                "SHA256SUMS has no first line \"{VERSION_PREFIX}{tag}\" naming the version"
-            ));
-        }
+        [] => return Err(SumsError::NoLine(tag.to_string())),
         [one] => *one,
-        more => {
-            return Err(format!(
-                "SHA256SUMS names a version on {} lines, and a release has one",
-                more.len()
-            ));
-        }
+        more => return Err(SumsError::Lines(more.len())),
     };
     if number != 1 {
-        return Err(format!(
-            "the version line of SHA256SUMS is line {number}, and a release has it first"
-        ));
+        return Err(SumsError::NotFirst(number));
     }
     let version = match line.split_whitespace().collect::<Vec<_>>().as_slice() {
         ["#", "floe", v] => v.to_string(),
-        _ => {
-            return Err(format!(
-                "the version line of SHA256SUMS, {line:?}, is not \"{VERSION_PREFIX}\" and a version"
-            ));
-        }
+        _ => return Err(SumsError::BadLine(line.to_string())),
     };
-    let signed = version_parts(&version).ok_or(format!(
-        "the version line of SHA256SUMS names {version:?}, which is not a version"
-    ))?;
-    let tagged = version_parts(tag).ok_or(format!("the tag {tag:?} is not a version"))?;
+    let signed = version_parts(&version).ok_or_else(|| SumsError::NotVersion(version.clone()))?;
+    let tagged = version_parts(tag).ok_or_else(|| SumsError::TagNotVersion(tag.to_string()))?;
     if signed != tagged {
-        return Err(format!(
-            "SHA256SUMS is signed as {version} and the release is tagged {tag}"
-        ));
+        return Err(SumsError::Differs {
+            version,
+            tag: tag.to_string(),
+        });
     }
     Ok(version)
 }
