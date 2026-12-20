@@ -173,7 +173,7 @@ fn running() -> Option<Option<String>> {
     }
     let until = Instant::now() + ROLE_WAIT;
     loop {
-        if let Some((r, _, _)) = crate::live::read_parts() {
+        if let Some(r) = crate::live::running_role() {
             return Some(Some(r));
         }
         if Instant::now() >= until {

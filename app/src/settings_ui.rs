@@ -1846,12 +1846,9 @@ impl SettingsApp {
             // a title changing that often makes the window stutter while resized.
             self.live = Some((
                 Instant::now(),
-                crate::live::read_parts().map(|(_, status, peer)| {
-                    let state = status;
-                    match peer {
-                        Some(p) => format!("{state} \u{b7} {p}"),
-                        None => state,
-                    }
+                crate::live::read_running(self.lang).map(|r| match r.peer {
+                    Some(p) => format!("{} \u{b7} {p}", r.status),
+                    None => r.status,
                 }),
             ));
         }
@@ -2023,8 +2020,10 @@ impl SettingsApp {
         }
         self.fonts_for = Some(want);
         self.lang = crate::font::install_fonts(ctx, want).shown;
-        // The title is given again, in the new language, by `show_live`.
+        // The title is given again, in the new language, by `show_live`,
+        // and the state in it read again to be said in it.
         self.title = None;
+        self.live = None;
         ctx.request_repaint();
     }
 
@@ -3387,6 +3386,11 @@ pub fn tray_labels() -> [String; tray::LABEL_COUNT] {
         .and_then(|(c, _)| c.language)
         .and_then(|c| Lang::from_code(&c))
         .unwrap_or_else(crate::i18n::detect);
+    tray_labels_in(lang)
+}
+
+/// The tray's words (see [`tray::LABEL_COUNT`]) in `lang`.
+pub fn tray_labels_in(lang: Lang) -> [String; tray::LABEL_COUNT] {
     let words = [
         T::WindowTitle,
         T::InfoTitle,
@@ -3434,7 +3438,7 @@ struct InfoApp {
     lang: Lang,
     styled: bool,
     single: Option<Single>,
-    live: Option<(Instant, Option<(String, String, Option<String>)>)>,
+    live: Option<(Instant, Option<crate::live::Running>)>,
     /// What the running one knows of the other side's Floe, read with `live`.
     versions: crate::live::Versions,
     /// Height last asked for, and when.
@@ -3507,7 +3511,7 @@ impl eframe::App for InfoApp {
             .as_ref()
             .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(1))
         {
-            self.live = Some((Instant::now(), crate::live::read_parts()));
+            self.live = Some((Instant::now(), crate::live::read_running(self.lang)));
             self.versions = crate::live::versions();
         }
         ctx.request_repaint_after(Duration::from_secs(1));
@@ -3591,7 +3595,7 @@ impl eframe::App for InfoApp {
                     });
                     group(ui, t(T::SectionRunning), |ui| {
                         match self.live.as_ref().and_then(|(_, l)| l.as_ref()) {
-                            Some((role, status, peer)) => {
+                            Some(crate::live::Running { role, status, peer }) => {
                                 egui::Grid::new("running").num_columns(2).show(ui, |ui| {
                                     let role = if role == "server" {
                                         t(T::RoleServer)

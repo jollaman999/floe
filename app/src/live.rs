@@ -1,6 +1,7 @@
-//! What a running server or client is doing, for the settings window: the
-//! tray's status lines, the priority its input threads got and the other
-//! side's Floe version, written to a small file every second.
+//! What a running server or client is doing, for the settings window: its
+//! link state, the priority its input threads got and the other side's Floe
+//! version, written to a small file every second. The file holds no words
+//! of a language: the window reading it says the state in its own.
 
 use std::fs::{self, File};
 use std::io;
@@ -12,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use proto::prio::{PrioOutcome, Via};
-use proto::status::{Mismatch, Snapshot, Status};
+use proto::status::{LinkState, Mismatch, Rate, Snapshot, Status};
 
 use crate::i18n::Lang;
 
@@ -197,22 +198,8 @@ fn publish_to(path: PathBuf, role: tray::Role, status: Arc<Status>) -> Publisher
             let _done = done_tx;
             while !stop.load(Ordering::Acquire) {
                 let snap = status.snapshot();
-                let view = tray::View::new(role, &snap);
-                let role = match role {
-                    tray::Role::Server => "server",
-                    tray::Role::Client => "client",
-                };
-                let peer = view.peer_line.unwrap_or_default();
                 let prio = proto::prio::encode(&proto::prio::threads());
-                let _ = write_private(
-                    &path,
-                    format!(
-                        "{role}\n{}\n{peer}\n{prio}\n{}\n",
-                        view.status_line,
-                        versions_lines(&snap)
-                    )
-                    .as_bytes(),
-                );
+                let _ = write_private(&path, status_text(role, &snap, &prio).as_bytes());
                 let mut waited = Duration::ZERO;
                 while waited < EVERY && !stop.load(Ordering::Acquire) {
                     thread::sleep(STOP_POLL);
@@ -234,15 +221,119 @@ pub fn clear() {
     }
 }
 
-/// The role (`server` or `client`), state and rate, and the other end of
-/// the running one, if one runs.
-pub fn read_parts() -> Option<(String, String, Option<String>)> {
-    let text = read_raw()?;
+/// The whole status file for `role` in state `s`, with the input threads'
+/// priority line `prio`: the role (`server` or `client`), the link
+/// ([`link_line`]), the other end, the priority, then [`versions_lines`].
+fn status_text(role: tray::Role, s: &Snapshot, prio: &str) -> String {
+    let role = match role {
+        tray::Role::Server => "server",
+        tray::Role::Client => "client",
+    };
+    format!(
+        "{role}\n{}\n{}\n{prio}\n{}\n",
+        link_line(s),
+        field(&s.peer),
+        versions_lines(s)
+    )
+}
+
+/// The link state of `s` as one line of codes, not words:
+/// `state<TAB>rate<TAB>why<TAB>error`.
+fn link_line(s: &Snapshot) -> String {
+    let state = match s.state {
+        LinkState::Waiting => "waiting",
+        LinkState::Connecting => "connecting",
+        LinkState::Connected => "connected",
+        LinkState::Error => "error",
+    };
+    let rate = match s.rate {
+        Rate::Unknown => String::new(),
+        Rate::Live(hz) => format!("live {hz}"),
+        Rate::Last(hz) => format!("last {hz}"),
+    };
+    let why = if s.server_changed {
+        "server-changed"
+    } else {
+        ""
+    };
+    format!("{state}\t{rate}\t{why}\t{}", field(&s.error))
+}
+
+/// The state of the whole status file `text`, as [`status_text`] wrote it;
+/// `None` for a file of another form.
+fn snapshot_of(text: &str) -> Option<Snapshot> {
+    let mut lines = text.lines().skip(1);
+    let mut link = lines.next()?.splitn(4, '\t');
+    let peer = lines.next().unwrap_or_default().to_string();
+    let state = match link.next()? {
+        "waiting" => LinkState::Waiting,
+        "connecting" => LinkState::Connecting,
+        "connected" => LinkState::Connected,
+        "error" => LinkState::Error,
+        _ => return None,
+    };
+    // The file is read trimmed: the tabs of empty fields can be gone.
+    let rate = match link.next().unwrap_or_default().split_once(' ') {
+        Some(("live", hz)) => Rate::Live(hz.parse().ok()?),
+        Some(("last", hz)) => Rate::Last(hz.parse().ok()?),
+        _ => Rate::Unknown,
+    };
+    let server_changed = link.next() == Some("server-changed");
+    let error = link.next().unwrap_or_default().to_string();
+    Some(Snapshot {
+        state,
+        peer,
+        error,
+        server_changed,
+        rate,
+        mismatch: versions_of(text).mismatch,
+        peer_apps: Vec::new(),
+    })
+}
+
+/// What the settings and info windows show of the running server or client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Running {
+    /// `server` or `client`.
+    pub role: String,
+    /// State and rate, or what went wrong.
+    pub status: String,
+    /// The other end, when known.
+    pub peer: Option<String>,
+}
+
+/// The running server or client, if one runs, in the words of `lang`.
+pub fn read_running(lang: Lang) -> Option<Running> {
+    running_of(&read_raw()?, lang)
+}
+
+/// [`read_running`] of the whole status file `text`.
+fn running_of(text: &str, lang: Lang) -> Option<Running> {
     let mut lines = text.lines();
     let role = lines.next()?.to_string();
-    let status = lines.next()?.to_string();
-    let peer = lines.next().filter(|p| !p.is_empty()).map(str::to_string);
-    Some((role, status, peer))
+    let Some(snap) = snapshot_of(text) else {
+        // Written by a Floe from before the state was written as codes.
+        let status = lines.next()?.to_string();
+        let peer = lines.next().filter(|p| !p.is_empty()).map(str::to_string);
+        return Some(Running { role, status, peer });
+    };
+    let as_role = if role == "server" {
+        tray::Role::Server
+    } else {
+        tray::Role::Client
+    };
+    let labels = crate::settings_ui::tray_labels_in(lang);
+    let view = tray::View::in_labels(as_role, &snap, &labels);
+    Some(Running {
+        role,
+        status: view.status_line,
+        peer: view.peer_line,
+    })
+}
+
+/// The role (`server` or `client`) of the running one, if one runs.
+pub fn running_role() -> Option<String> {
+    Some(read_raw()?.lines().next()?.to_string())
 }
 
 /// The info window's line on the input threads' priority: its label and
@@ -412,6 +503,93 @@ mod tests {
         let back = path.exists();
         fs::remove_dir(&dir).unwrap();
         assert!(!back, "the status file was written again after stop");
+    }
+
+    #[test]
+    fn the_status_file_holds_codes_not_words() {
+        let dir = std::env::temp_dir().join(format!("floe-live-codes-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("floe-status");
+        let status = Arc::new(Status::new());
+        status.set_connected("10.0.0.1:24900");
+        let p = publish_to(path.clone(), tray::Role::Client, status);
+        let mut tries = 0;
+        while !path.exists() && tries < 100 {
+            thread::sleep(Duration::from_millis(10));
+            tries += 1;
+        }
+        p.stop();
+        let text = fs::read_to_string(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "client", "{text:?}");
+        assert!(lines[1].starts_with("connected\t"), "{text:?}");
+        assert_eq!(lines[2], "10.0.0.1:24900", "{text:?}");
+    }
+
+    #[test]
+    fn the_window_says_the_state_in_its_own_language() {
+        let s = Status::new();
+        s.set_connected("desk (10.0.0.2)");
+        let text = status_text(tray::Role::Server, &s.snapshot(), "");
+        let run = |lang| running_of(text.trim(), lang).unwrap();
+        assert_eq!(
+            run(Lang::En),
+            Running {
+                role: "server".into(),
+                status: "Connected".into(),
+                peer: Some("Client: desk (10.0.0.2)".into()),
+            }
+        );
+        assert_eq!(run(Lang::Ko).status, "연결됨");
+        assert_eq!(
+            run(Lang::Ko).peer.as_deref(),
+            Some("클라이언트: desk (10.0.0.2)")
+        );
+
+        // Every state and rate comes back as it went.
+        let mut snap = s.snapshot();
+        for (state, rate) in [
+            (LinkState::Waiting, Rate::Unknown),
+            (LinkState::Connecting, Rate::Unknown),
+            (LinkState::Connected, Rate::Live(1000)),
+            (LinkState::Connected, Rate::Last(125)),
+        ] {
+            snap.state = state;
+            snap.rate = rate;
+            let text = status_text(tray::Role::Client, &snap, "");
+            assert_eq!(snapshot_of(text.trim()), Some(snap.clone()), "{text:?}");
+        }
+        snap.state = LinkState::Error;
+        snap.error = "Cannot connect to h:1:\tno".into();
+        snap.server_changed = true;
+        snap.rate = Rate::Unknown;
+        let back = snapshot_of(status_text(tray::Role::Client, &snap, "").trim()).unwrap();
+        assert_eq!(back.error, "Cannot connect to h:1: no");
+        assert!(back.server_changed);
+        assert_eq!(
+            running_of(&status_text(tray::Role::Client, &snap, ""), Lang::En)
+                .unwrap()
+                .status,
+            "The server's identity changed: pair again"
+        );
+
+        // Nothing after the state: its empty fields went with the trim.
+        let waiting = status_text(tray::Role::Server, &Status::new().snapshot(), "");
+        assert_eq!(
+            running_of(waiting.trim(), Lang::De).unwrap().status,
+            "Warte auf den Client"
+        );
+        // A file of a Floe from before: shown as it is.
+        assert_eq!(
+            running_of("client\nVerbunden\nServer: h", Lang::En),
+            Some(Running {
+                role: "client".into(),
+                status: "Verbunden".into(),
+                peer: Some("Server: h".into()),
+            })
+        );
     }
 
     #[test]

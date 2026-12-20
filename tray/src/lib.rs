@@ -69,6 +69,16 @@ fn cut(s: &str, max: usize) -> String {
 
 impl View {
     pub fn new(role: Role, s: &Snapshot) -> View {
+        View::with_labels(role, s, label)
+    }
+
+    /// [`View::new`] in `labels` (see [`LABEL_COUNT`]) rather than the
+    /// tray's words: another window, in its own language.
+    pub fn in_labels(role: Role, s: &Snapshot, labels: &[String; LABEL_COUNT]) -> View {
+        View::with_labels(role, s, |i| labels[i].clone())
+    }
+
+    fn with_labels(role: Role, s: &Snapshot, label: impl Fn(usize) -> String) -> View {
         let dot = match s.state {
             _ if s.mismatch.is_some() => Dot::Red,
             LinkState::Connected => Dot::Green,
@@ -463,6 +473,26 @@ mod tests {
         assert_eq!(v.dot, Dot::Red);
         assert_eq!(v.status_line, "The server's identity changed: pair again");
         assert!(v.status_line.chars().count() <= LINE_MAX);
+    }
+
+    #[test]
+    fn another_windows_words_can_be_given() {
+        let words: [String; LABEL_COUNT] = std::array::from_fn(|i| format!("w{i}"));
+        let s = snap(LinkState::Connected, "10.0.0.1:24900", "", Rate::Last(500));
+        let v = View::in_labels(Role::Client, &s, &words);
+        assert_eq!(v.status_line, "w3 · w4 500 Hz");
+        assert_eq!(v.peer_line.as_deref(), Some("w8: 10.0.0.1:24900"));
+        let v = View::in_labels(
+            Role::Server,
+            &snap(LinkState::Waiting, "", "", Rate::Unknown),
+            &words,
+        );
+        assert_eq!(v.status_line, "w5");
+        // The tray's own words are not changed by it.
+        assert_eq!(
+            View::new(Role::Server, &s).status_line,
+            "Connected · last 500 Hz"
+        );
     }
 
     #[test]
