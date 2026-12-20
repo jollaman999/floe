@@ -1300,25 +1300,45 @@ fn grid(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui, f32)) {
 
 /// A row: the key, its widget, and beside that `summary` or the error about
 /// the row.
-/// `font`, made smaller (down to 7 pt) until `text` fits in a box of `size`
-/// with a little margin: a long label (Japanese "このコンピューター" in a small
-/// box, say) would otherwise run over the box's edges.
-fn fitting_font(
+/// `text` and `font`, made smaller (down to 7 pt) until `text` fits in a
+/// box of `size` with a little margin: a long label (Japanese
+/// "このコンピューター" in a small box, say) would otherwise run over the
+/// box's edges. A line still too wide at 7 pt is cut short with "…".
+fn fitting_text(
     painter: &egui::Painter,
     text: &str,
     size: egui::Vec2,
     font: &egui::FontId,
-) -> egui::FontId {
+) -> (String, egui::FontId) {
     let room = size - egui::vec2(6.0, 4.0);
+    let width = |t: &str, f: &egui::FontId| {
+        painter
+            .layout_no_wrap(t.to_string(), f.clone(), egui::Color32::WHITE)
+            .size()
+    };
     let mut f = font.clone();
     while f.size > 7.0 {
-        let g = painter.layout_no_wrap(text.to_string(), f.clone(), egui::Color32::WHITE);
-        if g.size().x <= room.x && g.size().y <= room.y {
-            break;
+        let g = width(text, &f);
+        if g.x <= room.x && g.y <= room.y {
+            return (text.to_string(), f);
         }
         f.size -= 0.5;
     }
-    f
+    let lines: Vec<String> = text
+        .split('\n')
+        .map(|line| {
+            if width(line, &f).x <= room.x {
+                return line.to_string();
+            }
+            let chars: Vec<char> = line.chars().collect();
+            (0..chars.len())
+                .rev()
+                .map(|n| chars[..n].iter().collect::<String>() + "\u{2026}")
+                .find(|cut| width(cut, &f).x <= room.x)
+                .unwrap_or_default()
+        })
+        .collect();
+    (lines.join("\n"), f)
 }
 
 /// The label of the row for settings key `key`, in `lang`.
@@ -2086,8 +2106,8 @@ impl SettingsApp {
                     label = format!("{label}\n({})", T::Primary.text(lang));
                 }
             }
-            let font = fitting_font(&painter, &label, r.size(), &font);
-            painter.text(
+            let (label, font) = fitting_text(&painter, &label, r.size(), &font);
+            painter.with_clip_rect(r).text(
                 r.center(),
                 egui::Align2::CENTER_CENTER,
                 label,
@@ -2225,11 +2245,11 @@ impl SettingsApp {
             };
             let boxed = shown.shrink(1.0);
             painter.rect(boxed, 3, fill, stroke, egui::StrokeKind::Inside);
-            let name_font = fitting_font(&painter, &screens[i].name, boxed.size(), &font);
-            painter.text(
+            let (name, name_font) = fitting_text(&painter, &screens[i].name, boxed.size(), &font);
+            painter.with_clip_rect(boxed).text(
                 boxed.center(),
                 egui::Align2::CENTER_CENTER,
-                &screens[i].name,
+                name,
                 name_font,
                 egui::Color32::WHITE,
             );
@@ -4241,6 +4261,48 @@ mod tests {
         assert_eq!(align_label(Align::Top, Side::Bottom, Lang::En), "Left");
         assert_eq!(align_label(Align::Bottom, Side::Top, Lang::Ko), "오른쪽");
         assert_eq!(align_label(Align::Center, Side::Left, Lang::Ko), "가운데");
+    }
+
+    #[test]
+    fn a_name_too_long_for_its_box_is_cut_short_inside_it() {
+        let ctx = egui::Context::default();
+        let font = egui::FontId::proportional(13.0);
+        let size = egui::vec2(80.0, 40.0);
+        let room = size.x - 6.0;
+        let mut got = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let p = ui.painter();
+            let width = |t: &str, f: &egui::FontId| {
+                p.layout_no_wrap(t.into(), f.clone(), egui::Color32::WHITE)
+                    .size()
+                    .x
+            };
+            for text in [
+                "desk",
+                "a-very-long-client-name-that-is-31",
+                "short\nanother-very-long-line-of-a-label",
+            ] {
+                let (shown, f) = fitting_text(p, text, size, &font);
+                let widest = shown.split('\n').map(|l| width(l, &f)).fold(0.0, f32::max);
+                got.push((text, shown, f.size, widest));
+            }
+        });
+        out.textures_delta.clear();
+        let (_, desk, size_desk, _) = &got[0];
+        assert_eq!((desk.as_str(), *size_desk), ("desk", 13.0));
+        let (_, long, size_long, w) = &got[1];
+        assert_eq!(*size_long, 7.0);
+        assert!(
+            long.starts_with("a-very") && long.ends_with('\u{2026}'),
+            "{long}"
+        );
+        assert!(long.chars().count() < 34, "{long}");
+        assert!(*w <= room, "{w} > {room}");
+        let (_, two, _, w) = &got[2];
+        let lines: Vec<&str> = two.split('\n').collect();
+        assert_eq!(lines[0], "short");
+        assert!(lines[1].ends_with('\u{2026}'), "{two}");
+        assert!(*w <= room, "{w} > {room}");
     }
 
     /// Runs one frame of `app` with `events` in a 680x760 window.
