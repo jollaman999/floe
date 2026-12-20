@@ -4760,13 +4760,40 @@ pub(crate) mod tests {
             let sent = watched(&a, false);
             let got = watched_drags(&b, true);
             let (x, y) = (copy_id(), copy_id());
+            // The read thread is held at the first piece of each: of the big
+            // one until both are queued, of the small one until the big one
+            // is called off.
+            let (queued_tx, queued_rx) = mpsc::channel::<()>();
+            let (both_tx, both_rx) = mpsc::channel::<()>();
+            let (go_tx, go_rx) = mpsc::channel::<()>();
+            let mut gates = vec![(x, queued_rx, None), (y, go_rx, Some(both_tx))];
+            *lock(&b.shared.after_write) = Some(Box::new(move |id| {
+                if let Some(i) = gates.iter().position(|g| g.0 == id) {
+                    let (_, go, tell) = gates.remove(i);
+                    if let Some(tell) = tell {
+                        let _ = tell.send(());
+                    }
+                    let _ = go.recv();
+                }
+            }));
             assert!(a.send_as(x, vec![src.join("big.bin")]));
             assert!(a.send_as(y, vec![src.join("small.bin")]));
-            coming_in(&b, &[x, y], |_| true);
+            queued_tx.send(()).unwrap();
+            both_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the small copy never came");
+            {
+                let st = lock(&b.shared.incoming);
+                assert!(
+                    st.find(x).is_some() && st.find(y).is_some(),
+                    "{side}: both are coming in"
+                );
+            }
             match side {
                 "sender" => a.cancel_sending(x),
                 _ => b.cancel_copy(x),
             }
+            go_tx.send(()).unwrap();
             let why = if side == "sender" {
                 WHY_CALLED_OFF
             } else {
