@@ -37,8 +37,13 @@
 //!
 //! A newer clipboard change on either side calls off the copies still on
 //! their way, so they cannot land on top of what was copied after them; not
-//! a copy coming in for a drag, nor one a paste reads already (a newer copy
-//! of files on the sender calls off the ones before it whatever reads them).
+//! a copy coming in for a drag, nor one a paste reads already. A newer copy
+//! of files is called off on the receiver: the sender offers it after the
+//! ones before, and the receiver calls those off as it starts but one a
+//! paste reads, which comes in whole while the newer one takes the
+//! clipboard ([`Files::send`]). A newer clipboard change of anything else
+//! on the sender calls them off there, whatever reads them: it goes on
+//! another channel, which can pass a copy's offer on the way.
 //! A copy called off on either side leaves the others going. What happens
 //! to a copy is told to the user through [`notice`].
 
@@ -1012,7 +1017,9 @@ impl Files {
     }
 
     /// Sends the files and folders at `paths` to the peer, calling off the
-    /// copies for the clipboard still on their way (not a drag's). Returns
+    /// copies for the clipboard queued and not offered yet (not a drag's).
+    /// Those offered before go on: the peer calls them off as this one
+    /// starts there, but one a paste reads (see [`replace_older`]). Returns
     /// at once with the id of the copy, `None` when there is no file
     /// channel; listing and reading happen on the channel's thread.
     pub fn send(&self, paths: Vec<PathBuf>) -> Option<u64> {
@@ -1048,8 +1055,10 @@ impl Files {
         let mut replaced = Vec::new();
         if !drag {
             out.clip = Some((id, crate::gate::files_fingerprint(&paths)));
-            // The copies for the clipboard before it: the ones being sent
-            // stop and the peer is told, before this one's offer.
+            // The copies for the clipboard before it not offered yet go
+            // here; the peer never heard of them. Those offered go on: this
+            // one's offer comes after theirs, and the peer calls them off
+            // then unless a paste reads them.
             out.queue.retain(|q| {
                 if q.drag {
                     return true;
@@ -1057,11 +1066,6 @@ impl Files {
                 replaced.push(q.id);
                 false
             });
-            for a in out.active.iter_mut() {
-                if !a.drag && a.stop.is_none() {
-                    a.stop = Some(Stop::Off(notice::WHY_REPLACED));
-                }
-            }
         }
         out.queue.push_back(Queued { id, paths, drag });
         drop(out);
@@ -1547,6 +1551,37 @@ fn offered(s: &Shared, id: u64, files: &[(String, u64)], over: Option<Reason>, s
         total,
     });
     s.coming(id, &entries, drag, stop);
+    if !drag {
+        replace_older(s, id, serial);
+    }
+}
+
+/// Copy `id`, numbered `serial`, is a newer copy of the peer's for the
+/// clipboard, now on it: the copies for the clipboard offered before it go,
+/// as on the sender, but one a paste reads already, which comes in whole
+/// and stays off the clipboard. The peer stops sending those that go.
+fn replace_older(s: &Shared, id: u64, serial: u64) {
+    let dropped = drop_incoming(s, |t, pasting| {
+        if t.id == id || t.serial > serial || t.drag {
+            return false;
+        }
+        if pasting.read(t.id) {
+            note(&format!(
+                "copy {:016x} is being pasted: newer copy {id:016x} leaves it to come in whole",
+                t.id
+            ));
+            return false;
+        }
+        note(&format!(
+            "copy {:016x} {} {id:016x}",
+            t.id,
+            notice::WHY_REPLACED
+        ));
+        true
+    });
+    for old in dropped {
+        s.refuse(old);
+    }
 }
 
 /// A piece of copy `id`, written if the copy is coming in.
@@ -1707,7 +1742,7 @@ fn done(s: &Shared, id: u64, sha256: [u8; 32]) {
         let read = p.read(id);
         (p.received(id, taken), read)
     };
-    let pasted = pasted && landed == Landed::On;
+    let pasted = pasted && matches!(landed, Landed::On | Landed::Replaced);
     stream::given_up(&s.root.join(dir_name(id)));
     if landed == Landed::TakeOff {
         s.withdraw(id);
@@ -1715,6 +1750,11 @@ fn done(s: &Shared, id: u64, sha256: [u8; 32]) {
     if taken {
         note(&format!(
             "copy {id:016x} received, SHA-256 matches: {} item(s) dropped",
+            paths.len()
+        ));
+    } else if landed == Landed::Replaced {
+        note(&format!(
+            "copy {id:016x} received, SHA-256 matches: {} item(s) read by a paste, a newer copy on the clipboard",
             paths.len()
         ));
     } else if landed == Landed::On {
@@ -2621,11 +2661,21 @@ pub(crate) mod tests {
 
     /// Calls `f`'s watcher into a channel; takes received copies when `take`.
     fn watched(f: &Files, take: bool) -> mpsc::Receiver<Finished> {
+        watched_as(f, take, false)
+    }
+
+    /// [`watched`] of a receiver that knows every copy coming in as a
+    /// drag's, for copies sent with [`Files::send_as`].
+    fn watched_drags(f: &Files, take: bool) -> mpsc::Receiver<Finished> {
+        watched_as(f, take, true)
+    }
+
+    fn watched_as(f: &Files, take: bool, drags: bool) -> mpsc::Receiver<Finished> {
         let (tx, rx) = mpsc::channel();
         let tx = Mutex::new(tx);
         f.watch(Box::new(move |e| {
             if matches!(e, Finished::Receiving { .. }) {
-                return false;
+                return drags;
             }
             let _ = lock(&tx).send(e.clone());
             take
@@ -3351,6 +3401,8 @@ pub(crate) mod tests {
         let f = Files::new(t.path().join("in"), Box::new(|_| panic!("delivered")));
         let says = f.notices();
         f.set_room(fixed(u64::MAX), None);
+        // Its copies are drags': one does not replace those before it.
+        f.watch(Box::new(|e| matches!(e, Finished::Receiving { .. })));
         f.attach(conn, socket).unwrap();
         (f, says, sender)
     }
@@ -4217,6 +4269,94 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_newer_copy_from_the_peer_leaves_one_a_paste_reads_to_come_in_whole() {
+        let t = TempDir::new("paste-newer");
+        let mut p = pasting(&t);
+        let body: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        p.offer(1, body.len() as u64);
+        p.part(1, 0, &body[..100_000]);
+        p.wait_coming(1);
+        let reader = {
+            let mut r = p.feed(1).reader(0).unwrap();
+            thread::spawn(move || {
+                let mut got = Vec::new();
+                std::io::Read::read_to_end(&mut r, &mut got).map(|_| got)
+            })
+        };
+
+        // A newer copy takes the clipboard; the one a paste reads goes on.
+        p.offer(2, 4);
+        p.wait_coming(2);
+        assert_eq!(lock(&p.f.shared.incoming).copies.len(), 2, "both come");
+        p.part(1, 100_000, &body[100_000..]);
+        p.sender.send(&done(1, &body)).unwrap();
+        assert_eq!(
+            sha(&reader.join().unwrap().unwrap()),
+            sha(&body),
+            "read whole"
+        );
+        assert_eq!(p.feed(1).state(), stream::State::Done);
+        assert!(matches!(
+            next_notice(&p.says),
+            Notice::Received {
+                id: 1,
+                pasted: true,
+                ..
+            }
+        ));
+        assert!(
+            p.delivered
+                .recv_timeout(Duration::from_millis(200))
+                .is_err(),
+            "the one before does not go over the newer one"
+        );
+        assert!(lock(&p.paste.withdrawn).is_empty());
+
+        // Nobody reads copy 2: copy 3 replaces it, and the peer stops it.
+        p.offer(3, 4);
+        p.wait_coming(3);
+        assert!(matches!(
+            next_notice(&p.says),
+            Notice::NotReceived {
+                id: 2,
+                why: Reason::CalledOff
+            }
+        ));
+        assert!(matches!(p.feed(2).state(), stream::State::Failed(_)));
+        // The first copy the peer is told to stop: copy 1 never was.
+        p.sender
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let stopped = loop {
+            match p.sender.recv().unwrap() {
+                Msg::FileOffer { transfer_id, files } if files.is_empty() => break transfer_id,
+                _ => continue,
+            }
+        };
+        assert_eq!(stopped, 2);
+        assert_eq!(lock(&p.f.shared.incoming).copies.len(), 1);
+        assert_eq!(p.receiving(), Some(3));
+        assert!(
+            lock(&p.paste.withdrawn).is_empty(),
+            "off the clipboard already"
+        );
+
+        // A drag's coming is left by a newer copy, read or not.
+        *lock(&p.drag) = Some(4);
+        p.offer(4, 4);
+        p.wait_coming(4);
+        *lock(&p.drag) = None;
+        p.offer(5, 4);
+        p.wait_coming(5);
+        let left: Vec<u64> = lock(&p.f.shared.incoming)
+            .copies
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(left, [4, 5], "copy 3 replaced, the drag's goes on");
+    }
+
+    #[test]
     fn a_copy_is_called_off_by_id_in_whichever_files_receives_it() {
         let t = TempDir::new("cancel-anywhere");
         let mut a = pasting(&t);
@@ -4404,7 +4544,7 @@ pub(crate) mod tests {
         fs::write(src.join("two.bin"), &two).unwrap();
         let (a, _a_rx, b, _b_rx) = pair(&t);
         let sent = watched(&a, false);
-        let got = watched(&b, true);
+        let got = watched_drags(&b, true);
         let order = Arc::new(Mutex::new(Vec::new()));
         let o = order.clone();
         *lock(&b.shared.after_write) = Some(Box::new(move |id| lock(&o).push(id)));
@@ -4451,7 +4591,7 @@ pub(crate) mod tests {
             let u = TempDir::new(&format!("one-of-two-{side}"));
             let (a, _a_rx, b, _b_rx) = pair(&u);
             let sent = watched(&a, false);
-            let got = watched(&b, true);
+            let got = watched_drags(&b, true);
             let (x, y) = (copy_id(), copy_id());
             assert!(a.send_as(x, vec![src.join("big.bin")]));
             assert!(a.send_as(y, vec![src.join("small.bin")]));
@@ -4510,19 +4650,21 @@ pub(crate) mod tests {
         fs::write(src.join("small.txt"), b"small").unwrap();
         let (a, _a_rx, b, b_rx) = pair(&t);
         let sent = watched(&a, false);
-        let got = watched(&b, false);
         let drag = copy_id();
+        let got = watched_drag(&b, drag);
+        slowed(&b);
         assert!(a.send_as(drag, vec![src.join("big.bin")]));
         let first = a.send(vec![src.join("big.bin")]).unwrap();
         coming_in(&b, &[drag, first], |_| true);
         let second = a.send(vec![src.join("small.txt")]).unwrap();
+        // The receiver calls it off as the newer one starts there.
         assert_eq!(
             ends_of(&sent, &[drag, first, second]),
             [
                 Finished::Sent { id: drag },
                 Finished::SendFailed {
                     id: first,
-                    why: notice::WHY_REPLACED.into()
+                    why: WHY_REFUSED.into()
                 },
                 Finished::Sent { id: second }
             ]
@@ -4546,6 +4688,82 @@ pub(crate) mod tests {
         ];
         want.sort();
         assert_eq!(delivered, want);
+    }
+
+    /// [`watched`] of a receiver that knows copy `drag` as a drag's, and
+    /// takes no copy that came in.
+    fn watched_drag(f: &Files, drag: u64) -> mpsc::Receiver<Finished> {
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        f.watch(Box::new(move |e| {
+            if let Finished::Receiving { id, .. } = e {
+                return *id == drag;
+            }
+            let _ = lock(&tx).send(e.clone());
+            false
+        }));
+        rx
+    }
+
+    /// Has `f` write the pieces it receives slowly, as a slow disk does, so
+    /// that a large copy is still coming when the test acts.
+    fn slowed(f: &Files) {
+        *lock(&f.shared.after_write) = Some(Box::new(|_| {
+            thread::sleep(Duration::from_millis(2));
+        }));
+    }
+
+    #[test]
+    fn a_newer_clipboard_copy_leaves_one_a_paste_reads_to_arrive_whole() {
+        let t = TempDir::new("clip-replaces-read");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        let big: Vec<u8> = (0..16u32 << 20).map(|i| (i % 227) as u8).collect();
+        fs::write(src.join("big.bin"), &big).unwrap();
+        fs::write(src.join("small.txt"), b"small").unwrap();
+        let (a, _a_rx, b, b_rx) = pair(&t);
+        let sent = watched(&a, false);
+        let got = watched(&b, false);
+        let paste = Arc::new(FakePaste::default());
+        b.paste_to(Some(paste.clone()));
+        slowed(&b);
+        let first = a.send(vec![src.join("big.bin")]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let feed = loop {
+            if let Some(f) = lock(&paste.offered).iter().find(|f| f.id() == first) {
+                break f.clone();
+            }
+            assert!(Instant::now() < deadline, "never on the clipboard");
+            thread::sleep(Duration::from_millis(2));
+        };
+        // A paste reads it as it comes.
+        let reader = {
+            let mut r = feed.reader(0).unwrap();
+            thread::spawn(move || {
+                let mut got = Vec::new();
+                std::io::Read::read_to_end(&mut r, &mut got).map(|_| got)
+            })
+        };
+        let second = a.send(vec![src.join("small.txt")]).unwrap();
+        assert_eq!(
+            ends_of(&sent, &[first, second]),
+            [Finished::Sent { id: first }, Finished::Sent { id: second }]
+        );
+        let ends = ends_of(&got, &[first, second]);
+        assert!(matches!(&ends[0], Finished::Received { id, .. } if *id == first));
+        assert!(matches!(&ends[1], Finished::Received { id, .. } if *id == second));
+        assert_eq!(sha(&reader.join().unwrap().unwrap()), sha(&big));
+        assert_eq!(
+            sha(&fs::read(b.dir_of(first).join("big.bin")).unwrap()),
+            sha(&big)
+        );
+        let on: Vec<u64> = lock(&paste.offered).iter().map(|f| f.id()).collect();
+        assert_eq!(on, [first, second], "the newer one took the clipboard");
+        assert!(
+            b_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "the one read does not go over the newer one"
+        );
+        assert!(lock(&paste.withdrawn).is_empty());
     }
 
     #[test]
@@ -4597,6 +4815,8 @@ pub(crate) mod tests {
         let mut p = pasting(&t);
         p.offer(1, 100);
         p.wait_coming(1);
+        // Read by a paste: the newer copy leaves it.
+        let _r = p.feed(1).reader(0).unwrap();
         p.offer(2, 4);
         p.wait_coming(2);
         // One of a copy not coming in leaves the others: it is told, as a
@@ -4752,7 +4972,7 @@ pub(crate) mod tests {
             let read = read.clone();
             b.watch(Box::new(move |e| {
                 match e {
-                    Finished::Receiving { .. } => return false,
+                    Finished::Receiving { .. } => return true,
                     Finished::Received { paths, .. } => lock(&read).extend(
                         paths
                             .iter()
@@ -4811,6 +5031,8 @@ pub(crate) mod tests {
         let stall = Duration::from_secs(3);
         *lock(&p.f.shared.stall) = Some(stall);
         let body: Vec<u8> = (0..700_000u32).map(|i| (i % 211) as u8).collect();
+        // A drag's, which the copy after it does not replace.
+        *lock(&p.drag) = Some(1);
         p.offer(1, body.len() as u64);
         p.wait_coming(1);
         // Offered while the first goes, on the clipboard, and read at once.
@@ -4900,6 +5122,8 @@ pub(crate) mod tests {
         }
         let t = TempDir::new("silent-paste");
         let (f, _says, mut sender) = hostile(&t);
+        // A copy for the clipboard, not a drag's.
+        f.watch(Box::new(|_| false));
         f.paste_to(Some(Arc::new(Silent)));
         sender
             .send(&Msg::FileOffer {

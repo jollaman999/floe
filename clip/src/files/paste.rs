@@ -8,10 +8,11 @@
 //! A copy found to be a drag's only after it went on the clipboard is taken
 //! off again, as is one that failed, each only if the clipboard still holds
 //! it. A copy offered after another takes the clipboard; the one before
-//! goes on coming in, for a paste reading it. A copy that is in stays on the clipboard: later pastes read it from
-//! its folder, kept while the clipboard holds it. A newer clipboard change
-//! calls off a copy still coming in only while no paste reads it
-//! ([`Pasting::read`]).
+//! goes on coming in for a paste reading it, and stays off the clipboard
+//! once in. A copy that is in stays on the clipboard: later pastes read it from
+//! its folder, kept while the clipboard holds it. A newer clipboard change,
+//! or a newer copy from the peer, calls off a copy still coming in only
+//! while no paste reads it ([`Pasting::read`]).
 
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -129,12 +130,14 @@ struct Pasted {
 /// How a copy that came in whole goes on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Landed {
-    /// It is not on the clipboard (never was, was taken off as a drag's,
-    /// or another copy went there after it): its paths go there, unless
-    /// the watcher took it.
+    /// It is not on the clipboard (never was, or was taken off as a
+    /// drag's): its paths go there, unless the watcher took it.
     Off,
     /// On the clipboard, and stays.
     On,
+    /// It was on the clipboard, but another copy went there after it: it
+    /// stays off it, for the paste that read it while it came.
+    Replaced,
     /// On the clipboard, but the watcher took it: taken off.
     TakeOff,
 }
@@ -194,10 +197,11 @@ impl Pasting {
         };
         let p = self.now.remove(i);
         p.feed.done();
-        match (p.drag || !p.on, taken) {
-            (true, _) => Landed::Off,
-            (false, true) => Landed::TakeOff,
-            (false, false) => Landed::On,
+        match (p.drag, p.on, taken) {
+            (true, _, _) => Landed::Off,
+            (false, false, _) => Landed::Replaced,
+            (false, true, true) => Landed::TakeOff,
+            (false, true, false) => Landed::On,
         }
     }
 
@@ -314,9 +318,19 @@ mod tests {
         assert!(!p.part(1, true), "off the clipboard already");
         assert!(!p.failed(3, "x"), "another copy");
         assert_eq!(f.state(), State::Coming, "not failed");
-        assert_eq!(p.received(1, false), Landed::Off);
+        assert_eq!(p.received(1, false), Landed::Off, "a drag's");
         assert_eq!(f.state(), State::Done, "its readers get the end");
         assert_eq!(p.received(2, false), Landed::On);
+
+        // One for the clipboard stays off it once in: its paths do not go
+        // over the newer copy.
+        let (x, y) = (feed(&t, 5), feed(&t, 6));
+        p.start(x.clone());
+        x.read_begins();
+        p.start(y);
+        assert_eq!(p.received(5, false), Landed::Replaced);
+        assert_eq!(x.state(), State::Done, "its readers get the end");
+        assert_eq!(p.received(6, false), Landed::On);
 
         // One that fails after another went on is not taken off.
         let (h, k) = (feed(&t, 3), feed(&t, 4));
