@@ -23,9 +23,12 @@ x11rb = { version = "0.14", features = ["xfixes"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Storage_CloudFilters",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_CorrelationVector",
     "Win32_System_DataExchange",
+    "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",

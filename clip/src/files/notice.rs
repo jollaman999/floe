@@ -105,12 +105,14 @@ pub enum Notice {
         total: u64,
     },
     /// Copy `id` came in whole and checked. `dropped`: a drag took it, so it
-    /// is not on the clipboard.
+    /// is not on the clipboard. `pasted`: on the clipboard since it began,
+    /// a paste read it while it came (and has it now).
     Received {
         id: u64,
         items: usize,
         total: u64,
         dropped: bool,
+        pasted: bool,
     },
     /// Copy `id` did not come in; what was written of it is removed.
     NotReceived { id: u64, why: Reason },

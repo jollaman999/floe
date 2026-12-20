@@ -12,6 +12,12 @@
 //! it began and finished that, and the thread that made the object serves
 //! its reads meanwhile. A file drag and the clipboard both offer files so.
 //! Programs that take only paths do not take such files.
+//!
+//! Given `Contents::paths` instead, the object offers the files by path
+//! (placeholders, see [`super::cloud_win`]) as memory formats, and answers
+//! `IDataObjectAsyncCapability` all the same. Either way, a target that
+//! ends its background copy with a failure (the user cancelled it there)
+//! gives the copy up ([`super::stream::Feed::give_up`]).
 
 use super::Entry;
 
@@ -73,6 +79,7 @@ pub use imp::{AddRef, Contents, Log, Offered, QueryInterface, query};
 
 #[cfg(windows)]
 mod imp {
+    use std::any::Any;
     use std::cell::{Cell, RefCell};
     use std::ffi::c_void;
     use std::fmt;
@@ -291,11 +298,15 @@ mod imp {
         enum_d_advise: DataObject::enum_d_advise,
     };
 
-    /// `FileContents` of virtual files: an `IStream` per file of `feed`,
-    /// by its index in the `FileGroupDescriptorW`.
+    /// The files of `feed` read in the background: as `FileContents` of
+    /// virtual files, an `IStream` per file by its index in the
+    /// `FileGroupDescriptorW`; or by the paths offered as memory.
     pub struct Contents {
-        format: u16,
+        /// `FileContents`, when the files are offered as streams.
+        format: Option<u16>,
         feed: Arc<Feed>,
+        /// Kept while the data object lives.
+        _held: Option<Box<dyn Any>>,
     }
 
     impl Contents {
@@ -303,9 +314,20 @@ mod imp {
         /// format cannot be had.
         pub fn new(feed: Arc<Feed>) -> Result<Contents, String> {
             Ok(Contents {
-                format: format(CFSTR_FILECONTENTS)?,
+                format: Some(format(CFSTR_FILECONTENTS)?),
                 feed,
+                _held: None,
             })
+        }
+
+        /// The files of `feed` offered by their paths, which stay while
+        /// `held` does: no `FileContents`.
+        pub fn paths(feed: Arc<Feed>, held: Box<dyn Any>) -> Contents {
+            Contents {
+                format: None,
+                feed,
+                _held: Some(held),
+            }
         }
 
         pub fn feed(&self) -> &Arc<Feed> {
@@ -365,7 +387,7 @@ mod imp {
         /// The `FileContents` format `format` asks for, if it does.
         fn contents_of(&self, format: &FORMATETC) -> Option<&Contents> {
             self.contents.as_ref().filter(|c| {
-                format.cfFormat == c.format
+                c.format == Some(format.cfFormat)
                     && format.tymed & TYMED_ISTREAM as u32 != 0
                     && format.dwAspect == DVASPECT_CONTENT
             })
@@ -597,7 +619,12 @@ mod imp {
                     .offered
                     .iter()
                     .map(|(cf, _)| (*cf, TYMED_HGLOBAL))
-                    .chain(me.contents.as_ref().map(|c| (c.format, TYMED_ISTREAM)))
+                    .chain(
+                        me.contents
+                            .as_ref()
+                            .and_then(|c| c.format)
+                            .map(|cf| (cf, TYMED_ISTREAM)),
+                    )
                     .map(|(cf, tymed)| FORMATETC {
                         cfFormat: cf,
                         ptd: null_mut(),
@@ -758,6 +785,9 @@ mod imp {
                         "{}: the target stopped reading the files: {result:#010x}",
                         me.tag
                     ));
+                    if let Some(c) = &me.contents {
+                        c.feed.give_up();
+                    }
                 }
             }
             S_OK

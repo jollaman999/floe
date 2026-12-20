@@ -932,6 +932,10 @@ fn do_uninstall(purge: bool) -> Vec<(&'static str, std::io::Result<()>)> {
     }
     let _ = set_autostart("", false);
     let mut out = vec![("Start menu entry", remove(&paths::shortcut()))];
+    out.push((
+        "copy placeholders",
+        clip::files::cloud_win::remove().map_err(std::io::Error::other),
+    ));
     out.push(("notification name", forget_app_id()));
     out.push(("notification icon", remove(&paths::icon())));
     // A package's program goes with the package.

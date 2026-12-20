@@ -45,6 +45,8 @@ use proto::{Conn, ConnReader, ConnWriter, Msg};
 
 use crate::Formats;
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod cloud_win;
 pub mod hdrop;
 pub mod list;
 pub mod notice;
@@ -451,9 +453,18 @@ impl Shared {
     }
 
     /// A part of copy `id` came; the watcher said whether it is a drag's.
+    /// A copy whose drop or paste target stopped reading it (the user
+    /// cancelled the copy there) is called off.
     fn part(&self, id: u64, drag: bool) {
         if drag {
             self.mark_drag(id);
+        }
+        if stream::given_up(&self.root.join(dir_name(id))) {
+            note(&format!(
+                "copy {id:016x}: the program reading it stopped before the end"
+            ));
+            drop_copy(self, id);
+            return;
         }
         let off = lock(&self.pasting).part(id, drag);
         if off {
@@ -484,6 +495,7 @@ impl Shared {
 
     /// Copy `id` was not received: tells the watcher and the user.
     fn not_received(&self, id: u64, why: Reason) {
+        stream::given_up(&self.root.join(dir_name(id)));
         self.finished(&Finished::ReceiveFailed {
             id,
             why: why.to_string(),
@@ -1133,7 +1145,13 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
                             paths: paths.clone(),
                         });
                         // Checked: a paste reading it gets its last bytes.
-                        let landed = lock(&s.pasting).received(transfer_id, taken);
+                        let (landed, pasted) = {
+                            let mut p = lock(&s.pasting);
+                            let read = p.read(transfer_id);
+                            (p.received(transfer_id, taken), read)
+                        };
+                        let pasted = pasted && landed == Landed::On;
+                        stream::given_up(&s.root.join(dir_name(transfer_id)));
                         if landed == Landed::TakeOff {
                             s.withdraw(transfer_id);
                         }
@@ -1159,6 +1177,7 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
                             items: paths.len(),
                             total,
                             dropped: taken,
+                            pasted,
                         });
                     }
                     Err(e) => {
@@ -2070,7 +2089,7 @@ pub(crate) mod tests {
         assert!(files_of(&b_rx.recv_timeout(Duration::from_secs(10)).unwrap()).is_some());
         assert!(matches!(
             next_notice(&b_says),
-            Notice::Received { id, items: 1, total: 300_000, dropped: false } if id == ok
+            Notice::Received { id, items: 1, total: 300_000, dropped: false, pasted: false } if id == ok
         ));
 
         b.set_room(fixed(1 << 30), None);
@@ -2730,6 +2749,7 @@ pub(crate) mod tests {
             Notice::Received {
                 id: 1,
                 dropped: false,
+                pasted: true,
                 ..
             }
         ));
@@ -2757,6 +2777,53 @@ pub(crate) mod tests {
             Notice::NotReceived { id: 2, .. }
         ));
         assert_eq!(*lock(&p.paste.withdrawn), [2]);
+    }
+
+    #[test]
+    fn a_copy_whose_paste_is_cancelled_is_called_off_and_taken_off() {
+        let t = TempDir::new("paste-given-up");
+        let mut p = pasting(&t);
+        let body: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        p.offer(1, body.len() as u64);
+        p.part(1, 0, &body[..100_000]);
+        p.wait_coming(1);
+        let feed = p.feed(1);
+        let r = feed.reader(0).unwrap();
+        assert!(feed.reading());
+        // The paste stops before the end: the next part told calls it off.
+        feed.give_up();
+        drop(r);
+        thread::sleep(PROGRESS_EVERY);
+        p.part(1, 100_000, &body[100_000..200_000]);
+        assert_eq!(
+            next_notice(&p.says),
+            Notice::NotReceived {
+                id: 1,
+                why: Reason::CalledOff
+            }
+        );
+        assert_eq!(p.receiving(), None);
+        assert!(matches!(feed.state(), stream::State::Failed(_)));
+        assert_eq!(*lock(&p.paste.withdrawn), [1]);
+
+        // One read to its end is not called off: it says it was pasted.
+        p.offer(2, 4);
+        p.wait_coming(2);
+        let mut r = p.feed(2).reader(0).unwrap();
+        p.sender.send(&chunk(2, 0, 0, b"abcd")).unwrap();
+        p.sender.send(&done(2, b"abcd")).unwrap();
+        let mut got = Vec::new();
+        std::io::Read::read_to_end(&mut r, &mut got).unwrap();
+        p.feed(2).give_up();
+        assert!(matches!(
+            next_notice(&p.says),
+            Notice::Received {
+                id: 2,
+                pasted: true,
+                ..
+            }
+        ));
+        assert_eq!(*lock(&p.paste.withdrawn), [1], "it stays");
     }
 
     #[test]

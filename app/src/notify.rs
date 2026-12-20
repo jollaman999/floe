@@ -187,14 +187,22 @@ impl Planner {
                 items,
                 total,
                 dropped,
+                pasted,
             } => {
                 let shown = self.shown_for(*id);
                 if *dropped {
                     // The drop shows it; only the progress goes.
                     return shown.then_some(Show::Close);
                 }
+                // Pasted while it came: in where it was pasted, not to be
+                // pasted again.
+                let text = if *pasted {
+                    M::PastedBody
+                } else {
+                    M::ReceivedBody
+                };
                 let body = fill(
-                    M::ReceivedBody.text(lang),
+                    text.text(lang),
                     &[
                         ("{a}", &items_text(*items, lang)),
                         ("{b}", &size_text(*total)),
@@ -239,6 +247,7 @@ enum M {
     Progress,
     Amount,
     ReceivedBody,
+    PastedBody,
     ItemOne,
     ItemMany,
     TooMany,
@@ -357,6 +366,16 @@ impl M {
                 "{a}, {b}. Mit {k} oder im Dateimanager einfügen.",
                 "{a}, {b}. Collez avec {k} ou dans un gestionnaire de fichiers.",
                 "{a}, {b}. Pega con {k} o en un gestor de archivos.",
+            ],
+            M::PastedBody => [
+                "{a}, {b}. Pasted where you pasted them.",
+                "{a}, {b}. 붙여 넣은 곳에 들어갔습니다.",
+                "{a}、{b}。貼り付けた場所に入りました。",
+                "{a}，{b}。已粘贴到粘贴的位置。",
+                "{a}，{b}。已貼上到貼上的位置。",
+                "{a}, {b}. Dort eingefügt, wo Sie sie eingefügt haben.",
+                "{a}, {b}. Collés là où vous les avez collés.",
+                "{a}, {b}. Pegados donde los pegó.",
             ],
             M::ItemOne => [
                 "1 item",
@@ -1477,6 +1496,7 @@ mod tests {
             items: 1,
             total: 2000,
             dropped: false,
+            pasted: false,
         };
         assert_eq!(
             p.plan(&done, t0 + Duration::from_secs(2)),
@@ -1491,6 +1511,18 @@ mod tests {
                 amount: String::new(),
             })
         );
+        // Pasted while it came: in there, nothing more to paste.
+        let pasted = Notice::Received {
+            id: ID,
+            items: 1,
+            total: 2000,
+            dropped: false,
+            pasted: true,
+        };
+        assert_eq!(
+            body(p.plan(&pasted, t0 + Duration::from_secs(2))).as_deref(),
+            Some("1 item, 2.0 KiB. Pasted where you pasted them.")
+        );
         // Dropped by a drag: the progress goes, nothing else.
         p.plan(&receiving(0, 2000), t0);
         p.plan(&receiving(1000, 2000), t0 + Duration::from_secs(1));
@@ -1499,6 +1531,7 @@ mod tests {
             items: 1,
             total: 2000,
             dropped: true,
+            pasted: false,
         };
         assert_eq!(
             p.plan(&dropped, t0 + Duration::from_secs(2)),
@@ -1530,6 +1563,7 @@ mod tests {
             M::Progress,
             M::Amount,
             M::ReceivedBody,
+            M::PastedBody,
             M::ItemOne,
             M::ItemMany,
             M::TooMany,
@@ -1631,6 +1665,7 @@ mod tests {
                 items: 3,
                 total: 5 * gib,
                 dropped: false,
+                pasted: false,
             },
             Instant::now(),
         );
@@ -1935,6 +1970,7 @@ mod tests {
                     items: 3,
                     total: 5 * gib,
                     dropped: false,
+                    pasted: false,
                 },
                 Notice::NotSent {
                     why: Reason::NoSpace {

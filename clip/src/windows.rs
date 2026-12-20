@@ -11,11 +11,14 @@
 //!
 //! A received copy goes on the clipboard as it starts coming in ([`Paste`],
 //! see [`files::paste`]): the thread is an OLE single-threaded apartment,
-//! and puts virtual files (`FileGroupDescriptorW`, `FileContents` and
-//! `Preferred DropEffect` copy) with `OleSetClipboard`. Pasting reads them
-//! through this thread while they come; the clipboard holds them until
-//! something else goes there, and `OleFlushClipboard` is never called, as
-//! that would read every file whole first.
+//! and puts with `OleSetClipboard` the paths of placeholders of its files
+//! (`CF_HDROP` and `Preferred DropEffect` copy, see [`files::cloud_win`]),
+//! which Windows fills as they come; or, when there can be none, virtual
+//! files (`FileGroupDescriptorW`, `FileContents` and `Preferred DropEffect`
+//! copy), which pasting reads through this thread while they come. The
+//! clipboard holds them until something else goes there, and
+//! `OleFlushClipboard` is never called, as that would read every file whole
+//! first.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -52,7 +55,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::convert::{from_cf_html, text_to_utf16, to_cf_html, utf16_to_text};
 use crate::files::stream::Feed;
 use crate::files::virtual_win::{Contents, Offered, descriptor};
-use crate::files::{self, Answer, MIME_FILES, Paste, hdrop};
+use crate::files::{self, Answer, MIME_FILES, Paste, cloud_win, hdrop};
 use crate::{
     ClipError, Clipboard, Formats, Gate, MIME_HTML, MIME_PNG, MIME_TEXT, OnChange, bitmap,
 };
@@ -188,6 +191,10 @@ impl WinClipboard {
             ole: AtomicBool::new(false),
             asks: Mutex::new(VecDeque::new()),
         });
+        // Placeholders an earlier run left.
+        let _ = thread::Builder::new()
+            .name("clip-clean".into())
+            .spawn(cloud_win::clean_left);
         let (tx, rx) = mpsc::channel();
         let s = shared.clone();
         let thread = thread::Builder::new()
@@ -559,19 +566,35 @@ fn put_files(shared: &Shared, feed: Arc<Feed>) -> Result<Offered, String> {
     if !shared.ole.load(Ordering::SeqCst) {
         return Err("no OLE on the clipboard thread".into());
     }
-    let group = descriptor(feed.entries())?;
-    let paths: Vec<std::path::PathBuf> = files::list::top_level(feed.entries())
-        .into_iter()
-        .map(|n| feed.dir().join(n))
-        .collect();
-    let formats = vec![
-        (shared.group as u16, group),
-        (
-            shared.drop_effect as u16,
-            DROPEFFECT_COPY.to_le_bytes().to_vec(),
-        ),
-    ];
-    let offered = Offered::new(formats, Some(Contents::new(feed)?), "clipboard", log);
+    let effect = (
+        shared.drop_effect as u16,
+        DROPEFFECT_COPY.to_le_bytes().to_vec(),
+    );
+    let (formats, contents, paths) = match cloud_win::place(&feed) {
+        Ok(placed) => {
+            let paths = placed.paths().to_vec();
+            let names: Vec<String> = paths
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            let formats = vec![(CF_HDROP, hdrop::build(&names)), effect];
+            (formats, Contents::paths(feed, Box::new(placed)), paths)
+        }
+        Err(e) => {
+            log(format_args!(
+                "copy {:016x}: no placeholders ({e}); offering virtual files",
+                feed.id()
+            ));
+            let group = descriptor(feed.entries())?;
+            let paths: Vec<std::path::PathBuf> = files::list::top_level(feed.entries())
+                .into_iter()
+                .map(|n| feed.dir().join(n))
+                .collect();
+            let formats = vec![(shared.group as u16, group), effect];
+            (formats, Contents::new(feed)?, paths)
+        }
+    };
+    let offered = Offered::new(formats, Some(contents), "clipboard", log);
     // SAFETY: a live data object of this thread; OLE takes a reference.
     let hr = unsafe { OleSetClipboard(offered.as_raw()) };
     if hr < 0 {

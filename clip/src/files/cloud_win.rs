@@ -1,0 +1,1493 @@
+//! Placeholders on Windows: files offered by a real path before they are
+//! all in, through the Cloud Files API, so that Explorer copies them with
+//! its own (Windows 10/11) copy window and any program can read them.
+//!
+//! `%LOCALAPPDATA%\floe\stream` is a sync root Floe registers (without a
+//! package) and connects to as it first needs it. A copy offered so gets a
+//! folder `stream\<id>\` of placeholders named and sized as its entries,
+//! each knowing its copy and entry ([`identity`]). Reading one makes
+//! Windows ask Floe for the bytes (`FETCH_DATA`, for the whole file as
+//! tried on Windows 11: the read returns once all of it is in); a thread of
+//! its own reads them from the copy's [`Feed`] as they come and hands them
+//! over in whole pages ([`serve`]), the end of the file as it is. The end
+//! of every file waits for the SHA-256 of the whole copy as a
+//! [`super::stream::Reader`] does; when that does not match, or the copy
+//! fails, Windows is told the read failed, and the copy reading the
+//! placeholder stops with an error. A filled placeholder holds its bytes
+//! as well, until its folder goes.
+//!
+//! The folder goes once nothing offers the copy and nothing happened to it
+//! for [`GRACE`] (a program that took the paths may open them a little
+//! later), with no placeholder open: as Windows tells, or, as a program
+//! ended by force is never told closed, when each can be had alone. Folders
+//! left by an earlier run go when Floe starts ([`clean_left`]);
+//! uninstalling unregisters the sync root ([`remove`]).
+//!
+//! A program that had the copy open for [`HELD`] and closed it all, a file
+//! read but not to its end, with nothing opened again for [`CONFIRM`],
+//! stopped in the middle (the user cancelled its copy): the copy, still
+//! coming, is given up ([`Feed::give_up`]). One looking into a file closes
+//! it sooner. As the read of a file returns only once it is all in, this
+//! is seldom so; Windows did not call such reads off (`CANCEL_FETCH_DATA`)
+//! when the program reading was ended either.
+
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use super::Entry;
+use super::stream::{Feed, State};
+use super::transfer::dir_name;
+
+/// Windows takes the bytes of a placeholder in whole pages of this many,
+/// but for the end of the file.
+pub(crate) const PAGE: u64 = 4096;
+/// Most bytes handed over at once.
+const CHUNK: usize = 1 << 20;
+/// How long the placeholders of a copy nothing offers nor has open stay.
+pub(crate) const GRACE: Duration = Duration::from_secs(10);
+/// How long nothing of a copy is open before a read stopped in the middle
+/// counts as given up: a program that looks into a file and opens it again
+/// to copy it does so sooner.
+pub(crate) const CONFIRM: Duration = Duration::from_secs(2);
+/// How long a program must have had the copy open for a read of it stopped
+/// in the middle to count as given up: one that looks into a file (a
+/// preview, a check of what it is) closes it sooner.
+pub(crate) const HELD: Duration = Duration::from_secs(2);
+
+/// The bytes a request for `len` bytes at `offset` of a file of `size` is
+/// served with: from the start of the page `offset` is in to the end of the
+/// page the request ends in, or the end of the file.
+pub(crate) fn span(offset: u64, len: u64, size: u64) -> (u64, u64) {
+    let start = (offset / PAGE * PAGE).min(size);
+    let end = offset.saturating_add(len).min(size);
+    let end = end.div_ceil(PAGE).saturating_mul(PAGE).min(size);
+    (start, end.max(start))
+}
+
+/// How many of `filled` bytes read from `at` (the start of a page) on may
+/// go now, the span ending at `end`: all when they reach it, else whole
+/// pages.
+pub(crate) fn ready(at: u64, filled: usize, end: u64) -> usize {
+    if at + filled as u64 >= end {
+        filled
+    } else {
+        filled / PAGE as usize * PAGE as usize
+    }
+}
+
+/// Why [`serve`] stopped short.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Stop {
+    /// The bytes cannot be had (the copy failed, its SHA-256 does not
+    /// match, nothing came for too long): Windows is to hear the read
+    /// failed.
+    Failed(String),
+    /// Windows no longer waits for them (called off, or the handing over
+    /// failed): nothing to tell it.
+    Gone(String),
+}
+
+/// Reads `start..end` from `r` (at `start` already) and hands the bytes to
+/// `send` (with where they go) as they come: in whole pages, the last piece
+/// up to `end` as it is. `stop` set ends it. On failure, says from where
+/// on the bytes did not go, and why.
+pub(crate) fn serve(
+    r: &mut impl Read,
+    start: u64,
+    end: u64,
+    stop: &AtomicBool,
+    send: &mut dyn FnMut(u64, &[u8]) -> Result<(), String>,
+) -> Result<(), (u64, Stop)> {
+    let len = end.saturating_sub(start);
+    let mut buf = vec![0u8; (len.min(CHUNK as u64) as usize).max(1)];
+    let mut at = start;
+    let mut filled = 0usize;
+    while at < end {
+        if stop.load(Ordering::SeqCst) {
+            return Err((at, Stop::Gone("called off by Windows".into())));
+        }
+        let left = (end - at) as usize - filled;
+        let want = left.min(buf.len() - filled);
+        let n = match r.read(&mut buf[filled..filled + want]) {
+            Ok(0) => {
+                return Err((
+                    at,
+                    Stop::Failed(format!("the file ends at {} of {end}", at + filled as u64)),
+                ));
+            }
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err((at, Stop::Failed(e.to_string()))),
+        };
+        filled += n;
+        let go = ready(at, filled, end);
+        if go > 0 {
+            send(at, &buf[..go]).map_err(|e| (at, Stop::Gone(e)))?;
+            buf.copy_within(go..filled, 0);
+            filled -= go;
+            at += go as u64;
+        }
+    }
+    Ok(())
+}
+
+/// What a placeholder knows of itself: its copy and its entry there.
+pub(crate) fn identity(id: u64, index: usize) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    b[..8].copy_from_slice(&id.to_le_bytes());
+    b[8..].copy_from_slice(&(index as u64).to_le_bytes());
+    b
+}
+
+/// The copy and entry of a placeholder, from its [`identity`].
+pub(crate) fn of_identity(b: &[u8]) -> Option<(u64, usize)> {
+    if b.len() != 16 {
+        return None;
+    }
+    let id = u64::from_le_bytes(b[..8].try_into().ok()?);
+    let index = usize::try_from(u64::from_le_bytes(b[8..].try_into().ok()?)).ok()?;
+    Some((id, index))
+}
+
+/// The folder of the placeholders of copy `id` in the sync root `root`.
+pub(crate) fn copy_dir(root: &Path, id: u64) -> PathBuf {
+    root.join(dir_name(id))
+}
+
+/// The placeholders of the top-level items of `entries`, copy `id`.
+pub(crate) fn tops(root: &Path, id: u64, entries: &[Entry]) -> Vec<PathBuf> {
+    let dir = copy_dir(root, id);
+    super::list::top_level(entries)
+        .into_iter()
+        .map(|n| dir.join(n))
+        .collect()
+}
+
+/// `entries` in runs of neighbours in the same folder, in order (parents
+/// come before what is in them): the folder, `/` between its parts, "" for
+/// the copy's own, and the indices of the run.
+pub(crate) fn runs(entries: &[Entry]) -> Vec<(String, Vec<usize>)> {
+    let mut out: Vec<(String, Vec<usize>)> = Vec::new();
+    for (i, e) in entries.iter().enumerate() {
+        let parent = e.name.rsplit_once('/').map_or("", |(p, _)| p);
+        match out.last_mut() {
+            Some((p, run)) if p == parent => run.push(i),
+            _ => out.push((parent.to_owned(), vec![i])),
+        }
+    }
+    out
+}
+
+/// A copy offered as placeholders.
+struct Placement {
+    feed: Arc<Feed>,
+    /// Offers of it alive ([`Placements::own`]).
+    owners: usize,
+    /// Its placeholders open for reading, writing or deleting, as Windows
+    /// told (a program ended by force may never be told closed).
+    open: usize,
+    /// When it was last offered, let go of, opened, closed or read.
+    last: Instant,
+    /// Since when something of it is open, while something is.
+    busy: Option<Instant>,
+    /// How long it was open last time, until all of it was closed.
+    held: Duration,
+    /// Its files Windows asked bytes of, and those served to their end.
+    fetched: Vec<usize>,
+    served: Vec<usize>,
+    /// Files served to their end and emptied again since.
+    emptied: Vec<usize>,
+}
+
+/// What to do about a copy nothing offers ([`Placements::sweep`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Sweep {
+    /// Not here any more, or offered again: nothing.
+    Done,
+    /// Something happened to it lately: look again later.
+    Wait,
+    /// Nothing has it open: its folder goes (the feed, to let go of).
+    Remove,
+    /// Windows told of placeholders still open: its folder goes if none
+    /// is open after all.
+    IfClosed,
+}
+
+/// The copies offered as placeholders, by id.
+#[derive(Default)]
+pub(crate) struct Placements {
+    list: Vec<(u64, Placement)>,
+}
+
+impl Placements {
+    fn get(&mut self, id: u64) -> Option<&mut Placement> {
+        self.list.iter_mut().find(|(i, _)| *i == id).map(|(_, p)| p)
+    }
+
+    /// One more offer of `feed`'s copy. True when it is new here: its
+    /// placeholders are to be made.
+    pub fn own(&mut self, feed: &Arc<Feed>, now: Instant) -> bool {
+        if let Some(p) = self.get(feed.id()) {
+            p.owners += 1;
+            p.last = now;
+            return false;
+        }
+        self.list.push((
+            feed.id(),
+            Placement {
+                feed: feed.clone(),
+                owners: 1,
+                open: 0,
+                last: now,
+                busy: None,
+                held: Duration::ZERO,
+                fetched: Vec::new(),
+                served: Vec::new(),
+                emptied: Vec::new(),
+            },
+        ));
+        true
+    }
+
+    /// Takes copy `id` out (its placeholders could not be made, or they
+    /// go): its feed, to let go of outside the lock.
+    pub fn forget(&mut self, id: u64) -> Option<Arc<Feed>> {
+        let i = self.list.iter().position(|(i, _)| *i == id)?;
+        Some(self.list.swap_remove(i).1.feed)
+    }
+
+    /// An offer of copy `id` went. True when nothing offers it now: it is
+    /// to be swept ([`Placements::sweep`]).
+    pub fn disown(&mut self, id: u64, now: Instant) -> bool {
+        let Some(p) = self.get(id) else {
+            return false;
+        };
+        p.owners = p.owners.saturating_sub(1);
+        p.last = now;
+        p.owners == 0
+    }
+
+    /// A placeholder of copy `id` was opened.
+    pub fn opened(&mut self, id: u64, now: Instant) {
+        if let Some(p) = self.get(id) {
+            if p.open == 0 {
+                p.busy = Some(now);
+            }
+            p.open += 1;
+            p.last = now;
+        }
+    }
+
+    /// A placeholder of copy `id` was closed. True when none is open now:
+    /// whether the reader gave up is to be looked at after [`CONFIRM`]
+    /// ([`Placements::gave_up`]).
+    pub fn closed(&mut self, id: u64, now: Instant) -> bool {
+        let Some(p) = self.get(id) else {
+            return false;
+        };
+        p.open = p.open.saturating_sub(1);
+        p.last = now;
+        if p.open > 0 {
+            return false;
+        }
+        if let Some(since) = p.busy.take() {
+            p.held = now.duration_since(since);
+        }
+        true
+    }
+
+    /// Windows asks for bytes of file `index` of copy `id`: its feed.
+    pub fn fetched(&mut self, id: u64, index: usize, now: Instant) -> Option<Arc<Feed>> {
+        let p = self.get(id)?;
+        p.last = now;
+        p.emptied.retain(|&i| i != index);
+        if !p.fetched.contains(&index) {
+            p.fetched.push(index);
+        }
+        Some(p.feed.clone())
+    }
+
+    /// File `index` of copy `id` was served to its end.
+    pub fn served(&mut self, id: u64, index: usize) {
+        if let Some(p) = self.get(id)
+            && !p.served.contains(&index)
+        {
+            p.served.push(index);
+        }
+    }
+
+    /// The feed of copy `id` to give up, once: when nothing of it was open
+    /// for [`CONFIRM`] after something had it open for [`HELD`], it is
+    /// still coming, and a file of it was read but not to its end. The
+    /// program reading stopped in the middle.
+    pub fn gave_up(&mut self, id: u64, now: Instant) -> Option<Arc<Feed>> {
+        let p = self.get(id)?;
+        if p.open > 0 || now.duration_since(p.last) < CONFIRM || p.held < HELD {
+            return None;
+        }
+        if p.feed.state() != State::Coming || p.fetched.iter().all(|i| p.served.contains(i)) {
+            return None;
+        }
+        p.fetched.clear();
+        Some(p.feed.clone())
+    }
+
+    /// The files of copy `id` to empty, by name: those served to their end
+    /// and not emptied since, once nothing of it was open for [`CONFIRM`].
+    /// Their bytes are in the copy's folder still; a placeholder read again
+    /// is filled again.
+    pub fn to_empty(&mut self, id: u64, now: Instant) -> Vec<String> {
+        let Some(p) = self.get(id) else {
+            return Vec::new();
+        };
+        if p.open > 0 || now.duration_since(p.last) < CONFIRM {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for &i in &p.served {
+            if !p.emptied.contains(&i)
+                && let Some(e) = p.feed.entries().get(i)
+            {
+                p.emptied.push(i);
+                out.push(e.name.clone());
+            }
+        }
+        out
+    }
+
+    /// What to do about copy `id`, which nothing offered lately.
+    pub fn sweep(&mut self, id: u64, now: Instant) -> Sweep {
+        let Some(p) = self.get(id) else {
+            return Sweep::Done;
+        };
+        if p.owners > 0 {
+            Sweep::Done
+        } else if now.duration_since(p.last) < GRACE {
+            Sweep::Wait
+        } else if p.open == 0 {
+            Sweep::Remove
+        } else {
+            Sweep::IfClosed
+        }
+    }
+
+    /// Takes copy `id` out if nothing offers it: its feed.
+    pub fn expire(&mut self, id: u64) -> Option<Arc<Feed>> {
+        if self.get(id)?.owners > 0 {
+            return None;
+        }
+        self.forget(id)
+    }
+}
+#[cfg(windows)]
+pub use imp::{Placed, clean_left, place, remove, remove_at, root, start_at};
+
+#[cfg(windows)]
+mod imp {
+    use std::ffi::c_void;
+    use std::fs;
+    use std::io::{self, Seek, SeekFrom};
+    use std::mem::{offset_of, size_of, zeroed};
+    use std::path::{Path, PathBuf};
+    use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::thread;
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    use windows_sys::Win32::Foundation::{
+        HANDLE, NTSTATUS, STATUS_CLOUD_FILE_UNSUCCESSFUL, STATUS_SUCCESS,
+    };
+    use windows_sys::Win32::Storage::CloudFilters::{
+        CF_CALLBACK_CANCEL_FLAG_IO_TIMEOUT, CF_CALLBACK_INFO, CF_CALLBACK_PARAMETERS,
+        CF_CALLBACK_REGISTRATION, CF_CALLBACK_TYPE_CANCEL_FETCH_DATA, CF_CALLBACK_TYPE_FETCH_DATA,
+        CF_CALLBACK_TYPE_NONE, CF_CALLBACK_TYPE_NOTIFY_FILE_CLOSE_COMPLETION,
+        CF_CALLBACK_TYPE_NOTIFY_FILE_OPEN_COMPLETION, CF_CONNECT_FLAG_NONE,
+        CF_CREATE_FLAG_STOP_ON_ERROR, CF_DEHYDRATE_FLAG_NONE, CF_FS_METADATA,
+        CF_HARDLINK_POLICY_NONE, CF_HYDRATION_POLICY, CF_HYDRATION_POLICY_MODIFIER_NONE,
+        CF_HYDRATION_POLICY_PROGRESSIVE, CF_INSYNC_POLICY_NONE, CF_OPERATION_INFO,
+        CF_OPERATION_PARAMETERS, CF_OPERATION_PARAMETERS_0_0, CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
+        CF_OPERATION_TYPE_TRANSFER_DATA, CF_PLACEHOLDER_CREATE_FLAG_DISABLE_ON_DEMAND_POPULATION,
+        CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC, CF_PLACEHOLDER_CREATE_INFO,
+        CF_PLACEHOLDER_MANAGEMENT_POLICY_DEFAULT, CF_POPULATION_POLICY,
+        CF_POPULATION_POLICY_ALWAYS_FULL, CF_POPULATION_POLICY_MODIFIER_NONE,
+        CF_REGISTER_FLAG_DISABLE_ON_DEMAND_POPULATION_ON_ROOT,
+        CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT, CF_REGISTER_FLAG_UPDATE, CF_SYNC_POLICIES,
+        CF_SYNC_REGISTRATION, CfConnectSyncRoot, CfCreatePlaceholders, CfDehydratePlaceholder,
+        CfExecute, CfRegisterSyncRoot, CfUnregisterSyncRoot,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO,
+    };
+    use windows_sys::core::GUID;
+
+    use super::super::stream::Feed;
+    use super::super::{lock, note};
+    use super::{
+        CONFIRM, GRACE, Placements, Stop, Sweep, copy_dir, identity, of_identity, runs, serve,
+        span, tops,
+    };
+
+    /// Floe as a sync provider.
+    const PROVIDER_ID: GUID = GUID::from_u128(0x6f1c5d2e_8a43_4b7e_9c1d_2f0a7b3e5d81);
+
+    /// The connected sync root.
+    struct Cloud {
+        root: PathBuf,
+    }
+
+    static CLOUD: OnceLock<Result<Cloud, String>> = OnceLock::new();
+    /// The copies offered as placeholders.
+    static PLACED: Mutex<Placements> = Mutex::new(Placements { list: Vec::new() });
+    /// Held while placeholders are made or left ones removed.
+    static MAKING: Mutex<()> = Mutex::new(());
+    /// Reads being served.
+    static ACTIVE: Mutex<Vec<Active>> = Mutex::new(Vec::new());
+
+    /// A read being served: of which copy, where it is, and its flag to
+    /// stop.
+    struct Active {
+        id: u64,
+        transfer: i64,
+        request: i64,
+        start: u64,
+        end: u64,
+        stop: Arc<AtomicBool>,
+    }
+
+    static CALLBACKS: [CF_CALLBACK_REGISTRATION; 5] = [
+        CF_CALLBACK_REGISTRATION {
+            Type: CF_CALLBACK_TYPE_FETCH_DATA,
+            Callback: Some(on_fetch),
+        },
+        CF_CALLBACK_REGISTRATION {
+            Type: CF_CALLBACK_TYPE_CANCEL_FETCH_DATA,
+            Callback: Some(on_cancel),
+        },
+        CF_CALLBACK_REGISTRATION {
+            Type: CF_CALLBACK_TYPE_NOTIFY_FILE_OPEN_COMPLETION,
+            Callback: Some(on_open),
+        },
+        CF_CALLBACK_REGISTRATION {
+            Type: CF_CALLBACK_TYPE_NOTIFY_FILE_CLOSE_COMPLETION,
+            Callback: Some(on_close),
+        },
+        CF_CALLBACK_REGISTRATION {
+            Type: CF_CALLBACK_TYPE_NONE,
+            Callback: None,
+        },
+    ];
+
+    fn wide(p: &Path) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        p.as_os_str().encode_wide().chain(Some(0)).collect()
+    }
+
+    /// The sync root Floe uses: `%LOCALAPPDATA%\floe\stream`.
+    pub fn root() -> Option<PathBuf> {
+        std::env::var_os("LOCALAPPDATA").map(|b| PathBuf::from(b).join("floe").join("stream"))
+    }
+
+    /// Registers `root` as a sync root and connects to it, unless a sync
+    /// root is connected already; an error when it cannot be (then, or the
+    /// first time).
+    pub fn start_at(root: &Path) -> Result<(), String> {
+        CLOUD.get_or_init(|| connect(root)).as_ref().map(|_| ())?;
+        Ok(())
+    }
+
+    fn cloud() -> Result<&'static Cloud, String> {
+        CLOUD
+            .get_or_init(|| match root() {
+                Some(r) => connect(&r),
+                None => Err("LOCALAPPDATA is not set".into()),
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn connect(root: &Path) -> Result<Cloud, String> {
+        let made = connect_now(root);
+        match &made {
+            Ok(_) => note(&format!(
+                "copies are offered as placeholders in {}",
+                root.display()
+            )),
+            Err(e) => note(&format!("no placeholders: {e}")),
+        }
+        made
+    }
+
+    fn connect_now(root: &Path) -> Result<Cloud, String> {
+        fs::create_dir_all(root).map_err(|e| format!("making {}: {e}", root.display()))?;
+        let path = wide(root);
+        let name: Vec<u16> = "Floe".encode_utf16().chain(Some(0)).collect();
+        let version: Vec<u16> = env!("CARGO_PKG_VERSION")
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let me = b"floe";
+        let registration = CF_SYNC_REGISTRATION {
+            StructSize: size_of::<CF_SYNC_REGISTRATION>() as u32,
+            ProviderName: name.as_ptr(),
+            ProviderVersion: version.as_ptr(),
+            SyncRootIdentity: me.as_ptr() as *const c_void,
+            SyncRootIdentityLength: me.len() as u32,
+            FileIdentity: null(),
+            FileIdentityLength: 0,
+            ProviderId: PROVIDER_ID,
+        };
+        let policies = CF_SYNC_POLICIES {
+            StructSize: size_of::<CF_SYNC_POLICIES>() as u32,
+            Hydration: CF_HYDRATION_POLICY {
+                Primary: CF_HYDRATION_POLICY_PROGRESSIVE,
+                Modifier: CF_HYDRATION_POLICY_MODIFIER_NONE,
+            },
+            Population: CF_POPULATION_POLICY {
+                Primary: CF_POPULATION_POLICY_ALWAYS_FULL,
+                Modifier: CF_POPULATION_POLICY_MODIFIER_NONE,
+            },
+            InSync: CF_INSYNC_POLICY_NONE,
+            HardLink: CF_HARDLINK_POLICY_NONE,
+            PlaceholderManagement: CF_PLACEHOLDER_MANAGEMENT_POLICY_DEFAULT,
+        };
+        // SAFETY: NUL-terminated strings and structs alive for the call.
+        let hr = unsafe {
+            CfRegisterSyncRoot(
+                path.as_ptr(),
+                &registration,
+                &policies,
+                CF_REGISTER_FLAG_UPDATE
+                    | CF_REGISTER_FLAG_DISABLE_ON_DEMAND_POPULATION_ON_ROOT
+                    | CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT,
+            )
+        };
+        if hr < 0 {
+            return Err(format!(
+                "registering {} as a sync root failed: {hr:#010x}",
+                root.display()
+            ));
+        }
+        let mut key = 0i64;
+        // SAFETY: the table is static and ends with CF_CALLBACK_TYPE_NONE.
+        let hr = unsafe {
+            CfConnectSyncRoot(
+                path.as_ptr(),
+                CALLBACKS.as_ptr(),
+                null(),
+                CF_CONNECT_FLAG_NONE,
+                &mut key,
+            )
+        };
+        if hr < 0 {
+            return Err(format!(
+                "connecting to the sync root {} failed: {hr:#010x}",
+                root.display()
+            ));
+        }
+        {
+            let _making = lock(&MAKING);
+            remove_children(root);
+        }
+        Ok(Cloud {
+            root: root.to_path_buf(),
+        })
+    }
+
+    /// Removes the placeholder folders of an earlier run from the sync
+    /// root Floe uses, if it is there and nothing here connected to it
+    /// yet. For the start of the program, on a thread of its own.
+    pub fn clean_left() {
+        if CLOUD.get().is_some() {
+            return;
+        }
+        let Some(root) = root() else {
+            return;
+        };
+        let _making = lock(&MAKING);
+        if CLOUD.get().is_none() && root.is_dir() {
+            remove_children(&root);
+        }
+    }
+
+    fn remove_children(root: &Path) {
+        let Ok(dir) = fs::read_dir(root) else {
+            return;
+        };
+        for e in dir.flatten() {
+            if let Err(err) = remove_tree(&e.path()) {
+                note(&format!("removing {}: {err}", e.path().display()));
+            }
+        }
+    }
+
+    /// Removes `p` and everything in it, files first, each by itself (a
+    /// placeholder folder is a reparse point a whole-tree removal may not
+    /// go into).
+    fn remove_tree(p: &Path) -> io::Result<()> {
+        let meta = match fs::symlink_metadata(p) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if !meta.is_dir() {
+            return match fs::remove_file(p) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            };
+        }
+        let mut first = None;
+        for e in fs::read_dir(p)?.flatten() {
+            if let Err(err) = remove_tree(&e.path()) {
+                first.get_or_insert(err);
+            }
+        }
+        match fs::remove_dir(p) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(first.unwrap_or(e)),
+            _ => first.map_or(Ok(()), Err),
+        }
+    }
+
+    /// Unregisters the sync root Floe uses and removes it, for uninstalling.
+    pub fn remove() -> Result<(), String> {
+        match root() {
+            Some(r) => remove_at(&r),
+            None => Ok(()),
+        }
+    }
+
+    /// Unregisters the sync root `root` and removes it with everything in
+    /// it; nothing when it is not there.
+    pub fn remove_at(root: &Path) -> Result<(), String> {
+        if !root.exists() {
+            return Ok(());
+        }
+        let path = wide(root);
+        // SAFETY: a NUL-terminated path.
+        let hr = unsafe { CfUnregisterSyncRoot(path.as_ptr()) };
+        let removed = remove_tree(root).map_err(|e| format!("removing {}: {e}", root.display()));
+        if hr < 0 {
+            return Err(format!(
+                "unregistering the sync root {} failed: {hr:#010x}",
+                root.display()
+            ));
+        }
+        removed
+    }
+
+    /// Copy `id` offered as placeholders while this lives (with
+    /// [`GRACE`] and while they are open after).
+    pub struct Placed {
+        id: u64,
+        paths: Vec<PathBuf>,
+    }
+
+    impl Placed {
+        /// The placeholders of the copy's top-level items.
+        pub fn paths(&self) -> &[PathBuf] {
+            &self.paths
+        }
+    }
+
+    impl Drop for Placed {
+        fn drop(&mut self) {
+            let unowned = lock(&PLACED).disown(self.id, Instant::now());
+            if unowned {
+                sweep_later(self.id);
+            }
+        }
+    }
+
+    /// Removes the placeholders of copy `id`, which nothing offers now,
+    /// once nothing happened to them for [`GRACE`] and none is open. Looks
+    /// again every [`GRACE`] until then, or until it is offered again.
+    fn sweep_later(id: u64) {
+        let _ = thread::Builder::new()
+            .name("cloud-rm".into())
+            .spawn(move || {
+                let Ok(cloud) = cloud() else {
+                    return;
+                };
+                let dir = copy_dir(&cloud.root, id);
+                loop {
+                    thread::sleep(GRACE);
+                    let reading = lock(&ACTIVE).iter().any(|a| a.id == id);
+                    let what = lock(&PLACED).sweep(id, Instant::now());
+                    let go = match what {
+                        Sweep::Done => return,
+                        Sweep::Wait => false,
+                        Sweep::Remove => true,
+                        // A program ended by force is never told closed:
+                        // none is open when each can be had alone.
+                        Sweep::IfClosed => !reading && all_closed(&dir),
+                    };
+                    if !go {
+                        continue;
+                    }
+                    let _making = lock(&MAKING);
+                    let gone = lock(&PLACED).expire(id);
+                    if let Some(feed) = gone {
+                        if let Err(e) = remove_tree(&dir) {
+                            note(&format!("removing {}: {e}", dir.display()));
+                        }
+                        drop(feed);
+                    }
+                    return;
+                }
+            });
+    }
+
+    /// Whether no file in `dir` is open: each can be opened with no
+    /// sharing (for deleting, which reads nothing).
+    fn all_closed(dir: &Path) -> bool {
+        use std::os::windows::fs::OpenOptionsExt;
+        const DELETE: u32 = 0x0001_0000;
+        let Ok(list) = fs::read_dir(dir) else {
+            return true;
+        };
+        for e in list.flatten() {
+            let p = e.path();
+            let closed = if e.file_type().is_ok_and(|t| t.is_dir()) {
+                all_closed(&p)
+            } else {
+                fs::OpenOptions::new()
+                    .access_mode(DELETE)
+                    .share_mode(0)
+                    .open(&p)
+                    .is_ok()
+            };
+            if !closed {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Offers the files of `feed` as placeholders: connects to the sync
+    /// root the first time, and makes them unless they are there already.
+    /// An error when they cannot be.
+    pub fn place(feed: &Arc<Feed>) -> Result<Placed, String> {
+        let cloud = cloud()?;
+        let id = feed.id();
+        let _making = lock(&MAKING);
+        let new = lock(&PLACED).own(feed, Instant::now());
+        if new && let Err(e) = make(&cloud.root, id, feed.entries()) {
+            let gone = lock(&PLACED).forget(id);
+            let _ = remove_tree(&copy_dir(&cloud.root, id));
+            drop(gone);
+            return Err(e);
+        }
+        Ok(Placed {
+            id,
+            paths: tops(&cloud.root, id, feed.entries()),
+        })
+    }
+
+    /// Now, as a `FILETIME`.
+    fn now() -> i64 {
+        let since = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        (since.as_nanos() / 100) as i64 + 116_444_736_000_000_000
+    }
+
+    /// Makes the placeholders of `entries`, copy `id`, in its folder.
+    fn make(root: &Path, id: u64, entries: &[super::Entry]) -> Result<(), String> {
+        let dir = copy_dir(root, id);
+        remove_tree(&dir).map_err(|e| format!("removing {}: {e}", dir.display()))?;
+        fs::create_dir(&dir).map_err(|e| format!("making {}: {e}", dir.display()))?;
+        let time = now();
+        for (parent, run) in runs(entries) {
+            let mut base = dir.clone();
+            if !parent.is_empty() {
+                base.extend(parent.split('/'));
+            }
+            let names: Vec<Vec<u16>> = run
+                .iter()
+                .map(|&i| {
+                    let e = &entries[i];
+                    let name = e.name.rsplit('/').next().unwrap_or(&e.name);
+                    name.encode_utf16().chain(Some(0)).collect()
+                })
+                .collect();
+            let ids: Vec<[u8; 16]> = run.iter().map(|&i| identity(id, i)).collect();
+            let mut infos: Vec<CF_PLACEHOLDER_CREATE_INFO> = run
+                .iter()
+                .enumerate()
+                .map(|(k, &i)| {
+                    let e = &entries[i];
+                    // SAFETY: plain data; zero is a valid value of every field.
+                    let mut info: CF_PLACEHOLDER_CREATE_INFO = unsafe { zeroed() };
+                    info.RelativeFileName = names[k].as_ptr();
+                    info.FsMetadata = CF_FS_METADATA {
+                        BasicInfo: FILE_BASIC_INFO {
+                            CreationTime: time,
+                            LastAccessTime: time,
+                            LastWriteTime: time,
+                            ChangeTime: time,
+                            FileAttributes: if e.dir {
+                                FILE_ATTRIBUTE_DIRECTORY
+                            } else {
+                                FILE_ATTRIBUTE_NORMAL
+                            },
+                        },
+                        FileSize: if e.dir { 0 } else { e.size as i64 },
+                    };
+                    info.FileIdentity = ids[k].as_ptr() as *const c_void;
+                    info.FileIdentityLength = ids[k].len() as u32;
+                    info.Flags = if e.dir {
+                        CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC
+                            | CF_PLACEHOLDER_CREATE_FLAG_DISABLE_ON_DEMAND_POPULATION
+                    } else {
+                        CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC
+                    };
+                    info
+                })
+                .collect();
+            let base_w = wide(&base);
+            let mut done = 0u32;
+            // SAFETY: the names and identities outlive the call; `infos`
+            // holds `run.len()` entries.
+            let hr = unsafe {
+                CfCreatePlaceholders(
+                    base_w.as_ptr(),
+                    infos.as_mut_ptr(),
+                    infos.len() as u32,
+                    CF_CREATE_FLAG_STOP_ON_ERROR,
+                    &mut done,
+                )
+            };
+            let failed = infos.iter().find(|i| i.Result < 0).map(|i| i.Result);
+            if hr < 0 || failed.is_some() {
+                return Err(format!(
+                    "making placeholders in {} failed: {:#010x}",
+                    base.display(),
+                    failed.unwrap_or(hr)
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// A read Windows asks for, as the callback had it.
+    #[derive(Clone, Copy)]
+    struct Ask {
+        key: i64,
+        transfer: i64,
+        request: i64,
+        file: Option<(u64, usize)>,
+        offset: u64,
+        len: u64,
+        size: u64,
+    }
+
+    /// The copy and entry of the placeholder a callback is about.
+    ///
+    /// # Safety
+    ///
+    /// `info` as Windows passes it to a callback.
+    unsafe fn file_of(info: &CF_CALLBACK_INFO) -> Option<(u64, usize)> {
+        if info.FileIdentity.is_null() {
+            return None;
+        }
+        // SAFETY: Windows passes the identity with its length.
+        let b = unsafe {
+            std::slice::from_raw_parts(
+                info.FileIdentity as *const u8,
+                info.FileIdentityLength as usize,
+            )
+        };
+        of_identity(b)
+    }
+
+    /// Hands `len` bytes at `buf` over for `offset` of the file `ask` is
+    /// about, or (with a failure `status`) tells Windows that the read of
+    /// `offset..offset + len` failed.
+    fn transfer(ask: &Ask, status: NTSTATUS, buf: *const c_void, offset: u64, len: u64) -> i32 {
+        let info = CF_OPERATION_INFO {
+            StructSize: size_of::<CF_OPERATION_INFO>() as u32,
+            Type: CF_OPERATION_TYPE_TRANSFER_DATA,
+            ConnectionKey: ask.key,
+            TransferKey: ask.transfer,
+            CorrelationVector: null(),
+            SyncStatus: null(),
+            RequestKey: ask.request,
+        };
+        // SAFETY: plain data; zero is a valid value of every field.
+        let mut params: CF_OPERATION_PARAMETERS = unsafe { zeroed() };
+        params.ParamSize = (offset_of!(CF_OPERATION_PARAMETERS, Anonymous)
+            + size_of::<CF_OPERATION_PARAMETERS_0_0>()) as u32;
+        params.Anonymous.TransferData = CF_OPERATION_PARAMETERS_0_0 {
+            Flags: CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
+            CompletionStatus: status,
+            Buffer: buf,
+            Offset: offset as i64,
+            Length: len as i64,
+        };
+        // SAFETY: both structs are alive for the call; `buf` holds `len`
+        // bytes when given.
+        unsafe { CfExecute(&info, &mut params) }
+    }
+
+    unsafe extern "system" fn on_fetch(
+        info: *const CF_CALLBACK_INFO,
+        params: *const CF_CALLBACK_PARAMETERS,
+    ) {
+        // SAFETY: as Windows passes them to a FETCH_DATA callback.
+        let ask = unsafe {
+            let (info, p) = (&*info, (*params).Anonymous.FetchData);
+            Ask {
+                key: info.ConnectionKey,
+                transfer: info.TransferKey,
+                request: info.RequestKey,
+                file: file_of(info),
+                offset: p.RequiredFileOffset.max(0) as u64,
+                len: p.RequiredLength.max(0) as u64,
+                size: info.FileSize.max(0) as u64,
+            }
+        };
+        let spawned = thread::Builder::new()
+            .name("cloud-fetch".into())
+            .spawn(move || fetch(ask));
+        if let Err(e) = spawned {
+            note(&format!("serving a placeholder read: {e}"));
+            let (start, end) = span(ask.offset, ask.len, ask.size);
+            transfer(
+                &ask,
+                STATUS_CLOUD_FILE_UNSUCCESSFUL,
+                null(),
+                start,
+                end - start,
+            );
+        }
+    }
+
+    /// Serves the read `ask` from the copy's feed as its bytes come.
+    fn fetch(ask: Ask) {
+        let (start, end) = span(ask.offset, ask.len, ask.size);
+        let fail = |at: u64, why: &str| {
+            note(&format!("placeholder read of {}..{end} failed: {why}", at));
+            transfer(&ask, STATUS_CLOUD_FILE_UNSUCCESSFUL, null(), at, end - at);
+        };
+        let found = ask.file.and_then(|(id, index)| {
+            lock(&PLACED)
+                .fetched(id, index, Instant::now())
+                .map(|f| (f, index))
+        });
+        let Some((feed, index)) = found else {
+            fail(start, "not a copy offered now");
+            return;
+        };
+        if !feed.reading() {
+            note(&format!(
+                "copy {:016x}: a program reads its placeholders",
+                feed.id()
+            ));
+        }
+        let mut reader = match feed.reader(index) {
+            Ok(r) => r,
+            Err(e) => return fail(start, &e.to_string()),
+        };
+        if let Err(e) = reader.seek(SeekFrom::Start(start)) {
+            return fail(start, &e.to_string());
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        lock(&ACTIVE).push(Active {
+            id: feed.id(),
+            transfer: ask.transfer,
+            request: ask.request,
+            start,
+            end,
+            stop: stop.clone(),
+        });
+        let served = serve(&mut reader, start, end, &stop, &mut |offset, bytes| {
+            let hr = transfer(
+                &ask,
+                STATUS_SUCCESS,
+                bytes.as_ptr() as *const c_void,
+                offset,
+                bytes.len() as u64,
+            );
+            if hr < 0 {
+                return Err(format!("handing bytes over failed: {hr:#010x}"));
+            }
+            Ok(())
+        });
+        lock(&ACTIVE).retain(|a| {
+            !(a.transfer == ask.transfer && a.request == ask.request && a.start == start)
+        });
+        match served {
+            Ok(()) if end == ask.size => lock(&PLACED).served(feed.id(), index),
+            Ok(()) => {}
+            Err((at, Stop::Failed(why))) => fail(at, &why),
+            Err((at, Stop::Gone(why))) => note(&format!(
+                "placeholder read of {at}..{end} of copy {:016x} ended: {why}",
+                feed.id()
+            )),
+        }
+    }
+
+    unsafe extern "system" fn on_cancel(
+        info: *const CF_CALLBACK_INFO,
+        params: *const CF_CALLBACK_PARAMETERS,
+    ) {
+        // SAFETY: as Windows passes them to a CANCEL_FETCH_DATA callback.
+        let (transfer, file, flags, from, len) = unsafe {
+            let (info, c) = (&*info, (*params).Anonymous.Cancel);
+            let r = c.Anonymous.FetchData;
+            (
+                info.TransferKey,
+                file_of(info),
+                c.Flags,
+                r.FileOffset.max(0) as u64,
+                r.Length.max(0) as u64,
+            )
+        };
+        let to = from.saturating_add(len);
+        for a in lock(&ACTIVE).iter() {
+            if a.transfer == transfer && a.start < to && from < a.end {
+                a.stop.store(true, Ordering::SeqCst);
+            }
+        }
+        let timeout = flags & CF_CALLBACK_CANCEL_FLAG_IO_TIMEOUT != 0;
+        if let Some((id, _)) = file {
+            note(&format!(
+                "copy {id:016x}: Windows called off a placeholder read of {from}..{to}{}",
+                if timeout { " (timed out)" } else { "" }
+            ));
+        }
+    }
+
+    unsafe extern "system" fn on_open(
+        info: *const CF_CALLBACK_INFO,
+        _params: *const CF_CALLBACK_PARAMETERS,
+    ) {
+        // SAFETY: as Windows passes it.
+        if let Some((id, _)) = unsafe { file_of(&*info) } {
+            lock(&PLACED).opened(id, Instant::now());
+        }
+    }
+
+    unsafe extern "system" fn on_close(
+        info: *const CF_CALLBACK_INFO,
+        _params: *const CF_CALLBACK_PARAMETERS,
+    ) {
+        // SAFETY: as Windows passes it.
+        let Some((id, _)) = (unsafe { file_of(&*info) }) else {
+            return;
+        };
+        let none_open = lock(&PLACED).closed(id, Instant::now());
+        if none_open {
+            confirm_later(id);
+        }
+    }
+
+    /// After [`CONFIRM`] with nothing of copy `id` open: gives it up if
+    /// the program reading it stopped in the middle ([`Placements::gave_up`]),
+    /// and empties the placeholders read to their end
+    /// ([`Placements::to_empty`]), so that a copy kept on the clipboard does
+    /// not hold its bytes twice.
+    fn confirm_later(id: u64) {
+        let _ = thread::Builder::new()
+            .name("cloud-confirm".into())
+            .spawn(move || {
+                thread::sleep(CONFIRM);
+                let now = Instant::now();
+                let (gave_up, empty) = {
+                    let mut p = lock(&PLACED);
+                    (p.gave_up(id, now), p.to_empty(id, now))
+                };
+                if let Some(feed) = gave_up {
+                    note(&format!(
+                        "copy {id:016x}: the program reading its placeholders stopped in the middle"
+                    ));
+                    feed.give_up();
+                }
+                let Ok(cloud) = cloud() else {
+                    return;
+                };
+                let dir = copy_dir(&cloud.root, id);
+                for name in empty {
+                    let mut p = dir.clone();
+                    p.extend(name.split('/'));
+                    if let Err(e) = dehydrate(&p) {
+                        note(&format!("emptying {}: {e}", p.display()));
+                    }
+                }
+            });
+    }
+
+    /// Lets the bytes of the placeholder `p` go, leaving its name and size.
+    fn dehydrate(p: &Path) -> Result<(), String> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        const FILE_WRITE_DATA: u32 = 0x0002;
+        const FILE_SHARE_ALL: u32 = 0x7;
+        let f = fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_DATA)
+            .share_mode(FILE_SHARE_ALL)
+            .open(p)
+            .map_err(|e| e.to_string())?;
+        // SAFETY: a handle alive for the call; no OVERLAPPED, so it waits.
+        let hr = unsafe {
+            CfDehydratePlaceholder(
+                f.as_raw_handle() as HANDLE,
+                0,
+                -1,
+                CF_DEHYDRATE_FLAG_NONE,
+                null_mut(),
+            )
+        };
+        if hr < 0 {
+            return Err(format!("CfDehydratePlaceholder failed: {hr:#010x}"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::files::stream::TAIL;
+    use crate::files::stream::tests::{TempDir, file, folder};
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+    use std::thread;
+    use std::time::Instant;
+
+    #[test]
+    fn a_request_is_served_in_whole_pages_but_for_the_end_of_the_file() {
+        assert_eq!(span(0, 1, 10_000), (0, 4096));
+        assert_eq!(span(5000, 100, 10_000), (4096, 8192));
+        assert_eq!(span(8192, 4096, 10_000), (8192, 10_000), "the end as it is");
+        assert_eq!(span(4096, 1 << 20, 10_000), (4096, 10_000));
+        assert_eq!(span(0, 0, 0), (0, 0));
+        assert_eq!(span(20_000, 10, 10_000), (10_000, 10_000), "past the end");
+
+        assert_eq!(ready(0, 4095, 10_000), 0, "less than a page waits");
+        assert_eq!(ready(0, 9000, 10_000), 8192);
+        assert_eq!(ready(8192, 1808, 10_000), 1808, "the end goes as it is");
+        assert_eq!(ready(4096, 4096, 8192), 4096);
+    }
+
+    /// Gives what it holds `piece` bytes at a time.
+    struct Pieces<'a> {
+        data: &'a [u8],
+        piece: usize,
+    }
+
+    impl Read for Pieces<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.piece.min(buf.len()).min(self.data.len());
+            buf[..n].copy_from_slice(&self.data[..n]);
+            self.data = &self.data[n..];
+            Ok(n)
+        }
+    }
+
+    fn data(n: usize) -> Vec<u8> {
+        (0..n).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[test]
+    fn bytes_go_as_they_come_in_pages_to_the_end() {
+        let body = data(3 * CHUNK + 1234);
+        let (start, end) = span(0, body.len() as u64, body.len() as u64);
+        let mut r = Pieces {
+            data: &body,
+            piece: 1000,
+        };
+        let mut got: Vec<(u64, usize)> = Vec::new();
+        let mut copy = Vec::new();
+        serve(&mut r, start, end, &AtomicBool::new(false), &mut |at, b| {
+            got.push((at, b.len()));
+            copy.extend_from_slice(b);
+            Ok(())
+        })
+        .unwrap();
+        assert!(copy == body, "every byte, in order");
+        let (last, pieces) = got.split_last().unwrap();
+        for (at, len) in pieces {
+            assert_eq!(at % PAGE, 0, "at {at}");
+            assert_eq!(*len as u64 % PAGE, 0, "{len} at {at}");
+        }
+        assert_eq!(last.0 + last.1 as u64, body.len() as u64);
+        assert!(got.len() > 3, "as they came, not all at once");
+
+        // From the middle, the read ending short of the file.
+        let mut r = Pieces {
+            data: &body[4096..],
+            piece: 777,
+        };
+        let mut sent = 0u64;
+        serve(
+            &mut r,
+            4096,
+            3 * 4096,
+            &AtomicBool::new(false),
+            &mut |at, b| {
+                assert_eq!(at, 4096 + sent);
+                assert!(b == &body[at as usize..at as usize + b.len()]);
+                sent += b.len() as u64;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(sent, 2 * 4096);
+    }
+
+    #[test]
+    fn a_file_short_of_its_size_or_a_stop_ends_the_serving() {
+        let body = data(10_000);
+        let mut r = Pieces {
+            data: &body[..9000],
+            piece: 3000,
+        };
+        let e = serve(&mut r, 0, 10_000, &AtomicBool::new(false), &mut |_, _| {
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(matches!(e, (8192, Stop::Failed(_))), "{e:?}");
+
+        let mut r = Pieces {
+            data: &body,
+            piece: 5000,
+        };
+        let e = serve(&mut r, 0, 10_000, &AtomicBool::new(false), &mut |_, _| {
+            Err("gone".into())
+        })
+        .unwrap_err();
+        assert_eq!(e, (0, Stop::Gone("gone".into())));
+
+        let mut r = Pieces {
+            data: &body,
+            piece: 5000,
+        };
+        let e = serve(
+            &mut r,
+            0,
+            10_000,
+            &AtomicBool::new(true),
+            &mut |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(matches!(e, (0, Stop::Gone(_))));
+    }
+
+    #[test]
+    fn the_end_of_a_file_goes_only_once_the_copy_is_checked() {
+        for ok in [true, false] {
+            let t = TempDir::new("cloud-tail");
+            let dir = t.0.join("000000000000002a");
+            fs::create_dir_all(&dir).unwrap();
+            let body = data(TAIL as usize * 3 + 100);
+            let feed = Feed::new(
+                42,
+                dir.clone(),
+                Arc::from(vec![file("a.bin", body.len() as u64)]),
+            );
+            let writer = {
+                let (feed, path, body) = (feed.clone(), dir.join("a.bin"), body.clone());
+                thread::spawn(move || {
+                    let mut f = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&path)
+                        .unwrap();
+                    for piece in body.chunks(30_000) {
+                        f.write_all(piece).unwrap();
+                        feed.progress();
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    // Every byte is on disk; the check is still to come.
+                    thread::sleep(Duration::from_millis(200));
+                    if ok {
+                        feed.done();
+                    } else {
+                        feed.fail("SHA-256 does not match");
+                    }
+                })
+            };
+            let mut r = feed.reader(0).unwrap();
+            let size = body.len() as u64;
+            let (start, end) = span(0, size, size);
+            let mut sent = Vec::new();
+            let started = Instant::now();
+            let served = serve(&mut r, start, end, &AtomicBool::new(false), &mut |at, b| {
+                let all_but_tail = at + b.len() as u64 <= size - TAIL;
+                sent.push((at, b.len(), all_but_tail || feed.state() != State::Coming));
+                Ok(())
+            });
+            writer.join().unwrap();
+            assert!(started.elapsed() >= Duration::from_millis(200), "waited");
+            assert!(
+                sent.iter().all(|s| s.2),
+                "nothing of the tail before the check: {sent:?}"
+            );
+            if ok {
+                served.unwrap();
+                let total: usize = sent.iter().map(|s| s.1).sum();
+                assert_eq!(total as u64, size);
+            } else {
+                let (at, why) = served.unwrap_err();
+                assert_eq!(why, Stop::Failed("SHA-256 does not match".into()));
+                assert!(at <= size - TAIL, "the tail never went: {at}");
+                assert_eq!(at % PAGE, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_placeholder_knows_its_copy_and_entry_and_where_it_is() {
+        let b = identity(0x0123_4567_89ab_cdef, 7);
+        assert_eq!(of_identity(&b), Some((0x0123_4567_89ab_cdef, 7)));
+        assert_eq!(of_identity(&b[..15]), None);
+        assert_eq!(of_identity(b"floe"), None);
+
+        let root = Path::new("stream");
+        let entries = vec![
+            folder("d"),
+            file("d/a", 1),
+            folder("d/sub"),
+            file("d/sub/b", 2),
+            file("d/c", 3),
+            file("top", 4),
+        ];
+        assert_eq!(
+            tops(root, 42, &entries),
+            [
+                root.join("000000000000002a").join("d"),
+                root.join("000000000000002a").join("top")
+            ]
+        );
+        let r = runs(&entries);
+        assert_eq!(
+            r,
+            [
+                ("".to_string(), vec![0]),
+                ("d".to_string(), vec![1, 2]),
+                ("d/sub".to_string(), vec![3]),
+                ("d".to_string(), vec![4]),
+                ("".to_string(), vec![5]),
+            ]
+        );
+    }
+
+    fn feed(t: &TempDir, id: u64) -> Arc<Feed> {
+        Feed::new(
+            id,
+            t.0.join(dir_name(id)),
+            Arc::from(vec![file("a.bin", 4)]),
+        )
+    }
+
+    #[test]
+    fn placeholders_go_once_nothing_offers_them_for_a_while_and_none_is_open() {
+        let t = TempDir::new("cloud-placed");
+        let mut p = Placements::default();
+        let f = feed(&t, 1);
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        assert!(p.own(&f, t0), "new");
+        assert!(!p.own(&f, t0), "offered twice");
+        assert!(!p.disown(1, t0), "still offered");
+        p.opened(1, at(1));
+        assert!(p.disown(1, at(1)), "nothing offers it");
+        assert_eq!(p.sweep(1, at(2)), Sweep::Wait, "lately let go of");
+        assert_eq!(p.sweep(1, at(12)), Sweep::IfClosed, "told open");
+        assert!(p.closed(1, at(13)));
+        assert_eq!(p.sweep(1, at(14)), Sweep::Wait, "lately closed");
+        assert_eq!(p.sweep(1, at(23)), Sweep::Remove);
+        assert!(p.expire(1).is_some());
+        assert_eq!(p.sweep(1, at(24)), Sweep::Done, "gone");
+        assert!(p.fetched(1, 0, at(24)).is_none());
+
+        // Offered again before it went: kept.
+        let g = feed(&t, 2);
+        p.own(&g, t0);
+        assert!(p.disown(2, t0));
+        p.own(&g, at(5));
+        assert_eq!(p.sweep(2, at(20)), Sweep::Done);
+        assert!(p.expire(2).is_none(), "offered");
+        assert!(p.forget(2).is_some());
+        assert!(p.forget(2).is_none());
+    }
+
+    #[test]
+    fn files_read_to_their_end_are_emptied_once_all_stays_closed() {
+        let t = TempDir::new("cloud-empty");
+        let mut p = Placements::default();
+        let f = Feed::new(
+            1,
+            t.0.join(dir_name(1)),
+            Arc::from(vec![folder("d"), file("d/a", 4), file("b", 4)]),
+        );
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        p.own(&f, t0);
+        p.opened(1, t0);
+        p.fetched(1, 1, t0);
+        p.fetched(1, 2, t0);
+        p.served(1, 1);
+        assert!(p.to_empty(1, at(5000)).is_empty(), "open");
+        assert!(p.closed(1, at(5000)));
+        assert!(p.to_empty(1, at(6000)).is_empty(), "too soon");
+        assert_eq!(p.to_empty(1, at(7000)), ["d/a"], "only the one read whole");
+        assert!(p.to_empty(1, at(8000)).is_empty(), "once");
+        // Read again: filled again, and emptied again after.
+        p.opened(1, at(9000));
+        p.fetched(1, 1, at(9000));
+        p.closed(1, at(9100));
+        assert_eq!(p.to_empty(1, at(11_200)), ["d/a"]);
+        assert!(p.to_empty(2, at(20_000)).is_empty(), "another copy");
+    }
+
+    #[test]
+    fn a_read_stopped_in_the_middle_gives_the_copy_up_once_all_stays_closed() {
+        let t = TempDir::new("cloud-abort");
+        let mut p = Placements::default();
+        let f = Feed::new(
+            1,
+            t.0.join(dir_name(1)),
+            Arc::from(vec![file("a", 4), file("b", 4)]),
+        );
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        p.own(&f, t0);
+
+        // Read to its end and closed: nothing to give up.
+        p.opened(1, t0);
+        p.fetched(1, 0, t0);
+        p.served(1, 0);
+        assert!(p.closed(1, at(10)));
+        assert!(p.gave_up(1, at(5000)).is_none());
+
+        // Looked into for a moment: nothing.
+        p.opened(1, at(5000));
+        p.fetched(1, 1, at(5000));
+        assert!(p.closed(1, at(5100)));
+        assert!(p.gave_up(1, at(8000)).is_none(), "a look");
+
+        // Read in part for a while and closed, but opened again soon.
+        p.opened(1, at(8000));
+        assert!(p.closed(1, at(11_000)));
+        assert!(p.gave_up(1, at(11_100)).is_none(), "too soon");
+        p.opened(1, at(12_000));
+        assert!(p.gave_up(1, at(14_000)).is_none(), "open again");
+
+        // ... and staying closed: given up, once.
+        assert!(p.closed(1, at(15_000)));
+        assert_eq!(p.gave_up(1, at(17_000)).map(|f| f.id()), Some(1));
+        assert!(p.gave_up(1, at(18_000)).is_none(), "once");
+
+        // A copy in already is not given up.
+        p.opened(1, at(18_000));
+        p.fetched(1, 1, at(18_000));
+        f.done();
+        p.closed(1, at(22_000));
+        assert!(p.gave_up(1, at(30_000)).is_none());
+    }
+}

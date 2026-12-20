@@ -22,15 +22,17 @@
 //! when they are dropped on.
 //!
 //! A drag begun with [`crate::sink::DragSink::begin_streamed`] (every one,
-//! once the core knows what its copy holds) is offered as virtual files
-//! instead: `FileGroupDescriptorW` (names with
+//! once the core knows what its copy holds) is offered as placeholders
+//! instead: `CF_HDROP` of files named and sized as the copy's that Windows
+//! fills while they come ([`clip::files::cloud_win`]). When there can be
+//! none, it is offered as virtual files: `FileGroupDescriptorW` (names with
 //! their sub-folders, sizes, folders) and `FileContents`, an `IStream` per
 //! file that reads it while it comes ([`crate::stream::Reader`]), from
-//! [`clip::files::virtual_win`]. The data object answers
-//! `IDataObjectAsyncCapability`, so Explorer ends the drag at the drop and
-//! copies in the background with its own progress window; the drag thread
-//! then serves its reads until it calls `EndOperation`. Programs that take
-//! only paths do not take such a drag.
+//! [`clip::files::virtual_win`]; programs that take only paths do not take
+//! those. Either way the data object answers `IDataObjectAsyncCapability`,
+//! so Explorer ends the drag at the drop and copies in the background with
+//! its own progress window; the drag thread then serves its reads, if any,
+//! until it calls `EndOperation`.
 
 use std::time::Duration;
 
@@ -105,6 +107,7 @@ mod imp {
     use std::thread::{self, JoinHandle};
     use std::time::Instant;
 
+    use clip::files::cloud_win::{self, Placed};
     use clip::files::virtual_win::{AddRef, Contents, Offered, QueryInterface, query};
     use windows_sys::Win32::Foundation::{
         DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, HWND, LPARAM, LRESULT,
@@ -139,6 +142,13 @@ mod imp {
     enum Offer {
         /// Paths, as `CF_HDROP`.
         Paths(Vec<String>),
+        /// Placeholders filled while the files come: their top-level paths,
+        /// kept while the drag's data object lives.
+        Placed {
+            paths: Vec<String>,
+            placed: Placed,
+            feed: Arc<Feed>,
+        },
         /// Virtual files read while they come: the `FileGroupDescriptorW`
         /// of the feed's entries, and the feed.
         Streamed {
@@ -213,6 +223,23 @@ mod imp {
         fn begin_streamed(&mut self, paths: Vec<PathBuf>, feed: Arc<Feed>) -> Result<(), String> {
             if paths.is_empty() || feed.entries().is_empty() {
                 return Err("no files to drag".into());
+            }
+            match cloud_win::place(&feed) {
+                Ok(placed) => {
+                    let paths = placed
+                        .paths()
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect();
+                    return self.start(Offer::Placed {
+                        paths,
+                        placed,
+                        feed,
+                    });
+                }
+                Err(e) => (self.log)(format_args!(
+                    "file drag: no placeholders ({e}); offering virtual files"
+                )),
             }
             let descriptor = clip::files::virtual_win::descriptor(feed.entries())?;
             self.start(Offer::Streamed {
@@ -394,6 +421,19 @@ mod imp {
                     let items = paths.len();
                     let formats = vec![(CF_HDROP, clip::files::hdrop::build(&paths)), copy];
                     (formats, None, items)
+                }
+                Offer::Placed {
+                    paths,
+                    placed,
+                    feed,
+                } => {
+                    let items = paths.len();
+                    let formats = vec![(CF_HDROP, clip::files::hdrop::build(&paths)), copy];
+                    (
+                        formats,
+                        Some(Contents::paths(feed, Box::new(placed))),
+                        items,
+                    )
                 }
                 Offer::Streamed {
                     descriptor,

@@ -12,7 +12,9 @@
 //! not one per file), and fails there when it does not: a target that read
 //! a file to its end read a checked file. The folder
 //! stays while a [`Feed`] of it lives ([`super::keep`]), so the target
-//! can read to the end after the drag ended.
+//! can read to the end after the drag ended. A target that stops reading
+//! before the end (its copy cancelled) says so with [`Feed::give_up`], and
+//! the copy is called off ([`given_up`]).
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -31,6 +33,23 @@ pub const TAIL: u64 = 64 << 10;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The folders of copies still coming whose target stopped reading them
+/// ([`Feed::give_up`]), until [`given_up`] takes them.
+static GIVEN_UP: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Whether the target reading the copy coming into `dir` stopped before
+/// the end ([`Feed::give_up`]); once true, false again after.
+pub fn given_up(dir: &Path) -> bool {
+    let mut g = lock(&GIVEN_UP);
+    match g.iter().position(|d| d == dir) {
+        Some(i) => {
+            g.swap_remove(i);
+            true
+        }
+        None => false,
+    }
 }
 
 /// Where the copy of a [`Feed`] is.
@@ -180,6 +199,19 @@ impl Feed {
     /// Whether a target began reading the copy.
     pub fn reading(&self) -> bool {
         self.read.load(Ordering::SeqCst)
+    }
+
+    /// The target reading the copy stopped before the end (the user
+    /// cancelled its copy): the copy, still coming, is to be called off
+    /// ([`given_up`]). Nothing when it is not coming any more.
+    pub fn give_up(&self) {
+        if lock(&self.inner).state != State::Coming {
+            return;
+        }
+        let mut g = lock(&GIVEN_UP);
+        if !g.iter().any(|d| d == &self.dir) {
+            g.push(self.dir.clone());
+        }
     }
 
     /// A part of the copy came. The drag core calls it.
@@ -454,6 +486,22 @@ pub(crate) mod tests {
         r.read_to_end(&mut tail).unwrap();
         assert_eq!(tail, body[299_990..]);
         assert!(r.seek(SeekFrom::Current(-400_000)).is_err());
+    }
+
+    #[test]
+    fn a_target_giving_up_a_copy_still_coming_is_told_once() {
+        let t = TempDir::new("stream-give-up");
+        let dir = t.0.join("000000000000002a");
+        let feed = Feed::new(42, dir.clone(), Arc::from(vec![file("a.bin", 4)]));
+        assert!(!given_up(&dir));
+        feed.give_up();
+        feed.give_up();
+        assert!(!given_up(&t.0.join("000000000000002b")), "another copy");
+        assert!(given_up(&dir));
+        assert!(!given_up(&dir), "once");
+        feed.done();
+        feed.give_up();
+        assert!(!given_up(&dir), "in already: nothing to call off");
     }
 
     #[test]
