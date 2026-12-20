@@ -7,14 +7,16 @@
 //! folder `stream\<id>\` of placeholders named and sized as its entries,
 //! each knowing its copy and entry ([`identity`]). Reading one makes
 //! Windows ask Floe for the bytes (`FETCH_DATA`, for the whole file as
-//! tried on Windows 11: the read returns once all of it is in); a thread of
-//! its own reads them from the copy's [`Feed`] as they come and hands them
-//! over in whole pages ([`serve`]), the end of the file as it is. The end
-//! of every file waits for the SHA-256 of the whole copy as a
-//! [`super::stream::Reader`] does; when that does not match, or the copy
-//! fails, Windows is told the read failed, and the copy reading the
-//! placeholder stops with an error. A filled placeholder holds its bytes
-//! as well, until its folder goes.
+//! tried on Windows 11), and the read returns once all of it is in: the
+//! sync root's hydration policy is full, as with progressive the copy
+//! engine Explorer pastes with failed (0x8007017B) on a file not all in 30 s
+//! after it opened it. A thread of its own reads them from the copy's
+//! [`Feed`] as they come and hands them over in whole pages ([`serve`]),
+//! the end of the file as it is. The end of every file waits for the
+//! SHA-256 of the whole copy as a [`super::stream::Reader`] does; when
+//! that does not match, or the copy fails, Windows is told the read
+//! failed, and the copy reading the placeholder stops with an error. A
+//! filled placeholder holds its bytes as well, until its folder goes.
 //!
 //! The folder goes once nothing offers the copy and nothing happened to it
 //! for [`GRACE`] (a program that took the paths may open them a little
@@ -489,8 +491,8 @@ mod imp {
         CF_CALLBACK_TYPE_NONE, CF_CALLBACK_TYPE_NOTIFY_FILE_CLOSE_COMPLETION,
         CF_CALLBACK_TYPE_NOTIFY_FILE_OPEN_COMPLETION, CF_CONNECT_FLAG_NONE,
         CF_CREATE_FLAG_STOP_ON_ERROR, CF_DEHYDRATE_FLAG_NONE, CF_FS_METADATA,
-        CF_HARDLINK_POLICY_NONE, CF_HYDRATION_POLICY, CF_HYDRATION_POLICY_MODIFIER_NONE,
-        CF_HYDRATION_POLICY_PROGRESSIVE, CF_INSYNC_POLICY_NONE, CF_OPERATION_INFO,
+        CF_HARDLINK_POLICY_NONE, CF_HYDRATION_POLICY, CF_HYDRATION_POLICY_FULL,
+        CF_HYDRATION_POLICY_MODIFIER_NONE, CF_INSYNC_POLICY_NONE, CF_OPERATION_INFO,
         CF_OPERATION_PARAMETERS, CF_OPERATION_PARAMETERS_0_0, CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
         CF_OPERATION_TYPE_TRANSFER_DATA, CF_PLACEHOLDER_CREATE_FLAG_DISABLE_ON_DEMAND_POPULATION,
         CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC, CF_PLACEHOLDER_CREATE_INFO,
@@ -632,7 +634,7 @@ mod imp {
         let policies = CF_SYNC_POLICIES {
             StructSize: size_of::<CF_SYNC_POLICIES>() as u32,
             Hydration: CF_HYDRATION_POLICY {
-                Primary: CF_HYDRATION_POLICY_PROGRESSIVE,
+                Primary: CF_HYDRATION_POLICY_FULL,
                 Modifier: CF_HYDRATION_POLICY_MODIFIER_NONE,
             },
             Population: CF_POPULATION_POLICY {
