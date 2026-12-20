@@ -185,7 +185,6 @@ pub fn clean_stale(root: &Path, age: Duration) {
             }
             note(&format!("removing unfinished copy {}", folder.display()));
             transfer::remove_dir(&folder);
-            transfer::remove_mark(&folder);
             continue;
         }
         let old = e
@@ -3460,6 +3459,51 @@ pub(crate) mod tests {
         }
         want.push(dir_name(8));
         assert_eq!(listing(root), want);
+    }
+
+    #[test]
+    fn copies_never_completed_keep_their_mark_while_they_stay() {
+        let t = TempDir::new("unfinished-held");
+        let root = t.path();
+        let old = UNFINISHED_AFTER + Duration::from_secs(600);
+        // Something reads from it where it is: removing it waits.
+        let made = unfinished(root, 9);
+        changed_ago(old, &made);
+        let held = transfer::keep(&made[0]);
+        clean_stale(root, Duration::from_secs(3600));
+        assert_eq!(
+            listing(root),
+            vec![dir_name(9), format!("{}.part", dir_name(9))]
+        );
+        drop(held);
+        let mut gone = false;
+        for _ in 0..200 {
+            if listing(root).is_empty() {
+                gone = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(gone, "left {:?}", listing(root));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copies_never_completed_that_fail_to_go_keep_their_mark() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = TempDir::new("unfinished-stuck");
+        let root = t.path();
+        let old = UNFINISHED_AFTER + Duration::from_secs(600);
+        let made = unfinished(root, 10);
+        changed_ago(old, &made);
+        let sub = &made[1];
+        // Nothing in `sub` can be removed.
+        fs::set_permissions(sub, fs::Permissions::from_mode(0o555)).unwrap();
+        clean_stale(root, Duration::from_secs(3600));
+        let left = listing(root);
+        fs::set_permissions(sub, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(left, vec![dir_name(10), format!("{}.part", dir_name(10))]);
+        assert!(sub.join("f").exists());
     }
 
     /// `bytes` read from `from` and written to `to` until either closes; the
