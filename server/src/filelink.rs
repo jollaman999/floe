@@ -1247,6 +1247,9 @@ mod tests {
             let accept = thread::spawn(move || {
                 let (s, _) = listener.accept().unwrap();
                 Channel::peek(&s, Duration::from_secs(5)).unwrap();
+                // As the server does: the wait of `peek` would close the
+                // channel once the far end sent nothing for that long.
+                s.set_read_timeout(None).unwrap();
                 let socket = s.try_clone().unwrap();
                 (
                     Conn::server_for(s, "pw", &Identity::generate().unwrap(), Channel::Files)
@@ -1255,8 +1258,7 @@ mod tests {
                 )
             });
             let s = TcpStream::connect(addr).unwrap();
-            let far = s.try_clone().unwrap();
-            let _client = Conn::client_for(s, "pw", None, Channel::Files).unwrap();
+            let mut client = Conn::client_for(s, "pw", None, Channel::Files).unwrap();
             let (conn, socket) = accept.join().unwrap();
             share.attach(1, conn, socket);
             if drag {
@@ -1267,9 +1269,32 @@ mod tests {
             }
             // Numbered after the copy, as the clipboard link does.
             share.cancel_all(1);
+            // The far end reads it all; as the receiving side does, it
+            // refuses the copies for the clipboard offered before a newer
+            // clipboard change.
             let drain = thread::spawn(move || {
-                let mut b = vec![0u8; 1 << 16];
-                while matches!(io::Read::read(&mut &far, &mut b), Ok(n) if n > 0) {}
+                let mut offered = Vec::new();
+                while let Ok(m) = client.recv() {
+                    match m {
+                        Msg::FileOffer {
+                            transfer_id,
+                            drag: false,
+                            files,
+                            ..
+                        } if !files.is_empty() => offered.push(transfer_id),
+                        Msg::FileClipChange { .. } => {
+                            for id in offered.drain(..) {
+                                let _ = client.send(&Msg::FileOffer {
+                                    transfer_id: id,
+                                    drag: false,
+                                    seq: 0,
+                                    files: Vec::new(),
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             });
             let end = ended.recv_timeout(wait).unwrap();
             share.close_all();
