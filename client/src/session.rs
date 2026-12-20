@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use clip::Formats;
 use dnd::sink::{Drag, DragCtl, SharedSink};
-use proto::status::Status;
+use proto::status::{Failure, Status};
 use proto::{
     ClipJoiner, ClipSender, Conn, ConnReader, ConnWriter, MotionReceiver, MotionSender, Msg,
     PROTOCOL_VERSION, ProtoError,
@@ -135,11 +135,7 @@ pub(crate) fn serve(
             Err(e) => {
                 log(format!("connecting to {}: {e}", cfg.server));
                 let shown = format!("Cannot connect to {server}: {e}");
-                if matches!(e, ClientError::Proto(ProtoError::ServerChanged { .. })) {
-                    status.set_server_changed(&shown);
-                } else {
-                    status.set_error(&shown);
-                }
+                status.set_failed(failure_of(&e), &shown);
                 match e {
                     ClientError::Proto(ProtoError::VersionMismatch { theirs, .. }) => {
                         status.set_mismatch(&server, theirs)
@@ -168,6 +164,32 @@ pub(crate) fn serve(
                 Ok(Event::ConnEnded { .. }) => {}
             }
         }
+    }
+}
+
+/// What kind of failure `e`, met connecting, is: one the windows can say
+/// in the user's language, or [`Failure::Other`].
+fn failure_of(e: &ClientError) -> Failure {
+    let io = match e {
+        ClientError::Io(e) | ClientError::Proto(ProtoError::Io(e)) => e,
+        ClientError::Proto(ProtoError::SecretMismatch) => return Failure::SecretMismatch,
+        ClientError::Proto(ProtoError::BadMagic) => return Failure::NotFloe,
+        ClientError::Proto(ProtoError::ServerChanged { .. }) => return Failure::ServerChanged,
+        _ => return Failure::Other,
+    };
+    match io.kind() {
+        io::ErrorKind::ConnectionRefused => Failure::Refused,
+        // A read past its timeout is WouldBlock on Unix.
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Failure::TimedOut,
+        io::ErrorKind::HostUnreachable
+        | io::ErrorKind::NetworkUnreachable
+        | io::ErrorKind::NetworkDown
+        | io::ErrorKind::AddrNotAvailable => Failure::Unreachable,
+        io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::BrokenPipe
+        | io::ErrorKind::UnexpectedEof => Failure::Closed,
+        _ => Failure::Other,
     }
 }
 
@@ -1336,6 +1358,35 @@ mod tests {
     }
 
     #[test]
+    fn common_connect_failures_are_told_apart() {
+        let io = |k: io::ErrorKind| ClientError::Io(k.into());
+        let proto_io = |k: io::ErrorKind| ClientError::Proto(ProtoError::Io(k.into()));
+        let cases = [
+            (io(io::ErrorKind::ConnectionRefused), Failure::Refused),
+            (io(io::ErrorKind::TimedOut), Failure::TimedOut),
+            (proto_io(io::ErrorKind::WouldBlock), Failure::TimedOut),
+            (io(io::ErrorKind::HostUnreachable), Failure::Unreachable),
+            (io(io::ErrorKind::NetworkUnreachable), Failure::Unreachable),
+            (proto_io(io::ErrorKind::UnexpectedEof), Failure::Closed),
+            (io(io::ErrorKind::ConnectionReset), Failure::Closed),
+            (
+                ClientError::Proto(ProtoError::SecretMismatch),
+                Failure::SecretMismatch,
+            ),
+            (ClientError::Proto(ProtoError::BadMagic), Failure::NotFloe),
+            (io(io::ErrorKind::PermissionDenied), Failure::Other),
+            (ClientError::Protocol("x".into()), Failure::Other),
+            (
+                ClientError::Proto(ProtoError::VersionMismatch { ours: 7, theirs: 8 }),
+                Failure::Other,
+            ),
+        ];
+        for (e, want) in cases {
+            assert_eq!(failure_of(&e), want, "{e}");
+        }
+    }
+
+    #[test]
     fn a_failed_connect_shows_as_an_error_until_it_connects() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1372,6 +1423,7 @@ mod tests {
             "{}",
             snap.error
         );
+        assert_eq!(snap.failure, Failure::Refused, "{}", snap.error);
         assert_eq!(snap.peer, "");
         status.request_quit();
         assert!(client.join().unwrap().is_ok());
@@ -1891,7 +1943,7 @@ mod tests {
         let deadline = Instant::now() + RECONNECT_DELAY * 3;
         loop {
             let snap = status.snapshot();
-            if snap.server_changed {
+            if snap.failure == Failure::ServerChanged {
                 return snap;
             }
             assert!(Instant::now() < deadline, "not refused: {snap:?}");

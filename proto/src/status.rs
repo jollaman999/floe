@@ -38,6 +38,30 @@ pub enum LinkState {
     Error,
 }
 
+/// What a client's [`LinkState::Error`] is, so the windows and the tray can
+/// say it in the user's language; [`Snapshot::error`] says it in English,
+/// for the log and the details.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Failure {
+    /// Anything else: the error text is shown.
+    #[default]
+    Other,
+    /// Nothing takes connections at the server's address and port.
+    Refused,
+    /// The server did not answer in time.
+    TimedOut,
+    /// The network has no way to the server.
+    Unreachable,
+    /// The server closed the connection before it was set up.
+    Closed,
+    /// The pairing secrets of the two sides differ.
+    SecretMismatch,
+    /// What answers at the address is not a Floe server.
+    NotFloe,
+    /// The server proved a key other than the one it was paired with.
+    ServerChanged,
+}
+
 /// How long a peer refused for another protocol version is shown after it
 /// last tried: a client tries again every few seconds, so one that stopped
 /// trying (updated, or turned off) is soon no longer shown.
@@ -79,9 +103,8 @@ pub struct Snapshot {
     pub peer: String,
     /// Set in [`LinkState::Error`].
     pub error: String,
-    /// The error is that the server's identity changed: see
-    /// [`Status::set_server_changed`].
-    pub server_changed: bool,
+    /// What kind of error it is: see [`Status::set_failed`].
+    pub failure: Failure,
     pub rate: Rate,
     /// A peer refused for another protocol version, tried within
     /// [`MISMATCH_KEEP`].
@@ -96,7 +119,7 @@ struct Link {
     state: LinkState,
     peer: String,
     error: String,
-    server_changed: bool,
+    failure: Failure,
     mismatch: Option<(Mismatch, Instant)>,
     peer_apps: Vec<(String, String)>,
 }
@@ -144,10 +167,10 @@ impl Status {
     }
 
     fn set(&self, state: LinkState, peer: Option<&str>, error: &str) {
-        self.set_link(state, peer, error, false);
+        self.set_link(state, peer, error, Failure::Other);
     }
 
-    fn set_link(&self, state: LinkState, peer: Option<&str>, error: &str, server_changed: bool) {
+    fn set_link(&self, state: LinkState, peer: Option<&str>, error: &str, failure: Failure) {
         self.permission.store(false, Ordering::Release);
         let mut link = lock(&self.link);
         link.state = state;
@@ -155,7 +178,7 @@ impl Status {
             link.peer = p.to_string();
         }
         link.error = error.to_string();
-        link.server_changed = server_changed;
+        link.failure = failure;
         if state != LinkState::Connected {
             link.peer_apps.clear();
         }
@@ -180,6 +203,13 @@ impl Status {
     /// Something went wrong; the peer stays as it was.
     pub fn set_error(&self, error: &str) {
         self.set(LinkState::Error, None, error);
+    }
+
+    /// Client: it could not connect, for the reason `failure`, which
+    /// `error` says in full; the peer stays as it was. It stays so until the
+    /// next state is set.
+    pub fn set_failed(&self, failure: Failure, error: &str) {
+        self.set_link(LinkState::Error, None, error, failure);
     }
 
     /// The Floe version of each connected peer, as `(who, version)`; taken
@@ -216,15 +246,10 @@ impl Status {
             .map(|(m, _)| m.clone())
     }
 
-    /// Client: the server proved a key other than the one it was paired
-    /// with, `error` says which; it stays so until the next state is set.
-    pub fn set_server_changed(&self, error: &str) {
-        self.set_link(LinkState::Error, None, error, true);
-    }
-
-    /// Whether the last state set was [`Status::set_server_changed`].
+    /// Whether the last state set says the server's identity changed
+    /// ([`Failure::ServerChanged`]).
     pub fn server_changed(&self) -> bool {
-        lock(&self.link).server_changed
+        lock(&self.link).failure == Failure::ServerChanged
     }
 
     /// One motion sent (server) or injected (client) now.
@@ -240,7 +265,7 @@ impl Status {
             state: link.state,
             peer: link.peer.clone(),
             error: link.error.clone(),
-            server_changed: link.server_changed,
+            failure: link.failure,
             rate,
             mismatch,
             peer_apps: link.peer_apps.clone(),
@@ -394,21 +419,26 @@ mod tests {
         let s = Status::new();
         s.set_connecting("h:1");
         s.set_error("other");
-        assert!(!s.server_changed() && !s.snapshot().server_changed);
-        s.set_server_changed("changed");
+        assert!(!s.server_changed());
+        assert_eq!(s.snapshot().failure, Failure::Other);
+        s.set_failed(Failure::ServerChanged, "changed");
         let snap = s.snapshot();
         assert_eq!(snap.state, LinkState::Error);
         assert_eq!(
-            (snap.error.as_str(), snap.server_changed),
-            ("changed", true)
+            (snap.error.as_str(), snap.failure),
+            ("changed", Failure::ServerChanged)
         );
         assert_eq!(snap.peer, "h:1");
         assert!(s.server_changed());
-        s.set_error("other");
+        s.set_failed(Failure::Refused, "refused");
         assert!(!s.server_changed());
-        s.set_server_changed("changed");
+        assert_eq!(s.snapshot().failure, Failure::Refused);
+        s.set_error("other");
+        assert_eq!(s.snapshot().failure, Failure::Other);
+        s.set_failed(Failure::ServerChanged, "changed");
         s.set_connected("h:1");
-        assert!(!s.snapshot().server_changed);
+        assert_eq!(s.snapshot().failure, Failure::Other);
+        assert!(!s.server_changed());
     }
 
     #[test]

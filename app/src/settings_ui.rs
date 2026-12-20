@@ -129,6 +129,13 @@ enum T {
     MaxCopySummary,
     ServerChanged,
     Tagline,
+    FailRefused,
+    FailTimedOut,
+    FailUnreachable,
+    FailClosed,
+    FailSecret,
+    FailNotFloe,
+    Details,
 }
 
 impl T {
@@ -299,6 +306,31 @@ impl T {
                 "Low-latency, pixel-precise KVM built for high polling rate mice.",
                 "폴링 레이트가 높은 마우스를 위해 만든, 지연이 낮고 픽셀 단위로 정확한 KVM.",
             ),
+            FailRefused => (
+                "Cannot connect to {peer}: no Floe server takes connections there",
+                "{peer}에 연결할 수 없습니다: 그곳에서 연결을 받는 Floe 서버가 없습니다",
+            ),
+            FailTimedOut => (
+                "Cannot connect to {peer}: no answer in time",
+                "{peer}에 연결할 수 없습니다: 제시간에 응답이 없습니다",
+            ),
+            FailUnreachable => (
+                "Cannot connect to {peer}: the network does not reach it",
+                "{peer}에 연결할 수 없습니다: 네트워크로 닿지 않습니다",
+            ),
+            FailClosed => (
+                "Cannot connect to {peer}: the connection was closed",
+                "{peer}에 연결할 수 없습니다: 연결이 끊겼습니다",
+            ),
+            FailSecret => (
+                "The secret differs from the server's: copy it from the server again",
+                "비밀이 서버의 것과 다릅니다(서버에서 다시 복사 필요)",
+            ),
+            FailNotFloe => (
+                "Cannot connect to {peer}: it is not a Floe server",
+                "{peer}에 연결할 수 없습니다: Floe 서버가 아닙니다",
+            ),
+            Details => ("Details", "자세히"),
         };
         match lang {
             Lang::En => en,
@@ -916,6 +948,62 @@ impl T {
                 "Pixelgenaues KVM mit geringer Latenz, gebaut für Mäuse mit hoher Abfragerate.",
                 "KVM à faible latence et précis au pixel près, conçu pour les souris à taux d'interrogation élevé.",
                 "KVM de baja latencia y precisión de píxel, hecho para ratones con alta tasa de sondeo.",
+            ],
+            FailRefused => [
+                "{peer} に接続できません: そこで接続を受け付ける Floe サーバーがありません",
+                "无法连接到 {peer}：那里没有接受连接的 Floe 服务器",
+                "無法連線到 {peer}：那裡沒有接受連線的 Floe 伺服器",
+                "Keine Verbindung zu {peer}: Dort nimmt kein Floe-Server Verbindungen an",
+                "Connexion à {peer} impossible : aucun serveur Floe n'y accepte de connexions",
+                "No se puede conectar a {peer}: ningún servidor de Floe acepta conexiones allí",
+            ],
+            FailTimedOut => [
+                "{peer} に接続できません: 時間内に応答がありません",
+                "无法连接到 {peer}：没有及时响应",
+                "無法連線到 {peer}：沒有及時回應",
+                "Keine Verbindung zu {peer}: keine rechtzeitige Antwort",
+                "Connexion à {peer} impossible : pas de réponse à temps",
+                "No se puede conectar a {peer}: no respondió a tiempo",
+            ],
+            FailUnreachable => [
+                "{peer} に接続できません: ネットワークで届きません",
+                "无法连接到 {peer}：网络无法到达",
+                "無法連線到 {peer}：網路無法到達",
+                "Keine Verbindung zu {peer}: im Netzwerk nicht erreichbar",
+                "Connexion à {peer} impossible : le réseau ne l'atteint pas",
+                "No se puede conectar a {peer}: la red no llega hasta él",
+            ],
+            FailClosed => [
+                "{peer} に接続できません: 接続が閉じられました",
+                "无法连接到 {peer}：连接已关闭",
+                "無法連線到 {peer}：連線已關閉",
+                "Keine Verbindung zu {peer}: Die Verbindung wurde geschlossen",
+                "Connexion à {peer} impossible : la connexion a été fermée",
+                "No se puede conectar a {peer}: se cerró la conexión",
+            ],
+            FailSecret => [
+                "シークレットがサーバーのものと違います(サーバーからコピーし直してください)",
+                "密钥与服务器的不同(需要从服务器重新复制)",
+                "密鑰與伺服器的不同(需要從伺服器重新複製)",
+                "Das Geheimnis passt nicht zu dem des Servers: erneut vom Server kopieren",
+                "Le secret diffère de celui du serveur : copiez-le à nouveau depuis le serveur",
+                "El secreto no coincide con el del servidor: cópielo de nuevo desde el servidor",
+            ],
+            FailNotFloe => [
+                "{peer} に接続できません: Floe サーバーではありません",
+                "无法连接到 {peer}：那不是 Floe 服务器",
+                "無法連線到 {peer}：那不是 Floe 伺服器",
+                "Keine Verbindung zu {peer}: Das ist kein Floe-Server",
+                "Connexion à {peer} impossible : ce n'est pas un serveur Floe",
+                "No se puede conectar a {peer}: no es un servidor de Floe",
+            ],
+            Details => [
+                "詳細",
+                "详细信息",
+                "詳細資訊",
+                "Details",
+                "Détails",
+                "Detalles",
             ],
         };
         match lang {
@@ -3402,9 +3490,16 @@ pub fn tray_labels_in(lang: Lang) -> [String; tray::LABEL_COUNT] {
         T::RoleClient,
         T::RoleServer,
         T::ServerChanged,
+        T::FailRefused,
+        T::FailTimedOut,
+        T::FailUnreachable,
+        T::FailClosed,
+        T::FailSecret,
+        T::FailNotFloe,
     ]
     .map(|k| k.text(lang).to_string());
-    let [a, b, c, d, e, f, g, h, i, changed] = words;
+    let [a, b, c, d, e, f, g, h, i, changed, failures @ ..] = words;
+    let [refused, timed_out, unreachable, closed, secret, not_floe] = failures;
     [
         a,
         b,
@@ -3417,6 +3512,12 @@ pub fn tray_labels_in(lang: Lang) -> [String; tray::LABEL_COUNT] {
         i,
         crate::peer_version::tray_label(lang),
         changed,
+        refused,
+        timed_out,
+        unreachable,
+        closed,
+        secret,
+        not_floe,
     ]
 }
 
@@ -3595,7 +3696,12 @@ impl eframe::App for InfoApp {
                     });
                     group(ui, t(T::SectionRunning), |ui| {
                         match self.live.as_ref().and_then(|(_, l)| l.as_ref()) {
-                            Some(crate::live::Running { role, status, peer }) => {
+                            Some(crate::live::Running {
+                                role,
+                                status,
+                                peer,
+                                detail,
+                            }) => {
                                 egui::Grid::new("running").num_columns(2).show(ui, |ui| {
                                     let role = if role == "server" {
                                         t(T::RoleServer)
@@ -3606,6 +3712,9 @@ impl eframe::App for InfoApp {
                                     line(ui, t(T::State), status);
                                     if let Some(p) = peer {
                                         line(ui, "", p);
+                                    }
+                                    if let Some(d) = detail {
+                                        line(ui, t(T::Details), d);
                                     }
                                     if let Some((k, v)) = crate::peer_version::peers_line(
                                         &self.versions.peers,

@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use proto::prio::{PrioOutcome, Via};
-use proto::status::{LinkState, Mismatch, Rate, Snapshot, Status};
+use proto::status::{Failure, LinkState, Mismatch, Rate, Snapshot, Status};
 
 use crate::i18n::Lang;
 
@@ -251,13 +251,23 @@ fn link_line(s: &Snapshot) -> String {
         Rate::Live(hz) => format!("live {hz}"),
         Rate::Last(hz) => format!("last {hz}"),
     };
-    let why = if s.server_changed {
-        "server-changed"
-    } else {
-        ""
-    };
+    let why = FAILURES
+        .iter()
+        .find(|(f, _)| *f == s.failure)
+        .map_or("", |(_, code)| code);
     format!("{state}\t{rate}\t{why}\t{}", field(&s.error))
 }
+
+/// Each [`Failure`] but `Other` and its code in the status file.
+const FAILURES: [(Failure, &str); 7] = [
+    (Failure::Refused, "refused"),
+    (Failure::TimedOut, "timed-out"),
+    (Failure::Unreachable, "unreachable"),
+    (Failure::Closed, "closed"),
+    (Failure::SecretMismatch, "secret-mismatch"),
+    (Failure::NotFloe, "not-floe"),
+    (Failure::ServerChanged, "server-changed"),
+];
 
 /// The state of the whole status file `text`, as [`status_text`] wrote it;
 /// `None` for a file of another form.
@@ -278,13 +288,17 @@ fn snapshot_of(text: &str) -> Option<Snapshot> {
         Some(("last", hz)) => Rate::Last(hz.parse().ok()?),
         _ => Rate::Unknown,
     };
-    let server_changed = link.next() == Some("server-changed");
+    let why = link.next().unwrap_or_default();
+    let failure = FAILURES
+        .iter()
+        .find(|(_, code)| *code == why)
+        .map_or(Failure::Other, |(f, _)| *f);
     let error = link.next().unwrap_or_default().to_string();
     Some(Snapshot {
         state,
         peer,
         error,
-        server_changed,
+        failure,
         rate,
         mismatch: versions_of(text).mismatch,
         peer_apps: Vec::new(),
@@ -300,6 +314,9 @@ pub struct Running {
     pub status: String,
     /// The other end, when known.
     pub peer: Option<String>,
+    /// The error in full, as the log has it, when `status` says it in
+    /// other words.
+    pub detail: Option<String>,
 }
 
 /// The running server or client, if one runs, in the words of `lang`.
@@ -315,7 +332,12 @@ fn running_of(text: &str, lang: Lang) -> Option<Running> {
         // Written by a Floe from before the state was written as codes.
         let status = lines.next()?.to_string();
         let peer = lines.next().filter(|p| !p.is_empty()).map(str::to_string);
-        return Some(Running { role, status, peer });
+        return Some(Running {
+            role,
+            status,
+            peer,
+            detail: None,
+        });
     };
     let as_role = if role == "server" {
         tray::Role::Server
@@ -324,10 +346,14 @@ fn running_of(text: &str, lang: Lang) -> Option<Running> {
     };
     let labels = crate::settings_ui::tray_labels_in(lang);
     let view = tray::View::in_labels(as_role, &snap, &labels);
+    let detail = (snap.state == LinkState::Error && view.status_line != snap.error)
+        .then_some(snap.error)
+        .filter(|e| !e.is_empty());
     Some(Running {
         role,
         status: view.status_line,
         peer: view.peer_line,
+        detail,
     })
 }
 
@@ -540,6 +566,7 @@ mod tests {
                 role: "server".into(),
                 status: "Connected".into(),
                 peer: Some("Client: desk (10.0.0.2)".into()),
+                detail: None,
             }
         );
         assert_eq!(run(Lang::Ko).status, "연결됨");
@@ -563,11 +590,11 @@ mod tests {
         }
         snap.state = LinkState::Error;
         snap.error = "Cannot connect to h:1:\tno".into();
-        snap.server_changed = true;
+        snap.failure = Failure::ServerChanged;
         snap.rate = Rate::Unknown;
         let back = snapshot_of(status_text(tray::Role::Client, &snap, "").trim()).unwrap();
         assert_eq!(back.error, "Cannot connect to h:1: no");
-        assert!(back.server_changed);
+        assert_eq!(back.failure, Failure::ServerChanged);
         assert_eq!(
             running_of(&status_text(tray::Role::Client, &snap, ""), Lang::En)
                 .unwrap()
@@ -588,8 +615,44 @@ mod tests {
                 role: "client".into(),
                 status: "Verbunden".into(),
                 peer: Some("Server: h".into()),
+                detail: None,
             })
         );
+    }
+
+    #[test]
+    fn a_failure_to_connect_is_said_in_words_and_given_in_full() {
+        let s = Status::new();
+        s.set_connecting("10.0.0.1:24900");
+        let error =
+            "Cannot connect to 10.0.0.1:24900: i/o error: Connection refused (os error 111)";
+        for (f, _) in FAILURES {
+            s.set_failed(f, error);
+            let text = status_text(tray::Role::Client, &s.snapshot(), "");
+            assert_eq!(snapshot_of(text.trim()).unwrap().failure, f);
+        }
+        s.set_failed(Failure::Refused, error);
+        let text = status_text(tray::Role::Client, &s.snapshot(), "");
+        let ko = running_of(text.trim(), Lang::Ko).unwrap();
+        assert_eq!(
+            ko.status,
+            "10.0.0.1:24900에 연결할 수 없습니다: 그곳에서 연결을 받는 Floe 서버가 없습니다"
+        );
+        assert_eq!(ko.detail.as_deref(), Some(error));
+        for lang in Lang::ALL {
+            let r = running_of(text.trim(), lang).unwrap();
+            assert!(
+                r.status.contains("10.0.0.1:24900"),
+                "{lang:?}: {}",
+                r.status
+            );
+            assert!(!r.status.contains("os error"), "{lang:?}: {}", r.status);
+        }
+        // Another failure: the error is the state, said once.
+        s.set_error(error);
+        let text = status_text(tray::Role::Client, &s.snapshot(), "");
+        let other = running_of(text.trim(), Lang::Ko).unwrap();
+        assert_eq!((other.status.as_str(), other.detail), (error, None));
     }
 
     #[test]

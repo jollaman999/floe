@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use proto::status::{LinkState, Mismatch, Rate, Snapshot, Status};
+use proto::status::{Failure, LinkState, Mismatch, Rate, Snapshot, Status};
 
 pub mod icon;
 #[cfg(target_os = "linux")]
@@ -94,9 +94,10 @@ impl View {
             },
             (None, LinkState::Waiting) => label(5),
             (None, LinkState::Connecting) => format!("{} {}…", label(6), s.peer),
-            // Said in the user's language: it asks for something to be done.
-            (None, LinkState::Error) if s.server_changed => label(10),
-            (None, LinkState::Error) => cut(&s.error, LINE_MAX),
+            (None, LinkState::Error) => match failure_label(s.failure) {
+                Some(i) => cut(&label(i).replace("{peer}", &s.peer), LINE_MAX),
+                None => cut(&s.error, LINE_MAX),
+            },
         };
         let peer_line = match (role, s.state) {
             (_, LinkState::Connecting) => None,
@@ -262,12 +263,28 @@ fn open(_view: View, _quit: Quit) -> Result<Backend, String> {
     Err("no tray on this platform".into())
 }
 
+/// The label that says `f`, in the user's language, if one does.
+fn failure_label(f: Failure) -> Option<usize> {
+    Some(match f {
+        Failure::Other => return None,
+        Failure::ServerChanged => 10,
+        Failure::Refused => 11,
+        Failure::TimedOut => 12,
+        Failure::Unreachable => 13,
+        Failure::Closed => 14,
+        Failure::SecretMismatch => 15,
+        Failure::NotFloe => 16,
+    })
+}
+
 /// Shows the tray icon for `role`, or says why it cannot.
 /// The tray's words, in this order: Settings, About Floe, Quit, Connected,
 /// last, Waiting for the client, Connecting to, Client, Server, the line for
-/// a peer refused for another version, `{peer}` standing for it, and what a
-/// client shows when its server's identity changed.
-pub const LABEL_COUNT: usize = 11;
+/// a peer refused for another version, `{peer}` standing for it, what a
+/// client shows when its server's identity changed, and when it cannot
+/// connect: refused, no answer, unreachable, closed, another secret, not
+/// Floe (`{peer}` standing for the server).
+pub const LABEL_COUNT: usize = 17;
 const ENGLISH: [&str; LABEL_COUNT] = [
     "Settings",
     "About Floe",
@@ -280,6 +297,12 @@ const ENGLISH: [&str; LABEL_COUNT] = [
     "Server",
     "Floe at {peer} is another version",
     "The server's identity changed: pair again",
+    "Cannot connect to {peer}: no Floe server takes connections there",
+    "Cannot connect to {peer}: no answer in time",
+    "Cannot connect to {peer}: the network does not reach it",
+    "Cannot connect to {peer}: the connection was closed",
+    "The secret differs from the server's: copy it from the server again",
+    "Cannot connect to {peer}: it is not a Floe server",
 ];
 
 static LABELS: std::sync::OnceLock<[String; LABEL_COUNT]> = std::sync::OnceLock::new();
@@ -366,7 +389,7 @@ mod tests {
             state,
             peer: peer.into(),
             error: error.into(),
-            server_changed: false,
+            failure: Failure::Other,
             rate,
             mismatch: None,
             peer_apps: Vec::new(),
@@ -466,13 +489,55 @@ mod tests {
 
         // The server's identity changed: the words, not the error text.
         let s = Snapshot {
-            server_changed: true,
+            failure: Failure::ServerChanged,
             ..snap(LinkState::Error, "10.0.0.1:24900", &long, Rate::Unknown)
         };
         let v = View::new(Role::Client, &s);
         assert_eq!(v.dot, Dot::Red);
         assert_eq!(v.status_line, "The server's identity changed: pair again");
         assert!(v.status_line.chars().count() <= LINE_MAX);
+    }
+
+    #[test]
+    fn common_failures_are_said_in_words_with_the_server() {
+        let s = |failure| Snapshot {
+            failure,
+            ..snap(
+                LinkState::Error,
+                "10.0.0.1:24900",
+                "Cannot connect to 10.0.0.1:24900: i/o error: Connection refused (os error 111)",
+                Rate::Unknown,
+            )
+        };
+        let line = |f| View::new(Role::Client, &s(f)).status_line;
+        assert_eq!(
+            line(Failure::Refused),
+            "Cannot connect to 10.0.0.1:24900: no Floe server takes connections there"
+        );
+        assert_eq!(
+            line(Failure::SecretMismatch),
+            "The secret differs from the server's: copy it from the server again"
+        );
+        assert_eq!(
+            line(Failure::Other),
+            "Cannot connect to 10.0.0.1:24900: i/o error: Connection refused (os error 111)"
+        );
+        // Each its own label, and every label in use.
+        let all = [
+            Failure::ServerChanged,
+            Failure::Refused,
+            Failure::TimedOut,
+            Failure::Unreachable,
+            Failure::Closed,
+            Failure::SecretMismatch,
+            Failure::NotFloe,
+        ];
+        let mut used: Vec<usize> = all.iter().filter_map(|&f| failure_label(f)).collect();
+        used.sort();
+        assert_eq!(used, (10..LABEL_COUNT).collect::<Vec<_>>());
+        for f in all {
+            assert!(!line(f).contains('{'), "{f:?}");
+        }
     }
 
     #[test]
