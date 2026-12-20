@@ -1889,7 +1889,7 @@ impl SettingsApp {
         };
         let [w, h] = window_size(role);
         let size = egui::vec2(w.min(monitor.x - 40.0), h.min(tallest(monitor.y)));
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        set_inner_size(ctx, size);
         let outer = ctx.input(|i| i.viewport().outer_rect);
         if let Some(outer) = outer
             && (outer.top() < 0.0 || outer.top() + size.y + BOTTOM_ROOM > monitor.y)
@@ -1912,11 +1912,13 @@ impl SettingsApp {
         if h <= 0.0 {
             return;
         }
+        // The size from the viewport, not `inner_rect`: Wayland tells no
+        // window position, and without one there is no `inner_rect`.
         let (monitor, inner, outer) = ctx.input(|i| {
             let v = i.viewport();
-            (v.monitor_size, v.inner_rect, v.outer_rect)
+            (v.monitor_size, i.viewport_rect().size(), v.outer_rect)
         });
-        let (Some(monitor), Some(inner)) = (monitor, inner) else {
+        let Some(monitor) = monitor else {
             ctx.request_repaint();
             return;
         };
@@ -1926,8 +1928,8 @@ impl SettingsApp {
         let want = (h + 16.0).min(most);
         if self.fitted_for == Some(key) {
             // Grown since: the content scrolls while there is room for it.
-            if want > inner.height() + 2.0 {
-                self.ask_height(ctx, inner.width(), want, outer);
+            if want > inner.y + 2.0 {
+                self.ask_height(ctx, inner.x, want, outer);
             }
             return;
         }
@@ -1944,8 +1946,8 @@ impl SettingsApp {
         // would swing back and forth, the window flickering.
         self.fit_tries += 1;
         ctx.request_repaint();
-        if (inner.height() - want).abs() > 2.0 {
-            self.ask_height(ctx, inner.width(), want, outer);
+        if (inner.y - want).abs() > 2.0 {
+            self.ask_height(ctx, inner.x, want, outer);
         }
         if self.same_frames >= 5 || self.fit_tries >= 20 {
             self.fitted_for = Some(key);
@@ -1957,7 +1959,7 @@ impl SettingsApp {
     /// Asks for an inner height of `h`, moving the window up when its bottom
     /// would leave the monitor.
     fn ask_height(&self, ctx: &egui::Context, w: f32, h: f32, outer: Option<egui::Rect>) {
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
+        set_inner_size(ctx, egui::vec2(w, h));
         let monitor = ctx.input(|i| i.viewport().monitor_size);
         if let (Some(outer), Some(monitor)) = (outer, monitor) {
             // Moved up to TOP_GAP when its bottom would come within
@@ -3363,6 +3365,15 @@ pub fn tray_labels() -> [String; tray::LABEL_COUNT] {
         crate::peer_version::tray_label(lang),
         changed,
     ]
+}
+
+/// Asks for an inner size of `size`. The window is not resizable: its
+/// smallest and largest size are its size, and a Wayland compositor holds it
+/// to those.
+fn set_inner_size(ctx: &egui::Context, size: egui::Vec2) {
+    ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(size));
+    ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(size));
+    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
 }
 
 /// OpenGL everywhere: wgpu on Windows flashed the window white.
