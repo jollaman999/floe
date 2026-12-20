@@ -7,7 +7,9 @@
 //! image as both `PNG` and `CF_DIB` (Windows makes the other bitmap formats
 //! from that). Copied files are read from `CF_HDROP`, and put as `CF_HDROP`
 //! with `Preferred DropEffect` set to copy. Changes this window made are not
-//! reported, nor those of the OLE clipboard window of its thread.
+//! reported, nor those of the OLE clipboard window of its thread. A change
+//! leaving no format is a clipboard emptied ([`Gate::emptied`]); one with a
+//! mark of [`mark::WINDOWS`] is not read ([`Gate::secret`]).
 //!
 //! A received copy goes on the clipboard as it starts coming in ([`Paste`],
 //! see [`files::paste`]): the thread is an OLE single-threaded apartment,
@@ -33,9 +35,9 @@ use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HWND, LPARAM, LRESULT, S_OK, WPARAM};
 use windows_sys::Win32::System::DataExchange::{
-    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
-    GetClipboardOwner, GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW,
-    RemoveClipboardFormatListener, SetClipboardData,
+    AddClipboardFormatListener, CloseClipboard, CountClipboardFormats, EmptyClipboard,
+    GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
+    OpenClipboard, RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{
@@ -57,7 +59,7 @@ use crate::files::stream::Feed;
 use crate::files::virtual_win::{Contents, Offered, descriptor};
 use crate::files::{self, Answer, MIME_FILES, Paste, cloud_win, hdrop};
 use crate::{
-    ClipError, Clipboard, Formats, Gate, MIME_HTML, MIME_PNG, MIME_TEXT, OnChange, bitmap,
+    ClipError, Clipboard, Formats, Gate, MIME_HTML, MIME_PNG, MIME_TEXT, OnChange, bitmap, mark,
 };
 
 /// Tries to open the clipboard, which another program may hold for a moment.
@@ -67,6 +69,8 @@ const OPEN_PAUSE: Duration = Duration::from_millis(10);
 const DIB_MAX: usize = bitmap::MAX_IMAGE_PIXELS as usize * 4 + 4096;
 /// Largest `CF_HDROP` read.
 const HDROP_MAX: usize = 16 << 20;
+/// Largest mark read: a DWORD, or a little more.
+const MARK_MAX: usize = 64;
 /// `DROPEFFECT_COPY`, for `Preferred DropEffect`.
 const DROPEFFECT_COPY: u32 = 1;
 /// Tells the window that [`Shared::asks`] holds something.
@@ -103,6 +107,8 @@ struct Shared {
     drop_effect: u32,
     /// `FileGroupDescriptorW`.
     group: u32,
+    /// The formats of [`mark::WINDOWS`], in that order.
+    marks: [u32; 4],
     /// The window, 0 while there is none.
     window: AtomicUsize,
     /// The window's thread is an OLE apartment.
@@ -178,7 +184,9 @@ impl WinClipboard {
                 RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW),
             )
         };
-        if html == 0 || png == 0 || drop_effect == 0 || group == 0 {
+        // SAFETY: NUL-terminated names.
+        let marks = mark::WINDOWS.map(|m| unsafe { RegisterClipboardFormatW(wide(m).as_ptr()) });
+        if html == 0 || png == 0 || drop_effect == 0 || group == 0 || marks.contains(&0) {
             return Err(os_err("RegisterClipboardFormatW"));
         }
         let shared = Arc::new(Shared {
@@ -187,6 +195,7 @@ impl WinClipboard {
             png,
             drop_effect,
             group,
+            marks,
             window: AtomicUsize::new(0),
             ole: AtomicBool::new(false),
             asks: Mutex::new(VecDeque::new()),
@@ -421,6 +430,15 @@ impl Drop for Open {
     }
 }
 
+/// What a change left on the clipboard.
+enum Read {
+    Raw(Raw),
+    /// No format at all.
+    Empty,
+    /// A copy with this mark.
+    Secret(&'static str),
+}
+
 /// What was read, before conversion (done with the clipboard closed).
 #[derive(Default)]
 struct Raw {
@@ -457,25 +475,50 @@ impl Window {
         if self.own(owner) {
             return;
         }
-        let generation = self.shared.gate.begin_read();
+        let gate = &self.shared.gate;
+        let generation = gate.begin_read();
         let raw = match self.read() {
-            Ok(raw) => raw,
+            Ok(Read::Raw(raw)) => raw,
+            Ok(Read::Empty) => {
+                gate.emptied(generation);
+                return;
+            }
+            Ok(Read::Secret(m)) => {
+                gate.secret(generation, m);
+                return;
+            }
             Err(e @ ClipError::TooLarge { .. }) => {
                 eprintln!("clip: clipboard change {e}; not sent");
+                gate.deliver(generation, Vec::new());
                 return;
             }
             Err(e) => {
                 eprintln!("clip: reading the clipboard: {e}");
+                gate.deliver(generation, Vec::new());
                 return;
             }
         };
         let formats = convert(raw);
-        self.shared.gate.deliver(generation, formats);
+        gate.deliver(generation, formats);
     }
 
-    fn read(&self) -> Result<Raw, ClipError> {
+    fn read(&self) -> Result<Read, ClipError> {
         let max = proto::MAX_FRAME_LEN;
         let open = Open::new(self.hwnd)?;
+        // SAFETY: plain calls, with the clipboard open.
+        if unsafe { CountClipboardFormats() } == 0 {
+            return Ok(Read::Empty);
+        }
+        let mut present = Vec::new();
+        for (name, format) in mark::WINDOWS.into_iter().zip(self.shared.marks) {
+            // SAFETY: as above.
+            if unsafe { IsClipboardFormatAvailable(format) } != 0 {
+                present.push((name, open.get(format, MARK_MAX).ok().flatten()));
+            }
+        }
+        if let Some(m) = mark::windows(&present) {
+            return Ok(Read::Secret(m));
+        }
         let mut raw = Raw {
             hdrop: open.get(CF_HDROP as u32, HDROP_MAX)?,
             text: open.get(CF_UNICODETEXT as u32, max)?,
@@ -487,7 +530,7 @@ impl Window {
             raw.dibv5 = open.get(CF_DIBV5 as u32, DIB_MAX)?;
             raw.dib = open.get(CF_DIB as u32, DIB_MAX)?;
         }
-        Ok(raw)
+        Ok(Read::Raw(raw))
     }
 }
 
@@ -705,6 +748,25 @@ impl Clipboard for WinClipboard {
         }
         self.shared.gate.peer_set(&items);
         self.put_all(&out)
+    }
+
+    fn clear(&mut self, fp: u64) -> Result<bool, ClipError> {
+        if !self.shared.gate.peer_clear(fp) {
+            return Ok(false);
+        }
+        let _open = Open::new(self.hwnd())?;
+        // SAFETY: plain calls, with the clipboard open. Owned by another
+        // window, another program put something there since, whose change
+        // is yet to come.
+        unsafe {
+            if GetClipboardOwner() != self.hwnd() {
+                return Ok(false);
+            }
+            if EmptyClipboard() == 0 {
+                return Err(os_err("EmptyClipboard"));
+            }
+        }
+        Ok(true)
     }
 }
 

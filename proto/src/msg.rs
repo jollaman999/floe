@@ -168,6 +168,14 @@ pub enum Msg {
     DragSend {
         transfer_id: u64,
     },
+    /// Either way: what was sent as `ClipOffer` `seq` went off the sender's
+    /// clipboard, which now holds nothing (a password manager clearing what
+    /// it copied, say). The receiver empties its clipboard too if it still
+    /// holds that offer. The server passes one from a client on to the
+    /// clients it passed the offer on to.
+    ClipClear {
+        seq: u32,
+    },
 }
 
 const TAG_HELLO: u8 = 1;
@@ -193,6 +201,7 @@ const TAG_DRAG_EDGES: u8 = 20;
 const TAG_DRAG_OVER: u8 = 21;
 const TAG_DRAG_SEND: u8 = 22;
 const TAG_FILE_OFFER_MORE: u8 = 23;
+const TAG_CLIP_CLEAR: u8 = 24;
 
 /// Sides in `DragOver` are 0..=3; `DragEdges` has one bit for each.
 const SIDES: u8 = 4;
@@ -438,6 +447,11 @@ impl Msg {
                 e.u64(*transfer_id);
                 e
             }
+            Msg::ClipClear { seq } => {
+                let mut e = Enc::new(TAG_CLIP_CLEAR);
+                e.u32(*seq);
+                e
+            }
         };
         if e.0.len() > MAX_FRAME_LEN {
             return Err(ProtoError::TooLarge {
@@ -598,6 +612,7 @@ impl Msg {
             TAG_DRAG_SEND => Msg::DragSend {
                 transfer_id: d.u64()?,
             },
+            TAG_CLIP_CLEAR => Msg::ClipClear { seq: d.u32()? },
             t => return Err(ProtoError::UnknownTag(t)),
         };
         d.finish()?;
@@ -714,6 +729,7 @@ mod tests {
             Msg::DragSend {
                 transfer_id: u64::MAX,
             },
+            Msg::ClipClear { seq: u32::MAX },
         ]
     }
 
@@ -726,7 +742,7 @@ mod tests {
             tags.insert(buf[0]);
             assert_eq!(&Msg::decode(&buf).unwrap(), m);
         }
-        assert_eq!(tags.len(), 23, "a sample of every variant");
+        assert_eq!(tags.len(), 24, "a sample of every variant");
     }
 
     #[test]

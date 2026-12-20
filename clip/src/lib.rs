@@ -19,6 +19,11 @@
 //! whose copy did not get to the peer are not held there: copied again, they
 //! are reported again ([`files_not_shared`]).
 //!
+//! A copy the copying program marked secret (a password manager's, see
+//! [`mark`]) is not reported. When what this side reported goes off the
+//! clipboard and leaves it empty, an empty list is reported, for the peer to
+//! empty its clipboard with [`Clipboard::clear`] if it still holds that.
+//!
 //! Backends: [`portal::PortalClipboard`] on Linux (the Clipboard portal on a
 //! RemoteDesktop or InputCapture session), [`x11::X11Clipboard`] in an X11
 //! session, [`wlr::WlrClipboard`] on wlroots desktops
@@ -32,6 +37,7 @@ pub mod bitmap;
 pub mod convert;
 pub mod files;
 mod gate;
+pub mod mark;
 
 #[cfg(target_os = "macos")]
 pub mod mac;
@@ -56,7 +62,8 @@ pub const MIME_PNG: &str = "image/png";
 /// Clipboard contents as (MIME type, bytes) pairs.
 pub type Formats = Vec<(String, Vec<u8>)>;
 
-/// Called with each change another program made to the desktop clipboard.
+/// Called with each change another program made to the desktop clipboard;
+/// an empty list when what was reported last went off it, leaving it empty.
 pub type OnChange = Box<dyn FnMut(Formats) + Send>;
 
 /// The desktop clipboard of one side.
@@ -71,6 +78,11 @@ pub trait Clipboard {
     /// constants are skipped, and none of them left is
     /// [`ClipError::NoUsableFormat`].
     fn set(&mut self, formats: Formats) -> Result<(), ClipError>;
+
+    /// Empties the desktop clipboard if it still holds what `set` put
+    /// last, of [`fingerprint`] `fp`, nothing having changed it since;
+    /// returns whether it did.
+    fn clear(&mut self, fp: u64) -> Result<bool, ClipError>;
 
     /// The clipboard as one that takes a received copy of files before it
     /// is in (see [`files::paste`]), when it can.

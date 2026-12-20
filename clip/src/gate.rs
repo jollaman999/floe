@@ -1,4 +1,6 @@
-//! What a backend reports: drops echoes, stale reads and offers too large to send.
+//! What a backend reports: drops echoes, stale reads, offers too large to send
+//! and copies marked secret, and tells when what was sent went off the
+//! clipboard.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -75,12 +77,33 @@ pub enum Delivery {
     Empty,
     /// Nobody watches yet.
     NoWatcher,
+    /// The copying program marked it secret (see [`crate::mark`]).
+    Secret,
+    /// What was sent last went off the clipboard, which holds nothing now:
+    /// reported as an empty list.
+    Cleared,
+}
+
+/// What the clipboard is known to hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Held {
+    /// Nothing worth telling the peer of, or not known.
+    #[default]
+    Other,
+    /// What this side sent, of this fingerprint.
+    Sent(u64),
+    /// What the peer put, of this fingerprint.
+    Peer(u64),
 }
 
 #[derive(Default)]
 struct State {
     /// Fingerprint of what both sides are taken to hold.
     shared: Option<u64>,
+    /// `shared` came from the peer.
+    shared_by_peer: bool,
+    /// What the clipboard holds, as far as this side knows.
+    held: Held,
     /// Bumped by every set and every read begun; a read delivers only while it
     /// is the latest.
     generation: u64,
@@ -125,6 +148,16 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether `formats`, not none, carry nothing: no bytes, or a text of only
+/// NULs. A program clearing the clipboard can put an empty text in place of
+/// what it copied.
+fn blank(formats: &[(String, Vec<u8>)]) -> bool {
+    !formats.is_empty()
+        && formats.iter().all(|(m, d)| {
+            d.is_empty() || (canonical_mime(m) == Some(MIME_TEXT) && normalize_text(d).is_empty())
+        })
+}
+
 impl Gate {
     pub fn new() -> Self {
         Self::default()
@@ -141,32 +174,70 @@ impl Gate {
         s.generation += 1;
         if fp.is_some() {
             s.shared = fp;
+            s.shared_by_peer = true;
         }
+        s.held = fp.map_or(Held::Other, Held::Peer);
+    }
+
+    /// Whether the clipboard still holds what the peer put last, of
+    /// fingerprint `fp`, nothing having changed it since. If so the caller
+    /// is to empty it: it is taken for empty from now on, and a read
+    /// begun before is stale. It stays what both sides are taken to hold:
+    /// a clipboard manager putting it back (Klipper does, on an empty
+    /// clipboard) does not send it to the peer that emptied it.
+    pub fn peer_clear(&self, fp: u64) -> bool {
+        let mut s = lock(&self.state);
+        if s.held != Held::Peer(fp) {
+            return false;
+        }
+        s.generation += 1;
+        s.held = Held::Other;
+        true
     }
 
     /// Called before reading the clipboard after a change; pass the result to
-    /// [`Gate::deliver`].
+    /// [`Gate::deliver`], [`Gate::emptied`] or [`Gate::secret`].
     pub fn begin_read(&self) -> u64 {
         let mut s = lock(&self.state);
         s.generation += 1;
         s.generation
     }
 
+    /// The clipboard, read since `generation`, holds something not to tell
+    /// the peer of. Returns false when the read is stale.
+    fn other(&self, generation: u64) -> bool {
+        let mut s = lock(&self.state);
+        if s.generation != generation {
+            return false;
+        }
+        s.held = Held::Other;
+        true
+    }
+
     /// Reports `formats`, read since [`Gate::begin_read`] returned
     /// `generation`, unless it is an echo, stale, empty or too large.
+    /// Formats that carry nothing (see [`blank`]) are taken as
+    /// [`Gate::emptied`]; none at all is a change to something this side
+    /// cannot share, or could not read, and is not.
     pub fn deliver(&self, generation: u64, formats: Formats) -> Delivery {
+        if blank(&formats) {
+            return self.emptied(generation);
+        }
         let max = proto::MAX_FRAME_LEN;
         let len = offer_len(&formats);
         if len > max {
             eprintln!("clip: clipboard change of {len} bytes exceeds {max}; not sent");
+            self.other(generation);
             return Delivery::TooLarge;
         }
         let Some(fp) = fingerprint(&formats) else {
+            self.other(generation);
             return Delivery::Empty;
         };
         // Held across the call, so two reads cannot report out of order.
         let mut on_change = lock(&self.on_change);
         let Some(cb) = on_change.as_mut() else {
+            self.other(generation);
             return Delivery::NoWatcher;
         };
         {
@@ -175,12 +246,54 @@ impl Gate {
                 return Delivery::Stale;
             }
             if s.shared == Some(fp) {
+                s.held = if s.shared_by_peer {
+                    Held::Peer(fp)
+                } else {
+                    Held::Sent(fp)
+                };
                 return Delivery::Echo;
             }
             s.shared = Some(fp);
+            s.shared_by_peer = false;
+            s.held = Held::Sent(fp);
         }
         cb(formats);
         Delivery::Sent
+    }
+
+    /// The clipboard, read since `generation`, holds nothing at all. When
+    /// it held what this side sent, an empty list is reported: the peer
+    /// is to empty its own if it still holds that.
+    pub fn emptied(&self, generation: u64) -> Delivery {
+        let mut on_change = lock(&self.on_change);
+        {
+            let mut s = lock(&self.state);
+            if s.generation != generation {
+                return Delivery::Stale;
+            }
+            let Held::Sent(fp) = std::mem::take(&mut s.held) else {
+                return Delivery::Empty;
+            };
+            // Copied again, it goes again: the peer empties its own.
+            if s.shared == Some(fp) {
+                s.shared = None;
+            }
+        }
+        let Some(cb) = on_change.as_mut() else {
+            return Delivery::NoWatcher;
+        };
+        cb(Formats::new());
+        Delivery::Cleared
+    }
+
+    /// The clipboard, read since `generation`, holds a copy marked `mark`
+    /// (see [`crate::mark`]): not sent, and not logged but for the mark.
+    pub fn secret(&self, generation: u64, mark: &str) -> Delivery {
+        if !self.other(generation) {
+            return Delivery::Stale;
+        }
+        eprintln!("clip: not shared: marked secret by the copying program ({mark})");
+        Delivery::Secret
     }
 }
 
@@ -259,6 +372,127 @@ mod tests {
             Delivery::Empty
         );
         assert_eq!(got.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_copy_marked_secret_is_not_sent_and_its_emptying_not_told() {
+        let gate = Gate::new();
+        let got = counting(&gate);
+        let g = gate.begin_read();
+        assert_eq!(gate.deliver(g, text("before")), Delivery::Sent);
+        let g = gate.begin_read();
+        assert_eq!(gate.secret(g, crate::mark::KDE_HINT), Delivery::Secret);
+        let g = gate.begin_read();
+        assert_eq!(gate.emptied(g), Delivery::Empty);
+        // A secret read overtaken by a newer read is stale, as any.
+        let old = gate.begin_read();
+        let g = gate.begin_read();
+        assert_eq!(gate.secret(old, crate::mark::KDE_HINT), Delivery::Stale);
+        assert_eq!(gate.deliver(g, text("after")), Delivery::Sent);
+        assert_eq!(*got.lock().unwrap(), vec![text("before"), text("after")]);
+    }
+
+    #[test]
+    fn what_was_sent_going_off_the_clipboard_is_told_once() {
+        let gate = Gate::new();
+        let got = counting(&gate);
+        let g = gate.begin_read();
+        assert_eq!(gate.deliver(g, text("pw")), Delivery::Sent);
+        let g = gate.begin_read();
+        assert_eq!(gate.emptied(g), Delivery::Cleared);
+        let g = gate.begin_read();
+        assert_eq!(gate.emptied(g), Delivery::Empty);
+        // Copied again, it is sent again: the peer emptied its own.
+        let g = gate.begin_read();
+        assert_eq!(gate.deliver(g, text("pw")), Delivery::Sent);
+        // A program putting an empty text in its place empties it too.
+        let g = gate.begin_read();
+        assert_eq!(gate.deliver(g, text("\0")), Delivery::Cleared);
+        assert_eq!(
+            *got.lock().unwrap(),
+            vec![text("pw"), Vec::new(), text("pw"), Vec::new()]
+        );
+    }
+
+    #[test]
+    fn emptying_after_something_else_came_is_not_told() {
+        let gate = Gate::new();
+        let got = counting(&gate);
+        let unknown = vec![("x/y".to_owned(), vec![1])];
+        // Something this side cannot share came in between.
+        let g = gate.begin_read();
+        assert_eq!(gate.deliver(g, text("a")), Delivery::Sent);
+        let g = gate.begin_read();
+        assert_eq!(gate.deliver(g, unknown.clone()), Delivery::Empty);
+        let g = gate.begin_read();
+        assert_eq!(gate.emptied(g), Delivery::Empty);
+        // Too large to send.
+        let g = gate.begin_read();
+        assert_eq!(gate.deliver(g, text("b")), Delivery::Sent);
+        let room = proto::MAX_FRAME_LEN - offer_len(&text(""));
+        let g = gate.begin_read();
+        let big = vec![(MIME_TEXT.to_owned(), vec![b'x'; room + 1])];
+        assert_eq!(gate.deliver(g, big), Delivery::TooLarge);
+        let g = gate.begin_read();
+        assert_eq!(gate.emptied(g), Delivery::Empty);
+        // The peer's copy, emptied here, is the peer's to empty.
+        let g = gate.begin_read();
+        assert_eq!(gate.deliver(g, text("c")), Delivery::Sent);
+        gate.peer_set(&text("from peer"));
+        let g = gate.begin_read();
+        assert_eq!(gate.emptied(g), Delivery::Empty);
+        // A read that failed counts as something else.
+        let g = gate.begin_read();
+        assert_eq!(gate.deliver(g, text("d")), Delivery::Sent);
+        let g = gate.begin_read();
+        assert_eq!(gate.deliver(g, Vec::new()), Delivery::Empty);
+        let g = gate.begin_read();
+        assert_eq!(gate.emptied(g), Delivery::Empty);
+        assert_eq!(
+            *got.lock().unwrap(),
+            vec![text("a"), text("b"), text("c"), text("d")]
+        );
+    }
+
+    #[test]
+    fn the_peers_clear_takes_only_its_copy_still_there() {
+        let gate = Gate::new();
+        let _got = counting(&gate);
+        let p = text("from peer");
+        let fp = fingerprint(&p).unwrap();
+        gate.peer_set(&p);
+        assert!(!gate.peer_clear(fingerprint(&text("other")).unwrap()));
+        assert!(gate.peer_clear(fp));
+        assert!(!gate.peer_clear(fp), "once");
+
+        // Taken again by a clipboard manager: still the peer's.
+        gate.peer_set(&p);
+        let g = gate.begin_read();
+        assert_eq!(gate.deliver(g, text("from peer\0")), Delivery::Echo);
+        assert!(gate.peer_clear(fp));
+
+        // The user copied something since: not cleared, whatever it is.
+        let changes: [&dyn Fn(&Gate, u64) -> Delivery; 4] = [
+            &|gate, g| gate.deliver(g, text("copied since")),
+            &|gate, g| gate.deliver(g, vec![("x/y".to_owned(), vec![1])]),
+            &|gate, g| gate.secret(g, crate::mark::KDE_HINT),
+            &|gate, g| gate.emptied(g),
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            gate.peer_set(&p);
+            let g = gate.begin_read();
+            change(&gate, g);
+            assert!(!gate.peer_clear(fp), "change {i}");
+        }
+
+        // A read begun before the clear is stale after it.
+        gate.peer_set(&p);
+        let g = gate.begin_read();
+        assert!(gate.peer_clear(fp));
+        assert_eq!(gate.deliver(g, text("old")), Delivery::Stale);
+        // Put back by a clipboard manager, it does not go back to the peer.
+        let g = gate.begin_read();
+        assert_eq!(gate.deliver(g, p.clone()), Delivery::Echo);
     }
 
     #[test]

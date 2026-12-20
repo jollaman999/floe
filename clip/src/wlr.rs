@@ -10,7 +10,10 @@
 //! The selection is the seat's clipboard. A change is read when the
 //! compositor announces a selection that is not this side's own (its data
 //! source still in place); each type is read through a pipe on a thread of
-//! its own, so a slow program does not hold up the connection. What the
+//! its own, so a slow program does not hold up the connection. No selection
+//! is a clipboard emptied ([`Gate::emptied`]; the compositor also gives none
+//! when the program that copied goes away), and a copy offering
+//! [`mark::KDE_HINT`] as `secret` is not read ([`Gate::secret`]). What the
 //! peer sent is offered by a data source; programs that paste it get the
 //! bytes written to their pipe, again on a thread of their own. What the
 //! clipboard held when this side started is not reported, as on the other
@@ -37,7 +40,7 @@ use crate::files::{self, MIME_FILES};
 use crate::portal::{
     FILES_MAX, PIPE_WAIT, offer, offer_files, parse_files, pick, pick_files, read_all, write_all,
 };
-use crate::{ClipError, Clipboard, Formats, Gate, MIME_HTML, MIME_TEXT, OnChange};
+use crate::{ClipError, Clipboard, Formats, Gate, MIME_HTML, MIME_TEXT, OnChange, mark};
 
 /// How often the clipboard thread looks for requests from this side and for
 /// Wayland events.
@@ -102,6 +105,14 @@ impl Device {
             (Device::Wlr(d), Source::Wlr(s)) => d.set_selection(Some(s)),
             // A source always comes from the same manager as the device.
             _ => {}
+        }
+    }
+
+    /// Leaves the clipboard empty.
+    fn unset_selection(&self) {
+        match self {
+            Device::Ext(d) => d.set_selection(None),
+            Device::Wlr(d) => d.set_selection(None),
         }
     }
 }
@@ -180,7 +191,14 @@ impl State {
 
     /// A new selection; `None` when the clipboard was emptied.
     fn selection(&mut self, offer: Option<ObjectId>) {
-        let Some((offer, types)) = offer.and_then(|id| self.offers.remove(&id)) else {
+        let Some(id) = offer else {
+            if !self.starting && self.own.is_none() {
+                let generation = self.gate.begin_read();
+                self.gate.emptied(generation);
+            }
+            return;
+        };
+        let Some((offer, types)) = self.offers.remove(&id) else {
             return;
         };
         if self.starting || self.own.is_some() {
@@ -193,11 +211,19 @@ impl State {
         let r = thread::Builder::new()
             .name("clip-read".into())
             .spawn(move || {
-                let formats = read_offer(&conn, &offer, &types);
+                let read = read_offer(&conn, &offer, &types);
                 offer.destroy();
                 let _ = conn.flush();
-                if let Some(formats) = formats {
-                    gate.deliver(generation, formats);
+                match read {
+                    Read::Formats(formats) => {
+                        gate.deliver(generation, formats);
+                    }
+                    Read::Secret => {
+                        gate.secret(generation, mark::KDE_HINT);
+                    }
+                    Read::TooLarge => {
+                        gate.deliver(generation, Formats::new());
+                    }
                 }
             });
         if let Err(e) = r {
@@ -244,9 +270,32 @@ impl State {
     }
 }
 
+/// What [`read_offer`] read.
+enum Read {
+    Formats(Formats),
+    /// Offered with [`mark::KDE_HINT`] as `secret`.
+    Secret,
+    /// A type larger than may be sent.
+    TooLarge,
+}
+
 /// Reads the types worth sharing from `offer`: the file list, else text, HTML
-/// and PNG. `None` when it is not to be sent.
-fn read_offer(conn: &Connection, offer: &Offer, types: &[String]) -> Option<Formats> {
+/// and PNG.
+fn read_offer(conn: &Connection, offer: &Offer, types: &[String]) -> Read {
+    if let Some(hint) = mark::kde_hint(types) {
+        // Not read, it is taken for a secret: a copy kept back rather
+        // than a password sent.
+        let secret = match receive(conn, offer, hint, 64) {
+            Ok(v) => mark::kde_secret(&v),
+            Err(e) => {
+                eprintln!("clip: reading clipboard {hint}: {e}");
+                true
+            }
+        };
+        if secret {
+            return Read::Secret;
+        }
+    }
     let mut formats = Formats::new();
     if let Some(mime) = pick_files(types) {
         let paths = receive(conn, offer, mime, FILES_MAX).map(|d| parse_files(mime, &d));
@@ -268,12 +317,12 @@ fn read_offer(conn: &Connection, offer: &Offer, types: &[String]) -> Option<Form
             }
             Err(e) if e.kind() == ErrorKind::InvalidData => {
                 eprintln!("clip: clipboard {mime} {e}; not sent");
-                return None;
+                return Read::TooLarge;
             }
             Err(e) => eprintln!("clip: reading clipboard {mime}: {e}"),
         }
     }
-    Some(formats)
+    Read::Formats(formats)
 }
 
 /// The bytes `offer` gives as `mime`, at most `limit` of them.
@@ -508,6 +557,17 @@ impl Clipboard for WlrClipboard {
         self.gate.peer_set(&items);
         self.sets.send(items).map_err(|_| ClipError::Closed)
     }
+
+    fn clear(&mut self, fp: u64) -> Result<bool, ClipError> {
+        if !self.gate.peer_clear(fp) {
+            return Ok(false);
+        }
+        // Nothing to offer: the clipboard thread empties the selection.
+        self.sets
+            .send(Formats::new())
+            .map_err(|_| ClipError::Closed)?;
+        Ok(true)
+    }
 }
 
 /// The clipboard thread: reads the Wayland events and makes what the peer
@@ -561,8 +621,19 @@ impl Owner {
             .map_err(|e| e.to_string())
     }
 
-    /// Makes `items` from the peer the selection.
+    /// Makes `items` from the peer the selection; none empties it, if this
+    /// side's source is still the selection.
     fn take(&mut self, items: Formats) {
+        if items.is_empty() {
+            if let Some((own, _)) = self.state.own.take() {
+                self.device.unset_selection();
+                own.destroy();
+                if let Err(e) = self.queue.flush() {
+                    eprintln!("clip: emptying the clipboard: {e}");
+                }
+            }
+            return;
+        }
         let (data, types) = match files::files_of(&items) {
             Some(paths) => offer_files(&paths),
             None => offer(items),

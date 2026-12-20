@@ -107,6 +107,11 @@ pub struct ClipJoiner {
     /// Size of the offer being put together; 0 when none is.
     total: usize,
     buf: Vec<u8>,
+    /// The offer the peer emptied last (`ClipClear`). The writer sends a
+    /// `ClipClear` as soon as it has one, ahead of the parts and the whole
+    /// offer still waiting their turn, so what comes of that offer after it
+    /// is dropped rather than put on the clipboard.
+    cleared: Option<u32>,
 }
 
 impl ClipJoiner {
@@ -137,6 +142,11 @@ impl ClipJoiner {
                 max: total,
             });
         }
+        if self.cleared == Some(seq) {
+            self.total = 0;
+            self.buf = Vec::new();
+            return Ok(None);
+        }
         if offset == 0 {
             self.seq = seq;
             self.total = total;
@@ -160,6 +170,25 @@ impl ClipJoiner {
             m @ Msg::ClipOffer { .. } => Ok(Some(m)),
             _ => Err(ProtoError::UnknownTag(bytes[0])),
         }
+    }
+
+    /// The peer emptied its offer `seq` (`ClipClear`): what came of it is
+    /// dropped, and its parts still to come are not put together. Returns
+    /// whether some of it had come.
+    pub fn clear(&mut self, seq: u32) -> bool {
+        self.cleared = Some(seq);
+        if self.total == 0 || self.seq != seq {
+            return false;
+        }
+        self.total = 0;
+        self.buf = Vec::new();
+        true
+    }
+
+    /// Whether offer `seq`, come whole, was emptied by the peer before it
+    /// came: it is not to be put on the clipboard.
+    pub fn cleared(&self, seq: u32) -> bool {
+        self.cleared == Some(seq)
     }
 }
 
@@ -259,6 +288,50 @@ mod tests {
             vec![Msg::ClipOffer {
                 seq: 2,
                 formats: formats(b'b', 1 << 20)
+            }]
+        );
+    }
+
+    #[test]
+    fn an_offer_emptied_before_it_came_in_full_is_dropped() {
+        let (mut s, mut j) = (ClipSender::new(), ClipJoiner::new());
+        s.offer(1, formats(b'a', 1 << 20)).unwrap();
+        for _ in 0..3 {
+            let Some(Msg::ClipPart {
+                seq,
+                offset,
+                total,
+                data,
+            }) = s.next()
+            else {
+                panic!("expected a part");
+            };
+            s.acked(data.len() as u32);
+            assert_eq!(j.part(seq, offset, total, &data).unwrap(), None);
+        }
+        // The peer's ClipClear overtakes the parts still to come.
+        assert!(j.clear(1));
+        assert_eq!(
+            drain(&mut s, &mut j),
+            ((1 << 20) / CLIP_PART_MAX - 2, vec![])
+        );
+        assert!(j.cleared(1));
+
+        // Emptied before any part came.
+        assert!(!j.clear(2));
+        s.offer(2, formats(b'b', 1 << 20)).unwrap();
+        assert_eq!(drain(&mut s, &mut j).1, vec![]);
+        // A whole offer is the caller's to drop.
+        assert!(j.cleared(2));
+
+        // The next offer comes as before.
+        assert!(!j.cleared(3));
+        s.offer(3, formats(b'c', 1 << 20)).unwrap();
+        assert_eq!(
+            drain(&mut s, &mut j).1,
+            vec![Msg::ClipOffer {
+                seq: 3,
+                formats: formats(b'c', 1 << 20)
             }]
         );
     }

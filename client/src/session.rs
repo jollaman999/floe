@@ -352,6 +352,17 @@ impl Connection {
                     *clip_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, formats));
                     out.send(Out::Clip).is_ok()
                 }
+                Msg::ClipClear { seq } => {
+                    // Not taken by the writer yet: never sent, nothing to
+                    // empty there.
+                    let mut slot = clip_slot.lock().unwrap_or_else(|e| e.into_inner());
+                    if slot.as_ref().is_some_and(|(s, _)| *s == seq) {
+                        *slot = None;
+                        return true;
+                    }
+                    drop(slot);
+                    out.send(Out::Send(Msg::ClipClear { seq })).is_ok()
+                }
                 m => out.send(Out::Send(m)).is_ok(),
             });
             if link.files_enabled() {
@@ -462,6 +473,7 @@ fn kind(m: &Msg) -> &'static str {
         Msg::DragEdges { .. } => "DragEdges",
         Msg::DragOver { .. } => "DragOver",
         Msg::DragSend { .. } => "DragSend",
+        Msg::ClipClear { .. } => "ClipClear",
     }
 }
 
@@ -533,8 +545,24 @@ fn control_loop(
             m => m,
         };
         let msg = match (msg, clip) {
+            (Msg::ClipOffer { seq, .. }, Some(_)) if joiner.cleared(seq) => {
+                log(format!(
+                    "clipboard {seq} from the server: emptied there before it came, dropped"
+                ));
+                continue;
+            }
             (Msg::ClipOffer { seq, formats }, Some(link)) => {
                 link.offer(seq, formats);
+                continue;
+            }
+            (Msg::ClipClear { seq }, Some(link)) => {
+                if joiner.clear(seq) {
+                    log(format!(
+                        "clipboard {seq} from the server: emptied there while coming, dropped"
+                    ));
+                } else {
+                    link.clear(seq);
+                }
                 continue;
             }
             (m, _) => m,
@@ -1162,6 +1190,89 @@ mod tests {
         assert!(client.join().unwrap().is_ok());
         assert!(*fake.dropped.lock().unwrap());
         assert_eq!(fake.wait_sets(1).len(), 1);
+    }
+
+    #[test]
+    fn an_emptied_clipboard_is_emptied_on_the_other_side() {
+        use crate::cliplink::tests::{Boxed, FakeClipboard, text};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _udp = UdpSocket::bind(addr).unwrap();
+        let fake = FakeClipboard::default();
+        let link = Arc::new(ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap());
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let cfg = ClientConfig {
+            server: addr,
+            secret: "pw".into(),
+            trust: pinned(),
+            name: "test-desk".into(),
+        };
+        let client = {
+            let ev_tx = ev_tx.clone();
+            thread::spawn(move || {
+                let inj = InjectorHandle {
+                    cmds: cmd_tx.into(),
+                    direct: None,
+                    clip: Some(link),
+                };
+                serve(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx)
+            })
+        };
+
+        let mut server = accept(&listener);
+        server
+            .send(&Msg::ClipOffer {
+                seq: 4,
+                formats: text("from the server"),
+            })
+            .unwrap();
+        assert_eq!(fake.wait_sets(1), vec![text("from the server")]);
+        server.send(&Msg::ClipClear { seq: 4 }).unwrap();
+        assert_eq!(fake.wait_sets(2)[1], Formats::new());
+
+        fake.change(text("copied here"));
+        assert_eq!(
+            server.recv().unwrap(),
+            Msg::ClipOffer {
+                seq: 0,
+                formats: text("copied here")
+            }
+        );
+        // The backend reports what it sent gone with an empty list.
+        fake.change(Formats::new());
+        assert_eq!(server.recv().unwrap(), Msg::ClipClear { seq: 0 });
+
+        // A large offer the server empties while its parts are on the way:
+        // the parts after the ClipClear are not put together.
+        let big = vec![(clip::MIME_TEXT.to_owned(), vec![b'p'; 1 << 20])];
+        let mut parts = proto::ClipSender::new();
+        parts.offer(5, big).unwrap();
+        let mut sent = 0;
+        while let Some(m) = parts.next() {
+            if sent == 3 {
+                server.send(&Msg::ClipClear { seq: 5 }).unwrap();
+            }
+            if let Msg::ClipPart { data, .. } = &m {
+                parts.acked(data.len() as u32);
+            }
+            server.send(&m).unwrap();
+            sent += 1;
+        }
+        assert!(sent > 3, "{sent}");
+        server
+            .send(&Msg::ClipOffer {
+                seq: 6,
+                formats: text("after"),
+            })
+            .unwrap();
+        assert_eq!(
+            fake.wait_sets(3),
+            vec![text("from the server"), Formats::new(), text("after")]
+        );
+
+        ev_tx.send(Event::Stop).unwrap();
+        assert!(client.join().unwrap().is_ok());
     }
 
     #[test]

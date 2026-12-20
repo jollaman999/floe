@@ -6,7 +6,9 @@
 //! `text/uri-list`, read as [`MIME_FILES`]; offered under all three and as
 //! their paths in text).
 //! XFixes reports each new owner of the selection; a change whose owner is
-//! this side's own window is this side's own and is not reported. Large
+//! this side's own window is this side's own and is not reported, and no
+//! owner is a clipboard emptied ([`Gate::emptied`]). A copy offering
+//! [`mark::KDE_HINT`] as `secret` is not read ([`Gate::secret`]). Large
 //! contents are read in pieces (`INCR`); contents this side offers are
 //! written in one property, up to what the X server takes in one request.
 //!
@@ -37,7 +39,7 @@ use x11rb::wrapper::ConnectionExt as _;
 use crate::convert::{normalize_html, normalize_text};
 use crate::files::{self, MIME_FILES};
 use crate::portal::{FILES_MAX, GNOME_FILES, MATE_FILES};
-use crate::{ClipError, Clipboard, Formats, Gate, MIME_HTML, MIME_PNG, MIME_TEXT, OnChange};
+use crate::{ClipError, Clipboard, Formats, Gate, MIME_HTML, MIME_PNG, MIME_TEXT, OnChange, mark};
 
 /// How long a read waits for the owner of the selection to answer.
 const READ_WAIT: Duration = Duration::from_secs(2);
@@ -56,6 +58,7 @@ struct Atoms {
     gnome_files: Atom,
     mate_files: Atom,
     uri_list: Atom,
+    kde_hint: Atom,
     incr: Atom,
     prop: Atom,
 }
@@ -80,6 +83,7 @@ impl Atoms {
             gnome_files: atom(GNOME_FILES.as_bytes())?,
             mate_files: atom(MATE_FILES.as_bytes())?,
             uri_list: atom(MIME_FILES.as_bytes())?,
+            kde_hint: atom(mark::KDE_HINT.as_bytes())?,
             incr: atom(b"INCR")?,
             prop: atom(b"FLOE_SELECTION")?,
         })
@@ -193,6 +197,18 @@ impl Clipboard for X11Clipboard {
         self.wake.wake();
         Ok(())
     }
+
+    fn clear(&mut self, fp: u64) -> Result<bool, ClipError> {
+        if !self.gate.peer_clear(fp) {
+            return Ok(false);
+        }
+        // Nothing to offer: the selection thread lets the selection go.
+        self.sets
+            .send(Formats::new())
+            .map_err(|_| ClipError::Closed)?;
+        self.wake.wake();
+        Ok(true)
+    }
 }
 
 /// What to offer for copied files: GNOME's and MATE's own types, which file
@@ -257,11 +273,17 @@ impl Owner {
         }
     }
 
+    /// Takes the selection for `items`; none leaves it with no owner, empty.
     fn take(&mut self, items: Formats) {
+        let owner = if items.is_empty() {
+            x11rb::NONE
+        } else {
+            self.window
+        };
         self.offered = items;
         let r = self
             .conn
-            .set_selection_owner(self.window, self.atoms.clipboard, x11rb::CURRENT_TIME)
+            .set_selection_owner(owner, self.atoms.clipboard, x11rb::CURRENT_TIME)
             .map(|_| ())
             .and_then(|_| self.conn.flush().map_err(Into::into));
         if let Err(e) = r {
@@ -272,15 +294,27 @@ impl Owner {
     fn event(&mut self, ev: Event) {
         match ev {
             Event::XfixesSelectionNotify(ev) => {
-                if ev.owner == self.window || ev.owner == x11rb::NONE {
+                if ev.owner == self.window {
                     return;
                 }
                 let generation = self.gate.begin_read();
+                // Only a new owner is asked for, so none is a program
+                // emptying the selection, not one going away.
+                if ev.owner == x11rb::NONE {
+                    self.gate.emptied(generation);
+                    return;
+                }
                 match read(&self.reader) {
-                    Ok(formats) => {
+                    Ok(Some(formats)) => {
                         self.gate.deliver(generation, formats);
                     }
-                    Err(e) => eprintln!("clip: reading the X clipboard: {e}"),
+                    Ok(None) => {
+                        self.gate.secret(generation, mark::KDE_HINT);
+                    }
+                    Err(e) => {
+                        eprintln!("clip: reading the X clipboard: {e}");
+                        self.gate.deliver(generation, Formats::new());
+                    }
                 }
             }
             Event::SelectionRequest(req) => self.answer(&req),
@@ -383,8 +417,11 @@ impl Owner {
     }
 }
 
-/// Reads what the owner of the selection offers in the three shared types.
-fn read((conn, window, atoms): &(RustConnection, Window, Atoms)) -> Result<Formats, ClipError> {
+/// Reads what the owner of the selection offers in the three shared types;
+/// `None` when it offers [`mark::KDE_HINT`] as `secret`, without reading more.
+fn read(
+    (conn, window, atoms): &(RustConnection, Window, Atoms),
+) -> Result<Option<Formats>, ClipError> {
     let targets = fetch(conn, *window, atoms, atoms.targets)?
         .map(|b| {
             b.chunks_exact(4)
@@ -392,6 +429,13 @@ fn read((conn, window, atoms): &(RustConnection, Window, Atoms)) -> Result<Forma
                 .collect::<Vec<Atom>>()
         })
         .unwrap_or_default();
+    // Refused, it is taken for a secret: a copy kept back rather than a
+    // password sent.
+    if targets.contains(&atoms.kde_hint)
+        && fetch(conn, *window, atoms, atoms.kde_hint)?.is_none_or(|v| mark::kde_secret(&v))
+    {
+        return Ok(None);
+    }
     let mut out = Formats::new();
     if let Some(files) = read_files(conn, *window, atoms, &targets)? {
         out.push((MIME_FILES.into(), files));
@@ -414,7 +458,7 @@ fn read((conn, window, atoms): &(RustConnection, Window, Atoms)) -> Result<Forma
     {
         out.push((MIME_PNG.into(), b));
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// The copied files offered in `targets`, as a [`MIME_FILES`] list of local

@@ -69,6 +69,9 @@ enum Job {
     /// Lets go of the mount of copy `id`, if the clipboard holds its paths.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Withdraw(u64),
+    /// Empties the clipboard if it still holds the peer's offer of this
+    /// fingerprint (`ClipClear`).
+    Clear(u64),
 }
 
 /// Jobs waiting for the clipboard.
@@ -114,6 +117,20 @@ impl Inner {
         match r {
             Ok(()) => (self.releaser())(),
             Err(e) => note(&format!("setting the clipboard: {e}")),
+        }
+    }
+
+    /// Empties the clipboard if it still holds the offer of fingerprint
+    /// `fp`.
+    fn clear(&self, fp: u64) {
+        let r = lock(&self.clipboard).clear(fp);
+        match r {
+            Ok(true) => {
+                note("clipboard emptied: the peer emptied its own");
+                (self.releaser())();
+            }
+            Ok(false) => note("clipboard not emptied: it changed since the peer's offer"),
+            Err(e) => note(&format!("emptying the clipboard: {e}")),
         }
     }
 
@@ -279,6 +296,9 @@ pub(crate) struct ClipLink {
     inner: Arc<Inner>,
     /// `seq` of the next `ClipOffer`; kept across connections.
     seq: Arc<AtomicU32>,
+    /// `seq` and fingerprint of the peer's offer put last, for its
+    /// `ClipClear`.
+    last: Mutex<Option<(u32, u64)>>,
     files: Arc<FilesSlot>,
     /// Where local changes go while connected ([`ClipLink::connect`]).
     /// Apart from the clipboard, so that connecting does not wait for a
@@ -317,6 +337,7 @@ impl ClipLink {
         Ok(ClipLink {
             inner,
             seq: Arc::new(AtomicU32::new(0)),
+            last: Mutex::new(None),
             files: Arc::new(Mutex::new(None)),
             peer: Arc::default(),
             watching: Once::new(),
@@ -413,7 +434,20 @@ impl ClipLink {
     pub fn connect(&self, mut send: impl FnMut(Msg) -> bool + Send + 'static) {
         let seq = self.seq.clone();
         let files = self.files.clone();
+        // The offer the clipboard holds, sent on this connection.
+        let mut sent: Option<u32> = None;
         let before = lock(&self.peer).replace(Box::new(move |formats| {
+            if formats.is_empty() {
+                // What was reported last went off the clipboard.
+                if let Some(seq) = sent.take() {
+                    note(&format!(
+                        "clipboard {seq} emptied here: emptying it on the peer"
+                    ));
+                    send(Msg::ClipClear { seq });
+                }
+                return;
+            }
+            sent = None;
             let shared = lock(&files).clone();
             let formats = match shared {
                 Some(f) => match f.route(formats) {
@@ -442,7 +476,9 @@ impl ClipLink {
                 "clipboard {seq} to the peer: {}",
                 describe(&formats)
             ));
-            if !send(Msg::ClipOffer { seq, formats }) {
+            if send(Msg::ClipOffer { seq, formats }) {
+                sent = Some(seq);
+            } else {
                 note("clipboard change not sent: the connection is gone");
             }
         }));
@@ -482,8 +518,24 @@ impl ClipLink {
             f.cancel_incoming();
         }
         let formats = files::without_files(formats);
+        *lock(&self.last) = clip::fingerprint(&formats).map(|fp| (seq, fp));
         if !formats.is_empty() {
             self.inner.queue(formats);
+        }
+    }
+
+    /// Empties the clipboard, soon, if it still holds the peer's offer
+    /// `seq`: the peer emptied its own (`ClipClear`).
+    pub fn clear(&self, seq: u32) {
+        let last = *lock(&self.last);
+        match last {
+            Some((s, fp)) if s == seq => {
+                *lock(&self.last) = None;
+                self.inner.ask(Job::Clear(fp));
+            }
+            _ => note(&format!(
+                "clipboard {seq} emptied on the peer: not the offer put here last"
+            )),
         }
     }
 }
@@ -519,6 +571,7 @@ fn set_loop(inner: &Inner) {
             Job::Offer(feed, answer, root) => inner.offer(feed, answer, &root),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Job::Withdraw(id) => inner.withdraw(id),
+            Job::Clear(fp) => inner.clear(fp),
         }
     }
 }
@@ -585,6 +638,17 @@ pub(crate) mod tests {
             *lock(&self.0.now) = formats.clone();
             lock(&self.0.sets).push(formats);
             Ok(())
+        }
+
+        /// Empties it when it holds `fp`, recording an empty set.
+        fn clear(&mut self, fp: u64) -> Result<bool, ClipError> {
+            let mut now = lock(&self.0.now);
+            if clip::fingerprint(&now) != Some(fp) {
+                return Ok(false);
+            }
+            now.clear();
+            lock(&self.0.sets).push(Formats::new());
+            Ok(true)
         }
     }
 
@@ -711,6 +775,60 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_emptied_clipboard_empties_the_offer_on_the_peer_once() {
+        let fake = FakeClipboard::default();
+        let link = ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap();
+        let (got, send) = collector();
+        fake.change(text("before"));
+        fake.change(Formats::new());
+        link.connect(send);
+        fake.change(text("pw"));
+        fake.change(Formats::new());
+        fake.change(Formats::new());
+        fake.change(text("b"));
+        // Gone too large to send: what the peer holds is not this side's.
+        let room = proto::MAX_FRAME_LEN - clip::offer_len(&text(""));
+        fake.change(vec![(MIME_TEXT.to_owned(), vec![b'x'; room + 1])]);
+        fake.change(Formats::new());
+        assert_eq!(
+            *lock(&got),
+            vec![
+                Msg::ClipOffer {
+                    seq: 0,
+                    formats: text("pw")
+                },
+                Msg::ClipClear { seq: 0 },
+                Msg::ClipOffer {
+                    seq: 1,
+                    formats: text("b")
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn the_peers_clear_empties_its_offer_only_while_it_is_there() {
+        let fake = FakeClipboard::default();
+        let link = ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap();
+        link.offer(5, text("pw"));
+        assert_eq!(fake.wait_sets(1), vec![text("pw")]);
+        link.clear(4);
+        link.clear(5);
+        link.clear(5);
+        assert_eq!(fake.wait_sets(2), vec![text("pw"), Formats::new()]);
+
+        link.offer(6, text("q"));
+        assert_eq!(fake.wait_sets(3).len(), 3);
+        fake.change(text("copied since"));
+        link.clear(6);
+        link.offer(7, text("r"));
+        assert_eq!(
+            fake.wait_sets(4),
+            vec![text("pw"), Formats::new(), text("q"), text("r")]
+        );
+    }
+
+    #[test]
     fn offers_waiting_for_a_slow_clipboard_collapse_to_the_newest() {
         let fake = FakeClipboard::default();
         let (started_tx, started) = mpsc::channel();
@@ -813,6 +931,7 @@ pub(crate) mod tests {
                 Job::Withdraw(id) => format!("withdraw {id}"),
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 Job::Offer(..) => "offer".into(),
+                Job::Clear(fp) => format!("clear {fp}"),
             })
             .collect();
         #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -64,6 +64,9 @@ enum Job {
     /// Lets go of the mount of copy `id`, if the clipboard holds its paths.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Withdraw(u64),
+    /// Empties the clipboard if it still holds the client's offer of this
+    /// fingerprint (`ClipClear`).
+    Clear(u64),
 }
 
 /// Jobs waiting for the clipboard.
@@ -109,6 +112,20 @@ impl Inner {
         match r {
             Ok(()) => (self.releaser())(),
             Err(e) => note(&format!("setting the clipboard: {e}")),
+        }
+    }
+
+    /// Empties the clipboard if it still holds the offer of fingerprint
+    /// `fp`.
+    fn clear(&self, fp: u64) {
+        let r = lock(&self.clipboard).clear(fp);
+        match r {
+            Ok(true) => {
+                note("clipboard emptied: the client emptied its own");
+                (self.releaser())();
+            }
+            Ok(false) => note("clipboard not emptied: it changed since the client's offer"),
+            Err(e) => note(&format!("emptying the clipboard: {e}")),
         }
     }
 
@@ -274,6 +291,9 @@ pub(crate) struct ClipLink {
     inner: Arc<Inner>,
     /// `seq` of the next `ClipOffer`; kept across connections.
     seq: Arc<AtomicU32>,
+    /// `seq` and fingerprint of the client's offer put last, for its
+    /// `ClipClear`.
+    last: Mutex<Option<(u32, u64)>>,
     files: Arc<FilesSlot>,
     /// Where local changes go while connected ([`ClipLink::connect`]).
     /// Apart from the clipboard, so that connecting does not wait for a
@@ -312,6 +332,7 @@ impl ClipLink {
         Ok(ClipLink {
             inner,
             seq: Arc::new(AtomicU32::new(0)),
+            last: Mutex::new(None),
             files: Arc::new(Mutex::new(None)),
             peer: Arc::default(),
             watching: Once::new(),
@@ -397,7 +418,20 @@ impl ClipLink {
     pub fn connect(&self, mut send: impl FnMut(Msg) -> bool + Send + 'static) {
         let seq = self.seq.clone();
         let files = self.files.clone();
+        // The offer the clipboard holds, sent through this `send`.
+        let mut sent: Option<u32> = None;
         let before = lock(&self.peer).replace(Box::new(move |formats| {
+            if formats.is_empty() {
+                // What was reported last went off the clipboard.
+                if let Some(seq) = sent.take() {
+                    note(&format!(
+                        "clipboard {seq} emptied here: emptying it on the clients"
+                    ));
+                    send(Msg::ClipClear { seq });
+                }
+                return;
+            }
+            sent = None;
             let shared = lock(&files).clone();
             if let Some(f) = &shared {
                 match files::files_of(&formats) {
@@ -423,7 +457,9 @@ impl ClipLink {
                 "clipboard {seq} to the peer: {}",
                 describe(&formats)
             ));
-            if !send(Msg::ClipOffer { seq, formats }) {
+            if send(Msg::ClipOffer { seq, formats }) {
+                sent = Some(seq);
+            } else {
                 note("clipboard change not sent: the connection is gone");
             }
         }));
@@ -463,8 +499,25 @@ impl ClipLink {
             f.cancel_incoming();
         }
         let formats = files::without_files(formats);
+        *lock(&self.last) = clip::fingerprint(&formats).map(|fp| (seq, fp));
         if !formats.is_empty() {
             self.inner.queue(formats);
+        }
+    }
+
+    /// Empties the clipboard, soon, if it still holds the offer `seq` put
+    /// last: the client that made it emptied its own (`ClipClear`). The
+    /// hub tells which client's offer was put last.
+    pub fn clear(&self, seq: u32) {
+        let last = *lock(&self.last);
+        match last {
+            Some((s, fp)) if s == seq => {
+                *lock(&self.last) = None;
+                self.inner.ask(Job::Clear(fp));
+            }
+            _ => note(&format!(
+                "clipboard {seq} emptied on the client: not the offer put here last"
+            )),
         }
     }
 }
@@ -500,6 +553,7 @@ fn set_loop(inner: &Inner) {
             Job::Offer(feed, answer, root) => inner.offer(feed, answer, &root),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Job::Withdraw(id) => inner.withdraw(id),
+            Job::Clear(fp) => inner.clear(fp),
         }
     }
 }
@@ -566,6 +620,17 @@ pub(crate) mod tests {
             *lock(&self.0.now) = formats.clone();
             lock(&self.0.sets).push(formats);
             Ok(())
+        }
+
+        /// Empties it when it holds `fp`, recording an empty set.
+        fn clear(&mut self, fp: u64) -> Result<bool, ClipError> {
+            let mut now = lock(&self.0.now);
+            if clip::fingerprint(&now) != Some(fp) {
+                return Ok(false);
+            }
+            now.clear();
+            lock(&self.0.sets).push(Formats::new());
+            Ok(true)
         }
     }
 
@@ -774,6 +839,7 @@ pub(crate) mod tests {
                 Job::Withdraw(id) => format!("withdraw {id}"),
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 Job::Offer(..) => "offer".into(),
+                Job::Clear(fp) => format!("clear {fp}"),
             })
             .collect();
         #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -20,6 +20,11 @@
 //! The server joins an InputCapture session (version 2) the same way. The
 //! portal lets it read the clipboard only while it captures input; see
 //! [`Refresh`].
+//!
+//! The portal tells the types of each change: none is a clipboard emptied
+//! ([`Gate::emptied`]), and a copy offering [`mark::KDE_HINT`] is read as
+//! that type first, so a secret is not read ([`Gate::secret`]). Whether the
+//! desktop passes the type on is up to its portal.
 
 use std::collections::HashMap;
 use std::ffi::{c_int, c_ulong};
@@ -38,7 +43,7 @@ use zbus::{MatchRule, Message};
 
 use crate::convert::{normalize_html, normalize_text};
 use crate::files::{self, MIME_FILES};
-use crate::{ClipError, Clipboard, Formats, Gate, MIME_HTML, MIME_PNG, MIME_TEXT, OnChange};
+use crate::{ClipError, Clipboard, Formats, Gate, MIME_HTML, MIME_PNG, MIME_TEXT, OnChange, mark};
 
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
@@ -238,20 +243,41 @@ impl Clipboard for PortalClipboard {
         };
         // In place before the call, so a transfer asked for right after finds it.
         *lock(&s.offered) = offered;
-        let options: HashMap<&str, Value> = HashMap::from([("mime_types", types.into())]);
-        let r = s.conn.call_method(
+        if let Err(e) = set_selection(s, types) {
+            lock(&s.offered).clear();
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn clear(&mut self, fp: u64) -> Result<bool, ClipError> {
+        let s = &self.shared;
+        if s.closed.load(Ordering::Relaxed) {
+            return Err(ClipError::Closed);
+        }
+        if !s.gate.peer_clear(fp) {
+            return Ok(false);
+        }
+        lock(&s.offered).clear();
+        // A selection of no type: nothing to paste.
+        set_selection(s, Vec::new())?;
+        Ok(true)
+    }
+}
+
+/// `Clipboard.SetSelection`: this session offers `types`.
+fn set_selection(s: &Shared, types: Vec<&str>) -> Result<(), ClipError> {
+    let options: HashMap<&str, Value> = HashMap::from([("mime_types", types.into())]);
+    s.conn
+        .call_method(
             Some(PORTAL),
             PORTAL_PATH,
             Some(CLIPBOARD),
             "SetSelection",
             &(&s.session, options),
-        );
-        if let Err(e) = r {
-            lock(&s.offered).clear();
-            return Err(call_err(e));
-        }
-        Ok(())
-    }
+        )
+        .map(|_| ())
+        .map_err(call_err)
 }
 
 /// Every type to offer for canonical `items`, in order, and the data of each.
@@ -427,6 +453,12 @@ fn signals(iter: MessageIterator, s: Arc<Shared>) {
                 }
                 lock(&s.offered).clear();
                 *lock(&s.unread) = None;
+                if mime_types.is_empty() {
+                    let generation = s.gate.begin_read();
+                    s.latest.store(generation, Ordering::Relaxed);
+                    s.gate.emptied(generation);
+                    continue;
+                }
                 start_read(&s, mime_types);
             }
             Signal::Transfer {
@@ -452,6 +484,21 @@ fn signals(iter: MessageIterator, s: Arc<Shared>) {
 
 /// Reads what another program offers and reports it.
 fn read_change(s: &Shared, offered: &[String], generation: u64) {
+    if let Some(hint) = mark::kde_hint(offered) {
+        // Not read, it is taken for a secret: a copy kept back rather
+        // than a password sent.
+        let secret = match read_selection(s, hint, 64) {
+            Ok(v) => mark::kde_secret(&v),
+            Err(e) => {
+                eprintln!("clip: reading clipboard {hint}: {e}");
+                true
+            }
+        };
+        if secret {
+            s.gate.secret(generation, mark::KDE_HINT);
+            return;
+        }
+    }
     let mut formats = Vec::new();
     let mut failed = false;
     if let Some(mime) = pick_files(offered) {
@@ -477,6 +524,7 @@ fn read_change(s: &Shared, offered: &[String], generation: u64) {
             }
             Err(e) if e.kind() == io::ErrorKind::InvalidData => {
                 eprintln!("clip: clipboard {mime} {e}; not sent");
+                s.gate.deliver(generation, Vec::new());
                 return;
             }
             Err(e) => {

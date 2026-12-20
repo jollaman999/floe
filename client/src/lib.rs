@@ -14,7 +14,9 @@
 //!
 //! When the portal grants clipboard access, the desktop clipboard is shared
 //! with the server both ways: a change made by another program goes out as
-//! `ClipOffer`, and the server's offers are put on the clipboard. Files
+//! `ClipOffer`, and the server's offers are put on the clipboard; an offer
+//! emptied on one side (`ClipClear`) is emptied on the other while it is
+//! still there. Files
 //! copied in a file manager travel both ways too, over a second connection.
 //!
 //! In an X11 session (Xfce and other X11 desktops: `XDG_SESSION_TYPE=x11`, or

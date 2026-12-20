@@ -6,7 +6,9 @@
 //! file URLs, for Finder to paste; files copied here are not read, nor an
 //! image only on the pasteboard as TIFF. The pasteboard has no change
 //! notification; a thread compares its change count four times a second.
-//! Changes this side made are not reported.
+//! Changes this side made are not reported. A change leaving no type is a
+//! pasteboard emptied ([`Gate::emptied`]); one with a type of
+//! [`mark::mac`] is not read ([`Gate::secret`]).
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::os::unix::ffi::OsStrExt;
@@ -18,7 +20,7 @@ use std::time::Duration;
 
 use crate::convert::{normalize_html, normalize_text};
 use crate::files::{self, MIME_FILES};
-use crate::{ClipError, Clipboard, Formats, Gate, MIME_HTML, MIME_PNG, MIME_TEXT, OnChange};
+use crate::{ClipError, Clipboard, Formats, Gate, MIME_HTML, MIME_PNG, MIME_TEXT, OnChange, mark};
 
 type Id = *mut c_void;
 type Sel = *mut c_void;
@@ -111,16 +113,56 @@ fn types() -> [(&'static str, Id); 3] {
     }
 }
 
+/// What a change left on the pasteboard.
+enum Read {
+    Formats(Formats),
+    /// No type at all.
+    Empty,
+    /// A copy with this mark.
+    Secret(&'static str),
+}
+
+/// The type names the pasteboard holds now.
+///
+/// # Safety
+/// Calls into the Objective-C runtime; keep a [`Pool`] alive around it.
+unsafe fn type_names(pb: Id) -> Vec<String> {
+    unsafe {
+        let list = msg!(Id; pb, c"types");
+        if list.is_null() {
+            return Vec::new();
+        }
+        let n = msg!(usize; list, c"count");
+        (0..n)
+            .filter_map(|i| {
+                let s = msg!(Id; list, c"objectAtIndex:", i => usize);
+                if s.is_null() {
+                    return None;
+                }
+                let p = msg!(*const c_char; s, c"UTF8String");
+                (!p.is_null()).then(|| CStr::from_ptr(p).to_string_lossy().into_owned())
+            })
+            .collect()
+    }
+}
+
 /// What the pasteboard holds in the three types, and its change count.
-fn read() -> Result<(Formats, isize), ClipError> {
+fn read() -> Result<(Read, isize), ClipError> {
     let max = proto::MAX_FRAME_LEN;
     let _pool = Pool::new();
     let mut formats = Vec::new();
-    // SAFETY: NSPasteboard and NSData methods; the bytes are copied while the
-    // pool keeps the data object alive.
+    // SAFETY: NSPasteboard, NSArray, NSString and NSData methods; the bytes
+    // are copied while the pool keeps the objects alive.
     unsafe {
         let pb = pasteboard()?;
         let count = msg!(isize; pb, c"changeCount");
+        let names = type_names(pb);
+        if names.is_empty() {
+            return Ok((Read::Empty, count));
+        }
+        if let Some(m) = mark::mac(&names) {
+            return Ok((Read::Secret(m), count));
+        }
         for (mime, ty) in types() {
             let data = msg!(Id; pb, c"dataForType:", ty => Id);
             if data.is_null() {
@@ -145,7 +187,21 @@ fn read() -> Result<(Formats, isize), ClipError> {
                 formats.push((mime.to_owned(), value));
             }
         }
-        Ok((formats, count))
+        Ok((Read::Formats(formats), count))
+    }
+}
+
+/// Empties the pasteboard if its change count is still `own`, what this
+/// side wrote last; returns the change count after, or `None`.
+fn clear_if(own: isize) -> Result<Option<isize>, ClipError> {
+    let _pool = Pool::new();
+    // SAFETY: NSPasteboard methods with no arguments.
+    unsafe {
+        let pb = pasteboard()?;
+        if msg!(isize; pb, c"changeCount") != own {
+            return Ok(None);
+        }
+        Ok(Some(msg!(isize; pb, c"clearContents")))
     }
 }
 
@@ -295,14 +351,22 @@ fn watch_loop(shared: &Shared, mut last: isize) {
         }
         let generation = shared.gate.begin_read();
         match read() {
-            Ok((formats, at)) => {
+            Ok((read, at)) => {
                 last = at;
-                shared.gate.deliver(generation, formats);
+                match read {
+                    Read::Formats(formats) => shared.gate.deliver(generation, formats),
+                    Read::Empty => shared.gate.emptied(generation),
+                    Read::Secret(m) => shared.gate.secret(generation, m),
+                };
             }
             Err(e @ ClipError::TooLarge { .. }) => {
-                eprintln!("clip: clipboard change {e}; not sent")
+                eprintln!("clip: clipboard change {e}; not sent");
+                shared.gate.deliver(generation, Vec::new());
             }
-            Err(e) => eprintln!("clip: reading the pasteboard: {e}"),
+            Err(e) => {
+                eprintln!("clip: reading the pasteboard: {e}");
+                shared.gate.deliver(generation, Vec::new());
+            }
         }
     }
 }
@@ -331,6 +395,23 @@ impl Clipboard for MacClipboard {
         self.shared.own.store(count, Ordering::Release);
         Ok(())
     }
+
+    fn clear(&mut self, fp: u64) -> Result<bool, ClipError> {
+        let _writing = self
+            .shared
+            .writing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !self.shared.gate.peer_clear(fp) {
+            return Ok(false);
+        }
+        // Changed since by another program, whose change is yet to be read.
+        let Some(count) = clear_if(self.shared.own.load(Ordering::Acquire))? else {
+            return Ok(false);
+        };
+        self.shared.own.store(count, Ordering::Release);
+        Ok(true)
+    }
 }
 
 #[cfg(test)]
@@ -338,6 +419,73 @@ mod tests {
     use super::*;
     use std::fs;
     use std::process::Command;
+    use std::sync::Mutex;
+
+    /// Empties the pasteboard and puts `items`, (type, bytes), as another
+    /// program would.
+    fn put_raw(items: &[(&str, &[u8])]) {
+        let _pool = Pool::new();
+        // SAFETY: NSString, NSData and NSPasteboard methods; the objects are
+        // autoreleased into the pool.
+        unsafe {
+            let pb = pasteboard().unwrap();
+            let string = objc_getClass(c"NSString".as_ptr());
+            let data_class = objc_getClass(c"NSData".as_ptr());
+            msg!(isize; pb, c"clearContents");
+            for (ty, bytes) in items {
+                let name = CString::new(*ty).unwrap();
+                let t = msg!(Id; string, c"stringWithUTF8String:", name.as_ptr() => *const c_char);
+                let d = msg!(Id; data_class, c"dataWithBytes:length:",
+                    bytes.as_ptr() as *const c_void => *const c_void, bytes.len() => usize);
+                assert_ne!(msg!(u8; pb, c"setData:forType:", d => Id, t => Id), 0);
+            }
+        }
+    }
+
+    /// Ignored: it takes the pasteboard of whoever runs it.
+    #[test]
+    #[ignore]
+    fn marked_copies_are_not_read_and_emptying_is_told_and_done() {
+        let got: Arc<Mutex<Vec<Formats>>> = Arc::default();
+        let mut cb = MacClipboard::new().unwrap();
+        let g = got.clone();
+        cb.watch(Box::new(move |f| g.lock().unwrap().push(f)));
+        let wait = |n: usize| {
+            for _ in 0..40 {
+                if got.lock().unwrap().len() >= n {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            got.lock().unwrap().clone()
+        };
+        let text = |t: &str| vec![(MIME_TEXT.to_owned(), t.as_bytes().to_vec())];
+        let plain = "public.utf8-plain-text";
+
+        for mark in [mark::MAC_CONCEALED, mark::MAC_TRANSIENT] {
+            put_raw(&[(plain, b"hunter2"), (mark, b"")]);
+            thread::sleep(POLL * 4);
+        }
+        put_raw(&[(plain, b"plain")]);
+        assert_eq!(wait(1), vec![text("plain")]);
+        // Another program empties it: told with an empty list.
+        clear_if(change_count().unwrap()).unwrap().unwrap();
+        assert_eq!(wait(2)[1], Formats::new());
+
+        // The peer's copy is emptied while it is there...
+        let peer = text("from the peer");
+        let fp = crate::fingerprint(&peer).unwrap();
+        cb.set(peer.clone()).unwrap();
+        assert_eq!(cb.clear(fp), Ok(true));
+        assert!(matches!(read().unwrap().0, Read::Empty));
+        // ...and not once the user copied something else.
+        cb.set(peer).unwrap();
+        put_raw(&[(plain, b"user")]);
+        assert_eq!(wait(3)[2], text("user"));
+        assert_eq!(cb.clear(fp), Ok(false));
+        assert!(matches!(read().unwrap().0, Read::Formats(f) if f == text("user")));
+        assert_eq!(got.lock().unwrap().len(), 3);
+    }
 
     /// Ignored: it takes the pasteboard of whoever runs it. CI runs it.
     #[test]

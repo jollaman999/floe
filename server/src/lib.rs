@@ -12,7 +12,8 @@
 //! to the server, Scroll Lock is pressed or the client goes away. The clipboard
 //! is shared with every client: a change made by another program goes to all of
 //! them as `ClipOffer`, and a client's offer is put on the local clipboard and
-//! passed on to the other clients.
+//! passed on to the other clients. One emptied where it was copied
+//! (`ClipClear`) is emptied where it was put and still is.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::collections::HashMap;
@@ -423,6 +424,8 @@ pub(crate) enum Event {
     ClipLocal(Msg),
     /// A client offered its clipboard (session, seq, formats).
     ClipFrom(u64, u32, Formats),
+    /// A client emptied its clipboard, which held its offer (session, seq).
+    ClipClearFrom(u64, u32),
     /// To the hub: release local input, say Leave and Bye, and end.
     Quit,
     /// To the hub: a file drag of these files went over to a client as
@@ -497,6 +500,17 @@ impl ClipSlot {
 
     fn take(&self) -> Option<(u32, Formats)> {
         lock(&self.0).take()
+    }
+
+    /// Drops offer `seq` if the session has yet to take it; returns
+    /// whether it did.
+    fn take_if(&self, seq: u32) -> bool {
+        let mut slot = lock(&self.0);
+        if slot.as_ref().is_some_and(|(s, _)| *s == seq) {
+            *slot = None;
+            return true;
+        }
+        false
     }
 }
 
@@ -1269,7 +1283,7 @@ pub(crate) fn session(
         return Ok(());
     }
     let reader_thread = {
-        let hub = hub.clone();
+        let (hub, name) = (hub.clone(), name.clone());
         thread::spawn(move || {
             let mut joiner = ClipJoiner::new();
             loop {
@@ -1280,6 +1294,12 @@ pub(crate) fn session(
                         break;
                     }
                     Ok(Msg::Ping { t_us }) => Event::Send(Msg::Pong { t_us }),
+                    Ok(Msg::ClipOffer { seq, .. }) if joiner.cleared(seq) => {
+                        log!(
+                            "clipboard {seq} from {name:?}: emptied there before it came, dropped"
+                        );
+                        continue;
+                    }
                     Ok(Msg::ClipOffer { seq, formats }) => {
                         let _ = hub.send(Event::ClipFrom(id, seq, formats));
                         continue;
@@ -1301,6 +1321,16 @@ pub(crate) fn session(
                         Err(e) => Event::Closed(format!("bad clipboard part: {e}")),
                     },
                     Ok(Msg::ClipAck { len }) => Event::ClipAcked(len),
+                    Ok(Msg::ClipClear { seq }) => {
+                        if joiner.clear(seq) {
+                            log!(
+                                "clipboard {seq} from {name:?}: emptied there while coming, dropped"
+                            );
+                        } else {
+                            let _ = hub.send(Event::ClipClearFrom(id, seq));
+                        }
+                        continue;
+                    }
                     Ok(Msg::DragCancel { transfer_id }) => {
                         let _ = hub.send(Event::DragCancelFrom(id, transfer_id));
                         continue;
@@ -1402,6 +1432,9 @@ struct Member {
     slot: Option<usize>,
     tx: mpsc::Sender<Event>,
     clip: Arc<ClipSlot>,
+    /// The offer put in its slot last, for a `ClipClear` of it: from a
+    /// client (`Some` session) or the server's own, and its `seq`.
+    clip_last: Option<(Option<u64>, u32)>,
     socket: TcpStream,
     /// The `DragEdges` sides it was sent last.
     edges: Option<u8>,
@@ -1465,6 +1498,9 @@ struct Hub<F, C> {
     target: Option<u64>,
     capture: Option<Box<dyn Capture>>,
     clip: Option<Arc<cliplink::ClipLink>>,
+    /// The client offer put on the local clipboard last (session, seq),
+    /// for a `ClipClear` of it.
+    clip_local: Option<(u64, u32)>,
     /// Where received files go; `None` turns file copy off.
     files_root: Option<PathBuf>,
     /// File copy with the clients, while any is connected; apart from the
@@ -1514,6 +1550,7 @@ where
             target: None,
             capture: None,
             clip: None,
+            clip_local: None,
             files_root: None,
             files: None,
             early_files: Vec::new(),
@@ -1545,12 +1582,16 @@ where
                     }
                 }
                 Event::ClipLocal(Msg::ClipOffer { seq, formats }) => {
-                    for m in &self.members {
+                    self.clip_local = None;
+                    for m in &mut self.members {
                         m.clip.put(&m.tx, seq, formats.clone());
+                        m.clip_last = Some((None, seq));
                     }
                 }
+                Event::ClipLocal(Msg::ClipClear { seq }) => self.clear_members(None, seq),
                 Event::ClipLocal(_) => {}
                 Event::ClipFrom(id, seq, formats) => self.clip_from(id, seq, formats),
+                Event::ClipClearFrom(id, seq) => self.clip_clear_from(id, seq),
                 Event::DragCrossed(id, paths) => {
                     log!("files dragged to the client as copy {id:016x}");
                     self.dragged = Some((id, paths));
@@ -2086,6 +2127,7 @@ where
             slot,
             tx: j.tx,
             clip: j.clip,
+            clip_last: None,
             socket,
             edges: None,
         });
@@ -2314,20 +2356,52 @@ where
     /// Puts a client's offer on the local clipboard and passes it on to the
     /// other clients.
     fn clip_from(&mut self, id: u64, seq: u32, formats: Formats) {
-        let others: Vec<&Member> = self.members.iter().filter(|m| m.id != id).collect();
-        if !others.is_empty() {
+        let others = self.members.iter().filter(|m| m.id != id).count();
+        if others > 0 {
             log!(
-                "clipboard {seq} from client {:?} passed on to {} other client(s)",
+                "clipboard {seq} from client {:?} passed on to {others} other client(s)",
                 self.name_of(id),
-                others.len()
             );
         }
-        for m in others {
+        for m in self.members.iter_mut().filter(|m| m.id != id) {
             m.clip.put(&m.tx, seq, formats.clone());
+            m.clip_last = Some((Some(id), seq));
         }
         match &self.clip {
-            Some(link) => link.offer(seq, formats),
+            Some(link) => {
+                link.offer(seq, formats);
+                self.clip_local = Some((id, seq));
+            }
             None => log!("ignoring ClipOffer: no clipboard"),
+        }
+    }
+
+    /// Client `id` emptied its clipboard, which held its offer `seq`:
+    /// empties the local clipboard and those of the clients it was passed
+    /// on to, where they still hold it.
+    fn clip_clear_from(&mut self, id: u64, seq: u32) {
+        log!("clipboard {seq} emptied on client {:?}", self.name_of(id));
+        if self.clip_local == Some((id, seq)) {
+            self.clip_local = None;
+            if let Some(link) = &self.clip {
+                link.clear(seq);
+            }
+        }
+        self.clear_members(Some(id), seq);
+    }
+
+    /// Has the clients whose last offer was `seq` from `from` (a client's
+    /// session, or `None` for the server's own) empty their clipboard if
+    /// they still hold it; one yet to send drops it instead.
+    fn clear_members(&mut self, from: Option<u64>, seq: u32) {
+        for m in &mut self.members {
+            if m.clip_last != Some((from, seq)) {
+                continue;
+            }
+            m.clip_last = None;
+            if !m.clip.take_if(seq) {
+                let _ = m.tx.send(Event::Send(Msg::ClipClear { seq }));
+            }
         }
     }
 }
@@ -2371,6 +2445,7 @@ fn msg_name(m: &Msg) -> &'static str {
         Msg::DragEdges { .. } => "DragEdges",
         Msg::DragOver { .. } => "DragOver",
         Msg::DragSend { .. } => "DragSend",
+        Msg::ClipClear { .. } => "ClipClear",
     }
 }
 
@@ -2732,6 +2807,60 @@ mod tests {
             }
         );
         assert_eq!(fake.wait_sets(1), vec![text("copied on a")]);
+    }
+
+    #[test]
+    fn an_emptied_clipboard_is_emptied_where_its_offer_still_is() {
+        use cliplink::tests::{Boxed, FakeClipboard, text};
+        let fake = FakeClipboard::default();
+        let f = fake.clone();
+        let cfg = config(vec![Placement {
+            name: Some("a".into()),
+            ..Placement::unnamed(Side::Right)
+        }]);
+        let (addr, watch) = start(cfg, fake_capture(Arc::default()), move || {
+            Ok(Box::new(Boxed(f.clone())) as Box<dyn Clipboard + Send>)
+        });
+        let mut a = hello(addr, "a", 100, 100);
+        assert_eq!(next(&mut a), Msg::Enter { x: 0, y: 7 });
+        let mut b = hello(addr, "b", 100, 100);
+        wait_for("two clients", || watch.get().clients.len() == 2);
+        let offer = |seq: u32, t: &str| Msg::ClipOffer {
+            seq,
+            formats: text(t),
+        };
+
+        a.send(&offer(3, "pw")).unwrap();
+        assert_eq!(next(&mut b), offer(3, "pw"));
+        assert_eq!(fake.wait_sets(1), vec![text("pw")]);
+        a.send(&Msg::ClipClear { seq: 3 }).unwrap();
+        assert_eq!(next(&mut b), Msg::ClipClear { seq: 3 });
+        assert_eq!(fake.wait_sets(2), vec![text("pw"), Formats::new()]);
+
+        // The server copied since: a's offer is held nowhere any more.
+        a.send(&offer(4, "pw2")).unwrap();
+        assert_eq!(next(&mut b), offer(4, "pw2"));
+        assert_eq!(fake.wait_sets(3).len(), 3);
+        fake.change(text("server copy"));
+        assert_eq!(next(&mut a), offer(0, "server copy"));
+        assert_eq!(next(&mut b), offer(0, "server copy"));
+        a.send(&Msg::ClipClear { seq: 4 }).unwrap();
+        a.send(&offer(5, "after")).unwrap();
+        assert_eq!(next(&mut b), offer(5, "after"));
+        assert_eq!(fake.wait_sets(4)[3], text("after"));
+
+        // The server's own, emptied, is emptied on the client still holding
+        // it only.
+        fake.change(text("server again"));
+        assert_eq!(next(&mut a), offer(1, "server again"));
+        assert_eq!(next(&mut b), offer(1, "server again"));
+        b.send(&offer(8, "b's")).unwrap();
+        assert_eq!(next(&mut a), offer(8, "b's"));
+        fake.change(Formats::new());
+        assert_eq!(next(&mut b), Msg::ClipClear { seq: 1 });
+        a.send(&Msg::Ping { t_us: 2 }).unwrap();
+        assert_eq!(next(&mut a), Msg::Pong { t_us: 2 });
+        assert_eq!(fake.wait_sets(5)[4], text("b's"));
     }
 
     #[test]

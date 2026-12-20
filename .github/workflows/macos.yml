@@ -37,6 +37,10 @@ jobs:
           grep '"NSHumanReadableCopyright" = "Copyright (c) [0-9]* jollaman999. Apache-2.0"' "$RUNNER_TEMP/info.txt"
       - name: Test
         run: cargo test
+      - name: Pasteboard tests
+        # Ignored in a plain run: they take the pasteboard of whoever runs
+        # them. One at a time, as they share it.
+        run: cargo test -p clip mac::tests -- --ignored --test-threads=1
       - name: Development build
         # Its downloads of a release may come from a folder (FLOE_RELEASES),
         # and SHA256SUMS is taken without the release key's signature: the
