@@ -17,9 +17,11 @@
 //! [`incoming_root`]), checks the size and SHA-256, and puts the received
 //! items on its clipboard as a file list; pasting makes the file manager
 //! copy them from there. The folder of the copy before is removed when a new
-//! one starts, and folders older than [`STALE_AFTER`], or never completed and
-//! left alone for [`UNFINISHED_AFTER`] (those of this computer at once
-//! after [`receiving_alone`]), when the program starts ([`clean_stale`]).
+//! one starts; that of a copy put on the clipboard as it came in (see
+//! [`paste`]) once the clipboard no longer holds it and no paste reads it.
+//! Folders older than [`STALE_AFTER`], or never completed and left alone for
+//! [`UNFINISHED_AFTER`] (those of this computer at once after
+//! [`receiving_alone`]), go when the program starts ([`clean_stale`]).
 //!
 //! There is no fixed limit on the size of a copy: the receiver takes one
 //! only when it leaves a margin free where it lands, and not over the
@@ -1941,7 +1943,16 @@ fn done(s: &Shared, id: u64, sha256: [u8; 32]) {
         (p.received(id, taken), read)
     };
     let pasted = pasted && matches!(landed, Landed::On | Landed::Replaced);
-    stream::given_up(&s.root.join(dir_name(id)));
+    let dir = s.root.join(dir_name(id));
+    stream::given_up(&dir);
+    // Put on the clipboard as it came, its folder goes once the clipboard
+    // no longer holds it and no paste reads it: the feed keeps it till
+    // then. One replaced there while it came is held by its paste alone.
+    // One the watcher took is the drop's.
+    if !taken && matches!(landed, Landed::On | Landed::Replaced) {
+        lock(&s.incoming).last.retain(|l| *l != id);
+        transfer::remove_dir(&dir);
+    }
     if landed == Landed::TakeOff {
         s.withdraw(id);
     }
@@ -4645,6 +4656,74 @@ pub(crate) mod tests {
             .map(|t| t.id)
             .collect();
         assert_eq!(left, [4, 5], "copy 3 replaced, the drag's goes on");
+    }
+
+    /// Waits up to 10 s for `dir` to be gone.
+    fn gone(dir: &Path) -> bool {
+        let until = Instant::now() + Duration::from_secs(10);
+        while dir.exists() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(10));
+        }
+        !dir.exists()
+    }
+
+    #[test]
+    fn a_pasted_copy_goes_once_neither_the_clipboard_nor_a_paste_holds_it() {
+        let t = TempDir::new("paste-gone");
+        let mut p = pasting(&t);
+        let body: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        p.offer(1, body.len() as u64);
+        p.part(1, 0, &body[..100_000]);
+        p.wait_coming(1);
+        let reader = {
+            let mut r = p.feed(1).reader(0).unwrap();
+            thread::spawn(move || {
+                let mut got = Vec::new();
+                std::io::Read::read_to_end(&mut r, &mut got).map(|_| (got, r))
+            })
+        };
+        // A newer copy takes the clipboard; the one a paste reads comes in
+        // whole, and the newer one too.
+        p.offer(2, 4);
+        p.wait_coming(2);
+        p.part(1, 100_000, &body[100_000..]);
+        p.sender.send(&done(1, &body)).unwrap();
+        let (got, still_open) = reader.join().unwrap().unwrap();
+        assert_eq!(sha(&got), sha(&body), "read whole");
+        p.part(2, 0, b"abcd");
+        p.sender.send(&done(2, b"abcd")).unwrap();
+        let mut ended = [next_notice(&p.says), next_notice(&p.says)].map(|n| match n {
+            Notice::Received {
+                id, pasted: true, ..
+            } => Some(id),
+            Notice::Received { id, .. } => Some(id | 0x100),
+            _ => None,
+        });
+        ended.sort();
+        assert_eq!(
+            ended,
+            [Some(1), Some(0x102)],
+            "1 pasted, 2 on the clipboard"
+        );
+        let (one, two) = (p.f.dir_of(1), p.f.dir_of(2));
+        assert!(one.is_dir(), "its paste still has a file open");
+        assert!(two.is_dir());
+
+        // The paste lets go of copy 1, which the clipboard no longer holds.
+        drop(still_open);
+        lock(&p.paste.offered).retain(|f| f.id() != 1);
+        assert!(gone(&one), "copy 1 stays after its paste");
+        assert!(two.is_dir(), "the clipboard still holds copy 2");
+        assert_eq!(
+            std::fs::read(two.join("a.bin")).unwrap(),
+            b"abcd",
+            "pasted again"
+        );
+
+        // The clipboard takes something else.
+        lock(&p.paste.offered).clear();
+        assert!(gone(&two), "copy 2 stays off the clipboard");
+        assert!(!transfer::part_mark(&two).exists(), "no mark left");
     }
 
     #[test]
