@@ -2205,10 +2205,10 @@ mod backend {
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::Foundation::TypedEventHandler;
     use windows::UI::Notifications::{
-        NotificationData, ToastActivatedEventArgs, ToastNotification, ToastNotificationManager,
-        ToastNotifier,
+        NotificationData, NotificationUpdateResult, ToastActivatedEventArgs, ToastNotification,
+        ToastNotificationManager, ToastNotifier,
     };
-    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::Foundation::{E_FAIL, ERROR_SUCCESS};
     use windows::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
         RegCreateKeyExW, RegSetValueExW,
@@ -2281,6 +2281,18 @@ mod backend {
 
     fn tag(copy: u64) -> HSTRING {
         HSTRING::from(format!("{copy:016x}"))
+    }
+
+    /// What updating a toast came to, as an error when Windows failed to.
+    /// Not found is none: the user took the toast away from the list.
+    pub(super) fn updated(r: NotificationUpdateResult) -> windows::core::Result<()> {
+        if r == NotificationUpdateResult::Failed {
+            return Err(windows::core::Error::new(
+                E_FAIL,
+                "Windows did not update the toast",
+            ));
+        }
+        Ok(())
     }
 
     /// Names [`APP_USER_MODEL_ID`] for Windows, which shows no toast of a
@@ -2466,9 +2478,11 @@ mod backend {
             let data = self.data(*pct, amount)?;
             // Not found: taken away from the list by the user; the end
             // still shows.
-            self.notifier
-                .UpdateWithTagAndGroup(&data, &tag(copy), &HSTRING::from(GROUP))
-                .map(|_| ())
+            updated(self.notifier.UpdateWithTagAndGroup(
+                &data,
+                &tag(copy),
+                &HSTRING::from(GROUP),
+            )?)
         }
 
         /// Puts the count of `group`'s failures (`s`) in the text of the
@@ -2488,9 +2502,10 @@ mod backend {
             let data = self.text_data(body)?;
             // Not found: taken away from the list by the user; no more of
             // it.
-            self.notifier
-                .UpdateWithTagAndGroup(&data, &tag, &HSTRING::from(GROUP))
-                .map(|_| ())
+            updated(
+                self.notifier
+                    .UpdateWithTagAndGroup(&data, &tag, &HSTRING::from(GROUP))?,
+            )
         }
 
         fn remove(&mut self, copy: u64) -> windows::core::Result<()> {
@@ -5142,6 +5157,19 @@ mod tests {
                 group: Some(Group::NotReceived),
             })
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_toast_windows_failed_to_update_is_an_error_and_one_taken_away_is_not() {
+        use windows::UI::Notifications::NotificationUpdateResult;
+
+        assert!(backend::updated(NotificationUpdateResult::Succeeded).is_ok());
+        assert!(
+            backend::updated(NotificationUpdateResult::NotificationNotFound).is_ok(),
+            "taken away by the user"
+        );
+        assert!(backend::updated(NotificationUpdateResult::Failed).is_err());
     }
 
     /// The notification thread with Windows toasts: three files dragged one
