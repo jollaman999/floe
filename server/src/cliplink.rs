@@ -1103,7 +1103,7 @@ pub(crate) mod tests {
             // A paste copying the files one by one is at the first.
             let mut first = fs::File::open(dir.join("a.bin")).unwrap();
             drop(link);
-            assert!(*lock(&fake.dropped), "the link is gone");
+            assert!(until(|| *lock(&fake.dropped)), "the link is gone");
             drop(fake);
             let writer = {
                 let (feed, body) = (feed.clone(), body.clone());
