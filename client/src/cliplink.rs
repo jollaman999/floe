@@ -21,7 +21,7 @@ use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once};
-use std::thread::{self, JoinHandle};
+use std::thread;
 
 use clip::files::{self, Files, Paste};
 use clip::{Clipboard, Formats, OnChange};
@@ -279,7 +279,6 @@ pub(crate) struct ClipLink {
     inner: Arc<Inner>,
     /// `seq` of the next `ClipOffer`; kept across connections.
     seq: Arc<AtomicU32>,
-    setter: Option<JoinHandle<()>>,
     files: Arc<FilesSlot>,
     /// Where local changes go while connected ([`ClipLink::connect`]).
     /// Apart from the clipboard, so that connecting does not wait for a
@@ -309,16 +308,15 @@ impl ClipLink {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             held: Arc::default(),
         });
-        let setter = {
+        {
             let inner = inner.clone();
             thread::Builder::new()
                 .name("clip-set".into())
-                .spawn(move || set_loop(&inner))?
-        };
+                .spawn(move || set_loop(&inner))?;
+        }
         Ok(ClipLink {
             inner,
             seq: Arc::new(AtomicU32::new(0)),
-            setter: Some(setter),
             files: Arc::new(Mutex::new(None)),
             peer: Arc::default(),
             watching: Once::new(),
@@ -490,13 +488,12 @@ impl ClipLink {
     }
 }
 
+/// The setter ends once done with what it does now, and the clipboard goes
+/// with it: not waited for, as Floe ends with the link and a set can be slow.
 impl Drop for ClipLink {
     fn drop(&mut self) {
         lock(&self.inner.incoming).closed = true;
         self.inner.wake.notify_one();
-        if let Some(t) = self.setter.take() {
-            let _ = t.join();
-        }
         self.disconnect();
         self.detach_files();
     }
@@ -744,8 +741,46 @@ pub(crate) mod tests {
         // The peer's sender is the only other owner of `got`.
         assert_eq!(Arc::strong_count(&got), 2);
         drop(link);
-        assert!(*lock(&fake.dropped));
         assert_eq!(Arc::strong_count(&got), 1);
+        for _ in 0..500 {
+            if *lock(&fake.dropped) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(*lock(&fake.dropped));
+    }
+
+    #[test]
+    fn dropping_does_not_wait_for_a_slow_set() {
+        let fake = FakeClipboard::default();
+        let link = ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap();
+        link.connect(|_| true);
+        let (started_tx, started) = mpsc::channel();
+        let (go, go_rx) = mpsc::channel();
+        *lock(&fake.hold) = Some((started_tx, go_rx));
+        link.offer(1, text("A"));
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Floe ends and the input backend drops the link.
+        let (done_tx, done) = mpsc::channel();
+        let dropping = thread::spawn(move || {
+            drop(link);
+            done_tx.send(()).unwrap();
+        });
+        let waited = done.recv_timeout(Duration::from_secs(2));
+        go.send(()).unwrap();
+        dropping.join().unwrap();
+        assert!(waited.is_ok(), "the drop waited for the set");
+        // The set ends, then the clipboard goes.
+        assert_eq!(fake.wait_sets(1), vec![text("A")]);
+        for _ in 0..500 {
+            if *lock(&fake.dropped) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(*lock(&fake.dropped));
     }
 
     #[test]
@@ -1104,7 +1139,7 @@ pub(crate) mod tests {
             // A paste copying the files one by one is at the first.
             let mut first = fs::File::open(dir.join("a.bin")).unwrap();
             drop(link);
-            assert!(*lock(&fake.dropped), "the link is gone");
+            assert!(until(|| *lock(&fake.dropped)), "the link is gone");
             drop(fake);
             let writer = {
                 let (feed, body) = (feed.clone(), body.clone());
