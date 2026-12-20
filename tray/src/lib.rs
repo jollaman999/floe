@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use proto::status::{LinkState, Rate, Snapshot, Status};
+use proto::status::{LinkState, Mismatch, Rate, Snapshot, Status};
 
 pub mod icon;
 #[cfg(target_os = "linux")]
@@ -70,19 +70,21 @@ fn cut(s: &str, max: usize) -> String {
 impl View {
     pub fn new(role: Role, s: &Snapshot) -> View {
         let dot = match s.state {
+            _ if s.mismatch.is_some() => Dot::Red,
             LinkState::Connected => Dot::Green,
             LinkState::Waiting | LinkState::Connecting => Dot::Gray,
             LinkState::Error => Dot::Red,
         };
-        let status_line = match s.state {
-            LinkState::Connected => match s.rate {
+        let status_line = match (&s.mismatch, s.state) {
+            (Some(Mismatch { peer, .. }), _) => cut(&label(9).replace("{peer}", peer), LINE_MAX),
+            (None, LinkState::Connected) => match s.rate {
                 Rate::Live(hz) => format!("{} · {hz} Hz", label(3)),
                 Rate::Last(hz) => format!("{} · {} {hz} Hz", label(3), label(4)),
                 Rate::Unknown => label(3),
             },
-            LinkState::Waiting => label(5),
-            LinkState::Connecting => format!("{} {}…", label(6), s.peer),
-            LinkState::Error => cut(&s.error, LINE_MAX),
+            (None, LinkState::Waiting) => label(5),
+            (None, LinkState::Connecting) => format!("{} {}…", label(6), s.peer),
+            (None, LinkState::Error) => cut(&s.error, LINE_MAX),
         };
         let peer_line = match (role, s.state) {
             (_, LinkState::Connecting) => None,
@@ -248,8 +250,9 @@ fn open(_view: View, _quit: Quit) -> Result<Backend, String> {
 
 /// Shows the tray icon for `role`, or says why it cannot.
 /// The tray's words, in this order: Settings, About Floe, Quit, Connected,
-/// last, Waiting for the client, Connecting to, Client, Server.
-pub const LABEL_COUNT: usize = 9;
+/// last, Waiting for the client, Connecting to, Client, Server, and the
+/// line for a peer refused for another version, `{peer}` standing for it.
+pub const LABEL_COUNT: usize = 10;
 const ENGLISH: [&str; LABEL_COUNT] = [
     "Settings",
     "About Floe",
@@ -260,6 +263,7 @@ const ENGLISH: [&str; LABEL_COUNT] = [
     "Connecting to",
     "Client",
     "Server",
+    "Floe at {peer} is another version",
 ];
 
 static LABELS: std::sync::OnceLock<[String; LABEL_COUNT]> = std::sync::OnceLock::new();
@@ -347,6 +351,8 @@ mod tests {
             peer: peer.into(),
             error: error.into(),
             rate,
+            mismatch: None,
+            peer_apps: Vec::new(),
         }
     }
 
@@ -440,5 +446,24 @@ mod tests {
         );
         assert_eq!(v.status_line, "Connected · 8000 Hz");
         assert_eq!(v.tooltip, "Floe client · Connected · 8000 Hz");
+    }
+
+    #[test]
+    fn a_peer_of_another_version_shows_as_an_error() {
+        let s = Snapshot {
+            mismatch: Some(Mismatch {
+                peer: "10.0.0.2".into(),
+                theirs: 5,
+            }),
+            ..snap(LinkState::Connected, "desk", "", Rate::Live(1000))
+        };
+        let v = View::new(Role::Server, &s);
+        assert_eq!(v.dot, Dot::Red);
+        assert_eq!(v.status_line, "Floe at 10.0.0.2 is another version");
+        assert_eq!(v.peer_line.as_deref(), Some("Client: desk"));
+        assert_eq!(
+            v.tooltip,
+            "Floe server · Floe at 10.0.0.2 is another version"
+        );
     }
 }

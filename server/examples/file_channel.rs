@@ -55,6 +55,7 @@ fn run(server: SocketAddr, secret: &str, session: u64) -> Result<(), Box<dyn std
     conn.send(&Msg::Welcome {
         version: PROTOCOL_VERSION,
         session_id: session,
+        app: proto::APP_VERSION.into(),
     })?;
     eprintln!("file channel open for session {session}");
     loop {

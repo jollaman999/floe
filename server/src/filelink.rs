@@ -339,6 +339,7 @@ pub(crate) fn session_of(first: Msg) -> Result<u64, ProtoError> {
         Msg::Welcome {
             version: PROTOCOL_VERSION,
             session_id,
+            ..
         } => Ok(session_id),
         _ => Err(ProtoError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -536,6 +537,7 @@ mod tests {
         Msg::Welcome {
             version: PROTOCOL_VERSION,
             session_id: id,
+            app: proto::APP_VERSION.into(),
         }
     }
 

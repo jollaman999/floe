@@ -1514,6 +1514,8 @@ pub struct SettingsApp {
     copied_at: Option<Instant>,
     /// The running one's status line, read once a second.
     live: Option<(Instant, Option<String>)>,
+    /// What the running one knows of the other side's Floe, read with `live`.
+    versions: crate::live::Versions,
     /// The title last given to the window.
     title: Option<String>,
     /// Height of everything the window shows, and the one it was fitted to.
@@ -1620,6 +1622,7 @@ impl SettingsApp {
             saved_at: None,
             copied_at: None,
             live: None,
+            versions: Default::default(),
             title: None,
             last_form,
             changed_at: None,
@@ -1789,6 +1792,7 @@ impl SettingsApp {
                 .as_ref()
                 .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(1))
         {
+            self.versions = crate::live::versions();
             // State and the other end only: the rate changes every second, and
             // a title changing that often makes the window stutter while resized.
             self.live = Some((
@@ -2639,6 +2643,17 @@ impl SettingsApp {
         let lang = self.lang;
         let t = |k: T| k.text(lang);
         ui.add_space(8.0);
+        if let Some(m) = &self.versions.mismatch {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                crate::peer_version::mismatch_text(m, lang),
+            );
+            // The update is installed from the info window.
+            if m.newer() && ui.button(t(T::InfoTitle)).clicked() {
+                tray::open_info();
+            }
+            ui.add_space(4.0);
+        }
         if let Some(e) = self.error.as_deref().filter(|e| error_key(e).is_none()) {
             ui.colored_label(ui.visuals().error_fg_color, e);
             ui.add_space(4.0);
@@ -3277,7 +3292,7 @@ pub fn tray_labels() -> [String; tray::LABEL_COUNT] {
         .and_then(|(c, _)| c.language)
         .and_then(|c| Lang::from_code(&c))
         .unwrap_or_else(crate::i18n::detect);
-    [
+    let words = [
         T::WindowTitle,
         T::InfoTitle,
         T::Quit,
@@ -3288,7 +3303,20 @@ pub fn tray_labels() -> [String; tray::LABEL_COUNT] {
         T::RoleClient,
         T::RoleServer,
     ]
-    .map(|k| k.text(lang).to_string())
+    .map(|k| k.text(lang).to_string());
+    let [a, b, c, d, e, f, g, h, i] = words;
+    [
+        a,
+        b,
+        c,
+        d,
+        e,
+        f,
+        g,
+        h,
+        i,
+        crate::peer_version::tray_label(lang),
+    ]
 }
 
 /// OpenGL everywhere: wgpu on Windows flashed the window white.
@@ -3301,6 +3329,8 @@ struct InfoApp {
     styled: bool,
     single: Option<Single>,
     live: Option<(Instant, Option<(String, String, Option<String>)>)>,
+    /// What the running one knows of the other side's Floe, read with `live`.
+    versions: crate::live::Versions,
     /// Height last asked for, and when.
     fitted_h: f32,
     asked_at: Option<Instant>,
@@ -3318,6 +3348,19 @@ enum UpdateState {
     Installing,
     Done,
     Failed(String),
+}
+
+/// Installs release `r`, saying how it goes in `state`.
+fn install_update(
+    state: &std::sync::Arc<std::sync::Mutex<UpdateState>>,
+    ctx: &egui::Context,
+    r: crate::update::Release,
+) {
+    *state.lock().unwrap_or_else(|e| e.into_inner()) = UpdateState::Installing;
+    run_update(state, ctx, move || match crate::update::install(&r) {
+        Ok(()) => UpdateState::Done,
+        Err(e) => UpdateState::Failed(e),
+    });
 }
 
 /// Runs `job` on a thread of its own, putting what it says in `state`.
@@ -3359,6 +3402,7 @@ impl eframe::App for InfoApp {
             .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(1))
         {
             self.live = Some((Instant::now(), crate::live::read_parts()));
+            self.versions = crate::live::versions();
         }
         ctx.request_repaint_after(Duration::from_secs(1));
         let t = |k: T| k.text(self.lang);
@@ -3367,120 +3411,155 @@ impl eframe::App for InfoApp {
             ui.add(egui::Label::new(value).wrap());
             ui.end_row();
         };
-        let panel =
-            egui::CentralPanel::default().show(ui, |ui| {
-                header(ui);
-                group(ui, t(T::SectionProgram), |ui| {
-                    egui::Grid::new("program").num_columns(2).show(ui, |ui| {
-                        line(
-                            ui,
-                            t(T::Version),
-                            concat!(env!("CARGO_PKG_VERSION"), " (", env!("FLOE_COMMIT"), ")"),
-                        );
-                        line(ui, t(T::License), "Apache-2.0");
-                        ui.label(egui::RichText::new(t(T::Update)).weak());
-                        let state = self
-                            .update
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clone();
-                        ui.horizontal(|ui| match state {
-                            UpdateState::Checking => {
-                                ui.label(t(T::Checking));
-                            }
-                            UpdateState::UpToDate => {
-                                ui.label(t(T::UpToDate));
-                            }
-                            UpdateState::Available(r) => {
-                                ui.label(format!(
-                                    "{} \u{2192} {}",
-                                    env!("CARGO_PKG_VERSION"),
-                                    r.version
-                                ));
-                                if ui.button(t(T::InstallVersion)).clicked() {
-                                    *self.update.lock().unwrap_or_else(|e| e.into_inner()) =
-                                        UpdateState::Installing;
-                                    run_update(&self.update, &ctx, move || {
-                                        match crate::update::install(&r) {
-                                            Ok(()) => UpdateState::Done,
-                                            Err(e) => UpdateState::Failed(e),
-                                        }
-                                    });
+        // What does not fit on the monitor scrolls.
+        let panel = egui::CentralPanel::default().show(ui, |ui| {
+            let out = egui::ScrollArea::vertical()
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    header(ui);
+                    group(ui, t(T::SectionProgram), |ui| {
+                        egui::Grid::new("program").num_columns(2).show(ui, |ui| {
+                            line(
+                                ui,
+                                t(T::Version),
+                                concat!(env!("CARGO_PKG_VERSION"), " (", env!("FLOE_COMMIT"), ")"),
+                            );
+                            line(ui, t(T::License), "Apache-2.0");
+                            ui.label(egui::RichText::new(t(T::Update)).weak());
+                            let state = self
+                                .update
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            ui.horizontal(|ui| match state {
+                                UpdateState::Checking => {
+                                    ui.label(t(T::Checking));
                                 }
-                            }
-                            UpdateState::Installing => {
-                                ui.label(t(T::Installing));
-                            }
-                            UpdateState::Done => {
-                                // macOS asks again for the permissions of a
-                                // program it does not know as the one before.
-                                let done = if cfg!(target_os = "macos") {
-                                    T::UpdatedMac
-                                } else {
-                                    T::Updated
-                                };
-                                ui.add(egui::Label::new(t(done)).wrap());
-                            }
-                            UpdateState::Failed(e) => {
-                                ui.add(egui::Label::new(egui::RichText::new(e).weak()).wrap());
-                            }
-                        });
-                        ui.end_row();
-                        line(
-                            ui,
-                            key_label("log", self.lang),
-                            &crate::live::log_path().display().to_string(),
-                        );
-                        ui.label(egui::RichText::new(t(T::Source)).weak());
-                        ui.hyperlink("https://github.com/jollaman999/floe");
-                        ui.end_row();
-                    });
-                });
-                group(ui, t(T::SectionRunning), |ui| {
-                    match self.live.as_ref().and_then(|(_, l)| l.as_ref()) {
-                        Some((role, status, peer)) => {
-                            egui::Grid::new("running").num_columns(2).show(ui, |ui| {
-                                let role = if role == "server" {
-                                    t(T::RoleServer)
-                                } else {
-                                    t(T::RoleClient)
-                                };
-                                line(ui, t(T::SectionRole), role);
-                                line(ui, t(T::State), status);
-                                if let Some(p) = peer {
-                                    line(ui, "", p);
+                                UpdateState::UpToDate => {
+                                    ui.label(t(T::UpToDate));
                                 }
-                                if let Some((k, v)) = crate::live::input_threads(self.lang) {
-                                    line(ui, k, &v);
+                                UpdateState::Available(r) => {
+                                    ui.label(format!(
+                                        "{} \u{2192} {}",
+                                        env!("CARGO_PKG_VERSION"),
+                                        r.version
+                                    ));
+                                    if ui.button(t(T::InstallVersion)).clicked() {
+                                        *self.update.lock().unwrap_or_else(|e| e.into_inner()) =
+                                            UpdateState::Installing;
+                                        run_update(&self.update, &ctx, move || {
+                                            match crate::update::install(&r) {
+                                                Ok(()) => UpdateState::Done,
+                                                Err(e) => UpdateState::Failed(e),
+                                            }
+                                        });
+                                    }
+                                }
+                                UpdateState::Installing => {
+                                    ui.label(t(T::Installing));
+                                }
+                                UpdateState::Done => {
+                                    // macOS asks again for the permissions of a
+                                    // program it does not know as the one before.
+                                    let done = if cfg!(target_os = "macos") {
+                                        T::UpdatedMac
+                                    } else {
+                                        T::Updated
+                                    };
+                                    ui.add(egui::Label::new(t(done)).wrap());
+                                }
+                                UpdateState::Failed(e) => {
+                                    ui.add(egui::Label::new(egui::RichText::new(e).weak()).wrap());
                                 }
                             });
+                            ui.end_row();
+                            line(
+                                ui,
+                                key_label("log", self.lang),
+                                &crate::live::log_path().display().to_string(),
+                            );
+                            ui.label(egui::RichText::new(t(T::Source)).weak());
+                            ui.hyperlink("https://github.com/jollaman999/floe");
+                            ui.end_row();
+                        });
+                    });
+                    group(ui, t(T::SectionRunning), |ui| {
+                        match self.live.as_ref().and_then(|(_, l)| l.as_ref()) {
+                            Some((role, status, peer)) => {
+                                egui::Grid::new("running").num_columns(2).show(ui, |ui| {
+                                    let role = if role == "server" {
+                                        t(T::RoleServer)
+                                    } else {
+                                        t(T::RoleClient)
+                                    };
+                                    line(ui, t(T::SectionRole), role);
+                                    line(ui, t(T::State), status);
+                                    if let Some(p) = peer {
+                                        line(ui, "", p);
+                                    }
+                                    if let Some((k, v)) = crate::peer_version::peers_line(
+                                        &self.versions.peers,
+                                        self.lang,
+                                    ) {
+                                        line(ui, k, &v);
+                                    }
+                                    if let Some((k, v)) = crate::live::input_threads(self.lang) {
+                                        line(ui, k, &v);
+                                    }
+                                });
+                            }
+                            None => {
+                                ui.label(egui::RichText::new(t(T::NotRunning)).weak());
+                            }
                         }
-                        None => {
-                            ui.label(egui::RichText::new(t(T::NotRunning)).weak());
+                        if let Some(m) = &self.versions.mismatch {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(crate::peer_version::mismatch_text(
+                                        m, self.lang,
+                                    ))
+                                    .color(ui.visuals().warn_fg_color),
+                                )
+                                .wrap(),
+                            );
+                            let state = self
+                                .update
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            if m.newer()
+                                && let UpdateState::Available(r) = state
+                                && ui.button(t(T::InstallVersion)).clicked()
+                            {
+                                install_update(&self.update, &ctx, r);
+                            }
                         }
-                    }
+                    });
                 });
-                // Where the content ends: the next widget would go here.
-                ui.cursor().min.y
-            });
-        // As tall as what it shows: no empty space below.
+            // Where the content ends, scrolled or not, and the space after
+            // it, as where the next widget would go.
+            out.inner_rect.top() + out.content_size.y + ui.spacing().item_spacing.y
+        });
+        // As tall as what it shows: no empty space below, and no taller
+        // than the settings window gets on this monitor.
         // Checked against the window's real height, again after a while: a
         // resize asked for before the window is shown can be dropped.
         // A little room below, as at the bottom of the settings window.
-        let want = panel.inner + 12.0;
-        let inner = ctx.input(|i| i.viewport().inner_rect);
+        let (monitor, size) = ctx.input(|i| (i.viewport().monitor_size, i.viewport_rect().size()));
+        let want = (panel.inner + 12.0).min(monitor.map_or(f32::INFINITY, |m| tallest(m.y)));
         let again = (self.fitted_h - want).abs() > 0.5
             || self
                 .asked_at
                 .is_none_or(|t| t.elapsed() > Duration::from_millis(500));
-        if let Some(r) = inner
-            && (r.height() - want).abs() > 2.0
-            && again
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-                r.width(),
-                want,
-            )));
+        // The size from the viewport, not `inner_rect`: Wayland tells no
+        // window position, and without one there is no `inner_rect`.
+        if (size.y - want).abs() > 2.0 && again {
+            // Not resizable: its smallest and largest size are its size, and
+            // a Wayland compositor holds the window to those.
+            let fit = egui::vec2(size.x, want);
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(fit));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(fit));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(fit));
             self.fitted_h = want;
             self.asked_at = Some(Instant::now());
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -3522,6 +3601,7 @@ pub fn run_info() -> ExitCode {
         styled: false,
         single: Some(single),
         live: None,
+        versions: Default::default(),
         fitted_h: 0.0,
         asked_at: None,
         update: Default::default(),

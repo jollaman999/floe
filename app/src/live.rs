@@ -1,6 +1,6 @@
 //! What a running server or client is doing, for the settings window: the
-//! tray's status lines and the priority its input threads got, written to a
-//! small file every second.
+//! tray's status lines, the priority its input threads got and the other
+//! side's Floe version, written to a small file every second.
 
 use std::fs::{self, File};
 use std::io;
@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use proto::prio::{PrioOutcome, Via};
-use proto::status::Status;
+use proto::status::{Mismatch, Snapshot, Status};
 
 use crate::i18n::Lang;
 
@@ -196,7 +196,8 @@ fn publish_to(path: PathBuf, role: tray::Role, status: Arc<Status>) -> Publisher
             // Dropped as the thread ends, which `Publisher::stop` waits for.
             let _done = done_tx;
             while !stop.load(Ordering::Acquire) {
-                let view = tray::View::new(role, &status.snapshot());
+                let snap = status.snapshot();
+                let view = tray::View::new(role, &snap);
                 let role = match role {
                     tray::Role::Server => "server",
                     tray::Role::Client => "client",
@@ -205,7 +206,12 @@ fn publish_to(path: PathBuf, role: tray::Role, status: Arc<Status>) -> Publisher
                 let prio = proto::prio::encode(&proto::prio::threads());
                 let _ = write_private(
                     &path,
-                    format!("{role}\n{}\n{peer}\n{prio}\n", view.status_line).as_bytes(),
+                    format!(
+                        "{role}\n{}\n{peer}\n{prio}\n{}\n",
+                        view.status_line,
+                        versions_lines(&snap)
+                    )
+                    .as_bytes(),
                 );
                 let mut waited = Duration::ZERO;
                 while waited < EVERY && !stop.load(Ordering::Acquire) {
@@ -300,6 +306,63 @@ fn outcome_text(o: &PrioOutcome, lang: Lang) -> String {
     }
 }
 
+/// What the running server or client knows of the other side's Floe.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Versions {
+    /// A peer refused for another protocol version.
+    pub mismatch: Option<Mismatch>,
+    /// Each connected peer and its Floe version.
+    pub peers: Vec<(String, String)>,
+}
+
+/// [`Versions`] of the running server or client; empty if none runs.
+pub fn versions() -> Versions {
+    read_raw().map(|t| versions_of(&t)).unwrap_or_default()
+}
+
+/// A name or version as one field of a status file line.
+fn field(s: &str) -> String {
+    s.replace(|c: char| c.is_control(), " ")
+}
+
+/// The two lines of the status file after the priority: the mismatch as
+/// `theirs<TAB>peer`, and the peers as `who<TAB>version` pairs.
+fn versions_lines(s: &Snapshot) -> String {
+    let mismatch = s
+        .mismatch
+        .as_ref()
+        .map(|m| format!("{}\t{}", m.theirs, field(&m.peer)))
+        .unwrap_or_default();
+    let peers: Vec<String> = s
+        .peer_apps
+        .iter()
+        .map(|(who, v)| format!("{}\t{}", field(who), field(v)))
+        .collect();
+    format!("{mismatch}\n{}", peers.join("\t"))
+}
+
+/// [`Versions`] from the whole status file `text`.
+fn versions_of(text: &str) -> Versions {
+    let mut lines = text.lines().skip(4);
+    let mismatch = lines.next().and_then(|l| {
+        let (theirs, peer) = l.split_once('\t')?;
+        Some(Mismatch {
+            peer: peer.to_string(),
+            theirs: theirs.parse().ok()?,
+        })
+    });
+    let fields: Vec<&str> = lines
+        .next()
+        .filter(|l| !l.is_empty())
+        .map(|l| l.split('\t').collect())
+        .unwrap_or_default();
+    let peers = fields
+        .chunks_exact(2)
+        .map(|p| (p[0].to_string(), p[1].to_string()))
+        .collect();
+    Versions { mismatch, peers }
+}
+
 fn read_raw() -> Option<String> {
     let path = path()?;
     let fresh = fs::metadata(&path)
@@ -333,7 +396,7 @@ mod tests {
         }
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.starts_with("server\n"), "{text:?}");
-        assert_eq!(text.lines().count(), 4, "{text:?}");
+        assert_eq!(text.lines().count(), 6, "{text:?}");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -454,5 +517,39 @@ mod tests {
             ))
         );
         assert_eq!(input_threads_of("", Lang::En), None);
+    }
+
+    #[test]
+    fn the_other_sides_version_goes_through_the_status_file() {
+        let s = Status::new();
+        s.set_connected("desk, lap\ttop");
+        s.set_peer_apps(vec![
+            ("desk".into(), "0.2.0".into()),
+            ("lap\ttop".into(), "0.2.1".into()),
+        ]);
+        s.set_mismatch("10.0.0.3", 5);
+        let text = format!("server\nConnected\n\n\n{}\n", versions_lines(&s.snapshot()));
+        // As read_raw gives it.
+        let got = versions_of(text.trim());
+        assert_eq!(
+            got,
+            Versions {
+                mismatch: Some(Mismatch {
+                    peer: "10.0.0.3".into(),
+                    theirs: 5
+                }),
+                peers: vec![
+                    ("desk".into(), "0.2.0".into()),
+                    ("lap top".into(), "0.2.1".into())
+                ],
+            }
+        );
+        let none = format!(
+            "client\nConnecting\n\n\n{}\n",
+            versions_lines(&Status::new().snapshot())
+        );
+        assert_eq!(versions_of(none.trim()), Versions::default());
+        // A status file of a server or client from before these lines.
+        assert_eq!(versions_of("server\nWaiting\n\nx"), Versions::default());
     }
 }

@@ -39,6 +39,7 @@ fn handshake_then_hello_welcome_enter_key() {
             w: 2560,
             h: 1440,
         }],
+        app: proto::APP_VERSION.into(),
     };
     client.send(&hello).unwrap();
     assert_eq!(server.recv().unwrap(), hello);
@@ -46,6 +47,7 @@ fn handshake_then_hello_welcome_enter_key() {
     let welcome = Msg::Welcome {
         version: PROTOCOL_VERSION,
         session_id: 42,
+        app: proto::APP_VERSION.into(),
     };
     server.send(&welcome).unwrap();
     assert_eq!(client.recv().unwrap(), welcome);

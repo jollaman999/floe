@@ -25,6 +25,7 @@ mod live;
 #[cfg(any(windows, unix))]
 mod logfile;
 mod notify;
+mod peer_version;
 mod settings_ui;
 mod update;
 
@@ -452,6 +453,8 @@ fn with_tray(
     let mut quit_at: Option<Instant> = None;
     // Whether the wait for a permission was told, once per process.
     let mut told = false;
+    // The peers of another protocol version told, once each.
+    let mut told_versions = std::collections::HashSet::new();
     #[cfg(unix)]
     stop_signal::catch();
     let result = loop {
@@ -468,6 +471,11 @@ fn with_tray(
             notify::permission_missing();
             #[cfg(target_os = "macos")]
             watch_access(status.clone(), restart.clone());
+        }
+        if let Some(m) = status.mismatch()
+            && told_versions.insert((m.peer.clone(), m.theirs))
+        {
+            notify::version_mismatch(m);
         }
         let wait = if cfg!(target_os = "macos") { 1 } else { 100 };
         match done.recv_timeout(Duration::from_millis(wait)) {

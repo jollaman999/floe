@@ -1,8 +1,9 @@
 //! Desktop notifications about file copies, in the settings' language: a
 //! copy or drag not sent and why, one coming in and how far it is, one
 //! received and ready to paste, one that failed and why, a drag called off.
-//! Also one that does not depend on `notify`: the server or client waits for
-//! the Accessibility permission on macOS.
+//! Also two that do not depend on `notify`: the server or client waits for
+//! the Accessibility permission on macOS, and the other side runs a Floe of
+//! another protocol version.
 //!
 //! The file copy says what happened as a [`Notice`] (see
 //! `clip::files::notice`); a thread of its own here turns it into a
@@ -160,6 +161,18 @@ impl Planner {
     /// The text of the button that calls off a copy coming in.
     pub fn cancel_text(&self) -> &'static str {
         M::Cancel.text(self.lang)
+    }
+
+    /// The other side runs a Floe of another protocol version.
+    pub fn version(&self, m: &proto::status::Mismatch) -> Show {
+        let (title, body) = crate::peer_version::notice(m, self.lang);
+        Show::Note {
+            title,
+            body,
+            kind: Kind::Failed,
+            copy: None,
+            amount: String::new(),
+        }
     }
 
     /// The server or client waits for the Accessibility permission.
@@ -746,6 +759,7 @@ enum Msg {
     Notice(Notice),
     Settings { on: bool, lang: Lang },
     Permission,
+    Version(proto::status::Mismatch),
 }
 
 static TO_THREAD: Mutex<Option<Sender<Msg>>> = Mutex::new(None);
@@ -804,6 +818,14 @@ pub fn permission_missing() {
     }
 }
 
+/// Says that the other side runs a Floe of another protocol version,
+/// whatever `notify` is: nothing gets through until one is updated.
+pub fn version_mismatch(m: proto::status::Mismatch) {
+    if let Some(tx) = lock(&TO_THREAD).as_ref() {
+        let _ = tx.send(Msg::Version(m));
+    }
+}
+
 /// Shows notifications on one system.
 pub trait Backend {
     /// Shows `s`; with a button reading `cancel` where the system can show
@@ -832,6 +854,7 @@ fn run(rx: Receiver<Msg>, mut backend: Box<dyn Backend>) {
             }
             Msg::Notice(_) => {}
             Msg::Permission => backend.show(&planner.permission(), planner.cancel_text()),
+            Msg::Version(m) => backend.show(&planner.version(&m), planner.cancel_text()),
         }
     }
 }
@@ -2770,6 +2793,26 @@ mod tests {
                 amount: String::new(),
             }
         );
+    }
+
+    #[test]
+    fn the_version_notice_is_in_the_settings_language() {
+        let mut p = Planner::new(Lang::En, PACE);
+        p.set_lang(Lang::Ko);
+        let m = proto::status::Mismatch {
+            peer: "10.0.0.2".into(),
+            theirs: 5,
+        };
+        match p.version(&m) {
+            Show::Note {
+                title, body, kind, ..
+            } => {
+                assert_eq!(title, "Floe 버전이 다릅니다");
+                assert!(body.ends_with("상대 컴퓨터를 업데이트하세요."), "{body}");
+                assert_eq!(kind, Kind::Failed);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

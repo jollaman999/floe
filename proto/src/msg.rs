@@ -39,6 +39,8 @@ pub enum Msg {
         /// Its monitors, at most [`MAX_MONITORS`]: moves are scaled by the size
         /// of the one the cursor is on over the server monitor's.
         monitors: Vec<Monitor>,
+        /// The client's Floe version ([`crate::APP_VERSION`]).
+        app: String,
     },
     /// Server -> client, reply to `Hello`. Also client -> server as the first
     /// message on a file channel, with the `session_id` of the control
@@ -46,6 +48,8 @@ pub enum Msg {
     Welcome {
         version: u16,
         session_id: u64,
+        /// The sender's Floe version ([`crate::APP_VERSION`]).
+        app: String,
     },
     /// The cursor entered the client screen at (x, y).
     Enter {
@@ -264,6 +268,7 @@ impl Msg {
                 name,
                 scale_pct,
                 monitors,
+                app,
             } => {
                 let mut e = Enc::new(TAG_HELLO);
                 e.u16(*version);
@@ -284,15 +289,18 @@ impl Msg {
                     e.u32(m.w);
                     e.u32(m.h);
                 }
+                e.str(app)?;
                 e
             }
             Msg::Welcome {
                 version,
                 session_id,
+                app,
             } => {
                 let mut e = Enc::new(TAG_WELCOME);
                 e.u16(*version);
                 e.u64(*session_id);
+                e.str(app)?;
                 e
             }
             Msg::Enter { x, y } => {
@@ -478,11 +486,13 @@ impl Msg {
                     name,
                     scale_pct,
                     monitors,
+                    app: d.string()?,
                 }
             }
             TAG_WELCOME => Msg::Welcome {
                 version: d.u16()?,
                 session_id: d.u64()?,
+                app: d.string()?,
             },
             TAG_ENTER => Msg::Enter {
                 x: d.i32()?,
@@ -621,10 +631,12 @@ mod tests {
                         h: 1080,
                     },
                 ],
+                app: "0.2.0".into(),
             },
             Msg::Welcome {
                 version: 1,
                 session_id: 0x0102_0304_0506_0708,
+                app: "0.2.1-dev".into(),
             },
             Msg::Enter { x: -5, y: 1439 },
             Msg::Leave,
@@ -739,6 +751,7 @@ mod tests {
             name: String::new(),
             scale_pct: 100,
             monitors: vec![Monitor::default(); n],
+            app: String::new(),
         };
         let ok = hello(MAX_MONITORS).encode().unwrap();
         assert_eq!(Msg::decode(&ok).unwrap(), hello(MAX_MONITORS));
@@ -748,7 +761,8 @@ mod tests {
         ));
         // Said by a peer that does not hold to the limit.
         let mut too_many = ok.clone();
-        let at = too_many.len() - MAX_MONITORS * 16 - 4;
+        // Before the monitors and the empty app version after them.
+        let at = too_many.len() - 4 - MAX_MONITORS * 16 - 4;
         too_many[at..at + 4].copy_from_slice(&(MAX_MONITORS as u32 + 1).to_be_bytes());
         too_many.extend_from_slice(&[0; 16]);
         assert!(matches!(

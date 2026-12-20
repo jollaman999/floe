@@ -210,6 +210,7 @@ fn serve(
         conn.send(&Msg::Welcome {
             version: PROTOCOL_VERSION,
             session_id: 1,
+            app: proto::APP_VERSION.into(),
         })?;
         stream.set_read_timeout(None)?;
         let peer = learn_peer(&conn, &udp)?;

@@ -38,6 +38,28 @@ pub enum LinkState {
     Error,
 }
 
+/// How long a peer refused for another protocol version is shown after it
+/// last tried: a client tries again every few seconds, so one that stopped
+/// trying (updated, or turned off) is soon no longer shown.
+pub const MISMATCH_KEEP: Duration = Duration::from_secs(10);
+
+/// A peer whose Floe speaks another protocol version: the handshake with it
+/// failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mismatch {
+    /// Client: the server address. Server: the client's IP address.
+    pub peer: String,
+    /// The protocol version it speaks.
+    pub theirs: u16,
+}
+
+impl Mismatch {
+    /// Whether the peer runs a newer Floe than this one.
+    pub fn newer(&self) -> bool {
+        self.theirs > crate::PROTOCOL_VERSION
+    }
+}
+
 /// The motion rate as the tray shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rate {
@@ -58,6 +80,12 @@ pub struct Snapshot {
     /// Set in [`LinkState::Error`].
     pub error: String,
     pub rate: Rate,
+    /// A peer refused for another protocol version, tried within
+    /// [`MISMATCH_KEEP`].
+    pub mismatch: Option<Mismatch>,
+    /// Each connected peer (server: client name, client: server address)
+    /// and the Floe version it said it runs.
+    pub peer_apps: Vec<(String, String)>,
 }
 
 #[derive(Debug, Default)]
@@ -65,6 +93,8 @@ struct Link {
     state: LinkState,
     peer: String,
     error: String,
+    mismatch: Option<(Mismatch, Instant)>,
+    peer_apps: Vec<(String, String)>,
 }
 
 /// Shared status of one server or client. See the module documentation.
@@ -117,6 +147,9 @@ impl Status {
             link.peer = p.to_string();
         }
         link.error = error.to_string();
+        if state != LinkState::Connected {
+            link.peer_apps.clear();
+        }
     }
 
     /// Server: listening for a client.
@@ -140,6 +173,40 @@ impl Status {
         self.set(LinkState::Error, None, error);
     }
 
+    /// The Floe version of each connected peer, as `(who, version)`; taken
+    /// away as the state leaves [`LinkState::Connected`].
+    pub fn set_peer_apps(&self, apps: Vec<(String, String)>) {
+        lock(&self.link).peer_apps = apps;
+    }
+
+    /// `peer` was refused just now for speaking protocol version `theirs`.
+    pub fn set_mismatch(&self, peer: &str, theirs: u16) {
+        let m = Mismatch {
+            peer: peer.to_string(),
+            theirs,
+        };
+        lock(&self.link).mismatch = Some((m, Instant::now()));
+    }
+
+    /// `peer` connected, or failed for another reason: a mismatch shown for
+    /// it is over. One of another peer stays.
+    pub fn clear_mismatch(&self, peer: &str) {
+        let mut link = lock(&self.link);
+        if link.mismatch.as_ref().is_some_and(|(m, _)| m.peer == peer) {
+            link.mismatch = None;
+        }
+    }
+
+    /// The peer refused for another protocol version, if one tried within
+    /// [`MISMATCH_KEEP`].
+    pub fn mismatch(&self) -> Option<Mismatch> {
+        lock(&self.link)
+            .mismatch
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < MISMATCH_KEEP)
+            .map(|(m, _)| m.clone())
+    }
+
     /// One motion sent (server) or injected (client) now.
     pub fn count_motion(&self) {
         lock(&self.rate).record(Instant::now());
@@ -147,12 +214,15 @@ impl Status {
 
     pub fn snapshot(&self) -> Snapshot {
         let rate = lock(&self.rate).read(Instant::now());
+        let mismatch = self.mismatch();
         let link = lock(&self.link);
         Snapshot {
             state: link.state,
             peer: link.peer.clone(),
             error: link.error.clone(),
             rate,
+            mismatch,
+            peer_apps: link.peer_apps.clone(),
         }
     }
 
@@ -429,5 +499,48 @@ mod tests {
         assert!(!s.quit_requested());
         s.request_quit();
         assert!(s.quit_requested());
+    }
+
+    #[test]
+    fn a_mismatch_shows_until_its_peer_connects_or_stops_trying() {
+        let s = Status::new();
+        assert_eq!(s.snapshot().mismatch, None);
+        s.set_mismatch("10.0.0.2", 5);
+        let m = s.snapshot().mismatch.unwrap();
+        assert_eq!(
+            (m.peer.as_str(), m.theirs, m.newer()),
+            ("10.0.0.2", 5, false)
+        );
+        assert!(
+            Mismatch {
+                peer: String::new(),
+                theirs: crate::PROTOCOL_VERSION + 1
+            }
+            .newer()
+        );
+        // Another peer, and a change of state, leave it shown.
+        s.clear_mismatch("10.0.0.3");
+        s.set_connected("desk");
+        assert!(s.mismatch().is_some());
+        s.clear_mismatch("10.0.0.2");
+        assert_eq!(s.mismatch(), None);
+        s.set_mismatch("10.0.0.2", 5);
+        lock(&s.link).mismatch.as_mut().unwrap().1 -= MISMATCH_KEEP;
+        assert_eq!(s.snapshot().mismatch, None);
+    }
+
+    #[test]
+    fn peer_versions_go_as_the_link_does() {
+        let s = Status::new();
+        s.set_connected("server:24900");
+        s.set_peer_apps(vec![("server:24900".into(), "0.2.1".into())]);
+        assert_eq!(
+            s.snapshot().peer_apps,
+            [("server:24900".to_string(), "0.2.1".to_string())]
+        );
+        s.set_connected("server:24900");
+        assert_eq!(s.snapshot().peer_apps.len(), 1);
+        s.set_connecting("server:24900");
+        assert!(s.snapshot().peer_apps.is_empty());
     }
 }

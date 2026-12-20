@@ -59,8 +59,28 @@ pub use msg::{
     Msg, WHEEL_DELTA,
 };
 
-/// Protocol version sent in the handshake and in `Hello` / `Welcome`.
+/// Protocol version sent in the handshake and in `Hello` / `Welcome`. When it
+/// goes up, add the release that speaks it to [`RELEASES`].
 pub const PROTOCOL_VERSION: u16 = 7;
+
+/// The Floe releases that speak each protocol version, oldest first, so a
+/// peer refused for another version can be named by the release to install.
+/// Versions without a row were never released. Add a row with every new
+/// [`PROTOCOL_VERSION`].
+pub const RELEASES: &[(u16, &str)] =
+    &[(2, "0.1.0"), (3, "0.1.1"), (5, "0.1.2/0.1.3"), (7, "0.2.x")];
+
+/// The releases that speak protocol `version`, if any was released.
+pub fn release_of(version: u16) -> Option<&'static str> {
+    RELEASES
+        .iter()
+        .find(|(v, _)| *v == version)
+        .map(|(_, name)| *name)
+}
+
+/// This Floe's version, sent in `Hello` and `Welcome` so each side can tell
+/// the other's release apart within one protocol version.
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Default port for both the TCP control channel and the UDP motion channel.
 pub const DEFAULT_PORT: u16 = 24900;
@@ -74,3 +94,17 @@ pub const CLIP_PART_MAX: usize = 64 * 1024;
 
 /// Largest `data` in a single `FileChunk`.
 pub const FILE_CHUNK_MAX: usize = 64 * 1024;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_protocol_version_names_its_release() {
+        assert_eq!(RELEASES.last().map(|r| r.0), Some(PROTOCOL_VERSION));
+        assert!(RELEASES.windows(2).all(|w| w[0].0 < w[1].0));
+        assert_eq!(release_of(5), Some("0.1.2/0.1.3"));
+        assert_eq!(release_of(6), None);
+        assert_eq!(release_of(PROTOCOL_VERSION), Some("0.2.x"));
+    }
+}

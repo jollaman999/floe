@@ -57,6 +57,7 @@ fn connect(cfg: &ClientConfig, session: u64) -> Result<(Conn, TcpStream), proto:
     conn.send(&Msg::Welcome {
         version: PROTOCOL_VERSION,
         session_id: session,
+        app: proto::APP_VERSION.into(),
     })?;
     conn.set_read_timeout(None)?;
     conn.set_write_timeout(None)?;

@@ -95,6 +95,7 @@ fn run(
         name: "fake-client".into(),
         scale_pct: 100,
         monitors: vec![proto::Monitor { x: 0, y: 0, w, h }],
+        app: proto::APP_VERSION.into(),
     })?;
     let welcome = conn.recv()?;
     log(start, &format!("got {welcome:?}"));
@@ -248,6 +249,7 @@ fn open_files(
     conn.send(&Msg::Welcome {
         version: PROTOCOL_VERSION,
         session_id: session,
+        app: proto::APP_VERSION.into(),
     })?;
     log(start, &format!("file channel open for session {session}"));
     let (mut reader, writer) = conn.split();

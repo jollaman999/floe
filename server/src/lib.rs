@@ -375,11 +375,17 @@ where
         };
         log!("connection from {addr}");
         let net = net.clone();
+        let status = status.clone();
         let spawned = thread::Builder::new()
             .name(format!("session {addr}"))
             .spawn(move || match session(stream, &net, ticket) {
                 Ok(()) => log!("session with {addr} ended"),
-                Err(e) => log!("session with {addr} failed: {e}"),
+                Err(e) => {
+                    log!("session with {addr} failed: {e}");
+                    if let ServerError::Proto(ProtoError::VersionMismatch { theirs, .. }) = e {
+                        status.set_mismatch(&addr.ip().to_string(), theirs);
+                    }
+                }
             });
         // The connection went with the closure.
         if let Err(e) = spawned {
@@ -441,6 +447,8 @@ pub(crate) enum Event {
 pub(crate) struct Joined {
     id: u64,
     name: String,
+    /// Its Floe version.
+    app: String,
     size: edge::Size,
     scale_pct: u16,
     monitors: layout::Monitors,
@@ -1052,12 +1060,14 @@ struct Greeting {
     name: String,
     scale_pct: u16,
     monitors: layout::Monitors,
+    /// Its Floe version.
+    app: String,
 }
 
 /// Reads `Hello`, answers `Welcome` with session `id`, which the client's
 /// file channel names, and returns what the client said of itself.
 fn greet(conn: &mut Conn, id: u64) -> Result<Greeting, ServerError> {
-    let (version, w, h, name, scale_pct, monitors) = match conn.recv()? {
+    let (version, w, h, name, scale_pct, monitors, app) = match conn.recv()? {
         Msg::Hello {
             version,
             screen_w,
@@ -1065,7 +1075,8 @@ fn greet(conn: &mut Conn, id: u64) -> Result<Greeting, ServerError> {
             name,
             scale_pct,
             monitors,
-        } => (version, screen_w, screen_h, name, scale_pct, monitors),
+            app,
+        } => (version, screen_w, screen_h, name, scale_pct, monitors, app),
         other => {
             return Err(ServerError::Protocol(format!(
                 "expected Hello, got {other:?}"
@@ -1084,6 +1095,7 @@ fn greet(conn: &mut Conn, id: u64) -> Result<Greeting, ServerError> {
     conn.send(&Msg::Welcome {
         version: PROTOCOL_VERSION,
         session_id: id,
+        app: proto::APP_VERSION.into(),
     })?;
     let scale_pct = if (50..=400).contains(&scale_pct) {
         scale_pct
@@ -1092,7 +1104,7 @@ fn greet(conn: &mut Conn, id: u64) -> Result<Greeting, ServerError> {
     };
     let monitors = layout::Monitors::new(&monitors);
     log!(
-        "client {name:?} screen {w}x{h}, scale {scale_pct}%, {} monitor(s)",
+        "client {name:?} Floe {app}, screen {w}x{h}, scale {scale_pct}%, {} monitor(s)",
         monitors.len()
     );
     let size = edge::Size {
@@ -1104,6 +1116,7 @@ fn greet(conn: &mut Conn, id: u64) -> Result<Greeting, ServerError> {
         name,
         scale_pct,
         monitors,
+        app,
     })
 }
 
@@ -1191,6 +1204,7 @@ pub(crate) fn session(
         name,
         scale_pct,
         monitors,
+        app,
     } = greet(&mut conn, id)?;
     conn.set_read_timeout(None)?;
     if !ticket.finish() {
@@ -1225,6 +1239,7 @@ pub(crate) fn session(
     let joined = Event::Joined(Box::new(Joined {
         id,
         name: name.clone(),
+        app,
         size: client_size,
         scale_pct,
         monitors,
@@ -1368,6 +1383,8 @@ fn pump(
 struct Member {
     id: u64,
     name: String,
+    /// Its Floe version.
+    app: String,
     size: edge::Size,
     /// Its placement; `None` when its name is not placed.
     slot: Option<usize>,
@@ -2044,14 +2061,20 @@ where
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(j.id, j.motion);
+        let socket = j.socket.keep();
+        // A client refused for its version before came back updated.
+        if let Ok(a) = socket.peer_addr() {
+            self.status.clear_mismatch(&a.ip().to_string());
+        }
         self.members.push(Member {
             id: j.id,
             name: j.name,
+            app: j.app,
             size: j.size,
             slot,
             tx: j.tx,
             clip: j.clip,
-            socket: j.socket.keep(),
+            socket,
             edges: None,
         });
         self.settle();
@@ -2162,6 +2185,12 @@ where
         } else {
             let names: Vec<&str> = self.members.iter().map(|m| m.name.as_str()).collect();
             self.status.set_connected(&names.join(", "));
+            self.status.set_peer_apps(
+                self.members
+                    .iter()
+                    .map(|m| (m.name.clone(), m.app.clone()))
+                    .collect(),
+            );
         }
         let clients = self
             .members
@@ -2580,6 +2609,7 @@ mod tests {
                 name: name.into(),
                 scale_pct: 100,
                 monitors: Vec::new(),
+                app: String::new(),
             })
             .unwrap();
         match client.recv().unwrap() {
@@ -2736,6 +2766,7 @@ mod tests {
                     name: String::new(),
                     scale_pct: 100,
                     monitors: Vec::new(),
+                    app: String::new(),
                 },
                 "version",
             ),
@@ -2747,6 +2778,7 @@ mod tests {
                     name: String::new(),
                     scale_pct: 100,
                     monitors: Vec::new(),
+                    app: String::new(),
                 },
                 "screen size",
             ),
@@ -2940,6 +2972,7 @@ mod tests {
                 name: String::new(),
                 scale_pct: 100,
                 monitors: Vec::new(),
+                app: String::new(),
             })
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2956,6 +2989,76 @@ mod tests {
             }
         };
         assert!(ended, "the session outlived the run it was accepted by");
+    }
+
+    #[test]
+    fn a_client_of_another_version_shows_in_the_status_until_it_comes_back_updated() {
+        let (listener, udp) = loopback_ports();
+        let addr = listener.local_addr().unwrap();
+        let status = Arc::new(Status::new());
+        let st = status.clone();
+        let server = thread::spawn(move || {
+            serve(
+                listener,
+                udp,
+                &single(),
+                Arc::new(Watch::default()),
+                st,
+                fake_capture(Arc::default()),
+                no_clipboard,
+            )
+        });
+        let wait_for = |what: &str, done: &dyn Fn(&proto::status::Snapshot) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let snap = status.snapshot();
+                if done(&snap) {
+                    return snap;
+                }
+                assert!(Instant::now() < deadline, "{what}: {snap:?}");
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+        // What a 0.1.3 client sends: its hello with protocol 5.
+        let mut old = TcpStream::connect(addr).unwrap();
+        let mut hello = b"FLOE".to_vec();
+        hello.extend_from_slice(&5u16.to_be_bytes());
+        hello.extend_from_slice(&[0; 32]);
+        io::Write::write_all(&mut old, &hello).unwrap();
+        let snap = wait_for("the mismatch", &|s| s.mismatch.is_some());
+        let m = snap.mismatch.unwrap();
+        assert_eq!((m.peer.as_str(), m.theirs), ("127.0.0.1", 5));
+        assert!(!m.newer());
+        assert_eq!(snap.state, proto::status::LinkState::Waiting);
+
+        let stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut client = Conn::client(stream, SECRET).unwrap();
+        client
+            .send(&Msg::Hello {
+                version: PROTOCOL_VERSION,
+                screen_w: 100,
+                screen_h: 100,
+                name: "laptop".into(),
+                scale_pct: 100,
+                monitors: Vec::new(),
+                app: "0.9.9".into(),
+            })
+            .unwrap();
+        match client.recv().unwrap() {
+            Msg::Welcome { app, .. } => assert_eq!(app, proto::APP_VERSION),
+            other => panic!("expected Welcome, got {other:?}"),
+        }
+        let snap = wait_for("the client's version", &|s| !s.peer_apps.is_empty());
+        assert_eq!(
+            snap.peer_apps,
+            [("laptop".to_string(), "0.9.9".to_string())]
+        );
+        assert_eq!(snap.mismatch, None);
+        status.request_quit();
+        server.join().unwrap().unwrap();
     }
 
     #[test]
@@ -3392,6 +3495,7 @@ mod tests {
         conn.send(&Msg::Welcome {
             version: PROTOCOL_VERSION,
             session_id: session,
+            app: String::new(),
         })
         .unwrap();
         let files = clip::files::Files::new(dir.to_path_buf(), Box::new(|_| {}));
@@ -3610,6 +3714,7 @@ mod tests {
         conn.send(&Msg::Welcome {
             version: PROTOCOL_VERSION,
             session_id: session,
+            app: String::new(),
         })
         .unwrap();
         conn

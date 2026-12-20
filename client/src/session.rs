@@ -16,7 +16,7 @@ use dnd::sink::{Drag, DragCtl, SharedSink};
 use proto::status::Status;
 use proto::{
     ClipJoiner, ClipSender, Conn, ConnReader, ConnWriter, MotionReceiver, MotionSender, Msg,
-    PROTOCOL_VERSION,
+    PROTOCOL_VERSION, ProtoError,
 };
 
 use crate::cliplink::ClipLink;
@@ -115,6 +115,8 @@ pub(crate) fn serve(
         match Connection::open(cfg, &screen, inj, &sink, events_tx, id) {
             Ok(conn) => {
                 status.set_connected(&server);
+                status.clear_mismatch(&server);
+                status.set_peer_apps(vec![(server.clone(), conn.server_app.clone())]);
                 let r = wait_conn(&conn, id, &mut screen, status, events);
                 if status.quit_requested()
                     && let Some(files) = inj.clip.as_ref().and_then(|l| l.files())
@@ -133,6 +135,12 @@ pub(crate) fn serve(
             Err(e) => {
                 log(format!("connecting to {}: {e}", cfg.server));
                 status.set_error(&format!("Cannot connect to {server}: {e}"));
+                match e {
+                    ClientError::Proto(ProtoError::VersionMismatch { theirs, .. }) => {
+                        status.set_mismatch(&server, theirs)
+                    }
+                    _ => status.clear_mismatch(&server),
+                }
             }
         }
         let until = Instant::now() + RECONNECT_DELAY;
@@ -213,6 +221,8 @@ fn wait_conn(
 struct Connection {
     /// The control socket, to shut down without waiting for the writer.
     stream: TcpStream,
+    /// The server's Floe version, as its Welcome said.
+    server_app: String,
     clip: Option<Arc<ClipLink>>,
     /// The drag of files from the server; ends with the connection.
     drag: Option<Arc<DragCtl>>,
@@ -249,12 +259,14 @@ impl Connection {
             name: cfg.name.clone(),
             scale_pct: screen.scale_pct(),
             monitors: screen.monitors(),
+            app: proto::APP_VERSION.into(),
         })?;
-        let session_id = match conn.recv()? {
+        let (session_id, server_app) = match conn.recv()? {
             Msg::Welcome {
                 version,
                 session_id,
-            } if version == PROTOCOL_VERSION => session_id,
+                app,
+            } if version == PROTOCOL_VERSION => (session_id, app),
             Msg::Welcome { version, .. } => {
                 return Err(ClientError::Protocol(format!(
                     "server speaks version {version}, this client {PROTOCOL_VERSION}"
@@ -270,7 +282,7 @@ impl Connection {
         conn.set_read_timeout(None)?;
         timeouts.set_write_timeout(None)?;
         log(format!(
-            "connected to {} (session {session_id:016x}), sent screen {}x{}",
+            "connected to {} (session {session_id:016x}, Floe {server_app}), sent screen {}x{}",
             cfg.server, b.w, b.h
         ));
 
@@ -361,6 +373,7 @@ impl Connection {
         };
         Ok(Connection {
             stream: control_stream,
+            server_app,
             clip: inj.clip.clone(),
             drag: Some(drag),
             stop,
@@ -1004,6 +1017,7 @@ mod tests {
         conn.send(&Msg::Welcome {
             version: PROTOCOL_VERSION,
             session_id: 7,
+            app: proto::APP_VERSION.into(),
         })
         .unwrap();
         let mut filter = MotionFilter::new(conn.udp_rx_key());
@@ -1052,6 +1066,7 @@ mod tests {
         conn.send(&Msg::Welcome {
             version: PROTOCOL_VERSION,
             session_id: 1,
+            app: proto::APP_VERSION.into(),
         })
         .unwrap();
         conn
@@ -1266,6 +1281,7 @@ mod tests {
                     w: 1280,
                     h: 800
                 }],
+                app: proto::APP_VERSION.into(),
             }
         );
         assert_eq!(pong, Msg::Pong { t_us: 99 });
@@ -1500,6 +1516,71 @@ mod tests {
         assert!(client.join().unwrap().is_ok());
         assert!(again, "still on the silent server after {took:?}");
         assert!(took < SERVER_SILENCE + RECONNECT_DELAY + Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_server_of_another_version_shows_in_the_status_until_it_answers_in_this_one() {
+        use std::io::{Read, Write};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _udp = UdpSocket::bind(addr).unwrap();
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let status = Arc::new(Status::new());
+        let cfg = ClientConfig {
+            server: addr,
+            secret: "pw".into(),
+            name: "test-desk".into(),
+        };
+        let client = {
+            let (ev_tx, status) = (ev_tx.clone(), status.clone());
+            thread::spawn(move || {
+                let inj = InjectorHandle {
+                    cmds: cmd_tx.into(),
+                    direct: None,
+                    clip: None,
+                };
+                serve(&cfg, screen(), &inj, &status, &ev_tx, &ev_rx)
+            })
+        };
+        let wait_for = |what: &str, done: &dyn Fn(&proto::status::Snapshot) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let snap = status.snapshot();
+                if done(&snap) {
+                    return snap;
+                }
+                assert!(Instant::now() < deadline, "{what}: {snap:?}");
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+        // A newer server: it answers the hello with its own and hangs up.
+        {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut hello = [0u8; 38];
+            s.read_exact(&mut hello).unwrap();
+            let mut reply = b"FLOE".to_vec();
+            reply.extend_from_slice(&(PROTOCOL_VERSION + 1).to_be_bytes());
+            reply.extend_from_slice(&[0; 32]);
+            s.write_all(&reply).unwrap();
+        }
+        let snap = wait_for("the mismatch", &|s| s.mismatch.is_some());
+        let m = snap.mismatch.unwrap();
+        assert_eq!(m.peer, addr.to_string());
+        assert_eq!(m.theirs, PROTOCOL_VERSION + 1);
+        assert!(m.newer());
+        assert_eq!(snap.state, proto::status::LinkState::Error);
+
+        // Updated: the next try gets through.
+        let _conn = accept(&listener);
+        let snap = wait_for("connected", &|s| !s.peer_apps.is_empty());
+        assert_eq!(
+            snap.peer_apps,
+            [(addr.to_string(), proto::APP_VERSION.to_string())]
+        );
+        assert_eq!(snap.mismatch, None);
+        ev_tx.send(Event::Stop).unwrap();
+        assert!(client.join().unwrap().is_ok());
     }
 
     /// Forwards one connection to `to`, at most `rate` bytes per second each
