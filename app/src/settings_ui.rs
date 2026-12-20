@@ -2850,7 +2850,7 @@ fn header(ui: &mut egui::Ui) {
         ui.label(egui::RichText::new("Floe").size(30.0).strong());
         ui.label(
             egui::RichText::new(
-                "A low-latency, pixel-precise KVM built for high polling rate mice.",
+                "Low-latency, pixel-precise KVM built for high polling rate mice.",
             )
             .weak(),
         );

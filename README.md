@@ -4,7 +4,7 @@
 
 <h1 align="center">Floe</h1>
 
-<p align="center">A low-latency, pixel-precise KVM built for high polling rate mice.</p>
+<p align="center">Low-latency, pixel-precise KVM built for high polling rate mice.</p>
 
 <p align="center">English | <a href="README.ko.md">한국어</a> | <a href="README.ja.md">日本語</a> | <a href="README.zh-CN.md">简体中文</a></p>
 

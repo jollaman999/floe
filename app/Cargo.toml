@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "A low-latency, pixel-precise KVM built for high polling rate mice"
+description = "Low-latency, pixel-precise KVM built for high polling rate mice"
 
 [[bin]]
 name = "floe"
