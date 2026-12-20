@@ -289,6 +289,8 @@ fn run(
     let mut batch = Vec::new();
     let mut screen_at = Instant::now();
     let mut desk_at: Option<Instant> = None;
+    // The last read found no monitor; logged once until one is found.
+    let mut monitorless = false;
     let wait = if follow.is_some() {
         DESKTOP_POLL
     } else {
@@ -312,8 +314,19 @@ fn run(
         }
         if screen_at.elapsed() >= SCREEN_POLL {
             // Read without the lock, so the motion thread does not wait.
-            if let Some(layout) = Layout::read() {
-                shared.lock().check_layout(layout);
+            match Layout::read() {
+                Some(layout) => {
+                    if monitorless {
+                        log("monitors found again");
+                        monitorless = false;
+                    }
+                    shared.lock().check_layout(layout);
+                }
+                None if !monitorless => {
+                    log("no monitor found: keeping the last layout");
+                    monitorless = true;
+                }
+                None => {}
             }
             if follow.is_none() {
                 let (entered, status) = {

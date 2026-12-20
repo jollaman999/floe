@@ -57,6 +57,13 @@ const TURN_POLL: Duration = Duration::from_millis(200);
 /// turn it is to connect in its place: the server then hands the cursor
 /// over instead of bringing it home.
 pub(crate) const TURN_GRACE: Duration = Duration::from_secs(3);
+/// How long a new screen layout must hold before the client connects again
+/// to send it. A monitor that sleeps drops off and comes back every half
+/// minute or so, and a Windows client then reads its native resolution for a
+/// second or two before the user's comes back; the input that wakes it does
+/// so too. Connecting again for each put the client out of reach for a few
+/// seconds and sent the cursor on it back to the server.
+const SCREEN_SETTLE: Duration = Duration::from_secs(5);
 
 /// Whether this side is to be connected now: on a Windows client whose
 /// lock screen helper runs, the user's client and the helper take turns
@@ -191,6 +198,10 @@ pub(crate) fn serve_with(
                 let _ = inj.cmds.send(Cmd::Disconnected);
                 match r {
                     Wait::Ended(why) => log(format!("disconnected: {}", why.unwrap_or(reason))),
+                    Wait::ScreenChanged => {
+                        log("disconnected: screen changed");
+                        waited = true;
+                    }
                     Wait::Yielded => {
                         log("disconnected: its turn ended");
                         waited = true;
@@ -269,6 +280,8 @@ fn failure_of(e: &ClientError) -> Failure {
 enum Wait {
     /// The connection ended; `Some` overrides the reason the threads saw.
     Ended(Option<String>),
+    /// It was let go of to send a new screen layout; the next one goes at once.
+    ScreenChanged,
     /// It was let go of: its turn ended (see [`Turn`]).
     Yielded,
     Exit(Result<(), ClientError>),
@@ -285,7 +298,16 @@ fn wait_conn(
     let mut turn_at = Instant::now();
     // When the turn last ended, while it is still another's.
     let mut ended: Option<Instant> = None;
+    let mut settle = Settle::new(screen.clone());
     loop {
+        if settle.due(Instant::now()) {
+            log(format!(
+                "screen {screen} held for {} s, reconnecting to send it",
+                SCREEN_SETTLE.as_secs()
+            ));
+            conn.shutdown();
+            return Wait::ScreenChanged;
+        }
         let event = match events.recv_timeout(QUIT_POLL) {
             Ok(e) => Ok(e),
             Err(RecvTimeoutError::Timeout) if status.quit_requested() => {
@@ -328,11 +350,20 @@ fn wait_conn(
                 if s == *screen {
                     continue;
                 }
-                // Hello is the only place the size goes; reconnect to send it.
-                log(format!("screen changed to {s}, reconnecting"));
+                // Hello is the only place the size goes: a layout that holds
+                // is sent by connecting again, see SCREEN_SETTLE.
+                if s == settle.sent {
+                    log(format!(
+                        "screen changed back to {s}, the one the server has: staying connected"
+                    ));
+                } else {
+                    log(format!(
+                        "screen changed to {s}: reconnecting to send it if it holds for {} s",
+                        SCREEN_SETTLE.as_secs()
+                    ));
+                }
                 *screen = s;
-                conn.shutdown();
-                return Wait::Ended(Some("screen changed".into()));
+                settle.changed(screen, Instant::now());
             }
             Ok(Event::InjectorFailed(r)) => {
                 conn.shutdown();
@@ -343,6 +374,32 @@ fn wait_conn(
                 return Wait::Exit(Ok(()));
             }
         }
+    }
+}
+
+/// The screen layout the server has, and since when the one in use differs.
+struct Settle {
+    /// What `Hello` sent.
+    sent: Screen,
+    /// When the layout in use last changed, while it is not `sent`.
+    since: Option<Instant>,
+}
+
+impl Settle {
+    fn new(sent: Screen) -> Settle {
+        Settle { sent, since: None }
+    }
+
+    /// The layout in use changed to `now`, at `at`.
+    fn changed(&mut self, now: &Screen, at: Instant) {
+        self.since = (*now != self.sent).then_some(at);
+    }
+
+    /// Whether at `at` the layout in use is another than the server's and
+    /// held for [`SCREEN_SETTLE`].
+    fn due(&self, at: Instant) -> bool {
+        self.since
+            .is_some_and(|since| at.saturating_duration_since(since) >= SCREEN_SETTLE)
     }
 }
 
@@ -1951,6 +2008,141 @@ mod tests {
         assert!(client.join().unwrap().is_ok());
         assert!(again, "still on the silent server after {took:?}");
         assert!(took < SERVER_SILENCE + RECONNECT_DELAY + Duration::from_secs(2));
+    }
+
+    /// The client's next connection to `listener` within `within`, answered,
+    /// with the Hello it sent. Meanwhile `conn` is pinged, so the client does
+    /// not leave it for the server's silence.
+    fn next_connection(
+        listener: &TcpListener,
+        conn: &mut Conn,
+        within: Duration,
+    ) -> Option<(Conn, Msg)> {
+        listener.set_nonblocking(true).unwrap();
+        conn.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let deadline = Instant::now() + within;
+        let mut t_us = 0;
+        let got = loop {
+            match listener.accept() {
+                Ok((s, _)) => break Some(s),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("accept: {e}"),
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            t_us += 1;
+            if conn.send(&Msg::Ping { t_us }).is_ok() {
+                while let Ok(m) = conn.recv() {
+                    if m == (Msg::Pong { t_us }) {
+                        break;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
+        listener.set_nonblocking(false).unwrap();
+        let s = got?;
+        s.set_nonblocking(false).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut next = Conn::server(s, "pw", server_id()).unwrap();
+        let hello = next.recv().unwrap();
+        next.send(&Msg::Welcome {
+            version: PROTOCOL_VERSION,
+            session_id: 2,
+            app: proto::APP_VERSION.into(),
+        })
+        .unwrap();
+        Some((next, hello))
+    }
+
+    #[test]
+    fn a_new_screen_is_due_only_once_it_held() {
+        let sized = |w, h| Screen::new(vec![Rect { x: 0, y: 0, w, h }]).unwrap();
+        let (big, other) = (sized(3840, 2160), sized(1920, 1080));
+        let secs = Duration::from_secs;
+        let t = Instant::now();
+        let mut s = Settle::new(screen());
+        assert!(!s.due(t + SCREEN_SETTLE * 2));
+        s.changed(&big, t);
+        assert!(!s.due(t));
+        assert!(!s.due(t + SCREEN_SETTLE - Duration::from_millis(1)));
+        assert!(s.due(t + SCREEN_SETTLE));
+        // Back to the one the server has: nothing to send.
+        s.changed(&screen(), t + secs(1));
+        assert!(!s.due(t + SCREEN_SETTLE * 3));
+        // Each change starts the wait again.
+        s.changed(&big, t + secs(2));
+        s.changed(&other, t + secs(4));
+        assert!(!s.due(t + secs(2) + SCREEN_SETTLE));
+        assert!(s.due(t + secs(4) + SCREEN_SETTLE));
+    }
+
+    #[test]
+    fn a_screen_that_changes_for_a_moment_keeps_the_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _udp = UdpSocket::bind(addr).unwrap();
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let cfg = ClientConfig {
+            server: addr,
+            secret: "pw".into(),
+            trust: pinned(),
+            name: "test-desk".into(),
+        };
+        let client = {
+            let ev_tx = ev_tx.clone();
+            thread::spawn(move || {
+                let inj = InjectorHandle {
+                    cmds: cmd_tx.into(),
+                    direct: None,
+                    clip: None,
+                };
+                serve(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx)
+            })
+        };
+        let big = || {
+            Screen::new(vec![Rect {
+                x: 0,
+                y: 0,
+                w: 3840,
+                h: 2160,
+            }])
+            .unwrap()
+        };
+        let mut conn = accept(&listener);
+        // A monitor waking from sleep comes back at its own size for a moment.
+        ev_tx.send(Event::Screen(big())).unwrap();
+        thread::sleep(Duration::from_secs(1));
+        ev_tx.send(Event::Screen(screen())).unwrap();
+        let again = next_connection(&listener, &mut conn, SCREEN_SETTLE + Duration::from_secs(1));
+        assert!(again.is_none(), "connected again for a passing change");
+
+        // A change that holds reaches the server, as soon as it held.
+        let changed = Instant::now();
+        ev_tx.send(Event::Screen(big())).unwrap();
+        let within = SCREEN_SETTLE + RECONNECT_DELAY + Duration::from_secs(2);
+        let (_next, hello) =
+            next_connection(&listener, &mut conn, within).expect("not connected again");
+        let took = changed.elapsed();
+        assert!(
+            matches!(
+                hello,
+                Msg::Hello {
+                    screen_w: 3840,
+                    screen_h: 2160,
+                    ..
+                }
+            ),
+            "{hello:?}"
+        );
+        assert!(took >= SCREEN_SETTLE, "{took:?}");
+        assert!(took < SCREEN_SETTLE + Duration::from_secs(1), "{took:?}");
+
+        ev_tx.send(Event::Stop).unwrap();
+        assert!(client.join().unwrap().is_ok());
     }
 
     #[test]
