@@ -2792,6 +2792,13 @@ fn tallest(monitor_h: f32) -> f32 {
 /// is put.
 const TOP_GAP: f32 = 40.0;
 
+/// Where a window with its top at `top` goes to be `h` high on a monitor
+/// `monitor_h` high: up to [`TOP_GAP`] when its bottom would come within
+/// [`BOTTOM_ROOM`] of the monitor's, else it stays.
+fn top_to_fit(top: f32, h: f32, monitor_h: f32) -> Option<f32> {
+    (top + h + BOTTOM_ROOM > monitor_h).then_some(TOP_GAP)
+}
+
 /// How often the system's monitors are read again.
 const MONITOR_CHECK_EVERY: Duration = Duration::from_secs(2);
 
@@ -3613,7 +3620,10 @@ impl eframe::App for InfoApp {
         // Checked against the window's real height, again after a while: a
         // resize asked for before the window is shown can be dropped.
         // A little room below, as at the bottom of the settings window.
-        let (monitor, size) = ctx.input(|i| (i.viewport().monitor_size, i.viewport_rect().size()));
+        let (monitor, size, outer) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.monitor_size, i.viewport_rect().size(), v.outer_rect)
+        });
         let want = (panel.inner + 12.0).min(monitor.map_or(f32::INFINITY, |m| tallest(m.y)));
         let again = (self.fitted_h - want).abs() > 0.5
             || self
@@ -3623,6 +3633,14 @@ impl eframe::App for InfoApp {
         // window position, and without one there is no `inner_rect`.
         if (size.y - want).abs() > 2.0 && again {
             set_inner_size(&ctx, egui::vec2(size.x, want));
+            if let (Some(outer), Some(m)) = (outer, monitor)
+                && let Some(top) = top_to_fit(outer.top(), want, m.y)
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+                    outer.left(),
+                    top,
+                )));
+            }
             self.fitted_h = want;
             self.asked_at = Some(Instant::now());
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -4260,6 +4278,16 @@ mod tests {
         }
         frame(ctx, app, vec![button(start + by, false)]);
         frame(ctx, app, vec![]);
+    }
+
+    #[test]
+    fn a_window_growing_past_the_bottom_moves_up() {
+        let h = tallest(800.0);
+        assert_eq!(top_to_fit(123.0, h, 800.0), Some(TOP_GAP));
+        assert_eq!(top_to_fit(TOP_GAP, h, 800.0), None);
+        assert_eq!(top_to_fit(78.0, 500.0, 800.0), None);
+        assert_eq!(top_to_fit(220.0, 500.0, 800.0), None);
+        assert_eq!(top_to_fit(221.0, 500.0, 800.0), Some(TOP_GAP));
     }
 
     fn two_monitors() -> Vec<Monitor> {
