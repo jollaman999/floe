@@ -171,29 +171,55 @@ pub struct Rules {
     /// A part may be [`PART_MAX`] UTF-16 units long (Windows, macOS); else
     /// [`PART_MAX`] bytes (Linux).
     pub utf16: bool,
+    /// The characters [`WINDOWS_REFUSES`] are swapped for `_` (Windows).
+    pub swaps: bool,
 }
+
+/// Characters Windows takes in no name, besides those [`check_name`]
+/// refuses everywhere. Linux and macOS take them, so an offer carries
+/// them and a Windows receiver changes them.
+const WINDOWS_REFUSES: [char; 6] = ['"', '*', '<', '>', '?', '|'];
 
 impl Rules {
     pub const WINDOWS_MACOS: Rules = Rules {
         folds: true,
         utf16: true,
+        swaps: false,
+    };
+    pub const WINDOWS: Rules = Rules {
+        swaps: true,
+        ..Rules::WINDOWS_MACOS
     };
     pub const LINUX: Rules = Rules {
         folds: false,
         utf16: false,
+        swaps: false,
     };
     /// What an offer may carry: any part Windows or macOS takes, names in a
     /// folder told apart byte by byte.
     const WIRE: Rules = Rules {
         folds: false,
         utf16: true,
+        swaps: false,
     };
     /// The rules of this system.
-    pub const HERE: Rules = if cfg!(any(windows, target_os = "macos")) {
+    pub const HERE: Rules = if cfg!(windows) {
+        Rules::WINDOWS
+    } else if cfg!(target_os = "macos") {
         Rules::WINDOWS_MACOS
     } else {
         Rules::LINUX
     };
+
+    /// `part` with the characters this system takes in no name swapped for
+    /// `_`.
+    fn swapped(self, part: &str) -> std::borrow::Cow<'_, str> {
+        if self.swaps && part.contains(WINDOWS_REFUSES) {
+            part.replace(WINDOWS_REFUSES, "_").into()
+        } else {
+            part.into()
+        }
+    }
 
     fn fits(self, part: &str) -> bool {
         if self.utf16 {
@@ -278,8 +304,11 @@ impl Names {
 
     /// A name for `part`, a part [`check_name`] takes, that no other in the
     /// folder has: `part` itself when it fits and is free, else `part` cut
-    /// short or with ` (2)`, ` (3)`, ... before its extension.
+    /// short or with ` (2)`, ` (3)`, ... before its extension. Characters
+    /// the system takes in no name are `_` in it first (see [`Rules::swaps`]).
     pub fn unique(&mut self, part: &str) -> String {
+        let swapped = self.rules.swapped(part);
+        let part = swapped.as_ref();
         let base = self.rules.key(part);
         let mut n = self.next.get(&base).copied().unwrap_or(1);
         loop {
@@ -1213,6 +1242,41 @@ mod tests {
         for e in &got {
             assert_eq!(check_name(&e.name), Ok(()), "{}", e.name);
         }
+
+        // Windows takes none of `"*<>?|`: they are `_` there, and the name
+        // made does not take one an item already has.
+        let marked: Vec<(String, u64)> = [
+            ("what?.txt", 1),
+            ("what_.txt", 1),
+            ("a<b>|c*\"d", 1),
+            ("d/", 0),
+            ("d/x?y", 1),
+        ]
+        .iter()
+        .map(|&(n, s)| (n.to_owned(), s))
+        .collect();
+        let (got, renamed) = from_wire(&marked, Rules::WINDOWS).unwrap();
+        assert_eq!(
+            names(&got),
+            ["what_.txt", "what_ (2).txt", "a_b__c__d", "d", "d/x_y"]
+        );
+        assert_eq!(renamed, 4);
+        for rules in [Rules::LINUX, Rules::WINDOWS_MACOS] {
+            let (got, renamed) = from_wire(&marked, rules).unwrap();
+            assert_eq!(
+                names(&got),
+                ["what?.txt", "what_.txt", "a<b>|c*\"d", "d", "d/x?y"]
+            );
+            assert_eq!(renamed, 0, "{rules:?}");
+        }
+        assert_eq!(
+            local_top_names(&["why?".to_owned(), "why_".to_owned()]).unwrap(),
+            if cfg!(windows) {
+                ["why_", "why_ (2)"]
+            } else {
+                ["why?", "why_"]
+            }
+        );
 
         // Windows drops dots and spaces at the end of a name.
         let dotted = [("f".to_owned(), 0), ("f.".to_owned(), 0)];
