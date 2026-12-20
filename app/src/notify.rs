@@ -145,8 +145,39 @@ struct Coming {
     /// When its progress was told last.
     heard: Instant,
     /// It came in whole: it still counts in the progress of the copies it
-    /// came with.
+    /// came with, and in the note that ends them.
     done: bool,
+    /// Came in whole for a paste that read it while it came.
+    pasted: bool,
+    /// Came in whole for a drop, which shows it.
+    dropped: bool,
+}
+
+/// The copies of a [`Batch`] that came in for the clipboard, together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Got {
+    copies: usize,
+    items: usize,
+    total: u64,
+    /// A paste read every one of them while it came.
+    pasted: bool,
+}
+
+/// What came in for the clipboard of `copies`, if anything did.
+fn came_in(copies: &[Coming]) -> Option<Got> {
+    let mut g = Got {
+        copies: 0,
+        items: 0,
+        total: 0,
+        pasted: true,
+    };
+    for c in copies.iter().filter(|c| c.done && !c.dropped) {
+        g.copies += 1;
+        g.items += c.items;
+        g.total += c.total;
+        g.pasted &= c.pasted;
+    }
+    (g.copies > 0).then_some(g)
 }
 
 /// What the progress of copies coming in at once showed last, and when.
@@ -183,8 +214,23 @@ enum Left {
     Out,
     /// Others still come.
     Going,
-    /// It was the last.
-    Over { id: u64, shown: bool },
+    /// It was the last: what of them came in for the clipboard is told in
+    /// their place.
+    Over {
+        id: u64,
+        shown: bool,
+        got: Option<Got>,
+    },
+}
+
+/// A copy that came in whole: what it holds, as its end says, and how it
+/// was taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Arrived {
+    items: usize,
+    total: u64,
+    pasted: bool,
+    dropped: bool,
 }
 
 /// How long a copy coming in counts among those coming in at once while
@@ -241,6 +287,9 @@ pub struct Planner {
     not_sent: Option<Run>,
     /// The same for those not received.
     not_received: Option<Run>,
+    /// What to show after what [`Planner::plan`] returned: see
+    /// [`Planner::queued`].
+    queued: Vec<Show>,
 }
 
 /// Whether a failure for `why` at `now` is one more of `run`; counts it
@@ -267,27 +316,38 @@ impl Planner {
             batch: None,
             not_sent: None,
             not_received: None,
+            queued: Vec::new(),
         }
+    }
+
+    /// What to show after what [`Planner::plan`] returned last, in this
+    /// order: a copy that failed as the last of copies coming in at once
+    /// ended, beside the note of those that came in.
+    pub fn queued(&mut self) -> Vec<Show> {
+        std::mem::take(&mut self.queued)
     }
 
     pub fn set_lang(&mut self, lang: Lang) {
         self.lang = lang;
     }
 
-    /// Takes copy `id` out of the copies coming in: received
-    /// (`in_whole`), it still counts in their progress until they are all
-    /// in.
-    fn ended(&mut self, id: u64, in_whole: bool) -> Left {
+    /// Takes copy `id` out of the copies coming in: received (`in_whole`),
+    /// it still counts in their progress until they are all in.
+    fn ended(&mut self, id: u64, in_whole: Option<Arrived>) -> Left {
         let Some(b) = &mut self.batch else {
             return Left::Out;
         };
         let Some(i) = b.copies.iter().position(|c| c.id == id && !c.done) else {
             return Left::Out;
         };
-        if in_whole {
+        if let Some(a) = in_whole {
             let c = &mut b.copies[i];
             c.done = true;
-            c.got = c.total;
+            c.items = a.items;
+            c.total = a.total;
+            c.got = a.total;
+            c.pasted = a.pasted;
+            c.dropped = a.dropped;
         } else {
             b.copies.remove(i);
         }
@@ -297,6 +357,7 @@ impl Planner {
         let over = Left::Over {
             id: b.id,
             shown: b.shown.is_some(),
+            got: came_in(&b.copies),
         };
         self.batch = None;
         over
@@ -390,6 +451,59 @@ impl Planner {
         })
     }
 
+    /// The note of what came in for the clipboard of copies coming in at
+    /// once, `g`, in place of their progress (notification `copy`).
+    fn got_note(&self, g: Got, copy: u64) -> Option<Show> {
+        let lang = self.lang;
+        let items = items_text(g.items, lang);
+        let what = if g.copies == 1 {
+            items
+        } else {
+            fill(
+                M::Copies.text(lang),
+                &[("{n}", &g.copies.to_string()), ("{a}", &items)],
+            )
+        };
+        // Pasted while they came: in where they were pasted, not to be
+        // pasted again.
+        let text = if g.pasted {
+            M::PastedBody
+        } else {
+            M::ReceivedBody
+        };
+        let body = fill(
+            text.text(lang),
+            &[
+                ("{a}", &what),
+                ("{b}", &size_text(g.total)),
+                ("{k}", paste_key(lang)),
+            ],
+        );
+        self.note(M::Received, body, Kind::Done, Some(copy))
+    }
+
+    /// The note of a copy not received for `why`, as notification `copy`:
+    /// `shown`, it is the last whose progress was on screen and is told in
+    /// its place, the failures after it counted there. A copy called off
+    /// that was not needs no word.
+    fn not_received(
+        &mut self,
+        why: &Reason,
+        shown: bool,
+        copy: Option<u64>,
+        now: Instant,
+    ) -> Option<Show> {
+        if *why == Reason::CalledOff && !shown {
+            return None;
+        }
+        if shown {
+            self.not_received = Some(Run::new(why, now));
+        } else if repeats(&mut self.not_received, why, now) {
+            return None;
+        }
+        self.first(Group::NotReceived, why, copy)
+    }
+
     /// The note that begins `group`'s failures, for `why`.
     fn first(&self, group: Group, why: &Reason, copy: Option<u64>) -> Option<Show> {
         Some(Show::Note {
@@ -463,15 +577,21 @@ impl Planner {
                     total: *total,
                     heard: now,
                     done: false,
+                    pasted: false,
+                    dropped: false,
                 };
                 if let Some(b) = &mut self.batch {
                     b.copies.retain(|c| {
                         c.id == *id || c.done || now.saturating_duration_since(c.heard) < HOLD
                     });
                     // Those still coming went quiet: the next ones begin
-                    // anew.
+                    // anew, after the note of those that came in.
                     if !b.copies.iter().any(|c| c.id == *id || !c.done) {
+                        let ended = came_in(&b.copies).map(|g| (g, b.id));
                         self.batch = None;
+                        if let Some(note) = ended.and_then(|(g, b)| self.got_note(g, b)) {
+                            self.queued.push(note);
+                        }
                     }
                 }
                 let b = self.batch.get_or_insert_with(|| Batch {
@@ -543,67 +663,74 @@ impl Planner {
                 dropped,
                 pasted,
             } => {
-                let left = self.ended(*id, true);
-                if *dropped {
-                    // The drop shows it; only the progress goes, once all
-                    // that came with it are in.
-                    return matches!(left, Left::Over { shown: true, .. }).then_some(Show::Close);
-                }
-                // The last of the copies takes the place of their progress;
-                // one in while others still come is told on its own.
-                let copy = match left {
-                    Left::Over { id: b, shown: true } => Some(b),
+                let arrived = Arrived {
+                    items: *items,
+                    total: *total,
+                    pasted: *pasted,
+                    dropped: *dropped,
+                };
+                match self.ended(*id, Some(arrived)) {
+                    // One in while others still come counts in their
+                    // progress, and in the note that ends them.
                     Left::Going => None,
-                    _ => Some(*id),
-                };
-                // Pasted while it came: in where it was pasted, not to be
-                // pasted again.
-                let text = if *pasted {
-                    M::PastedBody
-                } else {
-                    M::ReceivedBody
-                };
-                let body = fill(
-                    text.text(lang),
-                    &[
-                        ("{a}", &items_text(*items, lang)),
-                        ("{b}", &size_text(*total)),
-                        ("{k}", paste_key(lang)),
-                    ],
-                );
-                self.note(M::Received, body, Kind::Done, copy)
+                    // The last of the copies: the note of all that came in
+                    // takes the place of their progress.
+                    Left::Over {
+                        id: b,
+                        got: Some(g),
+                        ..
+                    } => self.got_note(g, b),
+                    // Dropped, all of them: the drop shows them; only the
+                    // progress goes.
+                    Left::Over {
+                        shown, got: None, ..
+                    } => shown.then_some(Show::Close),
+                    Left::Out if *dropped => None,
+                    Left::Out => self.got_note(
+                        Got {
+                            copies: 1,
+                            items: *items,
+                            total: *total,
+                            pasted: *pasted,
+                        },
+                        *id,
+                    ),
+                }
             }
             Notice::NotReceived { id, why } => {
                 let called_off = *why == Reason::CalledOff;
-                let (shown, copy) = match self.ended(*id, false) {
+                match self.ended(*id, None) {
+                    // The last of copies of which some came in: those are
+                    // told in their place, and this one on its own beside.
+                    Left::Over {
+                        id: b,
+                        got: Some(g),
+                        ..
+                    } => {
+                        let note = self.got_note(g, b);
+                        if let Some(failed) = self.not_received(why, false, None, now) {
+                            self.queued.push(failed);
+                        }
+                        note
+                    }
                     // The last of copies on screen. When the failure is
                     // one more of those just told (the connection lost,
                     // say), their note counts it and the progress goes.
                     Left::Over { shown: true, .. }
                         if !called_off && repeats(&mut self.not_received, why, now) =>
                     {
-                        return Some(Show::Close);
+                        Some(Show::Close)
                     }
-                    Left::Over { id: b, shown: true } => (true, Some(b)),
+                    Left::Over {
+                        id: b, shown: true, ..
+                    } => self.not_received(why, true, Some(b), now),
                     // One among others still coming is told on its own,
-                    // beside their progress.
-                    Left::Going => (false, None),
-                    Left::Over { .. } | Left::Out => (false, Some(*id)),
-                };
-                // A copy called off (a newer one, the other computer, or
-                // the cancel button of copies coming in at once) that was
-                // not the last on screen needs no word.
-                if called_off && !shown {
-                    return None;
+                    // beside their progress. A copy called off (a newer
+                    // one, the other computer, or the cancel button of
+                    // copies coming in at once) needs no word.
+                    Left::Going => self.not_received(why, false, None, now),
+                    Left::Over { .. } | Left::Out => self.not_received(why, false, Some(*id), now),
                 }
-                // The last whose progress was on screen is told in its
-                // place, and the failures after it are counted there.
-                if shown {
-                    self.not_received = Some(Run::new(why, now));
-                } else if repeats(&mut self.not_received, why, now) {
-                    return None;
-                }
-                self.first(Group::NotReceived, why, copy)
             }
             Notice::DragCalledOff { id, why } => self.note(
                 M::DragCalledOff,
@@ -1340,6 +1467,9 @@ fn run(rx: Receiver<Msg>, mut backend: Box<dyn Backend>, cancel: impl Fn(u64)) {
             }
             Some(Msg::Notice(n)) if on => {
                 if let Some(s) = planner.plan(&n, Instant::now()) {
+                    backend.show(&s, planner.cancel_text());
+                }
+                for s in planner.queued() {
                     backend.show(&s, planner.cancel_text());
                 }
             }
@@ -2277,7 +2407,7 @@ mod backend {
         seq: u32,
         /// The notes of failures counted, and their tags.
         runs: Vec<(Group, HSTRING)>,
-        /// For the tags of notes of failures about no copy.
+        /// For the tags of toasts about no copy.
         notes: u64,
         /// An update or removal failed and was logged.
         failed: bool,
@@ -2433,27 +2563,21 @@ mod backend {
                 group.is_some(),
             )))?;
             let toast = ToastNotification::CreateToastNotification(&xml)?;
-            // A note of failures has a tag to be updated by, if not its
-            // copy's.
-            let tag = copy.map(tag).or_else(|| {
-                group.map(|_| {
-                    self.notes += 1;
-                    HSTRING::from(format!("note-{}", self.notes))
-                })
+            // Every toast has a tag, to be taken away by: its copy's, or
+            // one of its own. A note of failures is updated by it.
+            let tag = copy.map(tag).unwrap_or_else(|| {
+                self.notes += 1;
+                HSTRING::from(format!("note-{}", self.notes))
             });
-            if let Some(t) = &tag {
-                toast.SetTag(t)?;
-                toast.SetGroup(&HSTRING::from(GROUP))?;
-            }
+            toast.SetTag(&tag)?;
+            toast.SetGroup(&HSTRING::from(GROUP))?;
             if let Kind::Progress(pct) = kind {
                 toast.SetData(&self.data(*pct, amount)?)?;
             }
             if let Some(g) = *group {
                 toast.SetData(&self.text_data(body)?)?;
                 self.runs.retain(|(r, _)| *r != g);
-                if let Some(t) = tag {
-                    self.runs.push((g, t));
-                }
+                self.runs.push((g, tag));
             }
             if let Some(c) = button {
                 let on_cancel = self.on_cancel.clone();
@@ -3483,17 +3607,60 @@ mod tests {
             p.plan(&of(b, 0), s(10));
             assert_eq!(copy_of(p.plan(&of(a, 50), s(1000))), Some(Some(a)));
         };
-        // For the clipboard: the first in is told on its own, the last in
-        // the progress's place.
+        // For the clipboard: the first in counts in their progress, and
+        // the last says all of them in the progress's place.
         let mut p = Planner::new(Lang::En, PACE);
         start(&mut p);
-        assert_eq!(copy_of(p.plan(&received(a, false), s(1100))), Some(None));
+        assert_eq!(p.plan(&received(a, false), s(1100)), None);
         let last = p.plan(&received(b, false), s(1200));
         assert!(
             matches!(&last, Some(Show::Note { title, kind: Kind::Done, .. })
             if title == "Files received")
         );
+        assert_eq!(
+            body(last.clone()).as_deref(),
+            Some(
+                format!(
+                    "2 copies, 2 items, 200 B. Paste with {} or in a file manager.",
+                    paste_key(Lang::En)
+                )
+                .as_str()
+            )
+        );
         assert_eq!(copy_of(last), Some(Some(a)));
+        assert!(p.queued().is_empty());
+
+        // The last failing: those in are told in the progress's place, the
+        // failure on its own after it.
+        let mut p = Planner::new(Lang::En, PACE);
+        start(&mut p);
+        assert_eq!(p.plan(&received(a, false), s(1100)), None);
+        let lost = Notice::NotReceived {
+            id: b,
+            why: Reason::ConnectionLost,
+        };
+        let last = p.plan(&lost, s(1200));
+        assert_eq!(
+            body(last.clone()).as_deref(),
+            Some(
+                format!(
+                    "1 item, 100 B. Paste with {} or in a file manager.",
+                    paste_key(Lang::En)
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(copy_of(last), Some(Some(a)));
+        let after = p.queued();
+        assert!(matches!(
+            after.as_slice(),
+            [Show::Note {
+                group: Some(Group::NotReceived),
+                copy: None,
+                ..
+            }]
+        ));
+        assert!(p.queued().is_empty(), "once");
 
         // A failure among them is told on its own; the others' progress
         // goes on, without it.
@@ -3521,6 +3688,70 @@ mod tests {
         p.plan(&of(a, 0), s(0));
         p.plan(&of(b, 0), s(10));
         assert_eq!(copy_of(p.plan(&sum, s(100))), Some(None));
+    }
+
+    #[test]
+    fn copies_pasted_while_they_came_at_once_end_in_one_note() {
+        let t0 = Instant::now();
+        let s = |ms: u64| t0 + Duration::from_millis(ms);
+        let (a, b, c) = (ID, ID + 1, ID + 2);
+        let pasted = |id| Notice::Received {
+            id,
+            items: 1,
+            total: 100,
+            dropped: false,
+            pasted: true,
+        };
+        let mut p = Planner::new(Lang::Ko, PACE);
+        for (i, id) in [a, b, c].into_iter().enumerate() {
+            p.plan(&of(id, 0), s(10 * i as u64));
+        }
+        assert_eq!(copy_of(p.plan(&of(a, 30), s(1000))), Some(Some(a)));
+        // The first two in say nothing of their own.
+        assert_eq!(p.plan(&pasted(b), s(1100)), None);
+        assert_eq!(p.plan(&pasted(a), s(1200)), None);
+        assert!(p.queued().is_empty());
+        let last = p.plan(&pasted(c), s(1300));
+        assert_eq!(
+            body(last.clone()).as_deref(),
+            Some("복사 3개, 항목 3개, 300 B. 붙여 넣은 곳에 들어갔습니다.")
+        );
+        assert_eq!(copy_of(last), Some(Some(a)), "in the progress's place");
+        assert!(p.queued().is_empty());
+
+        // On a toast backend: the end replaces the progress, nothing more.
+        let mut on = OnScreen::default();
+        let mut p = Planner::new(Lang::En, PACE);
+        let mut calls = Vec::new();
+        let mut show = |p: &mut Planner, n: Notice, at| {
+            for sh in p.plan(&n, s(at)).into_iter().chain(p.queued()) {
+                calls.extend(on.calls(&sh, true));
+            }
+        };
+        for (i, id) in [a, b, c].into_iter().enumerate() {
+            show(&mut p, of(id, 0), 10 * i as u64);
+        }
+        show(&mut p, of(a, 30), 1000);
+        show(&mut p, pasted(b), 1100);
+        show(&mut p, pasted(a), 1200);
+        show(&mut p, pasted(c), 1300);
+        assert_eq!(calls, [Call::New(Some(a)), Call::Replace(a)]);
+
+        // Copies gone quiet with some in: those are told before the next
+        // ones begin.
+        let mut p = Planner::new(Lang::En, PACE);
+        p.plan(&of(a, 0), s(0));
+        p.plan(&of(b, 0), s(10));
+        assert!(p.plan(&of(a, 20), s(1000)).is_some());
+        assert_eq!(p.plan(&pasted(a), s(1100)), None);
+        let later = 1100 + HOLD.as_millis() as u64 + 1;
+        assert_eq!(p.plan(&of(c, 0), s(later)), None, "starts over");
+        let told = p.queued();
+        assert_eq!(told.len(), 1);
+        assert_eq!(
+            body(told.into_iter().next()).as_deref(),
+            Some("1 item, 100 B. Pasted where you pasted them.")
+        );
     }
 
     #[test]
