@@ -45,7 +45,7 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 use crate::Log;
-use crate::sink::DragSink;
+use crate::sink::{DragSink, Kept, Lease};
 use crate::stream::Feed;
 use crate::stream_linux::Mount;
 
@@ -103,6 +103,8 @@ pub struct X11Sink {
     streams: bool,
     /// The drag grabs the pointer instead of waiting for its press.
     grab: bool,
+    /// Where the thread of the drag begun last keeps its lease.
+    kept: Option<Arc<Kept>>,
 }
 
 impl X11Sink {
@@ -112,6 +114,7 @@ impl X11Sink {
             cmds: None,
             streams: crate::stream_linux::ready(log),
             grab: false,
+            kept: None,
         }
     }
 
@@ -184,21 +187,27 @@ impl X11Sink {
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (tx, rx) = mpsc::channel();
         let (log, grab) = (self.log, self.grab);
+        let kept = Arc::new(Kept::default());
+        let done = kept.clone();
         thread::Builder::new()
             .name("drag-x11".into())
-            .spawn(move || match Drag::open(paths, log, grab) {
-                Ok(mut d) => {
-                    d.ready = ready;
-                    d.run(&ready_tx, &rx)
+            .spawn(move || {
+                match Drag::open(paths, log, grab) {
+                    Ok(mut d) => {
+                        d.ready = ready;
+                        d.run(&ready_tx, &rx)
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                    }
                 }
-                Err(e) => {
-                    let _ = ready_tx.send(Err(e));
-                }
+                done.done();
             })
             .map_err(|e| format!("cannot start the drag thread: {e}"))?;
         match ready_rx.recv_timeout(READY_WAIT) {
             Ok(Ok(())) => {
                 self.cmds = Some(tx);
+                self.kept = Some(kept);
                 Ok(())
             }
             Ok(Err(e)) => Err(e),
@@ -248,6 +257,13 @@ impl DragSink for X11Sink {
 
     fn press_after_begin(&self) -> bool {
         true
+    }
+
+    fn keep(&mut self, lease: Lease) {
+        match self.kept.take() {
+            Some(k) => k.keep(lease),
+            None => drop(lease),
+        }
     }
 }
 
@@ -515,7 +531,12 @@ impl Drag {
         }
         self.refuse_asked();
         let _ = self.conn.destroy_window(self.win);
-        let _ = self.conn.flush();
+        // Once the server answers, it has sent all this drag sent (its last
+        // `XdndLeave`, say) to the windows it went to, and its selection is
+        // gone: what a drop target sees of it from there on comes after that.
+        if let Ok(c) = self.conn.get_input_focus() {
+            let _ = c.reply();
+        }
     }
 
     fn events(&mut self, cmds: &Receiver<Cmd>) {

@@ -96,6 +96,62 @@ pub trait DragSink: Send {
     fn press_after_begin(&self) -> bool {
         false
     }
+
+    /// Keeps `lease` (see [`Host::lease`]) for as long as other programs can
+    /// still see the drag begun last: until the thread that runs it is done.
+    /// Called right after a `begin` that went through. Drops it at once by
+    /// default.
+    fn keep(&mut self, lease: Lease) {
+        drop(lease);
+    }
+}
+
+/// Lets go of a copy's drag when dropped; see [`Host::lease`].
+#[derive(Default)]
+pub struct Lease(Option<Box<dyn FnOnce() + Send + Sync>>);
+
+impl Lease {
+    /// A lease that calls `let_go` when dropped.
+    pub fn new(let_go: Box<dyn FnOnce() + Send + Sync>) -> Lease {
+        Lease(Some(let_go))
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
+    }
+}
+
+/// Where a sink's drag thread holds the [`Lease`] of its drag: let go of
+/// once the thread is done ([`Kept::done`]), or at once when it is done
+/// already.
+#[derive(Default)]
+pub(crate) struct Kept(Mutex<(bool, Option<Lease>)>);
+
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+impl Kept {
+    pub(crate) fn keep(&self, lease: Lease) {
+        let mut k = lock(&self.0);
+        if k.0 {
+            drop(k);
+            drop(lease);
+        } else {
+            k.1 = Some(lease);
+        }
+    }
+
+    /// The drag thread is done: nothing of its drag is left to see.
+    pub(crate) fn done(&self) {
+        let lease = {
+            let mut k = lock(&self.0);
+            k.0 = true;
+            k.1.take()
+        };
+        drop(lease);
+    }
 }
 
 /// The sink, kept across connections.
@@ -160,6 +216,15 @@ pub trait Host: Send {
 
     /// Writes a log line with the program's prefix.
     fn log(&self, args: fmt::Arguments<'_>);
+
+    /// A lease on copy `id`: the drag of it is the sink's own until every
+    /// lease on it is let go. The core holds one from the copy's `DragFiles`
+    /// until it is done with the drag, and hands one to the sink
+    /// ([`DragSink::keep`]) once its drag began. None by default.
+    fn lease(&self, id: u64) -> Lease {
+        let _ = id;
+        Lease::default()
+    }
 }
 
 /// The drag going on.
@@ -175,6 +240,8 @@ struct Active {
     held: Option<(u8, Instant)>,
     /// The copy of a drag begun with `begin_streamed`: it drops at once.
     feed: Option<Arc<Feed>>,
+    /// The core's lease on the copy, let go of with the drag.
+    _lease: Arc<Lease>,
 }
 
 /// A drag on a sink that streams, waiting for what its copy holds.
@@ -315,6 +382,7 @@ impl Drag {
             (Ok(()), Some(a)) => {
                 a.begun = true;
                 let id = a.id;
+                lock(&self.sink).keep(self.host.lease(id));
                 match feed {
                     Some(f) => {
                         let size = clip::files::notice::size_text(f.total());
@@ -390,6 +458,8 @@ impl Drag {
     }
 
     fn files_at(&mut self, id: u64, names: &[String], dir: Option<&Path>, now: Instant) {
+        // Let go of at once when the drag is refused.
+        let lease = Arc::new(self.host.lease(id));
         if self.active.is_some() {
             self.call_off(Why::Here, "a new drag came");
         }
@@ -414,6 +484,7 @@ impl Drag {
             done: false,
             held: None,
             feed: None,
+            _lease: lease,
         });
         let press = self.press.take().map(|(b, _)| b);
         if lock(&self.sink).streams() {
@@ -930,6 +1001,8 @@ pub(crate) mod tests {
         pub streams: bool,
         pub refuse_stream: bool,
         pub feed: Arc<Mutex<Option<Arc<Feed>>>>,
+        /// The leases kept, as by the thread of a drag that runs on.
+        pub kept: Arc<Mutex<Vec<Lease>>>,
     }
 
     impl DragSink for FakeSink {
@@ -964,6 +1037,10 @@ pub(crate) mod tests {
 
         fn press_after_begin(&self) -> bool {
             self.press_after
+        }
+
+        fn keep(&mut self, lease: Lease) {
+            lock(&self.kept).push(lease);
         }
     }
 
@@ -1840,5 +1917,89 @@ pub(crate) mod tests {
         assert_eq!(r.drag.cmd(UP, now), Some(UP));
         assert!(!r.drag.active());
         assert_eq!(r.replies(), [Msg::DragCancel { transfer_id: 42 }]);
+    }
+
+    /// Puts the buttons in and counts the leases out on each copy.
+    struct LeaseHost {
+        inject: Sender<Cmd>,
+        out: Arc<Mutex<Vec<(u64, i32)>>>,
+    }
+
+    impl Host for LeaseHost {
+        fn button(&self, button: u8, down: bool) {
+            self.inject.button(button, down);
+        }
+
+        fn log(&self, args: fmt::Arguments<'_>) {
+            eprintln!("{args}");
+        }
+
+        fn lease(&self, id: u64) -> Lease {
+            let add = move |out: &Mutex<Vec<(u64, i32)>>, by: i32| {
+                let mut out = lock(out);
+                match out.iter_mut().find(|(i, _)| *i == id) {
+                    Some((_, n)) => *n += by,
+                    None => out.push((id, by)),
+                }
+            };
+            add(&self.out, 1);
+            let out = self.out.clone();
+            Lease::new(Box::new(move || add(&out, -1)))
+        }
+    }
+
+    #[test]
+    fn a_copy_is_held_from_drag_files_until_the_core_and_the_sink_are_done_with_it() {
+        let sink = FakeSink {
+            press_after: true,
+            ..FakeSink::default()
+        };
+        let (kept, calls) = (sink.kept.clone(), sink.calls.clone());
+        let (inject, _injected) = mpsc::channel();
+        let out: Arc<Mutex<Vec<(u64, i32)>>> = Arc::default();
+        let leases = |id: u64| {
+            lock(&out)
+                .iter()
+                .find(|(i, _)| *i == id)
+                .map_or(0, |(_, n)| *n)
+        };
+        let mut d = Drag::new(
+            Arc::new(Mutex::new(Box::new(sink))),
+            LeaseHost {
+                inject,
+                out: out.clone(),
+            },
+            Box::new(|_| {}),
+        );
+        // Three folders and fifty files: one drag of the sink.
+        let mut names: Vec<String> = (0..3).map(|i| format!("Folder {i}")).collect();
+        names.extend((0..50).map(|i| format!("file {i}.txt")));
+        d.files(42, &names, Some(&dir()));
+        let begun: Vec<Call> = lock(&calls).clone();
+        assert_eq!(
+            begun,
+            [Call::Begin(names.iter().map(|n| dir().join(n)).collect())]
+        );
+        assert_eq!(leases(42), 2, "the core's and the sink's");
+        d.cmd(
+            Cmd::Key {
+                code: 1,
+                down: true,
+            },
+            Instant::now(),
+        );
+        assert_eq!(leases(42), 1, "the sink's drag still runs");
+        lock(&kept).clear();
+        assert_eq!(leases(42), 0);
+
+        // Cut off with a drag going on, and refused at once.
+        d.files(43, &names, Some(&dir()));
+        d.close();
+        lock(&kept).clear();
+        assert_eq!(leases(43), 0);
+        d.files(44, &["../x".to_string()], Some(&dir()));
+        assert_eq!(leases(44), 0);
+        d.files(45, &names, None);
+        assert_eq!(leases(45), 0);
     }
 }

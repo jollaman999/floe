@@ -220,6 +220,10 @@ impl DragSource for X11Source {
         self.send(Cmd::EndDrag);
     }
 
+    fn catches_up(&self) -> bool {
+        true
+    }
+
     fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         self.cmds = None;
@@ -526,7 +530,25 @@ impl Xdnd {
         let mut released_at: Option<Instant> = None;
         let mut raised = Instant::now();
         let mut end_at: Option<Instant> = None;
+        // The last catch-up asked for, and the one to answer once the events
+        // queued before it are handled.
+        let mut asked = 0;
+        let mut catching: Option<u64> = None;
         while !stop.load(Ordering::Relaxed) {
+            let want = on_files.catch_up();
+            if want > asked {
+                asked = want;
+                // The answer comes after every event the server sent before.
+                let synced = match self.conn.get_input_focus() {
+                    Ok(c) => c.reply().map(|_| ()).map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                };
+                if let Err(e) = synced {
+                    (self.log)(format_args!("file drag: X connection lost: {e}"));
+                    break;
+                }
+                catching = Some(want);
+            }
             loop {
                 match cmds.try_recv() {
                     Ok(Cmd::Crossed) => {
@@ -571,6 +593,9 @@ impl Xdnd {
             let ev = match self.conn.poll_for_event() {
                 Ok(Some(ev)) => ev,
                 Ok(None) => {
+                    if let Some(n) = catching.take() {
+                        on_files.caught_up(n);
+                    }
                     let fd = self.conn.stream();
                     let mut fds = [PollFd::new(fd, PollFlags::IN)];
                     let t = Timespec::try_from(POLL).unwrap_or(Timespec {
@@ -582,7 +607,7 @@ impl Xdnd {
                 }
                 Err(e) => {
                     (self.log)(format_args!("file drag: X connection lost: {e}"));
-                    return;
+                    break;
                 }
             };
             match ev {
@@ -695,6 +720,8 @@ impl Xdnd {
                 _ => {}
             }
         }
+        // Nothing more comes from here.
+        on_files.caught_up(u64::MAX);
         self.map(false);
         for (w, _) in &self.strips {
             let _ = self.conn.destroy_window(*w);

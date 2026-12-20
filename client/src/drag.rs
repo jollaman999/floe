@@ -5,8 +5,9 @@
 use std::fmt;
 use std::path::PathBuf;
 
-use dnd::sink::{Command, DragSink, Host, Input};
+use dnd::sink::{Command, DragSink, Host, Input, Lease};
 
+use crate::drag_out::OwnDrags;
 use crate::inject::{Cmd, CmdSender};
 
 fn log(msg: impl AsRef<str>) {
@@ -71,6 +72,27 @@ impl Host for CmdSender {
 
     fn log(&self, args: fmt::Arguments<'_>) {
         log(args.to_string());
+    }
+}
+
+/// The host of the drag core of one connection: the injector, and the
+/// drags out that must not take the core's drags for the user's.
+pub(crate) struct DragHost {
+    pub cmds: CmdSender,
+    pub own: OwnDrags,
+}
+
+impl Host for DragHost {
+    fn button(&self, button: u8, down: bool) {
+        self.cmds.button(button, down);
+    }
+
+    fn log(&self, args: fmt::Arguments<'_>) {
+        self.cmds.log(args);
+    }
+
+    fn lease(&self, id: u64) -> Lease {
+        self.own.lease(id)
     }
 }
 

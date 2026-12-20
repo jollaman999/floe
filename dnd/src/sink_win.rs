@@ -186,7 +186,7 @@ mod imp {
 
     use super::{ARM_WAIT, GRIP, Hold, Step, count_text, over, pill};
     use crate::Log;
-    use crate::sink::DragSink;
+    use crate::sink::{DragSink, Kept, Lease};
     use crate::stream::Feed;
 
     const IID_IDROPSOURCE: GUID = GUID::from_u128(0x00000121_0000_0000_c000_000000000046);
@@ -235,12 +235,18 @@ mod imp {
     pub struct WinSink {
         /// The drag going on: its cancel flag and thread.
         current: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
+        /// Where the thread of the drag begun last keeps its lease.
+        kept: Option<Arc<Kept>>,
         log: Log,
     }
 
     impl WinSink {
         pub fn new(log: Log) -> WinSink {
-            WinSink { current: None, log }
+            WinSink {
+                current: None,
+                kept: None,
+                log,
+            }
         }
     }
 
@@ -256,13 +262,21 @@ mod imp {
             let (tx, rx) = mpsc::sync_channel(1);
             let flag = cancelled.clone();
             let log = self.log;
+            let kept = Arc::new(Kept::default());
+            let done = kept.clone();
             let thread = thread::Builder::new()
                 .name("drag-sink".into())
-                .spawn(move || drag_thread(offer, flag, tx, log))
+                .spawn(move || {
+                    // `DoDragDrop` calls the drop targets in it, and returns
+                    // only once its last one was told the drag is over.
+                    drag_thread(offer, flag, tx, log);
+                    done.done();
+                })
                 .map_err(|e| format!("starting the drag thread: {e}"))?;
             match rx.recv() {
                 Ok(Ok(())) => {
                     self.current = Some((cancelled, thread));
+                    self.kept = Some(kept);
                     Ok(())
                 }
                 Ok(Err(e)) => {
@@ -333,6 +347,13 @@ mod imp {
         /// The press must land on the grip `begin` puts under the cursor.
         fn press_after_begin(&self) -> bool {
             true
+        }
+
+        fn keep(&mut self, lease: Lease) {
+            match self.kept.take() {
+                Some(k) => k.keep(lease),
+                None => drop(lease),
+            }
         }
     }
 

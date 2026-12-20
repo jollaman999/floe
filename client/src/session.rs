@@ -20,7 +20,7 @@ use proto::{
 };
 
 use crate::cliplink::ClipLink;
-use crate::drag;
+use crate::drag::{self, DragHost};
 use crate::drag_out::{self, DragOut};
 use crate::inject::{Cmd, CmdSender, DirectMotion, Screen};
 use crate::{ClientConfig, ClientError};
@@ -442,11 +442,33 @@ impl Connection {
         let stop = Arc::new(AtomicBool::new(false));
         let (out_tx, out_rx) = mpsc::channel();
         let clip_slot: Arc<ClipSlot> = Arc::default();
+        let mut drag_out = {
+            let out = out_tx.clone();
+            let system = if drags {
+                drag_out::system()
+            } else {
+                drag_out::System {
+                    source: Box::new(|| None),
+                    monitors: Box::new(Vec::new),
+                    sink_dirs: Box::new(|_| Vec::new()),
+                }
+            };
+            DragOut::new(
+                system,
+                Box::new(move |m| {
+                    let _ = out.send(Out::Send(m));
+                }),
+            )
+        };
         let drag = {
             let out = out_tx.clone();
+            let host = DragHost {
+                cmds: inj.cmds.clone(),
+                own: drag_out.own_drags(),
+            };
             Arc::new(DragCtl::start(Drag::new(
                 sink.clone(),
-                inj.cmds.clone(),
+                host,
                 Box::new(move |m| {
                     let _ = out.send(Out::Send(m));
                 }),
@@ -494,24 +516,6 @@ impl Connection {
                 crate::filelink::open(cfg, server_key, link, session_id);
             }
         }
-        let mut drag_out = {
-            let out = out_tx.clone();
-            let system = if drags {
-                drag_out::system()
-            } else {
-                drag_out::System {
-                    source: Box::new(|| None),
-                    monitors: Box::new(Vec::new),
-                    sink_dirs: Box::new(|_| Vec::new()),
-                }
-            };
-            DragOut::new(
-                system,
-                Box::new(move |m| {
-                    let _ = out.send(Out::Send(m));
-                }),
-            )
-        };
         let control = {
             let (cmds, events) = (inj.cmds.clone(), events_tx.clone());
             let (stop, clip, drag) = (stop.clone(), inj.clip.clone(), drag.clone());

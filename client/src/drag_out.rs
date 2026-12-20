@@ -12,13 +12,18 @@
 //! `Msg::DragCancel` for that copy stops sending it.
 //!
 //! The drag this client's own sink started (files coming from the server,
-//! `Msg::DragFiles`) is not reported.
+//! `Msg::DragFiles`) is not reported. Its copy is this client's own from its
+//! `DragFiles` until every lease on it ([`OwnDrags::lease`]) is let go: the
+//! drag core's while it has the drag, the sink's while other programs can
+//! still see its drag. Then the sources that report late catch up
+//! ([`DragSource::catches_up`]), and a source that saw it has to see it go.
+//! Until all that, a drag of files all in one of its folders is that drag.
 
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use dnd::sink::Lease;
 use dnd::source::{CursorState, DragSource, Edge, OnFiles, names_of};
 use dnd::{Rect, Side};
 use proto::Msg;
@@ -27,8 +32,6 @@ use crate::cliplink::ClipLink;
 
 /// The sides in `DragEdges` bit order (and `DragOver` numbers).
 const SIDES: [Side; 4] = [Side::Left, Side::Right, Side::Top, Side::Bottom];
-/// Folders of the sink's drags kept to tell them apart.
-const SINK_DIRS_MAX: usize = 4;
 /// How long after a drag was seen at a border a crossing with none over it
 /// still ends that drag here.
 const RECENT: Duration = Duration::from_secs(2);
@@ -120,6 +123,7 @@ fn from_sink(paths: &[PathBuf], dirs: &[PathBuf]) -> bool {
     let paths: Vec<String> = paths.iter().map(|p| path_key(p)).collect();
     dirs.iter().map(|d| path_key(d)).any(|d| {
         !d.is_empty()
+            && !paths.is_empty()
             && paths
                 .iter()
                 .all(|p| p.strip_prefix(&d).is_some_and(|r| r.starts_with('/')))
@@ -209,6 +213,20 @@ pub(crate) fn system() -> System {
     }
 }
 
+/// A copy from the server whose drag is this client's own.
+struct Own {
+    id: u64,
+    /// Where its files are: its copy's folder, and where else the sink's
+    /// drag has them.
+    dirs: Vec<PathBuf>,
+    /// Leases on it not let go of yet.
+    leases: u32,
+    /// The side whose source reported its drag and has not reported it gone.
+    over: Option<Side>,
+    /// The catch-up asked of the sources once its last lease was let go.
+    settle: Option<u64>,
+}
+
 /// What the sources report into, on their threads.
 #[derive(Default)]
 struct Seen {
@@ -216,12 +234,45 @@ struct Seen {
     over: Option<(Side, Vec<PathBuf>)>,
     /// The side the last file drag was seen at, and when.
     last: Option<(Side, Instant)>,
-    /// The folders the sink's drags carry their files from, newest last.
-    sink_dirs: VecDeque<PathBuf>,
+    /// The copies whose drags are this client's own.
+    own: Vec<Own>,
+    /// How many times the sources were asked to catch up.
+    catch_up: u64,
+    /// By side number: the last catch-up the source there answered; `None`
+    /// when no source there catches up.
+    caught: [Option<u64>; 4],
     /// The cursor is not on this screen.
     away: bool,
     /// How many times the cursor left this screen.
     crossings: u64,
+}
+
+impl Seen {
+    /// Forgets the copies that no lease, source or catch-up holds.
+    fn sweep(&mut self) {
+        let caught = self.caught;
+        self.own.retain(|o| {
+            let settled = o
+                .settle
+                .is_some_and(|n| caught.iter().flatten().all(|c| *c >= n));
+            let keep = o.leases > 0 || o.over.is_some() || !settled;
+            if !keep {
+                log(format!(
+                    "file drag of copy {:016x} from the server is over here",
+                    o.id
+                ));
+            }
+            keep
+        });
+    }
+
+    /// The source on `side` no longer has a drag of a copy over it.
+    fn gone_from(&mut self, side: Side) {
+        for o in self.own.iter_mut().filter(|o| o.over == Some(side)) {
+            o.over = None;
+        }
+        self.sweep();
+    }
 }
 
 struct Shared {
@@ -230,29 +281,133 @@ struct Shared {
     send: Box<dyn Fn(Msg) + Send + Sync>,
 }
 
-impl CursorState for Shared {
+/// What the source on one side reports into.
+struct Watch {
+    side: Side,
+    shared: Arc<Shared>,
+}
+
+impl CursorState for Watch {
     fn away(&self) -> bool {
-        lock(&self.seen).away
+        lock(&self.shared.seen).away
     }
 
     fn crossings(&self) -> u64 {
-        lock(&self.seen).crossings
+        lock(&self.shared.seen).crossings
+    }
+
+    fn catch_up(&self) -> u64 {
+        lock(&self.shared.seen).catch_up
+    }
+
+    fn caught_up(&self, n: u64) {
+        let mut seen = lock(&self.shared.seen);
+        let c = &mut seen.caught[usize::from(number(self.side))];
+        if let Some(c) = c {
+            *c = (*c).max(n);
+        }
+        seen.sweep();
+    }
+}
+
+/// Hands out the leases that keep a copy's drag this client's own.
+#[derive(Clone)]
+pub(crate) struct OwnDrags(Arc<Shared>);
+
+impl OwnDrags {
+    /// A lease on copy `id` (see [`dnd::sink::Host::lease`]).
+    pub fn lease(&self, id: u64) -> Lease {
+        self.0.take_lease(id);
+        let shared = self.0.clone();
+        Lease::new(Box::new(move || shared.let_go(id)))
     }
 }
 
 impl Shared {
+    /// Copy `id` from the server, with its files in `dirs`, is this
+    /// client's own.
+    fn own(&self, id: u64, dirs: Vec<PathBuf>) {
+        let mut seen = lock(&self.seen);
+        match seen.own.iter_mut().find(|o| o.id == id) {
+            Some(o) => o.dirs = dirs,
+            None => seen.own.push(Own {
+                id,
+                dirs,
+                leases: 0,
+                over: None,
+                settle: None,
+            }),
+        }
+    }
+
+    fn take_lease(&self, id: u64) {
+        let mut seen = lock(&self.seen);
+        let o = match seen.own.iter().position(|o| o.id == id) {
+            Some(i) => &mut seen.own[i],
+            None => {
+                seen.own.push(Own {
+                    id,
+                    dirs: Vec::new(),
+                    leases: 0,
+                    over: None,
+                    settle: None,
+                });
+                seen.own.last_mut().expect("pushed above")
+            }
+        };
+        o.leases += 1;
+        o.settle = None;
+    }
+
+    fn let_go(&self, id: u64) {
+        let mut seen = lock(&self.seen);
+        let n = seen.catch_up + 1;
+        let Some(o) = seen.own.iter_mut().find(|o| o.id == id) else {
+            return;
+        };
+        o.leases = o.leases.saturating_sub(1);
+        if o.leases == 0 {
+            o.settle = Some(n);
+            seen.catch_up = n;
+        }
+        seen.sweep();
+    }
+
+    /// The copy of this client's own, if any, whose drag has all of
+    /// `paths`. The file system is asked without the lock.
+    fn own_of(&self, paths: &[PathBuf]) -> Option<u64> {
+        let dirs: Vec<(u64, Vec<PathBuf>)> = lock(&self.seen)
+            .own
+            .iter()
+            .map(|o| (o.id, o.dirs.clone()))
+            .collect();
+        dirs.into_iter()
+            .find(|(_, dirs)| from_sink(paths, dirs))
+            .map(|(id, _)| id)
+    }
+
     /// The source on `side` reports the drag over it (`paths` empty: gone).
     /// Sent with the lock held, so reports of two sides go out in order.
     fn report(&self, side: Side, paths: Vec<PathBuf>) {
-        // The file system is asked without the lock.
-        let dirs: Vec<PathBuf> = lock(&self.seen).sink_dirs.iter().cloned().collect();
-        if !paths.is_empty() && from_sink(&paths, &dirs) {
+        let own = if paths.is_empty() {
+            None
+        } else {
+            self.own_of(&paths)
+        };
+        let mut seen = lock(&self.seen);
+        // Not let go of between the two looks: a source that reports late
+        // answers the catch-up after this call, and any other reports while
+        // the drag runs, which outlasts this call.
+        if let Some(o) = own.and_then(|id| seen.own.iter_mut().find(|o| o.id == id)) {
+            o.over = Some(side);
             log(format!(
-                "file drag at the {side} border is the one from the server: not reported"
+                "file drag at the {side} border is the one of copy {:016x} from the server: \
+                 not reported",
+                o.id
             ));
             return;
         }
-        let mut seen = lock(&self.seen);
+        seen.gone_from(side);
         let names = names_of(&paths);
         if names.is_empty() {
             if seen.over.as_ref().is_some_and(|(s, _)| *s == side) {
@@ -296,6 +451,12 @@ pub(crate) struct DragOut {
 }
 
 impl DragOut {
+    /// The leases that keep the drags of copies from the server, which this
+    /// takes in `DragFiles`, its own.
+    pub fn own_drags(&self) -> OwnDrags {
+        OwnDrags(self.shared.clone())
+    }
+
     /// `send` takes messages to the server; it may be called on any thread.
     pub fn new(system: System, send: Box<dyn Fn(Msg) + Send + Sync>) -> DragOut {
         DragOut {
@@ -331,14 +492,9 @@ impl DragOut {
                 let dirs = files
                     .dir_of(*transfer_id)
                     .into_iter()
-                    .chain((self.system.sink_dirs)(*transfer_id));
-                let mut seen = lock(&self.shared.seen);
-                for dir in dirs {
-                    if seen.sink_dirs.len() == SINK_DIRS_MAX {
-                        seen.sink_dirs.pop_front();
-                    }
-                    seen.sink_dirs.push_back(dir);
-                }
+                    .chain((self.system.sink_dirs)(*transfer_id))
+                    .collect();
+                self.shared.own(*transfer_id, dirs);
                 false
             }
             Msg::DragCancel { transfer_id } => {
@@ -395,13 +551,24 @@ impl DragOut {
                 let shared = self.shared.clone();
                 Box::new(move |paths: Vec<PathBuf>| shared.report(side, paths))
             };
+            let watch = Arc::new(Watch {
+                side,
+                shared: self.shared.clone(),
+            });
             let n = mine.len();
-            match source.start(mine, OnFiles::new(report, self.shared.clone())) {
+            let caught = source.catches_up().then_some(0);
+            lock(&self.shared.seen).caught[usize::from(number(side))] = caught;
+            match source.start(mine, OnFiles::new(report, watch)) {
                 Ok(()) => {
                     watching.push(format!("{side} ({n})"));
                     self.sources.push((side, source));
                 }
-                Err(e) => log(format!("file drag out at the {side} border is off: {e}")),
+                Err(e) => {
+                    let mut seen = lock(&self.shared.seen);
+                    seen.caught[usize::from(number(side))] = None;
+                    seen.sweep();
+                    log(format!("file drag out at the {side} border is off: {e}"));
+                }
             }
         }
         if !watching.is_empty() {
@@ -481,6 +648,12 @@ impl DragOut {
         }
         self.edges.clear();
         let mut seen = lock(&self.shared.seen);
+        // Stopped sources see nothing more.
+        seen.caught = [None; 4];
+        for o in &mut seen.own {
+            o.over = None;
+        }
+        seen.sweep();
         if let Some((side, _)) = seen.over.take() {
             (self.shared.send)(Msg::DragOver {
                 side: number(side),
@@ -569,6 +742,8 @@ mod tests {
     struct Made {
         calls: Vec<Vec<Call>>,
         on_files: Vec<Option<Arc<OnFiles>>>,
+        /// The sources made from now on catch up.
+        catches_up: bool,
     }
 
     struct FakeSource {
@@ -595,11 +770,17 @@ mod tests {
         fn stop(&mut self) {
             lock(&self.made).calls[self.n].push(Call::Stop);
         }
+
+        fn catches_up(&self) -> bool {
+            lock(&self.made).catches_up
+        }
     }
 
     #[derive(Default)]
     struct FakeFiles {
         refuse: bool,
+        /// Where copies come in; `/incoming` when `None`.
+        root: Option<PathBuf>,
         sent: Mutex<Vec<(u64, Vec<PathBuf>)>>,
         cancelled: Mutex<Vec<u64>>,
     }
@@ -614,7 +795,11 @@ mod tests {
         }
 
         fn dir_of(&self, id: u64) -> Option<PathBuf> {
-            Some(PathBuf::from(format!("/incoming/{id:x}")))
+            let root = self
+                .root
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("/incoming"));
+            Some(root.join(format!("{id:x}")))
         }
 
         fn cancel(&self, id: u64) {
@@ -693,6 +878,32 @@ mod tests {
         fn away(&self) -> (bool, u64) {
             let on = lock(&self.made).on_files[0].clone().expect("started");
             (on.away(), on.crossings())
+        }
+
+        /// Source number `n` handles what it had queued and answers the
+        /// catch-up asked last.
+        fn catch_up(&self, n: usize) {
+            let on = lock(&self.made).on_files[n].clone().expect("started");
+            on.caught_up(on.catch_up());
+        }
+
+        /// The copies whose drags are this client's own.
+        fn owned(&self) -> Vec<u64> {
+            lock(&self.out.shared.seen)
+                .own
+                .iter()
+                .map(|o| o.id)
+                .collect()
+        }
+
+        /// Copy `id` of `names` comes from the server.
+        fn drag_files(&mut self, id: u64, names: &[&str]) -> PathBuf {
+            let names = names.iter().map(|n| n.to_string()).collect();
+            self.msg(Msg::DragFiles {
+                transfer_id: id,
+                names,
+            });
+            self.files.dir_of(id).unwrap()
         }
     }
 
@@ -941,5 +1152,227 @@ mod tests {
         let made = r.made.clone();
         drop(r.out);
         assert_eq!(lock(&made).calls[0].last(), Some(&Call::Stop));
+    }
+
+    #[test]
+    fn quick_drags_of_the_sink_a_source_sees_late_are_never_reported() {
+        let mut r = rig();
+        lock(&r.made).catches_up = true;
+        r.msg(Msg::DragEdges { sides: 0b0001 });
+        let own = r.out.own_drags();
+        let ids = [0x11, 0x12, 0x13, 0x14, 0x15];
+        let mut dirs = Vec::new();
+        for id in ids {
+            dirs.push(r.drag_files(id, &["a", "Dir"]));
+            let core = own.lease(id);
+            let sink = own.lease(id);
+            // The core is done with it, then the sink's drag thread.
+            drop(core);
+            drop(sink);
+        }
+        assert_eq!(r.owned(), ids, "the source has not caught up");
+        // The source, behind, sees each of them only now.
+        for dir in &dirs {
+            r.report(
+                0,
+                &[
+                    dir.join("a").to_str().unwrap(),
+                    dir.join("Dir").to_str().unwrap(),
+                ],
+            );
+            r.report(0, &[]);
+        }
+        assert!(r.to_server().is_empty());
+        r.catch_up(0);
+        assert!(r.owned().is_empty(), "let go once caught up");
+    }
+
+    #[test]
+    fn a_source_that_saw_the_sink_s_drag_has_to_see_it_go() {
+        let mut r = rig();
+        lock(&r.made).catches_up = true;
+        r.msg(Msg::DragEdges { sides: 0b0011 });
+        let own = r.out.own_drags();
+        let dir = r.drag_files(0x21, &["a"]);
+        let lease = own.lease(0x21);
+        r.report(1, &[dir.join("a").to_str().unwrap()]);
+        drop(lease);
+        r.catch_up(0);
+        r.catch_up(1);
+        assert_eq!(r.owned(), [0x21], "still over the right border");
+        // Another side going empty is not that drag going.
+        r.report(0, &[]);
+        assert_eq!(r.owned(), [0x21]);
+        r.report(1, &[]);
+        assert!(r.owned().is_empty());
+        assert!(r.to_server().is_empty());
+    }
+
+    #[test]
+    fn a_source_that_reports_only_while_the_drag_runs_lets_go_with_the_leases() {
+        let mut r = rig();
+        r.msg(Msg::DragEdges { sides: 0b0001 });
+        let own = r.out.own_drags();
+        r.drag_files(0x31, &["a"]);
+        let lease = own.lease(0x31);
+        assert_eq!(r.owned(), [0x31]);
+        drop(lease);
+        assert!(r.owned().is_empty());
+    }
+
+    #[test]
+    fn the_user_s_drag_is_reported_while_the_sink_s_go_on_and_after() {
+        let mut r = rig();
+        lock(&r.made).catches_up = true;
+        r.msg(Msg::DragEdges { sides: 0b0001 });
+        let own = r.out.own_drags();
+        let dir = r.drag_files(0x41, &["a"]);
+        let lease = own.lease(0x41);
+        r.report(0, &["/home/u/a", "/home/u/Dir"]);
+        assert_eq!(r.to_server(), vec![over(0, &["a", "Dir"])]);
+        r.report(0, &[]);
+        assert_eq!(r.to_server(), vec![over(0, &[])]);
+        // Files of the copy with one from elsewhere: the user's.
+        r.report(0, &[dir.join("a").to_str().unwrap(), "/home/u/b"]);
+        assert_eq!(r.to_server(), vec![over(0, &["a", "b"])]);
+        r.report(0, &[]);
+        r.to_server();
+        // Over: the copy's own files are the user's to drag now.
+        drop(lease);
+        r.catch_up(0);
+        assert!(r.owned().is_empty());
+        r.report(0, &[dir.join("a").to_str().unwrap()]);
+        assert_eq!(r.to_server(), vec![over(0, &["a"])]);
+    }
+
+    /// A folder removed again when dropped.
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_drag_of_folders_and_files_from_the_sink_is_one_and_not_reported() {
+        let t = TempDir(
+            std::env::temp_dir().join(format!("floe-drag-out-mixed-{}", std::process::id())),
+        );
+        let mut r = rig();
+        r.files.root = Some(t.0.clone());
+        lock(&r.made).catches_up = true;
+        r.msg(Msg::DragEdges { sides: 0b0001 });
+        let own = r.out.own_drags();
+        let mut names: Vec<String> = (0..3).map(|i| format!("Folder {i}")).collect();
+        names.extend((0..50).map(|i| format!("file {i}.txt")));
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let dir = r.drag_files(0x51, &refs);
+        // The copy comes in: folders with folders in them, and files.
+        for n in &names[..3] {
+            let deep = dir.join(n).join("sub").join("deeper");
+            std::fs::create_dir_all(&deep).unwrap();
+            std::fs::write(deep.join("x.bin"), b"x").unwrap();
+            std::fs::write(dir.join(n).join("top.txt"), b"t").unwrap();
+        }
+        for n in &names[3..] {
+            std::fs::write(dir.join(n), b"f").unwrap();
+        }
+        let lease = own.lease(0x51);
+        let paths: Vec<String> = names
+            .iter()
+            .map(|n| dir.join(n).to_string_lossy().into_owned())
+            .collect();
+        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        r.report(0, &refs);
+        r.report(0, &[]);
+        assert!(r.to_server().is_empty());
+        assert_eq!(r.owned(), [0x51]);
+        drop(lease);
+        r.catch_up(0);
+        assert!(r.owned().is_empty());
+    }
+
+    /// A sink whose drag runs on until the test lets its lease go.
+    #[derive(Clone, Default)]
+    struct LongSink {
+        kept: Arc<Mutex<Vec<Lease>>>,
+        cancelled: Arc<Mutex<u32>>,
+    }
+
+    impl dnd::sink::DragSink for LongSink {
+        fn begin(&mut self, _paths: Vec<PathBuf>) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn cancel(&mut self) {
+            *lock(&self.cancelled) += 1;
+        }
+
+        fn press_after_begin(&self) -> bool {
+            true
+        }
+
+        fn keep(&mut self, lease: Lease) {
+            lock(&self.kept).push(lease);
+        }
+    }
+
+    #[test]
+    fn the_sink_s_drag_called_off_or_cut_lets_its_copy_go() {
+        use crate::drag::DragHost;
+        use crate::inject::Cmd;
+        use dnd::sink::Drag;
+
+        let mut r = rig();
+        lock(&r.made).catches_up = true;
+        r.msg(Msg::DragEdges { sides: 0b0001 });
+        let sink = LongSink::default();
+        let (tx, _injected) = std::sync::mpsc::channel::<Cmd>();
+        let host = DragHost {
+            cmds: tx.into(),
+            own: r.out.own_drags(),
+        };
+        let mut core = Drag::new(
+            Arc::new(Mutex::new(Box::new(sink.clone()))),
+            host,
+            Box::new(|_| {}),
+        );
+        let ends: [(&str, Cmd); 3] = [
+            (
+                "Escape",
+                Cmd::Key {
+                    code: 1,
+                    down: true,
+                },
+            ),
+            ("leave", Cmd::Leave),
+            ("disconnected", Cmd::Disconnected),
+        ];
+        for (i, (why, end)) in ends.into_iter().enumerate() {
+            let id = 0x61 + i as u64;
+            let dir = r.drag_files(id, &["a"]);
+            core.files(id, &["a".to_string()], Some(&dir));
+            assert_eq!(r.owned(), [id], "{why}");
+            core.cmd(end, Instant::now());
+            assert_eq!(*lock(&sink.cancelled), i as u32 + 1, "{why}");
+            r.catch_up(0);
+            assert_eq!(r.owned(), [id], "{why}: its drag still runs");
+            lock(&sink.kept).clear();
+            r.catch_up(0);
+            assert!(r.owned().is_empty(), "{why}");
+        }
+        // The connection ends with a drag going on; its thread ends later.
+        let dir = r.drag_files(0x71, &["a"]);
+        core.files(0x71, &["a".to_string()], Some(&dir));
+        core.close();
+        lock(&sink.kept).clear();
+        r.catch_up(0);
+        assert!(r.owned().is_empty(), "closed");
+        // A drag refused at once lets go at once.
+        core.files(0x72, &["../x".to_string()], Some(&dir));
+        r.catch_up(0);
+        assert!(r.owned().is_empty(), "refused");
+        assert!(r.to_server().is_empty());
     }
 }

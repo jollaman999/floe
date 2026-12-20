@@ -14,6 +14,18 @@ pub trait CursorState: Send + Sync {
 
     /// How many times the cursor went over to a client.
     fn crossings(&self) -> u64;
+
+    /// How many times the source was asked to catch up (see
+    /// [`DragSource::catches_up`]). Never, by default.
+    fn catch_up(&self) -> u64 {
+        0
+    }
+
+    /// The source handled every event of a drag that reached it before it
+    /// saw catch-up `n`.
+    fn caught_up(&self, n: u64) {
+        let _ = n;
+    }
 }
 
 /// Called by a source with the files of a drag; see [`DragSource::start`].
@@ -51,6 +63,17 @@ impl OnFiles {
     /// time it looks.
     pub fn crossings(&self) -> u64 {
         self.state.crossings()
+    }
+
+    /// How many times the source was asked to catch up.
+    pub fn catch_up(&self) -> u64 {
+        self.state.catch_up()
+    }
+
+    /// Every drag event that reached the source before it saw catch-up `n`
+    /// was handled (and its files reported).
+    pub fn caught_up(&self, n: u64) {
+        self.state.caught_up(n);
     }
 }
 
@@ -94,6 +117,15 @@ pub trait DragSource: Send {
 
     /// Stops watching and removes what `start` made.
     fn stop(&mut self);
+
+    /// True when the source may report a drag after the drag is over (it
+    /// learns of it from a queue of its own): it then answers each catch-up
+    /// ([`OnFiles::catch_up`]) once it handled what came before it. False
+    /// when it reports a drag only while the drag runs, as a drop target
+    /// the drag calls.
+    fn catches_up(&self) -> bool {
+        false
+    }
 }
 
 /// The top-level names the client sees for `paths`, as the file copy names
