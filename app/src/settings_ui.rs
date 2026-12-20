@@ -4520,6 +4520,18 @@ mod tests {
 
     const SECRET: &str = "abcde-fghjk-mnpqr-stuvw-xyz23-45678";
 
+    #[test]
+    fn the_dropped_input_notice_names_the_helper_checkbox_as_it_reads() {
+        for lang in Lang::ALL {
+            let p = crate::notify::Planner::new(lang, crate::notify::PACE);
+            let crate::notify::Show::Note { body, .. } = p.input_dropped() else {
+                panic!("not a note");
+            };
+            let label = T::SecureDesktop.text(lang);
+            assert!(body.contains(label), "{lang:?}: {body:?} lacks {label:?}");
+        }
+    }
+
     fn server_form() -> Form {
         Form {
             role: Role::Server,

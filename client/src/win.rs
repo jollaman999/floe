@@ -7,6 +7,12 @@
 //! reports. Absolute moves are normalized against the virtual desktop
 //! (`MOUSEEVENTF_VIRTUALDESK`), keys go as scan codes. The layout is read
 //! again every `SCREEN_POLL`, so a monitor change reaches the server.
+//!
+//! Windows drops the input of the user's client while a window above the
+//! user's integrity level is in front (UIPI), and `SendInput` does not say
+//! so. Without the lock screen helper, which injects there instead, the
+//! user's client looks every `SCREEN_POLL` while the cursor is here and
+//! sets `Status::set_input_dropped`.
 
 use std::sync::Arc;
 use std::sync::mpsc::{RecvTimeoutError, Sender};
@@ -267,7 +273,8 @@ struct Injector {
     failing: bool,
     failures: u64,
     /// Nothing is sent: the lock screen helper's thread is on the user's
-    /// desktop, which is the user's client's.
+    /// desktop with no window above the user's integrity level in front,
+    /// which is the user's client's.
     paused: bool,
 }
 
@@ -308,6 +315,13 @@ fn run(
             if let Some(layout) = Layout::read() {
                 shared.lock().check_layout(layout);
             }
+            if follow.is_none() {
+                let (entered, status) = {
+                    let inj = shared.lock();
+                    (inj.state.state.entered(), inj.status.clone())
+                };
+                check_dropped(&status, entered);
+            }
             screen_at = Instant::now();
         }
         let mut inj = shared.lock();
@@ -319,6 +333,25 @@ fn run(
         }
         inj.log_stats();
     }
+}
+
+/// The user's client: whether the input injected while the cursor is here
+/// (`entered`) is dropped, see the module documentation. Looked at without
+/// the injector's lock; logs each change.
+fn check_dropped(status: &Status, entered: bool) {
+    let dropped = entered && crate::windesk::front_raised() && !crate::windesk::service_running();
+    if dropped == status.input_dropped() {
+        return;
+    }
+    if dropped {
+        log(
+            "a window above the user's integrity level is in front: Windows drops the input \
+             injected here (the lock screen helper, which could inject there, is off)",
+        );
+    } else {
+        log("the input injected here is no longer dropped (the window or the cursor left)");
+    }
+    status.set_input_dropped(dropped);
 }
 
 impl Injector {

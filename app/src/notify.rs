@@ -1,9 +1,10 @@
 //! Desktop notifications about file copies, in the settings' language: a
 //! copy or drag not sent and why, one coming in and how far it is, one
 //! received and ready to paste, one that failed and why, a drag called off.
-//! Also two that do not depend on `notify`: the server or client waits for
-//! the Accessibility permission on macOS, and the other side runs a Floe of
-//! another protocol version.
+//! Also some that do not depend on `notify`: the server or client waits for
+//! the Accessibility permission on macOS, the other side runs a Floe of
+//! another protocol version, and on a Windows client without the lock
+//! screen helper, a window above the user's integrity level drops the input.
 //!
 //! The file copy says what happened as a [`Notice`] (see
 //! `clip::files::notice`); a thread of its own here turns it into a
@@ -353,6 +354,19 @@ impl Planner {
         }
     }
 
+    /// A window above the user's integrity level drops the input injected
+    /// on this Windows client, and the lock screen helper is off.
+    pub fn input_dropped(&self) -> Show {
+        Show::Note {
+            title: M::InputDropped.text(self.lang).to_owned(),
+            body: M::InputDroppedBody.text(self.lang).to_owned(),
+            kind: Kind::Failed,
+            copy: None,
+            amount: String::new(),
+            group: None,
+        }
+    }
+
     /// The server or client waits for the Accessibility permission.
     pub fn permission(&self) -> Show {
         Show::Note {
@@ -658,6 +672,8 @@ enum M {
     ServerChangedBody,
     OtherVersion,
     OtherVersionBody,
+    InputDropped,
+    InputDroppedBody,
     Cancel,
 }
 
@@ -703,6 +719,26 @@ impl M {
                 "Floe verbindet sich nicht damit. Wurde der Server neu eingerichtet, kopieren Sie die Kopplung in seinem Einstellungsfenster und fügen Sie sie hier ein. Sonst antwortet vielleicht ein anderer Computer an seiner Stelle.",
                 "Floe ne s'y connecte pas. Si le serveur a été réinstallé, copiez l'appairage dans sa fenêtre de réglages et collez-le ici. Sinon, un autre ordinateur répond peut-être à sa place.",
                 "Floe no se conecta a él. Si el servidor se instaló de nuevo, copie el emparejamiento en su ventana de ajustes y péguelo aquí. Si no, puede que otro equipo responda en su lugar.",
+            ],
+            M::InputDropped => [
+                "An administrator's window is in front: Floe cannot type there",
+                "관리자 권한 창이 앞에 있어 Floe로 입력할 수 없습니다",
+                "管理者権限のウィンドウが前面にあるため、Floe で入力できません",
+                "管理员权限的窗口在最前面，Floe 无法在此输入",
+                "系統管理員權限的視窗在最前面，Floe 無法在此輸入",
+                "Ein Fenster mit Administratorrechten ist vorne: Floe kann dort nicht eingeben",
+                "Une fenêtre administrateur est au premier plan : Floe ne peut pas y saisir",
+                "Hay una ventana de administrador al frente: Floe no puede escribir en ella",
+            ],
+            M::InputDroppedBody => [
+                "Windows keeps the server's mouse and keyboard out of windows run as administrator, such as installers and the Windows Security prompt. To reach them too, turn on \"Also on the lock screen and UAC prompts\" in Floe's settings.",
+                "Windows는 설치 프로그램이나 Windows 보안 창처럼 관리자 권한으로 도는 창에 서버의 마우스와 키보드가 닿지 못하게 합니다. 이런 창도 조작하려면 Floe 설정에서 \"잠금 화면과 UAC 창에서도 조작\"을 켜세요.",
+                "Windows は、インストーラーや Windows セキュリティの画面のように管理者権限で動くウィンドウに、サーバーのマウスとキーボードを届かせません。こうしたウィンドウも操作するには、Floe の設定で「ロック画面と UAC でも操作」をオンにしてください。",
+                "Windows 不让服务器的鼠标和键盘作用于以管理员权限运行的窗口，例如安装程序和 Windows 安全中心窗口。要操作这些窗口，请在 Floe 设置中打开“也可操作锁屏和 UAC 窗口”。",
+                "Windows 不讓伺服器的滑鼠和鍵盤作用於以系統管理員權限執行的視窗，例如安裝程式和 Windows 安全性視窗。要操作這些視窗，請在 Floe 設定中開啟「也可操作鎖定畫面和 UAC 視窗」。",
+                "Windows lässt die Maus und Tastatur des Servers nicht in Fenster, die mit Administratorrechten laufen, etwa Installationsprogramme und die Windows-Sicherheitsabfrage. Um auch diese zu bedienen, schalten Sie in den Einstellungen von Floe \"Auch Sperrbildschirm und UAC-Abfragen bedienen\" ein.",
+                "Windows empêche la souris et le clavier du serveur d'agir dans les fenêtres lancées en administrateur, comme les programmes d'installation et l'invite Sécurité Windows. Pour les atteindre aussi, activez « Aussi sur l'écran de verrouillage et les invites UAC » dans les réglages de Floe.",
+                "Windows no deja que el ratón y el teclado del servidor lleguen a las ventanas que se ejecutan como administrador, como los instaladores y el aviso de Seguridad de Windows. Para llegar también a ellas, active \"También en la pantalla de bloqueo y los avisos de UAC\" en los ajustes de Floe.",
             ],
             M::OtherVersion => [
                 "Another version of Floe is already running",
@@ -1152,6 +1188,7 @@ enum Msg {
     Permission,
     Version(proto::status::Mismatch),
     ServerChanged,
+    InputDropped,
     OtherVersion(Sender<()>),
     /// The cancel button of copy `id`'s notification was pressed.
     Cancel(u64),
@@ -1235,6 +1272,15 @@ pub fn server_changed() {
     }
 }
 
+/// Says that a window above the user's integrity level drops the input
+/// injected on this Windows client and how to reach it, whatever `notify`
+/// is: the input stops with nothing else to say why.
+pub fn input_dropped() {
+    if let Some(tx) = lock(&TO_THREAD).as_ref() {
+        let _ = tx.send(Msg::InputDropped);
+    }
+}
+
 /// Longest wait in [`other_version_running`] for the notification to be
 /// shown.
 const SHOWN_WAIT: Duration = Duration::from_secs(5);
@@ -1298,6 +1344,9 @@ fn run(rx: Receiver<Msg>, mut backend: Box<dyn Backend>, cancel: impl Fn(u64)) {
             Some(Msg::Version(m)) => backend.show(&planner.version(&m), planner.cancel_text()),
             Some(Msg::ServerChanged) => {
                 backend.show(&planner.server_changed(), planner.cancel_text())
+            }
+            Some(Msg::InputDropped) => {
+                backend.show(&planner.input_dropped(), planner.cancel_text())
             }
             Some(Msg::OtherVersion(done)) => {
                 backend.show(&planner.other_version(), planner.cancel_text());
@@ -3860,6 +3909,8 @@ mod tests {
             M::ServerChangedBody,
             M::OtherVersion,
             M::OtherVersionBody,
+            M::InputDropped,
+            M::InputDroppedBody,
             M::Cancel,
         ];
         for m in all {
@@ -3927,6 +3978,28 @@ mod tests {
             panic!("not a note");
         };
         assert_eq!(title, "서버의 신원이 바뀌었습니다(다시 짝 맺기 필요)");
+        assert_eq!((kind, copy), (Kind::Failed, None));
+    }
+
+    #[test]
+    fn dropped_input_is_told_with_the_setting_in_the_settings_language() {
+        let mut p = Planner::new(Lang::En, PACE);
+        p.set_lang(Lang::Ko);
+        let Show::Note {
+            title,
+            body,
+            kind,
+            copy,
+            ..
+        } = p.input_dropped()
+        else {
+            panic!("not a note");
+        };
+        assert_eq!(
+            title,
+            "관리자 권한 창이 앞에 있어 Floe로 입력할 수 없습니다"
+        );
+        assert!(body.contains("\"잠금 화면과 UAC 창에서도 조작\""), "{body}");
         assert_eq!((kind, copy), (Kind::Failed, None));
     }
 

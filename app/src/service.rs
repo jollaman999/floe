@@ -17,8 +17,11 @@
 //!   the console, started again when it ends or the console session changes.
 //!
 //! The helper connects under the client's name only while another desktop
-//! than the user's gets the input; the user's client lets go then, and the
-//! server hands the cursor from one to the other (see the client's `turn`).
+//! than the user's gets the input, or a window there of a process above the
+//! user's integrity level (an elevated program, the "Windows Security"
+//! credential prompt) is in front, which drops the user's client's input;
+//! the user's client lets go then, and the server hands the cursor from one
+//! to the other (see the client's `turn`).
 //! It injects input and nothing else: no clipboard, files or drags.
 //!
 //! The elevated process (`floe service install|config|update|uninstall`) is

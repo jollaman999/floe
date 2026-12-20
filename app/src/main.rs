@@ -494,6 +494,10 @@ fn with_tray(
     // Whether the server's identity changed at the last look: told each time
     // it does.
     let mut changed = false;
+    // Whether the input injected here was told dropped (a Windows client
+    // without the lock screen helper, under a window above the user's
+    // integrity level), once per process.
+    let mut told_dropped = false;
     #[cfg(unix)]
     stop_signal::catch();
     let result = loop {
@@ -521,6 +525,10 @@ fn with_tray(
             notify::server_changed();
         }
         changed = now_changed;
+        if !told_dropped && status.input_dropped() {
+            told_dropped = true;
+            notify::input_dropped();
+        }
         let wait = if cfg!(target_os = "macos") { 1 } else { 100 };
         match done.recv_timeout(Duration::from_millis(wait)) {
             Ok(r) => break r,

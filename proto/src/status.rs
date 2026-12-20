@@ -1,6 +1,6 @@
 //! What a running server or client shows outside: the link state, who is on the
-//! other end, the current motion rate, a permission it waits for, and a quit
-//! request. The server or client writes it, the tray reads it; both hold an
+//! other end, the current motion rate, a permission it waits for, whether
+//! the input it injects is dropped, and a quit request. The server or client writes it, the tray reads it; both hold an
 //! `Arc<Status>`.
 //!
 //! The rate is motions per second while the cursor moves: the server counts
@@ -132,6 +132,8 @@ pub struct Status {
     quit: AtomicBool,
     /// Set by [`Status::wait_for_permission`] while it waits.
     permission: AtomicBool,
+    /// See [`Status::set_input_dropped`].
+    dropped: AtomicBool,
 }
 
 /// How often [`Status::wait_for_permission`] looks for a quit request.
@@ -322,6 +324,19 @@ impl Status {
     /// Whether [`Status::wait_for_permission`] is waiting.
     pub fn waits_for_permission(&self) -> bool {
         self.permission.load(Ordering::Acquire)
+    }
+
+    /// Windows client: whether the cursor is here and the system drops the
+    /// input injected here, because a window above the user's integrity
+    /// level is in front and the lock screen helper, which could inject
+    /// there, is not running.
+    pub fn set_input_dropped(&self, on: bool) {
+        self.dropped.store(on, Ordering::Release);
+    }
+
+    /// See [`Status::set_input_dropped`].
+    pub fn input_dropped(&self) -> bool {
+        self.dropped.load(Ordering::Acquire)
     }
 }
 
