@@ -142,7 +142,7 @@ pub fn install(args: &[String]) -> ExitCode {
     if secure && code == ExitCode::SUCCESS {
         println!(
             "floe: asking Windows for administrator approval to let the server reach \
-             the UAC prompt and the lock and logon screens"
+             the UAC prompt, the lock and logon screens and windows run as administrator"
         );
         // The client just started may still be taking the server's key.
         return match crate::service::turn_on_after(SERVER_KEY_WAIT) {

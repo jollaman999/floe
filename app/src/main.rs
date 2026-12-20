@@ -54,8 +54,10 @@ const USAGE: &str = "usage:
       copy floe to a fixed place, start it at login and right away, add it to
       the app menu (and on a Windows server allow it through the firewall);
       --secure-desktop: on a Windows client, also let the server's mouse and
-      keyboard reach the UAC prompt and the lock and logon screens (a service
-      run as SYSTEM, after asking for administrator approval)
+      keyboard reach the UAC prompt, the lock and logon screens and windows
+      run as administrator, even one someone opened as administrator in a
+      standard account (a service run as SYSTEM, after asking for
+      administrator approval)
   floe uninstall [--purge]
       undo install; --purge also removes the settings and received files
   floe --version

@@ -370,8 +370,8 @@ impl T {
                 "잠금 화면과 UAC 창에서도 조작",
             ),
             SecureDesktopNote => (
-                "Runs a Floe service as SYSTEM, after asking for administrator approval. Whoever holds the pairing secret can then also answer UAC prompts and type on the lock screen of this computer.",
-                "관리자 승인을 받아 Floe 서비스를 SYSTEM 으로 실행합니다. 그러면 페어링 비밀을 가진 사람은 이 컴퓨터의 UAC 창에 답하고 잠금 화면에 입력할 수도 있습니다.",
+                "Runs a Floe service as SYSTEM, after asking for administrator approval. Whoever holds the pairing secret can then also answer UAC prompts, type on the lock screen of this computer and type into windows run as administrator (Windows Security, installers), even one someone opened as administrator in a standard account.",
+                "관리자 승인을 받아 Floe 서비스를 SYSTEM 으로 실행합니다. 그러면 페어링 비밀을 가진 사람은 이 컴퓨터의 UAC 창에 답하고 잠금 화면에 입력할 수 있으며, 관리자 권한으로 실행된 창(Windows 보안, 설치 프로그램)에도 입력할 수 있습니다. 표준 계정에서 누군가 관리자 권한으로 열어 둔 창도 마찬가지입니다.",
             ),
             HelperGive => (
                 "Give the lock screen helper these settings",
@@ -1085,12 +1085,12 @@ impl T {
                 "También en la pantalla de bloqueo y los avisos de UAC",
             ],
             SecureDesktopNote => [
-                "管理者の承認を得て Floe のサービスを SYSTEM として動かします。ペアリングの秘密を持つ人は、このコンピューターの UAC に答えたりロック画面に入力したりもできるようになります。",
-                "经管理员批准后以 SYSTEM 身份运行 Floe 服务。之后持有配对密钥的人也能应答这台电脑的 UAC 提示并在锁屏上输入。",
-                "經管理員核准後以 SYSTEM 身分執行 Floe 服務。之後持有配對密鑰的人也能回應這台電腦的 UAC 提示並在鎖定畫面輸入。",
-                "Startet nach Zustimmung eines Administrators einen Floe-Dienst als SYSTEM. Wer das Kopplungsgeheimnis hat, kann dann auch UAC-Abfragen dieses Computers beantworten und auf dem Sperrbildschirm tippen.",
-                "Lance un service Floe en tant que SYSTEM, après accord d'un administrateur. Qui détient le secret d'appairage peut alors aussi répondre aux invites UAC de cet ordinateur et taper sur l'écran de verrouillage.",
-                "Ejecuta un servicio de Floe como SYSTEM, tras la aprobación de un administrador. Quien tenga el secreto de emparejamiento podrá también responder a los avisos de UAC de este equipo y escribir en la pantalla de bloqueo.",
+                "管理者の承認を得て Floe のサービスを SYSTEM として動かします。ペアリングの秘密を持つ人は、このコンピューターの UAC に答えたりロック画面に入力したりできるほか、管理者として動いているウィンドウ（Windows セキュリティ、インストーラー）にも入力できます。標準アカウントで誰かが管理者として開いたウィンドウも同じです。",
+                "经管理员批准后以 SYSTEM 身份运行 Floe 服务。之后持有配对密钥的人也能应答这台电脑的 UAC 提示、在锁屏上输入，还能在以管理员身份运行的窗口（Windows 安全中心、安装程序）中输入。在标准账户里，有人以管理员身份打开的窗口也一样。",
+                "經管理員核准後以 SYSTEM 身分執行 Floe 服務。之後持有配對密鑰的人也能回應這台電腦的 UAC 提示、在鎖定畫面輸入，還能在以系統管理員身分執行的視窗（Windows 安全性、安裝程式）中輸入。在標準帳戶裡，有人以系統管理員身分開啟的視窗也一樣。",
+                "Startet nach Zustimmung eines Administrators einen Floe-Dienst als SYSTEM. Wer das Kopplungsgeheimnis hat, kann dann auch UAC-Abfragen dieses Computers beantworten, auf dem Sperrbildschirm tippen und in Fenster tippen, die als Administrator laufen (Windows-Sicherheit, Installationsprogramme), auch in eines, das jemand in einem Standardkonto als Administrator geöffnet hat.",
+                "Lance un service Floe en tant que SYSTEM, après accord d'un administrateur. Qui détient le secret d'appairage peut alors aussi répondre aux invites UAC de cet ordinateur, taper sur l'écran de verrouillage et taper dans les fenêtres lancées en administrateur (Sécurité Windows, programmes d'installation), même celle que quelqu'un a ouverte en administrateur dans un compte standard.",
+                "Ejecuta un servicio de Floe como SYSTEM, tras la aprobación de un administrador. Quien tenga el secreto de emparejamiento podrá también responder a los avisos de UAC de este equipo, escribir en la pantalla de bloqueo y escribir en las ventanas que se ejecutan como administrador (Seguridad de Windows, instaladores), incluso en una que alguien abrió como administrador en una cuenta estándar.",
             ],
             HelperGive => [
                 "ロック画面ヘルパーにこの設定を渡す",
