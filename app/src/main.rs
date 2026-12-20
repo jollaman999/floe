@@ -452,7 +452,14 @@ fn with_tray(
     let mut quit_at: Option<Instant> = None;
     // Whether the wait for a permission was told, once per process.
     let mut told = false;
+    #[cfg(unix)]
+    stop_signal::catch();
     let result = loop {
+        #[cfg(unix)]
+        if stop_signal::caught() && !exit.swap(true, Ordering::AcqRel) {
+            eprintln!("floe: asked to stop by a signal, quitting");
+            status.request_quit();
+        }
         // macOS: the main thread runs the AppKit event loop the file drags need.
         #[cfg(target_os = "macos")]
         server::pump_main(Duration::from_millis(100));
@@ -509,8 +516,86 @@ fn with_tray(
             Err(e) => fail(&e),
         }
     };
+    // Copies called off while something of this program still read them:
+    // nothing does from now on.
+    clip::files::remove_kept_asked();
     let _ = std::io::Write::flush(&mut std::io::stderr());
     std::process::exit(if code == ExitCode::SUCCESS { 0 } else { 1 })
+}
+
+/// A stop signal (`SIGTERM` at logout, from systemd or `kill`; `SIGINT`
+/// typed in the terminal; `SIGHUP` when it closes) ends the process as Quit
+/// in the tray does, so that what it holds goes: mounts, notifications,
+/// copies coming in. The handler only sets a flag, which the main loop of
+/// [`with_tray`] looks at, and puts the default back: a second signal ends
+/// the process at once. A signal ignored when the process started
+/// (`nohup`) stays ignored.
+#[cfg(unix)]
+mod stop_signal {
+    use std::ffi::c_int;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // The same on Linux and macOS.
+    const SIGHUP: c_int = 1;
+    const SIGINT: c_int = 2;
+    const SIGTERM: c_int = 15;
+    const SIG_DFL: usize = 0;
+    const SIG_IGN: usize = 1;
+
+    static CAUGHT: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "C" {
+        fn signal(signum: c_int, handler: usize) -> usize;
+    }
+
+    extern "C" fn on_signal(sig: c_int) {
+        CAUGHT.store(true, Ordering::SeqCst);
+        // SAFETY: `signal` is safe to call in a signal handler.
+        unsafe { signal(sig, SIG_DFL) };
+    }
+
+    /// Catches the stop signals from now on.
+    pub fn catch() {
+        let handler = on_signal as extern "C" fn(c_int) as usize;
+        for sig in [SIGHUP, SIGINT, SIGTERM] {
+            // SAFETY: the handler only stores to an atomic and calls `signal`.
+            let before = unsafe { signal(sig, handler) };
+            if before == SIG_IGN {
+                // SAFETY: as above.
+                unsafe { signal(sig, SIG_IGN) };
+            }
+        }
+    }
+
+    /// Whether a stop signal came.
+    pub fn caught() -> bool {
+        CAUGHT.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        unsafe extern "C" {
+            fn raise(sig: c_int) -> c_int;
+        }
+
+        #[test]
+        fn a_stop_signal_is_caught_once_and_an_ignored_one_stays_ignored() {
+            // SAFETY: plain calls; no other test of this program handles signals.
+            unsafe {
+                signal(SIGINT, SIG_IGN);
+                catch();
+                assert!(!caught());
+                assert_eq!(raise(SIGHUP), 0);
+                assert!(caught(), "the handler ran before raise returned");
+                assert_eq!(signal(SIGHUP, SIG_DFL), SIG_DFL, "the default is back");
+                assert_eq!(signal(SIGINT, SIG_DFL), SIG_IGN, "still ignored");
+                let handler = on_signal as extern "C" fn(c_int) as usize;
+                assert_eq!(signal(SIGTERM, SIG_DFL), handler, "caught");
+            }
+        }
+    }
 }
 
 /// Runs the server or client, again each time the settings changed

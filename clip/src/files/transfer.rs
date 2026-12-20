@@ -16,10 +16,12 @@ pub fn dir_name(id: u64) -> String {
     format!("{id:016x}")
 }
 
-/// The mark beside the folder `dir` of a copy while it is not complete:
-/// `<id>.part`. A folder that still has one and has not changed for
-/// [`super::UNFINISHED_AFTER`] (it was stopped mid-copy) is removed at a
-/// start (see `super::clean_stale`).
+/// The mark beside the folder `dir` of a copy while it is not complete, or
+/// asked to go while something still reads it ([`remove_dir`]):
+/// `<id>.part`. It goes with the folder. A folder that still has one and has
+/// not changed for [`super::UNFINISHED_AFTER`] (the program stopped before
+/// it was complete or removed) is removed at a start (see
+/// `super::clean_stale`).
 pub(crate) fn part_mark(dir: &Path) -> PathBuf {
     dir.with_extension("part")
 }
@@ -453,11 +455,10 @@ impl Incoming {
             .collect())
     }
 
-    /// Drops the copy and removes its folder.
+    /// Drops the copy and removes its folder, and then its mark.
     pub fn abort(mut self) {
         self.file = None;
         remove_dir(&self.dir);
-        remove_mark(&self.dir);
     }
 }
 
@@ -533,23 +534,49 @@ impl Drop for Keep {
     }
 }
 
-/// Removes `dir` and everything in it, if it is there; once nothing
-/// [`keep`]s it.
+/// Removes `dir` and everything in it, if it is there, and then its mark;
+/// once nothing [`keep`]s it. Until then the mark is there, so that a start
+/// after the program stopped meanwhile removes the folder.
 pub fn remove_dir(dir: &Path) {
     {
         let mut kept = super::lock(&KEPT);
         if let Some(k) = kept.iter_mut().find(|k| k.dir == dir) {
             k.remove = true;
+            put_mark(dir);
             return;
         }
     }
     remove_now(dir);
 }
 
+/// Removes at once, with their marks, the folders asked to go that are
+/// still kept. For the end of the program: what keeps them reads them for
+/// this program (a [`super::stream::Feed`]), so nothing does after it.
+pub fn remove_kept_asked() {
+    let asked: Vec<PathBuf> = {
+        let mut kept = super::lock(&KEPT);
+        let (go, stay): (Vec<Kept>, Vec<Kept>) = kept.drain(..).partition(|k| k.remove);
+        *kept = stay;
+        go.into_iter().map(|k| k.dir).collect()
+    };
+    for dir in asked {
+        remove_now(&dir);
+    }
+}
+
+/// Makes the mark of the copy folder `dir`, if missing.
+fn put_mark(dir: &Path) {
+    let mark = part_mark(dir);
+    let made = OpenOptions::new().write(true).create(true).open(&mark);
+    if let Err(e) = made {
+        eprintln!("clip: files: marking {}: {e}", mark.display());
+    }
+}
+
 fn remove_now(dir: &Path) {
     match fs::remove_dir_all(dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Ok(()) => remove_mark(dir),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => remove_mark(dir),
         Err(e) => eprintln!("clip: files: removing {}: {e}", dir.display()),
     }
 }
@@ -647,6 +674,55 @@ mod tests {
         assert!(dir.exists());
         remove_dir(&dir);
         assert!(!dir.exists(), "nothing keeps it now");
+    }
+
+    #[test]
+    fn a_copy_called_off_while_kept_stays_marked_until_it_goes() {
+        let t = TempDir::new("keep-part");
+        let root = t.path().join("in");
+        let mut inc = Incoming::start(&root, 11, &[("a".into(), 10)]).unwrap();
+        inc.push(0, 0, b"half").unwrap();
+        let dir = root.join(dir_name(11));
+        let held = keep(&dir);
+        inc.abort();
+        assert!(dir.join("a").exists(), "kept");
+        assert!(
+            part_mark(&dir).exists(),
+            "a start after an exit now removes it"
+        );
+        drop(held);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while part_mark(&dir).exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!dir.exists(), "removed when let go");
+        assert!(!part_mark(&dir).exists(), "and its mark after it");
+
+        // A complete copy asked to go while kept gets a mark too.
+        let done = root.join(dir_name(12));
+        fs::create_dir_all(&done).unwrap();
+        let held = keep(&done);
+        remove_dir(&done);
+        assert!(done.exists() && part_mark(&done).exists());
+        drop(held);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while part_mark(&done).exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!done.exists() && !part_mark(&done).exists());
+
+        // At the end of the program, those asked to go go at once; a kept
+        // one not asked to stays.
+        let (asked, stays) = (root.join(dir_name(13)), root.join(dir_name(14)));
+        fs::create_dir_all(&asked).unwrap();
+        fs::create_dir_all(&stays).unwrap();
+        let (a, b) = (keep(&asked), keep(&stays));
+        remove_dir(&asked);
+        remove_kept_asked();
+        assert!(!asked.exists() && !part_mark(&asked).exists());
+        assert!(stays.exists());
+        drop((a, b));
+        assert!(stays.exists(), "never asked to go");
     }
 
     #[test]

@@ -72,7 +72,8 @@ pub use list::{
 pub use notice::{Notice, Reason, Reporter, report, report_to};
 pub use paste::{Answer, Paste};
 pub use transfer::{
-    Incoming, Keep, Outgoing, SendEnd, SendError, Step, dir_name, keep, remove_dir, send,
+    Incoming, Keep, Outgoing, SendEnd, SendError, Step, dir_name, keep, remove_dir,
+    remove_kept_asked, send,
 };
 
 use notice::{

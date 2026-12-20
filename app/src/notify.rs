@@ -998,10 +998,13 @@ mod backend {
         /// Its closing, heard: the id in the high half, the reason in the
         /// low one; 0 for none.
         closed: Arc<AtomicU64>,
+        /// The id of the progress on screen written down in [`left_path`];
+        /// 0 for none.
+        noted: u32,
     }
 
     pub fn open(on_cancel: OnCancel) -> Box<dyn Backend + Send> {
-        Box::new(Bus {
+        let mut bus = Bus {
             conn: None,
             progress: None,
             failed: false,
@@ -1010,7 +1013,53 @@ mod backend {
             button: Arc::default(),
             watch: Arc::default(),
             closed: Arc::default(),
-        })
+            noted: 0,
+        };
+        bus.close_left();
+        Box::new(bus)
+    }
+
+    /// Where the progress on screen is written down, so that the next run
+    /// closes it when this one ends without doing so (killed): in the
+    /// user's runtime folder, which goes with the session.
+    fn left_path() -> Option<std::path::PathBuf> {
+        std::env::var_os("XDG_RUNTIME_DIR")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .map(|d| d.join("floe-notice"))
+    }
+
+    /// What tells notification `id` apart from any other: the bus, the
+    /// server's name on it, and the id. A server numbers its notifications
+    /// anew each time it starts, and so does one on another bus.
+    pub(super) fn left_line(bus: &str, owner: &str, id: u32) -> String {
+        format!("{bus} {owner} {id}\n")
+    }
+
+    /// The notification `text` ([`left_line`]) wrote down, when it is of the
+    /// server `owner` on the bus `bus`.
+    pub(super) fn left_id(text: &str, bus: &str, owner: &str) -> Option<u32> {
+        let mut words = text.split_whitespace();
+        let (b, o, id) = (words.next()?, words.next()?, words.next()?);
+        if b != bus || o != owner || words.next().is_some() {
+            return None;
+        }
+        id.parse().ok().filter(|&id| id != 0)
+    }
+
+    /// The bus `conn` is on and the name of the server on it.
+    fn whose(conn: &Connection) -> Option<(String, String)> {
+        const BUS: &str = "org.freedesktop.DBus";
+        const BUS_PATH: &str = "/org/freedesktop/DBus";
+        let bus = conn
+            .call_method(Some(BUS), BUS_PATH, Some(BUS), "GetId", &())
+            .and_then(|m| m.body().deserialize::<String>())
+            .ok()?;
+        let owner = conn
+            .call_method(Some(BUS), BUS_PATH, Some(BUS), "GetNameOwner", &(DEST,))
+            .and_then(|m| m.body().deserialize::<String>())
+            .ok()?;
+        Some((bus, owner))
     }
 
     /// One call to the server.
@@ -1123,6 +1172,56 @@ mod backend {
     }
 
     impl Bus {
+        /// Closes the progress a run before left on screen ([`left_path`]).
+        fn close_left(&mut self) {
+            let Some(path) = left_path() else {
+                return;
+            };
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                return;
+            };
+            let _ = std::fs::remove_file(&path);
+            let Some(conn) = self.conn() else {
+                return;
+            };
+            let Some(id) = whose(&conn).and_then(|(bus, owner)| left_id(&text, &bus, &owner))
+            else {
+                return;
+            };
+            eprintln!("floe: notifications: closing the progress left by a run gone");
+            // An error only says that it is gone already.
+            let _ = conn.call_method(Some(DEST), PATH, Some(DEST), "CloseNotification", &(id,));
+        }
+
+        /// Writes down the progress on screen, or that none is
+        /// ([`left_path`]), when that changed.
+        fn note_progress(&mut self, conn: &Connection) {
+            let on = match self.progress {
+                Some((_, Slot::Shown(id))) => id,
+                _ => 0,
+            };
+            if on == self.noted {
+                return;
+            }
+            self.noted = on;
+            let Some(path) = left_path() else {
+                return;
+            };
+            let r = if on == 0 {
+                match std::fs::remove_file(&path) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                    _ => Ok(()),
+                }
+            } else if let Some((bus, owner)) = whose(conn) {
+                std::fs::write(&path, left_line(&bus, &owner, on))
+            } else {
+                Ok(())
+            };
+            if let Err(e) = r {
+                eprintln!("floe: notifications: {}: {e}", path.display());
+            }
+        }
+
         fn fail(&mut self, e: impl std::fmt::Display) {
             if !self.failed {
                 eprintln!("floe: notifications: {e}");
@@ -1327,6 +1426,7 @@ mod backend {
                 let shown = if key.is_some() { id } else { 0 };
                 self.button.store(shown, Ordering::SeqCst);
             }
+            self.note_progress(&conn);
             match r {
                 Ok(()) => self.failed = false,
                 Err(e) => self.fail(e),
@@ -2994,6 +3094,24 @@ mod tests {
 
         assert_eq!(steps(on(a, 7), &Show::Close, true), [Step::Close(7)]);
         assert_eq!(steps(None, &Show::Close, true), []);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_closes_only_the_progress_a_run_before_left_with_the_same_server() {
+        use backend::{left_id, left_line};
+        let line = left_line("b1", ":1.42", 7);
+        assert_eq!(left_id(&line, "b1", ":1.42"), Some(7));
+        assert_eq!(
+            left_id(&line, "b1", ":1.43"),
+            None,
+            "the server started again"
+        );
+        assert_eq!(left_id(&line, "b2", ":1.42"), None, "another session's bus");
+        assert_eq!(left_id(&left_line("b1", ":1.42", 0), "b1", ":1.42"), None);
+        for bad in ["", "b1 :1.42", "b1 :1.42 x", "b1 :1.42 7 8"] {
+            assert_eq!(left_id(bad, "b1", ":1.42"), None, "{bad:?}");
+        }
     }
 
     #[cfg(target_os = "linux")]

@@ -152,9 +152,13 @@ fn mount_name(name: &str) -> bool {
     name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// How long [`clear_stale`] waits for a mount to list its files.
+const LIST_WAIT: Duration = Duration::from_secs(1);
+
 /// Unmounts the mounts in `root` and in its [`PASTE`] whose program is gone
-/// (they fail with `ENOTCONN`) and removes their folders, and the empty
-/// folders of mounts gone already. Those of a program still running stay.
+/// (listing them fails with `ENOTCONN`) and removes their folders, and the
+/// empty folders of mounts gone already. Those of a program still running
+/// stay.
 pub fn clear_stale(root: &Path, log: Log) {
     clear_stale_in(root, log);
     clear_stale_in(&root.join(PASTE), log);
@@ -169,8 +173,8 @@ fn clear_stale_in(root: &Path, log: Log) {
             continue;
         }
         let path = e.path();
-        match fs::metadata(&path) {
-            Err(err) if err.kind() == io::ErrorKind::NotConnected => {
+        match listed(&path, LIST_WAIT) {
+            Some(Err(err)) if err.kind() == io::ErrorKind::NotConnected => {
                 log(format_args!(
                     "unmounting {}, left by a run gone",
                     path.display()
@@ -181,11 +185,79 @@ fn clear_stale_in(root: &Path, log: Log) {
                 let _ = fs::remove_dir(&path);
             }
             // Empty when nothing is mounted there; a live mount refuses.
-            Ok(m) if m.is_dir() => {
+            Some(Ok(())) => {
                 let _ = fs::remove_dir(&path);
             }
-            _ => {}
+            Some(Err(_)) => {}
+            None => log(format_args!(
+                "{} does not answer within {} s; left",
+                path.display(),
+                LIST_WAIT.as_secs()
+            )),
         }
+    }
+}
+
+/// Lists the first entry of `dir`, waiting `wait` at most; `None` when it
+/// did not answer by then. A mount whose program is gone fails with
+/// `ENOTCONN`. Asking for its attributes may not: the kernel keeps them for
+/// the time the program said, and answers from there.
+fn listed(dir: &Path, wait: Duration) -> Option<io::Result<()>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let dir = dir.to_owned();
+    // A mount whose program hangs keeps the thread; it ends with the process.
+    thread::Builder::new()
+        .name("stream-list".into())
+        .spawn(move || {
+            let r = fs::read_dir(&dir).and_then(|mut d| d.next().transpose().map(|_| ()));
+            let _ = tx.send(r);
+        })
+        .ok()?;
+    rx.recv_timeout(wait).ok()
+}
+
+/// The folders mounted by this program, to unmount at its exit.
+static LIVE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+unsafe extern "C" {
+    fn atexit(f: extern "C" fn()) -> std::ffi::c_int;
+}
+
+/// Unmounts what is still mounted when the program exits normally, lazily:
+/// a file still open there fails from then on, as it would once the
+/// program is gone. Runs from `exit`, the mounts still answering on their
+/// threads.
+extern "C" fn unmount_live() {
+    // Another thread may hold the lock while the program exits: not for long.
+    let mut live = None;
+    for _ in 0..50 {
+        if let Ok(mut l) = LIVE.try_lock() {
+            live = Some(std::mem::take(&mut *l));
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    for dir in live.unwrap_or_default() {
+        let _ = unmount(&dir, true);
+        let _ = fs::remove_dir(&dir);
+    }
+}
+
+/// `dir` is mounted: to be unmounted at the exit if still mounted then.
+fn mounted_now(dir: &Path) {
+    static HOOK: Once = Once::new();
+    // SAFETY: registers a function with no arguments for `exit` to call.
+    HOOK.call_once(|| unsafe {
+        atexit(unmount_live);
+    });
+    lock(&LIVE).push(dir.to_owned());
+}
+
+/// `dir` is not mounted any more by one mount: a newer one may be there.
+fn unmounted_now(dir: &Path) {
+    let mut live = lock(&LIVE);
+    if let Some(i) = live.iter().position(|d| d == dir) {
+        live.swap_remove(i);
     }
 }
 
@@ -299,13 +371,58 @@ fn use_of(dir: &Path) -> Arc<Mutex<Use>> {
     u
 }
 
+/// Readers between reads, per entry: the next read at the offset where
+/// one ended goes on with its open file. Kept while a handle of the entry
+/// is open, at most [`POOL`] of them: each holds a file open, and a copy of
+/// a folder of many files would run out of them.
+#[derive(Default)]
+struct Idle {
+    readers: HashMap<usize, Vec<Reader>>,
+    /// Handles open, per entry.
+    open: HashMap<usize, usize>,
+}
+
+impl Idle {
+    fn opened(&mut self, index: usize) {
+        *self.open.entry(index).or_default() += 1;
+    }
+
+    /// A handle of entry `index` was closed: with the last, its readers go.
+    fn released(&mut self, index: usize) {
+        let Some(n) = self.open.get_mut(&index) else {
+            return;
+        };
+        *n -= 1;
+        if *n == 0 {
+            self.open.remove(&index);
+            self.readers.remove(&index);
+        }
+    }
+
+    /// Keeps `r`, a reader of entry `index` that read, for the next read.
+    fn put(&mut self, index: usize, r: Reader) {
+        if !self.open.contains_key(&index) {
+            return;
+        }
+        let kept = self.readers.entry(index).or_default();
+        if kept.len() < POOL {
+            kept.push(r);
+        }
+    }
+
+    /// Readers kept, for all entries.
+    #[cfg(test)]
+    fn kept(&self) -> usize {
+        self.readers.values().map(Vec::len).sum()
+    }
+}
+
 /// The files of a [`Feed`] as a [`Stream`].
 struct FeedStream {
     feed: Arc<Feed>,
     entries: Vec<Entry>,
-    /// Readers between reads, per entry: the next read at the offset where
-    /// one ended goes on with its open file.
-    idle: Mutex<HashMap<usize, Vec<Reader>>>,
+    /// Readers between reads of the files open.
+    idle: Mutex<Idle>,
     seen: Mutex<Seen>,
     /// Shared with the other mounts of the copy.
     uses: Arc<Mutex<Use>>,
@@ -328,7 +445,7 @@ impl FeedStream {
             uses: use_of(feed.dir()),
             feed,
             entries,
-            idle: Mutex::new(HashMap::new()),
+            idle: Mutex::new(Idle::default()),
             seen: Mutex::new(Seen::new(ended)),
             give_up,
         }
@@ -336,7 +453,7 @@ impl FeedStream {
 
     /// A reader of entry `index`, kept or new.
     fn reader(&self, index: usize) -> Result<Reader, StreamError> {
-        if let Some(r) = lock(&self.idle).get_mut(&index).and_then(Vec::pop) {
+        if let Some(r) = lock(&self.idle).readers.get_mut(&index).and_then(Vec::pop) {
             return Ok(r);
         }
         self.feed
@@ -372,24 +489,22 @@ impl Stream for FeedStream {
         }
         match got {
             Ok(n) => {
-                let mut idle = lock(&self.idle);
-                let kept = idle.entry(index).or_default();
-                if kept.len() < POOL {
-                    kept.push(r);
-                }
+                lock(&self.idle).put(index, r);
                 Ok(n)
             }
             Err(e) => Err(StreamError(e.to_string())),
         }
     }
 
-    fn opened(&self, _index: usize) {
+    fn opened(&self, index: usize) {
+        lock(&self.idle).opened(index);
         let mut uses = lock(&self.uses);
         uses.open += 1;
         uses.opens += 1;
     }
 
     fn released(&self, index: usize, reach: u64) {
+        lock(&self.idle).released(index);
         let size = self.entries.get(index).map_or(0, |e| e.size);
         let mut uses = lock(&self.uses);
         uses.open = uses.open.saturating_sub(1);
@@ -504,6 +619,12 @@ pub struct Mount {
     mounted: Mounted,
 }
 
+impl Drop for Mount {
+    fn drop(&mut self) {
+        unmounted_now(self.mounted.path());
+    }
+}
+
 impl Mount {
     /// Mounts the copy of `feed` under [`root`]; `paths` are the top-level
     /// entries the drag carries, in `feed.dir()`.
@@ -543,6 +664,7 @@ impl Mount {
         }
         let stream = Arc::new(FeedStream::new(feed.clone(), give_up));
         let mounted = stream_fs::mount(root, feed.id(), stream.clone())?;
+        mounted_now(mounted.path());
         let paths = names.iter().map(|n| mounted.path().join(n)).collect();
         Ok(Mount {
             stream,
@@ -787,6 +909,7 @@ mod tests {
         let body = data(300_000, 0);
         fs::write(feed.dir().join("a.bin"), &body).unwrap();
         let s = FeedStream::new(feed.clone(), GIVE_UP);
+        s.opened(0);
         let mut got = vec![0u8; body.len()];
         let mut at = 0;
         // All but the end comes out before the check.
@@ -808,7 +931,95 @@ mod tests {
         assert!(got == body, "same bytes");
         assert_eq!(s.read_at(0, at as u64, &mut got[..1]).unwrap(), 0, "end");
         assert_eq!(lock(&s.seen).ended, vec![true, false]);
-        assert!(lock(&s.idle).get(&0).is_some_and(|v| v.len() == 1), "kept");
+        assert_eq!(lock(&s.idle).kept(), 1, "kept");
+        // Opened twice: the readers go with the last close only.
+        s.opened(0);
+        s.released(0, 0);
+        assert_eq!(lock(&s.idle).kept(), 1, "still open once");
+        s.released(0, body.len() as u64);
+        assert_eq!(lock(&s.idle).kept(), 0, "closed: its file goes");
+        // A read that ends after the close keeps nothing.
+        s.read_at(0, 0, &mut got[..10]).unwrap();
+        assert_eq!(lock(&s.idle).kept(), 0);
+    }
+
+    /// Run by `a_folder_of_more_files_than_the_open_file_limit_copies_through`
+    /// in a process of its own, with a limit of 1024 open files: mounts a
+    /// folder of 3000 files, copies it out with `cp -r` and says how many
+    /// files the process holds open before and after.
+    #[test]
+    #[ignore]
+    fn copy_many_files_out() {
+        let Some(out) = std::env::var_os("FLOE_STREAM_TEST_MANY") else {
+            return;
+        };
+        let out = PathBuf::from(out);
+        const N: usize = 3000;
+        let t = TempDir::new("many");
+        let mut entries = vec![folder("d")];
+        for i in 0..N {
+            entries.push(file(&format!("d/f{i:04}"), 100));
+        }
+        let feed = copy(&t, entries);
+        fs::create_dir_all(feed.dir().join("d")).unwrap();
+        for i in 0..N {
+            fs::write(feed.dir().join(format!("d/f{i:04}")), data(100, i as u8)).unwrap();
+        }
+        feed.done();
+        let fds = || fs::read_dir("/proc/self/fd").unwrap().count();
+        let m = Mount::at(&t.0.join("stream"), &[feed.dir().join("d")], feed.clone()).unwrap();
+        let before = fds();
+        let cp = Command::new("cp")
+            .arg("-r")
+            .arg(&m.paths()[0])
+            .arg(&out)
+            .output()
+            .unwrap();
+        thread::sleep(Duration::from_millis(200));
+        let after = fds();
+        println!(
+            "cp {} errors {} files {before} {after}",
+            cp.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&cp.stderr).lines().count()
+        );
+        drop(m);
+    }
+
+    #[test]
+    fn a_folder_of_more_files_than_the_open_file_limit_copies_through() {
+        if !can_mount() {
+            return;
+        }
+        let t = TempDir::new("many-out");
+        let out = t.0.join("d");
+        let exe = std::env::current_exe().unwrap();
+        let run = Command::new("sh")
+            .arg("-c")
+            .arg("ulimit -n 1024 && exec \"$0\" --exact stream_linux::tests::copy_many_files_out --ignored --nocapture --test-threads=1")
+            .arg(&exe)
+            .env("FLOE_STREAM_TEST_MANY", &out)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&run.stdout);
+        let line = said
+            .lines()
+            .find_map(|l| l.find("cp ").map(|at| &l[at..]))
+            .unwrap_or_else(|| panic!("no result: {said}"));
+        println!("{line}");
+        let n: Vec<i64> = line
+            .split_whitespace()
+            .filter_map(|w| w.parse().ok())
+            .collect();
+        let [code, errors, before, after] = n[..] else {
+            panic!("{line}");
+        };
+        assert_eq!((code, errors), (0, 0), "cp went through: {line}");
+        assert!(after <= before + 2, "open files grew: {line}");
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 3000);
+        assert_eq!(
+            fs::read(out.join("f2999")).unwrap(),
+            data(100, 2999usize as u8)
+        );
     }
 
     #[test]
@@ -1377,13 +1588,63 @@ mod tests {
         let feed = Feed::new(42, dir.clone(), Arc::from(vec![file("a.bin", 10)]));
         let m = Mount::at(&root, &[dir.join("a.bin")], feed.clone()).unwrap();
         let p = Mount::at(&root.join(PASTE), &[dir.join("a.bin")], feed).unwrap();
+        // As a file manager looking at them does: the kernel keeps their
+        // attributes, and answers for them after the program is gone.
+        for path in [&m.paths()[0], &p.paths()[0]] {
+            fs::metadata(path.parent().unwrap()).unwrap();
+        }
         println!(
             "mounted {} {}",
             m.paths()[0].display(),
             p.paths()[0].display()
         );
         std::io::stdout().flush().unwrap();
+        if std::env::var_os("FLOE_STREAM_TEST_EXIT").is_some() {
+            std::process::exit(0);
+        }
         thread::sleep(Duration::from_secs(60));
+    }
+
+    /// Starts `mount_and_wait_to_be_killed` mounting in `root`, and waits
+    /// until it mounted; exiting at once with `exit`.
+    fn mount_in_child(root: &Path, exit: bool) -> std::process::Child {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "stream_linux::tests::mount_and_wait_to_be_killed",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("FLOE_STREAM_TEST_ROOT", root)
+        .stdout(Stdio::piped());
+        if exit {
+            cmd.env("FLOE_STREAM_TEST_EXIT", "1");
+        }
+        let mut child = cmd.spawn().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let up = lines.any(|l| l.is_ok_and(|l| l.contains("mounted /")));
+        assert!(up, "the child mounted");
+        child
+    }
+
+    #[test]
+    fn mounts_go_when_the_program_exits() {
+        if !can_mount() {
+            return;
+        }
+        let t = TempDir::new("mount-exit");
+        let root = t.0.join("stream");
+        let mut child = mount_in_child(&root, true);
+        let status = child.wait().unwrap();
+        assert!(status.success());
+        for d in [
+            root.join("000000000000002a"),
+            root.join(PASTE).join("000000000000002a"),
+        ] {
+            assert!(!mounted(&d), "{} unmounted at the exit", d.display());
+            assert!(!d.exists());
+        }
     }
 
     #[test]
@@ -1395,30 +1656,24 @@ mod tests {
         let root = t.0.join("stream");
         fs::create_dir_all(root.join("00000000000000ff")).unwrap();
         fs::create_dir_all(root.join("keep-me")).unwrap();
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "stream_linux::tests::mount_and_wait_to_be_killed",
-                "--ignored",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env("FLOE_STREAM_TEST_ROOT", &root)
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let up = lines.any(|l| l.is_ok_and(|l| l.contains("mounted /")));
+        let mut child = mount_in_child(&root, false);
         child.kill().unwrap();
         child.wait().unwrap();
-        assert!(up, "the child mounted");
         let dir = root.join("000000000000002a");
         let pasted = root.join(PASTE).join("000000000000002a");
         for d in [&dir, &pasted] {
             assert!(mounted(d));
             assert_eq!(
-                fs::metadata(d).unwrap_err().kind(),
+                listed(d, LIST_WAIT).unwrap().unwrap_err().kind(),
                 io::ErrorKind::NotConnected
+            );
+            println!(
+                "{}: its attributes {}",
+                d.display(),
+                match fs::metadata(d) {
+                    Ok(_) => "still answer".to_string(),
+                    Err(e) => format!("fail: {e}"),
+                }
             );
         }
 
