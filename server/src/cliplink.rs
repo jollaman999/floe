@@ -10,8 +10,9 @@
 //! [`FileShare`]) instead of in `ClipOffer`, and files a client copied are put
 //! on the clipboard when they have all come in; on Linux with FUSE as they
 //! start coming in instead, mounted ([`MountPaste`]), so a paste copies them
-//! as they come. The file share lives apart from this link, so file drags
-//! work without a clipboard too.
+//! as they come, and a paste cancelled in the file manager calls the copy
+//! off ([`dnd::stream_linux::stop_copies_with`]). The file share lives
+//! apart from this link, so file drags work without a clipboard too.
 
 use std::collections::VecDeque;
 use std::io;
@@ -308,14 +309,28 @@ impl ClipLink {
     /// Shares copied files through `share` too, and puts the copies it
     /// receives on the clipboard, until this link is dropped.
     pub fn use_files(&self, share: Arc<FileShare>) {
+        self.share_files(share, |link| {
+            let paste = lock(&link.inner.clipboard).paste();
+            paste.or_else(|| link.mount_paste())
+        });
+    }
+
+    /// [`ClipLink::use_files`], copies going on what `paste` gives as they
+    /// start coming in.
+    fn share_files(
+        &self,
+        share: Arc<FileShare>,
+        paste: impl FnOnce(&Self) -> Option<Arc<dyn Paste>>,
+    ) {
         let inner = Arc::downgrade(&self.inner);
         share.deliver_to(Some(Arc::new(move |formats| {
             if let Some(inner) = inner.upgrade() {
                 inner.queue(formats);
             }
         })));
-        let paste = lock(&self.inner.clipboard).paste();
-        share.paste_to(paste.or_else(|| self.mount_paste()));
+        share.paste_to(paste(self));
+        #[cfg(target_os = "linux")]
+        dnd::stream_linux::stop_copies_with(log, clip::files::cancel_copy);
         *lock(&self.files) = Some(share);
     }
 
@@ -662,8 +677,11 @@ pub(crate) mod tests {
         use std::sync::atomic::AtomicU64;
         use std::time::Instant;
 
-        use clip::files::MIME_FILES;
+        use std::net::{Shutdown, TcpListener, TcpStream};
+
+        use clip::files::{Files, Finished, MIME_FILES};
         use dnd::stream::Feed;
+        use proto::{Channel, Conn};
 
         /// A folder removed again when dropped.
         struct TempDir(PathBuf);
@@ -989,6 +1007,99 @@ pub(crate) mod tests {
             writer.join().unwrap();
             assert!(next.is_ok_and(|b| b == body), "the next file is there");
             assert!(until(|| !mounted(&dir)), "let go once read");
+        }
+
+        /// Carries what comes from `from` to `to`, waiting `pause` after
+        /// each piece, until either end closes; then closes both.
+        fn carry(mut from: TcpStream, mut to: TcpStream, pause: Duration) {
+            let mut b = vec![0u8; 64 << 10];
+            while let Ok(n) = from.read(&mut b)
+                && n > 0
+                && to.write_all(&b[..n]).is_ok()
+            {
+                thread::sleep(pause);
+            }
+            let _ = from.shutdown(Shutdown::Both);
+            let _ = to.shutdown(Shutdown::Both);
+        }
+
+        #[test]
+        fn a_paste_cancelled_midway_calls_off_the_copy_coming_in() {
+            if !can_mount() {
+                return;
+            }
+            let t = TempDir::new("cancel");
+            let big = t.0.join("big.bin");
+            fs::write(&big, data(48 << 20, 6)).unwrap();
+            let share = Arc::new(FileShare::new(t.0.join("in")));
+            let (tx, ended) = mpsc::channel();
+            let tx = Mutex::new(tx);
+            share.watch(Some(Arc::new(move |f: &Finished| {
+                if matches!(
+                    f,
+                    Finished::Received { .. } | Finished::ReceiveFailed { .. }
+                ) {
+                    let _ = lock(&tx).send(f.clone());
+                }
+                false
+            })));
+            let fake = FakeClipboard::default();
+            let link = ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap();
+            let root = t.0.join("stream");
+            link.share_files(share.clone(), |l| Some(l.mount_paste_in(root.clone())));
+
+            // A client sends the file, through a link slow enough for the
+            // paste to be cancelled while it comes.
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let slow = TcpListener::bind("127.0.0.1:0").unwrap();
+            let slow_addr = slow.local_addr().unwrap();
+            thread::spawn(move || {
+                let (near, _) = slow.accept().unwrap();
+                let far = TcpStream::connect(addr).unwrap();
+                let (n, f) = (near.try_clone().unwrap(), far.try_clone().unwrap());
+                thread::spawn(move || carry(n, f, Duration::from_millis(10)));
+                carry(far, near, Duration::ZERO);
+            });
+            let accept = thread::spawn(move || {
+                let (s, _) = listener.accept().unwrap();
+                Channel::peek(&s, Duration::from_secs(5)).unwrap();
+                let socket = s.try_clone().unwrap();
+                (Conn::server_for(s, "pw", Channel::Files).unwrap(), socket)
+            });
+            let s = TcpStream::connect(slow_addr).unwrap();
+            let socket = s.try_clone().unwrap();
+            let conn = Conn::client_for(s, "pw", Channel::Files).unwrap();
+            let (server_conn, server_socket) = accept.join().unwrap();
+            share.attach(1, server_conn, server_socket);
+            let client = Files::new(t.0.join("client-in"), Box::new(|_| {}));
+            client.attach(conn, socket).unwrap();
+            let id = client.send(vec![big.clone()]).unwrap();
+
+            let dir = root.join(format!("{id:016x}"));
+            let path = dir.join("big.bin");
+            assert_eq!(fake.wait_sets(1), vec![paths(&path)]);
+            let coming = share.of(1).unwrap().dir_of(id);
+            assert!(coming.exists());
+            let out = t.0.join("out.bin");
+            let mut cp = Command::new("cp").arg(&path).arg(&out).spawn().unwrap();
+            assert!(until(|| fs::metadata(&out).is_ok_and(|m| m.len() > 0)));
+            cp.kill().unwrap();
+            cp.wait().unwrap();
+            let killed = Instant::now();
+
+            let end = ended.recv_timeout(Duration::from_secs(20)).unwrap();
+            assert_eq!(
+                end,
+                Finished::ReceiveFailed {
+                    id,
+                    why: files::Reason::CalledOff.to_string()
+                }
+            );
+            assert!(killed.elapsed() >= dnd::stream_linux::GIVEN_UP);
+            assert!(until(|| !mounted(&dir)), "the mount goes");
+            assert!(until(|| !coming.exists()), "the copy's folder goes");
+            share.close_all();
         }
     }
 }

@@ -11,7 +11,8 @@
 //! `ClipOffer`, and files the peer copied are put on the clipboard when they
 //! have all come in. On Linux with FUSE they go there as they start coming
 //! in instead, mounted ([`MountPaste`]), so a paste copies them as they
-//! come.
+//! come; a paste or a drop cancelled in the file manager calls the copy off
+//! ([`dnd::stream_linux::stop_copies_with`]).
 
 use std::collections::VecDeque;
 use std::io;
@@ -322,6 +323,8 @@ impl ClipLink {
         let paste = paste.or_else(|| self.mount_paste());
         let f = Files::new(root, Box::new(move |formats| inner.queue(formats)));
         f.paste_to(paste);
+        #[cfg(target_os = "linux")]
+        dnd::stream_linux::stop_copies_with(log, clip::files::cancel_copy);
         *slot = Some(Arc::new(f));
     }
 

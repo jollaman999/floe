@@ -18,6 +18,20 @@
 //! a plain one, which the kernel refuses while one is. A file held open and
 //! unread for [`HOLD_MAX`] is let go of anyway. The [`Feed`], and with it
 //! the copy's folder, lives as long as the mount.
+//!
+//! A copy the target gives up on while it still comes in is called off
+//! ([`stop_copies_with`]): a file manager whose copy the user cancels says
+//! nothing of it here, it only closes the file it was copying. So when
+//! every file of the copy is closed, in each of its mounts (a copy can be
+//! mounted for a drag and for a paste at once), the one closed last was
+//! read in part
+//! (a byte at least, not to its end), no file was ever read to its end, and
+//! none is opened again for [`GIVEN_UP`], the copy is called off. A file
+//! read to its end once means a copy that went through a file, so the gap
+//! before the next one or a later look at the start of a file calls
+//! nothing off. A file closed with nothing read does not count, nor does
+//! one read in part before it: a copy that asks the user whether to
+//! replace a file opens the file it copies, closes it unread, and waits.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -25,12 +39,12 @@ use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard, Once};
+use std::sync::{Arc, Mutex, MutexGuard, Once, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::Log;
-use crate::stream::{Feed, Reader};
+use crate::stream::{Feed, Reader, State};
 use crate::stream_fs::{self, Entry, Mounted, Stream, StreamError};
 
 /// How long nothing is read before a mount whose files were all read goes.
@@ -43,12 +57,44 @@ pub const HOLD_MAX: Duration = Duration::from_secs(3600);
 const CHECK: Duration = Duration::from_millis(500);
 /// How long a mount waits before trying again when a file of it was open.
 const BUSY_RETRY: Duration = Duration::from_secs(5);
+/// How long no file of a copy coming in may be open, after the last was
+/// closed read in part, before the copy is called off as given up on.
+pub const GIVEN_UP: Duration = Duration::from_secs(3);
 /// Readers kept per file between reads.
 const POOL: usize = 2;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
+
+/// Calls off the copy of the id it is given.
+type Stop = Arc<dyn Fn(u64) + Send + Sync>;
+
+/// Calls off copies given up on, and where that is logged
+/// ([`stop_copies_with`]).
+static STOP_COPY: Mutex<Option<(Stop, Log)>> = Mutex::new(None);
+
+/// Has a copy coming in that the target gave up on (see the module
+/// comment) called off by `stop`, which calls off the copy of the id it is
+/// given, logging to `log`. Without it, such a copy goes on coming in for
+/// nothing.
+pub fn stop_copies_with(log: Log, stop: impl Fn(u64) + Send + Sync + 'static) {
+    *lock(&STOP_COPY) = Some((Arc::new(stop), log));
+}
+
+/// When a copy coming in counts as given up on, and what calls it off.
+#[derive(Clone)]
+struct GiveUp {
+    /// [`GIVEN_UP`].
+    after: Duration,
+    /// In place of what [`stop_copies_with`] set.
+    stop: Option<(Stop, Log)>,
+}
+
+const GIVE_UP: GiveUp = GiveUp {
+    after: GIVEN_UP,
+    stop: None,
+};
 
 /// Where mounts go: `$XDG_RUNTIME_DIR/floe/stream`, else
 /// `$XDG_CACHE_HOME/floe/stream` or `~/.cache/floe/stream`.
@@ -192,6 +238,61 @@ struct Seen {
     ended: Vec<bool>,
 }
 
+impl Seen {
+    fn new(ended: Vec<bool>) -> Seen {
+        Seen {
+            last: Instant::now(),
+            reading: 0,
+            ended,
+        }
+    }
+}
+
+/// What the targets did with the files of one copy, through every mount of
+/// it: whether they gave it up (see the module comment).
+#[derive(Debug, Default)]
+struct Use {
+    /// Files open.
+    open: usize,
+    /// Files opened so far: a check after the last close sees whether one
+    /// was opened since.
+    opens: u64,
+    /// The file closed last was read in part: a byte at least, not to its
+    /// end.
+    left: bool,
+    /// A file not empty was read to its end.
+    whole: bool,
+    /// The copy was called off as given up on.
+    stopped: bool,
+}
+
+impl Use {
+    /// Whether the copy was given up on, `opens` files having been opened
+    /// when the last was closed.
+    fn given_up(&self, opens: u64) -> bool {
+        self.open == 0 && self.opens == opens && self.left && !self.whole && !self.stopped
+    }
+}
+
+/// The [`Use`] of each copy mounted, by its folder ([`Feed::dir`]).
+static USES: Mutex<Vec<(PathBuf, Weak<Mutex<Use>>)>> = Mutex::new(Vec::new());
+
+/// The [`Use`] of the copy in `dir`, shared by its mounts.
+fn use_of(dir: &Path) -> Arc<Mutex<Use>> {
+    let mut all = lock(&USES);
+    all.retain(|(_, u)| u.strong_count() > 0);
+    if let Some(u) = all
+        .iter()
+        .find(|(d, _)| d == dir)
+        .and_then(|(_, u)| u.upgrade())
+    {
+        return u;
+    }
+    let u = Arc::new(Mutex::new(Use::default()));
+    all.push((dir.to_path_buf(), Arc::downgrade(&u)));
+    u
+}
+
 /// The files of a [`Feed`] as a [`Stream`].
 struct FeedStream {
     feed: Arc<Feed>,
@@ -200,10 +301,13 @@ struct FeedStream {
     /// one ended goes on with its open file.
     idle: Mutex<HashMap<usize, Vec<Reader>>>,
     seen: Mutex<Seen>,
+    /// Shared with the other mounts of the copy.
+    uses: Arc<Mutex<Use>>,
+    give_up: GiveUp,
 }
 
 impl FeedStream {
-    fn new(feed: Arc<Feed>) -> FeedStream {
+    fn new(feed: Arc<Feed>, give_up: GiveUp) -> FeedStream {
         let entries: Vec<Entry> = feed
             .entries()
             .iter()
@@ -215,14 +319,12 @@ impl FeedStream {
             .collect();
         let ended = entries.iter().map(|e| e.dir || e.size == 0).collect();
         FeedStream {
+            uses: use_of(feed.dir()),
             feed,
             entries,
             idle: Mutex::new(HashMap::new()),
-            seen: Mutex::new(Seen {
-                last: Instant::now(),
-                reading: 0,
-                ended,
-            }),
+            seen: Mutex::new(Seen::new(ended)),
+            give_up,
         }
     }
 
@@ -254,12 +356,14 @@ impl Stream for FeedStream {
         let mut seen = lock(&self.seen);
         seen.reading -= 1;
         seen.last = Instant::now();
-        if let Ok(n) = got
-            && offset + n as u64 >= size
-        {
+        let end = matches!(got, Ok(n) if offset + n as u64 >= size);
+        if end {
             seen.ended[index] = true;
         }
         drop(seen);
+        if end && size > 0 {
+            lock(&self.uses).whole = true;
+        }
         match got {
             Ok(n) => {
                 let mut idle = lock(&self.idle);
@@ -270,6 +374,69 @@ impl Stream for FeedStream {
                 Ok(n)
             }
             Err(e) => Err(StreamError(e.to_string())),
+        }
+    }
+
+    fn opened(&self, _index: usize) {
+        let mut uses = lock(&self.uses);
+        uses.open += 1;
+        uses.opens += 1;
+    }
+
+    fn released(&self, index: usize, reach: u64) {
+        let size = self.entries.get(index).map_or(0, |e| e.size);
+        let mut uses = lock(&self.uses);
+        uses.open = uses.open.saturating_sub(1);
+        uses.left = reach > 0 && reach < size;
+        if !uses.given_up(uses.opens) {
+            return;
+        }
+        let opens = uses.opens;
+        drop(uses);
+        self.stop_unless_opened(opens);
+    }
+}
+
+impl FeedStream {
+    /// Calls the copy off unless a file of it is opened in the next
+    /// [`GiveUp::after`] (`opens` were opened so far) or it ends first.
+    fn stop_unless_opened(&self, opens: u64) {
+        let Some((stop, log)) = self
+            .give_up
+            .stop
+            .clone()
+            .or_else(|| lock(&STOP_COPY).clone())
+        else {
+            return;
+        };
+        let uses = self.uses.clone();
+        let feed = Arc::downgrade(&self.feed);
+        let after = self.give_up.after;
+        let id = self.feed.id();
+        let spawned = thread::Builder::new()
+            .name("stream-give-up".into())
+            .spawn(move || {
+                thread::sleep(after);
+                let Some(feed) = feed.upgrade() else {
+                    return;
+                };
+                {
+                    let mut u = lock(&uses);
+                    if !u.given_up(opens) || feed.state() != State::Coming {
+                        return;
+                    }
+                    u.stopped = true;
+                }
+                log(format_args!(
+                    "copy {id:016x}: its files were closed half read and none opened again for {} s; calling it off",
+                    after.as_secs()
+                ));
+                stop(id);
+            });
+        if let Err(e) = spawned {
+            log(format_args!(
+                "copy {id:016x}: cannot watch whether its files are opened again: {e}"
+            ));
         }
     }
 }
@@ -339,6 +506,16 @@ impl Mount {
 
     /// [`Mount::new`] under `root` in place of [`root`].
     pub fn at(root: &Path, paths: &[PathBuf], feed: Arc<Feed>) -> Result<Mount, String> {
+        Mount::with(root, paths, feed, GIVE_UP)
+    }
+
+    /// [`Mount::at`], the copy given up on as `give_up` says.
+    fn with(
+        root: &Path,
+        paths: &[PathBuf],
+        feed: Arc<Feed>,
+        give_up: GiveUp,
+    ) -> Result<Mount, String> {
         let names = paths
             .iter()
             .map(|p| {
@@ -356,7 +533,7 @@ impl Mount {
         if names.is_empty() {
             return Err("no files".into());
         }
-        let stream = Arc::new(FeedStream::new(feed.clone()));
+        let stream = Arc::new(FeedStream::new(feed.clone(), give_up));
         let mounted = stream_fs::mount(root, feed.id(), stream.clone())?;
         let paths = names.iter().map(|n| mounted.path().join(n)).collect();
         Ok(Mount {
@@ -446,6 +623,7 @@ mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc;
 
     /// A folder removed again when dropped.
     struct TempDir(PathBuf);
@@ -546,7 +724,7 @@ mod tests {
         let body = data(200_000, 3);
         fs::create_dir_all(feed.dir().join("d")).unwrap();
         fs::write(feed.dir().join("d/a.bin"), &body[..1000]).unwrap();
-        let s = FeedStream::new(feed.clone());
+        let s = FeedStream::new(feed.clone(), GIVE_UP);
         assert_eq!(
             s.entries(),
             vec![
@@ -600,7 +778,7 @@ mod tests {
         let feed = copy(&t, vec![file("a.bin", 300_000), file("b.bin", 10)]);
         let body = data(300_000, 0);
         fs::write(feed.dir().join("a.bin"), &body).unwrap();
-        let s = FeedStream::new(feed.clone());
+        let s = FeedStream::new(feed.clone(), GIVE_UP);
         let mut got = vec![0u8; body.len()];
         let mut at = 0;
         // All but the end comes out before the check.
@@ -631,7 +809,7 @@ mod tests {
         let s = |reading: usize, last_ms: u64, ended: &[bool]| Seen {
             last: t0 + Duration::from_millis(last_ms),
             reading,
-            ended: ended.to_vec(),
+            ..Seen::new(ended.to_vec())
         };
         let at = |ms: u64| t0 + Duration::from_millis(ms);
         let ended = t0 + Duration::from_millis(1000);
@@ -655,6 +833,125 @@ mod tests {
         for (i, (failed, seen, now, want)) in cases.into_iter().enumerate() {
             assert_eq!(next(failed, &seen, ended, now, &SHORT), want, "case {i}");
         }
+    }
+
+    /// Calls off what a copy given up on asks, after `ms`, into `rx`.
+    fn give_up(ms: u64) -> (GiveUp, mpsc::Receiver<u64>) {
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let stop: Stop = Arc::new(move |id| {
+            let _ = lock(&tx).send(id);
+        });
+        let g = GiveUp {
+            after: Duration::from_millis(ms),
+            stop: Some((stop, quiet)),
+        };
+        (g, rx)
+    }
+
+    #[test]
+    fn a_copy_whose_last_file_was_closed_read_in_part_is_called_off_unless_opened_again() {
+        // A copy of its own for each case: its mounts share how it is used.
+        let mut dirs = Vec::new();
+        let mut feed = || {
+            let t = TempDir::new("give-up");
+            let f = copy(&t, vec![file("a.bin", 1000), file("e", 0)]);
+            dirs.push(t);
+            f
+        };
+        let wait = Duration::from_millis(600);
+
+        // Closed after 100 of 1000 bytes, opened no more: called off once,
+        // not before its time.
+        let (g, stopped) = give_up(200);
+        let s = FeedStream::new(feed(), g);
+        s.opened(0);
+        s.released(0, 100);
+        thread::sleep(Duration::from_millis(100));
+        assert!(stopped.try_recv().is_err(), "too soon");
+        assert_eq!(stopped.recv_timeout(wait), Ok(42));
+        s.opened(0);
+        s.released(0, 100);
+        assert!(stopped.recv_timeout(wait).is_err(), "once");
+
+        // Opened again in time, then read to its end.
+        let (g, stopped) = give_up(200);
+        let s = FeedStream::new(feed(), g);
+        s.opened(0);
+        s.released(0, 10);
+        thread::sleep(Duration::from_millis(50));
+        s.opened(0);
+        assert!(stopped.recv_timeout(wait).is_err(), "open again");
+        s.released(0, 1000);
+        assert!(stopped.recv_timeout(wait).is_err(), "read to its end");
+
+        // Opened and closed unread last, as a copy asking whether to
+        // replace a file does: nothing, a look at the start before or not.
+        let (g, stopped) = give_up(200);
+        let s = FeedStream::new(feed(), g);
+        s.opened(0);
+        s.released(0, 4096);
+        s.opened(0);
+        s.released(0, 0);
+        assert!(stopped.recv_timeout(wait).is_err(), "closed unread");
+
+        // Another file still open; the empty file is not read in part.
+        let (g, stopped) = give_up(200);
+        let s = FeedStream::new(feed(), g);
+        s.opened(0);
+        s.opened(1);
+        s.released(0, 100);
+        assert!(stopped.recv_timeout(wait).is_err(), "one still open");
+        s.released(1, 0);
+        assert!(stopped.recv_timeout(wait).is_err(), "empty closed last");
+
+        // Its copy is in already, or failed.
+        for end in [Feed::done as fn(&Feed), |f: &Feed| f.fail("no")] {
+            let (g, stopped) = give_up(200);
+            let f = feed();
+            let s = FeedStream::new(f.clone(), g);
+            s.opened(0);
+            s.released(0, 100);
+            end(&f);
+            assert!(stopped.recv_timeout(wait).is_err(), "ended");
+        }
+
+        // Mounted twice: given up on in one while read in the other is
+        // not given up on, nor once that one reads it to its end; given up
+        // on in both is, once.
+        let f = feed();
+        let (g, stopped) = give_up(200);
+        let drag = FeedStream::new(f.clone(), g.clone());
+        let paste = FeedStream::new(f.clone(), g);
+        drag.opened(0);
+        paste.opened(0);
+        drag.released(0, 100);
+        assert!(stopped.recv_timeout(wait).is_err(), "read in the other");
+        paste.released(0, 1000);
+        assert!(stopped.recv_timeout(wait).is_err(), "read to its end");
+        let f = feed();
+        let (g, stopped) = give_up(200);
+        let drag = FeedStream::new(f.clone(), g.clone());
+        let paste = FeedStream::new(f, g);
+        drag.opened(0);
+        drag.released(0, 100);
+        thread::sleep(Duration::from_millis(50));
+        paste.opened(0);
+        assert!(stopped.recv_timeout(wait).is_err(), "opened in the other");
+        paste.released(0, 300);
+        assert_eq!(stopped.recv_timeout(wait), Ok(42));
+        assert!(stopped.recv_timeout(wait).is_err(), "once");
+
+        // A file read to its end once: the gap before the next one.
+        let mut u = Use {
+            opens: 2,
+            left: true,
+            ..Use::default()
+        };
+        assert!(u.given_up(2));
+        assert!(!u.given_up(3), "opened since");
+        u.whole = true;
+        assert!(!u.given_up(2), "read to its end once");
     }
 
     #[test]
@@ -776,6 +1073,154 @@ mod tests {
         assert!(!mounted(&dir));
         assert!(!dir.exists());
         drop(feed);
+    }
+
+    /// Mounts a copy of `names`, each `size` bytes, that comes in over
+    /// about a second and is in once `go` says so (or fails at once when
+    /// called off), given up on as `g` says.
+    fn coming(
+        t: &TempDir,
+        names: &[&str],
+        size: usize,
+        g: GiveUp,
+    ) -> (Mount, Arc<Feed>, mpsc::Sender<()>, JoinHandle<()>) {
+        let feed = copy(t, names.iter().map(|n| file(n, size as u64)).collect());
+        let paths: Vec<PathBuf> = names.iter().map(|n| feed.dir().join(n)).collect();
+        let m = Mount::with(&t.0.join("stream"), &paths, feed.clone(), g).unwrap();
+        let (go, wait) = mpsc::channel();
+        let writer = {
+            let feed = feed.clone();
+            let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            thread::spawn(move || {
+                let body = data(size, 7);
+                for name in names {
+                    let mut f = fs::File::create_new(feed.dir().join(name)).unwrap();
+                    for piece in body.chunks(size / 20) {
+                        if feed.state() != State::Coming {
+                            return;
+                        }
+                        f.write_all(piece).unwrap();
+                        feed.progress();
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                }
+                let _ = wait.recv();
+                feed.done();
+            })
+        };
+        (m, feed, go, writer)
+    }
+
+    #[test]
+    fn cp_cancelled_midway_calls_the_copy_off_and_cp_going_through_does_not() {
+        if !can_mount() {
+            return;
+        }
+        const SIZE: usize = 4 << 20;
+        let wait = Duration::from_millis(1500);
+
+        // cp killed with part of the file copied: called off, the mount
+        // goes.
+        let t = TempDir::new("give-up-kill");
+        let (g, stopped) = give_up(300);
+        let (m, feed, go, writer) = coming(&t, &["a.bin"], SIZE, g);
+        let out = t.0.join("out.bin");
+        let mut cp = Command::new("cp")
+            .arg(&m.paths()[0])
+            .arg(&out)
+            .spawn()
+            .unwrap();
+        assert!(until(|| fs::metadata(&out).is_ok_and(|m| m.len() > 0)));
+        cp.kill().unwrap();
+        cp.wait().unwrap();
+        assert_eq!(stopped.recv_timeout(wait), Ok(42));
+        feed.fail("called off");
+        writer.join().unwrap();
+        drop(go);
+        let dir = m.paths()[0].parent().unwrap().to_owned();
+        let keeper = m.spawn(SHORT, quiet).unwrap();
+        assert!(until(|| keeper.is_finished()), "unmounted");
+        keeper.join().unwrap();
+        assert!(!mounted(&dir));
+
+        // A look at the start, then cp through to the end; cp -r of two
+        // files through to the end.
+        for (names, look) in [(&["a.bin"][..], true), (&["a.bin", "b.bin"][..], false)] {
+            let t = TempDir::new("give-up-through");
+            let (g, stopped) = give_up(300);
+            let (m, feed, go, writer) = coming(&t, names, SIZE, g);
+            if look {
+                let mut f = fs::File::open(&m.paths()[0]).unwrap();
+                let mut start = [0u8; 10];
+                f.read_exact(&mut start).unwrap();
+                assert_eq!(start[..], data(SIZE, 7)[..10]);
+            }
+            let out = t.0.join("out");
+            fs::create_dir_all(&out).unwrap();
+            let mut cp = Command::new("cp")
+                .arg("-r")
+                .args(m.paths())
+                .arg(&out)
+                .spawn()
+                .unwrap();
+            thread::sleep(Duration::from_millis(500));
+            go.send(()).unwrap();
+            assert!(cp.wait().unwrap().success());
+            writer.join().unwrap();
+            for n in names {
+                assert!(fs::read(out.join(n)).unwrap() == data(SIZE, 7), "{n}");
+            }
+            assert!(stopped.recv_timeout(wait).is_err(), "{names:?}");
+            assert_eq!(feed.state(), State::Done);
+            drop(m);
+        }
+    }
+
+    #[test]
+    fn a_copy_mounted_twice_goes_on_when_cp_stops_in_one_and_reads_on_in_the_other() {
+        if !can_mount() {
+            return;
+        }
+        const SIZE: usize = 4 << 20;
+        let t = TempDir::new("give-up-twice");
+        let (g, stopped) = give_up(300);
+        let (drag, feed, go, writer) = coming(&t, &["a.bin"], SIZE, g.clone());
+        let paste = Mount::with(
+            &t.0.join("stream").join(PASTE),
+            &[feed.dir().join("a.bin")],
+            feed.clone(),
+            g,
+        )
+        .unwrap();
+        let (cut, whole) = (t.0.join("cut.bin"), t.0.join("whole.bin"));
+        let mut cp_drag = Command::new("cp")
+            .arg(&drag.paths()[0])
+            .arg(&cut)
+            .spawn()
+            .unwrap();
+        let mut cp_paste = Command::new("cp")
+            .arg(&paste.paths()[0])
+            .arg(&whole)
+            .spawn()
+            .unwrap();
+        let started = |p: &Path| fs::metadata(p).is_ok_and(|m| m.len() > 0);
+        assert!(until(|| started(&cut) && started(&whole)));
+        cp_drag.kill().unwrap();
+        cp_drag.wait().unwrap();
+        assert!(
+            stopped.recv_timeout(Duration::from_millis(1500)).is_err(),
+            "read on in the other mount"
+        );
+        assert_eq!(cp_paste.try_wait().unwrap(), None, "cp waits for the rest");
+        go.send(()).unwrap();
+        assert!(cp_paste.wait().unwrap().success());
+        writer.join().unwrap();
+        assert!(fs::read(&whole).unwrap() == data(SIZE, 7));
+        assert!(
+            stopped.recv_timeout(Duration::from_millis(1500)).is_err(),
+            "read to its end"
+        );
+        assert_eq!(feed.state(), State::Done);
     }
 
     #[test]

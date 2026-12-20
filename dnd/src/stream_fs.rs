@@ -6,7 +6,9 @@
 //! fails the read with `EIO`, so a program copying out of it stops with an
 //! error rather than a short file. Each open file has a thread of its own
 //! that waits for its reads, so one file waiting holds up neither the
-//! listing nor the reads of another.
+//! listing nor the reads of another. The stream hears of every open and
+//! close of a file, and of how far the reads through it went
+//! ([`Stream::opened`], [`Stream::released`]).
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -64,6 +66,18 @@ pub trait Stream: Send + Sync {
     /// come (the copy failed or was called off, or did not check out); it
     /// is to end a read that waits, too.
     fn read_at(&self, index: usize, offset: u64, buf: &mut [u8]) -> Result<usize, StreamError>;
+
+    /// The file `entries()[index]` was opened.
+    fn opened(&self, index: usize) {
+        let _ = index;
+    }
+
+    /// A handle of the file `entries()[index]` was closed (every
+    /// descriptor of it); the reads through it gave the file's bytes up to
+    /// `reach`, the furthest one ended.
+    fn released(&self, index: usize, reach: u64) {
+        let _ = (index, reach);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,6 +219,14 @@ struct Job {
     reply: ReplyData,
 }
 
+/// An open file: the thread that serves its reads, and how far into the
+/// file the reads it gave went.
+struct Handle {
+    index: usize,
+    reads: Sender<Job>,
+    reach: Arc<AtomicU64>,
+}
+
 struct Fs {
     tree: Tree,
     stream: Arc<dyn Stream>,
@@ -212,8 +234,8 @@ struct Fs {
     gid: u32,
     time: SystemTime,
     next_fh: AtomicU64,
-    /// The thread of each open file; it ends when its handle is released.
-    open: Mutex<HashMap<u64, Sender<Job>>>,
+    /// Each open file; its thread ends when its handle is released.
+    open: Mutex<HashMap<u64, Handle>>,
 }
 
 impl Fs {
@@ -242,8 +264,9 @@ impl Fs {
         })
     }
 
-    /// Starts the thread that serves the reads of one open file.
-    fn reader(&self) -> std::io::Result<Sender<Job>> {
+    /// Starts the thread that serves the reads of one open file; it
+    /// moves `reach` on to the end of every read it gives.
+    fn reader(&self, reach: Arc<AtomicU64>) -> std::io::Result<Sender<Job>> {
         let (tx, rx) = mpsc::channel::<Job>();
         let stream = self.stream.clone();
         thread::Builder::new()
@@ -251,7 +274,10 @@ impl Fs {
             .spawn(move || {
                 for job in rx {
                     match fill(&*stream, job.index, job.size, job.offset, job.len) {
-                        Ok(data) => job.reply.data(&data),
+                        Ok(data) => {
+                            reach.fetch_max(job.offset + data.len() as u64, Ordering::Relaxed);
+                            job.reply.data(&data);
+                        }
                         Err(_) => job.reply.error(Errno::EIO),
                     }
                 }
@@ -292,19 +318,28 @@ impl Filesystem for Fs {
         _kill_suid_gid: bool,
         reply: ReplyOpen,
     ) {
-        match self.tree.node(ino.0).map(|n| n.kind) {
+        let index = match self.tree.node(ino.0).map(|n| n.kind) {
             None => return reply.error(Errno::ENOENT),
             Some(Kind::Dir) => return reply.error(Errno::EISDIR),
-            Some(Kind::File { .. }) => {}
-        }
+            Some(Kind::File { index, .. }) => index,
+        };
         if flags.acc_mode() != OpenAccMode::O_RDONLY {
             return reply.error(Errno::EROFS);
         }
-        let Ok(tx) = self.reader() else {
+        let reach = Arc::new(AtomicU64::new(0));
+        let Ok(reads) = self.reader(reach.clone()) else {
             return reply.error(Errno::EIO);
         };
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
-        lock(&self.open).insert(fh, tx);
+        lock(&self.open).insert(
+            fh,
+            Handle {
+                index,
+                reads,
+                reach,
+            },
+        );
+        self.stream.opened(index);
         reply.opened(FileHandle(fh), FopenFlags::empty());
     }
 
@@ -322,7 +357,7 @@ impl Filesystem for Fs {
         let Some(Kind::File { index, size: len }) = self.tree.node(ino.0).map(|n| n.kind) else {
             return reply.error(Errno::EISDIR);
         };
-        let Some(tx) = lock(&self.open).get(&fh.0).cloned() else {
+        let Some(tx) = lock(&self.open).get(&fh.0).map(|h| h.reads.clone()) else {
             return reply.error(Errno::EBADF);
         };
         let job = Job {
@@ -347,8 +382,12 @@ impl Filesystem for Fs {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        lock(&self.open).remove(&fh.0);
+        let handle = lock(&self.open).remove(&fh.0);
         reply.ok();
+        if let Some(h) = handle {
+            self.stream
+                .released(h.index, h.reach.load(Ordering::Relaxed));
+        }
     }
 
     fn readdir(
@@ -480,6 +519,8 @@ mod tests {
         entries: Vec<Entry>,
         state: Mutex<State>,
         changed: Condvar,
+        /// Opens (`None`) and closes (with how far reads went), by entry.
+        opens: Mutex<Vec<(usize, Option<u64>)>>,
     }
 
     impl FakeStream {
@@ -492,6 +533,7 @@ mod tests {
                     failed: false,
                 }),
                 changed: Condvar::new(),
+                opens: Mutex::new(Vec::new()),
             })
         }
 
@@ -553,6 +595,14 @@ mod tests {
                 *b = byte(index, offset + k as u64);
             }
             Ok(n)
+        }
+
+        fn opened(&self, index: usize) {
+            lock(&self.opens).push((index, None));
+        }
+
+        fn released(&self, index: usize, reach: u64) {
+            lock(&self.opens).push((index, Some(reach)));
         }
     }
 
@@ -703,6 +753,58 @@ mod tests {
         assert!(!dir.exists());
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn opens_and_closes_are_told_with_how_far_reads_went() {
+        if !can_mount() {
+            return;
+        }
+        use std::io::Read;
+        let root = scratch("opens");
+        const SIZE: u64 = 8 * 1024 * 1024;
+        let stream = FakeStream::new(vec![entry("d", 0, true), entry("d/a.bin", SIZE, false)]);
+        stream.set(1, SIZE);
+        let m = mount(&root, 3, stream.clone()).unwrap();
+        let path = m.path().join("d/a.bin");
+        // The kernel tells of a close after it returned: waits up to 5 s
+        // for `n` opens and closes.
+        let opens = |n: usize| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while lock(&stream.opens).len() < n && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            std::mem::take(&mut *lock(&stream.opens))
+        };
+
+        let mut f = fs::File::open(&path).unwrap();
+        assert_eq!(opens(1), [(1, None)]);
+        let mut start = [0u8; 10];
+        f.read_exact(&mut start).unwrap();
+        drop(f);
+        let got = opens(1);
+        assert_eq!(got.len(), 1, "{got:?}");
+        let (index, reach) = got[0];
+        assert_eq!(index, 1);
+        // The kernel reads ahead, never to the end of a large file here.
+        assert!(reach.is_some_and(|r| (10..SIZE).contains(&r)), "{reach:?}");
+
+        // Opened twice: each close tells its own.
+        let a = fs::File::open(&path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), content(1, SIZE));
+        drop(a);
+        let got = opens(4);
+        assert_eq!(got.len(), 4, "{got:?}");
+        assert!(got.contains(&(1, Some(SIZE))), "read to the end: {got:?}");
+        assert!(got.contains(&(1, Some(0))), "nothing read: {got:?}");
+
+        // Refused opens tell nothing.
+        assert!(fs::OpenOptions::new().write(true).open(&path).is_err());
+        assert!(fs::File::open(m.path().join("d/none")).is_err());
+        assert_eq!(opens(1), []);
+
+        drop(m);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
