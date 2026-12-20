@@ -1083,7 +1083,9 @@ pub(crate) mod tests {
             assert!(coming.exists());
             let out = t.0.join("out.bin");
             let mut cp = Command::new("cp").arg(&path).arg(&out).spawn().unwrap();
-            assert!(until(|| fs::metadata(&out).is_ok_and(|m| m.len() > 0)));
+            // Far enough not to pass for a look at its start.
+            let far = dnd::stream_linux::LOOK;
+            assert!(until(|| fs::metadata(&out).is_ok_and(|m| m.len() >= far)));
             cp.kill().unwrap();
             cp.wait().unwrap();
             let killed = Instant::now();

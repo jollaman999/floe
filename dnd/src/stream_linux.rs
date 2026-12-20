@@ -23,15 +23,15 @@
 //! ([`stop_copies_with`]): a file manager whose copy the user cancels says
 //! nothing of it here, it only closes the file it was copying. So when
 //! every file of the copy is closed, in each of its mounts (a copy can be
-//! mounted for a drag and for a paste at once), the one closed last was
-//! read in part
-//! (a byte at least, not to its end), no file was ever read to its end, and
-//! none is opened again for [`GIVEN_UP`], the copy is called off. A file
-//! read to its end once means a copy that went through a file, so the gap
-//! before the next one or a later look at the start of a file calls
-//! nothing off. A file closed with nothing read does not count, nor does
-//! one read in part before it: a copy that asks the user whether to
-//! replace a file opens the file it copies, closes it unread, and waits.
+//! mounted for a drag and for a paste at once), the one closed last of
+//! those read [`LOOK`] bytes at least was not read to its end, no file was
+//! ever read to its end, and none is opened again for [`GIVEN_UP`], the
+//! copy is called off. A file read to its end once means a copy that went
+//! through a file, so the gap before the next one calls nothing off. A
+//! file closed with less than [`LOOK`] read does not count: that is a look
+//! at its start (its type, a thumbnail, a file manager showing the folder
+//! or asking whether to replace a file with it), or a copy that opens the
+//! file, closes it unread and asks the user whether to replace one.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -60,6 +60,12 @@ const BUSY_RETRY: Duration = Duration::from_secs(5);
 /// How long no file of a copy coming in may be open, after the last was
 /// closed read in part, before the copy is called off as given up on.
 pub const GIVEN_UP: Duration = Duration::from_secs(3);
+/// How far a file must have been read when it is closed to count as a
+/// copy of it given up on. A look at its start reads less: a file manager
+/// showing the file, or asking whether to replace a file with it, reads
+/// 32 KiB of it with the kernel's read-ahead, which goes to 128 KiB on a
+/// FUSE mount by default; a copy reads on at once.
+pub const LOOK: u64 = 1 << 20;
 /// Readers kept per file between reads.
 const POOL: usize = 2;
 
@@ -257,8 +263,8 @@ struct Use {
     /// Files opened so far: a check after the last close sees whether one
     /// was opened since.
     opens: u64,
-    /// The file closed last was read in part: a byte at least, not to its
-    /// end.
+    /// Of the files closed with [`LOOK`] bytes read at least, the one
+    /// closed last was not read to its end.
     left: bool,
     /// A file not empty was read to its end.
     whole: bool,
@@ -387,7 +393,9 @@ impl Stream for FeedStream {
         let size = self.entries.get(index).map_or(0, |e| e.size);
         let mut uses = lock(&self.uses);
         uses.open = uses.open.saturating_sub(1);
-        uses.left = reach > 0 && reach < size;
+        if reach >= LOOK {
+            uses.left = reach < size;
+        }
         if !uses.given_up(uses.opens) {
             return;
         }
@@ -852,58 +860,78 @@ mod tests {
     #[test]
     fn a_copy_whose_last_file_was_closed_read_in_part_is_called_off_unless_opened_again() {
         // A copy of its own for each case: its mounts share how it is used.
+        const SIZE: u64 = 4 << 20;
+        // Read in part, and a look at the start.
+        const PART: u64 = 2 << 20;
+        const SNIFF: u64 = 128 << 10;
         let mut dirs = Vec::new();
         let mut feed = || {
             let t = TempDir::new("give-up");
-            let f = copy(&t, vec![file("a.bin", 1000), file("e", 0)]);
+            let f = copy(&t, vec![file("a.bin", SIZE), file("e", 0)]);
             dirs.push(t);
             f
         };
         let wait = Duration::from_millis(600);
 
-        // Closed after 100 of 1000 bytes, opened no more: called off once,
-        // not before its time.
+        // Closed after half of it, opened no more: called off once, not
+        // before its time.
         let (g, stopped) = give_up(200);
         let s = FeedStream::new(feed(), g);
         s.opened(0);
-        s.released(0, 100);
+        s.released(0, PART);
         thread::sleep(Duration::from_millis(100));
         assert!(stopped.try_recv().is_err(), "too soon");
         assert_eq!(stopped.recv_timeout(wait), Ok(42));
         s.opened(0);
-        s.released(0, 100);
+        s.released(0, PART);
         assert!(stopped.recv_timeout(wait).is_err(), "once");
 
         // Opened again in time, then read to its end.
         let (g, stopped) = give_up(200);
         let s = FeedStream::new(feed(), g);
         s.opened(0);
-        s.released(0, 10);
+        s.released(0, PART);
         thread::sleep(Duration::from_millis(50));
         s.opened(0);
         assert!(stopped.recv_timeout(wait).is_err(), "open again");
-        s.released(0, 1000);
+        s.released(0, SIZE);
         assert!(stopped.recv_timeout(wait).is_err(), "read to its end");
 
-        // Opened and closed unread last, as a copy asking whether to
-        // replace a file does: nothing, a look at the start before or not.
-        let (g, stopped) = give_up(200);
-        let s = FeedStream::new(feed(), g);
-        s.opened(0);
-        s.released(0, 4096);
-        s.opened(0);
-        s.released(0, 0);
-        assert!(stopped.recv_timeout(wait).is_err(), "closed unread");
+        // Looked at, as a file manager showing the folder or asking
+        // whether to replace a file does, and closed unread, as a copy
+        // asking that does: nothing, just under the bound or not.
+        for look in [1, 100, 4096, SNIFF, LOOK - 1] {
+            let (g, stopped) = give_up(200);
+            let s = FeedStream::new(feed(), g);
+            s.opened(0);
+            s.released(0, look);
+            assert!(stopped.recv_timeout(wait).is_err(), "looked at {look}");
+            s.opened(0);
+            s.released(0, 0);
+            assert!(stopped.recv_timeout(wait).is_err(), "closed unread");
+        }
+
+        // Read in part, then looked at or closed unread: the look does not
+        // hide that the copy stopped.
+        for look in [0, SNIFF] {
+            let (g, stopped) = give_up(200);
+            let s = FeedStream::new(feed(), g);
+            s.opened(0);
+            s.released(0, LOOK);
+            s.opened(0);
+            s.released(0, look);
+            assert_eq!(stopped.recv_timeout(wait), Ok(42), "then {look}");
+        }
 
         // Another file still open; the empty file is not read in part.
         let (g, stopped) = give_up(200);
         let s = FeedStream::new(feed(), g);
         s.opened(0);
         s.opened(1);
-        s.released(0, 100);
+        s.released(0, PART);
         assert!(stopped.recv_timeout(wait).is_err(), "one still open");
         s.released(1, 0);
-        assert!(stopped.recv_timeout(wait).is_err(), "empty closed last");
+        assert_eq!(stopped.recv_timeout(wait), Ok(42), "empty closed last");
 
         // Its copy is in already, or failed.
         for end in [Feed::done as fn(&Feed), |f: &Feed| f.fail("no")] {
@@ -911,7 +939,7 @@ mod tests {
             let f = feed();
             let s = FeedStream::new(f.clone(), g);
             s.opened(0);
-            s.released(0, 100);
+            s.released(0, PART);
             end(&f);
             assert!(stopped.recv_timeout(wait).is_err(), "ended");
         }
@@ -925,20 +953,20 @@ mod tests {
         let paste = FeedStream::new(f.clone(), g);
         drag.opened(0);
         paste.opened(0);
-        drag.released(0, 100);
+        drag.released(0, PART);
         assert!(stopped.recv_timeout(wait).is_err(), "read in the other");
-        paste.released(0, 1000);
+        paste.released(0, SIZE);
         assert!(stopped.recv_timeout(wait).is_err(), "read to its end");
         let f = feed();
         let (g, stopped) = give_up(200);
         let drag = FeedStream::new(f.clone(), g.clone());
         let paste = FeedStream::new(f, g);
         drag.opened(0);
-        drag.released(0, 100);
+        drag.released(0, PART);
         thread::sleep(Duration::from_millis(50));
         paste.opened(0);
         assert!(stopped.recv_timeout(wait).is_err(), "opened in the other");
-        paste.released(0, 300);
+        paste.released(0, PART + 1);
         assert_eq!(stopped.recv_timeout(wait), Ok(42));
         assert!(stopped.recv_timeout(wait).is_err(), "once");
 
@@ -1111,6 +1139,45 @@ mod tests {
         (m, feed, go, writer)
     }
 
+    /// Reads the first `n` bytes of `path`, as one look at its start, and
+    /// closes it.
+    fn look(path: &Path, n: usize) {
+        let mut f = fs::File::open(path).unwrap();
+        let mut start = vec![0u8; n];
+        f.read_exact(&mut start).unwrap();
+        assert!(start == data(n, 7));
+    }
+
+    #[test]
+    fn looks_at_the_start_of_a_copy_coming_in_call_nothing_off() {
+        if !can_mount() {
+            return;
+        }
+        const SIZE: usize = 4 << 20;
+        // Looks at its start, as for its type or by head -c 100, and one
+        // closed unread: then nothing is open for long.
+        let t = TempDir::new("give-up-look");
+        let (g, stopped) = give_up(300);
+        let (m, feed, go, writer) = coming(&t, &["a.bin", "b.bin"], SIZE, g);
+        for n in [4096, 100, 64 << 10] {
+            look(&m.paths()[0], n);
+            assert!(
+                stopped.recv_timeout(Duration::from_millis(1500)).is_err(),
+                "looked at {n} bytes"
+            );
+        }
+        fs::File::open(&m.paths()[1]).unwrap();
+        assert!(
+            stopped.recv_timeout(Duration::from_millis(1500)).is_err(),
+            "closed unread"
+        );
+        assert_eq!(feed.state(), State::Coming);
+        go.send(()).unwrap();
+        writer.join().unwrap();
+        assert_eq!(feed.state(), State::Done);
+        drop(m);
+    }
+
     #[test]
     fn cp_cancelled_midway_calls_the_copy_off_and_cp_going_through_does_not() {
         if !can_mount() {
@@ -1119,8 +1186,8 @@ mod tests {
         const SIZE: usize = 4 << 20;
         let wait = Duration::from_millis(1500);
 
-        // cp killed with part of the file copied: called off, the mount
-        // goes.
+        // cp killed with half the file copied, then a look at its start:
+        // called off, the mount goes.
         let t = TempDir::new("give-up-kill");
         let (g, stopped) = give_up(300);
         let (m, feed, go, writer) = coming(&t, &["a.bin"], SIZE, g);
@@ -1130,9 +1197,12 @@ mod tests {
             .arg(&out)
             .spawn()
             .unwrap();
-        assert!(until(|| fs::metadata(&out).is_ok_and(|m| m.len() > 0)));
+        assert!(until(
+            || fs::metadata(&out).is_ok_and(|m| m.len() >= SIZE as u64 / 2)
+        ));
         cp.kill().unwrap();
         cp.wait().unwrap();
+        look(&m.paths()[0], 100);
         assert_eq!(stopped.recv_timeout(wait), Ok(42));
         feed.fail("called off");
         writer.join().unwrap();
@@ -1145,15 +1215,12 @@ mod tests {
 
         // A look at the start, then cp through to the end; cp -r of two
         // files through to the end.
-        for (names, look) in [(&["a.bin"][..], true), (&["a.bin", "b.bin"][..], false)] {
+        for (names, first) in [(&["a.bin"][..], true), (&["a.bin", "b.bin"][..], false)] {
             let t = TempDir::new("give-up-through");
             let (g, stopped) = give_up(300);
             let (m, feed, go, writer) = coming(&t, names, SIZE, g);
-            if look {
-                let mut f = fs::File::open(&m.paths()[0]).unwrap();
-                let mut start = [0u8; 10];
-                f.read_exact(&mut start).unwrap();
-                assert_eq!(start[..], data(SIZE, 7)[..10]);
+            if first {
+                look(&m.paths()[0], 10);
             }
             let out = t.0.join("out");
             fs::create_dir_all(&out).unwrap();
@@ -1203,7 +1270,8 @@ mod tests {
             .arg(&whole)
             .spawn()
             .unwrap();
-        let started = |p: &Path| fs::metadata(p).is_ok_and(|m| m.len() > 0);
+        // Far enough for the cut one to count as given up on.
+        let started = |p: &Path| fs::metadata(p).is_ok_and(|m| m.len() >= SIZE as u64 / 2);
         assert!(until(|| started(&cut) && started(&whole)));
         cp_drag.kill().unwrap();
         cp_drag.wait().unwrap();
