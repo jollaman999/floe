@@ -3440,6 +3440,28 @@ fn widest(role: Role, monitor_w: f32) -> f32 {
     window_size(role)[0].min(monitor_w - SIDE_ROOM)
 }
 
+/// The size the settings window for `role` opens with, from `given`: the
+/// size asked for, cut by eframe to the largest monitor. Where it was cut,
+/// the monitor is that big, and the window opens as `fit_role` sizes it
+/// there. The desktop places a window (clear of a dock or panel) at the size
+/// it first shows with, and eframe shows it after its first frame, before
+/// `fit_role` can size it.
+fn opening_size(role: Role, given: egui::Vec2) -> egui::Vec2 {
+    let [w, h] = window_size(role);
+    egui::vec2(
+        if given.x < w {
+            widest(role, given.x)
+        } else {
+            given.x
+        },
+        if given.y < h {
+            tallest(given.y)
+        } else {
+            given.y
+        },
+    )
+}
+
 /// The icon for the title bar and task bar.
 fn window_icon() -> Option<egui::IconData> {
     let png = include_bytes!("../../assets/floe-256.png");
@@ -3467,6 +3489,10 @@ pub fn native_options(role: Role) -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport,
         renderer: RENDERER,
+        window_builder: Some(Box::new(move |b| match b.inner_size {
+            Some(given) => b.with_inner_size(opening_size(role, given)),
+            None => b,
+        })),
         ..Default::default()
     }
 }
@@ -5534,6 +5560,27 @@ mod tests {
         assert!(widths.iter().all(|w| *w == 560.0), "{widths:?}");
         assert_eq!(moves.first(), Some(&egui::pos2(40.0, 60.0)), "{moves:?}");
         assert!(not_shown.is_empty(), "{not_shown:?}");
+    }
+
+    #[test]
+    fn on_a_narrow_monitor_the_window_opens_as_narrow_for_the_desktop_to_place_it() {
+        // eframe cuts the size asked for to the largest monitor, then asks.
+        let opened = |role: Role, w: f32, h: f32| {
+            let hook = native_options(role)
+                .window_builder
+                .expect("a hook sizing the window as it opens");
+            hook(egui::ViewportBuilder::default().with_inner_size([w, h])).inner_size
+        };
+        assert_eq!(
+            opened(Role::Server, 640.0, 800.0),
+            Some(egui::vec2(560.0, 640.0))
+        );
+        assert_eq!(
+            opened(Role::Client, 640.0, CLIENT_WINDOW_SIZE[1]),
+            Some(egui::vec2(560.0, CLIENT_WINDOW_SIZE[1]))
+        );
+        let [w, h] = WINDOW_SIZE;
+        assert_eq!(opened(Role::Server, w, h), Some(egui::vec2(w, h)));
     }
 
     #[test]
