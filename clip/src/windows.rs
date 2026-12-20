@@ -8,8 +8,9 @@
 //! from that). Copied files are read from `CF_HDROP`, and put as `CF_HDROP`
 //! with `Preferred DropEffect` set to copy. Changes this window made are not
 //! reported, nor those of the OLE clipboard window of its thread. A change
-//! leaving no format is a clipboard emptied ([`Gate::emptied`]); one with a
-//! mark of [`mark::WINDOWS`] is not read ([`Gate::secret`]).
+//! leaving no format, or only the ones OLE leaves when it empties the
+//! clipboard ([`OLE_LEFT`]), is a clipboard emptied ([`Gate::emptied`]);
+//! one with a mark of [`mark::WINDOWS`] is not read ([`Gate::secret`]).
 //!
 //! A received copy goes on the clipboard as it starts coming in ([`Paste`],
 //! see [`files::paste`]): the thread is an OLE single-threaded apartment,
@@ -36,8 +37,9 @@ use std::time::Duration;
 use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HWND, LPARAM, LRESULT, S_OK, WPARAM};
 use windows_sys::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, CountClipboardFormats, EmptyClipboard,
-    GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
-    OpenClipboard, RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
+    EnumClipboardFormats, GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
+    RemoveClipboardFormatListener, SetClipboardData,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{
@@ -109,6 +111,8 @@ struct Shared {
     group: u32,
     /// The formats of [`mark::WINDOWS`], in that order.
     marks: [u32; 4],
+    /// The formats of [`OLE_LEFT`].
+    ole_left: [u32; 2],
     /// The window, 0 while there is none.
     window: AtomicUsize,
     /// The window's thread is an OLE apartment.
@@ -186,7 +190,15 @@ impl WinClipboard {
         };
         // SAFETY: NUL-terminated names.
         let marks = mark::WINDOWS.map(|m| unsafe { RegisterClipboardFormatW(wide(m).as_ptr()) });
-        if html == 0 || png == 0 || drop_effect == 0 || group == 0 || marks.contains(&0) {
+        // SAFETY: NUL-terminated names.
+        let ole_left = OLE_LEFT.map(|m| unsafe { RegisterClipboardFormatW(wide(m).as_ptr()) });
+        if html == 0
+            || png == 0
+            || drop_effect == 0
+            || group == 0
+            || marks.contains(&0)
+            || ole_left.contains(&0)
+        {
             return Err(os_err("RegisterClipboardFormatW"));
         }
         let shared = Arc::new(Shared {
@@ -196,6 +208,7 @@ impl WinClipboard {
             drop_effect,
             group,
             marks,
+            ole_left,
             window: AtomicUsize::new(0),
             ole: AtomicBool::new(false),
             asks: Mutex::new(VecDeque::new()),
@@ -514,7 +527,9 @@ impl Window {
         let max = proto::MAX_FRAME_LEN;
         let open = Open::new(self.hwnd)?;
         // SAFETY: plain calls, with the clipboard open.
-        if unsafe { CountClipboardFormats() } == 0 {
+        if unsafe { CountClipboardFormats() } == 0
+            || only_these(&present_formats(), &self.shared.ole_left)
+        {
             return Ok(Read::Empty);
         }
         let mut present = Vec::new();
@@ -541,6 +556,29 @@ impl Window {
         }
         Ok(Read::Raw(raw))
     }
+}
+
+/// The formats OLE leaves on a clipboard it empties (`OleSetClipboard`
+/// with no data, as .NET's `Clipboard.Clear` does): nothing to paste.
+const OLE_LEFT: [&str; 2] = ["DataObject", "Ole Private Data"];
+
+/// The formats on the clipboard, which must be open.
+fn present_formats() -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut f = 0;
+    loop {
+        // SAFETY: a plain call; the caller has the clipboard open.
+        f = unsafe { EnumClipboardFormats(f) };
+        if f == 0 {
+            return out;
+        }
+        out.push(f);
+    }
+}
+
+/// Whether every format of `present` is one of `these`.
+fn only_these(present: &[u32], these: &[u32]) -> bool {
+    present.iter().all(|f| these.contains(f))
 }
 
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -806,5 +844,19 @@ impl WinClipboard {
             }
             None => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::only_these;
+
+    #[test]
+    fn a_clipboard_left_with_ole_formats_only_is_empty() {
+        let ole = [0xc009, 0xc013];
+        assert!(only_these(&[], &ole));
+        assert!(only_these(&[0xc013, 0xc009], &ole));
+        assert!(!only_these(&[0xc009, 0xc013, 13], &ole));
+        assert!(!only_these(&[1], &ole));
     }
 }
