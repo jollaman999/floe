@@ -12,7 +12,8 @@
 //! once in. A copy that is in stays on the clipboard: later pastes read it from
 //! its folder, kept while the clipboard holds it. A newer clipboard change,
 //! or a newer copy from the peer, calls off a copy still coming in only
-//! while no paste reads it ([`Pasting::read`]).
+//! while no paste reads it ([`Pasting::read`]); one a paste reads comes in
+//! whole, no longer what the clipboard holds ([`Pasting::passed`]).
 
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -135,8 +136,9 @@ pub(crate) enum Landed {
     Off,
     /// On the clipboard, and stays.
     On,
-    /// It was on the clipboard, but another copy went there after it: it
-    /// stays off it, for the paste that read it while it came.
+    /// It was on the clipboard, but another copy or a newer clipboard
+    /// change went there after it: it stays off it, kept for the paste that
+    /// read it while it came.
     Replaced,
     /// On the clipboard, but the watcher took it: taken off.
     TakeOff,
@@ -164,6 +166,14 @@ impl Pasting {
             drag: false,
             on: true,
         });
+    }
+
+    /// The clipboard changed past copy `id`, which goes on coming in for
+    /// the paste reading it: it is no longer what the clipboard holds.
+    pub fn passed(&mut self, id: u64) {
+        if let Some(p) = self.now.iter_mut().find(|p| p.feed.id() == id) {
+            p.on = false;
+        }
     }
 
     /// Copy `id` did not go on the clipboard after all.
@@ -339,6 +349,28 @@ mod tests {
         assert!(!p.failed(3, "called off"));
         assert_eq!(h.state(), State::Failed("called off".into()));
         assert!(p.failed(4, "called off"));
+    }
+
+    #[test]
+    fn a_copy_read_past_a_clipboard_change_stays_off_the_clipboard() {
+        let t = TempDir::new("paste-passed");
+        let mut p = Pasting::default();
+        let (f, g) = (feed(&t, 1), feed(&t, 2));
+        p.start(f.clone());
+        f.read_begins();
+        p.passed(1);
+        p.passed(3);
+        assert!(p.read(1), "a paste still reads it");
+        assert_eq!(p.received(1, false), Landed::Replaced);
+        assert_eq!(f.state(), State::Done, "its readers get the end");
+
+        // One that fails after the change is not taken off: the clipboard
+        // holds something else.
+        p.start(g.clone());
+        g.read_begins();
+        p.passed(2);
+        assert!(!p.failed(2, "called off"));
+        assert_eq!(g.state(), State::Failed("called off".into()));
     }
 
     #[test]

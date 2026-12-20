@@ -1276,9 +1276,9 @@ impl Files {
     }
 
     /// A newer clipboard change: drops the copies being received with their
-    /// folders, but a drag's and one a paste reads already, and has the
-    /// peer stop sending them. Returns at once: the folders are removed on
-    /// another thread.
+    /// folders, but a drag's and one a paste reads already, which comes in
+    /// whole and stays off the clipboard, and has the peer stop sending
+    /// them. Returns at once: the folders are removed on another thread.
     pub fn cancel_incoming(&self) {
         clip_changed(&self.shared, None, "a newer clipboard change");
     }
@@ -1392,14 +1392,14 @@ fn drop_copy(s: &Shared, id: u64) {
 }
 
 /// Drops the copies `s` receives of which `pick` says so; returns their ids.
-fn drop_incoming(s: &Shared, mut pick: impl FnMut(&Taking, &Pasting) -> bool) -> Vec<u64> {
+fn drop_incoming(s: &Shared, mut pick: impl FnMut(&Taking, &mut Pasting) -> bool) -> Vec<u64> {
     let dropped: Vec<Taking> = {
         let mut st = lock(&s.incoming);
-        let pasting = lock(&s.pasting);
+        let mut pasting = lock(&s.pasting);
         let mut dropped = Vec::new();
         let mut i = 0;
         while i < st.copies.len() {
-            if pick(&st.copies[i], &pasting) {
+            if pick(&st.copies[i], &mut pasting) {
                 dropped.push(st.copies.remove(i));
             } else {
                 i += 1;
@@ -1579,7 +1579,8 @@ fn peer_changed(s: &Shared, seq: u32, change: &str) -> bool {
 /// A newer clipboard change, `change` (here, or on the peer: before it, the
 /// copies the peer offered numbered before `before`): drops the copies being
 /// received but a drag's and one a paste reads already, and has the peer
-/// stop sending them.
+/// stop sending them. One a paste reads comes in whole, no longer what the
+/// clipboard holds.
 fn clip_changed(s: &Shared, before: Option<u32>, change: &str) {
     let dropped = drop_incoming(s, |t, pasting| {
         if before.is_some_and(|b| t.seq >= b) {
@@ -1597,6 +1598,7 @@ fn clip_changed(s: &Shared, before: Option<u32>, change: &str) {
                 "copy {:016x} is being pasted: {change} leaves it",
                 t.id
             ));
+            pasting.passed(t.id);
             return false;
         }
         true
@@ -1956,7 +1958,7 @@ fn done(s: &Shared, id: u64, sha256: [u8; 32]) {
         ));
     } else if landed == Landed::Replaced {
         note(&format!(
-            "copy {id:016x} received, SHA-256 matches: {} item(s) read by a paste, a newer copy on the clipboard",
+            "copy {id:016x} received, SHA-256 matches: {} item(s) kept for the paste reading it, not put on the clipboard",
             paths.len()
         ));
     } else if landed == Landed::On {
@@ -5516,6 +5518,34 @@ pub(crate) mod tests {
         assert!(!f.peer_change(4));
         f.detach();
         assert!(f.peer_change(0), "another run of the peer");
+    }
+
+    #[test]
+    fn a_copy_a_paste_reads_past_a_clipboard_change_is_not_taken_off_what_came_after() {
+        let t = TempDir::new("read-past");
+        let mut p = pasting(&t);
+        for (id, change) in [(1, "here"), (2, "on the peer")] {
+            p.offer(id, 100);
+            p.wait_coming(id);
+            let _r = p.feed(id).reader(0).unwrap();
+            match change {
+                "here" => p.f.cancel_incoming(),
+                _ => assert!(p.f.peer_change(next_seq())),
+            }
+            assert_eq!(p.receiving(), Some(id), "{change}: the paste reads it");
+            p.f.cancel_copy(id);
+            assert_eq!(
+                next_notice(&p.says),
+                Notice::NotReceived {
+                    id,
+                    why: Reason::CalledOff
+                }
+            );
+            assert!(
+                lock(&p.paste.withdrawn).is_empty(),
+                "{change}: the clipboard holds what came after it"
+            );
+        }
     }
 
     #[test]
