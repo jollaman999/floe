@@ -305,11 +305,11 @@ impl Owner {
                     return;
                 }
                 match read(&self.reader) {
-                    Ok(Some(formats)) => {
+                    Ok(Read::Formats(formats)) => {
                         self.gate.deliver(generation, formats);
                     }
-                    Ok(None) => {
-                        self.gate.secret(generation, mark::KDE_HINT);
+                    Ok(Read::Secret(text)) => {
+                        self.gate.secret(generation, mark::KDE_HINT, text);
                     }
                     Err(e) => {
                         eprintln!("clip: reading the X clipboard: {e}");
@@ -417,11 +417,17 @@ impl Owner {
     }
 }
 
+/// What [`read`] read.
+enum Read {
+    Formats(Formats),
+    /// Offered with [`mark::KDE_HINT`] as `secret`, with its text (empty
+    /// when not read), for its digest only (see `Gate::secret`).
+    Secret(Vec<u8>),
+}
+
 /// Reads what the owner of the selection offers in the three shared types;
-/// `None` when it offers [`mark::KDE_HINT`] as `secret`, without reading more.
-fn read(
-    (conn, window, atoms): &(RustConnection, Window, Atoms),
-) -> Result<Option<Formats>, ClipError> {
+/// of one that offers [`mark::KDE_HINT`] as `secret`, the text alone.
+fn read((conn, window, atoms): &(RustConnection, Window, Atoms)) -> Result<Read, ClipError> {
     let targets = fetch(conn, *window, atoms, atoms.targets)?
         .map(|b| {
             b.chunks_exact(4)
@@ -429,20 +435,21 @@ fn read(
                 .collect::<Vec<Atom>>()
         })
         .unwrap_or_default();
+    let text = [atoms.utf8, atoms.text_utf8]
+        .into_iter()
+        .find(|t| targets.contains(t));
     // Refused, it is taken for a secret: a copy kept back rather than a
     // password sent.
     if targets.contains(&atoms.kde_hint)
         && fetch(conn, *window, atoms, atoms.kde_hint)?.is_none_or(|v| mark::kde_secret(&v))
     {
-        return Ok(None);
+        let text = text.and_then(|t| fetch(conn, *window, atoms, t).ok().flatten());
+        return Ok(Read::Secret(text.unwrap_or_default()));
     }
     let mut out = Formats::new();
     if let Some(files) = read_files(conn, *window, atoms, &targets)? {
         out.push((MIME_FILES.into(), files));
     }
-    let text = [atoms.utf8, atoms.text_utf8]
-        .into_iter()
-        .find(|t| targets.contains(t));
     if let Some(t) = text
         && let Some(b) = fetch(conn, *window, atoms, t)?
     {
@@ -458,7 +465,7 @@ fn read(
     {
         out.push((MIME_PNG.into(), b));
     }
-    Ok(Some(out))
+    Ok(Read::Formats(out))
 }
 
 /// The copied files offered in `targets`, as a [`MIME_FILES`] list of local

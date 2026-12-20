@@ -506,7 +506,13 @@ fn read_change(s: &Shared, offered: &[String], generation: u64) {
             }
         };
         if secret {
-            s.gate.secret(generation, mark::KDE_HINT);
+            // Read for its digest only (see `Gate::secret`).
+            let text = pick(offered)
+                .into_iter()
+                .find(|(c, _)| *c == MIME_TEXT)
+                .and_then(|(_, mime)| read_selection(s, &mime, proto::MAX_FRAME_LEN).ok())
+                .unwrap_or_default();
+            s.gate.secret(generation, mark::KDE_HINT, text);
             return;
         }
     }

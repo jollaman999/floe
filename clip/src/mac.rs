@@ -118,8 +118,9 @@ enum Read {
     Formats(Formats),
     /// No type at all.
     Empty,
-    /// A copy with this mark.
-    Secret(&'static str),
+    /// A copy with this mark, and its text for its digest only (see
+    /// `Gate::secret`).
+    Secret(&'static str, Vec<u8>),
 }
 
 /// The type names the pasteboard holds now.
@@ -160,15 +161,19 @@ fn read() -> Result<(Read, isize), ClipError> {
         if names.is_empty() {
             return Ok((Read::Empty, count));
         }
-        if let Some(m) = mark::mac(&names) {
-            return Ok((Read::Secret(m), count));
-        }
+        let secret = mark::mac(&names);
         for (mime, ty) in types() {
+            if secret.is_some() && mime != MIME_TEXT {
+                continue;
+            }
             let data = msg!(Id; pb, c"dataForType:", ty => Id);
             if data.is_null() {
                 continue;
             }
             let len = msg!(usize; data, c"length");
+            if len > max && secret.is_some() {
+                continue;
+            }
             if len > max {
                 return Err(ClipError::TooLarge { len, max });
             }
@@ -186,6 +191,10 @@ fn read() -> Result<(Read, isize), ClipError> {
             if !value.is_empty() {
                 formats.push((mime.to_owned(), value));
             }
+        }
+        if let Some(m) = secret {
+            let text = formats.pop().map(|(_, t)| t).unwrap_or_default();
+            return Ok((Read::Secret(m, text), count));
         }
         Ok((Read::Formats(formats), count))
     }
@@ -356,7 +365,7 @@ fn watch_loop(shared: &Shared, mut last: isize) {
                 match read {
                     Read::Formats(formats) => shared.gate.deliver(generation, formats),
                     Read::Empty => shared.gate.emptied(generation),
-                    Read::Secret(m) => shared.gate.secret(generation, m),
+                    Read::Secret(m, text) => shared.gate.secret(generation, m, text),
                 };
             }
             Err(e @ ClipError::TooLarge { .. }) => {

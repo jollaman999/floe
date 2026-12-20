@@ -1,6 +1,11 @@
 //! What a backend reports: drops echoes, stale reads, offers too large to send
 //! and copies marked secret, and tells when what was sent went off the
 //! clipboard.
+//!
+//! Of a copy marked secret only a SHA-256 digest of its text is kept, and its
+//! bytes are overwritten: a clipboard manager that puts the text back without
+//! the mark as the copying program quits (GNOME's does) is not sent either,
+//! until something else is copied.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -77,7 +82,8 @@ pub enum Delivery {
     Empty,
     /// Nobody watches yet.
     NoWatcher,
-    /// The copying program marked it secret (see [`crate::mark`]).
+    /// The copying program marked it secret (see [`crate::mark`]), or it
+    /// is the text of the last copy that was.
     Secret,
     /// What was sent last went off the clipboard, which holds nothing now:
     /// reported as an empty list.
@@ -107,6 +113,37 @@ struct State {
     /// Bumped by every set and every read begun; a read delivers only while it
     /// is the latest.
     generation: u64,
+    /// The [`secret_digest`] of the text of the last copy marked secret,
+    /// until a change of other content.
+    secret: Option<Digest>,
+}
+
+/// A SHA-256 digest.
+type Digest = [u8; 32];
+
+/// Overwrites `bytes` with zeros, in a way the compiler keeps though they
+/// are not read again: this copy of a secret does not stay in freed memory
+/// (copies the reading made on the way may).
+fn wipe(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, exclusive reference.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// SHA-256 of `text` as [`fingerprint`] takes it (line ends and trailing
+/// NULs ignored); `None` for a text of nothing.
+fn secret_digest(text: &[u8]) -> Option<Digest> {
+    let mut t = normalize_text(text);
+    let digest = (!t.is_empty()).then(|| {
+        let d = ring::digest::digest(&ring::digest::SHA256, &t);
+        let mut out = [0; 32];
+        out.copy_from_slice(d.as_ref());
+        out
+    });
+    wipe(&mut t);
+    digest
 }
 
 /// Shared by a backend's threads and the caller of `set`.
@@ -234,6 +271,17 @@ impl Gate {
             self.other(generation);
             return Delivery::Empty;
         };
+        if self.is_secret(&formats) {
+            let mut formats = formats;
+            for (_, d) in &mut formats {
+                wipe(d);
+            }
+            if !self.other(generation) {
+                return Delivery::Stale;
+            }
+            eprintln!("clip: not shared: the text of the last copy marked secret");
+            return Delivery::Secret;
+        }
         // Held across the call, so two reads cannot report out of order.
         let mut on_change = lock(&self.on_change);
         let Some(cb) = on_change.as_mut() else {
@@ -245,6 +293,8 @@ impl Gate {
             if s.generation != generation {
                 return Delivery::Stale;
             }
+            // Something else was copied: the secret's text may go again.
+            s.secret = None;
             if s.shared == Some(fp) {
                 s.held = if s.shared_by_peer {
                     Held::Peer(fp)
@@ -287,13 +337,32 @@ impl Gate {
     }
 
     /// The clipboard, read since `generation`, holds a copy marked `mark`
-    /// (see [`crate::mark`]): not sent, and not logged but for the mark.
-    pub fn secret(&self, generation: u64, mark: &str) -> Delivery {
+    /// (see [`crate::mark`]) with the text `text` (empty when not read):
+    /// not sent, and not logged but for the mark. The text is kept only as
+    /// a digest, until other content is copied, and overwritten here.
+    pub fn secret(&self, generation: u64, mark: &str, mut text: Vec<u8>) -> Delivery {
+        let digest = secret_digest(&text);
+        wipe(&mut text);
+        // Kept even when the read is stale: the secret was on the clipboard
+        // and can be put back.
+        if digest.is_some() {
+            lock(&self.state).secret = digest;
+        }
         if !self.other(generation) {
             return Delivery::Stale;
         }
         eprintln!("clip: not shared: marked secret by the copying program ({mark})");
         Delivery::Secret
+    }
+
+    /// Whether the text of `formats` is that of the last copy marked secret.
+    fn is_secret(&self, formats: &[(String, Vec<u8>)]) -> bool {
+        let Some(secret) = lock(&self.state).secret else {
+            return false;
+        };
+        find(formats, MIME_TEXT)
+            .and_then(secret_digest)
+            .is_some_and(|d| d == secret)
     }
 }
 
@@ -381,15 +450,92 @@ mod tests {
         let g = gate.begin_read();
         assert_eq!(gate.deliver(g, text("before")), Delivery::Sent);
         let g = gate.begin_read();
-        assert_eq!(gate.secret(g, crate::mark::KDE_HINT), Delivery::Secret);
+        assert_eq!(
+            gate.secret(g, crate::mark::KDE_HINT, Vec::new()),
+            Delivery::Secret
+        );
         let g = gate.begin_read();
         assert_eq!(gate.emptied(g), Delivery::Empty);
         // A secret read overtaken by a newer read is stale, as any.
         let old = gate.begin_read();
         let g = gate.begin_read();
-        assert_eq!(gate.secret(old, crate::mark::KDE_HINT), Delivery::Stale);
+        assert_eq!(
+            gate.secret(old, crate::mark::KDE_HINT, Vec::new()),
+            Delivery::Stale
+        );
         assert_eq!(gate.deliver(g, text("after")), Delivery::Sent);
         assert_eq!(*got.lock().unwrap(), vec![text("before"), text("after")]);
+    }
+
+    #[test]
+    fn the_text_of_a_secret_put_back_unmarked_is_not_sent() {
+        let gate = Gate::new();
+        let got = counting(&gate);
+        let g = gate.begin_read();
+        assert_eq!(gate.deliver(g, text("before")), Delivery::Sent);
+        let g = gate.begin_read();
+        let secret = gate.secret(g, crate::mark::KDE_HINT, b"hunter2\n".to_vec());
+        assert_eq!(secret, Delivery::Secret);
+        // The program quits; a clipboard manager puts the text back alone,
+        // perhaps after the clipboard was emptied, with other line ends.
+        let g = gate.begin_read();
+        assert_eq!(gate.emptied(g), Delivery::Empty);
+        for back in ["hunter2\n", "hunter2\r\n\0"] {
+            let g = gate.begin_read();
+            assert_eq!(gate.deliver(g, text(back)), Delivery::Secret, "{back:?}");
+        }
+        let mut with_html = text("hunter2\n");
+        with_html.push((MIME_HTML.to_owned(), b"<b>hunter2</b>".to_vec()));
+        let g = gate.begin_read();
+        assert_eq!(gate.deliver(g, with_html), Delivery::Secret);
+        // Kept back, it is not taken for what was sent, so no clear goes.
+        let g = gate.begin_read();
+        assert_eq!(gate.emptied(g), Delivery::Empty);
+        // Something else copied: the digest is forgotten.
+        let g = gate.begin_read();
+        assert_eq!(gate.deliver(g, text("other")), Delivery::Sent);
+        let g = gate.begin_read();
+        assert_eq!(gate.deliver(g, text("hunter2")), Delivery::Sent);
+        assert_eq!(
+            *got.lock().unwrap(),
+            vec![text("before"), text("other"), text("hunter2")]
+        );
+
+        // An echo of other content forgets it too, as does a newer secret
+        // replace it; a secret without text keeps the last one.
+        let g = gate.begin_read();
+        gate.secret(g, crate::mark::KDE_HINT, b"one".to_vec());
+        let g = gate.begin_read();
+        gate.secret(g, crate::mark::KDE_HINT, Vec::new());
+        let g = gate.begin_read();
+        assert_eq!(gate.deliver(g, text("one")), Delivery::Secret);
+        let g = gate.begin_read();
+        gate.secret(g, crate::mark::KDE_HINT, b"two".to_vec());
+        let g = gate.begin_read();
+        assert_eq!(gate.deliver(g, text("one")), Delivery::Sent);
+        let g = gate.begin_read();
+        gate.secret(g, crate::mark::KDE_HINT, b"three".to_vec());
+        gate.peer_set(&text("from peer"));
+        let g = gate.begin_read();
+        assert_eq!(gate.deliver(g, text("from peer")), Delivery::Echo);
+        let g = gate.begin_read();
+        assert_eq!(gate.deliver(g, text("three")), Delivery::Sent);
+    }
+
+    #[test]
+    fn a_secret_digest_is_of_the_text_and_wipe_zeroes() {
+        assert_eq!(secret_digest(b""), None);
+        assert_eq!(secret_digest(b"\0"), None);
+        assert_eq!(secret_digest(b"pw\r\n"), secret_digest(b"pw\n"));
+        assert_ne!(secret_digest(b"pw"), secret_digest(b"pW"));
+        let want: Digest = ring::digest::digest(&ring::digest::SHA256, b"pw")
+            .as_ref()
+            .try_into()
+            .unwrap();
+        assert_eq!(secret_digest(b"pw"), Some(want));
+        let mut b = b"hunter2".to_vec();
+        wipe(&mut b);
+        assert_eq!(b, vec![0; 7]);
     }
 
     #[test]
@@ -475,7 +621,7 @@ mod tests {
         let changes: [&dyn Fn(&Gate, u64) -> Delivery; 4] = [
             &|gate, g| gate.deliver(g, text("copied since")),
             &|gate, g| gate.deliver(g, vec![("x/y".to_owned(), vec![1])]),
-            &|gate, g| gate.secret(g, crate::mark::KDE_HINT),
+            &|gate, g| gate.secret(g, crate::mark::KDE_HINT, Vec::new()),
             &|gate, g| gate.emptied(g),
         ];
         for (i, change) in changes.iter().enumerate() {

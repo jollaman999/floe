@@ -435,8 +435,9 @@ enum Read {
     Raw(Raw),
     /// No format at all.
     Empty,
-    /// A copy with this mark.
-    Secret(&'static str),
+    /// A copy with this mark, and its `CF_UNICODETEXT` for its digest
+    /// only (see `Gate::secret`).
+    Secret(&'static str, Option<Vec<u8>>),
 }
 
 /// What was read, before conversion (done with the clipboard closed).
@@ -483,8 +484,15 @@ impl Window {
                 gate.emptied(generation);
                 return;
             }
-            Ok(Read::Secret(m)) => {
-                gate.secret(generation, m);
+            Ok(Read::Secret(m, text)) => {
+                let text = convert(Raw {
+                    text,
+                    ..Raw::default()
+                })
+                .pop()
+                .map(|(_, t)| t)
+                .unwrap_or_default();
+                gate.secret(generation, m, text);
                 return;
             }
             Err(e @ ClipError::TooLarge { .. }) => {
@@ -517,7 +525,8 @@ impl Window {
             }
         }
         if let Some(m) = mark::windows(&present) {
-            return Ok(Read::Secret(m));
+            let text = open.get(CF_UNICODETEXT as u32, max).ok().flatten();
+            return Ok(Read::Secret(m, text));
         }
         let mut raw = Raw {
             hdrop: open.get(CF_HDROP as u32, HDROP_MAX)?,

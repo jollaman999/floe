@@ -218,8 +218,8 @@ impl State {
                     Read::Formats(formats) => {
                         gate.deliver(generation, formats);
                     }
-                    Read::Secret => {
-                        gate.secret(generation, mark::KDE_HINT);
+                    Read::Secret(text) => {
+                        gate.secret(generation, mark::KDE_HINT, text);
                     }
                     Read::TooLarge => {
                         gate.deliver(generation, Formats::new());
@@ -273,8 +273,9 @@ impl State {
 /// What [`read_offer`] read.
 enum Read {
     Formats(Formats),
-    /// Offered with [`mark::KDE_HINT`] as `secret`.
-    Secret,
+    /// Offered with [`mark::KDE_HINT`] as `secret`, with its text (empty
+    /// when not read), for its digest only (see `Gate::secret`).
+    Secret(Vec<u8>),
     /// A type larger than may be sent.
     TooLarge,
 }
@@ -293,7 +294,12 @@ fn read_offer(conn: &Connection, offer: &Offer, types: &[String]) -> Read {
             }
         };
         if secret {
-            return Read::Secret;
+            let text = pick(types)
+                .into_iter()
+                .find(|(c, _)| *c == MIME_TEXT)
+                .and_then(|(_, mime)| receive(conn, offer, &mime, proto::MAX_FRAME_LEN).ok())
+                .unwrap_or_default();
+            return Read::Secret(text);
         }
     }
     let mut formats = Formats::new();
