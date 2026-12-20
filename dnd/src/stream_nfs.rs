@@ -2717,16 +2717,8 @@ mod tests {
             vec![file("a.bin", body.len() as u64), file("b.bin", 10)],
         );
         let source = FeedSource::new(feed.clone()).unwrap();
-        let s = Arc::new(
-            Server::new(
-                42,
-                feed.entries(),
-                source.clone(),
-                (501, 20),
-                Duration::from_millis(300),
-            )
-            .unwrap(),
-        );
+        let hold = Duration::from_secs(2);
+        let s = Arc::new(Server::new(42, feed.entries(), source.clone(), (501, 20), hold).unwrap());
         let addr = s.start().unwrap();
         let mut c = Client(TcpStream::connect(addr).unwrap());
         c.0.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
@@ -2744,24 +2736,21 @@ mod tests {
         // Nothing there: held, then "ask again".
         let started = Instant::now();
         assert_eq!(read_at(&mut c, 2, 0).0, NFS3ERR_JUKEBOX);
-        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert!(started.elapsed() >= hold);
         assert!(feed.reading(), "a paste reads it");
 
         // Bytes that come while the read is held are given at once.
         let writer = {
-            let (feed, body) = (feed.clone(), body.clone());
+            let (feed, body, s) = (feed.clone(), body.clone(), s.clone());
             thread::spawn(move || {
-                thread::sleep(Duration::from_millis(100));
+                assert!(soon(|| s.held.load(Ordering::SeqCst) == 1), "held");
                 fs::write(feed.dir().join("a.bin"), &body[..100_000]).unwrap();
                 feed.progress();
             })
         };
         let started = Instant::now();
         let (st, got, eof) = read_at(&mut c, 3, 0);
-        assert!(
-            started.elapsed() < Duration::from_millis(300),
-            "not held to the end"
-        );
+        assert!(started.elapsed() < hold, "not held to the end");
         writer.join().unwrap();
         assert_eq!((st, eof), (NFS3_OK, false));
         assert!(!got.is_empty() && got == body[..got.len()]);
@@ -2778,9 +2767,9 @@ mod tests {
         assert_eq!(read_at(&mut c, 5, all.len() as u64).0, NFS3ERR_JUKEBOX);
         fs::write(feed.dir().join("b.bin"), b"0123456789").unwrap();
         let checking = {
-            let feed = feed.clone();
+            let (feed, s) = (feed.clone(), s.clone());
             thread::spawn(move || {
-                thread::sleep(Duration::from_millis(100));
+                assert!(soon(|| s.held.load(Ordering::SeqCst) == 1), "held");
                 feed.done();
             })
         };
@@ -2796,7 +2785,9 @@ mod tests {
         s.stop();
         let mut buf = [0u8; 1];
         assert!(matches!(c.0.read(&mut buf), Ok(0) | Err(_)), "closed");
-        assert!(TcpStream::connect(addr).is_err(), "no more listening");
+        // Stopping waits for the listening thread, which holds the listener;
+        // a connection to its port could reach another test's server by then.
+        assert!(lock(&s.listener).is_none(), "no more listening");
     }
 
     /// Waits up to 10 s for `f`.
