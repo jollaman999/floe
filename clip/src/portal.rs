@@ -462,7 +462,6 @@ fn signals(iter: MessageIterator, s: Arc<Shared>) {
                 if is_owner {
                     continue;
                 }
-                lock(&s.offered).clear();
                 *lock(&s.unread) = None;
                 if mime_types.is_empty() {
                     let generation = s.gate.begin_read();
