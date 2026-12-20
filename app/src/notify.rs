@@ -1112,7 +1112,7 @@ fn paste_key(lang: Lang) -> &'static str {
     }
 }
 
-/// Why, for the user. What the copy code did not name stays in English.
+/// Why, for the user. What the system said stays as it said it.
 pub fn reason_text(why: &Reason, lang: Lang) -> String {
     let t = |m: M| m.text(lang).to_owned();
     match why {
@@ -1136,7 +1136,11 @@ pub fn reason_text(why: &Reason, lang: Lang) -> String {
         Reason::Timeout { secs } => fill(M::Timeout.text(lang), &[("{n}", &secs.to_string())]),
         Reason::Quit => t(M::Quit),
         Reason::CalledOff => t(M::CalledOff),
-        Reason::Other(s) => s.clone(),
+        Reason::CopiesAtOnce
+        | Reason::EntriesAtOnce
+        | Reason::NamesAtOnce
+        | Reason::NothingToSend
+        | Reason::Failed(_) => crate::error_text::copy_reason(why, lang),
     }
 }
 
@@ -3682,7 +3686,7 @@ mod tests {
     #[test]
     fn failures_for_one_reason_are_counted_in_their_first_note() {
         let t0 = Instant::now();
-        let why = Reason::Other("256 copies coming in already".into());
+        let why = Reason::CopiesAtOnce;
         let refused = |i: u64| Notice::NotReceived {
             id: ID + i,
             why: why.clone(),
@@ -3700,7 +3704,7 @@ mod tests {
                 t0,
                 Show::Note {
                     title: "Files not received".into(),
-                    body: "256 copies coming in already".into(),
+                    body: "256 copies are coming in already.".into(),
                     kind: Kind::Failed,
                     copy: Some(ID),
                     amount: String::new(),
@@ -3714,7 +3718,7 @@ mod tests {
             Show::Again {
                 group: Group::NotReceived,
                 title: "Files not received".into(),
-                body: "300 copies: 256 copies coming in already".into(),
+                body: "300 copies: 256 copies are coming in already.".into(),
             }
         );
 
@@ -3742,7 +3746,7 @@ mod tests {
         );
         assert!(
             matches!(&shows[1].1, Show::Again { body, .. }
-                if body == "복사 2개: 256 copies coming in already"),
+                if body == "복사 2개: 이미 256개의 복사를 받고 있습니다."),
             "{shows:?}"
         );
         let mut p = Planner::new(Lang::En, PACE);
@@ -4100,9 +4104,25 @@ mod tests {
             reason_text(&Reason::Timeout { secs: 30 }, Lang::Ko),
             "30초 동안 파일이 한 조각도 오지 않았습니다."
         );
+        let fire = || "disk on fire (os error 5)".to_string();
         assert_eq!(
-            reason_text(&Reason::Other("disk on fire".into()), Lang::Es),
-            "disk on fire"
+            reason_text(
+                &Reason::Failed(clip::files::Fault::Writing("a.txt".into(), fire())),
+                Lang::Es
+            ),
+            "No se pudo escribir \"a.txt\": disk on fire (os error 5)."
+        );
+        assert_eq!(
+            reason_text(&Reason::CopiesAtOnce, Lang::Ko),
+            "이미 256개의 복사를 받고 있습니다."
+        );
+        // A reason the copy code said as text: in words when it is its own.
+        assert_eq!(
+            reason_text(
+                &Reason::Failed(clip::files::Fault::Said("called off".into())),
+                Lang::De
+            ),
+            reason_text(&Reason::CalledOff, Lang::De)
         );
 
         let mut p = Planner::new(Lang::Ko, PACE);
@@ -4453,13 +4473,14 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_escapes_the_text_for_a_server_that_reads_markup() {
-        let why = Reason::Other(
-            "\"<a href=\"https://x\">a&b</a>.txt\": character \\u{202e} not allowed".into(),
-        );
+        let why = Reason::Failed(clip::files::Fault::Name(clip::files::NameFault::Char {
+            name: "<a href=\"https://x\">a&b</a>.txt".into(),
+            ch: '\u{202e}',
+        }));
         let body = reason_text(&why, Lang::En);
         assert_eq!(
             backend::body_text(&body, true),
-            "\"&lt;a href=\"https://x\"&gt;a&amp;b&lt;/a&gt;.txt\": character \\u{202e} not allowed"
+            "\"&lt;a href=\\\"https://x\\\"&gt;a&amp;b&lt;/a&gt;.txt\": the character \\u{202e} is not allowed."
         );
         assert_eq!(backend::body_text(&body, false), body);
         assert_eq!(backend::body_text("12 MB of 3 GB", true), "12 MB of 3 GB");
@@ -4961,7 +4982,7 @@ mod tests {
     fn real_refusals_are_counted_in_one_notification() {
         let (tx, rx) = mpsc::channel();
         let notify = thread::spawn(move || run(rx, backend::open(Arc::new(|_| {})), |_| {}));
-        let why = Reason::Other("256 copies coming in already".into());
+        let why = Reason::CopiesAtOnce;
         for id in 1..=266 {
             let n = Notice::NotReceived {
                 id,

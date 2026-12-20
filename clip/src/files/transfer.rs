@@ -11,6 +11,7 @@ use proto::{FILE_CHUNK_MAX, Msg};
 use ring::digest::{Context, SHA256};
 
 use super::list::{self, Entry};
+use super::notice::Fault;
 use super::stream::{Feed, Reader};
 use super::{MAX_ENTRIES, Reason};
 
@@ -57,7 +58,7 @@ pub enum SendError {
     Channel(String),
     /// A file could not be read, or changed size; the copy was called off
     /// with an empty `FileOffer`.
-    Source(String),
+    Source(Fault),
 }
 
 /// Sends copy `id` of `entries`, a drag's when `drag`, through `out`: the
@@ -286,10 +287,10 @@ impl Outgoing {
             let src = e
                 .src
                 .as_deref()
-                .ok_or_else(|| SendError::Source(format!("{}: no source", e.name)))?;
-            let source = |what: &str, err: io::Error| {
-                SendError::Source(format!("{}: {what}: {err}", src.display()))
-            };
+                .ok_or_else(|| SendError::Source(Fault::NoSource(e.name.clone())))?;
+            let shown = || src.display().to_string();
+            let open = |err: io::Error| SendError::Source(Fault::Open(shown(), err.to_string()));
+            let read = |err: io::Error| SendError::Source(Fault::Read(shown(), err.to_string()));
             let f = match &mut self.file {
                 Some(f) => f,
                 None => match File::open(src) {
@@ -298,7 +299,7 @@ impl Outgoing {
                         self.file.insert(f)
                     }
                     Err(err) if too_many_open(&err) => return Ok(Step::Wait),
-                    Err(err) => return Err(source("open", err)),
+                    Err(err) => return Err(open(err)),
                 },
             };
             if self.offset >= e.size {
@@ -310,16 +311,15 @@ impl Outgoing {
             let n = loop {
                 match f.read(&mut buf[..want]) {
                     Ok(0) => {
-                        return Err(SendError::Source(format!(
-                            "{}: ended at {} of {} bytes",
-                            src.display(),
-                            self.offset,
-                            e.size
-                        )));
+                        return Err(SendError::Source(Fault::Shorter {
+                            src: shown(),
+                            at: self.offset,
+                            size: e.size,
+                        }));
                     }
                     Ok(n) => break n,
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(err) => return Err(source("read", err)),
+                    Err(err) => return Err(read(err)),
                 }
             };
             self.hash.update(&buf[..n]);
@@ -352,13 +352,13 @@ impl Outgoing {
                 self.cur += 1;
                 continue;
             }
-            let source = |what: &str, err: io::Error| {
-                SendError::Source(format!("{}: {what}: {err}", list::shown(&e.name)))
-            };
+            let shown = || list::shown(&e.name);
+            let open = |err: io::Error| SendError::Source(Fault::Open(shown(), err.to_string()));
+            let read = |err: io::Error| SendError::Source(Fault::Read(shown(), err.to_string()));
             let r = match &mut self.reader {
                 Some(r) => r,
                 None => {
-                    let r = feed.forward(self.cur).map_err(|err| source("open", err))?;
+                    let r = feed.forward(self.cur).map_err(open)?;
                     self.offset = 0;
                     self.reader.insert(r)
                 }
@@ -371,16 +371,15 @@ impl Outgoing {
             let want = (e.size - self.offset).min(buf.len() as u64) as usize;
             let n = match r.read_now(&mut buf[..want]) {
                 Ok(Some(0)) => {
-                    return Err(SendError::Source(format!(
-                        "{}: ended at {} of {} bytes",
-                        list::shown(&e.name),
-                        self.offset,
-                        e.size
-                    )));
+                    return Err(SendError::Source(Fault::Shorter {
+                        src: shown(),
+                        at: self.offset,
+                        size: e.size,
+                    }));
                 }
                 Ok(Some(n)) => n,
                 Ok(None) => return Ok(Step::Behind),
-                Err(err) => return Err(source("read", err)),
+                Err(err) => return Err(read(err)),
             };
             self.hash.update(&buf[..n]);
             out(&Msg::FileChunk {
@@ -398,7 +397,7 @@ impl Outgoing {
         match feed.checked() {
             Ok(true) => self.done(out),
             Ok(false) => Ok(Step::Behind),
-            Err(err) => Err(SendError::Source(err.to_string())),
+            Err(err) => Err(SendError::Source(Fault::said(&err.to_string()))),
         }
     }
 
@@ -528,7 +527,7 @@ impl Incoming {
     /// Checks the offer (see [`list::from_wire`]), names its entries for
     /// this system and makes its folders under a fresh `root/<id>/`, marked
     /// as not complete until [`Incoming::finish`].
-    pub fn start(root: &Path, id: u64, files: &[(String, u64)]) -> Result<Incoming, String> {
+    pub fn start(root: &Path, id: u64, files: &[(String, u64)]) -> Result<Incoming, Fault> {
         let (entries, renamed) = list::from_wire(files, list::Rules::HERE)?;
         let dir = root.join(dir_name(id));
         let made = (|| -> io::Result<()> {
@@ -559,7 +558,7 @@ impl Incoming {
             renamed,
         };
         if let Err(e) = made {
-            let why = format!("making {}: {e}", me.dir.display());
+            let why = Fault::Making(me.dir.clone(), e.to_string());
             me.abort();
             return Err(why);
         }
@@ -592,7 +591,7 @@ impl Incoming {
 
     /// Moves past folders and finished files to the next file that wants
     /// bytes, creating it (and any empty file passed on the way).
-    fn advance(&mut self) -> Result<(), String> {
+    fn advance(&mut self) -> Result<(), Fault> {
         while let Some(e) = self.entries.get(self.cur) {
             if e.dir {
                 self.cur += 1;
@@ -607,8 +606,7 @@ impl Incoming {
                     OpenOptions::new().write(true).create_new(true).open(&path)
                 };
                 self.busy = opened.as_ref().is_err_and(too_many_open);
-                let f =
-                    opened.map_err(|err| format!("creating {}: {err}", list::shown(&e.name)))?;
+                let f = opened.map_err(|err| Fault::Creating(e.name.clone(), err.to_string()))?;
                 self.file = Some(f);
                 if !self.made {
                     self.made = true;
@@ -639,35 +637,39 @@ impl Incoming {
     }
 
     /// Writes one `FileChunk`; it must be the next piece of the copy.
-    pub fn push(&mut self, index: u32, offset: u64, data: &[u8]) -> Result<(), String> {
+    pub fn push(&mut self, index: u32, offset: u64, data: &[u8]) -> Result<(), Fault> {
         self.advance()?;
         if self.cur >= self.entries.len() {
-            return Err(format!(
-                "piece {index}@{offset} after the last of the {} entries the offer declared",
-                self.entries.len()
-            ));
+            return Err(Fault::AfterLast {
+                index,
+                offset,
+                count: self.entries.len(),
+            });
         }
         if index as usize != self.cur || offset != self.written {
-            return Err(format!(
-                "piece {index}@{offset} out of order, expected {}@{}",
-                self.cur, self.written
-            ));
+            return Err(Fault::OutOfOrder {
+                index,
+                offset,
+                want_index: self.cur,
+                want_offset: self.written,
+            });
         }
         let size = self.entries[self.cur].size;
         if data.len() as u64 > size - self.written {
-            return Err(format!("piece {index}@{offset} runs past the file's size"));
+            return Err(Fault::PastFile { index, offset });
         }
         // Follows from the check above; kept on its own so that the total
         // the offer declared holds even if that one changes.
         if self.received + data.len() as u64 > self.total {
-            return Err(format!(
-                "piece {index}@{offset} runs past the {} bytes the offer declared",
-                self.total
-            ));
+            return Err(Fault::PastTotal {
+                index,
+                offset,
+                total: self.total,
+            });
         }
-        let file = self.file.as_mut().ok_or("no file open")?;
+        let file = self.file.as_mut().ok_or(Fault::NoFile)?;
         file.write_all(data)
-            .map_err(|e| format!("writing {}: {e}", list::shown(&self.entries[self.cur].name)))?;
+            .map_err(|e| Fault::Writing(self.entries[self.cur].name.clone(), e.to_string()))?;
         self.hash.update(data);
         self.written += data.len() as u64;
         self.received += data.len() as u64;
@@ -677,17 +679,17 @@ impl Incoming {
     /// Ends the copy at `FileDone`: every byte must be in and the SHA-256
     /// must match. Returns the top-level items received; on an error the
     /// folder is removed.
-    pub fn finish(mut self, sha256: [u8; 32]) -> Result<Vec<PathBuf>, String> {
+    pub fn finish(mut self, sha256: [u8; 32]) -> Result<Vec<PathBuf>, Fault> {
         let checked = self.advance().and_then(|()| {
             if self.cur < self.entries.len() {
-                return Err(format!(
-                    "ended with {} of {} bytes",
-                    self.received, self.total
-                ));
+                return Err(Fault::EndedShort {
+                    received: self.received,
+                    total: self.total,
+                });
             }
             let digest = std::mem::replace(&mut self.hash, Context::new(&SHA256)).finish();
             if digest.as_ref() != sha256 {
-                return Err(super::notice::WHY_SHA.into());
+                return Err(Fault::Checksum);
             }
             Ok(())
         });
@@ -910,15 +912,27 @@ mod tests {
                     if let Some(why) = over {
                         return Err(why.to_string());
                     }
-                    inc = Some(Incoming::start(root, *transfer_id, &files)?)
+                    inc = Some(
+                        Incoming::start(root, *transfer_id, &files).map_err(|e| e.to_string())?,
+                    )
                 }
                 Msg::FileChunk {
                     index,
                     offset,
                     data,
                     ..
-                } => inc.as_mut().unwrap().push(*index, *offset, data)?,
-                Msg::FileDone { sha256, .. } => return inc.take().unwrap().finish(*sha256),
+                } => inc
+                    .as_mut()
+                    .unwrap()
+                    .push(*index, *offset, data)
+                    .map_err(|e| e.to_string())?,
+                Msg::FileDone { sha256, .. } => {
+                    return inc
+                        .take()
+                        .unwrap()
+                        .finish(*sha256)
+                        .map_err(|e| e.to_string());
+                }
                 m => panic!("unexpected {m:?}"),
             }
         }
@@ -1285,10 +1299,7 @@ mod tests {
                 inc.abort();
                 feed.fail("SHA-256 does not match");
                 let e = step(&mut going, &mut out).unwrap_err();
-                assert!(
-                    matches!(&e, SendError::Source(why) if why == "SHA-256 does not match"),
-                    "{e:?}"
-                );
+                assert!(matches!(&e, SendError::Source(Fault::Checksum)), "{e:?}");
                 assert_eq!(
                     out.last(),
                     Some(&Msg::FileOffer {
@@ -1337,7 +1348,7 @@ mod tests {
         fs::write(t.path().join("src/z.bin"), b"short").unwrap();
         let (msgs, r) = sent(&entries, 3);
         assert!(
-            matches!(r, Err(SendError::Source(ref m)) if m.contains("ended at 5")),
+            matches!(r, Err(SendError::Source(ref m)) if m.to_string().contains("ended at 5")),
             "{r:?}"
         );
         assert_eq!(
@@ -1435,7 +1446,12 @@ mod tests {
             mark_text()
         );
         inc.push(0, 0, b"abc").unwrap();
-        assert!(inc.push(0, 10, b"x").unwrap_err().contains("out of order"));
+        assert!(
+            inc.push(0, 10, b"x")
+                .unwrap_err()
+                .to_string()
+                .contains("out of order")
+        );
         inc.abort();
         assert!(!root.join(dir_name(7)).exists());
         assert!(!part_mark(&root.join(dir_name(7))).exists());

@@ -7,6 +7,10 @@ use std::path::Path;
 
 use server::layout::PlanError;
 
+use clip::files::list::{DEPTH_MAX, NAME_MAX, PART_MAX, shown};
+use clip::files::notice::size_text;
+use clip::files::{Fault, MAX_ENTRIES, NameFault, Reason};
+
 use crate::config::Error;
 use crate::i18n::Lang;
 use crate::install::{Error as InstallError, Part};
@@ -149,11 +153,45 @@ pub enum E {
     SumsNotVersion,
     SumsTagNotVersion,
     SumsDiffers,
+    ReasonCopiesAtOnce,
+    ReasonEntriesAtOnce,
+    ReasonNamesAtOnce,
+    ReasonNothingToSend,
+    NameEmpty,
+    NameTooLong,
+    NameChar,
+    NameAbsolute,
+    NameEmptyPart,
+    NamePartTooLong,
+    NamePartNotAllowed,
+    NameDevice,
+    FaultTooManyEntries,
+    FaultFolderWithSize,
+    FaultTwice,
+    FaultBeforeFolder,
+    FaultSizeOverflow,
+    FaultTooDeep,
+    FaultListing,
+    FaultMaking,
+    FaultFreeSpace,
+    FaultCreating,
+    FaultWriting,
+    FaultNoSource,
+    FaultOpen,
+    FaultRead,
+    FaultShorter,
+    FaultAfterLast,
+    FaultOutOfOrder,
+    FaultPastFile,
+    FaultPastTotal,
+    FaultNoFile,
+    FaultEndedShort,
+    FaultSaid,
 }
 
 impl E {
     #[cfg(test)]
-    const ALL: [E; 133] = [
+    const ALL: [E; 167] = [
         E::WeakSecret,
         E::NotASize,
         E::ZeroSize,
@@ -287,6 +325,40 @@ impl E {
         E::SumsNotVersion,
         E::SumsTagNotVersion,
         E::SumsDiffers,
+        E::ReasonCopiesAtOnce,
+        E::ReasonEntriesAtOnce,
+        E::ReasonNamesAtOnce,
+        E::ReasonNothingToSend,
+        E::NameEmpty,
+        E::NameTooLong,
+        E::NameChar,
+        E::NameAbsolute,
+        E::NameEmptyPart,
+        E::NamePartTooLong,
+        E::NamePartNotAllowed,
+        E::NameDevice,
+        E::FaultTooManyEntries,
+        E::FaultFolderWithSize,
+        E::FaultTwice,
+        E::FaultBeforeFolder,
+        E::FaultSizeOverflow,
+        E::FaultTooDeep,
+        E::FaultListing,
+        E::FaultMaking,
+        E::FaultFreeSpace,
+        E::FaultCreating,
+        E::FaultWriting,
+        E::FaultNoSource,
+        E::FaultOpen,
+        E::FaultRead,
+        E::FaultShorter,
+        E::FaultAfterLast,
+        E::FaultOutOfOrder,
+        E::FaultPastFile,
+        E::FaultPastTotal,
+        E::FaultNoFile,
+        E::FaultEndedShort,
+        E::FaultSaid,
     ];
 
     fn all(self) -> [&'static str; 8] {
@@ -1664,6 +1736,346 @@ impl E {
                 "SHA256SUMS est signé comme {a} et la version porte l'étiquette {b}",
                 "SHA256SUMS está firmado como {a} y la versión tiene la etiqueta {b}",
             ],
+            E::ReasonCopiesAtOnce => [
+                "{a} copies are coming in already.",
+                "이미 {a}개의 복사를 받고 있습니다.",
+                "すでに {a} 件のコピーを受信中です。",
+                "已有 {a} 个复制正在接收。",
+                "已有 {a} 個複製正在接收。",
+                "Es kommen schon {a} Kopien herein.",
+                "{a} copies arrivent déjà.",
+                "Ya están llegando {a} copias.",
+            ],
+            E::ReasonEntriesAtOnce => [
+                "The copies coming in would hold more than {a} files and folders.",
+                "받고 있는 복사들을 합치면 파일과 폴더가 {a}개를 넘습니다.",
+                "受信中のコピーを合わせるとファイルとフォルダーが {a} 個を超えます。",
+                "正在接收的复制合计将超过 {a} 个文件和文件夹。",
+                "正在接收的複製合計將超過 {a} 個檔案和資料夾。",
+                "Die hereinkommenden Kopien hätten mehr als {a} Dateien und Ordner.",
+                "Les copies qui arrivent dépasseraient {a} fichiers et dossiers.",
+                "Las copias que llegan superarían {a} archivos y carpetas.",
+            ],
+            E::ReasonNamesAtOnce => [
+                "The names of the copies coming in would take more than {a}.",
+                "받고 있는 복사들의 이름이 합쳐서 {a}를 넘습니다.",
+                "受信中のコピーの名前が合わせて {a} を超えます。",
+                "正在接收的复制的名称合计将超过 {a}。",
+                "正在接收的複製的名稱合計將超過 {a}。",
+                "Die Namen der hereinkommenden Kopien wären größer als {a}.",
+                "Les noms des copies qui arrivent dépasseraient {a}.",
+                "Los nombres de las copias que llegan superarían {a}.",
+            ],
+            E::ReasonNothingToSend => [
+                "There was nothing to send in the copied files.",
+                "복사한 파일에 보낼 것이 없습니다.",
+                "コピーしたファイルに送るものがありません。",
+                "复制的文件中没有可发送的内容。",
+                "複製的檔案中沒有可傳送的內容。",
+                "In den kopierten Dateien war nichts zu senden.",
+                "Il n'y avait rien à envoyer dans les fichiers copiés.",
+                "No había nada que enviar en los archivos copiados.",
+            ],
+            E::NameEmpty => [
+                "A name in the copy is empty.",
+                "복사에 빈 이름이 있습니다.",
+                "コピーに空の名前があります。",
+                "复制中有空名称。",
+                "複製中有空名稱。",
+                "Ein Name in der Kopie ist leer.",
+                "Un nom de la copie est vide.",
+                "Un nombre de la copia está vacío.",
+            ],
+            E::NameTooLong => [
+                "A name in the copy is longer than {a} bytes.",
+                "복사에 {a}바이트보다 긴 이름이 있습니다.",
+                "コピーに {a} バイトを超える名前があります。",
+                "复制中有超过 {a} 字节的名称。",
+                "複製中有超過 {a} 位元組的名稱。",
+                "Ein Name in der Kopie ist länger als {a} Bytes.",
+                "Un nom de la copie dépasse {a} octets.",
+                "Un nombre de la copia supera los {a} bytes.",
+            ],
+            E::NameChar => [
+                "{a}: the character {b} is not allowed.",
+                "{a}: {b} 문자는 쓸 수 없습니다.",
+                "{a}: 文字 {b} は使えません。",
+                "{a}：不允许使用字符 {b}。",
+                "{a}：不允許使用字元 {b}。",
+                "{a}: Das Zeichen {b} ist nicht erlaubt.",
+                "{a} : le caractère {b} n'est pas autorisé.",
+                "{a}: no se permite el carácter {b}.",
+            ],
+            E::NameAbsolute => [
+                "{a} is an absolute path.",
+                "{a}: 절대 경로입니다.",
+                "{a}: 絶対パスです。",
+                "{a}：是绝对路径。",
+                "{a}：是絕對路徑。",
+                "{a} ist ein absoluter Pfad.",
+                "{a} est un chemin absolu.",
+                "{a} es una ruta absoluta.",
+            ],
+            E::NameEmptyPart => [
+                "{a} has an empty part.",
+                "{a}: 비어 있는 경로 부분이 있습니다.",
+                "{a}: 空のパス要素があります。",
+                "{a}：有空的路径部分。",
+                "{a}：有空的路徑部分。",
+                "{a} hat einen leeren Teil.",
+                "{a} a une partie vide.",
+                "{a} tiene una parte vacía.",
+            ],
+            E::NamePartTooLong => [
+                "{a} has a part longer than {b} UTF-16 units.",
+                "{a}: UTF-16 기준 {b}자보다 긴 부분이 있습니다.",
+                "{a}: UTF-16 で {b} 単位を超える部分があります。",
+                "{a}：有超过 {b} 个 UTF-16 单位的部分。",
+                "{a}：有超過 {b} 個 UTF-16 單位的部分。",
+                "{a} hat einen Teil mit mehr als {b} UTF-16-Einheiten.",
+                "{a} a une partie de plus de {b} unités UTF-16.",
+                "{a} tiene una parte de más de {b} unidades UTF-16.",
+            ],
+            E::NamePartNotAllowed => [
+                "{a}: the part {b} is not allowed.",
+                "{a}: {b} 부분은 쓸 수 없습니다.",
+                "{a}: {b} という要素は使えません。",
+                "{a}：不允许 {b} 这一部分。",
+                "{a}：不允許 {b} 這一部分。",
+                "{a}: Der Teil {b} ist nicht erlaubt.",
+                "{a} : la partie {b} n'est pas autorisée.",
+                "{a}: no se permite la parte {b}.",
+            ],
+            E::NameDevice => [
+                "{a}: {b} is a device name on Windows.",
+                "{a}: Windows 의 장치 이름이라 쓸 수 없습니다({b}).",
+                "{a}: {b} は Windows のデバイス名です。",
+                "{a}：{b} 是 Windows 的设备名。",
+                "{a}：{b} 是 Windows 的裝置名稱。",
+                "{a}: {b} ist unter Windows ein Gerätename.",
+                "{a} : {b} est un nom de périphérique sous Windows.",
+                "{a}: {b} es un nombre de dispositivo en Windows.",
+            ],
+            E::FaultTooManyEntries => [
+                "The offer lists {a} files and folders, more than {b}.",
+                "보내온 목록에 파일과 폴더가 {a}개로 {b}개를 넘습니다.",
+                "届いた一覧のファイルとフォルダーが {a} 個で、{b} 個を超えています。",
+                "收到的列表有 {a} 个文件和文件夹，超过了 {b} 个。",
+                "收到的清單有 {a} 個檔案和資料夾，超過了 {b} 個。",
+                "Das Angebot nennt {a} Dateien und Ordner, mehr als {b}.",
+                "L'offre liste {a} fichiers et dossiers, plus de {b}.",
+                "La oferta lista {a} archivos y carpetas, más de {b}.",
+            ],
+            E::FaultFolderWithSize => [
+                "The folder {a} came with a size ({b}).",
+                "폴더 {a}에 크기가 붙어 왔습니다({b}).",
+                "フォルダー {a} にサイズ ({b}) が付いています。",
+                "文件夹 {a} 带有大小({b})。",
+                "資料夾 {a} 帶有大小({b})。",
+                "Der Ordner {a} kam mit einer Größe ({b}).",
+                "Le dossier {a} est venu avec une taille ({b}).",
+                "La carpeta {a} llegó con un tamaño ({b}).",
+            ],
+            E::FaultTwice => [
+                "{a} is listed twice.",
+                "{a}: 목록에 두 번 있습니다.",
+                "{a} が一覧に二回あります。",
+                "{a} 在列表中出现了两次。",
+                "{a} 在清單中出現了兩次。",
+                "{a} ist doppelt aufgeführt.",
+                "{a} est listé deux fois.",
+                "{a} aparece dos veces.",
+            ],
+            E::FaultBeforeFolder => [
+                "{a} comes before its folder.",
+                "{a}: 자기 폴더보다 앞에 있습니다.",
+                "{a} がそのフォルダーより前にあります。",
+                "{a} 出现在它的文件夹之前。",
+                "{a} 出現在它的資料夾之前。",
+                "{a} kommt vor seinem Ordner.",
+                "{a} vient avant son dossier.",
+                "{a} viene antes de su carpeta.",
+            ],
+            E::FaultSizeOverflow => [
+                "The sizes add up past 2^64 bytes.",
+                "크기를 합치면 2^64 바이트를 넘습니다.",
+                "サイズの合計が 2^64 バイトを超えます。",
+                "大小合计超过 2^64 字节。",
+                "大小合計超過 2^64 位元組。",
+                "Die Größen ergeben zusammen mehr als 2^64 Bytes.",
+                "Les tailles additionnées dépassent 2^64 octets.",
+                "Los tamaños suman más de 2^64 bytes.",
+            ],
+            E::FaultTooDeep => [
+                "{a} is more than {b} folders deep.",
+                "{a}: 폴더가 {b}단계보다 깊습니다.",
+                "{a} はフォルダーの階層が {b} を超えています。",
+                "{a} 的文件夹层级超过 {b} 层。",
+                "{a} 的資料夾層級超過 {b} 層。",
+                "{a} liegt mehr als {b} Ordner tief.",
+                "{a} est à plus de {b} dossiers de profondeur.",
+                "{a} está a más de {b} carpetas de profundidad.",
+            ],
+            E::FaultListing => [
+                "The copied files could not be read: {a}.",
+                "복사한 파일을 읽지 못했습니다: {a}.",
+                "コピーしたファイルを読み込めませんでした: {a}。",
+                "无法读取复制的文件：{a}。",
+                "無法讀取複製的檔案：{a}。",
+                "Die kopierten Dateien ließen sich nicht lesen: {a}.",
+                "Les fichiers copiés n'ont pas pu être lus : {a}.",
+                "No se pudieron leer los archivos copiados: {a}.",
+            ],
+            E::FaultMaking => [
+                "Could not make the folder {a}: {b}.",
+                "폴더를 만들지 못했습니다({a}): {b}.",
+                "フォルダーを作成できませんでした({a}): {b}。",
+                "无法创建文件夹 {a}：{b}。",
+                "無法建立資料夾 {a}：{b}。",
+                "Der Ordner {a} ließ sich nicht anlegen: {b}.",
+                "Impossible de créer le dossier {a} : {b}.",
+                "No se pudo crear la carpeta {a}: {b}.",
+            ],
+            E::FaultFreeSpace => [
+                "Could not read the free space of {a}: {b}.",
+                "남은 공간을 알 수 없습니다({a}): {b}.",
+                "{a} の空き容量を読み取れませんでした: {b}。",
+                "无法读取 {a} 的可用空间：{b}。",
+                "無法讀取 {a} 的可用空間：{b}。",
+                "Der freie Platz von {a} ließ sich nicht lesen: {b}.",
+                "Impossible de lire l'espace libre de {a} : {b}.",
+                "No se pudo leer el espacio libre de {a}: {b}.",
+            ],
+            E::FaultCreating => [
+                "Could not create {a}: {b}.",
+                "파일을 만들지 못했습니다({a}): {b}.",
+                "{a} を作成できませんでした: {b}。",
+                "无法创建 {a}：{b}。",
+                "無法建立 {a}：{b}。",
+                "{a} ließ sich nicht anlegen: {b}.",
+                "Impossible de créer {a} : {b}.",
+                "No se pudo crear {a}: {b}.",
+            ],
+            E::FaultWriting => [
+                "Could not write {a}: {b}.",
+                "파일에 쓰지 못했습니다({a}): {b}.",
+                "{a} に書き込めませんでした: {b}。",
+                "无法写入 {a}：{b}。",
+                "無法寫入 {a}：{b}。",
+                "{a} ließ sich nicht schreiben: {b}.",
+                "Impossible d'écrire {a} : {b}.",
+                "No se pudo escribir {a}: {b}.",
+            ],
+            E::FaultNoSource => [
+                "{a} has no file to send it from.",
+                "{a}: 보낼 원본 파일이 없습니다.",
+                "{a} の送信元ファイルがありません。",
+                "{a} 没有可发送的源文件。",
+                "{a} 沒有可傳送的來源檔案。",
+                "{a} hat keine Datei, aus der es gesendet wird.",
+                "{a} n'a pas de fichier d'où l'envoyer.",
+                "{a} no tiene un archivo desde el que enviarlo.",
+            ],
+            E::FaultOpen => [
+                "Could not open {a}: {b}.",
+                "열지 못했습니다({a}): {b}.",
+                "{a} を開けませんでした: {b}。",
+                "无法打开 {a}：{b}。",
+                "無法開啟 {a}：{b}。",
+                "{a} ließ sich nicht öffnen: {b}.",
+                "Impossible d'ouvrir {a} : {b}.",
+                "No se pudo abrir {a}: {b}.",
+            ],
+            E::FaultRead => [
+                "Could not read {a}: {b}.",
+                "읽지 못했습니다({a}): {b}.",
+                "{a} を読み込めませんでした: {b}。",
+                "无法读取 {a}：{b}。",
+                "無法讀取 {a}：{b}。",
+                "{a} ließ sich nicht lesen: {b}.",
+                "Impossible de lire {a} : {b}.",
+                "No se pudo leer {a}: {b}.",
+            ],
+            E::FaultShorter => [
+                "{a} ended at {b} of {c} bytes.",
+                "{a}: {c}바이트 중 {b}바이트에서 끝났습니다.",
+                "{a} は {c} バイト中 {b} バイトで終わりました。",
+                "{a} 在 {c} 字节中的第 {b} 字节处结束。",
+                "{a} 在 {c} 位元組中的第 {b} 位元組處結束。",
+                "{a} endete bei {b} von {c} Bytes.",
+                "{a} s'est arrêté à {b} octets sur {c}.",
+                "{a} terminó en {b} de {c} bytes.",
+            ],
+            E::FaultAfterLast => [
+                "A piece ({a}) came after the last of the {b} files and folders offered.",
+                "보내온 조각({a})이 목록의 파일과 폴더 {b}개를 넘어 왔습니다.",
+                "断片 ({a}) が、届いた一覧の {b} 個のファイルとフォルダーの後に来ました。",
+                "数据块({a})出现在所列 {b} 个文件和文件夹之后。",
+                "資料區塊({a})出現在所列 {b} 個檔案和資料夾之後。",
+                "Ein Stück ({a}) kam nach dem letzten der {b} angebotenen Dateien und Ordner.",
+                "Un morceau ({a}) est arrivé après le dernier des {b} fichiers et dossiers offerts.",
+                "Un fragmento ({a}) llegó después del último de los {b} archivos y carpetas ofrecidos.",
+            ],
+            E::FaultOutOfOrder => [
+                "A piece ({a}) came out of order; {b} was next.",
+                "조각({a})이 순서에 맞지 않게 왔습니다. 다음은 {b} 여야 합니다.",
+                "断片 ({a}) が順番どおりに来ませんでした。次は {b} です。",
+                "数据块({a})顺序不对；下一个应是 {b}。",
+                "資料區塊({a})順序不對；下一個應是 {b}。",
+                "Ein Stück ({a}) kam außer der Reihe; {b} war an der Reihe.",
+                "Un morceau ({a}) est arrivé dans le désordre ; {b} était attendu.",
+                "Un fragmento ({a}) llegó fuera de orden; tocaba {b}.",
+            ],
+            E::FaultPastFile => [
+                "A piece ({a}) runs past the size of its file.",
+                "조각({a})이 파일 크기를 넘습니다.",
+                "断片 ({a}) がファイルのサイズを超えています。",
+                "数据块({a})超出了文件大小。",
+                "資料區塊({a})超出了檔案大小。",
+                "Ein Stück ({a}) reicht über die Größe seiner Datei hinaus.",
+                "Un morceau ({a}) dépasse la taille de son fichier.",
+                "Un fragmento ({a}) supera el tamaño de su archivo.",
+            ],
+            E::FaultPastTotal => [
+                "A piece ({a}) runs past the {b} bytes offered.",
+                "조각({a})이 알려 온 {b}바이트를 넘습니다.",
+                "断片 ({a}) が届いた一覧の {b} バイトを超えています。",
+                "数据块({a})超出了所列的 {b} 字节。",
+                "資料區塊({a})超出了所列的 {b} 位元組。",
+                "Ein Stück ({a}) reicht über die angebotenen {b} Bytes hinaus.",
+                "Un morceau ({a}) dépasse les {b} octets offerts.",
+                "Un fragmento ({a}) supera los {b} bytes ofrecidos.",
+            ],
+            E::FaultNoFile => [
+                "No file was open to write a piece to.",
+                "조각을 쓸 파일이 열려 있지 않았습니다.",
+                "断片を書き込むファイルが開いていませんでした。",
+                "没有打开可写入数据块的文件。",
+                "沒有開啟可寫入資料區塊的檔案。",
+                "Keine Datei war offen, um ein Stück zu schreiben.",
+                "Aucun fichier n'était ouvert pour y écrire un morceau.",
+                "No había ningún archivo abierto para escribir un fragmento.",
+            ],
+            E::FaultEndedShort => [
+                "The copy ended with {a} of {b} bytes.",
+                "{b}바이트 중 {a}바이트만 받고 끝났습니다.",
+                "{b} バイト中 {a} バイトで終わりました。",
+                "复制在 {b} 字节中的 {a} 字节处结束。",
+                "複製在 {b} 位元組中的 {a} 位元組處結束。",
+                "Die Kopie endete mit {a} von {b} Bytes.",
+                "La copie s'est terminée avec {a} octets sur {b}.",
+                "La copia terminó con {a} de {b} bytes.",
+            ],
+            E::FaultSaid => [
+                "The copy it came from was not received: {a}.",
+                "전달하던 복사를 받지 못했습니다: {a}.",
+                "元のコピーを受信できませんでした: {a}。",
+                "所转发的复制未能接收：{a}。",
+                "所轉送的複製未能接收：{a}。",
+                "Die Kopie, aus der sie kam, wurde nicht empfangen: {a}.",
+                "La copie d'où elle venait n'a pas été reçue : {a}.",
+                "La copia de la que venía no se recibió: {a}.",
+            ],
         }
     }
 
@@ -1873,6 +2285,107 @@ fn sums(e: &SumsError, lang: Lang) -> String {
         SumsError::NotVersion(v) => one(E::SumsNotVersion, &quoted(v)),
         SumsError::TagNotVersion(tag) => one(E::SumsTagNotVersion, &quoted(tag)),
         SumsError::Differs { version, tag } => E::SumsDiffers.fill(lang, version, tag),
+    }
+}
+
+/// What a copy's reason, one the notifications have no words of their own
+/// for, says in `lang`: those of copies coming in at once, nothing to send,
+/// and what went wrong with the files.
+pub fn copy_reason(why: &Reason, lang: Lang) -> String {
+    use clip::files::{COMING_ENTRIES_MAX, COMING_MAX, COMING_NAMES_MAX};
+    let n = |k: E, n: usize| k.fill(lang, &n.to_string(), "");
+    match why {
+        Reason::CopiesAtOnce => n(E::ReasonCopiesAtOnce, COMING_MAX),
+        Reason::EntriesAtOnce => n(E::ReasonEntriesAtOnce, COMING_ENTRIES_MAX),
+        Reason::NamesAtOnce => {
+            let size = size_text(COMING_NAMES_MAX as u64);
+            E::ReasonNamesAtOnce.fill(lang, &size, "")
+        }
+        Reason::NothingToSend => E::ReasonNothingToSend.text(lang).to_string(),
+        Reason::Failed(f) => fault(f, lang),
+        other => crate::notify::reason_text(other, lang),
+    }
+}
+
+/// What went wrong with the files of a copy, in `lang`.
+fn fault(f: &Fault, lang: Lang) -> String {
+    let path = |p: &Path| p.display().to_string();
+    let piece = |index: &u32, offset: &u64| format!("{index}@{offset}");
+    match f {
+        Fault::Name(n) => name_fault(n, lang),
+        Fault::TooManyEntries(n) => {
+            E::FaultTooManyEntries.fill(lang, &n.to_string(), &MAX_ENTRIES.to_string())
+        }
+        Fault::FolderWithSize { name, size } => {
+            E::FaultFolderWithSize.fill(lang, &shown(name), &size_text(*size))
+        }
+        Fault::Twice(name) => E::FaultTwice.fill(lang, &shown(name), ""),
+        Fault::BeforeFolder(name) => E::FaultBeforeFolder.fill(lang, &shown(name), ""),
+        Fault::SizeOverflow => E::FaultSizeOverflow.text(lang).to_string(),
+        Fault::TooDeep(p) => E::FaultTooDeep.fill(lang, &path(p), &DEPTH_MAX.to_string()),
+        Fault::Listing(why) => E::FaultListing.fill(lang, why, ""),
+        Fault::Making(p, why) => E::FaultMaking.fill(lang, &path(p), why),
+        Fault::FreeSpace(p, why) => E::FaultFreeSpace.fill(lang, &path(p), why),
+        Fault::Creating(name, why) => E::FaultCreating.fill(lang, &shown(name), why),
+        Fault::Writing(name, why) => E::FaultWriting.fill(lang, &shown(name), why),
+        Fault::NoSource(name) => E::FaultNoSource.fill(lang, &shown(name), ""),
+        Fault::Open(src, why) => E::FaultOpen.fill(lang, src, why),
+        Fault::Read(src, why) => E::FaultRead.fill(lang, src, why),
+        Fault::Shorter { src, at, size } => {
+            E::FaultShorter.fill3(lang, src, &at.to_string(), &size.to_string())
+        }
+        Fault::AfterLast {
+            index,
+            offset,
+            count,
+        } => E::FaultAfterLast.fill(lang, &piece(index, offset), &count.to_string()),
+        Fault::OutOfOrder {
+            index,
+            offset,
+            want_index,
+            want_offset,
+        } => E::FaultOutOfOrder.fill(
+            lang,
+            &piece(index, offset),
+            &format!("{want_index}@{want_offset}"),
+        ),
+        Fault::PastFile { index, offset } => E::FaultPastFile.fill(lang, &piece(index, offset), ""),
+        Fault::PastTotal {
+            index,
+            offset,
+            total,
+        } => E::FaultPastTotal.fill(lang, &piece(index, offset), &total.to_string()),
+        Fault::NoFile => E::FaultNoFile.text(lang).to_string(),
+        Fault::EndedShort { received, total } => {
+            E::FaultEndedShort.fill(lang, &received.to_string(), &total.to_string())
+        }
+        Fault::Checksum => crate::notify::reason_text(&Reason::Checksum, lang),
+        // A reason said as text: in words of the language when it is one
+        // of the copy code's own.
+        Fault::Said(why) => match Reason::of(why) {
+            Reason::Failed(Fault::Said(_)) => E::FaultSaid.fill(lang, why, ""),
+            known => crate::notify::reason_text(&known, lang),
+        },
+    }
+}
+
+/// What is wrong with a name of a copy, in `lang`.
+fn name_fault(n: &NameFault, lang: Lang) -> String {
+    match n {
+        NameFault::Empty => E::NameEmpty.text(lang).to_string(),
+        NameFault::TooLong => E::NameTooLong.fill(lang, &NAME_MAX.to_string(), ""),
+        NameFault::Char { name, ch } => {
+            E::NameChar.fill(lang, &shown(name), &ch.escape_unicode().to_string())
+        }
+        NameFault::Absolute(name) => E::NameAbsolute.fill(lang, &shown(name), ""),
+        NameFault::EmptyPart(name) => E::NameEmptyPart.fill(lang, &shown(name), ""),
+        NameFault::PartTooLong(name) => {
+            E::NamePartTooLong.fill(lang, &shown(name), &PART_MAX.to_string())
+        }
+        NameFault::PartNotAllowed { name, part } => {
+            E::NamePartNotAllowed.fill(lang, &shown(name), &shown(part))
+        }
+        NameFault::Device { name, part } => E::NameDevice.fill(lang, &shown(name), &shown(part)),
     }
 }
 
@@ -2261,6 +2774,158 @@ mod tests {
                 Lang::Ko
             ),
             "지우지 못함(프로그램): Permission denied (os error 13)"
+        );
+    }
+
+    /// One of each copy reason the notifications take from here, every
+    /// fault and every name fault among them.
+    fn copy_reasons() -> Vec<Reason> {
+        let why = || "Permission denied (os error 13)".to_string();
+        let name = || "a.txt".to_string();
+        let names = vec![
+            NameFault::Empty,
+            NameFault::TooLong,
+            NameFault::Char {
+                name: name(),
+                ch: '\u{202e}',
+            },
+            NameFault::Absolute(name()),
+            NameFault::EmptyPart(name()),
+            NameFault::PartTooLong(name()),
+            NameFault::PartNotAllowed {
+                name: name(),
+                part: "..".into(),
+            },
+            NameFault::Device {
+                name: name(),
+                part: "CON".into(),
+            },
+        ];
+        for n in &names {
+            match n {
+                NameFault::Empty
+                | NameFault::TooLong
+                | NameFault::Char { .. }
+                | NameFault::Absolute(_)
+                | NameFault::EmptyPart(_)
+                | NameFault::PartTooLong(_)
+                | NameFault::PartNotAllowed { .. }
+                | NameFault::Device { .. } => {}
+            }
+        }
+        let mut faults: Vec<Fault> = names.into_iter().map(Fault::Name).collect();
+        faults.extend([
+            Fault::TooManyEntries(200_000),
+            Fault::FolderWithSize {
+                name: name(),
+                size: 5,
+            },
+            Fault::Twice(name()),
+            Fault::BeforeFolder(name()),
+            Fault::SizeOverflow,
+            Fault::TooDeep(PathBuf::from("/h/deep")),
+            Fault::Listing(why()),
+            Fault::Making(PathBuf::from("/h/in"), why()),
+            Fault::FreeSpace(PathBuf::from("/h/in"), why()),
+            Fault::Creating(name(), why()),
+            Fault::Writing(name(), why()),
+            Fault::NoSource(name()),
+            Fault::Open("/h/a.txt".into(), why()),
+            Fault::Read("/h/a.txt".into(), why()),
+            Fault::Shorter {
+                src: "/h/a.txt".into(),
+                at: 5,
+                size: 9,
+            },
+            Fault::AfterLast {
+                index: 3,
+                offset: 0,
+                count: 2,
+            },
+            Fault::OutOfOrder {
+                index: 1,
+                offset: 4,
+                want_index: 1,
+                want_offset: 0,
+            },
+            Fault::PastFile {
+                index: 0,
+                offset: 0,
+            },
+            Fault::PastTotal {
+                index: 0,
+                offset: 0,
+                total: 9,
+            },
+            Fault::NoFile,
+            Fault::EndedShort {
+                received: 5,
+                total: 9,
+            },
+            Fault::Checksum,
+            Fault::Said("disk on fire".into()),
+            Fault::Said("called off".into()),
+        ]);
+        for f in &faults {
+            match f {
+                Fault::Name(_)
+                | Fault::TooManyEntries(_)
+                | Fault::FolderWithSize { .. }
+                | Fault::Twice(_)
+                | Fault::BeforeFolder(_)
+                | Fault::SizeOverflow
+                | Fault::TooDeep(_)
+                | Fault::Listing(_)
+                | Fault::Making(..)
+                | Fault::FreeSpace(..)
+                | Fault::Creating(..)
+                | Fault::Writing(..)
+                | Fault::NoSource(_)
+                | Fault::Open(..)
+                | Fault::Read(..)
+                | Fault::Shorter { .. }
+                | Fault::AfterLast { .. }
+                | Fault::OutOfOrder { .. }
+                | Fault::PastFile { .. }
+                | Fault::PastTotal { .. }
+                | Fault::NoFile
+                | Fault::EndedShort { .. }
+                | Fault::Checksum
+                | Fault::Said(_) => {}
+            }
+        }
+        let mut all = vec![
+            Reason::CopiesAtOnce,
+            Reason::EntriesAtOnce,
+            Reason::NamesAtOnce,
+            Reason::NothingToSend,
+        ];
+        all.extend(faults.into_iter().map(Reason::Failed));
+        all
+    }
+
+    #[test]
+    fn copy_reasons_are_said_in_every_language() {
+        for why in copy_reasons() {
+            let texts = Lang::ALL.map(|l| copy_reason(&why, l));
+            for (lang, t) in Lang::ALL.iter().zip(&texts).skip(1) {
+                assert!(!t.trim().is_empty(), "{why:?} {lang:?}");
+                assert_ne!(t, &texts[0], "{why:?} {lang:?}: as in English");
+                assert!(
+                    !t.contains("{a}") && !t.contains("{b}"),
+                    "{why:?} {lang:?}: {t}"
+                );
+            }
+        }
+        assert_eq!(
+            copy_reason(
+                &Reason::Failed(Fault::Writing(
+                    "a.txt".into(),
+                    "No space left on device (os error 28)".into()
+                )),
+                Lang::Ko
+            ),
+            "파일에 쓰지 못했습니다(\"a.txt\"): No space left on device (os error 28)."
         );
     }
 

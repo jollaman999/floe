@@ -8,10 +8,11 @@
 //! channel; a [`super::Files`] can be given one of its own instead (tests).
 
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use super::list::OFFER_MAX;
-use super::{MAX_ENTRIES, lock};
+use super::list::{DEPTH_MAX, NAME_MAX, OFFER_MAX, PART_MAX, shown};
+use super::{COMING_ENTRIES_MAX, COMING_MAX, COMING_NAMES_MAX, MAX_ENTRIES, lock};
 
 /// Why a copy was not sent or not received.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,8 +40,228 @@ pub enum Reason {
     Timeout { secs: u64 },
     /// Called off: a newer clipboard change, or the peer.
     CalledOff,
-    /// Anything else, as logged (English).
-    Other(String),
+    /// [`COMING_MAX`] copies are coming in already.
+    CopiesAtOnce,
+    /// The copies coming in would hold more than [`COMING_ENTRIES_MAX`]
+    /// entries.
+    EntriesAtOnce,
+    /// The copies coming in would have names past [`COMING_NAMES_MAX`]
+    /// bytes.
+    NamesAtOnce,
+    /// The copied files have nothing to send in them.
+    NothingToSend,
+    /// Something went wrong with the files themselves.
+    Failed(Fault),
+}
+
+/// What is wrong with a name in a copy. Shown as [`shown`] shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NameFault {
+    Empty,
+    /// Longer than [`NAME_MAX`] bytes.
+    TooLong,
+    /// The name holds the character `ch`, which is not taken.
+    Char {
+        name: String,
+        ch: char,
+    },
+    Absolute(String),
+    EmptyPart(String),
+    /// A part longer than [`PART_MAX`] UTF-16 units.
+    PartTooLong(String),
+    /// The part `part` is not taken (`.`, `..`, dots and spaces only).
+    PartNotAllowed {
+        name: String,
+        part: String,
+    },
+    /// The part `part` is a device name on Windows.
+    Device {
+        name: String,
+        part: String,
+    },
+}
+
+impl fmt::Display for NameFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NameFault::Empty => f.write_str("empty name"),
+            NameFault::TooLong => write!(f, "name longer than {NAME_MAX} bytes"),
+            NameFault::Char { name, ch } => write!(
+                f,
+                "{}: character {} not allowed",
+                shown(name),
+                ch.escape_unicode()
+            ),
+            NameFault::Absolute(name) => write!(f, "{}: absolute path", shown(name)),
+            NameFault::EmptyPart(name) => write!(f, "{}: empty part", shown(name)),
+            NameFault::PartTooLong(name) => write!(
+                f,
+                "{}: part longer than {PART_MAX} UTF-16 units",
+                shown(name)
+            ),
+            NameFault::PartNotAllowed { name, part } => {
+                write!(f, "{}: part {} not allowed", shown(name), shown(part))
+            }
+            NameFault::Device { name, part } => write!(
+                f,
+                "{}: {} is a device name on Windows",
+                shown(name),
+                shown(part)
+            ),
+        }
+    }
+}
+
+/// What went wrong with the files of a copy here. Said in English by
+/// [`fmt::Display`], as the log has it; the notifications say it in the
+/// user's language. What the system said is kept as it said it, and names
+/// as [`shown`] shows them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fault {
+    /// A name of the copy is not taken.
+    Name(NameFault),
+    /// The offer lists `.0` entries, more than [`MAX_ENTRIES`].
+    TooManyEntries(usize),
+    /// The offer lists the folder `name` with a size.
+    FolderWithSize { name: String, size: u64 },
+    /// The offer lists `.0` twice.
+    Twice(String),
+    /// The offer lists `.0` before its folder.
+    BeforeFolder(String),
+    /// The sizes add up past 2^64 bytes.
+    SizeOverflow,
+    /// The folder `.0` is more than [`DEPTH_MAX`] folders deep.
+    TooDeep(PathBuf),
+    /// Listing the copied files failed: what the system said.
+    Listing(String),
+    /// Making the folder `.0` failed: what the system said.
+    Making(PathBuf, String),
+    /// The free space of `.0` could not be read: what the system said.
+    FreeSpace(PathBuf, String),
+    /// Creating the file `.0` failed: what the system said.
+    Creating(String, String),
+    /// Writing the file `.0` failed: what the system said.
+    Writing(String, String),
+    /// The entry `.0` has no file to send it from.
+    NoSource(String),
+    /// Opening `.0` to send it failed: what the system said.
+    Open(String, String),
+    /// Reading `.0` to send it failed: what the system said.
+    Read(String, String),
+    /// `src` ended at `at` of its `size` bytes.
+    Shorter { src: String, at: u64, size: u64 },
+    /// The piece `index`@`offset` came after the last of the `count`
+    /// entries offered.
+    AfterLast {
+        index: u32,
+        offset: u64,
+        count: usize,
+    },
+    /// The piece `index`@`offset` came out of order.
+    OutOfOrder {
+        index: u32,
+        offset: u64,
+        want_index: usize,
+        want_offset: u64,
+    },
+    /// The piece `index`@`offset` runs past its file's size.
+    PastFile { index: u32, offset: u64 },
+    /// The piece `index`@`offset` runs past the `total` bytes offered.
+    PastTotal { index: u32, offset: u64, total: u64 },
+    /// No file was open to write a piece to.
+    NoFile,
+    /// The copy ended with `received` of `total` bytes.
+    EndedShort { received: u64, total: u64 },
+    /// The SHA-256 of what came does not match the sender's.
+    Checksum,
+    /// A copy this one came from ended, as its reason says in English.
+    Said(String),
+}
+
+impl Fault {
+    /// The fault a part of the copy code said as `why` in English.
+    pub(crate) fn said(why: &str) -> Fault {
+        if why == WHY_SHA {
+            Fault::Checksum
+        } else {
+            Fault::Said(why.to_owned())
+        }
+    }
+}
+
+impl fmt::Display for Fault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Fault::Name(e) => write!(f, "{e}"),
+            Fault::TooManyEntries(n) => write!(f, "{n} entries, more than {MAX_ENTRIES}"),
+            Fault::FolderWithSize { name, size } => {
+                write!(f, "folder {} with size {size}", shown(name))
+            }
+            Fault::Twice(name) => write!(f, "{} listed twice", shown(name)),
+            Fault::BeforeFolder(name) => write!(f, "{} comes before its folder", shown(name)),
+            Fault::SizeOverflow => f.write_str("sizes add up past 2^64 bytes"),
+            Fault::TooDeep(p) => write!(f, "{}: more than {DEPTH_MAX} folders deep", p.display()),
+            Fault::Listing(e) | Fault::Said(e) => f.write_str(e),
+            Fault::Making(p, e) => write!(f, "making {}: {e}", p.display()),
+            Fault::FreeSpace(p, e) => write!(f, "free space of {}: {e}", p.display()),
+            Fault::Creating(name, e) => write!(f, "creating {}: {e}", shown(name)),
+            Fault::Writing(name, e) => write!(f, "writing {}: {e}", shown(name)),
+            Fault::NoSource(name) => write!(f, "{name}: no source"),
+            Fault::Open(src, e) => write!(f, "{src}: open: {e}"),
+            Fault::Read(src, e) => write!(f, "{src}: read: {e}"),
+            Fault::Shorter { src, at, size } => write!(f, "{src}: ended at {at} of {size} bytes"),
+            Fault::AfterLast {
+                index,
+                offset,
+                count,
+            } => write!(
+                f,
+                "piece {index}@{offset} after the last of the {count} entries the offer declared"
+            ),
+            Fault::OutOfOrder {
+                index,
+                offset,
+                want_index,
+                want_offset,
+            } => write!(
+                f,
+                "piece {index}@{offset} out of order, expected {want_index}@{want_offset}"
+            ),
+            Fault::PastFile { index, offset } => {
+                write!(f, "piece {index}@{offset} runs past the file's size")
+            }
+            Fault::PastTotal {
+                index,
+                offset,
+                total,
+            } => write!(
+                f,
+                "piece {index}@{offset} runs past the {total} bytes the offer declared"
+            ),
+            Fault::NoFile => f.write_str("no file open"),
+            Fault::EndedShort { received, total } => {
+                write!(f, "ended with {received} of {total} bytes")
+            }
+            Fault::Checksum => f.write_str(WHY_SHA),
+        }
+    }
+}
+
+impl std::error::Error for Fault {}
+
+/// A fault of the files, as the reason a copy did not go.
+impl From<Fault> for Reason {
+    fn from(f: Fault) -> Reason {
+        match f {
+            Fault::Checksum => Reason::Checksum,
+            f => Reason::Failed(f),
+        }
+    }
+}
+
+/// The fault inside an error of [`list::list`], when it holds one.
+pub(crate) fn fault_of(e: &std::io::Error) -> Option<Fault> {
+    e.get_ref()?.downcast_ref::<Fault>().cloned()
 }
 
 /// Text the copy code passes in [`super::Finished`] and the log, read back
@@ -63,7 +284,7 @@ impl Reason {
             WHY_CALLED_OFF | WHY_PEER_CALLED_OFF | WHY_REPLACED => Reason::CalledOff,
             WHY_SHA => Reason::Checksum,
             w if w.starts_with(WHY_CHANNEL_FAILED) => Reason::ConnectionLost,
-            w => Reason::Other(w.to_owned()),
+            w => Reason::Failed(Fault::Said(w.to_owned())),
         }
     }
 }
@@ -97,7 +318,18 @@ impl fmt::Display for Reason {
             Reason::Quit => f.write_str(WHY_QUIT),
             Reason::Timeout { secs } => write!(f, "no part of the files came for {secs} s"),
             Reason::CalledOff => f.write_str(WHY_CALLED_OFF),
-            Reason::Other(s) => f.write_str(s),
+            Reason::CopiesAtOnce => write!(f, "{COMING_MAX} copies coming in already"),
+            Reason::EntriesAtOnce => {
+                write!(
+                    f,
+                    "more than {COMING_ENTRIES_MAX} entries coming in at once"
+                )
+            }
+            Reason::NamesAtOnce => {
+                write!(f, "names past {COMING_NAMES_MAX} bytes coming in at once")
+            }
+            Reason::NothingToSend => f.write_str("nothing to send"),
+            Reason::Failed(fault) => write!(f, "{fault}"),
         }
     }
 }
@@ -212,8 +444,13 @@ mod tests {
         assert_eq!(Reason::of(WHY_REPLACED), Reason::CalledOff);
         assert_eq!(
             Reason::of("writing a.txt: no room"),
-            Reason::Other("writing a.txt: no room".into())
+            Reason::Failed(Fault::Said("writing a.txt: no room".into()))
         );
+        assert_eq!(
+            Reason::from(Fault::Writing("a.txt".into(), "no room".into())).to_string(),
+            "writing \"a.txt\": no room"
+        );
+        assert_eq!(Reason::from(Fault::said(WHY_SHA)), Reason::Checksum);
         assert_eq!(
             Reason::NoSpace {
                 needs: 6 << 30,

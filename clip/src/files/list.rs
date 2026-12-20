@@ -9,19 +9,20 @@ use std::path::{Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
 
 use super::MAX_ENTRIES;
+use super::notice::{Fault, NameFault};
 
 /// Longest name in an offer, in bytes.
-const NAME_MAX: usize = 4096;
+pub const NAME_MAX: usize = 4096;
 /// Longest part of a name in an offer, in UTF-16 units: what Windows and
 /// macOS take. A receiver whose system takes less shortens it (see
 /// [`Rules`]).
-const PART_MAX: usize = 255;
+pub const PART_MAX: usize = 255;
 /// Most bytes the names and sizes of one offer take on the wire. An offer
 /// goes in parts of a frame each (`Msg::FileOfferMore`); this bounds what a
 /// receiver holds while they come.
 pub const OFFER_MAX: usize = 64 << 20;
 /// Deepest folder followed when listing.
-const DEPTH_MAX: usize = 64;
+pub const DEPTH_MAX: usize = 64;
 
 /// One entry of an offer: a file, or a folder when `dir`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,45 +111,40 @@ pub fn shown(name: &str) -> String {
 /// `...` or `. `), no `\`, `:` (drive letters, streams), NUL or other control
 /// characters, no direction characters ([`bidi_control`]), and no Windows
 /// device name. Error texts show the name as [`shown`] does.
-pub fn check_name(name: &str) -> Result<(), String> {
+pub fn check_name(name: &str) -> Result<(), NameFault> {
     if name.is_empty() {
-        return Err("empty name".into());
+        return Err(NameFault::Empty);
     }
     if name.len() > NAME_MAX {
-        return Err(format!("name longer than {NAME_MAX} bytes"));
+        return Err(NameFault::TooLong);
     }
-    if let Some(c) = name
+    if let Some(ch) = name
         .chars()
         .find(|&c| matches!(c, '\\' | ':') || c.is_control() || bidi_control(c))
     {
-        return Err(format!(
-            "{}: character {} not allowed",
-            shown(name),
-            c.escape_unicode()
-        ));
+        return Err(NameFault::Char {
+            name: name.to_owned(),
+            ch,
+        });
     }
     if name.starts_with('/') {
-        return Err(format!("{}: absolute path", shown(name)));
+        return Err(NameFault::Absolute(name.to_owned()));
     }
     for part in name.split('/') {
         if part.is_empty() {
-            return Err(format!("{}: empty part", shown(name)));
+            return Err(NameFault::EmptyPart(name.to_owned()));
         }
         if part.encode_utf16().count() > PART_MAX {
-            return Err(format!(
-                "{}: part longer than {PART_MAX} UTF-16 units",
-                shown(name)
-            ));
+            return Err(NameFault::PartTooLong(name.to_owned()));
         }
+        let fault = |part: &str| (name.to_owned(), part.to_owned());
         if part.trim_end_matches(['.', ' ']).is_empty() {
-            return Err(format!("{}: part {} not allowed", shown(name), shown(part)));
+            let (name, part) = fault(part);
+            return Err(NameFault::PartNotAllowed { name, part });
         }
         if reserved_on_windows(part) {
-            return Err(format!(
-                "{}: {} is a device name on Windows",
-                shown(name),
-                shown(part)
-            ));
+            let (name, part) = fault(part);
+            return Err(NameFault::Device { name, part });
         }
     }
     Ok(())
@@ -336,7 +332,7 @@ impl Names {
 
 /// The names top-level items `names` (those of a `DragFiles`) are received
 /// at here: as [`from_wire`] names them on this system.
-pub fn local_top_names(names: &[String]) -> Result<Vec<String>, String> {
+pub fn local_top_names(names: &[String]) -> Result<Vec<String>, NameFault> {
     let mut here = Names::new(Rules::HERE);
     names
         .iter()
@@ -355,9 +351,9 @@ pub fn local_top_names(names: &[String]) -> Result<Vec<String>, String> {
 /// there) is cut short or gets a number (see [`Names::unique`]); what is in
 /// a renamed folder goes with it. How large a copy may be is up to the room
 /// where it lands (see `super::space`).
-pub fn from_wire(files: &[(String, u64)], rules: Rules) -> Result<(Vec<Entry>, usize), String> {
+pub fn from_wire(files: &[(String, u64)], rules: Rules) -> Result<(Vec<Entry>, usize), Fault> {
     if files.len() > MAX_ENTRIES {
-        return Err(format!("{} entries, more than {MAX_ENTRIES}", files.len()));
+        return Err(Fault::TooManyEntries(files.len()));
     }
     let mut out = Vec::with_capacity(files.len());
     let mut seen = HashSet::new();
@@ -372,17 +368,20 @@ pub fn from_wire(files: &[(String, u64)], rules: Rules) -> Result<(Vec<Entry>, u
             Some(n) => (n, true),
             None => (raw.as_str(), false),
         };
-        check_name(name)?;
+        check_name(name).map_err(Fault::Name)?;
         if dir && *size != 0 {
-            return Err(format!("folder {} with size {size}", shown(name)));
+            return Err(Fault::FolderWithSize {
+                name: name.to_owned(),
+                size: *size,
+            });
         }
         if !seen.insert(name) {
-            return Err(format!("{} listed twice", shown(name)));
+            return Err(Fault::Twice(name.to_owned()));
         }
         let local = match name.rsplit_once('/') {
             Some((parent, part)) => {
                 let Some((at, names)) = dirs.get_mut(parent) else {
-                    return Err(format!("{} comes before its folder", shown(name)));
+                    return Err(Fault::BeforeFolder(name.to_owned()));
                 };
                 let given = names.unique(part);
                 if given != part {
@@ -401,9 +400,7 @@ pub fn from_wire(files: &[(String, u64)], rules: Rules) -> Result<(Vec<Entry>, u
         if dir {
             dirs.insert(name, (local.clone(), Names::new(rules)));
         }
-        total = total
-            .checked_add(*size)
-            .ok_or_else(|| "sizes add up past 2^64 bytes".to_string())?;
+        total = total.checked_add(*size).ok_or(Fault::SizeOverflow)?;
         out.push(Entry {
             name: local,
             size: *size,
@@ -563,8 +560,8 @@ struct Lister {
     left_out: usize,
 }
 
-fn invalid(msg: String) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, msg)
+fn invalid(fault: Fault) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, fault)
 }
 
 /// The error inside what [`expand`] returns past [`MAX_ENTRIES`].
@@ -620,7 +617,7 @@ impl Lister {
     }
 
     fn push(&mut self, e: Entry) -> io::Result<()> {
-        check_name(&e.name).map_err(invalid)?;
+        check_name(&e.name).map_err(|n| invalid(Fault::Name(n)))?;
         if self.out.len() >= MAX_ENTRIES {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, TooMany));
         }
@@ -631,7 +628,7 @@ impl Lister {
         self.total = self
             .total
             .checked_add(e.size)
-            .ok_or_else(|| invalid("sizes add up past 2^64 bytes".into()))?;
+            .ok_or_else(|| invalid(Fault::SizeOverflow))?;
         self.out.push(e);
         Ok(())
     }
@@ -647,10 +644,7 @@ impl Lister {
 
     fn dir(&mut self, p: &Path, name: String, depth: usize) -> io::Result<()> {
         if depth >= DEPTH_MAX {
-            return Err(invalid(format!(
-                "{}: more than {DEPTH_MAX} folders deep",
-                p.display()
-            )));
+            return Err(invalid(Fault::TooDeep(p.to_path_buf())));
         }
         self.push(Entry {
             name: name.clone(),
@@ -965,11 +959,13 @@ mod tests {
             format!("\"{}\u{2026}\"", "\u{d55c}".repeat(SHOWN_MAX))
         );
         let bad = format!("{}\u{202e}gpj.exe", "<b>x</b>".repeat(400));
-        let e = check_name(&bad).unwrap_err();
+        let e = check_name(&bad).unwrap_err().to_string();
         assert!(e.chars().count() < 2 * SHOWN_MAX, "{e}");
         assert!(e.ends_with("character \\u{202e} not allowed"), "{e}");
         assert!(!e.contains('\u{202e}'), "{e}");
-        let e = from_wire(&[(format!("{}/x", "d".repeat(200)), 1)], Rules::HERE).unwrap_err();
+        let e = from_wire(&[(format!("{}/x", "d".repeat(200)), 1)], Rules::HERE)
+            .unwrap_err()
+            .to_string();
         assert!(e.chars().count() < 2 * SHOWN_MAX, "{e}");
     }
 

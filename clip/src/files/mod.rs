@@ -90,7 +90,7 @@ pub mod virtual_win;
 pub use list::{
     Entry, check_name, gnome_copied_files, parse_gnome_copied_files, parse_uri_list, uri_list,
 };
-pub use notice::{Notice, Reason, Reporter, report, report_to};
+pub use notice::{Fault, NameFault, Notice, Reason, Reporter, report, report_to};
 pub use paste::{Answer, Paste};
 pub use transfer::{
     Incoming, Keep, Outgoing, SendEnd, SendError, Step, dir_name, keep, remove_dir,
@@ -148,12 +148,12 @@ const SENT_KEPT: usize = 256;
 /// Most copies coming in at once; one more is refused. A person's copies
 /// are one for the clipboard (a newer one calls it off) and drags, each a
 /// gesture of its own; each copy coming in holds its list and a folder.
-const COMING_MAX: usize = 256;
+pub const COMING_MAX: usize = 256;
 /// Most entries, and bytes of names in the offers, the copies coming in
 /// hold in all: those of four copies as large as one may be
 /// ([`MAX_ENTRIES`], [`list::OFFER_MAX`]); a copy past them is refused.
-const COMING_ENTRIES_MAX: usize = 4 * MAX_ENTRIES;
-const COMING_NAMES_MAX: usize = 4 * list::OFFER_MAX;
+pub const COMING_ENTRIES_MAX: usize = 4 * MAX_ENTRIES;
+pub const COMING_NAMES_MAX: usize = 4 * list::OFFER_MAX;
 
 fn note(msg: &str) {
     eprintln!("clip: files: {msg}");
@@ -594,17 +594,11 @@ impl In {
             (e.saturating_add(t.listed.0), n.saturating_add(t.listed.1))
         });
         if self.copies.len() >= COMING_MAX {
-            Some(Reason::Other(format!(
-                "{COMING_MAX} copies coming in already"
-            )))
+            Some(Reason::CopiesAtOnce)
         } else if entries > COMING_ENTRIES_MAX {
-            Some(Reason::Other(format!(
-                "more than {COMING_ENTRIES_MAX} entries coming in at once"
-            )))
+            Some(Reason::EntriesAtOnce)
         } else if names > COMING_NAMES_MAX {
-            Some(Reason::Other(format!(
-                "names past {COMING_NAMES_MAX} bytes coming in at once"
-            )))
+            Some(Reason::NamesAtOnce)
         } else {
             None
         }
@@ -882,13 +876,13 @@ impl Shared {
         let total = files
             .iter()
             .try_fold(0u64, |t, (_, n)| t.checked_add(*n))
-            .ok_or_else(|| Reason::Other("sizes add up past 2^64 bytes".into()))?;
+            .ok_or(Reason::Failed(Fault::SizeOverflow))?;
         let (free, limit) = self.room();
-        let at = |what: &str, e: io::Error| {
-            Reason::Other(format!("{what} {}: {e}", self.root.display()))
-        };
-        fs::create_dir_all(&self.root).map_err(|e| at("making", e))?;
-        let free = free(&self.root).map_err(|e| at("free space of", e))?;
+        let root = || self.root.clone();
+        fs::create_dir_all(&self.root)
+            .map_err(|e| Reason::Failed(Fault::Making(root(), e.to_string())))?;
+        let free = free(&self.root)
+            .map_err(|e| Reason::Failed(Fault::FreeSpace(root(), e.to_string())))?;
         space::check(total, total.saturating_add(others), free, limit)?;
         Ok(total)
     }
@@ -898,7 +892,7 @@ impl Shared {
     fn still_fits(&self, got: u64, total: u64, others: u64) -> Result<(), Reason> {
         let (free, limit) = self.room();
         let free = free(&self.root)
-            .map_err(|e| Reason::Other(format!("free space of {}: {e}", self.root.display())))?;
+            .map_err(|e| Reason::Failed(Fault::FreeSpace(self.root.clone(), e.to_string())))?;
         let left = (total - got.min(total)).saturating_add(others);
         space::check(total, left, free, limit)
     }
@@ -1678,7 +1672,7 @@ fn offered(
         Some(why) => Err(why),
         None => s
             .admit(files, others)
-            .and_then(|_| Incoming::start(&s.root, id, files).map_err(Reason::Other)),
+            .and_then(|_| Incoming::start(&s.root, id, files).map_err(Reason::from)),
     };
     let mut st = lock(&s.incoming);
     let Some(i) = st.position(id, serial) else {
@@ -1827,7 +1821,7 @@ fn piece(s: &Shared, id: u64, index: u32, offset: u64, data: &[u8]) {
             written = inc.push(index, offset, data);
         }
     }
-    let mut written = written.map_err(Reason::Other);
+    let mut written = written.map_err(Reason::from);
     if written.is_ok() && check {
         let (got, total) = inc.progress();
         written = s.still_fits(got, total, others);
@@ -1930,7 +1924,7 @@ fn done(s: &Shared, id: u64, sha256: [u8; 32]) {
         Err(e) => {
             drop(st);
             note(&format!("copy {id:016x} dropped: {e}"));
-            s.not_received(id, Reason::of(&e));
+            s.not_received(id, Reason::from(e));
             return;
         }
     };
@@ -2288,7 +2282,8 @@ fn send_all(
                 g.out
                     .step(&mut buf, &mut |m| writer.send(m).map_err(|e| e.to_string()))
                     .map_err(|e| match e {
-                        SendError::Channel(e) | SendError::Source(e) => e,
+                        SendError::Channel(e) => e,
+                        SendError::Source(f) => f.to_string(),
                     })?;
             }
         }
@@ -2394,7 +2389,7 @@ fn send_all(
                     went_out(&mut out, id);
                 }
                 note(&format!("copy {id:016x} called off: {e}"));
-                s.not_sent(id, Reason::Other(e));
+                s.not_sent(id, Reason::from(e));
                 turn = i;
             }
             Err(SendError::Channel(e)) => {
@@ -2445,7 +2440,7 @@ fn start(s: &Shared, q: Queued) -> Option<Going> {
     let listed = match list::list(&q.paths) {
         Ok(l) if l.entries.is_empty() => {
             note("nothing to send in the copied files");
-            Err(Reason::Other("nothing to send".into()))
+            Err(Reason::NothingToSend)
         }
         Ok(l) => {
             if l.renamed > 0 || l.left_out > 0 {
@@ -2463,7 +2458,9 @@ fn start(s: &Shared, q: Queued) -> Option<Going> {
             } else if list::is_too_large(&e) {
                 Reason::ListTooLarge
             } else {
-                Reason::Other(e.to_string())
+                Reason::Failed(
+                    notice::fault_of(&e).unwrap_or_else(|| Fault::Listing(e.to_string())),
+                )
             })
         }
     };
@@ -3717,7 +3714,7 @@ pub(crate) mod tests {
             let got = next_notice(&says);
             println!("{what}: {got:?}");
             assert!(
-                matches!(&got, Notice::NotReceived { id: i, why: Reason::Other(_) } if *i == id),
+                matches!(&got, Notice::NotReceived { id: i, why: Reason::Failed(_) } if *i == id),
                 "{what}: {got:?}"
             );
             // The sender is told to stop.
@@ -3838,7 +3835,7 @@ pub(crate) mod tests {
             .map(|_| match next_notice(&says) {
                 Notice::NotReceived {
                     id,
-                    why: Reason::Other(_),
+                    why: Reason::CopiesAtOnce,
                 } => id,
                 other => panic!("{other:?}"),
             })
