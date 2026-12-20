@@ -1495,6 +1495,11 @@ enum Stage {
     Dropped,
 }
 
+/// The sessions whose file channel the hub took in, for tests to wait on:
+/// a drag or relay that comes first finds none.
+#[cfg(test)]
+static FILES_TAKEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
 /// A file channel that came before its session joined the hub.
 struct EarlyFiles {
     session: u64,
@@ -2085,6 +2090,8 @@ where
                 Some(f) => f.attach(session, conn, socket),
                 None => log!("file channel of session {session} closed: file copy is off"),
             }
+            #[cfg(test)]
+            lock(&FILES_TAKEN).push(session);
             return;
         }
         self.early_files
@@ -2718,9 +2725,34 @@ mod tests {
         panic!("no loopback port free for both tcp and udp");
     }
 
+    /// A server [`start_in`] runs: it quits as dropped, and its ports and
+    /// threads go with it, not with the test process.
+    struct Running {
+        watch: Arc<Watch>,
+        status: Arc<Status>,
+        thread: Option<thread::JoinHandle<Result<(), ServerError>>>,
+    }
+
+    impl std::ops::Deref for Running {
+        type Target = Watch;
+
+        fn deref(&self) -> &Watch {
+            &self.watch
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            self.status.request_quit();
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+
     /// Serves `cfg` on a loopback port, with file copy off; returns the
-    /// address and the watch.
-    fn start<C>(cfg: ServerConfig, capture: Factory, clipboard: C) -> (SocketAddr, Arc<Watch>)
+    /// address and the server, which quits as dropped.
+    fn start<C>(cfg: ServerConfig, capture: Factory, clipboard: C) -> (SocketAddr, Running)
     where
         C: Fn() -> Result<Box<dyn Clipboard + Send>, ClipError> + Send + 'static,
     {
@@ -2734,27 +2766,25 @@ mod tests {
         cfg: ServerConfig,
         capture: Factory,
         clipboard: C,
-    ) -> (SocketAddr, Arc<Watch>)
+    ) -> (SocketAddr, Running)
     where
         C: Fn() -> Result<Box<dyn Clipboard + Send>, ClipError> + Send + 'static,
     {
         let (listener, udp) = loopback_ports();
         let addr = listener.local_addr().unwrap();
         let watch = Arc::new(Watch::default());
-        let w = watch.clone();
-        thread::spawn(move || {
+        let status = Arc::new(Status::new());
+        let (w, st) = (watch.clone(), status.clone());
+        let thread = thread::spawn(move || {
             filelink::TEST_ROOT.set(files_root);
-            serve(
-                listener,
-                udp,
-                &cfg,
-                w,
-                Arc::new(Status::new()),
-                capture,
-                clipboard,
-            )
+            serve(listener, udp, &cfg, w, st, capture, clipboard)
         });
-        (addr, watch)
+        let server = Running {
+            watch,
+            status,
+            thread: Some(thread),
+        };
+        (addr, server)
     }
 
     /// Connects as `name` with a `w`x`h` screen and reads Welcome.
@@ -2831,7 +2861,7 @@ mod tests {
         use cliplink::tests::{Boxed, FakeClipboard, text};
         let fake = FakeClipboard::default();
         let f = fake.clone();
-        let (addr, _) = start(single(), fake_capture(Arc::default()), move || {
+        let (addr, _server) = start(single(), fake_capture(Arc::default()), move || {
             Ok(Box::new(Boxed(f.clone())) as Box<dyn Clipboard + Send>)
         });
         let mut client = connect(addr);
@@ -2949,7 +2979,7 @@ mod tests {
     #[test]
     fn hello_welcome_motion_to_punched_address_and_release_on_disconnect() {
         let stopped = Arc::new(AtomicU32::new(0));
-        let (addr, _) = start(single(), fake_capture(stopped.clone()), no_clipboard);
+        let (addr, _server) = start(single(), fake_capture(stopped.clone()), no_clipboard);
         let mut client = hello(addr, "test", 2560, 1440);
         // Server row 76 of 1080 is client row 101 of 1440.
         assert_eq!(next(&mut client), Msg::Enter { x: 0, y: 101 });
@@ -3065,7 +3095,7 @@ mod tests {
 
     #[test]
     fn capture_failure_ends_the_session() {
-        let (addr, _) = start(
+        let (addr, _server) = start(
             single(),
             Box::new(|_| Err(ServerError::Capture("no hooks".into()))),
             no_clipboard,
@@ -3077,7 +3107,7 @@ mod tests {
     #[test]
     fn client_that_stops_answering_pings_is_dropped() {
         let stopped = Arc::new(AtomicU32::new(0));
-        let (addr, _) = start(single(), fake_capture(stopped.clone()), no_clipboard);
+        let (addr, _server) = start(single(), fake_capture(stopped.clone()), no_clipboard);
         let mut client = connect(addr);
         let t_us = match client.recv().unwrap() {
             Msg::Ping { t_us } => t_us,
@@ -3144,7 +3174,7 @@ mod tests {
 
     #[test]
     fn a_handshake_sent_a_byte_at_a_time_is_cut_at_its_deadline() {
-        let (addr, _) = start(single(), fake_capture(Arc::default()), no_clipboard);
+        let (addr, _server) = start(single(), fake_capture(Arc::default()), no_clipboard);
         // Short of a whole client hello, and each byte well within the read
         // timeout.
         let took = hangup_after(addr, 30, Duration::from_secs(20));
@@ -3156,7 +3186,7 @@ mod tests {
 
     #[test]
     fn a_client_that_stops_after_the_magic_is_closed_by_the_read_timeout() {
-        let (addr, _) = start(single(), fake_capture(Arc::default()), no_clipboard);
+        let (addr, _server) = start(single(), fake_capture(Arc::default()), no_clipboard);
         let took = hangup_after(addr, 0, Duration::from_secs(20));
         assert!(
             took.is_some_and(|t| t >= HANDSHAKE_TIMEOUT && t < HANDSHAKE_TIMEOUT * 3 / 2),
@@ -3504,13 +3534,15 @@ mod tests {
 
     /// Forwards one connection to `to`, at most `rate` bytes per second each
     /// way, as a slow link does.
-    fn slow_link(to: SocketAddr, rate: usize) -> SocketAddr {
+    fn slow_link(to: SocketAddr, rate: usize) -> (SocketAddr, Arc<AtomicU64>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = l.local_addr().unwrap();
+        let passed = Arc::new(AtomicU64::new(0));
+        let to_server = passed.clone();
         thread::spawn(move || {
             let (a, _) = l.accept().unwrap();
             let b = TcpStream::connect(to).unwrap();
-            let pump = |mut from: TcpStream, mut into: TcpStream| {
+            let pump = |mut from: TcpStream, mut into: TcpStream, passed: Arc<AtomicU64>| {
                 thread::spawn(move || {
                     use std::io::{Read, Write};
                     let mut buf = vec![0u8; rate / 20];
@@ -3522,16 +3554,17 @@ mod tests {
                         if into.write_all(&buf[..n]).is_err() {
                             break;
                         }
+                        passed.fetch_add(n as u64, Ordering::Relaxed);
                         thread::sleep(Duration::from_millis(50));
                     }
                     let _ = into.shutdown(std::net::Shutdown::Both);
                     let _ = from.shutdown(std::net::Shutdown::Both);
                 })
             };
-            pump(a.try_clone().unwrap(), b.try_clone().unwrap());
-            pump(b, a);
+            pump(a.try_clone().unwrap(), b.try_clone().unwrap(), to_server);
+            pump(b, a, Arc::default());
         });
-        at
+        (at, passed)
     }
 
     /// What a test client got, with when, until its connection ended.
@@ -3613,7 +3646,7 @@ mod tests {
             Ok(Box::new(Boxed(f.clone())) as Box<dyn Clipboard + Send>)
         });
         // 15 MiB take about 4 s on this link.
-        let via = slow_link(addr, 4 << 20);
+        let (via, _) = slow_link(addr, 4 << 20);
         let (got, _writer) = answering(hello(via, "", 1920, 1080));
         script.send(Input::Local(1919, 76)).unwrap();
         wait_got(&got, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
@@ -3691,7 +3724,7 @@ mod tests {
             Ok(Box::new(Boxed(f.clone())) as Box<dyn Clipboard + Send>)
         });
         // 15 MiB in one frame take about 7 s on this link.
-        let via = slow_link(addr, 2 << 20);
+        let (via, passed) = slow_link(addr, 2 << 20);
         let (got, writer) = answering(hello(via, "", 100, 100));
         wait_got(&got, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
         // Pings are answered by now.
@@ -3703,6 +3736,21 @@ mod tests {
                 formats: big(b'u'),
             })
             .expect("the server closed the connection while it was sent");
+        // The link still holds megabytes of it as the send returns: waited
+        // for while it passes them on.
+        let mut moved = (passed.load(Ordering::Relaxed), Instant::now());
+        while lock(&fake.sets).is_empty() {
+            let now = passed.load(Ordering::Relaxed);
+            if now != moved.0 {
+                moved = (now, Instant::now());
+            }
+            assert!(
+                moved.1.elapsed() < Duration::from_secs(5),
+                "not set {:?} after the link passed {now} bytes",
+                moved.1.elapsed()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(fake.wait_sets(1), vec![big(b'u')]);
         eprintln!("clipboard set after {:?}", started.elapsed());
         thread::sleep(PING_INTERVAL * 2);
@@ -3715,7 +3763,7 @@ mod tests {
         use cliplink::tests::{Boxed, FakeClipboard};
         let fake = FakeClipboard::default();
         let f = fake.clone();
-        let (addr, _) = start(single(), fake_capture(Arc::default()), move || {
+        let (addr, _server) = start(single(), fake_capture(Arc::default()), move || {
             Ok(Box::new(Boxed(f.clone())) as Box<dyn Clipboard + Send>)
         });
         let client = connect(addr);
@@ -3833,6 +3881,8 @@ mod tests {
         b_files: (clip::files::Files, Copies),
         b: Got,
         b_say: Arc<Mutex<ConnWriter>>,
+        /// Quits after the clients above have gone.
+        _server: Running,
         _t: Scratch,
     }
 
@@ -3869,9 +3919,12 @@ mod tests {
         let (b, b_say) = answering(b);
         wait_for("two clients", || watch.get().clients.len() == 2);
         let a_files = a_channel.then(|| file_channel(addr, a_id, &t.0.join("a")));
-        // Before b's, and given time to be taken in first.
-        thread::sleep(Duration::from_millis(300));
+        // Before b's, and taken in first.
+        if a_channel {
+            wait_for("a's file channel", || lock(&FILES_TAKEN).contains(&a_id));
+        }
         let b_files = file_channel(addr, b_id, &t.0.join("b"));
+        wait_for("b's file channel", || lock(&FILES_TAKEN).contains(&b_id));
         Two {
             addr,
             src,
@@ -3885,6 +3938,7 @@ mod tests {
             b_files,
             b,
             b_say,
+            _server: watch,
             _t: t,
         }
     }
@@ -4157,7 +4211,9 @@ mod tests {
         let changes = Arc::new(AtomicU32::new(1000));
         let (a_files, a_got) =
             file_channel_numbered(two.addr, two.a_id, &two._t.0.join("a"), changes.clone());
-        thread::sleep(Duration::from_millis(300));
+        wait_for("a's file channel", || {
+            lock(&FILES_TAKEN).contains(&two.a_id)
+        });
         let (b_files, b_got) = &two.b_files;
         let clip_offer = |m: Msg| match m {
             Msg::ClipOffer { seq, formats } => Some((seq, formats)),
@@ -4215,10 +4271,12 @@ mod tests {
         let changes = Arc::new(AtomicU32::new(1000));
         // a's files come in slowly, so they still come when the late text
         // does: about 3 s for these.
-        let via = slow_link(two.addr, 2 << 20);
+        let (via, _) = slow_link(two.addr, 2 << 20);
         let (a_files, _a_got) =
             file_channel_numbered(via, two.a_id, &two._t.0.join("a"), changes.clone());
-        thread::sleep(Duration::from_millis(300));
+        wait_for("a's file channel", || {
+            lock(&FILES_TAKEN).contains(&two.a_id)
+        });
         let (b_files, b_got) = &two.b_files;
         let clip_offer = |m: Msg| match m {
             Msg::ClipOffer { seq, formats } => Some((seq, formats)),
@@ -4520,7 +4578,9 @@ mod tests {
         // To b.
         let two = two_clients("relay-upload-fails", true, false);
         let mut a_files = raw_file_channel(two.addr, two.a_id);
-        thread::sleep(Duration::from_millis(300));
+        wait_for("a's file channel", || {
+            lock(&FILES_TAKEN).contains(&two.a_id)
+        });
         let id = two.relayed_to_b();
         none_within(&two.b, 300, |m| matches!(m, Msg::DragCancel { .. }));
         a_files
@@ -4539,7 +4599,9 @@ mod tests {
         let two = two_clients("relay-upload-fails-sink", true, false);
         let sunk = with_sink(&two);
         let mut a_files = raw_file_channel(two.addr, two.a_id);
-        thread::sleep(Duration::from_millis(300));
+        wait_for("a's file channel", || {
+            lock(&FILES_TAKEN).contains(&two.a_id)
+        });
         two.press_on_a();
         let id = two.drag_off_a(0, "dragged.txt", -100);
         assert!(sunk.recv_timeout(Duration::from_millis(300)).is_err());
