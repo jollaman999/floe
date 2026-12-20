@@ -4,7 +4,9 @@
 //! A [`source::DragSource`] (one per OS) learns which files the user drags
 //! toward another screen. A [`sink::DragSink`] (one per OS) starts a native
 //! drag of files that come from another screen; [`stream`] (from
-//! `clip::files`) lets it drop a large copy before the files are in.
+//! `clip::files`) lets it drop a large copy before the files are in. A copy
+//! on the clipboard is shown as files while it comes by `stream_linux`
+//! (FUSE) and `stream_nfs` (macOS, a local NFS server).
 
 use std::fmt;
 use std::str::FromStr;
@@ -20,6 +22,9 @@ pub use clip::files::stream;
 pub mod stream_fs;
 #[cfg(target_os = "linux")]
 pub mod stream_linux;
+#[cfg(any(target_os = "macos", all(unix, test)))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub mod stream_nfs;
 
 #[cfg(windows)]
 pub use sink_win::WinSink;

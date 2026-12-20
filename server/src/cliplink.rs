@@ -8,11 +8,12 @@
 //! With [`ClipLink::use_files`], files copied in a file manager go to every
 //! client as files over its file channel (see `clip::files` and
 //! [`FileShare`]) instead of in `ClipOffer`, and files a client copied are put
-//! on the clipboard when they have all come in; on Linux with FUSE as they
-//! start coming in instead, mounted ([`MountPaste`]), so a paste copies them
-//! as they come, and a paste cancelled in the file manager calls the copy
-//! off ([`dnd::stream_linux::stop_copies_with`]). The file share lives
-//! apart from this link, so file drags work without a clipboard too.
+//! on the clipboard when they have all come in; on Linux with FUSE, and on
+//! macOS, as they start coming in instead, mounted ([`MountPaste`]), so a
+//! paste copies them as they come. On Linux a paste cancelled in the file
+//! manager calls the copy off ([`dnd::stream_linux::stop_copies_with`]);
+//! macOS does not tell (see `dnd::stream_nfs`). The file share lives apart
+//! from this link, so file drags work without a clipboard too.
 
 use std::collections::VecDeque;
 use std::io;
@@ -26,22 +27,24 @@ use proto::Msg;
 
 use crate::filelink::FileShare;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use clip::files::Answer;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use dnd::stream::Feed;
 #[cfg(target_os = "linux")]
 use dnd::stream_linux::Mount;
-#[cfg(target_os = "linux")]
+#[cfg(target_os = "macos")]
+use dnd::stream_nfs::Mount;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::sync::Weak;
 
 fn note(msg: &str) {
     log!("{msg}");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn log(args: std::fmt::Arguments<'_>) {
     crate::log_line(args);
 }
@@ -56,10 +59,10 @@ enum Job {
     Set(Formats),
     /// Mounts a copy coming in, in the folder given, and puts its paths
     /// ([`MountPaste`]).
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Offer(Arc<Feed>, Answer, PathBuf),
     /// Lets go of the mount of copy `id`, if the clipboard holds its paths.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Withdraw(u64),
 }
 
@@ -85,7 +88,7 @@ struct Inner {
     incoming: Mutex<Incoming>,
     wake: Condvar,
     /// The mount whose paths the clipboard holds, if any.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     held: Arc<Mutex<Holding<Mount>>>,
 }
 
@@ -111,7 +114,7 @@ impl Inner {
 
     /// What lets go of the mount the clipboard held, for when something
     /// else goes there.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn releaser(&self) -> impl FnMut() + Send + 'static {
         let held = self.held.clone();
         move || {
@@ -120,14 +123,15 @@ impl Inner {
         }
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn releaser(&self) -> impl FnMut() + Send + 'static {
         || {}
     }
 }
 
-/// The clipboard as one that takes a copy before it is in, on Linux: the
-/// copy is mounted as it comes ([`dnd::stream_linux`]) and its paths go on
+/// The clipboard as one that takes a copy before it is in, on Linux and
+/// macOS: the copy is mounted as it comes (`dnd::stream_linux` with FUSE,
+/// `dnd::stream_nfs` through a local NFS server) and its paths go on
 /// the clipboard, so a paste copies its files as they come, the file manager
 /// showing its own progress. Asks go to the setter thread, in order with
 /// the sets.
@@ -140,14 +144,14 @@ impl Inner {
 /// [`Clipboard`] cannot read the clipboard to tell, and a change another
 /// program made may not have come here (`clip::gate` drops one too large to
 /// send, or with no format it knows).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct MountPaste {
     inner: Weak<Inner>,
     /// Where copies are mounted.
     root: PathBuf,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Paste for MountPaste {
     fn offer(&self, feed: Arc<Feed>) -> Answer {
         let Some(inner) = self.inner.upgrade() else {
@@ -166,19 +170,19 @@ impl Paste for MountPaste {
 }
 
 /// The mount of the copy whose paths the clipboard holds, if any.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct Holding<M> {
     now: Option<(u64, M)>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl<M> Default for Holding<M> {
     fn default() -> Self {
         Holding { now: None }
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl<M> Holding<M> {
     /// The paths of copy `id`, mounted by `m`, went on the clipboard.
     /// Returns the mount before, to let go of.
@@ -203,14 +207,14 @@ impl<M> Holding<M> {
 }
 
 /// Leaves `mount`, if any, to go once its files are read.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn let_go(mount: Option<Mount>) {
     if let Some(m) = mount {
         m.keep(log);
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Inner {
     /// Mounts `feed` under `root` and puts its paths on the clipboard.
     fn offer(&self, feed: Arc<Feed>, answer: Answer, root: &Path) {
@@ -256,7 +260,7 @@ impl Inner {
 
 /// Leaves the mount the clipboard held to go once its files are read: a
 /// paste may be copying them.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Drop for Inner {
     fn drop(&mut self) {
         let mount = lock(&self.held).changed();
@@ -289,7 +293,7 @@ impl ClipLink {
             clipboard: Mutex::new(clipboard),
             incoming: Mutex::new(Incoming::default()),
             wake: Condvar::new(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             held: Arc::default(),
         });
         let setter = {
@@ -346,7 +350,19 @@ impl ClipLink {
         Some(self.mount_paste_in(root))
     }
 
-    #[cfg(target_os = "linux")]
+    /// Copies mounted as they come, for the clipboard to hold
+    /// ([`MountPaste`]), when `mount_nfs` is there.
+    #[cfg(target_os = "macos")]
+    fn mount_paste(&self) -> Option<Arc<dyn Paste>> {
+        if !dnd::stream_nfs::ready(log) {
+            note("no mount_nfs here: received files go on the clipboard once they are in");
+            return None;
+        }
+        let root = dnd::stream_nfs::root()?.join(dnd::stream_nfs::PASTE);
+        Some(self.mount_paste_in(root))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn mount_paste_in(&self, root: PathBuf) -> Arc<dyn Paste> {
         Arc::new(MountPaste {
             inner: Arc::downgrade(&self.inner),
@@ -354,7 +370,7 @@ impl ClipLink {
         })
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn mount_paste(&self) -> Option<Arc<dyn Paste>> {
         None
     }
@@ -458,9 +474,9 @@ fn set_loop(inner: &Inner) {
         };
         match job {
             Job::Set(formats) => inner.set(formats),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Job::Offer(feed, answer, root) => inner.offer(feed, answer, &root),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Job::Withdraw(id) => inner.withdraw(id),
         }
     }
@@ -644,10 +660,10 @@ pub(crate) mod tests {
     fn jobs_keep_their_order_and_a_set_drops_the_sets_waiting() {
         let mut q = Incoming::default();
         q.push(Job::Set(text("a")));
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         q.push(Job::Withdraw(1));
         q.push(Job::Set(text("b")));
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         q.push(Job::Withdraw(2));
         q.push(Job::Set(text("c")));
         let got: Vec<String> = q
@@ -655,15 +671,15 @@ pub(crate) mod tests {
             .iter()
             .map(|j| match j {
                 Job::Set(f) => format!("set {}", String::from_utf8_lossy(&f[0].1)),
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 Job::Withdraw(id) => format!("withdraw {id}"),
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 Job::Offer(..) => "offer".into(),
             })
             .collect();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         assert_eq!(got, ["withdraw 1", "withdraw 2", "set c"]);
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         assert_eq!(got, ["set c"]);
     }
 

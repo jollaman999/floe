@@ -21,7 +21,8 @@
 //! RemoteDesktop or InputCapture session), [`x11::X11Clipboard`] in an X11
 //! session, [`wlr::WlrClipboard`] on wlroots desktops
 //! (Sway, Hyprland: the data-control protocol), [`windows::WinClipboard`] on Windows,
-//! [`mac::MacClipboard`] on macOS (text, HTML and PNG only).
+//! [`mac::MacClipboard`] on macOS (text, HTML and PNG; files the peer copied
+//! are put, not read).
 
 use std::fmt;
 

@@ -2,18 +2,22 @@
 //! Objective-C runtime.
 //!
 //! Read and written: plain text (`public.utf8-plain-text`), HTML
-//! (`public.html`) and PNG (`public.png`). An image only on the pasteboard
-//! as TIFF, and copied files, are not shared. The pasteboard has no change
+//! (`public.html`) and PNG (`public.png`). Files the peer copied are put as
+//! file URLs, for Finder to paste; files copied here are not read, nor an
+//! image only on the pasteboard as TIFF. The pasteboard has no change
 //! notification; a thread compares its change count four times a second.
 //! Changes this side made are not reported.
 
-use std::ffi::{CStr, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::convert::{normalize_html, normalize_text};
+use crate::files::{self, MIME_FILES};
 use crate::{ClipError, Clipboard, Formats, Gate, MIME_HTML, MIME_PNG, MIME_TEXT, OnChange};
 
 type Id = *mut c_void;
@@ -180,6 +184,49 @@ fn write(items: &Formats) -> Result<isize, ClipError> {
     }
 }
 
+/// Empties the pasteboard, puts `paths` as file URLs and returns the
+/// change count after.
+fn write_files(paths: &[PathBuf]) -> Result<isize, ClipError> {
+    let names = paths
+        .iter()
+        .map(|p| CString::new(p.as_os_str().as_bytes()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| ClipError::Os("a path with a NUL".into()))?;
+    let _pool = Pool::new();
+    // SAFETY: NSString, NSURL, NSMutableArray and NSPasteboard methods; the
+    // strings are copied, the objects autoreleased into the pool.
+    unsafe {
+        let pb = pasteboard()?;
+        let [string, url, array] =
+            [c"NSString", c"NSURL", c"NSMutableArray"].map(|c| objc_getClass(c.as_ptr()));
+        if string.is_null() || url.is_null() || array.is_null() {
+            return Err(ClipError::Os(
+                "no NSString, NSURL or NSMutableArray class".into(),
+            ));
+        }
+        let list = msg!(Id; array, c"array");
+        if list.is_null() {
+            return Err(ClipError::Os("no array".into()));
+        }
+        for name in &names {
+            let path = msg!(Id; string, c"stringWithUTF8String:", name.as_ptr() => *const c_char);
+            if path.is_null() {
+                return Err(ClipError::Os(format!("not UTF-8: {name:?}")));
+            }
+            let u = msg!(Id; url, c"fileURLWithPath:", path => Id);
+            if u.is_null() {
+                return Err(ClipError::Os(format!("no URL for {name:?}")));
+            }
+            msg!((); list, c"addObject:", u => Id);
+        }
+        msg!(isize; pb, c"clearContents");
+        if msg!(u8; pb, c"writeObjects:", list => Id) == 0 {
+            return Err(ClipError::Os("the pasteboard took no files".into()));
+        }
+        Ok(msg!(isize; pb, c"changeCount"))
+    }
+}
+
 struct Shared {
     gate: Gate,
     /// The change count after this side last wrote; a change with this count
@@ -266,15 +313,63 @@ impl Clipboard for MacClipboard {
     }
 
     fn set(&mut self, formats: Formats) -> Result<(), ClipError> {
-        let items = crate::usable(formats)?;
+        let paths = files::files_of(&formats);
+        let items = match &paths {
+            Some(p) => vec![(MIME_FILES.to_owned(), files::uri_list(p))],
+            None => crate::usable(formats)?,
+        };
         let _writing = self
             .shared
             .writing
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         self.shared.gate.peer_set(&items);
-        let count = write(&items)?;
+        let count = match &paths {
+            Some(p) => write_files(p)?,
+            None => write(&items)?,
+        };
         self.shared.own.store(count, Ordering::Release);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::process::Command;
+
+    /// Ignored: it takes the pasteboard of whoever runs it. CI runs it.
+    #[test]
+    #[ignore]
+    fn files_go_on_the_pasteboard_as_file_urls() {
+        let dir = std::env::temp_dir().join(format!("floe-mac-clip-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a b.txt");
+        fs::write(&a, b"x").unwrap();
+        let mut cb = MacClipboard::new().unwrap();
+        cb.set(vec![(MIME_FILES.to_owned(), files::uri_list(&[a.clone()]))])
+            .unwrap();
+        let out = Command::new("osascript")
+            .args(["-e", "POSIX path of (the clipboard as «class furl»)"])
+            .output()
+            .unwrap();
+        let got = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let same = fs::canonicalize(&got).ok() == fs::canonicalize(&a).ok();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(same, "{got:?} for {}", a.display());
+
+        cb.set(vec![(MIME_TEXT.to_owned(), b"after".to_vec())])
+            .unwrap();
+        let out = Command::new("osascript")
+            .args(["-e", "the clipboard as text"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "after");
     }
 }

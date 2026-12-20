@@ -9,10 +9,11 @@
 //! With [`ClipLink::enable_files`], files copied in a file manager go to the
 //! peer as files over a file channel (see `clip::files`) instead of in
 //! `ClipOffer`, and files the peer copied are put on the clipboard when they
-//! have all come in. On Linux with FUSE they go there as they start coming
-//! in instead, mounted ([`MountPaste`]), so a paste copies them as they
-//! come; a paste or a drop cancelled in the file manager calls the copy off
-//! ([`dnd::stream_linux::stop_copies_with`]).
+//! have all come in. On Linux with FUSE, and on macOS, they go there as they
+//! start coming in instead, mounted ([`MountPaste`]), so a paste copies them
+//! as they come. On Linux a paste or a drop cancelled in the file manager
+//! calls the copy off ([`dnd::stream_linux::stop_copies_with`]); macOS does
+//! not tell (see `dnd::stream_nfs`).
 
 use std::collections::VecDeque;
 use std::io;
@@ -26,22 +27,24 @@ use clip::files::{self, Files, Paste};
 use clip::{Clipboard, Formats};
 use proto::{Conn, Msg};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use clip::files::Answer;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use dnd::stream::Feed;
 #[cfg(target_os = "linux")]
 use dnd::stream_linux::Mount;
-#[cfg(target_os = "linux")]
+#[cfg(target_os = "macos")]
+use dnd::stream_nfs::Mount;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::Path;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::sync::Weak;
 
 fn note(msg: &str) {
     eprintln!("{} client: {msg}", crate::APP);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn log(args: std::fmt::Arguments<'_>) {
     note(&args.to_string());
 }
@@ -61,10 +64,10 @@ enum Job {
     Set(Formats),
     /// Mounts a copy coming in, in the folder given, and puts its paths
     /// ([`MountPaste`]).
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Offer(Arc<Feed>, Answer, PathBuf),
     /// Lets go of the mount of copy `id`, if the clipboard holds its paths.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Withdraw(u64),
 }
 
@@ -90,7 +93,7 @@ struct Inner {
     incoming: Mutex<Incoming>,
     wake: Condvar,
     /// The mount whose paths the clipboard holds, if any.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     held: Arc<Mutex<Holding<Mount>>>,
 }
 
@@ -116,7 +119,7 @@ impl Inner {
 
     /// What lets go of the mount the clipboard held, for when something
     /// else goes there.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn releaser(&self) -> impl FnMut() + Send + 'static {
         let held = self.held.clone();
         move || {
@@ -125,14 +128,15 @@ impl Inner {
         }
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn releaser(&self) -> impl FnMut() + Send + 'static {
         || {}
     }
 }
 
-/// The clipboard as one that takes a copy before it is in, on Linux: the
-/// copy is mounted as it comes ([`dnd::stream_linux`]) and its paths go on
+/// The clipboard as one that takes a copy before it is in, on Linux and
+/// macOS: the copy is mounted as it comes (`dnd::stream_linux` with FUSE,
+/// `dnd::stream_nfs` through a local NFS server) and its paths go on
 /// the clipboard, so a paste copies its files as they come, the file manager
 /// showing its own progress. Asks go to the setter thread, in order with
 /// the sets.
@@ -145,14 +149,14 @@ impl Inner {
 /// [`Clipboard`] cannot read the clipboard to tell, and a change another
 /// program made may not have come here (`clip::gate` drops one too large to
 /// send, or with no format it knows).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct MountPaste {
     inner: Weak<Inner>,
     /// Where copies are mounted.
     root: PathBuf,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Paste for MountPaste {
     fn offer(&self, feed: Arc<Feed>) -> Answer {
         let Some(inner) = self.inner.upgrade() else {
@@ -171,19 +175,19 @@ impl Paste for MountPaste {
 }
 
 /// The mount of the copy whose paths the clipboard holds, if any.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct Holding<M> {
     now: Option<(u64, M)>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl<M> Default for Holding<M> {
     fn default() -> Self {
         Holding { now: None }
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl<M> Holding<M> {
     /// The paths of copy `id`, mounted by `m`, went on the clipboard.
     /// Returns the mount before, to let go of.
@@ -208,14 +212,14 @@ impl<M> Holding<M> {
 }
 
 /// Leaves `mount`, if any, to go once its files are read.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn let_go(mount: Option<Mount>) {
     if let Some(m) = mount {
         m.keep(log);
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Inner {
     /// Mounts `feed` under `root` and puts its paths on the clipboard.
     fn offer(&self, feed: Arc<Feed>, answer: Answer, root: &Path) {
@@ -261,7 +265,7 @@ impl Inner {
 
 /// Leaves the mount the clipboard held to go once its files are read: a
 /// paste may be copying them.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Drop for Inner {
     fn drop(&mut self) {
         let mount = lock(&self.held).changed();
@@ -294,7 +298,7 @@ impl ClipLink {
             clipboard: Mutex::new(clipboard),
             incoming: Mutex::new(Incoming::default()),
             wake: Condvar::new(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             held: Arc::default(),
         });
         let setter = {
@@ -340,7 +344,19 @@ impl ClipLink {
         Some(self.mount_paste_in(root))
     }
 
-    #[cfg(target_os = "linux")]
+    /// Copies mounted as they come, for the clipboard to hold
+    /// ([`MountPaste`]), when `mount_nfs` is there.
+    #[cfg(target_os = "macos")]
+    fn mount_paste(&self) -> Option<Arc<dyn Paste>> {
+        if !dnd::stream_nfs::ready(log) {
+            note("no mount_nfs here: received files go on the clipboard once they are in");
+            return None;
+        }
+        let root = dnd::stream_nfs::root()?.join(dnd::stream_nfs::PASTE);
+        Some(self.mount_paste_in(root))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn mount_paste_in(&self, root: PathBuf) -> Arc<dyn Paste> {
         Arc::new(MountPaste {
             inner: Arc::downgrade(&self.inner),
@@ -348,7 +364,7 @@ impl ClipLink {
         })
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn mount_paste(&self) -> Option<Arc<dyn Paste>> {
         None
     }
@@ -477,9 +493,9 @@ fn set_loop(inner: &Inner) {
         };
         match job {
             Job::Set(formats) => inner.set(formats),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Job::Offer(feed, answer, root) => inner.offer(feed, answer, &root),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Job::Withdraw(id) => inner.withdraw(id),
         }
     }
@@ -683,10 +699,10 @@ pub(crate) mod tests {
     fn jobs_keep_their_order_and_a_set_drops_the_sets_waiting() {
         let mut q = Incoming::default();
         q.push(Job::Set(text("a")));
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         q.push(Job::Withdraw(1));
         q.push(Job::Set(text("b")));
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         q.push(Job::Withdraw(2));
         q.push(Job::Set(text("c")));
         let got: Vec<String> = q
@@ -694,15 +710,15 @@ pub(crate) mod tests {
             .iter()
             .map(|j| match j {
                 Job::Set(f) => format!("set {}", String::from_utf8_lossy(&f[0].1)),
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 Job::Withdraw(id) => format!("withdraw {id}"),
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 Job::Offer(..) => "offer".into(),
             })
             .collect();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         assert_eq!(got, ["withdraw 1", "withdraw 2", "set c"]);
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         assert_eq!(got, ["set c"]);
     }
 
@@ -1043,6 +1059,111 @@ pub(crate) mod tests {
             writer.join().unwrap();
             assert!(next.is_ok_and(|b| b == body), "the next file is there");
             assert!(until(|| !mounted(&dir)), "let go once read");
+        }
+    }
+
+    /// A paste through the NFS mount: macOS only.
+    #[cfg(target_os = "macos")]
+    mod mount_paste_mac {
+        use super::*;
+        use std::fs;
+        use std::io::Write;
+        use std::path::Path;
+        use std::process::Command;
+        use std::time::Instant;
+
+        use clip::files::MIME_FILES;
+        use dnd::stream::Feed;
+
+        fn mounted(dir: &Path) -> bool {
+            let Ok(parent) = fs::canonicalize(dir.parent().unwrap()) else {
+                return false;
+            };
+            let dir = parent.join(dir.file_name().unwrap());
+            let out = Command::new("/sbin/mount").output().unwrap();
+            let want = format!(" on {} (", dir.display());
+            String::from_utf8_lossy(&out.stdout).contains(&want)
+        }
+
+        fn until(f: impl Fn() -> bool) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while Instant::now() < deadline {
+                if f() {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            f()
+        }
+
+        #[test]
+        fn a_paste_copies_a_copy_as_it_comes_and_its_mount_goes_once_the_clipboard_changes() {
+            let t =
+                std::env::temp_dir().join(format!("floe-client-paste-nfs-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&t);
+            let copy = t.join("000000000000002a");
+            fs::create_dir_all(&copy).unwrap();
+            let root = t.join("stream");
+            let body: Vec<u8> = (0..3 * 1024 * 1024 + 17).map(|i| (i % 251) as u8).collect();
+            let entry = files::Entry {
+                name: "a.bin".into(),
+                size: body.len() as u64,
+                dir: false,
+                src: None,
+            };
+            let feed = Feed::new(42, copy, Arc::from(vec![entry]));
+            let fake = FakeClipboard::default();
+            let link = ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap();
+            let paste = link.mount_paste_in(root.clone());
+
+            assert_eq!(
+                paste.offer(feed.clone()).wait(Duration::from_secs(5)),
+                Ok(())
+            );
+            let dir = root.join("000000000000002a");
+            let path = dir.join("a.bin");
+            assert_eq!(
+                fake.wait_sets(1),
+                vec![vec![(
+                    MIME_FILES.to_owned(),
+                    files::uri_list(&[path.clone()])
+                )]]
+            );
+            assert!(mounted(&dir));
+            assert_eq!(fs::metadata(&path).unwrap().len(), body.len() as u64);
+
+            let out = t.join("out.bin");
+            let mut cp = Command::new("cp").arg(&path).arg(&out).spawn().unwrap();
+            let writer = {
+                let (feed, body) = (feed.clone(), body.clone());
+                thread::spawn(move || {
+                    let mut f = fs::File::create_new(feed.dir().join("a.bin")).unwrap();
+                    for piece in body.chunks(256 << 10) {
+                        f.write_all(piece).unwrap();
+                        feed.progress();
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    thread::sleep(Duration::from_millis(300));
+                    feed.done();
+                })
+            };
+            assert!(until(|| feed.reading()), "a paste reads it");
+            assert_eq!(cp.try_wait().unwrap(), None, "cp waits for the file");
+            assert!(cp.wait().unwrap().success());
+            writer.join().unwrap();
+            assert!(fs::read(&out).unwrap() == body, "same bytes");
+
+            thread::sleep(dnd::stream_nfs::QUIET + Duration::from_secs(1));
+            assert!(mounted(&dir), "kept while the clipboard holds its paths");
+            link.disconnect();
+            fake.change(text("newer"));
+            assert!(
+                until(|| !mounted(&dir)),
+                "let go once the clipboard changed"
+            );
+            assert!(until(|| !dir.exists()));
+            drop(link);
+            let _ = fs::remove_dir_all(&t);
         }
     }
 }
