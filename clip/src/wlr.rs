@@ -3,8 +3,9 @@
 //! it, `zwlr_data_control_v1`, on a Wayland connection of its own.
 //!
 //! Read and written: text, HTML and PNG, and copied files (`text/uri-list`,
-//! and GNOME Files' `x-special/gnome-copied-files`), offered under the same
-//! types as on the portal (see `crate::portal`).
+//! GNOME Files' `x-special/gnome-copied-files` and Caja's
+//! `x-special/mate-copied-files`), offered under the same types as on the
+//! portal (see `crate::portal`).
 //!
 //! The selection is the seat's clipboard. A change is read when the
 //! compositor announces a selection that is not this side's own (its data
@@ -34,7 +35,7 @@ use wayland_protocols_wlr::data_control::v1::client as zwlr;
 use crate::convert::{normalize_html, normalize_text};
 use crate::files::{self, MIME_FILES};
 use crate::portal::{
-    FILES_MAX, GNOME_FILES, PIPE_WAIT, offer, offer_files, pick, pick_files, read_all, write_all,
+    FILES_MAX, PIPE_WAIT, offer, offer_files, parse_files, pick, pick_files, read_all, write_all,
 };
 use crate::{ClipError, Clipboard, Formats, Gate, MIME_HTML, MIME_TEXT, OnChange};
 
@@ -248,13 +249,7 @@ impl State {
 fn read_offer(conn: &Connection, offer: &Offer, types: &[String]) -> Option<Formats> {
     let mut formats = Formats::new();
     if let Some(mime) = pick_files(types) {
-        let paths = receive(conn, offer, mime, FILES_MAX).map(|d| {
-            if mime.eq_ignore_ascii_case(GNOME_FILES) {
-                files::parse_gnome_copied_files(&d)
-            } else {
-                files::parse_uri_list(&d)
-            }
-        });
+        let paths = receive(conn, offer, mime, FILES_MAX).map(|d| parse_files(mime, &d));
         match paths {
             Ok(Some(paths)) => formats.push((MIME_FILES.to_owned(), files::uri_list(&paths))),
             Ok(None) => {}

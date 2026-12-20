@@ -8,8 +8,8 @@
 //! wheel notches are presses of buttons 4 to 7. The layout is read again
 //! every `SCREEN_POLL`, so a monitor change reaches the server.
 //!
-//! The clipboard is shared through the `CLIPBOARD` selection (text, HTML and
-//! PNG; see `clip::x11`).
+//! The clipboard is shared through the `CLIPBOARD` selection (text, HTML, PNG
+//! and files; see `clip::x11`).
 
 use std::io::{self, IoSlice};
 use std::sync::Arc;

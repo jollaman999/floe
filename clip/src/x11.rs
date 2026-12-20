@@ -2,8 +2,9 @@
 //!
 //! Read and written: UTF-8 text (`UTF8_STRING`, `text/plain;charset=utf-8`),
 //! HTML (`text/html`), PNG (`image/png`) and copied files (GNOME Files'
-//! `x-special/gnome-copied-files` and `text/uri-list`, read as
-//! [`MIME_FILES`]; offered under both and as their paths in text).
+//! `x-special/gnome-copied-files`, Caja's `x-special/mate-copied-files` and
+//! `text/uri-list`, read as [`MIME_FILES`]; offered under all three and as
+//! their paths in text).
 //! XFixes reports each new owner of the selection; a change whose owner is
 //! this side's own window is this side's own and is not reported. Large
 //! contents are read in pieces (`INCR`); contents this side offers are
@@ -35,7 +36,7 @@ use x11rb::wrapper::ConnectionExt as _;
 
 use crate::convert::{normalize_html, normalize_text};
 use crate::files::{self, MIME_FILES};
-use crate::portal::{FILES_MAX, GNOME_FILES};
+use crate::portal::{FILES_MAX, GNOME_FILES, MATE_FILES};
 use crate::{ClipError, Clipboard, Formats, Gate, MIME_HTML, MIME_PNG, MIME_TEXT, OnChange};
 
 /// How long a read waits for the owner of the selection to answer.
@@ -53,6 +54,7 @@ struct Atoms {
     html: Atom,
     png: Atom,
     gnome_files: Atom,
+    mate_files: Atom,
     uri_list: Atom,
     incr: Atom,
     prop: Atom,
@@ -76,6 +78,7 @@ impl Atoms {
             html: atom(b"text/html")?,
             png: atom(b"image/png")?,
             gnome_files: atom(GNOME_FILES.as_bytes())?,
+            mate_files: atom(MATE_FILES.as_bytes())?,
             uri_list: atom(MIME_FILES.as_bytes())?,
             incr: atom(b"INCR")?,
             prop: atom(b"FLOE_SELECTION")?,
@@ -192,16 +195,18 @@ impl Clipboard for X11Clipboard {
     }
 }
 
-/// What to offer for copied files: GNOME's own type, which file managers
-/// paste, `text/uri-list` and, for anything that takes only text, the paths
-/// one per line.
+/// What to offer for copied files: GNOME's and MATE's own types, which file
+/// managers paste (Caja only its own), `text/uri-list` and, for anything that
+/// takes only text, the paths one per line.
 fn offer_files(paths: &[PathBuf]) -> Formats {
     let text: Vec<String> = paths
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
+    let copied = files::gnome_copied_files(paths);
     vec![
-        (GNOME_FILES.to_owned(), files::gnome_copied_files(paths)),
+        (GNOME_FILES.to_owned(), copied.clone()),
+        (MATE_FILES.to_owned(), copied),
         (MIME_FILES.to_owned(), files::uri_list(paths)),
         (MIME_TEXT.to_owned(), text.join("\n").into_bytes()),
     ]
@@ -295,6 +300,8 @@ impl Owner {
             MIME_PNG
         } else if target == a.gnome_files {
             GNOME_FILES
+        } else if target == a.mate_files {
+            MATE_FILES
         } else if target == a.uri_list {
             MIME_FILES
         } else {
@@ -344,6 +351,7 @@ impl Owner {
                     MIME_HTML => atoms.push(a.html),
                     MIME_PNG => atoms.push(a.png),
                     GNOME_FILES => atoms.push(a.gnome_files),
+                    MATE_FILES => atoms.push(a.mate_files),
                     MIME_FILES => atoms.push(a.uri_list),
                     _ => {}
                 }
@@ -417,7 +425,7 @@ fn read_files(
     atoms: &Atoms,
     targets: &[Atom],
 ) -> Result<Option<Vec<u8>>, ClipError> {
-    let Some(target) = [atoms.gnome_files, atoms.uri_list]
+    let Some(target) = [atoms.gnome_files, atoms.mate_files, atoms.uri_list]
         .into_iter()
         .find(|t| targets.contains(t))
     else {
@@ -433,12 +441,14 @@ fn read_files(
         );
         return Ok(None);
     }
-    Ok(parse_files(target == atoms.gnome_files, &data).map(|p| files::uri_list(&p)))
+    let verb = target == atoms.gnome_files || target == atoms.mate_files;
+    Ok(parse_files(verb, &data).map(|p| files::uri_list(&p)))
 }
 
-/// The paths of a file list read as GNOME's type (`gnome`) or as `text/uri-list`.
-fn parse_files(gnome: bool, data: &[u8]) -> Option<Vec<PathBuf>> {
-    if gnome {
+/// The paths of a file list read as GNOME's or MATE's type, whose first line
+/// is a verb (`verb`), or as `text/uri-list`.
+fn parse_files(verb: bool, data: &[u8]) -> Option<Vec<PathBuf>> {
+    if verb {
         files::parse_gnome_copied_files(data)
     } else {
         files::parse_uri_list(data)
@@ -543,7 +553,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn copied_files_are_offered_as_gnome_files_uris_and_paths() {
+    fn copied_files_are_offered_as_gnome_and_mate_files_uris_and_paths() {
         let paths = vec![PathBuf::from("/tmp/a b.txt"), PathBuf::from("/home/u/dir")];
         let offered = offer_files(&paths);
         let get = |m: &str| {
@@ -553,10 +563,15 @@ mod tests {
                 .map(|(_, d)| String::from_utf8(d.clone()).unwrap())
                 .unwrap()
         };
+        let types: Vec<&str> = offered.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(types, [GNOME_FILES, MATE_FILES, MIME_FILES, MIME_TEXT]);
         assert_eq!(
             get(GNOME_FILES),
             "copy\nfile:///tmp/a%20b.txt\nfile:///home/u/dir"
         );
+        // Caja splits on new lines and wants `copy` or `cut` first, with no
+        // empty line after the last URI.
+        assert_eq!(get(MATE_FILES), get(GNOME_FILES));
         assert_eq!(
             get(MIME_FILES),
             "file:///tmp/a%20b.txt\r\nfile:///home/u/dir\r\n"

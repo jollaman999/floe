@@ -56,6 +56,9 @@ const HTML_TYPES: &[&str] = &[MIME_HTML];
 const PNG_TYPES: &[&str] = &[MIME_PNG];
 /// GNOME Files' own type for copied files: `copy` or `cut`, then URIs.
 pub(crate) const GNOME_FILES: &str = "x-special/gnome-copied-files";
+/// MATE's Caja's own type for copied files, the only one it pastes: the same
+/// contents as [`GNOME_FILES`].
+pub(crate) const MATE_FILES: &str = "x-special/mate-copied-files";
 /// Largest file list read.
 pub(crate) const FILES_MAX: usize = 4 << 20;
 
@@ -265,26 +268,35 @@ pub(crate) fn offer(items: Formats) -> (HashMap<String, Arc<[u8]>>, Vec<&'static
     (map, types)
 }
 
-/// What to offer for copied files: GNOME's own type, which GNOME Files
-/// pastes, and `text/uri-list` for everything else.
+/// What to offer for copied files: GNOME's and MATE's own types, which
+/// GNOME Files and Caja paste, and `text/uri-list` for everything else.
 pub(crate) fn offer_files(
     paths: &[std::path::PathBuf],
 ) -> (HashMap<String, Arc<[u8]>>, Vec<&'static str>) {
+    let copied: Arc<[u8]> = Arc::from(files::gnome_copied_files(paths));
     let map = HashMap::from([
-        (
-            GNOME_FILES.to_owned(),
-            Arc::from(files::gnome_copied_files(paths)),
-        ),
+        (GNOME_FILES.to_owned(), copied.clone()),
+        (MATE_FILES.to_owned(), copied),
         (MIME_FILES.to_owned(), Arc::from(files::uri_list(paths))),
     ]);
-    (map, vec![GNOME_FILES, MIME_FILES])
+    (map, vec![GNOME_FILES, MATE_FILES, MIME_FILES])
 }
 
 /// The offered type to read a file list from, if any.
 pub(crate) fn pick_files(offered: &[String]) -> Option<&String> {
-    [GNOME_FILES, MIME_FILES]
+    [GNOME_FILES, MATE_FILES, MIME_FILES]
         .into_iter()
         .find_map(|want| offered.iter().find(|have| have.eq_ignore_ascii_case(want)))
+}
+
+/// The paths of a file list read as `mime`, one of the types [`pick_files`]
+/// picks.
+pub(crate) fn parse_files(mime: &str, data: &[u8]) -> Option<Vec<std::path::PathBuf>> {
+    if mime.eq_ignore_ascii_case(GNOME_FILES) || mime.eq_ignore_ascii_case(MATE_FILES) {
+        files::parse_gnome_copied_files(data)
+    } else {
+        files::parse_uri_list(data)
+    }
 }
 
 /// For each canonical type, the offered type to read it as.
@@ -443,13 +455,7 @@ fn read_change(s: &Shared, offered: &[String], generation: u64) {
     let mut formats = Vec::new();
     let mut failed = false;
     if let Some(mime) = pick_files(offered) {
-        let paths = read_selection(s, mime, FILES_MAX).map(|d| {
-            if mime.eq_ignore_ascii_case(GNOME_FILES) {
-                files::parse_gnome_copied_files(&d)
-            } else {
-                files::parse_uri_list(&d)
-            }
-        });
+        let paths = read_selection(s, mime, FILES_MAX).map(|d| parse_files(mime, &d));
         match paths {
             Ok(Some(paths)) => formats.push((MIME_FILES.to_owned(), files::uri_list(&paths))),
             Ok(None) => {}
@@ -691,25 +697,37 @@ mod tests {
     }
 
     #[test]
-    fn files_are_offered_for_gnome_files_and_read_back() {
+    fn files_are_offered_for_gnome_files_and_caja_and_read_back() {
         use std::path::PathBuf;
         let paths = vec![PathBuf::from("/c/in/a b.txt"), PathBuf::from("/c/in/d")];
         let (map, types) = offer_files(&paths);
-        assert_eq!(types, [GNOME_FILES, MIME_FILES]);
-        assert_eq!(
-            &*map[GNOME_FILES],
-            b"copy\nfile:///c/in/a%20b.txt\nfile:///c/in/d"
-        );
-        assert_eq!(files::parse_uri_list(&map[MIME_FILES]).unwrap(), paths);
-        let offered: Vec<String> = ["text/plain", "text/uri-list", GNOME_FILES]
+        assert_eq!(types, [GNOME_FILES, MATE_FILES, MIME_FILES]);
+        assert_eq!(map.len(), 3);
+        for t in [GNOME_FILES, MATE_FILES] {
+            assert_eq!(&*map[t], b"copy\nfile:///c/in/a%20b.txt\nfile:///c/in/d");
+            assert_eq!(parse_files(t, &map[t]).unwrap(), paths);
+        }
+        assert_eq!(parse_files(MIME_FILES, &map[MIME_FILES]).unwrap(), paths);
+        let offered: Vec<String> = ["text/plain", "text/uri-list", MATE_FILES, GNOME_FILES]
             .map(String::from)
             .to_vec();
         assert_eq!(pick_files(&offered).map(String::as_str), Some(GNOME_FILES));
+        assert_eq!(
+            pick_files(&offered[..3]).map(String::as_str),
+            Some(MATE_FILES)
+        );
         assert_eq!(
             pick_files(&offered[..2]).map(String::as_str),
             Some("text/uri-list")
         );
         assert_eq!(pick_files(&offered[..1]), None);
+        // Caja's type with its verb line: a cut is read as a copy, and a
+        // list without one is not taken for a URI list.
+        assert_eq!(
+            parse_files("X-Special/Mate-Copied-Files", b"cut\nfile:///c/in/d"),
+            Some(vec![PathBuf::from("/c/in/d")])
+        );
+        assert_eq!(parse_files(MATE_FILES, b"file:///c/in/d"), None);
     }
 
     #[test]

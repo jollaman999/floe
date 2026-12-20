@@ -19,7 +19,8 @@
 //!
 //! In an X11 session (Xfce and other X11 desktops: `XDG_SESSION_TYPE=x11`, or
 //! `DISPLAY` set without `WAYLAND_DISPLAY`) the injector uses XTEST instead,
-//! the screen is the RandR monitors, and the clipboard is not shared.
+//! the screen is the RandR monitors, and the clipboard is shared through the
+//! `CLIPBOARD` selection (text, HTML, PNG and files).
 //!
 //! On wlroots desktops (Sway, Hyprland), whose portal cannot hand out a libei
 //! socket, the injector uses the compositor's virtual pointer and virtual
