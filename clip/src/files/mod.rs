@@ -41,9 +41,13 @@
 //! of files is called off on the receiver: the sender offers it after the
 //! ones before, and the receiver calls those off as it starts but one a
 //! paste reads, which comes in whole while the newer one takes the
-//! clipboard ([`Files::send`]). A newer clipboard change of anything else
-//! on the sender calls them off there, whatever reads them: it goes on
-//! another channel, which can pass a copy's offer on the way.
+//! clipboard ([`Files::send`]). So are the copies offered before a newer
+//! clipboard change of anything else on the sender: that goes as
+//! `ClipOffer` on the control channel, which can pass a copy's offer on the
+//! way, so the sender also tells it on the file channel after the offers
+//! before it (`Msg::FileClipChange`), and the receiver calls those off then
+//! but one a paste reads ([`Files::cancel_outgoing`]). Each offer says
+//! whether the copy is a drag's, so the receiver knows as it starts.
 //! A copy called off on either side leaves the others going. What happens
 //! to a copy is told to the user through [`notice`].
 
@@ -458,6 +462,10 @@ struct Out {
     /// files: when it does not get through, copying them again sends them
     /// (see [`crate::files_not_shared`]).
     clip: Option<(u64, u64)>,
+    /// The clipboard changed to something other than files after copies
+    /// for the clipboard were offered: the writer tells the peer
+    /// (`Msg::FileClipChange`) before the offers of the copies after.
+    clip_changed: bool,
 }
 
 /// Copy `id` went out, whole or in part.
@@ -1096,17 +1104,39 @@ impl Files {
         self.shared.root.join(dir_name(id))
     }
 
-    /// A newer clipboard change: calls off the copies being sent or about to
-    /// be, but a drag's.
+    /// A newer clipboard change of something other than files: calls off
+    /// the copies for the clipboard queued and not offered yet (not a
+    /// drag's). Those offered go on: the peer is told of the change after
+    /// their offers, and calls them off but one a paste reads already,
+    /// which comes in whole (see [`clip_changed`]).
     pub fn cancel_outgoing(&self) {
-        self.call_off(|id, drag| {
-            if drag {
-                note(&format!(
-                    "copy {id:016x} is a drag's: a newer clipboard change leaves it"
-                ));
+        let pending = {
+            let mut out = lock(&self.shared.out);
+            let mut pending = Vec::new();
+            out.queue.retain(|q| {
+                if q.drag {
+                    note(&format!(
+                        "copy {:016x} is a drag's: a newer clipboard change leaves it",
+                        q.id
+                    ));
+                    return true;
+                }
+                pending.push(q.id);
+                false
+            });
+            out.called_off.extend_from_slice(&pending);
+            if out.active.iter().any(|a| !a.drag && a.stop.is_none()) {
+                out.clip_changed = true;
             }
-            !drag
-        });
+            pending
+        };
+        self.shared.wake.notify_all();
+        for id in pending {
+            self.shared.finished(&Finished::SendFailed {
+                id,
+                why: WHY_CALLED_OFF.into(),
+            });
+        }
     }
 
     /// Calls off copy `id` if it is being sent or about to be, whatever it
@@ -1165,26 +1195,7 @@ impl Files {
     /// peer stop sending them. Returns at once: the folders are removed on
     /// another thread.
     pub fn cancel_incoming(&self) {
-        let dropped = drop_incoming(&self.shared, |t, pasting| {
-            if t.drag {
-                note(&format!(
-                    "copy {:016x} is a drag's: a newer clipboard change leaves it",
-                    t.id
-                ));
-                return false;
-            }
-            if pasting.read(t.id) {
-                note(&format!(
-                    "copy {:016x} is being pasted: a newer clipboard change leaves it",
-                    t.id
-                ));
-                return false;
-            }
-            true
-        });
-        for id in dropped {
-            self.shared.refuse(id);
-        }
+        clip_changed(&self.shared, "a newer clipboard change");
     }
 
     /// Drops copy `id` with its folder if it is being received, whatever it
@@ -1197,7 +1208,7 @@ impl Files {
     /// What of a local clipboard change goes to the peer as `ClipOffer`: a
     /// file list is sent as files here, and `None` returned; anything else
     /// calls off copies on their way for the clipboard (it is newer; a
-    /// drag's goes on) and is returned.
+    /// drag's and one a paste reads go on) and is returned.
     pub fn route(&self, formats: Formats) -> Option<Formats> {
         if let Some(paths) = files_of(&formats) {
             self.send(paths);
@@ -1255,6 +1266,7 @@ fn close(s: &Shared) {
         let mut out = lock(&s.out);
         out.refuse.clear();
         out.called_off.clear();
+        out.clip_changed = false;
         out.queue.drain(..).map(|q| q.id).collect()
     };
     let (why, reason) = if s.quitting.load(Ordering::Acquire) {
@@ -1416,6 +1428,7 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
                 transfer_id,
                 sha256,
             } => done(s, transfer_id, sha256),
+            Msg::FileClipChange => clip_changed(s, "a newer clipboard change on the peer"),
             Msg::Bye => break,
             #[cfg(test)]
             Msg::Ping { .. } => {
@@ -1444,6 +1457,33 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
             inc.abort();
         }
         s.not_received(t.id, why.clone());
+    }
+}
+
+/// A newer clipboard change, `change` (here, or on the peer after the
+/// copies it offered so far: `Msg::FileClipChange`): drops the copies being
+/// received but a drag's and one a paste reads already, and has the peer
+/// stop sending them.
+fn clip_changed(s: &Shared, change: &str) {
+    let dropped = drop_incoming(s, |t, pasting| {
+        if t.drag {
+            note(&format!(
+                "copy {:016x} is a drag's: {change} leaves it",
+                t.id
+            ));
+            return false;
+        }
+        if pasting.read(t.id) {
+            note(&format!(
+                "copy {:016x} is being pasted: {change} leaves it",
+                t.id
+            ));
+            return false;
+        }
+        true
+    });
+    for id in dropped {
+        s.refuse(id);
     }
 }
 
@@ -1934,6 +1974,8 @@ struct Work {
     stopped: Vec<(u64, Stop)>,
     /// Copies of ours that start.
     start: Vec<Queued>,
+    /// Tell the peer of a newer clipboard change, before these start.
+    clip_changed: bool,
 }
 
 /// Takes what there is for the writer to do; when there is nothing, waits
@@ -1948,6 +1990,7 @@ fn take_work(s: &Shared, stop: &AtomicBool, wait: Option<Duration>) -> Option<Wo
         }
         let mut w = Work {
             refuse: std::mem::take(&mut out.refuse),
+            clip_changed: std::mem::take(&mut out.clip_changed),
             ..Work::default()
         };
         w.refuse.append(&mut out.called_off);
@@ -1973,7 +2016,8 @@ fn take_work(s: &Shared, stop: &AtomicBool, wait: Option<Duration>) -> Option<Wo
             w.start.push(q);
         }
         let left = until.map(|u| u.saturating_duration_since(Instant::now()));
-        let some = !w.refuse.is_empty() || !w.stopped.is_empty() || !w.start.is_empty();
+        let some =
+            !w.refuse.is_empty() || !w.stopped.is_empty() || !w.start.is_empty() || w.clip_changed;
         if some || left.is_some_and(|l| l.is_zero()) {
             return Some(w);
         }
@@ -2016,6 +2060,7 @@ fn write_loop(s: &Shared, mut writer: ConnWriter, stop: &AtomicBool) {
         out.active.clear();
         out.refuse.clear();
         out.called_off.clear();
+        out.clip_changed = false;
         out.queue.drain(..).map(|q| q.id).collect()
     };
     let why = if quit { WHY_QUIT } else { WHY_CLOSED };
@@ -2060,6 +2105,14 @@ fn send_all(
         };
         for id in w.refuse {
             writer.send(&empty_offer(id)).map_err(|e| e.to_string())?;
+        }
+        // After the offers of the copies before the change (every copy the
+        // writer had is offered), before those of the copies after it.
+        if w.clip_changed {
+            note("newer clipboard change: telling the peer after the copies offered before it");
+            writer
+                .send(&Msg::FileClipChange)
+                .map_err(|e| e.to_string())?;
         }
         for (id, why) in w.stopped {
             let Some(i) = going.iter().position(|g| g.out.id() == id) else {
@@ -3044,7 +3097,9 @@ pub(crate) mod tests {
                 _ => {}
             }
             let end = ends(&f, far, &sent, id);
-            if case == "drag" {
+            // One for the clipboard, offered, is left to the peer, told of
+            // the change after it: this far end does not call it off.
+            if case == "drag" || case == "clipboard" {
                 assert_eq!(end, Finished::Sent { id }, "{case}");
             } else {
                 assert!(
@@ -4028,10 +4083,15 @@ pub(crate) mod tests {
 
     impl Pasted {
         fn offer(&mut self, id: u64, size: u64) {
+            self.offer_as(id, size, false);
+        }
+
+        /// Offers copy `id`, saying it is a drag's when `drag`.
+        fn offer_as(&mut self, id: u64, size: u64, drag: bool) {
             self.sender
                 .send(&Msg::FileOffer {
                     transfer_id: id,
-                    drag: false,
+                    drag,
                     files: vec![("a.bin".into(), size)],
                 })
                 .unwrap();
@@ -4396,6 +4456,71 @@ pub(crate) mod tests {
             .map(|t| t.id)
             .collect();
         assert_eq!(left, [4, 5], "copy 3 replaced, the drag's goes on");
+    }
+
+    #[test]
+    fn a_clipboard_change_on_the_peer_calls_off_its_copies_before_it_no_paste_reads() {
+        let t = TempDir::new("peer-change");
+        let mut p = pasting(&t);
+        p.offer(1, 4);
+        p.wait_coming(1);
+        let mut r = p.feed(1).reader(0).unwrap();
+        p.offer(2, 100);
+        p.wait_coming(2);
+        p.offer_as(3, 100, true);
+        p.wait_coming(3);
+        p.sender.send(&Msg::FileClipChange).unwrap();
+        p.offer(4, 100);
+        p.wait_coming(4);
+        let left: Vec<u64> = lock(&p.f.shared.incoming)
+            .copies
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(left, [1, 3, 4], "copy 2 called off");
+        assert!(matches!(
+            next_notice(&p.says),
+            Notice::NotReceived {
+                id: 2,
+                why: Reason::CalledOff
+            }
+        ));
+        assert!(matches!(p.feed(2).state(), stream::State::Failed(_)));
+        assert_eq!(*lock(&p.paste.withdrawn), [2], "taken off the clipboard");
+        p.sender
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let stopped = loop {
+            match p.sender.recv().unwrap() {
+                Msg::FileOffer {
+                    transfer_id, files, ..
+                } if files.is_empty() => break transfer_id,
+                _ => continue,
+            }
+        };
+        assert_eq!(stopped, 2, "the peer stops it");
+
+        // The one a paste reads comes in whole, and stays off the clipboard.
+        p.sender.send(&chunk(1, 0, 0, b"abcd")).unwrap();
+        p.sender.send(&done(1, b"abcd")).unwrap();
+        let mut got = Vec::new();
+        std::io::Read::read_to_end(&mut r, &mut got).unwrap();
+        assert_eq!(got, b"abcd");
+        assert!(matches!(
+            next_notice(&p.says),
+            Notice::Received {
+                id: 1,
+                pasted: true,
+                ..
+            }
+        ));
+        assert!(
+            p.delivered
+                .recv_timeout(Duration::from_millis(200))
+                .is_err(),
+            "not over the newer change"
+        );
+        assert_eq!(*lock(&p.paste.withdrawn), [2]);
     }
 
     #[test]
@@ -4854,6 +4979,131 @@ pub(crate) mod tests {
         assert!(
             b_rx.recv_timeout(Duration::from_millis(300)).is_err(),
             "nothing goes over the copy on the clipboard"
+        );
+    }
+
+    #[test]
+    fn a_newer_clipboard_change_on_the_sender_leaves_one_a_paste_reads_to_arrive_whole() {
+        let t = TempDir::new("text-leaves-read");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        let big: Vec<u8> = (0..16u32 << 20).map(|i| (i % 233) as u8).collect();
+        fs::write(src.join("big.bin"), &big).unwrap();
+        let (a, _a_rx, b, b_rx) = pair(&t);
+        let sent = watched(&a, false);
+        let got = watched(&b, false);
+        let paste = Arc::new(FakePaste::default());
+        b.paste_to(Some(paste.clone()));
+        slowed(&b);
+        let first = a.send(vec![src.join("big.bin")]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let feed = loop {
+            if let Some(f) = lock(&paste.offered).iter().find(|f| f.id() == first) {
+                break f.clone();
+            }
+            assert!(Instant::now() < deadline, "never on the clipboard");
+            thread::sleep(Duration::from_millis(2));
+        };
+        let reader = {
+            let mut r = feed.reader(0).unwrap();
+            thread::spawn(move || {
+                let mut got = Vec::new();
+                std::io::Read::read_to_end(&mut r, &mut got).map(|_| got)
+            })
+        };
+        // Text copied on the sender: what `route` does there, and what its
+        // `ClipOffer` does here.
+        a.cancel_outgoing();
+        b.cancel_incoming();
+        assert_eq!(ends_of(&sent, &[first]), [Finished::Sent { id: first }]);
+        assert!(matches!(
+            &ends_of(&got, &[first])[0],
+            Finished::Received { id, .. } if *id == first
+        ));
+        assert_eq!(sha(&reader.join().unwrap().unwrap()), sha(&big));
+        assert!(
+            b_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "the one read does not go over the newer change"
+        );
+        assert!(lock(&paste.withdrawn).is_empty());
+    }
+
+    #[test]
+    fn a_newer_clipboard_change_on_the_sender_calls_off_what_no_paste_reads_in_channel_order() {
+        let t = TempDir::new("text-calls-off");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("big.bin"), vec![3u8; 16 << 20]).unwrap();
+        fs::write(src.join("small.txt"), b"small").unwrap();
+        let (a, _a_rx, b, b_rx) = pair(&t);
+        let sent = watched(&a, false);
+        let got = watched(&b, false);
+        slowed(&b);
+        let first = a.send(vec![src.join("big.bin")]).unwrap();
+        coming_in(&b, &[first], |t| !t.entries.is_empty());
+        // The change's `ClipOffer` is not here yet: the file channel tells
+        // the receiver, before the copy after it.
+        a.cancel_outgoing();
+        let second = a.send(vec![src.join("small.txt")]).unwrap();
+        assert_eq!(
+            ends_of(&sent, &[first, second]),
+            [
+                Finished::SendFailed {
+                    id: first,
+                    why: WHY_REFUSED.into()
+                },
+                Finished::Sent { id: second }
+            ]
+        );
+        let ends = ends_of(&got, &[first, second]);
+        assert!(matches!(&ends[0], Finished::ReceiveFailed { id, .. } if *id == first));
+        assert!(matches!(&ends[1], Finished::Received { id, .. } if *id == second));
+        let delivered = files_of(&b_rx.recv_timeout(Duration::from_secs(10)).unwrap()).unwrap();
+        assert_eq!(delivered, [b.dir_of(second).join("small.txt")]);
+    }
+
+    #[test]
+    fn the_sender_tells_a_newer_clipboard_change_between_the_offers_before_and_after_it() {
+        let t = TempDir::new("text-marker");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("big.bin"), vec![5u8; 4 << 20]).unwrap();
+        fs::write(src.join("small.txt"), b"small").unwrap();
+        let (f, _says, mut far) = hostile(&t);
+        // The writer is held in the first copy's pieces, its offer out.
+        f.shared.hold.store(true, Ordering::Release);
+        let first = f.send(vec![src.join("big.bin")]).unwrap();
+        let started = Instant::now();
+        while !f.shared.holding.load(Ordering::Acquire) {
+            assert!(started.elapsed() < Duration::from_secs(10), "never sent");
+            thread::sleep(Duration::from_millis(2));
+        }
+        let drag = copy_id();
+        assert!(f.send_as(drag, vec![src.join("small.txt")]));
+        f.cancel_outgoing();
+        let second = f.send(vec![src.join("small.txt")]).unwrap();
+        f.shared.hold.store(false, Ordering::Release);
+        far.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut seen = Vec::new();
+        while !seen.contains(&format!("offer {second:x}")) {
+            match far.recv().unwrap() {
+                Msg::FileOffer {
+                    transfer_id, files, ..
+                } if files.is_empty() => seen.push(format!("off {transfer_id:x}")),
+                Msg::FileOffer { transfer_id, .. } => seen.push(format!("offer {transfer_id:x}")),
+                Msg::FileClipChange => seen.push("change".into()),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            seen,
+            [
+                format!("offer {first:x}"),
+                "change".into(),
+                format!("offer {drag:x}"),
+                format!("offer {second:x}")
+            ],
+            "the copy before goes on, told out of date; the drag's and the one after are newer"
         );
     }
 

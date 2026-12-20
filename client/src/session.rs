@@ -607,6 +607,7 @@ fn kind(m: &Msg) -> &'static str {
         Msg::DragOver { .. } => "DragOver",
         Msg::DragSend { .. } => "DragSend",
         Msg::ClipClear { .. } => "ClipClear",
+        Msg::FileClipChange => "FileClipChange",
     }
 }
 

@@ -183,6 +183,14 @@ pub enum Msg {
     ClipClear {
         seq: u32,
     },
+    /// File channel: the sender's clipboard changed to something other
+    /// than files, which went to the peer as `ClipOffer` on the control
+    /// channel; that can come before or after the offers on this channel,
+    /// so this tells where the change falls among them. The sender's copies
+    /// for the clipboard offered before this one are out of date: the
+    /// receiver calls them off but one a paste reads already, which comes in
+    /// whole. A drag's goes on, as do copies offered after it.
+    FileClipChange,
 }
 
 const TAG_HELLO: u8 = 1;
@@ -209,6 +217,7 @@ const TAG_DRAG_OVER: u8 = 21;
 const TAG_DRAG_SEND: u8 = 22;
 const TAG_FILE_OFFER_MORE: u8 = 23;
 const TAG_CLIP_CLEAR: u8 = 24;
+const TAG_FILE_CLIP_CHANGE: u8 = 25;
 
 /// Sides in `DragOver` are 0..=3; `DragEdges` has one bit for each.
 const SIDES: u8 = 4;
@@ -471,6 +480,7 @@ impl Msg {
                 e.u32(*seq);
                 e
             }
+            Msg::FileClipChange => Enc::new(TAG_FILE_CLIP_CHANGE),
         };
         if e.0.len() > MAX_FRAME_LEN {
             return Err(ProtoError::TooLarge {
@@ -640,6 +650,7 @@ impl Msg {
                 transfer_id: d.u64()?,
             },
             TAG_CLIP_CLEAR => Msg::ClipClear { seq: d.u32()? },
+            TAG_FILE_CLIP_CHANGE => Msg::FileClipChange,
             t => return Err(ProtoError::UnknownTag(t)),
         };
         d.finish()?;
@@ -764,6 +775,7 @@ mod tests {
                 transfer_id: u64::MAX,
             },
             Msg::ClipClear { seq: u32::MAX },
+            Msg::FileClipChange,
         ]
     }
 
@@ -776,7 +788,7 @@ mod tests {
             tags.insert(buf[0]);
             assert_eq!(&Msg::decode(&buf).unwrap(), m);
         }
-        assert_eq!(tags.len(), 24, "a sample of every variant");
+        assert_eq!(tags.len(), 25, "a sample of every variant");
     }
 
     #[test]
@@ -879,6 +891,17 @@ mod tests {
         assert_eq!(buf, [TAG_DRAG_OVER, 2, 0, 0, 0, 1, 0, 0, 0, 2, b'a', b'b']);
         let buf = Msg::DragSend { transfer_id: 3 }.encode().unwrap();
         assert_eq!(buf, [TAG_DRAG_SEND, 0, 0, 0, 0, 0, 0, 0, 3]);
+    }
+
+    #[test]
+    fn a_clipboard_change_on_the_file_channel_is_its_tag_alone() {
+        let buf = Msg::FileClipChange.encode().unwrap();
+        assert_eq!(buf, [TAG_FILE_CLIP_CHANGE]);
+        assert_eq!(Msg::decode(&buf).unwrap(), Msg::FileClipChange);
+        assert!(matches!(
+            Msg::decode(&[TAG_FILE_CLIP_CHANGE, 0]),
+            Err(ProtoError::TrailingBytes)
+        ));
     }
 
     #[test]

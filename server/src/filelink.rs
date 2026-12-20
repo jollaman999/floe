@@ -829,8 +829,8 @@ impl FileShare {
     }
 
     /// A newer clipboard change: calls off copies for the clipboard on their
-    /// way, both ways (coming in, only those no paste reads); a drag's goes
-    /// on.
+    /// way, both ways, but those a paste reads (going out, the client calls
+    /// off those it offered when it hears of the change); a drag's goes on.
     pub(crate) fn cancel_all(&self) {
         for f in self.all() {
             f.cancel_outgoing();
