@@ -467,8 +467,9 @@ struct Out {
     /// Copies of the peer's this side refused or stopped, to tell it with an
     /// empty `FileOffer` of each.
     refuse: Vec<u64>,
-    /// Copies of ours called off before they started, to tell the peer the
-    /// same way: it may wait for one (a drag's).
+    /// Drags of ours called off before they started, to tell the peer the
+    /// same way: it may wait for one. One for the clipboard not offered
+    /// yet is not told: the peer never heard of it.
     called_off: Vec<u64>,
     /// The copies that went out last, whole or in part, newest last: an
     /// empty `FileOffer` of one is the peer's word on it, coming late.
@@ -1185,9 +1186,10 @@ impl Files {
 
     /// A newer clipboard change of something other than files, numbered
     /// `seq` (see [`Files::with_changes`]): calls off the copies for the
-    /// clipboard queued and not offered yet (not a drag's). Those offered
-    /// go on: the peer is told of the change after their offers, and calls
-    /// them off but one a paste reads already, which comes in whole (see
+    /// clipboard queued and not offered yet (not a drag's), without a word
+    /// to the peer, which never heard of them. Those offered go on: the
+    /// peer is told of the change after their offers, and calls them off
+    /// but one a paste reads already, which comes in whole (see
     /// [`clip_changed`]).
     pub fn cancel_outgoing(&self, seq: u32) {
         let pending = {
@@ -1204,7 +1206,6 @@ impl Files {
                 pending.push(q.id);
                 false
             });
-            out.called_off.extend_from_slice(&pending);
             if out.active.iter().any(|a| !a.drag && a.stop.is_none()) {
                 out.clip_changed = Some(out.clip_changed.map_or(seq, |c| c.max(seq)));
             }
@@ -1230,14 +1231,18 @@ impl Files {
     fn call_off(&self, mut which: impl FnMut(u64, bool) -> bool) {
         let mut out = lock(&self.shared.out);
         let mut pending = Vec::new();
+        let mut drags = Vec::new();
         out.queue.retain(|q| {
             if !which(q.id, q.drag) {
                 return true;
             }
             pending.push(q.id);
+            if q.drag {
+                drags.push(q.id);
+            }
             false
         });
-        out.called_off.extend_from_slice(&pending);
+        out.called_off.append(&mut drags);
         for a in out.active.iter_mut() {
             if a.stop.is_none() && which(a.id, a.drag) {
                 a.stop = Some(Stop::Off(WHY_CALLED_OFF));
@@ -5511,6 +5516,63 @@ pub(crate) mod tests {
         assert!(!f.peer_change(4));
         f.detach();
         assert!(f.peer_change(0), "another run of the peer");
+    }
+
+    #[test]
+    fn a_clipboard_copy_called_off_before_its_offer_is_not_told_to_the_peer() {
+        let t = TempDir::new("never-offered");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("big.bin"), vec![5u8; 4 << 20]).unwrap();
+        fs::write(src.join("small.txt"), b"small").unwrap();
+        let (f, _says, mut far) = hostile(&t);
+        let sent = watched(&f, false);
+        // The writer is held in the first copy's pieces, its offer out.
+        f.shared.hold.store(true, Ordering::Release);
+        let first = f.send(vec![src.join("big.bin")]).unwrap();
+        let started = Instant::now();
+        while !f.shared.holding.load(Ordering::Acquire) {
+            assert!(started.elapsed() < Duration::from_secs(10), "never sent");
+            thread::sleep(Duration::from_millis(2));
+        }
+        let queued = f.send(vec![src.join("small.txt")]).unwrap();
+        let change = f.shared.changes.fetch_add(1, Ordering::Relaxed);
+        f.cancel_outgoing(change);
+        assert_eq!(
+            ends_of(&sent, &[queued]),
+            [Finished::SendFailed {
+                id: queued,
+                why: WHY_CALLED_OFF.into()
+            }]
+        );
+        let after = f.send(vec![src.join("small.txt")]).unwrap();
+        f.shared.hold.store(false, Ordering::Release);
+        far.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut seen = Vec::new();
+        while !seen
+            .iter()
+            .any(|s: &String| s.starts_with(&format!("offer {after:x}")))
+        {
+            match far.recv().unwrap() {
+                Msg::FileOffer {
+                    transfer_id, files, ..
+                } if files.is_empty() => seen.push(format!("off {transfer_id:x}")),
+                Msg::FileOffer {
+                    transfer_id, seq, ..
+                } => seen.push(format!("offer {transfer_id:x} {seq}")),
+                Msg::FileClipChange { seq } => seen.push(format!("change {seq}")),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            seen,
+            [
+                format!("offer {first:x} 0"),
+                "change 2".into(),
+                format!("offer {after:x} 3")
+            ],
+            "the copy never offered is not told; each says its number"
+        );
     }
 
     #[test]
