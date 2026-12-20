@@ -25,8 +25,8 @@ pub const APP_ID: &str = "floe";
 
 /// How long the "Saved" notice stays after a save, and how long it then takes
 /// to fade out.
-const SAVED_SHOWN: Duration = Duration::from_millis(1500);
-const SAVED_FADE: Duration = Duration::from_millis(300);
+const SAVED_SHOWN: Duration = Duration::from_millis(2000);
+const SAVED_FADE: Duration = Duration::from_millis(400);
 
 /// How often the settings and info windows look at the lock screen helper.
 const HELPER_CHECK_EVERY: Duration = Duration::from_secs(2);
@@ -3097,29 +3097,69 @@ impl SettingsApp {
             }
             ui.add_space(4.0);
         }
-        if let Some(e) = self.error.as_deref().filter(|e| error_key(e).is_none()) {
+        if let Some(e) = self.error.as_deref().filter(|e| error_key(e).is_none())
+            && self.failed.is_none()
+        {
             ui.colored_label(ui.visuals().error_fg_color, e);
             ui.add_space(4.0);
         }
         self.save_when_settled(ui.ctx());
-        ui.horizontal(|ui| {
-            if ui.button(t(T::Close)).on_hover_text("Esc").clicked() {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-            if let Some(at) = self.saved_at
-                && self.form == self.loaded
-            {
-                let shown = saved_opacity(at.elapsed());
-                if shown > 0.0 {
-                    let color = ok_color(ui.visuals()).gamma_multiply(shown);
-                    ui.colored_label(color, t(T::Saved));
-                    ui.ctx().request_repaint_after(Duration::from_millis(50));
-                }
-            }
-        });
+        if ui.button(t(T::Close)).on_hover_text("Esc").clicked() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         ui.add_space(4.0);
         self.show_live(ui.ctx());
         ui.ctx().request_repaint_after(Duration::from_secs(1));
+    }
+
+    /// What the notice over the window says, whether it is an error, and how
+    /// strongly it shows: "Saved" for a moment after a save, then fading
+    /// out; why a save failed while that stands (until a save goes through
+    /// or the form is edited, which saves again).
+    fn notice(&self) -> Option<(&str, bool, f32)> {
+        if self.failed.is_some()
+            && let Some(e) = &self.error
+        {
+            return Some((e, true, 1.0));
+        }
+        let at = self.saved_at?;
+        let shown = saved_opacity(at.elapsed());
+        (self.form == self.loaded && shown > 0.0).then(|| (T::Saved.text(self.lang), false, shown))
+    }
+
+    /// Shows [`Self::notice`] at the top of the window, over the form
+    /// wherever it is scrolled to.
+    fn draw_notice(&self, ctx: &egui::Context) {
+        let Some((text, error, shown)) = self.notice() else {
+            return;
+        };
+        if !error && let Some(at) = self.saved_at {
+            let left = SAVED_SHOWN.saturating_sub(at.elapsed());
+            let next = if left.is_zero() {
+                Duration::from_millis(30)
+            } else {
+                left
+            };
+            ctx.request_repaint_after(next);
+        }
+        egui::Area::new(egui::Id::NULL.with("floe-save-notice"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 10.0])
+            .interactable(false)
+            .show(ctx, |ui| {
+                ui.multiply_opacity(shown);
+                let color = if error {
+                    ui.visuals().error_fg_color
+                } else {
+                    ok_color(ui.visuals())
+                };
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_max_width((ctx.content_rect().width() - 60.0).clamp(120.0, 520.0));
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(text).color(color).strong()).wrap(),
+                    );
+                });
+            });
     }
 }
 
@@ -3146,6 +3186,7 @@ pub fn layout(app: &mut SettingsApp, ui: &mut egui::Ui) {
             });
         app.content_h = out.content_size.y;
     });
+    app.draw_notice(ui.ctx());
     app.fit_content(ui.ctx());
     app.esc_taken |= egui::Popup::is_any_open(ui.ctx());
 }
@@ -5011,6 +5052,37 @@ mod tests {
         remove(&path, &dir);
         assert!(cfg.clients.is_empty());
         assert!(cfg.side.is_some());
+    }
+
+    #[test]
+    fn a_save_shows_saved_a_moment_and_a_failed_one_why_until_saved_again() {
+        let (path, dir) = temp_conf("notice");
+        let (_ctx, mut app) = server_app(&path);
+        assert_eq!(app.notice(), None);
+        assert!(app.save(), "{:?}", app.error());
+        assert_eq!(app.notice(), Some(("Saved", false, 1.0)));
+        let ago = |d: Duration| Instant::now().checked_sub(d);
+        app.saved_at = ago(SAVED_SHOWN - Duration::from_millis(100));
+        assert_eq!(app.notice(), Some(("Saved", false, 1.0)));
+        app.saved_at = ago(SAVED_SHOWN + SAVED_FADE / 2);
+        let (_, _, half) = app.notice().unwrap();
+        assert!(half > 0.2 && half < 0.8, "{half}");
+        app.saved_at = ago(SAVED_SHOWN + SAVED_FADE + Duration::from_millis(1));
+        assert_eq!(app.notice(), None);
+        // Edited since: not saved any more.
+        app.saved_at = Some(Instant::now());
+        app.form_mut().port = "x".into();
+        assert_eq!(app.notice(), None);
+        assert!(!app.save());
+        let (e, error, shown) = app.notice().unwrap();
+        assert!(error && e.starts_with("listen"), "{e}");
+        assert_eq!(shown, 1.0);
+        app.form_mut().port = "25001".into();
+        app.forget_stale_error();
+        assert_eq!(app.notice(), None);
+        assert!(app.save(), "{:?}", app.error());
+        remove(&path, &dir);
+        assert_eq!(app.notice(), Some(("Saved", false, 1.0)));
     }
 
     #[test]
