@@ -898,9 +898,31 @@ mod motion_tests {
         }
     }
 
-    /// Every motion that arrives until none has for `rx`'s read timeout.
-    fn arrivals(rx: &mut MotionReceiver) -> Vec<proto::Motion> {
+    /// Every motion `out` sent to `rx` but `before` (taken already, or lost
+    /// on the way): waited for once `out` has nothing more to send, re-sends
+    /// too, then any more until none comes for `rx`'s read timeout.
+    fn arrivals(rx: &mut MotionReceiver, out: &MotionOut, before: u64) -> Vec<proto::Motion> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let p = lock(&out.shared.pending);
+            if p.idle && p.pos.is_none() && p.last.is_none() {
+                break;
+            }
+            drop(p);
+            assert!(Instant::now() < deadline, "still sending");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let sent = out.sent() + out.shared.resent.load(Ordering::Relaxed);
+        let wait = rx.socket().read_timeout().unwrap();
+        rx.socket()
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
         let mut got = Vec::new();
+        while (got.len() as u64) < sent - before {
+            let (m, _) = rx.recv().unwrap();
+            got.push(m);
+        }
+        rx.socket().set_read_timeout(wait).unwrap();
         while let Ok((m, _)) = rx.recv() {
             got.push(m);
         }
@@ -913,7 +935,7 @@ mod motion_tests {
         let (mut out, client) = motion_out(sock.local_addr().unwrap());
         let mut rx = client.motion_receiver(sock);
         stroke(&mut out);
-        let got = arrivals(&mut rx);
+        let got = arrivals(&mut rx, &out, 0);
         let last: Vec<_> = got.iter().filter(|m| (m.x, m.y) == (49, 7)).collect();
         assert_eq!(last.len(), 1 + RESEND_AFTER.len(), "{got:?}");
         assert!(
@@ -951,7 +973,7 @@ mod motion_tests {
         out.send(5, 7);
         // As an Enter does: no position from before it follows.
         out.select(1);
-        let got = arrivals(&mut rx);
+        let got = arrivals(&mut rx, &out, 0);
         assert_eq!(got.len(), 1, "{got:?}");
         assert_eq!(out.shared.resent.load(Ordering::Relaxed), 0);
     }
@@ -966,22 +988,30 @@ mod motion_tests {
         let (mut out, client) = motion_out(link.local_addr().unwrap());
         // The link drops the first datagram with the stroke's last position.
         let mut peek = MotionFilter::new(client.udp_rx_key());
-        let link = thread::spawn(move || {
-            let mut dropped = 0;
-            let mut buf = [0u8; MOTION_PACKET_LEN];
-            while let Ok(n) = link.recv(&mut buf) {
-                let m = peek.open(&buf[..n]).unwrap();
-                if (m.x, m.y) == (49, 7) && dropped == 0 {
-                    dropped += 1;
-                    continue;
+        let stop = Arc::new(AtomicBool::new(false));
+        let link = {
+            let stop = stop.clone();
+            thread::spawn(move || {
+                let mut dropped = 0;
+                let mut buf = [0u8; MOTION_PACKET_LEN];
+                while !stop.load(Ordering::Acquire) {
+                    let Ok(n) = link.recv(&mut buf) else {
+                        continue;
+                    };
+                    let m = peek.open(&buf[..n]).unwrap();
+                    if (m.x, m.y) == (49, 7) && dropped == 0 {
+                        dropped += 1;
+                        continue;
+                    }
+                    link.send_to(&buf[..n], to).unwrap();
                 }
-                link.send_to(&buf[..n], to).unwrap();
-            }
-            dropped
-        });
+                dropped
+            })
+        };
         let mut rx = client.motion_receiver(client_sock);
         stroke(&mut out);
-        let got = arrivals(&mut rx);
+        let got = arrivals(&mut rx, &out, 1);
+        stop.store(true, Ordering::Release);
         assert_eq!(link.join().unwrap(), 1);
         let end = got.last().map(|m| (m.x, m.y));
         assert_eq!(end, Some((49, 7)), "{got:?}");
@@ -1006,7 +1036,7 @@ mod motion_tests {
         out.send(2, 7);
         assert!(rx.recv().is_err(), "nothing goes out before the flush");
         out.flush();
-        let got = arrivals(&mut rx);
+        let got = arrivals(&mut rx, &out, 0);
         assert_eq!(got.len(), 1 + RESEND_AFTER.len(), "{got:?}");
         assert!(got.iter().all(|m| (m.x, m.y) == (2, 7)), "{got:?}");
         assert_eq!(out.sent(), 1);
@@ -1020,7 +1050,7 @@ mod motion_tests {
         let mut rx = client.motion_receiver(sock);
         out.set_direct();
         direct_stroke(&mut out);
-        let got = arrivals(&mut rx);
+        let got = arrivals(&mut rx, &out, 0);
         // Re-sends during the stroke (a test thread slept past 4 ms) and
         // after it never put the cursor back.
         assert!(got.windows(2).all(|w| w[0].x <= w[1].x), "{got:?}");
@@ -1040,9 +1070,10 @@ mod motion_tests {
         assert_eq!(out.shared.wakes.load(Ordering::Relaxed), wakes);
 
         // The next move goes out and wakes it for its re-sends.
+        let before = got.len() as u64;
         out.send(60, 7);
         out.flush();
-        let got = arrivals(&mut rx);
+        let got = arrivals(&mut rx, &out, before);
         assert_eq!(got.len(), 1 + RESEND_AFTER.len(), "{got:?}");
         assert!(got.iter().all(|m| (m.x, m.y) == (60, 7)), "{got:?}");
     }
@@ -1055,7 +1086,7 @@ mod motion_tests {
         out.set_direct();
         out.send(5, 7);
         out.select(1);
-        let got = arrivals(&mut rx);
+        let got = arrivals(&mut rx, &out, 0);
         assert_eq!(got.iter().map(|m| (m.x, m.y)).collect::<Vec<_>>(), [(5, 7)]);
         assert_eq!(out.shared.resent.load(Ordering::Relaxed), 0);
     }
