@@ -270,10 +270,18 @@ fn program_dir() -> PathBuf {
 /// This program's version as the helper's version file has it.
 const OWN_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("FLOE_COMMIT"), ")");
 
-/// Whether the version file's `text` is another version than this one's
-/// (the commit aside).
+/// Whether the version file's `text` names another program than this one:
+/// another version, or another build of this version (its commit).
 fn other_version(text: &str) -> bool {
-    text.split_whitespace().next() != Some(env!("CARGO_PKG_VERSION"))
+    text.trim() != OWN_VERSION
+}
+
+/// Whether the version file's `text` names a program this one is to take
+/// the place of: another build of this version or an older version, as a
+/// window gives way to a newer program (`settings_ui`).
+fn behind(text: &str) -> bool {
+    let version = |t: &str| crate::update::version_key(t.split_whitespace().next().unwrap_or(""));
+    other_version(text) && version(text) <= version(OWN_VERSION)
 }
 
 /// Whether the helper can be had here (Windows).
@@ -297,6 +305,11 @@ pub struct State {
 #[cfg(not(windows))]
 pub fn state() -> State {
     State::default()
+}
+
+#[cfg(not(windows))]
+pub fn behind_this() -> bool {
+    false
 }
 
 #[cfg(not(windows))]
@@ -337,7 +350,9 @@ pub fn agent() -> std::process::ExitCode {
 }
 
 #[cfg(windows)]
-pub use win::{agent, command, give_settings, state, turn_off, turn_on, turn_on_after, update};
+pub use win::{
+    agent, behind_this, command, give_settings, state, turn_off, turn_on, turn_on_after, update,
+};
 
 #[cfg(windows)]
 mod win {
@@ -471,6 +486,15 @@ mod win {
             other_version,
             stale,
         }
+    }
+
+    /// Whether the helper is on and runs another build of this version or
+    /// an older version than this program ([`behind`]).
+    pub fn behind_this() -> bool {
+        registered()
+            && fs::read_to_string(program_dir().join(VERSION_FILE))
+                .ok()
+                .is_none_or(|v| behind(&v))
     }
 
     /// Runs this program as `floe service ARGS` through UAC and waits for it.
@@ -1313,12 +1337,24 @@ mod tests {
     }
 
     #[test]
-    fn another_version_is_told_by_its_number() {
+    fn another_version_is_told_by_its_number_and_its_commit() {
         let own = env!("CARGO_PKG_VERSION");
-        assert!(!other_version(&format!("{own} (abc1234)")));
-        assert!(!other_version(own));
+        let commit = env!("FLOE_COMMIT");
+        assert!(!other_version(&format!("{own} ({commit})")));
+        assert!(!other_version(&format!("{own} ({commit})\n")));
+        assert!(
+            other_version(&format!("{own} ({commit}x)")),
+            "another build"
+        );
+        assert!(other_version(own), "no commit");
         assert!(other_version("0.0.1 (abc1234)"));
         assert!(other_version(""));
+        // Put in place of another build or an older version, not a newer.
+        assert!(!behind(&format!("{own} ({commit})")));
+        assert!(behind(&format!("{own} ({commit}x)")));
+        assert!(behind("0.0.1 (abc1234)"));
+        assert!(behind(""), "no version said");
+        assert!(!behind("999.0.0 (abc1234)"));
         assert_eq!(Problem::of_exit(OK), None);
         assert_eq!(Problem::of_exit(CANCELLED), Some(Problem::Declined));
         assert_eq!(Problem::of_exit(NO_SERVER_KEY), Some(Problem::NoServerKey));

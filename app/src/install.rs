@@ -142,6 +142,18 @@ pub fn install(args: &[String]) -> ExitCode {
         Some(Started::Failed(e)) => eprintln!("floe: not started now: {e}"),
         None => {}
     }
+    // A helper on another build of this version or an older one would stay
+    // behind the client just put in place.
+    if !secure && role == "client" && code == ExitCode::SUCCESS && crate::service::behind_this() {
+        println!(
+            "floe: the lock screen helper runs another build of Floe; asking Windows for \
+             administrator approval to put this one in its place"
+        );
+        match crate::service::turn_on_after(SERVER_KEY_WAIT) {
+            Ok(()) => println!("floe: the lock screen helper runs this build"),
+            Err(e) => eprintln!("floe: the lock screen helper was not updated: {e}"),
+        }
+    }
     if secure && code == ExitCode::SUCCESS {
         println!(
             "floe: asking Windows for administrator approval to let the server reach \
