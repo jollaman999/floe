@@ -1260,7 +1260,7 @@ fn grid(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui, f32)) {
     egui::Grid::new(id)
         .num_columns(3)
         .min_col_width(LABEL_WIDTH)
-        .spacing([COLUMN_GAP, 8.0])
+        .spacing([COLUMN_GAP, 14.0])
         .show(ui, |ui| add(ui, width));
 }
 
