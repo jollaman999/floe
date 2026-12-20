@@ -2286,15 +2286,18 @@ impl SettingsApp {
             ctx.request_repaint();
             return;
         };
-        let [w, h] = window_size(role);
-        let size = egui::vec2(w.min(monitor.x - 40.0), h.min(tallest(monitor.y)));
+        let h = window_size(role)[1];
+        let size = egui::vec2(widest(role, monitor.x), h.min(tallest(monitor.y)));
         set_inner_size(ctx, size);
         let outer = ctx.input(|i| i.viewport().outer_rect);
-        if let Some(outer) = outer
-            && (outer.top() < 0.0 || outer.top() + size.y + BOTTOM_ROOM > monitor.y)
-        {
-            let x = ((monitor.x - size.x) / 2.0).max(0.0);
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, TOP_GAP)));
+        if let Some(outer) = outer {
+            let high = outer.top() < 0.0 || outer.top() + size.y + BOTTOM_ROOM > monitor.y;
+            let wide = outer.left() < 0.0 || outer.left() + size.x > monitor.x;
+            if high || wide {
+                let x = ((monitor.x - size.x) / 2.0).max(0.0);
+                let y = if high { TOP_GAP } else { outer.top() };
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
+            }
         }
         self.sized_for = Some(role);
     }
@@ -2325,10 +2328,12 @@ impl SettingsApp {
         // the central panel's margins around the scrolled content.
         let most = tallest(monitor.y);
         let want = (h + 16.0).min(most);
+        // The width `fit_role` asked for: the window may not have taken it yet.
+        let w = widest(self.form.role, monitor.x);
         if self.fitted_for == Some(key) {
             // Grown since: the content scrolls while there is room for it.
             if want > inner.y + 2.0 {
-                self.ask_height(ctx, inner.x, want, outer);
+                self.ask_height(ctx, w, want, outer);
             }
             return;
         }
@@ -2346,7 +2351,7 @@ impl SettingsApp {
         self.fit_tries += 1;
         ctx.request_repaint();
         if (inner.y - want).abs() > 2.0 {
-            self.ask_height(ctx, inner.x, want, outer);
+            self.ask_height(ctx, w, want, outer);
         }
         if self.same_frames >= 5 || self.fit_tries >= 20 {
             self.fitted_for = Some(key);
@@ -2699,7 +2704,7 @@ impl SettingsApp {
 
         group(ui, t(T::SectionPairing), |ui| {
             ui.label(egui::RichText::new(t(T::SecretSummary)).weak().small());
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.horizontal(|ui| {
                     ui.set_width(LABEL_WIDTH);
                     ui.label(key_label("secret", lang));
@@ -3271,7 +3276,7 @@ pub fn layout(app: &mut SettingsApp, ui: &mut egui::Ui) {
     app.answer_others(ui.ctx());
     app.keys(ui.ctx());
     egui::CentralPanel::default().show(ui, |ui| {
-        let out = egui::ScrollArea::vertical()
+        let out = egui::ScrollArea::both()
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 app.draw_form(ui);
@@ -3328,6 +3333,17 @@ pub fn window_size(role: Role) -> [f32; 2] {
         Role::Server => WINDOW_SIZE,
         Role::Client => CLIENT_WINDOW_SIZE,
     }
+}
+
+/// Room beside the settings window, on a monitor narrower than the window,
+/// for a dock or panel.
+const SIDE_ROOM: f32 = 80.0;
+
+/// How wide the settings window for `role` is on a monitor `monitor_w`
+/// points wide: as [`window_size`] says, or the monitor less [`SIDE_ROOM`]
+/// when that is narrower. What is then too wide wraps or scrolls sideways.
+fn widest(role: Role, monitor_w: f32) -> f32 {
+    window_size(role)[0].min(monitor_w - SIDE_ROOM)
 }
 
 /// The icon for the title bar and task bar.
@@ -5100,6 +5116,63 @@ mod tests {
         }
         frame(ctx, app, vec![button(start + by, false)]);
         frame(ctx, app, vec![]);
+    }
+
+    #[test]
+    fn on_a_narrow_monitor_the_window_is_as_narrow_and_kept_on_it() {
+        assert_eq!(widest(Role::Server, 1920.0), WINDOW_SIZE[0]);
+        assert_eq!(widest(Role::Client, 640.0), 560.0);
+        let (path, dir) = temp_conf("narrow");
+        let (ctx, mut app) = server_app(&path);
+        // Placed by the desktop as wide as it opened, past the left edge; or
+        // not shown yet, at the corner as the system cut it to the monitor,
+        // and placed by the desktop once shown.
+        let mut placed = |left: f32, w: f32| {
+            app.sized_for = None;
+            let (mut widths, mut moves) = (Vec::new(), Vec::new());
+            for _ in 0..4 {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(WINDOW_SIZE[0], 640.0),
+                    )),
+                    ..Default::default()
+                };
+                input.viewports.insert(
+                    egui::ViewportId::ROOT,
+                    egui::ViewportInfo {
+                        monitor_size: Some(egui::vec2(640.0, 1200.0)),
+                        outer_rect: Some(egui::Rect::from_min_size(
+                            egui::pos2(left, 60.0),
+                            egui::vec2(w, 640.0),
+                        )),
+                        ..Default::default()
+                    },
+                );
+                let mut out = ctx.run_ui(input, |ui| layout(&mut app, ui));
+                out.textures_delta.clear();
+                for c in out
+                    .viewport_output
+                    .get(&egui::ViewportId::ROOT)
+                    .map(|v| v.commands.clone())
+                    .unwrap_or_default()
+                {
+                    match c {
+                        egui::ViewportCommand::InnerSize(s) => widths.push(s.x),
+                        egui::ViewportCommand::OuterPosition(p) => moves.push(p),
+                        _ => {}
+                    }
+                }
+            }
+            (widths, moves)
+        };
+        let (widths, moves) = placed(-30.0, WINDOW_SIZE[0]);
+        let (_, not_shown) = placed(0.0, 640.0);
+        remove(&path, &dir);
+        assert!(!widths.is_empty());
+        assert!(widths.iter().all(|w| *w == 560.0), "{widths:?}");
+        assert_eq!(moves.first(), Some(&egui::pos2(40.0, 60.0)), "{moves:?}");
+        assert!(not_shown.is_empty(), "{not_shown:?}");
     }
 
     #[test]
