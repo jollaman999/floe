@@ -2372,7 +2372,8 @@ where
     }
 
     /// Puts a client's offer on the local clipboard and passes it on to the
-    /// other clients.
+    /// other clients. Without a clipboard, the copies of files passed on
+    /// between the clients before it are called off.
     fn clip_from(&mut self, id: u64, seq: u32, formats: Formats) {
         let others = self.members.iter().filter(|m| m.id != id).count();
         if others > 0 {
@@ -2390,7 +2391,13 @@ where
                 link.offer(seq, formats);
                 self.clip_local = Some((id, seq));
             }
-            None => log!("ignoring ClipOffer: no clipboard"),
+            None => {
+                log!("ignoring ClipOffer: no clipboard");
+                // Newer than the copies passed on between the clients.
+                if let Some(f) = &self.files {
+                    f.cancel_relays();
+                }
+            }
         }
     }
 
@@ -4047,6 +4054,29 @@ mod tests {
         assert_eq!(
             got,
             vec![("dragged.txt".to_owned(), b"dragged.txt".to_vec())]
+        );
+    }
+
+    #[test]
+    fn without_a_clipboard_files_copied_on_a_go_to_b_and_not_back() {
+        let two = two_clients("relay-copy", false, true);
+        let path = two.file("copied.txt");
+        let (a_files, a_got) = two.a_files.as_ref().unwrap();
+        // Copied again until b has it: b's channel may still be on its way,
+        // and with a's alone the copy is refused.
+        let mut got = None;
+        for _ in 0..20 {
+            a_files.send(vec![path.clone()]).unwrap();
+            if let Ok(g) = two.b_files.1.recv_timeout(Duration::from_millis(500)) {
+                got = Some(g);
+                break;
+            }
+        }
+        let (_, got) = got.expect("b did not get the files copied on a");
+        assert_eq!(got, vec![("copied.txt".to_owned(), b"copied.txt".to_vec())]);
+        assert!(
+            a_got.recv_timeout(Duration::from_millis(500)).is_err(),
+            "a got its own files back"
         );
     }
 
