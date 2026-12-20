@@ -509,6 +509,7 @@ enum M {
     NoSpace,
     OverLimit,
     NoChannel,
+    NoClipboard,
     Checksum,
     Lost,
     Timeout,
@@ -756,6 +757,16 @@ impl M {
                 "Aucune connexion de fichiers avec l'autre ordinateur.",
                 "No hay conexión de archivos con el otro equipo.",
             ],
+            M::NoClipboard => [
+                "Floe cannot use the clipboard on this computer, so files copied on the other computer cannot be pasted here.",
+                "이 컴퓨터에서는 Floe가 클립보드를 쓸 수 없어, 다른 컴퓨터에서 복사한 파일을 여기에 붙여 넣을 수 없습니다.",
+                "このコンピューターでは Floe がクリップボードを使えないため、ほかのコンピューターでコピーしたファイルをここに貼り付けられません。",
+                "Floe 无法使用这台电脑的剪贴板，因此无法在这里粘贴在另一台电脑上复制的文件。",
+                "Floe 無法使用這台電腦的剪貼簿，因此無法在這裡貼上在另一台電腦上複製的檔案。",
+                "Floe kann die Zwischenablage auf diesem Computer nicht nutzen, daher lassen sich auf dem anderen Computer kopierte Dateien hier nicht einfügen.",
+                "Floe ne peut pas utiliser le presse-papiers de cet ordinateur : les fichiers copiés sur l'autre ordinateur ne peuvent donc pas être collés ici.",
+                "Floe no puede usar el portapapeles de este equipo, así que los archivos copiados en el otro equipo no se pueden pegar aquí.",
+            ],
             M::Checksum => [
                 "The SHA-256 checksum did not match.",
                 "SHA-256 체크섬이 맞지 않습니다.",
@@ -891,6 +902,7 @@ pub fn reason_text(why: &Reason, lang: Lang) -> String {
             &[("{a}", &size_text(*size)), ("{b}", &size_text(*limit))],
         ),
         Reason::NoChannel => t(M::NoChannel),
+        Reason::NoClipboard => t(M::NoClipboard),
         Reason::Checksum => t(M::Checksum),
         Reason::ConnectionLost => t(M::Lost),
         Reason::Timeout { secs } => fill(M::Timeout.text(lang), &[("{n}", &secs.to_string())]),
@@ -3346,6 +3358,7 @@ mod tests {
             M::NoSpace,
             M::OverLimit,
             M::NoChannel,
+            M::NoClipboard,
             M::Checksum,
             M::Lost,
             M::Timeout,
@@ -4467,6 +4480,29 @@ mod tests {
         assert_eq!(
             body(r).as_deref(),
             Some("4 items were left out: their names are too long to send.")
+        );
+    }
+
+    #[test]
+    fn a_copy_refused_for_no_clipboard_says_it_cannot_be_pasted_here() {
+        let mut p = Planner::new(Lang::En, PACE);
+        let r = p.plan(
+            &Notice::NotReceived {
+                id: 7,
+                why: Reason::NoClipboard,
+            },
+            Instant::now(),
+        );
+        assert_eq!(
+            r,
+            Some(Show::Note {
+                title: "Files not received".into(),
+                body: "Floe cannot use the clipboard on this computer, so files copied on the other computer cannot be pasted here.".into(),
+                kind: Kind::Failed,
+                copy: Some(7),
+                amount: String::new(),
+                group: Some(Group::NotReceived),
+            })
         );
     }
 }

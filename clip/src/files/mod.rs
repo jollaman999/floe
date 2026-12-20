@@ -26,8 +26,10 @@
 //! `max_copy_size` set (see [`space`]); it refuses one otherwise, and stops
 //! one whose sender sends more than its offer declared or that the volume
 //! filling up leaves no room for; the room counts what is still to come of
-//! the copies coming in with it. A refused or stopped copy is answered with
-//! an empty `FileOffer` of its id, which stops the sender.
+//! the copies coming in with it. A side with no clipboard refuses a copy
+//! for the clipboard too (see [`Files::set_clipboard`]). A refused or
+//! stopped copy is answered with an empty `FileOffer` of its id, which stops
+//! the sender.
 //!
 //! On a side whose clipboard can offer files before they are in (see
 //! [`paste`]), a received copy goes on the clipboard as soon as it starts
@@ -596,6 +598,9 @@ struct Shared {
     watcher: Mutex<Option<Arc<Watcher>>>,
     /// The clipboard, when it can take a copy before it is in.
     paste: Mutex<Option<Arc<dyn Paste>>>,
+    /// There is a clipboard for `deliver` to put copies on (see
+    /// [`Files::set_clipboard`]).
+    clipboard: AtomicBool,
     /// The copy on that clipboard while it comes in. Taken after
     /// `incoming` when both are; never held while asking `paste`.
     pasting: Mutex<Pasting>,
@@ -923,6 +928,7 @@ impl Files {
                 chan: Mutex::new(None),
                 watcher: Mutex::new(None),
                 paste: Mutex::new(None),
+                clipboard: AtomicBool::new(true),
                 pasting: Mutex::new(Pasting::default()),
                 swap: Mutex::new(()),
                 quitting: AtomicBool::new(false),
@@ -1131,6 +1137,16 @@ impl Files {
                 why: WHY_CALLED_OFF.into(),
             });
         }
+    }
+
+    /// Whether `deliver` has a clipboard to put received copies on, from the
+    /// next copy on; there is to begin with. Without one, a copy offered for
+    /// the clipboard is refused as soon as it is offered, its folder made and
+    /// gone again, and the user told why ([`Reason::NoClipboard`]): a copy
+    /// nothing can paste is not worth its bytes. A drag's (the watcher says
+    /// so when it starts) still comes in.
+    pub fn set_clipboard(&self, there: bool) {
+        self.shared.clipboard.store(there, Ordering::Release);
     }
 
     /// Puts copies on `paste` as soon as they start coming in, from the next
@@ -1495,6 +1511,28 @@ fn offered(s: &Shared, id: u64, files: &[(String, u64)], over: Option<Reason>, s
     t.told = Instant::now();
     t.inc = Some(inc);
     drop(st);
+    let drag = s.finished(&Finished::Receiving {
+        id,
+        entries: entries.clone(),
+        got: 0,
+        total,
+    });
+    if !drag && !s.clipboard.load(Ordering::Acquire) {
+        let t = {
+            let mut st = lock(&s.incoming);
+            st.position(id, serial).map(|i| st.copies.remove(i))
+        };
+        // Else called off meanwhile, and told so.
+        if let Some(t) = t {
+            note(&format!("copy {id:016x} refused: {}", Reason::NoClipboard));
+            if let Some(inc) = t.inc {
+                inc.abort();
+            }
+            s.refuse(id);
+            s.not_received(id, Reason::NoClipboard);
+        }
+        return;
+    }
     if renamed > 0 {
         note(&format!("copy {id:016x}: {renamed} renamed to fit here"));
         s.notice(Notice::Renamed {
@@ -1505,12 +1543,6 @@ fn offered(s: &Shared, id: u64, files: &[(String, u64)], over: Option<Reason>, s
     s.notice(Notice::Receiving {
         id,
         items,
-        got: 0,
-        total,
-    });
-    let drag = s.finished(&Finished::Receiving {
-        id,
-        entries: entries.clone(),
         got: 0,
         total,
     });
@@ -3179,6 +3211,69 @@ pub(crate) mod tests {
             Vec::<String>::new(),
             "the received one went with the next offer"
         );
+    }
+
+    #[test]
+    fn a_side_without_a_clipboard_refuses_a_copy_for_it_but_takes_a_drags() {
+        let t = TempDir::new("noclip");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.bin"), vec![3u8; 300_000]).unwrap();
+        let (a, _a_rx, b, b_rx) = pair(&t);
+        let (a_says, b_says) = (a.notices(), b.notices());
+        let sent = watched(&a, false);
+        let wait = Duration::from_secs(10);
+        b.set_clipboard(false);
+
+        let id = a.send(vec![src.join("a.bin")]).unwrap();
+        assert_eq!(
+            next_notice(&b_says),
+            Notice::NotReceived {
+                id,
+                why: Reason::NoClipboard
+            }
+        );
+        // The sender stops, or had sent it all already; only the receiver
+        // tells its user.
+        loop {
+            match sent.recv_timeout(wait).unwrap() {
+                Finished::SendFailed { id: i, why } if i == id => {
+                    assert_eq!(why, WHY_REFUSED);
+                    break;
+                }
+                Finished::Sent { id: i } if i == id => break,
+                _ => {}
+            }
+        }
+        quiet(&a_says);
+        assert!(b_rx.recv_timeout(Duration::from_millis(200)).is_err());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while b.dir_of(id).exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!b.dir_of(id).exists(), "its folder is gone");
+
+        // A drag's still comes in.
+        let drag = copy_id();
+        let (tx, took) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        b.watch(Box::new(move |e| match e {
+            Finished::Receiving { id, .. } => *id == drag,
+            Finished::Received { id, paths } if *id == drag => {
+                let _ = lock(&tx).send(paths.clone());
+                true
+            }
+            _ => false,
+        }));
+        assert!(a.send_as(drag, vec![src.join("a.bin")]));
+        let paths = took.recv_timeout(wait).unwrap();
+        assert_eq!(fs::read(&paths[0]).unwrap(), vec![3u8; 300_000]);
+        assert!(b_rx.recv_timeout(Duration::from_millis(200)).is_err());
+
+        // With a clipboard again, a copy for it comes in.
+        b.set_clipboard(true);
+        a.send(vec![src.join("a.bin")]).unwrap();
+        assert!(files_of(&b_rx.recv_timeout(wait).unwrap()).is_some());
     }
 
     #[test]

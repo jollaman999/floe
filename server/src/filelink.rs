@@ -391,8 +391,13 @@ impl FileShare {
     }
 
     /// Received copies go to `deliver` (the clipboard) from now on; with
-    /// `None` they are only logged.
+    /// `None` there is no clipboard, and copies for it are refused as they
+    /// are offered (see [`Files::set_clipboard`]).
     pub(crate) fn deliver_to(&self, deliver: Option<Deliver>) {
+        let p = lock(&self.peers);
+        for f in p.files.values() {
+            f.set_clipboard(deliver.is_some());
+        }
         *lock(&self.deliver) = deliver;
     }
 
@@ -439,6 +444,7 @@ impl FileShare {
                     if let Some(w) = &watcher {
                         f.watch(boxed(w));
                     }
+                    f.set_clipboard(lock(&self.deliver).is_some());
                     f.paste_to(lock(&self.paste).clone());
                     Arc::new(f)
                 })
@@ -857,6 +863,77 @@ mod tests {
                 );
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_clients_copy_is_refused_until_there_is_a_clipboard_to_put_it_on() {
+        let dir = std::env::temp_dir().join(format!(
+            "floe-filelink-test-no-clipboard-{}-{:x}",
+            std::process::id(),
+            clip::files::copy_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = dir.join("big.bin");
+        std::fs::write(&big, vec![2u8; 64 << 20]).unwrap();
+        let wait = Duration::from_secs(20);
+        let share = FileShare::new(dir.join("in"));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            Channel::peek(&s, Duration::from_secs(5)).unwrap();
+            s.set_read_timeout(None).unwrap();
+            let socket = s.try_clone().unwrap();
+            (
+                Conn::server_for(s, "pw", &Identity::generate().unwrap(), Channel::Files).unwrap(),
+                socket,
+            )
+        });
+        let s = TcpStream::connect(addr).unwrap();
+        let client_socket = s.try_clone().unwrap();
+        let client_conn = Conn::client_for(s, "pw", None, Channel::Files).unwrap();
+        let (conn, socket) = accept.join().unwrap();
+        share.attach(1, conn, socket);
+        let client = Files::new(dir.join("client-in"), Box::new(|_| {}));
+        client.attach(client_conn, client_socket).unwrap();
+        let (tx, ended) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        client.watch(Box::new(move |f: &Finished| {
+            if matches!(f, Finished::Sent { .. } | Finished::SendFailed { .. }) {
+                let _ = lock(&tx).send(f.clone());
+            }
+            false
+        }));
+
+        // No clipboard: refused as soon as it is offered, long before 64 MiB
+        // are through, and nothing of it is kept.
+        let id = client.send(vec![big.clone()]).unwrap();
+        let end = ended.recv_timeout(wait).unwrap();
+        assert!(
+            matches!(&end, Finished::SendFailed { id: i, .. } if *i == id),
+            "{end:?}"
+        );
+        let in_dir = share.of(1).unwrap().dir_of(id);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while in_dir.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!in_dir.exists(), "its folder is gone");
+
+        // A clipboard now: the same copy comes in and goes on it.
+        let (tx, delivered) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        share.deliver_to(Some(Arc::new(move |formats| {
+            let _ = lock(&tx).send(formats);
+        })));
+        let id = client.send(vec![big.clone()]).unwrap();
+        assert_eq!(ended.recv_timeout(wait).unwrap(), Finished::Sent { id });
+        let got = clip::files::files_of(&delivered.recv_timeout(wait).unwrap()).unwrap();
+        assert_eq!(got, vec![share.of(1).unwrap().dir_of(id).join("big.bin")]);
+
+        drop(client);
+        share.close_all();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -27,6 +27,8 @@ pub enum Reason {
     OverLimit { size: u64, limit: u64 },
     /// No file channel to the peer.
     NoChannel,
+    /// The receiver has no clipboard to put a copy for the clipboard on.
+    NoClipboard,
     /// The SHA-256 of what came in does not match the sender's.
     Checksum,
     /// The file channel closed or failed.
@@ -89,6 +91,7 @@ impl fmt::Display for Reason {
                 size_text(*limit)
             ),
             Reason::NoChannel => f.write_str("no file channel to the peer"),
+            Reason::NoClipboard => f.write_str("no clipboard here to put them on"),
             Reason::Checksum => f.write_str(WHY_SHA),
             Reason::ConnectionLost => f.write_str(WHY_CLOSED),
             Reason::Quit => f.write_str(WHY_QUIT),
