@@ -470,9 +470,12 @@ impl Planner {
             ),
             Notice::Renamed { renamed, left_out } => {
                 let mut body = Vec::new();
-                for (n, m) in [(renamed, M::RenamedBody), (left_out, M::LeftOutBody)] {
+                for (n, one, many) in [
+                    (renamed, M::RenamedOne, M::RenamedBody),
+                    (left_out, M::LeftOutOne, M::LeftOutBody),
+                ] {
                     if *n > 0 {
-                        body.push(fill(m.text(lang), &[("{n}", &n.to_string())]));
+                        body.push(counted(*n, one, many, lang));
                     }
                 }
                 let kind = if *left_out > 0 {
@@ -504,7 +507,9 @@ enum M {
     TooMany,
     ListTooLarge,
     Renamed,
+    RenamedOne,
     RenamedBody,
+    LeftOutOne,
     LeftOutBody,
     NoSpace,
     OverLimit,
@@ -707,6 +712,16 @@ impl M {
                 "Certains noms de fichiers ont été modifiés",
                 "Se cambiaron algunos nombres de archivo",
             ],
+            M::RenamedOne => [
+                "1 item was renamed to fit the computer receiving it.",
+                "받는 컴퓨터에 맞게 항목 1개의 이름을 바꿨습니다.",
+                "受け取るコンピューターに合わせて 1 項目の名前を変更しました。",
+                "为适应接收的计算机，已重命名 1 项。",
+                "為配合接收的電腦，已重新命名 1 項。",
+                "1 Element wurde für den empfangenden Computer umbenannt.",
+                "1 élément a été renommé pour l'ordinateur qui le reçoit.",
+                "Se renombró 1 elemento para el equipo que lo recibe.",
+            ],
             M::RenamedBody => [
                 "{n} items were renamed to fit the computer receiving them.",
                 "받는 컴퓨터에 맞게 항목 {n}개의 이름을 바꿨습니다.",
@@ -716,6 +731,16 @@ impl M {
                 "{n} Elemente wurden für den empfangenden Computer umbenannt.",
                 "{n} éléments ont été renommés pour l'ordinateur qui les reçoit.",
                 "Se renombraron {n} elementos para el equipo que los recibe.",
+            ],
+            M::LeftOutOne => [
+                "1 item was left out: its name is too long to send.",
+                "이름이 너무 길어 보낼 수 없는 항목 1개는 뺐습니다.",
+                "名前が長すぎて送れない 1 項目を除きました。",
+                "有 1 项名称过长，无法发送，已略过。",
+                "有 1 項名稱過長，無法傳送，已略過。",
+                "1 Element wurde ausgelassen: Sein Name ist zu lang zum Senden.",
+                "1 élément a été omis : son nom est trop long pour être envoyé.",
+                "Se omitió 1 elemento: su nombre es demasiado largo para enviarlo.",
             ],
             M::LeftOutBody => [
                 "{n} items were left out: their names are too long to send.",
@@ -866,10 +891,15 @@ fn fill(template: &str, with: &[(&str, &str)]) -> String {
 }
 
 fn items_text(n: usize, lang: Lang) -> String {
+    counted(n, M::ItemOne, M::ItemMany, lang)
+}
+
+/// `one` for 1, else `many` with `{n}` filled in.
+fn counted(n: usize, one: M, many: M, lang: Lang) -> String {
     if n == 1 {
-        M::ItemOne.text(lang).to_owned()
+        one.text(lang).to_owned()
     } else {
-        fill(M::ItemMany.text(lang), &[("{n}", &n.to_string())])
+        fill(many.text(lang), &[("{n}", &n.to_string())])
     }
 }
 
@@ -3353,7 +3383,9 @@ mod tests {
             M::TooMany,
             M::ListTooLarge,
             M::Renamed,
+            M::RenamedOne,
             M::RenamedBody,
+            M::LeftOutOne,
             M::LeftOutBody,
             M::NoSpace,
             M::OverLimit,
@@ -4481,6 +4513,32 @@ mod tests {
             body(r).as_deref(),
             Some("4 items were left out: their names are too long to send.")
         );
+        // One item in the singular, in each language that has one.
+        let one = Notice::Renamed {
+            renamed: 1,
+            left_out: 1,
+        };
+        for (lang, want) in [
+            (
+                Lang::En,
+                "1 item was renamed to fit the computer receiving it. 1 item was left out: its name is too long to send.",
+            ),
+            (
+                Lang::De,
+                "1 Element wurde für den empfangenden Computer umbenannt. 1 Element wurde ausgelassen: Sein Name ist zu lang zum Senden.",
+            ),
+            (
+                Lang::Fr,
+                "1 élément a été renommé pour l'ordinateur qui le reçoit. 1 élément a été omis : son nom est trop long pour être envoyé.",
+            ),
+            (
+                Lang::Es,
+                "Se renombró 1 elemento para el equipo que lo recibe. Se omitió 1 elemento: su nombre es demasiado largo para enviarlo.",
+            ),
+        ] {
+            p.set_lang(lang);
+            assert_eq!(body(p.plan(&one, Instant::now())).as_deref(), Some(want));
+        }
     }
 
     #[test]
