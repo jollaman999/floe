@@ -10,7 +10,8 @@
 //! notification stands for the copy going on: where the system can, progress
 //! updates it in place and the end replaces it; elsewhere it shows at the
 //! start and at the end only (see [`OnScreen`]). Progress is shown no more
-//! often than [`PACE`] allows. `notify = off` in the settings turns them off.
+//! often than [`PACE`] allows (`PACE_LINUX` on Linux). `notify = off` in
+//! the settings turns them off.
 //!
 //! Linux sends them to `org.freedesktop.Notifications` on the session bus,
 //! Windows shows them as toasts (balloons of the tray icon where toasts
@@ -54,21 +55,34 @@ pub enum Show {
     Close,
 }
 
-/// How often the progress of a copy is shown: no sooner than `gap` after
-/// the copy started or after the last update, and only when it moved on by
-/// `step` percent or more.
+/// How often the progress of a copy is shown: first `first` after the copy
+/// started, then no sooner than `gap` after the last update, and only when
+/// it moved on by `step` percent or more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pace {
+    pub first: Duration,
     pub gap: Duration,
     pub step: u8,
 }
 
-/// Once a second: Linux and Windows toasts update one notification in
-/// place. A macOS banner or a Windows balloon would be a new one each time
-/// (staying in the notification list), so there only the first is shown,
-/// at the start (see [`OnScreen`]).
+/// Once a second: Windows toasts update one notification in place. A macOS
+/// banner or a Windows balloon would be a new one each time (staying in the
+/// notification list), so there only the first is shown, at the start (see
+/// [`OnScreen`]).
 pub const PACE: Pace = Pace {
+    first: Duration::from_secs(1),
     gap: Duration::from_secs(1),
+    step: 1,
+};
+
+/// Linux: a second after the start, then every 3 seconds. Each update of a
+/// notification takes its buttons away and puts new ones in (GNOME Shell),
+/// so a press of the cancel button that an update falls into is lost; the
+/// fewer updates, the fewer lost.
+#[cfg(any(target_os = "linux", test))]
+pub const PACE_LINUX: Pace = Pace {
+    first: Duration::from_secs(1),
+    gap: Duration::from_secs(3),
     step: 1,
 };
 
@@ -157,7 +171,7 @@ impl Planner {
                 self.coming = Some(c);
                 let pct = percent(*got, *total);
                 let due = match c.shown {
-                    None => now.duration_since(c.started) >= self.pace.gap,
+                    None => now.duration_since(c.started) >= self.pace.first,
                     Some((last, at)) => {
                         now.duration_since(at) >= self.pace.gap
                             && pct >= last.saturating_add(self.pace.step)
@@ -663,10 +677,15 @@ pub trait Backend {
     /// Shows `s`; with a button reading `cancel` where the system can show
     /// one and [`cancel_of`] says so.
     fn show(&mut self, s: &Show, cancel: &str);
+
+    /// How often the progress of a copy is shown.
+    fn pace(&self) -> Pace {
+        PACE
+    }
 }
 
 fn run(rx: Receiver<Msg>, mut backend: Box<dyn Backend>) {
-    let mut planner = Planner::new(crate::i18n::detect(), PACE);
+    let mut planner = Planner::new(crate::i18n::detect(), backend.pace());
     let mut on = true;
     while let Ok(m) = rx.recv() {
         match m {
@@ -842,43 +861,180 @@ pub fn set_app_id() {
 mod backend {
     use std::collections::HashMap;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     use std::thread;
 
     use zbus::blocking::{Connection, Proxy};
     use zbus::zvariant::Value;
 
-    use super::{Backend, Kind, OnCancel, Show, cancel_arg, cancel_id, cancel_of};
+    use super::{
+        Backend, Kind, OnCancel, PACE_LINUX, Pace, Show, cancel_arg, cancel_id, cancel_of,
+    };
 
     const DEST: &str = "org.freedesktop.Notifications";
     const PATH: &str = "/org/freedesktop/Notifications";
 
+    /// Urgencies of the specification.
+    pub(super) const LOW: u8 = 0;
+    pub(super) const NORMAL: u8 = 1;
+
+    /// The reason of `NotificationClosed` when the user closed it.
+    const DISMISSED: u32 = 2;
+
+    /// The name of xfce4-notifyd in `GetServerInformation`.
+    pub(super) const XFCE: &str = "Xfce Notify Daemon";
+
+    /// What the server is, asked once per connection.
+    #[derive(Debug, Clone, Copy)]
+    struct Server {
+        /// It shows buttons.
+        actions: bool,
+        /// GNOME Shell: see [`steps`].
+        gnome: bool,
+        /// It shows the text beside a progress bar (`value`). xfce4-notifyd
+        /// shows the bar alone, without the title, the text or the buttons:
+        /// there the percent is in the text only.
+        bar: bool,
+    }
+
+    /// Where the progress of a copy stands with the server.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Slot {
+        /// On screen as notification of this id.
+        Shown(u32),
+        /// The server closed it on its own (it expired): the next update is
+        /// a new one, as an update of a closed one shows nothing on KDE
+        /// Plasma.
+        Expired,
+        /// The user closed it: no more of it until the copy ends.
+        Dismissed,
+    }
+
     /// `org.freedesktop.Notifications`, connected to on the first notice.
     pub struct Bus {
         conn: Option<Connection>,
-        /// The id of the notification shown last, to replace; 0 for none.
-        last: u32,
+        /// The copy whose progress is shown, and where it stands.
+        progress: Option<(u64, Slot)>,
         /// A failure was logged already.
         failed: bool,
-        /// Whether the server shows buttons, asked once per connection; a
-        /// listener for pressed buttons runs on the connection when true.
-        actions: Option<bool>,
+        server: Option<Server>,
         /// What a cancel button does.
         on_cancel: OnCancel,
         /// The id of the notification on screen with a cancel button; 0 for
         /// none. The only one whose button is answered.
         button: Arc<AtomicU32>,
+        /// The id of the progress on screen; 0 for none. The only one whose
+        /// closing is heard.
+        watch: Arc<AtomicU32>,
+        /// Its closing, heard: the id in the high half, the reason in the
+        /// low one; 0 for none.
+        closed: Arc<AtomicU64>,
     }
 
     pub fn open(on_cancel: OnCancel) -> Box<dyn Backend + Send> {
         Box::new(Bus {
             conn: None,
-            last: 0,
+            progress: None,
             failed: false,
-            actions: None,
+            server: None,
             on_cancel,
             button: Arc::default(),
+            watch: Arc::default(),
+            closed: Arc::default(),
         })
+    }
+
+    /// One call to the server.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Step {
+        /// `Notify` with this urgency, in place of notification `replaces`;
+        /// 0 for a new one.
+        Notify { replaces: u32, urgency: u8 },
+        /// `Notify` again in place of the one just shown, the same with low
+        /// urgency.
+        Lower,
+        /// `CloseNotification`.
+        Close(u32),
+    }
+
+    /// The calls that show `s`, with `progress` (see [`Bus::progress`]).
+    ///
+    /// A copy's progress is one notification, updated in place. Anything
+    /// else is a new one: the end of the copy takes the place of its
+    /// progress, which is closed. GNOME Shell pops up a banner for a new
+    /// notification, but for one updated in place only when the one before
+    /// popped up and was not low urgency (`acknowledged` and `urgency` in
+    /// its notificationDaemon.js and messageTray.js), and then again on
+    /// each update. So there the progress pops up once, at normal urgency,
+    /// and is lowered at once, before an update can pop it up again; other
+    /// servers get low urgency for progress as before.
+    pub(super) fn steps(progress: Option<(u64, Slot)>, s: &Show, gnome: bool) -> Vec<Step> {
+        let new = |urgency| Step::Notify {
+            replaces: 0,
+            urgency,
+        };
+        let shown = |p: Option<(u64, Slot)>| match p {
+            Some((_, Slot::Shown(id))) => Some(Step::Close(id)),
+            _ => None,
+        };
+        let mut out = Vec::new();
+        match s {
+            Show::Close => out.extend(shown(progress)),
+            Show::Note {
+                kind: Kind::Progress(_),
+                copy: Some(c),
+                ..
+            } => match progress {
+                Some((was, slot)) if was == *c => match slot {
+                    Slot::Shown(id) => out.push(Step::Notify {
+                        replaces: id,
+                        urgency: LOW,
+                    }),
+                    Slot::Expired => out.push(new(LOW)),
+                    Slot::Dismissed => {}
+                },
+                old => {
+                    // A copy that went without its end shown: its progress
+                    // would stay.
+                    out.extend(shown(old));
+                    if gnome {
+                        out.extend([new(NORMAL), Step::Lower]);
+                    } else {
+                        out.push(new(LOW));
+                    }
+                }
+            },
+            Show::Note { kind, copy, .. } => {
+                // The end of the copy whose progress is on screen.
+                out.extend(shown(progress.filter(|(was, _)| *copy == Some(*was))));
+                out.push(new(if matches!(kind, Kind::Progress(_)) {
+                    LOW
+                } else {
+                    NORMAL
+                }));
+            }
+        }
+        out
+    }
+
+    /// `progress` once the server said that notification `id` was closed
+    /// for `reason` (`NotificationClosed`).
+    pub(super) fn closed(
+        progress: Option<(u64, Slot)>,
+        id: u32,
+        reason: u32,
+    ) -> Option<(u64, Slot)> {
+        match progress {
+            Some((c, Slot::Shown(shown))) if id != 0 && id == shown => Some((
+                c,
+                if reason == DISMISSED {
+                    Slot::Dismissed
+                } else {
+                    Slot::Expired
+                },
+            )),
+            p => p,
+        }
     }
 
     /// Whether a server with these capabilities (`GetCapabilities`) shows
@@ -908,7 +1064,7 @@ mod backend {
             if let Some(c) = self.conn.take() {
                 let _ = c.close();
             }
-            self.actions = None;
+            self.server = None;
             self.button.store(0, Ordering::SeqCst);
         }
 
@@ -922,43 +1078,70 @@ mod backend {
             self.conn.clone()
         }
 
-        /// Whether buttons can be shown on `conn`; starts listening for
-        /// them on it the first time they can.
-        fn actions(&mut self, conn: &Connection) -> bool {
-            if let Some(a) = self.actions {
-                return a;
+        /// What the server on `conn` is; starts listening to it the first
+        /// time.
+        fn server(&mut self, conn: &Connection) -> Server {
+            if let Some(s) = self.server {
+                return s;
             }
             let caps = conn
                 .call_method(Some(DEST), PATH, Some(DEST), "GetCapabilities", &())
                 .and_then(|m| m.body().deserialize::<Vec<String>>());
-            let mut a = caps.as_deref().is_ok_and(has_actions);
-            if a && let Err(e) = self.listen(conn) {
+            let mut actions = caps.as_deref().is_ok_and(has_actions);
+            if let Err(e) = self.listen(conn) {
                 eprintln!("floe: notifications without buttons: {e}");
-                a = false;
+                actions = false;
             }
-            self.actions = Some(a);
-            a
+            let name = conn
+                .call_method(Some(DEST), PATH, Some(DEST), "GetServerInformation", &())
+                .and_then(|m| m.body().deserialize::<(String, String, String, String)>())
+                .map(|(name, ..)| name)
+                .unwrap_or_default();
+            let s = Server {
+                actions,
+                gnome: name == "gnome-shell",
+                bar: name != XFCE,
+            };
+            self.server = Some(s);
+            s
         }
 
-        /// Hears `ActionInvoked` on `conn` from now on, on a thread of its
-        /// own, until the connection ends.
+        /// Hears `ActionInvoked` and `NotificationClosed` on `conn` from now
+        /// on, on a thread of its own, until the connection ends.
         fn listen(&self, conn: &Connection) -> Result<(), String> {
             let proxy = Proxy::new(conn, DEST, PATH, DEST).map_err(|e| e.to_string())?;
-            let signals = proxy
-                .receive_signal("ActionInvoked")
-                .map_err(|e| e.to_string())?;
+            let signals = proxy.receive_all_signals().map_err(|e| e.to_string())?;
             let (button, on_cancel) = (self.button.clone(), self.on_cancel.clone());
+            let (watch, closed) = (self.watch.clone(), self.closed.clone());
             thread::Builder::new()
                 .name("notify-actions".into())
                 .spawn(move || {
                     let _proxy = proxy;
                     for m in signals {
-                        let Ok((id, key)) = m.body().deserialize::<(u32, String)>() else {
-                            continue;
-                        };
-                        if let Some(copy) = pressed(id, &key, button.load(Ordering::SeqCst)) {
-                            eprintln!("floe: copy {copy:016x}: cancel pressed");
-                            on_cancel(copy);
+                        let header = m.header();
+                        match header.member().map(|m| m.as_str()) {
+                            Some("ActionInvoked") => {
+                                let Ok((id, key)) = m.body().deserialize::<(u32, String)>() else {
+                                    continue;
+                                };
+                                if let Some(copy) = pressed(id, &key, button.load(Ordering::SeqCst))
+                                {
+                                    eprintln!("floe: copy {copy:016x}: cancel pressed");
+                                    on_cancel(copy);
+                                }
+                            }
+                            Some("NotificationClosed") => {
+                                let Ok((id, reason)) = m.body().deserialize::<(u32, u32)>() else {
+                                    continue;
+                                };
+                                if id != 0 && id == watch.load(Ordering::SeqCst) {
+                                    closed.store(
+                                        u64::from(id) << 32 | u64::from(reason),
+                                        Ordering::SeqCst,
+                                    );
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 })
@@ -968,12 +1151,15 @@ mod backend {
     }
 
     /// The arguments of `Notify`, as the specification names them; with
-    /// `action`, the key and text of a button.
+    /// `action`, the key and text of a button; with `bar`, progress as a
+    /// bar besides the text.
     pub(super) fn notify_args<'a>(
         replaces_id: u32,
         title: &'a str,
         body: &'a str,
         kind: Kind,
+        urgency: u8,
+        bar: bool,
         action: Option<(&'a str, &'a str)>,
     ) -> (
         &'static str,
@@ -986,14 +1172,17 @@ mod backend {
         i32,
     ) {
         let mut hints = HashMap::new();
-        let (category, urgency) = match kind {
+        let category = match kind {
             Kind::Progress(pct) => {
                 hints.insert("transient", Value::from(true));
-                hints.insert("value", Value::from(i32::from(pct)));
-                ("transfer", 0u8)
+                hints.insert("suppress-sound", Value::from(true));
+                if bar {
+                    hints.insert("value", Value::from(i32::from(pct)));
+                }
+                "transfer"
             }
-            Kind::Done => ("transfer.complete", 1),
-            Kind::Failed => ("transfer.error", 1),
+            Kind::Done => "transfer.complete",
+            Kind::Failed => "transfer.error",
         };
         hints.insert("category", Value::from(category));
         hints.insert("urgency", Value::from(urgency));
@@ -1007,38 +1196,76 @@ mod backend {
             let Some(conn) = self.conn() else {
                 return;
             };
-            let r = match s {
-                Show::Close if self.last == 0 => return,
-                Show::Close => {
-                    let id = std::mem::take(&mut self.last);
-                    self.button.store(0, Ordering::SeqCst);
-                    conn.call_method(Some(DEST), PATH, Some(DEST), "CloseNotification", &(id,))
-                        .map(|_| ())
-                }
-                Show::Note {
+            let server = self.server(&conn);
+            let gone = self.closed.swap(0, Ordering::SeqCst);
+            if gone != 0 {
+                self.progress = closed(self.progress, (gone >> 32) as u32, gone as u32);
+            }
+            let key = cancel_of(s).filter(|_| server.actions).map(cancel_arg);
+            let action = key.as_deref().map(|k| (k, cancel));
+            let notify = |replaces: u32, urgency: u8| {
+                let Show::Note {
                     title, body, kind, ..
-                } => {
-                    let key = cancel_of(s).filter(|_| self.actions(&conn)).map(cancel_arg);
-                    let action = key.as_deref().map(|k| (k, cancel));
-                    conn.call_method(
-                        Some(DEST),
-                        PATH,
-                        Some(DEST),
-                        "Notify",
-                        &notify_args(self.last, title, body, *kind, action),
-                    )
-                    .and_then(|m| m.body().deserialize::<u32>())
-                    .map(|id| {
-                        self.last = id;
-                        let shown = if key.is_some() { id } else { 0 };
-                        self.button.store(shown, Ordering::SeqCst);
-                    })
-                }
+                } = s
+                else {
+                    return Ok(replaces);
+                };
+                conn.call_method(
+                    Some(DEST),
+                    PATH,
+                    Some(DEST),
+                    "Notify",
+                    &notify_args(replaces, title, body, *kind, urgency, server.bar, action),
+                )
+                .and_then(|m| m.body().deserialize::<u32>())
             };
+            let steps = steps(self.progress, s, server.gnome);
+            let (mut id, mut r) = (0, Ok(()));
+            for step in &steps {
+                r = match *step {
+                    Step::Close(old) => {
+                        self.progress = None;
+                        self.button.store(0, Ordering::SeqCst);
+                        self.watch.store(0, Ordering::SeqCst);
+                        // An error only says that it is gone already (the
+                        // specification).
+                        let _ = conn.call_method(
+                            Some(DEST),
+                            PATH,
+                            Some(DEST),
+                            "CloseNotification",
+                            &(old,),
+                        );
+                        Ok(())
+                    }
+                    Step::Notify { replaces, urgency } => notify(replaces, urgency).map(|n| id = n),
+                    Step::Lower => notify(id, LOW).map(|n| id = n),
+                };
+                if r.is_err() {
+                    break;
+                }
+            }
+            if r.is_ok()
+                && !steps.is_empty()
+                && let Show::Note {
+                    kind: Kind::Progress(_),
+                    copy: Some(c),
+                    ..
+                } = s
+            {
+                self.progress = Some((*c, Slot::Shown(id)));
+                self.watch.store(id, Ordering::SeqCst);
+                let shown = if key.is_some() { id } else { 0 };
+                self.button.store(shown, Ordering::SeqCst);
+            }
             match r {
                 Ok(()) => self.failed = false,
                 Err(e) => self.fail(e),
             }
+        }
+
+        fn pace(&self) -> Pace {
+            PACE_LINUX
         }
     }
 }
@@ -1937,6 +2164,10 @@ mod backend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use std::collections::HashMap;
+    #[cfg(target_os = "linux")]
+    use std::sync::Arc;
 
     const ID: u64 = 0xab;
 
@@ -1964,6 +2195,7 @@ mod tests {
         let mut p = Planner::new(
             Lang::En,
             Pace {
+                first: Duration::from_secs(1),
                 gap: Duration::from_secs(1),
                 step: 10,
             },
@@ -2002,20 +2234,24 @@ mod tests {
             Some("3 items, 10.0 GiB: 90%")
         );
 
-        // The same, step 1 (Linux): every second.
-        let mut p = Planner::new(Lang::En, PACE_LINUX);
+        // The same, step 1 (Windows): every second.
+        let mut p = Planner::new(Lang::En, PACE);
         p.plan(&receiving(0, 100), s(0));
         let shown: Vec<u64> = (1..=10u64)
             .filter(|i| p.plan(&receiving(*i * 9, 100), s(*i * 400)).is_some())
             .collect();
         // Updates at 1.2 s, 2.4 s, 3.6 s: a second apart at least.
         assert_eq!(shown, [3, 6, 9]);
-    }
 
-    const PACE_LINUX: Pace = Pace {
-        gap: Duration::from_secs(1),
-        step: 1,
-    };
+        // Linux: the first a second after the start, then 3 seconds apart.
+        let mut p = Planner::new(Lang::En, PACE_LINUX);
+        p.plan(&receiving(0, 100), s(0));
+        let shown: Vec<u64> = (1..=20u64)
+            .filter(|i| p.plan(&receiving(*i * 4, 100), s(*i * 400)).is_some())
+            .collect();
+        // At 1.2 s, 4.4 s, 7.6 s.
+        assert_eq!(shown, [3, 11, 19]);
+    }
 
     #[test]
     fn the_end_of_a_copy_replaces_its_progress() {
@@ -2321,7 +2557,7 @@ mod tests {
             (vec![off.clone(), lost], "Files not received"),
             (vec![off], "Drag called off"),
         ] {
-            let mut p = Planner::new(Lang::En, PACE_LINUX);
+            let mut p = Planner::new(Lang::En, PACE);
             let mut o = OnScreen::default();
             let mut list = Vec::new();
             let mut notices = vec![receiving(0, 2000), receiving(1000, 2000)];
@@ -2461,11 +2697,275 @@ mod tests {
         assert_eq!(backend::pressed(0, &key, 0), None);
         assert_eq!(backend::pressed(7, "default", 7), None, "not the button");
 
-        let (.., actions, _, _) =
-            backend::notify_args(0, "t", "b", Kind::Progress(1), Some((&key, "취소")));
+        let (.., actions, hints, _) = backend::notify_args(
+            0,
+            "t",
+            "b",
+            Kind::Progress(1),
+            backend::LOW,
+            true,
+            Some((&key, "취소")),
+        );
         assert_eq!(actions, [key.as_str(), "취소"]);
-        let (.., actions, _, _) = backend::notify_args(0, "t", "b", Kind::Progress(1), None);
+        assert_eq!(hints["urgency"], zbus::zvariant::Value::from(backend::LOW));
+        assert_eq!(hints["suppress-sound"], zbus::zvariant::Value::from(true));
+        assert_eq!(hints["value"], zbus::zvariant::Value::from(1i32));
+        // No bar (xfce4-notifyd): the percent is in the text only.
+        let (.., hints, _) =
+            backend::notify_args(0, "t", "b", Kind::Progress(1), backend::LOW, false, None);
+        assert!(!hints.contains_key("value"));
+        let (.., actions, hints, _) =
+            backend::notify_args(0, "t", "b", Kind::Done, backend::NORMAL, true, None);
         assert!(actions.is_empty());
+        assert_eq!(
+            hints["urgency"],
+            zbus::zvariant::Value::from(backend::NORMAL)
+        );
+        assert!(!hints.contains_key("suppress-sound"));
+        assert!(!hints.contains_key("value"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_pops_a_copy_up_once_and_its_end_anew() {
+        use backend::{LOW, NORMAL, Slot, Step, steps};
+        let n = |replaces, urgency| Step::Notify { replaces, urgency };
+        let progress = |copy| note(Kind::Progress(5), Some(copy));
+        let (a, b) = (ID, ID + 1);
+        let on = |c, id| Some((c, Slot::Shown(id)));
+
+        // GNOME Shell: a banner at normal urgency, lowered at once; updates
+        // in place at low urgency.
+        assert_eq!(steps(None, &progress(a), true), [n(0, NORMAL), Step::Lower]);
+        assert_eq!(steps(on(a, 7), &progress(a), true), [n(7, LOW)]);
+        // Elsewhere low urgency, as before.
+        assert_eq!(steps(None, &progress(a), false), [n(0, LOW)]);
+        assert_eq!(steps(on(a, 7), &progress(a), false), [n(7, LOW)]);
+
+        // Another copy: the progress left from the one before goes.
+        assert_eq!(
+            steps(on(a, 7), &progress(b), true),
+            [Step::Close(7), n(0, NORMAL), Step::Lower]
+        );
+
+        // The end of the copy takes the place of its progress, as a new
+        // notification that GNOME Shell pops up.
+        for kind in [Kind::Done, Kind::Failed] {
+            for gnome in [true, false] {
+                assert_eq!(
+                    steps(on(a, 7), &note(kind, Some(a)), gnome),
+                    [Step::Close(7), n(0, NORMAL)]
+                );
+            }
+        }
+        // Not the copy coming in: its progress stays.
+        assert_eq!(
+            steps(on(a, 7), &note(Kind::Failed, Some(b)), true),
+            [n(0, NORMAL)]
+        );
+        assert_eq!(
+            steps(on(a, 7), &note(Kind::Failed, None), true),
+            [n(0, NORMAL)]
+        );
+        assert_eq!(
+            steps(None, &note(Kind::Done, Some(a)), true),
+            [n(0, NORMAL)]
+        );
+
+        assert_eq!(steps(on(a, 7), &Show::Close, true), [Step::Close(7)]);
+        assert_eq!(steps(None, &Show::Close, true), []);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_shows_a_closed_progress_anew_unless_the_user_closed_it() {
+        use backend::{LOW, NORMAL, Slot, Step, closed, steps};
+        let n = |replaces, urgency| Step::Notify { replaces, urgency };
+        let progress = |copy| note(Kind::Progress(5), Some(copy));
+        let (a, b) = (ID, ID + 1);
+        let on = Some((a, Slot::Shown(7)));
+
+        // Expired (1), closed by a call (3) or for no reason given (4): the
+        // next update is a new notification, quietly.
+        for reason in [1, 3, 4] {
+            let p = closed(on, 7, reason);
+            assert_eq!(p, Some((a, Slot::Expired)), "{reason}");
+            assert_eq!(steps(p, &progress(a), true), [n(0, LOW)]);
+            assert_eq!(steps(p, &progress(a), false), [n(0, LOW)]);
+            // Nothing to close at its end.
+            assert_eq!(steps(p, &note(Kind::Done, Some(a)), true), [n(0, NORMAL)]);
+            assert_eq!(steps(p, &Show::Close, true), []);
+        }
+        // Closed by the user: no more progress of that copy; its end shows.
+        let p = closed(on, 7, 2);
+        assert_eq!(p, Some((a, Slot::Dismissed)));
+        assert_eq!(steps(p, &progress(a), true), []);
+        assert_eq!(steps(p, &note(Kind::Failed, Some(a)), true), [n(0, NORMAL)]);
+        // The next copy pops up again.
+        assert_eq!(steps(p, &progress(b), true), [n(0, NORMAL), Step::Lower]);
+
+        // Another notification closed: nothing changes.
+        assert_eq!(closed(on, 8, 1), on);
+        assert_eq!(closed(on, 0, 1), on);
+        assert_eq!(closed(None, 7, 1), None);
+    }
+
+    /// A stand-in `org.freedesktop.Notifications` that keeps what it is
+    /// asked; it answers to `GetServerInformation` with `name`.
+    #[cfg(target_os = "linux")]
+    struct FakeServer {
+        name: &'static str,
+        next: u32,
+        /// `Notify`: replaces, urgency, with a `value` hint, the id answered.
+        notified: Arc<Mutex<Vec<(u32, u8, bool, u32)>>>,
+        closed: Arc<Mutex<Vec<u32>>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    #[zbus::interface(name = "org.freedesktop.Notifications")]
+    impl FakeServer {
+        #[allow(clippy::too_many_arguments)]
+        fn notify(
+            &mut self,
+            _app: String,
+            replaces: u32,
+            _icon: String,
+            _title: String,
+            _body: String,
+            _actions: Vec<String>,
+            hints: HashMap<String, zbus::zvariant::OwnedValue>,
+            _timeout: i32,
+        ) -> u32 {
+            // As KDE Plasma: the id asked to be replaced is answered, closed
+            // or not.
+            let id = if replaces != 0 {
+                replaces
+            } else {
+                self.next += 1;
+                self.next
+            };
+            let urgency = hints
+                .get("urgency")
+                .and_then(|v| u8::try_from(v.clone()).ok())
+                .unwrap_or(9);
+            lock(&self.notified).push((replaces, urgency, hints.contains_key("value"), id));
+            id
+        }
+
+        fn close_notification(&mut self, id: u32) {
+            lock(&self.closed).push(id);
+        }
+
+        fn get_capabilities(&self) -> Vec<String> {
+            vec!["actions".into(), "body".into()]
+        }
+
+        fn get_server_information(&self) -> (String, String, String, String) {
+            (self.name.into(), "test".into(), "1".into(), "1.2".into())
+        }
+    }
+
+    /// Floe against stand-in servers named as GNOME Shell, KDE Plasma and
+    /// xfce4-notifyd: what it asks of each, and that a progress the server
+    /// closed is shown anew. Needs a session bus of its own; run with
+    /// `dbus-run-session -- cargo test -p floe -- --ignored
+    /// linux_talks_to_each_server`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs a session bus without a notification server"]
+    fn linux_talks_to_each_server() {
+        use backend::{LOW, NORMAL};
+        const DEST: &str = "org.freedesktop.Notifications";
+        const PATH: &str = "/org/freedesktop/Notifications";
+        let progress = |pct| Show::Note {
+            title: "Receiving files".into(),
+            body: format!("1 item, 1.0 GiB: {pct}%"),
+            kind: Kind::Progress(pct),
+            copy: Some(ID),
+            amount: "1 item, 1.0 GiB".into(),
+        };
+        let done = note(Kind::Done, Some(ID));
+        let serve = |name| {
+            let notified = Arc::new(Mutex::new(Vec::new()));
+            let closed = Arc::new(Mutex::new(Vec::new()));
+            let fake = FakeServer {
+                name,
+                next: 0,
+                notified: notified.clone(),
+                closed: closed.clone(),
+            };
+            let conn = zbus::blocking::connection::Builder::session()
+                .unwrap()
+                .name(DEST)
+                .unwrap()
+                .serve_at(PATH, fake)
+                .unwrap()
+                .build()
+                .unwrap();
+            (conn, notified, closed)
+        };
+        let calls = |n: &Arc<Mutex<Vec<(u32, u8, bool, u32)>>>| std::mem::take(&mut *lock(n));
+        let wait = || thread::sleep(Duration::from_millis(300));
+
+        // GNOME Shell: up once at normal urgency, lowered, then updated.
+        let (conn, notified, closed) = serve("gnome-shell");
+        let mut bus = backend::open(Arc::new(|_| {}));
+        bus.show(&progress(10), "Cancel");
+        bus.show(&progress(20), "Cancel");
+        assert_eq!(
+            calls(&notified),
+            [(0, NORMAL, true, 1), (1, LOW, true, 1), (1, LOW, true, 1)]
+        );
+        bus.show(&done, "Cancel");
+        assert_eq!(calls(&notified), [(0, NORMAL, false, 2)]);
+        assert_eq!(*lock(&closed), [1]);
+        drop(bus);
+        conn.release_name(DEST).unwrap();
+        drop(conn);
+        wait();
+
+        // KDE Plasma: low urgency; a progress it closed on its own (expired)
+        // comes back as a new one, one the user closed does not.
+        let (conn, notified, closed) = serve("Plasma");
+        let mut bus = backend::open(Arc::new(|_| {}));
+        bus.show(&progress(10), "Cancel");
+        assert_eq!(calls(&notified), [(0, LOW, true, 1)]);
+        let gone = |id: u32, reason: u32| {
+            conn.emit_signal(
+                None::<&str>,
+                PATH,
+                DEST,
+                "NotificationClosed",
+                &(id, reason),
+            )
+            .unwrap();
+            wait();
+        };
+        gone(1, 1);
+        bus.show(&progress(20), "Cancel");
+        bus.show(&progress(30), "Cancel");
+        assert_eq!(calls(&notified), [(0, LOW, true, 2), (2, LOW, true, 2)]);
+        // Another notification closed: the progress goes on in place.
+        gone(9, 1);
+        bus.show(&progress(40), "Cancel");
+        assert_eq!(calls(&notified), [(2, LOW, true, 2)]);
+        gone(2, 2);
+        bus.show(&progress(50), "Cancel");
+        assert_eq!(calls(&notified), []);
+        bus.show(&done, "Cancel");
+        assert_eq!(calls(&notified), [(0, NORMAL, false, 3)]);
+        assert!(lock(&closed).is_empty(), "nothing left to close");
+        drop(bus);
+        conn.release_name(DEST).unwrap();
+        drop(conn);
+        wait();
+
+        // xfce4-notifyd: no bar, or it shows nothing else.
+        let (_conn, notified, _closed) = serve(backend::XFCE);
+        let mut bus = backend::open(Arc::new(|_| {}));
+        bus.show(&progress(10), "Cancel");
+        bus.show(&progress(20), "Cancel");
+        assert_eq!(calls(&notified), [(0, LOW, false, 1), (1, LOW, false, 1)]);
     }
 
     #[test]
