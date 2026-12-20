@@ -5123,7 +5123,18 @@ pub(crate) mod tests {
         let got = watched(&b, false);
         let paste = Arc::new(FakePaste::default());
         b.paste_to(Some(paste.clone()));
-        slowed(&b);
+        // The read thread notes the copy of each piece it writes, and is held
+        // at the first one until the newer copy is sent.
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let mut held = Some(go_rx);
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let o = order.clone();
+        *lock(&b.shared.after_write) = Some(Box::new(move |id| {
+            lock(&o).push(id);
+            if let Some(go) = held.take() {
+                let _ = go.recv();
+            }
+        }));
         let first = a.send(vec![src.join("big.bin")]).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         let feed = loop {
@@ -5142,6 +5153,7 @@ pub(crate) mod tests {
             })
         };
         let second = a.send(vec![src.join("small.txt")]).unwrap();
+        go_tx.send(()).unwrap();
         assert_eq!(
             ends_of(&sent, &[first, second]),
             [Finished::Sent { id: first }, Finished::Sent { id: second }]
@@ -5149,6 +5161,14 @@ pub(crate) mod tests {
         let ends = ends_of(&got, &[first, second]);
         assert!(matches!(&ends[0], Finished::Received { id, .. } if *id == first));
         assert!(matches!(&ends[1], Finished::Received { id, .. } if *id == second));
+        // The newer one came in while the one read was still coming.
+        let order = lock(&order).clone();
+        let newer_at = order.iter().position(|&id| id == second);
+        let read_last = order.iter().rposition(|&id| id == first);
+        assert!(
+            newer_at.is_some() && newer_at < read_last,
+            "{newer_at:?} {read_last:?}"
+        );
         assert_eq!(sha(&reader.join().unwrap().unwrap()), sha(&big));
         assert_eq!(
             sha(&fs::read(b.dir_of(first).join("big.bin")).unwrap()),
