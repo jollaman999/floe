@@ -24,6 +24,17 @@ jobs:
           cargo --version
       - name: Build
         run: cargo build --all-targets
+      - name: Info.plist in the program
+        # build.rs puts it into __TEXT,__info_plist; launchctl reads it back
+        # from there as macOS does.
+        run: |
+          set -x
+          otool -s __TEXT __info_plist target/debug/floe
+          launchctl plist __TEXT,__info_plist target/debug/floe | tee "$RUNNER_TEMP/info.txt"
+          grep '"CFBundleIdentifier" = "io.github.jollaman999.floe"' "$RUNNER_TEMP/info.txt"
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          grep "\"CFBundleShortVersionString\" = \"$version\"" "$RUNNER_TEMP/info.txt"
+          grep '"NSHumanReadableCopyright" = "Copyright (c) [0-9]* jollaman999. Apache-2.0"' "$RUNNER_TEMP/info.txt"
       - name: Test
         run: cargo test
       - name: Install and uninstall

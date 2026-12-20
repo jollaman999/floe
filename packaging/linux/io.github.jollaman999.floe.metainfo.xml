@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The AppStream entry software centers show Floe by. build.sh fills in
+     the summary and description the packages have, and the release: the
+     package's version and the date of the commit built. -->
+<component type="desktop-application">
+  <id>io.github.jollaman999.floe</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <name>Floe</name>
+  <summary>@SUMMARY@</summary>
+  <description>
+    <p>@DESCRIPTION@</p>
+  </description>
+  <developer id="io.github.jollaman999">
+    <name>jollaman999</name>
+  </developer>
+  <url type="homepage">https://github.com/jollaman999/floe</url>
+  <launchable type="desktop-id">floe.desktop</launchable>
+  <icon type="stock">floe</icon>
+  <categories>
+    <category>Utility</category>
+  </categories>
+  <provides>
+    <binary>floe</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="@VERSION@" date="@DATE@"/>
+  </releases>
+</component>

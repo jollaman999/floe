@@ -2,8 +2,8 @@
 # Usage: packaging/linux/build.sh VERSION BINARY OUTDIR
 # Wraps the Linux release binary into floe_VERSION_amd64.deb and
 # floe-VERSION-1.x86_64.rpm in OUTDIR: the program as /usr/bin/floe, a menu
-# entry and the icons. The binary goes in unchanged. Needs dpkg-deb and
-# rpmbuild. make release runs it.
+# entry, the icons and the AppStream entry. The binary goes in unchanged.
+# Needs dpkg-deb and rpmbuild. make release runs it.
 set -euo pipefail
 
 ver="${1:?usage: build.sh VERSION BINARY OUTDIR}"
@@ -16,7 +16,9 @@ for t in dpkg-deb rpmbuild; do
 done
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-summary="Low-latency, pixel-precise KVM built for high polling rate mice"
+# The one line summary is the app's Cargo description.
+summary="$(sed -n 's/^description = "\(.*\)"$/\1/p' "$root/app/Cargo.toml")"
+[[ -n "$summary" ]] || { echo "no description in app/Cargo.toml" >&2; exit 1; }
 description="Floe shares one mouse and keyboard between computers: move the cursor past
 the edge of one screen and it carries on across the next. Text, HTML, images
 and files copied on one computer can be pasted on another."
@@ -37,6 +39,18 @@ Terminal=false
 Categories=Utility;
 StartupWMClass=floe
 EOF
+# The AppStream entry, with the packages' summary and description and this
+# release: the version and the date of the commit built (today when there is
+# no .git).
+xml() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+date="$(git -C "$root" log -1 --format=%cs 2>/dev/null || date -u +%F)"
+metainfo="$(<"$root/packaging/linux/io.github.jollaman999.floe.metainfo.xml")"
+metainfo="${metainfo//@SUMMARY@/"$(xml "$summary")"}"
+metainfo="${metainfo//@DESCRIPTION@/"$(xml "$description")"}"
+metainfo="${metainfo//@VERSION@/"$ver"}"
+metainfo="${metainfo//@DATE@/"$date"}"
+install -Dm644 /dev/stdin "$stage/usr/share/metainfo/io.github.jollaman999.floe.metainfo.xml" \
+    <<<"$metainfo"
 for s in 16 24 32 48 64 128 256 512; do
     install -Dm644 "$root/assets/floe-$s.png" "$stage/usr/share/icons/hicolor/${s}x${s}/apps/floe.png"
 done
@@ -87,6 +101,7 @@ install -Dm644 "$root/LICENSE" %{buildroot}/usr/share/licenses/floe/LICENSE
 %files
 /usr/bin/floe
 /usr/share/applications/floe.desktop
+/usr/share/metainfo/io.github.jollaman999.floe.metainfo.xml
 /usr/share/icons/hicolor/*/apps/floe.png
 %dir /usr/share/licenses/floe
 %license /usr/share/licenses/floe/LICENSE

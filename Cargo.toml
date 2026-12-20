@@ -6,6 +6,8 @@ members = ["proto", "server", "client", "clip", "dnd", "tray", "app"]
 version = "0.1.3"
 edition = "2024"
 license = "Apache-2.0"
+authors = ["jollaman999"]
+repository = "https://github.com/jollaman999/floe"
 
 [workspace.dependencies]
 proto = { path = "proto" }
