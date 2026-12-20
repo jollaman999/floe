@@ -15,7 +15,7 @@
 pub const KDE_HINT: &str = "x-kde-passwordManagerHint";
 /// Windows: clipboard monitors are not to take the copy.
 pub const WIN_EXCLUDE: &str = "ExcludeClipboardContentFromMonitorProcessing";
-/// Windows: the older form of [`WIN_EXCLUDE`] (KeePass puts both).
+/// Windows: the older form of [`WIN_EXCLUDE`].
 pub const WIN_VIEWER_IGNORE: &str = "Clipboard Viewer Ignore";
 /// Windows: a DWORD, 0 keeps the copy out of the clipboard history (Win+V).
 pub const WIN_HISTORY: &str = "CanIncludeInClipboardHistory";
@@ -116,12 +116,11 @@ mod tests {
             Some(WIN_HISTORY)
         );
         assert_eq!(windows(&[("CF_TEXT", None)]), None);
-        // KeePass puts all four.
+        // KeePassXC on Windows puts these three, with `1` in the first.
         let keepass = [
-            (WIN_VIEWER_IGNORE, Some(Vec::new())),
+            (WIN_EXCLUDE, Some(b"1".to_vec())),
             (WIN_HISTORY, dword(0)),
             (WIN_CLOUD, dword(0)),
-            (WIN_EXCLUDE, Some(Vec::new())),
         ];
         assert_eq!(windows(&keepass), Some(WIN_EXCLUDE));
     }
