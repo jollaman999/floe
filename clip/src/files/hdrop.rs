@@ -88,6 +88,22 @@ mod tests {
     }
 
     #[test]
+    fn every_path_of_a_drag_of_three_files_is_read() {
+        // As a drag source hands it over: a drop point set, and the memory
+        // block (`GlobalSize`) larger than the list.
+        let paths = vec![
+            r"C:\Users\me\Desktop\a.txt".to_owned(),
+            r"C:\Users\me\Desktop\b c.bin".to_owned(),
+            "C:\\Users\\me\\Desktop\\\u{d30c}\u{c77c}.zip".to_owned(),
+        ];
+        let mut data = build(&paths);
+        data[4..8].copy_from_slice(&120i32.to_le_bytes());
+        data[8..12].copy_from_slice(&(-40i32).to_le_bytes());
+        data.extend_from_slice(&[0; 14]);
+        assert_eq!(parse(&data).unwrap(), paths);
+    }
+
+    #[test]
     fn ansi_lists_and_bad_headers() {
         let mut data = vec![0u8; 20];
         data[0] = 20;

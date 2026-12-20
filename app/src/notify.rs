@@ -8,14 +8,15 @@
 //! The file copy says what happened as a [`Notice`] (see
 //! `clip::files::notice`); a thread of its own here turns it into a
 //! notification, so the copy's threads never wait for the desktop. One
-//! notification stands for the copy going on: where the system can, progress
-//! updates it in place and the end replaces it; elsewhere it shows at the
-//! start and at the end only (see [`OnScreen`]). Copies coming in at once
-//! show their progress one after the other. Progress is shown no more
-//! often than [`PACE`] allows (`PACE_LINUX` on Linux). Copies that fail one
-//! after the other for the same reason are told in one notification, which
-//! says how many there were (see [`COALESCE`]). `notify = off` in the
-//! settings turns them off.
+//! notification stands for the copies coming in: where the system can,
+//! progress updates it in place and the end replaces it; elsewhere it shows
+//! at the start and at the end only (see [`OnScreen`]). Copies coming in at
+//! once share it, which says how many there are and how far they are
+//! together, and its cancel button calls all of them off (see [`Batch`]).
+//! Progress is shown no more often than [`PACE`] allows (`PACE_LINUX` on
+//! Linux). Copies that fail one after the other for the same reason are
+//! told in one notification, which says how many there were (see
+//! [`COALESCE`]). `notify = off` in the settings turns them off.
 //!
 //! Linux sends them to `org.freedesktop.Notifications` on the session bus,
 //! Windows shows them as toasts (balloons of the tray icon where toasts
@@ -50,7 +51,9 @@ pub enum Show {
         title: String,
         body: String,
         kind: Kind,
-        /// The copy it is about, if any.
+        /// The copy it is about, if any. The progress of copies coming in
+        /// at once, and the end that takes its place, carry the id of their
+        /// notification (see [`Batch`]).
         copy: Option<u64>,
         /// For progress: the items and size, without the percent, to go
         /// beside a progress bar. Empty otherwise.
@@ -131,19 +134,61 @@ pub const PACE_LINUX: Pace = Pace {
     step: 1,
 };
 
-/// The copy coming in whose progress is shown, as far as shown.
+/// A copy coming in, as last told.
 #[derive(Debug, Clone, Copy)]
 struct Coming {
     id: u64,
-    started: Instant,
-    /// The percent last shown and when.
-    shown: Option<(u8, Instant)>,
+    items: usize,
+    got: u64,
+    total: u64,
     /// When its progress was told last.
     heard: Instant,
+    /// It came in whole: it still counts in the progress of the copies it
+    /// came with.
+    done: bool,
 }
 
-/// How long the copy whose progress is shown keeps the notification from
-/// other copies coming in at the same time while nothing of it is heard.
+/// What the progress of copies coming in at once showed last, and when.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Shown {
+    pct: u8,
+    at: Instant,
+    /// How many copies it counted, and how many of them were in.
+    copies: usize,
+    done: usize,
+}
+
+/// The copies coming in at once, from the first until none of them is
+/// coming in any more: one notification, with their count and their
+/// progress together. Three files dragged one after the other, say, or a
+/// copy while a drag still comes. The count is in the text beside the bar,
+/// which is all a Windows toast shows of progress. Its cancel button calls
+/// all of them off: it stands for all of them, and names none of them
+/// alone.
+#[derive(Debug, Clone)]
+struct Batch {
+    /// The notification's own: the id of the copy it began with, kept
+    /// while that copy is in and the others still come.
+    id: u64,
+    started: Instant,
+    shown: Option<Shown>,
+    copies: Vec<Coming>,
+}
+
+/// What became of the copies coming in at once as one of them ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Left {
+    /// It was not one of them.
+    Out,
+    /// Others still come.
+    Going,
+    /// It was the last.
+    Over { id: u64, shown: bool },
+}
+
+/// How long a copy coming in counts among those coming in at once while
+/// nothing of it is heard: one whose end was not heard (notifications
+/// turned off meanwhile) does not keep their notification for ever.
 const HOLD: Duration = Duration::from_secs(10);
 /// A failure for the same reason as the one before it, less than this
 /// after it, is not told in a note of its own (many copies failing at once,
@@ -189,10 +234,8 @@ impl Run {
 pub struct Planner {
     lang: Lang,
     pace: Pace,
-    coming: Option<Coming>,
-    /// The other copies heard coming in (or waiting for their turn), and
-    /// when last.
-    others: Vec<(u64, Instant)>,
+    /// The copies coming in, if any.
+    batch: Option<Batch>,
     /// The copies not sent told in one note last.
     not_sent: Option<Run>,
     /// The same for those not received.
@@ -220,8 +263,7 @@ impl Planner {
         Planner {
             lang,
             pace,
-            coming: None,
-            others: Vec::new(),
+            batch: None,
             not_sent: None,
             not_received: None,
         }
@@ -231,14 +273,40 @@ impl Planner {
         self.lang = lang;
     }
 
-    /// Whether the progress of copy `id` is on screen; forgets it.
-    fn shown_for(&mut self, id: u64) -> bool {
-        match self.coming {
-            Some(c) if c.id == id => {
-                self.coming = None;
-                c.shown.is_some()
-            }
-            _ => false,
+    /// Takes copy `id` out of the copies coming in: received
+    /// (`in_whole`), it still counts in their progress until they are all
+    /// in.
+    fn ended(&mut self, id: u64, in_whole: bool) -> Left {
+        let Some(b) = &mut self.batch else {
+            return Left::Out;
+        };
+        let Some(i) = b.copies.iter().position(|c| c.id == id && !c.done) else {
+            return Left::Out;
+        };
+        if in_whole {
+            let c = &mut b.copies[i];
+            c.done = true;
+            c.got = c.total;
+        } else {
+            b.copies.remove(i);
+        }
+        if b.copies.iter().any(|c| !c.done) {
+            return Left::Going;
+        }
+        let over = Left::Over {
+            id: b.id,
+            shown: b.shown.is_some(),
+        };
+        self.batch = None;
+        over
+    }
+
+    /// The copies that the cancel button of notification `id` calls off:
+    /// all those coming in when it is theirs, else copy `id`.
+    pub fn called_off(&self, id: u64) -> Vec<u64> {
+        match &self.batch {
+            Some(b) if b.id == id => b.copies.iter().filter(|c| !c.done).map(|c| c.id).collect(),
+            _ => vec![id],
         }
     }
 
@@ -374,56 +442,83 @@ impl Planner {
                 got,
                 total,
             } => {
-                self.others
-                    .retain(|(o, at)| o != id && now.saturating_duration_since(*at) < HOLD);
-                let c = match self.coming {
-                    Some(c) if c.id == *id => Coming { heard: now, ..c },
-                    // Copies coming in at once show their progress one
-                    // after the other: the first until it ends, unless it
-                    // went quiet. The others are counted in it.
-                    Some(c) if now.saturating_duration_since(c.heard) < HOLD => {
-                        self.others.push((*id, now));
-                        return None;
-                    }
-                    _ => Coming {
-                        id: *id,
-                        started: now,
-                        shown: None,
-                        heard: now,
-                    },
+                let heard = Coming {
+                    id: *id,
+                    items: *items,
+                    got: *got,
+                    total: *total,
+                    heard: now,
+                    done: false,
                 };
-                self.coming = Some(c);
-                let pct = percent(*got, *total);
-                let due = match c.shown {
-                    None => now.duration_since(c.started) >= self.pace.first,
-                    Some((last, at)) => {
-                        now.duration_since(at) >= self.pace.gap
-                            && pct >= last.saturating_add(self.pace.step)
+                if let Some(b) = &mut self.batch {
+                    b.copies.retain(|c| {
+                        c.id == *id || c.done || now.saturating_duration_since(c.heard) < HOLD
+                    });
+                    // Those still coming went quiet: the next ones begin
+                    // anew.
+                    if !b.copies.iter().any(|c| c.id == *id || !c.done) {
+                        self.batch = None;
+                    }
+                }
+                let b = self.batch.get_or_insert_with(|| Batch {
+                    id: *id,
+                    started: now,
+                    shown: None,
+                    copies: Vec::new(),
+                });
+                match b.copies.iter_mut().find(|c| c.id == *id) {
+                    Some(c) => *c = heard,
+                    None => b.copies.push(heard),
+                }
+                let (items, got, total) = b.copies.iter().fold((0, 0, 0), |(i, g, t), c| {
+                    (i + c.items, g + c.got, t + c.total)
+                });
+                let copies = b.copies.len();
+                let done = b.copies.iter().filter(|c| c.done).count();
+                let pct = percent(got, total);
+                let due = match b.shown {
+                    None => now.saturating_duration_since(b.started) >= self.pace.first,
+                    Some(s) => {
+                        now.saturating_duration_since(s.at) >= self.pace.gap
+                            && (pct >= s.pct.saturating_add(self.pace.step)
+                                || (copies, done) != (s.copies, s.done))
                     }
                 };
-                if !due || *got == 0 {
+                if !due || got == 0 {
                     return None;
                 }
-                self.coming = Some(Coming {
-                    shown: Some((pct, now)),
-                    ..c
+                b.shown = Some(Shown {
+                    pct,
+                    at: now,
+                    copies,
+                    done,
                 });
-                let (items, size) = (items_text(*items, lang), size_text(*total));
-                let mut body = fill(
-                    M::Progress.text(lang),
-                    &[("{a}", &items), ("{b}", &size), ("{n}", &pct.to_string())],
-                );
-                if !self.others.is_empty() {
-                    let more = self.others.len().to_string();
-                    body.push(' ');
-                    body.push_str(&fill(M::More.text(lang), &[("{n}", &more)]));
-                }
+                let items = items_text(items, lang);
+                let what = match (copies, done) {
+                    (1, _) => items,
+                    (n, 0) => fill(
+                        M::Copies.text(lang),
+                        &[("{n}", &n.to_string()), ("{a}", &items)],
+                    ),
+                    (n, k) => fill(
+                        M::CopiesIn.text(lang),
+                        &[
+                            ("{n}", &n.to_string()),
+                            ("{k}", &k.to_string()),
+                            ("{a}", &items),
+                        ],
+                    ),
+                };
+                let size = size_text(total);
                 Some(Show::Note {
                     title: M::Receiving.text(lang).to_owned(),
-                    body,
+                    body: fill(
+                        M::Progress.text(lang),
+                        &[("{a}", &what), ("{b}", &size), ("{n}", &pct.to_string())],
+                    ),
                     kind: Kind::Progress(pct),
-                    copy: Some(*id),
-                    amount: fill(M::Amount.text(lang), &[("{a}", &items), ("{b}", &size)]),
+                    copy: Some(b.id),
+                    amount: fill(M::Amount.text(lang), &[("{a}", &what), ("{b}", &size)]),
                     group: None,
                 })
             }
@@ -434,12 +529,19 @@ impl Planner {
                 dropped,
                 pasted,
             } => {
-                self.others.retain(|(o, _)| o != id);
-                let shown = self.shown_for(*id);
+                let left = self.ended(*id, true);
                 if *dropped {
-                    // The drop shows it; only the progress goes.
-                    return shown.then_some(Show::Close);
+                    // The drop shows it; only the progress goes, once all
+                    // that came with it are in.
+                    return matches!(left, Left::Over { shown: true, .. }).then_some(Show::Close);
                 }
+                // The last of the copies takes the place of their progress;
+                // one in while others still come is told on its own.
+                let copy = match left {
+                    Left::Over { id: b, shown: true } => Some(b),
+                    Left::Going => None,
+                    _ => Some(*id),
+                };
                 // Pasted while it came: in where it was pasted, not to be
                 // pasted again.
                 let text = if *pasted {
@@ -455,24 +557,39 @@ impl Planner {
                         ("{k}", paste_key(lang)),
                     ],
                 );
-                self.note(M::Received, body, Kind::Done, Some(*id))
+                self.note(M::Received, body, Kind::Done, copy)
             }
             Notice::NotReceived { id, why } => {
-                self.others.retain(|(o, _)| o != id);
-                let shown = self.shown_for(*id);
-                // A copy called off (a newer one, or the other computer)
-                // that was never on screen needs no word.
-                if *why == Reason::CalledOff && !shown {
+                let called_off = *why == Reason::CalledOff;
+                let (shown, copy) = match self.ended(*id, false) {
+                    // The last of copies on screen. When the failure is
+                    // one more of those just told (the connection lost,
+                    // say), their note counts it and the progress goes.
+                    Left::Over { shown: true, .. }
+                        if !called_off && repeats(&mut self.not_received, why, now) =>
+                    {
+                        return Some(Show::Close);
+                    }
+                    Left::Over { id: b, shown: true } => (true, Some(b)),
+                    // One among others still coming is told on its own,
+                    // beside their progress.
+                    Left::Going => (false, None),
+                    Left::Over { .. } | Left::Out => (false, Some(*id)),
+                };
+                // A copy called off (a newer one, the other computer, or
+                // the cancel button of copies coming in at once) that was
+                // not the last on screen needs no word.
+                if called_off && !shown {
                     return None;
                 }
-                // One whose progress was on screen is told in its place,
-                // and the failures after it are counted there.
+                // The last whose progress was on screen is told in its
+                // place, and the failures after it are counted there.
                 if shown {
                     self.not_received = Some(Run::new(why, now));
                 } else if repeats(&mut self.not_received, why, now) {
                     return None;
                 }
-                self.first(Group::NotReceived, why, Some(*id))
+                self.first(Group::NotReceived, why, copy)
             }
             Notice::DragCalledOff { id, why } => self.note(
                 M::DragCalledOff,
@@ -532,7 +649,8 @@ enum M {
     Timeout,
     CalledOff,
     Quit,
-    More,
+    Copies,
+    CopiesIn,
     Times,
     NeedsAccess,
     NeedsAccessBody,
@@ -876,15 +994,25 @@ impl M {
                 "Floe a été quitté sur cet ordinateur.",
                 "Floe se cerró en este equipo.",
             ],
-            M::More => [
-                "And {n} more coming in.",
-                "그 밖에 {n}개 받는 중.",
-                "ほかに {n} 件を受信中。",
-                "另有 {n} 个正在接收。",
-                "另有 {n} 個正在接收。",
-                "Dazu {n} weitere im Empfang.",
-                "Et {n} de plus en cours de réception.",
-                "Y {n} más en camino.",
+            M::Copies => [
+                "{n} copies, {a}",
+                "복사 {n}개, {a}",
+                "コピー {n} 件、{a}",
+                "{n} 次复制，{a}",
+                "{n} 次複製，{a}",
+                "{n} Kopien, {a}",
+                "{n} copies, {a}",
+                "{n} copias, {a}",
+            ],
+            M::CopiesIn => [
+                "{k} of {n} copies in, {a}",
+                "복사 {n}개 중 {k}개 받음, {a}",
+                "コピー {n} 件中 {k} 件受信済み、{a}",
+                "{n} 次复制中已接收 {k} 次，{a}",
+                "{n} 次複製中已接收 {k} 次，{a}",
+                "{k} von {n} Kopien empfangen, {a}",
+                "{k} copies sur {n} reçues, {a}",
+                "{k} de {n} copias recibidas, {a}",
             ],
             M::Times => [
                 "{n} copies: {a}",
@@ -1010,17 +1138,23 @@ pub fn cancel_id(arg: &str) -> Option<u64> {
 #[cfg(any(target_os = "linux", windows, target_os = "macos", test))]
 const CANCEL: &str = "floe-cancel-";
 
-/// Calls off copy `id` coming in: what a cancel button does.
+/// What the cancel button of the notification of copy `id` (its
+/// [`Show::Note`]'s `copy`) does: calls off the copies it stands for.
 pub type OnCancel = std::sync::Arc<dyn Fn(u64) + Send + Sync>;
 
 /// What the notification thread is told.
 enum Msg {
     Notice(Notice),
-    Settings { on: bool, lang: Lang },
+    Settings {
+        on: bool,
+        lang: Lang,
+    },
     Permission,
     Version(proto::status::Mismatch),
     ServerChanged,
     OtherVersion(Sender<()>),
+    /// The cancel button of copy `id`'s notification was pressed.
+    Cancel(u64),
 }
 
 static TO_THREAD: Mutex<Option<Sender<Msg>>> = Mutex::new(None);
@@ -1037,10 +1171,15 @@ pub fn start() {
         return;
     }
     let (tx, rx) = mpsc::channel();
-    let on_cancel: OnCancel = std::sync::Arc::new(clip::files::cancel_copy);
+    // Through the thread, which knows the copies the notification stands
+    // for.
+    let pressed = tx.clone();
+    let on_cancel: OnCancel = std::sync::Arc::new(move |id| {
+        let _ = pressed.send(Msg::Cancel(id));
+    });
     let spawned = thread::Builder::new()
         .name("notify".into())
-        .spawn(move || run(rx, backend::open(on_cancel)));
+        .spawn(move || run(rx, backend::open(on_cancel), clip::files::cancel_copy));
     if let Err(e) = spawned {
         eprintln!("floe: no notifications: {e}");
         return;
@@ -1125,7 +1264,9 @@ pub trait Backend {
     }
 }
 
-fn run(rx: Receiver<Msg>, mut backend: Box<dyn Backend>) {
+/// Shows what `rx` brings through `backend`; `cancel` calls a copy coming in
+/// off.
+fn run(rx: Receiver<Msg>, mut backend: Box<dyn Backend>, cancel: impl Fn(u64)) {
     let mut planner = Planner::new(crate::i18n::detect(), backend.pace());
     let mut on = true;
     loop {
@@ -1161,6 +1302,11 @@ fn run(rx: Receiver<Msg>, mut backend: Box<dyn Backend>) {
             Some(Msg::OtherVersion(done)) => {
                 backend.show(&planner.other_version(), planner.cancel_text());
                 let _ = done.send(());
+            }
+            Some(Msg::Cancel(id)) => {
+                for copy in planner.called_off(id) {
+                    cancel(copy);
+                }
             }
         }
         for s in planner.recount(Instant::now()) {
@@ -3164,63 +3310,222 @@ mod tests {
         );
     }
 
-    #[test]
-    fn copies_coming_in_at_once_show_their_progress_one_after_the_other() {
-        let t0 = Instant::now();
-        let s = |ms: u64| t0 + Duration::from_millis(ms);
-        let other = ID + 1;
-        let of = |id: u64, got: u64| Notice::Receiving {
+    fn of(id: u64, got: u64) -> Notice {
+        Notice::Receiving {
             id,
             items: 1,
             got,
             total: 100,
-        };
-        let copy = |s: Option<Show>| match s {
-            Some(Show::Note { copy, .. }) => copy,
-            _ => None,
-        };
-        let mut p = Planner::new(Lang::En, PACE);
-        p.plan(&of(ID, 0), s(0));
-        assert_eq!(p.plan(&of(other, 0), s(100)), None);
-        assert_eq!(p.plan(&of(other, 30), s(1100)), None, "the first holds it");
-        assert_eq!(copy(p.plan(&of(ID, 20), s(1200))), Some(ID));
-        // The other one ending says so without taking the first's place.
-        let off = Notice::NotReceived {
-            id: other,
-            why: Reason::Checksum,
-        };
-        assert_eq!(copy(p.plan(&off, s(1300))), Some(other));
-        assert_eq!(copy(p.plan(&of(ID, 40), s(2300))), Some(ID), "still shown");
-        // Once the first ends, the next one's progress shows.
-        let done = Notice::Received {
-            id: ID,
+        }
+    }
+
+    fn received(id: u64, dropped: bool) -> Notice {
+        Notice::Received {
+            id,
             items: 1,
             total: 100,
-            dropped: true,
+            dropped,
             pasted: false,
+        }
+    }
+
+    fn copy_of(s: Option<Show>) -> Option<Option<u64>> {
+        match s {
+            Some(Show::Note { copy, .. }) => Some(copy),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn copies_coming_in_at_once_share_one_progress() {
+        let t0 = Instant::now();
+        let s = |ms: u64| t0 + Duration::from_millis(ms);
+        let (a, b, c) = (ID, ID + 1, ID + 2);
+        // Three files dragged one after the other.
+        let mut p = Planner::new(Lang::En, PACE);
+        assert_eq!(p.plan(&of(a, 0), s(0)), None);
+        assert_eq!(p.plan(&of(b, 0), s(100)), None);
+        assert_eq!(p.plan(&of(c, 0), s(200)), None);
+        assert_eq!(
+            p.plan(&of(b, 30), s(1000)),
+            Some(Show::Note {
+                title: "Receiving files".into(),
+                body: "3 copies, 3 items, 300 B: 10%".into(),
+                kind: Kind::Progress(10),
+                copy: Some(a),
+                amount: "3 copies, 3 items, 300 B".into(),
+                group: None,
+            })
+        );
+        assert_eq!(p.plan(&of(c, 60), s(1500)), None, "within a second");
+        assert_eq!(
+            body(p.plan(&of(a, 90), s(2000))).as_deref(),
+            Some("3 copies, 3 items, 300 B: 60%"),
+            "all of them together"
+        );
+        // One in: counted as in, the progress stays theirs.
+        assert_eq!(p.plan(&received(a, true), s(2100)), None);
+        let next = p.plan(&of(b, 90), s(3000));
+        assert_eq!(
+            body(next.clone()).as_deref(),
+            Some("1 of 3 copies in, 3 items, 300 B: 83%")
+        );
+        assert_eq!(copy_of(next), Some(Some(a)));
+        assert_eq!(p.plan(&received(c, true), s(3100)), None);
+        // The last in: the progress goes.
+        assert_eq!(p.plan(&received(b, true), s(3200)), Some(Show::Close));
+        assert_eq!(p.plan(&received(b, true), s(3300)), None);
+        // The next begin anew.
+        let d = ID + 3;
+        assert_eq!(p.plan(&of(d, 10), s(4000)), None);
+        assert_eq!(
+            body(p.plan(&of(d, 50), s(5000))).as_deref(),
+            Some("1 item, 100 B: 50%")
+        );
+
+        // The count changing shows though the percent stays.
+        let mut p = Planner::new(Lang::En, PACE);
+        p.plan(&of(a, 0), s(0));
+        assert!(p.plan(&of(a, 50), s(1000)).is_some());
+        p.plan(&of(b, 50), s(1100));
+        assert_eq!(
+            body(p.plan(&of(a, 50), s(2000))).as_deref(),
+            Some("2 copies, 2 items, 200 B: 50%")
+        );
+
+        // In the settings' language.
+        let mut p = Planner::new(Lang::Ko, PACE);
+        p.plan(&of(a, 0), s(0));
+        p.plan(&of(b, 0), s(10));
+        assert!(p.plan(&of(a, 50), s(1000)).is_some());
+        p.plan(&received(a, true), s(1100));
+        assert_eq!(
+            body(p.plan(&of(b, 50), s(2000))).as_deref(),
+            Some("복사 2개 중 1개 받음, 항목 2개, 200 B: 75%")
+        );
+    }
+
+    #[test]
+    fn an_end_among_copies_coming_in_at_once_leaves_their_progress_in_place() {
+        let t0 = Instant::now();
+        let s = |ms: u64| t0 + Duration::from_millis(ms);
+        let (a, b) = (ID, ID + 1);
+        let start = |p: &mut Planner| {
+            p.plan(&of(a, 0), s(0));
+            p.plan(&of(b, 0), s(10));
+            assert_eq!(copy_of(p.plan(&of(a, 50), s(1000))), Some(Some(a)));
         };
-        assert_eq!(p.plan(&done, s(2400)), Some(Show::Close));
-        let third = ID + 2;
-        assert_eq!(p.plan(&of(third, 10), s(2500)), None);
-        assert_eq!(copy(p.plan(&of(third, 50), s(3500))), Some(third));
-        // One gone quiet for long leaves the notification to another.
-        let fourth = ID + 3;
-        assert_eq!(p.plan(&of(fourth, 10), s(3600)), None);
-        let later = 3500 + HOLD.as_millis() as u64;
-        assert_eq!(p.plan(&of(fourth, 20), s(later)), None, "starts over");
-        assert_eq!(copy(p.plan(&of(fourth, 30), s(later + 1000))), Some(fourth));
+        // For the clipboard: the first in is told on its own, the last in
+        // the progress's place.
+        let mut p = Planner::new(Lang::En, PACE);
+        start(&mut p);
+        assert_eq!(copy_of(p.plan(&received(a, false), s(1100))), Some(None));
+        let last = p.plan(&received(b, false), s(1200));
+        assert!(
+            matches!(&last, Some(Show::Note { title, kind: Kind::Done, .. })
+            if title == "Files received")
+        );
+        assert_eq!(copy_of(last), Some(Some(a)));
+
+        // A failure among them is told on its own; the others' progress
+        // goes on, without it.
+        let mut p = Planner::new(Lang::En, PACE);
+        start(&mut p);
+        let sum = Notice::NotReceived {
+            id: a,
+            why: Reason::Checksum,
+        };
+        let failed = p.plan(&sum, s(1100));
+        assert!(matches!(
+            &failed,
+            Some(Show::Note {
+                group: Some(Group::NotReceived),
+                ..
+            })
+        ));
+        assert_eq!(copy_of(failed), Some(None));
+        let next = p.plan(&of(b, 70), s(2000));
+        assert_eq!(body(next.clone()).as_deref(), Some("1 item, 100 B: 70%"));
+        assert_eq!(copy_of(next), Some(Some(a)));
+
+        // Before their progress shows, a failure is a note of its own.
+        let mut p = Planner::new(Lang::En, PACE);
+        p.plan(&of(a, 0), s(0));
+        p.plan(&of(b, 0), s(10));
+        assert_eq!(copy_of(p.plan(&sum, s(100))), Some(None));
+    }
+
+    #[test]
+    fn the_cancel_button_of_copies_coming_in_at_once_calls_off_all_of_them() {
+        let t0 = Instant::now();
+        let s = |ms: u64| t0 + Duration::from_millis(ms);
+        let (a, b, c) = (ID, ID + 1, ID + 2);
+        let mut p = Planner::new(Lang::En, PACE);
+        for (i, id) in [a, b, c].into_iter().enumerate() {
+            p.plan(&of(id, 0), s(10 * i as u64));
+        }
+        assert!(p.plan(&of(a, 30), s(1000)).is_some());
+        assert_eq!(p.called_off(a), [a, b, c]);
+        p.plan(&received(a, true), s(1100));
+        assert_eq!(p.called_off(a), [b, c], "not the one in");
+        assert_eq!(p.called_off(b), [b], "not theirs: that copy alone");
+        // Called off: no word until the last, which takes the progress's
+        // place.
+        let off = |id| Notice::NotReceived {
+            id,
+            why: Reason::CalledOff,
+        };
+        assert_eq!(p.plan(&off(b), s(1200)), None);
+        let last = p.plan(&off(c), s(1201));
+        assert_eq!(body(last.clone()).as_deref(), Some("Called off."));
+        assert_eq!(copy_of(last), Some(Some(a)));
+        assert_eq!(p.called_off(a), [a], "over");
+
+        // The thread calls each off when the button is pressed.
+        struct Nowhere;
+        impl Backend for Nowhere {
+            fn show(&mut self, _: &Show, _: &str) {}
+        }
+        let (tx, rx) = mpsc::channel();
+        for id in [a, b, c] {
+            tx.send(Msg::Notice(of(id, 0))).unwrap();
+        }
+        tx.send(Msg::Notice(received(b, true))).unwrap();
+        tx.send(Msg::Cancel(a)).unwrap();
+        tx.send(Msg::Cancel(ID + 9)).unwrap();
+        drop(tx);
+        let called = Mutex::new(Vec::new());
+        run(rx, Box::new(Nowhere), |id| lock(&called).push(id));
+        assert_eq!(*lock(&called), [a, c, ID + 9]);
+    }
+
+    #[test]
+    fn copies_gone_quiet_leave_the_progress_to_those_still_heard() {
+        let t0 = Instant::now();
+        let s = |ms: u64| t0 + Duration::from_millis(ms);
+        let (a, b) = (ID, ID + 1);
+        let hold = HOLD.as_millis() as u64;
+        let mut p = Planner::new(Lang::En, PACE);
+        p.plan(&of(a, 0), s(0));
+        p.plan(&of(b, 0), s(10));
+        assert!(p.plan(&of(a, 20), s(1000)).is_some());
+        // `a` heard no more: counted no more.
+        assert_eq!(
+            body(p.plan(&of(b, 50), s(1000 + hold))).as_deref(),
+            Some("1 item, 100 B: 50%")
+        );
+        assert_eq!(p.called_off(a), [b]);
+        // All gone quiet: the next one begins anew.
+        let c = ID + 2;
+        let later = 1000 + 2 * hold;
+        assert_eq!(p.plan(&of(c, 10), s(later)), None, "starts over");
+        assert_eq!(copy_of(p.plan(&of(c, 30), s(later + 1000))), Some(Some(c)));
     }
 
     #[test]
     fn many_copies_at_once_are_counted_in_one_progress_and_fail_in_one_note() {
         let t0 = Instant::now();
         let s = |ms: u64| t0 + Duration::from_millis(ms);
-        let of = |id: u64, got: u64| Notice::Receiving {
-            id,
-            items: 1,
-            got,
-            total: 100,
-        };
         let mut p = Planner::new(Lang::En, PACE);
         p.plan(&of(ID, 0), s(0));
         for i in 1..=5 {
@@ -3228,36 +3533,28 @@ mod tests {
         }
         assert_eq!(
             body(p.plan(&of(ID, 30), s(1000))).as_deref(),
-            Some("1 item, 100 B: 30% And 5 more coming in.")
+            Some("6 copies, 6 items, 600 B: 5%")
         );
-        // One of them in: one fewer.
-        let done = Notice::Received {
-            id: ID + 1,
-            items: 1,
-            total: 100,
-            dropped: true,
-            pasted: false,
-        };
-        assert_eq!(p.plan(&done, s(1100)), None);
+        // One of them in: counted so.
+        assert_eq!(p.plan(&received(ID + 1, true), s(1100)), None);
         assert_eq!(
             body(p.plan(&of(ID, 60), s(2100))).as_deref(),
-            Some("1 item, 100 B: 60% And 4 more coming in.")
+            Some("1 of 6 copies in, 6 items, 600 B: 26%")
         );
-        // The connection goes: the one shown says so, the others once.
+        // The connection goes: told once, and the progress goes.
         let lost = |id| Notice::NotReceived {
             id,
             why: Reason::ConnectionLost,
         };
-        let told: Vec<Option<u64>> = [ID, ID + 2, ID + 3, ID + 4, ID + 5]
+        let told: Vec<Show> = [ID + 3, ID, ID + 2, ID + 4, ID + 5]
             .iter()
             .enumerate()
             .filter_map(|(i, id)| p.plan(&lost(*id), s(3000 + i as u64)))
-            .map(|n| match n {
-                Show::Note { copy, .. } => copy,
-                _ => None,
-            })
             .collect();
-        assert_eq!(told, [Some(ID)], "one note for five");
+        assert_eq!(told.len(), 2, "one note for five: {told:?}");
+        assert!(matches!(&told[0], Show::Note { body, copy: None, .. }
+            if body == "The connection was lost."));
+        assert_eq!(told[1], Show::Close);
         // Later, or for another reason, it is told again.
         assert!(
             p.plan(&lost(ID + 9), s(3000 + COALESCE.as_millis() as u64 + 10))
@@ -3457,7 +3754,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_whose_progress_was_shown_begins_the_count_in_its_place() {
+    fn failures_of_copies_on_screen_are_counted_in_one_note_and_their_progress_goes() {
         let t0 = Instant::now();
         let s = |ms: u64| t0 + Duration::from_millis(ms);
         let of = |id: u64, got: u64| Notice::Receiving {
@@ -3496,15 +3793,31 @@ mod tests {
             [
                 (
                     "The connection was lost.".into(),
-                    Some(ID),
+                    None,
                     Some(Group::NotReceived)
                 ),
+                (String::new(), None, None),
                 (
                     "2 copies: The connection was lost.".into(),
                     None,
                     Some(Group::NotReceived)
                 ),
             ]
+        );
+        // One alone on screen is told in its place.
+        let mut p = Planner::new(Lang::En, PACE);
+        let shows = drive(
+            &mut p,
+            &[
+                (s(0), of(ID, 0)),
+                (s(1000), of(ID, 30)),
+                (s(1500), lost(ID)),
+            ],
+        );
+        assert!(
+            matches!(&shows[1].1, Show::Note { copy: Some(c), group: Some(Group::NotReceived), .. }
+            if *c == ID),
+            "{shows:?}"
         );
     }
 
@@ -3538,7 +3851,8 @@ mod tests {
             M::Timeout,
             M::CalledOff,
             M::Quit,
-            M::More,
+            M::Copies,
+            M::CopiesIn,
             M::Times,
             M::NeedsAccess,
             M::NeedsAccessBody,
@@ -4558,7 +4872,7 @@ mod tests {
     #[ignore = "needs a session bus with a notification daemon"]
     fn real_refusals_are_counted_in_one_notification() {
         let (tx, rx) = mpsc::channel();
-        let notify = thread::spawn(move || run(rx, backend::open(Arc::new(|_| {}))));
+        let notify = thread::spawn(move || run(rx, backend::open(Arc::new(|_| {})), |_| {}));
         let why = Reason::Other("256 copies coming in already".into());
         for id in 1..=266 {
             let n = Notice::NotReceived {
@@ -4755,5 +5069,123 @@ mod tests {
                 group: Some(Group::NotReceived),
             })
         );
+    }
+
+    /// The notification thread with Windows toasts: three files dragged one
+    /// after the other come in at once and show in one toast, which counts
+    /// them and says how far they are together; once all are in, it goes.
+    /// In a Windows session, with a `LOCALAPPDATA` of the test's own (the
+    /// toast on screen is written down there); run with `--ignored`. It
+    /// takes its toasts away.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "shows toasts in the Windows session"]
+    fn real_copies_at_once_show_in_one_toast() {
+        use windows::UI::Notifications::ToastNotificationManager;
+        use windows::core::HSTRING;
+
+        let base = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64
+            & 0x0000_ffff_ffff_ff00;
+        let (a, b, c) = (base | 1, base | 2, base | 3);
+        let tags: Vec<String> = [a, b, c].iter().map(|id| format!("{id:016x}")).collect();
+        // The toasts of these copies in the list: tag, bar value, status.
+        let seen = || -> Vec<(String, String, String)> {
+            let list = ToastNotificationManager::History()
+                .and_then(|h| h.GetHistoryWithId(&HSTRING::from(APP_USER_MODEL_ID)))
+                .unwrap();
+            (0..list.Size().unwrap())
+                .filter_map(|i| {
+                    let t = list.GetAt(i).ok()?;
+                    let tag = t.Tag().ok()?.to_string_lossy();
+                    if !tags.contains(&tag) {
+                        return None;
+                    }
+                    let values = t.Data().ok().and_then(|d| d.Values().ok());
+                    let get = |k: &str| {
+                        values
+                            .as_ref()
+                            .and_then(|v| v.Lookup(&HSTRING::from(k)).ok())
+                            .map(|v| v.to_string_lossy())
+                            .unwrap_or_default()
+                    };
+                    Some((tag, get("progressValue"), get("progressStatus")))
+                })
+                .collect()
+        };
+        let mib = 1u64 << 20;
+        let of = |id: u64, got: u64| {
+            Msg::Notice(Notice::Receiving {
+                id,
+                items: 1,
+                got,
+                total: 100 * mib,
+            })
+        };
+        let dropped = |id: u64| {
+            Msg::Notice(Notice::Received {
+                id,
+                items: 1,
+                total: 100 * mib,
+                dropped: true,
+                pasted: false,
+            })
+        };
+        let wait = || thread::sleep(Duration::from_millis(300));
+        let (tx, rx) = mpsc::channel();
+        let notify = thread::spawn(move || {
+            run(rx, backend::open(std::sync::Arc::new(|_| {})), |_| {});
+        });
+        tx.send(Msg::Settings {
+            on: true,
+            lang: Lang::Ko,
+        })
+        .unwrap();
+        for id in [a, b, c] {
+            tx.send(of(id, 0)).unwrap();
+            wait();
+        }
+        for step in 1..=10 {
+            for id in [a, b, c] {
+                tx.send(of(id, step * 3 * mib)).unwrap();
+            }
+            wait();
+        }
+        let three = seen();
+        tx.send(dropped(a)).unwrap();
+        for step in 11..=20 {
+            for id in [b, c] {
+                tx.send(of(id, step * 3 * mib)).unwrap();
+            }
+            wait();
+        }
+        let two = seen();
+        tx.send(dropped(b)).unwrap();
+        tx.send(dropped(c)).unwrap();
+        drop(tx);
+        notify.join().unwrap();
+        thread::sleep(Duration::from_millis(500));
+        let none = seen();
+        eprintln!("three at once: {three:?}\none in: {two:?}\nall in: {none:?}");
+        if let Ok(h) = ToastNotificationManager::History() {
+            for t in &tags {
+                let _ = h.RemoveGroupedTagWithId(
+                    &HSTRING::from(t.as_str()),
+                    &HSTRING::from("files"),
+                    &HSTRING::from(APP_USER_MODEL_ID),
+                );
+            }
+        }
+        assert_eq!(three.len(), 1, "one toast: {three:?}");
+        assert_eq!(three[0].0, tags[0]);
+        assert!(
+            three[0].2.starts_with("복사 3개, 항목 3개, 300.0 MiB"),
+            "{three:?}"
+        );
+        assert_eq!(two.len(), 1, "still one toast: {two:?}");
+        assert_eq!(two[0].0, tags[0]);
+        assert!(none.is_empty(), "gone once all are in: {none:?}");
     }
 }
