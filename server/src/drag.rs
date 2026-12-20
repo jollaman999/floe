@@ -65,7 +65,7 @@ pub(crate) fn open_source() -> Box<dyn DragSource> {
     }
     #[cfg(target_os = "macos")]
     {
-        Box::new(crate::drag_mac::MacDragSource::new())
+        Box::new(dnd::source_mac::MacDragSource::new(crate::log_line))
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {

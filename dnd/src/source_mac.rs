@@ -23,8 +23,8 @@
 //! The parts that need no macOS calls are outside `imp`, so their tests run
 //! on every platform.
 
-use dnd::source::Edge;
-use dnd::{Rect, Side};
+use crate::source::Edge;
+use crate::{Rect, Side};
 
 /// How wide the strip along the edge is, in points.
 const STRIP: f64 = 1.0;
@@ -93,7 +93,7 @@ fn edge_screens(edge: Edge, monitors: &[Rect]) -> Vec<Rect> {
     if let Some(i) = edge.server_monitor {
         return monitors.get(i).copied().into_iter().collect();
     }
-    let Some(desk) = crate::mac_logic::desktop(monitors) else {
+    let Some(desk) = desktop(monitors) else {
         return Vec::new();
     };
     monitors
@@ -106,6 +106,17 @@ fn edge_screens(edge: Edge, monitors: &[Rect]) -> Vec<Rect> {
             Side::Bottom => m.bottom == desk.bottom,
         })
         .collect()
+}
+
+/// The rectangle around all of `monitors`; `None` when there are none.
+fn desktop(monitors: &[Rect]) -> Option<Rect> {
+    let first = *monitors.first()?;
+    Some(monitors.iter().fold(first, |a, m| Rect {
+        left: a.left.min(m.left),
+        top: a.top.min(m.top),
+        right: a.right.max(m.right),
+        bottom: a.bottom.max(m.bottom),
+    }))
 }
 
 /// What the strips saw of the file drag going on, to tell when a drag left
@@ -154,9 +165,7 @@ impl Watch {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use imp::MacDragSource;
-#[cfg(target_os = "macos")]
-pub use imp::pump_main;
+pub use imp::{MacDragSource, pump_main};
 
 #[cfg(target_os = "macos")]
 mod imp {
@@ -172,8 +181,24 @@ mod imp {
     use std::time::{Duration, Instant};
 
     use super::{CocoaRect, STRIP, Watch, around, edge_screens, strip};
-    use dnd::source::{DragSource, Edge, OnFiles};
-    use dnd::{Rect, Side};
+    use crate::source::{DragSource, Edge, OnFiles};
+    use crate::{Log, Rect, Side};
+
+    /// Where the log lines go: set by the last source made.
+    static LOG: Mutex<Option<Log>> = Mutex::new(None);
+
+    fn log_line(args: std::fmt::Arguments<'_>) {
+        let log = *LOG.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(log) = log {
+            log(args);
+        }
+    }
+
+    macro_rules! log {
+        ($($arg:tt)*) => {
+            log_line(format_args!($($arg)*))
+        };
+    }
 
     type Id = *mut c_void;
     type Sel = *mut c_void;
@@ -813,13 +838,14 @@ mod imp {
     }
 
     /// The macOS drag source: a strip window along each edge while started.
-    pub(crate) struct MacDragSource {
+    pub struct MacDragSource {
         windows: Arc<Mutex<Vec<Window>>>,
         shared: Option<Arc<Shared>>,
     }
 
     impl MacDragSource {
-        pub(crate) fn new() -> MacDragSource {
+        pub fn new(log: Log) -> MacDragSource {
+            *LOG.lock().unwrap_or_else(|e| e.into_inner()) = Some(log);
             MacDragSource {
                 windows: Arc::default(),
                 shared: None,

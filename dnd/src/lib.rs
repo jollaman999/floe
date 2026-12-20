@@ -11,12 +11,18 @@
 use std::fmt;
 use std::str::FromStr;
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod promise_mac;
 pub mod sink;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub mod sink_mac;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod sink_win;
 #[cfg(target_os = "linux")]
 pub mod sink_x11;
 pub mod source;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub mod source_mac;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod source_win;
 #[cfg(target_os = "linux")]

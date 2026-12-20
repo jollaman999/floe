@@ -21,7 +21,7 @@
 //!
 //! AppKit windows and drags live on the main thread and its event loop: the
 //! work is sent there through the main dispatch queue, and the main thread
-//! has to run `server::pump_main` (or another AppKit event loop).
+//! has to run `source_mac::pump_main` (or another AppKit event loop).
 //!
 //! The parts that need no macOS calls are outside `imp`, so their tests run
 //! on every platform.
@@ -147,7 +147,7 @@ fn fill_cancelled(fills: &mut [Fill], i: usize) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use imp::{MacDragSink, stop_copies_with};
+pub use imp::{MacDragSink, stop_copies_with};
 
 #[cfg(target_os = "macos")]
 mod imp {
@@ -167,8 +167,9 @@ mod imp {
         COVER_WINDOW, CocoaRect, Fill, ICON, Promise, START_WINDOW, around, fill_asked,
         fill_cancelled, fill_ended, operations, promises,
     };
-    use dnd::sink::DragSink;
-    use dnd::stream::{Feed, State};
+    use crate::Log;
+    use crate::sink::DragSink;
+    use crate::stream::{Feed, State};
 
     type Id = *mut c_void;
     type Sel = *mut c_void;
@@ -366,8 +367,13 @@ mod imp {
     #[cfg(not(target_arch = "aarch64"))]
     const BOOL_ENC: &CStr = c"c@:@";
 
+    /// Where the log lines go: set by the last sink made.
+    static LOG: Mutex<Option<Log>> = Mutex::new(None);
+
     fn log(msg: impl AsRef<str>) {
-        eprintln!("{} client: {}", crate::APP, msg.as_ref());
+        if let Some(log) = *lock(&LOG) {
+            log(format_args!("{}", msg.as_ref()));
+        }
     }
 
     fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -422,7 +428,7 @@ mod imp {
     /// Has a copy whose dropped files were all cancelled in Finder called
     /// off by `stop`, which calls off the copy of the id it is given.
     /// Without it, such a copy goes on coming in for nothing.
-    pub(crate) fn stop_copies_with(stop: impl Fn(u64) + Send + Sync + 'static) {
+    pub fn stop_copies_with(stop: impl Fn(u64) + Send + Sync + 'static) {
         *lock(&STOP_COPY) = Some(Arc::new(stop));
     }
 
@@ -1334,12 +1340,13 @@ mod imp {
 
     /// The macOS drag sink: one `NSDraggingSession` at a time, made and
     /// ended on the main thread.
-    pub(crate) struct MacDragSink {
+    pub struct MacDragSink {
         _private: (),
     }
 
     impl MacDragSink {
-        pub(crate) fn new() -> MacDragSink {
+        pub fn new(log: Log) -> MacDragSink {
+            *lock(&LOG) = Some(log);
             MacDragSink { _private: () }
         }
 
@@ -1478,7 +1485,7 @@ mod imp {
         fn no_main_loop_means_begin_fails_in_time() {
             // Tests run off the main thread, and nothing runs the main
             // queue: `begin` must give up instead of hanging.
-            let mut sink = MacDragSink::new();
+            let mut sink = MacDragSink::new(|args| eprintln!("{args}"));
             let at = std::time::Instant::now();
             let r = sink.begin(vec![PathBuf::from("/tmp/x")]);
             assert!(r.is_err());
@@ -1496,7 +1503,7 @@ mod imp {
 
         #[test]
         fn a_copy_with_a_folder_is_not_promised_and_files_are() {
-            let mut sink = MacDragSink::new();
+            let mut sink = MacDragSink::new(|args| eprintln!("{args}"));
             assert!(sink.streams());
             let dir = std::env::temp_dir().join("floe-promise-sink-test");
             let feed = Feed::new(

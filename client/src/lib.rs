@@ -46,8 +46,6 @@ use proto::status::Status;
 mod cliplink;
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 mod drag;
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-mod drag_mac;
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 mod drag_out;
 #[cfg(target_os = "linux")]
@@ -64,8 +62,6 @@ mod mac;
 mod mac_logic;
 #[cfg(target_os = "linux")]
 pub mod portal;
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-mod promise_mac;
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 mod session;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -180,7 +176,7 @@ pub fn run_with(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientErro
         #[cfg(target_os = "macos")]
         if let Some(files) = inj.clip.as_ref().and_then(|l| l.files()) {
             let files = Arc::downgrade(&files);
-            drag_mac::stop_copies_with(move |id| {
+            dnd::sink_mac::stop_copies_with(move |id| {
                 if let Some(f) = files.upgrade() {
                     f.cancel_copy(id);
                 }
