@@ -1604,9 +1604,13 @@ mod tests {
 
     #[test]
     fn a_failed_connect_shows_as_an_error_until_it_connects() {
+        // A port nothing listens on: the local end of a connection, held for
+        // the test, so no other test or program can take it to listen on.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
+        let held = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let _other_end = listener.accept().unwrap();
         drop(listener);
+        let addr = held.local_addr().unwrap();
         let status = Arc::new(Status::new());
         let (cmd_tx, _cmd_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
