@@ -15,7 +15,9 @@
 pub const KDE_HINT: &str = "x-kde-passwordManagerHint";
 /// Windows: clipboard monitors are not to take the copy.
 pub const WIN_EXCLUDE: &str = "ExcludeClipboardContentFromMonitorProcessing";
-/// Windows: the older form of [`WIN_EXCLUDE`].
+/// Windows: clipboard viewers are not to take the copy. Not Windows' own:
+/// ClipMate's makers set it out for clipboard viewers, and some others,
+/// such as Ditto, keep to it.
 pub const WIN_VIEWER_IGNORE: &str = "Clipboard Viewer Ignore";
 /// Windows: a DWORD, 0 keeps the copy out of the clipboard history (Win+V).
 pub const WIN_HISTORY: &str = "CanIncludeInClipboardHistory";
