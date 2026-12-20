@@ -108,13 +108,14 @@ is lowest at both rates, at the median and at the 99th percentile.
 - Clipboard: text, HTML and images, both ways, from the moment the two connect.
   What one client copies can be pasted on the server and on every other client.
   A password a password manager copies is not shared when the manager marks it
-  secret (KeePassXC does, for one), and what one side copied and then
-  emptied (a password manager clearing it after a while) goes off the other
-  side's clipboard too, unless something else was copied there since. KDE's
-  Klipper puts an emptied clipboard back at once, so on KDE what was emptied
-  stays there. GNOME does the same when Floe empties its clipboard, so a copy
-  emptied on the other side stays on GNOME (emptied on GNOME, it goes off the
-  other side).
+  secret (KeePassXC does, for one). Until something else is copied, the same
+  text is not shared either, even when copied again without the mark. What one
+  side copied and then emptied (a password manager clearing it after a while)
+  goes off the other side's clipboard too, unless something else was copied
+  there since. KDE's Klipper puts an emptied clipboard back at once, so on KDE
+  what was emptied stays there. GNOME does the same when Floe empties its
+  clipboard, so a copy emptied on the other side stays on GNOME (emptied on
+  GNOME, it goes off the other side).
 - Files and folders: copy them in one file manager and paste them in the
   other. Sending starts as soon as you copy, over a separate connection so keys
   are never held up, as large as the receiver has free disk space for, checked
