@@ -170,6 +170,11 @@ enum T {
     WhySecret,
     WhyNotFloe,
     WhyServerChanged,
+    NameRequired,
+    NameMade,
+    NameServer,
+    NameTaken,
+    NameTakenCase,
 }
 
 impl T {
@@ -402,6 +407,23 @@ impl T {
             WhySecret => ("secret differs", "비밀 다름"),
             WhyNotFloe => ("not a Floe server", "Floe 서버 아님"),
             WhyServerChanged => ("server key changed", "서버 키 바뀜"),
+            NameRequired => ("Type a name", "이름을 입력하세요"),
+            NameMade => (
+                "Use up to {max} letters, digits, -, _ or . (no spaces)",
+                "글자, 숫자, -, _, . 로 {max}자까지 씁니다(띄어쓰기 없이)",
+            ),
+            NameServer => (
+                "\"server\" is the name of this computer",
+                "\"server\" 는 이 컴퓨터의 이름입니다",
+            ),
+            NameTaken => (
+                "There is already a screen {name}",
+                "{name} 화면이 이미 있습니다",
+            ),
+            NameTakenCase => (
+                "There is already a screen {other}: upper and lower case count as the same",
+                "{other} 화면이 이미 있습니다. 대문자와 소문자는 같은 이름으로 봅니다",
+            ),
         };
         match lang {
             Lang::En => en,
@@ -1204,6 +1226,46 @@ impl T {
                 "clé du serveur changée",
                 "clave del servidor cambiada",
             ],
+            NameRequired => [
+                "名前を入力してください",
+                "请输入名称",
+                "請輸入名稱",
+                "Namen eingeben",
+                "Saisissez un nom",
+                "Escribe un nombre",
+            ],
+            NameMade => [
+                "文字、数字、-、_、. で {max} 文字まで(空白なし)",
+                "最多 {max} 个字母、数字、-、_ 或 .(不含空格)",
+                "最多 {max} 個字母、數字、-、_ 或 .(不含空格)",
+                "Bis zu {max} Buchstaben, Ziffern, -, _ oder . (ohne Leerzeichen)",
+                "Jusqu'à {max} lettres, chiffres, -, _ ou . (sans espace)",
+                "Hasta {max} letras, dígitos, -, _ o . (sin espacios)",
+            ],
+            NameServer => [
+                "\"server\" はこのコンピューターの名前です",
+                "\"server\" 是本机的名称",
+                "\"server\" 是本機的名稱",
+                "\"server\" ist der Name dieses Computers",
+                "\"server\" est le nom de cet ordinateur",
+                "\"server\" es el nombre de este equipo",
+            ],
+            NameTaken => [
+                "{name} の画面はもうあります",
+                "已有名为 {name} 的屏幕",
+                "已有名為 {name} 的螢幕",
+                "Einen Bildschirm {name} gibt es schon",
+                "L'écran {name} existe déjà",
+                "Ya hay una pantalla {name}",
+            ],
+            NameTakenCase => [
+                "{other} の画面はもうあります。大文字と小文字は同じ名前とみなします",
+                "已有屏幕 {other}；大小写不同也视为同一名称",
+                "已有螢幕 {other}；大小寫不同也視為同一名稱",
+                "Einen Bildschirm {other} gibt es schon; Groß- und Kleinschreibung zählen nicht",
+                "L'écran {other} existe déjà ; majuscules et minuscules ne comptent pas",
+                "Ya hay una pantalla {other}; mayúsculas y minúsculas no cuentan",
+            ],
         };
         match lang {
             Lang::Ja => ja,
@@ -1988,11 +2050,11 @@ pub struct SettingsApp {
     screen_boxes: Vec<(usize, egui::Rect)>,
     /// The name typed for a new screen, and why it was refused.
     new_name: String,
-    name_error: Option<String>,
+    name_error: Option<layout::NameError>,
     /// The screen being renamed, the name typed for it, and why it was
     /// refused.
     renaming: Option<(usize, String)>,
-    rename_error: Option<String>,
+    rename_error: Option<layout::NameError>,
     lang: Lang,
     system: Lang,
     fonts_for: Option<Lang>,
@@ -2524,10 +2586,7 @@ impl SettingsApp {
         if let Some(s) = screens.get(self.selected) {
             let anchor = match &s.of {
                 Of::Server => Some(layout::target(&mons, s.placement.server_monitor)),
-                Of::Client(name) => screens
-                    .iter()
-                    .position(|o| &o.name == name)
-                    .and_then(|k| rects[k]),
+                Of::Client(name) => layout::index_of(&screens, name).and_then(|k| rects[k]),
             };
             if let Some(t) = anchor.map(to_screen) {
                 let (a, b) = match s.placement.side {
@@ -2816,7 +2875,7 @@ impl SettingsApp {
                 let rename_error = &mut self.rename_error;
                 let form = &mut self.form;
                 grid(ui, "layout", |ui, w| {
-                    let shown_error = name_error.clone();
+                    let shown_error = name_error.as_ref().map(|e| name_error_text(e, lang));
                     row(
                         ui,
                         w,
@@ -2866,7 +2925,7 @@ impl SettingsApp {
                         *renaming = None;
                         *rename_error = None;
                     }
-                    let shown_error = rename_error.clone();
+                    let shown_error = rename_error.as_ref().map(|e| name_error_text(e, lang));
                     row(
                         ui,
                         w,
@@ -4529,6 +4588,24 @@ pub fn run_info() -> ExitCode {
     }
 }
 
+/// Why a screen cannot take a name, in `lang`.
+fn name_error_text(e: &layout::NameError, lang: Lang) -> String {
+    use layout::NameError;
+    match e {
+        NameError::Empty => T::NameRequired.text(lang).to_string(),
+        NameError::Made(_) => T::NameMade
+            .text(lang)
+            .replace("{max}", &config::NAME_MAX.to_string()),
+        NameError::Server(_) => T::NameServer.text(lang).to_string(),
+        NameError::Taken { name, by } if name == by => T::NameTaken
+            .text(lang)
+            .replace("{name}", &format!("\"{name}\"")),
+        NameError::Taken { by, .. } => T::NameTakenCase
+            .text(lang)
+            .replace("{other}", &format!("\"{by}\"")),
+    }
+}
+
 /// This computer's host name, shown where a client's name is left empty.
 fn host_name() -> String {
     ["HOSTNAME", "COMPUTERNAME"]
@@ -5858,6 +5935,38 @@ mod tests {
                 let n = install_note(lang, at(), Some(started));
                 assert!(!n.contains('{'), "{lang:?}: {n}");
             }
+        }
+    }
+
+    #[test]
+    fn a_name_a_screen_cannot_take_is_refused_in_every_language() {
+        use layout::NameError;
+        let taken = |name: &str| NameError::Taken {
+            name: name.into(),
+            by: "laptop".into(),
+        };
+        let refusals = [
+            NameError::Empty,
+            NameError::Made("a b".into()),
+            NameError::Server("Server".into()),
+            taken("laptop"),
+            taken("Laptop"),
+        ];
+        for e in &refusals {
+            let all: std::collections::HashSet<String> =
+                Lang::ALL.iter().map(|&l| name_error_text(e, l)).collect();
+            assert_eq!(all.len(), Lang::ALL.len(), "{e:?}: {all:?}");
+            for text in &all {
+                assert!(!text.contains('{'), "{text}");
+            }
+        }
+        for lang in Lang::ALL {
+            for e in [taken("laptop"), taken("Laptop")] {
+                let text = name_error_text(&e, lang);
+                assert!(text.contains("\"laptop\""), "{lang:?}: {text}");
+            }
+            let text = name_error_text(&NameError::Made("a b".into()), lang);
+            assert!(text.contains(&config::NAME_MAX.to_string()), "{text}");
         }
     }
 

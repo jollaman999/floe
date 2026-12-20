@@ -186,8 +186,20 @@ pub fn client_rect(monitors: &[Rect], p: Placement) -> Rect {
     )
 }
 
-fn index_of(screens: &[Screen], name: &str) -> Option<usize> {
-    screens.iter().position(|s| s.name == name)
+/// Whether `a` and `b` name the same screen: as the server tells client
+/// names apart, ASCII case aside.
+pub fn same_name(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+/// The screen called `name`, by [`same_name`].
+pub fn index_of(screens: &[Screen], name: &str) -> Option<usize> {
+    screens.iter().position(|s| same_name(&s.name, name))
+}
+
+/// Whether `s` is laid against the screen called `name`.
+fn laid_against(s: &Screen, name: &str) -> bool {
+    matches!(&s.of, Of::Client(n) if same_name(n, name))
 }
 
 /// What screen `i` is laid against and the size it is drawn with, once the
@@ -424,41 +436,85 @@ pub fn on_monitor(monitors: &[Rect], p: Placement, server_monitor: Option<usize>
     }
 }
 
+/// Why a name cannot name a screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NameError {
+    /// Nothing but spaces.
+    Empty,
+    /// Not made as the settings file takes a client name.
+    Made(String),
+    /// `server`, the server's own.
+    Server(String),
+    /// Another screen's name: `by`, the same as `name` ASCII case aside.
+    Taken { name: String, by: String },
+}
+
+impl std::fmt::Display for NameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NameError::Empty => write!(f, "name is required"),
+            NameError::Made(name) => write!(
+                f,
+                "name {name:?}: use up to {} letters, digits, -, _ or .",
+                config::NAME_MAX
+            ),
+            NameError::Server(name) => write!(f, "name {name:?} is the server's"),
+            NameError::Taken { name, by } if name == by => write!(f, "name {name:?} is taken"),
+            NameError::Taken { name, by } => {
+                write!(f, "name {name:?} is taken: {by:?} differs only in case")
+            }
+        }
+    }
+}
+
 /// `name` trimmed, if it can name a new screen: made as the settings file
 /// takes a client name ([`config::name_chars_ok`]), not `server`, and not
-/// taken.
-pub fn check_name(screens: &[Screen], name: &str) -> Result<String, String> {
+/// taken by another screen ([`same_name`]).
+pub fn check_name(screens: &[Screen], name: &str) -> Result<String, NameError> {
+    check_name_beside(screens, None, name)
+}
+
+/// [`check_name`], with screen `own`'s name not counted as taken.
+fn check_name_beside(
+    screens: &[Screen],
+    own: Option<usize>,
+    name: &str,
+) -> Result<String, NameError> {
     let name = name.trim();
     if name.is_empty() {
-        return Err("name is required".into());
+        return Err(NameError::Empty);
     }
     if !config::name_chars_ok(name) {
-        return Err(format!(
-            "name {name:?}: use up to {} letters, digits, -, _ or .",
-            config::NAME_MAX
-        ));
+        return Err(NameError::Made(name.to_string()));
     }
     if config::is_server_name(name) {
-        return Err(format!("name {name:?} is the server's"));
+        return Err(NameError::Server(name.to_string()));
     }
-    if index_of(screens, name).is_some() {
-        return Err(format!("name {name:?} is taken"));
+    let taken = screens
+        .iter()
+        .enumerate()
+        .find(|(k, s)| Some(*k) != own && same_name(&s.name, name));
+    if let Some((_, s)) = taken {
+        return Err(NameError::Taken {
+            name: name.to_string(),
+            by: s.name.clone(),
+        });
     }
     Ok(name.to_string())
 }
 
 /// Renames screen `i` to `name`, checked as [`check_name`] does (its own
 /// name aside), and the screens laid against it with it.
-pub fn rename(screens: &mut [Screen], i: usize, name: &str) -> Result<(), String> {
+pub fn rename(screens: &mut [Screen], i: usize, name: &str) -> Result<(), NameError> {
     let Some(old) = screens.get(i).map(|s| s.name.clone()) else {
         return Ok(());
     };
     if name.trim() == old {
         return Ok(());
     }
-    let name = check_name(screens, name)?;
+    let name = check_name_beside(screens, Some(i), name)?;
     for s in screens.iter_mut() {
-        if s.of == Of::Client(old.clone()) {
+        if laid_against(s, &old) {
             s.of = Of::Client(name.clone());
         }
     }
@@ -522,7 +578,7 @@ pub fn remove(screens: &mut Vec<Screen>, i: usize) {
     }
     let gone = screens.remove(i);
     for s in screens.iter_mut() {
-        if s.of == Of::Client(gone.name.clone()) {
+        if laid_against(s, &gone.name) {
             s.of = gone.of.clone();
             s.placement = gone.placement;
         }
@@ -941,7 +997,12 @@ mod tests {
         assert_eq!(chain[0].name, "desk");
         assert_eq!(chain[1].of, of("desk"));
         assert_eq!(rename(&mut chain, 0, "desk"), Ok(()));
-        assert!(rename(&mut chain, 0, "b").unwrap_err().contains("taken"));
+        assert!(
+            rename(&mut chain, 0, "b")
+                .unwrap_err()
+                .to_string()
+                .contains("taken")
+        );
         assert!(rename(&mut chain, 1, "").is_err());
         assert_eq!(chain[0].name, "desk");
         assert_eq!(rename(&mut chain, 9, "x"), Ok(()));
@@ -952,15 +1013,57 @@ mod tests {
         let s = one(Placement::default());
         assert_eq!(check_name(&s, " desk-2 "), Ok("desk-2".to_string()));
         assert_eq!(check_name(&s, "노트북"), Ok("노트북".to_string()));
-        assert!(check_name(&s, "a").unwrap_err().contains("taken"));
+        assert!(
+            check_name(&s, "a")
+                .unwrap_err()
+                .to_string()
+                .contains("taken")
+        );
         assert!(check_name(&s, "  ").is_err());
         assert!(check_name(&s, "two words").is_err());
         assert!(check_name(&s, &"x".repeat(65)).is_err());
         assert_eq!(check_name(&s, &"x".repeat(64)), Ok("x".repeat(64)));
-        assert!(check_name(&s, "Server").unwrap_err().contains("server's"));
+        assert!(
+            check_name(&s, "Server")
+                .unwrap_err()
+                .to_string()
+                .contains("server's")
+        );
         for bad in ["a#b", "a=b", "a\u{7}b", "a\u{202e}b"] {
             assert!(check_name(&s, bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn names_apart_only_in_ascii_case_are_one_name_as_the_server_takes_them() {
+        let mut s = vec![screen(
+            "laptop",
+            Of::Server,
+            place(Side::Right, Align::Top, 0, None),
+        )];
+        let e = check_name(&s, "Laptop").map(|_| ()).unwrap_err();
+        assert!(e.to_string().contains("taken"), "{e}");
+        assert!(check_name(&s, "LAPTOP").is_err());
+        // Its own name in another case is a rename.
+        assert_eq!(
+            rename(&mut s, 0, "Laptop").map_err(|e| e.to_string()),
+            Ok(())
+        );
+        assert_eq!(s[0].name, "Laptop");
+        // Laid against by its name in another case, as the server reads it.
+        s.push(screen(
+            "desk",
+            of("laptop"),
+            place(Side::Bottom, Align::Top, 0, None),
+        ));
+        assert!(screen_rects(&ONE, &s)[1].is_some());
+        // Letters outside ASCII keep their case apart, as on the server.
+        s.push(screen(
+            "é",
+            Of::Server,
+            place(Side::Left, Align::Top, 0, None),
+        ));
+        assert!(check_name(&s, "É").is_ok());
     }
 
     #[test]
