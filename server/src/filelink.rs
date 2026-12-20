@@ -5,9 +5,10 @@
 //! belongs to (the client sends back the `Welcome` its control channel got),
 //! then goes to that client's place in a [`FileShare`].
 //!
-//! Without a clipboard on the server, a client's copy for the clipboard goes
-//! on to the other clients once it is all in, as a copy of their own for
-//! the clipboard ([`Relays`]), and never back to the client it came from.
+//! A client's copy for the clipboard goes on to the other clients once it
+//! is all in, as a copy of their own for the clipboard, whether or not the
+//! server has a clipboard to put it on too ([`Relays`]), and never back to
+//! the client it came from.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -396,12 +397,13 @@ impl Peers {
 const ENDED_KEPT: usize = 64;
 
 /// The copies clients made for the clipboard that go on to the other
-/// clients, while the server has no clipboard to put them on: each is taken
-/// in whole, then sent to each other client as a copy of its own for the
-/// clipboard (store and forward). Its folder is kept from going while it is
-/// sent ([`keep`]: a drag from its client coming in removes the copies
-/// before it), and removed once every one of them ended. A newer copy, or
-/// a client's newer clipboard offer, calls the ones before off.
+/// clients, whether or not there is a clipboard here to put them on too:
+/// each is taken in whole, then sent to each other client as a copy of its
+/// own for the clipboard (store and forward). Its folder is kept from going
+/// while it is sent ([`keep`]: a drag from its client coming in removes the
+/// copies before it), and without a clipboard here removed once every one
+/// of them ended. A newer copy, or a client's newer clipboard offer, calls
+/// the ones before off.
 #[derive(Default)]
 struct Relays {
     /// By the id the copy came in as.
@@ -424,6 +426,8 @@ struct Relayed {
     going: Vec<(u64, u64)>,
     /// Called off: what is sent of it from now on is called off too.
     off: bool,
+    /// Came in with no clipboard here: its folder is removed once it went.
+    owned: bool,
     /// Holds its folder while it is sent on.
     keep: Option<Keep>,
 }
@@ -463,17 +467,15 @@ impl Passing {
     }
 
     /// Copy `id` for the clipboard is coming in from `from`: passed on once
-    /// in, when there is no clipboard here and another client to pass it
-    /// on to. The copies passed on before are called off.
+    /// in, when there is another client to pass it on to. The copies passed
+    /// on before are called off.
     fn coming(&self, from: u64, id: u64) {
-        if lock(&self.deliver).is_some() {
-            return;
-        }
         let Some(peers) = self.peers.upgrade() else {
             return;
         };
         if lock(&peers).files.len() < 2 {
-            // Refused: see `Peers::takes_copies`.
+            // Nobody to pass it on to; refused without a clipboard (see
+            // `Peers::takes_copies`).
             return;
         }
         let older = {
@@ -489,14 +491,13 @@ impl Passing {
                     coming: true,
                     going: Vec::new(),
                     off: false,
+                    owned: false,
                     keep: None,
                 },
             );
             older
         };
-        log!(
-            "copy {id:016x} of session {from} coming in: no clipboard here, it goes on to the other clients once in"
-        );
+        log!("copy {id:016x} of session {from} coming in: it goes on to the other clients once in");
         call_off(&peers, older);
     }
 
@@ -513,15 +514,17 @@ impl Passing {
     }
 
     /// Copy `id` from `from` came in as `paths`: if it is to go on, it is
-    /// sent to every other client and taken (true), so that it does not go
-    /// anywhere here.
+    /// sent to every other client, and taken (true) when there is no
+    /// clipboard here, so that it does not go anywhere here.
     fn received(&self, from: u64, id: u64, paths: &[PathBuf]) -> bool {
         let dir = self.root.join(dir_name(id));
+        let taken = lock(&self.deliver).is_none();
         {
             let mut r = lock(&self.relays);
             match r.copies.get_mut(&id) {
                 Some(c) if c.from == from && c.coming => {
                     c.coming = false;
+                    c.owned = taken;
                     c.keep = Some(keep(&dir));
                 }
                 _ => return false,
@@ -576,15 +579,17 @@ impl Passing {
             }
         };
         if let Some(c) = gone {
-            log!("copy {id:016x} of session {from} in, and no other client took it; removed");
-            removed(dir, c);
+            log!("copy {id:016x} of session {from} in, and no other client took it");
+            if c.owned {
+                removed(dir, c);
+            }
         }
         if !called_off.is_empty()
             && let Some(peers) = self.peers.upgrade()
         {
             call_off(&peers, vec![(id, None, called_off)]);
         }
-        true
+        taken
     }
 
     /// Copy `id` sent to the client of `to` ended, sent whole or not.
@@ -615,7 +620,9 @@ impl Passing {
                 "copy {copy:016x} of session {}: passing it on ended",
                 c.from
             );
-            removed(self.root.join(dir_name(copy)), c);
+            if c.owned {
+                removed(self.root.join(dir_name(copy)), c);
+            }
         }
     }
 }
@@ -710,9 +717,9 @@ impl FileShare {
     }
 
     /// Received copies go to `deliver` (the clipboard) from now on; with
-    /// `None` there is no clipboard, and copies for it go on to the other
-    /// clients ([`Relays`]), or are refused as they are offered when there
-    /// is none (see [`Files::set_clipboard`]).
+    /// `None` there is no clipboard, and copies for it only go on to the
+    /// other clients ([`Relays`]), or are refused as they are offered when
+    /// there is none (see [`Files::set_clipboard`]).
     pub(crate) fn deliver_to(&self, deliver: Option<Deliver>) {
         let p = lock(&self.peers);
         p.takes_copies(deliver.is_some());
@@ -1454,6 +1461,40 @@ mod tests {
             b_end.recv_timeout(Duration::from_millis(500)).is_err(),
             "b heard nothing of it"
         );
+        share.close_all();
+    }
+
+    #[test]
+    fn with_a_clipboard_a_clients_copy_goes_on_it_and_on_to_the_others_and_not_back() {
+        let t = Scratch::new("relay-clip");
+        let big = t.file("big.bin", (2 << 20) + 5, 8);
+        let share = FileShare::new(t.0.join("in"));
+        let (tx, delivered) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        share.deliver_to(Some(Arc::new(move |formats| {
+            let _ = lock(&tx).send(formats);
+        })));
+        let (a, a_end) = client(&share, 1, t.0.join("a"), Duration::ZERO);
+        let (_b, b_end) = client(&share, 2, t.0.join("b"), Duration::ZERO);
+
+        let id = a.send(vec![big.clone()]).unwrap();
+        match next_end(&b_end) {
+            Finished::Received { id: got, paths } => {
+                assert_ne!(got, id, "a copy of its own");
+                assert!(same(&paths[0], &big));
+            }
+            f => panic!("{f:?}"),
+        }
+        let copy = share.of(1).unwrap().dir_of(id);
+        let got = clip::files::files_of(&delivered.recv_timeout(WAIT).unwrap()).unwrap();
+        assert_eq!(got, vec![copy.join("big.bin")], "on the clipboard here");
+        assert_eq!(next_end(&a_end), Finished::Sent { id });
+        assert!(
+            a_end.recv_timeout(Duration::from_millis(500)).is_err(),
+            "nothing came back to a"
+        );
+        assert!(until(|| lock(&share.relays).copies.is_empty()));
+        assert!(same(&copy.join("big.bin"), &big), "the clipboard's stays");
         share.close_all();
     }
 

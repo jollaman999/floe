@@ -123,6 +123,7 @@ Lan Mouse 0.70ms, Deskflow 1.76ms). 커서가 Floe 클라이언트 위에서 움
   붙여넣으세요. 복사하는 순간 보내기 시작합니다. 키 입력이 밀리지 않게 별도
   연결로 보냅니다. 받는 쪽 디스크의 여유 공간만큼 보낼 수 있고, 받은 뒤
   SHA-256으로 확인합니다.
+  한 클라이언트에서 복사한 파일은 서버를 거쳐 다른 클라이언트에도 넘어갑니다.
   FUSE가 있는 Linux에서는 받는 중에도 클립보드에 올라오므로 터미널에서도 받을 수
   있습니다. `wl-paste -t text/uri-list`(Wayland)나
   `xclip -selection clipboard -o -t text/uri-list`(X11)가

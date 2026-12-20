@@ -127,6 +127,7 @@ rates, at the median and at the 99th percentile.
   other. Sending starts as soon as you copy. Files go over a separate
   connection so keys are never held up, can be as large as the receiver's free
   disk space, and are checked with SHA-256 on arrival.
+  Files copied on a client go on to the other clients too, through the server.
   On Linux with FUSE a copy is on the clipboard while it is still coming in,
   so a terminal can take it too: `wl-paste -t text/uri-list` (Wayland) or
   `xclip -selection clipboard -o -t text/uri-list` (X11) prints
