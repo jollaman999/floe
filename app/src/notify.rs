@@ -268,7 +268,6 @@ enum M {
     TooMany,
     NoSpace,
     OverLimit,
-    Refused,
     NoChannel,
     Checksum,
     Lost,
@@ -442,16 +441,6 @@ impl M {
                 "{a} dépasse la limite de {b} (max_copy_size).",
                 "{a} supera el límite de {b} (max_copy_size).",
             ],
-            M::Refused => [
-                "The other computer refused or stopped them (not enough disk space, or over its size limit).",
-                "상대 컴퓨터가 거부하거나 중단했습니다(디스크 공간 부족이나 크기 한도 초과).",
-                "相手のコンピューターが拒否または中止しました(ディスクの空き不足かサイズ上限超過)。",
-                "另一台电脑拒绝或中止了接收（磁盘空间不足或超过大小上限）。",
-                "另一台電腦拒絕或中止了接收（磁碟空間不足或超過大小上限）。",
-                "Der andere Computer hat sie abgelehnt oder abgebrochen (zu wenig Speicherplatz oder über seiner Größengrenze).",
-                "L'autre ordinateur les a refusés ou arrêtés (pas assez d'espace disque, ou au-delà de sa limite de taille).",
-                "El otro equipo los rechazó o detuvo (falta espacio en disco o superan su límite de tamaño).",
-            ],
             M::NoChannel => [
                 "No file connection to the other computer.",
                 "상대 컴퓨터와 파일 연결이 없습니다.",
@@ -562,7 +551,6 @@ pub fn reason_text(why: &Reason, lang: Lang) -> String {
             M::OverLimit.text(lang),
             &[("{a}", &size_text(*size)), ("{b}", &size_text(*limit))],
         ),
-        Reason::Refused => t(M::Refused),
         Reason::NoChannel => t(M::NoChannel),
         Reason::Checksum => t(M::Checksum),
         Reason::ConnectionLost => t(M::Lost),
@@ -2340,7 +2328,6 @@ mod tests {
             M::TooMany,
             M::NoSpace,
             M::OverLimit,
-            M::Refused,
             M::NoChannel,
             M::Checksum,
             M::Lost,
@@ -2381,6 +2368,42 @@ mod tests {
                 amount: String::new(),
             }
         );
+    }
+
+    #[test]
+    fn a_copy_refused_here_for_room_or_size_is_told_without_progress_shown() {
+        let gib = 1u64 << 30;
+        for why in [
+            Reason::NoSpace {
+                needs: 6 * gib,
+                free: 2 * gib,
+            },
+            Reason::OverLimit {
+                size: 65 * gib,
+                limit: 64 * gib,
+            },
+        ] {
+            // Refused at the offer: no progress was ever on screen.
+            let mut p = Planner::new(Lang::En, PACE);
+            let r = p.plan(
+                &Notice::NotReceived {
+                    id: ID,
+                    why: why.clone(),
+                },
+                Instant::now(),
+            );
+            assert_eq!(
+                r,
+                Some(Show::Note {
+                    title: M::NotReceived.text(Lang::En).to_owned(),
+                    body: reason_text(&why, Lang::En),
+                    kind: Kind::Failed,
+                    copy: Some(ID),
+                    amount: String::new(),
+                }),
+                "{why:?}"
+            );
+        }
     }
 
     #[test]

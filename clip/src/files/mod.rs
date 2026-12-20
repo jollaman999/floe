@@ -90,7 +90,7 @@ const OFFER_WAIT: Duration = Duration::from_secs(5);
 /// Most refusals waiting to go out at once; more are dropped (each is
 /// for a copy the peer sends, one at a time).
 const REFUSE_MAX: usize = 16;
-/// Copies sent last, kept to tell a late refusal of one of them.
+/// Copies that went out last, kept to know a late refusal of one of them.
 const SENT_KEPT: usize = 4;
 
 fn note(msg: &str) {
@@ -315,8 +315,24 @@ struct Out {
     /// The copy being sent, when the peer refused it: it then stops as
     /// refused, not called off.
     refused: Option<u64>,
-    /// The copies sent last, newest last.
+    /// The copies that went out last, whole or in part, newest last: an
+    /// empty `FileOffer` of one is the peer's word on it, coming late.
     sent: VecDeque<u64>,
+    /// The copy for the clipboard queued last and the fingerprint of its
+    /// files: when it does not get through, copying them again sends them
+    /// (see [`crate::files_not_shared`]).
+    clip: Option<(u64, u64)>,
+}
+
+/// Copy `id` went out, whole or in part.
+fn went_out(out: &mut Out, id: u64) {
+    if out.sent.contains(&id) {
+        return;
+    }
+    if out.sent.len() == SENT_KEPT {
+        out.sent.pop_front();
+    }
+    out.sent.push_back(id);
 }
 
 /// Folders are made, written and removed outside this lock: `cancel_incoming`
@@ -388,6 +404,9 @@ struct Shared {
 impl Shared {
     /// Tells the watcher, if any, that a copy ended; true when it took it.
     fn finished(&self, f: &Finished) -> bool {
+        if let Finished::SendFailed { id, .. } = f {
+            self.unshared(*id);
+        }
         let w = lock(&self.watcher).clone();
         let took = w.is_some_and(|w| w(f));
         if let Finished::ReceiveFailed { id, why } = f {
@@ -503,6 +522,33 @@ impl Shared {
         self.notice(Notice::NotReceived { id, why });
     }
 
+    /// Copy `id` did not get to the peer: when it is the clipboard's last,
+    /// copying the same files again sends them.
+    fn unshared(&self, id: u64) {
+        let fp = {
+            let mut out = lock(&self.out);
+            match out.clip {
+                Some((c, fp)) if c == id => {
+                    out.clip = None;
+                    Some(fp)
+                }
+                _ => None,
+            }
+        };
+        if let Some(fp) = fp {
+            crate::gate::forget(fp);
+        }
+    }
+
+    /// Copy `id` was stopped by the peer: tells the watcher. The peer tells
+    /// its user why (no room, over its limit, cancelled there).
+    fn stopped_by_peer(&self, id: u64) {
+        self.finished(&Finished::SendFailed {
+            id,
+            why: WHY_REFUSED.into(),
+        });
+    }
+
     /// Copy `id` was not sent: tells the watcher and the user.
     fn not_sent(&self, id: u64, why: Reason) {
         self.finished(&Finished::SendFailed {
@@ -581,13 +627,11 @@ impl Shared {
             out.job = None;
             out.generation += 1;
             drop(out);
-            self.not_sent(id, Reason::Refused);
+            self.stopped_by_peer(id);
         } else {
-            // Sent already, and dropped there after all.
+            // Gone out already, and dropped there after all.
             drop(out);
-            self.notice(Notice::NotSent {
-                why: Reason::Refused,
-            });
+            self.unshared(id);
         }
         true
     }
@@ -735,6 +779,9 @@ impl Files {
     fn queue(&self, id: u64, paths: Vec<PathBuf>, drag: bool) -> bool {
         if !self.attached() {
             note("files copied, but there is no file channel to the peer; not sent");
+            if !drag {
+                crate::files_not_shared(&paths);
+            }
             self.shared.notice(Notice::NotSent {
                 why: Reason::NoChannel,
             });
@@ -742,6 +789,9 @@ impl Files {
         }
         let mut out = lock(&self.shared.out);
         out.generation += 1;
+        if !drag {
+            out.clip = Some((id, crate::gate::files_fingerprint(&paths)));
+        }
         if let Some(Job::Send { id: old, .. }) = out.job.replace(Job::Send { id, paths, drag }) {
             drop(out);
             self.shared.finished(&Finished::SendFailed {
@@ -822,9 +872,11 @@ impl Files {
     }
 
     /// A newer clipboard change: drops the copy being received, if any,
-    /// with its folder, unless it is a drag's or a paste reads it already.
-    /// Returns at once: the folder is removed on another thread.
+    /// with its folder, unless it is a drag's or a paste reads it already,
+    /// and has the peer stop sending it. Returns at once: the folder is
+    /// removed on another thread.
     pub fn cancel_incoming(&self) {
+        let mut dropped = None;
         drop_incoming(&self.shared, |st, pasting| {
             let Some(id) = st.receiving else {
                 return true;
@@ -841,8 +893,12 @@ impl Files {
                 ));
                 return false;
             }
+            dropped = Some(id);
             true
         });
+        if let Some(id) = dropped {
+            self.shared.refuse(id);
+        }
     }
 
     /// Drops copy `id` with its folder if it is the one being received,
@@ -1328,25 +1384,25 @@ fn send_job(
             let refused = {
                 let mut out = lock(&s.out);
                 out.active = None;
-                if out.sent.len() == SENT_KEPT {
-                    out.sent.pop_front();
-                }
-                out.sent.push_back(id);
+                went_out(&mut out, id);
                 out.refused.take() == Some(id)
             };
             s.finished(&Finished::Sent { id });
             if refused {
                 note(&format!("copy {id:016x} sent, but {WHY_REFUSED}"));
-                s.notice(Notice::NotSent {
-                    why: Reason::Refused,
-                });
+                s.unshared(id);
             }
             Ok(())
         }
         Ok(SendEnd::Cancelled) => {
-            if lock(&s.out).refused == Some(id) {
+            let refused = {
+                let mut out = lock(&s.out);
+                went_out(&mut out, id);
+                out.refused == Some(id)
+            };
+            if refused {
                 note(&format!("copy {id:016x} stopped: {WHY_REFUSED}"));
-                s.not_sent(id, Reason::Refused);
+                s.stopped_by_peer(id);
             } else {
                 note(&format!("copy {id:016x} called off"));
                 s.finished(&Finished::SendFailed {
@@ -1357,6 +1413,7 @@ fn send_job(
             Ok(())
         }
         Err(SendError::Source(e)) => {
+            went_out(&mut lock(&s.out), id);
             note(&format!("copy {id:016x} called off: {e}"));
             s.not_sent(id, Reason::Other(e));
             Ok(())
@@ -1846,6 +1903,152 @@ pub(crate) mod tests {
         );
     }
 
+    /// The end of copy `id` that `sent` tells, whole or not.
+    fn end_of(sent: &mpsc::Receiver<Finished>, id: u64) -> Finished {
+        loop {
+            match sent.recv_timeout(Duration::from_secs(10)).unwrap() {
+                e @ (Finished::SendFailed { id: i, .. } | Finished::Sent { id: i }) if i == id => {
+                    return e;
+                }
+                _ => continue,
+            }
+        }
+    }
+
+    /// Waits until `f` receives a copy other than `not`; returns its id.
+    fn receiving_other_than(f: &Files, not: Option<u64>) -> u64 {
+        let started = Instant::now();
+        loop {
+            let now = lock(&f.shared.incoming).receiving;
+            if let Some(id) = now.filter(|id| Some(*id) != not) {
+                return id;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "the offer never came"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_newer_clipboard_change_on_the_receiver_stops_the_sender() {
+        let t = TempDir::new("change-stops-sender");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("big.bin"), vec![4u8; 64 << 20]).unwrap();
+        let (a, _a_rx, b, _b_rx) = pair(&t);
+        let sent = watched(&a, false);
+        let id = a.send(vec![src.join("big.bin")]).unwrap();
+        receiving_other_than(&b, None);
+        b.cancel_incoming();
+        assert_eq!(
+            end_of(&sent, id),
+            Finished::SendFailed {
+                id,
+                why: WHY_REFUSED.into()
+            }
+        );
+    }
+
+    #[test]
+    fn files_the_peer_stopped_go_again_when_copied_again() {
+        let t = TempDir::new("copy-again");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("big.bin"), vec![2u8; 64 << 20]).unwrap();
+        let (a, _a_rx, b, _b_rx) = pair(&t);
+        let a = Arc::new(a);
+        let sent = watched(&a, false);
+        // As the server and the client do: the clipboard's changes go
+        // through a gate, then to `route`.
+        let gate = crate::Gate::new();
+        let routed = a.clone();
+        gate.watch(Box::new(move |f| {
+            routed.route(f);
+        }));
+        let copied = vec![(MIME_FILES.to_owned(), uri_list(&[src.join("big.bin")]))];
+        let copy = || {
+            let g = gate.begin_read();
+            gate.deliver(g, copied.clone())
+        };
+        assert_eq!(copy(), crate::Delivery::Sent);
+        let first = receiving_other_than(&b, None);
+        // Taken again while it goes (a clipboard manager): not sent twice.
+        assert_eq!(copy(), crate::Delivery::Echo);
+        b.cancel_copy(first);
+        assert_eq!(
+            end_of(&sent, first),
+            Finished::SendFailed {
+                id: first,
+                why: WHY_REFUSED.into()
+            }
+        );
+        // The peer holds none of it: copying the same files again sends them.
+        assert_eq!(copy(), crate::Delivery::Sent);
+        let second = receiving_other_than(&b, Some(first));
+        b.cancel_copy(second);
+        assert_eq!(
+            end_of(&sent, second),
+            Finished::SendFailed {
+                id: second,
+                why: WHY_REFUSED.into()
+            }
+        );
+
+        // Called off here, by the user's word: also sent again.
+        assert_eq!(copy(), crate::Delivery::Sent);
+        let third = receiving_other_than(&b, Some(second));
+        a.cancel_sending(third);
+        assert!(matches!(
+            end_of(&sent, third),
+            Finished::SendFailed { why, .. } if why == WHY_CALLED_OFF
+        ));
+        assert_eq!(copy(), crate::Delivery::Sent);
+        let fourth = receiving_other_than(&b, Some(third));
+        assert_eq!(end_of(&sent, fourth), Finished::Sent { id: fourth });
+        // Whole on the other side now: taken again, it is not sent again.
+        assert_eq!(copy(), crate::Delivery::Echo);
+    }
+
+    #[test]
+    fn a_late_refusal_of_a_copy_called_off_here_leaves_the_one_coming_in() {
+        let t = TempDir::new("late-refusal");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("big.bin"), vec![6u8; 64 << 20]).unwrap();
+        let (a, _a_rx, b, _b_rx) = pair(&t);
+        let a_ends = watched(&a, false);
+        let a_says = a.notices();
+        let x = a.send(vec![src.join("big.bin")]).unwrap();
+        receiving_other_than(&b, None);
+        a.cancel_sending(x);
+        assert!(matches!(end_of(&a_ends, x), Finished::SendFailed { .. }));
+        // The other way meanwhile.
+        let y = b.send(vec![src.join("big.bin")]).unwrap();
+        assert_eq!(receiving_other_than(&a, None), y);
+        // The peer's clipboard changed before it heard `x` was called off:
+        // its refusal of `x` comes after.
+        b.shared.refuse(x);
+        let end = loop {
+            match a_ends.recv_timeout(Duration::from_secs(20)).unwrap() {
+                e @ (Finished::Received { id, .. } | Finished::ReceiveFailed { id, .. })
+                    if id == y =>
+                {
+                    break e;
+                }
+                _ => continue,
+            }
+        };
+        assert!(matches!(end, Finished::Received { .. }), "{end:?}");
+        assert!(
+            a_says
+                .try_iter()
+                .all(|n| !matches!(n, Notice::NotReceived { .. } | Notice::NotSent { .. })),
+            "nothing to tell"
+        );
+    }
+
     #[test]
     fn a_newer_clipboard_change_leaves_a_drag_being_sent() {
         let t = TempDir::new("drag-send");
@@ -2056,6 +2259,20 @@ pub(crate) mod tests {
         }
     }
 
+    /// Fails on any notice but progress in `rx` now or within 200 ms: a
+    /// sender whose copy the receiver stopped says nothing.
+    fn quiet(rx: &mpsc::Receiver<Notice>) {
+        let until = Instant::now() + Duration::from_millis(200);
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(Notice::Receiving { .. }) => continue,
+                Ok(n) => panic!("told {n:?}"),
+                Err(_) => return,
+            }
+        }
+    }
+
     /// Everything in `dir`, by name; nothing when it is not there.
     fn listing(dir: &Path) -> Vec<String> {
         let mut v: Vec<String> = fs::read_dir(dir)
@@ -2107,17 +2324,9 @@ pub(crate) mod tests {
             }
         );
         assert_eq!(got, Notice::NotReceived { id, why: want });
-        // The sender hears it was refused and stops.
-        let said = next_notice(&a_says);
-        println!("sender: {said:?}");
-        assert_eq!(
-            said,
-            Notice::NotSent {
-                why: Reason::Refused
-            }
-        );
-        // A copy this small may be out whole before the refusal is back;
-        // the notice above comes either way.
+        // The sender stops; only the receiver tells its user, who can make
+        // room. A copy this small may be out whole before the refusal is
+        // back.
         loop {
             match sent.recv_timeout(Duration::from_secs(10)).unwrap() {
                 Finished::SendFailed { id: i, why } if i == id => {
@@ -2130,6 +2339,7 @@ pub(crate) mod tests {
         }
         assert!(!b.dir_of(id).exists(), "nothing written");
         assert!(b_rx.recv_timeout(Duration::from_millis(200)).is_err());
+        quiet(&a_says);
 
         // Over max_copy_size, with room enough.
         b.set_room(fixed(u64::MAX), Some(100_000));
@@ -2146,12 +2356,7 @@ pub(crate) mod tests {
                 }
             }
         );
-        assert_eq!(
-            next_notice(&a_says),
-            Notice::NotSent {
-                why: Reason::Refused
-            }
-        );
+        quiet(&a_says);
         // Nothing of either refused copy is left, marks included.
         assert_eq!(
             listing(&t.path().join("b-in")),
@@ -2192,14 +2397,6 @@ pub(crate) mod tests {
             calls.load(Ordering::SeqCst) >= 2,
             "looked at again while writing"
         );
-        let said = next_notice(&a_says);
-        println!("sender: {said:?}");
-        assert_eq!(
-            said,
-            Notice::NotSent {
-                why: Reason::Refused
-            }
-        );
         let deadline = Instant::now() + Duration::from_secs(5);
         while !listing(&t.path().join("b-in")).is_empty() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
@@ -2210,6 +2407,7 @@ pub(crate) mod tests {
             "partial copy removed"
         );
         assert!(b_rx.recv_timeout(Duration::from_millis(200)).is_err());
+        quiet(&a_says);
     }
 
     /// A `Files` receiving from a sender driven by hand, which may send

@@ -15,7 +15,9 @@
 //! Loops are cut in two places. A backend ignores changes it made itself, and a
 //! change whose [`fingerprint`] equals what the peer last sent or what was last
 //! reported is not reported: the other side holds it already. A clipboard manager
-//! that copies what was just set would otherwise send it back.
+//! that copies what was just set would otherwise send it back. Copied files
+//! whose copy did not get to the peer are not held there: copied again, they
+//! are reported again ([`files_not_shared`]).
 //!
 //! Backends: [`portal::PortalClipboard`] on Linux (the Clipboard portal on a
 //! RemoteDesktop or InputCapture session), [`x11::X11Clipboard`] in an X11
@@ -42,7 +44,7 @@ pub mod wlr;
 #[cfg(target_os = "linux")]
 pub mod x11;
 
-pub use gate::{Delivery, Gate, fingerprint, offer_len};
+pub use gate::{Delivery, Gate, files_not_shared, fingerprint, offer_len};
 
 /// UTF-8 text with LF line ends.
 pub const MIME_TEXT: &str = "text/plain;charset=utf-8";

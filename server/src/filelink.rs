@@ -429,6 +429,7 @@ impl FileShare {
         let all = self.all();
         if all.is_empty() {
             log!("files copied, but no client has a file channel; not sent");
+            clip::files_not_shared(&paths);
             clip::files::report(&clip::files::Notice::NotSent {
                 why: clip::files::Reason::NoChannel,
             });

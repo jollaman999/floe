@@ -22,8 +22,6 @@ pub enum Reason {
     NoSpace { needs: u64, free: u64 },
     /// Larger than the receiver's `max_copy_size`.
     OverLimit { size: u64, limit: u64 },
-    /// The receiver turned the copy down or stopped it (sending side).
-    Refused,
     /// No file channel to the peer.
     NoChannel,
     /// The SHA-256 of what came in does not match the sender's.
@@ -55,7 +53,6 @@ impl Reason {
             WHY_CLOSED => Reason::ConnectionLost,
             WHY_CALLED_OFF | WHY_PEER_CALLED_OFF | WHY_REPLACED => Reason::CalledOff,
             WHY_SHA => Reason::Checksum,
-            WHY_REFUSED => Reason::Refused,
             w if w.starts_with(WHY_CHANNEL_FAILED) => Reason::ConnectionLost,
             w => Reason::Other(w.to_owned()),
         }
@@ -79,7 +76,6 @@ impl fmt::Display for Reason {
                 size_text(*size),
                 size_text(*limit)
             ),
-            Reason::Refused => f.write_str(WHY_REFUSED),
             Reason::NoChannel => f.write_str("no file channel to the peer"),
             Reason::Checksum => f.write_str(WHY_SHA),
             Reason::ConnectionLost => f.write_str(WHY_CLOSED),
@@ -181,12 +177,7 @@ mod tests {
 
     #[test]
     fn reasons_read_back_from_what_the_copy_code_logs() {
-        for r in [
-            Reason::ConnectionLost,
-            Reason::CalledOff,
-            Reason::Checksum,
-            Reason::Refused,
-        ] {
+        for r in [Reason::ConnectionLost, Reason::CalledOff, Reason::Checksum] {
             assert_eq!(Reason::of(&r.to_string()), r);
         }
         assert_eq!(

@@ -2,7 +2,8 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::{Mutex, MutexGuard};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use crate::convert::{normalize_html, normalize_text};
 use crate::{Formats, MIME_HTML, MIME_PNG, MIME_TEXT, OnChange, bitmap, canonical_mime};
@@ -27,10 +28,11 @@ fn find<'a>(formats: &'a [(String, Vec<u8>)], want: &str) -> Option<&'a [u8]> {
 /// ignored), else of the image pixels, else of the HTML. `None` without any
 /// of these.
 pub fn fingerprint(formats: &[(String, Vec<u8>)]) -> Option<u64> {
-    let mut h = DefaultHasher::new();
     if let Some(paths) = crate::files::files_of(formats) {
-        (4u8, paths).hash(&mut h);
-    } else if let Some(t) = find(formats, MIME_TEXT) {
+        return Some(files_fingerprint(&paths));
+    }
+    let mut h = DefaultHasher::new();
+    if let Some(t) = find(formats, MIME_TEXT) {
         (0u8, normalize_text(t)).hash(&mut h);
     } else if let Some(p) = find(formats, MIME_PNG) {
         match bitmap::png_pixels(p) {
@@ -43,6 +45,20 @@ pub fn fingerprint(formats: &[(String, Vec<u8>)]) -> Option<u64> {
         return None;
     }
     Some(h.finish())
+}
+
+/// The [`fingerprint`] of a file list of `paths`.
+pub(crate) fn files_fingerprint(paths: &[PathBuf]) -> u64 {
+    let mut h = DefaultHasher::new();
+    (4u8, paths).hash(&mut h);
+    h.finish()
+}
+
+/// A copy of `paths` did not get to the peer (refused, stopped, called off,
+/// or no file channel): no [`Gate`] of the process takes them for what both
+/// sides hold any more, so copying them again sends them.
+pub fn files_not_shared(paths: &[PathBuf]) {
+    forget(files_fingerprint(paths));
 }
 
 /// What [`Gate::deliver`] did with a change.
@@ -71,10 +87,38 @@ struct State {
 }
 
 /// Shared by a backend's threads and the caller of `set`.
-#[derive(Default)]
 pub struct Gate {
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
     on_change: Mutex<Option<OnChange>>,
+}
+
+/// The state of every [`Gate`] of the process, for [`forget`]: the copy
+/// code that learns a copy did not get through does not know the backend.
+static ALL: Mutex<Vec<Weak<Mutex<State>>>> = Mutex::new(Vec::new());
+
+/// No [`Gate`] of the process takes `fp` for what both sides hold any more.
+pub(crate) fn forget(fp: u64) {
+    let all: Vec<Arc<Mutex<State>>> = lock(&ALL).iter().filter_map(Weak::upgrade).collect();
+    for s in all {
+        let mut s = lock(&s);
+        if s.shared == Some(fp) {
+            s.shared = None;
+        }
+    }
+}
+
+impl Default for Gate {
+    fn default() -> Self {
+        let state = Arc::new(Mutex::new(State::default()));
+        let mut all = lock(&ALL);
+        all.retain(|w| w.strong_count() > 0);
+        all.push(Arc::downgrade(&state));
+        drop(all);
+        Gate {
+            state,
+            on_change: Mutex::new(None),
+        }
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -293,5 +337,38 @@ mod tests {
         let g = gate.begin_read();
         assert_eq!(gate.deliver(g, files("file:///tmp/c\n")), Delivery::Sent);
         assert_eq!(got.lock().unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_that_did_not_get_through_are_sent_again() {
+        use crate::files::MIME_FILES;
+        use std::path::PathBuf;
+        // Paths no other test copies: every gate of the process hears it.
+        let files = |l: &str| vec![(MIME_FILES.to_owned(), l.as_bytes().to_vec())];
+        let (a, b) = (
+            "file:///gate-test/not-shared-a\n",
+            "file:///gate-test/not-shared-b\n",
+        );
+        let (one, two) = (Gate::new(), Gate::new());
+        let (got_one, got_two) = (counting(&one), counting(&two));
+        let copy = |gate: &Gate, l: &str| {
+            let g = gate.begin_read();
+            gate.deliver(g, files(l))
+        };
+        assert_eq!(copy(&one, a), Delivery::Sent);
+        assert_eq!(copy(&one, a), Delivery::Echo);
+        assert_eq!(copy(&two, b), Delivery::Sent);
+        files_not_shared(&[PathBuf::from("/gate-test/not-shared-a")]);
+        assert_eq!(copy(&one, a), Delivery::Sent);
+        assert_eq!(copy(&one, a), Delivery::Echo);
+        assert_eq!(copy(&two, b), Delivery::Echo, "other files stay shared");
+        // Only what both sides hold is forgotten, not text set since.
+        one.peer_set(&text("t"));
+        files_not_shared(&[PathBuf::from("/gate-test/not-shared-a")]);
+        let g = one.begin_read();
+        assert_eq!(one.deliver(g, text("t")), Delivery::Echo);
+        assert_eq!(got_one.lock().unwrap().len(), 2);
+        assert_eq!(got_two.lock().unwrap().len(), 1);
     }
 }
