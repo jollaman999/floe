@@ -31,6 +31,7 @@
 //! is seldom so; Windows did not call such reads off (`CANCEL_FETCH_DATA`)
 //! when the program reading was ended either.
 
+use std::collections::HashSet;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -56,6 +57,91 @@ pub(crate) const CONFIRM: Duration = Duration::from_secs(2);
 /// in the middle to count as given up: one that looks into a file (a
 /// preview, a check of what it is) closes it sooner.
 pub(crate) const HELD: Duration = Duration::from_secs(2);
+
+/// Paths with this many UTF-16 units or more go to Windows with the
+/// `\\?\` prefix, which lifts the limit of 260 (the program declares no
+/// long paths in a manifest); shorter ones go as they are.
+pub(crate) const LONG: usize = 248;
+
+/// `path` (UTF-16, absolute, no closing NUL) for a call that adds up to
+/// `more` units to it: as it is when all fits under [`LONG`], else with
+/// the prefix for long paths, `\\?\C:\...` or `\\?\UNC\server\...`.
+pub(crate) fn long_path(path: &[u16], more: usize) -> Vec<u16> {
+    let unit = |c: char| c as u16;
+    let backslash = |u: u16| if u == unit('/') { unit('\\') } else { u };
+    if path.len() + more < LONG {
+        return path.to_vec();
+    }
+    let lead: Vec<u16> = path.iter().take(4).map(|&u| backslash(u)).collect();
+    let is = |s: &str| lead.iter().copied().eq(s.encode_utf16());
+    if is(r"\\?\") || is(r"\\.\") {
+        return path.to_vec();
+    }
+    let (prefix, rest): (&str, &[u16]) = if lead.starts_with(&[unit('\\'), unit('\\')]) {
+        (r"\\?\UNC\", &path[2..])
+    } else if path.get(1) == Some(&unit(':')) {
+        (r"\\?\", path)
+    } else {
+        return path.to_vec();
+    };
+    prefix
+        .encode_utf16()
+        .chain(rest.iter().map(|&u| backslash(u)))
+        .collect()
+}
+
+/// A read being served: of which copy, where it is, and its flag to
+/// stop.
+struct Active {
+    id: u64,
+    transfer: i64,
+    start: u64,
+    end: u64,
+    stop: Arc<AtomicBool>,
+}
+
+/// The reads being served. A read is in from when Windows asks for it, so
+/// that calling it off at once stops it too.
+#[derive(Default)]
+pub(crate) struct Actives {
+    list: Vec<Active>,
+}
+
+impl Actives {
+    /// Copy `id` is read, `start..end` of transfer `transfer`: the flag
+    /// [`Actives::cancel`] sets.
+    pub fn begin(&mut self, id: u64, transfer: i64, start: u64, end: u64) -> Arc<AtomicBool> {
+        let stop = Arc::new(AtomicBool::new(false));
+        self.list.push(Active {
+            id,
+            transfer,
+            start,
+            end,
+            stop: stop.clone(),
+        });
+        stop
+    }
+
+    /// Windows called off `from..to` of transfer `transfer`: the reads of
+    /// it in that range stop.
+    pub fn cancel(&self, transfer: i64, from: u64, to: u64) {
+        for a in &self.list {
+            if a.transfer == transfer && a.start < to && from < a.end {
+                a.stop.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// The read whose flag is `stop` ended.
+    pub fn end(&mut self, stop: &Arc<AtomicBool>) {
+        self.list.retain(|a| !Arc::ptr_eq(&a.stop, stop));
+    }
+
+    /// Something of copy `id` is being read.
+    pub fn reading(&self, id: u64) -> bool {
+        self.list.iter().any(|a| a.id == id)
+    }
+}
 
 /// The bytes a request for `len` bytes at `offset` of a file of `size` is
 /// served with: from the start of the page `offset` is in to the end of the
@@ -196,10 +282,10 @@ struct Placement {
     /// How long it was open last time, until all of it was closed.
     held: Duration,
     /// Its files Windows asked bytes of, and those served to their end.
-    fetched: Vec<usize>,
-    served: Vec<usize>,
+    fetched: HashSet<usize>,
+    served: HashSet<usize>,
     /// Files served to their end and emptied again since.
-    emptied: Vec<usize>,
+    emptied: HashSet<usize>,
 }
 
 /// What to do about a copy nothing offers ([`Placements::sweep`]).
@@ -244,9 +330,9 @@ impl Placements {
                 last: now,
                 busy: None,
                 held: Duration::ZERO,
-                fetched: Vec::new(),
-                served: Vec::new(),
-                emptied: Vec::new(),
+                fetched: HashSet::new(),
+                served: HashSet::new(),
+                emptied: HashSet::new(),
             },
         ));
         true
@@ -303,19 +389,15 @@ impl Placements {
     pub fn fetched(&mut self, id: u64, index: usize, now: Instant) -> Option<Arc<Feed>> {
         let p = self.get(id)?;
         p.last = now;
-        p.emptied.retain(|&i| i != index);
-        if !p.fetched.contains(&index) {
-            p.fetched.push(index);
-        }
+        p.emptied.remove(&index);
+        p.fetched.insert(index);
         Some(p.feed.clone())
     }
 
     /// File `index` of copy `id` was served to its end.
     pub fn served(&mut self, id: u64, index: usize) {
-        if let Some(p) = self.get(id)
-            && !p.served.contains(&index)
-        {
-            p.served.push(index);
+        if let Some(p) = self.get(id) {
+            p.served.insert(index);
         }
     }
 
@@ -328,7 +410,7 @@ impl Placements {
         if p.open > 0 || now.duration_since(p.last) < CONFIRM || p.held < HELD {
             return None;
         }
-        if p.feed.state() != State::Coming || p.fetched.iter().all(|i| p.served.contains(i)) {
+        if p.feed.state() != State::Coming || p.fetched.is_subset(&p.served) {
             return None;
         }
         p.fetched.clear();
@@ -346,12 +428,12 @@ impl Placements {
         if p.open > 0 || now.duration_since(p.last) < CONFIRM {
             return Vec::new();
         }
+        let mut now: Vec<usize> = p.served.difference(&p.emptied).copied().collect();
+        now.sort_unstable();
         let mut out = Vec::new();
-        for &i in &p.served {
-            if !p.emptied.contains(&i)
-                && let Some(e) = p.feed.entries().get(i)
-            {
-                p.emptied.push(i);
+        for i in now {
+            if let Some(e) = p.feed.entries().get(i) {
+                p.emptied.insert(i);
                 out.push(e.name.clone());
             }
         }
@@ -393,7 +475,7 @@ mod imp {
     use std::mem::{offset_of, size_of, zeroed};
     use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex, OnceLock};
     use std::thread;
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -427,8 +509,8 @@ mod imp {
     use super::super::stream::Feed;
     use super::super::{lock, note};
     use super::{
-        CONFIRM, GRACE, Placements, Stop, Sweep, copy_dir, identity, of_identity, runs, serve,
-        span, tops,
+        Actives, CONFIRM, GRACE, Placements, Stop, Sweep, copy_dir, identity, long_path,
+        of_identity, runs, serve, span, tops,
     };
 
     /// Floe as a sync provider.
@@ -445,17 +527,15 @@ mod imp {
     /// Held while placeholders are made or left ones removed.
     static MAKING: Mutex<()> = Mutex::new(());
     /// Reads being served.
-    static ACTIVE: Mutex<Vec<Active>> = Mutex::new(Vec::new());
+    static ACTIVE: Mutex<Actives> = Mutex::new(Actives { list: Vec::new() });
 
-    /// A read being served: of which copy, where it is, and its flag to
-    /// stop.
-    struct Active {
-        id: u64,
-        transfer: i64,
-        request: i64,
-        start: u64,
-        end: u64,
-        stop: Arc<AtomicBool>,
+    /// Takes a read out of [`ACTIVE`] when dropped.
+    struct Serving(Arc<AtomicBool>);
+
+    impl Drop for Serving {
+        fn drop(&mut self) {
+            lock(&ACTIVE).end(&self.0);
+        }
     }
 
     static CALLBACKS: [CF_CALLBACK_REGISTRATION; 5] = [
@@ -482,8 +562,17 @@ mod imp {
     ];
 
     fn wide(p: &Path) -> Vec<u16> {
+        wide_for(p, 0)
+    }
+
+    /// `p`, NUL-terminated, for a call that adds up to `more` units to it
+    /// ([`long_path`]).
+    fn wide_for(p: &Path, more: usize) -> Vec<u16> {
         use std::os::windows::ffi::OsStrExt;
-        p.as_os_str().encode_wide().chain(Some(0)).collect()
+        let units: Vec<u16> = p.as_os_str().encode_wide().collect();
+        let mut out = long_path(&units, more);
+        out.push(0);
+        out
     }
 
     /// The sync root Floe uses: `%LOCALAPPDATA%\floe\stream`.
@@ -714,7 +803,7 @@ mod imp {
                 let dir = copy_dir(&cloud.root, id);
                 loop {
                     thread::sleep(GRACE);
-                    let reading = lock(&ACTIVE).iter().any(|a| a.id == id);
+                    let reading = lock(&ACTIVE).reading(id);
                     let what = lock(&PLACED).sweep(id, Instant::now());
                     let go = match what {
                         Sweep::Done => return,
@@ -847,7 +936,8 @@ mod imp {
                     info
                 })
                 .collect();
-            let base_w = wide(&base);
+            let longest = names.iter().map(Vec::len).max().unwrap_or(0);
+            let base_w = wide_for(&base, longest);
             let mut done = 0u32;
             // SAFETY: the names and identities outlive the call; `infos`
             // holds `run.len()` entries.
@@ -949,12 +1039,15 @@ mod imp {
                 size: info.FileSize.max(0) as u64,
             }
         };
+        let (start, end) = span(ask.offset, ask.len, ask.size);
+        let id = ask.file.map_or(0, |(id, _)| id);
+        let stop = lock(&ACTIVE).begin(id, ask.transfer, start, end);
+        let serving = Serving(stop);
         let spawned = thread::Builder::new()
             .name("cloud-fetch".into())
-            .spawn(move || fetch(ask));
+            .spawn(move || fetch(ask, serving));
         if let Err(e) = spawned {
             note(&format!("serving a placeholder read: {e}"));
-            let (start, end) = span(ask.offset, ask.len, ask.size);
             transfer(
                 &ask,
                 STATUS_CLOUD_FILE_UNSUCCESSFUL,
@@ -965,8 +1058,9 @@ mod imp {
         }
     }
 
-    /// Serves the read `ask` from the copy's feed as its bytes come.
-    fn fetch(ask: Ask) {
+    /// Serves the read `ask` from the copy's feed as its bytes come, until
+    /// `serving` is told to stop.
+    fn fetch(ask: Ask, serving: Serving) {
         let (start, end) = span(ask.offset, ask.len, ask.size);
         let fail = |at: u64, why: &str| {
             note(&format!("placeholder read of {}..{end} failed: {why}", at));
@@ -994,16 +1088,7 @@ mod imp {
         if let Err(e) = reader.seek(SeekFrom::Start(start)) {
             return fail(start, &e.to_string());
         }
-        let stop = Arc::new(AtomicBool::new(false));
-        lock(&ACTIVE).push(Active {
-            id: feed.id(),
-            transfer: ask.transfer,
-            request: ask.request,
-            start,
-            end,
-            stop: stop.clone(),
-        });
-        let served = serve(&mut reader, start, end, &stop, &mut |offset, bytes| {
+        let served = serve(&mut reader, start, end, &serving.0, &mut |offset, bytes| {
             let hr = transfer(
                 &ask,
                 STATUS_SUCCESS,
@@ -1016,9 +1101,7 @@ mod imp {
             }
             Ok(())
         });
-        lock(&ACTIVE).retain(|a| {
-            !(a.transfer == ask.transfer && a.request == ask.request && a.start == start)
-        });
+        drop(serving);
         match served {
             Ok(()) if end == ask.size => lock(&PLACED).served(feed.id(), index),
             Ok(()) => {}
@@ -1047,11 +1130,7 @@ mod imp {
             )
         };
         let to = from.saturating_add(len);
-        for a in lock(&ACTIVE).iter() {
-            if a.transfer == transfer && a.start < to && from < a.end {
-                a.stop.store(true, Ordering::SeqCst);
-            }
-        }
+        lock(&ACTIVE).cancel(transfer, from, to);
         let timeout = flags & CF_CALLBACK_CANCEL_FLAG_IO_TIMEOUT != 0;
         if let Some((id, _)) = file {
             note(&format!(
@@ -1340,6 +1419,73 @@ mod tests {
         }
     }
 
+    /// Never gives a byte: reading it is a mistake.
+    struct Never;
+
+    impl Read for Never {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("read after the read was called off");
+        }
+    }
+
+    #[test]
+    fn a_read_called_off_as_soon_as_windows_asks_for_it_ends_at_once() {
+        let mut a = Actives::default();
+        let first = a.begin(7, 100, 0, 8192);
+        let other = a.begin(7, 200, 0, 8192);
+        let later = a.begin(8, 100, 8192, 16_384);
+        assert!(a.reading(7) && a.reading(8) && !a.reading(9));
+
+        // Called off before the thread serving it even looked.
+        a.cancel(100, 4096, 4096 + 10);
+        assert!(first.load(Ordering::SeqCst));
+        assert!(!other.load(Ordering::SeqCst), "another transfer");
+        assert!(!later.load(Ordering::SeqCst), "after the range called off");
+        let e = serve(&mut Never, 0, 8192, &first, &mut |_, _| Ok(())).unwrap_err();
+        assert!(matches!(e, (0, Stop::Gone(_))), "{e:?}");
+
+        a.end(&first);
+        assert!(a.reading(7), "the other read of it goes on");
+        a.cancel(100, 0, 1 << 20);
+        assert!(later.load(Ordering::SeqCst));
+        assert!(!other.load(Ordering::SeqCst));
+        a.end(&other);
+        a.end(&later);
+        assert!(!a.reading(7) && !a.reading(8));
+        assert!(a.list.is_empty());
+    }
+
+    #[test]
+    fn long_paths_get_the_prefix_that_lifts_the_limit() {
+        let w = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+        let s = |u: Vec<u16>| String::from_utf16(&u).unwrap();
+        let deep = format!(r"C:\Users\a\{}", "x".repeat(LONG));
+        assert_eq!(s(long_path(&w(r"C:\a\b"), 10)), r"C:\a\b", "short");
+        assert_eq!(s(long_path(&w(&deep), 0)), format!(r"\\?\{deep}"));
+        let near = format!(r"C:\{}", "x".repeat(LONG - 10));
+        assert_eq!(s(long_path(&w(&near), 0)), near, "fits");
+        assert_eq!(
+            s(long_path(&w(&near), 10)),
+            format!(r"\\?\{near}"),
+            "with the name to come it does not"
+        );
+        let unc = format!(r"\\server\share\{}", "y".repeat(LONG));
+        assert_eq!(
+            s(long_path(&w(&unc), 0)),
+            format!(r"\\?\UNC\server\share\{}", "y".repeat(LONG))
+        );
+        let mixed = format!("C:/a/{}", "z".repeat(LONG));
+        assert_eq!(
+            s(long_path(&w(&mixed), 0)),
+            format!(r"\\?\C:\a\{}", "z".repeat(LONG)),
+            "no slashes under the prefix"
+        );
+        let already = format!(r"\\?\C:\{}", "q".repeat(LONG));
+        assert_eq!(s(long_path(&w(&already), 0)), already);
+        let relative = "r".repeat(LONG);
+        assert_eq!(s(long_path(&w(&relative), 0)), relative);
+    }
+
     #[test]
     fn a_placeholder_knows_its_copy_and_entry_and_where_it_is() {
         let b = identity(0x0123_4567_89ab_cdef, 7);
@@ -1443,6 +1589,34 @@ mod tests {
         p.closed(1, at(9100));
         assert_eq!(p.to_empty(1, at(11_200)), ["d/a"]);
         assert!(p.to_empty(2, at(20_000)).is_empty(), "another copy");
+    }
+
+    #[test]
+    fn a_copy_of_many_files_is_kept_track_of_without_slowing_down() {
+        const N: usize = 100_000;
+        let t = TempDir::new("cloud-many");
+        let entries: Vec<Entry> = (0..N).map(|i| file(&format!("f{i}"), 1)).collect();
+        let f = Feed::new(1, t.0.join(dir_name(1)), Arc::from(entries));
+        let mut p = Placements::default();
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let started = Instant::now();
+        p.own(&f, t0);
+        p.opened(1, t0);
+        for i in (0..N).rev() {
+            p.fetched(1, i, t0);
+            p.fetched(1, i, t0);
+            p.served(1, i);
+        }
+        p.closed(1, at(10));
+        assert!(p.gave_up(1, at(5000)).is_none(), "all read to their end");
+        let empty = p.to_empty(1, at(5000));
+        assert_eq!(empty.len(), N);
+        assert_eq!(empty[0], "f0");
+        assert_eq!(empty[N - 1], format!("f{}", N - 1), "in order");
+        assert!(p.to_empty(1, at(6000)).is_empty());
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(5), "took {took:?}");
     }
 
     #[test]

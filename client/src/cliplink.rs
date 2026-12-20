@@ -20,11 +20,11 @@ use std::io;
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once};
 use std::thread::{self, JoinHandle};
 
 use clip::files::{self, Files, Paste};
-use clip::{Clipboard, Formats};
+use clip::{Clipboard, Formats, OnChange};
 use proto::{Conn, Msg};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -281,6 +281,14 @@ pub(crate) struct ClipLink {
     seq: Arc<AtomicU32>,
     setter: Option<JoinHandle<()>>,
     files: Arc<FilesSlot>,
+    /// Where local changes go while connected ([`ClipLink::connect`]).
+    /// Apart from the clipboard, so that connecting does not wait for a
+    /// slow set.
+    peer: Arc<Mutex<Option<OnChange>>>,
+    /// The clipboard reports its changes to `peer` from the first
+    /// [`ClipLink::connect`] or [`ClipLink::disconnect`] on: until then
+    /// nothing watches it.
+    watching: Once,
 }
 
 /// "text/plain;charset=utf-8 5 B, image/png 300 B", for the log.
@@ -312,6 +320,8 @@ impl ClipLink {
             seq: Arc::new(AtomicU32::new(0)),
             setter: Some(setter),
             files: Arc::new(Mutex::new(None)),
+            peer: Arc::default(),
+            watching: Once::new(),
         })
     }
 
@@ -405,9 +415,7 @@ impl ClipLink {
     pub fn connect(&self, mut send: impl FnMut(Msg) -> bool + Send + 'static) {
         let seq = self.seq.clone();
         let files = self.files.clone();
-        let mut release = self.inner.releaser();
-        lock(&self.inner.clipboard).watch(Box::new(move |formats| {
-            release();
+        let before = lock(&self.peer).replace(Box::new(move |formats| {
             let shared = lock(&files).clone();
             let formats = match shared {
                 Some(f) => match f.route(formats) {
@@ -440,12 +448,29 @@ impl ClipLink {
                 note("clipboard change not sent: the connection is gone");
             }
         }));
+        drop(before);
+        self.watch();
+    }
+
+    /// Has the clipboard report its changes to `peer`, the first time.
+    fn watch(&self) {
+        self.watching.call_once(|| {
+            let peer = self.peer.clone();
+            let mut release = self.inner.releaser();
+            lock(&self.inner.clipboard).watch(Box::new(move |formats| {
+                release();
+                if let Some(send) = lock(&peer).as_mut() {
+                    send(formats);
+                }
+            }));
+        });
     }
 
     /// Stops sending local changes; drops the `send` given to `connect`.
     pub fn disconnect(&self) {
-        let mut release = self.inner.releaser();
-        lock(&self.inner.clipboard).watch(Box::new(move |_| release()));
+        let gone = lock(&self.peer).take();
+        drop(gone);
+        self.watch();
     }
 
     /// Puts what the peer offered on the clipboard, soon; returns at once.
@@ -647,6 +672,45 @@ pub(crate) mod tests {
                 formats: vec![(MIME_PNG.to_owned(), vec![1, 2, 3])]
             }]
         );
+    }
+
+    #[test]
+    fn connecting_and_disconnecting_do_not_wait_for_a_slow_set() {
+        let fake = FakeClipboard::default();
+        let link = ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap();
+        // An earlier peer: the hub connects as soon as it starts the link.
+        link.connect(|_| true);
+        link.disconnect();
+        let (started_tx, started) = mpsc::channel();
+        let (go, go_rx) = mpsc::channel();
+        *lock(&fake.hold) = Some((started_tx, go_rx));
+        link.offer(1, text("A"));
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let (got, send) = collector();
+        let (done_tx, done) = mpsc::channel();
+        let (link_ref, fake_ref) = (&link, &fake);
+        let waited = thread::scope(|s| {
+            s.spawn(move || {
+                link_ref.connect(send);
+                fake_ref.change(text("a"));
+                link_ref.disconnect();
+                fake_ref.change(text("b"));
+                done_tx.send(()).unwrap();
+            });
+            let r = done.recv_timeout(Duration::from_secs(2));
+            go.send(()).unwrap();
+            r
+        });
+        assert!(waited.is_ok(), "connect or disconnect waited for the set");
+        assert_eq!(
+            *lock(&got),
+            vec![Msg::ClipOffer {
+                seq: 0,
+                formats: text("a")
+            }]
+        );
+        assert_eq!(fake.wait_sets(1), vec![text("A")]);
     }
 
     #[test]

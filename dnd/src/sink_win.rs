@@ -38,8 +38,9 @@
 //! [`clip::files::virtual_win`]; programs that take only paths do not take
 //! those. Either way the data object answers `IDataObjectAsyncCapability`,
 //! so Explorer ends the drag at the drop and copies in the background with
-//! its own progress window; the drag thread then serves its reads, if any,
-//! until it calls `EndOperation`.
+//! its own progress window; the drag thread then serves the data object,
+//! if read, until it calls `EndOperation` (the streams are read on threads
+//! of the multithreaded apartment).
 
 use std::time::Duration;
 

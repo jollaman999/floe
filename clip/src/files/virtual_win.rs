@@ -9,9 +9,12 @@
 //! answers `IDataObjectAsyncCapability`, so a target such as Explorer can
 //! take the files at once and copy them in the background with its own
 //! progress window; `Offered::started` and `Offered::ended` tell whether
-//! it began and finished that, and the thread that made the object serves
-//! its reads meanwhile. A file drag and the clipboard both offer files so.
-//! Programs that take only paths do not take such files.
+//! it began and finished that. The streams are served from the process's
+//! multithreaded apartment, not from the thread that made the object: a
+//! read waits for bytes still to come, and that thread runs the clipboard
+//! window, whose messages other programs wait for. A file drag and the
+//! clipboard both offer files so. Programs that take only paths do not
+//! take such files.
 //!
 //! Given `Contents::paths` instead, the object offers the files by path
 //! (placeholders, see [`super::cloud_win`]) as memory formats, and answers
@@ -123,21 +126,23 @@ pub use imp::{AddRef, Contents, Log, Offered, QueryInterface, query};
 #[cfg(windows)]
 mod imp {
     use std::any::Any;
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
     use std::ffi::c_void;
     use std::fmt;
     use std::io::{self, Read, Seek, SeekFrom};
     use std::mem::{offset_of, size_of, zeroed};
-    use std::ptr::null_mut;
-    use std::sync::Arc;
+    use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock, mpsc};
+    use std::thread;
 
     use windows_sys::Win32::Foundation::{
-        DATA_S_SAMEFORMATETC, DV_E_FORMATETC, DV_E_LINDEX, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL,
-        E_OUTOFMEMORY, E_POINTER, GlobalFree, OLE_E_ADVISENOTSUPPORTED, S_FALSE, S_OK,
+        DATA_S_SAMEFORMATETC, DV_E_FORMATETC, DV_E_LINDEX, E_FAIL, E_INVALIDARG, E_NOINTERFACE,
+        E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, GlobalFree, OLE_E_ADVISENOTSUPPORTED, S_FALSE, S_OK,
         STG_E_ACCESSDENIED, STG_E_INVALIDFUNCTION, STG_E_INVALIDPOINTER, STG_E_READFAULT,
     };
     use windows_sys::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
         CoTaskMemAlloc, DATADIR_GET, DVASPECT_CONTENT, FORMATETC, STATFLAG_NONAME, STATSTG,
         STGM_READ, STGMEDIUM, STGTY_STREAM, STREAM_SEEK_CUR, STREAM_SEEK_END, STREAM_SEEK_SET,
         TYMED_HGLOBAL, TYMED_ISTREAM,
@@ -154,6 +159,7 @@ mod imp {
     use windows_sys::core::{BOOL, GUID, HRESULT};
 
     use super::{Medium, medium_for, read_all};
+    use crate::files::lock;
     use crate::files::stream::{Feed, Reader};
 
     /// Where a log line goes.
@@ -164,6 +170,9 @@ mod imp {
     const IID_IDATAOBJECTASYNC: GUID = GUID::from_u128(0x3d8b0590_f691_11d2_8ea9_006097df5bd4);
     const IID_ISEQUENTIALSTREAM: GUID = GUID::from_u128(0x0c733a30_2a1c_11ce_ade5_00aa0044773d);
     const IID_ISTREAM: GUID = GUID::from_u128(0x0000000c_0000_0000_c000_000000000046);
+    const CLSID_STD_GLOBAL_INTERFACE_TABLE: GUID =
+        GUID::from_u128(0x00000323_0000_0000_c000_000000000046);
+    const IID_IGLOBALINTERFACETABLE: GUID = GUID::from_u128(0x00000146_0000_0000_c000_000000000046);
     /// Largest format another program may store with `SetData`.
     const SET_DATA_MAX: usize = 16 << 20;
     const VARIANT_TRUE: BOOL = -1;
@@ -242,7 +251,8 @@ mod imp {
         /// A data object offering `offered` (format, bytes) as memory and,
         /// with `contents`, its files as `FileContents` streams. Its calls
         /// must come on this thread, an OLE single-threaded apartment that
-        /// runs its messages while a target reads. Log lines start with
+        /// runs its messages until the target is done; the streams are
+        /// served from the multithreaded apartment. Log lines start with
         /// `tag`.
         pub fn new(
             offered: Vec<(u16, Vec<u8>)>,
@@ -332,6 +342,137 @@ mod imp {
                 E_NOINTERFACE
             }
         }
+    }
+
+    // --- The multithreaded apartment -----------------------------------------
+
+    /// `IGlobalInterfaceTable`, as in its vtable.
+    #[repr(C)]
+    struct TableVtbl {
+        query_interface: QueryInterface,
+        add_ref: AddRef,
+        release: AddRef,
+        register:
+            unsafe extern "system" fn(*mut c_void, *mut c_void, *const GUID, *mut u32) -> HRESULT,
+        revoke: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT,
+        get: unsafe extern "system" fn(*mut c_void, u32, *const GUID, *mut *mut c_void) -> HRESULT,
+    }
+
+    /// What the thread of the multithreaded apartment does.
+    enum Job {
+        /// Puts the `IStream` at this address in the table, from that
+        /// apartment, and answers where.
+        Register(usize, mpsc::Sender<Result<u32, HRESULT>>),
+        /// Takes it out again.
+        Revoke(u32),
+    }
+
+    /// A thread of the process's multithreaded apartment, kept to the end
+    /// of the process, and the global interface table.
+    struct Mta {
+        jobs: mpsc::Sender<Job>,
+        table: usize,
+    }
+
+    static MTA: OnceLock<Result<Mta, HRESULT>> = OnceLock::new();
+
+    /// The table's functions.
+    ///
+    /// # Safety
+    /// `table` is the global interface table.
+    unsafe fn table_vtbl<'a>(table: *mut c_void) -> &'a TableVtbl {
+        // SAFETY: as the caller says; its first field is its vtable.
+        unsafe { &**(table as *const *const TableVtbl) }
+    }
+
+    fn mta() -> Result<&'static Mta, HRESULT> {
+        MTA.get_or_init(start_mta).as_ref().map_err(|hr| *hr)
+    }
+
+    fn start_mta() -> Result<Mta, HRESULT> {
+        let (ready_tx, ready) = mpsc::channel();
+        let (jobs, todo) = mpsc::channel::<Job>();
+        let _ = thread::Builder::new()
+            .name("clip-mta".into())
+            .spawn(move || {
+                // SAFETY: once on this thread, which is never uninitialized:
+                // the apartment stays while streams are served from it.
+                let table = unsafe {
+                    let hr = CoInitializeEx(null(), COINIT_MULTITHREADED as u32);
+                    if hr < 0 {
+                        let _ = ready_tx.send(Err(hr));
+                        return;
+                    }
+                    let mut table = null_mut();
+                    let hr = CoCreateInstance(
+                        &CLSID_STD_GLOBAL_INTERFACE_TABLE,
+                        null_mut(),
+                        CLSCTX_INPROC_SERVER,
+                        &IID_IGLOBALINTERFACETABLE,
+                        &mut table,
+                    );
+                    if hr < 0 {
+                        let _ = ready_tx.send(Err(hr));
+                        return;
+                    }
+                    table
+                };
+                let _ = ready_tx.send(Ok(table as usize));
+                // SAFETY: the table just made, kept to the end.
+                let vtbl = unsafe { table_vtbl(table) };
+                for job in todo {
+                    match job {
+                        Job::Register(stream, answer) => {
+                            let mut cookie = 0u32;
+                            // SAFETY: a live stream; the table takes a
+                            // reference of its own.
+                            let hr = unsafe {
+                                (vtbl.register)(
+                                    table,
+                                    stream as *mut c_void,
+                                    &IID_ISTREAM,
+                                    &mut cookie,
+                                )
+                            };
+                            let _ = answer.send(if hr < 0 { Err(hr) } else { Ok(cookie) });
+                        }
+                        Job::Revoke(cookie) => {
+                            // SAFETY: a cookie `register` gave.
+                            unsafe { (vtbl.revoke)(table, cookie) };
+                        }
+                    }
+                }
+            })
+            .map_err(|_| E_FAIL)?;
+        let table = ready.recv().map_err(|_| E_FAIL)??;
+        Ok(Mta { jobs, table })
+    }
+
+    /// `stream` (an `IStream` with a reference for the caller, given up
+    /// here) served from the multithreaded apartment: a reference to it for
+    /// this thread. Other programs' calls then reach it on threads of that
+    /// apartment, and one waiting for bytes holds up no other.
+    ///
+    /// # Safety
+    /// `stream` is a live [`Stream`] no apartment has had yet.
+    unsafe fn in_mta(stream: *mut c_void) -> Result<*mut c_void, HRESULT> {
+        let hosted = (|| {
+            let mta = mta()?;
+            let (answer, answered) = mpsc::channel();
+            mta.jobs
+                .send(Job::Register(stream as usize, answer))
+                .map_err(|_| E_FAIL)?;
+            let cookie = answered.recv().map_err(|_| E_FAIL)??;
+            let table = mta.table as *mut c_void;
+            let mut here = null_mut();
+            // SAFETY: the table, and a cookie it gave.
+            let hr = unsafe { (table_vtbl(table).get)(table, cookie, &IID_ISTREAM, &mut here) };
+            let _ = mta.jobs.send(Job::Revoke(cookie));
+            if hr < 0 { Err(hr) } else { Ok(here) }
+        })();
+        // SAFETY: the caller's reference; the table or `here` hold others.
+        unsafe { Stream::release(stream) };
+        hosted
     }
 
     // --- IDataObject ----------------------------------------------------------
@@ -476,18 +617,26 @@ mod imp {
             })
         }
 
-        /// The stream of file `index` of `c`, with a reference for the
-        /// caller.
-        fn stream(&self, c: &Contents, index: i32) -> Option<*mut c_void> {
-            let index = usize::try_from(index).ok()?;
-            let reader = c.feed.reader(index).ok()?;
+        /// The stream of file `index` of `c`, served from the
+        /// multithreaded apartment ([`in_mta`]), with a reference for the
+        /// caller; `DV_E_LINDEX` when there is no such file.
+        fn stream(&self, c: &Contents, index: i32) -> Result<*mut c_void, HRESULT> {
+            let index = usize::try_from(index).map_err(|_| DV_E_LINDEX)?;
+            let reader = c.feed.reader(index).map_err(|_| DV_E_LINDEX)?;
             let name = c.feed.entries()[index]
                 .name
                 .rsplit('/')
                 .next()
                 .unwrap_or_default()
                 .to_owned();
-            Some(Stream::create(reader, name, self.tag, self.log) as *mut c_void)
+            let stream = Stream::create(reader, name, self.tag, self.log) as *mut c_void;
+            // SAFETY: just made, with the one reference handed over.
+            unsafe { in_mta(stream) }.inspect_err(|hr| {
+                (self.log)(format_args!(
+                    "{}: serving file {index} from the multithreaded apartment failed: {hr:#010x}",
+                    self.tag
+                ))
+            })
         }
 
         unsafe fn this<'a>(p: *mut c_void) -> &'a DataObject {
@@ -579,8 +728,9 @@ mod imp {
             unsafe {
                 let me = Self::this(this);
                 if let Some(c) = me.contents_of(&*format) {
-                    let Some(stream) = me.stream(c, (*format).lindex) else {
-                        return DV_E_LINDEX;
+                    let stream = match me.stream(c, (*format).lindex) {
+                        Ok(s) => s,
+                        Err(hr) => return hr,
                     };
                     let m = &mut *medium;
                     *m = zeroed();
@@ -952,19 +1102,22 @@ mod imp {
         clone: Stream::clone,
     };
 
-    /// One virtual file, read while it comes. Its calls reach it on the
-    /// thread that made it only, like the data object's.
+    /// One virtual file, read while it comes. Served from the
+    /// multithreaded apartment ([`in_mta`]): its calls may come on any of
+    /// its threads, at once.
     #[repr(C)]
     struct Stream {
         vtbl: *const StreamVtbl,
         refs: AtomicU32,
-        reader: RefCell<Reader>,
+        reader: Mutex<Reader>,
+        /// The size the file will have, for `Stat`.
+        size: u64,
         /// The file's own name, for `Stat`.
         name: String,
         tag: &'static str,
         log: Log,
         /// A failed read was logged.
-        told: Cell<bool>,
+        told: AtomicBool,
     }
 
     impl Stream {
@@ -972,11 +1125,12 @@ mod imp {
             Box::into_raw(Box::new(Stream {
                 vtbl: &STREAM_VTBL,
                 refs: AtomicU32::new(1),
-                reader: RefCell::new(reader),
+                size: reader.size(),
+                reader: Mutex::new(reader),
                 name,
                 tag,
                 log,
-                told: Cell::new(false),
+                told: AtomicBool::new(false),
             }))
         }
 
@@ -1040,16 +1194,14 @@ mod imp {
             };
             let mut n = 0;
             let mut failed = None;
-            {
-                let mut r = me.reader.borrow_mut();
-                while n < buf.len() {
-                    match r.read(&mut buf[n..]) {
-                        Ok(0) => break,
-                        Ok(k) => n += k,
-                        Err(e) => {
-                            failed = Some(e);
-                            break;
-                        }
+            let mut r = lock(&me.reader);
+            while n < buf.len() {
+                match r.read(&mut buf[n..]) {
+                    Ok(0) => break,
+                    Ok(k) => n += k,
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
                     }
                 }
             }
@@ -1061,11 +1213,11 @@ mod imp {
                 // What came before the error goes out; the next read fails.
                 Some(_) if n > 0 => S_OK,
                 Some(e) => {
-                    if !me.told.replace(true) {
+                    if !me.told.swap(true, Ordering::SeqCst) {
                         (me.log)(format_args!(
                             "{}: reading {}: {e}",
                             me.tag,
-                            me.reader.borrow().path().display()
+                            r.path().display()
                         ));
                     }
                     if e.kind() == io::ErrorKind::TimedOut {
@@ -1104,7 +1256,7 @@ mod imp {
                 _ => return STG_E_INVALIDFUNCTION,
             };
             // SAFETY: see `this`.
-            match unsafe { Self::this(this) }.reader.borrow_mut().seek(to) {
+            match lock(&unsafe { Self::this(this) }.reader).seek(to) {
                 Ok(pos) => {
                     if !at.is_null() {
                         // SAFETY: checked for null.
@@ -1171,7 +1323,7 @@ mod imp {
                 let st = &mut *out;
                 *st = zeroed();
                 st.r#type = STGTY_STREAM as u32;
-                st.cbSize = me.reader.borrow().size();
+                st.cbSize = me.size;
                 st.grfMode = STGM_READ;
                 if flags & STATFLAG_NONAME as u32 == 0 {
                     let name = wide(&me.name);

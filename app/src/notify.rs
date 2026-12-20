@@ -932,8 +932,9 @@ mod backend {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     use std::thread;
+    use std::time::Duration;
 
-    use zbus::blocking::{Connection, Proxy};
+    use zbus::blocking::{Connection, Proxy, connection};
     use zbus::zvariant::Value;
 
     use super::{
@@ -952,6 +953,10 @@ mod backend {
 
     /// The name of xfce4-notifyd in `GetServerInformation`.
     pub(super) const XFCE: &str = "Xfce Notify Daemon";
+
+    /// How long a call to the server may take: one that hangs would hold
+    /// up every notice after it.
+    const ANSWER: Duration = Duration::from_secs(5);
 
     /// What the server is, asked once per connection.
     #[derive(Debug, Clone, Copy)]
@@ -1238,7 +1243,9 @@ mod backend {
 
         fn conn(&mut self) -> Option<Connection> {
             if self.conn.is_none() {
-                match Connection::session() {
+                let made =
+                    connection::Builder::session().and_then(|b| b.method_timeout(ANSWER).build());
+                match made {
                     Ok(c) => self.conn = Some(c),
                     Err(e) => self.fail(e),
                 }
@@ -3201,6 +3208,45 @@ mod tests {
         fn get_server_information(&self) -> (String, String, String, String) {
             (self.name.into(), "test".into(), "1".into(), "1.2".into())
         }
+    }
+
+    /// A stand-in `org.freedesktop.Notifications` that hangs: the first
+    /// call holds up all that come after it.
+    #[cfg(target_os = "linux")]
+    struct DeafServer;
+
+    #[cfg(target_os = "linux")]
+    #[zbus::interface(name = "org.freedesktop.Notifications")]
+    impl DeafServer {
+        fn get_capabilities(&self) -> Vec<String> {
+            thread::sleep(Duration::from_secs(120));
+            Vec::new()
+        }
+    }
+
+    /// A notification server that does not answer holds a notice up for
+    /// the calls' time limit, not for ever. Needs a session bus of its own;
+    /// run with `dbus-run-session -- cargo test -p floe -- --ignored
+    /// a_server_that_does_not_answer`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs a session bus without a notification server"]
+    fn a_server_that_does_not_answer_holds_up_no_notice_for_long() {
+        let conn = zbus::blocking::connection::Builder::session()
+            .unwrap()
+            .name("org.freedesktop.Notifications")
+            .unwrap()
+            .serve_at("/org/freedesktop/Notifications", DeafServer)
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut bus = backend::open(Arc::new(|_| {}));
+        let started = Instant::now();
+        bus.show(&note(Kind::Done, Some(ID)), "Cancel");
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(30), "took {took:?}");
+        drop(bus);
+        drop(conn);
     }
 
     /// Floe against stand-in servers named as GNOME Shell, KDE Plasma and
