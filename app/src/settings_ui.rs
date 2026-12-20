@@ -1704,10 +1704,21 @@ fn row(
     widget: impl FnOnce(&mut egui::Ui),
 ) {
     ui.label(key_label(key, ROW_LANG.with(|l| l.get())));
-    ui.horizontal(|ui| {
-        ui.set_width(INPUT_WIDTH);
-        widget(ui);
-    });
+    let id = ui.next_auto_id().with("row widget");
+    let h = ui.data(|d| d.get_temp(id));
+    let r = ui.allocate_ui_with_layout(
+        egui::vec2(INPUT_WIDTH, h.unwrap_or(ui.spacing().interact_size.y)),
+        egui::Layout::left_to_right(egui::Align::Min),
+        |ui| {
+            ui.set_width(INPUT_WIDTH);
+            widget(ui);
+        },
+    );
+    let drawn = r.response.rect.height();
+    if h != Some(drawn) {
+        ui.data_mut(|d| d.insert_temp(id, drawn));
+        ui.ctx().request_repaint();
+    }
     ui.horizontal(|ui| {
         ui.set_width(width.max(60.0));
         let text = match error {
@@ -1717,6 +1728,61 @@ fn row(
         ui.add(egui::Label::new(text.small()).wrap());
     });
     ui.end_row();
+}
+
+/// How wide what `add` draws on one line is, drawn nowhere and not clicked.
+fn measured(ui: &mut egui::Ui, salt: &str, add: impl FnOnce(&mut egui::Ui)) -> f32 {
+    let room = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(10_000.0, 100.0));
+    let mut m = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(("measured", salt))
+            .max_rect(room)
+            .layout(egui::Layout::left_to_right(egui::Align::Center))
+            .invisible(),
+    );
+    add(&mut m);
+    m.min_rect().width()
+}
+
+/// Width of a name field `needed` wide at least, in the input column with
+/// buttons `buttons` wide after it: the room beside them when it fits there,
+/// else the whole column, the buttons then wrapping below. Either way the
+/// line ends where the other fields do.
+fn name_width(needed: f32, buttons: f32, gap: f32) -> f32 {
+    let beside = (INPUT_WIDTH - gap - buttons).floor();
+    if needed <= beside {
+        beside
+    } else {
+        INPUT_WIDTH
+    }
+}
+
+/// [`name_width`] for the field `field` draws as wide as its text, with
+/// `buttons` after it.
+fn name_field_width(
+    ui: &mut egui::Ui,
+    salt: &str,
+    field: impl FnOnce(&mut egui::Ui),
+    buttons: &[&str],
+) -> f32 {
+    let needed = measured(ui, &format!("{salt}.field"), field);
+    let taken = measured(ui, &format!("{salt}.buttons"), |ui| {
+        for b in buttons {
+            let _ = ui.button(*b);
+        }
+    });
+    name_width(needed, taken, ui.spacing().item_spacing.x)
+}
+
+/// A one-line field holding `text` (or `hint` while empty) as wide as that,
+/// to measure.
+fn natural_edit(ui: &mut egui::Ui, text: &str, hint: &str) {
+    let mut text = text.to_string();
+    let edit = egui::TextEdit::singleline(&mut text)
+        .hint_text(hint)
+        .clip_text(false)
+        .desired_width(0.0);
+    ui.add(edit);
 }
 
 /// The name of `align` as the window shows it for a client on `side`.
@@ -2643,9 +2709,16 @@ impl SettingsApp {
                         shown_error.as_deref(),
                         |ui| {
                             ui.horizontal_wrapped(|ui| {
+                                let typed = new_name.clone();
+                                let w = name_field_width(
+                                    ui,
+                                    "new_name",
+                                    |ui| natural_edit(ui, &typed, t(T::NewName)),
+                                    &[t(T::Add)],
+                                );
                                 let edit = egui::TextEdit::singleline(new_name)
                                     .hint_text(t(T::NewName))
-                                    .desired_width(INPUT_WIDTH - 70.0);
+                                    .desired_width(w);
                                 let r = text_menu(
                                     ui,
                                     edit,
@@ -2686,9 +2759,30 @@ impl SettingsApp {
                         shown_error.as_deref(),
                         |ui| {
                             ui.horizontal_wrapped(|ui| {
+                                let name = form.screens[*selected].name.clone();
+                                let combo_w = name_field_width(
+                                    ui,
+                                    "selected",
+                                    |ui| {
+                                        egui::ComboBox::from_id_salt("selected")
+                                            .width(0.0)
+                                            .selected_text(name.as_str())
+                                            .show_ui(ui, |_| {});
+                                    },
+                                    &[t(T::Rename), t(T::Remove)],
+                                );
                                 if let Some((_, text)) = renaming.as_mut() {
-                                    let edit = egui::TextEdit::singleline(text)
-                                        .desired_width(INPUT_WIDTH - 170.0);
+                                    let typed = text.clone();
+                                    let w = name_field_width(
+                                        ui,
+                                        "renaming",
+                                        |ui| {
+                                            ui.set_min_width(combo_w);
+                                            natural_edit(ui, &typed, "");
+                                        },
+                                        &[t(T::RenameDone), t(T::Cancel)],
+                                    );
+                                    let edit = egui::TextEdit::singleline(text).desired_width(w);
                                     let r = text_menu(
                                         ui,
                                         edit,
@@ -2716,9 +2810,9 @@ impl SettingsApp {
                                     return;
                                 }
                                 egui::ComboBox::from_id_salt("selected")
-                                    .width(INPUT_WIDTH - 170.0)
+                                    .width(combo_w)
                                     .truncate()
-                                    .selected_text(form.screens[*selected].name.as_str())
+                                    .selected_text(name.as_str())
                                     .show_ui(ui, |ui| {
                                         for (i, s) in screens_now.iter().enumerate() {
                                             ui.selectable_value(selected, i, s.name.as_str());
@@ -4664,6 +4758,107 @@ mod tests {
         assert_eq!(lines[0], "short");
         assert!(lines[1].ends_with('\u{2026}'), "{two}");
         assert!(*w <= room, "{w} > {room}");
+    }
+
+    #[test]
+    fn a_name_field_takes_the_room_its_buttons_leave_or_the_whole_column() {
+        assert_eq!(name_width(50.0, 100.0, 8.0), 112.0);
+        assert_eq!(name_width(112.0, 100.0, 8.0), 112.0);
+        assert_eq!(name_width(113.0, 100.0, 8.0), INPUT_WIDTH);
+        assert_eq!(name_width(300.0, 100.0, 8.0), INPUT_WIDTH);
+
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let long = "desktop-livingroom-1a2b";
+        let mut got = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let combo = |name: &str| {
+                let name = name.to_string();
+                move |ui: &mut egui::Ui| {
+                    egui::ComboBox::from_id_salt("c")
+                        .width(0.0)
+                        .selected_text(name)
+                        .show_ui(ui, |_| {});
+                }
+            };
+            let en = [T::Rename.text(Lang::En), T::Remove.text(Lang::En)];
+            let done = [T::RenameDone.text(Lang::De), T::Cancel.text(Lang::De)];
+            got.push(measured(ui, "long", combo(long)));
+            got.push(name_field_width(
+                ui,
+                "short.en",
+                |ui| natural_edit(ui, "", T::NewName.text(Lang::En)),
+                &[T::Add.text(Lang::En)],
+            ));
+            got.push(name_field_width(ui, "long.en", combo(long), &en));
+            got.push(name_field_width(ui, "pc", combo("pc"), &["Ok"]));
+            let combo_w = got[3];
+            for (salt, buttons) in [("edit.de", &done[..]), ("edit.ok", &["O"][..])] {
+                got.push(name_field_width(
+                    ui,
+                    salt,
+                    |ui| {
+                        ui.set_min_width(combo_w);
+                        natural_edit(ui, "pc", "");
+                    },
+                    buttons,
+                ));
+            }
+            got.push(measured(ui, "edit.long", |ui| natural_edit(ui, long, "")));
+        });
+        out.textures_delta.clear();
+        let [natural, short_en, long_en, pc, edit_de, edit_ok, edit_long] = got[..] else {
+            panic!("{got:?}");
+        };
+        // The whole of a usual computer name fits in the column.
+        assert!(natural <= INPUT_WIDTH, "{natural}");
+        assert!(edit_long <= INPUT_WIDTH, "{edit_long}");
+        assert!(edit_long > 100.0, "{edit_long}");
+        // A field with room beside its buttons keeps them on its line; a
+        // long name takes the column, the buttons going below.
+        assert!(short_en < INPUT_WIDTH && short_en > 60.0, "{short_en}");
+        assert_eq!(long_en, INPUT_WIDTH);
+        // The name being edited is never narrower than the list was.
+        assert!(pc < INPUT_WIDTH, "{pc}");
+        assert_eq!(edit_de, INPUT_WIDTH);
+        assert!(edit_ok >= pc && edit_ok < INPUT_WIDTH, "{edit_ok} {pc}");
+    }
+
+    #[test]
+    fn buttons_wrapped_below_a_name_stay_out_of_the_next_row() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let mut last = egui::Rect::NOTHING;
+        let mut next = egui::Rect::NOTHING;
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(WINDOW_SIZE[0], WINDOW_SIZE[1]),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                grid(ui, "wrapped", |ui, w| {
+                    row(ui, w, "name", "", None, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let mut text = String::from("desktop-livingroom-1a2b");
+                            let edit =
+                                egui::TextEdit::singleline(&mut text).desired_width(INPUT_WIDTH);
+                            ui.add(edit);
+                            let _ = ui.button(T::RenameDone.text(Lang::Fr));
+                            last = ui.button(T::Cancel.text(Lang::Fr)).rect;
+                        });
+                    });
+                    row(ui, w, "of", "", None, |ui| {
+                        next = ui.label("x").rect;
+                    });
+                });
+            });
+            out.textures_delta.clear();
+        }
+        assert!(last.top() > 40.0, "wrapped twice: {last:?}");
+        assert!(next.top() >= last.bottom() + 8.0, "{last:?} {next:?}");
     }
 
     /// Runs one frame of `app` with `events` in a 680x760 window.
