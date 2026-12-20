@@ -1793,21 +1793,7 @@ fn row(
     widget: impl FnOnce(&mut egui::Ui),
 ) {
     ui.label(key_label(key, ROW_LANG.with(|l| l.get())));
-    let id = ui.next_auto_id().with("row widget");
-    let h = ui.data(|d| d.get_temp(id));
-    let r = ui.allocate_ui_with_layout(
-        egui::vec2(INPUT_WIDTH, h.unwrap_or(ui.spacing().interact_size.y)),
-        egui::Layout::left_to_right(egui::Align::Min),
-        |ui| {
-            ui.set_width(INPUT_WIDTH);
-            widget(ui);
-        },
-    );
-    let drawn = r.response.rect.height();
-    if h != Some(drawn) {
-        ui.data_mut(|d| d.insert_temp(id, drawn));
-        ui.ctx().request_repaint();
-    }
+    as_tall_as_drawn(ui, INPUT_WIDTH, widget);
     ui.horizontal(|ui| {
         ui.set_width(width.max(60.0));
         let text = match error {
@@ -1817,6 +1803,27 @@ fn row(
         ui.add(egui::Label::new(text.small()).wrap());
     });
     ui.end_row();
+}
+
+/// A grid cell `width` wide holding what `add` draws left to right, as tall
+/// as it was drawn the frame before: laid out one line high, a cell whose
+/// text wraps to more lines would run into the row below.
+fn as_tall_as_drawn(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) {
+    let id = ui.next_auto_id().with("row widget");
+    let h = ui.data(|d| d.get_temp(id));
+    let r = ui.allocate_ui_with_layout(
+        egui::vec2(width, h.unwrap_or(ui.spacing().interact_size.y)),
+        egui::Layout::left_to_right(egui::Align::Min),
+        |ui| {
+            ui.set_width(width);
+            add(ui);
+        },
+    );
+    let drawn = r.response.rect.height();
+    if h != Some(drawn) {
+        ui.data_mut(|d| d.insert_temp(id, drawn));
+        ui.ctx().request_repaint();
+    }
 }
 
 /// How wide what `add` draws on one line is, drawn nowhere and not clicked.
@@ -4055,7 +4062,10 @@ impl eframe::App for InfoApp {
         let t = |k: T| k.text(self.lang);
         let line = |ui: &mut egui::Ui, key: &str, value: &str| {
             ui.label(egui::RichText::new(key).weak());
-            ui.add(egui::Label::new(value).wrap());
+            let value_w = ui.available_width();
+            as_tall_as_drawn(ui, value_w, |ui| {
+                ui.add(egui::Label::new(value).wrap());
+            });
             ui.end_row();
         };
         // What does not fit on the monitor scrolls.
@@ -4075,7 +4085,8 @@ impl eframe::App for InfoApp {
                                 // Its own version, and an update to this
                                 // one's when it differs.
                                 ui.label(egui::RichText::new(t(T::Helper)).weak());
-                                ui.horizontal(|ui| {
+                                let value_w = ui.available_width();
+                                as_tall_as_drawn(ui, value_w, |ui| {
                                     ui.label(h.version.as_deref().unwrap_or("?"));
                                     let note = self
                                         .helper_note
@@ -4125,7 +4136,8 @@ impl eframe::App for InfoApp {
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .clone();
-                            ui.horizontal(|ui| match state {
+                            let value_w = ui.available_width();
+                            as_tall_as_drawn(ui, value_w, |ui| match state {
                                 UpdateState::Checking => {
                                     ui.label(t(T::Checking));
                                 }
@@ -5014,6 +5026,43 @@ mod tests {
         }
         assert!(last.top() > 40.0, "wrapped twice: {last:?}");
         assert!(next.top() >= last.bottom() + 8.0, "{last:?} {next:?}");
+    }
+
+    #[test]
+    fn a_value_wrapped_to_more_lines_in_the_info_grid_stays_out_of_the_next_row() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let error = "cannot get https://api.github.com/repos/jollaman999/floe/releases/latest: \
+                     io: Failed to lookup address information: Temporary failure in name \
+                     resolution";
+        let (mut value, mut log) = (egui::Rect::NOTHING, egui::Rect::NOTHING);
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(480.0, 420.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::Grid::new("program").num_columns(2).show(ui, |ui| {
+                    ui.label("License");
+                    ui.label("Apache-2.0");
+                    ui.end_row();
+                    ui.label("Update");
+                    let w = ui.available_width();
+                    as_tall_as_drawn(ui, w, |ui| {
+                        value = ui.add(egui::Label::new(error).wrap()).rect;
+                    });
+                    ui.end_row();
+                    log = ui.label("log").rect;
+                    ui.end_row();
+                });
+            });
+            out.textures_delta.clear();
+        }
+        assert!(value.height() > 40.0, "three lines or more: {value:?}");
+        assert!(log.top() >= value.bottom(), "{value:?} {log:?}");
     }
 
     /// Runs one frame of `app` with `events` in a 680x760 window.
