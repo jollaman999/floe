@@ -11,8 +11,11 @@
 #               tag is on HEAD and pushed: builds floe-linux-x86_64 (glibc
 #               2.31 and newer, RHEL 9 included) in a Debian 11 container and
 #               floe-windows-x86_64.exe (only Windows' own DLLs, the C runtime
-#               linked in) in a Debian 12 one (Docker), both into dist/, wraps the Linux program into a .deb and an
-#               .rpm (packaging/linux/build.sh, needs dpkg-deb and rpmbuild),
+#               linked in) in a Debian 12 one (Docker), both into dist/,
+#               signs the Windows one with Floe's own certificate
+#               (Authenticode, osslsigncode in Docker), wraps the Linux
+#               program into a .deb and an .rpm (packaging/linux/build.sh,
+#               needs dpkg-deb and rpmbuild),
 #               takes the macOS programs and Floe.app bundles CI built for
 #               the tag and signs them with Floe's own certificate
 #               (rcodesign, fetched into target/tools when it is not
@@ -23,9 +26,10 @@
 COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null)
 IMAGE := floe-release:$(shell sha256sum scripts/release/Dockerfile | cut -c1-12)
 LINUX_IMAGE := floe-release-linux:$(shell sha256sum scripts/release/linux/Dockerfile | cut -c1-12)
+SIGN_IMAGE := floe-release-sign:$(shell sha256sum scripts/release/sign/Dockerfile | cut -c1-12)
 DIST := dist
 
-.PHONY: all build update test static release release-check sign sign-macos clean image packages
+.PHONY: all build update test static release release-check sign sign-macos sign-windows clean image packages
 
 all: build
 
@@ -205,7 +209,53 @@ sign-macos: $(RCODESIGN)
 		rm -rf "$$work" "$$tgz"; \
 	done
 
-# release builds the Linux and Windows programs and the .deb and .rpm of the
+# The Windows program is signed (Authenticode) with the same certificate and
+# key as the macOS ones. Windows shows the signature, its signer Floe, and
+# checks that the program is unchanged, but does not trust the self-signed
+# certificate unless it is added to the computer's trusted roots. The
+# signature is timestamped (RFC 3161) so it stays valid after the
+# certificate expires.
+WINDOWS_SIGNING_KEY ?= $(MACOS_SIGNING_KEY)
+WINDOWS_SIGNING_CERT ?= $(MACOS_SIGNING_CERT)
+WINDOWS_TIMESTAMP_URL ?= http://timestamp.digicert.com
+WINDOWS_PROGRAM := $(DIST)/floe-windows-x86_64.exe
+
+# sign-windows signs $(WINDOWS_PROGRAM) in place with SHA-256, in the
+# osslsigncode container (scripts/release/sign), the certificate and key
+# mounted read-only, and checks the signature. Without the certificate or
+# key the program stays unsigned, with a warning, so others can still build.
+# A timestamp server that does not answer leaves the signature without a
+# timestamp, with a warning. A program left half signed is taken away.
+sign-windows:
+	@if [ ! -f "$(WINDOWS_SIGNING_KEY)" ] || [ ! -f "$(WINDOWS_SIGNING_CERT)" ]; then \
+		echo "warning: no $(WINDOWS_SIGNING_KEY) or $(WINDOWS_SIGNING_CERT): $(WINDOWS_PROGRAM) is not signed" >&2; \
+		exit 0; \
+	fi; \
+	docker image inspect $(SIGN_IMAGE) >/dev/null 2>&1 || docker build -t $(SIGN_IMAGE) scripts/release/sign || exit 1; \
+	in_sign_docker() { \
+		docker run --rm -u $$(id -u):$$(id -g) \
+			-v "$(abspath $(WINDOWS_SIGNING_CERT))":/sign/cert.pem:ro \
+			-v "$(abspath $(WINDOWS_SIGNING_KEY))":/sign/key.pem:ro \
+			-v "$(abspath $(DIST))":/dist -w /dist $(SIGN_IMAGE) "$$@"; \
+	}; \
+	f=$(notdir $(WINDOWS_PROGRAM)); \
+	rm -f "$(WINDOWS_PROGRAM).signed"; \
+	sign() { \
+		in_sign_docker osslsigncode sign -certs /sign/cert.pem -key /sign/key.pem -h sha256 \
+			-n Floe -i https://github.com/$(REPO) "$$@" -in "$$f" -out "$$f.signed"; \
+	}; \
+	if ! sign -ts $(WINDOWS_TIMESTAMP_URL); then \
+		rm -f "$(WINDOWS_PROGRAM).signed"; \
+		sign || { rm -f "$(WINDOWS_PROGRAM)" "$(WINDOWS_PROGRAM).signed"; echo "$(WINDOWS_PROGRAM) not signed" >&2; exit 1; }; \
+		echo "warning: timestamping at $(WINDOWS_TIMESTAMP_URL) failed: $(WINDOWS_PROGRAM) is signed without a timestamp" >&2; \
+	fi; \
+	mv "$(WINDOWS_PROGRAM).signed" "$(WINDOWS_PROGRAM)" \
+		&& in_sign_docker osslsigncode verify -CAfile /sign/cert.pem \
+			-TSA-CAfile /etc/ssl/certs/ca-certificates.crt -in "$$f" \
+		|| { rm -f "$(WINDOWS_PROGRAM)"; echo "$(WINDOWS_PROGRAM) not signed" >&2; exit 1; }
+
+# release builds the Linux and Windows programs, signs the Windows one
+# (sign-windows), makes the .deb and .rpm of the
 # Linux one while CI builds the macOS ones for the tag, waits for that run and
 # takes its two programs and two bundles, signs those (sign-macos), writes
 # SHA256SUMS for all eight files with the
@@ -218,6 +268,7 @@ release: release-check image
 	$(IN_DOCKER) cargo build --release -p floe --target x86_64-pc-windows-gnu
 	cp target/release-docker-linux/release/floe $(DIST)/floe-linux-x86_64
 	cp target/release-docker/x86_64-pc-windows-gnu/release/floe.exe $(DIST)/floe-windows-x86_64.exe
+	$(MAKE) --no-print-directory sign-windows
 	packaging/linux/build.sh $(VERSION) $(DIST)/floe-linux-x86_64 $(DIST)
 	@export GH_TOKEN=$$(gh auth token -u $(GH_USER)) || exit 1; \
 	sha=$$(git rev-parse HEAD); run=; tries=0; \
