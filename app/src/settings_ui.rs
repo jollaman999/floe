@@ -2400,25 +2400,31 @@ impl SettingsApp {
                         t(T::ScreensSummary),
                         shown_error.as_deref(),
                         |ui| {
-                            let edit = egui::TextEdit::singleline(new_name)
-                                .hint_text(t(T::NewName))
-                                .desired_width(INPUT_WIDTH - 70.0);
-                            let r =
-                                text_menu(ui, edit, false, [t(T::Cut), t(T::Copy), t(T::Paste)]);
-                            typing |= r.has_focus();
-                            let enter =
-                                r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            if ui.button(t(T::Add)).clicked() || enter {
-                                match layout::check_name(&form.screens, new_name) {
-                                    Ok(name) => {
-                                        layout::add(&mons, &mut form.screens, name);
-                                        *selected = form.screens.len() - 1;
-                                        new_name.clear();
-                                        *name_error = None;
+                            ui.horizontal_wrapped(|ui| {
+                                let edit = egui::TextEdit::singleline(new_name)
+                                    .hint_text(t(T::NewName))
+                                    .desired_width(INPUT_WIDTH - 70.0);
+                                let r = text_menu(
+                                    ui,
+                                    edit,
+                                    false,
+                                    [t(T::Cut), t(T::Copy), t(T::Paste)],
+                                );
+                                typing |= r.has_focus();
+                                let enter =
+                                    r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                if ui.button(t(T::Add)).clicked() || enter {
+                                    match layout::check_name(&form.screens, new_name) {
+                                        Ok(name) => {
+                                            layout::add(&mons, &mut form.screens, name);
+                                            *selected = form.screens.len() - 1;
+                                            new_name.clear();
+                                            *name_error = None;
+                                        }
+                                        Err(e) => *name_error = Some(e),
                                     }
-                                    Err(e) => *name_error = Some(e),
                                 }
-                            }
+                            });
                         },
                     );
                     if form.screens.is_empty() {
@@ -2437,50 +2443,55 @@ impl SettingsApp {
                         t(T::SelectedSummary),
                         shown_error.as_deref(),
                         |ui| {
-                            if let Some((_, text)) = renaming.as_mut() {
-                                let edit = egui::TextEdit::singleline(text)
-                                    .desired_width(INPUT_WIDTH - 170.0);
-                                let r = text_menu(
-                                    ui,
-                                    edit,
-                                    false,
-                                    [t(T::Cut), t(T::Copy), t(T::Paste)],
-                                );
-                                typing |= r.has_focus();
-                                let enter =
-                                    r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                let done = ui.button(t(T::RenameDone)).clicked() || enter;
-                                let cancel = ui.button(t(T::Cancel)).clicked();
-                                if done {
-                                    let typed = text.clone();
-                                    match layout::rename(&mut form.screens, *selected, &typed) {
-                                        Ok(()) => {
-                                            *renaming = None;
-                                            *rename_error = None;
+                            ui.horizontal_wrapped(|ui| {
+                                if let Some((_, text)) = renaming.as_mut() {
+                                    let edit = egui::TextEdit::singleline(text)
+                                        .desired_width(INPUT_WIDTH - 170.0);
+                                    let r = text_menu(
+                                        ui,
+                                        edit,
+                                        false,
+                                        [t(T::Cut), t(T::Copy), t(T::Paste)],
+                                    );
+                                    typing |= r.has_focus();
+                                    let enter = r.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                    let done = ui.button(t(T::RenameDone)).clicked() || enter;
+                                    let cancel = ui.button(t(T::Cancel)).clicked();
+                                    if done {
+                                        let typed = text.clone();
+                                        match layout::rename(&mut form.screens, *selected, &typed) {
+                                            Ok(()) => {
+                                                *renaming = None;
+                                                *rename_error = None;
+                                            }
+                                            Err(e) => *rename_error = Some(e),
                                         }
-                                        Err(e) => *rename_error = Some(e),
+                                    } else if cancel {
+                                        *renaming = None;
+                                        *rename_error = None;
                                     }
-                                } else if cancel {
-                                    *renaming = None;
-                                    *rename_error = None;
+                                    return;
                                 }
-                                return;
-                            }
-                            egui::ComboBox::from_id_salt("selected")
-                                .width(INPUT_WIDTH - 170.0)
-                                .selected_text(form.screens[*selected].name.as_str())
-                                .show_ui(ui, |ui| {
-                                    for (i, s) in screens_now.iter().enumerate() {
-                                        ui.selectable_value(selected, i, s.name.as_str());
-                                    }
-                                });
-                            if ui.button(t(T::Rename)).clicked() {
-                                *renaming = Some((*selected, form.screens[*selected].name.clone()));
-                            }
-                            if ui.button(t(T::Remove)).clicked() {
-                                layout::remove(&mut form.screens, *selected);
-                                *selected = (*selected).min(form.screens.len().saturating_sub(1));
-                            }
+                                egui::ComboBox::from_id_salt("selected")
+                                    .width(INPUT_WIDTH - 170.0)
+                                    .truncate()
+                                    .selected_text(form.screens[*selected].name.as_str())
+                                    .show_ui(ui, |ui| {
+                                        for (i, s) in screens_now.iter().enumerate() {
+                                            ui.selectable_value(selected, i, s.name.as_str());
+                                        }
+                                    });
+                                if ui.button(t(T::Rename)).clicked() {
+                                    *renaming =
+                                        Some((*selected, form.screens[*selected].name.clone()));
+                                }
+                                if ui.button(t(T::Remove)).clicked() {
+                                    layout::remove(&mut form.screens, *selected);
+                                    *selected =
+                                        (*selected).min(form.screens.len().saturating_sub(1));
+                                }
+                            });
                         },
                     );
                     if form.screens.is_empty() {
