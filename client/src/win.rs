@@ -43,6 +43,8 @@ use crate::winmap::{self, Input, Repeating};
 
 const SCREEN_POLL: Duration = Duration::from_secs(1);
 const STATS_EVERY: Duration = Duration::from_secs(1);
+/// How often the lock screen helper looks for another input desktop.
+const DESKTOP_POLL: Duration = Duration::from_millis(200);
 
 const _: () = {
     assert!(winmap::MOUSEEVENTF_MOVE == km::MOUSEEVENTF_MOVE);
@@ -76,17 +78,20 @@ fn log(msg: impl AsRef<str>) {
 
 /// Makes the process DPI aware, opens the clipboard and starts the injector
 /// thread. The first screen layout is sent as [`Event::Screen`] before this
-/// returns.
+/// returns. The lock screen helper (`agent`) opens no clipboard, injects
+/// only on its thread, and moves that thread to the input desktop, injecting
+/// while that is another than the user's.
 pub(crate) fn start(
     events: Sender<Event>,
     status: Arc<Status>,
+    agent: bool,
 ) -> Result<(InjectorHandle, JoinHandle<()>), ClientError> {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     let layout = Layout::read().ok_or_else(|| ClientError::Injector("no monitor found".into()))?;
     log(format!("virtual desktop {}", layout.desk));
-    let clip = join_clipboard();
+    let clip = if agent { None } else { join_clipboard() };
     let _ = events.send(Event::Screen(layout.screen.clone()));
     let (tx, rx) = cmd_channel();
     let shared = Arc::new(Shared::new(
@@ -103,22 +108,24 @@ pub(crate) fn start(
             inputs: Vec::new(),
             failing: false,
             failures: 0,
+            paused: agent,
         },
         &rx,
     ));
-    let direct = shared.clone();
+    let direct = (!agent).then(|| shared.clone() as Arc<dyn crate::inject::DirectMotion>);
     let thread = thread::Builder::new()
         .name("inject".into())
         .spawn(move || {
             proto::prio::raise_current_thread("inject");
-            let why = run(&shared, &rx);
+            let follow = agent.then(crate::windesk::Follow::new);
+            let why = run(&shared, &rx, follow);
             let _ = shared.lock().events.send(Event::InjectorFailed(why));
         })?;
     Ok((
         InjectorHandle {
             cmds: tx,
             clip,
-            direct: Some(direct),
+            direct,
         },
         thread,
     ))
@@ -259,14 +266,36 @@ struct Injector {
     /// The last `SendInput` failed; the next success is logged.
     failing: bool,
     failures: u64,
+    /// Nothing is sent: the lock screen helper's thread is on the user's
+    /// desktop, which is the user's client's.
+    paused: bool,
 }
 
-/// The `inject` thread: runs until the connection side goes away; returns why.
-fn run(shared: &Shared<Injector>, rx: &CmdReceiver) -> String {
+/// The `inject` thread: runs until the connection side goes away; returns
+/// why. With `follow` (the lock screen helper), the thread goes where the
+/// input goes, every [`DESKTOP_POLL`].
+fn run(
+    shared: &Shared<Injector>,
+    rx: &CmdReceiver,
+    mut follow: Option<crate::windesk::Follow>,
+) -> String {
     let mut batch = Vec::new();
     let mut screen_at = Instant::now();
+    let mut desk_at: Option<Instant> = None;
+    let wait = if follow.is_some() {
+        DESKTOP_POLL
+    } else {
+        SCREEN_POLL
+    };
     loop {
-        match rx.recv_timeout(SCREEN_POLL) {
+        if let Some(f) = &mut follow
+            && desk_at.is_none_or(|at| at.elapsed() >= DESKTOP_POLL)
+        {
+            let injects = f.step();
+            shared.lock().paused = !injects;
+            desk_at = Some(Instant::now());
+        }
+        match rx.recv_timeout(wait) {
             Ok(c) => {
                 batch.push(c);
                 batch.extend(rx.try_iter());
@@ -350,6 +379,9 @@ impl Injector {
 
     /// `SendInput`, logging when it starts and stops failing.
     fn send(&mut self, records: &[INPUT]) {
+        if self.paused {
+            return;
+        }
         let sent = unsafe {
             SendInput(
                 records.len() as u32,

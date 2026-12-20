@@ -1,0 +1,1316 @@
+//! The lock screen helper of a Windows client: the input reaches the UAC
+//! prompt, the lock screen and the logon screen too.
+//!
+//! Those are on secure desktops, which only SYSTEM opens, so the user's
+//! client cannot inject there. Turned on (the settings window, or
+//! `floe install client --secure-desktop`), after one UAC prompt:
+//!
+//! - the program is copied to `%ProgramFiles%\Floe\floe.exe`, where users
+//!   cannot change it, with its version beside it (`floe.version`), which
+//!   users can read;
+//! - `%ProgramData%\floe` is made anew, for SYSTEM and Administrators
+//!   alone, and holds the helper's settings (`agent.conf`: the server, the
+//!   pairing string with the server's key, the client's name, as the user's
+//!   settings have them) and its log (`agent.log`);
+//! - the service `Floe` (LocalSystem, started at boot) is registered and
+//!   started. It keeps one `floe agent` running as SYSTEM in the session at
+//!   the console, started again when it ends or the console session changes.
+//!
+//! The helper connects under the client's name only while another desktop
+//! than the user's gets the input; the user's client lets go then, and the
+//! server hands the cursor from one to the other (see the client's `turn`).
+//! It injects input and nothing else: no clipboard, files or drags.
+//!
+//! The elevated process (`floe service install|config|update|uninstall`) is
+//! this program started through UAC. It reads the user's settings from the
+//! file named on its command line, never the secret itself from there, and
+//! tells how it went in its exit code only: it writes nothing where the
+//! user may. `update` downloads this version's release and checks it as an
+//! update is, instead of copying the user's program.
+
+// Elsewhere only the parts its tests try are used.
+#![cfg_attr(not(windows), allow(dead_code))]
+
+use std::path::{Path, PathBuf};
+
+use crate::config;
+
+/// The helper's settings, in its folder.
+const AGENT_CONF: &str = "agent.conf";
+/// The log of the service and the helper, in its folder.
+const AGENT_LOG: &str = "agent.log";
+/// The helper's program version, beside its program.
+const VERSION_FILE: &str = "floe.version";
+/// Beside the user's settings: a hash of the helper's settings as last
+/// given, to tell when they are out of date.
+const GIVEN_FILE: &str = "helper.sum";
+
+/// Exit codes of the elevated `floe service`.
+const OK: u32 = 0;
+const FAILED: u32 = 1;
+const USAGE: u32 = 2;
+const NO_SETTINGS: u32 = 3;
+const NO_SERVER_KEY: u32 = 4;
+/// What starting it through UAC gives when the prompt was declined
+/// (`ERROR_CANCELLED`).
+const CANCELLED: u32 = 1223;
+
+/// Why turning the helper on or off, giving it the settings or updating it
+/// did not happen. The windows tell it in their own language; the command
+/// line in English ([`std::fmt::Display`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Problem {
+    /// The administrator approval (UAC) was declined.
+    Declined,
+    /// The settings name no server or no pairing string yet.
+    NoSettings,
+    /// The server's key is not known yet.
+    NoServerKey,
+    /// The elevated process failed with this exit code: why is in
+    /// [`log_path`], for administrators.
+    Failed(u32),
+    /// Windows refused something before that, as it says.
+    Other(String),
+}
+
+impl Problem {
+    /// The problem an exit code of the elevated `floe service` stands for;
+    /// `None` for success.
+    fn of_exit(code: u32) -> Option<Problem> {
+        match code {
+            OK => None,
+            CANCELLED => Some(Problem::Declined),
+            NO_SETTINGS => Some(Problem::NoSettings),
+            NO_SERVER_KEY => Some(Problem::NoServerKey),
+            code => Some(Problem::Failed(code)),
+        }
+    }
+}
+
+impl std::fmt::Display for Problem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Problem::Declined => f.write_str("the administrator approval (UAC) was declined"),
+            Problem::NoSettings => {
+                f.write_str("the settings name no server or no pairing string yet")
+            }
+            Problem::NoServerKey => f.write_str(
+                "the server's key is not known yet: let this client connect to the server \
+                 once, then try again",
+            ),
+            Problem::Failed(code) => write!(
+                f,
+                "it did not work (exit code {code}); an administrator can read why in {}",
+                log_path().display()
+            ),
+            Problem::Other(e) => f.write_str(e),
+        }
+    }
+}
+
+/// The log of the service and the helper.
+pub fn log_path() -> PathBuf {
+    data_dir().join(AGENT_LOG)
+}
+
+/// Why the helper's settings cannot be made, and the exit code for it.
+#[derive(Debug, PartialEq, Eq)]
+struct Refusal {
+    code: u32,
+    why: String,
+}
+
+/// The helper's settings file, from the user's settings `cfg`: the same
+/// server and name, and the pairing string with the key of the server, as
+/// the pairing string names it or as the client took it on first use
+/// (noted in `known`). Without a key the helper would take another server
+/// than the user's client does: refused until one is known.
+fn agent_text_of(
+    cfg: &config::Config,
+    known: &Path,
+    hostname: Option<String>,
+) -> Result<String, Refusal> {
+    let no_settings = |what: &str| Refusal {
+        code: NO_SETTINGS,
+        why: format!("the settings have no {what}"),
+    };
+    let server = cfg.server.as_deref().ok_or_else(|| no_settings("server"))?;
+    let pairing = cfg
+        .secret
+        .as_deref()
+        .ok_or_else(|| no_settings("pairing string"))?;
+    let (secret, key) = config::split_pairing(pairing);
+    let key = key.map_err(|e| Refusal {
+        code: NO_SETTINGS,
+        why: e,
+    })?;
+    let pinned = match key {
+        Some(_) => pairing.to_string(),
+        None => {
+            let known = proto::Trust::FirstUse(known.to_path_buf())
+                .expected(secret)
+                .map_err(|e| Refusal {
+                    code: FAILED,
+                    why: format!("{}: {e}", known.display()),
+                })?
+                .ok_or_else(|| Refusal {
+                    code: NO_SERVER_KEY,
+                    why: "the server's key is not known yet".into(),
+                })?;
+            config::with_key(pairing, &known)
+        }
+    };
+    let name = cfg
+        .name
+        .clone()
+        .or(hostname)
+        .unwrap_or_else(|| "floe-client".into());
+    Ok(format!(
+        "# The settings of Floe's lock screen helper, as the client of this\n\
+         # computer's user has them. Written by `floe service`; only SYSTEM and\n\
+         # Administrators may read this file.\n\
+         server = {server}\n\
+         secret = {pinned}\n\
+         name = {name}\n"
+    ))
+}
+
+/// The helper's settings from the user's settings file `user_conf`.
+fn agent_text(user_conf: &Path) -> Result<String, Refusal> {
+    let cfg = config::load(user_conf).map_err(|e| Refusal {
+        code: NO_SETTINGS,
+        why: format!("{}: {e}", user_conf.display()),
+    })?;
+    agent_text_of(
+        &cfg,
+        &user_conf.with_file_name(config::KNOWN_FILE),
+        config::hostname(),
+    )
+}
+
+/// The SHA-256 of the helper's settings, noted beside the user's settings
+/// once given.
+fn sum(text: &str) -> String {
+    ring::digest::digest(&ring::digest::SHA256, text.as_bytes())
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// `a` as one argument on a Windows command line: in quotes when it has
+/// spaces or quotes, backslashes before a quote doubled, as
+/// `CommandLineToArgvW` reads it back.
+fn quote_arg(a: &str) -> String {
+    if !a.is_empty() && !a.contains([' ', '\t', '\n', '"']) {
+        return a.to_string();
+    }
+    let mut out = String::from('"');
+    let mut slashes = 0;
+    for c in a.chars() {
+        if c == '\\' {
+            slashes += 1;
+            continue;
+        }
+        let n = if c == '"' { slashes * 2 + 1 } else { slashes };
+        out.extend(std::iter::repeat_n('\\', n));
+        out.push(c);
+        slashes = 0;
+    }
+    out.extend(std::iter::repeat_n('\\', slashes * 2));
+    out.push('"');
+    out
+}
+
+/// The `icacls` arguments that leave `dir` and what is made in it to SYSTEM
+/// and Administrators alone: nothing inherited, nothing else granted.
+fn acl_args(dir: &Path) -> Vec<String> {
+    vec![
+        dir.display().to_string(),
+        "/inheritance:r".into(),
+        "/grant:r".into(),
+        "*S-1-5-18:(OI)(CI)F".into(),
+        "/grant:r".into(),
+        "*S-1-5-32-544:(OI)(CI)F".into(),
+    ]
+}
+
+/// The folder of the helper's settings and log.
+fn data_dir() -> PathBuf {
+    std::env::var_os("ProgramData")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from)
+        .join("floe")
+}
+
+/// The folder of the helper's program.
+fn program_dir() -> PathBuf {
+    std::env::var_os("ProgramFiles")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| PathBuf::from(r"C:\Program Files"), PathBuf::from)
+        .join("Floe")
+}
+
+/// This program's version as the helper's version file has it.
+const OWN_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("FLOE_COMMIT"), ")");
+
+/// Whether the version file's `text` is another version than this one's
+/// (the commit aside).
+fn other_version(text: &str) -> bool {
+    text.split_whitespace().next() != Some(env!("CARGO_PKG_VERSION"))
+}
+
+/// Whether the helper can be had here (Windows).
+pub fn available() -> bool {
+    cfg!(windows)
+}
+
+/// What the settings and info windows show of the helper.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct State {
+    /// The service is registered.
+    pub on: bool,
+    /// The helper's version, as its version file says.
+    pub version: Option<String>,
+    /// That is another version than this program's.
+    pub other_version: bool,
+    /// The user's settings changed since the helper was given them.
+    pub stale: bool,
+}
+
+#[cfg(not(windows))]
+pub fn state() -> State {
+    State::default()
+}
+
+#[cfg(not(windows))]
+pub fn turn_on() -> Result<(), Problem> {
+    Err(Problem::Other(
+        "the lock screen helper is for Windows".into(),
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn turn_on_after(_wait: std::time::Duration) -> Result<(), Problem> {
+    turn_on()
+}
+
+#[cfg(not(windows))]
+pub fn turn_off() -> Result<(), Problem> {
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn give_settings() -> Result<(), Problem> {
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn update() -> Result<(), Problem> {
+    turn_on()
+}
+
+#[cfg(not(windows))]
+pub fn command(_args: &[String]) -> std::process::ExitCode {
+    eprintln!("floe: the lock screen helper is for Windows");
+    std::process::ExitCode::FAILURE
+}
+
+#[cfg(not(windows))]
+pub fn agent() -> std::process::ExitCode {
+    eprintln!("floe: the lock screen helper is for Windows");
+    std::process::ExitCode::FAILURE
+}
+
+#[cfg(windows)]
+pub use win::{agent, command, give_settings, state, turn_off, turn_on, turn_on_after, update};
+
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+    use std::fs;
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::process::ExitCode;
+    use std::sync::atomic::{AtomicPtr, Ordering};
+    use std::time::{Duration, Instant};
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_CALL_NOT_IMPLEMENTED, HANDLE, NO_ERROR, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::Security::{
+        DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
+        TOKEN_ADJUST_SESSIONID, TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+        TOKEN_QUERY, TokenPrimary, TokenSessionId,
+    };
+    use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
+    use windows_sys::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
+    use windows_sys::Win32::System::Services::{
+        ChangeServiceConfig2W, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
+        OpenSCManagerW, OpenServiceW, QueryServiceStatus, RegisterServiceCtrlHandlerExW, SC_ACTION,
+        SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT,
+        SERVICE_ACCEPT_SESSIONCHANGE, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
+        SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION,
+        SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SESSIONCHANGE,
+        SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL,
+        SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING,
+        SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STOPPED,
+        SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus,
+        StartServiceCtrlDispatcherW, StartServiceW,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NO_WINDOW, CreateEventW, CreateProcessAsUserW, GetCurrentProcess,
+        GetExitCodeProcess, OpenProcessToken, PROCESS_INFORMATION, STARTUPINFOW, SetEvent,
+        TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
+    };
+
+    use super::*;
+
+    const SERVICE: &str = client::windesk::SERVICE;
+    /// How often the service looks at the console session and the helper,
+    /// besides when told of a session change.
+    const LOOK_EVERY: Duration = Duration::from_secs(1);
+    /// The longest wait between starts of a helper that keeps ending.
+    const START_DELAY_MAX: Duration = Duration::from_secs(60);
+    /// A helper that ran this long before it ended is started again at once.
+    const RAN_LONG: Duration = Duration::from_secs(30);
+    /// How long the service is given to stop.
+    const STOP_WAIT: Duration = Duration::from_secs(15);
+    /// The longest the elevated process is waited for (`update` downloads).
+    const ELEVATED_WAIT: Duration = Duration::from_secs(300);
+    /// A log past this size is kept as `agent.log.old` when the service starts.
+    const LOG_LIMIT: u64 = 10 * 1024 * 1024;
+
+    fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        s.as_ref().encode_wide().chain(Some(0)).collect()
+    }
+
+    // ---- What the user's windows ask (no elevation) ----
+
+    /// A service handle, closed when dropped.
+    struct Sc(SC_HANDLE);
+
+    impl Drop for Sc {
+        fn drop(&mut self) {
+            // SAFETY: opened by OpenSCManagerW, OpenServiceW or CreateServiceW.
+            unsafe { CloseServiceHandle(self.0) };
+        }
+    }
+
+    fn manager(access: u32) -> io::Result<Sc> {
+        // SAFETY: a plain call.
+        let h = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), access) };
+        if h.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Sc(h))
+    }
+
+    fn open_service(scm: &Sc, access: u32) -> io::Result<Sc> {
+        let name = wide(SERVICE);
+        // SAFETY: the name lives through the call.
+        let h = unsafe { OpenServiceW(scm.0, name.as_ptr(), access) };
+        if h.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Sc(h))
+    }
+
+    fn query(svc: &Sc) -> io::Result<SERVICE_STATUS> {
+        // SAFETY: the status is written into a local.
+        unsafe {
+            let mut st: SERVICE_STATUS = std::mem::zeroed();
+            if QueryServiceStatus(svc.0, &mut st) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(st)
+        }
+    }
+
+    /// Whether the service is registered.
+    fn registered() -> bool {
+        manager(SC_MANAGER_CONNECT)
+            .and_then(|m| open_service(&m, SERVICE_QUERY_STATUS))
+            .is_ok()
+    }
+
+    pub fn state() -> State {
+        let on = registered();
+        if !on {
+            return State::default();
+        }
+        let version = fs::read_to_string(program_dir().join(VERSION_FILE))
+            .ok()
+            .map(|v| v.trim().to_string());
+        let other_version = version.as_deref().is_none_or(other_version);
+        let stale = crate::config::path()
+            .and_then(|p| {
+                let text = agent_text(&p).ok()?;
+                let given = fs::read_to_string(p.with_file_name(GIVEN_FILE)).ok();
+                Some(given.as_deref().map(str::trim) != Some(sum(&text).as_str()))
+            })
+            .unwrap_or(false);
+        State {
+            on,
+            version,
+            other_version,
+            stale,
+        }
+    }
+
+    /// Runs this program as `floe service ARGS` through UAC and waits for it.
+    fn elevated(args: &[&str]) -> Result<(), Problem> {
+        use windows::Win32::UI::Shell::{
+            SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+        };
+        use windows::core::PCWSTR;
+        let exe = proto::exe::current_exe().map_err(|e| Problem::Other(e.to_string()))?;
+        let params = std::iter::once("service")
+            .chain(args.iter().copied())
+            .map(quote_arg)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let (verb, file, params) = (wide("runas"), wide(&exe), wide(&params));
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+            lpVerb: PCWSTR(verb.as_ptr()),
+            lpFile: PCWSTR(file.as_ptr()),
+            lpParameters: PCWSTR(params.as_ptr()),
+            nShow: 0,
+            ..Default::default()
+        };
+        // SAFETY: the strings live through the call.
+        if let Err(e) = unsafe { ShellExecuteExW(&mut info) } {
+            // HRESULT_FROM_WIN32(ERROR_CANCELLED): the prompt was declined.
+            if e.code().0 as u32 == 0x8007_0000 | CANCELLED {
+                return Err(Problem::Declined);
+            }
+            return Err(Problem::Other(format!(
+                "cannot ask for administrator approval: {e}"
+            )));
+        }
+        let process = info.hProcess.0;
+        if process.is_null() {
+            return Err(Problem::Other("the elevated program did not start".into()));
+        }
+        // SAFETY: the process handle is ours to wait on and close.
+        let code = unsafe {
+            let waited = WaitForSingleObject(process, ELEVATED_WAIT.as_millis() as u32);
+            let mut code = FAILED;
+            if waited != WAIT_OBJECT_0 || GetExitCodeProcess(process, &mut code) == 0 {
+                code = FAILED;
+            }
+            CloseHandle(process);
+            code
+        };
+        match Problem::of_exit(code) {
+            None => Ok(()),
+            Some(p) => Err(p),
+        }
+    }
+
+    /// Notes that the helper has the settings of now.
+    fn note_given(conf: &Path) {
+        if let Ok(text) = agent_text(conf) {
+            let _ = fs::write(conf.with_file_name(GIVEN_FILE), sum(&text));
+        }
+    }
+
+    fn user_conf() -> Result<PathBuf, Problem> {
+        crate::config::path()
+            .ok_or_else(|| Problem::Other("no settings folder: set APPDATA".into()))
+    }
+
+    /// Why the helper's settings cannot be made now, as the elevated process
+    /// would say.
+    fn refused(r: Refusal) -> Problem {
+        Problem::of_exit(r.code).unwrap_or(Problem::Failed(FAILED))
+    }
+
+    /// Turns the helper on, or installs it again: asks for administrator
+    /// approval once.
+    pub fn turn_on() -> Result<(), Problem> {
+        let conf = user_conf()?;
+        // Refused here already, without a UAC prompt for nothing.
+        agent_text(&conf).map_err(refused)?;
+        let from = conf.display().to_string();
+        elevated(&["install", "--from", &from])?;
+        note_given(&conf);
+        Ok(())
+    }
+
+    /// [`turn_on`] once the helper's settings can be made, waiting up to
+    /// `wait` for that (the server's key taken by a client just started).
+    pub fn turn_on_after(wait: Duration) -> Result<(), Problem> {
+        let conf = user_conf()?;
+        let until = Instant::now() + wait;
+        while agent_text(&conf).is_err_and(|r| r.code == NO_SERVER_KEY) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        turn_on()
+    }
+
+    /// Turns the helper off: the service, its program and its folder go.
+    pub fn turn_off() -> Result<(), Problem> {
+        if !registered() {
+            return Ok(());
+        }
+        elevated(&["uninstall"])?;
+        if let Ok(conf) = user_conf() {
+            let _ = fs::remove_file(conf.with_file_name(GIVEN_FILE));
+        }
+        Ok(())
+    }
+
+    /// Gives the helper the user's settings of now.
+    pub fn give_settings() -> Result<(), Problem> {
+        let conf = user_conf()?;
+        agent_text(&conf).map_err(refused)?;
+        let from = conf.display().to_string();
+        elevated(&["config", "--from", &from])?;
+        note_given(&conf);
+        Ok(())
+    }
+
+    /// Puts this version's release in place of the helper's program.
+    pub fn update() -> Result<(), Problem> {
+        elevated(&["update"])
+    }
+
+    // ---- The elevated process ----
+
+    /// `floe service [install --from FILE | config --from FILE | update |
+    /// uninstall]`; with no arguments, the service itself, as the service
+    /// manager starts it.
+    pub fn command(args: &[String]) -> ExitCode {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let code = match args[..] {
+            [] => return run_service(),
+            ["install", "--from", from] => install(Path::new(from)),
+            ["config", "--from", from] => give(Path::new(from)),
+            ["update"] => replace_program(),
+            ["uninstall"] => uninstall(),
+            _ => USAGE,
+        };
+        ExitCode::from(code as u8)
+    }
+
+    /// Sends the output to the helper's log, kept in bounds when `turn`.
+    fn log_to_file(turn: bool) {
+        let log = data_dir().join(AGENT_LOG);
+        if turn && fs::metadata(&log).is_ok_and(|m| m.len() > LOG_LIMIT) {
+            let _ = fs::rename(&log, log.with_extension("log.old"));
+        }
+        let Ok(f) = fs::File::options().create(true).append(true).open(&log) else {
+            return;
+        };
+        use std::os::windows::io::IntoRawHandle;
+        let h = f.into_raw_handle();
+        // SAFETY: the handle stays open for the process.
+        unsafe {
+            SetStdHandle(STD_ERROR_HANDLE, h);
+            SetStdHandle(STD_OUTPUT_HANDLE, h);
+        }
+    }
+
+    fn log(msg: impl AsRef<str>) {
+        eprintln!("floe service: {}", msg.as_ref());
+    }
+
+    fn install(from: &Path) -> u32 {
+        let text = match agent_text(from) {
+            Ok(t) => t,
+            Err(r) => return r.code,
+        };
+        let exe = match proto::exe::current_exe() {
+            Ok(e) => e,
+            Err(_) => return FAILED,
+        };
+        let r = (|| -> Result<(), String> {
+            stop_service()?;
+            fresh_data_dir()?;
+            log_to_file(false);
+            log(format!(
+                "installing Floe {OWN_VERSION} as the lock screen helper"
+            ));
+            write_conf(&text)?;
+            put_program(&fs::read(&exe).map_err(|e| format!("{}: {e}", exe.display()))?)?;
+            register()?;
+            start_service()
+        })();
+        done(r)
+    }
+
+    fn give(from: &Path) -> u32 {
+        let text = match agent_text(from) {
+            Ok(t) => t,
+            Err(r) => return r.code,
+        };
+        log_to_file(false);
+        let r = (|| -> Result<(), String> {
+            if !data_dir().is_dir() || !registered() {
+                return Err("the lock screen helper is not installed".into());
+            }
+            stop_service()?;
+            write_conf(&text)?;
+            log("the helper's settings were given again");
+            start_service()
+        })();
+        done(r)
+    }
+
+    fn replace_program() -> u32 {
+        log_to_file(false);
+        let r = (|| -> Result<(), String> {
+            if !registered() {
+                return Err("the lock screen helper is not installed".into());
+            }
+            let program = crate::update::own_release()?;
+            stop_service()?;
+            put_program(&program)?;
+            log(format!("updated to Floe {OWN_VERSION}"));
+            start_service()
+        })();
+        done(r)
+    }
+
+    /// Not logged: the log goes with the folder.
+    fn uninstall() -> u32 {
+        let r = (|| -> Result<(), String> {
+            stop_service()?;
+            delete_service()?;
+            remove_dir(&program_dir())?;
+            remove_dir(&data_dir())
+        })();
+        done(r)
+    }
+
+    fn done(r: Result<(), String>) -> u32 {
+        match r {
+            Ok(()) => OK,
+            Err(e) => {
+                log(e);
+                FAILED
+            }
+        }
+    }
+
+    /// Removes `dir` and what is in it, trying a few times: the program
+    /// in it may still be held by a process that is ending.
+    fn remove_dir(dir: &Path) -> Result<(), String> {
+        let mut last = None;
+        for _ in 0..10 {
+            match fs::remove_dir_all(dir) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => last = Some(e),
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        Err(format!(
+            "{}: {}",
+            dir.display(),
+            last.map_or_else(String::new, |e| e.to_string())
+        ))
+    }
+
+    /// Makes the helper's folder anew, for SYSTEM and Administrators alone.
+    /// One that was there goes first, whoever made it: a user who made it
+    /// would own it, and could change its permissions back.
+    fn fresh_data_dir() -> Result<(), String> {
+        let dir = data_dir();
+        remove_dir(&dir)?;
+        fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let ok = proto::child::spawn(
+            crate::install::hidden("icacls")
+                .args(acl_args(&dir))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+        )
+        .and_then(|mut c| c.wait())
+        .is_ok_and(|s| s.success());
+        if !ok {
+            let _ = fs::remove_dir(&dir);
+            return Err(format!("cannot limit who reads {}", dir.display()));
+        }
+        // Made a moment ago and limited only then: anything in it was put
+        // there by someone else in between, and may be theirs.
+        let empty = fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_none());
+        if !empty {
+            let _ = remove_dir(&dir);
+            return Err(format!(
+                "something else was put in {} as it was made",
+                dir.display()
+            ));
+        }
+        Ok(())
+    }
+
+    fn write_conf(text: &str) -> Result<(), String> {
+        let path = data_dir().join(AGENT_CONF);
+        fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// Puts `program` in place as the helper's program, with its version.
+    fn put_program(program: &[u8]) -> Result<(), String> {
+        let dir = program_dir();
+        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let bin = dir.join("floe.exe");
+        let new = bin.with_extension("new");
+        let old = bin.with_extension("old.exe");
+        let r = (|| {
+            fs::write(&new, program)?;
+            let _ = fs::remove_file(&old);
+            if bin.exists() {
+                fs::rename(&bin, &old)?;
+            }
+            fs::rename(&new, &bin)?;
+            let _ = fs::remove_file(&old);
+            Ok::<_, io::Error>(())
+        })();
+        r.map_err(|e| format!("{}: {e}", bin.display()))?;
+        // The version of the program put there: this one's, or the
+        // release of this version.
+        let version = dir.join(VERSION_FILE);
+        fs::write(&version, OWN_VERSION).map_err(|e| format!("{}: {e}", version.display()))
+    }
+
+    fn register() -> Result<(), String> {
+        let scm = manager(SC_MANAGER_ALL_ACCESS).map_err(|e| format!("service manager: {e}"))?;
+        let svc = match open_service(&scm, SERVICE_ALL_ACCESS) {
+            Ok(s) => s,
+            Err(_) => {
+                let bin = program_dir().join("floe.exe");
+                let cmd = wide(format!("\"{}\" service", bin.display()));
+                let (name, shown) = (wide(SERVICE), wide("Floe lock screen helper"));
+                // SAFETY: the strings live through the call; LocalSystem is
+                // the account when none is named.
+                let h = unsafe {
+                    CreateServiceW(
+                        scm.0,
+                        name.as_ptr(),
+                        shown.as_ptr(),
+                        SERVICE_ALL_ACCESS,
+                        SERVICE_WIN32_OWN_PROCESS,
+                        SERVICE_AUTO_START,
+                        SERVICE_ERROR_NORMAL,
+                        cmd.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                    )
+                };
+                if h.is_null() {
+                    return Err(format!(
+                        "cannot register the service: {}",
+                        io::Error::last_os_error()
+                    ));
+                }
+                Sc(h)
+            }
+        };
+        let mut text = wide(
+            "Lets the mouse and keyboard of the Floe server reach the UAC prompt, \
+             the lock screen and the logon screen of this computer.",
+        );
+        let description = SERVICE_DESCRIPTIONW {
+            lpDescription: text.as_mut_ptr(),
+        };
+        let mut actions = [1_000, 5_000, 30_000].map(|delay| SC_ACTION {
+            Type: SC_ACTION_RESTART,
+            Delay: delay,
+        });
+        let failure = SERVICE_FAILURE_ACTIONSW {
+            dwResetPeriod: 24 * 60 * 60,
+            lpRebootMsg: std::ptr::null_mut(),
+            lpCommand: std::ptr::null_mut(),
+            cActions: actions.len() as u32,
+            lpsaActions: actions.as_mut_ptr(),
+        };
+        // SAFETY: the structures and what they point to live through the calls.
+        unsafe {
+            ChangeServiceConfig2W(
+                svc.0,
+                SERVICE_CONFIG_DESCRIPTION,
+                (&description as *const SERVICE_DESCRIPTIONW).cast(),
+            );
+            ChangeServiceConfig2W(
+                svc.0,
+                SERVICE_CONFIG_FAILURE_ACTIONS,
+                (&failure as *const SERVICE_FAILURE_ACTIONSW).cast(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Waits for the service to be in `state`, up to [`STOP_WAIT`].
+    fn wait_state(svc: &Sc, state: u32) -> Result<(), String> {
+        let until = Instant::now() + STOP_WAIT;
+        loop {
+            match query(svc) {
+                Ok(st) if st.dwCurrentState == state => return Ok(()),
+                Ok(_) if Instant::now() < until => std::thread::sleep(Duration::from_millis(200)),
+                Ok(st) => {
+                    return Err(format!(
+                        "the service is in state {} instead of {state}",
+                        st.dwCurrentState
+                    ));
+                }
+                Err(e) => return Err(format!("the service: {e}")),
+            }
+        }
+    }
+
+    /// Stops the service, if it is there and runs.
+    fn stop_service() -> Result<(), String> {
+        let Ok(scm) = manager(SC_MANAGER_ALL_ACCESS) else {
+            return Err("cannot open the service manager".into());
+        };
+        let Ok(svc) = open_service(&scm, SERVICE_ALL_ACCESS) else {
+            return Ok(());
+        };
+        if query(&svc).is_ok_and(|st| st.dwCurrentState == SERVICE_STOPPED) {
+            return Ok(());
+        }
+        // SAFETY: the status is written into a local.
+        unsafe {
+            let mut st: SERVICE_STATUS = std::mem::zeroed();
+            ControlService(svc.0, SERVICE_CONTROL_STOP, &mut st);
+        }
+        wait_state(&svc, SERVICE_STOPPED)
+    }
+
+    fn start_service() -> Result<(), String> {
+        let scm = manager(SC_MANAGER_ALL_ACCESS).map_err(|e| format!("service manager: {e}"))?;
+        let svc =
+            open_service(&scm, SERVICE_ALL_ACCESS).map_err(|e| format!("the service: {e}"))?;
+        // SAFETY: no arguments.
+        if unsafe { StartServiceW(svc.0, 0, std::ptr::null()) } == 0 {
+            return Err(format!(
+                "cannot start the service: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        wait_state(&svc, SERVICE_RUNNING)
+    }
+
+    fn delete_service() -> Result<(), String> {
+        let scm = manager(SC_MANAGER_ALL_ACCESS).map_err(|e| format!("service manager: {e}"))?;
+        let Ok(svc) = open_service(&scm, SERVICE_ALL_ACCESS) else {
+            return Ok(());
+        };
+        // SAFETY: a plain call.
+        if unsafe { DeleteService(svc.0) } == 0 {
+            return Err(format!(
+                "cannot remove the service: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    // ---- The service ----
+
+    static STATUS: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+    static STOP: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+    static WAKE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+    fn run_service() -> ExitCode {
+        let mut name = wide(SERVICE);
+        let table = [
+            SERVICE_TABLE_ENTRYW {
+                lpServiceName: name.as_mut_ptr(),
+                lpServiceProc: Some(service_main),
+            },
+            SERVICE_TABLE_ENTRYW::default(),
+        ];
+        // SAFETY: the table lives until the dispatcher returns, after the
+        // service stopped.
+        if unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) } == 0 {
+            eprintln!(
+                "floe: `floe service` is run by the Windows service manager ({})",
+                io::Error::last_os_error()
+            );
+            return ExitCode::FAILURE;
+        }
+        ExitCode::SUCCESS
+    }
+
+    fn set_status(state: u32) {
+        let accepts = if state == SERVICE_RUNNING {
+            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE
+        } else {
+            0
+        };
+        let st = SERVICE_STATUS {
+            dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+            dwCurrentState: state,
+            dwControlsAccepted: accepts,
+            dwWin32ExitCode: NO_ERROR,
+            dwServiceSpecificExitCode: 0,
+            dwCheckPoint: 0,
+            dwWaitHint: if state == SERVICE_RUNNING || state == SERVICE_STOPPED {
+                0
+            } else {
+                STOP_WAIT.as_millis() as u32
+            },
+        };
+        let h: SERVICE_STATUS_HANDLE = STATUS.load(Ordering::Acquire);
+        // SAFETY: the handle came from RegisterServiceCtrlHandlerExW.
+        unsafe { SetServiceStatus(h, &st) };
+    }
+
+    unsafe extern "system" fn handler(
+        control: u32,
+        _event: u32,
+        _data: *mut c_void,
+        _context: *mut c_void,
+    ) -> u32 {
+        match control {
+            SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+                set_status(SERVICE_STOP_PENDING);
+                // SAFETY: the event lives as long as the service.
+                unsafe { SetEvent(STOP.load(Ordering::Acquire)) };
+                NO_ERROR
+            }
+            SERVICE_CONTROL_SESSIONCHANGE => {
+                // SAFETY: as above.
+                unsafe { SetEvent(WAKE.load(Ordering::Acquire)) };
+                NO_ERROR
+            }
+            SERVICE_CONTROL_INTERROGATE => NO_ERROR,
+            _ => ERROR_CALL_NOT_IMPLEMENTED,
+        }
+    }
+
+    unsafe extern "system" fn service_main(_argc: u32, _argv: *mut windows_sys::core::PWSTR) {
+        let name = wide(SERVICE);
+        // SAFETY: plain calls; the events are never closed.
+        unsafe {
+            let h = RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(handler), std::ptr::null());
+            if h.is_null() {
+                return;
+            }
+            STATUS.store(h, Ordering::Release);
+            STOP.store(
+                CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()),
+                Ordering::Release,
+            );
+            WAKE.store(
+                CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()),
+                Ordering::Release,
+            );
+        }
+        set_status(SERVICE_START_PENDING);
+        log_to_file(true);
+        log(format!("Floe {OWN_VERSION} started"));
+        let _ = fs::write(program_dir().join(VERSION_FILE), OWN_VERSION);
+        set_status(SERVICE_RUNNING);
+        supervise();
+        log("stopped");
+        set_status(SERVICE_STOPPED);
+    }
+
+    /// A running helper.
+    struct Agent {
+        process: HANDLE,
+        session: u32,
+        started: Instant,
+    }
+
+    impl Agent {
+        /// Its exit code, once it ended.
+        fn ended(&self) -> Option<u32> {
+            // SAFETY: the handle is open until `stop`.
+            unsafe {
+                if WaitForSingleObject(self.process, 0) != WAIT_OBJECT_0 {
+                    return None;
+                }
+                let mut code = 0;
+                GetExitCodeProcess(self.process, &mut code);
+                Some(code)
+            }
+        }
+
+        fn stop(self) {
+            // SAFETY: as above; closed once.
+            unsafe {
+                TerminateProcess(self.process, 1);
+                WaitForSingleObject(self.process, 5_000);
+                CloseHandle(self.process);
+            }
+        }
+    }
+
+    /// Keeps one helper running in the session at the console until the
+    /// service is asked to stop.
+    fn supervise() {
+        let events = [STOP.load(Ordering::Acquire), WAKE.load(Ordering::Acquire)];
+        let mut agent: Option<Agent> = None;
+        let mut delay = Duration::from_secs(1);
+        let mut next_start = Instant::now();
+        loop {
+            // SAFETY: both events are open.
+            let woke = unsafe {
+                WaitForMultipleObjects(2, events.as_ptr(), 0, LOOK_EVERY.as_millis() as u32)
+            };
+            if woke == WAIT_OBJECT_0 {
+                break;
+            }
+            debug_assert!(woke == WAIT_OBJECT_0 + 1 || woke == WAIT_TIMEOUT);
+            // SAFETY: a plain call.
+            let console = unsafe { WTSGetActiveConsoleSessionId() };
+            if let Some(a) = agent.take() {
+                if let Some(code) = a.ended() {
+                    let ran = a.started.elapsed();
+                    log(format!(
+                        "the helper ended (exit code {code}) after {:.1} s",
+                        ran.as_secs_f32()
+                    ));
+                    delay = if ran >= RAN_LONG {
+                        Duration::from_secs(1)
+                    } else {
+                        (delay * 2).min(START_DELAY_MAX)
+                    };
+                    next_start = Instant::now() + delay;
+                    a.stop();
+                } else if a.session != console {
+                    log(format!(
+                        "the console session is now {console}: starting the helper there"
+                    ));
+                    a.stop();
+                } else {
+                    agent = Some(a);
+                }
+            }
+            // No session at the console: one is being switched to.
+            if agent.is_none() && console != u32::MAX && Instant::now() >= next_start {
+                match start_agent(console) {
+                    Ok(a) => {
+                        log(format!("started the helper in session {console}"));
+                        agent = Some(a);
+                    }
+                    Err(e) => {
+                        log(format!("cannot start the helper in session {console}: {e}"));
+                        delay = (delay * 2).min(START_DELAY_MAX);
+                        next_start = Instant::now() + delay;
+                    }
+                }
+            }
+        }
+        if let Some(a) = agent {
+            a.stop();
+        }
+    }
+
+    /// Starts `floe agent` as SYSTEM in `session`: this process's token,
+    /// moved to that session.
+    fn start_agent(session: u32) -> io::Result<Agent> {
+        let exe = proto::exe::current_exe()?;
+        let mut cmd = wide(format!("\"{}\" agent", exe.display()));
+        let app = wide(&exe);
+        let mut desktop = wide(r"winsta0\default");
+        // SAFETY: the handles are closed before returning, the process's
+        // when the helper is stopped; the strings live through the calls.
+        unsafe {
+            let mut own: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_DUPLICATE
+                    | TOKEN_QUERY
+                    | TOKEN_ASSIGN_PRIMARY
+                    | TOKEN_ADJUST_DEFAULT
+                    | TOKEN_ADJUST_SESSIONID,
+                &mut own,
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let mut token: HANDLE = std::ptr::null_mut();
+            let duplicated = DuplicateTokenEx(
+                own,
+                TOKEN_ALL_ACCESS,
+                std::ptr::null(),
+                SecurityImpersonation,
+                TokenPrimary,
+                &mut token,
+            ) != 0;
+            CloseHandle(own);
+            if !duplicated {
+                return Err(io::Error::last_os_error());
+            }
+            let moved = SetTokenInformation(
+                token,
+                TokenSessionId,
+                (&session as *const u32).cast(),
+                size_of::<u32>() as u32,
+            ) != 0;
+            if !moved {
+                let e = io::Error::last_os_error();
+                CloseHandle(token);
+                return Err(e);
+            }
+            let si = STARTUPINFOW {
+                cb: size_of::<STARTUPINFOW>() as u32,
+                lpDesktop: desktop.as_mut_ptr(),
+                ..Default::default()
+            };
+            let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+            let started = CreateProcessAsUserW(
+                token,
+                app.as_ptr(),
+                cmd.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                CREATE_NO_WINDOW,
+                std::ptr::null(),
+                std::ptr::null(),
+                &si,
+                &mut pi,
+            ) != 0;
+            let e = io::Error::last_os_error();
+            CloseHandle(token);
+            if !started {
+                return Err(e);
+            }
+            CloseHandle(pi.hThread);
+            Ok(Agent {
+                process: pi.hProcess,
+                session,
+                started: Instant::now(),
+            })
+        }
+    }
+
+    // ---- The helper ----
+
+    /// `floe agent`: the helper, as the service starts it.
+    pub fn agent() -> ExitCode {
+        log_to_file(false);
+        let say = |m: &str| eprintln!("floe agent: {m}");
+        say(&format!("Floe {OWN_VERSION}"));
+        let path = data_dir().join(AGENT_CONF);
+        let cfg = crate::config::load(&path).and_then(|file| {
+            crate::config::client_settings(
+                crate::config::Config::default(),
+                file,
+                Some(&path),
+                None,
+            )
+        });
+        let cfg = match cfg {
+            Ok(c) => c,
+            Err(e) => {
+                say(&format!("{}: {e}", path.display()));
+                return ExitCode::FAILURE;
+            }
+        };
+        let status = std::sync::Arc::new(proto::status::Status::new());
+        match client::run_agent(cfg, status) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                say(&e.to_string());
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECRET: &str = "abcde-fghjk-mnpqr-stuvw-xyz23-45678";
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("floe-service-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn the_helper_gets_the_users_server_name_and_the_servers_key() {
+        let dir = temp_dir("conf");
+        let known = dir.join(config::KNOWN_FILE);
+        let key = proto::Identity::generate().unwrap().fingerprint();
+        let pinned = config::with_key(SECRET, &key);
+        let cfg = config::parse(&format!(
+            "server = desk.lan:24901\nsecret = {pinned}\nname = laptop\n"
+        ))
+        .unwrap();
+        let text = agent_text_of(&cfg, &known, Some("host".into())).unwrap();
+        // Read back as the helper reads it: the same server and name, and
+        // only that key.
+        let back = config::parse(&text).unwrap();
+        assert_eq!(back.server.as_deref(), Some("desk.lan:24901"));
+        assert_eq!(back.name.as_deref(), Some("laptop"));
+        assert_eq!(back.secret.as_deref(), Some(pinned.as_str()));
+
+        // A secret alone: the key the client took on first use.
+        let cfg = config::parse(&format!("server = desk.lan\nsecret = {SECRET}\n")).unwrap();
+        let refused = agent_text_of(&cfg, &known, Some("host".into())).unwrap_err();
+        assert_eq!(refused.code, NO_SERVER_KEY);
+        proto::Trust::FirstUse(known.clone())
+            .remember(SECRET, key)
+            .unwrap();
+        let text = agent_text_of(&cfg, &known, Some("host".into())).unwrap();
+        let back = config::parse(&text).unwrap();
+        assert_eq!(back.secret.as_deref(), Some(pinned.as_str()));
+        // No name: the host name, as the user's client sends.
+        assert_eq!(back.name.as_deref(), Some("host"));
+
+        let cfg = config::parse(&format!("secret = {SECRET}\n")).unwrap();
+        assert_eq!(
+            agent_text_of(&cfg, &known, None).unwrap_err().code,
+            NO_SETTINGS
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn arguments_read_back_as_given_on_a_windows_command_line() {
+        assert_eq!(quote_arg("install"), "install");
+        assert_eq!(
+            quote_arg(r"C:\Users\Kim Lee\AppData\Roaming\floe\floe.conf"),
+            r#""C:\Users\Kim Lee\AppData\Roaming\floe\floe.conf""#
+        );
+        assert_eq!(quote_arg(r"C:\a b\"), r#""C:\a b\\""#);
+        assert_eq!(quote_arg(r#"say "hi""#), r#""say \"hi\"""#);
+        assert_eq!(quote_arg(r#"a\"b"#), r#""a\\\"b""#);
+        assert_eq!(quote_arg(""), r#""""#);
+    }
+
+    #[test]
+    fn the_helpers_folder_is_for_system_and_administrators_alone() {
+        let args = acl_args(Path::new(r"C:\ProgramData\floe"));
+        assert_eq!(args[0], r"C:\ProgramData\floe");
+        assert!(args.contains(&"/inheritance:r".to_string()));
+        let granted: Vec<&str> = args
+            .windows(2)
+            .filter(|w| w[0] == "/grant:r")
+            .map(|w| w[1].as_str())
+            .collect();
+        assert_eq!(granted, ["*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"]);
+    }
+
+    #[test]
+    fn another_version_is_told_by_its_number() {
+        let own = env!("CARGO_PKG_VERSION");
+        assert!(!other_version(&format!("{own} (abc1234)")));
+        assert!(!other_version(own));
+        assert!(other_version("0.0.1 (abc1234)"));
+        assert!(other_version(""));
+        assert_eq!(Problem::of_exit(OK), None);
+        assert_eq!(Problem::of_exit(CANCELLED), Some(Problem::Declined));
+        assert_eq!(Problem::of_exit(NO_SERVER_KEY), Some(Problem::NoServerKey));
+        assert_eq!(Problem::of_exit(USAGE), Some(Problem::Failed(USAGE)));
+        assert!(Problem::NoServerKey.to_string().contains("connect"));
+        assert!(Problem::Failed(FAILED).to_string().contains(AGENT_LOG));
+    }
+}

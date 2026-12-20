@@ -643,7 +643,7 @@ pub fn client_config(args: &[String]) -> Result<client::ClientConfig, String> {
 
 /// This computer's name: `HOSTNAME` or `COMPUTERNAME` when exported, else the
 /// kernel's host name on Linux.
-fn hostname() -> Option<String> {
+pub fn hostname() -> Option<String> {
     ["HOSTNAME", "COMPUTERNAME"]
         .iter()
         .find_map(|k| std::env::var(k).ok())

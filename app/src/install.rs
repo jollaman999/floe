@@ -110,6 +110,14 @@ pub fn install(args: &[String]) -> ExitCode {
             None => return fail("install: say server or client (the settings file does not)"),
         },
     };
+    let secure = match args.get(1..).unwrap_or_default() {
+        [] => false,
+        [a] if a == "--secure-desktop" && role == "client" && crate::service::available() => true,
+        [a] if a == "--secure-desktop" => {
+            return fail("install: --secure-desktop is for a Windows client");
+        }
+        [other, ..] => return fail(&format!("install: unknown option {other}")),
+    };
     let (installed, started) = install_and_start(&role);
     let code = match installed {
         Ok(at) => {
@@ -131,8 +139,26 @@ pub fn install(args: &[String]) -> ExitCode {
         Some(Started::Failed(e)) => eprintln!("floe: not started now: {e}"),
         None => {}
     }
+    if secure && code == ExitCode::SUCCESS {
+        println!(
+            "floe: asking Windows for administrator approval to let the server reach \
+             the UAC prompt and the lock and logon screens"
+        );
+        // The client just started may still be taking the server's key.
+        return match crate::service::turn_on_after(SERVER_KEY_WAIT) {
+            Ok(()) => {
+                println!("floe: the lock screen helper runs");
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(&format!("install: the lock screen helper: {e}")),
+        };
+    }
     code
 }
+
+/// How long `install client --secure-desktop` waits for the client it
+/// started to take the server's key, which the lock screen helper is given.
+const SERVER_KEY_WAIT: Duration = Duration::from_secs(15);
 
 /// What starting the installed program right after install did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -698,7 +724,7 @@ const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 /// the settings window opened by a double-click has let its console go (see
 /// main.rs), and Windows would open a new window for each one.
 #[cfg(windows)]
-fn hidden(program: &str) -> Command {
+pub(crate) fn hidden(program: &str) -> Command {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut cmd = Command::new(program);
@@ -973,6 +999,11 @@ fn do_uninstall(purge: bool) -> Vec<(&'static str, std::io::Result<()>)> {
     if managed().is_none() {
         out.push(("program", remove(&paths::bin())));
     }
+    // Asks for UAC only when the service is there.
+    out.push((
+        "lock screen helper",
+        crate::service::turn_off().map_err(|p| std::io::Error::other(p.to_string())),
+    ));
     if purge {
         out.push(("received files", remove_dir(&paths::dir())));
         if let Some(dir) = config::path().and_then(|p| p.parent().map(Path::to_path_buf)) {

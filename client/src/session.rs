@@ -51,6 +51,38 @@ const QUIT_POLL: Duration = Duration::from_millis(100);
 const SERVER_SILENCE: Duration = Duration::from_secs(5);
 /// Longest a write to the server may block: longer, and it stopped reading.
 const WRITE_TIMEOUT: Duration = SERVER_SILENCE;
+/// How often a connected client asks whether it is still its turn ([`Turn`]).
+const TURN_POLL: Duration = Duration::from_millis(200);
+/// How long a connection stays up after its turn ended, for the side whose
+/// turn it is to connect in its place: the server then hands the cursor
+/// over instead of bringing it home.
+pub(crate) const TURN_GRACE: Duration = Duration::from_secs(3);
+
+/// Whether this side is to be connected now: on a Windows client whose
+/// lock screen helper runs, the user's client and the helper take turns
+/// (see `turn`).
+pub(crate) trait Turn: Send + Sync {
+    fn mine(&self) -> bool;
+}
+
+/// Always this side's turn: a client alone on its desktop.
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) struct Always;
+
+impl Turn for Always {
+    fn mine(&self) -> bool {
+        true
+    }
+}
+
+/// How [`serve_with`] takes turns, and whether files are dragged.
+pub(crate) struct Mode<'a> {
+    pub turn: &'a dyn Turn,
+    /// See [`TURN_GRACE`].
+    pub grace: Duration,
+    /// Files dragged to and from the server; off for the lock screen helper.
+    pub drags: bool,
+}
 
 /// What the main loop waits for.
 #[derive(Debug)]
@@ -93,31 +125,62 @@ pub(crate) fn wait_screen(events: &Receiver<Event>) -> Result<Screen, ClientErro
 }
 
 /// Connects, serves and reconnects until the injector fails, `Event::Stop` or
-/// a quit request in `status`.
+/// a quit request in `status`. Windows takes turns ([`serve_with`]).
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn serve(
+    cfg: &ClientConfig,
+    screen: Screen,
+    inj: &InjectorHandle,
+    status: &Status,
+    events_tx: &Sender<Event>,
+    events: &Receiver<Event>,
+) -> Result<(), ClientError> {
+    let mode = Mode {
+        turn: &Always,
+        grace: TURN_GRACE,
+        drags: true,
+    };
+    serve_with(cfg, screen, inj, status, events_tx, events, &mode)
+}
+
+/// [`serve`], connected only on this side's turn (`mode`).
+pub(crate) fn serve_with(
     cfg: &ClientConfig,
     mut screen: Screen,
     inj: &InjectorHandle,
     status: &Status,
     events_tx: &Sender<Event>,
     events: &Receiver<Event>,
+    mode: &Mode,
 ) -> Result<(), ClientError> {
     log(format!("screen {screen}"));
     let server = cfg.server.to_string();
-    let sink: SharedSink = Arc::new(Mutex::new(drag::open_sink()));
+    let sink: SharedSink = Arc::new(Mutex::new(if mode.drags {
+        drag::open_sink()
+    } else {
+        Box::new(drag::NoSink)
+    }));
     let mut id = 0;
     loop {
         if status.quit_requested() {
             log("quit");
             return Ok(());
         }
-        id += 1;
-        match Connection::open(cfg, &screen, inj, &sink, events_tx, id) {
-            Ok(conn) => {
+        // Set when it is not this side's turn: then it connects as soon as
+        // the turn comes, not after the reconnect delay.
+        let mut waited = false;
+        // Not this side's turn: no connection until it is.
+        let opened = mode.turn.mine().then(|| {
+            id += 1;
+            Connection::open(cfg, &screen, inj, &sink, events_tx, id, mode.drags)
+        });
+        match opened {
+            None => waited = true,
+            Some(Ok(conn)) => {
                 status.set_connected(&server);
                 status.clear_mismatch(&server);
                 status.set_peer_apps(vec![(server.clone(), conn.server_app.clone())]);
-                let r = wait_conn(&conn, id, &mut screen, status, events);
+                let r = wait_conn(&conn, id, &mut screen, status, events, mode);
                 if status.quit_requested()
                     && let Some(files) = inj.clip.as_ref().and_then(|l| l.files())
                 {
@@ -128,11 +191,15 @@ pub(crate) fn serve(
                 let _ = inj.cmds.send(Cmd::Disconnected);
                 match r {
                     Wait::Ended(why) => log(format!("disconnected: {}", why.unwrap_or(reason))),
+                    Wait::Yielded => {
+                        log("disconnected: its turn ended");
+                        waited = true;
+                    }
                     Wait::Exit(r) => return r,
                 }
                 status.set_connecting(&server);
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 log(format!("connecting to {}: {e}", cfg.server));
                 let shown = format!("Cannot connect to {server}: {e}");
                 status.set_failed(failure_of(&e), &shown);
@@ -147,12 +214,18 @@ pub(crate) fn serve(
         let until = Instant::now() + RECONNECT_DELAY;
         loop {
             let left = until.saturating_duration_since(Instant::now());
-            match events.recv_timeout(left.min(QUIT_POLL)) {
+            let wait = if waited {
+                QUIT_POLL
+            } else {
+                left.min(QUIT_POLL)
+            };
+            match events.recv_timeout(wait) {
                 Err(RecvTimeoutError::Timeout) if status.quit_requested() => {
                     log("quit");
                     return Ok(());
                 }
-                Err(RecvTimeoutError::Timeout) if left.is_zero() => break,
+                Err(RecvTimeoutError::Timeout) if !mode.turn.mine() => waited = true,
+                Err(RecvTimeoutError::Timeout) if waited || left.is_zero() => break,
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
                 Ok(Event::Screen(s)) => {
@@ -196,6 +269,8 @@ fn failure_of(e: &ClientError) -> Failure {
 enum Wait {
     /// The connection ended; `Some` overrides the reason the threads saw.
     Ended(Option<String>),
+    /// It was let go of: its turn ended (see [`Turn`]).
+    Yielded,
     Exit(Result<(), ClientError>),
 }
 
@@ -205,7 +280,11 @@ fn wait_conn(
     screen: &mut Screen,
     status: &Status,
     events: &Receiver<Event>,
+    mode: &Mode,
 ) -> Wait {
+    let mut turn_at = Instant::now();
+    // When the turn last ended, while it is still another's.
+    let mut ended: Option<Instant> = None;
     loop {
         let event = match events.recv_timeout(QUIT_POLL) {
             Ok(e) => Ok(e),
@@ -214,7 +293,29 @@ fn wait_conn(
                 conn.shutdown();
                 return Wait::Exit(Ok(()));
             }
-            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Timeout) => {
+                if turn_at.elapsed() < TURN_POLL {
+                    continue;
+                }
+                turn_at = Instant::now();
+                if mode.turn.mine() {
+                    ended = None;
+                    continue;
+                }
+                let since = *ended.get_or_insert_with(|| {
+                    log(format!(
+                        "the input went to another desktop: waiting up to {} s for the \
+                         side whose turn it is to connect in place of this one",
+                        mode.grace.as_secs_f32()
+                    ));
+                    Instant::now()
+                });
+                if since.elapsed() < mode.grace {
+                    continue;
+                }
+                conn.shutdown();
+                return Wait::Yielded;
+            }
             Err(RecvTimeoutError::Disconnected) => Err(()),
         };
         match event {
@@ -267,6 +368,7 @@ impl Connection {
         sink: &SharedSink,
         events_tx: &Sender<Event>,
         id: u64,
+        drags: bool,
     ) -> Result<Connection, ClientError> {
         let stream = TcpStream::connect_timeout(&cfg.server, CONNECT_TIMEOUT)?;
         let control_stream = stream.try_clone_private()?;
@@ -393,8 +495,16 @@ impl Connection {
         }
         let mut drag_out = {
             let out = out_tx.clone();
+            let system = if drags {
+                drag_out::system()
+            } else {
+                drag_out::System {
+                    source: Box::new(|| None),
+                    monitors: Box::new(Vec::new),
+                }
+            };
             DragOut::new(
-                drag_out::system(),
+                system,
                 Box::new(move |m| {
                     let _ = out.send(Out::Send(m));
                 }),
@@ -1670,6 +1780,119 @@ mod tests {
         assert!(at(&Cmd::Leave) < at(&Cmd::Disconnected), "{got:?}");
     }
 
+    /// A turn switched by the test.
+    struct Flag(AtomicBool);
+
+    impl Turn for Flag {
+        fn mine(&self) -> bool {
+            self.0.load(Ordering::Acquire)
+        }
+    }
+
+    /// The next connection to `listener` within `within`, if one comes.
+    fn accept_within(listener: &TcpListener, within: Duration) -> Option<Conn> {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + within;
+        let got = loop {
+            match listener.accept() {
+                Ok((s, _)) => break Some(s),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => break None,
+            }
+        };
+        listener.set_nonblocking(false).unwrap();
+        let s = got?;
+        s.set_nonblocking(false).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut conn = Conn::server(s, "pw", server_id()).unwrap();
+        assert!(matches!(conn.recv().unwrap(), Msg::Hello { .. }));
+        conn.send(&Msg::Welcome {
+            version: PROTOCOL_VERSION,
+            session_id: 1,
+            app: proto::APP_VERSION.into(),
+        })
+        .unwrap();
+        Some(conn)
+    }
+
+    #[test]
+    fn a_client_connects_on_its_turn_and_lets_go_a_moment_after_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _udp = UdpSocket::bind(addr).unwrap();
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let cfg = ClientConfig {
+            server: addr,
+            secret: "pw".into(),
+            trust: pinned(),
+            name: "test-desk".into(),
+        };
+        let turn = Arc::new(Flag(AtomicBool::new(false)));
+        let grace = Duration::from_millis(600);
+        let client = {
+            let (ev_tx, turn) = (ev_tx.clone(), turn.clone());
+            thread::spawn(move || {
+                let inj = InjectorHandle {
+                    cmds: cmd_tx.into(),
+                    direct: None,
+                    clip: None,
+                };
+                let mode = Mode {
+                    turn: &*turn,
+                    grace,
+                    drags: false,
+                };
+                serve_with(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx, &mode)
+            })
+        };
+        // Not its turn: it does not connect.
+        assert!(accept_within(&listener, Duration::from_millis(700)).is_none());
+        // Its turn: it connects at once, not after the reconnect delay.
+        turn.0.store(true, Ordering::Release);
+        let asked = Instant::now();
+        let mut conn = accept_within(&listener, RECONNECT_DELAY).expect("not connected");
+        assert!(asked.elapsed() < RECONNECT_DELAY, "{:?}", asked.elapsed());
+
+        // The turn ends: the connection stays for the grace, then goes.
+        turn.0.store(false, Ordering::Release);
+        let ended = Instant::now();
+        conn.set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let closed = loop {
+            match conn.recv() {
+                Ok(_) => {}
+                Err(ProtoError::Io(e))
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    assert!(ended.elapsed() < Duration::from_secs(5), "still open");
+                }
+                Err(_) => break ended.elapsed(),
+            }
+        };
+        assert!(closed >= grace, "closed after {closed:?}");
+        assert!(closed < grace + TURN_POLL * 3, "closed after {closed:?}");
+
+        // A turn that ends and comes back within the grace keeps it.
+        turn.0.store(true, Ordering::Release);
+        let mut conn = accept_within(&listener, RECONNECT_DELAY).expect("not connected again");
+        turn.0.store(false, Ordering::Release);
+        thread::sleep(TURN_POLL * 2);
+        turn.0.store(true, Ordering::Release);
+        thread::sleep(grace + TURN_POLL * 2);
+        conn.send(&Msg::Ping { t_us: 9 }).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert_eq!(conn.recv().unwrap(), Msg::Pong { t_us: 9 });
+
+        ev_tx.send(Event::Stop).unwrap();
+        assert!(client.join().unwrap().is_ok());
+    }
+
     #[test]
     fn a_server_that_sends_nothing_is_left_and_connected_again() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1913,7 +2136,8 @@ mod tests {
         let (done_tx, done) = mpsc::channel();
         thread::spawn(move || {
             let started = Instant::now();
-            let failed = Connection::open(&cfg, &screen(), &inj, &no_sink(), &ev_tx, 1).is_err();
+            let failed =
+                Connection::open(&cfg, &screen(), &inj, &no_sink(), &ev_tx, 1, true).is_err();
             let _ = done_tx.send((failed, started.elapsed()));
         });
         let r = done.recv_timeout(HANDSHAKE_TIMEOUT * 2);

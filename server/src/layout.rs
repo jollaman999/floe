@@ -331,14 +331,50 @@ impl Monitors {
 pub struct Live {
     generation: AtomicU64,
     slots: Mutex<Vec<Option<Present>>>,
+    /// The last sessions that took over from an older session of the same
+    /// client (older id, newer id), newest last.
+    successors: Mutex<Vec<(u64, u64)>>,
 }
+
+/// How many takeovers [`Live`] remembers.
+const SUCCESSORS_KEPT: usize = 8;
 
 impl Live {
     pub fn new(slots: usize) -> Live {
         Live {
             generation: AtomicU64::new(0),
             slots: Mutex::new(vec![None; slots]),
+            successors: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Puts `present` in `slot` in place of session `from` of the same
+    /// client, which connected again: the cursor on `from` goes over to it
+    /// (see [`Live::succeeds`]).
+    pub fn hand_over(&self, slot: usize, from: u64, present: Present) {
+        {
+            let mut s = lock(&self.successors);
+            if s.len() == SUCCESSORS_KEPT {
+                s.remove(0);
+            }
+            s.push((from, present.id));
+        }
+        self.set(slot, Some(present));
+    }
+
+    /// Whether session `to` took over from session `from`, directly or
+    /// through sessions in between.
+    pub fn succeeds(&self, from: u64, to: u64) -> bool {
+        let s = lock(&self.successors);
+        let mut at = from;
+        for _ in 0..SUCCESSORS_KEPT {
+            match s.iter().rev().find(|(old, _)| *old == at) {
+                Some((_, new)) if *new == to => return true,
+                Some((_, new)) => at = *new,
+                None => return false,
+            }
+        }
+        false
     }
 
     /// Counts up on every change.

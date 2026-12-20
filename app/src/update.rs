@@ -310,7 +310,7 @@ fn matches_sum(sums: &str, name: &str, file: &[u8]) -> Result<(), String> {
 /// A development build takes another base from `FLOE_RELEASES`, a
 /// `file://` folder too, to try this without GitHub; a release build
 /// always downloads from GitHub.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn releases_base() -> String {
     const DOWNLOADS: &str = "https://github.com/jollaman999/floe/releases/download";
     match std::env::var("FLOE_RELEASES") {
@@ -357,6 +357,35 @@ pub fn own_bundle(me: &Path) -> Result<Vec<u8>, String> {
     let zip = get(&agent, &url(name))?;
     matches_sum(&sums, name, &zip)?;
     Ok(zip)
+}
+
+/// This very version's program, from its release, checked as an update
+/// is: SHA256SUMS signed by the release key and naming this version's tag,
+/// the program's SHA-256 in it. For the lock screen helper's copy of the
+/// program (service.rs), which is not taken from the user's.
+#[cfg(windows)]
+pub fn own_release() -> Result<Vec<u8>, String> {
+    let name = asset_name().ok_or("no release for this system")?;
+    let tag = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let base = releases_base();
+    let url = |file: &str| format!("{base}/{tag}/{file}");
+    let agent = agent();
+    let sums = get(&agent, &url("SHA256SUMS"))?;
+    let sig = if CHECK_SIGNATURE {
+        Some(get_limited(&agent, &url("SHA256SUMS.sig"), SIG_LIMIT)?)
+    } else {
+        None
+    };
+    trust(
+        &sums,
+        sig.as_deref(),
+        &tag,
+        &release_sums::RELEASE_KEY,
+        CHECK_SIGNATURE,
+    )?;
+    let program = get(&agent, &url(name))?;
+    matches_sum(&String::from_utf8_lossy(&sums), name, &program)?;
+    Ok(program)
 }
 
 /// Has the running server or client start the new program: the mark says

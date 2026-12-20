@@ -28,6 +28,24 @@ pub const APP_ID: &str = "floe";
 const SAVED_SHOWN: Duration = Duration::from_millis(1500);
 const SAVED_FADE: Duration = Duration::from_millis(300);
 
+/// How often the settings and info windows look at the lock screen helper.
+const HELPER_CHECK_EVERY: Duration = Duration::from_secs(2);
+
+/// Why the lock screen helper was not turned on or off, given the settings
+/// or updated, in `lang`. What Windows itself said stays as it said it.
+fn helper_problem(p: &crate::service::Problem, lang: Lang) -> String {
+    use crate::service::Problem;
+    match p {
+        Problem::Declined => T::HelperDeclined.text(lang).to_string(),
+        Problem::NoSettings => T::HelperNoSettings.text(lang).to_string(),
+        Problem::NoServerKey => T::HelperNoKey.text(lang).to_string(),
+        Problem::Failed(_) => T::HelperFailed
+            .text(lang)
+            .replace("{log}", &crate::service::log_path().display().to_string()),
+        Problem::Other(e) => e.clone(),
+    }
+}
+
 /// How strongly the "Saved" notice shows `elapsed` after the save, 1 down to 0.
 fn saved_opacity(elapsed: Duration) -> f32 {
     let fading = elapsed.saturating_sub(SAVED_SHOWN);
@@ -136,6 +154,14 @@ enum T {
     FailSecret,
     FailNotFloe,
     Details,
+    SecureDesktop,
+    SecureDesktopNote,
+    HelperGive,
+    Helper,
+    HelperDeclined,
+    HelperNoSettings,
+    HelperNoKey,
+    HelperFailed,
 }
 
 impl T {
@@ -331,6 +357,35 @@ impl T {
                 "{peer}에 연결할 수 없습니다: Floe 서버가 아닙니다",
             ),
             Details => ("Details", "자세히"),
+            SecureDesktop => (
+                "Also on the lock screen and UAC prompts",
+                "잠금 화면과 UAC 창에서도 조작",
+            ),
+            SecureDesktopNote => (
+                "Runs a Floe service as SYSTEM, after asking for administrator approval. Whoever holds the pairing secret can then also answer UAC prompts and type on the lock screen of this computer.",
+                "관리자 승인을 받아 Floe 서비스를 SYSTEM 으로 실행합니다. 그러면 페어링 비밀을 가진 사람은 이 컴퓨터의 UAC 창에 답하고 잠금 화면에 입력할 수도 있습니다.",
+            ),
+            HelperGive => (
+                "Give the lock screen helper these settings",
+                "잠금 화면 도우미에 이 설정 적용",
+            ),
+            Helper => ("Lock screen helper", "잠금 화면 도우미"),
+            HelperDeclined => (
+                "The administrator approval was declined",
+                "관리자 승인이 거절되었습니다",
+            ),
+            HelperNoSettings => (
+                "The settings name no server or no pairing string yet",
+                "설정에 아직 서버나 페어링 문자열이 없습니다",
+            ),
+            HelperNoKey => (
+                "The server's key is not known yet: let this client connect to the server once, then try again",
+                "서버의 키를 아직 모릅니다: 이 클라이언트가 서버에 한 번 연결된 뒤 다시 하세요",
+            ),
+            HelperFailed => (
+                "It did not work; an administrator can read why in {log}",
+                "되지 않았습니다. 관리자는 {log} 에서 이유를 볼 수 있습니다",
+            ),
         };
         match lang {
             Lang::En => en,
@@ -1005,6 +1060,70 @@ impl T {
                 "Détails",
                 "Detalles",
             ],
+            SecureDesktop => [
+                "ロック画面と UAC でも操作",
+                "也可操作锁屏和 UAC 窗口",
+                "也可操作鎖定畫面和 UAC 視窗",
+                "Auch Sperrbildschirm und UAC-Abfragen bedienen",
+                "Aussi sur l'écran de verrouillage et les invites UAC",
+                "También en la pantalla de bloqueo y los avisos de UAC",
+            ],
+            SecureDesktopNote => [
+                "管理者の承認を得て Floe のサービスを SYSTEM として動かします。ペアリングの秘密を持つ人は、このコンピューターの UAC に答えたりロック画面に入力したりもできるようになります。",
+                "经管理员批准后以 SYSTEM 身份运行 Floe 服务。之后持有配对密钥的人也能应答这台电脑的 UAC 提示并在锁屏上输入。",
+                "經管理員核准後以 SYSTEM 身分執行 Floe 服務。之後持有配對密鑰的人也能回應這台電腦的 UAC 提示並在鎖定畫面輸入。",
+                "Startet nach Zustimmung eines Administrators einen Floe-Dienst als SYSTEM. Wer das Kopplungsgeheimnis hat, kann dann auch UAC-Abfragen dieses Computers beantworten und auf dem Sperrbildschirm tippen.",
+                "Lance un service Floe en tant que SYSTEM, après accord d'un administrateur. Qui détient le secret d'appairage peut alors aussi répondre aux invites UAC de cet ordinateur et taper sur l'écran de verrouillage.",
+                "Ejecuta un servicio de Floe como SYSTEM, tras la aprobación de un administrador. Quien tenga el secreto de emparejamiento podrá también responder a los avisos de UAC de este equipo y escribir en la pantalla de bloqueo.",
+            ],
+            HelperGive => [
+                "ロック画面ヘルパーにこの設定を渡す",
+                "将这些设置交给锁屏助手",
+                "將這些設定交給鎖定畫面助手",
+                "Diese Einstellungen an den Sperrbildschirm-Helfer geben",
+                "Donner ces réglages à l'assistant de l'écran de verrouillage",
+                "Dar estos ajustes al asistente de la pantalla de bloqueo",
+            ],
+            Helper => [
+                "ロック画面ヘルパー",
+                "锁屏助手",
+                "鎖定畫面助手",
+                "Sperrbildschirm-Helfer",
+                "Assistant de l'écran de verrouillage",
+                "Asistente de la pantalla de bloqueo",
+            ],
+            HelperDeclined => [
+                "管理者の承認が拒否されました",
+                "管理员批准被拒绝",
+                "管理員核准被拒絕",
+                "Die Zustimmung des Administrators wurde abgelehnt",
+                "L'accord de l'administrateur a été refusé",
+                "Se rechazó la aprobación del administrador",
+            ],
+            HelperNoSettings => [
+                "設定にまだサーバーかペアリング文字列がありません",
+                "设置中还没有服务器或配对字符串",
+                "設定中還沒有伺服器或配對字串",
+                "Die Einstellungen nennen noch keinen Server oder keine Kopplungszeichenfolge",
+                "Les réglages n'indiquent pas encore de serveur ou de chaîne d'appairage",
+                "Los ajustes aún no indican un servidor o una cadena de emparejamiento",
+            ],
+            HelperNoKey => [
+                "サーバーの鍵がまだわかりません: このクライアントを一度サーバーに接続してから、もう一度試してください",
+                "尚不知道服务器的密钥：先让此客户端连接一次服务器，然后再试",
+                "尚不知道伺服器的金鑰：先讓此用戶端連線一次伺服器，然後再試",
+                "Der Schlüssel des Servers ist noch nicht bekannt: Diesen Client einmal mit dem Server verbinden, dann erneut versuchen",
+                "La clé du serveur n'est pas encore connue : connectez ce client une fois au serveur, puis réessayez",
+                "Aún no se conoce la clave del servidor: conecte este cliente una vez al servidor y vuelva a intentarlo",
+            ],
+            HelperFailed => [
+                "うまくいきませんでした。管理者は {log} で理由を確認できます",
+                "未能完成；管理员可在 {log} 中查看原因",
+                "未能完成；管理員可在 {log} 中查看原因",
+                "Das hat nicht geklappt; ein Administrator findet den Grund in {log}",
+                "Cela n'a pas fonctionné ; un administrateur peut en lire la raison dans {log}",
+                "No funcionó; un administrador puede leer el motivo en {log}",
+            ],
         };
         match lang {
             Lang::Ja => ja,
@@ -1674,8 +1793,10 @@ pub struct SettingsApp {
     sized_for: Option<Role>,
     /// Whether Floe starts at login, as the checkbox shows it.
     autostart: bool,
-    /// What Install, Uninstall or the checkbox did last.
+    /// What Install, Uninstall or the checkboxes did last.
     install_note: Option<String>,
+    /// The lock screen helper as last looked at (Windows client).
+    helper: Option<(Instant, crate::service::State)>,
     /// Held while the window is open: another `floe settings` connects to
     /// bring this one to the front instead of opening a second window.
     single: Option<Single>,
@@ -1776,6 +1897,7 @@ impl SettingsApp {
             single: None,
             autostart: crate::install::autostart_enabled(),
             install_note: None,
+            helper: None,
             show_secret: false,
             selected: 0,
             drag: None,
@@ -2806,13 +2928,63 @@ impl SettingsApp {
                         Err(e) => e,
                     });
                     self.autostart = crate::install::autostart_enabled();
+                    self.helper = None;
                 }
             });
+            if crate::service::available() && self.form.role == Role::Client {
+                self.draw_helper(ui);
+            }
             if let Some(n) = &self.install_note {
                 ui.label(egui::RichText::new(n).weak().small());
             }
         });
         self.esc_taken = typing;
+    }
+
+    /// The lock screen helper's checkbox (service.rs), and a button to give
+    /// it the settings when they changed since.
+    fn draw_helper(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        let t = |k: T| k.text(lang);
+        if self
+            .helper
+            .as_ref()
+            .is_none_or(|(at, _)| at.elapsed() >= HELPER_CHECK_EVERY)
+        {
+            self.helper = Some((Instant::now(), crate::service::state()));
+        }
+        let state = self
+            .helper
+            .as_ref()
+            .map(|(_, s)| s.clone())
+            .unwrap_or_default();
+        let mut on = state.on;
+        if ui.checkbox(&mut on, t(T::SecureDesktop)).changed() {
+            // The settings on the form are what the helper is given.
+            if on && self.can_save() {
+                self.changed_at = None;
+                self.save();
+            }
+            let r = if on {
+                crate::service::turn_on()
+            } else {
+                crate::service::turn_off()
+            };
+            self.install_note = Some(match r {
+                Ok(()) if on => t(T::InstallDone).to_string(),
+                Ok(()) => t(T::UninstallDone).to_string(),
+                Err(p) => helper_problem(&p, lang),
+            });
+            self.helper = None;
+        }
+        ui.label(egui::RichText::new(t(T::SecureDesktopNote)).weak().small());
+        if state.on && state.stale && ui.button(t(T::HelperGive)).clicked() {
+            self.install_note = Some(match crate::service::give_settings() {
+                Ok(()) => t(T::Saved).to_string(),
+                Err(p) => helper_problem(&p, lang),
+            });
+            self.helper = None;
+        }
     }
 
     /// The buttons and what saving did.
@@ -3547,6 +3719,9 @@ struct InfoApp {
     asked_at: Option<Instant>,
     /// The update check or install running, and what it said last.
     update: std::sync::Arc<std::sync::Mutex<UpdateState>>,
+    /// The lock screen helper as last looked at, and what updating it said.
+    helper: Option<(Instant, crate::service::State)>,
+    helper_note: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 /// What the info window knows of updates.
@@ -3615,6 +3790,19 @@ impl eframe::App for InfoApp {
             self.live = Some((Instant::now(), crate::live::read_running(self.lang)));
             self.versions = crate::live::versions();
         }
+        if crate::service::available()
+            && self
+                .helper
+                .as_ref()
+                .is_none_or(|(at, _)| at.elapsed() >= HELPER_CHECK_EVERY)
+        {
+            self.helper = Some((Instant::now(), crate::service::state()));
+        }
+        let helper = self
+            .helper
+            .as_ref()
+            .map(|(_, s)| s.clone())
+            .filter(|s| s.on);
         ctx.request_repaint_after(Duration::from_secs(1));
         let t = |k: T| k.text(self.lang);
         let line = |ui: &mut egui::Ui, key: &str, value: &str| {
@@ -3635,6 +3823,53 @@ impl eframe::App for InfoApp {
                                 t(T::Version),
                                 concat!(env!("CARGO_PKG_VERSION"), " (", env!("FLOE_COMMIT"), ")"),
                             );
+                            if let Some(h) = &helper {
+                                // Its own version, and an update to this
+                                // one's when it differs.
+                                ui.label(egui::RichText::new(t(T::Helper)).weak());
+                                ui.horizontal(|ui| {
+                                    ui.label(h.version.as_deref().unwrap_or("?"));
+                                    let note = self
+                                        .helper_note
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .clone();
+                                    match note {
+                                        Some(n) => {
+                                            ui.add(
+                                                egui::Label::new(egui::RichText::new(n).weak())
+                                                    .wrap(),
+                                            );
+                                        }
+                                        None if h.other_version => {
+                                            if ui.button(t(T::Update)).clicked() {
+                                                *self
+                                                    .helper_note
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner()) =
+                                                    Some(t(T::Installing).to_string());
+                                                let (note, ctx, lang) = (
+                                                    self.helper_note.clone(),
+                                                    ctx.clone(),
+                                                    self.lang,
+                                                );
+                                                std::thread::spawn(move || {
+                                                    let said = match crate::service::update() {
+                                                        Ok(()) => None,
+                                                        Err(p) => Some(helper_problem(&p, lang)),
+                                                    };
+                                                    *note
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner()) = said;
+                                                    ctx.request_repaint();
+                                                });
+                                            }
+                                        }
+                                        None => {}
+                                    }
+                                });
+                                ui.end_row();
+                            }
                             line(ui, t(T::License), "Apache-2.0");
                             ui.label(egui::RichText::new(t(T::Update)).weak());
                             let state = self
@@ -3830,6 +4065,8 @@ pub fn run_info() -> ExitCode {
         fitted_h: 0.0,
         asked_at: None,
         update: Default::default(),
+        helper: None,
+        helper_note: Default::default(),
     };
     let r = eframe::run_native(
         TITLE,

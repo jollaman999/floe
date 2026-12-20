@@ -2067,11 +2067,16 @@ where
     fn join(&mut self, j: Joined) {
         let plan = self.shared.plan.clone();
         let slot = plan.slot_for(&j.name);
+        // The older session of this very client in the same place: a cursor
+        // on it goes over to this one (a Windows client hands its connection
+        // to its lock screen helper and back).
+        let mut handed = None;
         while let Some(i) = self.members.iter().position(|m| {
             m.name.eq_ignore_ascii_case(&j.name) || (slot.is_some() && m.slot == slot)
         }) {
             let old = &self.members[i];
-            if old.name.eq_ignore_ascii_case(&j.name) {
+            let again = old.name.eq_ignore_ascii_case(&j.name);
+            if again {
                 log!(
                     "client {:?} connected again: closing its older connection",
                     j.name
@@ -2084,7 +2089,12 @@ where
                 );
             }
             let _ = old.socket.shutdown(std::net::Shutdown::Both);
-            self.remove(i);
+            if again && slot.is_some() && old.slot == slot {
+                handed = Some(old.id);
+                self.take_out(i, true);
+            } else {
+                self.remove(i);
+            }
         }
         match slot {
             Some(s) => {
@@ -2095,15 +2105,16 @@ where
                     p.side,
                     p.of.as_deref().unwrap_or("the server")
                 );
-                self.shared.live.set(
-                    s,
-                    Some(layout::Present {
-                        id: j.id,
-                        size: j.size,
-                        scale_pct: j.scale_pct,
-                        monitors: j.monitors,
-                    }),
-                );
+                let present = layout::Present {
+                    id: j.id,
+                    size: j.size,
+                    scale_pct: j.scale_pct,
+                    monitors: j.monitors,
+                };
+                match handed {
+                    Some(from) => self.shared.live.hand_over(s, from, present),
+                    None => self.shared.live.set(s, Some(present)),
+                }
             }
             None => log!(
                 "client {:?} is not in the layout: connected, but the cursor does not go there",
@@ -2143,19 +2154,26 @@ where
 
     /// Forgets member `i`; its session ends on its own.
     fn remove(&mut self, i: usize) {
+        self.take_out(i, false);
+    }
+
+    /// Forgets member `i`. With `replaced`, the same client connected again
+    /// and takes its place: its placement and the cursor are left for the
+    /// new session ([`layout::Live::hand_over`]).
+    fn take_out(&mut self, i: usize, replaced: bool) {
         let m = self.members.remove(i);
         if let Some(f) = &self.files {
             f.forget(m.id);
         }
         self.early_files.retain(|e| e.session != m.id);
-        if let Some(s) = m.slot {
+        if !replaced && let Some(s) = m.slot {
             self.shared.live.set(s, None);
         }
         self.motions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&m.id);
-        if self.target == Some(m.id) {
+        if !replaced && self.target == Some(m.id) {
             self.target = None;
             self.watch.update(|s| s.cursor = layout::Cursor::Server);
         }
@@ -3229,6 +3247,45 @@ mod tests {
         wait_for("the capture to stop", || {
             stopped.load(Ordering::Acquire) == 1
         });
+    }
+
+    #[test]
+    fn the_cursor_stays_on_a_client_that_connects_again_under_its_name() {
+        let (script, inputs) = mpsc::channel();
+        let stopped = Arc::new(AtomicU32::new(0));
+        let cfg = config(vec![Placement {
+            name: Some("a".into()),
+            ..Placement::unnamed(Side::Right)
+        }]);
+        let (addr, watch) = start(cfg, scripted(stopped.clone(), inputs), no_clipboard);
+        let mut first = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let mut first_motion = punch(&first, addr);
+        thread::sleep(Duration::from_millis(200));
+        script.send(Input::Local(1919, 300)).unwrap();
+        assert_eq!(next(&mut first), Msg::Enter { x: 0, y: 300 });
+        script.send(Input::Raw(100, 5)).unwrap();
+        let (m, _) = first_motion.recv().expect("no motion");
+        assert_eq!((m.x, m.y), (100, 305));
+
+        // The same client again (its lock screen helper): the older
+        // connection closes, and the cursor goes on there, not home.
+        let mut second = hello(addr, "a", 1920, 1080);
+        assert!(
+            (0..10).any(|_| first.recv().is_err()),
+            "the older connection is still open"
+        );
+        let mut second_motion = punch(&second, addr);
+        thread::sleep(Duration::from_millis(200));
+        script.send(Input::Raw(1, 0)).unwrap();
+        assert_eq!(next(&mut second), Msg::Enter { x: 100, y: 305 });
+        let (m, _) = second_motion.recv().expect("no motion");
+        assert_eq!((m.x, m.y), (101, 305));
+        assert_eq!(watch.get().cursor, Cursor::Client("a".into()));
+
+        // Gone without another connection in its place: the cursor comes home.
+        drop(second);
+        wait_for("the cursor home", || watch.get().cursor == Cursor::Server);
     }
 
     #[test]

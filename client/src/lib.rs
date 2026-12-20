@@ -70,8 +70,12 @@ pub mod portal;
 mod promise_mac;
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 mod session;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod turn;
 #[cfg(windows)]
 mod win;
+#[cfg(windows)]
+pub mod windesk;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod winmap;
 #[cfg(target_os = "linux")]
@@ -196,12 +200,18 @@ pub fn run_with(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientErro
     {
         status.set_connecting(&cfg.server.to_string());
         let (events_tx, events) = std::sync::mpsc::channel();
-        let (inj, injector) = win::start(events_tx.clone(), status.clone())?;
+        let (inj, injector) = win::start(events_tx.clone(), status.clone(), false)?;
         if let Some(link) = &inj.clip {
             filelink::enable(link);
         }
         let screen = session::wait_screen(&events)?;
-        let r = session::serve(&cfg, screen, &inj, &status, &events_tx, &events);
+        // Takes turns with the lock screen helper when its service runs.
+        let mode = session::Mode {
+            turn: &windesk::UserTurn::new(),
+            grace: session::TURN_GRACE,
+            drags: true,
+        };
+        let r = session::serve_with(&cfg, screen, &inj, &status, &events_tx, &events, &mode);
         drop(inj);
         let _ = injector.join();
         r
@@ -211,4 +221,25 @@ pub fn run_with(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientErro
         let _ = (cfg, status);
         Err(ClientError::Unsupported)
     }
+}
+
+/// The lock screen helper of a Windows client (`floe agent`, run as SYSTEM
+/// in the session at the console by the `Floe` service): connected under
+/// the client's name while the UAC prompt, the lock screen or the logon
+/// screen gets the input, where the user's client cannot inject. Input
+/// only: no clipboard, no files, no drags. Returns as [`run_with`] does.
+#[cfg(windows)]
+pub fn run_agent(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientError> {
+    let (events_tx, events) = std::sync::mpsc::channel();
+    let (inj, injector) = win::start(events_tx.clone(), status.clone(), true)?;
+    let screen = session::wait_screen(&events)?;
+    let mode = session::Mode {
+        turn: &windesk::AgentTurn,
+        grace: session::TURN_GRACE,
+        drags: false,
+    };
+    let r = session::serve_with(&cfg, screen, &inj, &status, &events_tx, &events, &mode);
+    drop(inj);
+    let _ = injector.join();
+    r
 }

@@ -279,7 +279,9 @@ impl Engine {
     }
 
     /// Reads which clients are connected if that changed, and comes back to the
-    /// server if the client the cursor is on is gone.
+    /// server if the client the cursor is on is gone. When the same client
+    /// connected again in its place, the cursor stays and goes over to the
+    /// new session.
     fn check_live(&mut self, out: &mut Vec<Out>) {
         let generation = self.live.generation();
         if generation == self.seen.0 {
@@ -287,11 +289,37 @@ impl Engine {
         }
         self.seen = (generation, self.live.read());
         if let Mode::Remote(r) = self.mode {
-            let still = self.seen.1.get(r.slot).copied().flatten();
-            if still.map(|p| p.id) != Some(r.id) {
-                self.leave(LeaveReason::Gone, out);
+            match self.seen.1.get(r.slot).copied().flatten() {
+                Some(p) if p.id == r.id => {}
+                Some(p) if self.live.succeeds(r.id, p.id) => self.hand_over(r, p, out),
+                _ => self.leave(LeaveReason::Gone, out),
             }
         }
+    }
+
+    /// Moves the cursor from the session in `r` to `to`, the same client
+    /// connected again: `to` is entered where the cursor was, within its
+    /// screen. What was held down stays with the older session, and the
+    /// releases of it are swallowed, as when crossing to another client.
+    fn hand_over(&mut self, mut r: Remote, to: Present, out: &mut Vec<Out>) {
+        self.late_drag = None;
+        self.cancel_carried(out);
+        self.release_held(true, out);
+        let v = (
+            r.v.0.clamp(0, (to.size.w - 1).max(0)),
+            r.v.1.clamp(0, (to.size.h - 1).max(0)),
+        );
+        out.push(Out::Target(to.id));
+        out.push(Out::Send(Msg::Enter { x: v.0, y: v.1 }));
+        self.remote.set_on(Some(to.id));
+        r.id = to.id;
+        r.size = to.size;
+        r.v = v;
+        if r.slot == r.root {
+            r.root_size = to.size;
+            r.root_v = v;
+        }
+        self.mode = Mode::Remote(r);
     }
 
     /// The local cursor moved; `hits` are the clients it may enter where it is
@@ -2193,6 +2221,70 @@ pub(crate) mod tests {
                 reason: LeaveReason::Edge,
                 warp: (1917, 300)
             }]
+        );
+    }
+
+    #[test]
+    fn the_same_client_connected_again_keeps_the_cursor() {
+        let (mut e, s) = row();
+        let mut out = Vec::new();
+        assert!(e.on_local_move(&hit(1919, 300), &mut out));
+        e.on_raw_motion(1919, 0, &mut out);
+        e.on_raw_motion(1, 0, &mut out);
+        e.on_raw_motion(100, 0, &mut out);
+        assert!(e.on_key(VK_A, 0x1E, false, true, &mut out));
+        out.clear();
+        // B connects again (its lock screen helper, say), on a smaller screen.
+        let again = Present {
+            id: 21,
+            size: Size { w: 64, h: 720 },
+            scale_pct: 100,
+            monitors: Monitors::default(),
+        };
+        s.live.hand_over(1, 20, again);
+        e.on_raw_motion(-1, 0, &mut out);
+        assert_eq!(
+            out,
+            [
+                Out::Send(Msg::Key {
+                    code: 30,
+                    down: false
+                }),
+                Out::Target(21),
+                Out::Send(Msg::Enter { x: 63, y: 300 }),
+                Out::Motion(62, 300),
+            ]
+        );
+        assert!(e.is_remote());
+        // The release of the key held on the older session is swallowed.
+        out.clear();
+        assert!(e.on_key(VK_A, 0x1E, false, false, &mut out));
+        assert!(out.is_empty(), "{out:?}");
+        // And again, twice before the engine looks: still B.
+        s.live.hand_over(1, 21, Present { id: 22, ..again });
+        s.live.hand_over(1, 22, Present { id: 23, ..again });
+        e.on_raw_motion(-1, 0, &mut out);
+        assert_eq!(
+            out,
+            [
+                Out::Target(23),
+                Out::Send(Msg::Enter { x: 62, y: 300 }),
+                Out::Motion(61, 300),
+            ]
+        );
+        // Another session that did not take over from B's brings it home.
+        out.clear();
+        s.live.hand_over(1, 99, Present { id: 30, ..again });
+        e.on_raw_motion(-1, 0, &mut out);
+        assert!(
+            matches!(
+                out[..],
+                [Out::Left {
+                    reason: LeaveReason::Gone,
+                    ..
+                }]
+            ),
+            "{out:?}"
         );
     }
 

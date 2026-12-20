@@ -26,6 +26,7 @@ mod live;
 mod logfile;
 mod notify;
 mod peer_version;
+mod service;
 mod settings_ui;
 mod update;
 
@@ -48,9 +49,12 @@ const USAGE: &str = "usage:
   floe settings
       open the settings window: pairing secret, address, and where the
       client screens are next to this one
-  floe install [server|client]
+  floe install [server|client [--secure-desktop]]
       copy floe to a fixed place, start it at login and right away, add it to
-      the app menu (and on a Windows server allow it through the firewall)
+      the app menu (and on a Windows server allow it through the firewall);
+      --secure-desktop: on a Windows client, also let the server's mouse and
+      keyboard reach the UAC prompt and the lock and logon screens (a service
+      run as SYSTEM, after asking for administrator approval)
   floe uninstall [--purge]
       undo install; --purge also removes the settings and received files
   floe --version
@@ -114,6 +118,8 @@ fn main() -> ExitCode {
         Command::Pair => pair(rest),
         Command::Server => run_server(rest),
         Command::Client => run_client(rest),
+        Command::Service => service::command(rest),
+        Command::Agent => service::agent(),
         Command::AccessCheck => {
             if access_given() {
                 ExitCode::SUCCESS
@@ -176,6 +182,10 @@ enum Command {
     Pair,
     Server,
     Client,
+    /// Not in the usage: the lock screen helper's service and the helper
+    /// itself (service.rs).
+    Service,
+    Agent,
     /// Not in the usage: see [`watch_access`].
     AccessCheck,
     Unknown,
@@ -195,6 +205,8 @@ fn command(first: Option<&str>) -> Command {
         Some("pair") => Command::Pair,
         Some("server") => Command::Server,
         Some("client") => Command::Client,
+        Some("service") => Command::Service,
+        Some("agent") => Command::Agent,
         Some(ACCESS_CHECK) => Command::AccessCheck,
         Some(_) => Command::Unknown,
     }
@@ -981,6 +993,9 @@ mod tests {
         assert_eq!(command(Some("client")), Command::Client);
         assert_eq!(command(Some("access-check")), Command::AccessCheck);
         assert!(!USAGE.contains("access-check"));
+        assert_eq!(command(Some("service")), Command::Service);
+        assert_eq!(command(Some("agent")), Command::Agent);
+        assert!(!USAGE.contains("floe agent"));
         assert_eq!(command(Some("bogus")), Command::Unknown);
         assert_eq!(command(Some("")), Command::Unknown);
         assert!(USAGE.contains("with no arguments, run the server or client"));
