@@ -17,5 +17,7 @@ echo $! > /tmp/fs.pid
 for _ in $(seq 50); do grep -q "^listening" /tmp/fs.log 2>/dev/null && break; sleep 0.2; done
 # Without WAYLAND_DISPLAY the portal dialog still comes from GNOME; the
 # client itself needs only the session bus.
-"$HOME"/bin/floe client --server 127.0.0.1:$PORT --secret $SECRET --name laptop > /tmp/client.out 2> /tmp/client.err &
+mkdir -p "$HOME"/.config/floe
+(umask 077 && printf 'secret = %s\n' "$SECRET" > "$HOME"/.config/floe/floe.conf)
+"$HOME"/bin/floe client --server 127.0.0.1:$PORT --name laptop > /tmp/client.out 2> /tmp/client.err &
 echo $! > /tmp/client.pid

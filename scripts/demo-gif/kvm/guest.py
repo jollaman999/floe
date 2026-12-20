@@ -90,14 +90,15 @@ netsh advfirewall set allprofiles state off | Out-Null
 Get-Process floe -ErrorAction SilentlyContinue | Stop-Process -Force
 Get-Process notepad, mspaint -ErrorAction SilentlyContinue | Stop-Process -Force
 foreach ($demoWin in (New-Object -ComObject Shell.Application).Windows()) {{ try {{ $demoWin.Quit() }} catch {{ }} }}
-# Notepad would reopen the text of the last take; the server reads no settings file
+# Notepad would reopen the text of the last take; the server reads only the secret from its settings file
 $demoNp = Join-Path $env:LOCALAPPDATA 'Packages\\Microsoft.WindowsNotepad_8wekyb3d8bbwe\\LocalState'
 Remove-Item (Join-Path $demoNp 'TabState\\*'), (Join-Path $demoNp 'WindowState\\*') -Force -ErrorAction SilentlyContinue
-Remove-Item (Join-Path $env:APPDATA 'floe\\floe.conf') -Force -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force (Join-Path $env:APPDATA 'floe') | Out-Null
+Set-Content -Path (Join-Path $env:APPDATA 'floe\\floe.conf') -Encoding UTF8 -Value 'secret = {secret}'
 New-Item -ItemType Directory -Force C:\\floe\\share | Out-Null
 Invoke-WebRequest -UseBasicParsing -Uri {base}/file/floe.exe -OutFile C:\\floe\\floe.exe
 Invoke-WebRequest -UseBasicParsing -Uri {base}/file/floe-256.png -OutFile C:\\floe\\icon.png
-$floeArgs = 'server --secret {secret} --side right --align top --offset 160 --listen 0.0.0.0:{port}'
+$floeArgs = 'server --side right --align top --offset 160 --listen 0.0.0.0:{port}'
 $demoPsi = New-Object Diagnostics.ProcessStartInfo 'cmd.exe'
 $demoPsi.Arguments = "/c C:\\floe\\floe.exe $floeArgs > C:\\floe\\server.log 2>&1"
 $demoPsi.UseShellExecute = $false

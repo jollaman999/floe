@@ -87,7 +87,7 @@ docker exec "$NAME" test -s /tmp/bus || { echo "record_kvm.sh: the session did n
 sleep 8
 docker exec -d "$NAME" bash -c '. /v/env.sh; exec python3 /v/desk.py serve > /tmp/desk.log 2>&1'
 for _ in $(seq 40); do docker exec "$NAME" test -S /tmp/desk.sock && break; sleep 0.5; done
-docker exec "$NAME" /v/kvm/setup_kvm.sh "$HOST:$PORT" "$SECRET"
+printf '%s\n' "$SECRET" | docker exec -i "$NAME" /v/kvm/setup_kvm.sh "$HOST:$PORT"
 docker exec "$NAME" bash -c '. /v/env.sh; python3 /v/kvm/scene_kvm.py /out' > "$OUT/scene.log" 2>&1 &
 SCENE=$!
 for _ in $(seq 180); do [ -f "$OUT/ready" ] && break; kill -0 $SCENE 2>/dev/null || break; sleep 0.5; done

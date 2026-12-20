@@ -107,14 +107,15 @@ wait_log() { # CONTAINER FILE PATTERN
 ip_of() { docker inspect -f "{{(index .NetworkSettings.Networks \"$NET\").IPAddress}}" "$1"; }
 
 setup_floe() {
-	local s=fbench-floe-srv c=fbench-floe-cli secret
+	local s=fbench-floe-srv c=fbench-floe-cli
 	start $s $SRV_CPUS DISPLAY=:0
 	start $c $CLI_CPUS DISPLAY=:0
 	x11 $s
 	x11 $c
-	secret=$(docker exec $s floe pair)
-	docker exec -d $s bash -c "floe server --secret $secret --side right > /tmp/tool.log 2>&1"
-	docker exec -d $c bash -c "floe client --server $s --secret $secret --name cli > /tmp/tool.log 2>&1"
+	docker exec $s floe pair --save |
+		docker exec -i $c bash -c 'mkdir -p ~/.config/floe && umask 077 && sed "s/^/secret = /" > ~/.config/floe/floe.conf'
+	docker exec -d $s bash -c 'floe server --side right > /tmp/tool.log 2>&1'
+	docker exec -d $c bash -c "floe client --server $s --name cli > /tmp/tool.log 2>&1"
 	wait_log $s /tmp/tool.log "input capture started"
 	docker exec $s floe --version >"$OUT/version-floe.txt"
 }
