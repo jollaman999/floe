@@ -393,8 +393,15 @@ pub const QUIT_MARK: &str = "quit";
 const STOP_WAIT: Duration = Duration::from_secs(10);
 
 /// Asks the running server or client to quit and waits for it: whether one
-/// ran, or why it is still running.
+/// ran, or why it is still running. One of a Floe from before 0.2.0, which
+/// holds a port in place of the lock, is asked as well (see `compat`).
 fn stop_running() -> Result<bool, String> {
+    let stopped = stop_lock_holder()?;
+    Ok(crate::compat::stop_older()? || stopped)
+}
+
+/// [`stop_running`] for the one holding the one-instance lock.
+fn stop_lock_holder() -> Result<bool, String> {
     if crate::take_lock(Duration::ZERO).is_some() {
         return Ok(false);
     }

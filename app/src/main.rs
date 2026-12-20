@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use proto::status::Status;
 
+mod compat;
 mod config;
 mod font;
 mod i18n;
@@ -421,12 +422,27 @@ fn with_tray(
             Err(e) => fail(&format!("cannot open the settings window: {e}")),
         };
     }
+    // A Floe from before 0.2.0 does not take the lock but holds a port (see
+    // `compat`): asked to quit before this one starts. Before the log is
+    // taken over: that one writes to the same file.
+    let older_quit = match compat::take_server_port() {
+        Ok(quit) => quit,
+        Err(e) => {
+            notify::start();
+            notify::apply_settings();
+            notify::other_version_running();
+            return fail(&e);
+        }
+    };
     log_to_file_without_console();
     eprintln!(
         "floe {} ({})",
         env!("CARGO_PKG_VERSION"),
         env!("FLOE_COMMIT")
     );
+    if older_quit {
+        eprintln!("floe: the Floe of an older version running here quit to let this one start");
+    }
     update::clean_old();
     notify::start();
     if lock.as_ref().is_some_and(|l| l._file.is_some()) {

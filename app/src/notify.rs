@@ -273,6 +273,18 @@ impl Planner {
         }
     }
 
+    /// A Floe of another version runs here, and this one did not start.
+    pub fn other_version(&self) -> Show {
+        Show::Note {
+            title: M::OtherVersion.text(self.lang).to_owned(),
+            body: M::OtherVersionBody.text(self.lang).to_owned(),
+            kind: Kind::Failed,
+            copy: None,
+            amount: String::new(),
+            group: None,
+        }
+    }
+
     /// The server or client waits for the Accessibility permission.
     pub fn permission(&self) -> Show {
         Show::Note {
@@ -526,6 +538,8 @@ enum M {
     NeedsAccessBody,
     ServerChanged,
     ServerChangedBody,
+    OtherVersion,
+    OtherVersionBody,
     Cancel,
 }
 
@@ -571,6 +585,26 @@ impl M {
                 "Floe verbindet sich nicht damit. Wurde der Server neu eingerichtet, kopieren Sie die Kopplung in seinem Einstellungsfenster und fügen Sie sie hier ein. Sonst antwortet vielleicht ein anderer Computer an seiner Stelle.",
                 "Floe ne s'y connecte pas. Si le serveur a été réinstallé, copiez l'appairage dans sa fenêtre de réglages et collez-le ici. Sinon, un autre ordinateur répond peut-être à sa place.",
                 "Floe no se conecta a él. Si el servidor se instaló de nuevo, copie el emparejamiento en su ventana de ajustes y péguelo aquí. Si no, puede que otro equipo responda en su lugar.",
+            ],
+            M::OtherVersion => [
+                "Another version of Floe is already running",
+                "다른 버전의 Floe가 이미 실행 중입니다",
+                "別のバージョンの Floe がすでに実行中です",
+                "另一个版本的 Floe 已在运行",
+                "另一個版本的 Floe 已在執行",
+                "Eine andere Version von Floe läuft bereits",
+                "Une autre version de Floe est déjà lancée",
+                "Ya se está ejecutando otra versión de Floe",
+            ],
+            M::OtherVersionBody => [
+                "Floe did not start. Quit the one running in its tray icon, then start Floe again.",
+                "Floe를 시작하지 않았습니다. 실행 중인 Floe를 트레이 아이콘에서 끈 뒤 다시 시작하세요.",
+                "Floe を起動しませんでした。実行中の Floe をトレイアイコンから終了してから、もう一度起動してください。",
+                "Floe 未启动。请在托盘图标中退出正在运行的 Floe，然后再启动 Floe。",
+                "Floe 未啟動。請在系統匣圖示中結束正在執行的 Floe，然後再啟動 Floe。",
+                "Floe wurde nicht gestartet. Beenden Sie das laufende Floe über sein Symbol im Infobereich und starten Sie Floe dann erneut.",
+                "Floe n'a pas démarré. Quittez celui qui tourne depuis son icône de la zone de notification, puis relancez Floe.",
+                "Floe no se inició. Cierre el que está en marcha desde su icono de la bandeja y vuelva a iniciar Floe.",
             ],
             M::NotSent => [
                 "Files not sent",
@@ -986,6 +1020,7 @@ enum Msg {
     Permission,
     Version(proto::status::Mismatch),
     ServerChanged,
+    OtherVersion(Sender<()>),
 }
 
 static TO_THREAD: Mutex<Option<Sender<Msg>>> = Mutex::new(None);
@@ -1061,6 +1096,23 @@ pub fn server_changed() {
     }
 }
 
+/// Longest wait in [`other_version_running`] for the notification to be
+/// shown.
+const SHOWN_WAIT: Duration = Duration::from_secs(5);
+
+/// Says that a Floe of another version runs here and this one does not
+/// start, whatever `notify` is, and waits a moment at most for it to be
+/// shown: the process ends next.
+pub fn other_version_running() {
+    let (done, shown) = mpsc::channel();
+    let Some(tx) = lock(&TO_THREAD).clone() else {
+        return;
+    };
+    if tx.send(Msg::OtherVersion(done)).is_ok() {
+        let _ = shown.recv_timeout(SHOWN_WAIT);
+    }
+}
+
 /// Shows notifications on one system.
 pub trait Backend {
     /// Shows `s`; with a button reading `cancel` where the system can show
@@ -1105,6 +1157,10 @@ fn run(rx: Receiver<Msg>, mut backend: Box<dyn Backend>) {
             Some(Msg::Version(m)) => backend.show(&planner.version(&m), planner.cancel_text()),
             Some(Msg::ServerChanged) => {
                 backend.show(&planner.server_changed(), planner.cancel_text())
+            }
+            Some(Msg::OtherVersion(done)) => {
+                backend.show(&planner.other_version(), planner.cancel_text());
+                let _ = done.send(());
             }
         }
         for s in planner.recount(Instant::now()) {
@@ -3488,6 +3544,8 @@ mod tests {
             M::NeedsAccessBody,
             M::ServerChanged,
             M::ServerChangedBody,
+            M::OtherVersion,
+            M::OtherVersionBody,
             M::Cancel,
         ];
         for m in all {

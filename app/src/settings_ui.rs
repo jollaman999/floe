@@ -3679,13 +3679,22 @@ struct Single {
 /// Takes the one-window lock `name` and listens for other Floes, or asks
 /// the window holding it to come to the front and returns `None`.
 fn single_window(name: &str) -> Option<Single> {
-    match crate::live::dir() {
+    let single = match crate::live::dir() {
         Some(dir) => single_in(&dir, name),
         None => {
             eprintln!("floe: no one-window lock: set XDG_RUNTIME_DIR or HOME");
             Some(Single::default())
         }
+    };
+    if single.is_some() {
+        // So that a Floe from before 0.2.0 opens no second one (see `compat`).
+        crate::compat::hold(if name == SETTINGS_WINDOW {
+            crate::compat::SETTINGS
+        } else {
+            crate::compat::INFO
+        });
     }
+    single
 }
 
 /// [`single_window`] in `dir`.
