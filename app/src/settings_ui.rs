@@ -4004,6 +4004,16 @@ pub fn reopen(windows: OpenWindows) {
     if windows == OpenWindows::default() {
         return;
     }
+    let opened = std::thread::Builder::new()
+        .name("reopen".into())
+        .spawn(move || reopen_now(windows));
+    if let Err(e) = opened {
+        eprintln!("floe: cannot open the windows again: {e}");
+    }
+}
+
+/// [`reopen`], waiting here.
+pub fn reopen_now(windows: OpenWindows) {
     let free = |name: &str| {
         let Some(dir) = crate::live::dir() else {
             return;
@@ -4013,20 +4023,13 @@ pub fn reopen(windows: OpenWindows) {
             std::thread::sleep(Duration::from_millis(100));
         }
     };
-    let opened = std::thread::Builder::new()
-        .name("reopen".into())
-        .spawn(move || {
-            if windows.info {
-                free(INFO_WINDOW);
-                tray::open_info();
-            }
-            if windows.settings {
-                free(SETTINGS_WINDOW);
-                tray::open_settings();
-            }
-        });
-    if let Err(e) = opened {
-        eprintln!("floe: cannot open the windows again: {e}");
+    if windows.info {
+        free(INFO_WINDOW);
+        tray::open_info();
+    }
+    if windows.settings {
+        free(SETTINGS_WINDOW);
+        tray::open_settings();
     }
 }
 

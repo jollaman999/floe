@@ -386,15 +386,35 @@ fn install_and_start(role: &str) -> (Result<PathBuf, String>, Option<Started>) {
 
 /// Starts the program put in place as `role`, closing first the settings
 /// and info windows other processes have open: they run the program from
-/// before. The one started opens them again ([`REOPEN_MARK`]). With
-/// `older`, a Floe from before 0.2.0 ran: its windows close too.
+/// before. The one started opens them again ([`REOPEN_MARK`]); when it
+/// cannot be started, this process does. With `older`, a Floe from before
+/// 0.2.0 ran: its windows close too.
 fn start_reopening(role: &str, older: bool) -> Started {
-    let mark = put_reopen(crate::settings_ui::close_other_windows(older));
-    let started = start_program(role);
-    if started != Started::Now
-        && let Some(m) = mark
-    {
-        let _ = fs::remove_file(m);
+    reopening(
+        crate::settings_ui::close_other_windows(older),
+        config::path().map(|p| p.with_file_name(REOPEN_MARK)),
+        || start_program(role),
+        crate::settings_ui::reopen_now,
+    )
+}
+
+/// [`start_reopening`] of the windows `closed`, the reopen mark at `mark`:
+/// `start` starts the program, `open_here` opens the windows from this one.
+fn reopening(
+    closed: crate::settings_ui::OpenWindows,
+    mark: Option<PathBuf>,
+    start: impl FnOnce() -> Started,
+    open_here: impl FnOnce(crate::settings_ui::OpenWindows),
+) -> Started {
+    let mark = mark.and_then(|m| put_reopen(&m, closed));
+    let started = start();
+    if started != Started::Now {
+        if let Some(m) = mark {
+            let _ = fs::remove_file(m);
+        }
+        if closed != crate::settings_ui::OpenWindows::default() {
+            open_here(closed);
+        }
     }
     started
 }
@@ -406,17 +426,16 @@ pub const REOPEN_MARK: &str = "reopen";
 /// come: it opens nothing.
 const REOPEN_MARK_AGE: Duration = Duration::from_secs(60);
 
-/// Leaves the reopen mark for `open`, when a window was: where.
-fn put_reopen(open: crate::settings_ui::OpenWindows) -> Option<PathBuf> {
+/// Leaves the reopen mark at `mark` for `open`, when a window was: where.
+fn put_reopen(mark: &Path, open: crate::settings_ui::OpenWindows) -> Option<PathBuf> {
     if open == crate::settings_ui::OpenWindows::default() {
         return None;
     }
-    let mark = config::path()?.with_file_name(REOPEN_MARK);
     if let Some(dir) = mark.parent() {
         let _ = fs::create_dir_all(dir);
     }
-    match fs::write(&mark, open.text()) {
-        Ok(()) => Some(mark),
+    match fs::write(mark, open.text()) {
+        Ok(()) => Some(mark.to_path_buf()),
         Err(e) => {
             eprintln!("floe: the closed windows will not open again: {e}");
             None
@@ -1732,6 +1751,68 @@ mod start_tests {
                 info: true,
             }
         );
+        fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn windows_closed_for_a_start_that_failed_open_again_from_here() {
+        use crate::settings_ui::OpenWindows;
+        let dir = std::env::temp_dir().join(format!("floe-reopening-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mark = dir.join(REOPEN_MARK);
+        let both = OpenWindows {
+            settings: true,
+            info: true,
+        };
+
+        // Started: the one started opens them, from the mark it finds.
+        let mut here = None;
+        let started = reopening(
+            both,
+            Some(mark.clone()),
+            || {
+                assert!(mark.exists(), "the mark is there before it starts");
+                Started::Now
+            },
+            |w| here = Some(w),
+        );
+        assert_eq!(started, Started::Now);
+        assert_eq!(here, None);
+        assert_eq!(fs::read_to_string(&mark).unwrap(), "settings,info");
+        fs::remove_file(&mark).unwrap();
+
+        // Not started: this process opens them, the mark taken away.
+        let mut here = None;
+        let started = reopening(
+            both,
+            Some(mark.clone()),
+            || Started::Failed("no".into()),
+            |w| here = Some(w),
+        );
+        assert_eq!(started, Started::Failed("no".into()));
+        assert_eq!(here, Some(both));
+        assert!(!mark.exists());
+
+        // Also without a mark (no settings folder).
+        let mut here = None;
+        reopening(
+            both,
+            None,
+            || Started::Failed("no".into()),
+            |w| here = Some(w),
+        );
+        assert_eq!(here, Some(both));
+
+        // None were closed: none to open.
+        let mut here = None;
+        reopening(
+            OpenWindows::default(),
+            Some(mark.clone()),
+            || Started::Failed("no".into()),
+            |w| here = Some(w),
+        );
+        assert_eq!(here, None);
+        assert!(!mark.exists());
         fs::remove_dir(&dir).unwrap();
     }
 }
