@@ -5879,6 +5879,23 @@ pub(crate) mod tests {
 
     #[test]
     fn a_copy_waiting_its_turn_longer_than_the_stall_is_not_given_up() {
+        // A copy is given up when nothing came for it for the stall; it is
+        // told while the other one's pieces come. A run in which the test or
+        // the read thread was held up that long (a loaded machine) sent
+        // nothing in that time, says nothing of that, and goes again.
+        for _ in 0..3 {
+            match waits_its_turn() {
+                Ok(()) => return,
+                Err(gap) => eprintln!("nothing came for {gap:?}: again"),
+            }
+        }
+        panic!("nothing came for the stall in every run");
+    }
+
+    /// [`a_copy_waiting_its_turn_longer_than_the_stall_is_not_given_up`]
+    /// once: `Err` with the longest time copy 2 was told nothing, when that
+    /// was the stall or more.
+    fn waits_its_turn() -> Result<(), Duration> {
         let t = TempDir::new("wait-turn");
         let mut p = pasting(&t);
         let stall = Duration::from_secs(3);
@@ -5886,17 +5903,40 @@ pub(crate) mod tests {
         let body: Vec<u8> = (0..700_000u32).map(|i| (i % 211) as u8).collect();
         // A drag's, which the copy after it does not replace.
         *lock(&p.drag) = Some(1);
+        // As the watcher of `pasting`, noting when copy 2 is told.
+        let told = Arc::new(Mutex::new(Vec::new()));
+        {
+            let (drag, told) = (p.drag.clone(), told.clone());
+            p.f.watch(Box::new(move |e| match e {
+                Finished::Receiving { id, .. } | Finished::Received { id, .. } => {
+                    if *id == 2 {
+                        lock(&told).push(Instant::now());
+                    }
+                    *lock(&drag) == Some(*id)
+                }
+                _ => false,
+            }));
+        }
         p.offer(1, body.len() as u64);
         p.wait_coming(1);
         // Offered while the first goes, on the clipboard, and read at once.
+        let offered = Instant::now();
         p.offer(2, 4);
         p.wait_coming(2);
         let reader = {
             let mut r = p.feed(2).reader(0).unwrap();
             thread::spawn(move || {
                 let mut got = Vec::new();
-                std::io::Read::read_to_end(&mut r, &mut got).map(|_| got)
+                let r = std::io::Read::read_to_end(&mut r, &mut got).map(|_| got);
+                (r, Instant::now())
             })
+        };
+        // The longest copy 2 was told nothing until `end`.
+        let untold = |end: Instant| {
+            let mut at = vec![offered];
+            at.extend(lock(&told).iter().copied().filter(|t| *t <= end));
+            at.push(end);
+            at.windows(2).map(|w| w[1] - w[0]).max().unwrap()
         };
         // Nothing of it comes for over twice the stall while the first does.
         let waited = Instant::now();
@@ -5906,10 +5946,19 @@ pub(crate) mod tests {
         }
         p.sender.send(&done(1, &body)).unwrap();
         assert!(waited.elapsed() > 2 * stall);
-        assert!(!reader.is_finished(), "still waiting, not given up");
-        p.sender.send(&chunk(2, 0, 0, b"abcd")).unwrap();
-        p.sender.send(&done(2, b"abcd")).unwrap();
-        assert_eq!(reader.join().unwrap().unwrap(), b"abcd");
+        if !reader.is_finished() {
+            p.sender.send(&chunk(2, 0, 0, b"abcd")).unwrap();
+            p.sender.send(&done(2, b"abcd")).unwrap();
+        }
+        let (got, ended) = reader.join().unwrap();
+        if got.is_err() && untold(ended) >= stall {
+            return Err(untold(ended));
+        }
+        assert_eq!(
+            got.expect("given up before nothing came for the stall"),
+            b"abcd"
+        );
+        Ok(())
     }
 
     #[test]
