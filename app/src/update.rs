@@ -153,7 +153,7 @@ fn values<'a>(json: &'a str, key: &str) -> Vec<&'a str> {
 }
 
 /// `a.b.c` as numbers, for comparing versions.
-fn version_key(v: &str) -> Vec<u64> {
+pub(crate) fn version_key(v: &str) -> Vec<u64> {
     v.trim_start_matches('v')
         .split(['.', '-'])
         .map_while(|p| p.parse().ok())

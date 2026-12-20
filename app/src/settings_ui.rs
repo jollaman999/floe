@@ -3687,10 +3687,10 @@ const INFO_WINDOW: &str = "floe-info";
 
 /// Held while a settings or info window is open: its lock, `NAME.lock` in
 /// the user's own folder (`live::dir`), and the loopback port where another
-/// Floe of this user asks it to come to the front or close. The port and a
-/// random key that must come first are in `NAME.port` beside the lock,
-/// which only this user may read: other users can neither take the lock
-/// nor tell the window anything.
+/// Floe of this user asks it to come to the front or close, or which
+/// program it runs. The port and a random key that must come first are in
+/// `NAME.port` beside the lock, which only this user may read: other users
+/// can neither take the lock nor tell the window anything.
 #[derive(Default)]
 struct Single {
     /// `None` when there is no folder to keep it in.
@@ -3735,12 +3735,21 @@ fn single_window(name: &str) -> Option<Single> {
 
 /// [`single_window`] in `dir`.
 fn single_in(dir: &Path, name: &str) -> Option<Single> {
+    single_as(dir, name, BUILD)
+}
+
+/// [`single_in`] for a window of the program `ours` (see [`BUILD`]): the
+/// open one gives way to it when it runs an older program ([`gives_way`]).
+fn single_as(dir: &Path, name: &str, ours: &str) -> Option<Single> {
     let lock = match crate::live::lock_in(dir, &format!("{name}.lock"), Duration::ZERO) {
         Ok(Some(f)) => f,
-        Ok(None) => {
-            poke(dir, name, b'f');
-            return None;
-        }
+        Ok(None) => match take_over(dir, name, ours) {
+            Some(f) => f,
+            None => {
+                poke(dir, name, b'f');
+                return None;
+            }
+        },
         Err(e) => {
             eprintln!("floe: no one-window lock: {e}");
             return Some(Single::default());
@@ -3773,25 +3782,70 @@ fn single_in(dir: &Path, name: &str) -> Option<Single> {
     })
 }
 
+/// The program a window runs, as it says when asked ([`build_of`]): its
+/// version and commit.
+const BUILD: &str = concat!(env!("CARGO_PKG_VERSION"), " ", env!("FLOE_COMMIT"));
+/// How long a window is given to say which program it runs: it looks at
+/// its port on every frame, at least twice a second.
+const BUILD_WAIT: Duration = Duration::from_secs(2);
+/// How long a window that gives way is given to close and let go of its
+/// lock.
+const GIVE_WAY_WAIT: Duration = Duration::from_secs(5);
+
+/// Closes the window `name` open in `dir` when it gives way to one of the
+/// program `ours` ([`gives_way`]) and takes its lock: `None` when it stays.
+/// So a newer program run while an older one's window is open shows its
+/// own window, and Install again there installs the newer one.
+fn take_over(dir: &Path, name: &str, ours: &str) -> Option<crate::live::Held> {
+    if !gives_way(build_of(dir, name).as_deref(), ours) || !poke(dir, name, b'q') {
+        return None;
+    }
+    crate::live::lock_in(dir, &format!("{name}.lock"), GIVE_WAY_WAIT)
+        .ok()
+        .flatten()
+}
+
+/// Whether a window running the program `theirs` ([`build_of`]) closes for
+/// one of the program `ours`: not when it runs the same program or a newer
+/// version. One that does not say runs a program from before windows
+/// could: older.
+fn gives_way(theirs: Option<&str>, ours: &str) -> bool {
+    let Some(theirs) = theirs else {
+        return true;
+    };
+    let version = |b: &str| crate::update::version_key(b.split(' ').next().unwrap_or_default());
+    theirs != ours && version(theirs) <= version(ours)
+}
+
+/// The program the window `name` open in `dir` runs, as it says when sent
+/// `v` ([`heard`]): `None` when it does not say. A window from before it
+/// could takes `v` as come to the front and says nothing.
+fn build_of(dir: &Path, name: &str) -> Option<String> {
+    let mut s = reach(dir, name, b'v')?;
+    s.set_read_timeout(Some(BUILD_WAIT)).ok()?;
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut std::io::Read::take(&mut s, 128), &mut text).ok()?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
 /// Sends `what` to the window `name` that is open in `dir` (see [`heard`]):
 /// whether it was reached.
 fn poke(dir: &Path, name: &str, what: u8) -> bool {
-    let Ok(text) = std::fs::read_to_string(dir.join(format!("{name}.port"))) else {
-        return false;
-    };
-    let Some((port, key)) = text.trim().split_once(' ') else {
-        return false;
-    };
-    let Ok(port) = port.parse::<u16>() else {
-        return false;
-    };
+    reach(dir, name, what).is_some()
+}
+
+/// [`poke`], keeping the connection for the window's answer.
+fn reach(dir: &Path, name: &str, what: u8) -> Option<std::net::TcpStream> {
+    let text = std::fs::read_to_string(dir.join(format!("{name}.port"))).ok()?;
+    let (port, key) = text.trim().split_once(' ')?;
+    let port = port.parse::<u16>().ok()?;
     let addr = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
-    let Ok(mut s) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)) else {
-        return false;
-    };
+    let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).ok()?;
     let mut m = key.as_bytes().to_vec();
     m.push(what);
-    std::io::Write::write_all(&mut s, &m).is_ok()
+    std::io::Write::write_all(&mut s, &m).ok()?;
+    Some(s)
 }
 
 /// Whether the window `name` is open in `dir`: someone holds its lock.
@@ -3801,7 +3855,9 @@ fn is_open(dir: &Path, name: &str) -> bool {
 }
 
 /// What another Floe of this user asked of the window holding `s`, if one
-/// did since the last look: the byte after the key ([`poke`]).
+/// did since the last look: the byte after the key ([`poke`]). `v` is
+/// answered here with the program the window runs ([`BUILD`]) and asks
+/// nothing more of it.
 fn heard(s: &Single) -> Option<u8> {
     let (l, key) = s.wake.as_ref()?;
     let (mut c, _) = l.accept().ok()?;
@@ -3810,7 +3866,15 @@ fn heard(s: &Single) -> Option<u8> {
     let mut b = vec![0u8; key.len() + 1];
     std::io::Read::read_exact(&mut c, &mut b).ok()?;
     let (got, what) = b.split_at(key.len());
-    (got == key.as_bytes()).then_some(what[0])
+    if got != key.as_bytes() {
+        return None;
+    }
+    if what[0] == b'v' {
+        let _ = c.set_write_timeout(Some(Duration::from_millis(200)));
+        let _ = std::io::Write::write_all(&mut c, format!("{BUILD}\n").as_bytes());
+        return None;
+    }
+    Some(what[0])
 }
 
 /// What another Floe asks of an open window ([`heard`]): `q` (the server or
@@ -5450,9 +5514,11 @@ mod tests {
         assert!(is_open(&dir, "w"));
         assert!(!is_open(&dir, "other"));
 
-        // A second one asks the open one to come to the front.
-        assert!(single_in(&dir, "w").is_none());
-        assert!(wait_heard(&s).is_some_and(|b| b != b'q'));
+        // A second one of the same program asks the open one to come to the
+        // front.
+        let (again, asked) = answering(&s, || single_in(&dir, "w"));
+        assert!(again.is_none());
+        assert_eq!(asked, [b'f']);
         assert!(poke(&dir, "w", b'q'));
         assert_eq!(wait_heard(&s), Some(b'q'));
 
@@ -5543,6 +5609,126 @@ mod tests {
         }
         std::fs::remove_dir(&dir).unwrap();
         std::fs::remove_dir(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_window_gives_way_to_a_newer_program_only() {
+        let ours = concat!(env!("CARGO_PKG_VERSION"), " this");
+        assert!(gives_way(None, ours), "from before windows said");
+        assert!(!gives_way(Some(ours), ours));
+        let other = concat!(env!("CARGO_PKG_VERSION"), " other");
+        assert!(
+            gives_way(Some(other), ours),
+            "the same version built from another commit"
+        );
+        assert!(gives_way(Some("0.1.2 x"), "0.1.3 y"));
+        assert!(!gives_way(Some("0.2.0 x"), "0.1.3 y"));
+        assert!(!gives_way(Some("0.1.10 x"), "0.1.9 y"));
+        assert!(gives_way(Some("0.1.9 x"), "0.1.10 y"));
+    }
+
+    #[test]
+    fn a_newer_program_closes_the_open_window_and_opens_its_own() {
+        let dir = std::env::temp_dir()
+            .join(format!("floe-take-over-{}", std::process::id()))
+            .join("own");
+        let s = single_in(&dir, "w").unwrap();
+        assert_eq!(
+            answering(&s, || build_of(&dir, "w")).0.as_deref(),
+            Some(BUILD)
+        );
+        // An older program brings it to the front.
+        let (older, asked) = answering(&s, || single_as(&dir, "w", "0.0.1 old"));
+        assert!(older.is_none());
+        assert_eq!(asked, [b'f']);
+
+        // A newer one closes it, as a window does when told `q`, and opens
+        // its own.
+        let newer = std::thread::scope(|t| {
+            let window = t.spawn(move || {
+                let b = wait_heard_long(&s);
+                drop(s);
+                b
+            });
+            let newer = single_as(&dir, "w", "9999.0.0 new");
+            assert_eq!(window.join().unwrap(), Some(b'q'));
+            newer
+        });
+        assert!(newer.is_some());
+        assert!(is_open(&dir, "w"));
+        drop(newer);
+
+        // One from before windows said which program they run: no answer
+        // to `v`, closed with `q`.
+        let lock = crate::live::lock_in(&dir, "w.lock", Duration::ZERO)
+            .unwrap()
+            .unwrap();
+        let l = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let key = "0123456789abcdef0123456789abcdef";
+        let port = l.local_addr().unwrap().port();
+        std::fs::write(dir.join("w.port"), format!("{port} {key}\n")).unwrap();
+        let (mine, asked) = std::thread::scope(|t| {
+            let window = t.spawn(move || {
+                let mut asked = Vec::new();
+                for c in l.incoming() {
+                    let mut b = [0u8; 33];
+                    std::io::Read::read_exact(&mut c.unwrap(), &mut b).unwrap();
+                    asked.push(b[32]);
+                    if b[32] != b'v' {
+                        drop(lock);
+                        return asked;
+                    }
+                }
+                asked
+            });
+            let mine = single_in(&dir, "w");
+            (mine, window.join().unwrap())
+        });
+        assert_eq!(asked, [b'v', b'q']);
+        assert!(mine.is_some());
+        drop(mine);
+        for f in ["w.lock", "w.port"] {
+            std::fs::remove_file(dir.join(f)).unwrap();
+        }
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::remove_dir(dir.parent().unwrap()).unwrap();
+    }
+
+    /// Runs `f` while the window holding `s` looks at its port as on its
+    /// frames: what `f` gave and what the window heard.
+    fn answering<R>(s: &Single, f: impl FnOnce() -> R) -> (R, Vec<u8>) {
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|t| {
+            let window = t.spawn(|| {
+                let mut asked = Vec::new();
+                // A few more looks once `f` is done, for what it asked last.
+                let mut more = 10;
+                while more > 0 {
+                    if done.load(std::sync::atomic::Ordering::Acquire) {
+                        more -= 1;
+                    }
+                    if let Some(b) = heard(s) {
+                        asked.push(b);
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                asked
+            });
+            let r = f();
+            done.store(true, std::sync::atomic::Ordering::Release);
+            (r, window.join().unwrap())
+        })
+    }
+
+    /// [`heard`] within five seconds.
+    fn wait_heard_long(s: &Single) -> Option<u8> {
+        for _ in 0..250 {
+            if let Some(b) = heard(s) {
+                return Some(b);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        None
     }
 
     #[test]
