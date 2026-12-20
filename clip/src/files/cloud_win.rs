@@ -6,17 +6,26 @@
 //! package) and connects to as it first needs it. A copy offered so gets a
 //! folder `stream\<id>\` of placeholders named and sized as its entries,
 //! each knowing its copy and entry ([`identity`]). Reading one makes
-//! Windows ask Floe for the bytes (`FETCH_DATA`, for the whole file as
-//! tried on Windows 11), and the read returns once all of it is in: the
-//! sync root's hydration policy is full, as with progressive the copy
-//! engine Explorer pastes with failed (0x8007017B) on a file not all in 30 s
-//! after it opened it. A thread of its own reads them from the copy's
-//! [`Feed`] as they come and hands them over in whole pages ([`serve`]),
-//! the end of the file as it is. The end of every file waits for the
-//! SHA-256 of the whole copy as a [`super::stream::Reader`] does; when
-//! that does not match, or the copy fails, Windows is told the read
+//! Windows ask Floe for the bytes the read needs (`FETCH_DATA`; the
+//! hydration policy is progressive, so a copy engine gets a file in parts
+//! as they come (CopyFile2 asks for 1 MiB at a time) and stops between
+//! them when its copy is cancelled). A thread of its own reads them from
+//! the copy's [`Feed`] as they come and hands them over in whole pages
+//! ([`serve`]), the end of the file as it is. The end of every file waits
+//! for the SHA-256 of the whole copy as a [`super::stream::Reader`] does;
+//! when that does not match, or the copy fails, Windows is told the read
 //! failed, and the copy reading the placeholder stops with an error. A
 //! filled placeholder holds its bytes as well, until its folder goes.
+//!
+//! A virus scanner may look into a file as it is opened: Windows asks for
+//! all of it, and the open waits. Windows lets such an open go after 30 s,
+//! and the copy engine then failed (0x8007017B) on the file; with the full
+//! policy its open waited for the whole copy instead, and a cancelled copy
+//! went on to the end. Such a read, all of a large file asked for first
+//! thing after it opened ([`open_read`]), is served once the copy is in and
+//! failed when it is not in after [`OPEN_WAIT`]: the open goes on and the
+//! program reads in parts. A program reading all of a large file in one
+//! piece first thing after opening it, before it is in, fails so too.
 //!
 //! The folder goes once nothing offers the copy and nothing happened to it
 //! for [`GRACE`] (a program that took the paths may open them a little
@@ -29,9 +38,8 @@
 //! read but not to its end, with nothing opened again for [`CONFIRM`],
 //! stopped in the middle (the user cancelled its copy): the copy, still
 //! coming, is given up ([`Feed::give_up`]). One looking into a file closes
-//! it sooner. As the read of a file returns only once it is all in, this
-//! is seldom so; Windows did not call such reads off (`CANCEL_FETCH_DATA`)
-//! when the program reading was ended either.
+//! it sooner. Windows did not call off a read asked for as the file was
+//! opened (`CANCEL_FETCH_DATA`) when the copy reading it was cancelled.
 
 use std::collections::HashSet;
 use std::io::{self, Read};
@@ -59,6 +67,16 @@ pub(crate) const CONFIRM: Duration = Duration::from_secs(2);
 /// in the middle to count as given up: one that looks into a file (a
 /// preview, a check of what it is) closes it sooner.
 pub(crate) const HELD: Duration = Duration::from_secs(2);
+
+/// How long a read of all of a file asked for as it is opened
+/// ([`open_read`]) may wait for the copy to be in before it fails, short
+/// of the 30 s after which Windows lets such an open go and the copy
+/// engine Explorer pastes with fails on the file.
+pub(crate) const OPEN_WAIT: Duration = Duration::from_secs(20);
+/// Files of at most this many bytes are read whole as they are opened by
+/// copy engines too, in one piece: their reads never count as
+/// [`open_read`].
+pub(crate) const OPEN_SMALL: u64 = 1 << 20;
 
 /// Paths with this many UTF-16 units or more go to Windows with the
 /// `\\?\` prefix, which lifts the limit of 260 (the program declares no
@@ -222,6 +240,52 @@ pub(crate) fn serve(
     Ok(())
 }
 
+/// Whether a read of `len` bytes at `offset` of a file of `size` is one
+/// asked for as the file is opened, before the program opening it read
+/// anything (`fresh`: the first since it was opened): all of a file larger
+/// than [`OPEN_SMALL`]. A virus scanner looks into the file so as it is
+/// opened (Windows asks for all of it, the open waiting), and lets the
+/// open go on when the read fails.
+pub(crate) fn open_read(offset: u64, len: u64, size: u64, fresh: bool) -> bool {
+    fresh && offset == 0 && len >= size && size > OPEN_SMALL
+}
+
+/// How [`wait_in`] ended.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Waited {
+    /// The copy is in and checked: every read of it is served at once.
+    In,
+    /// The copy is not coming: why.
+    Failed(String),
+    /// Not in after the time given.
+    Late,
+    /// `stop` was set.
+    Stopped,
+}
+
+/// Waits up to `wait` for the copy of `feed` to be in, looking every
+/// [`OPEN_POLL`].
+pub(crate) fn wait_in(feed: &Feed, wait: Duration, stop: &AtomicBool) -> Waited {
+    let started = Instant::now();
+    loop {
+        match feed.state() {
+            State::Done => return Waited::In,
+            State::Failed(why) => return Waited::Failed(why),
+            State::Coming => {}
+        }
+        if stop.load(Ordering::SeqCst) {
+            return Waited::Stopped;
+        }
+        if started.elapsed() >= wait {
+            return Waited::Late;
+        }
+        std::thread::sleep(OPEN_POLL);
+    }
+}
+
+/// How often [`wait_in`] looks at the copy.
+const OPEN_POLL: Duration = Duration::from_millis(50);
+
 /// What a placeholder knows of itself: its copy and its entry there.
 pub(crate) fn identity(id: u64, index: usize) -> [u8; 16] {
     let mut b = [0u8; 16];
@@ -288,6 +352,8 @@ struct Placement {
     served: HashSet<usize>,
     /// Files served to their end and emptied again since.
     emptied: HashSet<usize>,
+    /// Files opened that Windows asked no bytes of since.
+    fresh: HashSet<usize>,
 }
 
 /// What to do about a copy nothing offers ([`Placements::sweep`]).
@@ -335,6 +401,7 @@ impl Placements {
                 fetched: HashSet::new(),
                 served: HashSet::new(),
                 emptied: HashSet::new(),
+                fresh: HashSet::new(),
             },
         ));
         true
@@ -358,14 +425,15 @@ impl Placements {
         p.owners == 0
     }
 
-    /// A placeholder of copy `id` was opened.
-    pub fn opened(&mut self, id: u64, now: Instant) {
+    /// Placeholder `index` of copy `id` was opened.
+    pub fn opened(&mut self, id: u64, index: usize, now: Instant) {
         if let Some(p) = self.get(id) {
             if p.open == 0 {
                 p.busy = Some(now);
             }
             p.open += 1;
             p.last = now;
+            p.fresh.insert(index);
         }
     }
 
@@ -387,13 +455,15 @@ impl Placements {
         true
     }
 
-    /// Windows asks for bytes of file `index` of copy `id`: its feed.
-    pub fn fetched(&mut self, id: u64, index: usize, now: Instant) -> Option<Arc<Feed>> {
+    /// Windows asks for bytes of file `index` of copy `id`: its feed, and
+    /// whether this is the first ask since the file was opened.
+    pub fn fetched(&mut self, id: u64, index: usize, now: Instant) -> Option<(Arc<Feed>, bool)> {
         let p = self.get(id)?;
         p.last = now;
         p.emptied.remove(&index);
         p.fetched.insert(index);
-        Some(p.feed.clone())
+        let fresh = p.fresh.remove(&index);
+        Some((p.feed.clone(), fresh))
     }
 
     /// File `index` of copy `id` was served to its end.
@@ -477,10 +547,10 @@ mod imp {
     use std::mem::{offset_of, size_of, zeroed};
     use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::thread;
-    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use windows_sys::Win32::Foundation::{
         HANDLE, NTSTATUS, STATUS_CLOUD_FILE_UNSUCCESSFUL, STATUS_SUCCESS,
@@ -491,8 +561,8 @@ mod imp {
         CF_CALLBACK_TYPE_NONE, CF_CALLBACK_TYPE_NOTIFY_FILE_CLOSE_COMPLETION,
         CF_CALLBACK_TYPE_NOTIFY_FILE_OPEN_COMPLETION, CF_CONNECT_FLAG_NONE,
         CF_CREATE_FLAG_STOP_ON_ERROR, CF_DEHYDRATE_FLAG_NONE, CF_FS_METADATA,
-        CF_HARDLINK_POLICY_NONE, CF_HYDRATION_POLICY, CF_HYDRATION_POLICY_FULL,
-        CF_HYDRATION_POLICY_MODIFIER_NONE, CF_INSYNC_POLICY_NONE, CF_OPERATION_INFO,
+        CF_HARDLINK_POLICY_NONE, CF_HYDRATION_POLICY, CF_HYDRATION_POLICY_MODIFIER_NONE,
+        CF_HYDRATION_POLICY_PROGRESSIVE, CF_INSYNC_POLICY_NONE, CF_OPERATION_INFO,
         CF_OPERATION_PARAMETERS, CF_OPERATION_PARAMETERS_0_0, CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
         CF_OPERATION_TYPE_TRANSFER_DATA, CF_PLACEHOLDER_CREATE_FLAG_DISABLE_ON_DEMAND_POPULATION,
         CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC, CF_PLACEHOLDER_CREATE_INFO,
@@ -501,7 +571,7 @@ mod imp {
         CF_REGISTER_FLAG_DISABLE_ON_DEMAND_POPULATION_ON_ROOT,
         CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT, CF_REGISTER_FLAG_UPDATE, CF_SYNC_POLICIES,
         CF_SYNC_REGISTRATION, CfConnectSyncRoot, CfCreatePlaceholders, CfDehydratePlaceholder,
-        CfExecute, CfRegisterSyncRoot, CfUnregisterSyncRoot,
+        CfExecute, CfRegisterSyncRoot, CfReportProviderProgress, CfUnregisterSyncRoot,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO,
@@ -511,9 +581,13 @@ mod imp {
     use super::super::stream::Feed;
     use super::super::{lock, note};
     use super::{
-        Actives, CONFIRM, GRACE, Placements, Stop, Sweep, copy_dir, identity, long_path,
-        of_identity, runs, serve, span, tops,
+        Actives, CONFIRM, GRACE, OPEN_WAIT, Placements, Stop, Sweep, Waited, copy_dir, identity,
+        long_path, of_identity, open_read, runs, serve, span, tops, wait_in,
     };
+
+    /// How often a read being served tells Windows it is being worked on
+    /// ([`keep_alive`]), well within the 60 s after which it calls it off.
+    const ALIVE: Duration = Duration::from_secs(20);
 
     /// Floe as a sync provider.
     const PROVIDER_ID: GUID = GUID::from_u128(0x6f1c5d2e_8a43_4b7e_9c1d_2f0a7b3e5d81);
@@ -634,7 +708,7 @@ mod imp {
         let policies = CF_SYNC_POLICIES {
             StructSize: size_of::<CF_SYNC_POLICIES>() as u32,
             Hydration: CF_HYDRATION_POLICY {
-                Primary: CF_HYDRATION_POLICY_FULL,
+                Primary: CF_HYDRATION_POLICY_PROGRESSIVE,
                 Modifier: CF_HYDRATION_POLICY_MODIFIER_NONE,
             },
             Population: CF_POPULATION_POLICY {
@@ -1061,8 +1135,57 @@ mod imp {
     }
 
     /// Serves the read `ask` from the copy's feed as its bytes come, until
-    /// `serving` is told to stop.
+    /// `serving` is told to stop, telling Windows every [`ALIVE`] meanwhile
+    /// that it is being worked on ([`keep_alive`]).
     fn fetch(ask: Ask, serving: Serving) {
+        let sent = AtomicU64::new(0);
+        let done = AtomicBool::new(false);
+        thread::scope(|s| {
+            let alive = thread::Builder::new()
+                .name("cloud-alive".into())
+                .spawn_scoped(s, || keep_alive(&ask, &sent, &done));
+            if let Err(e) = &alive {
+                note(&format!("keeping a placeholder read alive: {e}"));
+            }
+            fetch_now(ask, serving, &sent);
+            done.store(true, Ordering::SeqCst);
+            if let Ok(a) = alive {
+                a.thread().unpark();
+            }
+        });
+    }
+
+    /// Tells Windows every [`ALIVE`] how far the read `ask` got (`sent`
+    /// bytes handed over), until `done`: it calls a read off after 60 s
+    /// with nothing handed over, as the end of a file waiting for the whole
+    /// copy may be.
+    fn keep_alive(ask: &Ask, sent: &AtomicU64, done: &AtomicBool) {
+        loop {
+            let since = Instant::now();
+            while since.elapsed() < ALIVE {
+                if done.load(Ordering::SeqCst) {
+                    return;
+                }
+                thread::park_timeout(ALIVE.saturating_sub(since.elapsed()));
+            }
+            if done.load(Ordering::SeqCst) {
+                return;
+            }
+            // SAFETY: the keys Windows gave with the request; plain values.
+            unsafe {
+                CfReportProviderProgress(
+                    ask.key,
+                    ask.transfer,
+                    ask.size as i64,
+                    sent.load(Ordering::SeqCst) as i64,
+                );
+            }
+        }
+    }
+
+    /// Serves the read `ask` from the copy's feed as its bytes come, until
+    /// `serving` is told to stop; `sent` follows the bytes handed over.
+    fn fetch_now(ask: Ask, serving: Serving, sent: &AtomicU64) {
         let (start, end) = span(ask.offset, ask.len, ask.size);
         let fail = |at: u64, why: &str| {
             note(&format!("placeholder read of {}..{end} failed: {why}", at));
@@ -1071,9 +1194,9 @@ mod imp {
         let found = ask.file.and_then(|(id, index)| {
             lock(&PLACED)
                 .fetched(id, index, Instant::now())
-                .map(|f| (f, index))
+                .map(|(f, fresh)| (f, index, fresh))
         });
-        let Some((feed, index)) = found else {
+        let Some((feed, index, fresh)) = found else {
             fail(start, "not a copy offered now");
             return;
         };
@@ -1082,6 +1205,28 @@ mod imp {
                 "copy {:016x}: a program reads its placeholders",
                 feed.id()
             ));
+        }
+        if open_read(ask.offset, ask.len, ask.size, fresh) {
+            match wait_in(&feed, OPEN_WAIT, &serving.0) {
+                Waited::In => {}
+                Waited::Failed(why) => return fail(start, &why),
+                Waited::Late => {
+                    return fail(
+                        start,
+                        &format!(
+                            "asked for whole as copy {:016x} was opened, not in after {} s",
+                            feed.id(),
+                            OPEN_WAIT.as_secs()
+                        ),
+                    );
+                }
+                Waited::Stopped => {
+                    return note(&format!(
+                        "placeholder read of {start}..{end} of copy {:016x} ended: called off by Windows",
+                        feed.id()
+                    ));
+                }
+            }
         }
         let mut reader = match feed.reader(index) {
             Ok(r) => r,
@@ -1101,6 +1246,7 @@ mod imp {
             if hr < 0 {
                 return Err(format!("handing bytes over failed: {hr:#010x}"));
             }
+            sent.store(offset + bytes.len() as u64, Ordering::SeqCst);
             Ok(())
         });
         drop(serving);
@@ -1147,8 +1293,8 @@ mod imp {
         _params: *const CF_CALLBACK_PARAMETERS,
     ) {
         // SAFETY: as Windows passes it.
-        if let Some((id, _)) = unsafe { file_of(&*info) } {
-            lock(&PLACED).opened(id, Instant::now());
+        if let Some((id, index)) = unsafe { file_of(&*info) } {
+            lock(&PLACED).opened(id, index, Instant::now());
         }
     }
 
@@ -1542,7 +1688,7 @@ mod tests {
         assert!(p.own(&f, t0), "new");
         assert!(!p.own(&f, t0), "offered twice");
         assert!(!p.disown(1, t0), "still offered");
-        p.opened(1, at(1));
+        p.opened(1, 0, at(1));
         assert!(p.disown(1, at(1)), "nothing offers it");
         assert_eq!(p.sweep(1, at(2)), Sweep::Wait, "lately let go of");
         assert_eq!(p.sweep(1, at(12)), Sweep::IfClosed, "told open");
@@ -1576,7 +1722,7 @@ mod tests {
         let t0 = Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
         p.own(&f, t0);
-        p.opened(1, t0);
+        p.opened(1, 0, t0);
         p.fetched(1, 1, t0);
         p.fetched(1, 2, t0);
         p.served(1, 1);
@@ -1586,7 +1732,7 @@ mod tests {
         assert_eq!(p.to_empty(1, at(7000)), ["d/a"], "only the one read whole");
         assert!(p.to_empty(1, at(8000)).is_empty(), "once");
         // Read again: filled again, and emptied again after.
-        p.opened(1, at(9000));
+        p.opened(1, 0, at(9000));
         p.fetched(1, 1, at(9000));
         p.closed(1, at(9100));
         assert_eq!(p.to_empty(1, at(11_200)), ["d/a"]);
@@ -1657,7 +1803,7 @@ mod tests {
         let at = |ms: u64| t0 + Duration::from_millis(ms);
         let started = thread_time();
         p.own(&f, t0);
-        p.opened(1, t0);
+        p.opened(1, 0, t0);
         for i in (0..N).rev() {
             p.fetched(1, i, t0);
             p.fetched(1, i, t0);
@@ -1688,23 +1834,23 @@ mod tests {
         p.own(&f, t0);
 
         // Read to its end and closed: nothing to give up.
-        p.opened(1, t0);
+        p.opened(1, 0, t0);
         p.fetched(1, 0, t0);
         p.served(1, 0);
         assert!(p.closed(1, at(10)));
         assert!(p.gave_up(1, at(5000)).is_none());
 
         // Looked into for a moment: nothing.
-        p.opened(1, at(5000));
+        p.opened(1, 0, at(5000));
         p.fetched(1, 1, at(5000));
         assert!(p.closed(1, at(5100)));
         assert!(p.gave_up(1, at(8000)).is_none(), "a look");
 
         // Read in part for a while and closed, but opened again soon.
-        p.opened(1, at(8000));
+        p.opened(1, 0, at(8000));
         assert!(p.closed(1, at(11_000)));
         assert!(p.gave_up(1, at(11_100)).is_none(), "too soon");
-        p.opened(1, at(12_000));
+        p.opened(1, 0, at(12_000));
         assert!(p.gave_up(1, at(14_000)).is_none(), "open again");
 
         // ... and staying closed: given up, once.
@@ -1713,10 +1859,81 @@ mod tests {
         assert!(p.gave_up(1, at(18_000)).is_none(), "once");
 
         // A copy in already is not given up.
-        p.opened(1, at(18_000));
+        p.opened(1, 0, at(18_000));
         p.fetched(1, 1, at(18_000));
         f.done();
         p.closed(1, at(22_000));
         assert!(p.gave_up(1, at(30_000)).is_none());
+    }
+
+    #[test]
+    fn only_all_of_a_big_file_first_thing_after_it_opened_is_an_open_read() {
+        let big = OPEN_SMALL + 1;
+        assert!(open_read(0, big, big, true));
+        assert!(open_read(0, big + 4096, big, true), "past the end too");
+        assert!(!open_read(0, big, big, false), "not the first ask");
+        assert!(!open_read(0, big - 1, big, true), "not all of it");
+        assert!(!open_read(4096, big, big, true), "not from the start");
+        assert!(
+            !open_read(0, OPEN_SMALL, OPEN_SMALL, true),
+            "a small file a copy engine reads in one piece"
+        );
+    }
+
+    #[test]
+    fn the_first_ask_after_a_file_opened_is_told_fresh() {
+        let t = TempDir::new("cloud-fresh");
+        let mut p = Placements::default();
+        let f = Feed::new(
+            1,
+            t.0.join(dir_name(1)),
+            Arc::from(vec![file("a", 4), file("b", 4)]),
+        );
+        let t0 = Instant::now();
+        p.own(&f, t0);
+        let fresh = |p: &mut Placements, i| p.fetched(1, i, t0).map(|(_, fresh)| fresh);
+        assert_eq!(fresh(&mut p, 0), Some(false), "never opened");
+        p.opened(1, 0, t0);
+        assert_eq!(fresh(&mut p, 1), Some(false), "another file");
+        assert_eq!(fresh(&mut p, 0), Some(true));
+        assert_eq!(fresh(&mut p, 0), Some(false), "once");
+        p.opened(1, 0, t0);
+        p.opened(1, 1, t0);
+        assert_eq!(fresh(&mut p, 1), Some(true));
+        assert_eq!(fresh(&mut p, 0), Some(true), "opened again");
+        assert_eq!(p.fetched(2, 0, t0).map(|(_, fresh)| fresh), None);
+    }
+
+    #[test]
+    fn an_open_read_waits_for_the_copy_until_it_is_in_fails_or_is_late() {
+        let t = TempDir::new("cloud-wait-in");
+        let stop = AtomicBool::new(false);
+        let f = feed(&t, 1);
+        let started = Instant::now();
+        assert_eq!(wait_in(&f, Duration::from_millis(200), &stop), Waited::Late);
+        assert!(started.elapsed() >= Duration::from_millis(200));
+
+        let g = feed(&t, 2);
+        let done = {
+            let g = g.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(100));
+                g.done();
+            })
+        };
+        assert_eq!(wait_in(&g, Duration::from_secs(30), &stop), Waited::In);
+        done.join().unwrap();
+
+        let h = feed(&t, 3);
+        h.fail("SHA-256 does not match");
+        assert_eq!(
+            wait_in(&h, Duration::from_secs(30), &stop),
+            Waited::Failed("SHA-256 does not match".into())
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        let started = Instant::now();
+        assert_eq!(wait_in(&f, Duration::from_secs(30), &stop), Waited::Stopped);
+        assert!(started.elapsed() < Duration::from_secs(5), "at once");
     }
 }
