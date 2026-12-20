@@ -217,7 +217,7 @@ fn sum(text: &str) -> String {
 /// `a` as one argument on a Windows command line: in quotes when it has
 /// spaces or quotes, backslashes before a quote doubled, as
 /// `CommandLineToArgvW` reads it back.
-fn quote_arg(a: &str) -> String {
+pub(crate) fn quote_arg(a: &str) -> String {
     if !a.is_empty() && !a.contains([' ', '\t', '\n', '"']) {
         return a.to_string();
     }

@@ -437,7 +437,7 @@ fn start_program(role: &str) -> Started {
 
 /// Starts `program` as `role`: no console, no terminal, not ended with the
 /// window or command that started it.
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 fn spawn_detached(program: &Path, role: &str) -> Started {
     use std::process::Stdio;
     let mut cmd = Command::new(program);
@@ -447,7 +447,6 @@ fn spawn_detached(program: &Path, role: &str) -> Started {
         .env(crate::RESTARTED, "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null());
-    #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         unsafe extern "C" {
@@ -471,14 +470,6 @@ fn spawn_detached(program: &Path, role: &str) -> Started {
                 Ok(())
             });
         }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // DETACHED_PROCESS, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW: no
-        // console, so it writes its own log file.
-        cmd.stderr(Stdio::null())
-            .creation_flags(0x0000_0008 | 0x0000_0200 | 0x0800_0000);
     }
     // The settings window removes it to open through X11 on GNOME; the
     // server and client need it to see the Wayland session.
@@ -504,6 +495,165 @@ fn spawn_detached(program: &Path, role: &str) -> Started {
         .name("started".into())
         .spawn(move || child.wait());
     Started::Now
+}
+
+/// Starts `program` as `role` ([`detached::spawn`]): no console, so it
+/// writes its own log file, and none of this process's handles, so a file
+/// or pipe this one's output goes to is not held open by it.
+#[cfg(windows)]
+fn spawn_detached(program: &Path, role: &str) -> Started {
+    // Marked as started again: its log goes on after the lines of the one
+    // it replaces (Install again) instead of wiping them.
+    let child = match detached::spawn(program, &[role], &[(crate::RESTARTED, "1")]) {
+        Ok(c) => c,
+        Err(e) => return Started::Failed(Error::Spawn(program.to_path_buf(), e.to_string())),
+    };
+    // One that cannot start ends within a moment.
+    let until = Instant::now() + START_WATCH;
+    while Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+        if let Ok(Some(code)) = child.try_wait() {
+            return Started::Failed(Error::EndedAtOnce(
+                format!("exit code: {code}"),
+                crate::live::log_path(),
+            ));
+        }
+    }
+    Started::Now
+}
+
+/// The command line that runs `program` with `args`, each quoted as
+/// `CommandLineToArgvW` reads it back.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn command_line(program: &str, args: &[&str]) -> String {
+    std::iter::once(program)
+        .chain(args.iter().copied())
+        .map(crate::service::quote_arg)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Starting a program on Windows without handing it this process's handles.
+///
+/// `std::process::Command` lets the program inherit every inheritable handle
+/// of this one (`CreateProcessW` with `bInheritHandles` set; turning that off
+/// is not stable yet): run as `floe install > out.txt` in cmd, the client it
+/// started held `out.txt` open, so it could not be removed, and with a pipe
+/// instead cmd waited for the client to end.
+#[cfg(windows)]
+pub(crate) mod detached {
+    use std::ffi::{OsStr, OsString, c_void};
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::ptr::null;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+        DETACHED_PROCESS, GetExitCodeProcess, PROCESS_INFORMATION, STARTUPINFOW,
+        WaitForSingleObject,
+    };
+
+    /// A program started, its handle closed when dropped.
+    pub struct Process(HANDLE);
+
+    impl Drop for Process {
+        fn drop(&mut self) {
+            // SAFETY: the process handle CreateProcessW gave, closed once.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    impl Process {
+        /// Its exit code once it ended.
+        pub fn try_wait(&self) -> io::Result<Option<u32>> {
+            // SAFETY: a process handle of ours; the code goes to a local.
+            unsafe {
+                match WaitForSingleObject(self.0, 0) {
+                    WAIT_OBJECT_0 => {
+                        let mut code = 0;
+                        if GetExitCodeProcess(self.0, &mut code) == 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        Ok(Some(code))
+                    }
+                    WAIT_TIMEOUT => Ok(None),
+                    _ => Err(io::Error::last_os_error()),
+                }
+            }
+        }
+    }
+
+    /// The environment block `CreateProcessW` takes, of `vars` with `add`
+    /// in place of those of the same names: sorted by name as Windows wants
+    /// it, each `NAME=value` and a NUL, and a NUL at the end.
+    pub(super) fn environment(
+        vars: impl IntoIterator<Item = (OsString, OsString)>,
+        add: &[(&str, &str)],
+    ) -> Vec<u16> {
+        let mut vars: Vec<(OsString, OsString)> = vars
+            .into_iter()
+            .filter(|(k, _)| !add.iter().any(|(a, _)| k.eq_ignore_ascii_case(a)))
+            .collect();
+        vars.extend(add.iter().map(|(k, v)| ((*k).into(), (*v).into())));
+        vars.sort_by_key(|(k, _)| k.to_ascii_uppercase());
+        let mut out = Vec::new();
+        for (k, v) in vars {
+            out.extend(k.encode_wide());
+            out.push(u16::from(b'='));
+            out.extend(v.encode_wide());
+            out.push(0);
+        }
+        if out.is_empty() {
+            out.push(0);
+        }
+        out.push(0);
+        out
+    }
+
+    fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
+        s.as_ref().encode_wide().chain(Some(0)).collect()
+    }
+
+    /// Starts `program` with `args`, and `env` set over this process's
+    /// environment: detached (no console, its own process group) and
+    /// inheriting no handle of this process, so it has no standard input or
+    /// output; it starts in this process's folder.
+    pub fn spawn(program: &Path, args: &[&str], env: &[(&str, &str)]) -> io::Result<Process> {
+        let app = wide(program);
+        let mut line = wide(super::command_line(&program.to_string_lossy(), args));
+        let block = environment(std::env::vars_os(), env);
+        let flags = DETACHED_PROCESS
+            | CREATE_NEW_PROCESS_GROUP
+            | CREATE_NO_WINDOW
+            | CREATE_UNICODE_ENVIRONMENT;
+        // SAFETY: zeroed is a valid STARTUPINFOW and PROCESS_INFORMATION;
+        // every pointer handed on lives through the call.
+        unsafe {
+            let mut si: STARTUPINFOW = std::mem::zeroed();
+            si.cb = size_of::<STARTUPINFOW>() as u32;
+            let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+            // bInheritHandles FALSE: no handle of this process goes with it.
+            let made = CreateProcessW(
+                app.as_ptr(),
+                line.as_mut_ptr(),
+                null(),
+                null(),
+                0,
+                flags,
+                block.as_ptr().cast::<c_void>(),
+                null(),
+                &si,
+                &mut pi,
+            );
+            if made == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            CloseHandle(pi.hThread);
+            Ok(Process(pi.hProcess))
+        }
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -591,8 +741,23 @@ fn start_reopening(role: &str, older: bool) -> Started {
         crate::settings_ui::close_other_windows(older),
         config::path().map(|p| p.with_file_name(REOPEN_MARK)),
         || start_program(role),
-        crate::settings_ui::reopen_now,
+        open_here,
     )
+}
+
+/// Opens `windows` from this process, when the program put in place could
+/// not be started. On Windows as [`spawn_detached`] starts that: holding
+/// none of this process's handles.
+fn open_here(windows: crate::settings_ui::OpenWindows) {
+    #[cfg(windows)]
+    crate::settings_ui::reopen_now_by(windows, |what| {
+        let started = proto::exe::current_exe().and_then(|exe| detached::spawn(&exe, &[what], &[]));
+        if let Err(e) = started {
+            eprintln!("floe: opening the {what} window: {e}");
+        }
+    });
+    #[cfg(not(windows))]
+    crate::settings_ui::reopen_now(windows);
 }
 
 /// [`start_reopening`] of the windows `closed`, the reopen mark at `mark`:
@@ -1891,6 +2056,102 @@ fn do_uninstall(_purge: bool) -> Vec<(Part, Result<(), Error>)> {
 #[cfg(test)]
 mod start_tests {
     use super::*;
+
+    #[test]
+    fn a_program_is_started_with_its_arguments_quoted() {
+        assert_eq!(
+            command_line(r"C:\Program Files\Floe\floe.exe", &["client"]),
+            r#""C:\Program Files\Floe\floe.exe" client"#
+        );
+        assert_eq!(
+            command_line(r"C:\floe.exe", &["a b", r#"x"y"#, ""]),
+            r#"C:\floe.exe "a b" "x\"y" """#
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_environment_block_is_sorted_with_the_given_values() {
+        let vars = [("Path", r"C:\w"), ("floe_restarted", "0"), ("=C:", r"C:\")]
+            .map(|(k, v)| (k.into(), v.into()));
+        let block = detached::environment(vars, &[("FLOE_RESTARTED", "1")]);
+        let text = String::from_utf16(&block).unwrap();
+        assert_eq!(text, "=C:=C:\\\0FLOE_RESTARTED=1\0Path=C:\\w\0\0");
+        assert_eq!(detached::environment([], &[]), vec![0u16, 0]);
+    }
+
+    /// Waits for `p` to end: its exit code.
+    #[cfg(windows)]
+    fn ended(p: &detached::Process) -> u32 {
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(code) = p.try_wait().unwrap() {
+                return code;
+            }
+            assert!(Instant::now() < until, "did not end");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[cfg(windows)]
+    fn cmd() -> PathBuf {
+        PathBuf::from(
+            std::env::var_os("ComSpec").unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".into()),
+        )
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_program_started_gets_its_arguments_and_environment() {
+        let check = "if %FLOE_DETACHED_TEST%==ab (exit 7) else (exit 3)";
+        let p = detached::spawn(&cmd(), &["/c", check], &[("FLOE_DETACHED_TEST", "ab")]).unwrap();
+        assert_eq!(ended(&p), 7);
+        let p = detached::spawn(&cmd(), &["/c", check], &[]).unwrap();
+        assert_eq!(ended(&p), 3);
+    }
+
+    /// `cmd /c "floe install client | more"` waited for the client started:
+    /// it held the pipe, a handle of the installer it inherited.
+    #[cfg(windows)]
+    #[test]
+    fn a_program_started_holds_no_handle_of_this_one() {
+        use std::io::Read;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+        // How long the reading end of a pipe waits for its end: until the
+        // last holder of its inheritable writing end lets go, which this
+        // process does right after `start`.
+        let held = |start: &dyn Fn()| {
+            let (mut r, w) = std::io::pipe().unwrap();
+            // SAFETY: a handle of ours, open.
+            let set = unsafe {
+                SetHandleInformation(w.as_raw_handle(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)
+            };
+            assert_ne!(set, 0);
+            let t = Instant::now();
+            start();
+            drop(w);
+            let mut rest = Vec::new();
+            r.read_to_end(&mut rest).unwrap();
+            t.elapsed()
+        };
+        let wait = ["/c", "ping", "-n", "4", "127.0.0.1"];
+        // As `std::process::Command` starts it: held until it ends.
+        let std_held = held(&|| {
+            Command::new(cmd())
+                .args(wait)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+        });
+        let ours = held(&|| {
+            detached::spawn(&cmd(), &wait, &[]).unwrap();
+        });
+        assert!(std_held >= Duration::from_secs(2), "{std_held:?}");
+        assert!(ours < Duration::from_secs(1), "{ours:?}");
+    }
 
     #[test]
     fn started_only_when_nothing_runs() {

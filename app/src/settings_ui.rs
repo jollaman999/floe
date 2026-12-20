@@ -4404,6 +4404,15 @@ pub fn reopen(windows: OpenWindows) {
 
 /// [`reopen`], waiting here.
 pub fn reopen_now(windows: OpenWindows) {
+    reopen_now_by(windows, |what| match what {
+        "info" => tray::open_info(),
+        _ => tray::open_settings(),
+    });
+}
+
+/// [`reopen_now`], `open` opening each window: `info` or `settings`, the
+/// command that runs it.
+pub fn reopen_now_by(windows: OpenWindows, open: impl Fn(&'static str)) {
     let free = |name: &str| {
         let Some(dir) = crate::live::dir() else {
             return;
@@ -4415,11 +4424,11 @@ pub fn reopen_now(windows: OpenWindows) {
     };
     if windows.info {
         free(INFO_WINDOW);
-        tray::open_info();
+        open("info");
     }
     if windows.settings {
         free(SETTINGS_WINDOW);
-        tray::open_settings();
+        open("settings");
     }
 }
 
