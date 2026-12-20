@@ -1186,6 +1186,67 @@ impl OnScreen {
             Show::Note { copy, .. } => vec![Call::New(*copy)],
         }
     }
+
+    /// The copy whose progress is on screen, if any.
+    #[cfg(any(windows, test))]
+    pub fn progress(&self) -> Option<u64> {
+        self.0
+    }
+}
+
+/// The copy whose progress toast is on screen, written down in a file so
+/// that the next run takes the toast away when this one ends without doing
+/// so (killed): Windows keeps a toast in the notification list after its
+/// program is gone. The tag of a copy's toast is its id.
+#[cfg(any(windows, test))]
+struct LeftToast {
+    path: Option<std::path::PathBuf>,
+    noted: Option<u64>,
+}
+
+#[cfg(any(windows, test))]
+impl LeftToast {
+    fn new(path: Option<std::path::PathBuf>) -> LeftToast {
+        LeftToast { path, noted: None }
+    }
+
+    /// The copy whose progress a run before left, written down; the file
+    /// goes.
+    fn take_left(&self) -> Option<u64> {
+        let path = self.path.as_ref()?;
+        let text = std::fs::read_to_string(path).ok()?;
+        let _ = std::fs::remove_file(path);
+        let t = text.trim();
+        if t.len() != 16 {
+            return None;
+        }
+        u64::from_str_radix(t, 16).ok()
+    }
+
+    /// Writes down that the progress of `on` is on screen, or that none
+    /// is, when that changed.
+    fn note(&mut self, on: Option<u64>) {
+        if on == self.noted {
+            return;
+        }
+        self.noted = on;
+        let Some(path) = &self.path else {
+            return;
+        };
+        let r = match on {
+            Some(copy) => path
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(path, format!("{copy:016x}\n"))),
+            None => match std::fs::remove_file(path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            },
+        };
+        if let Err(e) = r {
+            eprintln!("floe: notifications: {}: {e}", path.display());
+        }
+    }
 }
 
 /// `s` as XML text, in an element or a quoted attribute.
@@ -1904,8 +1965,8 @@ mod backend {
     use windows::core::{HSTRING, IInspectable, Interface, PCWSTR, Ref};
 
     use super::{
-        APP_USER_MODEL_ID, Backend, Call, Group, Kind, OnCancel, OnScreen, Show, TOAST_BODY,
-        cancel_id, cancel_of, toast_icon, toast_value, toast_xml,
+        APP_USER_MODEL_ID, Backend, Call, Group, Kind, LeftToast, OnCancel, OnScreen, Show,
+        TOAST_BODY, cancel_id, cancel_of, toast_icon, toast_value, toast_xml,
     };
 
     /// The group of a copy's toast; its tag is the copy's id.
@@ -1915,16 +1976,39 @@ mod backend {
     pub struct Windows {
         toasts: Option<Toasts>,
         screen: OnScreen,
+        left: LeftToast,
     }
 
     pub fn open(on_cancel: OnCancel) -> Box<dyn Backend + Send> {
         let toasts = Toasts::open(on_cancel)
             .map_err(|e| eprintln!("floe: no toasts, notifications go to the tray icon: {e}"))
             .ok();
+        let left = LeftToast::new(left_path());
+        if let Some(copy) = left.take_left() {
+            eprintln!("floe: notifications: taking away the progress left by a run gone");
+            // An error only says that it is gone already.
+            let _ = ToastNotificationManager::History().and_then(|h| {
+                h.RemoveGroupedTagWithId(
+                    &tag(copy),
+                    &HSTRING::from(GROUP),
+                    &HSTRING::from(APP_USER_MODEL_ID),
+                )
+            });
+        }
         Box::new(Windows {
             toasts,
             screen: OnScreen::default(),
+            left,
         })
+    }
+
+    /// Where the progress toast on screen is written down ([`LeftToast`]):
+    /// `%LOCALAPPDATA%\floe\floe-notice`, beside the copies received.
+    fn left_path() -> Option<std::path::PathBuf> {
+        std::env::var_os("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .map(|d| d.join("floe").join("floe-notice"))
     }
 
     struct Toasts {
@@ -2228,6 +2312,8 @@ mod backend {
                 }
                 balloon(call, s);
             }
+            let on = self.toasts.as_ref().and(self.screen.progress());
+            self.left.note(on);
         }
     }
 }
@@ -3618,6 +3704,55 @@ mod tests {
             amount: String::new(),
             group: Some(Group::NotReceived),
         }
+    }
+
+    #[test]
+    fn the_progress_toast_on_screen_is_written_down_for_the_next_run() {
+        let dir = std::env::temp_dir().join(format!("floe-left-toast-{}", std::process::id()));
+        let path = dir.join("floe").join("floe-notice");
+        let mut o = OnScreen::default();
+        let mut left = LeftToast::new(Some(path.clone()));
+        let mut show = |o: &mut OnScreen, s: Show| {
+            o.calls(&s, true);
+            left.note(o.progress());
+        };
+        show(&mut o, note(Kind::Progress(1), Some(ID)));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "00000000000000ab\n"
+        );
+        show(&mut o, note(Kind::Progress(2), Some(ID)));
+        show(&mut o, note(Kind::Failed, None));
+        assert!(path.exists(), "the progress is still on screen");
+        // Its end takes its place: nothing for the next run to take away.
+        show(&mut o, note(Kind::Done, Some(ID)));
+        assert!(!path.exists());
+        assert_eq!(LeftToast::new(Some(path.clone())).take_left(), None);
+
+        // Killed while another copy's progress shows.
+        show(&mut o, note(Kind::Progress(1), Some(ID + 1)));
+        let next = LeftToast::new(Some(path.clone()));
+        assert_eq!(next.take_left(), Some(ID + 1));
+        assert!(!path.exists(), "taken once");
+        assert_eq!(next.take_left(), None);
+
+        // Dropped by a drag: the progress goes.
+        let mut left = LeftToast::new(Some(path.clone()));
+        o = OnScreen::default();
+        o.calls(&note(Kind::Progress(1), Some(ID)), true);
+        left.note(o.progress());
+        o.calls(&Show::Close, true);
+        left.note(o.progress());
+        assert!(!path.exists());
+
+        for bad in ["", "ab", "00000000000000ab0", "000000000000000g"] {
+            std::fs::write(&path, bad).unwrap();
+            assert_eq!(left.take_left(), None, "{bad:?}");
+            assert!(!path.exists(), "{bad:?}");
+        }
+        assert_eq!(LeftToast::new(None).take_left(), None);
+        let _ = std::fs::remove_dir(dir.join("floe"));
+        let _ = std::fs::remove_dir(&dir);
     }
 
     #[test]
