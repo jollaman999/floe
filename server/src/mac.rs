@@ -28,7 +28,7 @@ use crate::edge::Rect;
 use crate::engine::{Engine, Out};
 use crate::layout::{self, Root};
 use crate::mac_logic::{
-    KEY_CAPS_LOCK, button_of, desktop, engine_key, modifier_down, monitor_at, wheel_of,
+    KEY_CAPS_LOCK, button_of, desktop, engine_key, modifier_down, monitor_at, source_size, wheel_of,
 };
 use crate::pointer;
 use crate::{Capture, CaptureParams, Event, MotionOut, ServerError};
@@ -404,6 +404,9 @@ impl Ctx {
                         y: client.1,
                     }));
                     let at = monitor_at(&self.monitors, server).map_or(server, pointer::center);
+                    if let Some((w, h)) = source_size(&self.monitors, server) {
+                        self.engine.set_source_size(w, h);
+                    }
                     log!(
                         "enter: server ({}, {}) -> client ({}, {}), cursor held at ({}, {})",
                         server.0,

@@ -39,6 +39,7 @@ use zbus::zvariant::OwnedObjectPath;
 use crate::edge::Rect;
 use crate::engine::{Engine, Out};
 use crate::layout::{self, Root};
+use crate::mac_logic::source_size;
 use crate::portal::{self, Barrier, Portal, Signal};
 use crate::{
     Capture, CaptureParams, Event, MotionOut, ServerConfig, ServerError, Side, serve, start_time,
@@ -613,6 +614,9 @@ impl Capturer {
                         client.0,
                         client.1
                     );
+                    if let Some((w, h)) = source_size(&a.zones, server) {
+                        a.engine.set_source_size(w, h);
+                    }
                     if let Some(r) = &*self.refresh.lock().unwrap_or_else(|e| e.into_inner()) {
                         r.refresh();
                     }

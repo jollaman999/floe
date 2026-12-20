@@ -60,7 +60,7 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 use crate::edge::Rect;
 use crate::engine::{Engine, Out};
 use crate::layout::{self, Root};
-use crate::mac_logic::{desktop, monitor_at};
+use crate::mac_logic::{desktop, monitor_at, source_size};
 use crate::{
     Capture, CaptureParams, Event, MotionOut, ServerConfig, ServerError, Side, serve, start_time,
 };
@@ -852,6 +852,9 @@ impl State {
                         client.0,
                         client.1
                     );
+                    if let Some((w, h)) = source_size(&self.monitors, server) {
+                        self.engine.set_source_size(w, h);
+                    }
                     if let Err(e) = self.hold() {
                         log!("cannot hold the pointer: {e}, staying here");
                         self.engine.release(&mut self.out);

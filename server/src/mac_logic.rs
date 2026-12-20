@@ -153,6 +153,14 @@ pub fn monitor_at(monitors: &[Rect], (x, y): (i32, i32)) -> Option<Rect> {
     })
 }
 
+/// Size of the monitor the cursor left the server by at `at`, in the units
+/// the capture measures moves in, for
+/// [`crate::engine::Engine::set_source_size`].
+pub fn source_size(monitors: &[Rect], at: (i32, i32)) -> Option<(u32, u32)> {
+    let m = monitor_at(monitors, at)?;
+    Some((m.width().max(0) as u32, m.height().max(0) as u32))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,5 +320,53 @@ mod tests {
         );
         assert_eq!(monitor_at(&mons, (-5, 1000)), Some(LEFT));
         assert_eq!(monitor_at(&mons, (2000, 0)), Some(MAIN));
+    }
+
+    const SMALL: Rect = Rect {
+        left: -1280,
+        top: 0,
+        right: 0,
+        bottom: 720,
+    };
+    const BIG: Rect = Rect {
+        left: 0,
+        top: 0,
+        right: 2560,
+        bottom: 1440,
+    };
+
+    #[test]
+    fn the_source_size_is_that_of_the_monitor_left_by() {
+        let mons = [SMALL, BIG];
+        assert_eq!(source_size(&mons, (-1, 700)), Some((1280, 720)));
+        assert_eq!(source_size(&mons, (2559, 700)), Some((2560, 1440)));
+        // Off every monitor: the nearest one.
+        assert_eq!(source_size(&mons, (-5000, 100)), Some((1280, 720)));
+        assert_eq!(source_size(&[], (0, 0)), None);
+    }
+
+    #[test]
+    fn moves_from_a_monitor_half_the_client_size_go_twice_as_far() {
+        // The client is 2560x1440.
+        let (mut e, _) = entered();
+        let at = |e: &Engine| e.virtual_cursor().unwrap();
+        let (w, h) = source_size(&[SMALL, BIG], (-1, 360)).unwrap();
+        e.set_source_size(w, h);
+        let start = at(&e);
+        e.on_raw_motion(100, 100, &mut Vec::new());
+        assert_eq!(at(&e), (start.0 + 200, start.1 + 200));
+        // The 2560x1440 monitor is the client's size: one to one.
+        let (w, h) = source_size(&[SMALL, BIG], (2559, 360)).unwrap();
+        e.set_source_size(w, h);
+        let start = at(&e);
+        e.on_raw_motion(100, 100, &mut Vec::new());
+        assert_eq!(at(&e), (start.0 + 100, start.1 + 100));
+        // Half a pixel each time adds up.
+        e.set_source_size(w * 2, h * 2);
+        let start = at(&e);
+        for _ in 0..3 {
+            e.on_raw_motion(1, 1, &mut Vec::new());
+        }
+        assert_eq!(at(&e), (start.0 + 1, start.1 + 1));
     }
 }

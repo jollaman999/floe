@@ -47,7 +47,7 @@ use x11rb::rust_connection::RustConnection;
 use crate::edge::Rect;
 use crate::engine::{Engine, Out};
 use crate::layout::{self, Root};
-use crate::mac_logic::{desktop, monitor_at};
+use crate::mac_logic::{desktop, monitor_at, source_size};
 use crate::pointer;
 use crate::{
     Capture, CaptureParams, Event, MotionOut, ServerConfig, ServerError, serve, start_time,
@@ -908,6 +908,9 @@ impl Ctx {
                         y: client.1,
                     }));
                     let at = monitor_at(&self.monitors, server).map_or(server, pointer::center);
+                    if let Some((w, h)) = source_size(&self.monitors, server) {
+                        self.engine.set_source_size(w, h);
+                    }
                     log!(
                         "enter: server ({}, {}) -> client ({}, {}), cursor held at ({}, {})",
                         server.0,
