@@ -123,6 +123,15 @@ const PACE_REST: u32 = 3;
 const REFUSE_MAX: usize = 1024;
 /// Copies that went out last, kept to know a late refusal of one of them.
 const SENT_KEPT: usize = 256;
+/// Most copies coming in at once; one more is refused. A person's copies
+/// are one for the clipboard (a newer one calls it off) and drags, each a
+/// gesture of its own; each copy coming in holds its list and a folder.
+const COMING_MAX: usize = 256;
+/// Most entries, and bytes of names in the offers, the copies coming in
+/// hold in all: those of four copies as large as one may be
+/// ([`MAX_ENTRIES`], [`list::OFFER_MAX`]); a copy past them is refused.
+const COMING_ENTRIES_MAX: usize = 4 * MAX_ENTRIES;
+const COMING_NAMES_MAX: usize = 4 * list::OFFER_MAX;
 
 fn note(msg: &str) {
     eprintln!("clip: files: {msg}");
@@ -401,6 +410,8 @@ struct Taking {
     drag: bool,
     items: usize,
     entries: Arc<[Entry]>,
+    /// The entries of its offer, and the bytes their names take there.
+    listed: (usize, usize),
     got: u64,
     total: u64,
     /// Bytes written since the free space was looked at last.
@@ -411,8 +422,9 @@ struct Taking {
 }
 
 impl Taking {
-    /// Copy `id` starting to come in, before its folder is made.
-    fn starting(id: u64, serial: u64) -> Taking {
+    /// Copy `id` of offer `files` starting to come in, before its folder
+    /// is made.
+    fn starting(id: u64, serial: u64, files: &[(String, u64)]) -> Taking {
         Taking {
             id,
             serial,
@@ -420,6 +432,7 @@ impl Taking {
             drag: false,
             items: 0,
             entries: Arc::from(Vec::new()),
+            listed: listed(files),
             got: 0,
             total: 0,
             unchecked: 0,
@@ -458,6 +471,30 @@ impl In {
         self.copies
             .iter()
             .position(|t| t.id == id && t.serial == serial)
+    }
+
+    /// Why a copy of offer `files` cannot come in beside those coming in
+    /// already, if it cannot: [`COMING_MAX`] of them, or what they would
+    /// hold past [`COMING_ENTRIES_MAX`] or [`COMING_NAMES_MAX`].
+    fn crowded(&self, files: &[(String, u64)]) -> Option<Reason> {
+        let (entries, names) = self.copies.iter().fold(listed(files), |(e, n), t| {
+            (e.saturating_add(t.listed.0), n.saturating_add(t.listed.1))
+        });
+        if self.copies.len() >= COMING_MAX {
+            Some(Reason::Other(format!(
+                "{COMING_MAX} copies coming in already"
+            )))
+        } else if entries > COMING_ENTRIES_MAX {
+            Some(Reason::Other(format!(
+                "more than {COMING_ENTRIES_MAX} entries coming in at once"
+            )))
+        } else if names > COMING_NAMES_MAX {
+            Some(Reason::Other(format!(
+                "names past {COMING_NAMES_MAX} bytes coming in at once"
+            )))
+        } else {
+            None
+        }
     }
 
     /// The bytes still to come of the copies other than `id`.
@@ -1303,21 +1340,29 @@ fn called_off_by_peer(s: &Shared, id: u64) {
     s.not_received(id, Reason::of(WHY_PEER_CALLED_OFF));
 }
 
+/// The entries of offer `files`, and the bytes their names take in it.
+fn listed(files: &[(String, u64)]) -> (usize, usize) {
+    let names = files.iter().map(|(n, _)| list::wire_len(n)).sum();
+    (files.len(), names)
+}
+
 /// The offer of copy `id`: it starts coming in, beside the copies coming
-/// in already, if there is room for it; refused for `over` when its parts
-/// went past the limits of one offer (see [`transfer::Joiner`]).
+/// in already, if there is room for it and they are not too many (see
+/// [`In::crowded`]); refused for `over` when its parts went past the limits
+/// of one offer (see [`transfer::Joiner`]).
 fn offered(s: &Shared, id: u64, files: &[(String, u64)], over: Option<Reason>, stop: &AtomicBool) {
     // Taken in under the lock as starting, so a call-off finds it; its
     // folder is made outside.
-    let (serial, others, prev, again) = {
+    let (serial, others, prev, again, over) = {
         let mut st = lock(&s.incoming);
         let again = st.copies.iter().position(|t| t.id == id);
         let again = again.map(|i| st.copies.remove(i));
+        let over = over.or_else(|| st.crowded(files));
         st.serials += 1;
         let serial = st.serials;
         let others = st.others_left(id);
-        st.copies.push(Taking::starting(id, serial));
-        (serial, others, std::mem::take(&mut st.last), again)
+        st.copies.push(Taking::starting(id, serial, files));
+        (serial, others, std::mem::take(&mut st.last), again, over)
     };
     // Offered again: what came of it before goes.
     if let Some(inc) = again.and_then(|t| t.inc) {
@@ -3227,6 +3272,64 @@ pub(crate) mod tests {
         lost.sort();
         assert_eq!(lost, (1..=n).collect::<Vec<_>>());
         drop(f);
+    }
+
+    #[test]
+    fn copies_offered_past_the_most_coming_in_at_once_are_refused() {
+        let t = TempDir::new("flood");
+        let (f, says, mut sender) = hostile(&t);
+        let most = COMING_MAX as u64;
+        let n = most + 10;
+        // Empty files that never end: nothing in them counts against room.
+        for id in 1..=n {
+            sender
+                .send(&Msg::FileOffer {
+                    transfer_id: id,
+                    files: vec![("f".into(), 0)],
+                })
+                .unwrap();
+        }
+        sender
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let refused: Vec<u64> = (0..n - most)
+            .map(|_| match sender.recv().unwrap() {
+                Msg::FileOffer { transfer_id, files } if files.is_empty() => transfer_id,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(refused, (most + 1..=n).collect::<Vec<_>>());
+        assert_eq!(lock(&f.shared.incoming).copies.len(), most as usize);
+        let told: Vec<u64> = (0..n - most)
+            .map(|_| match next_notice(&says) {
+                Notice::NotReceived {
+                    id,
+                    why: Reason::Other(_),
+                } => id,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(told, refused);
+        drop(sender);
+        drop(f);
+    }
+
+    #[test]
+    fn the_copies_coming_in_hold_so_many_entries_and_names_at_most() {
+        let mut st = In::default();
+        let mut held = Taking::starting(1, 1, &[]);
+        held.listed = (COMING_ENTRIES_MAX - 2, COMING_NAMES_MAX - 13);
+        st.copies.push(held);
+        let file = |n: &str| (n.to_owned(), 0u64);
+        // "a" takes 13 bytes in an offer: exactly what is left.
+        assert_eq!(st.crowded(&[file("a")]), None);
+        assert!(st.crowded(&[file("ab")]).is_some(), "a byte past");
+        st.copies[0].listed.1 = 0;
+        assert_eq!(st.crowded(&[file("a"), file("b")]), None);
+        assert!(
+            st.crowded(&[file("a"), file("b"), file("c")]).is_some(),
+            "an entry past"
+        );
     }
 
     #[test]
