@@ -1,6 +1,7 @@
 //! One copy on the wire: the sender's `FileOffer`, `FileChunk`s and
 //! `FileDone`, and the receiver putting them back together on disk.
 
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -10,6 +11,11 @@ use proto::{FILE_CHUNK_MAX, Msg};
 use ring::digest::{Context, SHA256};
 
 use super::list::{self, Entry};
+use super::{MAX_ENTRIES, Reason};
+
+/// Bytes of names and sizes in one frame of an offer: a longer one goes in
+/// parts, `FileOfferMore`s then the `FileOffer` with the last entries.
+const OFFER_PART: usize = 1 << 20;
 
 /// Name of the folder a copy is received into.
 pub fn dir_name(id: u64) -> String {
@@ -108,12 +114,15 @@ pub enum Step {
 }
 
 /// A copy going out one message at a time, so that the pieces of several
-/// copies can take turns on one channel: the offer, then a piece of a file
-/// each [`Outgoing::step`], then `FileDone`.
+/// copies can take turns on one channel: the offer (a part of it each
+/// [`Outgoing::step`] when it is long), then a piece of a file each, then
+/// `FileDone`.
 pub struct Outgoing {
     id: u64,
     entries: Vec<Entry>,
     offered: bool,
+    /// The entries before this one went out in parts of the offer.
+    offer_at: usize,
     /// The entry being sent, its file once open, and how much of it went.
     cur: usize,
     file: Option<File>,
@@ -128,6 +137,7 @@ impl Outgoing {
             id,
             entries,
             offered: false,
+            offer_at: 0,
             cur: 0,
             file: None,
             offset: 0,
@@ -140,7 +150,7 @@ impl Outgoing {
         self.id
     }
 
-    /// Whether its offer went out: the peer knows of the copy.
+    /// Whether its offer went out whole: the peer knows of the copy.
     pub fn offered(&self) -> bool {
         self.offered
     }
@@ -165,13 +175,7 @@ impl Outgoing {
         out: &mut dyn FnMut(&Msg) -> Result<(), String>,
     ) -> Result<Step, SendError> {
         if !self.offered {
-            let files = self.entries.iter().map(Entry::wire).collect();
-            out(&Msg::FileOffer {
-                transfer_id: self.id,
-                files,
-            })
-            .map_err(SendError::Channel)?;
-            self.offered = true;
+            self.offer_part(out).map_err(SendError::Channel)?;
             return Ok(Step::More);
         }
         let len = buf.len().min(FILE_CHUNK_MAX);
@@ -187,6 +191,34 @@ impl Outgoing {
             }
             r => r,
         }
+    }
+
+    /// Sends the next part of the offer: about [`OFFER_PART`] bytes of the
+    /// entries from where the last part ended, as a `FileOfferMore` while
+    /// more are left, else as the `FileOffer` that ends it.
+    fn offer_part(
+        &mut self,
+        out: &mut dyn FnMut(&Msg) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut files = Vec::new();
+        let mut len = 0;
+        while let Some(e) = self.entries.get(self.offer_at) {
+            let w = e.wire();
+            let n = list::wire_len(&w.0);
+            if len + n > OFFER_PART && !files.is_empty() {
+                break;
+            }
+            len += n;
+            files.push(w);
+            self.offer_at += 1;
+        }
+        let transfer_id = self.id;
+        if self.offer_at < self.entries.len() {
+            return out(&Msg::FileOfferMore { transfer_id, files });
+        }
+        out(&Msg::FileOffer { transfer_id, files })?;
+        self.offered = true;
+        Ok(())
     }
 
     /// Sends the next piece, or `FileDone` when no file has bytes left.
@@ -263,6 +295,90 @@ impl Outgoing {
     }
 }
 
+/// Puts offers that came in parts back together, each copy's on its own:
+/// the parts of several copies may come between each other.
+#[derive(Default)]
+pub struct Joiner {
+    copies: HashMap<u64, Parts>,
+    /// Entries and bytes held for all the copies: bounded as one offer is,
+    /// so that copies whose offer never ends do not pile up.
+    files: usize,
+    len: usize,
+}
+
+/// What came of the offer of one copy.
+#[derive(Default)]
+struct Parts {
+    files: Vec<(String, u64)>,
+    len: usize,
+    /// Why the offer will be refused once whole: past [`list::OFFER_MAX`]
+    /// or [`MAX_ENTRIES`]; what came of it is let go.
+    over: Option<Reason>,
+}
+
+/// Why an offer of `files` entries and `len` bytes is refused, if it is.
+fn over_limits(files: usize, len: usize) -> Option<Reason> {
+    if files > MAX_ENTRIES {
+        Some(Reason::TooMany)
+    } else if len > list::OFFER_MAX {
+        Some(Reason::ListTooLarge)
+    } else {
+        None
+    }
+}
+
+impl Joiner {
+    /// A `FileOfferMore` of copy `id`. The one that takes what is held for
+    /// all the copies past the limits of one offer is refused.
+    pub fn more(&mut self, id: u64, files: Vec<(String, u64)>) {
+        let p = self.copies.entry(id).or_default();
+        if p.over.is_some() {
+            return;
+        }
+        let len = files.iter().map(|(n, _)| list::wire_len(n)).sum::<usize>();
+        self.files += files.len();
+        self.len += len;
+        p.len += len;
+        p.files.extend(files);
+        if let Some(why) = over_limits(self.files, self.len) {
+            self.files -= p.files.len();
+            self.len -= p.len;
+            *p = Parts {
+                over: Some(why),
+                ..Parts::default()
+            };
+        }
+    }
+
+    /// The `FileOffer` of copy `id` with entries `last`: the whole offer,
+    /// with the parts of it before; or the reason it is refused, and `last`.
+    /// An empty `last` calls the copy off: its parts go, and it stays empty.
+    pub fn join(
+        &mut self,
+        id: u64,
+        last: Vec<(String, u64)>,
+    ) -> (Vec<(String, u64)>, Option<Reason>) {
+        let Some(p) = self.copies.remove(&id) else {
+            return (last, None);
+        };
+        self.files -= p.files.len();
+        self.len -= p.len;
+        if last.is_empty() {
+            return (last, None);
+        }
+        if let Some(why) = p.over {
+            return (last, Some(why));
+        }
+        let len = p.len + last.iter().map(|(n, _)| list::wire_len(n)).sum::<usize>();
+        if let Some(why) = over_limits(p.files.len() + last.len(), len) {
+            return (last, Some(why));
+        }
+        let mut whole = p.files;
+        whole.extend(last);
+        (whole, None)
+    }
+}
+
 /// A copy being received into `root/<id>/`. The sender is held to its
 /// offer: every byte must belong to a declared file, in order, and no file
 /// may get more than its declared size; anything else drops the copy.
@@ -283,13 +399,16 @@ pub struct Incoming {
     /// The file of the entry being written was made; it may be closed
     /// meanwhile ([`Incoming::rest`]).
     made: bool,
+    /// Entries named otherwise here than in the offer.
+    renamed: usize,
 }
 
 impl Incoming {
-    /// Checks the offer (see [`list::from_wire`]) and makes its folders under
-    /// a fresh `root/<id>/`, marked as not complete until [`Incoming::finish`].
+    /// Checks the offer (see [`list::from_wire`]), names its entries for
+    /// this system and makes its folders under a fresh `root/<id>/`, marked
+    /// as not complete until [`Incoming::finish`].
     pub fn start(root: &Path, id: u64, files: &[(String, u64)]) -> Result<Incoming, String> {
-        let entries = list::from_wire(files)?;
+        let (entries, renamed) = list::from_wire(files, list::Rules::HERE)?;
         let dir = root.join(dir_name(id));
         let made = (|| -> io::Result<()> {
             fs::create_dir_all(root)?;
@@ -316,6 +435,7 @@ impl Incoming {
             total,
             busy: false,
             made: false,
+            renamed,
         };
         if let Err(e) = made {
             let why = format!("making {}: {e}", me.dir.display());
@@ -336,6 +456,12 @@ impl Incoming {
 
     pub fn entries(&self) -> &[Entry] {
         &self.entries
+    }
+
+    /// How many entries have another name here than in the offer: one
+    /// this system does not take (see [`list::from_wire`]).
+    pub fn renamed(&self) -> usize {
+        self.renamed
     }
 
     /// How many top-level items the copy has.
@@ -632,10 +758,18 @@ mod tests {
     /// Feeds `msgs` to a new `Incoming` under `root`.
     fn receive(root: &Path, msgs: &[Msg]) -> Result<Vec<PathBuf>, String> {
         let mut inc = None;
+        let mut joiner = Joiner::default();
         for m in msgs {
             match m {
+                Msg::FileOfferMore { transfer_id, files } => {
+                    joiner.more(*transfer_id, files.clone())
+                }
                 Msg::FileOffer { transfer_id, files } => {
-                    inc = Some(Incoming::start(root, *transfer_id, files)?)
+                    let (files, over) = joiner.join(*transfer_id, files.clone());
+                    if let Some(why) = over {
+                        return Err(why.to_string());
+                    }
+                    inc = Some(Incoming::start(root, *transfer_id, &files)?)
                 }
                 Msg::FileChunk {
                     index,
@@ -1058,5 +1192,155 @@ mod tests {
         inc.abort();
         assert!(!root.join(dir_name(7)).exists());
         assert!(!part_mark(&root.join(dir_name(7))).exists());
+    }
+
+    #[test]
+    fn a_long_offer_goes_in_parts_and_comes_back_whole() {
+        let t = TempDir::new("parts");
+        let src = t.path().join("src");
+        let dir = src.join("p".repeat(200));
+        fs::create_dir_all(&dir).unwrap();
+        let n = 6000;
+        for i in 0..n {
+            fs::write(dir.join(format!("{i:05}{}", "f".repeat(200))), [i as u8]).unwrap();
+        }
+        let entries = list::expand(std::slice::from_ref(&src)).unwrap();
+        assert_eq!(entries.len(), n + 2);
+        let (msgs, r) = sent(&entries, 0x77);
+        assert_eq!(r.unwrap(), SendEnd::Done);
+        let parts: Vec<usize> = msgs
+            .iter()
+            .filter_map(|m| match m {
+                Msg::FileOfferMore { .. } | Msg::FileOffer { .. } => {
+                    Some(m.encode().unwrap().len())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(parts.len() >= 3, "{parts:?}");
+        assert!(parts.iter().all(|&p| p <= OFFER_PART + 4096), "{parts:?}");
+        assert!(matches!(msgs[parts.len() - 1], Msg::FileOffer { .. }));
+        assert!(
+            msgs[..parts.len() - 1]
+                .iter()
+                .all(|m| matches!(m, Msg::FileOfferMore { .. }))
+        );
+        let root = t.path().join("in");
+        let got = receive(&root, &msgs).unwrap();
+        assert_eq!(got, vec![root.join(dir_name(0x77)).join("src")]);
+        let back = root.join(dir_name(0x77)).join("src").join("p".repeat(200));
+        assert_eq!(fs::read_dir(&back).unwrap().count(), n);
+        assert_eq!(
+            fs::read(back.join(format!("{:05}{}", 300, "f".repeat(200)))).unwrap(),
+            [300u16 as u8]
+        );
+
+        // Two copies stepped in turn: the parts of their offers come
+        // between each other, and each is put back together whole.
+        let mut going = [
+            Outgoing::new(1, entries.clone()),
+            Outgoing::new(2, entries.clone()),
+        ];
+        let mut buf = vec![0u8; FILE_CHUNK_MAX];
+        let mut msgs = Vec::new();
+        while going.iter().any(|g| !g.offered()) {
+            for g in going.iter_mut().filter(|g| !g.offered()) {
+                let mut out = |m: &Msg| {
+                    msgs.push(m.clone());
+                    Ok(())
+                };
+                assert_eq!(g.step(&mut buf, &mut out).unwrap(), Step::More);
+            }
+        }
+        let ids: Vec<u64> = msgs
+            .iter()
+            .map(|m| match m {
+                Msg::FileOfferMore { transfer_id, .. } | Msg::FileOffer { transfer_id, .. } => {
+                    *transfer_id
+                }
+                m => panic!("unexpected {m:?}"),
+            })
+            .collect();
+        assert_eq!(ids[..4], [1, 2, 1, 2]);
+        let wire: Vec<(String, u64)> = entries.iter().map(Entry::wire).collect();
+        let mut j = Joiner::default();
+        let mut whole = Vec::new();
+        for m in msgs {
+            match m {
+                Msg::FileOfferMore { transfer_id, files } => j.more(transfer_id, files),
+                Msg::FileOffer { transfer_id, files } => {
+                    whole.push((transfer_id, j.join(transfer_id, files)))
+                }
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(
+            whole,
+            [(1, (wire.clone(), None)), (2, (wire.clone(), None))]
+        );
+    }
+
+    #[test]
+    fn parts_of_an_offer_are_held_to_its_limits() {
+        let f = |n: &str| (n.to_owned(), 1u64);
+        // The parts of copies that come between each other are put back
+        // together each; an empty offer calls a copy off.
+        let mut j = Joiner::default();
+        j.more(1, vec![f("a")]);
+        j.more(2, vec![f("b")]);
+        j.more(1, vec![f("a2")]);
+        assert_eq!(j.join(9, Vec::new()), (Vec::new(), None));
+        assert_eq!(j.join(2, vec![f("c")]), (vec![f("b"), f("c")], None));
+        assert_eq!(j.join(2, vec![f("d")]), (vec![f("d")], None));
+        assert_eq!(
+            j.join(1, vec![f("a3")]),
+            (vec![f("a"), f("a2"), f("a3")], None)
+        );
+        j.more(3, vec![f("e")]);
+        assert_eq!(j.join(3, Vec::new()), (Vec::new(), None));
+        assert_eq!(j.join(3, vec![f("x")]), (vec![f("x")], None), "gone");
+        assert_eq!((j.files, j.len, j.copies.len()), (0, 0, 0));
+
+        // Past MAX_ENTRIES or OFFER_MAX: refused, what came let go.
+        let many: Vec<(String, u64)> = (0..MAX_ENTRIES).map(|i| f(&i.to_string())).collect();
+        j.more(6, many);
+        assert_eq!(
+            j.join(6, vec![f("x")]),
+            (vec![f("x")], Some(Reason::TooMany))
+        );
+        j.more(7, vec![f(&"n".repeat(list::OFFER_MAX))]);
+        assert_eq!((j.files, j.len), (0, 0));
+        j.more(7, vec![f("y")]);
+        assert_eq!(
+            j.join(7, vec![f("z")]),
+            (vec![f("z")], Some(Reason::ListTooLarge))
+        );
+        // The limits hold for what all the copies hold: the copy that goes
+        // past them is refused, the one before goes on.
+        let half = list::OFFER_MAX / 2;
+        j.more(10, vec![f(&"n".repeat(half))]);
+        j.more(11, vec![f(&"m".repeat(half))]);
+        assert_eq!(
+            j.join(11, vec![f("z")]),
+            (vec![f("z")], Some(Reason::ListTooLarge))
+        );
+        let (whole, why) = j.join(10, vec![f("z")]);
+        assert_eq!((whole.len(), why), (2, None));
+        assert_eq!((j.files, j.len, j.copies.len()), (0, 0, 0));
+        let msgs = [
+            Msg::FileOfferMore {
+                transfer_id: 8,
+                files: vec![f(&"n".repeat(list::OFFER_MAX - 20))],
+            },
+            Msg::FileOffer {
+                transfer_id: 8,
+                files: vec![f("tail")],
+            },
+        ];
+        let t = TempDir::new("over");
+        assert_eq!(
+            receive(t.path(), &msgs).unwrap_err(),
+            Reason::ListTooLarge.to_string()
+        );
     }
 }

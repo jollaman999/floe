@@ -10,6 +10,7 @@
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
+use super::list::OFFER_MAX;
 use super::{MAX_ENTRIES, lock};
 
 /// Why a copy was not sent or not received.
@@ -17,6 +18,8 @@ use super::{MAX_ENTRIES, lock};
 pub enum Reason {
     /// More than [`MAX_ENTRIES`] files and folders in one copy.
     TooMany,
+    /// Names past [`OFFER_MAX`] bytes in all in one copy.
+    ListTooLarge,
     /// The volume the copy would land on lacks room: `needs` bytes (the copy,
     /// or what is left of it, and a margin), `free` there.
     NoSpace { needs: u64, free: u64 },
@@ -68,6 +71,11 @@ impl fmt::Display for Reason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Reason::TooMany => write!(f, "more than {MAX_ENTRIES} entries"),
+            Reason::ListTooLarge => write!(
+                f,
+                "names of more than {} in all",
+                size_text(OFFER_MAX as u64)
+            ),
             Reason::NoSpace { needs, free } => write!(
                 f,
                 "not enough disk space: needs {}, {} free",
@@ -119,6 +127,10 @@ pub enum Notice {
     NotReceived { id: u64, why: Reason },
     /// The drag of copy `id` onto this screen was called off.
     DragCalledOff { id: u64, why: Reason },
+    /// Items of a copy go by another name than they have, to fit the
+    /// system that has them (`renamed`), or were left out of it for a name
+    /// no copy can carry (`left_out`).
+    Renamed { renamed: usize, left_out: usize },
 }
 
 /// Shows notices; runs on the copy's threads, so it must return at once.

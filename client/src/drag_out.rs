@@ -717,7 +717,7 @@ mod tests {
         let mut r = rig();
         r.msg(Msg::DragEdges { sides: 0b1010 });
         r.report(0, &["/home/u/a.txt", "/home/u/Dir", "/tmp/A.TXT"]);
-        assert_eq!(r.to_server(), vec![over(1, &["a.txt", "Dir"])]);
+        assert_eq!(r.to_server(), vec![over(1, &["a.txt", "Dir", "A (2).TXT"])]);
 
         // Gone from another side than the one it is at: nothing.
         r.report(1, &[]);

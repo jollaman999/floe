@@ -102,21 +102,20 @@ pub trait DragSink: Send {
 pub type SharedSink = Arc<Mutex<Box<dyn DragSink>>>;
 
 /// The paths `names` (top-level names from `DragFiles`) are received at
-/// under `dir`; an error when one could leave `dir`.
+/// under `dir`, named as the copy names them on this system (see
+/// `clip::files::list::local_top_names`); an error when one could leave
+/// `dir`.
 pub fn paths_in(dir: &Path, names: &[String]) -> Result<Vec<PathBuf>, String> {
     if names.is_empty() {
         return Err("no files".into());
     }
-    names
-        .iter()
-        .map(|n| {
-            clip::files::check_name(n)?;
-            if n.contains('/') {
-                return Err(format!("{n:?} is not a top-level name"));
-            }
-            Ok(dir.join(n))
-        })
-        .collect()
+    if let Some(n) = names.iter().find(|n| n.contains('/')) {
+        return Err(format!("{n:?} is not a top-level name"));
+    }
+    Ok(clip::files::list::local_top_names(names)?
+        .into_iter()
+        .map(|n| dir.join(n))
+        .collect())
 }
 
 /// What a [`Drag`] needs to know of an input command on its way in.

@@ -93,6 +93,8 @@ struct Node {
     parent: u64,
     kind: Kind,
     children: Vec<u64>,
+    /// The children by name.
+    by_name: HashMap<OsString, u64>,
 }
 
 /// The entries as a tree of inodes; inode 1 is the mount's own folder.
@@ -112,6 +114,7 @@ impl Tree {
                 parent: INodeNo::ROOT.0,
                 kind: Kind::Dir,
                 children: Vec::new(),
+                by_name: HashMap::new(),
             }],
         };
         for (index, e) in entries.iter().enumerate() {
@@ -161,9 +164,12 @@ impl Tree {
             parent,
             kind,
             children: Vec::new(),
+            by_name: HashMap::new(),
         });
         let ino = self.nodes.len() as u64;
-        self.nodes[parent as usize - 1].children.push(ino);
+        let p = &mut self.nodes[parent as usize - 1];
+        p.children.push(ino);
+        p.by_name.insert(name.into(), ino);
         ino
     }
 
@@ -173,11 +179,7 @@ impl Tree {
     }
 
     fn child(&self, parent: u64, name: &OsStr) -> Option<u64> {
-        self.node(parent)?
-            .children
-            .iter()
-            .copied()
-            .find(|&c| self.nodes[c as usize - 1].name == name)
+        self.node(parent)?.by_name.get(name).copied()
     }
 }
 

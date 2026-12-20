@@ -89,6 +89,14 @@ pub enum Msg {
         transfer_id: u64,
         files: Vec<(String, u64)>,
     },
+    /// File channel: the first entries of the offer of copy `transfer_id`,
+    /// as in `FileOffer`, when they do not all fit in one frame. The parts
+    /// come in order, then the `FileOffer` with the last entries; those of
+    /// other copies may come between them.
+    FileOfferMore {
+        transfer_id: u64,
+        files: Vec<(String, u64)>,
+    },
     /// File channel: bytes `offset..` of entry `index` of the offer. `data` is
     /// at most `FILE_CHUNK_MAX` bytes; chunks come in order, file by file.
     FileChunk {
@@ -180,6 +188,7 @@ const TAG_DRAG_CANCEL: u8 = 19;
 const TAG_DRAG_EDGES: u8 = 20;
 const TAG_DRAG_OVER: u8 = 21;
 const TAG_DRAG_SEND: u8 = 22;
+const TAG_FILE_OFFER_MORE: u8 = 23;
 
 /// Sides in `DragOver` are 0..=3; `DragEdges` has one bit for each.
 const SIDES: u8 = 4;
@@ -217,6 +226,30 @@ fn check_chunk(len: usize) -> Result<(), ProtoError> {
         });
     }
     Ok(())
+}
+
+/// `FileOffer` and `FileOfferMore`: `transfer_id`, then (name, size) pairs.
+fn file_offer(tag: u8, transfer_id: u64, files: &[(String, u64)]) -> Result<Enc, ProtoError> {
+    let mut e = Enc::new(tag);
+    e.u64(transfer_id);
+    e.count(files.len())?;
+    for (name, size) in files {
+        e.str(name)?;
+        e.u64(*size);
+    }
+    Ok(e)
+}
+
+fn read_file_offer(d: &mut Dec<'_>) -> Result<(u64, Vec<(String, u64)>), ProtoError> {
+    let transfer_id = d.u64()?;
+    let n = d.count()?;
+    let mut files = Vec::new();
+    for _ in 0..n {
+        let name = d.string()?;
+        let size = d.u64()?;
+        files.push((name, size));
+    }
+    Ok((transfer_id, files))
 }
 
 impl Msg {
@@ -304,14 +337,10 @@ impl Msg {
                 e
             }
             Msg::FileOffer { transfer_id, files } => {
-                let mut e = Enc::new(TAG_FILE_OFFER);
-                e.u64(*transfer_id);
-                e.count(files.len())?;
-                for (name, size) in files {
-                    e.str(name)?;
-                    e.u64(*size);
-                }
-                e
+                file_offer(TAG_FILE_OFFER, *transfer_id, files)?
+            }
+            Msg::FileOfferMore { transfer_id, files } => {
+                file_offer(TAG_FILE_OFFER_MORE, *transfer_id, files)?
             }
             Msg::FileChunk {
                 transfer_id,
@@ -488,15 +517,12 @@ impl Msg {
                 mime: d.string()?,
             },
             TAG_FILE_OFFER => {
-                let transfer_id = d.u64()?;
-                let n = d.count()?;
-                let mut files = Vec::new();
-                for _ in 0..n {
-                    let name = d.string()?;
-                    let size = d.u64()?;
-                    files.push((name, size));
-                }
+                let (transfer_id, files) = read_file_offer(&mut d)?;
                 Msg::FileOffer { transfer_id, files }
+            }
+            TAG_FILE_OFFER_MORE => {
+                let (transfer_id, files) = read_file_offer(&mut d)?;
+                Msg::FileOfferMore { transfer_id, files }
             }
             TAG_FILE_CHUNK => {
                 let transfer_id = d.u64()?;
@@ -630,6 +656,10 @@ mod tests {
                 transfer_id: 9,
                 files: vec![("a.txt".into(), 3), ("b.bin".into(), u64::MAX)],
             },
+            Msg::FileOfferMore {
+                transfer_id: 9,
+                files: vec![("d/".into(), 0), ("d/\u{d55c}".into(), 5)],
+            },
             Msg::FileChunk {
                 transfer_id: 9,
                 index: 2,
@@ -684,7 +714,7 @@ mod tests {
             tags.insert(buf[0]);
             assert_eq!(&Msg::decode(&buf).unwrap(), m);
         }
-        assert_eq!(tags.len(), 22, "a sample of every variant");
+        assert_eq!(tags.len(), 23, "a sample of every variant");
     }
 
     #[test]

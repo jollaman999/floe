@@ -467,6 +467,8 @@ struct Node {
     parent: u32,
     kind: Kind,
     children: Vec<u32>,
+    /// The children by name.
+    by_name: HashMap<String, u32>,
 }
 
 /// The entries as a tree; node 0 is the mount's own folder.
@@ -486,6 +488,7 @@ impl Tree {
                 parent: 0,
                 kind: Kind::Dir,
                 children: Vec::new(),
+                by_name: HashMap::new(),
             }],
         };
         for (index, e) in entries.iter().enumerate() {
@@ -534,8 +537,11 @@ impl Tree {
             parent,
             kind,
             children: Vec::new(),
+            by_name: HashMap::new(),
         });
-        self.nodes[parent as usize].children.push(n);
+        let p = &mut self.nodes[parent as usize];
+        p.children.push(n);
+        p.by_name.insert(name.into(), n);
         n
     }
 
@@ -544,11 +550,7 @@ impl Tree {
     }
 
     fn child(&self, parent: u32, name: &str) -> Option<u32> {
-        self.nodes[parent as usize]
-            .children
-            .iter()
-            .copied()
-            .find(|&c| self.nodes[c as usize].name == name)
+        self.nodes[parent as usize].by_name.get(name).copied()
     }
 }
 

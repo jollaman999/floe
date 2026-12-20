@@ -2,7 +2,7 @@
 //! another screen.
 
 use std::ops::Deref;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::Side;
@@ -97,23 +97,10 @@ pub trait DragSource: Send {
 }
 
 /// The top-level names the client sees for `paths`, as the file copy names
-/// them: each item's file name, a later one with the name of an earlier one
-/// (case aside) left out.
+/// them (see `clip::files::list::names_of`): each item's file name, made fit
+/// for a copy, with a number when an earlier one has the same name.
 pub fn names_of(paths: &[PathBuf]) -> Vec<String> {
-    let mut seen: Vec<String> = Vec::new();
-    let mut out = Vec::new();
-    for name in paths
-        .iter()
-        .filter_map(|p| Path::file_name(p))
-        .map(|n| n.to_string_lossy().into_owned())
-    {
-        let key = name.to_ascii_lowercase();
-        if !seen.contains(&key) {
-            seen.push(key);
-            out.push(name);
-        }
-    }
-    out
+    clip::files::list::names_of(paths)
 }
 
 #[cfg(test)]
@@ -130,8 +117,8 @@ mod tests {
     #[test]
     fn names_follow_the_file_copy() {
         assert_eq!(
-            names_of(&paths(&["a.txt", "Dir", "A.TXT", "b"])),
-            ["a.txt", "Dir", "b"]
+            names_of(&paths(&["a.txt", "Dir", "A.TXT", "b", "c:d"])),
+            ["a.txt", "Dir", "A (2).TXT", "b", "c_d"]
         );
         assert!(names_of(&[PathBuf::from("/")]).is_empty());
     }

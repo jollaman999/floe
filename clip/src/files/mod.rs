@@ -1220,6 +1220,7 @@ fn discard(inc: Incoming) {
 }
 
 fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
+    let mut joiner = transfer::Joiner::default();
     loop {
         let msg = match reader.recv() {
             Ok(m) => m,
@@ -1230,13 +1231,24 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
                 break;
             }
         };
+        let (msg, over) = match msg {
+            Msg::FileOfferMore { transfer_id, files } => {
+                joiner.more(transfer_id, files);
+                continue;
+            }
+            Msg::FileOffer { transfer_id, files } => {
+                let (files, over) = joiner.join(transfer_id, files);
+                (Msg::FileOffer { transfer_id, files }, over)
+            }
+            m => (m, None),
+        };
         match msg {
             Msg::FileOffer { transfer_id, files } if files.is_empty() => {
                 if !s.refused_by_peer(transfer_id) {
                     called_off_by_peer(s, transfer_id);
                 }
             }
-            Msg::FileOffer { transfer_id, files } => offered(s, transfer_id, &files, stop),
+            Msg::FileOffer { transfer_id, files } => offered(s, transfer_id, &files, over, stop),
             Msg::FileChunk {
                 transfer_id,
                 index,
@@ -1292,8 +1304,9 @@ fn called_off_by_peer(s: &Shared, id: u64) {
 }
 
 /// The offer of copy `id`: it starts coming in, beside the copies coming
-/// in already, if there is room for it.
-fn offered(s: &Shared, id: u64, files: &[(String, u64)], stop: &AtomicBool) {
+/// in already, if there is room for it; refused for `over` when its parts
+/// went past the limits of one offer (see [`transfer::Joiner`]).
+fn offered(s: &Shared, id: u64, files: &[(String, u64)], over: Option<Reason>, stop: &AtomicBool) {
     // Taken in under the lock as starting, so a call-off finds it; its
     // folder is made outside.
     let (serial, others, prev, again) = {
@@ -1312,9 +1325,12 @@ fn offered(s: &Shared, id: u64, files: &[(String, u64)], stop: &AtomicBool) {
         inc.abort();
     }
     remove_later(prev.iter().map(|p| s.root.join(dir_name(*p))).collect());
-    let started = s
-        .admit(files, others)
-        .and_then(|_| Incoming::start(&s.root, id, files).map_err(Reason::Other));
+    let started = match over {
+        Some(why) => Err(why),
+        None => s
+            .admit(files, others)
+            .and_then(|_| Incoming::start(&s.root, id, files).map_err(Reason::Other)),
+    };
     let mut st = lock(&s.incoming);
     let Some(i) = st.position(id, serial) else {
         // Called off meanwhile, and told so.
@@ -1337,6 +1353,7 @@ fn offered(s: &Shared, id: u64, files: &[(String, u64)], stop: &AtomicBool) {
     };
     let (_, total) = inc.progress();
     let (items, entries) = (inc.items(), Arc::<[Entry]>::from(inc.entries()));
+    let renamed = inc.renamed();
     note(&format!(
         "receiving copy {id:016x}: {} entries, {}",
         entries.len(),
@@ -1349,6 +1366,13 @@ fn offered(s: &Shared, id: u64, files: &[(String, u64)], stop: &AtomicBool) {
     t.told = Instant::now();
     t.inc = Some(inc);
     drop(st);
+    if renamed > 0 {
+        note(&format!("copy {id:016x}: {renamed} renamed to fit here"));
+        s.notice(Notice::Renamed {
+            renamed,
+            left_out: 0,
+        });
+    }
     s.notice(Notice::Receiving {
         id,
         items,
@@ -1833,13 +1857,15 @@ fn send_all(
             }
         }
         // Every copy is offered at once, so that the peer can drop or paste
-        // it while it waits for a slot.
-        for g in going.iter_mut().filter(|g| !g.out.offered()) {
-            g.out
-                .step(&mut buf, &mut |m| writer.send(m).map_err(|e| e.to_string()))
-                .map_err(|e| match e {
-                    SendError::Channel(e) | SendError::Source(e) => e,
-                })?;
+        // it while it waits for a slot; a long offer in all its parts.
+        for g in going.iter_mut() {
+            while !g.out.offered() {
+                g.out
+                    .step(&mut buf, &mut |m| writer.send(m).map_err(|e| e.to_string()))
+                    .map_err(|e| match e {
+                        SendError::Channel(e) | SendError::Source(e) => e,
+                    })?;
+            }
         }
         let now = Instant::now();
         #[cfg(test)]
@@ -1971,16 +1997,26 @@ fn give_slots(going: &mut [Going], slots: usize) {
 /// Lists copy `q` to start sending it; `None`, said so, when there is
 /// nothing to send in it.
 fn start(s: &Shared, q: Queued) -> Option<Going> {
-    let listed = match list::expand(&q.paths) {
-        Ok(e) if e.is_empty() => {
+    let listed = match list::list(&q.paths) {
+        Ok(l) if l.entries.is_empty() => {
             note("nothing to send in the copied files");
             Err(Reason::Other("nothing to send".into()))
         }
-        Ok(e) => Ok(e),
+        Ok(l) => {
+            if l.renamed > 0 || l.left_out > 0 {
+                s.notice(Notice::Renamed {
+                    renamed: l.renamed,
+                    left_out: l.left_out,
+                });
+            }
+            Ok(l.entries)
+        }
         Err(e) => {
             note(&format!("copied files not sent: {e}"));
             Err(if list::is_too_many(&e) {
                 Reason::TooMany
+            } else if list::is_too_large(&e) {
+                Reason::ListTooLarge
             } else {
                 Reason::Other(e.to_string())
             })

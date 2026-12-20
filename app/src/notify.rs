@@ -24,6 +24,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use clip::files::list::OFFER_MAX;
 use clip::files::notice::{percent, size_text};
 use clip::files::{MAX_ENTRIES, Notice, Reason};
 
@@ -304,6 +305,20 @@ impl Planner {
                 Kind::Failed,
                 Some(*id),
             ),
+            Notice::Renamed { renamed, left_out } => {
+                let mut body = Vec::new();
+                for (n, m) in [(renamed, M::RenamedBody), (left_out, M::LeftOutBody)] {
+                    if *n > 0 {
+                        body.push(fill(m.text(lang), &[("{n}", &n.to_string())]));
+                    }
+                }
+                let kind = if *left_out > 0 {
+                    Kind::Failed
+                } else {
+                    Kind::Done
+                };
+                self.note(M::Renamed, body.join(" "), kind, None)
+            }
         }
     }
 }
@@ -324,6 +339,10 @@ enum M {
     ItemOne,
     ItemMany,
     TooMany,
+    ListTooLarge,
+    Renamed,
+    RenamedBody,
+    LeftOutBody,
     NoSpace,
     OverLimit,
     NoChannel,
@@ -481,6 +500,46 @@ impl M {
                 "Plus de {n} fichiers et dossiers dans une copie.",
                 "Más de {n} archivos y carpetas en una copia.",
             ],
+            M::ListTooLarge => [
+                "The names of the files and folders in one copy add up to more than {a}.",
+                "한 번에 복사하는 파일과 폴더 이름의 합이 {a}를 넘습니다.",
+                "1 回のコピーのファイル名とフォルダー名の合計が {a} を超えています。",
+                "一次复制的文件和文件夹名称合计超过了 {a}。",
+                "一次複製的檔案和資料夾名稱合計超過了 {a}。",
+                "Die Namen der Dateien und Ordner einer Kopie sind zusammen länger als {a}.",
+                "Les noms des fichiers et dossiers d'une copie dépassent {a} au total.",
+                "Los nombres de los archivos y carpetas de una copia superan {a} en total.",
+            ],
+            M::Renamed => [
+                "Some file names were changed",
+                "일부 파일 이름을 바꿨습니다",
+                "一部のファイル名を変更しました",
+                "部分文件名已更改",
+                "部分檔案名稱已變更",
+                "Einige Dateinamen wurden geändert",
+                "Certains noms de fichiers ont été modifiés",
+                "Se cambiaron algunos nombres de archivo",
+            ],
+            M::RenamedBody => [
+                "{n} items were renamed to fit the computer receiving them.",
+                "받는 컴퓨터에 맞게 항목 {n}개의 이름을 바꿨습니다.",
+                "受け取るコンピューターに合わせて {n} 項目の名前を変更しました。",
+                "为适应接收的计算机，已重命名 {n} 项。",
+                "為配合接收的電腦，已重新命名 {n} 項。",
+                "{n} Elemente wurden für den empfangenden Computer umbenannt.",
+                "{n} éléments ont été renommés pour l'ordinateur qui les reçoit.",
+                "Se renombraron {n} elementos para el equipo que los recibe.",
+            ],
+            M::LeftOutBody => [
+                "{n} items were left out: their names are too long to send.",
+                "이름이 너무 길어 보낼 수 없는 항목 {n}개는 뺐습니다.",
+                "名前が長すぎて送れない {n} 項目を除きました。",
+                "有 {n} 项名称过长，无法发送，已略过。",
+                "有 {n} 項名稱過長，無法傳送，已略過。",
+                "{n} Elemente wurden ausgelassen: Ihre Namen sind zu lang zum Senden.",
+                "{n} éléments ont été omis : leurs noms sont trop longs pour être envoyés.",
+                "Se omitieron {n} elementos: sus nombres son demasiado largos para enviarlos.",
+            ],
             M::NoSpace => [
                 "Not enough disk space: needs {a}, {b} free.",
                 "디스크 공간이 부족합니다: {a} 필요, {b} 남음.",
@@ -623,6 +682,10 @@ pub fn reason_text(why: &Reason, lang: Lang) -> String {
     let t = |m: M| m.text(lang).to_owned();
     match why {
         Reason::TooMany => fill(M::TooMany.text(lang), &[("{n}", &MAX_ENTRIES.to_string())]),
+        Reason::ListTooLarge => fill(
+            M::ListTooLarge.text(lang),
+            &[("{a}", &size_text(OFFER_MAX as u64))],
+        ),
         Reason::NoSpace { needs, free } => fill(
             M::NoSpace.text(lang),
             &[("{a}", &size_text(*needs)), ("{b}", &size_text(*free))],
@@ -2659,6 +2722,10 @@ mod tests {
             M::ItemOne,
             M::ItemMany,
             M::TooMany,
+            M::ListTooLarge,
+            M::Renamed,
+            M::RenamedBody,
+            M::LeftOutBody,
             M::NoSpace,
             M::OverLimit,
             M::NoChannel,
@@ -2759,6 +2826,10 @@ mod tests {
         assert_eq!(
             reason_text(&Reason::TooMany, Lang::En),
             "More than 100000 files and folders in one copy."
+        );
+        assert_eq!(
+            reason_text(&Reason::ListTooLarge, Lang::Ko),
+            "한 번에 복사하는 파일과 폴더 이름의 합이 64.0 MiB를 넘습니다."
         );
         assert_eq!(
             reason_text(
@@ -3533,6 +3604,60 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(2)),
             Err(mpsc::RecvTimeoutError::Timeout),
             "pressed once"
+        );
+    }
+
+    #[test]
+    fn renamed_and_left_out_items_are_told_apart() {
+        let mut p = Planner::new(Lang::Ko, PACE);
+        let r = p.plan(
+            &Notice::Renamed {
+                renamed: 3,
+                left_out: 0,
+            },
+            Instant::now(),
+        );
+        assert_eq!(
+            r,
+            Some(Show::Note {
+                title: "일부 파일 이름을 바꿨습니다".into(),
+                body: "받는 컴퓨터에 맞게 항목 3개의 이름을 바꿨습니다.".into(),
+                kind: Kind::Done,
+                copy: None,
+                amount: String::new(),
+            })
+        );
+        p.set_lang(Lang::En);
+        let r = p.plan(
+            &Notice::Renamed {
+                renamed: 2,
+                left_out: 2,
+            },
+            Instant::now(),
+        );
+        assert_eq!(
+            body(r.clone()).as_deref(),
+            Some(
+                "2 items were renamed to fit the computer receiving them. 2 items were left out: their names are too long to send."
+            )
+        );
+        assert!(matches!(
+            r,
+            Some(Show::Note {
+                kind: Kind::Failed,
+                ..
+            })
+        ));
+        let r = p.plan(
+            &Notice::Renamed {
+                renamed: 0,
+                left_out: 4,
+            },
+            Instant::now(),
+        );
+        assert_eq!(
+            body(r).as_deref(),
+            Some("4 items were left out: their names are too long to send.")
         );
     }
 }

@@ -8,6 +8,7 @@ license.workspace = true
 proto.workspace = true
 ring.workspace = true
 image = { version = "0.25", default-features = false, features = ["bmp", "png"] }
+unicode-normalization = "0.1.26"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", default-features = false, features = ["std", "fs"] }
