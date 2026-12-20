@@ -115,6 +115,9 @@ struct Shared {
     latest: AtomicU64,
     /// Types of the latest change when it could not be read, for [`Refresh`].
     unread: Mutex<Option<Vec<String>>>,
+    /// A read failed and was logged; the next failures are not, until a
+    /// read works (see [`read_failed`]).
+    read_failing: AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -164,6 +167,7 @@ impl PortalClipboard {
             closed: AtomicBool::new(false),
             latest: AtomicU64::new(0),
             unread: Mutex::new(None),
+            read_failing: AtomicBool::new(false),
         });
         let s = shared.clone();
         thread::Builder::new()
@@ -500,7 +504,7 @@ fn read_change(s: &Shared, offered: &[String], generation: u64) {
         let secret = match read_selection(s, hint, 64) {
             Ok(v) => mark::kde_secret(&v),
             Err(e) => {
-                eprintln!("clip: reading clipboard {hint}: {e}");
+                read_failed(s, hint, &e);
                 true
             }
         };
@@ -523,7 +527,7 @@ fn read_change(s: &Shared, offered: &[String], generation: u64) {
             Ok(Some(paths)) => formats.push((MIME_FILES.to_owned(), files::uri_list(&paths))),
             Ok(None) => {}
             Err(e) => {
-                eprintln!("clip: reading clipboard {mime}: {e}");
+                read_failed(s, mime, &e);
                 failed = true;
             }
         }
@@ -544,7 +548,7 @@ fn read_change(s: &Shared, offered: &[String], generation: u64) {
                 return;
             }
             Err(e) => {
-                eprintln!("clip: reading clipboard {mime}: {e}");
+                read_failed(s, &mime, &e);
                 failed = true;
             }
         }
@@ -553,6 +557,19 @@ fn read_change(s: &Shared, offered: &[String], generation: u64) {
         *lock(&s.unread) = Some(offered.to_vec());
     }
     s.gate.deliver(generation, formats);
+}
+
+/// Logs that reading the clipboard as `mime` failed, unless a read failed
+/// before and none worked since. On GNOME a read fails ("Internal error")
+/// each time Floe empties its clipboard for the peer and puts the peer's
+/// next copy right after: the owner change between the two is signalled
+/// after Floe took the clipboard again, and reading it then fails.
+fn read_failed(s: &Shared, mime: &str, e: &io::Error) {
+    if !s.read_failing.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "clip: reading clipboard {mime}: {e} (more failures not logged until a read works)"
+        );
+    }
 }
 
 /// Answers a `SelectionTransfer` with `data`, or a failure without it.
@@ -600,7 +617,9 @@ fn read_selection(s: &Shared, mime: &str, limit: usize) -> io::Result<Vec<u8>> {
         )
         .map_err(|e| io::Error::other(format!("SelectionRead: {e}")))?;
     let fd: zvariant::OwnedFd = reply.body().deserialize().map_err(io::Error::other)?;
-    read_all(OwnedFd::from(fd), limit, PIPE_WAIT)
+    let data = read_all(OwnedFd::from(fd), limit, PIPE_WAIT)?;
+    s.read_failing.store(false, Ordering::Relaxed);
+    Ok(data)
 }
 
 // ---- pipes ----
