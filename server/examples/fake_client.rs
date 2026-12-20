@@ -287,7 +287,7 @@ fn send_drag(id: u64, paths: Vec<PathBuf>, files: Arc<Mutex<ConnWriter>>, start:
                 .send(m)
                 .map_err(|e| e.to_string())
         };
-        match clip::files::send(id, &entries, &mut out, &|| false, &mut |_| {}) {
+        match clip::files::send(id, true, &entries, &mut out, &|| false, &mut |_| {}) {
             Ok(end) => log(start, &format!("copy {id:016x} sent: {end:?}")),
             Err(e) => log(start, &format!("copy {id:016x} not sent: {e:?}")),
         }

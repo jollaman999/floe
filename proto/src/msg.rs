@@ -85,20 +85,27 @@ pub enum Msg {
     },
     /// File channel: the start of copy `transfer_id`, as (name, size) pairs.
     /// A name is a relative path with `/` between parts; one that ends in `/`
-    /// is a folder (size 0). Folders come before what is in them. An empty
-    /// list cancels `transfer_id` only: several copies may be on their way
-    /// at once, their `FileChunk`s taking turns, and one may be offered well
-    /// before its first piece comes (it waits for its turn on the sender).
+    /// is a folder (size 0). Folders come before what is in them. `drag`
+    /// says the copy is a drag's, else it is one for the clipboard: the
+    /// receiver knows which as it starts, before or after the `DragFiles`
+    /// of a drag comes on the control channel. An empty list cancels
+    /// `transfer_id` only (its `drag` says nothing): several copies may be
+    /// on their way at once, their `FileChunk`s taking turns, and one may be
+    /// offered well before its first piece comes (it waits for its turn on
+    /// the sender).
     FileOffer {
         transfer_id: u64,
+        drag: bool,
         files: Vec<(String, u64)>,
     },
     /// File channel: the first entries of the offer of copy `transfer_id`,
     /// as in `FileOffer`, when they do not all fit in one frame. The parts
     /// come in order, then the `FileOffer` with the last entries; those of
-    /// other copies may come between them.
+    /// other copies may come between them. Each says `drag` as the
+    /// `FileOffer` does.
     FileOfferMore {
         transfer_id: u64,
+        drag: bool,
         files: Vec<(String, u64)>,
     },
     /// File channel: bytes `offset..` of entry `index` of the offer. `data` is
@@ -241,10 +248,17 @@ fn check_chunk(len: usize) -> Result<(), ProtoError> {
     Ok(())
 }
 
-/// `FileOffer` and `FileOfferMore`: `transfer_id`, then (name, size) pairs.
-fn file_offer(tag: u8, transfer_id: u64, files: &[(String, u64)]) -> Result<Enc, ProtoError> {
+/// `FileOffer` and `FileOfferMore`: `transfer_id`, `drag`, then (name,
+/// size) pairs.
+fn file_offer(
+    tag: u8,
+    transfer_id: u64,
+    drag: bool,
+    files: &[(String, u64)],
+) -> Result<Enc, ProtoError> {
     let mut e = Enc::new(tag);
     e.u64(transfer_id);
+    e.bool(drag);
     e.count(files.len())?;
     for (name, size) in files {
         e.str(name)?;
@@ -253,8 +267,9 @@ fn file_offer(tag: u8, transfer_id: u64, files: &[(String, u64)]) -> Result<Enc,
     Ok(e)
 }
 
-fn read_file_offer(d: &mut Dec<'_>) -> Result<(u64, Vec<(String, u64)>), ProtoError> {
+fn read_file_offer(d: &mut Dec<'_>) -> Result<(u64, bool, Vec<(String, u64)>), ProtoError> {
     let transfer_id = d.u64()?;
+    let drag = d.bool()?;
     let n = d.count()?;
     let mut files = Vec::new();
     for _ in 0..n {
@@ -262,7 +277,7 @@ fn read_file_offer(d: &mut Dec<'_>) -> Result<(u64, Vec<(String, u64)>), ProtoEr
         let size = d.u64()?;
         files.push((name, size));
     }
-    Ok((transfer_id, files))
+    Ok((transfer_id, drag, files))
 }
 
 impl Msg {
@@ -353,12 +368,16 @@ impl Msg {
                 e.str(mime)?;
                 e
             }
-            Msg::FileOffer { transfer_id, files } => {
-                file_offer(TAG_FILE_OFFER, *transfer_id, files)?
-            }
-            Msg::FileOfferMore { transfer_id, files } => {
-                file_offer(TAG_FILE_OFFER_MORE, *transfer_id, files)?
-            }
+            Msg::FileOffer {
+                transfer_id,
+                drag,
+                files,
+            } => file_offer(TAG_FILE_OFFER, *transfer_id, *drag, files)?,
+            Msg::FileOfferMore {
+                transfer_id,
+                drag,
+                files,
+            } => file_offer(TAG_FILE_OFFER_MORE, *transfer_id, *drag, files)?,
             Msg::FileChunk {
                 transfer_id,
                 index,
@@ -541,12 +560,20 @@ impl Msg {
                 mime: d.string()?,
             },
             TAG_FILE_OFFER => {
-                let (transfer_id, files) = read_file_offer(&mut d)?;
-                Msg::FileOffer { transfer_id, files }
+                let (transfer_id, drag, files) = read_file_offer(&mut d)?;
+                Msg::FileOffer {
+                    transfer_id,
+                    drag,
+                    files,
+                }
             }
             TAG_FILE_OFFER_MORE => {
-                let (transfer_id, files) = read_file_offer(&mut d)?;
-                Msg::FileOfferMore { transfer_id, files }
+                let (transfer_id, drag, files) = read_file_offer(&mut d)?;
+                Msg::FileOfferMore {
+                    transfer_id,
+                    drag,
+                    files,
+                }
             }
             TAG_FILE_CHUNK => {
                 let transfer_id = d.u64()?;
@@ -681,10 +708,17 @@ mod tests {
             },
             Msg::FileOffer {
                 transfer_id: 9,
+                drag: false,
                 files: vec![("a.txt".into(), 3), ("b.bin".into(), u64::MAX)],
+            },
+            Msg::FileOffer {
+                transfer_id: 10,
+                drag: true,
+                files: Vec::new(),
             },
             Msg::FileOfferMore {
                 transfer_id: 9,
+                drag: true,
                 files: vec![("d/".into(), 0), ("d/\u{d55c}".into(), 5)],
             },
             Msg::FileChunk {
@@ -845,6 +879,38 @@ mod tests {
         assert_eq!(buf, [TAG_DRAG_OVER, 2, 0, 0, 0, 1, 0, 0, 0, 2, b'a', b'b']);
         let buf = Msg::DragSend { transfer_id: 3 }.encode().unwrap();
         assert_eq!(buf, [TAG_DRAG_SEND, 0, 0, 0, 0, 0, 0, 0, 3]);
+    }
+
+    #[test]
+    fn a_file_offer_says_whether_it_is_a_drags() {
+        let buf = Msg::FileOffer {
+            transfer_id: 1,
+            drag: true,
+            files: vec![("ab".into(), 2)],
+        }
+        .encode()
+        .unwrap();
+        let mut want = vec![TAG_FILE_OFFER, 0, 0, 0, 0, 0, 0, 0, 1, 1];
+        want.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 2, b'a', b'b']);
+        want.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 2]);
+        assert_eq!(buf, want);
+        let buf = Msg::FileOfferMore {
+            transfer_id: 1,
+            drag: false,
+            files: Vec::new(),
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(
+            buf,
+            [TAG_FILE_OFFER_MORE, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0]
+        );
+        for tag in [TAG_FILE_OFFER, TAG_FILE_OFFER_MORE] {
+            assert!(matches!(
+                Msg::decode(&[tag, 0, 0, 0, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0]),
+                Err(ProtoError::BadBool(2))
+            ));
+        }
     }
 
     #[test]

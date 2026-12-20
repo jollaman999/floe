@@ -59,17 +59,19 @@ pub enum SendError {
     Source(String),
 }
 
-/// Sends copy `id` of `entries` through `out`: the offer, every file's bytes
-/// in `FILE_CHUNK_MAX` pieces, and `FileDone`. `cancelled` is asked before
-/// each piece; `progress` gets the bytes sent so far after each.
+/// Sends copy `id` of `entries`, a drag's when `drag`, through `out`: the
+/// offer, every file's bytes in `FILE_CHUNK_MAX` pieces, and `FileDone`.
+/// `cancelled` is asked before each piece; `progress` gets the bytes sent
+/// so far after each.
 pub fn send(
     id: u64,
+    drag: bool,
     entries: &[Entry],
     out: &mut dyn FnMut(&Msg) -> Result<(), String>,
     cancelled: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(u64),
 ) -> Result<SendEnd, SendError> {
-    let mut going = Outgoing::new(id, entries.to_vec());
+    let mut going = Outgoing::new(id, drag, entries.to_vec());
     let mut buf = vec![0u8; FILE_CHUNK_MAX];
     loop {
         if going.offered() && cancelled() {
@@ -122,6 +124,8 @@ pub enum Step {
 /// `FileDone`.
 pub struct Outgoing {
     id: u64,
+    /// A drag's, else one for the clipboard: its offer says so.
+    drag: bool,
     entries: Vec<Entry>,
     offered: bool,
     /// The entries before this one went out in parts of the offer.
@@ -135,9 +139,10 @@ pub struct Outgoing {
 }
 
 impl Outgoing {
-    pub fn new(id: u64, entries: Vec<Entry>) -> Outgoing {
+    pub fn new(id: u64, drag: bool, entries: Vec<Entry>) -> Outgoing {
         Outgoing {
             id,
+            drag,
             entries,
             offered: false,
             offer_at: 0,
@@ -187,6 +192,7 @@ impl Outgoing {
                 self.file = None;
                 out(&Msg::FileOffer {
                     transfer_id: self.id,
+                    drag: self.drag,
                     files: Vec::new(),
                 })
                 .map_err(SendError::Channel)?;
@@ -215,11 +221,19 @@ impl Outgoing {
             files.push(w);
             self.offer_at += 1;
         }
-        let transfer_id = self.id;
+        let (transfer_id, drag) = (self.id, self.drag);
         if self.offer_at < self.entries.len() {
-            return out(&Msg::FileOfferMore { transfer_id, files });
+            return out(&Msg::FileOfferMore {
+                transfer_id,
+                drag,
+                files,
+            });
         }
-        out(&Msg::FileOffer { transfer_id, files })?;
+        out(&Msg::FileOffer {
+            transfer_id,
+            drag,
+            files,
+        })?;
         self.offered = true;
         Ok(())
     }
@@ -764,6 +778,7 @@ mod tests {
         let mut msgs = Vec::new();
         let r = send(
             id,
+            false,
             entries,
             &mut |m| {
                 msgs.push(m.clone());
@@ -781,10 +796,12 @@ mod tests {
         let mut joiner = Joiner::default();
         for m in msgs {
             match m {
-                Msg::FileOfferMore { transfer_id, files } => {
-                    joiner.more(*transfer_id, files.clone())
-                }
-                Msg::FileOffer { transfer_id, files } => {
+                Msg::FileOfferMore {
+                    transfer_id, files, ..
+                } => joiner.more(*transfer_id, files.clone()),
+                Msg::FileOffer {
+                    transfer_id, files, ..
+                } => {
                     let (files, over) = joiner.join(*transfer_id, files.clone());
                     if let Some(why) = over {
                         return Err(why.to_string());
@@ -941,8 +958,8 @@ mod tests {
         let (paths, files) = sample(&t.path().join("src"));
         let entries = list::expand(&paths).unwrap();
         let mut going = [
-            Outgoing::new(1, entries.clone()),
-            Outgoing::new(2, list::expand(&paths[1..2]).unwrap()),
+            Outgoing::new(1, false, entries.clone()),
+            Outgoing::new(2, true, list::expand(&paths[1..2]).unwrap()),
         ];
         let mut ended = [false; 2];
         let mut buf = vec![0u8; FILE_CHUNK_MAX];
@@ -991,9 +1008,9 @@ mod tests {
         let mut inc = None;
         for m in &msgs {
             match m {
-                Msg::FileOffer { transfer_id, files } => {
-                    inc = Some(Incoming::start(&root, *transfer_id, files).unwrap())
-                }
+                Msg::FileOffer {
+                    transfer_id, files, ..
+                } => inc = Some(Incoming::start(&root, *transfer_id, files).unwrap()),
                 Msg::FileChunk {
                     index,
                     offset,
@@ -1094,6 +1111,7 @@ mod tests {
         let mut msgs = Vec::new();
         let r = send(
             9,
+            false,
             &entries,
             &mut |m| {
                 if matches!(m, Msg::FileChunk { .. }) {
@@ -1125,11 +1143,13 @@ mod tests {
             msgs.last(),
             Some(&Msg::FileOffer {
                 transfer_id: 3,
+                drag: false,
                 files: Vec::new()
             })
         );
         let r = send(
             3,
+            false,
             &entries,
             &mut |_| Err("gone".into()),
             &|| false,
@@ -1165,6 +1185,7 @@ mod tests {
         let mut progress = 0u64;
         let r = send(
             0x4b,
+            false,
             &entries,
             &mut |m| {
                 match m {
@@ -1262,8 +1283,8 @@ mod tests {
         // Two copies stepped in turn: the parts of their offers come
         // between each other, and each is put back together whole.
         let mut going = [
-            Outgoing::new(1, entries.clone()),
-            Outgoing::new(2, entries.clone()),
+            Outgoing::new(1, false, entries.clone()),
+            Outgoing::new(2, true, entries.clone()),
         ];
         let mut buf = vec![0u8; FILE_CHUNK_MAX];
         let mut msgs = Vec::new();
@@ -1279,7 +1300,13 @@ mod tests {
         let ids: Vec<u64> = msgs
             .iter()
             .map(|m| match m {
-                Msg::FileOfferMore { transfer_id, .. } | Msg::FileOffer { transfer_id, .. } => {
+                Msg::FileOfferMore {
+                    transfer_id, drag, ..
+                }
+                | Msg::FileOffer {
+                    transfer_id, drag, ..
+                } => {
+                    assert_eq!(*drag, *transfer_id == 2, "every part says it");
                     *transfer_id
                 }
                 m => panic!("unexpected {m:?}"),
@@ -1291,10 +1318,12 @@ mod tests {
         let mut whole = Vec::new();
         for m in msgs {
             match m {
-                Msg::FileOfferMore { transfer_id, files } => j.more(transfer_id, files),
-                Msg::FileOffer { transfer_id, files } => {
-                    whole.push((transfer_id, j.join(transfer_id, files)))
-                }
+                Msg::FileOfferMore {
+                    transfer_id, files, ..
+                } => j.more(transfer_id, files),
+                Msg::FileOffer {
+                    transfer_id, files, ..
+                } => whole.push((transfer_id, j.join(transfer_id, files))),
                 _ => unreachable!(),
             }
         }
@@ -1354,10 +1383,12 @@ mod tests {
         let msgs = [
             Msg::FileOfferMore {
                 transfer_id: 8,
+                drag: false,
                 files: vec![f(&"n".repeat(list::OFFER_MAX - 20))],
             },
             Msg::FileOffer {
                 transfer_id: 8,
+                drag: false,
                 files: vec![f("tail")],
             },
         ];

@@ -392,11 +392,12 @@ pub enum Finished {
 
 /// Called with every copy that ends. For [`Finished::Received`] it returns
 /// true to take the copy, which then does not go on the clipboard. For
-/// [`Finished::Receiving`] it returns true when the copy is a drag's: it
-/// then does not go on the clipboard while it comes (and is taken off when
-/// it went before the watcher knew), and a newer clipboard change does not
-/// call it off. What it returns for the others does not matter. Runs on the
-/// channel's threads, so it must not wait for long.
+/// [`Finished::Receiving`] it returns true when it knows the copy as a
+/// drag's; the offer of a drag's says so anyway (`Msg::FileOffer`). A
+/// drag's does not go on the clipboard while it comes (and is taken off
+/// when it went before it was known), and a newer clipboard change or
+/// copy does not call it off. What it returns for the others does not
+/// matter. Runs on the channel's threads, so it must not wait for long.
 pub type Watcher = Box<dyn Fn(&Finished) -> bool + Send + Sync>;
 
 /// A copy waiting for its turn to be sent; `drag` when it is a drag's,
@@ -477,7 +478,7 @@ struct Taking {
     serial: u64,
     /// `None` while it starts and while the read thread writes into it.
     inc: Option<Incoming>,
-    /// A drag's (the watcher said so).
+    /// A drag's (its offer or the watcher said so).
     drag: bool,
     items: usize,
     entries: Arc<[Entry]>,
@@ -669,10 +670,10 @@ impl Shared {
         }
     }
 
-    /// Copy `id` of `entries` starts coming in; the watcher said whether it
-    /// is a drag's. Else it goes on the clipboard at once, when that can
-    /// take it (see [`paste`]). Called on the read thread of the channel
-    /// `stop` closes, outside locks.
+    /// Copy `id` of `entries` starts coming in; its offer or the watcher
+    /// said whether it is a drag's. Else it goes on the clipboard at once,
+    /// when that can take it (see [`paste`]). Called on the read thread of
+    /// the channel `stop` closes, outside locks.
     fn coming(&self, id: u64, entries: &Arc<[Entry]>, drag: bool, stop: &AtomicBool) {
         if drag {
             self.mark_drag(id);
@@ -1147,8 +1148,8 @@ impl Files {
     /// next copy on; there is to begin with. Without one, a copy offered for
     /// the clipboard is refused as soon as it is offered, its folder made and
     /// gone again, and the user told why ([`Reason::NoClipboard`]): a copy
-    /// nothing can paste is not worth its bytes. A drag's (the watcher says
-    /// so when it starts) still comes in.
+    /// nothing can paste is not worth its bytes. A drag's (its offer says
+    /// so) still comes in.
     pub fn set_clipboard(&self, there: bool) {
         self.shared.clipboard.store(there, Ordering::Release);
     }
@@ -1369,23 +1370,42 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
             }
         };
         let (msg, over) = match msg {
-            Msg::FileOfferMore { transfer_id, files } => {
+            Msg::FileOfferMore {
+                transfer_id, files, ..
+            } => {
                 joiner.more(transfer_id, files);
                 continue;
             }
-            Msg::FileOffer { transfer_id, files } => {
+            Msg::FileOffer {
+                transfer_id,
+                drag,
+                files,
+            } => {
                 let (files, over) = joiner.join(transfer_id, files);
-                (Msg::FileOffer { transfer_id, files }, over)
+                (
+                    Msg::FileOffer {
+                        transfer_id,
+                        drag,
+                        files,
+                    },
+                    over,
+                )
             }
             m => (m, None),
         };
         match msg {
-            Msg::FileOffer { transfer_id, files } if files.is_empty() => {
+            Msg::FileOffer {
+                transfer_id, files, ..
+            } if files.is_empty() => {
                 if !s.refused_by_peer(transfer_id) {
                     called_off_by_peer(s, transfer_id);
                 }
             }
-            Msg::FileOffer { transfer_id, files } => offered(s, transfer_id, &files, over, stop),
+            Msg::FileOffer {
+                transfer_id,
+                drag,
+                files,
+            } => offered(s, transfer_id, drag, &files, over, stop),
             Msg::FileChunk {
                 transfer_id,
                 index,
@@ -1450,11 +1470,18 @@ fn listed(files: &[(String, u64)]) -> (usize, usize) {
     (files.len(), names)
 }
 
-/// The offer of copy `id`: it starts coming in, beside the copies coming
-/// in already, if there is room for it and they are not too many (see
+/// The offer of copy `id`, a drag's when `drag`: it starts coming in,
+/// beside the copies coming in already, if there is room for it and they are not too many (see
 /// [`In::crowded`]); refused for `over` when its parts went past the limits
 /// of one offer (see [`transfer::Joiner`]).
-fn offered(s: &Shared, id: u64, files: &[(String, u64)], over: Option<Reason>, stop: &AtomicBool) {
+fn offered(
+    s: &Shared,
+    id: u64,
+    drag: bool,
+    files: &[(String, u64)],
+    over: Option<Reason>,
+    stop: &AtomicBool,
+) {
     // Taken in under the lock as starting, so a call-off finds it; its
     // folder is made outside.
     let (serial, others, prev, again, over) = {
@@ -1515,12 +1542,15 @@ fn offered(s: &Shared, id: u64, files: &[(String, u64)], over: Option<Reason>, s
     t.told = Instant::now();
     t.inc = Some(inc);
     drop(st);
-    let drag = s.finished(&Finished::Receiving {
+    // Its offer says whether it is a drag's, also when the drag's
+    // `DragFiles` comes after it; the watcher may know it too.
+    let known = s.finished(&Finished::Receiving {
         id,
         entries: entries.clone(),
         got: 0,
         total,
     });
+    let drag = drag || known;
     if !drag && !s.clipboard.load(Ordering::Acquire) {
         let t = {
             let mut st = lock(&s.incoming);
@@ -1963,6 +1993,7 @@ fn take_work(s: &Shared, stop: &AtomicBool, wait: Option<Duration>) -> Option<Wo
 fn empty_offer(id: u64) -> Msg {
     Msg::FileOffer {
         transfer_id: id,
+        drag: false,
         files: Vec::new(),
     }
 }
@@ -2244,7 +2275,7 @@ fn start(s: &Shared, q: Queued) -> Option<Going> {
         mib(total)
     ));
     Some(Going {
-        out: Outgoing::new(q.id, entries),
+        out: Outgoing::new(q.id, q.drag, entries),
         total,
         small: total < SMALL,
         running: false,
@@ -3422,6 +3453,7 @@ pub(crate) mod tests {
         let (f, says, mut sender) = hostile(&t);
         let offer = |id: u64| Msg::FileOffer {
             transfer_id: id,
+            drag: false,
             files: vec![
                 ("a.txt".into(), 10),
                 ("d/".into(), 0),
@@ -3472,6 +3504,7 @@ pub(crate) mod tests {
                 sender.recv().unwrap(),
                 Msg::FileOffer {
                     transfer_id: id,
+                    drag: false,
                     files: Vec::new()
                 },
                 "{what}"
@@ -3505,6 +3538,7 @@ pub(crate) mod tests {
             sender
                 .send(&Msg::FileOffer {
                     transfer_id: id,
+                    drag: false,
                     files: vec![("f".into(), 1 << 20)],
                 })
                 .unwrap();
@@ -3555,6 +3589,7 @@ pub(crate) mod tests {
             sender
                 .send(&Msg::FileOffer {
                     transfer_id: id,
+                    drag: false,
                     files: vec![("f".into(), 0)],
                 })
                 .unwrap();
@@ -3564,7 +3599,9 @@ pub(crate) mod tests {
             .unwrap();
         let refused: Vec<u64> = (0..n - most)
             .map(|_| match sender.recv().unwrap() {
-                Msg::FileOffer { transfer_id, files } if files.is_empty() => transfer_id,
+                Msg::FileOffer {
+                    transfer_id, files, ..
+                } if files.is_empty() => transfer_id,
                 other => panic!("{other:?}"),
             })
             .collect();
@@ -3609,6 +3646,7 @@ pub(crate) mod tests {
         sender
             .send(&Msg::FileOffer {
                 transfer_id: 1,
+                drag: false,
                 files: vec![("f".into(), 1 << 20)],
             })
             .unwrap();
@@ -3890,6 +3928,7 @@ pub(crate) mod tests {
             sender
                 .send(&Msg::FileOffer {
                     transfer_id: 9,
+                    drag: false,
                     files: vec![("evil.sh".into(), 5)],
                 })
                 .unwrap();
@@ -3992,6 +4031,7 @@ pub(crate) mod tests {
             self.sender
                 .send(&Msg::FileOffer {
                     transfer_id: id,
+                    drag: false,
                     files: vec![("a.bin".into(), size)],
                 })
                 .unwrap();
@@ -4329,7 +4369,9 @@ pub(crate) mod tests {
             .unwrap();
         let stopped = loop {
             match p.sender.recv().unwrap() {
-                Msg::FileOffer { transfer_id, files } if files.is_empty() => break transfer_id,
+                Msg::FileOffer {
+                    transfer_id, files, ..
+                } if files.is_empty() => break transfer_id,
                 _ => continue,
             }
         };
@@ -4767,6 +4809,55 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_drags_copy_is_known_by_its_offer_before_the_watcher_knows_it() {
+        let t = TempDir::new("offer-says-drag");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        let big: Vec<u8> = (0..4u32 << 20).map(|i| (i % 229) as u8).collect();
+        fs::write(src.join("big.bin"), &big).unwrap();
+        fs::write(src.join("small.txt"), b"small").unwrap();
+        let (a, _a_rx, b, b_rx) = pair(&t);
+        let sent = watched(&a, false);
+        let drag = copy_id();
+        // The receiver's watcher does not know the drag as it comes (its
+        // `DragFiles` is late), and takes it once in, as a drop does.
+        let (tx, got) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        b.watch(Box::new(move |e| {
+            let _ = lock(&tx).send(e.clone());
+            matches!(e, Finished::Received { id, .. } if *id == drag)
+        }));
+        let paste = Arc::new(FakePaste::default());
+        b.paste_to(Some(paste.clone()));
+        slowed(&b);
+        assert!(a.send_as(drag, vec![src.join("big.bin")]));
+        coming_in(&b, &[drag], |t| !t.entries.is_empty());
+        let clip = a.send(vec![src.join("small.txt")]).unwrap();
+        assert_eq!(
+            ends_of(&sent, &[drag, clip]),
+            [Finished::Sent { id: drag }, Finished::Sent { id: clip }]
+        );
+        let ends = ends_of(&got, &[drag, clip]);
+        assert!(
+            matches!(&ends[0], Finished::Received { id, .. } if *id == drag),
+            "the newer copy for the clipboard leaves the drag's: {:?}",
+            ends[0]
+        );
+        assert!(matches!(&ends[1], Finished::Received { id, .. } if *id == clip));
+        assert_eq!(
+            sha(&fs::read(b.dir_of(drag).join("big.bin")).unwrap()),
+            sha(&big)
+        );
+        let on: Vec<u64> = lock(&paste.offered).iter().map(|f| f.id()).collect();
+        assert_eq!(on, [clip], "the drag's never went on the clipboard");
+        assert!(lock(&paste.withdrawn).is_empty());
+        assert!(
+            b_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "nothing goes over the copy on the clipboard"
+        );
+    }
+
+    #[test]
     fn a_newer_clipboard_change_on_the_receiver_leaves_a_drag_coming_with_a_clipboard_copy() {
         let t = TempDir::new("change-leaves-drag");
         let src = t.path().join("src");
@@ -5128,6 +5219,7 @@ pub(crate) mod tests {
         sender
             .send(&Msg::FileOffer {
                 transfer_id: 1,
+                drag: false,
                 files: vec![("a.bin".into(), 100)],
             })
             .unwrap();

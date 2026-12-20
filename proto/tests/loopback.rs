@@ -380,6 +380,7 @@ fn a_file_channel_is_told_apart_and_carries_messages() {
     let (mut client, mut server) = (client.unwrap(), server.unwrap());
     let offer = Msg::FileOffer {
         transfer_id: 3,
+        drag: false,
         files: vec![("dir/".into(), 0), ("dir/a.txt".into(), 5)],
     };
     client.send(&offer).unwrap();

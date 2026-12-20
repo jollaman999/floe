@@ -4288,6 +4288,7 @@ mod tests {
         a_files
             .send(&Msg::FileOffer {
                 transfer_id: id,
+                drag: true,
                 files: Vec::new(),
             })
             .unwrap();
@@ -4306,6 +4307,7 @@ mod tests {
         a_files
             .send(&Msg::FileOffer {
                 transfer_id: id,
+                drag: true,
                 files: Vec::new(),
             })
             .unwrap();
