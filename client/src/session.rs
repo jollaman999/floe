@@ -1309,11 +1309,49 @@ mod tests {
         (hello, pong)
     }
 
+    /// A loopback TCP listener and a UDP socket on the same port, as the
+    /// server has them: the client sends its motion to the server's port.
+    /// The port the system picks for TCP may be taken for UDP (by another
+    /// test process); then another one is tried.
+    fn loopback_ports() -> (TcpListener, UdpSocket) {
+        for _ in 0..100 {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            match UdpSocket::bind(listener.local_addr().unwrap()) {
+                Ok(udp) => return (listener, udp),
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse => {}
+                Err(e) => panic!("binding udp: {e}"),
+            }
+        }
+        panic!("no loopback port free for both tcp and udp");
+    }
+
     /// Accepts the client's next connection and answers its Hello.
     fn accept(listener: &TcpListener) -> Conn {
-        let (s, _) = listener.accept().unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut conn = Conn::server(s, "pw", server_id()).unwrap();
+        accept_after(listener, || true)
+    }
+
+    /// [`accept`], taking the Hello once `sent` says the client is past what
+    /// it does before sending it. A connection the client gave up on (its
+    /// handshake was not answered in time) is left for its next one.
+    fn accept_after(listener: &TcpListener, sent: impl Fn() -> bool) -> Conn {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut conn = loop {
+            let (s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let probe = s.try_clone().unwrap();
+            let conn = Conn::server(s, "pw", server_id()).unwrap();
+            probe.set_nonblocking(true).unwrap();
+            let mut ended = false;
+            while !sent() && !ended {
+                assert!(Instant::now() < deadline, "the client sent no Hello");
+                ended = matches!(probe.peek(&mut [0u8]), Ok(0));
+                thread::sleep(Duration::from_millis(10));
+            }
+            probe.set_nonblocking(false).unwrap();
+            if !ended || sent() {
+                break conn;
+            }
+        };
         assert!(matches!(conn.recv().unwrap(), Msg::Hello { .. }));
         conn.send(&Msg::Welcome {
             version: PROTOCOL_VERSION,
@@ -1327,9 +1365,8 @@ mod tests {
     #[test]
     fn the_clipboard_follows_each_connection_and_is_released_at_the_end() {
         use crate::cliplink::tests::{Boxed, FakeClipboard, text};
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (listener, _udp) = loopback_ports();
         let addr = listener.local_addr().unwrap();
-        let _udp = UdpSocket::bind(addr).unwrap();
         let fake = FakeClipboard::default();
         let link = Arc::new(ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap());
         let (cmd_tx, _cmd_rx) = mpsc::channel();
@@ -1398,9 +1435,8 @@ mod tests {
     #[test]
     fn an_emptied_clipboard_is_emptied_on_the_other_side() {
         use crate::cliplink::tests::{Boxed, FakeClipboard, text};
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (listener, _udp) = loopback_ports();
         let addr = listener.local_addr().unwrap();
-        let _udp = UdpSocket::bind(addr).unwrap();
         let fake = FakeClipboard::default();
         let link = Arc::new(ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap());
         let (cmd_tx, _cmd_rx) = mpsc::channel();
@@ -1480,9 +1516,8 @@ mod tests {
 
     #[test]
     fn status_follows_the_connection_and_a_quit_releases_and_returns() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (listener, _udp) = loopback_ports();
         let addr = listener.local_addr().unwrap();
-        let _udp = UdpSocket::bind(addr).unwrap();
         let status = Arc::new(Status::new());
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
@@ -1612,9 +1647,8 @@ mod tests {
 
     #[test]
     fn serves_a_session_and_reports_disconnect() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (listener, udp) = loopback_ports();
         let addr = listener.local_addr().unwrap();
-        let udp = UdpSocket::bind(addr).unwrap();
         let server = thread::spawn(move || fake_server(listener, udp));
 
         let (cmd_tx, cmd_rx) = mpsc::channel();
@@ -1705,9 +1739,8 @@ mod tests {
 
     #[test]
     fn drag_messages_reach_the_drag_out_before_the_button_up_behind_them() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (listener, _udp) = loopback_ports();
         let addr = listener.local_addr().unwrap();
-        let _udp = UdpSocket::bind(addr).unwrap();
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
         let cfg = ClientConfig {
@@ -1768,9 +1801,8 @@ mod tests {
     #[test]
     fn motion_is_injected_on_the_motion_thread_in_order_with_the_commands() {
         use crate::inject::{Shared, cmd_channel};
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (listener, udp) = loopback_ports();
         let addr = listener.local_addr().unwrap();
-        let udp = UdpSocket::bind(addr).unwrap();
         let server = thread::spawn(move || fake_server(listener, udp));
 
         let (cmd_tx, cmd_rx) = cmd_channel();
@@ -1890,9 +1922,8 @@ mod tests {
 
     #[test]
     fn a_client_connects_on_its_turn_and_lets_go_a_moment_after_it() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (listener, _udp) = loopback_ports();
         let addr = listener.local_addr().unwrap();
-        let _udp = UdpSocket::bind(addr).unwrap();
         let (cmd_tx, _cmd_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
         let cfg = ClientConfig {
@@ -1927,7 +1958,9 @@ mod tests {
         let mut conn = accept_within(&listener, RECONNECT_DELAY).expect("not connected");
         assert!(asked.elapsed() < RECONNECT_DELAY, "{:?}", asked.elapsed());
 
-        // The turn ends: the connection stays for the grace, then goes.
+        // The turn ends: the connection stays for the grace from when the
+        // client finds it ended, then goes.
+        *turn.1.lock().unwrap() = None;
         turn.0.store(false, Ordering::Release);
         let ended = Instant::now();
         conn.set_read_timeout(Some(Duration::from_millis(50)))
@@ -1966,9 +1999,8 @@ mod tests {
 
     #[test]
     fn a_server_that_sends_nothing_is_left_and_connected_again() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (listener, _udp) = loopback_ports();
         let addr = listener.local_addr().unwrap();
-        let _udp = UdpSocket::bind(addr).unwrap();
         let (cmd_tx, _cmd_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
         let cfg = ClientConfig {
@@ -2081,9 +2113,8 @@ mod tests {
 
     #[test]
     fn a_screen_that_changes_for_a_moment_keeps_the_connection() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (listener, _udp) = loopback_ports();
         let addr = listener.local_addr().unwrap();
-        let _udp = UdpSocket::bind(addr).unwrap();
         let (cmd_tx, _cmd_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
         let cfg = ClientConfig {
@@ -2148,9 +2179,8 @@ mod tests {
     #[test]
     fn a_server_of_another_version_shows_in_the_status_until_it_answers_in_this_one() {
         use std::io::{Read, Write};
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (listener, _udp) = loopback_ports();
         let addr = listener.local_addr().unwrap();
-        let _udp = UdpSocket::bind(addr).unwrap();
         let (cmd_tx, _cmd_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
         let status = Arc::new(Status::new());
@@ -2246,9 +2276,8 @@ mod tests {
     #[test]
     fn a_large_clipboard_copy_holds_up_no_pong() {
         use crate::cliplink::tests::{Boxed, FakeClipboard};
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (listener, _udp) = loopback_ports();
         let addr = listener.local_addr().unwrap();
-        let _udp = UdpSocket::bind(addr).unwrap();
         let fake = FakeClipboard::default();
         let link = Arc::new(ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap());
         let (cmd_tx, _cmd_rx) = mpsc::channel();
@@ -2419,9 +2448,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("floe-first-use-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let trust = proto::Trust::FirstUse(dir.join("known_servers"));
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (listener, _udp) = loopback_ports();
         let addr = listener.local_addr().unwrap();
-        let _udp = UdpSocket::bind(addr).unwrap();
         let status = Arc::new(Status::new());
         let cfg = ClientConfig {
             server: addr,
@@ -2430,7 +2458,9 @@ mod tests {
             name: "test-desk".into(),
         };
         let client = serving(cfg, status.clone());
-        let conn = accept(&listener);
+        // The client notes the key on disk, synced, before its Hello: under
+        // load that takes longer than the Hello is waited for.
+        let conn = accept_after(&listener, || trust.expected("pw").unwrap().is_some());
         assert_eq!(
             trust.expected("pw").unwrap(),
             Some(server_id().fingerprint())
