@@ -501,6 +501,7 @@ impl Connection {
                 drag_out::System {
                     source: Box::new(|| None),
                     monitors: Box::new(Vec::new),
+                    sink_dirs: Box::new(|_| Vec::new()),
                 }
             };
             DragOut::new(
