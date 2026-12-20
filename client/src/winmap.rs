@@ -225,6 +225,35 @@ impl Repeating {
             }
         }
     }
+
+    /// [`Repeating::handle`] off this side's turn (the lock screen helper
+    /// while the input is the user's client's): nothing is pressed, so
+    /// nothing pressed now is held either, and only the releases of what was
+    /// held go out. The server's release of a click that brought a window of
+    /// the user's to the front comes after the turn ended, and the end of
+    /// the connection lets go of the rest: only this side can let go of what
+    /// it pressed.
+    pub fn handle_paused(&mut self, cmd: Cmd, out: &mut Vec<Op>) {
+        if matches!(
+            cmd,
+            Cmd::Key { down: true, .. } | Cmd::Button { down: true, .. }
+        ) {
+            return;
+        }
+        let from = out.len();
+        self.handle(cmd, out);
+        let mut i = from;
+        while i < out.len() {
+            if matches!(
+                out[i],
+                Op::Key { down: false, .. } | Op::Button { down: false, .. }
+            ) {
+                i += 1;
+            } else {
+                out.remove(i);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -558,5 +587,59 @@ mod tests {
         assert_eq!(r.repeats, 3);
         assert_eq!(r.state.ignored.unmatched, 1);
         assert_eq!(r.state.ignored.outside, 2);
+    }
+
+    #[test]
+    fn off_its_turn_nothing_is_pressed_and_what_was_held_is_let_go() {
+        let mut r = Repeating::new(State::new(Screen::new(vec![desk()]).unwrap()));
+        let key = |code, down| Cmd::Key { code, down };
+        let left = |down| Cmd::Button {
+            button: BUTTON_LEFT,
+            down,
+        };
+        let mut ops = Vec::new();
+        for c in [Cmd::Enter { x: 0, y: 0 }, key(42, true), left(true)] {
+            r.handle(c, &mut ops);
+        }
+        ops.clear();
+        // The turn ended with the left button and Shift held.
+        for c in [
+            Cmd::Motion { x: 5, y: 5 },
+            key(30, true),
+            key(42, true),
+            Cmd::Wheel { dx: 0, dy: 120 },
+            left(false),
+            key(30, false),
+            Cmd::Button {
+                button: proto::BUTTON_RIGHT,
+                down: true,
+            },
+            Cmd::Disconnected,
+        ] {
+            r.handle_paused(c, &mut ops);
+        }
+        assert_eq!(
+            ops,
+            [
+                Op::Button {
+                    code: BTN_LEFT,
+                    down: false
+                },
+                Op::Key {
+                    code: 42,
+                    down: false
+                },
+            ]
+        );
+        // What was pressed off its turn is not held when the turn comes back.
+        ops.clear();
+        for c in [Cmd::Enter { x: 0, y: 0 }, key(30, false), Cmd::Leave] {
+            r.handle(c, &mut ops);
+        }
+        assert!(
+            !ops.iter()
+                .any(|o| matches!(o, Op::Key { .. } | Op::Button { .. })),
+            "{ops:?}"
+        );
     }
 }

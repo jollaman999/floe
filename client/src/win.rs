@@ -272,9 +272,10 @@ struct Injector {
     /// The last `SendInput` failed; the next success is logged.
     failing: bool,
     failures: u64,
-    /// Nothing is sent: the lock screen helper's thread is on the user's
-    /// desktop with no window above the user's integrity level in front,
-    /// which is the user's client's.
+    /// Nothing is pressed, only what was is let go (see
+    /// `Repeating::handle_paused`): the lock screen helper's thread is on
+    /// the user's desktop with no window above the user's integrity level in
+    /// front, which is the user's client's.
     paused: bool,
 }
 
@@ -388,7 +389,11 @@ impl Injector {
         let mut ops = Vec::new();
         let was = self.state.state.entered();
         for c in batch.iter() {
-            self.state.handle(*c, &mut ops);
+            if self.paused {
+                self.state.handle_paused(*c, &mut ops);
+            } else {
+                self.state.handle(*c, &mut ops);
+            }
         }
         let st = &self.state.state;
         if was && !st.entered() && st.ignored != self.ignored_logged {
@@ -425,9 +430,6 @@ impl Injector {
 
     /// `SendInput`, logging when it starts and stops failing.
     fn send(&mut self, records: &[INPUT]) {
-        if self.paused {
-            return;
-        }
         let sent = unsafe {
             SendInput(
                 records.len() as u32,
