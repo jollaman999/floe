@@ -4615,7 +4615,26 @@ pub(crate) mod tests {
         }
         let (a, _a_rx, b, _b_rx) = pair(&t);
         let sent = watched(&a, false);
-        let got = watched(&b, true);
+        let read = Arc::new(Mutex::new(Vec::new()));
+        let got = {
+            let (tx, rx) = mpsc::channel();
+            let tx = Mutex::new(tx);
+            let read = read.clone();
+            b.watch(Box::new(move |e| {
+                match e {
+                    Finished::Receiving { .. } => return false,
+                    Finished::Received { paths, .. } => lock(&read).extend(
+                        paths
+                            .iter()
+                            .map(|p| (p.clone(), fs::read(p).map(|b| sha(&b)).ok())),
+                    ),
+                    _ => {}
+                }
+                let _ = lock(&tx).send(e.clone());
+                true
+            }));
+            rx
+        };
         let started = Instant::now();
         for (id, name, _) in &copies {
             assert!(a.send_as(*id, vec![src.join(name)]));
@@ -4635,7 +4654,11 @@ pub(crate) mod tests {
                     paths: vec![path.clone()]
                 }
             );
-            assert_eq!(&sha(&fs::read(&path).unwrap()), digest, "{name}");
+            let whole = lock(&read)
+                .iter()
+                .find(|(p, _)| *p == path)
+                .and_then(|(_, d)| d.clone());
+            assert_eq!(whole.as_ref(), Some(digest), "{name}");
         }
         let (big, small, slots) = lock(&a.shared.out).peak;
         println!(
