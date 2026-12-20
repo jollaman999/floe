@@ -102,6 +102,7 @@ enum T {
     InstallVersion,
     Installing,
     Updated,
+    UpdatedMac,
     InfoTitle,
     SectionProgram,
     SectionRunning,
@@ -246,6 +247,12 @@ impl T {
             Updated => (
                 "Updated: running Floe starts again",
                 "업데이트함: 실행 중인 Floe 가 다시 시작합니다",
+            ),
+            UpdatedMac => (
+                "Updated: running Floe starts again. macOS may ask once more to allow \
+                 Accessibility and notifications",
+                "업데이트함: 실행 중인 Floe 가 다시 시작합니다. macOS 가 손쉬운 사용과 \
+                 알림 허용을 한 번 더 물을 수 있습니다",
             ),
             InfoTitle => ("About Floe", "Floe 정보"),
             SectionProgram => ("Program", "프로그램"),
@@ -772,6 +779,17 @@ impl T {
                 "Aktualisiert: Floe startet neu",
                 "Mis à jour : Floe redémarre",
                 "Actualizado: Floe se reinicia",
+            ],
+            UpdatedMac => [
+                "更新しました：Floe が再起動します。macOS がアクセシビリティと通知の許可をもう一度求めることがあります",
+                "已更新：Floe 将重新启动。macOS 可能会再次请求辅助功能和通知权限",
+                "已更新：Floe 將重新啟動。macOS 可能會再次要求輔助使用與通知權限",
+                "Aktualisiert: Floe startet neu. macOS fragt eventuell noch einmal nach \
+                 Bedienungshilfen und Mitteilungen",
+                "Mis à jour : Floe redémarre. macOS peut redemander l'autorisation \
+                 d'accessibilité et de notifications",
+                "Actualizado: Floe se reinicia. macOS puede volver a pedir permiso de \
+                 accesibilidad y notificaciones",
             ],
             Cut => [
                 "切り取り",
@@ -3294,7 +3312,14 @@ impl eframe::App for InfoApp {
                                 ui.label(t(T::Installing));
                             }
                             UpdateState::Done => {
-                                ui.label(t(T::Updated));
+                                // macOS asks again for the permissions of a
+                                // program it does not know as the one before.
+                                let done = if cfg!(target_os = "macos") {
+                                    T::UpdatedMac
+                                } else {
+                                    T::Updated
+                                };
+                                ui.add(egui::Label::new(t(done)).wrap());
                             }
                             UpdateState::Failed(e) => {
                                 ui.add(egui::Label::new(egui::RichText::new(e).weak()).wrap());

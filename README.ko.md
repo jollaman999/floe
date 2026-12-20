@@ -125,8 +125,8 @@ Floe가 가장 낮습니다.
    |---|---|
    | Windows 10, 11 (x86_64) | `floe-windows-x86_64.exe` |
    | Linux x86_64 (glibc 2.31 이상) | `floe-linux-x86_64` |
-   | Apple 실리콘 Mac | `floe-macos-aarch64` |
-   | Intel Mac | `floe-macos-x86_64` |
+   | Apple 실리콘 Mac | `floe-macos-aarch64.app.zip` (Floe.app) |
+   | Intel Mac | `floe-macos-x86_64.app.zip` (Floe.app) |
    | Ubuntu, Debian (x86_64) | `floe_X.Y.Z_amd64.deb` |
    | RHEL 9+, Rocky Linux 9+, Fedora, openSUSE (x86_64) | `floe-X.Y.Z-1.x86_64.rpm` |
 
@@ -158,18 +158,26 @@ Floe가 가장 낮습니다.
      ```
 
      파일 관리자에서 더블 클릭하면 프로그램이 실행되지 않을 수 있습니다.
-   - macOS: 실행 권한을 주고, 브라우저가 내려받은 파일에 붙이는 격리 표시를
+   - macOS: Floe.app 을 풀고, 브라우저가 내려받은 파일에 붙이는 격리 표시를
      지운 뒤 터미널에서 실행합니다. 격리 표시가 붙은 채로는 Apple 공증을 받지 않은
      프로그램을 macOS가 실행하지 않습니다.
 
      ```sh
-     chmod +x floe-macos-aarch64
-     xattr -d com.apple.quarantine floe-macos-aarch64
-     ./floe-macos-aarch64
+     ditto -x -k floe-macos-aarch64.app.zip .
+     xattr -dr com.apple.quarantine Floe.app
+     ./Floe.app/Contents/MacOS/floe
      ```
 
-     Intel Mac에서는 파일 이름이 `floe-macos-x86_64`입니다. `curl`로 받은 파일에는
-     격리 표시가 없어 `xattr`가 `No such xattr`라고 하는데, 무시해도 됩니다.
+     Intel Mac에서는 파일 이름이 `floe-macos-x86_64.app.zip`입니다. Safari 가 이미
+     풀어 두었으면 `xattr` 줄부터 합니다. `curl`로 받은 파일에는 격리 표시가 없어
+     `xattr`가 `No such xattr`라고 하는데, 무시해도 됩니다. 프로그램 하나짜리 파일
+     (`floe-macos-aarch64`, `floe-macos-x86_64`)도 릴리스에 계속 있습니다.
+     `chmod +x` 로 실행 권한을 주고 `xattr -d com.apple.quarantine` 으로 격리 표시를
+     지운 뒤 같은 방법으로 실행합니다. 설치하면 Floe.app 으로 놓입니다. 그 파일이
+     그 버전 릴리스의 프로그램이면(체크섬이 `SHA256SUMS` 에 있는 것) 같은 버전 릴리스의
+     Floe.app 을 업데이트와 같은 확인을 거쳐 내려받아 쓰고, 소스에서 빌드한 것처럼
+     그렇지 않으면 그 둘레에 Floe.app 을 만듭니다. 이렇게 만든 묶음은 macOS 가 봉인된
+     것으로 보지 않습니다.
 
 3. 설정 창이 열립니다.
 
@@ -193,22 +201,31 @@ Floe가 가장 낮습니다.
    방화벽을 통과하도록 한 번 허용해야 합니다. 허용 대상은 서버 포트(설정에서
    바꾸지 않았다면 24900번)의 TCP와 UDP이고, 개인·도메인·공용 네트워크 모두에서
    허용됩니다. 포트를 바꾼 뒤에는 **다시 설치**를 누르세요.
-   macOS에서는 Floe가 `~/.local/bin/floe`에 복사되고, 런치 에이전트
+   macOS에서는 Floe가 `~/Applications/Floe.app`에 놓이고, 런치 에이전트
    (`~/Library/LaunchAgents/io.github.jollaman999.floe.plist`)로 로그인할 때
    시작됩니다. 이제 터미널 안에서 돌지 않으므로, macOS가 물으면 시스템 설정 >
-   개인정보 보호 및 보안 > 손쉬운 사용에서 `floe` 자체를 허용하고, 서버라면 입력
-   모니터링도 허용하세요. macOS에는 아직 트레이 아이콘이 없으므로 설정 창은
-   `~/.local/bin/floe settings`로 열고, 제거는 `~/.local/bin/floe uninstall`로 합니다.
+   개인정보 보호 및 보안 > 손쉬운 사용에서 Floe 자체를 허용하고, 서버라면 입력
+   모니터링도 허용하세요. Floe.app 은 알림을 보여도 되는지도 한 번 묻습니다.
+   허용하면 받는 중인 복사의 알림에 취소 버튼이 붙습니다. macOS에는 아직 트레이
+   아이콘이 없으므로 설정 창은 `~/Applications/Floe.app/Contents/MacOS/floe settings`로
+   열고, 제거는 `~/Applications/Floe.app/Contents/MacOS/floe uninstall`로 합니다.
+   Floe 0.1.x 는 프로그램을 `~/.local/bin/floe` 에 두었습니다. 새 Floe 는 설치할 때나
+   업데이트 뒤 처음 시작할 때 그 설치를 Floe.app 으로 옮기고, 이때 macOS가 손쉬운
+   사용과 알림 허용을 한 번 더 물을 수 있습니다(손쉬운 사용 목록의 옛 `floe` 항목은
+   지워도 됩니다).
 
    허용하기 전까지 Floe는 끝나지 않고 기다립니다. 어디서 허용하는지 알림으로
    알려 주고, 허용하면 저절로 다시 시작합니다.
-   0.1.3 다음 릴리스부터 macOS 프로그램은 Floe 자체 인증서로 서명되어 업데이트해도
-   권한이 유지됩니다. 0.1.3 이하는 서명되지 않았으므로, 그 버전에서 처음 업데이트할
-   때는 macOS가 예전 항목을 인정하지 않습니다. 손쉬운 사용 목록에서 `floe`를
-   지우고(− 버튼) 다시 허용하세요.
+   0.1.3 다음 릴리스부터 macOS 프로그램은 Floe 자체 인증서로 서명됩니다.
+   Floe.app(0.2.0 이후)에서 하는 업데이트는 같은 방법으로 서명된 묶음째 바꾸므로
+   권한이 유지됩니다. 0.1.x 의 프로그램 하나짜리 설치에서 Floe.app 으로 옮길 때는
+   위에 적은 대로 한 번 더 물을 수 있습니다. 0.1.3 이하는 서명되지 않았으므로, 그
+   버전에서 처음 업데이트할 때는 macOS가 예전 항목을 인정하지 않습니다. 손쉬운 사용
+   목록에서 `floe`를 지우고(− 버튼) 다시 허용하세요.
 
    터미널에서는 `floe install server` 또는 `floe install client`로 같은 일을
-   합니다(`floe` 자리에는 내려받은 파일 이름을 씁니다).
+   합니다(`floe` 자리에는 내려받은 파일 이름을 씁니다. macOS 에서는
+   `./Floe.app/Contents/MacOS/floe install client`).
 
    나중에 설정 창을 다시 열려면 트레이 아이콘을 클릭합니다(GNOME에서는 더블 클릭
    또는 가운데 버튼).

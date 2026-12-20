@@ -10,9 +10,18 @@
 //! program for this system, checks its SHA-256 against its line there, and
 //! puts it in place of this one: on Windows by moving the running file aside
 //! to `floe.old.exe` first, as a running program cannot be overwritten there,
-//! elsewhere through a file beside it renamed over it. A running server or
-//! client then starts again with it: touching the settings file asks it to,
-//! as a saved change does.
+//! elsewhere through a file beside it renamed over it. On macOS a Floe that
+//! runs from its app bundle downloads the release's Floe.app instead
+//! (`floe-macos-ARCH.app.zip`) and swaps the whole bundle for it at once, so
+//! the bundle stays as it was signed. A running server or client then starts
+//! again with it: touching the settings file asks it to, as a saved change
+//! does.
+//!
+//! Releases keep the macOS program alone (`floe-macos-ARCH`) too: Floe 0.1
+//! updates to that, over the program it installed as `~/.local/bin/floe`,
+//! and the newer program moves itself into the bundle when it starts there
+//! ([`clean_old`]), taking the release's Floe.app of its own version
+//! (`own_bundle`).
 //!
 //! A development build (the `dev` feature, which `make build` turns on)
 //! installs a release on its checksum alone, without the signature: it is
@@ -38,16 +47,27 @@ const CHECK_SIGNATURE: bool = !cfg!(feature = "dev");
 /// Largest `SHA256SUMS.sig` taken: it is 64 bytes.
 const SIG_LIMIT: u64 = 1 << 10;
 const TIMEOUT: Duration = Duration::from_secs(60);
-/// Largest download taken: the program is a few MiB.
+/// Largest download taken: the program, or its bundle zipped, is a few MiB.
 const LIMIT: u64 = 64 << 20;
 
-/// The release asset for this system.
+/// The release asset for this system: the program, or on macOS when it
+/// runs from its app bundle, the zipped bundle.
 fn asset_name() -> Option<&'static str> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("windows", "x86_64") => Some("floe-windows-x86_64.exe"),
-        ("linux", "x86_64") => Some("floe-linux-x86_64"),
-        ("macos", "aarch64") => Some("floe-macos-aarch64"),
-        ("macos", "x86_64") => Some("floe-macos-x86_64"),
+    asset_for(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        crate::install::running_bundle().is_some(),
+    )
+}
+
+fn asset_for(os: &str, arch: &str, bundle: bool) -> Option<&'static str> {
+    match (os, arch, bundle) {
+        ("windows", "x86_64", _) => Some("floe-windows-x86_64.exe"),
+        ("linux", "x86_64", _) => Some("floe-linux-x86_64"),
+        ("macos", "aarch64", false) => Some("floe-macos-aarch64"),
+        ("macos", "x86_64", false) => Some("floe-macos-x86_64"),
+        ("macos", "aarch64", true) => Some("floe-macos-aarch64.app.zip"),
+        ("macos", "x86_64", true) => Some("floe-macos-x86_64.app.zip"),
         _ => None,
     }
 }
@@ -86,6 +106,15 @@ fn get(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
 }
 
 fn get_limited(agent: &ureq::Agent, url: &str, limit: u64) -> Result<Vec<u8>, String> {
+    // A development build may take a release from a folder (see
+    // `releases_base`).
+    if !CHECK_SIGNATURE && let Some(path) = url.strip_prefix("file://") {
+        let bytes = std::fs::read(path).map_err(|e| format!("cannot read {url}: {e}"))?;
+        if bytes.len() as u64 > limit {
+            return Err(format!("{url} is larger than {limit} bytes"));
+        }
+        return Ok(bytes);
+    }
     let mut resp = agent
         .get(url)
         .header(
@@ -251,24 +280,94 @@ fn install_checked(rel: &Release) -> Result<(), String> {
             rel.tag
         );
     }
-    let sums = String::from_utf8_lossy(&sums).into_owned();
-    let want = sum_for(&sums, name).ok_or(format!("SHA256SUMS has no line for {name}"))?;
     let program = get(&agent, &rel.program_url)?;
-    let got = hex(ring::digest::digest(&ring::digest::SHA256, &program).as_ref());
+    matches_sum(&String::from_utf8_lossy(&sums), name, &program)?;
+    let me = proto::exe::current_exe().map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    if let Some(app) = crate::install::running_bundle() {
+        crate::install::replace_bundle(&app, &program)
+            .map_err(|e| format!("replacing {}: {e}", app.display()))?;
+        restart_running();
+        return Ok(());
+    }
+    replace(&me, &program).map_err(|e| format!("replacing {}: {e}", me.display()))?;
+    restart_running();
+    Ok(())
+}
+
+/// Whether `file`, named `name`, has the SHA-256 `sums` (a release's
+/// SHA256SUMS, trusted) gives it.
+fn matches_sum(sums: &str, name: &str, file: &[u8]) -> Result<(), String> {
+    let want = sum_for(sums, name).ok_or(format!("SHA256SUMS has no line for {name}"))?;
+    let got = hex(ring::digest::digest(&ring::digest::SHA256, file).as_ref());
     if !got.eq_ignore_ascii_case(want) {
         return Err(format!("{name}: SHA-256 {got}, the release says {want}"));
     }
-    let me = proto::exe::current_exe().map_err(|e| e.to_string())?;
-    replace(&me, &program).map_err(|e| format!("replacing {}: {e}", me.display()))?;
-    // The running server or client starts the new program: the mark says
-    // so, and touching the settings file makes it look.
+    Ok(())
+}
+
+/// Where the files of a release are downloaded from, as `BASE/TAG/FILE`.
+/// A development build takes another base from `FLOE_RELEASES`, a
+/// `file://` folder too, to try this without GitHub; a release build
+/// always downloads from GitHub.
+#[cfg(target_os = "macos")]
+fn releases_base() -> String {
+    const DOWNLOADS: &str = "https://github.com/jollaman999/floe/releases/download";
+    match std::env::var("FLOE_RELEASES") {
+        Ok(base) if !CHECK_SIGNATURE => base.trim_end_matches('/').to_string(),
+        _ => DOWNLOADS.to_string(),
+    }
+}
+
+/// Floe.app of this very version, zipped (`floe-macos-ARCH.app.zip`), from
+/// its release, checked as an update is: SHA256SUMS signed by the release
+/// key and naming this version's tag, the zip's SHA-256 in it. For a
+/// program alone that installs itself, or moves the installation of Floe
+/// 0.1, into the bundle: the release's bundle is sealed as it was signed,
+/// one made around the program is not. Only when this program `me` is that
+/// release's program alone (`floe-macos-ARCH`, its SHA-256 the one in
+/// SHA256SUMS): one built from source stays the program installed.
+#[cfg(target_os = "macos")]
+pub fn own_bundle(me: &Path) -> Result<Vec<u8>, String> {
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+    let name = asset_for(os, arch, true).ok_or("no Floe.app for this system")?;
+    let alone = asset_for(os, arch, false).ok_or("no release for this system")?;
+    let tag = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let base = releases_base();
+    let url = |file: &str| format!("{base}/{tag}/{file}");
+    let agent = agent();
+    let sums = get(&agent, &url("SHA256SUMS"))?;
+    let sig = if CHECK_SIGNATURE {
+        Some(get_limited(&agent, &url("SHA256SUMS.sig"), SIG_LIMIT)?)
+    } else {
+        None
+    };
+    trust(
+        &sums,
+        sig.as_deref(),
+        &tag,
+        &release_sums::RELEASE_KEY,
+        CHECK_SIGNATURE,
+    )?;
+    let sums = String::from_utf8_lossy(&sums).into_owned();
+    let program = std::fs::read(me).map_err(|e| format!("{}: {e}", me.display()))?;
+    matches_sum(&sums, alone, &program)
+        .map_err(|e| format!("this program is not the release's {alone} ({e})"))?;
+    let zip = get(&agent, &url(name))?;
+    matches_sum(&sums, name, &zip)?;
+    Ok(zip)
+}
+
+/// Has the running server or client start the new program: the mark says
+/// so, and touching the settings file makes it look.
+fn restart_running() {
     if let Some(p) = crate::config::path() {
         let _ = std::fs::write(p.with_file_name(RESTART_MARK), b"");
         if let Ok(f) = std::fs::File::options().append(true).open(&p) {
             let _ = f.set_modified(std::time::SystemTime::now());
         }
     }
-    Ok(())
 }
 
 fn replace(me: &Path, program: &[u8]) -> std::io::Result<()> {
@@ -287,11 +386,44 @@ fn replace(me: &Path, program: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&new, me)
 }
 
-/// Removes what the last update moved aside (Windows).
+/// Removes what the last update moved aside (Windows). On macOS, run as
+/// the program Floe 0.1 installed (`~/.local/bin/floe`, where its updates
+/// put this one), moves the installation into the app bundle and goes on
+/// from there: this process becomes the bundle's program, with the same
+/// arguments (see `install::move_old_install`).
 pub fn clean_old() {
     if let Ok(me) = std::env::current_exe() {
         let _ = std::fs::remove_file(me.with_extension("old.exe"));
     }
+    #[cfg(target_os = "macos")]
+    move_into_bundle();
+}
+
+#[cfg(target_os = "macos")]
+fn move_into_bundle() {
+    use std::os::unix::process::CommandExt;
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let role = args
+        .first()
+        .and_then(|a| a.to_str())
+        .filter(|a| matches!(*a, "server" | "client"));
+    let bin = match crate::install::move_old_install(role) {
+        Ok(Some(bin)) => bin,
+        Ok(None) => return,
+        Err(e) => {
+            eprintln!("floe: not moved into the app bundle: {e}");
+            return;
+        }
+    };
+    eprintln!("floe: moved into {}, going on from there", bin.display());
+    // Started again as after a settings change: the log goes on, and the
+    // one-instance lock this process let go of (it is not inherited) is
+    // waited for.
+    let e = std::process::Command::new(&bin)
+        .args(&args)
+        .env(crate::RESTARTED, "1")
+        .exec();
+    eprintln!("floe: cannot start {}: {e}", bin.display());
 }
 
 #[cfg(test)]
@@ -311,6 +443,68 @@ mod tests {
         assert_eq!(sum_for(sums, "floe-windows-x86_64.exe"), Some("cd34"));
         assert_eq!(sum_for(sums, "nope"), None);
         assert_eq!(sum_for("# floe v0.2.0\nab12  floe\n", "floe"), Some("ab12"));
+    }
+
+    #[test]
+    fn a_download_is_taken_only_with_the_sum_its_line_gives() {
+        let zip = b"zipped Floe.app";
+        let sum = hex(ring::digest::digest(&ring::digest::SHA256, zip).as_ref());
+        let sums =
+            format!("# floe v0.2.0\n{sum}  floe-macos-aarch64.app.zip\nab12  floe-macos-aarch64\n");
+        assert_eq!(
+            matches_sum(&sums, "floe-macos-aarch64.app.zip", zip),
+            Ok(())
+        );
+        let upper = sums.replace(&sum, &sum.to_uppercase());
+        assert_eq!(
+            matches_sum(&upper, "floe-macos-aarch64.app.zip", zip),
+            Ok(())
+        );
+        assert!(
+            matches_sum(&sums, "floe-macos-aarch64.app.zip", b"another zip")
+                .unwrap_err()
+                .contains("the release says")
+        );
+        // The line of the program alone is not the bundle's.
+        assert!(matches_sum(&sums, "floe-macos-aarch64", zip).is_err());
+        assert!(
+            matches_sum(&sums, "floe-macos-x86_64.app.zip", zip)
+                .unwrap_err()
+                .contains("no line for floe-macos-x86_64.app.zip")
+        );
+    }
+
+    #[test]
+    fn a_mac_bundle_takes_the_zipped_bundle_and_the_program_alone_the_program() {
+        assert_eq!(
+            asset_for("macos", "aarch64", true),
+            Some("floe-macos-aarch64.app.zip")
+        );
+        assert_eq!(
+            asset_for("macos", "x86_64", true),
+            Some("floe-macos-x86_64.app.zip")
+        );
+        assert_eq!(
+            asset_for("macos", "aarch64", false),
+            Some("floe-macos-aarch64")
+        );
+        assert_eq!(
+            asset_for("macos", "x86_64", false),
+            Some("floe-macos-x86_64")
+        );
+        assert_eq!(
+            asset_for("linux", "x86_64", false),
+            Some("floe-linux-x86_64")
+        );
+        assert_eq!(
+            asset_for("windows", "x86_64", false),
+            Some("floe-windows-x86_64.exe")
+        );
+        assert_eq!(asset_for("linux", "aarch64", false), None);
+        // The zipped bundle and the program alone have lines of their own.
+        let sums = "ab12  floe-macos-aarch64\ncd34  floe-macos-aarch64.app.zip\n";
+        assert_eq!(sum_for(sums, "floe-macos-aarch64"), Some("ab12"));
+        assert_eq!(sum_for(sums, "floe-macos-aarch64.app.zip"), Some("cd34"));
     }
 
     fn key_pair() -> ring::signature::Ed25519KeyPair {

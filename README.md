@@ -128,8 +128,8 @@ at the median and at the 99th percentile.
    |---|---|
    | Windows 10 and 11 (x86_64) | `floe-windows-x86_64.exe` |
    | Linux x86_64 (glibc 2.31 or newer) | `floe-linux-x86_64` |
-   | macOS on Apple silicon | `floe-macos-aarch64` |
-   | macOS on Intel | `floe-macos-x86_64` |
+   | macOS on Apple silicon | `floe-macos-aarch64.app.zip` (Floe.app) |
+   | macOS on Intel | `floe-macos-x86_64.app.zip` (Floe.app) |
    | Ubuntu, Debian (x86_64) | `floe_X.Y.Z_amd64.deb` |
    | RHEL 9+, Rocky Linux 9+, Fedora, openSUSE (x86_64) | `floe-X.Y.Z-1.x86_64.rpm` |
 
@@ -161,19 +161,27 @@ at the median and at the 99th percentile.
      ```
 
      Double-clicking it in a file manager may not run programs.
-   - macOS: make it executable, take away the quarantine mark a browser puts
-     on a download (macOS refuses to start a program that carries it and is
-     not notarized by Apple), and run it from a terminal:
+   - macOS: unpack Floe.app, take away the quarantine mark a browser puts on
+     a download (macOS refuses to start a program that carries it and is not
+     notarized by Apple), and run it from a terminal:
 
      ```sh
-     chmod +x floe-macos-aarch64
-     xattr -d com.apple.quarantine floe-macos-aarch64
-     ./floe-macos-aarch64
+     ditto -x -k floe-macos-aarch64.app.zip .
+     xattr -dr com.apple.quarantine Floe.app
+     ./Floe.app/Contents/MacOS/floe
      ```
 
-     On an Intel Mac the file is `floe-macos-x86_64`. A file fetched with
+     On an Intel Mac the file is `floe-macos-x86_64.app.zip`. Safari may have
+     unpacked it already: then start at the `xattr` line. A file fetched with
      `curl` carries no such mark, and `xattr` then says `No such xattr`,
-     which can be ignored.
+     which can be ignored. The program alone is still in the release too
+     (`floe-macos-aarch64`, `floe-macos-x86_64`): `chmod +x` it, take the mark
+     away with `xattr -d com.apple.quarantine` and run it the same way.
+     Installed, it is put into Floe.app: the release's Floe.app of the same
+     version, downloaded and checked as an update is, when it is that
+     release's program (its checksum in `SHA256SUMS`); else, built from
+     source say, a Floe.app made around it, which macOS does not count as
+     sealed.
 
 3. The settings window opens:
 
@@ -197,24 +205,33 @@ at the median and at the 99th percentile.
    through UAC to let Floe through the firewall: TCP and UDP on the server's
    port (24900 unless the settings say otherwise), on private, domain and
    public networks alike. After changing the port, press **Install again**.
-   On macOS, Floe goes to `~/.local/bin/floe` and starts at login through a
-   launch agent (`~/Library/LaunchAgents/io.github.jollaman999.floe.plist`);
-   it no longer runs inside the terminal, so allow `floe` itself under System
+   On macOS, Floe goes to `~/Applications/Floe.app` and starts at login
+   through a launch agent (`~/Library/LaunchAgents/io.github.jollaman999.floe.plist`);
+   it no longer runs inside the terminal, so allow Floe itself under System
    Settings > Privacy & Security > Accessibility, and on a server Input
-   Monitoring too, when macOS asks. macOS has no tray icon yet: open the
-   settings window with `~/.local/bin/floe settings`, and uninstall with
-   `~/.local/bin/floe uninstall`.
+   Monitoring too, when macOS asks. Floe.app also asks once to show
+   notifications: allowed, a copy coming in shows a Cancel button. macOS has
+   no tray icon yet: open the settings window with
+   `~/Applications/Floe.app/Contents/MacOS/floe settings`, and uninstall with
+   `~/Applications/Floe.app/Contents/MacOS/floe uninstall`. Floe 0.1.x put
+   the program at `~/.local/bin/floe`: a newer Floe moves that install into
+   Floe.app when it is installed or first starts after the update, and macOS
+   may then ask once more for Accessibility and notifications (the old
+   `floe` entry in the Accessibility list can be removed).
 
    Until it is allowed, Floe waits rather than ending: a notification says
    where to allow it, and once it is allowed Floe starts again by itself.
    The macOS programs of the releases after 0.1.3 are signed with Floe's own
-   certificate, so an update keeps the permission. 0.1.3 and earlier were not
-   signed: on the first update from one of them macOS no longer counts the
-   old entry, so remove `floe` from the Accessibility list (the − button) and
-   allow it again.
+   certificate. From Floe.app (0.2.0 and later) an update replaces the whole
+   bundle, signed the same way, so macOS keeps the permission; moving from
+   the program alone of 0.1.x into Floe.app it may ask once more, as said
+   above. 0.1.3 and earlier were not signed: on the first update from one of
+   them macOS no longer counts the old entry, so remove `floe` from the
+   Accessibility list (the − button) and allow it again.
 
    From a terminal the same is `floe install server` or `floe install client`
-   (with the downloaded file's name for `floe`).
+   (with the downloaded file's name for `floe`; on macOS
+   `./Floe.app/Contents/MacOS/floe install client`).
 
    Later, click the tray icon (on GNOME: double-click, or the middle button) to
    open the settings window again.

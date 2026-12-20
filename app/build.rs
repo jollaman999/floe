@@ -4,8 +4,10 @@
 //! copyright), shown in the file's properties. Without `windres` (or with
 //! another toolchain) the program builds without both. On macOS the program
 //! gets an Info.plist in its __TEXT,__info_plist section, as a program
-//! outside a bundle carries one. A Linux release build gets a .note.package
-//! naming its package and version.
+//! outside a bundle carries one; the same file and the Floe icon as an .icns
+//! are left in OUT_DIR, where `floe install` takes them to make Floe.app
+//! (app/src/install.rs) and the release takes them for its Floe.app. A Linux
+//! release build gets a .note.package naming its package and version.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -43,6 +45,7 @@ fn main() {
         }
     } else if os == "macos" {
         macos_plist(&out, &info);
+        macos_icon(&out);
     } else if os == "windows" && env == "gnu" {
         windows_resources(&out, &info);
     }
@@ -227,21 +230,31 @@ fn macos_plist(out: &Path, info: &Info) {
 }
 
 fn plist(info: &Info) -> String {
+    let text = |s: &str| Value::Text(s.to_string());
     let entries = [
-        ("CFBundleExecutable", "floe".to_string()),
-        ("CFBundleIdentifier", BUNDLE_ID.to_string()),
-        ("CFBundleName", PRODUCT.to_string()),
-        ("CFBundleShortVersionString", info.version.clone()),
-        ("CFBundleVersion", info.version.clone()),
-        ("NSHumanReadableCopyright", info.copyright()),
+        ("CFBundleDisplayName", text(PRODUCT)),
+        ("CFBundleExecutable", text("floe")),
+        ("CFBundleIconFile", text("floe")),
+        ("CFBundleIdentifier", text(BUNDLE_ID)),
+        ("CFBundleInfoDictionaryVersion", text("6.0")),
+        ("CFBundleName", text(PRODUCT)),
+        ("CFBundlePackageType", text("APPL")),
+        (
+            "CFBundleShortVersionString",
+            Value::Text(info.version.clone()),
+        ),
+        ("CFBundleVersion", Value::Text(info.version.clone())),
+        ("NSHighResolutionCapable", Value::Bool(true)),
+        ("NSHumanReadableCopyright", Value::Text(info.copyright())),
     ];
     let mut dict = String::new();
     for (key, value) in entries {
-        dict.push_str(&format!(
-            "\t<key>{}</key>\n\t<string>{}</string>\n",
-            xml_text(key),
-            xml_text(&value)
-        ));
+        let value = match value {
+            Value::Text(v) => format!("<string>{}</string>", xml_text(&v)),
+            Value::Bool(true) => "<true/>".to_string(),
+            Value::Bool(false) => "<false/>".to_string(),
+        };
+        dict.push_str(&format!("\t<key>{}</key>\n\t{value}\n", xml_text(key)));
     }
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -252,6 +265,60 @@ fn plist(info: &Info) -> String {
          </dict>\n\
          </plist>\n"
     )
+}
+
+/// A value of the Info.plist.
+enum Value {
+    Text(String),
+    Bool(bool),
+}
+
+/// The icon sizes of the .icns, by the type that holds a PNG of that many
+/// pixels a side: 128 to 1024, and the double-density 16 to 256.
+const ICNS: [(&[u8; 4], u32); 8] = [
+    (b"ic07", 128),
+    (b"ic08", 256),
+    (b"ic09", 512),
+    (b"ic10", 1024),
+    (b"ic11", 32),
+    (b"ic12", 64),
+    (b"ic13", 256),
+    (b"ic14", 512),
+];
+
+/// Writes floe.icns into OUT_DIR from the PNGs in assets/.
+fn macos_icon(out: &Path) {
+    let assets =
+        PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("set by cargo")).join("../assets");
+    let mut pngs = Vec::new();
+    for (kind, px) in ICNS {
+        let file = assets.join(format!("floe-{px}.png"));
+        println!("cargo:rerun-if-changed={}", file.display());
+        match std::fs::read(&file) {
+            Ok(png) => pngs.push((kind, png)),
+            Err(e) => panic!("{}: {e}", file.display()),
+        }
+    }
+    let path = out.join("floe.icns");
+    if let Err(e) = std::fs::write(&path, icns(&pngs)) {
+        panic!("{}: {e}", path.display());
+    }
+}
+
+/// An .icns file: "icns" and its length, then for each image its type, its
+/// length with the eight bytes before it, and its PNG. Lengths are big
+/// endian.
+fn icns(images: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (kind, png) in images {
+        body.extend_from_slice(&kind[..]);
+        body.extend_from_slice(&((png.len() + 8) as u32).to_be_bytes());
+        body.extend_from_slice(png);
+    }
+    let mut file = b"icns".to_vec();
+    file.extend_from_slice(&((body.len() + 8) as u32).to_be_bytes());
+    file.extend(body);
+    file
 }
 
 fn xml_text(s: &str) -> String {
@@ -319,5 +386,28 @@ mod tests {
         assert!(p.contains(
             "<key>CFBundleIdentifier</key>\n\t<string>io.github.jollaman999.floe</string>\n"
         ));
+        // The settings window keeps its Dock icon and menu bar: the server
+        // and client make themselves accessory programs.
+        assert!(!p.contains("LSUIElement"));
+        assert!(p.contains("<key>CFBundlePackageType</key>\n\t<string>APPL</string>\n"));
+        assert!(p.contains("<key>CFBundleIconFile</key>\n\t<string>floe</string>\n"));
+    }
+
+    #[test]
+    fn icns_has_its_length_and_each_image_after_its_type() {
+        let file = icns(&[(b"ic07", vec![1, 2, 3]), (b"ic11", vec![9])]);
+        assert_eq!(
+            file,
+            [
+                &b"icns"[..],
+                &[0, 0, 0, 28],
+                b"ic07",
+                &[0, 0, 0, 11, 1, 2, 3],
+                b"ic11",
+                &[0, 0, 0, 9, 9],
+            ]
+            .concat()
+        );
+        assert_eq!(icns(&[]), b"icns\0\0\0\x08");
     }
 }

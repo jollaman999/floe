@@ -14,7 +14,8 @@
 //!
 //! Linux sends them to `org.freedesktop.Notifications` on the session bus,
 //! Windows shows them as toasts (balloons of the tray icon where toasts
-//! cannot be shown), macOS through `osascript`.
+//! cannot be shown), macOS through the notification center when Floe runs
+//! from Floe.app and the user allows it, else through `osascript`.
 
 use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -559,7 +560,7 @@ pub fn reason_text(why: &Reason, lang: Lang) -> String {
 
 /// The copy whose notification `s` has a button to call it off: the
 /// progress of a copy coming in.
-#[cfg(any(target_os = "linux", windows, test))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos", test))]
 pub fn cancel_of(s: &Show) -> Option<u64> {
     match s {
         Show::Note {
@@ -572,14 +573,14 @@ pub fn cancel_of(s: &Show) -> Option<u64> {
 }
 
 /// What the cancel button of copy `id` hands back when pressed.
-#[cfg(any(target_os = "linux", windows, test))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos", test))]
 pub fn cancel_arg(id: u64) -> String {
     format!("{CANCEL}{id:016x}")
 }
 
 /// The copy a pressed button's `arg` calls off, if it is a cancel button
 /// ([`cancel_arg`]).
-#[cfg(any(target_os = "linux", windows, test))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos", test))]
 pub fn cancel_id(arg: &str) -> Option<u64> {
     let hex = arg.strip_prefix(CANCEL)?;
     if hex.len() != 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -588,7 +589,7 @@ pub fn cancel_id(arg: &str) -> Option<u64> {
     u64::from_str_radix(hex, 16).ok()
 }
 
-#[cfg(any(target_os = "linux", windows, test))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos", test))]
 const CANCEL: &str = "floe-cancel-";
 
 /// Calls off copy `id` coming in: what a cancel button does.
@@ -1333,18 +1334,26 @@ mod backend {
 
 #[cfg(target_os = "macos")]
 mod backend {
-    use super::{Backend, Call, OnCancel, OnScreen, Show};
+    use super::{Backend, Call, OnCancel, OnScreen, Show, cancel_of};
 
-    /// `osascript -e 'display notification ...'`. A banner cannot be
-    /// updated or taken back: a copy shows one at its start and one at its
-    /// end. It has no buttons either.
-    #[derive(Default)]
-    pub struct Script {
+    /// Run from Floe.app, the notification center (`center`): a copy's
+    /// progress comes with a button that calls the copy off. Elsewhere, or
+    /// until the user allows Floe's notifications, `osascript -e 'display
+    /// notification ...'`. Neither is updated in place: a copy shows one
+    /// notification at its start and one at its end, which in the
+    /// notification center takes the place of the first.
+    pub struct Mac {
         screen: OnScreen,
+        center: Option<center::Center>,
     }
 
-    pub fn open(_: OnCancel) -> Box<dyn Backend + Send> {
-        Box::new(Script::default())
+    pub fn open(on_cancel: OnCancel) -> Box<dyn Backend + Send> {
+        // The button in the system's language until the settings say.
+        let cancel = super::Planner::new(crate::i18n::detect(), super::PACE).cancel_text();
+        Box::new(Mac {
+            screen: OnScreen::default(),
+            center: center::open(on_cancel, cancel),
+        })
     }
 
     /// `s` as an AppleScript string literal.
@@ -1352,28 +1361,554 @@ mod backend {
         format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
     }
 
-    impl Backend for Script {
-        fn show(&mut self, s: &Show, _: &str) {
+    fn script(title: &str, body: &str) {
+        let script = format!(
+            "display notification {} with title {}",
+            quoted(body),
+            quoted(title)
+        );
+        let r = std::process::Command::new("/usr/bin/osascript")
+            .args(["-e", &script])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .status();
+        if let Err(e) = r {
+            eprintln!("floe: notification not shown: {e}");
+        }
+    }
+
+    impl Backend for Mac {
+        fn show(&mut self, s: &Show, cancel: &str) {
+            let calls = self.screen.calls(s, false);
+            let mut center = self.center.as_mut().filter(|c| c.allowed());
+            // Registered before a copy's progress needs it: the center takes
+            // a moment to know a new category.
+            if let Some(c) = center.as_deref_mut() {
+                c.register(cancel);
+            }
             let Show::Note { title, body, .. } = s else {
-                self.screen.calls(s, false);
+                if let Some(c) = center {
+                    for call in calls {
+                        if let Call::Remove(copy) = call {
+                            c.remove(copy);
+                        }
+                    }
+                }
                 return;
             };
-            for call in self.screen.calls(s, false) {
-                if !matches!(call, Call::New(_)) {
+            for call in calls {
+                let Call::New(copy) = call else {
                     continue;
+                };
+                match center.as_deref_mut() {
+                    Some(c) => {
+                        let button = cancel_of(s).is_some().then_some(cancel);
+                        c.post(title, body, copy, button);
+                    }
+                    None => script(title, body),
                 }
-                let script = format!(
-                    "display notification {} with title {}",
-                    quoted(body),
-                    quoted(title)
+            }
+        }
+    }
+
+    /// `UNUserNotificationCenter`, through the Objective-C runtime. It is
+    /// only there for a program in an app bundle (outside one, asking for it
+    /// ends the process), so only Floe.app asks.
+    mod center {
+        use std::ffi::{CStr, CString, c_char, c_void};
+        use std::sync::OnceLock;
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        type Id = *mut c_void;
+        type Sel = *mut c_void;
+
+        /// Opaque structures only used by address.
+        #[repr(C)]
+        struct Opaque {
+            _private: [u8; 0],
+        }
+
+        #[link(name = "objc")]
+        unsafe extern "C" {
+            fn objc_getClass(name: *const c_char) -> Id;
+            fn sel_registerName(name: *const c_char) -> Sel;
+            fn objc_msgSend();
+            fn objc_allocateClassPair(superclass: Id, name: *const c_char, extra: usize) -> Id;
+            fn objc_registerClassPair(class: Id);
+            fn class_addMethod(
+                class: Id,
+                name: Sel,
+                imp: *const c_void,
+                types: *const c_char,
+            ) -> u8;
+            fn objc_getProtocol(name: *const c_char) -> *mut c_void;
+            fn class_addProtocol(class: Id, protocol: *mut c_void) -> u8;
+            fn objc_autoreleasePoolPush() -> *mut c_void;
+            fn objc_autoreleasePoolPop(pool: *mut c_void);
+        }
+
+        // Linked for the classes used by name (NSString, NSBundle, ...).
+        #[link(name = "Foundation", kind = "framework")]
+        unsafe extern "C" {}
+
+        // libclosure and dyld, in libSystem.
+        unsafe extern "C" {
+            static _NSConcreteGlobalBlock: Opaque;
+            fn dlopen(path: *const c_char, mode: i32) -> *mut c_void;
+        }
+
+        /// Loaded when Floe.app runs, not linked: a program alone never
+        /// touches it.
+        const FRAMEWORK: &CStr =
+            c"/System/Library/Frameworks/UserNotifications.framework/UserNotifications";
+        const RTLD_LAZY: i32 = 1;
+        /// The category of a copy's progress, with the cancel button.
+        const CATEGORY: &CStr = c"io.github.jollaman999.floe.copy";
+        const CANCEL_ACTION: &CStr = c"cancel";
+        /// UNAuthorizationOptionAlert.
+        const ALERT: usize = 1 << 2;
+        /// UNNotificationActionOptionDestructive: the button shows in red.
+        const DESTRUCTIVE: usize = 1 << 1;
+        /// UNNotificationPresentationOptionAlert, List and Banner: shown
+        /// while Floe is the active program too (Alert before macOS 11).
+        const PRESENT: usize = (1 << 2) | (1 << 3) | (1 << 4);
+
+        /// Whether the user allows Floe's notifications: asking, yes, no.
+        static ALLOWED: AtomicU8 = AtomicU8::new(ASKING);
+        const ASKING: u8 = 0;
+        const YES: u8 = 1;
+        const NO: u8 = 2;
+        /// What the cancel button does, given the copy's id.
+        static ON_CANCEL: OnceLock<super::OnCancel> = OnceLock::new();
+
+        /// `objc_msgSend` with the signature of the method called. The
+        /// runtime entry point has none of its own and must be called
+        /// through the right one.
+        macro_rules! msg {
+            ($ret:ty; $obj:expr, $sel:expr $(, $arg:expr => $t:ty)*) => {{
+                let f: unsafe extern "C" fn(Id, Sel $(, $t)*) -> $ret =
+                    std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+                f($obj, sel($sel) $(, $arg)*)
+            }};
+        }
+
+        /// # Safety
+        /// Calls into the Objective-C runtime.
+        unsafe fn sel(name: &CStr) -> Sel {
+            unsafe { sel_registerName(name.as_ptr()) }
+        }
+
+        /// # Safety
+        /// Calls into the Objective-C runtime.
+        unsafe fn class(name: &CStr) -> Id {
+            unsafe { objc_getClass(name.as_ptr()) }
+        }
+
+        /// An autorelease pool for the calls made while it lives.
+        struct Pool(*mut c_void);
+
+        impl Pool {
+            fn new() -> Pool {
+                // SAFETY: popped on drop, on the same thread.
+                Pool(unsafe { objc_autoreleasePoolPush() })
+            }
+        }
+
+        impl Drop for Pool {
+            fn drop(&mut self) {
+                // SAFETY: pushed by `Pool::new`.
+                unsafe { objc_autoreleasePoolPop(self.0) }
+            }
+        }
+
+        /// An autoreleased `NSString` of `s`, without its NULs.
+        ///
+        /// # Safety
+        /// Calls into Foundation; keep a pool alive around it.
+        unsafe fn ns_string(s: &str) -> Id {
+            let c = CString::new(s.replace('\0', "")).unwrap_or_default();
+            unsafe {
+                msg!(Id; class(c"NSString"), c"stringWithUTF8String:", c.as_ptr() => *const c_char)
+            }
+        }
+
+        /// The text of the `NSString` `s`.
+        ///
+        /// # Safety
+        /// Calls into Foundation; `s` is an `NSString` or nil.
+        unsafe fn text(s: Id) -> String {
+            if s.is_null() {
+                return String::new();
+            }
+            unsafe {
+                let p = msg!(*const c_char; s, c"UTF8String");
+                if p.is_null() {
+                    return String::new();
+                }
+                CStr::from_ptr(p).to_string_lossy().into_owned()
+            }
+        }
+
+        /// A block literal (the clang Blocks ABI) that captures nothing,
+        /// so it lives for good and copying it gives itself.
+        #[repr(C)]
+        struct Block {
+            isa: *const Opaque,
+            flags: i32,
+            reserved: i32,
+            invoke: *const c_void,
+            descriptor: *const Descriptor,
+        }
+
+        /// The descriptor of a [`Block`], with its signature.
+        #[repr(C)]
+        struct Descriptor {
+            reserved: usize,
+            size: usize,
+            signature: *const c_char,
+        }
+
+        // SAFETY: never changed; they point to statics only.
+        unsafe impl Sync for Block {}
+        unsafe impl Sync for Descriptor {}
+
+        const BLOCK_IS_GLOBAL: i32 = 1 << 28;
+        const BLOCK_HAS_SIGNATURE: i32 = 1 << 30;
+
+        /// The header every block starts with: how a block passed in is
+        /// called.
+        #[repr(C)]
+        struct BlockHeader {
+            isa: *const c_void,
+            flags: i32,
+            reserved: i32,
+            invoke: *const c_void,
+        }
+
+        /// `void (^)(BOOL granted, NSError *error)`: the answer to the
+        /// request for permission.
+        static AUTHORIZED: Block = Block {
+            isa: &raw const _NSConcreteGlobalBlock,
+            flags: BLOCK_IS_GLOBAL | BLOCK_HAS_SIGNATURE,
+            reserved: 0,
+            invoke: authorized as unsafe extern "C" fn(*const Block, u8, Id) as *const c_void,
+            descriptor: &AUTHORIZED_DESCRIPTOR,
+        };
+        static AUTHORIZED_DESCRIPTOR: Descriptor = Descriptor {
+            reserved: 0,
+            size: size_of::<Block>(),
+            signature: c"v20@?0B8@12".as_ptr(),
+        };
+
+        /// `void (^)(NSSet *categories)`: the categories registered.
+        static CATEGORIES: Block = Block {
+            isa: &raw const _NSConcreteGlobalBlock,
+            flags: BLOCK_IS_GLOBAL | BLOCK_HAS_SIGNATURE,
+            reserved: 0,
+            invoke: categories as unsafe extern "C" fn(*const Block, Id) as *const c_void,
+            descriptor: &CATEGORIES_DESCRIPTOR,
+        };
+        static CATEGORIES_DESCRIPTOR: Descriptor = Descriptor {
+            reserved: 0,
+            size: size_of::<Block>(),
+            signature: c"v16@?0@8".as_ptr(),
+        };
+
+        unsafe extern "C" fn authorized(_block: *const Block, granted: u8, error: Id) {
+            let _pool = Pool::new();
+            if granted != 0 {
+                ALLOWED.store(YES, Ordering::Release);
+                eprintln!("floe: notifications allowed");
+                return;
+            }
+            ALLOWED.store(NO, Ordering::Release);
+            // SAFETY: an NSError or nil.
+            let why = if error.is_null() {
+                String::new()
+            } else {
+                unsafe { text(msg!(Id; error, c"localizedDescription")) }
+            };
+            eprintln!(
+                "floe: notifications not allowed{}: shown through osascript",
+                if why.is_empty() {
+                    why
+                } else {
+                    format!(" ({why})")
+                }
+            );
+        }
+
+        unsafe extern "C" fn categories(_block: *const Block, set: Id) {
+            let _pool = Pool::new();
+            // SAFETY: an NSSet.
+            let n = if set.is_null() {
+                0
+            } else {
+                unsafe { msg!(usize; set, c"count") }
+            };
+            eprintln!("floe: notification categories registered: {n}");
+        }
+
+        /// `userNotificationCenter:didReceiveNotificationResponse:
+        /// withCompletionHandler:`: the user pressed the cancel button of a
+        /// copy's notification (or the notification itself).
+        unsafe extern "C" fn did_receive(
+            _this: Id,
+            _sel: Sel,
+            _center: Id,
+            response: Id,
+            done: *const BlockHeader,
+        ) {
+            let _pool = Pool::new();
+            // SAFETY: a UNNotificationResponse.
+            let (action, id) = unsafe {
+                let action = text(msg!(Id; response, c"actionIdentifier"));
+                let note = msg!(Id; response, c"notification");
+                let request = msg!(Id; note, c"request");
+                (action, text(msg!(Id; request, c"identifier")))
+            };
+            if action.as_bytes() == CANCEL_ACTION.to_bytes()
+                && let Some(copy) = super::super::cancel_id(&id)
+                && let Some(f) = ON_CANCEL.get()
+            {
+                f(copy);
+            }
+            // SAFETY: the `void (^)(void)` the center passes.
+            unsafe { call_done(done, None) };
+        }
+
+        /// `userNotificationCenter:willPresentNotification:
+        /// withCompletionHandler:`: shown while Floe is the active program
+        /// too, as when it is not.
+        unsafe extern "C" fn will_present(
+            _this: Id,
+            _sel: Sel,
+            _center: Id,
+            _note: Id,
+            done: *const BlockHeader,
+        ) {
+            // SAFETY: the `void (^)(UNNotificationPresentationOptions)` the
+            // center passes.
+            unsafe { call_done(done, Some(PRESENT)) };
+        }
+
+        /// Calls the completion handler `done`, with `options` when it
+        /// takes them.
+        ///
+        /// # Safety
+        /// `done` is a block of that signature, or null.
+        unsafe fn call_done(done: *const BlockHeader, options: Option<usize>) {
+            if done.is_null() {
+                return;
+            }
+            unsafe {
+                let invoke = (*done).invoke;
+                match options {
+                    None => {
+                        let f: unsafe extern "C" fn(*const BlockHeader) =
+                            std::mem::transmute(invoke);
+                        f(done)
+                    }
+                    Some(o) => {
+                        let f: unsafe extern "C" fn(*const BlockHeader, usize) =
+                            std::mem::transmute(invoke);
+                        f(done, o)
+                    }
+                }
+            }
+        }
+
+        /// The delegate that hears the buttons; made once.
+        ///
+        /// # Safety
+        /// Calls into the Objective-C runtime.
+        unsafe fn delegate() -> Option<Id> {
+            unsafe {
+                let cls = objc_allocateClassPair(
+                    class(c"NSObject"),
+                    c"FloeNotificationDelegate".as_ptr(),
+                    0,
                 );
-                let r = std::process::Command::new("/usr/bin/osascript")
-                    .args(["-e", &script])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .status();
-                if let Err(e) = r {
-                    eprintln!("floe: notification not shown: {e}");
+                if cls.is_null() {
+                    return None;
+                }
+                let receive: unsafe extern "C" fn(Id, Sel, Id, Id, *const BlockHeader) =
+                    did_receive;
+                let present: unsafe extern "C" fn(Id, Sel, Id, Id, *const BlockHeader) =
+                    will_present;
+                class_addMethod(
+                    cls,
+                    sel(c"userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:"),
+                    receive as *const c_void,
+                    c"v@:@@@?".as_ptr(),
+                );
+                class_addMethod(
+                    cls,
+                    sel(c"userNotificationCenter:willPresentNotification:withCompletionHandler:"),
+                    present as *const c_void,
+                    c"v@:@@@?".as_ptr(),
+                );
+                let protocol = objc_getProtocol(c"UNUserNotificationCenterDelegate".as_ptr());
+                if !protocol.is_null() {
+                    class_addProtocol(cls, protocol);
+                }
+                objc_registerClassPair(cls);
+                let obj = msg!(Id; msg!(Id; cls, c"alloc"), c"init");
+                (!obj.is_null()).then_some(obj)
+            }
+        }
+
+        /// The notification center of Floe.app.
+        pub struct Center {
+            center: Id,
+            /// The text of the cancel button as registered.
+            button: String,
+            /// For the identifiers of notifications about no copy.
+            count: u64,
+        }
+
+        // SAFETY: the notification center may be used from any thread; this
+        // one is used from the notification thread only.
+        unsafe impl Send for Center {}
+
+        /// The notification center, when this program runs from Floe.app:
+        /// it asks the user once to allow Floe's notifications, and the
+        /// cancel button, reading `cancel`, calls `on_cancel` with the
+        /// copy's id.
+        pub fn open(on_cancel: super::OnCancel, cancel: &str) -> Option<Center> {
+            crate::install::running_bundle()?;
+            let _pool = Pool::new();
+            // SAFETY: Foundation and UserNotifications calls with their
+            // arguments; the center is asked for only once the process is
+            // known to have a bundle.
+            unsafe {
+                let bundle = msg!(Id; class(c"NSBundle"), c"mainBundle");
+                if bundle.is_null() || msg!(Id; bundle, c"bundleIdentifier").is_null() {
+                    return None;
+                }
+                if dlopen(FRAMEWORK.as_ptr(), RTLD_LAZY).is_null() {
+                    eprintln!(
+                        "floe: no UserNotifications framework: notifications through osascript"
+                    );
+                    return None;
+                }
+                let cls = class(c"UNUserNotificationCenter");
+                if cls.is_null() {
+                    return None;
+                }
+                let center = msg!(Id; cls, c"currentNotificationCenter");
+                if center.is_null() {
+                    return None;
+                }
+                let center = msg!(Id; center, c"retain");
+                let _ = ON_CANCEL.set(on_cancel);
+                // Kept for good: the center holds its delegate weakly.
+                if let Some(d) = delegate() {
+                    msg!((); center, c"setDelegate:", d => Id);
+                }
+                eprintln!("floe: notifications from Floe.app; asking to show them");
+                msg!((); center, c"requestAuthorizationWithOptions:completionHandler:",
+                    ALERT => usize, &raw const AUTHORIZED => *const Block);
+                let mut c = Center {
+                    center,
+                    button: String::new(),
+                    count: 0,
+                };
+                c.register(cancel);
+                Some(c)
+            }
+        }
+
+        impl Center {
+            /// Whether the user allows Floe's notifications.
+            pub fn allowed(&self) -> bool {
+                ALLOWED.load(Ordering::Acquire) == YES
+            }
+
+            /// Registers the category of a copy's progress with a cancel
+            /// button reading `button`, unless it is registered so.
+            pub fn register(&mut self, button: &str) {
+                if self.button == button {
+                    return;
+                }
+                let _pool = Pool::new();
+                // SAFETY: UserNotifications calls with their arguments.
+                unsafe {
+                    let action = msg!(Id; class(c"UNNotificationAction"),
+                        c"actionWithIdentifier:title:options:",
+                        ns_string(&CANCEL_ACTION.to_string_lossy()) => Id,
+                        ns_string(button) => Id,
+                        DESTRUCTIVE => usize);
+                    let actions = msg!(Id; class(c"NSArray"), c"arrayWithObject:", action => Id);
+                    let none = msg!(Id; class(c"NSArray"), c"array");
+                    let category = msg!(Id; class(c"UNNotificationCategory"),
+                        c"categoryWithIdentifier:actions:intentIdentifiers:options:",
+                        ns_string(&CATEGORY.to_string_lossy()) => Id,
+                        actions => Id,
+                        none => Id,
+                        0usize => usize);
+                    let set = msg!(Id; class(c"NSSet"), c"setWithObject:", category => Id);
+                    msg!((); self.center, c"setNotificationCategories:", set => Id);
+                    msg!((); self.center, c"getNotificationCategoriesWithCompletionHandler:",
+                        &raw const CATEGORIES => *const Block);
+                }
+                self.button = button.to_string();
+            }
+
+            /// Shows `title` and `body`, for copy `copy` if any: in place
+            /// of that copy's notification, and with a cancel button
+            /// reading `button` if any.
+            pub fn post(
+                &mut self,
+                title: &str,
+                body: &str,
+                copy: Option<u64>,
+                button: Option<&str>,
+            ) {
+                let _pool = Pool::new();
+                if let Some(b) = button {
+                    self.register(b);
+                }
+                // A copy's notifications share the identifier the cancel
+                // button hands back: the end takes the progress's place.
+                let id = match copy {
+                    Some(c) => super::super::cancel_arg(c),
+                    None => {
+                        self.count += 1;
+                        format!("floe-note-{}", self.count)
+                    }
+                };
+                // SAFETY: UserNotifications calls with their arguments.
+                unsafe {
+                    let content = msg!(Id; msg!(Id; class(c"UNMutableNotificationContent"), c"alloc"), c"init");
+                    if content.is_null() {
+                        return;
+                    }
+                    msg!((); content, c"setTitle:", ns_string(title) => Id);
+                    msg!((); content, c"setBody:", ns_string(body) => Id);
+                    if button.is_some() {
+                        msg!((); content, c"setCategoryIdentifier:",
+                            ns_string(&CATEGORY.to_string_lossy()) => Id);
+                    }
+                    let request = msg!(Id; class(c"UNNotificationRequest"),
+                        c"requestWithIdentifier:content:trigger:",
+                        ns_string(&id) => Id,
+                        content => Id,
+                        std::ptr::null_mut::<c_void>() => Id);
+                    msg!((); content, c"release");
+                    msg!((); self.center, c"addNotificationRequest:withCompletionHandler:",
+                        request => Id, std::ptr::null::<Block>() => *const Block);
+                }
+            }
+
+            /// Takes copy `copy`'s notification away.
+            pub fn remove(&mut self, copy: u64) {
+                let _pool = Pool::new();
+                // SAFETY: UserNotifications calls with their arguments.
+                unsafe {
+                    let ids = msg!(Id; class(c"NSArray"), c"arrayWithObject:",
+                        ns_string(&super::super::cancel_arg(copy)) => Id);
+                    msg!((); self.center, c"removeDeliveredNotificationsWithIdentifiers:", ids => Id);
                 }
             }
         }

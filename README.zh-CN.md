@@ -113,8 +113,8 @@ Lan Mouse 0.71 毫秒，Deskflow 1.82 毫秒）：光标在 Floe 客户端上移
    |---|---|
    | Windows 10 和 11（x86_64） | `floe-windows-x86_64.exe` |
    | Linux x86_64（glibc 2.31 或更高版本） | `floe-linux-x86_64` |
-   | Apple 芯片的 macOS | `floe-macos-aarch64` |
-   | Intel 的 macOS | `floe-macos-x86_64` |
+   | Apple 芯片的 macOS | `floe-macos-aarch64.app.zip`（Floe.app） |
+   | Intel 的 macOS | `floe-macos-x86_64.app.zip`（Floe.app） |
    | Ubuntu、Debian（x86_64） | `floe_X.Y.Z_amd64.deb` |
    | RHEL 9+、Rocky Linux 9+、Fedora、openSUSE（x86_64） | `floe-X.Y.Z-1.x86_64.rpm` |
 
@@ -145,17 +145,22 @@ Lan Mouse 0.71 毫秒，Deskflow 1.82 毫秒）：光标在 Floe 客户端上移
      ```
 
      在文件管理器中双击可能不会运行程序。
-   - macOS：加上可执行权限，去掉浏览器给下载文件加的隔离属性，再在终端中运行。带着隔离属性时，
+   - macOS：解压出 Floe.app，去掉浏览器给下载文件加的隔离属性，再在终端中运行。带着隔离属性时，
      macOS 不会启动未经 Apple 公证的程序。
 
      ```sh
-     chmod +x floe-macos-aarch64
-     xattr -d com.apple.quarantine floe-macos-aarch64
-     ./floe-macos-aarch64
+     ditto -x -k floe-macos-aarch64.app.zip .
+     xattr -dr com.apple.quarantine Floe.app
+     ./Floe.app/Contents/MacOS/floe
      ```
 
-     Intel 的 Mac 上文件名为 `floe-macos-x86_64`。用 `curl` 下载的文件没有隔离属性，
-     此时 `xattr` 会提示 `No such xattr`，可以忽略。
+     Intel 的 Mac 上文件名为 `floe-macos-x86_64.app.zip`。如果 Safari 已经解压，从 `xattr`
+     这一行开始。用 `curl` 下载的文件没有隔离属性，此时 `xattr` 会提示 `No such xattr`，可以忽略。
+     单个程序文件（`floe-macos-aarch64`、`floe-macos-x86_64`）也仍在发布中：用 `chmod +x`
+     加上可执行权限，用 `xattr -d com.apple.quarantine` 去掉隔离属性，再同样运行。安装后它会
+     放进 Floe.app：如果它就是该版本发布中的程序（校验和在 `SHA256SUMS` 中），会按与更新相同的
+     检查下载同一版本发布中的 Floe.app 来用；否则（例如从源码构建的），会在它外面做出 Floe.app，
+     macOS 不把这样做出的 Floe.app 视为已封印。
 
 3. 设置窗口会打开：
 
@@ -173,19 +178,24 @@ Lan Mouse 0.71 毫秒，Deskflow 1.82 毫秒）：光标在 Floe 客户端上移
    时也会启动（可以用**登录时启动**打开或关闭）。在 Windows 服务端上，安装时会通过 UAC
    请求一次授权，让 Floe 通过防火墙：放行服务端端口（设置中没有改动时为 24900）上的 TCP
    和 UDP，专用、域和公用网络都适用。更改端口后，请点击**重新安装**。
-   在 macOS 上，Floe 会被复制到 `~/.local/bin/floe`，登录时通过启动代理
+   在 macOS 上，Floe 会被放到 `~/Applications/Floe.app`，登录时通过启动代理
    （`~/Library/LaunchAgents/io.github.jollaman999.floe.plist`）启动。它不再在终端里运行，
-   所以当 macOS 询问时，请在系统设置 > 隐私与安全性 > 辅助功能中允许 `floe` 本身，服务端还要
-   允许输入监控。macOS 上暂时没有托盘图标：用 `~/.local/bin/floe settings` 打开设置窗口，
-   用 `~/.local/bin/floe uninstall` 卸载。
+   所以当 macOS 询问时，请在系统设置 > 隐私与安全性 > 辅助功能中允许 Floe 本身，服务端还要
+   允许输入监控。Floe.app 还会询问一次能否显示通知：允许后，正在接收的复制的通知上会有取消按钮。
+   macOS 上暂时没有托盘图标：用 `~/Applications/Floe.app/Contents/MacOS/floe settings` 打开
+   设置窗口，用 `~/Applications/Floe.app/Contents/MacOS/floe uninstall` 卸载。
+   Floe 0.1.x 把程序放在 `~/.local/bin/floe`：新版 Floe 在安装时或更新后第一次启动时会把这个
+   安装移到 Floe.app，这时 macOS 可能会再次请求辅助功能和通知权限（辅助功能列表中旧的 `floe`
+   条目可以删除）。
 
    获得允许之前，Floe 不会退出，而是等待：通知会说明在哪里允许，允许后会自动重新启动。
-   0.1.3 之后的版本中，macOS 程序使用 Floe 自己的证书签名，更新后权限依然保留。
-   0.1.3 及更早的版本没有签名，从这些版本第一次更新时，macOS 不再认可原来的条目：
-   请在辅助功能列表中删除 `floe`（− 按钮），然后重新允许。
+   0.1.3 之后的版本中，macOS 程序使用 Floe 自己的证书签名。从 Floe.app（0.2.0 及以后）更新时
+   会整体替换为同样签名的 Floe.app，权限依然保留；从 0.1.x 的单个程序安装移到 Floe.app 时，
+   如上所述可能会再询问一次。0.1.3 及更早的版本没有签名，从这些版本第一次更新时，macOS 不再
+   认可原来的条目：请在辅助功能列表中删除 `floe`（− 按钮），然后重新允许。
 
    在终端中，`floe install server` 或 `floe install client` 的作用相同（把 `floe` 换成
-   下载的文件名）。
+   下载的文件名；macOS 上为 `./Floe.app/Contents/MacOS/floe install client`）。
 
    之后要再次打开设置窗口，请点击托盘图标（GNOME 上：双击，或按中键）。
 

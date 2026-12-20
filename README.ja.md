@@ -126,8 +126,8 @@ Lan Mouse 0.71 ms、Deskflow 1.82 ms)。Floe のクライアントはカーソ�
    |---|---|
    | Windows 10 と 11 (x86_64) | `floe-windows-x86_64.exe` |
    | Linux x86_64 (glibc 2.31 以降) | `floe-linux-x86_64` |
-   | Apple シリコンの macOS | `floe-macos-aarch64` |
-   | Intel の macOS | `floe-macos-x86_64` |
+   | Apple シリコンの macOS | `floe-macos-aarch64.app.zip`(Floe.app) |
+   | Intel の macOS | `floe-macos-x86_64.app.zip`(Floe.app) |
    | Ubuntu、Debian (x86_64) | `floe_X.Y.Z_amd64.deb` |
    | RHEL 9 以降、Rocky Linux 9 以降、Fedora、openSUSE (x86_64) | `floe-X.Y.Z-1.x86_64.rpm` |
 
@@ -161,19 +161,27 @@ Lan Mouse 0.71 ms、Deskflow 1.82 ms)。Floe のクライアントはカーソ�
 
      ファイルマネージャーでダブルクリックしても、プログラムが実行されないことが
      あります。
-   - macOS: 実行可能にし、ブラウザーがダウンロードしたファイルに付ける隔離属性を
-     外してから、ターミナルで実行します。隔離属性が付いたままでは、Apple の公証を
-     受けていないプログラムを macOS は起動しません。
+   - macOS: Floe.app を展開し、ブラウザーがダウンロードしたファイルに付ける
+     隔離属性を外してから、ターミナルで実行します。隔離属性が付いたままでは、
+     Apple の公証を受けていないプログラムを macOS は起動しません。
 
      ```sh
-     chmod +x floe-macos-aarch64
-     xattr -d com.apple.quarantine floe-macos-aarch64
-     ./floe-macos-aarch64
+     ditto -x -k floe-macos-aarch64.app.zip .
+     xattr -dr com.apple.quarantine Floe.app
+     ./Floe.app/Contents/MacOS/floe
      ```
 
-     Intel の Mac ではファイル名が `floe-macos-x86_64` です。`curl` で取得した
-     ファイルには隔離属性がなく、`xattr` は `No such xattr` と答えますが、
-     無視してかまいません。
+     Intel の Mac ではファイル名が `floe-macos-x86_64.app.zip` です。Safari が
+     すでに展開していれば `xattr` の行から始めます。`curl` で取得したファイルには
+     隔離属性がなく、`xattr` は `No such xattr` と答えますが、無視してかまいません。
+     プログラム単体のファイル(`floe-macos-aarch64`、`floe-macos-x86_64`)も
+     引き続きリリースにあります。`chmod +x` で実行可能にし、
+     `xattr -d com.apple.quarantine` で隔離属性を外して同じように実行します。
+     インストールすると Floe.app として置かれます。そのファイルがそのバージョンの
+     リリースのプログラム(チェックサムが `SHA256SUMS` にあるもの)なら、同じ
+     バージョンのリリースの Floe.app をアップデートと同じ確認を経てダウンロードして
+     使い、ソースからビルドしたものなどそうでなければ、その周りに Floe.app を
+     作ります。こうして作った Floe.app を macOS は封印されたものとみなしません。
 
 3. 設定ウィンドウが開きます。
 
@@ -199,23 +207,33 @@ Lan Mouse 0.71 ms、Deskflow 1.82 ms)。Floe のクライアントはカーソ�
    一度だけ求められます。許可されるのは、サーバーのポート(設定で変えていなければ
    24900)の TCP と UDP で、プライベート、ドメイン、パブリックのどのネットワークでも
    許可されます。ポートを変更したあとは、**再インストール**を押してください。
-   macOS では Floe は `~/.local/bin/floe` にコピーされ、ログイン時には
+   macOS では Floe は `~/Applications/Floe.app` に置かれ、ログイン時には
    LaunchAgent(`~/Library/LaunchAgents/io.github.jollaman999.floe.plist`)から
    起動します。ターミナルの中では動かなくなるので、macOS に求められたら、
-   システム設定 > プライバシーとセキュリティ > アクセシビリティで `floe` 自体を
-   許可し、サーバーでは入力監視も許可してください。macOS にはまだトレイアイコンが
-   ないので、設定ウィンドウは `~/.local/bin/floe settings` で開き、アンインストールは
-   `~/.local/bin/floe uninstall` で行います。
+   システム設定 > プライバシーとセキュリティ > アクセシビリティで Floe 自体を
+   許可し、サーバーでは入力監視も許可してください。Floe.app は通知を表示してよいかも
+   一度だけ尋ねます。許可すると、受信中のコピーの通知にキャンセルボタンが付きます。
+   macOS にはまだトレイアイコンがないので、設定ウィンドウは
+   `~/Applications/Floe.app/Contents/MacOS/floe settings` で開き、アンインストールは
+   `~/Applications/Floe.app/Contents/MacOS/floe uninstall` で行います。
+   Floe 0.1.x はプログラムを `~/.local/bin/floe` に置いていました。新しい Floe は、
+   インストール時またはアップデート後の最初の起動時にそのインストールを Floe.app に
+   移します。このとき macOS がアクセシビリティと通知の許可をもう一度求めることが
+   あります(アクセシビリティの一覧にある以前の `floe` 項目は削除してかまいません)。
 
    許可されるまで Floe は終了せずに待ちます。どこで許可するかを通知で知らせ、
    許可されると自動で再起動します。
-   0.1.3 の次のリリースから macOS 版は Floe 独自の証明書で署名されるので、
-   アップデートしても許可は保たれます。0.1.3 以前は署名されていないため、
-   そこから初めてアップデートするときは macOS が以前の項目を認めません。
-   アクセシビリティの一覧から `floe` を削除し(− ボタン)、もう一度許可してください。
+   0.1.3 の次のリリースから macOS 版は Floe 独自の証明書で署名されます。
+   Floe.app(0.2.0 以降)からのアップデートは同じように署名された Floe.app ごと
+   置き換えるので、許可は保たれます。0.1.x のプログラム単体のインストールから
+   Floe.app に移すときは、上に書いたとおりもう一度求められることがあります。
+   0.1.3 以前は署名されていないため、そこから初めてアップデートするときは macOS が
+   以前の項目を認めません。アクセシビリティの一覧から `floe` を削除し(− ボタン)、
+   もう一度許可してください。
 
    ターミナルからは `floe install server` または `floe install client` で同じことが
-   できます(`floe` はダウンロードしたファイルの名前に置き換えます)。
+   できます(`floe` はダウンロードしたファイルの名前に置き換えます。macOS では
+   `./Floe.app/Contents/MacOS/floe install client`)。
 
    あとで設定ウィンドウをもう一度開くには、トレイアイコンをクリックします(GNOME
    ではダブルクリック、または中ボタン)。

@@ -13,10 +13,11 @@
 #               floe-windows-x86_64.exe (only Windows' own DLLs, the C runtime
 #               linked in) in a Debian 12 one (Docker), both into dist/, wraps the Linux program into a .deb and an
 #               .rpm (packaging/linux/build.sh, needs dpkg-deb and rpmbuild),
-#               takes the macOS programs CI built for the tag and signs them
-#               with Floe's own certificate (rcodesign, fetched into
-#               target/tools when it is not installed), writes and signs
-#               SHA256SUMS, and creates the GitHub release with all of them.
+#               takes the macOS programs and Floe.app bundles CI built for
+#               the tag and signs them with Floe's own certificate
+#               (rcodesign, fetched into target/tools when it is not
+#               installed), zips each bundle, writes and signs SHA256SUMS,
+#               and creates the GitHub release with all of them.
 #               RELEASE_NOTES names the notes file.
 
 COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null)
@@ -77,7 +78,10 @@ VERSION := $(shell sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$$
 TAG := v$(VERSION)
 # The Linux packages packaging/linux/build.sh makes from floe-linux-x86_64.
 LINUX_PACKAGES := floe_$(VERSION)_amd64.deb floe-$(VERSION)-1.x86_64.rpm
-RELEASE_FILES := floe-linux-x86_64 floe-windows-x86_64.exe floe-macos-aarch64 floe-macos-x86_64 $(LINUX_PACKAGES)
+# The macOS programs alone stay for the updates of Floe 0.1, which take
+# them; newer ones on macOS update to the zipped Floe.app.
+MACOS_APPS := floe-macos-aarch64.app.zip floe-macos-x86_64.app.zip
+RELEASE_FILES := floe-linux-x86_64 floe-windows-x86_64.exe floe-macos-aarch64 floe-macos-x86_64 $(MACOS_APPS) $(LINUX_PACKAGES)
 SIGN = FLOE_COMMIT=$(COMMIT) cargo run -q --release -p floe --example releasesign --
 
 # The macOS programs are signed with Floe's own certificate, self-signed
@@ -154,6 +158,7 @@ release-check: $(RCODESIGN)
 	for t in dpkg-deb rpmbuild; do \
 		command -v $$t >/dev/null || { echo "$$t is needed to build the Linux packages" >&2; exit 1; }; \
 	done; \
+	command -v zip >/dev/null || { echo "zip is needed to zip the signed Floe.app" >&2; exit 1; }; \
 	for f in "$(MACOS_SIGNING_KEY)" "$(MACOS_SIGNING_CERT)"; do \
 		[ -f "$$f" ] || { echo "no $$f: the macOS programs are signed with it; set MACOS_SIGNING_KEY and MACOS_SIGNING_CERT to where they are" >&2; exit 1; }; \
 	done; \
@@ -174,6 +179,11 @@ sign:
 # sign-macos signs $(DIST)/floe-macos-aarch64 and floe-macos-x86_64 in place
 # with the macOS certificate, under the identifier the permission is given
 # to, and checks the signatures. A program left unsigned is taken away.
+# Then each Floe.app CI built (floe-macos-ARCH.app.tar.gz, a tar keeping the
+# program's mode) is signed as a bundle, its identifier the bundle's own, the
+# same, and zipped into floe-macos-ARCH.app.zip, the program and the seal of
+# the bundle's files checked first; the tar goes, and a bundle left unsigned
+# leaves no zip.
 sign-macos: $(RCODESIGN)
 	@for arch in aarch64 x86_64; do \
 		f=$(DIST)/floe-macos-$$arch; \
@@ -181,16 +191,29 @@ sign-macos: $(RCODESIGN)
 			--binary-identifier $(MACOS_IDENTIFIER) "$$f" \
 			&& $(RCODESIGN) verify "$$f" || { rm -f "$$f"; echo "$$f not signed" >&2; exit 1; }; \
 	done
+	@for arch in aarch64 x86_64; do \
+		tgz=$(DIST)/floe-macos-$$arch.app.tar.gz; zip=$(abspath $(DIST))/floe-macos-$$arch.app.zip; \
+		work=$(DIST)/floe-macos-$$arch.app.d; \
+		rm -rf "$$work" "$$zip" && mkdir -p "$$work" && tar -xzf "$$tgz" -C "$$work" \
+			&& grep -q '<string>$(MACOS_IDENTIFIER)</string>' "$$work/Floe.app/Contents/Info.plist" \
+			&& $(RCODESIGN) sign --pem-file "$(MACOS_SIGNING_CERT)" --pem-file "$(MACOS_SIGNING_KEY)" \
+				"$$work/Floe.app" \
+			&& $(RCODESIGN) verify "$$work/Floe.app/Contents/MacOS/floe" \
+			&& test -f "$$work/Floe.app/Contents/_CodeSignature/CodeResources" \
+			&& (cd "$$work" && zip -qryX "$$zip" Floe.app) \
+			|| { rm -rf "$$work" "$$zip"; echo "$$tgz not signed" >&2; exit 1; }; \
+		rm -rf "$$work" "$$tgz"; \
+	done
 
 # release builds the Linux and Windows programs and the .deb and .rpm of the
 # Linux one while CI builds the macOS ones for the tag, waits for that run and
-# takes its two programs, signs those (sign-macos), writes SHA256SUMS for all
-# six files with the
+# takes its two programs and two bundles, signs those (sign-macos), writes
+# SHA256SUMS for all eight files with the
 # version line "# floe vX.Y.Z" first (a comment, so sha256sum -c and shasum -c
 # read the file as before), signs it, and creates the release with everything
 # at once. Nothing goes up unsigned.
 release: release-check image
-	rm -f $(addprefix $(DIST)/,$(RELEASE_FILES) SHA256SUMS SHA256SUMS.sig)
+	rm -f $(addprefix $(DIST)/,$(RELEASE_FILES) SHA256SUMS SHA256SUMS.sig floe-macos-aarch64.app.tar.gz floe-macos-x86_64.app.tar.gz)
 	$(IN_LINUX_DOCKER) cargo build --release -p floe
 	$(IN_DOCKER) cargo build --release -p floe --target x86_64-pc-windows-gnu
 	cp target/release-docker-linux/release/floe $(DIST)/floe-linux-x86_64
@@ -210,6 +233,7 @@ release: release-check image
 	gh run watch $$run -R $(REPO) --exit-status >/dev/null || { echo "the macOS run $$run failed" >&2; exit 1; }; \
 	for arch in aarch64 x86_64; do \
 		gh run download $$run -R $(REPO) -n floe-macos-$$arch -D $(DIST) || exit 1; \
+		gh run download $$run -R $(REPO) -n floe-macos-$$arch.app -D $(DIST) || exit 1; \
 	done
 	$(MAKE) --no-print-directory sign-macos
 	{ printf '# floe %s\n' $(TAG) && cd $(DIST) && sha256sum $(RELEASE_FILES); } > $(DIST)/SHA256SUMS || { rm -f $(DIST)/SHA256SUMS; exit 1; }
@@ -228,4 +252,4 @@ packages:
 
 clean:
 	cargo clean
-	rm -f $(addprefix $(DIST)/,$(RELEASE_FILES) floe-linux-x86_64-static SHA256SUMS SHA256SUMS.sig)
+	rm -f $(addprefix $(DIST)/,$(RELEASE_FILES) floe-linux-x86_64-static SHA256SUMS SHA256SUMS.sig floe-macos-aarch64.app.tar.gz floe-macos-x86_64.app.tar.gz)

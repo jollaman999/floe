@@ -37,40 +37,258 @@ jobs:
           grep '"NSHumanReadableCopyright" = "Copyright (c) [0-9]* jollaman999. Apache-2.0"' "$RUNNER_TEMP/info.txt"
       - name: Test
         run: cargo test
-      - name: Install and uninstall
+      - name: Development build
+        # Its downloads of a release may come from a folder (FLOE_RELEASES),
+        # and SHA256SUMS is taken without the release key's signature: the
+        # tests below give it releases made here.
+        run: CARGO_TARGET_DIR=target/dev cargo build -p floe --features dev
+      - name: Floe.app
+        # The bundle as the release makes it (release-binaries): the program,
+        # and the Info.plist and icon build.rs left in OUT_DIR.
+        run: |
+          set -x
+          # The newest OUT_DIR of the floe package (build/floe-HASH/out, or
+          # build/floe/HASH/out with newer cargo).
+          out=$(dirname "$(ls -t $(find target/debug/build -path '*/out/floe.icns') | head -n1)")
+          app="$RUNNER_TEMP/app/Floe.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp "$out/Info.plist" "$app/Contents/Info.plist"
+          cp "$out/floe.icns" "$app/Contents/Resources/floe.icns"
+          cp target/debug/floe "$app/Contents/MacOS/floe"
+          plutil -lint "$app/Contents/Info.plist"
+          plutil -p "$app/Contents/Info.plist"
+          iconutil -c iconset -o "$RUNNER_TEMP/floe.iconset" "$app/Contents/Resources/floe.icns"
+          ls -l "$RUNNER_TEMP/floe.iconset"
+          test "$(ls "$RUNNER_TEMP/floe.iconset" | wc -l)" -eq 8
+      - name: Sign with a test certificate
+        # As `make sign-macos` signs (rcodesign), with a certificate made
+        # here as Floe's own was (RSA, self-signed, for code signing); Floe's
+        # key never leaves the computer releases are made on. The bundle is
+        # then zipped as the release zips it and unpacked as an update does.
+        run: |
+          set -x
+          cd "$RUNNER_TEMP"
+          name=apple-codesign-0.29.0-aarch64-apple-darwin
+          curl -fsSL -o $name.tar.gz \
+            "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/$name.tar.gz"
+          echo "d1a532150adaf90048260d76359261aa716abafc45c53c5dc18845029184334a  $name.tar.gz" | shasum -a 256 -c
+          tar -xzf $name.tar.gz --strip-components=1 $name/rcodesign
+          printf '%s\n' '[req]' 'distinguished_name = dn' 'x509_extensions = v3' 'prompt = no' \
+            '[dn]' 'CN = Floe CI test' \
+            '[v3]' 'basicConstraints = critical,CA:false' 'keyUsage = critical,digitalSignature' \
+            'extendedKeyUsage = critical,codeSigning' > cert.cnf
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -config cert.cnf -keyout test.key -out test.crt
+          ./rcodesign sign --pem-file test.crt --pem-file test.key app/Floe.app
+          ./rcodesign verify app/Floe.app/Contents/MacOS/floe
+          test -f app/Floe.app/Contents/_CodeSignature/CodeResources
+          codesign --verify --strict --verbose=2 app/Floe.app
+          codesign -d --verbose=4 app/Floe.app
+          codesign -d -r- app/Floe.app
+          (cd app && zip -qryX "$RUNNER_TEMP/floe-macos-aarch64.app.zip" Floe.app)
+          ditto -x -k floe-macos-aarch64.app.zip dl
+          codesign --verify --strict --verbose=2 dl/Floe.app
+          # The program alone, signed as the release signs it, and its
+          # development build.
+          cp "$GITHUB_WORKSPACE/target/debug/floe" floe-macos-aarch64
+          cp "$GITHUB_WORKSPACE/target/dev/debug/floe" floe-dev-alone
+          for f in floe-macos-aarch64 floe-dev-alone; do
+            ./rcodesign sign --pem-file test.crt --pem-file test.key \
+              --binary-identifier io.github.jollaman999.floe $f
+          done
+          codesign -d -r- floe-macos-aarch64
+          # Releases of this version whose program alone is floe-dev-alone:
+          # with the signed Floe.app (rel), with SHA256SUMS not matching the
+          # Floe.app (bad); one whose program alone is another (other); and
+          # none (none).
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' "$GITHUB_WORKSPACE/Cargo.toml")
+          mkdir -p rel/v$version bad/v$version other/v$version none
+          zip=$(shasum -a 256 floe-macos-aarch64.app.zip | cut -d' ' -f1)
+          wrong=$(printf '%s' $zip | tr 0-9a-f 1-9a-f0)
+          dev=$(shasum -a 256 floe-dev-alone | cut -d' ' -f1)
+          another=$(shasum -a 256 floe-macos-aarch64 | cut -d' ' -f1)
+          sums() { printf '# floe v%s\n%s  floe-macos-aarch64\n%s  floe-macos-aarch64.app.zip\n' $version $1 $2; }
+          sums $dev $zip > rel/v$version/SHA256SUMS
+          sums $dev $wrong > bad/v$version/SHA256SUMS
+          sums $another $zip > other/v$version/SHA256SUMS
+          for r in rel bad other; do
+            cp floe-macos-aarch64.app.zip $r/v$version/
+            cat $r/v$version/SHA256SUMS
+          done
+      - name: Install from Floe.app, and uninstall
         # Installs as a user does, through launchd. The runner gives Floe no
         # Accessibility permission, so the client waits for it: this checks
         # what install puts in place and loads, that the client says what it
-        # waits for, and that uninstall takes it away.
+        # waits for, that the notification center is asked from the bundle
+        # without ending the process, and that uninstall takes it away.
         run: |
           set -x
           job="gui/$(id -u)/io.github.jollaman999.floe"
           plist="$HOME/Library/LaunchAgents/io.github.jollaman999.floe.plist"
+          app="$HOME/Applications/Floe.app"
+          log="$HOME/.local/state/floe/floe.log"
           # A client with somewhere to connect keeps running and retrying.
           mkdir -p "$HOME/.config/floe"
           printf 'secret = abcde-fghjk-mnpqr-stuvw-xyz23-45678\nserver = 127.0.0.1:24900\n' \
             > "$HOME/.config/floe/floe.conf"
-          target/debug/floe install client
-          test -x "$HOME/.local/bin/floe"
+          "$RUNNER_TEMP/dl/Floe.app/Contents/MacOS/floe" install client
+          test -x "$app/Contents/MacOS/floe"
+          codesign --verify --strict --verbose=2 "$app"
           plutil -lint "$plist"
           cat "$plist"
-          sleep 3
-          launchctl print "$job"
-          grep "waiting for Accessibility" "$HOME/.local/state/floe/floe.log"
+          grep "<string>$app/Contents/MacOS/floe</string>" "$plist"
+          sleep 5
+          launchctl print "$job" | tee "$RUNNER_TEMP/job.txt"
+          grep "state = running" "$RUNNER_TEMP/job.txt"
+          pid=$(sed -n 's/^[[:space:]]*pid = //p' "$RUNNER_TEMP/job.txt" | head -n1)
+          ps -o command= -p "$pid" | grep -F "$app/Contents/MacOS/floe client"
+          grep "waiting for Accessibility" "$log"
+          grep "notifications from Floe.app" "$log"
+          grep "notification categories registered: 1" "$log" || true
+          grep "notifications allowed\|notifications not allowed" "$log" || true
+          lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+          $lsregister -dump | grep -B2 -A12 "path: *$app" | head -40 || true
           # Install again loads the agent again.
-          target/debug/floe install client
+          "$app/Contents/MacOS/floe" install client
           launchctl print "$job"
-          target/debug/floe uninstall
-          test ! -e "$HOME/.local/bin/floe"
+          "$app/Contents/MacOS/floe" uninstall
+          test ! -e "$app"
           test ! -e "$plist"
           if launchctl print "$job"; then echo "still loaded after uninstall"; exit 1; fi
+      - name: Install from the program alone over a Floe 0.1 install
+        # Floe 0.1 installed the program alone as ~/.local/bin/floe. Install
+        # from a downloaded program puts the release's Floe.app of its
+        # version in place, signed as released, starts it from there, and
+        # takes the old program away.
+        run: |
+          set -x
+          job="gui/$(id -u)/io.github.jollaman999.floe"
+          plist="$HOME/Library/LaunchAgents/io.github.jollaman999.floe.plist"
+          app="$HOME/Applications/Floe.app"
+          log="$HOME/.local/state/floe/floe.log"
+          mkdir -p "$HOME/.local/bin" "$HOME/Library/LaunchAgents"
+          cp "$RUNNER_TEMP/floe-macos-aarch64" "$HOME/.local/bin/floe"
+          # The launch agent Floe 0.1 wrote.
+          cat > "$RUNNER_TEMP/old-agent.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          	<key>Label</key>
+          	<string>io.github.jollaman999.floe</string>
+          	<key>ProgramArguments</key>
+          	<array>
+          		<string>$HOME/.local/bin/floe</string>
+          		<string>client</string>
+          	</array>
+          	<key>RunAtLoad</key>
+          	<true/>
+          	<key>ProcessType</key>
+          	<string>Interactive</string>
+          	<key>AbandonProcessGroup</key>
+          	<true/>
+          	<key>StandardOutPath</key>
+          	<string>$log</string>
+          	<key>StandardErrorPath</key>
+          	<string>$log</string>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint "$RUNNER_TEMP/old-agent.plist"
+          cp "$RUNNER_TEMP/old-agent.plist" "$plist"
+          FLOE_RELEASES="file://$RUNNER_TEMP/rel" "$RUNNER_TEMP/floe-dev-alone" install client 2>&1 \
+            | tee "$RUNNER_TEMP/install.txt"
+          grep "is the release's Floe.app" "$RUNNER_TEMP/install.txt"
+          test ! -e "$HOME/.local/bin/floe"
+          codesign --verify --strict --verbose=2 "$app"
+          cmp "$app/Contents/MacOS/floe" "$RUNNER_TEMP/app/Floe.app/Contents/MacOS/floe"
+          grep "<string>$app/Contents/MacOS/floe</string>" "$plist"
+          sleep 5
+          launchctl print "$job" | tee "$RUNNER_TEMP/job.txt"
+          grep "state = running" "$RUNNER_TEMP/job.txt"
+          grep "notifications from Floe.app" "$HOME/.local/state/floe/floe.log"
+          "$app/Contents/MacOS/floe" uninstall
+          test ! -e "$app"
+      - name: Install from the program alone without the release's Floe.app
+        # A release whose SHA256SUMS does not match its Floe.app, one whose
+        # program alone is not this one (built from source, say), or none
+        # at all: install makes Floe.app around the program instead.
+        run: |
+          set -x
+          app="$HOME/Applications/Floe.app"
+          for rel in bad other none; do
+            FLOE_RELEASES="file://$RUNNER_TEMP/$rel" "$RUNNER_TEMP/floe-dev-alone" install client 2>&1 \
+              | tee "$RUNNER_TEMP/install.txt"
+            grep "the release's Floe.app was not taken" "$RUNNER_TEMP/install.txt"
+            case $rel in
+              bad) grep "the release says" "$RUNNER_TEMP/install.txt" ;;
+              other) grep "this program is not the release's floe-macos-aarch64" "$RUNNER_TEMP/install.txt" ;;
+              none) grep "cannot read" "$RUNNER_TEMP/install.txt" ;;
+            esac
+            cmp "$app/Contents/MacOS/floe" "$RUNNER_TEMP/floe-dev-alone"
+            cmp "$app/Contents/Info.plist" "$RUNNER_TEMP/app/Floe.app/Contents/Info.plist"
+            cmp "$app/Contents/Resources/floe.icns" "$RUNNER_TEMP/app/Floe.app/Contents/Resources/floe.icns"
+            # What macOS says of a bundle made around a program signed alone.
+            codesign -d --verbose=4 "$app" || true
+            codesign --verify --strict --verbose=2 "$app" || true
+            "$app/Contents/MacOS/floe" uninstall
+            test ! -e "$app"
+          done
+      - name: Floe 0.1 updated in place moves into Floe.app at start
+        # Floe 0.1 updates by putting the new program over ~/.local/bin/floe
+        # and starting it there; at login its launch agent starts it there.
+        # The new program moves the installation into Floe.app, the
+        # release's of its version, and goes on from there, in the same
+        # process.
+        run: |
+          set -x
+          job="gui/$(id -u)/io.github.jollaman999.floe"
+          plist="$HOME/Library/LaunchAgents/io.github.jollaman999.floe.plist"
+          app="$HOME/Applications/Floe.app"
+          log="$HOME/.local/state/floe/floe.log"
+          mkdir -p "$HOME/.local/bin" "$HOME/Library/LaunchAgents"
+          cp "$RUNNER_TEMP/floe-dev-alone" "$HOME/.local/bin/floe"
+          cp "$RUNNER_TEMP/old-agent.plist" "$plist"
+          plutil -insert EnvironmentVariables -json "{\"FLOE_RELEASES\":\"file://$RUNNER_TEMP/rel\"}" "$plist"
+          plutil -lint "$plist"
+          : > "$log"
+          launchctl bootstrap "gui/$(id -u)" "$plist"
+          sleep 6
+          cat "$log"
+          grep "moved into $app/Contents/MacOS/floe" "$log"
+          grep "is the release's Floe.app" "$log"
+          test ! -e "$HOME/.local/bin/floe"
+          codesign --verify --strict --verbose=2 "$app"
+          cmp "$app/Contents/MacOS/floe" "$RUNNER_TEMP/app/Floe.app/Contents/MacOS/floe"
+          grep "<string>$app/Contents/MacOS/floe</string>" "$plist"
+          launchctl print "$job" | tee "$RUNNER_TEMP/job.txt"
+          grep "state = running" "$RUNNER_TEMP/job.txt"
+          pid=$(sed -n 's/^[[:space:]]*pid = //p' "$RUNNER_TEMP/job.txt" | head -n1)
+          ps -o command= -p "$pid" | grep -F "$app/Contents/MacOS/floe client"
+          grep "notifications from Floe.app" "$log"
+          "$app/Contents/MacOS/floe" uninstall
+          test ! -e "$app"
+          test ! -e "$plist"
+      - name: The program alone notifies through osascript
+        # Outside a bundle the notification center would end the process:
+        # it is not asked.
+        run: |
+          set -x
+          log="$HOME/.local/state/floe/floe.log"
+          : > "$log"
+          target/debug/floe client &
+          pid=$!
+          sleep 4
+          kill -0 $pid
+          kill $pid
+          cat "$log"
+          if grep "notifications from Floe.app" "$log"; then exit 1; fi
       - name: Floe log
         if: always()
         run: cat "$HOME/.local/state/floe/floe.log" || true
 
   release-binaries:
-    # Builds the macOS programs for a pushed release tag and keeps them as
-    # this run's artifacts. `make release` waits for the run, takes them,
+    # Builds the macOS programs and their Floe.app for a pushed release tag
+    # and keeps them as this run's artifacts. `make release` waits for the run, takes them,
     # and signs SHA256SUMS over them with the programs it built; the release
     # key never leaves the computer the release is made on, so nothing here
     # signs or publishes.
@@ -88,10 +306,20 @@ jobs:
           rustup default stable
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - name: Build
+        # Each program alone, and Floe.app around it with the Info.plist and
+        # icon build.rs left in OUT_DIR, kept in a tar for the program's mode.
         run: |
           for arch in aarch64 x86_64; do
             FLOE_COMMIT=$(git rev-parse --short HEAD) cargo build --release -p floe --target $arch-apple-darwin
             cp target/$arch-apple-darwin/release/floe floe-macos-$arch
+            out=$(dirname "$(ls -t $(find target/$arch-apple-darwin/release/build -path '*/out/floe.icns') | head -n1)")
+            app=bundle-$arch/Floe.app
+            mkdir -p $app/Contents/MacOS $app/Contents/Resources
+            cp "$out/Info.plist" $app/Contents/Info.plist
+            cp "$out/floe.icns" $app/Contents/Resources/floe.icns
+            cp floe-macos-$arch $app/Contents/MacOS/floe
+            plutil -lint $app/Contents/Info.plist
+            tar -czf floe-macos-$arch.app.tar.gz -C bundle-$arch Floe.app
           done
       - uses: actions/upload-artifact@v4
         with:
@@ -103,5 +331,17 @@ jobs:
         with:
           name: floe-macos-x86_64
           path: floe-macos-x86_64
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: floe-macos-aarch64.app
+          path: floe-macos-aarch64.app.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: floe-macos-x86_64.app
+          path: floe-macos-x86_64.app.tar.gz
           if-no-files-found: error
           retention-days: 7

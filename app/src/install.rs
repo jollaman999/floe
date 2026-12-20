@@ -2,6 +2,14 @@
 //! at login as the server or the client (a launch agent on macOS), an entry in
 //! the app menu (Linux and Windows), and on a Windows server the firewall
 //! rules (asked for once through UAC).
+//!
+//! On macOS the fixed place is the app bundle `~/Applications/Floe.app`:
+//! notifications with buttons are only for a program in a bundle. Installed
+//! from Floe.app, the bundle is copied as it is, signature and all; from the
+//! program alone, the release's Floe.app of its version is downloaded when it
+//! is that release's program, else the bundle is made around it. Floe 0.1 installed the
+//! program alone as `~/.local/bin/floe`: install and the first start of a
+//! newer Floe from there move it into the bundle ([`move_old_install`]).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -309,6 +317,10 @@ pub fn installed() -> bool {
         if managed().is_some() {
             return autostart_enabled();
         }
+        #[cfg(target_os = "macos")]
+        if paths::old_bin().exists() {
+            return true;
+        }
         paths::bin().exists()
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -413,6 +425,7 @@ fn role_from_file() -> Option<&'static str> {
 }
 
 /// Copies this program to `to`, unless it already runs from there.
+#[cfg(not(target_os = "macos"))]
 fn copy_self(to: &Path) -> std::io::Result<()> {
     let me = std::env::current_exe()?;
     if fs::canonicalize(&me).ok() == fs::canonicalize(to).ok() {
@@ -459,7 +472,23 @@ mod paths {
             .filter(|p| p.is_absolute())
             .unwrap_or_else(|| home().join(under_home))
     }
+    #[cfg(target_os = "linux")]
     pub fn bin() -> PathBuf {
+        home().join(".local/bin/floe")
+    }
+    /// The program in the app bundle.
+    #[cfg(target_os = "macos")]
+    pub fn bin() -> PathBuf {
+        app().join("Contents/MacOS/floe")
+    }
+    /// The app bundle Floe is installed as.
+    #[cfg(target_os = "macos")]
+    pub fn app() -> PathBuf {
+        home().join("Applications/Floe.app")
+    }
+    /// Where Floe 0.1 installed the program, alone.
+    #[cfg(target_os = "macos")]
+    pub fn old_bin() -> PathBuf {
         home().join(".local/bin/floe")
     }
     #[cfg(target_os = "linux")]
@@ -1071,6 +1100,7 @@ pub fn set_autostart(role: &str, on: bool) -> Result<(), String> {
     let bin = match managed() {
         Some(m) => m.program,
         None if paths::bin().exists() => paths::bin(),
+        None if paths::old_bin().exists() => paths::old_bin(),
         None => std::env::current_exe().map_err(|e| e.to_string())?,
     };
     if let Some(d) = path.parent() {
@@ -1116,18 +1146,24 @@ fn start_program(role: &str) -> Started {
     Started::Now
 }
 
+/// Floe.app installed: the bundle, or the program a package manager keeps,
+/// started at login by the launch agent. The program Floe 0.1 installed
+/// alone goes; the launch agent that started it now starts the bundle.
 #[cfg(target_os = "macos")]
 fn do_install(role: &str) -> Result<PathBuf, String> {
-    let bin = match managed() {
+    let at = match managed() {
         Some(m) => m.program,
         None => {
-            let bin = paths::bin();
-            copy_self(&bin).map_err(|e| format!("copying the program: {e}"))?;
-            bin
+            put_bundle(&paths::app())?;
+            paths::app()
         }
     };
     set_autostart(role, true)?;
-    Ok(bin)
+    if managed().is_none() {
+        let old = paths::old_bin();
+        remove(&old).map_err(|e| format!("{}: {e}", old.display()))?;
+    }
+    Ok(at)
 }
 
 #[cfg(target_os = "macos")]
@@ -1139,7 +1175,12 @@ fn do_uninstall(purge: bool) -> Vec<(&'static str, std::io::Result<()>)> {
     let mut out = vec![("launch agent", remove(&paths::agent()))];
     // A package's program goes with the package.
     if managed().is_none() {
-        out.push(("program", remove(&paths::bin())));
+        let app = paths::app();
+        if app.exists() {
+            register(&app, false);
+        }
+        out.push(("program", remove_dir(&app)));
+        out.push(("program of Floe 0.1", remove(&paths::old_bin())));
     }
     if purge {
         out.push(("received files", remove_dir(&paths::cache())));
@@ -1149,6 +1190,354 @@ fn do_uninstall(purge: bool) -> Vec<(&'static str, std::io::Result<()>)> {
         }
     }
     out
+}
+
+/// Floe.app's Info.plist and icon, as build.rs made them.
+#[cfg(target_os = "macos")]
+const INFO_PLIST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/Info.plist"));
+#[cfg(target_os = "macos")]
+const ICNS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/floe.icns"));
+
+/// Launch Services' tool, which tells the system about an app bundle.
+#[cfg(target_os = "macos")]
+const LSREGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+
+/// The app bundle the program `exe` is in: `X.app` for
+/// `X.app/Contents/MacOS/floe`.
+#[cfg(any(target_os = "macos", test))]
+fn bundle_of(exe: &Path) -> Option<PathBuf> {
+    let named = |p: &Path, name: &str| p.file_name().is_some_and(|n| n == name);
+    let macos = exe.parent()?;
+    let contents = macos.parent()?;
+    let app = contents.parent()?;
+    let is_app = app.extension().is_some_and(|e| e == "app");
+    (named(macos, "MacOS") && named(contents, "Contents") && is_app).then(|| app.to_path_buf())
+}
+
+/// The app bundle this program runs from, if any (macOS only).
+pub fn running_bundle() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        bundle_of(&proto::exe::current_exe().ok()?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// A path beside the bundle `app`, for `what` on its way to taking its
+/// place: on the same disk, so that it moves there at once.
+#[cfg(any(target_os = "macos", test))]
+fn staging(app: &Path, what: &str) -> PathBuf {
+    let name = app
+        .file_name()
+        .map_or_else(|| "Floe.app".into(), |n| n.to_string_lossy());
+    app.with_file_name(format!(".{name}.{what}-{}", std::process::id()))
+}
+
+/// Makes the app bundle `app` around the program `exe`, with `plist` as its
+/// Info.plist and `icns` as its icon.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn write_bundle(app: &Path, exe: &Path, plist: &[u8], icns: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let contents = app.join("Contents");
+    fs::create_dir_all(contents.join("MacOS"))?;
+    fs::create_dir_all(contents.join("Resources"))?;
+    fs::write(contents.join("Info.plist"), plist)?;
+    fs::write(contents.join("Resources/floe.icns"), icns)?;
+    let bin = contents.join("MacOS/floe");
+    fs::copy(exe, &bin)?;
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))
+}
+
+/// Copies the folder `from` to `to`, which is not there yet: folders, files
+/// with their permissions, links as links. A signed bundle copied so keeps
+/// its signature.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::create_dir(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let (src, dst) = (entry.path(), to.join(entry.file_name()));
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            copy_tree(&src, &dst)?;
+        } else if kind.is_symlink() {
+            std::os::unix::fs::symlink(fs::read_link(&src)?, &dst)?;
+        } else {
+            fs::copy(&src, &dst)?;
+        }
+    }
+    Ok(())
+}
+
+/// Puts the bundle `new` in the place of `app` at once, so that a program
+/// started from `app` meanwhile is the old one or the new one, never parts
+/// of both. The old bundle is left at `new`.
+#[cfg(target_os = "macos")]
+fn swap_in(new: &Path, app: &Path) -> std::io::Result<()> {
+    use std::ffi::{CString, c_char};
+    use std::os::unix::ffi::OsStrExt;
+    unsafe extern "C" {
+        fn renamex_np(from: *const c_char, to: *const c_char, flags: u32) -> i32;
+    }
+    /// The two exchange names.
+    const RENAME_SWAP: u32 = 0x2;
+    if fs::symlink_metadata(app).is_err() {
+        return fs::rename(new, app);
+    }
+    let c = |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(std::io::Error::other);
+    let (from, to) = (c(new)?, c(app)?);
+    // SAFETY: two NUL-terminated paths that live through the call.
+    if unsafe { renamex_np(from.as_ptr(), to.as_ptr(), RENAME_SWAP) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Tells Launch Services that the bundle `app` is there (`add`) or goes:
+/// the notification center knows Floe by it.
+#[cfg(target_os = "macos")]
+fn register(app: &Path, add: bool) {
+    let done = Command::new(LSREGISTER)
+        .arg(if add { "-f" } else { "-u" })
+        .arg(app)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if add && !done {
+        eprintln!("floe: Launch Services did not take {}", app.display());
+    }
+}
+
+/// Whether `a` and `b` are the same file or folder.
+#[cfg(target_os = "macos")]
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Puts Floe.app at `app`: the bundle this program runs from, copied. Run
+/// alone, the release's Floe.app of this version, downloaded and checked
+/// as an update is, when this program is that release's program alone
+/// ([`crate::update::own_bundle`]); else (built from source, say, or no
+/// release to be had) one made around this program, whose signature does
+/// not seal the bundle's files. A bundle
+/// already there is replaced at once.
+#[cfg(target_os = "macos")]
+fn put_bundle(app: &Path) -> Result<(), String> {
+    let me = proto::exe::current_exe().map_err(|e| e.to_string())?;
+    let from = bundle_of(&me);
+    if from.as_deref().is_some_and(|b| same_file(b, app)) {
+        register(app, true);
+        return Ok(());
+    }
+    if from.is_none() {
+        match crate::update::own_bundle(&me).and_then(|zip| replace_bundle(app, &zip)) {
+            Ok(()) => {
+                eprintln!("floe: {} is the release's Floe.app", app.display());
+                return Ok(());
+            }
+            Err(e) => eprintln!(
+                "floe: the release's Floe.app was not taken ({e}); making one around this program"
+            ),
+        }
+    }
+    if let Some(dir) = app.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let stage = staging(app, "new");
+    let _ = remove_dir(&stage);
+    let made = match &from {
+        Some(bundle) => copy_tree(bundle, &stage),
+        None => write_bundle(&stage, &me, INFO_PLIST, ICNS),
+    };
+    let put = made.and_then(|()| swap_in(&stage, app));
+    // The old bundle, after the swap.
+    let _ = remove_dir(&stage);
+    put.map_err(|e| format!("{}: {e}", app.display()))?;
+    register(app, true);
+    Ok(())
+}
+
+/// The longest a zip's comment may be, after its central directory.
+#[cfg(any(target_os = "macos", test))]
+const ZIP_COMMENT_MAX: usize = 0xFFFF;
+
+/// Whether the zip `zip` holds Floe.app alone: every entry under
+/// `Floe.app/`, none with a `..` part, none a link. Read from its central
+/// directory, which is what `ditto` unpacks by.
+#[cfg(any(target_os = "macos", test))]
+fn zip_holds_floe_app(zip: &[u8]) -> Result<(), String> {
+    let u16_at = |i: usize| zip.get(i..i + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let u32_at = |i: usize| {
+        zip.get(i..i + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    // The end of central directory record: 22 bytes and its comment.
+    let low = zip.len().saturating_sub(22 + ZIP_COMMENT_MAX);
+    let end = (low..=zip.len().saturating_sub(22))
+        .rev()
+        .find(|&i| u32_at(i) == Some(0x0605_4b50))
+        .ok_or("not a zip")?;
+    let count = u16_at(end + 10).ok_or("not a zip")?;
+    let mut at = u32_at(end + 16).ok_or("not a zip")? as usize;
+    if count == 0xFFFF || at == 0xFFFF_FFFF as usize {
+        return Err("a zip64 archive is not taken".into());
+    }
+    if count == 0 {
+        return Err("the zip is empty".into());
+    }
+    for _ in 0..count {
+        if u32_at(at) != Some(0x0201_4b50) {
+            return Err("the zip's central directory is broken".into());
+        }
+        let field = |off: usize| {
+            u16_at(at + off)
+                .map(usize::from)
+                .ok_or("the zip is cut short")
+        };
+        let (name_len, extra_len, comment_len) = (field(28)?, field(30)?, field(32)?);
+        let made_on_unix = zip.get(at + 5) == Some(&3);
+        let mode = u32_at(at + 38).ok_or("the zip is cut short")? >> 16;
+        let name = zip
+            .get(at + 46..at + 46 + name_len)
+            .ok_or("the zip is cut short")?;
+        let name = String::from_utf8_lossy(name);
+        let inside = name.strip_prefix("Floe.app/").is_some_and(|rest| {
+            !rest.starts_with('/') && rest.split(['/', '\\']).all(|part| part != "..")
+        }) && !name.contains('\\');
+        if !inside {
+            return Err(format!("the zip holds {name:?}, not in Floe.app"));
+        }
+        // S_IFLNK: a link could lead out of the bundle.
+        if made_on_unix && mode & 0o170_000 == 0o120_000 {
+            return Err(format!("the zip holds a link, {name:?}"));
+        }
+        at += 46 + name_len + extra_len + comment_len;
+    }
+    Ok(())
+}
+
+/// The first link in the folder `dir`, if any: an unpacked bundle has
+/// none.
+#[cfg(target_os = "macos")]
+fn first_link(dir: &Path) -> std::io::Result<Option<PathBuf>> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            return Ok(Some(entry.path()));
+        }
+        if kind.is_dir()
+            && let Some(link) = first_link(&entry.path())?
+        {
+            return Ok(Some(link));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether macOS takes the bundle `app` as Floe, signed and sealed:
+/// `codesign --verify --strict`, and the identifier Floe is signed under.
+#[cfg(target_os = "macos")]
+fn verify_bundle(app: &Path) -> Result<(), String> {
+    let out = Command::new("/usr/bin/codesign")
+        .args(["--verify", "--strict"])
+        .arg(format!("-R=identifier \"{AGENT_LABEL}\""))
+        .arg(app)
+        .output()
+        .map_err(|e| format!("codesign: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "codesign: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    ))
+}
+
+/// Puts the bundle in `zip`, a release's Floe.app zipped, in the place of
+/// the bundle `app`, at once (see [`swap_in`]). Unpacked by `ditto`, as the
+/// Finder does, so the bundle keeps its signature. Not put in place when the
+/// zip holds anything but Floe.app, a link, or a bundle macOS does not take
+/// as Floe signed and sealed.
+#[cfg(target_os = "macos")]
+pub fn replace_bundle(app: &Path, zip: &[u8]) -> Result<(), String> {
+    zip_holds_floe_app(zip)?;
+    let archive = staging(app, "zip");
+    let stage = staging(app, "unpacked");
+    let _ = remove_dir(&stage);
+    let put = (|| {
+        if let Some(dir) = app.parent() {
+            fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        fs::write(&archive, zip).map_err(|e| format!("{}: {e}", archive.display()))?;
+        let out = Command::new("/usr/bin/ditto")
+            .args(["-x", "-k"])
+            .arg(&archive)
+            .arg(&stage)
+            .output()
+            .map_err(|e| format!("ditto: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "ditto: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        let new = stage.join("Floe.app");
+        if !new.join("Contents/MacOS/floe").is_file() {
+            return Err("the download has no Floe.app/Contents/MacOS/floe".into());
+        }
+        if let Some(link) = first_link(&stage).map_err(|e| format!("{}: {e}", stage.display()))? {
+            return Err(format!("the download holds a link, {}", link.display()));
+        }
+        verify_bundle(&new)?;
+        swap_in(&new, app).map_err(|e| format!("{}: {e}", app.display()))
+    })();
+    let _ = fs::remove_file(&archive);
+    // The old bundle, after the swap.
+    let _ = remove_dir(&stage);
+    put?;
+    register(app, true);
+    Ok(())
+}
+
+/// Floe 0.1 installed the program alone as `~/.local/bin/floe`, and its
+/// updates put a newer program there. Run from there as `role` (`None`: the
+/// settings file says), this moves the installation into the app bundle:
+/// Floe.app put in place as [`put_bundle`] does, the launch agent starting the bundle,
+/// the old program removed. The program in the bundle to run instead, once
+/// moved; `None` when this program is not that old one.
+#[cfg(target_os = "macos")]
+pub fn move_old_install(role: Option<&str>) -> Result<Option<PathBuf>, String> {
+    let me = proto::exe::current_exe().map_err(|e| e.to_string())?;
+    let old = paths::old_bin();
+    if managed().is_some() || bundle_of(&me).is_some() || !same_file(&me, &old) {
+        return Ok(None);
+    }
+    let role = match role {
+        Some(r) => Some(r),
+        None => role_from_file(),
+    };
+    let role = match (autostart_enabled(), role) {
+        (false, _) => None,
+        (true, Some(r)) => Some(r),
+        (true, None) => {
+            return Err("neither the command nor the settings file says server or client".into());
+        }
+    };
+    put_bundle(&paths::app())?;
+    if let Some(role) = role {
+        set_autostart(role, true)?;
+    }
+    remove(&old).map_err(|e| format!("{}: {e}", old.display()))?;
+    Ok(Some(paths::bin()))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -1297,6 +1686,289 @@ mod agent_tests {
         assert_eq!(agent_ended(never), None);
         let ended = "\tstate = not running\n\tlast exit code = 1\n";
         assert_eq!(agent_ended(ended).as_deref(), Some("1"));
+    }
+}
+
+#[cfg(test)]
+mod bundle_tests {
+    use super::*;
+
+    #[test]
+    fn the_bundle_of_a_program_is_told_by_its_path() {
+        let b = |p: &str| bundle_of(Path::new(p));
+        assert_eq!(
+            b("/Users/u/Applications/Floe.app/Contents/MacOS/floe"),
+            Some(PathBuf::from("/Users/u/Applications/Floe.app"))
+        );
+        assert_eq!(
+            b("/private/var/folders/x/AppTranslocation/1/d/Floe 2.app/Contents/MacOS/floe"),
+            Some(PathBuf::from(
+                "/private/var/folders/x/AppTranslocation/1/d/Floe 2.app"
+            ))
+        );
+        for alone in [
+            "/Users/u/.local/bin/floe",
+            "/Users/u/Downloads/floe-macos-aarch64",
+            "/x/Floe.app/Contents/Resources/floe",
+            "/x/Floe/Contents/MacOS/floe",
+            "/x/Floe.app/MacOS/floe",
+            "floe",
+        ] {
+            assert_eq!(b(alone), None, "{alone}");
+        }
+    }
+
+    /// A zip's central directory and its end, with entries `(name, mode)`
+    /// made on Unix: what [`zip_holds_floe_app`] reads.
+    fn zip_of(entries: &[(&str, u32)]) -> Vec<u8> {
+        let mut z = b"PK\x03\x04 local entries".to_vec();
+        let start = z.len();
+        for (name, mode) in entries {
+            z.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            z.extend_from_slice(&[20, 3, 20, 0]);
+            z.extend_from_slice(&[0; 20]);
+            z.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            z.extend_from_slice(&[0; 8]);
+            z.extend_from_slice(&(mode << 16).to_le_bytes());
+            z.extend_from_slice(&[0; 4]);
+            z.extend_from_slice(name.as_bytes());
+        }
+        let size = z.len() - start;
+        z.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        z.extend_from_slice(&[0; 4]);
+        let n = (entries.len() as u16).to_le_bytes();
+        z.extend_from_slice(&n);
+        z.extend_from_slice(&n);
+        z.extend_from_slice(&(size as u32).to_le_bytes());
+        z.extend_from_slice(&(start as u32).to_le_bytes());
+        z.extend_from_slice(&[0; 2]);
+        z
+    }
+
+    #[test]
+    fn only_a_zip_of_floe_app_alone_is_unpacked() {
+        const DIR: u32 = 0o040_755;
+        const FILE: u32 = 0o100_644;
+        const EXE: u32 = 0o100_755;
+        const LINK: u32 = 0o120_777;
+        let good = [
+            ("Floe.app/", DIR),
+            ("Floe.app/Contents/", DIR),
+            ("Floe.app/Contents/Info.plist", FILE),
+            ("Floe.app/Contents/MacOS/floe", EXE),
+            ("Floe.app/Contents/_CodeSignature/CodeResources", FILE),
+        ];
+        assert_eq!(zip_holds_floe_app(&zip_of(&good)), Ok(()));
+        for bad in [
+            ("Floe.app/../evil", FILE),
+            ("Floe.app/Contents/../../evil", FILE),
+            ("../Floe.app/x", FILE),
+            ("/Floe.app/x", FILE),
+            ("Floe.app//etc/x", FILE),
+            ("Other.app/Contents/MacOS/floe", EXE),
+            ("Floe.app", FILE),
+            ("Floe.app/Contents\\..\\..\\evil", FILE),
+            ("Floe.app/Contents/Resources/out", LINK),
+        ] {
+            let mut entries = good.to_vec();
+            entries.push(bad);
+            assert!(zip_holds_floe_app(&zip_of(&entries)).is_err(), "{bad:?}");
+        }
+        assert!(zip_holds_floe_app(&zip_of(&[])).is_err());
+        assert!(zip_holds_floe_app(b"not a zip").is_err());
+        assert!(zip_holds_floe_app(b"").is_err());
+        // Cut short within the central directory.
+        let whole = zip_of(&good);
+        let mut cut = whole[..40].to_vec();
+        cut.extend_from_slice(&whole[whole.len() - 22..]);
+        assert!(zip_holds_floe_app(&cut).is_err());
+    }
+
+    #[test]
+    fn a_bundle_is_staged_beside_its_place() {
+        let s = staging(Path::new("/Users/u/Applications/Floe.app"), "new");
+        assert_eq!(s.parent(), Some(Path::new("/Users/u/Applications")));
+        assert_eq!(
+            s.file_name().unwrap().to_string_lossy(),
+            format!(".Floe.app.new-{}", std::process::id())
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod bundle_file_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("floe-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_bundle_is_made_around_the_program_and_copied_whole() {
+        let dir = scratch("bundle");
+        let exe = dir.join("floe-macos-aarch64");
+        fs::write(&exe, b"program").unwrap();
+        let app = dir.join("Floe.app");
+        write_bundle(&app, &exe, b"plist", b"icns").unwrap();
+        let read = |p: &Path| fs::read(p).unwrap();
+        assert_eq!(read(&app.join("Contents/Info.plist")), b"plist");
+        assert_eq!(read(&app.join("Contents/Resources/floe.icns")), b"icns");
+        let bin = app.join("Contents/MacOS/floe");
+        assert_eq!(read(&bin), b"program");
+        assert_eq!(
+            fs::metadata(&bin).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(bundle_of(&bin), Some(app.clone()));
+
+        // A signed bundle has its seal in a folder of its own, and may hold
+        // links.
+        fs::create_dir(app.join("Contents/_CodeSignature")).unwrap();
+        fs::write(app.join("Contents/_CodeSignature/CodeResources"), b"seal").unwrap();
+        std::os::unix::fs::symlink("MacOS/floe", app.join("Contents/link")).unwrap();
+        let copy = dir.join("copy/Floe.app");
+        fs::create_dir(dir.join("copy")).unwrap();
+        copy_tree(&app, &copy).unwrap();
+        assert_eq!(read(&copy.join("Contents/MacOS/floe")), b"program");
+        assert_eq!(
+            fs::metadata(copy.join("Contents/MacOS/floe"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            read(&copy.join("Contents/_CodeSignature/CodeResources")),
+            b"seal"
+        );
+        assert_eq!(
+            fs::read_link(copy.join("Contents/link")).unwrap(),
+            Path::new("MacOS/floe")
+        );
+        // Not over a bundle already there: that one is swapped.
+        assert!(copy_tree(&app, &copy).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod mac_bundle_tests {
+    use super::*;
+
+    /// Floe.app around this test program (a Mach-O), its icon `icns`,
+    /// signed ad hoc (`sign`) under Floe's identifier, zipped as the
+    /// release zips it (links kept as links).
+    fn zipped_bundle(dir: &Path, icns: &[u8], sign: bool, link: bool) -> Vec<u8> {
+        let _ = fs::remove_dir_all(dir);
+        fs::create_dir_all(dir).unwrap();
+        let app = dir.join("Floe.app");
+        let exe = std::env::current_exe().unwrap();
+        write_bundle(&app, &exe, INFO_PLIST, icns).unwrap();
+        if link {
+            std::os::unix::fs::symlink("/etc", app.join("Contents/Resources/out")).unwrap();
+        }
+        if sign {
+            let signed = Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(&app)
+                .status()
+                .unwrap();
+            assert!(signed.success());
+        }
+        let zip = dir.join("floe.app.zip");
+        let zipped = Command::new("/usr/bin/zip")
+            .current_dir(dir)
+            .arg("-qryX")
+            .arg(&zip)
+            .arg("Floe.app")
+            .status()
+            .unwrap();
+        assert!(zipped.success());
+        fs::read(&zip).unwrap()
+    }
+
+    #[test]
+    fn an_update_swaps_the_bundle_for_the_one_downloaded() {
+        let dir = std::env::temp_dir().join(format!("floe-swap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let old = dir.join("old");
+        fs::create_dir_all(&old).unwrap();
+        let app = old.join("Floe.app");
+        let exe = dir.join("floe");
+        fs::write(&exe, b"old program").unwrap();
+        write_bundle(&app, &exe, b"old plist", b"old icns").unwrap();
+        let zip = zipped_bundle(&dir.join("new"), b"new icns", true, false);
+        // A running program keeps its file across the swap.
+        let running = fs::File::open(app.join("Contents/MacOS/floe")).unwrap();
+        replace_bundle(&app, &zip).unwrap();
+        let read = |p: &Path| fs::read(p).unwrap();
+        assert_eq!(read(&app.join("Contents/Resources/floe.icns")), b"new icns");
+        assert_eq!(read(&app.join("Contents/Info.plist")), INFO_PLIST);
+        verify_bundle(&app).unwrap();
+        let mut was = Vec::new();
+        std::io::Read::read_to_end(&mut &running, &mut was).unwrap();
+        assert_eq!(was, b"old program");
+        // Nothing left beside it.
+        let left: Vec<_> = fs::read_dir(&old)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["Floe.app"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_download_that_is_not_a_signed_floe_app_is_not_put_in_place() {
+        let dir = std::env::temp_dir().join(format!("floe-bad-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let old = dir.join("old");
+        fs::create_dir_all(&old).unwrap();
+        let app = old.join("Floe.app");
+        let exe = dir.join("floe");
+        fs::write(&exe, b"old program").unwrap();
+        write_bundle(&app, &exe, b"old plist", b"old icns").unwrap();
+        let unsigned = zipped_bundle(&dir.join("unsigned"), b"new icns", false, false);
+        let e = replace_bundle(&app, &unsigned).unwrap_err();
+        assert!(e.contains("codesign"), "{e}");
+        let linked = zipped_bundle(&dir.join("linked"), b"new icns", false, true);
+        let e = replace_bundle(&app, &linked).unwrap_err();
+        assert!(e.contains("link"), "{e}");
+        assert!(replace_bundle(&app, b"not a zip").is_err());
+        // The bundle is as it was, and nothing is left beside it.
+        assert_eq!(
+            fs::read(app.join("Contents/MacOS/floe")).unwrap(),
+            b"old program"
+        );
+        let left: Vec<_> = fs::read_dir(&old)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["Floe.app"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_bundle_swapped_in_where_there_is_none_is_moved_there() {
+        let dir = std::env::temp_dir().join(format!("floe-put-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("floe");
+        fs::write(&exe, b"program").unwrap();
+        let stage = dir.join("stage.app");
+        write_bundle(&stage, &exe, b"plist", b"icns").unwrap();
+        let app = dir.join("Floe.app");
+        swap_in(&stage, &app).unwrap();
+        assert!(!stage.exists());
+        assert_eq!(
+            fs::read(app.join("Contents/MacOS/floe")).unwrap(),
+            b"program"
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
 
