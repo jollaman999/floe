@@ -106,6 +106,11 @@ impl Planner {
         c.is_some_and(|c| c.id == id && c.shown.is_some())
     }
 
+    /// The text of the button that calls off a copy coming in.
+    pub fn cancel_text(&self) -> &'static str {
+        M::Cancel.text(self.lang)
+    }
+
     /// The server or client waits for the Accessibility permission.
     pub fn permission(&self) -> Show {
         Show::Note {
@@ -247,6 +252,7 @@ enum M {
     CalledOff,
     NeedsAccess,
     NeedsAccessBody,
+    Cancel,
 }
 
 impl M {
@@ -452,6 +458,16 @@ impl M {
                 "Aucune partie des fichiers n'est arrivée pendant {n} s.",
                 "No llegó ninguna parte de los archivos durante {n} s.",
             ],
+            M::Cancel => [
+                "Cancel",
+                "취소",
+                "キャンセル",
+                "取消",
+                "取消",
+                "Abbrechen",
+                "Annuler",
+                "Cancelar",
+            ],
             M::CalledOff => [
                 "Called off.",
                 "취소되었습니다.",
@@ -522,6 +538,43 @@ pub fn reason_text(why: &Reason, lang: Lang) -> String {
     }
 }
 
+/// The copy whose notification `s` has a button to call it off: the
+/// progress of a copy coming in.
+#[cfg(any(target_os = "linux", windows, test))]
+pub fn cancel_of(s: &Show) -> Option<u64> {
+    match s {
+        Show::Note {
+            kind: Kind::Progress(_),
+            copy,
+            ..
+        } => *copy,
+        _ => None,
+    }
+}
+
+/// What the cancel button of copy `id` hands back when pressed.
+#[cfg(any(target_os = "linux", windows, test))]
+pub fn cancel_arg(id: u64) -> String {
+    format!("{CANCEL}{id:016x}")
+}
+
+/// The copy a pressed button's `arg` calls off, if it is a cancel button
+/// ([`cancel_arg`]).
+#[cfg(any(target_os = "linux", windows, test))]
+pub fn cancel_id(arg: &str) -> Option<u64> {
+    let hex = arg.strip_prefix(CANCEL)?;
+    if hex.len() != 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(hex, 16).ok()
+}
+
+#[cfg(any(target_os = "linux", windows, test))]
+const CANCEL: &str = "floe-cancel-";
+
+/// Calls off copy `id` coming in: what a cancel button does.
+pub type OnCancel = std::sync::Arc<dyn Fn(u64) + Send + Sync>;
+
 /// What the notification thread is told.
 enum Msg {
     Notice(Notice),
@@ -543,9 +596,10 @@ pub fn start() {
         return;
     }
     let (tx, rx) = mpsc::channel();
+    let on_cancel: OnCancel = std::sync::Arc::new(clip::files::cancel_copy);
     let spawned = thread::Builder::new()
         .name("notify".into())
-        .spawn(move || run(rx, backend::open()));
+        .spawn(move || run(rx, backend::open(on_cancel)));
     if let Err(e) = spawned {
         eprintln!("floe: no notifications: {e}");
         return;
@@ -586,7 +640,9 @@ pub fn permission_missing() {
 
 /// Shows notifications on one system.
 pub trait Backend {
-    fn show(&mut self, s: &Show);
+    /// Shows `s`; with a button reading `cancel` where the system can show
+    /// one and [`cancel_of`] says so.
+    fn show(&mut self, s: &Show, cancel: &str);
 }
 
 fn run(rx: Receiver<Msg>, mut backend: Box<dyn Backend>) {
@@ -600,11 +656,11 @@ fn run(rx: Receiver<Msg>, mut backend: Box<dyn Backend>) {
             }
             Msg::Notice(n) if on => {
                 if let Some(s) = planner.plan(&n, Instant::now()) {
-                    backend.show(&s);
+                    backend.show(&s, planner.cancel_text());
                 }
             }
             Msg::Notice(_) => {}
-            Msg::Permission => backend.show(&planner.permission()),
+            Msg::Permission => backend.show(&planner.permission(), planner.cancel_text()),
         }
     }
 }
@@ -697,15 +753,24 @@ fn xml_text(s: &str) -> String {
 
 /// The XML of a Windows toast. Progress has a bar whose value and status
 /// (`progressValue`, `progressStatus`) are filled in from the toast's data,
-/// so that it can be updated in place, and makes no sound.
+/// so that it can be updated in place, and makes no sound; with `cancel`,
+/// the text and copy of a button that calls the copy off. The button
+/// activates in the foreground: the toast's `Activated` hears it while Floe
+/// runs, and nothing is registered to start Floe for it.
 #[cfg(any(windows, test))]
-fn toast_xml(title: &str, body: &str, kind: Kind) -> String {
+fn toast_xml(title: &str, body: &str, kind: Kind, cancel: Option<(&str, u64)>) -> String {
     let title = xml_text(title);
     match kind {
         Kind::Progress(_) => format!(
             "<toast><visual><binding template=\"ToastGeneric\"><text>{title}</text>\
              <progress value=\"{{progressValue}}\" status=\"{{progressStatus}}\"/>\
-             </binding></visual><audio silent=\"true\"/></toast>"
+             </binding></visual>{}<audio silent=\"true\"/></toast>",
+            cancel.map_or_else(String::new, |(text, id)| format!(
+                "<actions><action content=\"{}\" arguments=\"{}\" \
+                 activationType=\"foreground\"/></actions>",
+                xml_text(text),
+                cancel_arg(id)
+            ))
         ),
         Kind::Done | Kind::Failed => format!(
             "<toast><visual><binding template=\"ToastGeneric\"><text>{title}</text>\
@@ -756,27 +821,60 @@ pub fn set_app_id() {
 #[cfg(target_os = "linux")]
 mod backend {
     use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::thread;
 
-    use zbus::blocking::Connection;
+    use zbus::blocking::{Connection, Proxy};
     use zbus::zvariant::Value;
 
-    use super::{Backend, Kind, Show};
+    use super::{Backend, Kind, OnCancel, Show, cancel_arg, cancel_id, cancel_of};
 
     const DEST: &str = "org.freedesktop.Notifications";
     const PATH: &str = "/org/freedesktop/Notifications";
 
     /// `org.freedesktop.Notifications`, connected to on the first notice.
-    #[derive(Default)]
     pub struct Bus {
         conn: Option<Connection>,
         /// The id of the notification shown last, to replace; 0 for none.
         last: u32,
         /// A failure was logged already.
         failed: bool,
+        /// Whether the server shows buttons, asked once per connection; a
+        /// listener for pressed buttons runs on the connection when true.
+        actions: Option<bool>,
+        /// What a cancel button does.
+        on_cancel: OnCancel,
+        /// The id of the notification on screen with a cancel button; 0 for
+        /// none. The only one whose button is answered.
+        button: Arc<AtomicU32>,
     }
 
-    pub fn open() -> Box<dyn Backend + Send> {
-        Box::new(Bus::default())
+    pub fn open(on_cancel: OnCancel) -> Box<dyn Backend + Send> {
+        Box::new(Bus {
+            conn: None,
+            last: 0,
+            failed: false,
+            actions: None,
+            on_cancel,
+            button: Arc::default(),
+        })
+    }
+
+    /// Whether a server with these capabilities (`GetCapabilities`) shows
+    /// buttons.
+    pub(super) fn has_actions(caps: &[String]) -> bool {
+        caps.iter().any(|c| c == "actions")
+    }
+
+    /// The copy that `ActionInvoked` of notification `id` with `key` calls
+    /// off, when it is the cancel button of the notification `shown` (see
+    /// [`Bus::button`]); other programs' notifications go by.
+    pub(super) fn pressed(id: u32, key: &str, shown: u32) -> Option<u64> {
+        if id == 0 || id != shown {
+            return None;
+        }
+        cancel_id(key)
     }
 
     impl Bus {
@@ -785,7 +883,13 @@ mod backend {
                 eprintln!("floe: notifications: {e}");
             }
             self.failed = true;
-            self.conn = None;
+            // Closed, so that its listener ends with it; the next
+            // connection has one of its own.
+            if let Some(c) = self.conn.take() {
+                let _ = c.close();
+            }
+            self.actions = None;
+            self.button.store(0, Ordering::SeqCst);
         }
 
         fn conn(&mut self) -> Option<Connection> {
@@ -797,21 +901,67 @@ mod backend {
             }
             self.conn.clone()
         }
+
+        /// Whether buttons can be shown on `conn`; starts listening for
+        /// them on it the first time they can.
+        fn actions(&mut self, conn: &Connection) -> bool {
+            if let Some(a) = self.actions {
+                return a;
+            }
+            let caps = conn
+                .call_method(Some(DEST), PATH, Some(DEST), "GetCapabilities", &())
+                .and_then(|m| m.body().deserialize::<Vec<String>>());
+            let mut a = caps.as_deref().is_ok_and(has_actions);
+            if a && let Err(e) = self.listen(conn) {
+                eprintln!("floe: notifications without buttons: {e}");
+                a = false;
+            }
+            self.actions = Some(a);
+            a
+        }
+
+        /// Hears `ActionInvoked` on `conn` from now on, on a thread of its
+        /// own, until the connection ends.
+        fn listen(&self, conn: &Connection) -> Result<(), String> {
+            let proxy = Proxy::new(conn, DEST, PATH, DEST).map_err(|e| e.to_string())?;
+            let signals = proxy
+                .receive_signal("ActionInvoked")
+                .map_err(|e| e.to_string())?;
+            let (button, on_cancel) = (self.button.clone(), self.on_cancel.clone());
+            thread::Builder::new()
+                .name("notify-actions".into())
+                .spawn(move || {
+                    let _proxy = proxy;
+                    for m in signals {
+                        let Ok((id, key)) = m.body().deserialize::<(u32, String)>() else {
+                            continue;
+                        };
+                        if let Some(copy) = pressed(id, &key, button.load(Ordering::SeqCst)) {
+                            eprintln!("floe: copy {copy:016x}: cancel pressed");
+                            on_cancel(copy);
+                        }
+                    }
+                })
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
     }
 
-    /// The arguments of `Notify`, as the specification names them.
+    /// The arguments of `Notify`, as the specification names them; with
+    /// `action`, the key and text of a button.
     pub(super) fn notify_args<'a>(
         replaces_id: u32,
         title: &'a str,
         body: &'a str,
         kind: Kind,
+        action: Option<(&'a str, &'a str)>,
     ) -> (
         &'static str,
         u32,
         &'static str,
         &'a str,
         &'a str,
-        Vec<&'static str>,
+        Vec<&'a str>,
         HashMap<&'static str, Value<'static>>,
         i32,
     ) {
@@ -828,11 +978,12 @@ mod backend {
         hints.insert("category", Value::from(category));
         hints.insert("urgency", Value::from(urgency));
         hints.insert("desktop-entry", Value::from(crate::settings_ui::APP_ID));
-        ("Floe", replaces_id, "", title, body, Vec::new(), hints, -1)
+        let actions = action.map_or_else(Vec::new, |(key, text)| vec![key, text]);
+        ("Floe", replaces_id, "", title, body, actions, hints, -1)
     }
 
     impl Backend for Bus {
-        fn show(&mut self, s: &Show) {
+        fn show(&mut self, s: &Show, cancel: &str) {
             let Some(conn) = self.conn() else {
                 return;
             };
@@ -840,21 +991,29 @@ mod backend {
                 Show::Close if self.last == 0 => return,
                 Show::Close => {
                     let id = std::mem::take(&mut self.last);
+                    self.button.store(0, Ordering::SeqCst);
                     conn.call_method(Some(DEST), PATH, Some(DEST), "CloseNotification", &(id,))
                         .map(|_| ())
                 }
                 Show::Note {
                     title, body, kind, ..
-                } => conn
-                    .call_method(
+                } => {
+                    let key = cancel_of(s).filter(|_| self.actions(&conn)).map(cancel_arg);
+                    let action = key.as_deref().map(|k| (k, cancel));
+                    conn.call_method(
                         Some(DEST),
                         PATH,
                         Some(DEST),
                         "Notify",
-                        &notify_args(self.last, title, body, *kind),
+                        &notify_args(self.last, title, body, *kind, action),
                     )
                     .and_then(|m| m.body().deserialize::<u32>())
-                    .map(|id| self.last = id),
+                    .map(|id| {
+                        self.last = id;
+                        let shown = if key.is_some() { id } else { 0 };
+                        self.button.store(shown, Ordering::SeqCst);
+                    })
+                }
             };
             match r {
                 Ok(()) => self.failed = false,
@@ -867,18 +1026,21 @@ mod backend {
 #[cfg(windows)]
 mod backend {
     use windows::Data::Xml::Dom::XmlDocument;
+    use windows::Foundation::TypedEventHandler;
     use windows::UI::Notifications::{
-        NotificationData, ToastNotification, ToastNotificationManager, ToastNotifier,
+        NotificationData, ToastActivatedEventArgs, ToastNotification, ToastNotificationManager,
+        ToastNotifier,
     };
     use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
         RegCreateKeyExW, RegSetValueExW,
     };
-    use windows::core::{HSTRING, PCWSTR};
+    use windows::core::{HSTRING, IInspectable, Interface, PCWSTR, Ref};
 
     use super::{
-        APP_USER_MODEL_ID, Backend, Call, Kind, OnScreen, Show, toast_icon, toast_value, toast_xml,
+        APP_USER_MODEL_ID, Backend, Call, Kind, OnCancel, OnScreen, Show, cancel_id, cancel_of,
+        toast_icon, toast_value, toast_xml,
     };
 
     /// The group of a copy's toast; its tag is the copy's id.
@@ -890,8 +1052,8 @@ mod backend {
         screen: OnScreen,
     }
 
-    pub fn open() -> Box<dyn Backend + Send> {
-        let toasts = Toasts::open()
+    pub fn open(on_cancel: OnCancel) -> Box<dyn Backend + Send> {
+        let toasts = Toasts::open(on_cancel)
             .map_err(|e| eprintln!("floe: no toasts, notifications go to the tray icon: {e}"))
             .ok();
         Box::new(Windows {
@@ -902,6 +1064,11 @@ mod backend {
 
     struct Toasts {
         notifier: ToastNotifier,
+        /// What a toast's cancel button does.
+        on_cancel: OnCancel,
+        /// The toast with a cancel button on screen and its copy, kept so
+        /// that its `Activated` is heard.
+        held: Option<(u64, ToastNotification)>,
         /// Of the last progress data; Windows drops data older than shown.
         seq: u32,
         /// An update or removal failed and was logged.
@@ -968,8 +1135,22 @@ mod backend {
         r
     }
 
+    /// Calls `on_cancel` for the copy whose cancel button `args` (of
+    /// `Activated`) says was pressed; a click elsewhere on the toast does
+    /// nothing.
+    fn activated(on_cancel: &OnCancel, args: &Ref<IInspectable>) {
+        let arg = args
+            .as_ref()
+            .and_then(|a| a.cast::<ToastActivatedEventArgs>().ok())
+            .and_then(|a| a.Arguments().ok());
+        if let Some(id) = arg.and_then(|a| cancel_id(&a.to_string_lossy())) {
+            eprintln!("floe: copy {id:016x}: cancel pressed");
+            on_cancel(id);
+        }
+    }
+
     impl Toasts {
-        fn open() -> Result<Toasts, String> {
+        fn open(on_cancel: OnCancel) -> Result<Toasts, String> {
             register()?;
             let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(
                 APP_USER_MODEL_ID,
@@ -977,6 +1158,8 @@ mod backend {
             .map_err(|e| e.to_string())?;
             Ok(Toasts {
                 notifier,
+                on_cancel,
+                held: None,
                 seq: 0,
                 failed: false,
             })
@@ -996,7 +1179,7 @@ mod backend {
             Ok(data)
         }
 
-        fn show(&mut self, s: &Show, copy: Option<u64>) -> windows::core::Result<()> {
+        fn show(&mut self, s: &Show, copy: Option<u64>, cancel: &str) -> windows::core::Result<()> {
             let Show::Note {
                 title,
                 body,
@@ -1007,8 +1190,14 @@ mod backend {
             else {
                 return Ok(());
             };
+            let button = cancel_of(s).filter(|c| copy == Some(*c));
             let xml = XmlDocument::new()?;
-            xml.LoadXml(&HSTRING::from(toast_xml(title, body, *kind)))?;
+            xml.LoadXml(&HSTRING::from(toast_xml(
+                title,
+                body,
+                *kind,
+                button.map(|c| (cancel, c)),
+            )))?;
             let toast = ToastNotification::CreateToastNotification(&xml)?;
             if let Some(c) = copy {
                 toast.SetTag(&tag(c))?;
@@ -1016,6 +1205,18 @@ mod backend {
             }
             if let Kind::Progress(pct) = kind {
                 toast.SetData(&self.data(*pct, amount)?)?;
+            }
+            if let Some(c) = button {
+                let on_cancel = self.on_cancel.clone();
+                toast.Activated(&TypedEventHandler::new(
+                    move |_: Ref<ToastNotification>, args: Ref<IInspectable>| {
+                        activated(&on_cancel, &args);
+                        Ok(())
+                    },
+                ))?;
+                self.held = Some((c, toast.clone()));
+            } else if copy.is_some() && self.held.as_ref().map(|h| h.0) == copy {
+                self.held = None;
             }
             self.notifier.Show(&toast)
         }
@@ -1037,7 +1238,10 @@ mod backend {
                 .map(|_| ())
         }
 
-        fn remove(&self, copy: u64) -> windows::core::Result<()> {
+        fn remove(&mut self, copy: u64) -> windows::core::Result<()> {
+            if self.held.as_ref().map(|h| h.0) == Some(copy) {
+                self.held = None;
+            }
             ToastNotificationManager::History()?.RemoveGroupedTagWithId(
                 &tag(copy),
                 &HSTRING::from(GROUP),
@@ -1046,10 +1250,10 @@ mod backend {
         }
 
         /// Does `call`; an error of a toast shown means none can be.
-        fn call(&mut self, call: Call, s: &Show) -> Result<(), String> {
+        fn call(&mut self, call: Call, s: &Show, cancel: &str) -> Result<(), String> {
             let (r, fatal) = match call {
-                Call::New(copy) => (self.show(s, copy), true),
-                Call::Replace(copy) => (self.show(s, Some(copy)), true),
+                Call::New(copy) => (self.show(s, copy, cancel), true),
+                Call::Replace(copy) => (self.show(s, Some(copy), cancel), true),
                 Call::Update(copy) => (self.update(s, copy), false),
                 Call::Remove(copy) => (self.remove(copy), false),
             };
@@ -1088,11 +1292,11 @@ mod backend {
     }
 
     impl Backend for Windows {
-        fn show(&mut self, s: &Show) {
+        fn show(&mut self, s: &Show, cancel: &str) {
             let in_place = self.toasts.is_some();
             for call in self.screen.calls(s, in_place) {
                 if let Some(t) = &mut self.toasts {
-                    match t.call(call, s) {
+                    match t.call(call, s, cancel) {
                         Ok(()) => continue,
                         Err(e) => {
                             eprintln!(
@@ -1110,17 +1314,17 @@ mod backend {
 
 #[cfg(target_os = "macos")]
 mod backend {
-    use super::{Backend, Call, OnScreen, Show};
+    use super::{Backend, Call, OnCancel, OnScreen, Show};
 
     /// `osascript -e 'display notification ...'`. A banner cannot be
     /// updated or taken back: a copy shows one at its start and one at its
-    /// end.
+    /// end. It has no buttons either.
     #[derive(Default)]
     pub struct Script {
         screen: OnScreen,
     }
 
-    pub fn open() -> Box<dyn Backend + Send> {
+    pub fn open(_: OnCancel) -> Box<dyn Backend + Send> {
         Box::new(Script::default())
     }
 
@@ -1130,7 +1334,7 @@ mod backend {
     }
 
     impl Backend for Script {
-        fn show(&mut self, s: &Show) {
+        fn show(&mut self, s: &Show, _: &str) {
             let Show::Note { title, body, .. } = s else {
                 self.screen.calls(s, false);
                 return;
@@ -1159,16 +1363,16 @@ mod backend {
 
 #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 mod backend {
-    use super::{Backend, Show};
+    use super::{Backend, OnCancel, Show};
 
     struct Log;
 
-    pub fn open() -> Box<dyn Backend + Send> {
+    pub fn open(_: OnCancel) -> Box<dyn Backend + Send> {
         Box::new(Log)
     }
 
     impl Backend for Log {
-        fn show(&mut self, s: &Show) {
+        fn show(&mut self, s: &Show, _: &str) {
             if let Show::Note { title, body, .. } = s {
                 eprintln!("floe: {title}: {body}");
             }
@@ -1339,6 +1543,7 @@ mod tests {
             M::CalledOff,
             M::NeedsAccess,
             M::NeedsAccessBody,
+            M::Cancel,
         ];
         for m in all {
             let en = m.text(Lang::En);
@@ -1602,21 +1807,95 @@ mod tests {
     #[test]
     fn toast_xml_escapes_its_text() {
         assert_eq!(
-            toast_xml("a & b", "x < y \"q\" 'z' 파일 > 1", Kind::Failed),
+            toast_xml("a & b", "x < y \"q\" 'z' 파일 > 1", Kind::Failed, None),
             "<toast><visual><binding template=\"ToastGeneric\"><text>a &amp; b</text>\
              <text>x &lt; y &quot;q&quot; &apos;z&apos; 파일 &gt; 1</text></binding></visual></toast>"
         );
         assert_eq!(
-            toast_xml("파일 받는 중 <&>", "ignored", Kind::Progress(5)),
+            toast_xml("파일 받는 중 <&>", "ignored", Kind::Progress(5), None),
             "<toast><visual><binding template=\"ToastGeneric\"><text>파일 받는 중 &lt;&amp;&gt;</text>\
              <progress value=\"{progressValue}\" status=\"{progressStatus}\"/>\
              </binding></visual><audio silent=\"true\"/></toast>"
+        );
+        assert_eq!(
+            toast_xml("t", "b", Kind::Progress(5), Some(("A <b>", 0xab))),
+            "<toast><visual><binding template=\"ToastGeneric\"><text>t</text>\
+             <progress value=\"{progressValue}\" status=\"{progressStatus}\"/>\
+             </binding></visual><actions><action content=\"A &lt;b&gt;\" \
+             arguments=\"floe-cancel-00000000000000ab\" activationType=\"foreground\"/>\
+             </actions><audio silent=\"true\"/></toast>"
+        );
+        // Only progress has a button.
+        assert_eq!(
+            toast_xml("t", "b", Kind::Failed, Some(("x", 1))),
+            toast_xml("t", "b", Kind::Failed, None)
         );
         assert_eq!(xml_text("&amp;"), "&amp;amp;");
         assert_eq!(toast_value(0), "0.00");
         assert_eq!(toast_value(37), "0.37");
         assert_eq!(toast_value(100), "1.00");
         assert_eq!(toast_value(200), "1.00");
+    }
+
+    #[test]
+    fn only_the_progress_of_a_copy_has_a_cancel_button() {
+        assert_eq!(cancel_of(&note(Kind::Progress(3), Some(ID))), Some(ID));
+        assert_eq!(cancel_of(&note(Kind::Progress(3), None)), None);
+        assert_eq!(cancel_of(&note(Kind::Done, Some(ID))), None);
+        assert_eq!(cancel_of(&note(Kind::Failed, Some(ID))), None);
+        assert_eq!(cancel_of(&Show::Close), None);
+        let mut p = Planner::new(Lang::Ko, PACE);
+        assert_eq!(p.cancel_text(), "취소");
+        p.set_lang(Lang::De);
+        assert_eq!(p.cancel_text(), "Abbrechen");
+    }
+
+    #[test]
+    fn a_cancel_button_hands_back_its_copy() {
+        for id in [0, 1, ID, u64::MAX] {
+            assert_eq!(cancel_id(&cancel_arg(id)), Some(id));
+        }
+        assert_eq!(cancel_arg(ID), "floe-cancel-00000000000000ab");
+        assert_eq!(cancel_id("floe-cancel-00000000000000AB"), Some(ID));
+        for not in [
+            "",
+            "default",
+            "floe-cancel-",
+            "floe-cancel-ab",
+            "floe-cancel-+000000000000000ab",
+            "floe-cancel-+00000000000000a",
+            "floe-cancel-00000000000000abc",
+            "floe-cancel-0000000000000zab",
+            "other-cancel-00000000000000ab",
+        ] {
+            assert_eq!(cancel_id(not), None, "{not:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_shows_the_button_where_the_server_can_and_answers_only_its_own() {
+        let caps = |c: &[&str]| c.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(backend::has_actions(&caps(&[
+            "body",
+            "actions",
+            "persistence"
+        ])));
+        assert!(!backend::has_actions(&caps(&["body", "body-markup"])));
+        assert!(!backend::has_actions(&[]));
+
+        let key = cancel_arg(ID);
+        assert_eq!(backend::pressed(7, &key, 7), Some(ID));
+        assert_eq!(backend::pressed(7, &key, 8), None, "another notification");
+        assert_eq!(backend::pressed(7, &key, 0), None, "none with a button");
+        assert_eq!(backend::pressed(0, &key, 0), None);
+        assert_eq!(backend::pressed(7, "default", 7), None, "not the button");
+
+        let (.., actions, _, _) =
+            backend::notify_args(0, "t", "b", Kind::Progress(1), Some((&key, "취소")));
+        assert_eq!(actions, [key.as_str(), "취소"]);
+        let (.., actions, _, _) = backend::notify_args(0, "t", "b", Kind::Progress(1), None);
+        assert!(actions.is_empty());
     }
 
     #[test]
@@ -1641,7 +1920,7 @@ mod tests {
     #[test]
     #[ignore = "needs a session bus with a notification daemon"]
     fn real_notifications_go_to_the_session_bus() {
-        let mut bus = backend::open();
+        let mut bus = backend::open(std::sync::Arc::new(|_| {}));
         let gib = 1u64 << 30;
         for lang in [Lang::En, Lang::Ko] {
             let t0 = Instant::now();
@@ -1666,11 +1945,91 @@ mod tests {
             ];
             for (i, n) in notices.iter().enumerate() {
                 if let Some(s) = p.plan(n, t0 + Duration::from_secs(i as u64 * 2)) {
-                    bus.show(&s);
+                    bus.show(&s, p.cancel_text());
                     shows.push(s);
                 }
             }
             assert_eq!(shows.len(), 4, "{shows:?}");
         }
+    }
+
+    /// A notification that fails connects the bus again: the cancel button
+    /// of the next one is heard on the new connection, once. For a
+    /// stand-in server whose first `Notify` fails (see the report of this
+    /// change); run with `--ignored`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs a stand-in notification daemon whose first Notify fails"]
+    fn a_cancel_button_is_heard_after_the_bus_is_connected_again() {
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let mut bus = backend::open(std::sync::Arc::new(move |id| {
+            let _ = lock(&tx).send(id);
+        }));
+        let t0 = Instant::now();
+        let mut p = Planner::new(Lang::En, PACE);
+        p.plan(&receiving(0, 3000), t0);
+        let first = p
+            .plan(&receiving(1000, 3000), t0 + Duration::from_secs(1))
+            .unwrap();
+        bus.show(&first, p.cancel_text());
+        let next = p
+            .plan(&receiving(2000, 3000), t0 + Duration::from_secs(2))
+            .unwrap();
+        bus.show(&next, p.cancel_text());
+        // The listener of the connection that failed has ended.
+        let listeners = || {
+            std::fs::read_dir("/proc/self/task")
+                .unwrap()
+                .filter_map(|t| std::fs::read_to_string(t.ok()?.path().join("comm")).ok())
+                .filter(|c| c.trim() == "notify-actions")
+                .count()
+        };
+        let t1 = Instant::now();
+        while listeners() != 1 && t1.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(listeners(), 1);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(60)), Ok(ID));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "pressed once"
+        );
+    }
+
+    /// Shows the progress of a copy and waits a minute for its cancel
+    /// button to be pressed: by hand, or on Linux by a stand-in server that
+    /// presses it (see the report of this change); run with `--ignored`.
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    #[ignore = "needs a desktop whose notifications have buttons"]
+    fn a_pressed_cancel_button_calls_off_its_copy() {
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let mut bus = backend::open(std::sync::Arc::new(move |id| {
+            let _ = lock(&tx).send(id);
+        }));
+        let t0 = Instant::now();
+        let mut p = Planner::new(Lang::Ko, PACE);
+        p.plan(&receiving(0, 2000), t0);
+        let s = p
+            .plan(&receiving(1000, 2000), t0 + Duration::from_secs(1))
+            .unwrap();
+        bus.show(&s, p.cancel_text());
+        let pressed = rx.recv_timeout(Duration::from_secs(60));
+        assert_eq!(pressed, Ok(ID));
+        // Called off: the same place says so, without a button.
+        let off = Notice::NotReceived {
+            id: ID,
+            why: Reason::CalledOff,
+        };
+        let s = p.plan(&off, t0 + Duration::from_secs(2)).unwrap();
+        bus.show(&s, p.cancel_text());
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "pressed once"
+        );
     }
 }

@@ -37,7 +37,7 @@ use std::io;
 use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -587,11 +587,24 @@ pub struct Files {
     shared: Arc<Shared>,
 }
 
+/// Every [`Files`] of the process, for [`cancel_copy`].
+static ALL: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
+
+/// Drops copy `id` with its folder in whichever [`Files`] of this process
+/// receives it, as [`Files::cancel_copy`]: the cancel button of the copy's
+/// notification, which does not know whose file channel brings it.
+pub fn cancel_copy(id: u64) {
+    let all: Vec<Arc<Shared>> = lock(&ALL).iter().filter_map(Weak::upgrade).collect();
+    for s in all {
+        drop_copy(&s, id);
+    }
+}
+
 impl Files {
     /// Receives into folders under `root`; `deliver` puts a received copy on
     /// the clipboard.
     pub fn new(root: PathBuf, deliver: Deliver) -> Files {
-        Files {
+        let f = Files {
             shared: Arc::new(Shared {
                 root,
                 deliver,
@@ -610,7 +623,12 @@ impl Files {
                 #[cfg(test)]
                 room: Mutex::new(None),
             }),
-        }
+        };
+        let mut all = lock(&ALL);
+        all.retain(|w| w.strong_count() > 0);
+        all.push(Arc::downgrade(&f.shared));
+        drop(all);
+        f
     }
 
     /// Uses `conn`, a file channel whose stream `socket` is a clone of, in
@@ -677,7 +695,7 @@ impl Files {
             note(&format!("copy {id:016x} not sent: {WHY_CLOSED}"));
             self.shared.not_sent(id, Reason::ConnectionLost);
         }
-        self.drop_incoming(|_, _| true);
+        drop_incoming(&self.shared, |_, _| true);
     }
 
     pub fn attached(&self) -> bool {
@@ -795,7 +813,7 @@ impl Files {
     /// with its folder, unless it is a drag's or a paste reads it already.
     /// Returns at once: the folder is removed on another thread.
     pub fn cancel_incoming(&self) {
-        self.drop_incoming(|st, pasting| {
+        drop_incoming(&self.shared, |st, pasting| {
             let Some(id) = st.receiving else {
                 return true;
             };
@@ -816,31 +834,10 @@ impl Files {
     }
 
     /// Drops copy `id` with its folder if it is the one being received,
-    /// whatever it is for. Returns at once, as [`Files::cancel_incoming`].
+    /// whatever it is for, and has the peer stop sending it. Returns at
+    /// once, as [`Files::cancel_incoming`].
     pub fn cancel_copy(&self, id: u64) {
-        self.drop_incoming(|st, _| st.receiving == Some(id));
-    }
-
-    /// Drops the copy being received, if any, when `drop` says so of it.
-    fn drop_incoming(&self, drop: impl FnOnce(&In, &Pasting) -> bool) {
-        let (id, taken) = {
-            let mut st = lock(&self.shared.incoming);
-            if !drop(&st, &lock(&self.shared.pasting)) {
-                return;
-            }
-            st.cancels += 1;
-            st.drag = false;
-            (st.receiving.take(), st.current.take())
-        };
-        if let Some(id) = id {
-            note(&format!("copy {id:016x} called off"));
-            self.shared.not_received(id, Reason::CalledOff);
-        }
-        // When the read thread has the copy out, it removes the folder itself
-        // once it sees `cancels` moved on.
-        if let Some(inc) = taken {
-            discard(inc);
-        }
+        drop_copy(&self.shared, id);
     }
 
     /// What of a local clipboard change goes to the peer as `ClipOffer`: a
@@ -861,6 +858,41 @@ impl Files {
 impl Drop for Files {
     fn drop(&mut self) {
         self.detach();
+    }
+}
+
+/// Drops copy `id` with its folder if `s` receives it, and tells the peer,
+/// which stops sending it.
+fn drop_copy(s: &Shared, id: u64) {
+    let mut dropped = false;
+    drop_incoming(s, |st, _| {
+        dropped = st.receiving == Some(id);
+        dropped
+    });
+    if dropped {
+        s.refuse(id);
+    }
+}
+
+/// Drops the copy `s` receives, if any, when `drop` says so of it.
+fn drop_incoming(s: &Shared, drop: impl FnOnce(&In, &Pasting) -> bool) {
+    let (id, taken) = {
+        let mut st = lock(&s.incoming);
+        if !drop(&st, &lock(&s.pasting)) {
+            return;
+        }
+        st.cancels += 1;
+        st.drag = false;
+        (st.receiving.take(), st.current.take())
+    };
+    if let Some(id) = id {
+        note(&format!("copy {id:016x} called off"));
+        s.not_received(id, Reason::CalledOff);
+    }
+    // When the read thread has the copy out, it removes the folder itself
+    // once it sees `cancels` moved on.
+    if let Some(inc) = taken {
+        discard(inc);
     }
 }
 
@@ -1374,6 +1406,9 @@ pub(crate) mod tests {
                 Channel::peek(&s, Duration::from_secs(5)).unwrap(),
                 Some(Channel::Files)
             );
+            // As the server does: the wait of `peek` would close an idle
+            // channel.
+            s.set_read_timeout(None).unwrap();
             let socket = s.try_clone().unwrap();
             (Conn::server_for(s, "pw", Channel::Files).unwrap(), socket)
         });
@@ -1516,6 +1551,7 @@ pub(crate) mod tests {
         let server = thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
             Channel::peek(&s, Duration::from_secs(5)).unwrap();
+            s.set_read_timeout(None).unwrap();
             let socket = s.try_clone().unwrap();
             (Conn::server_for(s, "pw", Channel::Files).unwrap(), socket)
         });
@@ -1754,6 +1790,41 @@ pub(crate) mod tests {
                 other => panic!("{other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn a_copy_called_off_by_id_stops_its_sender() {
+        let t = TempDir::new("cancel-stops-sender");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("big.bin"), vec![1u8; 64 << 20]).unwrap();
+        let (a, _a_rx, b, _b_rx) = pair(&t);
+        let sent = watched(&a, false);
+        let wait = Duration::from_secs(10);
+        let id = a.send(vec![src.join("big.bin")]).unwrap();
+        let started = Instant::now();
+        while lock(&b.shared.incoming).receiving != Some(id) {
+            assert!(started.elapsed() < wait, "the offer never came");
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Nothing calls it off on the sending side: the receiver's word
+        // stops it.
+        b.cancel_copy(id);
+        let end = loop {
+            match sent.recv_timeout(wait).unwrap() {
+                e @ (Finished::SendFailed { id: i, .. } | Finished::Sent { id: i }) if i == id => {
+                    break e;
+                }
+                _ => continue,
+            }
+        };
+        assert_eq!(
+            end,
+            Finished::SendFailed {
+                id,
+                why: WHY_REFUSED.into()
+            }
+        );
     }
 
     #[test]
@@ -2743,6 +2814,35 @@ pub(crate) mod tests {
         ));
         assert_eq!(p.receiving(), None);
         assert_eq!(*lock(&p.paste.withdrawn), [1], "nothing more taken off");
+    }
+
+    #[test]
+    fn a_copy_is_called_off_by_id_in_whichever_files_receives_it() {
+        let t = TempDir::new("cancel-anywhere");
+        let mut a = pasting(&t);
+        let u = TempDir::new("cancel-anywhere-b");
+        let mut b = pasting(&u);
+        // Ids no other test receives: the call reaches every Files.
+        let (x, y) = (0x6e33_0000_0000_0001, 0x6e33_0000_0000_0002);
+        a.offer(x, 100);
+        a.wait_coming(x);
+        b.offer(y, 100);
+        b.wait_coming(y);
+        cancel_copy(0x6e33_0000_0000_0003);
+        assert_eq!((a.receiving(), b.receiving()), (Some(x), Some(y)));
+        cancel_copy(y);
+        assert!(matches!(
+            next_notice(&b.says),
+            Notice::NotReceived {
+                id,
+                why: Reason::CalledOff
+            } if id == y
+        ));
+        assert_eq!((a.receiving(), b.receiving()), (Some(x), None));
+        // A dropped Files is not reached any more, and nothing fails.
+        drop(b);
+        cancel_copy(x);
+        assert_eq!(a.receiving(), None);
     }
 
     #[test]
