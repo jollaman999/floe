@@ -29,6 +29,9 @@
 //! and printed as `got file NAME SIZE sha256 HEX` per file, NAME relative to
 //! the copy, then `got files N` with the number of top-level items.
 //!
+//! It makes a key of its own as it starts and prints `key FINGERPRINT`; give
+//! the client `SECRET-FINGERPRINT` as its pairing string.
+//!
 //! usage: fake_server [--listen ADDR] [--incoming DIR] --secret SECRET
 
 use std::io::{self, BufRead, Write};
@@ -42,7 +45,7 @@ use std::time::Duration;
 
 use clip::files::{self, Files};
 use proto::{
-    Channel, ClipJoiner, Conn, ConnWriter, DEFAULT_PORT, MotionFilter, MotionSender, Msg,
+    Channel, ClipJoiner, Conn, ConnWriter, DEFAULT_PORT, Identity, MotionFilter, MotionSender, Msg,
     PROTOCOL_VERSION,
 };
 
@@ -126,6 +129,7 @@ fn print_files(base: &Path, path: &Path) {
 fn accept_loop(
     listener: TcpListener,
     secret: String,
+    identity: Arc<Identity>,
     files: Arc<Files>,
 ) -> mpsc::Receiver<(TcpStream, SocketAddr)> {
     let (tx, rx) = mpsc::channel();
@@ -136,7 +140,7 @@ fn accept_loop(
                     let r = stream
                         .try_clone()
                         .map_err(proto::ProtoError::from)
-                        .and_then(|socket| file_channel(stream, socket, &secret));
+                        .and_then(|socket| file_channel(stream, socket, &secret, &identity));
                     match r {
                         Ok((conn, socket)) => match files.attach(conn, socket) {
                             Ok(()) => say(&format!("file channel from {from}")),
@@ -164,8 +168,9 @@ fn file_channel(
     stream: TcpStream,
     socket: TcpStream,
     secret: &str,
+    identity: &Identity,
 ) -> Result<(Conn, TcpStream), proto::ProtoError> {
-    let mut conn = Conn::server_for(stream, secret, Channel::Files)?;
+    let mut conn = Conn::server_for(stream, secret, identity, Channel::Files)?;
     match conn.recv()? {
         Msg::Welcome { .. } => {}
         other => say(&format!("file channel named no session: got {other:?}")),
@@ -192,13 +197,15 @@ fn serve(
             say(&format!("got files {}", paths.len()));
         }),
     ));
-    let accepted = accept_loop(listener, secret.to_owned(), files.clone());
+    let identity = Arc::new(Identity::generate()?);
+    say(&format!("key {}", identity.fingerprint()));
+    let accepted = accept_loop(listener, secret.to_owned(), identity.clone(), files.clone());
     say(&format!("listening {addr}"));
     let mut lines = io::stdin().lock().lines();
     loop {
         let (stream, from) = accepted.recv()?;
         stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-        let mut conn = match Conn::server(stream.try_clone()?, secret) {
+        let mut conn = match Conn::server(stream.try_clone()?, secret, &identity) {
             Ok(c) => c,
             Err(e) => {
                 say(&format!("handshake from {from} failed: {e}"));

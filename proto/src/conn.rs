@@ -12,6 +12,7 @@ use crate::crypto::{
     RANDOM_LEN, SessionKeys, TAG_LEN,
 };
 use crate::error::ProtoError;
+use crate::identity::{Fingerprint, Identity, PUBLIC_LEN, SIGNATURE_LEN, ServerKey};
 use crate::motion::{MotionKey, MotionReceiver, MotionSender};
 use crate::msg::Msg;
 use crate::sock::PrivateClone;
@@ -21,6 +22,12 @@ const MAGIC: [u8; 4] = *b"FLOE";
 const FILES_MAGIC: [u8; 4] = *b"FLOF";
 const HELLO_LEN: usize = MAGIC.len() + 2 + RANDOM_LEN;
 const PEEK_PAUSE: Duration = Duration::from_millis(10);
+/// The handshake's last flight: the server's key and its signature over the
+/// transcript, sealed with the session's identity key.
+const IDENTITY_LEN: usize = PUBLIC_LEN + SIGNATURE_LEN + TAG_LEN;
+/// Put before the transcript the server signs, so the signature is good for
+/// nothing else.
+const SIGN_LABEL: &[u8] = b"floe v7 server identity\0";
 
 /// What a TCP connection to the server port carries. The first four bytes of
 /// the handshake tell it: `FLOE` for the control channel, `FLOF` for a file
@@ -98,6 +105,7 @@ pub struct Conn {
     writer: ConnWriter,
     udp_tx: MotionKey,
     udp_rx: MotionKey,
+    server_key: Option<ServerKey>,
 }
 
 /// Receiving half of a [`Conn`], for use on its own thread.
@@ -205,6 +213,44 @@ fn transcript(
     t
 }
 
+/// What the server signs: the label and the transcript. The transcript
+/// holds both PAKE points, so a signature made in one connection does not
+/// fit another, not even one relayed by someone who holds the secret.
+fn to_sign(t: &[u8]) -> Vec<u8> {
+    let mut m = Vec::with_capacity(SIGN_LABEL.len() + t.len());
+    m.extend_from_slice(SIGN_LABEL);
+    m.extend_from_slice(t);
+    m
+}
+
+/// The server's last flight.
+fn identity_flight(
+    keys: &SessionKeys,
+    identity: &Identity,
+    t: &[u8],
+) -> Result<Vec<u8>, ProtoError> {
+    let mut out = Vec::with_capacity(IDENTITY_LEN);
+    out.extend_from_slice(identity.key().bytes());
+    out.extend_from_slice(&identity.sign(&to_sign(t)));
+    crypto::seal(&keys.identity, 0, &[], &mut out, 0)?;
+    Ok(out)
+}
+
+/// The server's key from its last flight, once its signature checks out.
+fn read_identity_flight(
+    keys: &SessionKeys,
+    t: &[u8],
+    flight: &mut [u8; IDENTITY_LEN],
+) -> Result<ServerKey, ProtoError> {
+    let plain = crypto::open(&keys.identity, 0, &[], flight)?;
+    let (key, signature) = plain.split_at(PUBLIC_LEN);
+    let key = ServerKey::from_bytes(key.try_into().map_err(|_| ProtoError::Truncated)?);
+    if !key.verifies(&to_sign(t), signature) {
+        return Err(ProtoError::BadSignature);
+    }
+    Ok(key)
+}
+
 fn next_counter(counter: &mut u64) -> Result<u64, ProtoError> {
     let n = *counter;
     *counter = n.checked_add(1).ok_or(ProtoError::NonceExhausted)?;
@@ -247,20 +293,33 @@ fn read_frame<R: Read>(r: &mut R, key: &LessSafeKey, counter: &mut u64) -> Resul
 }
 
 impl Conn {
-    /// Runs the client side of the handshake on a connected stream.
-    pub fn client(stream: TcpStream, secret: &str) -> Result<Conn, ProtoError> {
-        Conn::client_for(stream, secret, Channel::Control)
+    /// Runs the client side of the handshake on a connected stream. The
+    /// server must prove it holds the key `expect` names
+    /// ([`ProtoError::ServerChanged`] if not); with `None` any key it proves
+    /// it holds is taken, and [`Conn::server_key`] tells which.
+    pub fn client(
+        stream: TcpStream,
+        secret: &str,
+        expect: Option<&Fingerprint>,
+    ) -> Result<Conn, ProtoError> {
+        Conn::client_for(stream, secret, expect, Channel::Control)
     }
 
-    /// Runs the server side of the handshake on an accepted stream.
-    pub fn server(stream: TcpStream, secret: &str) -> Result<Conn, ProtoError> {
-        Conn::server_for(stream, secret, Channel::Control)
+    /// Runs the server side of the handshake on an accepted stream, signing
+    /// it with `identity`.
+    pub fn server(
+        stream: TcpStream,
+        secret: &str,
+        identity: &Identity,
+    ) -> Result<Conn, ProtoError> {
+        Conn::server_for(stream, secret, identity, Channel::Control)
     }
 
     /// [`Conn::client`] for a connection that carries `channel`.
     pub fn client_for(
         stream: TcpStream,
         secret: &str,
+        expect: Option<&Fingerprint>,
         channel: Channel,
     ) -> Result<Conn, ProtoError> {
         let magic = channel.magic();
@@ -303,13 +362,24 @@ impl Conn {
         if !keys.verify_confirm(LABEL_SERVER, &t, server_confirm) {
             return Err(ProtoError::SecretMismatch);
         }
-        Conn::new(
+        let mut flight = [0u8; IDENTITY_LEN];
+        stream.read_exact(&mut flight)?;
+        let server_key = read_identity_flight(&keys, &t, &mut flight)?;
+        let got = server_key.fingerprint();
+        if let Some(&expected) = expect
+            && got != expected
+        {
+            return Err(ProtoError::ServerChanged { expected, got });
+        }
+        let mut conn = Conn::new(
             stream,
             keys.tcp_s2c,
             keys.tcp_c2s,
             keys.udp_c2s,
             keys.udp_s2c,
-        )
+        )?;
+        conn.server_key = Some(server_key);
+        Ok(conn)
     }
 
     /// [`Conn::server`] for a connection that carries `channel`; a client
@@ -317,7 +387,21 @@ impl Conn {
     pub fn server_for(
         stream: TcpStream,
         secret: &str,
+        identity: &Identity,
         channel: Channel,
+    ) -> Result<Conn, ProtoError> {
+        Conn::server_with(stream, secret, channel, |keys, t| {
+            identity_flight(keys, identity, t)
+        })
+    }
+
+    /// [`Conn::server_for`] with `last` making the last flight from the
+    /// session keys and the transcript.
+    fn server_with(
+        stream: TcpStream,
+        secret: &str,
+        channel: Channel,
+        last: impl FnOnce(&SessionKeys, &[u8]) -> Result<Vec<u8>, ProtoError>,
     ) -> Result<Conn, ProtoError> {
         let magic = channel.magic();
         if secret.is_empty() {
@@ -359,6 +443,9 @@ impl Conn {
         if !keys.verify_confirm(LABEL_CLIENT, &t, &client_confirm) {
             return Err(ProtoError::SecretMismatch);
         }
+        // Only to a client that proved it holds the secret: no one else
+        // learns which key this server has.
+        stream.write_all(&last(&keys, &t)?)?;
         Conn::new(
             stream,
             keys.tcp_c2s,
@@ -392,7 +479,14 @@ impl Conn {
             },
             udp_tx: MotionKey::new(udp_tx),
             udp_rx: MotionKey::new(udp_rx),
+            server_key: None,
         })
+    }
+
+    /// The client's side: the key the server proved it holds. `None` on the
+    /// server's side.
+    pub fn server_key(&self) -> Option<ServerKey> {
+        self.server_key
     }
 
     pub fn send(&mut self, msg: &Msg) -> Result<(), ProtoError> {
@@ -583,27 +677,43 @@ mod tests {
     const SECS5: Option<Duration> = Some(Duration::from_secs(5));
 
     /// The handshake flights in order: whether the client sends it, and its length.
-    const FLIGHTS: [(bool, usize); 5] = [
+    const FLIGHTS: [(bool, usize); 6] = [
         (true, HELLO_LEN),
         (false, HELLO_LEN),
         (true, PAKE1_LEN),
         (false, PAKE2_LEN + CONFIRM_LEN),
         (true, CONFIRM_LEN),
+        (false, IDENTITY_LEN),
     ];
 
     type Ends = (Result<Conn, ProtoError>, Result<Conn, ProtoError>);
 
+    fn identity() -> Arc<Identity> {
+        Arc::new(Identity::generate().unwrap())
+    }
+
     fn pair(client_secret: &'static str, server_secret: &'static str, channel: Channel) -> Ends {
+        pair_as(client_secret, server_secret, channel, identity(), None)
+    }
+
+    /// A handshake with a server that holds `id`, the client expecting `expect`.
+    fn pair_as(
+        client_secret: &'static str,
+        server_secret: &'static str,
+        channel: Channel,
+        id: Arc<Identity>,
+        expect: Option<Fingerprint>,
+    ) -> Ends {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
             s.set_read_timeout(SECS5).unwrap();
-            Conn::server_for(s, server_secret, channel)
+            Conn::server_for(s, server_secret, &id, channel)
         });
         let s = TcpStream::connect(addr).unwrap();
         s.set_read_timeout(SECS5).unwrap();
-        let client = Conn::client_for(s, client_secret, channel);
+        let client = Conn::client_for(s, client_secret, expect.as_ref(), channel);
         (client, server.join().unwrap())
     }
 
@@ -624,12 +734,12 @@ mod tests {
         let server = thread::spawn(move || {
             let (s, _) = to_server.accept().unwrap();
             s.set_read_timeout(SECS5).unwrap();
-            Conn::server_for(s, server_secret, channels.1)
+            Conn::server_for(s, server_secret, &identity(), channels.1)
         });
         let client = thread::spawn(move || {
             let s = TcpStream::connect(relay_addr).unwrap();
             s.set_read_timeout(SECS5).unwrap();
-            Conn::client_for(s, client_secret, channels.0)
+            Conn::client_for(s, client_secret, None, channels.0)
         });
         let (mut cs, _) = to_relay.accept().unwrap();
         let mut ss = TcpStream::connect(server_addr).unwrap();
@@ -703,10 +813,11 @@ mod tests {
         for (c, s) in [("secret-a", "secret-b"), ("secret-b", "secret-a")] {
             let (ends, flights) = relay(c, s, (Channel::Control, Channel::Control), untouched);
             assert!(both_mismatch(&ends));
-            // Every flight went, at its usual length: neither side stops early
-            // or tells whose secret is the odd one out.
+            // Every flight up to the confirms went, at its usual length:
+            // neither side stops early or tells whose secret is the odd one
+            // out. The server's key goes to no one who failed.
             let lens: Vec<usize> = flights.iter().map(Vec::len).collect();
-            assert_eq!(lens, FLIGHTS.map(|f| f.1));
+            assert_eq!(lens, FLIGHTS.map(|f| f.1)[..FLIGHTS.len() - 1]);
         }
     }
 
@@ -729,7 +840,7 @@ mod tests {
         let server = thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
             s.set_read_timeout(SECS5).unwrap();
-            Conn::server(s, "pw")
+            Conn::server(s, "pw", &identity())
         });
         let mut s = TcpStream::connect(addr).unwrap();
         s.set_read_timeout(SECS5).unwrap();
@@ -761,7 +872,7 @@ mod tests {
         let s = TcpStream::connect(addr).unwrap();
         s.set_read_timeout(SECS5).unwrap();
         assert!(matches!(
-            Conn::client(s, "pw"),
+            Conn::client(s, "pw", None),
             Err(ProtoError::SecretMismatch)
         ));
         fake.join().unwrap();
@@ -769,7 +880,8 @@ mod tests {
 
     #[test]
     fn reflected_messages_fail() {
-        // The server's own confirm handed back to it as the client's.
+        // The server's own confirm handed back to it as the client's. The
+        // client then waits for the server's key, which does not come.
         let (ends, _) = relay(
             "pw",
             "pw",
@@ -780,7 +892,7 @@ mod tests {
                 }
             },
         );
-        assert!(ends.0.is_ok());
+        assert!(matches!(ends.0, Err(ProtoError::Io(_))));
         assert!(matches!(ends.1, Err(ProtoError::SecretMismatch)));
 
         // The client's own PAKE point handed back to it as the server's.
@@ -887,6 +999,95 @@ mod tests {
             let (pake, _) = PakeClient::start(wrong, &ctx).unwrap();
             assert!(pake.finish(&pake2).is_ok());
         }
+    }
+
+    #[test]
+    fn the_client_takes_only_the_server_it_expects() {
+        let id = identity();
+        let fp = id.fingerprint();
+        for channel in [Channel::Control, Channel::Files] {
+            let (client, server) = pair_as("pw", "pw", channel, id.clone(), Some(fp));
+            assert_eq!(client.unwrap().server_key().unwrap().fingerprint(), fp);
+            assert!(server.unwrap().server_key().is_none());
+        }
+        // Expecting none, it takes the key and says which.
+        let (client, _) = pair_as("pw", "pw", Channel::Control, id.clone(), None);
+        assert_eq!(client.unwrap().server_key().unwrap().fingerprint(), fp);
+
+        // Another computer that holds the same secret, with a key of its own,
+        // answers in the server's place.
+        let impostor = identity();
+        let (client, _) = pair_as("pw", "pw", Channel::Control, impostor.clone(), Some(fp));
+        match client {
+            Err(ProtoError::ServerChanged { expected, got }) => {
+                assert_eq!((expected, got), (fp, impostor.fingerprint()));
+            }
+            other => panic!("{:?}", other.map(|_| ())),
+        }
+    }
+
+    /// A server handshake whose last flight carries `key` and `signature`
+    /// in place of its own.
+    fn forged(key: ServerKey, signature: [u8; SIGNATURE_LEN], expect: Fingerprint) -> ProtoError {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            s.set_read_timeout(SECS5).unwrap();
+            Conn::server_with(s, "pw", Channel::Control, |keys, _| {
+                let mut out = key.bytes().to_vec();
+                out.extend_from_slice(&signature);
+                crypto::seal(&keys.identity, 0, &[], &mut out, 0)?;
+                Ok(out)
+            })
+        });
+        let s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(SECS5).unwrap();
+        let client = Conn::client(s, "pw", Some(&expect));
+        assert!(server.join().unwrap().is_ok());
+        client.err().unwrap()
+    }
+
+    #[test]
+    fn a_peer_with_the_secret_cannot_use_the_servers_key() {
+        let server = identity();
+        let fp = server.fingerprint();
+        // A signature the server made in another connection (as one relayed
+        // from it would be): it covers that connection's PAKE points.
+        let other = server.sign(&to_sign(b"another connection's transcript"));
+        assert!(matches!(
+            forged(server.key(), other, fp),
+            ProtoError::BadSignature
+        ));
+        assert!(matches!(
+            forged(server.key(), [0u8; SIGNATURE_LEN], fp),
+            ProtoError::BadSignature
+        ));
+        // Its own signature under the server's key does not check out either.
+        let impostor = identity();
+        let own = impostor.sign(&to_sign(b"x"));
+        assert!(matches!(
+            forged(server.key(), own, fp),
+            ProtoError::BadSignature
+        ));
+    }
+
+    #[test]
+    fn a_changed_last_flight_fails() {
+        let (ends, flights) = relay(
+            "pw",
+            "pw",
+            (Channel::Control, Channel::Control),
+            |prev, buf| {
+                if prev.len() == 5 {
+                    buf[0] ^= 1;
+                }
+            },
+        );
+        assert_eq!(flights.len(), FLIGHTS.len());
+        assert!(matches!(ends.0, Err(ProtoError::Decrypt)));
+        // The server is done by then; the client goes away.
+        assert!(ends.1.is_ok());
     }
 
     #[test]

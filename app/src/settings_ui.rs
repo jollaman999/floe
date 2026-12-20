@@ -127,6 +127,7 @@ enum T {
     NotifyOn,
     NotifySummary,
     MaxCopySummary,
+    ServerChanged,
 }
 
 impl T {
@@ -143,8 +144,8 @@ impl T {
             ),
             SectionPairing => ("Pairing", "페어링"),
             SecretSummary => (
-                "Put the same secret on both computers.",
-                "두 컴퓨터에 같은 비밀을 넣습니다.",
+                "Press New on the server and Copy, then paste it on each client. Made on the server, it also names the server's key, so a client takes no other computer for it.",
+                "서버에서 새로 만들기를 누르고 복사해 각 클라이언트에 붙여 넣습니다. 서버에서 만든 것에는 서버의 키도 적혀 있어, 클라이언트가 다른 컴퓨터를 서버로 착각하지 않습니다.",
             ),
             Show => ("Show", "보기"),
             Hide => ("Hide", "숨기기"),
@@ -289,6 +290,10 @@ impl T {
                 "Largest copy taken from the other computer, such as 64G. Empty: as much as the disk has room for, keeping 1 GiB or 5 % free.",
                 "상대 컴퓨터에서 받을 가장 큰 복사 크기, 예: 64G. 비우면 디스크 여유만큼 받고 1 GiB 또는 5 %는 남겨 둡니다.",
             ),
+            ServerChanged => (
+                "The server's identity changed: pair again",
+                "서버의 신원이 바뀌었습니다(다시 짝 맺기 필요)",
+            ),
         };
         match lang {
             Lang::En => en,
@@ -352,12 +357,12 @@ impl T {
                 "Emparejamiento",
             ],
             SecretSummary => [
-                "両方のコンピューターに同じシークレットを入れます。",
-                "在两台电脑上填入相同的密钥。",
-                "在兩台電腦上填入相同的密鑰。",
-                "Auf beiden Computern dasselbe Geheimnis eintragen.",
-                "Mettez le même secret sur les deux ordinateurs.",
-                "Pon el mismo secreto en los dos equipos.",
+                "サーバーで新規作成を押してコピーし、各クライアントに貼り付けます。サーバーで作ったものにはサーバーの鍵も入っているので、クライアントがほかのコンピューターをサーバーと取り違えません。",
+                "在服务器上点新建并复制，再粘贴到每台客户端。在服务器上生成的密钥还写明了服务器的密钥指纹，客户端不会把别的电脑当成服务器。",
+                "在伺服器上按新建並複製，再貼到每台用戶端。在伺服器上產生的密鑰還寫明了伺服器的金鑰指紋，用戶端不會把別的電腦當成伺服器。",
+                "Auf dem Server Neu und Kopieren drücken, dann auf jedem Client einfügen. Auf dem Server erzeugt, nennt es auch den Schlüssel des Servers, sodass ein Client keinen anderen Computer für ihn hält.",
+                "Sur le serveur, appuyez sur Nouveau puis Copier, et collez-le sur chaque client. Créé sur le serveur, il nomme aussi la clé du serveur : un client ne prend aucun autre ordinateur pour lui.",
+                "En el servidor pulse Nuevo y Copiar, y péguelo en cada cliente. Creado en el servidor, también nombra la clave del servidor, así un cliente no toma otro equipo por él.",
             ],
             Show => ["表示", "显示", "顯示", "Zeigen", "Afficher", "Mostrar"],
             Hide => ["隠す", "隐藏", "隱藏", "Verbergen", "Masquer", "Ocultar"],
@@ -891,6 +896,14 @@ impl T {
                 "Plus grosse copie acceptée de l'autre ordinateur, par exemple 64G. Vide : autant que le disque peut contenir, en gardant 1 Gio ou 5 % libres.",
                 "Copia más grande que se acepta del otro equipo, por ejemplo 64G. Vacío: tanto como quepa en el disco, dejando libres 1 GiB o un 5 %.",
             ],
+            ServerChanged => [
+                "サーバーの身元が変わりました(ペアリングし直してください)",
+                "服务器的身份已更改(需要重新配对)",
+                "伺服器的身分已變更(需要重新配對)",
+                "Die Identität des Servers hat sich geändert: neu koppeln",
+                "L'identité du serveur a changé : appairez à nouveau",
+                "La identidad del servidor cambió: vuelva a emparejar",
+            ],
         };
         match lang {
             Lang::Ja => ja,
@@ -1124,13 +1137,16 @@ pub fn save(path: &Path, form: &Form) -> Result<(), String> {
     };
     let new = apply(&base, &changes);
     let parsed = config::parse(&new).map_err(|e| format!("{}: {e}", path.display()))?;
-    // The server's own check of the layout: a layout it refuses would stop
-    // the running server as it starts again.
-    if form.role == Role::Server
-        && let Err(e) = config::server_settings(Config::default(), parsed, None)
-        && !e.contains("secret")
-    {
-        return Err(format!("layout: {e}"));
+    // The server's own check of the layout and of the key the pairing
+    // string names: one it refuses would stop the running server as it
+    // starts again.
+    if form.role == Role::Server {
+        let identity = config::server_identity(Some(path))?;
+        match config::server_settings(Config::default(), parsed, None, identity) {
+            Err(e) if e.starts_with("secret: ") => return Err(e),
+            Err(e) if !e.contains("secret") => return Err(format!("layout: {e}")),
+            _ => {}
+        }
     }
     let at = |e: std::io::Error| format!("{}: {e}", path.display());
     // Makes the file, readable by its owner only, and its folder when missing.
@@ -2231,6 +2247,13 @@ impl SettingsApp {
         }
     }
 
+    /// `secret` with the fingerprint of this computer's server key, which
+    /// is made beside the settings file the first time.
+    fn pairing_of_this_server(&self, secret: &str) -> Result<String, String> {
+        let id = config::server_identity(self.path.as_deref())?;
+        Ok(config::with_key(secret, &id.fingerprint()))
+    }
+
     fn draw_form(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang;
         let t = |k: T| k.text(lang);
@@ -2293,7 +2316,13 @@ impl SettingsApp {
                     self.show_secret = !self.show_secret;
                 }
                 if ui.button(t(T::New)).clicked() {
-                    match crate::new_secret() {
+                    // A server's names its key; a client's is a secret alone,
+                    // and the client takes the first server that holds it.
+                    let made = crate::new_secret().and_then(|s| match self.form.role {
+                        Role::Server => self.pairing_of_this_server(&s),
+                        Role::Client => Ok(s),
+                    });
+                    match made {
                         Ok(s) => {
                             self.form.secret = s;
                             self.show_secret = true;
@@ -2309,8 +2338,23 @@ impl SettingsApp {
                     .is_some_and(|at| at.elapsed() < Duration::from_secs(2));
                 let label = if copied { t(T::Copied) } else { t(T::Copy) };
                 if ui.add_enabled(has, egui::Button::new(label)).clicked() {
-                    ui.ctx().copy_text(self.form.secret.trim().to_string());
-                    self.copied_at = Some(Instant::now());
+                    let secret = self.form.secret.trim();
+                    // A server gives out its key with the secret, whatever
+                    // the field holds: pasted on a client, it pairs it with
+                    // this server only.
+                    let text = match self.form.role {
+                        Role::Server if config::check_secret(secret).is_ok() => {
+                            self.pairing_of_this_server(secret)
+                        }
+                        _ => Ok(secret.to_string()),
+                    };
+                    match text {
+                        Ok(text) => {
+                            ui.ctx().copy_text(text);
+                            self.copied_at = Some(Instant::now());
+                        }
+                        Err(e) => self.error = Some(e),
+                    }
                 }
                 if copied {
                     ui.ctx().request_repaint_after(Duration::from_millis(200));
@@ -3302,9 +3346,10 @@ pub fn tray_labels() -> [String; tray::LABEL_COUNT] {
         T::ConnectingTo,
         T::RoleClient,
         T::RoleServer,
+        T::ServerChanged,
     ]
     .map(|k| k.text(lang).to_string());
-    let [a, b, c, d, e, f, g, h, i] = words;
+    let [a, b, c, d, e, f, g, h, i, changed] = words;
     [
         a,
         b,
@@ -3316,6 +3361,7 @@ pub fn tray_labels() -> [String; tray::LABEL_COUNT] {
         h,
         i,
         crate::peer_version::tray_label(lang),
+        changed,
     ]
 }
 
@@ -3877,6 +3923,7 @@ mod tests {
 
     fn remove(path: &Path, dir: &Path) {
         let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(path.with_file_name(config::KEY_FILE));
         let _ = std::fs::remove_dir(dir.join("floe"));
         let _ = std::fs::remove_dir(dir);
     }
@@ -4114,6 +4161,32 @@ mod tests {
         assert_eq!(cfg.side, Some(Side::Left));
         assert_eq!(cfg.align, Some(Align::Center));
         assert_eq!(cfg.listen, Some("0.0.0.0:25000".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_server_takes_only_a_pairing_string_with_its_own_key() {
+        let (path, dir) = temp_conf("server-key");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "role = server\nside = left\n").unwrap();
+        let mut app = SettingsApp::new(Some(path.clone()));
+        let own = config::server_identity(Some(&path)).unwrap().fingerprint();
+        // What Copy and New give out on this server.
+        let given = app.pairing_of_this_server(SECRET).unwrap();
+        assert_eq!(given, config::with_key(SECRET, &own));
+        let other = proto::Identity::generate().unwrap().fingerprint();
+        app.form_mut().secret = config::with_key(SECRET, &other);
+        assert!(!app.save());
+        let e = app.error().unwrap_or_default().to_string();
+        assert!(
+            e.starts_with("secret: this pairing string names the key"),
+            "{e}"
+        );
+        assert_eq!(error_key(&e), Some("secret"));
+        app.form_mut().secret = given.clone();
+        assert!(app.save(), "{:?}", app.error());
+        let cfg = config::load(&path).unwrap();
+        remove(&path, &dir);
+        assert_eq!(cfg.secret.as_deref(), Some(given.as_str()));
     }
 
     #[test]

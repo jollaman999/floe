@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use clip::Formats;
 use clip::files::{Files, Finished, Paste};
 use proto::sock::PrivateClone;
-use proto::{Channel, Conn, Msg, PROTOCOL_VERSION, ProtoError};
+use proto::{Channel, Conn, Identity, Msg, PROTOCOL_VERSION, ProtoError};
 
 /// Longest wait for the first bytes, and for the handshake of a file channel.
 const FIRST_BYTES_TIMEOUT: Duration = Duration::from_secs(5);
@@ -245,6 +245,7 @@ pub(crate) fn incoming_root() -> Option<PathBuf> {
 pub(crate) fn listen<F>(
     listener: TcpListener,
     secret: String,
+    identity: Arc<Identity>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     on_files: F,
 ) -> Receiver<Accepted>
@@ -287,7 +288,12 @@ where
                 continue;
             };
             refusing = false;
-            let (tx, on_files, secret) = (tx.clone(), on_files.clone(), secret.clone());
+            let (tx, on_files, secret, identity) = (
+                tx.clone(),
+                on_files.clone(),
+                secret.clone(),
+                identity.clone(),
+            );
             let spawned = thread::Builder::new()
                 .name("handshake".into())
                 .spawn(move || match Channel::peek(&stream, FIRST_BYTES_TIMEOUT) {
@@ -299,7 +305,7 @@ where
                             ticket,
                         });
                     }
-                    Ok(Some(Channel::Files)) => match file_channel(stream, &secret) {
+                    Ok(Some(Channel::Files)) => match file_channel(stream, &secret, &identity) {
                         Ok((session, conn, socket)) => {
                             if ticket.finish() {
                                 log!("file channel from {addr} for session {session}");
@@ -323,10 +329,14 @@ where
 }
 
 /// Runs the handshake of a file channel and reads the session it names.
-fn file_channel(stream: TcpStream, secret: &str) -> Result<(u64, Conn, TcpStream), ProtoError> {
+fn file_channel(
+    stream: TcpStream,
+    secret: &str,
+    identity: &Identity,
+) -> Result<(u64, Conn, TcpStream), ProtoError> {
     let socket = stream.try_clone_private()?;
     stream.set_read_timeout(Some(FIRST_BYTES_TIMEOUT))?;
-    let mut conn = Conn::server_for(stream, secret, Channel::Files)?;
+    let mut conn = Conn::server_for(stream, secret, identity, Channel::Files)?;
     let session = session_of(conn.recv()?)?;
     conn.set_read_timeout(None)?;
     socket.set_read_timeout(None)?;
@@ -532,6 +542,10 @@ mod tests {
     use super::*;
     use std::io;
 
+    fn test_identity() -> Arc<Identity> {
+        Arc::new(Identity::generate().unwrap())
+    }
+
     /// What a client sends first on a file channel for session `id`.
     fn named(id: u64) -> Msg {
         Msg::Welcome {
@@ -547,14 +561,20 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (files_tx, files_rx) = mpsc::channel();
         let files_tx = Mutex::new(files_tx);
-        let _incoming = listen(listener, "pw".into(), Arc::default(), move |s, _, _| {
-            let _ = files_tx.lock().unwrap().send(s);
-        });
+        let _incoming = listen(
+            listener,
+            "pw".into(),
+            test_identity(),
+            Arc::default(),
+            move |s, _, _| {
+                let _ = files_tx.lock().unwrap().send(s);
+            },
+        );
         // The handshake (CPace over the secret) fails on both ends, so no
         // offer can follow.
         let s = TcpStream::connect(addr).unwrap();
         let raw = s.try_clone().unwrap();
-        let e = Conn::client_for(s, "not-the-secret", Channel::Files).err();
+        let e = Conn::client_for(s, "not-the-secret", None, Channel::Files).err();
         println!("client with another secret: {e:?}");
         assert!(matches!(e, Some(ProtoError::SecretMismatch)), "{e:?}");
         // Bytes sent anyway after the failed handshake go nowhere.
@@ -584,11 +604,17 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (files_tx, files_rx) = mpsc::channel();
         let files_tx = Mutex::new(files_tx);
-        let _incoming = listen(listener, "pw".into(), Arc::default(), move |s, _, _| {
-            let _ = files_tx.lock().unwrap().send(s);
-        });
+        let _incoming = listen(
+            listener,
+            "pw".into(),
+            test_identity(),
+            Arc::default(),
+            move |s, _, _| {
+                let _ = files_tx.lock().unwrap().send(s);
+            },
+        );
         let s = TcpStream::connect(addr).unwrap();
-        let mut c = Conn::client_for(s, "pw", Channel::Files).unwrap();
+        let mut c = Conn::client_for(s, "pw", None, Channel::Files).unwrap();
         c.send(&Msg::Bye).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         assert!(c.recv().is_err(), "closed");
@@ -604,6 +630,7 @@ mod tests {
         let incoming = listen(
             listener,
             "pw".into(),
+            test_identity(),
             Arc::default(),
             move |session, conn, socket| {
                 let _ = files_tx.lock().unwrap().send((session, conn, socket));
@@ -612,7 +639,7 @@ mod tests {
 
         let file = thread::spawn(move || {
             let s = TcpStream::connect(addr).unwrap();
-            let mut c = Conn::client_for(s, "pw", Channel::Files).unwrap();
+            let mut c = Conn::client_for(s, "pw", None, Channel::Files).unwrap();
             c.send(&named(7)).unwrap();
             c.send(&proto::Msg::Bye).unwrap();
             c
@@ -624,13 +651,13 @@ mod tests {
 
         let control = thread::spawn(move || {
             let s = TcpStream::connect(addr).unwrap();
-            Conn::client(s, "pw").map(|_| ())
+            Conn::client(s, "pw", None).map(|_| ())
         });
         let stream = incoming
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
             .stream;
-        let server = Conn::server(stream, "pw").unwrap();
+        let server = Conn::server(stream, "pw", &Identity::generate().unwrap()).unwrap();
         control.join().unwrap().unwrap();
         assert!(server.peer_addr().is_ok());
 
@@ -650,6 +677,7 @@ mod tests {
         let _incoming = listen(
             listener,
             "pw".into(),
+            test_identity(),
             Arc::default(),
             move |session, conn, socket| {
                 let _ = files_tx.lock().unwrap().send((session, conn, socket));
@@ -657,7 +685,7 @@ mod tests {
         );
         let file = thread::spawn(move || {
             let s = TcpStream::connect(addr).unwrap();
-            let mut c = Conn::client_for(s, "pw", Channel::Files).unwrap();
+            let mut c = Conn::client_for(s, "pw", None, Channel::Files).unwrap();
             c.send(&named(1)).unwrap();
             // Longer than every timeout used while the channel was set up,
             // with the server already waiting to read.
@@ -739,7 +767,13 @@ mod tests {
     fn a_ninth_pending_connection_from_one_address_is_closed_at_once() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let _incoming = listen(listener, "pw".into(), Arc::default(), |_, _, _| {});
+        let _incoming = listen(
+            listener,
+            "pw".into(),
+            test_identity(),
+            Arc::default(),
+            |_, _, _| {},
+        );
         // Connected, and saying nothing.
         let _idle: Vec<TcpStream> = (0..8).map(|_| TcpStream::connect(addr).unwrap()).collect();
         let mut ninth = TcpStream::connect(addr).unwrap();
@@ -789,11 +823,15 @@ mod tests {
                 let (s, _) = listener.accept().unwrap();
                 Channel::peek(&s, Duration::from_secs(5)).unwrap();
                 let socket = s.try_clone().unwrap();
-                (Conn::server_for(s, "pw", Channel::Files).unwrap(), socket)
+                (
+                    Conn::server_for(s, "pw", &Identity::generate().unwrap(), Channel::Files)
+                        .unwrap(),
+                    socket,
+                )
             });
             let s = TcpStream::connect(addr).unwrap();
             let far = s.try_clone().unwrap();
-            let _client = Conn::client_for(s, "pw", Channel::Files).unwrap();
+            let _client = Conn::client_for(s, "pw", None, Channel::Files).unwrap();
             let (conn, socket) = accept.join().unwrap();
             share.attach(1, conn, socket);
             if drag {
@@ -867,6 +905,7 @@ mod tests {
         let _incoming = listen(
             listener,
             "pw".into(),
+            test_identity(),
             Arc::default(),
             move |session, conn, socket| {
                 let _ = files_tx.lock().unwrap().send((session, conn, socket));
@@ -877,7 +916,7 @@ mod tests {
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let client = Conn::client_for(stream, "pw", Channel::Files);
+        let client = Conn::client_for(stream, "pw", None, Channel::Files);
         assert!(client.is_ok(), "{:?}", client.err());
         client.unwrap().send(&named(1)).unwrap();
         assert!(files_rx.recv_timeout(Duration::from_secs(5)).is_ok());

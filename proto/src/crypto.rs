@@ -20,6 +20,7 @@ const INFO_TCP_S2C: &[u8] = b"floe v5 tcp s2c";
 const INFO_UDP_S2C: &[u8] = b"floe v5 udp s2c";
 const INFO_UDP_C2S: &[u8] = b"floe v5 udp c2s";
 const INFO_CONFIRM: &[u8] = b"floe v5 confirm";
+const INFO_IDENTITY: &[u8] = b"floe v7 identity";
 
 pub(crate) const LABEL_SERVER: &[u8] = b"server";
 pub(crate) const LABEL_CLIENT: &[u8] = b"client";
@@ -101,6 +102,8 @@ pub(crate) struct SessionKeys {
     pub(crate) tcp_s2c: LessSafeKey,
     pub(crate) udp_s2c: LessSafeKey,
     pub(crate) udp_c2s: LessSafeKey,
+    /// Seals the server's key and signature, the handshake's last flight.
+    pub(crate) identity: LessSafeKey,
     confirm: hmac::Key,
 }
 
@@ -150,6 +153,7 @@ impl SessionKeys {
             tcp_s2c: aead_key(&expand(&prk, INFO_TCP_S2C)),
             udp_s2c: aead_key(&expand(&prk, INFO_UDP_S2C)),
             udp_c2s: aead_key(&expand(&prk, INFO_UDP_C2S)),
+            identity: aead_key(&expand(&prk, INFO_IDENTITY)),
             confirm: hmac::Key::new(hmac::HMAC_SHA256, &expand(&prk, INFO_CONFIRM)),
         }
     }
@@ -295,7 +299,7 @@ mod tests {
         let k = SessionKeys::derive(&[3; SHARED_LEN], &[1; 32], &[2; 32]);
         let mut buf = b"xyz".to_vec();
         seal(&k.tcp_c2s, 0, b"", &mut buf, 0).unwrap();
-        for other in [&k.tcp_s2c, &k.udp_s2c, &k.udp_c2s] {
+        for other in [&k.tcp_s2c, &k.udp_s2c, &k.udp_c2s, &k.identity] {
             let mut copy = buf.clone();
             assert!(open(other, 0, b"", &mut copy).is_err());
         }

@@ -2178,11 +2178,20 @@ pub(crate) mod tests {
             // channel.
             s.set_read_timeout(None).unwrap();
             let socket = s.try_clone().unwrap();
-            (Conn::server_for(s, "pw", Channel::Files).unwrap(), socket)
+            (
+                Conn::server_for(
+                    s,
+                    "pw",
+                    &proto::Identity::generate().unwrap(),
+                    Channel::Files,
+                )
+                .unwrap(),
+                socket,
+            )
         });
         let s = TcpStream::connect(addr).unwrap();
         let socket = s.try_clone().unwrap();
-        let client = Conn::client_for(s, "pw", Channel::Files).unwrap();
+        let client = Conn::client_for(s, "pw", None, Channel::Files).unwrap();
         let (server, server_socket) = server.join().unwrap();
         let make = |name: &str| {
             let (tx, rx) = mpsc::channel();
@@ -2325,11 +2334,20 @@ pub(crate) mod tests {
             Channel::peek(&s, Duration::from_secs(5)).unwrap();
             s.set_read_timeout(None).unwrap();
             let socket = s.try_clone().unwrap();
-            (Conn::server_for(s, "pw", Channel::Files).unwrap(), socket)
+            (
+                Conn::server_for(
+                    s,
+                    "pw",
+                    &proto::Identity::generate().unwrap(),
+                    Channel::Files,
+                )
+                .unwrap(),
+                socket,
+            )
         });
         let s = TcpStream::connect(addr).unwrap();
         let far = s.try_clone().unwrap();
-        let _client = Conn::client_for(s, "pw", Channel::Files).unwrap();
+        let _client = Conn::client_for(s, "pw", None, Channel::Files).unwrap();
         (server.join().unwrap(), far)
     }
 
@@ -3125,10 +3143,24 @@ pub(crate) mod tests {
         let server = thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
             let socket = s.try_clone().unwrap();
-            (Conn::server_for(s, "pw", Channel::Files).unwrap(), socket)
+            (
+                Conn::server_for(
+                    s,
+                    "pw",
+                    &proto::Identity::generate().unwrap(),
+                    Channel::Files,
+                )
+                .unwrap(),
+                socket,
+            )
         });
-        let sender =
-            Conn::client_for(TcpStream::connect(addr).unwrap(), "pw", Channel::Files).unwrap();
+        let sender = Conn::client_for(
+            TcpStream::connect(addr).unwrap(),
+            "pw",
+            None,
+            Channel::Files,
+        )
+        .unwrap();
         let (conn, socket) = server.join().unwrap();
         let f = Files::new(t.path().join("in"), Box::new(|_| panic!("delivered")));
         let says = f.notices();
@@ -3487,11 +3519,20 @@ pub(crate) mod tests {
         let server = thread::spawn(move || {
             let (s, _) = server_listener.accept().unwrap();
             let socket = s.try_clone().unwrap();
-            (Conn::server_for(s, "pw", Channel::Files).unwrap(), socket)
+            (
+                Conn::server_for(
+                    s,
+                    "pw",
+                    &proto::Identity::generate().unwrap(),
+                    Channel::Files,
+                )
+                .unwrap(),
+                socket,
+            )
         });
         let stream = TcpStream::connect(relay_addr).unwrap();
         let far = stream.try_clone().unwrap();
-        let sender = Conn::client_for(stream, "pw", Channel::Files).unwrap();
+        let sender = Conn::client_for(stream, "pw", None, Channel::Files).unwrap();
         // The receiver has the whole handshake once it returns: nothing of
         // it is left in the relay to change.
         let (conn, socket) = server.join().unwrap();
@@ -3669,10 +3710,24 @@ pub(crate) mod tests {
         let server = thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
             let socket = s.try_clone().unwrap();
-            (Conn::server_for(s, "pw", Channel::Files).unwrap(), socket)
+            (
+                Conn::server_for(
+                    s,
+                    "pw",
+                    &proto::Identity::generate().unwrap(),
+                    Channel::Files,
+                )
+                .unwrap(),
+                socket,
+            )
         });
-        let sender =
-            Conn::client_for(TcpStream::connect(addr).unwrap(), "pw", Channel::Files).unwrap();
+        let sender = Conn::client_for(
+            TcpStream::connect(addr).unwrap(),
+            "pw",
+            None,
+            Channel::Files,
+        )
+        .unwrap();
         let (conn, socket) = server.join().unwrap();
         let (tx, delivered) = mpsc::channel();
         let tx = Mutex::new(tx);

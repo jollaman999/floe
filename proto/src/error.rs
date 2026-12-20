@@ -1,6 +1,8 @@
 use std::fmt;
 use std::io;
 
+use crate::identity::Fingerprint;
+
 #[derive(Debug)]
 pub enum ProtoError {
     Io(io::Error),
@@ -28,6 +30,15 @@ pub enum ProtoError {
     /// The peers were configured with different pairing secrets.
     SecretMismatch,
     EmptySecret,
+    /// The server proved it holds a key other than the one this client knows
+    /// it by: another computer that holds the pairing secret answered, or the
+    /// server was set up again with a new key.
+    ServerChanged {
+        expected: Fingerprint,
+        got: Fingerprint,
+    },
+    /// The server's signature over the handshake did not check out.
+    BadSignature,
     /// A frame failed authentication (tampered, reordered or wrong key).
     Decrypt,
     NonceExhausted,
@@ -52,6 +63,12 @@ impl fmt::Display for ProtoError {
             }
             Self::SecretMismatch => f.write_str("pairing secret does not match the peer"),
             Self::EmptySecret => f.write_str("pairing secret is empty"),
+            Self::ServerChanged { expected, got } => write!(
+                f,
+                "the server's identity changed: it holds key {got}, paired with {expected}; \
+                 pair again with the pairing string from the server's settings window"
+            ),
+            Self::BadSignature => f.write_str("the server's signature does not check out"),
             Self::Decrypt => f.write_str("frame failed authentication"),
             Self::NonceExhausted => f.write_str("nonce counter exhausted"),
             Self::Random => f.write_str("system random number generator failed"),

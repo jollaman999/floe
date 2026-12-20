@@ -16,6 +16,7 @@
 //! C -> S  pake1:[u8;48]                       session id and CPace point
 //! S -> C  pake2:[u8;32] | server_confirm:[u8;32]
 //! C -> S  client_confirm:[u8;32]
+//! S -> C  sealed(server_key:[u8;32] | signature:[u8;64]) | tag:[u8;16]
 //! ```
 //!
 //! `magic` is `FLOE` for the control channel and `FLOF` for a file channel. The
@@ -32,12 +33,25 @@
 //! HMAC-SHA256 over the transcript (hellos, pake1, pake2) with a role label, so
 //! a wrong secret is reported as [`ProtoError::SecretMismatch`] on both sides
 //! before any message is exchanged.
+//!
+//! The secret is the same on every computer paired with a server, so it only
+//! tells that the other end belongs to the pairing. Who the server is, its
+//! last flight tells: its long-term Ed25519 key ([`Identity`]) and its
+//! signature over `"floe v7 server identity\0" | transcript`, sealed with
+//! ChaCha20-Poly1305 under a key of its own from the same HKDF (nonce 0). It
+//! goes only to a client whose confirm checked out. The client takes the key
+//! only when the signature checks out and the key is the one it expects
+//! ([`Trust`]), else [`ProtoError::ServerChanged`]. A client that holds the
+//! secret and answers in the server's place has no such signature; relaying
+//! the server's own does not help, as the transcript it signed holds the
+//! PAKE points of the server's connection, not those of the relayed one.
 
 mod clipparts;
 mod conn;
 mod crypto;
 mod error;
 pub mod exe;
+mod identity;
 pub mod mac_keys;
 mod motion;
 mod msg;
@@ -51,6 +65,7 @@ mod wire;
 pub use clipparts::{CLIP_WINDOW, ClipJoiner, ClipSender};
 pub use conn::{Channel, Conn, ConnReader, ConnWriter, LastHeard};
 pub use error::ProtoError;
+pub use identity::{FINGERPRINT_TEXT_LEN, Fingerprint, Identity, ServerKey, Trust};
 pub use motion::{
     MOTION_PACKET_LEN, Motion, MotionDrop, MotionFilter, MotionKey, MotionReceiver, MotionSender,
 };

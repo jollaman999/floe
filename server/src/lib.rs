@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use clip::{ClipError, Clipboard, Formats};
 use proto::status::Status;
 use proto::{
-    ClipJoiner, ClipSender, Conn, ConnWriter, LastHeard, MOTION_PACKET_LEN, MotionFilter,
+    ClipJoiner, ClipSender, Conn, ConnWriter, Identity, LastHeard, MOTION_PACKET_LEN, MotionFilter,
     MotionSender, Msg, PROTOCOL_VERSION, ProtoError,
 };
 
@@ -87,6 +87,9 @@ pub struct ServerConfig {
     pub listen: SocketAddr,
     /// Pairing secret shared with the clients.
     pub secret: String,
+    /// The key this server proves itself with in each handshake: the same
+    /// every time it runs, as the clients keep its fingerprint.
+    pub identity: Arc<Identity>,
     /// Where each client screen sits.
     pub clients: Vec<Placement>,
 }
@@ -320,6 +323,7 @@ where
     let net = Arc::new(Net {
         udp: udp.try_clone_private()?,
         secret: cfg.secret.clone(),
+        identity: cfg.identity.clone(),
         hub: hub_tx,
         punchers: Arc::default(),
     });
@@ -339,6 +343,7 @@ where
     let incoming = filelink::listen(
         listener,
         cfg.secret.clone(),
+        cfg.identity.clone(),
         stop.clone(),
         move |session, conn, socket| {
             let _ = lock(&files_to).send(Event::Files(session, conn, socket));
@@ -841,9 +846,15 @@ mod motion_tests {
     fn motion_out(to: SocketAddr) -> (MotionOut, Conn) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let client =
-            thread::spawn(move || Conn::client(TcpStream::connect(addr).unwrap(), SECRET).unwrap());
-        let server = Conn::server(listener.accept().unwrap().0, SECRET).unwrap();
+        let client = thread::spawn(move || {
+            Conn::client(TcpStream::connect(addr).unwrap(), SECRET, None).unwrap()
+        });
+        let server = Conn::server(
+            listener.accept().unwrap().0,
+            SECRET,
+            &Identity::generate().unwrap(),
+        )
+        .unwrap();
         let client = client.join().unwrap();
         let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
         let target = MotionTarget {
@@ -1178,6 +1189,7 @@ fn punch_loop(socket: UdpSocket, punchers: Punchers, stop: Arc<AtomicBool>) {
 pub(crate) struct Net {
     udp: UdpSocket,
     secret: String,
+    identity: Arc<Identity>,
     hub: mpsc::Sender<Event>,
     punchers: Punchers,
 }
@@ -1196,7 +1208,7 @@ pub(crate) fn session(
     // `conn` keeps: each gets the timeout on its own handle, as on Windows
     // every handle of a socket keeps a timeout of its own.
     stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    let mut conn = Conn::server(stream, &net.secret)?;
+    let mut conn = Conn::server(stream, &net.secret, &net.identity)?;
     conn.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let Greeting {
@@ -2523,6 +2535,7 @@ mod tests {
         ServerConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             secret: SECRET.into(),
+            identity: Arc::new(Identity::generate().unwrap()),
             clients,
         }
     }
@@ -2600,7 +2613,7 @@ mod tests {
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let mut client = Conn::client(stream, SECRET).unwrap();
+        let mut client = Conn::client(stream, SECRET, None).unwrap();
         client
             .send(&Msg::Hello {
                 version: PROTOCOL_VERSION,
@@ -2748,6 +2761,7 @@ mod tests {
         let net = Net {
             udp,
             secret: SECRET.into(),
+            identity: Arc::new(Identity::generate().unwrap()),
             hub,
             punchers: Arc::default(),
         };
@@ -2789,7 +2803,7 @@ mod tests {
                 let (s, a) = listener.accept().unwrap();
                 session(s, &net, filelink::Ticket::untracked(a.ip()))
             });
-            let mut client = Conn::client(TcpStream::connect(addr).unwrap(), SECRET).unwrap();
+            let mut client = Conn::client(TcpStream::connect(addr).unwrap(), SECRET, None).unwrap();
             client.send(&first).unwrap();
             match server.join().unwrap() {
                 Err(ServerError::Protocol(m)) => assert!(m.contains(want), "{m}"),
@@ -2959,7 +2973,7 @@ mod tests {
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let mut client = Conn::client(stream, SECRET).unwrap();
+        let mut client = Conn::client(stream, SECRET, None).unwrap();
         // The session waits for Hello now.
         thread::sleep(Duration::from_millis(300));
         status.request_quit();
@@ -3035,7 +3049,7 @@ mod tests {
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let mut client = Conn::client(stream, SECRET).unwrap();
+        let mut client = Conn::client(stream, SECRET, None).unwrap();
         client
             .send(&Msg::Hello {
                 version: PROTOCOL_VERSION,
@@ -3490,7 +3504,7 @@ mod tests {
         let s = TcpStream::connect(addr).unwrap();
         let socket = s.try_clone().unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut conn = Conn::client_for(s, SECRET, proto::Channel::Files).unwrap();
+        let mut conn = Conn::client_for(s, SECRET, None, proto::Channel::Files).unwrap();
         conn.set_read_timeout(None).unwrap();
         conn.send(&Msg::Welcome {
             version: PROTOCOL_VERSION,
@@ -3710,7 +3724,7 @@ mod tests {
     /// itself.
     fn raw_file_channel(addr: SocketAddr, session: u64) -> Conn {
         let s = TcpStream::connect(addr).unwrap();
-        let mut conn = Conn::client_for(s, SECRET, proto::Channel::Files).unwrap();
+        let mut conn = Conn::client_for(s, SECRET, None, proto::Channel::Files).unwrap();
         conn.send(&Msg::Welcome {
             version: PROTOCOL_VERSION,
             session_id: session,

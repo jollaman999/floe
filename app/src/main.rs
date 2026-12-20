@@ -35,8 +35,9 @@ const USAGE: &str = "usage:
       with its tray icon, and open the settings window; until the settings are
       enough to run, only the settings window, which then starts it
   floe pair [--save]
-      print a new pairing secret; give the same one to the server and the client.
-      --save also writes it to the settings file
+      on the server: print a new pairing string, a secret and this server's key
+      fingerprint; give it to each client. --save also writes it to the
+      settings file
   floe server [--secret SECRET] [--side left|right|top|bottom] [--listen ADDR:PORT]
               [--align proportional|top|center|bottom] [--offset PIXELS]
               [--server-monitor N]
@@ -289,13 +290,17 @@ fn pair(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let s = match new_secret() {
+    let path = config::path();
+    let s = match new_secret().and_then(|s| {
+        let id = config::server_identity(path.as_deref())?;
+        Ok(config::with_key(&s, &id.fingerprint()))
+    }) {
         Ok(s) => s,
         Err(e) => return fail(&e),
     };
     println!("{s}");
     if save {
-        let Some(path) = config::path() else {
+        let Some(path) = path else {
             return fail("no settings folder: set HOME (APPDATA on Windows)");
         };
         if let Err(e) = config::save_value(&path, "secret", &s) {
@@ -455,6 +460,9 @@ fn with_tray(
     let mut told = false;
     // The peers of another protocol version told, once each.
     let mut told_versions = std::collections::HashSet::new();
+    // Whether the server's identity changed at the last look: told each time
+    // it does.
+    let mut changed = false;
     #[cfg(unix)]
     stop_signal::catch();
     let result = loop {
@@ -477,6 +485,11 @@ fn with_tray(
         {
             notify::version_mismatch(m);
         }
+        let now_changed = status.server_changed();
+        if now_changed && !changed {
+            notify::server_changed();
+        }
+        changed = now_changed;
         let wait = if cfg!(target_os = "macos") { 1 } else { 100 };
         match done.recv_timeout(Duration::from_millis(wait)) {
             Ok(r) => break r,

@@ -4,7 +4,8 @@
 //! are skipped. Every key is optional, and a command line option wins over the
 //! same key in the file. Keys (the option of the same meaning in brackets):
 //!
-//! - `secret` (`--secret`): pairing secret, the same on both computers
+//! - `secret` (`--secret`): pairing string, the same on the server and its clients: the
+//!   secret, and when made on the server the fingerprint of its key after it
 //! - `listen` (`--listen`): server address and port, default `0.0.0.0:24900`
 //! - `side` (`--side`): where the client screen is: left, right, top, bottom
 //! - `align` (`--align`): proportional (default), top, center, bottom
@@ -35,8 +36,16 @@ use std::fs;
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use proto::{FINGERPRINT_TEXT_LEN, Fingerprint, Identity, Trust};
 use server::{Align, Placement, Side};
+
+/// Where a server keeps its key, beside the settings file.
+pub const KEY_FILE: &str = "server.key";
+/// Where a client notes the servers it took on first use, beside the
+/// settings file.
+pub const KNOWN_FILE: &str = "known_servers";
 
 /// Settings read from the file or the command line; `None` = not given.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -120,14 +129,19 @@ fn path_from(windows: bool, var: impl Fn(&str) -> Option<OsString>) -> Option<Pa
     Some(dir.join("floe").join("floe.conf"))
 }
 
-/// Checks that `s` is written as `floe pair` writes a secret: six groups of
-/// five letters from [`crate::ALPHABET`] joined by `-`, about 148 random bits.
-/// Nothing else is taken: the handshake (a PAKE) gives no offline guess, but
-/// a secret a person made up could still be tried online, one connection per
-/// guess.
+/// Checks that `s` is written as `floe pair` writes a pairing string: six
+/// groups of five letters from [`crate::ALPHABET`] joined by `-`, about 148
+/// random bits, then, when made on a server, `-` and the fingerprint of its
+/// key (five groups more). Nothing else is taken: the handshake (a PAKE)
+/// gives no offline guess, but a secret a person made up could still be
+/// tried online, one connection per guess.
 pub fn check_secret(s: &str) -> Result<(), String> {
+    let (secret, key) = split_pairing(s);
+    if key.is_err() {
+        return Err(WEAK_SECRET.into());
+    }
     let letters = &crate::ALPHABET[..crate::ALPHABET.len() - 1];
-    let groups: Vec<&str> = s.split('-').collect();
+    let groups: Vec<&str> = secret.split('-').collect();
     let made_by_pair = groups.len() == crate::SECRET_GROUPS
         && groups
             .iter()
@@ -139,9 +153,44 @@ pub fn check_secret(s: &str) -> Result<(), String> {
     }
 }
 
+/// The length of the secret part of a pairing string.
+const SECRET_TEXT_LEN: usize = crate::SECRET_GROUPS * (crate::SECRET_GROUP_LEN + 1) - 1;
+
+/// A pairing string's secret and, when it names one, the fingerprint of the
+/// server's key; `Err` when it is as long as one with a fingerprint but the
+/// end is not one. Only the secret goes into the PAKE.
+pub fn split_pairing(s: &str) -> (&str, Result<Option<Fingerprint>, String>) {
+    if s.len() != SECRET_TEXT_LEN + 1 + FINGERPRINT_TEXT_LEN || !s.is_char_boundary(SECRET_TEXT_LEN)
+    {
+        return (s, Ok(None));
+    }
+    let (secret, rest) = s.split_at(SECRET_TEXT_LEN);
+    match rest.strip_prefix('-') {
+        Some(fp) => (secret, fp.parse().map(Some)),
+        None => (s, Ok(None)),
+    }
+}
+
+/// The pairing string a server gives out: the secret of `pairing` (with or
+/// without a fingerprint) and the fingerprint of its key `key`.
+pub fn with_key(pairing: &str, key: &Fingerprint) -> String {
+    format!("{}-{key}", split_pairing(pairing).0)
+}
+
+/// The key of the server whose settings file is at `path`, made the first
+/// time and kept beside it.
+pub fn server_identity(path: Option<&Path>) -> Result<Arc<Identity>, String> {
+    let path = path
+        .ok_or("no settings folder to keep the server's key in: set HOME (APPDATA on Windows)")?
+        .with_file_name(KEY_FILE);
+    Identity::load_or_create(&path)
+        .map(Arc::new)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// Why a secret is refused.
-const WEAK_SECRET: &str = "not a secret made by `floe pair`: run `floe pair --save` or press New \
-     in the settings window, and put the new one on both computers \
+const WEAK_SECRET: &str = "not a secret made by `floe pair`: on the server run `floe pair --save` \
+     or press New in the settings window, and paste the new one on each client \
      (a secret a person made up can be guessed from a recorded connection)";
 
 impl Config {
@@ -438,19 +487,34 @@ fn or_in(key: &str, file: Option<&Path>) -> String {
     }
 }
 
-/// Server settings from `cli` over `file` (read from `path`).
+/// Server settings from `cli` over `file` (read from `path`), for the
+/// server whose key is `identity`.
 pub fn server_settings(
     cli: Config,
     file: Config,
     path: Option<&Path>,
+    identity: Arc<Identity>,
 ) -> Result<server::ServerConfig, String> {
     let c = cli.over(file);
-    let secret = c.secret.ok_or_else(|| {
+    let pairing = c.secret.ok_or_else(|| {
         format!(
             "--secret is required{} (make one with `floe pair --save`)",
             or_in("secret", path)
         )
     })?;
+    let (secret, key) = split_pairing(&pairing);
+    if let Ok(Some(key)) = key
+        && key != identity.fingerprint()
+    {
+        return Err(format!(
+            "secret: this pairing string names the key {key}, and this server's is {}: \
+             it was made on another computer, or before this server's key was made anew. \
+             Press New in this server's settings window (or run `floe pair --save` here) \
+             and paste the new one on each client",
+            identity.fingerprint()
+        ));
+    }
+    let secret = secret.to_string();
     let mut clients = Vec::new();
     if let Some(side) = c.side {
         clients.push(Placement {
@@ -495,6 +559,7 @@ pub fn server_settings(
             .listen
             .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], proto::DEFAULT_PORT))),
         secret,
+        identity,
         clients,
     })
 }
@@ -511,12 +576,26 @@ pub fn client_settings(
     let host = c
         .server
         .ok_or_else(|| format!("--server is required{}", or_in("server", path)))?;
-    let secret = c.secret.ok_or_else(|| {
+    let pairing = c.secret.ok_or_else(|| {
         format!(
             "--secret is required{} (use the server's secret)",
             or_in("secret", path)
         )
     })?;
+    let (secret, key) = split_pairing(&pairing);
+    let trust = match (key?, path) {
+        (Some(key), _) => Trust::Pinned(key),
+        (None, Some(p)) => Trust::FirstUse(p.with_file_name(KNOWN_FILE)),
+        (None, None) => {
+            return Err(
+                "the pairing string names no server key, and there is no settings \
+                 folder to note the server's in: set HOME (APPDATA on Windows), or use the \
+                 pairing string from the server's settings window"
+                    .into(),
+            );
+        }
+    };
+    let secret = secret.to_string();
     let with_port = if host
         .rsplit_once(':')
         .is_some_and(|(_, p)| p.parse::<u16>().is_ok())
@@ -533,6 +612,7 @@ pub fn client_settings(
     Ok(client::ClientConfig {
         server,
         secret,
+        trust,
         name: c.name.or(hostname).unwrap_or_else(|| "floe-client".into()),
     })
 }
@@ -551,7 +631,8 @@ fn file() -> Result<(Option<PathBuf>, Config), String> {
 pub fn server_config(args: &[String]) -> Result<server::ServerConfig, String> {
     let cli = Config::from_options(&crate::options(args, SERVER_OPTIONS)?)?;
     let (path, file) = file()?;
-    server_settings(cli, file, path.as_deref())
+    let identity = server_identity(path.as_deref())?;
+    server_settings(cli, file, path.as_deref(), identity)
 }
 
 pub fn client_config(args: &[String]) -> Result<client::ClientConfig, String> {
@@ -580,6 +661,10 @@ mod tests {
 
     fn opts<'a>(pairs: &[(&'a str, &'a str)]) -> Config {
         Config::from_options(pairs).unwrap()
+    }
+
+    fn id() -> Arc<Identity> {
+        Arc::new(Identity::generate().unwrap())
     }
 
     #[test]
@@ -725,7 +810,7 @@ mod tests {
             ("--offset", "-5"),
             ("--secret", OTHER),
         ]);
-        let s = server_settings(cli, file.clone(), None).unwrap();
+        let s = server_settings(cli, file.clone(), None, id()).unwrap();
         assert_eq!(s.clients[0].side, Side::Bottom);
         assert_eq!(s.clients[0].offset, -5);
         assert_eq!(s.secret, OTHER);
@@ -734,7 +819,7 @@ mod tests {
         assert_eq!(s.clients[0].server_monitor, None);
 
         // Nothing on the command line: everything from the file.
-        let s = server_settings(Config::default(), file, None).unwrap();
+        let s = server_settings(Config::default(), file, None, id()).unwrap();
         assert_eq!(s.clients[0].side, Side::Left);
         assert_eq!(s.clients[0].offset, 30);
         assert_eq!(s.secret, SECRET);
@@ -744,7 +829,7 @@ mod tests {
             ("--side", "top"),
             ("--secret", SECRET),
         ]);
-        let s = server_settings(mon, Config::default(), None).unwrap();
+        let s = server_settings(mon, Config::default(), None, id()).unwrap();
         assert_eq!(s.clients[0].server_monitor, Some(2));
         assert_eq!(s.clients[0].align, Align::Proportional);
         assert_eq!(s.clients[0].offset, 0);
@@ -757,21 +842,27 @@ mod tests {
     #[test]
     fn missing_and_conflicting_server_settings() {
         let path = Path::new("/cfg/floe.conf");
-        let e = server_settings(opts(&[("--side", "left")]), Config::default(), Some(path))
-            .unwrap_err();
+        let e = server_settings(
+            opts(&[("--side", "left")]),
+            Config::default(),
+            Some(path),
+            id(),
+        )
+        .unwrap_err();
         assert!(
             e.contains("--secret is required (or `secret` in /cfg/floe.conf)"),
             "{e}"
         );
-        let e =
-            server_settings(opts(&[("--secret", SECRET)]), Config::default(), None).unwrap_err();
+        let e = server_settings(opts(&[("--secret", SECRET)]), Config::default(), None, id())
+            .unwrap_err();
         assert_eq!(e, "--side is required");
         let file = parse("offset = 10\nside = right\n").unwrap();
-        let e = server_settings(opts(&[("--secret", SECRET)]), file.clone(), None).unwrap_err();
+        let e =
+            server_settings(opts(&[("--secret", SECRET)]), file.clone(), None, id()).unwrap_err();
         assert_eq!(e, "offset needs align = top, center or bottom");
         let cli = opts(&[("--secret", SECRET), ("--align", "bottom")]);
         assert_eq!(
-            server_settings(cli, file, None).unwrap().clients[0].offset,
+            server_settings(cli, file, None, id()).unwrap().clients[0].offset,
             10
         );
         assert!(
@@ -784,12 +875,13 @@ mod tests {
 
     #[test]
     fn client_settings_from_both_places() {
+        let conf = Some(Path::new("/cfg/floe.conf"));
         let file = parse(&format!(
             "secret = {SECRET}\nserver = 127.0.0.1\nname = filed\n"
         ))
         .unwrap();
         let c =
-            client_settings(Config::default(), file.clone(), None, Some("host".into())).unwrap();
+            client_settings(Config::default(), file.clone(), conf, Some("host".into())).unwrap();
         assert_eq!(
             c.server,
             SocketAddr::from(([127, 0, 0, 1], proto::DEFAULT_PORT))
@@ -797,17 +889,102 @@ mod tests {
         assert_eq!(c.name, "filed");
         assert_eq!(c.secret, SECRET);
         let cli = opts(&[("--server", "127.0.0.2:7"), ("--name", "given")]);
-        let c = client_settings(cli, file, None, None).unwrap();
+        let c = client_settings(cli, file, conf, None).unwrap();
         assert_eq!(c.server, SocketAddr::from(([127, 0, 0, 2], 7)));
         assert_eq!(c.name, "given");
         let only = opts(&[("--server", "127.0.0.1"), ("--secret", SECRET)]);
         let c =
-            client_settings(only.clone(), Config::default(), None, Some("host".into())).unwrap();
+            client_settings(only.clone(), Config::default(), conf, Some("host".into())).unwrap();
         assert_eq!(c.name, "host");
-        let c = client_settings(only, Config::default(), None, None).unwrap();
+        let c = client_settings(only, Config::default(), conf, None).unwrap();
         assert_eq!(c.name, "floe-client");
         let e = client_settings(Config::default(), Config::default(), None, None).unwrap_err();
         assert_eq!(e, "--server is required");
+    }
+
+    #[test]
+    fn a_pairing_string_carries_the_servers_key() {
+        let key = id().fingerprint();
+        let pairing = with_key(SECRET, &key);
+        assert_eq!(pairing.split('-').count(), 11, "{pairing}");
+        assert_eq!(check_secret(&pairing), Ok(()));
+        assert_eq!(split_pairing(&pairing), (SECRET, Ok(Some(key))));
+        assert_eq!(split_pairing(SECRET), (SECRET, Ok(None)));
+        // Made again from one with a key, the key is the new one.
+        let other = id().fingerprint();
+        assert_eq!(with_key(&pairing, &other), with_key(SECRET, &other));
+        // The secret part is still checked, and a broken key refused.
+        let weak = format!("abcde-fghij-mnpqr-stuvw-xyz23-45678-{key}");
+        assert!(check_secret(&weak).is_err());
+        let mut broken = pairing.clone();
+        broken.replace_range(pairing.len() - 1.., "i");
+        assert!(check_secret(&broken).is_err());
+        assert!(split_pairing(&broken).1.is_err());
+        let six_more = format!("{SECRET}-{OTHER}");
+        assert!(check_secret(&six_more).is_err());
+    }
+
+    #[test]
+    fn a_server_refuses_a_pairing_string_made_for_another_key() {
+        let mine = id();
+        let file = parse("side = left\n").unwrap();
+        let ours = with_key(SECRET, &mine.fingerprint());
+        let s = server_settings(
+            opts(&[("--secret", &ours)]),
+            file.clone(),
+            None,
+            mine.clone(),
+        )
+        .unwrap();
+        // Only the secret goes into the handshake.
+        assert_eq!(s.secret, SECRET);
+        assert_eq!(s.identity.fingerprint(), mine.fingerprint());
+        let s = server_settings(
+            opts(&[("--secret", SECRET)]),
+            file.clone(),
+            None,
+            mine.clone(),
+        )
+        .unwrap();
+        assert_eq!(s.secret, SECRET);
+        let theirs = with_key(SECRET, &id().fingerprint());
+        let e = server_settings(opts(&[("--secret", &theirs)]), file, None, mine).unwrap_err();
+        assert!(
+            e.starts_with("secret: this pairing string names the key"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_client_pins_the_key_in_its_pairing_string_or_takes_the_first() {
+        let conf = Path::new("/cfg/floe.conf");
+        let key = id().fingerprint();
+        let only = |secret: &str| opts(&[("--server", "127.0.0.1"), ("--secret", secret)]);
+        let c =
+            client_settings(only(&with_key(SECRET, &key)), Config::default(), None, None).unwrap();
+        assert_eq!(c.secret, SECRET);
+        assert_eq!(c.trust, Trust::Pinned(key));
+        let c = client_settings(only(SECRET), Config::default(), Some(conf), None).unwrap();
+        assert_eq!(c.secret, SECRET);
+        assert_eq!(
+            c.trust,
+            Trust::FirstUse(PathBuf::from("/cfg").join(KNOWN_FILE))
+        );
+        // Nowhere to note the first one: not taken without a key.
+        let e = client_settings(only(SECRET), Config::default(), None, None).unwrap_err();
+        assert!(e.contains("names no server key"), "{e}");
+    }
+
+    #[test]
+    fn the_server_key_is_kept_beside_the_settings() {
+        let dir = std::env::temp_dir().join(format!("floe-key-test-{}", std::process::id()));
+        let conf = dir.join("floe.conf");
+        let a = server_identity(Some(&conf)).unwrap();
+        let b = server_identity(Some(&conf)).unwrap();
+        assert_eq!(a.fingerprint(), b.fingerprint());
+        assert!(dir.join(KEY_FILE).exists());
+        assert!(server_identity(None).is_err());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -909,7 +1086,7 @@ mod tests {
         let cfg = parse(&text).unwrap();
         assert_eq!(cfg.clients.len(), 3);
         assert_eq!(cfg.clients[2].name, "desk.pc");
-        let s = server_settings(Config::default(), cfg, None).unwrap();
+        let s = server_settings(Config::default(), cfg, None, id()).unwrap();
         let named = |name: &str, of: Option<&str>, side| Placement {
             name: Some(name.into()),
             of: of.map(String::from),
@@ -941,7 +1118,7 @@ mod tests {
             "secret = {SECRET}\nside = top\nalign = top\noffset = 7\nclient.a.side = left\n"
         ))
         .unwrap();
-        let s = server_settings(Config::default(), file.clone(), None).unwrap();
+        let s = server_settings(Config::default(), file.clone(), None, id()).unwrap();
         assert_eq!(s.clients.len(), 2);
         assert_eq!(
             s.clients[0],
@@ -954,10 +1131,10 @@ mod tests {
         assert_eq!(s.clients[1].name.as_deref(), Some("a"));
         // Only named clients: no --side needed.
         let named = parse(&format!("secret = {SECRET}\nclient.a.side = left\n")).unwrap();
-        let s = server_settings(Config::default(), named, None).unwrap();
+        let s = server_settings(Config::default(), named, None, id()).unwrap();
         assert_eq!(s.clients.len(), 1);
         // The command line --side replaces the file's unnamed client only.
-        let s = server_settings(opts(&[("--side", "right")]), file, None).unwrap();
+        let s = server_settings(opts(&[("--side", "right")]), file, None, id()).unwrap();
         assert_eq!(s.clients[0].side, Side::Right);
         assert_eq!(s.clients[1].side, Side::Left);
     }
@@ -1001,6 +1178,7 @@ mod tests {
                 Config::default(),
                 parse(&format!("secret = {SECRET}\n{text}")).unwrap(),
                 None,
+                id(),
             )
         };
         assert_eq!(
@@ -1063,7 +1241,7 @@ mod tests {
         assert!(text.contains("client.b-2.of = a\n"), "{text}");
         assert!(text.contains("\nside = left\n"), "{text}");
         assert!(!text.contains("client.a.align"), "{text}");
-        let s = server_settings(Config::default(), parse(&text).unwrap(), None).unwrap();
+        let s = server_settings(Config::default(), parse(&text).unwrap(), None, id()).unwrap();
         assert_eq!(s.clients, placements);
     }
 

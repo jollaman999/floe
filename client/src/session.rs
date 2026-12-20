@@ -134,7 +134,12 @@ pub(crate) fn serve(
             }
             Err(e) => {
                 log(format!("connecting to {}: {e}", cfg.server));
-                status.set_error(&format!("Cannot connect to {server}: {e}"));
+                let shown = format!("Cannot connect to {server}: {e}");
+                if matches!(e, ClientError::Proto(ProtoError::ServerChanged { .. })) {
+                    status.set_server_changed(&shown);
+                } else {
+                    status.set_error(&shown);
+                }
                 match e {
                     ClientError::Proto(ProtoError::VersionMismatch { theirs, .. }) => {
                         status.set_mismatch(&server, theirs)
@@ -249,7 +254,20 @@ impl Connection {
         // Windows every handle of a socket keeps a timeout of its own.
         stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
         timeouts.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
-        let mut conn = Conn::client(stream, &cfg.secret)?;
+        let expect = cfg.trust.expected(&cfg.secret)?;
+        let mut conn = Conn::client(stream, &cfg.secret, expect.as_ref())?;
+        let server_key = conn
+            .server_key()
+            .ok_or_else(|| ClientError::Protocol("the server proved no key".into()))?
+            .fingerprint();
+        if expect.is_none() {
+            match cfg.trust.remember(&cfg.secret, server_key) {
+                Ok(()) => log(format!(
+                    "took the server's key {server_key} on first use; only it is taken from now on"
+                )),
+                Err(e) => log(format!("cannot note the server's key {server_key}: {e}")),
+            }
+        }
         conn.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
         let b = screen.bounds();
         conn.send(&Msg::Hello {
@@ -337,7 +355,7 @@ impl Connection {
                 m => out.send(Out::Send(m)).is_ok(),
             });
             if link.files_enabled() {
-                crate::filelink::open(cfg, link, session_id);
+                crate::filelink::open(cfg, server_key, link, session_id);
             }
         }
         let mut drag_out = {
@@ -868,9 +886,9 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
-            Conn::server(s, "pw").unwrap()
+            Conn::server(s, "pw", server_id()).unwrap()
         });
-        let client = Conn::client(std::net::TcpStream::connect(addr).unwrap(), "pw").unwrap();
+        let client = Conn::client(std::net::TcpStream::connect(addr).unwrap(), "pw", None).unwrap();
         let server = server.join().unwrap();
         let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
         let to = udp.local_addr().unwrap();
@@ -993,6 +1011,16 @@ mod tests {
         assert_eq!(command_of(&Msg::Bye), None);
     }
 
+    /// The key every fake server here proves; the clients expect it.
+    fn server_id() -> &'static proto::Identity {
+        static ID: std::sync::OnceLock<proto::Identity> = std::sync::OnceLock::new();
+        ID.get_or_init(|| proto::Identity::generate().unwrap())
+    }
+
+    fn pinned() -> proto::Trust {
+        proto::Trust::Pinned(server_id().fingerprint())
+    }
+
     fn no_sink() -> SharedSink {
         Arc::new(Mutex::new(Box::new(drag::NoSink)))
     }
@@ -1012,7 +1040,7 @@ mod tests {
     /// hangs up. Returns the Hello it got and the Pong.
     fn fake_server(listener: TcpListener, udp: UdpSocket) -> (Msg, Msg) {
         let (s, _) = listener.accept().unwrap();
-        let mut conn = Conn::server(s, "pw").unwrap();
+        let mut conn = Conn::server(s, "pw", server_id()).unwrap();
         let hello = conn.recv().unwrap();
         conn.send(&Msg::Welcome {
             version: PROTOCOL_VERSION,
@@ -1061,7 +1089,7 @@ mod tests {
     fn accept(listener: &TcpListener) -> Conn {
         let (s, _) = listener.accept().unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut conn = Conn::server(s, "pw").unwrap();
+        let mut conn = Conn::server(s, "pw", server_id()).unwrap();
         assert!(matches!(conn.recv().unwrap(), Msg::Hello { .. }));
         conn.send(&Msg::Welcome {
             version: PROTOCOL_VERSION,
@@ -1085,6 +1113,7 @@ mod tests {
         let cfg = ClientConfig {
             server: addr,
             secret: "pw".into(),
+            trust: pinned(),
             name: "test-desk".into(),
         };
         let client = {
@@ -1146,6 +1175,7 @@ mod tests {
         let cfg = ClientConfig {
             server: addr,
             secret: "pw".into(),
+            trust: pinned(),
             name: "test-desk".into(),
         };
         let client = {
@@ -1205,6 +1235,7 @@ mod tests {
         let cfg = ClientConfig {
             server: addr,
             secret: "pw".into(),
+            trust: pinned(),
             name: "test-desk".into(),
         };
         let client = {
@@ -1247,6 +1278,7 @@ mod tests {
         let cfg = ClientConfig {
             server: addr,
             secret: "pw".into(),
+            trust: pinned(),
             name: "test-desk".into(),
         };
         let client = {
@@ -1337,6 +1369,7 @@ mod tests {
         let cfg = ClientConfig {
             server: addr,
             secret: "pw".into(),
+            trust: pinned(),
             name: "test-desk".into(),
         };
         let client = {
@@ -1402,6 +1435,7 @@ mod tests {
         let cfg = ClientConfig {
             server: addr,
             secret: "pw".into(),
+            trust: pinned(),
             name: "test-desk".into(),
         };
         let client = {
@@ -1483,6 +1517,7 @@ mod tests {
         let cfg = ClientConfig {
             server: addr,
             secret: "pw".into(),
+            trust: pinned(),
             name: "test-desk".into(),
         };
         let client = {
@@ -1530,6 +1565,7 @@ mod tests {
         let cfg = ClientConfig {
             server: addr,
             secret: "pw".into(),
+            trust: pinned(),
             name: "test-desk".into(),
         };
         let client = {
@@ -1629,6 +1665,7 @@ mod tests {
         let cfg = ClientConfig {
             server: slow_link(addr, 4 << 20),
             secret: "pw".into(),
+            trust: pinned(),
             name: "test-desk".into(),
         };
         let client = {
@@ -1702,6 +1739,7 @@ mod tests {
         let cfg = ClientConfig {
             server: addr,
             secret: "pw".into(),
+            trust: pinned(),
             name: "test-desk".into(),
         };
         let inj = InjectorHandle {
@@ -1720,5 +1758,103 @@ mod tests {
         let (failed, took) = r.expect("the handshake is still waiting");
         assert!(failed);
         assert!(took >= HANDSHAKE_TIMEOUT, "{took:?}");
+    }
+
+    /// Runs `serve` with `cfg` on a thread of its own until a quit.
+    fn serving(cfg: ClientConfig, status: Arc<Status>) -> JoinHandle<Result<(), ClientError>> {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _commands = cmd_rx;
+            let inj = InjectorHandle {
+                cmds: cmd_tx.into(),
+                direct: None,
+                clip: None,
+            };
+            serve(&cfg, screen(), &inj, &status, &ev_tx, &ev_rx)
+        })
+    }
+
+    /// The status once it says the server's identity changed.
+    fn wait_changed(status: &Status) -> proto::status::Snapshot {
+        let deadline = Instant::now() + RECONNECT_DELAY * 3;
+        loop {
+            let snap = status.snapshot();
+            if snap.server_changed {
+                return snap;
+            }
+            assert!(Instant::now() < deadline, "not refused: {snap:?}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Lets another computer that holds the secret, with a key of its own,
+    /// answer the client's next connection.
+    fn impostor(listener: TcpListener) -> JoinHandle<()> {
+        thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let other = proto::Identity::generate().unwrap();
+            // Its side of the handshake goes through; the client goes away.
+            assert!(Conn::server(s, "pw", &other).is_ok());
+        })
+    }
+
+    #[test]
+    fn a_server_that_proves_another_key_is_refused_and_shown() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let fake = impostor(listener);
+        let status = Arc::new(Status::new());
+        let cfg = ClientConfig {
+            server: addr,
+            secret: "pw".into(),
+            trust: pinned(),
+            name: "test-desk".into(),
+        };
+        let client = serving(cfg, status.clone());
+        let snap = wait_changed(&status);
+        assert_eq!(snap.state, proto::status::LinkState::Error);
+        assert!(snap.error.contains("identity changed"), "{}", snap.error);
+        fake.join().unwrap();
+        status.request_quit();
+        assert!(client.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn a_secret_alone_takes_the_first_server_and_then_only_it() {
+        let dir = std::env::temp_dir().join(format!("floe-first-use-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let trust = proto::Trust::FirstUse(dir.join("known_servers"));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _udp = UdpSocket::bind(addr).unwrap();
+        let status = Arc::new(Status::new());
+        let cfg = ClientConfig {
+            server: addr,
+            secret: "pw".into(),
+            trust: trust.clone(),
+            name: "test-desk".into(),
+        };
+        let client = serving(cfg, status.clone());
+        let conn = accept(&listener);
+        assert_eq!(
+            trust.expected("pw").unwrap(),
+            Some(server_id().fingerprint())
+        );
+        // The server goes; another that holds the secret answers next.
+        drop(conn);
+        let fake = impostor(listener);
+        let snap = wait_changed(&status);
+        assert!(snap.error.contains("identity changed"), "{}", snap.error);
+        fake.join().unwrap();
+        // Still the first one noted.
+        assert_eq!(
+            trust.expected("pw").unwrap(),
+            Some(server_id().fingerprint())
+        );
+        status.request_quit();
+        assert!(client.join().unwrap().is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

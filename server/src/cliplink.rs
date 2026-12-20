@@ -1180,11 +1180,20 @@ pub(crate) mod tests {
                 let (s, _) = listener.accept().unwrap();
                 Channel::peek(&s, Duration::from_secs(5)).unwrap();
                 let socket = s.try_clone().unwrap();
-                (Conn::server_for(s, "pw", Channel::Files).unwrap(), socket)
+                (
+                    Conn::server_for(
+                        s,
+                        "pw",
+                        &proto::Identity::generate().unwrap(),
+                        Channel::Files,
+                    )
+                    .unwrap(),
+                    socket,
+                )
             });
             let s = TcpStream::connect(slow_addr).unwrap();
             let socket = s.try_clone().unwrap();
-            let conn = Conn::client_for(s, "pw", Channel::Files).unwrap();
+            let conn = Conn::client_for(s, "pw", None, Channel::Files).unwrap();
             let (server_conn, server_socket) = accept.join().unwrap();
             share.attach(1, server_conn, server_socket);
             let client = Files::new(t.0.join("client-in"), Box::new(|_| {}));

@@ -175,6 +175,18 @@ impl Planner {
         }
     }
 
+    /// The client's server proved a key other than the one it was paired
+    /// with.
+    pub fn server_changed(&self) -> Show {
+        Show::Note {
+            title: M::ServerChanged.text(self.lang).to_owned(),
+            body: M::ServerChangedBody.text(self.lang).to_owned(),
+            kind: Kind::Failed,
+            copy: None,
+            amount: String::new(),
+        }
+    }
+
     /// The server or client waits for the Accessibility permission.
     pub fn permission(&self) -> Show {
         Show::Note {
@@ -367,6 +379,8 @@ enum M {
     More,
     NeedsAccess,
     NeedsAccessBody,
+    ServerChanged,
+    ServerChangedBody,
     Cancel,
 }
 
@@ -392,6 +406,26 @@ impl M {
                 "Erlauben Sie Floe unter Systemeinstellungen > Datenschutz & Sicherheit > Bedienungshilfen. Danach läuft Floe von selbst weiter.",
                 "Autorisez Floe dans Réglages Système > Confidentialité et sécurité > Accessibilité. Floe reprend tout seul une fois autorisé.",
                 "Permita Floe en Ajustes del Sistema > Privacidad y seguridad > Accesibilidad. Continúa solo en cuanto lo permita.",
+            ],
+            M::ServerChanged => [
+                "The server's identity changed: pair again",
+                "서버의 신원이 바뀌었습니다(다시 짝 맺기 필요)",
+                "サーバーの身元が変わりました(ペアリングし直してください)",
+                "服务器的身份已更改(需要重新配对)",
+                "伺服器的身分已變更(需要重新配對)",
+                "Die Identität des Servers hat sich geändert: neu koppeln",
+                "L'identité du serveur a changé : appairez à nouveau",
+                "La identidad del servidor cambió: vuelva a emparejar",
+            ],
+            M::ServerChangedBody => [
+                "Floe does not connect to it. If the server was set up again, copy the pairing string in its settings window and paste it here. If not, another computer may be answering in its place.",
+                "Floe가 연결하지 않습니다. 서버를 다시 설치했다면 서버 설정 창의 페어링에서 복사해 여기에 붙여 넣으세요. 그렇지 않다면 다른 컴퓨터가 서버인 척하고 있을 수 있습니다.",
+                "Floe は接続しません。サーバーを入れ直したなら、その設定画面のペアリングでコピーしてここに貼り付けてください。そうでなければ、ほかのコンピューターがサーバーになりすましている可能性があります。",
+                "Floe 不会连接它。如果重新安装了服务器，请在服务器设置窗口的配对处复制，再粘贴到这里。否则，可能有别的电脑在冒充服务器。",
+                "Floe 不會連線到它。如果重新安裝了伺服器，請在伺服器設定視窗的配對處複製，再貼到這裡。否則，可能有別的電腦在冒充伺服器。",
+                "Floe verbindet sich nicht damit. Wurde der Server neu eingerichtet, kopieren Sie die Kopplung in seinem Einstellungsfenster und fügen Sie sie hier ein. Sonst antwortet vielleicht ein anderer Computer an seiner Stelle.",
+                "Floe ne s'y connecte pas. Si le serveur a été réinstallé, copiez l'appairage dans sa fenêtre de réglages et collez-le ici. Sinon, un autre ordinateur répond peut-être à sa place.",
+                "Floe no se conecta a él. Si el servidor se instaló de nuevo, copie el emparejamiento en su ventana de ajustes y péguelo aquí. Si no, puede que otro equipo responda en su lugar.",
             ],
             M::NotSent => [
                 "Files not sent",
@@ -760,6 +794,7 @@ enum Msg {
     Settings { on: bool, lang: Lang },
     Permission,
     Version(proto::status::Mismatch),
+    ServerChanged,
 }
 
 static TO_THREAD: Mutex<Option<Sender<Msg>>> = Mutex::new(None);
@@ -826,6 +861,15 @@ pub fn version_mismatch(m: proto::status::Mismatch) {
     }
 }
 
+/// Says that the client's server proved another key than the one it was
+/// paired with, whatever `notify` is: the client does not connect until it
+/// is paired again.
+pub fn server_changed() {
+    if let Some(tx) = lock(&TO_THREAD).as_ref() {
+        let _ = tx.send(Msg::ServerChanged);
+    }
+}
+
 /// Shows notifications on one system.
 pub trait Backend {
     /// Shows `s`; with a button reading `cancel` where the system can show
@@ -855,6 +899,7 @@ fn run(rx: Receiver<Msg>, mut backend: Box<dyn Backend>) {
             Msg::Notice(_) => {}
             Msg::Permission => backend.show(&planner.permission(), planner.cancel_text()),
             Msg::Version(m) => backend.show(&planner.version(&m), planner.cancel_text()),
+            Msg::ServerChanged => backend.show(&planner.server_changed(), planner.cancel_text()),
         }
     }
 }
@@ -2760,6 +2805,8 @@ mod tests {
             M::More,
             M::NeedsAccess,
             M::NeedsAccessBody,
+            M::ServerChanged,
+            M::ServerChangedBody,
             M::Cancel,
         ];
         for m in all {
@@ -2813,6 +2860,20 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_changed_server_is_told_in_the_settings_language() {
+        let mut p = Planner::new(Lang::En, PACE);
+        p.set_lang(Lang::Ko);
+        let Show::Note {
+            title, kind, copy, ..
+        } = p.server_changed()
+        else {
+            panic!("not a note");
+        };
+        assert_eq!(title, "서버의 신원이 바뀌었습니다(다시 짝 맺기 필요)");
+        assert_eq!((kind, copy), (Kind::Failed, None));
     }
 
     #[test]

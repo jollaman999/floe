@@ -84,6 +84,8 @@ impl View {
             },
             (None, LinkState::Waiting) => label(5),
             (None, LinkState::Connecting) => format!("{} {}…", label(6), s.peer),
+            // Said in the user's language: it asks for something to be done.
+            (None, LinkState::Error) if s.server_changed => label(10),
             (None, LinkState::Error) => cut(&s.error, LINE_MAX),
         };
         let peer_line = match (role, s.state) {
@@ -250,9 +252,10 @@ fn open(_view: View, _quit: Quit) -> Result<Backend, String> {
 
 /// Shows the tray icon for `role`, or says why it cannot.
 /// The tray's words, in this order: Settings, About Floe, Quit, Connected,
-/// last, Waiting for the client, Connecting to, Client, Server, and the
-/// line for a peer refused for another version, `{peer}` standing for it.
-pub const LABEL_COUNT: usize = 10;
+/// last, Waiting for the client, Connecting to, Client, Server, the line for
+/// a peer refused for another version, `{peer}` standing for it, and what a
+/// client shows when its server's identity changed.
+pub const LABEL_COUNT: usize = 11;
 const ENGLISH: [&str; LABEL_COUNT] = [
     "Settings",
     "About Floe",
@@ -264,6 +267,7 @@ const ENGLISH: [&str; LABEL_COUNT] = [
     "Client",
     "Server",
     "Floe at {peer} is another version",
+    "The server's identity changed: pair again",
 ];
 
 static LABELS: std::sync::OnceLock<[String; LABEL_COUNT]> = std::sync::OnceLock::new();
@@ -350,6 +354,7 @@ mod tests {
             state,
             peer: peer.into(),
             error: error.into(),
+            server_changed: false,
             rate,
             mismatch: None,
             peer_apps: Vec::new(),
@@ -446,6 +451,16 @@ mod tests {
         );
         assert_eq!(v.status_line, "Connected · 8000 Hz");
         assert_eq!(v.tooltip, "Floe client · Connected · 8000 Hz");
+
+        // The server's identity changed: the words, not the error text.
+        let s = Snapshot {
+            server_changed: true,
+            ..snap(LinkState::Error, "10.0.0.1:24900", &long, Rate::Unknown)
+        };
+        let v = View::new(Role::Client, &s);
+        assert_eq!(v.dot, Dot::Red);
+        assert_eq!(v.status_line, "The server's identity changed: pair again");
+        assert!(v.status_line.chars().count() <= LINE_MAX);
     }
 
     #[test]

@@ -87,7 +87,7 @@ fn run(
     let stream = TcpStream::connect(server)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let control = stream.try_clone()?;
-    let mut conn = Conn::client(stream, secret)?;
+    let mut conn = Conn::client(stream, secret, None)?;
     conn.send(&Msg::Hello {
         version: PROTOCOL_VERSION,
         screen_w: w,
@@ -245,7 +245,7 @@ fn open_files(
     session: u64,
     start: Instant,
 ) -> Result<Arc<Mutex<ConnWriter>>, Box<dyn std::error::Error>> {
-    let mut conn = Conn::client_for(TcpStream::connect(server)?, secret, Channel::Files)?;
+    let mut conn = Conn::client_for(TcpStream::connect(server)?, secret, None, Channel::Files)?;
     conn.send(&Msg::Welcome {
         version: PROTOCOL_VERSION,
         session_id: session,

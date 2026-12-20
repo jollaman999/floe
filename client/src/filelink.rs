@@ -4,7 +4,7 @@
 use std::net::TcpStream;
 use std::time::Duration;
 
-use proto::{Channel, Conn, Msg, PROTOCOL_VERSION};
+use proto::{Channel, Conn, Fingerprint, Msg, PROTOCOL_VERSION};
 
 use crate::ClientConfig;
 use crate::cliplink::ClipLink;
@@ -30,10 +30,11 @@ pub(crate) fn enable(link: &ClipLink) {
 }
 
 /// Opens a file channel to the server for session `session` (from its
-/// `Welcome`) and gives it to `link`. A failure is logged: the session goes on
-/// without file copy.
-pub(crate) fn open(cfg: &ClientConfig, link: &ClipLink, session: u64) {
-    match connect(cfg, session) {
+/// `Welcome`) and gives it to `link`. The server must prove it holds `key`,
+/// the key its control channel proved. A failure is logged: the session goes
+/// on without file copy.
+pub(crate) fn open(cfg: &ClientConfig, key: Fingerprint, link: &ClipLink, session: u64) {
+    match connect(cfg, key, session) {
         Ok((conn, socket)) => {
             log("file channel open");
             link.attach_files(conn, socket);
@@ -45,14 +46,18 @@ pub(crate) fn open(cfg: &ClientConfig, link: &ClipLink, session: u64) {
     }
 }
 
-fn connect(cfg: &ClientConfig, session: u64) -> Result<(Conn, TcpStream), proto::ProtoError> {
+fn connect(
+    cfg: &ClientConfig,
+    key: Fingerprint,
+    session: u64,
+) -> Result<(Conn, TcpStream), proto::ProtoError> {
     let stream = TcpStream::connect_timeout(&cfg.server, CONNECT_TIMEOUT)?;
     let socket = stream.try_clone_private()?;
     // On the handles the handshake reads and writes through: on Windows each
     // handle keeps its own timeouts.
     stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    let mut conn = Conn::client_for(stream, &cfg.secret, Channel::Files)?;
+    let mut conn = Conn::client_for(stream, &cfg.secret, Some(&key), Channel::Files)?;
     // The server keeps a file channel per client: this names ours.
     conn.send(&Msg::Welcome {
         version: PROTOCOL_VERSION,

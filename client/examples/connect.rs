@@ -1,6 +1,9 @@
 //! Runs the client against a server.
 //!
 //! usage: connect --server HOST:PORT --secret SECRET [--name NAME]
+//!
+//! It takes the key of the first server that holds SECRET, and only that one
+//! for the rest of the run.
 
 use std::net::ToSocketAddrs;
 use std::process::ExitCode;
@@ -50,11 +53,15 @@ fn main() -> ExitCode {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "client".into())
     });
-    match run(ClientConfig {
+    let known = std::env::temp_dir().join(format!("floe-connect-{}", std::process::id()));
+    let r = run(ClientConfig {
         server: addr,
         secret,
+        trust: proto::Trust::FirstUse(known.clone()),
         name,
-    }) {
+    });
+    let _ = std::fs::remove_file(&known);
+    match r {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("connect: {e}");

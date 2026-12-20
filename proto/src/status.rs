@@ -79,6 +79,9 @@ pub struct Snapshot {
     pub peer: String,
     /// Set in [`LinkState::Error`].
     pub error: String,
+    /// The error is that the server's identity changed: see
+    /// [`Status::set_server_changed`].
+    pub server_changed: bool,
     pub rate: Rate,
     /// A peer refused for another protocol version, tried within
     /// [`MISMATCH_KEEP`].
@@ -93,6 +96,7 @@ struct Link {
     state: LinkState,
     peer: String,
     error: String,
+    server_changed: bool,
     mismatch: Option<(Mismatch, Instant)>,
     peer_apps: Vec<(String, String)>,
 }
@@ -140,6 +144,10 @@ impl Status {
     }
 
     fn set(&self, state: LinkState, peer: Option<&str>, error: &str) {
+        self.set_link(state, peer, error, false);
+    }
+
+    fn set_link(&self, state: LinkState, peer: Option<&str>, error: &str, server_changed: bool) {
         self.permission.store(false, Ordering::Release);
         let mut link = lock(&self.link);
         link.state = state;
@@ -147,6 +155,7 @@ impl Status {
             link.peer = p.to_string();
         }
         link.error = error.to_string();
+        link.server_changed = server_changed;
         if state != LinkState::Connected {
             link.peer_apps.clear();
         }
@@ -207,6 +216,17 @@ impl Status {
             .map(|(m, _)| m.clone())
     }
 
+    /// Client: the server proved a key other than the one it was paired
+    /// with, `error` says which; it stays so until the next state is set.
+    pub fn set_server_changed(&self, error: &str) {
+        self.set_link(LinkState::Error, None, error, true);
+    }
+
+    /// Whether the last state set was [`Status::set_server_changed`].
+    pub fn server_changed(&self) -> bool {
+        lock(&self.link).server_changed
+    }
+
     /// One motion sent (server) or injected (client) now.
     pub fn count_motion(&self) {
         lock(&self.rate).record(Instant::now());
@@ -220,6 +240,7 @@ impl Status {
             state: link.state,
             peer: link.peer.clone(),
             error: link.error.clone(),
+            server_changed: link.server_changed,
             rate,
             mismatch,
             peer_apps: link.peer_apps.clone(),
@@ -367,6 +388,28 @@ mod tests {
     }
 
     const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn a_changed_server_shows_until_the_next_state() {
+        let s = Status::new();
+        s.set_connecting("h:1");
+        s.set_error("other");
+        assert!(!s.server_changed() && !s.snapshot().server_changed);
+        s.set_server_changed("changed");
+        let snap = s.snapshot();
+        assert_eq!(snap.state, LinkState::Error);
+        assert_eq!(
+            (snap.error.as_str(), snap.server_changed),
+            ("changed", true)
+        );
+        assert_eq!(snap.peer, "h:1");
+        assert!(s.server_changed());
+        s.set_error("other");
+        assert!(!s.server_changed());
+        s.set_server_changed("changed");
+        s.set_connected("h:1");
+        assert!(!s.snapshot().server_changed);
+    }
 
     #[test]
     fn steady_motion_reads_its_rate_and_keeps_it_when_it_stops() {

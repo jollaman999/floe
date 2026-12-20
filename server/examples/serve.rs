@@ -1,6 +1,9 @@
 //! Runs the server for testing.
 //!
 //! Usage: serve --secret S --side right [--listen 0.0.0.0:24900]
+//!
+//! It makes a key of its own as it starts and prints its fingerprint; a
+//! client given `S-FINGERPRINT` takes only this server.
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
@@ -43,9 +46,18 @@ fn main() -> ExitCode {
     let (Some(secret), Some(client_side)) = (secret, side) else {
         return usage();
     };
+    let identity = match proto::Identity::generate() {
+        Ok(id) => std::sync::Arc::new(id),
+        Err(e) => {
+            eprintln!("server: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    eprintln!("server key {}", identity.fingerprint());
     match server::run(ServerConfig {
         listen,
         secret,
+        identity,
         clients: vec![Placement::unnamed(client_side)],
     }) {
         Ok(()) => ExitCode::SUCCESS,

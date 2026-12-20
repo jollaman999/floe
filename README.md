@@ -62,7 +62,7 @@ moving freely and smoothly across machines.
 | Cursor moves | TCP, in order: every move is sent as the new position, and one late packet holds up every move behind it | UDP (DTLS): every move is sent as its own packet, as a step from the last position | UDP: every move is sent as the new position, so a late or lost packet holds nothing up and the next one simply replaces it |
 | A busy desktop | When more input has already arrived, the client jumps to the newest position; moves held up on the network still wait for the late packet | Every move is replayed in order, none merged; a lost packet's step is lost | The client hands the desktop only the newest position when it falls behind; nothing waits behind a lost packet |
 | Keys, buttons | TCP, on the same connection as the moves | UDP, on the same channel as the moves, with no resend | TCP, in order, on a connection of their own beside the UDP moves, so no key is lost or repeated |
-| Encryption | TLS, on by default, checking the other computer's certificate fingerprint | DTLS, always on; the receiving computer accepts only fingerprints you authorized, but the sending side does not check the receiver's certificate | Always on: only computers holding the same pairing secret connect (CPace, so a recorded connection gives nothing to guess it with); each connection makes its own key, and keys (TCP) and cursor moves (UDP) are both encrypted with ChaCha20-Poly1305 |
+| Encryption | TLS, on by default, checking the other computer's certificate fingerprint | DTLS, always on; the receiving computer accepts only fingerprints you authorized, but the sending side does not check the receiver's certificate | Always on: only computers holding the same pairing secret connect (CPace, so a recorded connection gives nothing to guess it with), and the server proves itself with a key of its own, so another computer holding the secret cannot pass for it; each connection makes its own key, and keys (TCP) and cursor moves (UDP) are both encrypted with ChaCha20-Poly1305 |
 | Clipboard | Text, HTML and images; on Wayland text and images only, and only when the desktop portal allows clipboard access | None (still an open item in its README) | Text, HTML and images, both ways (a server on GNOME up to 50 cannot share its own clipboard: its input capture portal gives none) |
 | Files | Not in Deskflow (the old Synergy file-transfer messages are still defined but do nothing); Synergy 4 (early access, paid tiers) adds file transfer | None | Copy and paste, or drag across the edge, between file managers; checked with SHA-256 |
 | Linux on Wayland | GNOME 46+ and KDE Plasma 6.1+ through the InputCapture and RemoteDesktop portals (clipboard only from GNOME 50 and Plasma 6.7.1); no server on wlroots desktops | GNOME 45+, KDE Plasma 6.1+, Sway, Hyprland and other wlroots desktops | GNOME 45+, KDE Plasma 6.1+, and wlroots desktops such as Sway and Hyprland, server and client |
@@ -194,8 +194,9 @@ at the median and at the 99th percentile.
 
    - Under **This computer**, choose **Server** on the computer with the mouse
      and **Client** on each of the others.
-   - **Pairing**: press **New** on one computer, **Copy**, and paste the same
-     secret on the other.
+   - **Pairing**: on the server press **New** and **Copy**, and paste it on
+     each client. Made on the server, the pairing string also carries the
+     fingerprint of the server's key.
    - On the server, **Screen layout**: drag each client's box next to the edge
      of the screen the cursor leaves through.
    - On a client, **Connection**: the server's address, and the name the server
@@ -268,7 +269,17 @@ outgoing on the client.
 
 The client connects to the server over TCP on port 24900. Both prove they hold
 the same pairing secret without sending it, and derive keys for this connection
-only. While the cursor is on a client, the server sends its position over UDP
+only. The server then signs the connection with a key of its own, made the
+first time it runs and kept beside the settings (`server.key`), and a client
+takes only the server whose key its pairing string names: another computer
+holding the secret, another client say, cannot answer in the server's place.
+A pairing string of the secret alone (made on a client, or by an earlier
+Floe) takes the first server that holds the secret, and only that one from
+then on (noted in `known_servers` beside the settings). If the server's key
+changes, as when it is set up again with its settings removed, the client
+stops connecting and says the server's identity changed: copy the pairing
+string from the server's settings window to each client again. While the
+cursor is on a client, the server sends its position over UDP
 to the same port number; the client keeps only the newest one it has and puts
 the cursor there through its system's own input API. Keys, buttons, the wheel
 and the clipboard go over the TCP connection, and copied files over a second

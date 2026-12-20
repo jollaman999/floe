@@ -86,6 +86,8 @@ pub struct ClientConfig {
     pub server: SocketAddr,
     /// Pairing secret shared with the server.
     pub secret: String,
+    /// Which server key is taken: the server must prove it holds it.
+    pub trust: proto::Trust,
     /// Name of this machine, sent in `Hello`.
     pub name: String,
 }

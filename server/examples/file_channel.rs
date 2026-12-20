@@ -51,7 +51,7 @@ fn main() -> ExitCode {
 fn run(server: SocketAddr, secret: &str, session: u64) -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let stream = TcpStream::connect(server)?;
-    let mut conn = Conn::client_for(stream, secret, Channel::Files)?;
+    let mut conn = Conn::client_for(stream, secret, None, Channel::Files)?;
     conn.send(&Msg::Welcome {
         version: PROTOCOL_VERSION,
         session_id: session,

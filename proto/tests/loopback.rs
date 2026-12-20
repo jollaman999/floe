@@ -16,9 +16,9 @@ fn connect(
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let (s, _) = listener.accept().unwrap();
-        Conn::server(s, server_secret)
+        Conn::server(s, server_secret, &proto::Identity::generate().unwrap())
     });
-    let client = Conn::client(TcpStream::connect(addr).unwrap(), client_secret);
+    let client = Conn::client(TcpStream::connect(addr).unwrap(), client_secret, None);
     (client, server.join().unwrap())
 }
 
@@ -93,7 +93,7 @@ fn empty_secret_is_refused() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     assert!(matches!(
-        Conn::client(stream, ""),
+        Conn::client(stream, "", None),
         Err(ProtoError::EmptySecret)
     ));
 }
@@ -102,7 +102,14 @@ fn empty_secret_is_refused() {
 fn non_protocol_peer_is_rejected() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = thread::spawn(move || Conn::server(listener.accept().unwrap().0, "x").err());
+    let server = thread::spawn(move || {
+        Conn::server(
+            listener.accept().unwrap().0,
+            "x",
+            &proto::Identity::generate().unwrap(),
+        )
+        .err()
+    });
     let mut raw = TcpStream::connect(addr).unwrap();
     raw.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n12345678901")
         .unwrap();
@@ -113,7 +120,14 @@ fn non_protocol_peer_is_rejected() {
 fn version_mismatch_is_reported_to_both_sides() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = thread::spawn(move || Conn::server(listener.accept().unwrap().0, "x").err());
+    let server = thread::spawn(move || {
+        Conn::server(
+            listener.accept().unwrap().0,
+            "x",
+            &proto::Identity::generate().unwrap(),
+        )
+        .err()
+    });
     let mut raw = TcpStream::connect(addr).unwrap();
     let mut hello = b"FLOE".to_vec();
     hello.extend_from_slice(&(PROTOCOL_VERSION + 1).to_be_bytes());
@@ -149,7 +163,7 @@ fn an_older_server_is_reported_as_a_version_mismatch() {
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     assert!(matches!(
-        Conn::client(stream, "x"),
+        Conn::client(stream, "x", None),
         Err(ProtoError::VersionMismatch { theirs, .. }) if theirs == PROTOCOL_VERSION - 1
     ));
     old.join().unwrap();
@@ -340,13 +354,21 @@ fn connect_channel(
         let (s, _) = listener.accept().unwrap();
         let seen = Channel::peek(&s, Duration::from_secs(5)).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        (Conn::server_for(s, "pw", server_channel), seen)
+        (
+            Conn::server_for(
+                s,
+                "pw",
+                &proto::Identity::generate().unwrap(),
+                server_channel,
+            ),
+            seen,
+        )
     });
     let stream = TcpStream::connect(addr).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    let client = Conn::client_for(stream, "pw", client_channel);
+    let client = Conn::client_for(stream, "pw", None, client_channel);
     let (server, seen) = server.join().unwrap();
     (client, server, seen)
 }
