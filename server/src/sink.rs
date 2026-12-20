@@ -19,6 +19,11 @@
 //! [`SinkFiles::cancel`] calls it off without a drop, and so do the cursor
 //! leaving for a client ([`ServerSink::leave`]), Escape here
 //! ([`ServerSink::escape`]) and the capture stopping ([`ServerSink::stop`]).
+//!
+//! In an X11 session the capture cannot swallow the release: the sink's
+//! drag grabs the pointer and the real release drops, whatever the core
+//! holds back; a copy not all in yet has its file list held back instead
+//! (see `dnd::sink_x11`).
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -77,20 +82,49 @@ pub(crate) fn open_server_sink(log: Log, sinking: Sinking) -> Option<Arc<dyn Ser
     {
         let host = WinHost { log };
         let sink = Box::new(dnd::WinSink::new(log));
-        match Dropper::new(sink, host, clip::files::incoming_root(), sinking)
-            .and_then(Queued::start)
-        {
-            Ok(q) => Some(Arc::new(q)),
+        queued(
+            Dropper::new(sink, host, clip::files::incoming_root(), sinking),
+            log,
+        )
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if !crate::x11::x11_session() {
+            let _ = sinking;
+            return None;
+        }
+        let host = match dnd::sink_x11::XtestButtons::open() {
+            Ok(buttons) => X11Host { log, buttons },
             Err(e) => {
                 log(format_args!("file drag from a client: off: {e}"));
-                None
+                return None;
             }
-        }
+        };
+        let sink = Box::new(dnd::sink_x11::X11Sink::grabbing(log));
+        queued(
+            Dropper::new(sink, host, clip::files::incoming_root(), sinking),
+            log,
+        )
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (log, sinking);
         None
+    }
+}
+
+/// `d` on a thread of its own, or `None` (logged) when it did not start.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+fn queued<H: Host + Clone + 'static>(
+    d: Result<Dropper<H>, String>,
+    log: Log,
+) -> Option<Arc<dyn ServerSink>> {
+    match d.and_then(Queued::start) {
+        Ok(q) => Some(Arc::new(q)),
+        Err(e) => {
+            log(format_args!("file drag from a client: off: {e}"));
+            None
+        }
     }
 }
 
@@ -441,6 +475,33 @@ impl Host for WinHost {
     fn button(&self, button: u8, down: bool) {
         let what = if down { "down" } else { "up" };
         match crate::win::put_sink_button(button, down) {
+            Ok(()) => (self.log)(format_args!(
+                "file drag from a client: put button {button} {what} in"
+            )),
+            Err(e) => (self.log)(format_args!(
+                "file drag from a client: putting button {button} {what} in: {e}"
+            )),
+        }
+    }
+
+    fn log(&self, args: fmt::Arguments<'_>) {
+        (self.log)(args);
+    }
+}
+
+/// Puts the buttons in on X11 through XTEST.
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct X11Host {
+    log: Log,
+    buttons: dnd::sink_x11::XtestButtons,
+}
+
+#[cfg(target_os = "linux")]
+impl Host for X11Host {
+    fn button(&self, button: u8, down: bool) {
+        let what = if down { "down" } else { "up" };
+        match self.buttons.put(button, down) {
             Ok(()) => (self.log)(format_args!(
                 "file drag from a client: put button {button} {what} in"
             )),

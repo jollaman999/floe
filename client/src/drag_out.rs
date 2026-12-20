@@ -165,6 +165,9 @@ pub(crate) struct System {
     pub source: Box<dyn Fn() -> Option<Box<dyn DragSource>> + Send>,
     /// The monitors, in the order [`Edge::server_monitor`] numbers them.
     pub monitors: Box<dyn Fn() -> Vec<Rect> + Send>,
+    /// Where else than in its copy's folder the sink's drag of copy `id`
+    /// has its files: where a copy still coming is mounted.
+    pub sink_dirs: Box<dyn Fn(u64) -> Vec<PathBuf> + Send>,
 }
 
 /// The drag source of this system.
@@ -179,6 +182,21 @@ pub(crate) fn system() -> System {
                 )
             }),
             monitors: Box::new(dnd::WinSource::monitors),
+            sink_dirs: Box::new(|_| Vec::new()),
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if crate::x11::x11_session() {
+            return System {
+                source: Box::new(|| {
+                    Some(Box::new(dnd::source_x11::X11Source::holding(|args| {
+                        log(args.to_string())
+                    })) as Box<dyn DragSource>)
+                }),
+                monitors: Box::new(dnd::source_x11::monitors),
+                sink_dirs: Box::new(|id| dnd::stream_linux::drag_dir(id).into_iter().collect()),
+            };
         }
     }
     #[cfg(not(windows))]
@@ -186,6 +204,7 @@ pub(crate) fn system() -> System {
         System {
             source: Box::new(|| None),
             monitors: Box::new(Vec::new),
+            sink_dirs: Box::new(|_| Vec::new()),
         }
     }
 }
@@ -309,8 +328,12 @@ impl DragOut {
                 true
             }
             Msg::DragFiles { transfer_id, .. } => {
-                if let Some(dir) = files.dir_of(*transfer_id) {
-                    let mut seen = lock(&self.shared.seen);
+                let dirs = files
+                    .dir_of(*transfer_id)
+                    .into_iter()
+                    .chain((self.system.sink_dirs)(*transfer_id));
+                let mut seen = lock(&self.shared.seen);
+                for dir in dirs {
                     if seen.sink_dirs.len() == SINK_DIRS_MAX {
                         seen.sink_dirs.pop_front();
                     }
@@ -626,6 +649,7 @@ mod tests {
                 })
             },
             monitors: Box::new(move || monitors.clone()),
+            sink_dirs: Box::new(|id| vec![PathBuf::from(format!("/stream/{id:016x}"))]),
         };
         let out = {
             let to_server = to_server.clone();
@@ -792,6 +816,13 @@ mod tests {
         r.report(0, &[inside.to_str().unwrap()]);
         r.report(0, &[]);
         assert!(r.to_server().is_empty());
+        // Nor where the sink mounted the copy still coming.
+        r.report(0, &["/stream/000000000000002a/a"]);
+        r.report(0, &[]);
+        assert!(r.to_server().is_empty());
+        r.report(0, &["/stream/000000000000002b/a"]);
+        r.report(0, &[]);
+        assert_eq!(r.to_server(), vec![over(0, &["a"]), over(0, &[])]);
 
         r.report(0, &["/home/u/a"]);
         assert_eq!(r.to_server(), vec![over(0, &["a"])]);

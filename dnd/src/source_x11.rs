@@ -12,6 +12,11 @@
 //! not here. Once the drag crossed to a client the strips decline it right
 //! away, so letting go anywhere ends it without a drop.
 //!
+//! On a client ([`X11Source::holding`]) the server puts the button-up in
+//! right after the crossing, over the strip that declines it, so the drag
+//! there ends by itself: a button still held when the cursor comes back is
+//! the one of a drag the server carries in, and no Escape goes in for it.
+//!
 //! The parts that are not X11 ([`parse_uri_list`], [`strips`]) are shared with
 //! the Wayland source.
 
@@ -158,6 +163,8 @@ enum Cmd {
 /// The X11 drag source; see the module comment.
 pub struct X11Source {
     log: Log,
+    /// See [`X11Source::holding`].
+    hold: bool,
     stop: Arc<AtomicBool>,
     cmds: Option<Sender<Cmd>>,
     thread: Option<JoinHandle<()>>,
@@ -167,10 +174,18 @@ impl X11Source {
     pub fn new(log: Log) -> X11Source {
         X11Source {
             log,
+            hold: false,
             stop: Arc::new(AtomicBool::new(false)),
             cmds: None,
             thread: None,
         }
+    }
+
+    /// A source on a client: never presses Escape (see the module comment).
+    pub fn holding(log: Log) -> X11Source {
+        let mut s = X11Source::new(log);
+        s.hold = true;
+        s
     }
 
     fn send(&self, cmd: Cmd) {
@@ -183,7 +198,8 @@ impl X11Source {
 impl DragSource for X11Source {
     fn start(&mut self, edges: Vec<Edge>, on_files: OnFiles) -> Result<(), String> {
         self.stop();
-        let x = Xdnd::open(&edges, self.log)?;
+        let mut x = Xdnd::open(&edges, self.log)?;
+        x.hold = self.hold;
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         self.stop = stop.clone();
@@ -296,6 +312,8 @@ struct Over {
 /// The X side of the source thread.
 struct Xdnd {
     log: Log,
+    /// No Escape at `end_drag` (see [`X11Source::holding`]).
+    hold: bool,
     conn: RustConnection,
     root: u32,
     atoms: Atoms,
@@ -326,13 +344,14 @@ impl Xdnd {
             .map_err(|e| e.to_string())?
             .reply()
             .map_err(|e| e.to_string())?;
-        let monitors = monitors(&conn, root);
+        let monitors = monitors_of(&conn, root);
         let rects = strips(edges, &monitors, STRIP);
         if rects.is_empty() {
             return Err("no screen border leads to a client".into());
         }
         let mut x = Xdnd {
             log,
+            hold: false,
             conn,
             root,
             atoms,
@@ -533,7 +552,7 @@ impl Xdnd {
                     // The button went up while on the client: the file
                     // manager dropped on a strip, which declined it.
                     declining = over.is_some();
-                } else {
+                } else if !self.hold {
                     // Back on the server with the button still held: the
                     // drag would go on over the windows here. Escape ends
                     // it in the file manager.
@@ -684,8 +703,21 @@ impl Xdnd {
     }
 }
 
+/// The monitors of the display in `DISPLAY`, in the order
+/// [`Edge::server_monitor`] numbers them for [`X11Source`]; none when it
+/// cannot be opened.
+pub fn monitors() -> Vec<Rect> {
+    match RustConnection::connect(None) {
+        Ok((conn, screen)) => {
+            let root = conn.setup().roots[screen].root;
+            monitors_of(&conn, root)
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
 /// The RandR monitors, or the whole root window when RandR lists none.
-fn monitors(conn: &RustConnection, root: u32) -> Vec<Rect> {
+fn monitors_of(conn: &RustConnection, root: u32) -> Vec<Rect> {
     let mut out = Vec::new();
     if conn
         .extension_information(randr::X11_EXTENSION_NAME)

@@ -17,6 +17,17 @@
 //! carries its files as mounted by [`crate::stream_linux`], which the target
 //! reads as they come.
 //!
+//! On a server ([`X11Sink::grabbing`]) the drag's button is down already
+//! when the drag begins: the capture swallowed its press while the cursor
+//! was on a client. So the window stays off screen and the drag grabs the
+//! pointer at once instead of waiting for a press on it. The press the core
+//! puts in after `begin` ([`XtestButtons`]) does not keep the button down
+//! past the real button-up (seen on Xorg 21.1), so the real button-up drops.
+//! For a copy that is not all in then, requests for its `text/uri-list` are
+//! answered once the core lets the drop go ([`DragSink::dropped`]), and
+//! refused when it calls the drag off; how long a target waits for that is
+//! its own (Qt gives up after a few seconds).
+//!
 //! [`format_uri_list`] is shared with the Wayland sink.
 
 use std::os::unix::ffi::OsStrExt;
@@ -29,6 +40,7 @@ use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::Event as XEvent;
 use x11rb::protocol::xproto::{self, ConnectionExt as _};
+use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
@@ -37,7 +49,8 @@ use crate::sink::DragSink;
 use crate::stream::Feed;
 use crate::stream_linux::Mount;
 
-/// Longest wait for the drag window to be mapped under the cursor.
+/// Longest wait for the drag window to be mapped under the cursor, or for
+/// the pointer grab.
 const READY_WAIT: Duration = Duration::from_secs(2);
 /// Longest wait for the button-down after `begin`.
 const PRESS_WAIT: Duration = Duration::from_secs(5);
@@ -53,6 +66,8 @@ const POLL: Duration = Duration::from_millis(20);
 const PAD: u16 = 16;
 /// XDND protocol version spoken.
 const XDND_VERSION: u32 = 5;
+/// `Button1Mask` to `Button3Mask` of a key-button mask.
+const BUTTON_MASKS: [(u8, u16); 3] = [(1, 1 << 8), (2, 1 << 9), (3, 1 << 10)];
 
 /// `paths` as a `text/uri-list` (RFC 2483): `file://` URIs with every byte
 /// outside the unreserved set and `/` escaped, each line ending in CRLF.
@@ -75,6 +90,8 @@ pub fn format_uri_list(paths: &[PathBuf]) -> String {
 /// What `cancel` tells the drag thread.
 enum Cmd {
     Cancel,
+    /// The files are in: the file list may be handed out.
+    Ready,
 }
 
 /// The X11 drag sink; see the module comment.
@@ -84,6 +101,8 @@ pub struct X11Sink {
     cmds: Option<Sender<Cmd>>,
     /// Copies still coming in can be mounted to drop at once.
     streams: bool,
+    /// The drag grabs the pointer instead of waiting for its press.
+    grab: bool,
 }
 
 impl X11Sink {
@@ -92,22 +111,86 @@ impl X11Sink {
             log,
             cmds: None,
             streams: crate::stream_linux::ready(log),
+            grab: false,
+        }
+    }
+
+    /// A sink whose drags begin with their button down already (see the
+    /// module comment).
+    pub fn grabbing(log: Log) -> X11Sink {
+        X11Sink {
+            grab: true,
+            ..X11Sink::new(log)
         }
     }
 }
 
-impl DragSink for X11Sink {
-    fn begin(&mut self, paths: Vec<PathBuf>) -> Result<(), String> {
+/// The lowest of buttons 1 to 3 down in `mask` (a key-button mask).
+fn held_button(mask: u16) -> Option<u8> {
+    BUTTON_MASKS
+        .iter()
+        .find(|(_, m)| mask & m != 0)
+        .map(|(b, _)| *b)
+}
+
+/// Puts mouse buttons in through XTEST, for the press and the button-up
+/// the drag core holds back on a server.
+#[derive(Clone)]
+pub struct XtestButtons {
+    conn: Arc<RustConnection>,
+    root: u32,
+}
+
+impl XtestButtons {
+    /// Opens the display in `DISPLAY`.
+    pub fn open() -> Result<XtestButtons, String> {
+        let (conn, screen) =
+            RustConnection::connect(None).map_err(|e| format!("cannot open the X display: {e}"))?;
+        let root = conn.setup().roots[screen].root;
+        Ok(XtestButtons {
+            conn: Arc::new(conn),
+            root,
+        })
+    }
+
+    /// Puts `button` (`proto::BUTTON_*`) in down or up.
+    pub fn put(&self, button: u8, down: bool) -> Result<(), String> {
+        let detail = match button {
+            proto::BUTTON_LEFT => 1,
+            proto::BUTTON_MIDDLE => 2,
+            proto::BUTTON_RIGHT => 3,
+            proto::BUTTON_BACK => 8,
+            proto::BUTTON_FORWARD => 9,
+            _ => return Err(format!("no X button for button {button}")),
+        };
+        let kind = if down {
+            xproto::BUTTON_PRESS_EVENT
+        } else {
+            xproto::BUTTON_RELEASE_EVENT
+        };
+        self.conn
+            .xtest_fake_input(kind, detail, x11rb::CURRENT_TIME, self.root, 0, 0, 0)
+            .map_err(|e| e.to_string())?;
+        self.conn.flush().map_err(|e| e.to_string())
+    }
+}
+
+impl X11Sink {
+    /// Starts the drag thread; `ready`: the files can be read already.
+    fn start(&mut self, paths: Vec<PathBuf>, ready: bool) -> Result<(), String> {
         if paths.is_empty() {
             return Err("no files to drag".into());
         }
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (tx, rx) = mpsc::channel();
-        let log = self.log;
+        let (log, grab) = (self.log, self.grab);
         thread::Builder::new()
             .name("drag-x11".into())
-            .spawn(move || match Drag::open(paths, log) {
-                Ok(mut d) => d.run(&ready_tx, &rx),
+            .spawn(move || match Drag::open(paths, log, grab) {
+                Ok(mut d) => {
+                    d.ready = ready;
+                    d.run(&ready_tx, &rx)
+                }
                 Err(e) => {
                     let _ = ready_tx.send(Err(e));
                 }
@@ -121,9 +204,21 @@ impl DragSink for X11Sink {
             Ok(Err(e)) => Err(e),
             Err(_) => {
                 let _ = tx.send(Cmd::Cancel);
-                Err("the drag window did not come up under the cursor".into())
+                Err(if self.grab {
+                    "the drag did not get the pointer".into()
+                } else {
+                    "the drag window did not come up under the cursor".into()
+                })
             }
         }
+    }
+}
+
+impl DragSink for X11Sink {
+    fn begin(&mut self, paths: Vec<PathBuf>) -> Result<(), String> {
+        // Where the button-up waits for the files the list is ready; where
+        // it drops at once it waits for `dropped`.
+        self.start(paths, !self.grab)
     }
 
     fn cancel(&mut self) {
@@ -133,9 +228,11 @@ impl DragSink for X11Sink {
     }
 
     fn dropped(&mut self) {
-        // The button-up drops by itself; the thread ends after the target
-        // finished.
-        self.cmds = None;
+        // The button-up drops by itself (or did, see the module comment);
+        // the thread ends after the target finished.
+        if let Some(tx) = self.cmds.take() {
+            let _ = tx.send(Cmd::Ready);
+        }
     }
 
     fn streams(&self) -> bool {
@@ -144,7 +241,7 @@ impl DragSink for X11Sink {
 
     fn begin_streamed(&mut self, paths: Vec<PathBuf>, feed: Arc<Feed>) -> Result<(), String> {
         let mount = Mount::new(&paths, feed)?;
-        self.begin(mount.paths().to_vec())?;
+        self.start(mount.paths().to_vec(), true)?;
         mount.keep(self.log);
         Ok(())
     }
@@ -236,6 +333,8 @@ enum Phase {
 
 struct Drag {
     log: Log,
+    /// Grabs the pointer instead of waiting for the press.
+    grab: bool,
     conn: RustConnection,
     root: u32,
     win: u32,
@@ -253,10 +352,14 @@ struct Drag {
     pending: Option<(i16, i16, u32)>,
     /// The button went up while a status was awaited: decide on it then.
     release: Option<u32>,
+    /// The files can be read: the file list is handed out.
+    ready: bool,
+    /// Requests for the file list held back until `ready`.
+    asked: Vec<xproto::SelectionRequestEvent>,
 }
 
 impl Drag {
-    fn open(paths: Vec<PathBuf>, log: Log) -> Result<Drag, String> {
+    fn open(paths: Vec<PathBuf>, log: Log, grab: bool) -> Result<Drag, String> {
         let (conn, screen) =
             RustConnection::connect(None).map_err(|e| format!("cannot open the X display: {e}"))?;
         let root = conn.setup().roots[screen].root;
@@ -264,6 +367,7 @@ impl Drag {
         let win = conn.generate_id().map_err(|e| e.to_string())?;
         Ok(Drag {
             log,
+            grab,
             conn,
             root,
             win,
@@ -276,6 +380,8 @@ impl Drag {
             awaiting: None,
             pending: None,
             release: None,
+            ready: true,
+            asked: Vec::new(),
         })
     }
 
@@ -330,13 +436,84 @@ impl Drag {
         Err("the drag window is not under the cursor".into())
     }
 
+    /// Maps the window off screen and grabs the pointer for it, trying
+    /// again while another client (the input capture) still holds it; the
+    /// drag runs from there with the button that is down.
+    fn grab(&mut self) -> Result<(), String> {
+        let e = |e: &dyn std::fmt::Display| e.to_string();
+        let mask = xproto::EventMask::BUTTON_PRESS
+            | xproto::EventMask::BUTTON_RELEASE
+            | xproto::EventMask::POINTER_MOTION;
+        let off = -(i16::try_from(PAD).unwrap_or(16)) * 4;
+        self.conn
+            .create_window(
+                0,
+                self.win,
+                self.root,
+                off,
+                off,
+                1,
+                1,
+                0,
+                xproto::WindowClass::INPUT_ONLY,
+                0,
+                &xproto::CreateWindowAux::new()
+                    .override_redirect(1)
+                    .event_mask(mask),
+            )
+            .map_err(|x| e(&x))?;
+        self.conn.map_window(self.win).map_err(|x| e(&x))?;
+        let deadline = Instant::now() + READY_WAIT;
+        let mut last = None;
+        while Instant::now() < deadline {
+            let status = self
+                .conn
+                .grab_pointer(
+                    false,
+                    self.win,
+                    mask,
+                    xproto::GrabMode::ASYNC,
+                    xproto::GrabMode::ASYNC,
+                    x11rb::NONE,
+                    x11rb::NONE,
+                    x11rb::CURRENT_TIME,
+                )
+                .map_err(|x| e(&x))?
+                .reply()
+                .map_err(|x| e(&x))?
+                .status;
+            if status == xproto::GrabStatus::SUCCESS {
+                let p = self
+                    .conn
+                    .query_pointer(self.root)
+                    .map_err(|x| e(&x))?
+                    .reply()
+                    .map_err(|x| e(&x))?;
+                self.button = held_button(u16::from(p.mask)).unwrap_or(1);
+                let _ = self.conn.set_selection_owner(
+                    self.win,
+                    self.atoms.selection,
+                    x11rb::CURRENT_TIME,
+                );
+                self.conn.flush().map_err(|x| e(&x))?;
+                self.phase = Phase::Dragging;
+                self.pending = Some((p.root_x, p.root_y, x11rb::CURRENT_TIME));
+                return Ok(());
+            }
+            last = Some(status);
+            thread::sleep(Duration::from_millis(10));
+        }
+        Err(format!("cannot grab the pointer for the drag: {last:?}"))
+    }
+
     fn run(&mut self, ready: &SyncSender<Result<(), String>>, cmds: &Receiver<Cmd>) {
-        let armed = self.arm();
+        let armed = if self.grab { self.grab() } else { self.arm() };
         let ok = armed.is_ok();
         let _ = ready.send(armed);
         if ok {
             self.events(cmds);
         }
+        self.refuse_asked();
         let _ = self.conn.destroy_window(self.win);
         let _ = self.conn.flush();
     }
@@ -346,7 +523,23 @@ impl Drag {
         let mut since = Instant::now();
         loop {
             match cmds.try_recv() {
-                Ok(Cmd::Cancel) => self.cancel(&mut since),
+                Ok(Cmd::Cancel) => {
+                    if self.phase == Phase::Dropped {
+                        // Dropped before the files were in: none come.
+                        self.refuse_asked();
+                        (self.log)(format_args!(
+                            "drag: called off after the drop; the file list is refused"
+                        ));
+                        return;
+                    }
+                    self.cancel(&mut since)
+                }
+                Ok(Cmd::Ready) => {
+                    self.ready = true;
+                    for e in std::mem::take(&mut self.asked) {
+                        self.answer(&e);
+                    }
+                }
                 Err(TryRecvError::Empty) => {}
                 // The sink forgot this drag (dropped): run it to its end.
                 Err(TryRecvError::Disconnected) => {}
@@ -437,7 +630,19 @@ impl Drag {
                         return;
                     }
                 }
-                XEvent::SelectionRequest(e) => self.answer(&e),
+                XEvent::SelectionRequest(e) => {
+                    if self.ready || e.target != self.atoms.uri_list {
+                        self.answer(&e);
+                    } else {
+                        if self.asked.is_empty() {
+                            (self.log)(format_args!(
+                                "drag: the target asks for the files before they are in; \
+                                 it gets them once they are"
+                            ));
+                        }
+                        self.asked.push(e);
+                    }
+                }
                 XEvent::SelectionClear(_) if self.phase == Phase::Dropped => return,
                 _ => {}
             }
@@ -604,6 +809,13 @@ impl Drag {
         *since = Instant::now();
     }
 
+    /// Tells every request held back that there is no file list.
+    fn refuse_asked(&mut self) {
+        for e in std::mem::take(&mut self.asked) {
+            self.notify(&e, false);
+        }
+    }
+
     /// Answers a request for the `XdndSelection`: the uri list, or which
     /// formats there are.
     fn answer(&self, e: &xproto::SelectionRequestEvent) {
@@ -636,6 +848,17 @@ impl Drag {
                 .is_ok()
         } else {
             false
+        };
+        self.notify(e, ok);
+    }
+
+    /// Tells the requestor of `e` the answer is in its property (`ok`), or
+    /// that there is none.
+    fn notify(&self, e: &xproto::SelectionRequestEvent, ok: bool) {
+        let property = if e.property == x11rb::NONE {
+            e.target
+        } else {
+            e.property
         };
         let notify = xproto::SelectionNotifyEvent {
             response_type: xproto::SELECTION_NOTIFY_EVENT,
@@ -682,5 +905,16 @@ mod tests {
             "file:///home/u/a%20b.txt\r\nfile:///tmp/caf%C3%A9/%231%25\r\nfile:///x/%FF\r\n"
         );
         assert_eq!(format_uri_list(&[]), "");
+    }
+
+    #[test]
+    fn the_drag_button_is_the_lowest_of_the_first_three_down() {
+        assert_eq!(held_button(0), None);
+        // Shift and Button4 are not drag buttons.
+        assert_eq!(held_button(1 | 1 << 11), None);
+        assert_eq!(held_button(1 << 8), Some(1));
+        assert_eq!(held_button(1 << 10), Some(3));
+        assert_eq!(held_button(1 << 9 | 1 << 10), Some(2));
+        assert_eq!(held_button(1 << 8 | 1 << 10 | 4), Some(1));
     }
 }

@@ -22,6 +22,11 @@
 //! and every move puts the cursor back on the edge it crossed, over Floe's
 //! drop target strip, which declines the drop when the button goes up.
 //!
+//! A file drag that comes back from a client with its button held is
+//! dropped here by the server sink (`dnd::sink_x11`): the capture hands it
+//! `Out::SinkStart` and `Out::SinkUp`, Escape pressed here (seen in the raw
+//! keys) and the cursor leaving again call its drag off.
+//!
 //! The clipboard is shared through the `CLIPBOARD` selection (text, HTML and
 //! PNG; see `clip::x11`).
 
@@ -50,7 +55,8 @@ use crate::layout::{self, Root};
 use crate::mac_logic::{desktop, monitor_at, source_size};
 use crate::pointer;
 use crate::{
-    Capture, CaptureParams, Event, MotionOut, ServerConfig, ServerError, serve, start_time,
+    Capture, CaptureParams, Event, MotionOut, ServerConfig, ServerError, SinkSlot, serve,
+    start_time,
 };
 
 /// Longest wait on the X connection before the stop flag is looked at.
@@ -63,6 +69,8 @@ const DRIFT: i32 = 64;
 const GRAB_RETRY: Duration = Duration::from_secs(1);
 /// X key codes are evdev key codes plus this.
 const KEYCODE_OFFSET: u8 = 8;
+/// Evdev code of Escape.
+const KEY_ESC: u32 = 1;
 const NOTCH: i32 = proto::WHEEL_DELTA;
 /// `XIAllMasterDevices`.
 const ALL_MASTER_DEVICES: u16 = 1;
@@ -653,6 +661,8 @@ struct Ctx {
     x: X,
     roots: Vec<Root>,
     engine: Engine,
+    /// Where a file drag that came over from a client is dropped.
+    sink: SinkSlot,
     motion: MotionOut,
     events: mpsc::Sender<Event>,
     out: Vec<Out>,
@@ -729,6 +739,14 @@ impl Ctx {
                 if let Some(code) = e.detail.checked_sub(u32::from(KEYCODE_OFFSET)) {
                     let down = e.event_type == xinput::RAW_KEY_PRESS_EVENT;
                     self.engine.on_evdev_key(code, down, out);
+                }
+            }
+            // The sink's drag does not hold the keyboard: Escape here ends it.
+            XEvent::XinputRawKeyPress(e)
+                if !self.engine.is_remote() && e.detail == u32::from(KEYCODE_OFFSET) + KEY_ESC =>
+            {
+                if let Some(sink) = crate::lock(&self.sink).clone() {
+                    sink.escape();
                 }
             }
             XEvent::ButtonPress(e) => match press_of(u32::from(e.detail)) {
@@ -922,6 +940,11 @@ impl Ctx {
                     );
                     action = Some(CursorAction::Hold(at));
                     edge = Some(server);
+                    // A drop the sink still holds would land on the server
+                    // wherever the cursor is when its files come.
+                    if let Some(sink) = crate::lock(&self.sink).clone() {
+                        sink.leave();
+                    }
                 }
                 Out::Left { reason, warp } => {
                     let _ = self.events.send(Event::Send(Msg::Leave));
@@ -932,7 +955,18 @@ impl Ctx {
                     );
                     action = Some(CursorAction::Release(warp));
                 }
-                Out::SinkStart { .. } | Out::SinkUp(_) => {}
+                // Queued: the sink's drag grabs the pointer once the
+                // release that follows let go of it.
+                Out::SinkStart { id, names, buttons } => {
+                    if let Some(sink) = crate::lock(&self.sink).clone() {
+                        sink.start(id, names, buttons);
+                    }
+                }
+                Out::SinkUp(button) => {
+                    if let Some(sink) = crate::lock(&self.sink).clone() {
+                        sink.up(button);
+                    }
+                }
             }
         }
         match (action, edge) {
@@ -1038,6 +1072,7 @@ fn capture_thread(
         x,
         roots,
         engine: p.engine,
+        sink: p.sink,
         motion,
         events: p.events,
         out: Vec::new(),
@@ -1073,6 +1108,9 @@ fn capture_thread(
     let was_remote = c.engine.is_remote();
     c.engine.release(&mut c.out);
     c.flush_all();
+    if let Some(sink) = crate::lock(&c.sink).clone() {
+        sink.stop();
+    }
     match broken {
         Some(e) => log!("input capture ended, X connection: {e}"),
         None if was_remote => log!("input capture stopped while remote, local input released"),

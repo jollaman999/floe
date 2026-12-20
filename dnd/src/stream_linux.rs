@@ -625,6 +625,11 @@ impl Drop for Mount {
     }
 }
 
+/// Where [`Mount::new`] mounts the copy `id` of a drag.
+pub fn drag_dir(id: u64) -> Option<PathBuf> {
+    root().map(|r| r.join(format!("{id:016x}")))
+}
+
 impl Mount {
     /// Mounts the copy of `feed` under [`root`]; `paths` are the top-level
     /// entries the drag carries, in `feed.dir()`.
