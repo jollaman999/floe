@@ -513,6 +513,7 @@ pub(crate) mod tests {
         /// Another program changed the clipboard, and the change was not
         /// reported, as the gate drops those too large or of no format it
         /// knows.
+        #[cfg(target_os = "linux")]
         pub fn change_unseen(&self, formats: Formats) {
             *lock(&self.now) = formats;
         }

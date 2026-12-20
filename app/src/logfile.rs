@@ -334,6 +334,7 @@ fn watch(may_turn: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::io::Write;
 
     #[test]
