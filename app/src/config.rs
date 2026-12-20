@@ -38,6 +38,7 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use clip::files::list::composed;
 use proto::{FINGERPRINT_TEXT_LEN, Fingerprint, Identity, Trust};
 use server::{Align, Placement, Side};
 
@@ -241,7 +242,7 @@ impl Config {
                 }
                 self.server = Some(value.to_string());
             }
-            "name" => self.name = Some(value.to_string()),
+            "name" => self.name = Some(composed(value)),
             "role" => {
                 if value != "server" && value != "client" {
                     return Err(format!("role: {value:?} is not server or client"));
@@ -278,8 +279,11 @@ impl Config {
         Ok(())
     }
 
-    /// Sets the `client.NAME.PROP` key.
+    /// Sets the `client.NAME.PROP` key. Names are taken in NFC, as the
+    /// settings window saves them.
     fn set_client(&mut self, name: &str, prop: &str, value: &str) -> Result<(), String> {
+        let name = composed(name);
+        let name = name.as_str();
         check_name(name)?;
         let i = match self.clients.iter().position(|c| c.name == name) {
             Some(i) => i,
@@ -295,10 +299,11 @@ impl Config {
         match prop {
             "side" => c.side = Some(value.parse()?),
             "of" => {
+                let value = composed(value);
                 if !value.eq_ignore_ascii_case("server") {
-                    check_name(value)?;
+                    check_name(&value)?;
                 }
-                c.of = Some(value.to_string());
+                c.of = Some(value);
             }
             "align" => c.align = Some(value.parse()?),
             "offset" => c.offset = Some(value.parse().map_err(|e| format!("{value:?}: {e}"))?),
@@ -1279,6 +1284,22 @@ mod tests {
         assert!(name_chars_ok(&long));
         assert!(!name_ok(&long));
         assert!(name_ok(&"가".repeat(NAME_MAX)));
+    }
+
+    #[test]
+    fn names_read_in_nfc_however_they_were_composed() {
+        // 노트북 as jamo, as macOS keeps many file names.
+        let nfd = "\u{1102}\u{1169}\u{1110}\u{1173}\u{1107}\u{116e}\u{11a8}";
+        let text = format!(
+            "client.{nfd}.side = left\nclient.b.side = top\nclient.b.of = {nfd}\nname = {nfd}\n"
+        );
+        let cfg = parse(&text).unwrap();
+        assert_eq!(cfg.clients[0].name, "노트북");
+        assert_eq!(cfg.clients[1].of.as_deref(), Some("노트북"));
+        assert_eq!(cfg.name.as_deref(), Some("노트북"));
+        // An accent apart from its letter is no letter on its own.
+        let cfg = parse("client.cafe\u{301}.side = left\n").unwrap();
+        assert_eq!(cfg.clients[0].name, "caf\u{e9}");
     }
 
     #[test]

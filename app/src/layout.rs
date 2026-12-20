@@ -10,6 +10,7 @@
 //! whole desktop; only for the server), and `offset` moves the client along
 //! that edge from where `align` puts it, positive = down / right.
 
+use clip::files::list::composed;
 use server::{Align, Side};
 
 use crate::config;
@@ -467,7 +468,7 @@ impl std::fmt::Display for NameError {
     }
 }
 
-/// `name` trimmed, if it can name a new screen: made as the settings window
+/// `name` trimmed and in NFC, if it can name a new screen: made as the settings window
 /// takes a new client name ([`config::name_ok`]), not `server`, and not
 /// taken by another screen ([`same_name`]).
 pub fn check_name(screens: &[Screen], name: &str) -> Result<String, NameError> {
@@ -480,7 +481,7 @@ fn check_name_beside(
     own: Option<usize>,
     name: &str,
 ) -> Result<String, NameError> {
-    let name = name.trim();
+    let name = &composed(name.trim());
     if name.is_empty() {
         return Err(NameError::Empty);
     }
@@ -1064,6 +1065,22 @@ mod tests {
             place(Side::Left, Align::Top, 0, None),
         ));
         assert!(check_name(&s, "É").is_ok());
+    }
+
+    #[test]
+    fn a_name_composed_another_way_is_the_same_name() {
+        let s = vec![screen(
+            "노트북",
+            Of::Server,
+            place(Side::Right, Align::Top, 0, None),
+        )];
+        let nfd = "\u{1102}\u{1169}\u{1110}\u{1173}\u{1107}\u{116e}\u{11a8}";
+        let e = check_name(&s, nfd).map(|_| ()).unwrap_err();
+        assert!(e.to_string().contains("taken"), "{e}");
+        assert_eq!(
+            check_name(&s, "cafe\u{301}").map_err(|e| e.to_string()),
+            Ok("caf\u{e9}".to_string())
+        );
     }
 
     #[test]

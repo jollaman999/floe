@@ -239,9 +239,15 @@ impl Rules {
     }
 }
 
+/// `text` in NFC: Hangul jamo composed into syllables, a letter and a
+/// combining accent into one character where Unicode has one. macOS keeps
+/// many names decomposed.
+pub fn composed(text: &str) -> String {
+    text.nfc().collect()
+}
+
 /// `part` without the dots and spaces Windows drops at its end, in NFC
-/// (Hangul jamo composed into syllables, a letter and a combining accent
-/// into one character where Unicode has one), and each letter folded
+/// (as [`composed`]), and each letter folded
 /// (upper case, then lower case: `ß`, `ς` and `ſ` fold as Windows and macOS
 /// compare them, or more).
 fn folded(part: &str) -> String {

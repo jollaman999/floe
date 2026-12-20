@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use clip::files::list::composed;
 use eframe::egui;
 use server::{Align, Side};
 
@@ -1424,7 +1425,7 @@ impl Form {
                 if let Some(e) = self.name_error() {
                     return Err(e);
                 }
-                let name = self.name.trim();
+                let name = &composed(self.name.trim());
                 out.push((
                     "name".to_string(),
                     (!name.is_empty()).then(|| name.to_string()),
@@ -1437,7 +1438,7 @@ impl Form {
     /// Why this computer's client name cannot be written to the file and
     /// read back the same, or `None` when it can (or is left empty).
     fn name_error(&self) -> Option<String> {
-        let name = self.name.trim();
+        let name = &composed(self.name.trim());
         (!name.is_empty() && !config::name_chars_ok(name))
             .then(|| format!("name {name:?}: use letters, digits, '-', '_' or '.'"))
     }
@@ -1445,10 +1446,10 @@ impl Form {
     /// Why the client name, changed from `loaded`'s, is not taken: longer
     /// than [`config::NAME_MAX`]. One that long from the file is kept.
     fn new_name_error(&self, loaded: &Form) -> Option<String> {
-        let name = self.name.trim();
+        let name = &composed(self.name.trim());
         (self.role == Role::Client
             && !name.is_empty()
-            && name != loaded.name.trim()
+            && *name != composed(loaded.name.trim())
             && !config::name_ok(name))
         .then(|| {
             format!(
@@ -5019,6 +5020,21 @@ mod tests {
             ..f
         };
         assert!(e.changes().unwrap_err().starts_with("server is required"));
+    }
+
+    #[test]
+    fn a_client_name_is_saved_composed() {
+        let f = Form {
+            role: Role::Client,
+            server: "example.invalid".into(),
+            name: "\u{1102}\u{1169}\u{1110}\u{1173}\u{1107}\u{116e}\u{11a8}".into(),
+            ..server_form()
+        };
+        let changes = f.changes();
+        assert_eq!(
+            changes.map(|c| owned(&c).last().cloned().map(|(k, v)| (k.to_string(), v))),
+            Ok(Some(("name".to_string(), Some("노트북".to_string()))))
+        );
     }
 
     #[test]
