@@ -338,7 +338,7 @@ pub struct Running {
     /// other words.
     pub detail: Option<String>,
     /// The state and the other end for a window title, short, the other
-    /// end named once.
+    /// end named once, without the rate.
     pub title: String,
 }
 
@@ -378,10 +378,18 @@ fn running_of(text: &str, lang: Lang) -> Option<Running> {
     } else {
         None
     };
+    let steady = tray::View::in_labels(
+        as_role,
+        &Snapshot {
+            rate: Rate::Unknown,
+            ..snap.clone()
+        },
+        &labels,
+    );
     let title = match short {
         Some(s) if snap.peer.is_empty() => s,
         Some(s) => format!("{s} \u{b7} {}", snap.peer),
-        None => joined(&view.status_line, view.peer_line.as_deref()),
+        None => joined(&steady.status_line, steady.peer_line.as_deref()),
     };
     let detail = (snap.state == LinkState::Error && view.status_line != snap.error)
         .then_some(snap.error)
@@ -634,6 +642,16 @@ mod tests {
             snap.rate = rate;
             let text = status_text(tray::Role::Client, &snap, "");
             assert_eq!(snapshot_of(text.trim()), Some(snap.clone()), "{text:?}");
+        }
+
+        // The rate is in the info window's state, not in the title.
+        snap.state = LinkState::Connected;
+        snap.peer = "10.0.0.1:24900".into();
+        for (rate, shown) in [(Rate::Live(1000), "1000 Hz"), (Rate::Last(125), "125 Hz")] {
+            snap.rate = rate;
+            let r = running_of(&status_text(tray::Role::Client, &snap, ""), Lang::En).unwrap();
+            assert!(r.status.contains(shown), "{r:?}");
+            assert_eq!(r.title, "Connected \u{b7} Server: 10.0.0.1:24900", "{r:?}");
         }
         snap.state = LinkState::Error;
         snap.error = "Cannot connect to h:1:\tno".into();

@@ -2201,7 +2201,7 @@ impl SettingsApp {
         self.monitors_read = size.is_some();
     }
 
-    /// The running server's or client's state and rate in the title bar,
+    /// The running server's or client's state and other end in the title bar,
     /// read once a second, and not while a button is held (resizing or
     /// dragging), so nothing but the drag happens then.
     fn show_live(&mut self, ctx: &egui::Context) {
