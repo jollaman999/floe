@@ -398,6 +398,8 @@ const ACCESS3_READ: u32 = 0x01;
 const ACCESS3_LOOKUP: u32 = 0x02;
 const ACCESS3_EXECUTE: u32 = 0x20;
 const FSF3_HOMOGENEOUS: u32 = 0x08;
+/// Longest part of a name, in UTF-16 units as macOS counts it (see
+/// `clip::files::check_name`): up to 765 bytes.
 const NAME_MAX: usize = 255;
 /// Longest file handle a client may send (NFS3_FHSIZE).
 const FHSIZE: usize = 64;
@@ -494,7 +496,11 @@ impl Tree {
         for (index, e) in entries.iter().enumerate() {
             let parts: Vec<&str> = e.name.split('/').collect();
             if let Some(p) = parts.iter().find(|p| {
-                p.is_empty() || **p == "." || **p == ".." || p.contains('\0') || p.len() > NAME_MAX
+                p.is_empty()
+                    || **p == "."
+                    || **p == ".."
+                    || p.contains('\0')
+                    || p.encode_utf16().count() > NAME_MAX
             }) {
                 return Err(format!("{:?}: part {p:?} not allowed", e.name));
             }
@@ -2389,6 +2395,10 @@ mod tests {
             Tree::build(&[file(&"x".repeat(256), 1)]).is_err(),
             "too long"
         );
+        // A part counts in UTF-16 units, as a copy names it on macOS:
+        // 255 Hangul syllables are 765 bytes.
+        assert!(Tree::build(&[file(&"\u{d55c}".repeat(255), 1)]).is_ok());
+        assert!(Tree::build(&[file(&"\u{d55c}".repeat(256), 1)]).is_err());
         assert!(Tree::build(&[file("a", 1), file("a", 1)]).is_err());
         assert!(Tree::build(&[file("a", 1), file("a/b", 1)]).is_err());
         assert!(Tree::build(&[folder("a"), folder("a")]).is_ok());
@@ -3118,6 +3128,45 @@ map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)";
                 feed.progress();
                 thread::sleep(Duration::from_millis(100));
             }
+        }
+
+        #[test]
+        fn names_past_255_bytes_but_not_255_utf16_units_are_read_through_the_mount() {
+            let t = TempDir::new("mount-long");
+            let names = [
+                format!("{}.txt", "\u{d55c}".repeat(100)),
+                "\u{d55c}".repeat(255),
+            ];
+            let bodies = [data(5000, 4), data(70_000, 5)];
+            let feed = copy(
+                &t,
+                names
+                    .iter()
+                    .zip(&bodies)
+                    .map(|(n, b)| file(n, b.len() as u64))
+                    .collect(),
+            );
+            for (n, b) in names.iter().zip(&bodies) {
+                fs::write(feed.dir().join(n), b).unwrap();
+            }
+            feed.done();
+            let root = t.0.join("stream");
+            let tops: Vec<PathBuf> = names.iter().map(|n| feed.dir().join(n)).collect();
+            let m = Mount::at(&root, &tops, feed.clone()).unwrap();
+            let dir = root.join("000000000000002a");
+            let mut listed: Vec<String> = fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            listed.sort();
+            let mut want = names.to_vec();
+            want.sort();
+            assert_eq!(listed, want);
+            for (p, b) in m.paths().iter().zip(&bodies) {
+                assert!(fs::read(p).unwrap() == *b, "{}", p.display());
+            }
+            drop(m);
+            assert!(until(|| !mounted(&dir), Duration::from_secs(10)));
         }
 
         #[test]
