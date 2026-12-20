@@ -269,9 +269,10 @@ interaction on a client; allow it. On GNOME 46 the server is asked every time
 it starts and does not share its own clipboard, because its input capture
 portal offers neither. On KDE Plasma, tick "without asking next time" in that
 dialog. A KDE Plasma server also asks once for remote control: it presses
-Escape after a file drag to a client, so the drag ends on the server too. In
-an X11 session nothing asks, as Floe uses the X server's XInput 2 and XTEST
-extensions. About Floe in the tray menu shows the version, the live state and
+Escape after a file drag to a client, so the drag ends on the server too. On
+a GNOME server, the first click back on the server after a file drag to a
+client only ends that drag. In an X11 session nothing asks, as Floe uses the
+X server's XInput 2 and XTEST extensions. About Floe in the tray menu shows the version, the live state and
 rate, and offers updates.
 
 ## Settings
