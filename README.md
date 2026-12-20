@@ -77,11 +77,13 @@ Deskflow and Lan Mouse cells were checked against their source code (Deskflow v1
 <p align="center"><img src="docs/latency-windows.svg" alt="Cursor latency of Floe, Deskflow and Lan Mouse from a Windows 11 server to an Ubuntu 26.04 GNOME client at 1000 Hz and 125 Hz, on a clean network and with 1% loss and 2 ms jitter" width="860" /></p>
 
 Measured between two computers: a Windows 11 server and an Ubuntu 26.04
-GNOME (Wayland) client on the same 2.5 Gbit wired LAN, with each tool's own
-builds. With a 1000 Hz mouse on a clean network the three medians are within
-0.3 ms, and Floe and Lan Mouse are within the clock-sync error of each other.
-With a 125 Hz mouse Floe has the lowest median (0.62 ms, against 0.71 ms for Lan
-Mouse and 1.82 ms for Deskflow): while the cursor moves on it, a Floe client
+GNOME (Wayland) client on the same 2.5 Gbit wired LAN, both screens at
+3840x2160 (Floe scales a move by the size of the client screen over the server
+screen's, so with equal sizes one pixel on the server is one on the client), with
+each tool's own builds. With a 1000 Hz mouse on a clean network the three
+medians are within 0.2 ms, and Floe and Lan Mouse have the same median (0.41 ms).
+With a 125 Hz mouse Floe has the lowest median (0.57 ms, against 0.72 ms for Lan
+Mouse and 1.72 ms for Deskflow): while the cursor moves on it, a Floe client
 wakes every millisecond, so the processor does not sink into a deep sleep in the
 8 ms between moves. With 1% loss and 2 ms jitter Floe is lowest at both rates,
 at the median and at the 99th percentile.
