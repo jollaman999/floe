@@ -21,10 +21,17 @@ use proto::{Channel, Conn, Msg, PROTOCOL_VERSION, ProtoError};
 /// Longest wait for the first bytes, and for the handshake of a file channel.
 const FIRST_BYTES_TIMEOUT: Duration = Duration::from_secs(5);
 /// Most connections at a time that have not finished their handshake, in all
-/// and from one address. More are closed as they come, so connections that
+/// and from one address (an IPv6 one by its /64, which one computer is
+/// often given whole). More are closed as they come, so connections that
 /// never finish cannot use up the threads and descriptors of the process.
 const MAX_PENDING: usize = 32;
 const MAX_PENDING_PER_IP: usize = 8;
+/// Of [`MAX_PENDING`], how many only addresses that finished a handshake
+/// before may take: others filling the rest cannot keep clients out.
+const KEPT_FOR_KNOWN: usize = 8;
+/// Most addresses remembered as having finished a handshake; the one heard
+/// of longest ago goes first.
+const MAX_KNOWN: usize = 64;
 /// Longest a connection may take from accept to the end of its handshake. Each
 /// read has a timeout of its own, which a peer sending a byte now and then
 /// never trips.
@@ -45,34 +52,65 @@ pub(crate) struct Accepted {
     pub(crate) ticket: Ticket,
 }
 
+/// Where a connection comes from, as connections are counted: an IPv4
+/// address (also one written as IPv6), or the /64 of an IPv6 one.
+fn source(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6((u128::from(v6) & !u128::from(u64::MAX)).into()),
+        },
+    }
+}
+
 /// Connections that have not finished their handshake, in all and per source
-/// address.
+/// ([`source`]), and the sources that finished one before.
 #[derive(Default)]
 struct Pending {
     total: usize,
     per_ip: HashMap<IpAddr, usize>,
+    /// Oldest first.
+    known: Vec<IpAddr>,
 }
 
 impl Pending {
     /// Counts one more from `ip`, unless that makes too many.
     fn admit(&mut self, ip: IpAddr) -> bool {
-        let n = self.per_ip.get(&ip).copied().unwrap_or(0);
-        if self.total >= MAX_PENDING || n >= MAX_PENDING_PER_IP {
+        let src = source(ip);
+        let n = self.per_ip.get(&src).copied().unwrap_or(0);
+        let most = if self.known.contains(&src) {
+            MAX_PENDING
+        } else {
+            MAX_PENDING - KEPT_FOR_KNOWN
+        };
+        if self.total >= most || n >= MAX_PENDING_PER_IP {
             return false;
         }
         self.total += 1;
-        self.per_ip.insert(ip, n + 1);
+        self.per_ip.insert(src, n + 1);
         true
     }
 
     fn release(&mut self, ip: IpAddr) {
+        let src = source(ip);
         self.total = self.total.saturating_sub(1);
-        if let Some(n) = self.per_ip.get_mut(&ip) {
+        if let Some(n) = self.per_ip.get_mut(&src) {
             *n -= 1;
             if *n == 0 {
-                self.per_ip.remove(&ip);
+                self.per_ip.remove(&src);
             }
         }
+    }
+
+    /// Remembers that a connection from `ip` finished its handshake.
+    fn knows(&mut self, ip: IpAddr) {
+        let src = source(ip);
+        self.known.retain(|k| *k != src);
+        if self.known.len() >= MAX_KNOWN {
+            self.known.remove(0);
+        }
+        self.known.push(src);
     }
 }
 
@@ -144,10 +182,14 @@ impl Ticket {
     }
 
     /// Ends the handshake: the connection no longer counts as pending, and its
-    /// deadline is off. `false` when the deadline passed first, so the socket
-    /// is shut down.
+    /// deadline is off, and its address has room kept for it from then on.
+    /// `false` when the deadline passed first, so the socket is shut down.
     pub(crate) fn finish(self) -> bool {
-        self.end()
+        let done = self.end();
+        if done {
+            lock(&self.pending).knows(self.ip);
+        }
+        done
     }
 
     fn end(&self) -> bool {
@@ -636,7 +678,7 @@ mod tests {
         }
         assert!(!p.admit(ip(1)));
         let mut n = 2;
-        while p.total < MAX_PENDING {
+        while p.total < MAX_PENDING - KEPT_FOR_KNOWN {
             assert!(p.admit(ip(n)), "{}", p.total);
             n += 1;
         }
@@ -649,6 +691,46 @@ mod tests {
         }
         assert!(!p.per_ip.contains_key(&ip(1)));
         assert!(p.admit(ip(200)));
+    }
+
+    #[test]
+    fn ipv6_addresses_count_by_their_64_and_known_ones_have_room() {
+        let mut p = Pending::default();
+        let v6 = |hi: u16, lo: u16| IpAddr::from([0x2001, 0xdb8, 0, hi, 0, 0, 0, lo]);
+        // One computer with many addresses of its /64.
+        for lo in 0..MAX_PENDING_PER_IP as u16 {
+            assert!(p.admit(v6(1, lo)));
+        }
+        assert!(!p.admit(v6(1, 999)), "the same /64");
+        assert!(p.admit(v6(2, 1)), "another /64");
+        p.release(v6(1, 7));
+        assert!(p.admit(v6(1, 42)));
+        let mapped: IpAddr = "::ffff:10.0.0.1".parse().unwrap();
+        assert_eq!(source(mapped), IpAddr::from([10, 0, 0, 1]));
+
+        // Strangers fill all but the room kept for known clients.
+        let client = IpAddr::from([192, 168, 1, 5]);
+        let mut p = Pending::default();
+        p.knows(client);
+        let mut n = 0u8;
+        while p.admit(IpAddr::from([10, 0, n / 8, n % 8])) {
+            n += 1;
+        }
+        assert_eq!(p.total, MAX_PENDING - KEPT_FOR_KNOWN);
+        assert!(!p.admit(IpAddr::from([10, 9, 9, 9])));
+        for _ in 0..KEPT_FOR_KNOWN {
+            assert!(p.admit(client), "{}", p.total);
+        }
+        assert!(!p.admit(client), "full");
+
+        // The one heard of longest ago is forgotten first.
+        let mut p = Pending::default();
+        for n in 0..=MAX_KNOWN as u16 {
+            p.knows(IpAddr::from([10, 1, (n >> 8) as u8, n as u8]));
+        }
+        assert_eq!(p.known.len(), MAX_KNOWN);
+        assert!(!p.known.contains(&IpAddr::from([10, 1, 0, 0])));
+        assert!(p.known.contains(&IpAddr::from([10, 1, 0, 1])));
     }
 
     #[test]

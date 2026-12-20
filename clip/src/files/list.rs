@@ -36,21 +36,71 @@ impl Entry {
     }
 }
 
-/// Device names Windows opens instead of a file, with any extension.
+/// Longest part of a name the peer chose that an error text shows, in
+/// characters.
+const SHOWN_MAX: usize = 64;
+
+/// Device names Windows opens instead of a file, with any extension: those
+/// its documentation lists, the superscript digits and the console's
+/// `CONIN$` and `CONOUT$` among them.
 fn reserved_on_windows(part: &str) -> bool {
     let stem = part.split('.').next().unwrap_or("").trim_end_matches(' ');
     let upper = stem.to_ascii_uppercase();
-    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (upper.len() == 4
-            && (upper.starts_with("COM") || upper.starts_with("LPT"))
-            && matches!(upper.as_bytes()[3], b'1'..=b'9'))
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    let Some(n) = upper
+        .strip_prefix("COM")
+        .or_else(|| upper.strip_prefix("LPT"))
+    else {
+        return false;
+    };
+    let mut digits = n.chars();
+    matches!(
+        (digits.next(), digits.next()),
+        (Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None)
+    )
+}
+
+/// The characters that turn the direction text is shown in (Unicode's
+/// `Bidi_Control`): in a name they make it look like another, `exe.txt`
+/// shown for `txt.exe`.
+fn bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// `name`, which the peer chose, as error texts and notifications show it:
+/// quoted, with control and direction characters escaped, and cut after
+/// [`SHOWN_MAX`] characters.
+pub fn shown(name: &str) -> String {
+    let mut out = String::from("\"");
+    for (i, c) in name.chars().enumerate() {
+        if i == SHOWN_MAX {
+            out.push('\u{2026}');
+            break;
+        }
+        if bidi_control(c) {
+            out.extend(c.escape_unicode());
+        } else {
+            out.extend(c.escape_debug());
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Checks that `name` (an offer name without the folder mark) stays inside
 /// the folder it is written to on either system: relative, `/` between
 /// non-empty parts, no `.` or `..` part (nor one Windows reads as such, like
 /// `...` or `. `), no `\`, `:` (drive letters, streams), NUL or other control
-/// characters, and no Windows device name.
+/// characters, no direction characters ([`bidi_control`]), and no Windows
+/// device name. Error texts show the name as [`shown`] does.
 pub fn check_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("empty name".into());
@@ -60,25 +110,36 @@ pub fn check_name(name: &str) -> Result<(), String> {
     }
     if let Some(c) = name
         .chars()
-        .find(|c| matches!(c, '\\' | ':') || c.is_control())
+        .find(|&c| matches!(c, '\\' | ':') || c.is_control() || bidi_control(c))
     {
-        return Err(format!("{name:?}: character {c:?} not allowed"));
+        return Err(format!(
+            "{}: character {} not allowed",
+            shown(name),
+            c.escape_unicode()
+        ));
     }
     if name.starts_with('/') {
-        return Err(format!("{name:?}: absolute path"));
+        return Err(format!("{}: absolute path", shown(name)));
     }
     for part in name.split('/') {
         if part.is_empty() {
-            return Err(format!("{name:?}: empty part"));
+            return Err(format!("{}: empty part", shown(name)));
         }
         if part.len() > PART_MAX {
-            return Err(format!("{name:?}: part longer than {PART_MAX} bytes"));
+            return Err(format!(
+                "{}: part longer than {PART_MAX} bytes",
+                shown(name)
+            ));
         }
         if part.trim_end_matches(['.', ' ']).is_empty() {
-            return Err(format!("{name:?}: part {part:?} not allowed"));
+            return Err(format!("{}: part {} not allowed", shown(name), shown(part)));
         }
         if reserved_on_windows(part) {
-            return Err(format!("{name:?}: {part:?} is a device name on Windows"));
+            return Err(format!(
+                "{}: {} is a device name on Windows",
+                shown(name),
+                shown(part)
+            ));
         }
     }
     Ok(())
@@ -103,15 +164,15 @@ pub fn from_wire(files: &[(String, u64)]) -> Result<Vec<Entry>, String> {
         };
         check_name(name)?;
         if dir && *size != 0 {
-            return Err(format!("folder {name:?} with size {size}"));
+            return Err(format!("folder {} with size {size}", shown(name)));
         }
         if !seen.insert(name.to_ascii_lowercase()) {
-            return Err(format!("{name:?} listed twice"));
+            return Err(format!("{} listed twice", shown(name)));
         }
         if let Some((parent, _)) = name.rsplit_once('/')
             && !dirs.contains(parent)
         {
-            return Err(format!("{name:?} comes before its folder"));
+            return Err(format!("{} comes before its folder", shown(name)));
         }
         if dir {
             dirs.insert(name);
@@ -471,6 +532,11 @@ mod tests {
             "..x",
             "COMMA.txt",
             "console/x",
+            "COM10",
+            "LPT",
+            "CONIN",
+            "COM\u{b9}x",
+            "\u{1f468}\u{200d}\u{1f469}.png",
         ] {
             assert_eq!(check_name(ok), Ok(()), "{ok}");
         }
@@ -500,11 +566,40 @@ mod tests {
             "dir/LPT1",
             "com9.log",
             "con.d/x",
+            "COM0",
+            "com\u{b9}",
+            "LPT\u{b2}.txt",
+            "d/lpt\u{b3} .log",
+            "CONIN$",
+            "conout$.txt",
+            "a\u{202e}txt.exe",
+            "\u{2066}x",
+            "d/x\u{200f}",
+            "a\u{61c}b",
         ] {
             assert!(check_name(bad).is_err(), "{bad:?} accepted");
         }
         assert!(check_name(&"a".repeat(256)).is_err());
         assert!(check_name(&format!("{}/b", "a".repeat(255))).is_ok());
+    }
+
+    #[test]
+    fn errors_show_names_cut_and_escaped() {
+        assert_eq!(shown("a\"b\nc"), "\"a\\\"b\\nc\"");
+        assert_eq!(shown("x\u{202e}y"), "\"x\\u{202e}y\"");
+        assert_eq!(shown("<b>&"), "\"<b>&\"");
+        let long = format!("{}{}", "\u{d55c}".repeat(SHOWN_MAX), "tail");
+        assert_eq!(
+            shown(&long),
+            format!("\"{}\u{2026}\"", "\u{d55c}".repeat(SHOWN_MAX))
+        );
+        let bad = format!("{}\u{202e}gpj.exe", "<b>x</b>".repeat(400));
+        let e = check_name(&bad).unwrap_err();
+        assert!(e.chars().count() < 2 * SHOWN_MAX, "{e}");
+        assert!(e.ends_with("character \\u{202e} not allowed"), "{e}");
+        assert!(!e.contains('\u{202e}'), "{e}");
+        let e = from_wire(&[(format!("{}/x", "d".repeat(200)), 1)]).unwrap_err();
+        assert!(e.chars().count() < 2 * SHOWN_MAX, "{e}");
     }
 
     #[test]

@@ -969,6 +969,8 @@ mod backend {
         /// shows the bar alone, without the title, the text or the buttons:
         /// there the percent is in the text only.
         bar: bool,
+        /// It reads the text as markup (`body-markup`): see [`body_text`].
+        markup: bool,
     }
 
     /// Where the progress of a copy stands with the server.
@@ -1166,6 +1168,30 @@ mod backend {
         caps.iter().any(|c| c == "actions")
     }
 
+    /// Whether a server with these capabilities reads the text as markup.
+    pub(super) fn has_markup(caps: &[String]) -> bool {
+        caps.iter().any(|c| c == "body-markup")
+    }
+
+    /// `body` as the server is to show it: with `markup`, its `&`, `<` and
+    /// `>` escaped, so that a file name the peer chose is shown as it is
+    /// and not read as markup (a link, say).
+    pub(super) fn body_text(body: &str, markup: bool) -> std::borrow::Cow<'_, str> {
+        if !markup || !body.contains(['&', '<', '>']) {
+            return body.into();
+        }
+        let mut out = String::with_capacity(body.len() + 16);
+        for c in body.chars() {
+            match c {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                c => out.push(c),
+            }
+        }
+        out.into()
+    }
+
     /// The copy that `ActionInvoked` of notification `id` with `key` calls
     /// off, when it is the cancel button of the notification `shown` (see
     /// [`Bus::button`]); other programs' notifications go by.
@@ -1263,6 +1289,9 @@ mod backend {
                 .call_method(Some(DEST), PATH, Some(DEST), "GetCapabilities", &())
                 .and_then(|m| m.body().deserialize::<Vec<String>>());
             let mut actions = caps.as_deref().is_ok_and(has_actions);
+            // Escaped too when the server could not be asked: a stray
+            // `&amp;` is better than a name read as markup.
+            let markup = caps.as_deref().map_or(true, has_markup);
             if let Err(e) = self.listen(conn) {
                 eprintln!("floe: notifications without buttons: {e}");
                 actions = false;
@@ -1276,6 +1305,7 @@ mod backend {
                 actions,
                 gnome: name == "gnome-shell",
                 bar: name != XFCE,
+                markup,
             };
             self.server = Some(s);
             s
@@ -1385,12 +1415,13 @@ mod backend {
                 else {
                     return Ok(replaces);
                 };
+                let body = body_text(body, server.markup);
                 conn.call_method(
                     Some(DEST),
                     PATH,
                     Some(DEST),
                     "Notify",
-                    &notify_args(replaces, title, body, *kind, urgency, server.bar, action),
+                    &notify_args(replaces, title, &body, *kind, urgency, server.bar, action),
                 )
                 .and_then(|m| m.body().deserialize::<u32>())
             };
@@ -3007,6 +3038,21 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn linux_escapes_the_text_for_a_server_that_reads_markup() {
+        let why = Reason::Other(
+            "\"<a href=\"https://x\">a&b</a>.txt\": character \\u{202e} not allowed".into(),
+        );
+        let body = reason_text(&why, Lang::En);
+        assert_eq!(
+            backend::body_text(&body, true),
+            "\"&lt;a href=\"https://x\"&gt;a&amp;b&lt;/a&gt;.txt\": character \\u{202e} not allowed"
+        );
+        assert_eq!(backend::body_text(&body, false), body);
+        assert_eq!(backend::body_text("12 MB of 3 GB", true), "12 MB of 3 GB");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn linux_shows_the_button_where_the_server_can_and_answers_only_its_own() {
         let caps = |c: &[&str]| c.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert!(backend::has_actions(&caps(&[
@@ -3016,6 +3062,8 @@ mod tests {
         ])));
         assert!(!backend::has_actions(&caps(&["body", "body-markup"])));
         assert!(!backend::has_actions(&[]));
+        assert!(backend::has_markup(&caps(&["body", "body-markup"])));
+        assert!(!backend::has_markup(&caps(&["body", "actions"])));
 
         let key = cancel_arg(ID);
         assert_eq!(backend::pressed(7, &key, 7), Some(ID));

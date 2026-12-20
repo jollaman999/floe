@@ -2,13 +2,14 @@
 //! tray's status lines and the priority its input threads got, written to a
 //! small file every second.
 
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use proto::prio::{PrioOutcome, Via};
 use proto::status::Status;
@@ -18,13 +19,108 @@ use crate::i18n::Lang;
 /// A status line older than this is from a server or client that is gone.
 const STALE: Duration = Duration::from_secs(3);
 
-/// The status file: in the user's runtime folder on Linux, else the temporary
-/// folder (per user on Windows and macOS).
-fn path() -> PathBuf {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    dir.join("floe-status")
+/// The user's own folder for the status file and the one-instance locks
+/// ([`lock`]), which other users can neither read nor take: the runtime
+/// folder (`XDG_RUNTIME_DIR`), else the user's cache folder
+/// (`~/Library/Caches/floe` on macOS, `$XDG_CACHE_HOME/floe` or
+/// `~/.cache/floe` elsewhere), never the shared `/tmp`; on Windows the
+/// temporary folder, which is the user's own.
+pub fn dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    return Some(std::env::temp_dir());
+    #[cfg(not(windows))]
+    {
+        let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
+        dir_of(
+            env("XDG_RUNTIME_DIR"),
+            env("XDG_CACHE_HOME"),
+            env("HOME"),
+            cfg!(target_os = "macos"),
+        )
+    }
+}
+
+/// [`dir`] from `XDG_RUNTIME_DIR`, `XDG_CACHE_HOME` and `HOME`; relative
+/// ones are not taken.
+#[cfg(any(not(windows), test))]
+fn dir_of(
+    runtime: Option<PathBuf>,
+    cache: Option<PathBuf>,
+    home: Option<PathBuf>,
+    mac: bool,
+) -> Option<PathBuf> {
+    let abs = |p: Option<PathBuf>| p.filter(|p| p.is_absolute());
+    if let Some(r) = abs(runtime) {
+        return Some(r);
+    }
+    let home = abs(home);
+    if mac {
+        return home.map(|h| h.join("Library/Caches/floe"));
+    }
+    abs(cache)
+        .or_else(|| home.map(|h| h.join(".cache")))
+        .map(|c| c.join("floe"))
+}
+
+/// Makes `dir`, if it is not there, for this user alone (0700 on Unix).
+fn make_dir(dir: &Path) -> io::Result<()> {
+    let mut b = fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(dir)
+}
+
+/// Opens `path` to write, made if it is not there with only this user
+/// allowed to read and write it (0600 on Unix); with `truncate`, emptied.
+fn open_private(path: &Path, truncate: bool) -> io::Result<File> {
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create(true).truncate(truncate);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o.open(path)
+}
+
+/// Writes `bytes` into `path`, a file only this user may read
+/// ([`open_private`]).
+pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    io::Write::write_all(&mut open_private(path, true)?, bytes)
+}
+
+/// Takes the lock `name`, a file in [`dir`], trying for `wait`: `Ok(None)`
+/// while another process holds it. It is let go of when the file is dropped
+/// or the process ends, and not handed to programs this one starts.
+pub fn lock(name: &str, wait: Duration) -> io::Result<Option<File>> {
+    let dir = dir().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "no folder of the user's own: set XDG_RUNTIME_DIR or HOME",
+        )
+    })?;
+    lock_in(&dir, name, wait)
+}
+
+/// [`lock`] in `dir`.
+pub fn lock_in(dir: &Path, name: &str, wait: Duration) -> io::Result<Option<File>> {
+    make_dir(dir)?;
+    let f = open_private(&dir.join(name), false)?;
+    let until = Instant::now() + wait;
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(Some(f)),
+            Err(fs::TryLockError::WouldBlock) => {}
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
+        if Instant::now() >= until {
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The status file, in [`dir`].
+fn path() -> Option<PathBuf> {
+    dir().map(|d| d.join("floe-status"))
 }
 
 /// Where a server or client started again after a settings change writes
@@ -76,12 +172,24 @@ impl Publisher {
 /// quit that only runs the server or client again with new settings must
 /// not take the status away. [`clear`] removes it as the process ends.
 pub fn publish(role: tray::Role, status: Arc<Status>) -> Publisher {
-    publish_to(path(), role, status)
+    match path() {
+        Some(path) => publish_to(path, role, status),
+        None => {
+            eprintln!("floe: no status for the settings window: set XDG_RUNTIME_DIR or HOME");
+            Publisher {
+                stop: Arc::default(),
+                done: None,
+            }
+        }
+    }
 }
 
 fn publish_to(path: PathBuf, role: tray::Role, status: Arc<Status>) -> Publisher {
     let stop = Arc::new(AtomicBool::new(false));
     let (done_tx, done) = mpsc::channel::<()>();
+    if let Some(dir) = path.parent() {
+        let _ = make_dir(dir);
+    }
     let started = {
         let stop = stop.clone();
         thread::Builder::new().name("live".into()).spawn(move || {
@@ -95,9 +203,9 @@ fn publish_to(path: PathBuf, role: tray::Role, status: Arc<Status>) -> Publisher
                 };
                 let peer = view.peer_line.unwrap_or_default();
                 let prio = proto::prio::encode(&proto::prio::threads());
-                let _ = fs::write(
+                let _ = write_private(
                     &path,
-                    format!("{role}\n{}\n{peer}\n{prio}\n", view.status_line),
+                    format!("{role}\n{}\n{peer}\n{prio}\n", view.status_line).as_bytes(),
                 );
                 let mut waited = Duration::ZERO;
                 while waited < EVERY && !stop.load(Ordering::Acquire) {
@@ -115,7 +223,9 @@ fn publish_to(path: PathBuf, role: tray::Role, status: Arc<Status>) -> Publisher
 
 /// Removes the status file, as the process ends.
 pub fn clear() {
-    let _ = fs::remove_file(path());
+    if let Some(path) = path() {
+        let _ = fs::remove_file(path);
+    }
 }
 
 /// The role (`server` or `client`), state and rate, and the other end of
@@ -191,7 +301,7 @@ fn outcome_text(o: &PrioOutcome, lang: Lang) -> String {
 }
 
 fn read_raw() -> Option<String> {
-    let path = path();
+    let path = path()?;
     let fresh = fs::metadata(&path)
         .and_then(|m| m.modified())
         .ok()
@@ -224,6 +334,12 @@ mod tests {
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.starts_with("server\n"), "{text:?}");
         assert_eq!(text.lines().count(), 4, "{text:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+        }
         let at = std::time::Instant::now();
         p.stop();
         assert!(at.elapsed() < STOP_WAIT, "{:?}", at.elapsed());
@@ -233,6 +349,63 @@ mod tests {
         let back = path.exists();
         fs::remove_dir(&dir).unwrap();
         assert!(!back, "the status file was written again after stop");
+    }
+
+    #[test]
+    fn the_own_folder_is_never_the_shared_temporary_one() {
+        let p = |s: &str| Some(PathBuf::from(s));
+        let run = p("/run/user/1000");
+        assert_eq!(dir_of(run.clone(), None, p("/home/u"), false), run);
+        assert_eq!(
+            dir_of(None, p("/home/u/.c"), p("/home/u"), false),
+            p("/home/u/.c/floe")
+        );
+        assert_eq!(
+            dir_of(None, None, p("/home/u"), false),
+            p("/home/u/.cache/floe")
+        );
+        assert_eq!(
+            dir_of(p("run"), p("cache"), p("/home/u"), false),
+            p("/home/u/.cache/floe"),
+            "relative ones are not taken"
+        );
+        assert_eq!(
+            dir_of(None, p("/x"), p("/Users/u"), true),
+            p("/Users/u/Library/Caches/floe")
+        );
+        assert_eq!(dir_of(None, None, None, false), None);
+        assert_eq!(dir_of(None, None, p("home"), true), None);
+    }
+
+    #[test]
+    fn a_lock_is_held_until_dropped() {
+        let dir = std::env::temp_dir()
+            .join(format!("floe-live-lock-{}", std::process::id()))
+            .join("own");
+        let first = lock_in(&dir, "x.lock", Duration::ZERO).unwrap();
+        assert!(first.is_some());
+        let at = Instant::now();
+        assert!(
+            lock_in(&dir, "x.lock", Duration::from_millis(300))
+                .unwrap()
+                .is_none()
+        );
+        assert!(at.elapsed() >= Duration::from_millis(300));
+        assert!(lock_in(&dir, "y.lock", Duration::ZERO).unwrap().is_some());
+        drop(first);
+        assert!(lock_in(&dir, "x.lock", Duration::ZERO).unwrap().is_some());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&dir), 0o700);
+            assert_eq!(mode(&dir.join("x.lock")), 0o600);
+        }
+        for f in ["x.lock", "y.lock"] {
+            fs::remove_file(dir.join(f)).unwrap();
+        }
+        fs::remove_dir(&dir).unwrap();
+        fs::remove_dir(dir.parent().unwrap()).unwrap();
     }
 
     #[test]

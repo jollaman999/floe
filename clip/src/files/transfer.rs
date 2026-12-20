@@ -360,7 +360,8 @@ impl Incoming {
                     OpenOptions::new().write(true).create_new(true).open(&path)
                 };
                 self.busy = opened.as_ref().is_err_and(too_many_open);
-                let f = opened.map_err(|err| format!("creating {}: {err}", path.display()))?;
+                let f =
+                    opened.map_err(|err| format!("creating {}: {err}", list::shown(&e.name)))?;
                 self.file = Some(f);
                 if !self.made {
                     self.made = true;
@@ -419,7 +420,7 @@ impl Incoming {
         }
         let file = self.file.as_mut().ok_or("no file open")?;
         file.write_all(data)
-            .map_err(|e| format!("writing {}: {e}", self.entries[self.cur].name))?;
+            .map_err(|e| format!("writing {}: {e}", list::shown(&self.entries[self.cur].name)))?;
         self.hash.update(data);
         self.written += data.len() as u64;
         self.received += data.len() as u64;

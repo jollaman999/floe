@@ -796,7 +796,7 @@ fn do_install(role: &str) -> Result<PathBuf, String> {
         let rules = firewall_rules(&bin, port);
         println!(
             "floe: asking Windows to allow the server through the firewall \
-             (TCP and UDP port {port}, private and domain networks)"
+             (TCP and UDP port {port}, on private, domain and public networks)"
         );
         if !powershell(&rules, true).unwrap_or(false) {
             return Err(format!(

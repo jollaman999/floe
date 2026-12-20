@@ -712,23 +712,28 @@ fn keep_last_log(log: &std::path::Path, again: bool) {
     }
 }
 
-/// The loopback port the running server or client holds as its lock.
-const LOCK_PORT: u16 = 24906;
+/// The lock the running server or client holds: a file in the user's own
+/// folder (`live::dir`), so one per user, which other users cannot take.
+const LOCK_NAME: &str = "floe.lock";
 /// How long one started again waits for the one before to end.
 const LOCK_WAIT: Duration = Duration::from_secs(30);
 
-/// Takes the one-instance lock, trying for `wait`; held until the process ends.
-fn take_lock(wait: Duration) -> Option<std::net::TcpListener> {
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], LOCK_PORT));
-    let until = Instant::now() + wait;
-    loop {
-        if let Ok(l) = std::net::TcpListener::bind(addr) {
-            return Some(l);
+/// The one-instance lock, held until dropped or the process ends.
+struct Lock {
+    /// `None` when there is no folder to keep it in: then nothing is locked.
+    _file: Option<std::fs::File>,
+}
+
+/// Takes the one-instance lock, trying for `wait`: `None` while another
+/// server or client of this user holds it.
+fn take_lock(wait: Duration) -> Option<Lock> {
+    match live::lock(LOCK_NAME, wait) {
+        Ok(Some(f)) => Some(Lock { _file: Some(f) }),
+        Ok(None) => None,
+        Err(e) => {
+            eprintln!("floe: no one-instance lock ({e}); not looking for another one running");
+            Some(Lock { _file: None })
         }
-        if Instant::now() >= until {
-            return None;
-        }
-        thread::sleep(Duration::from_millis(100));
     }
 }
 

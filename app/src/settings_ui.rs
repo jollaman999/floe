@@ -1539,7 +1539,7 @@ pub struct SettingsApp {
     install_note: Option<String>,
     /// Held while the window is open: another `floe settings` connects to
     /// bring this one to the front instead of opening a second window.
-    single: Option<std::net::TcpListener>,
+    single: Option<Single>,
     show_secret: bool,
     /// The screen whose settings the rows below the layout box show.
     selected: usize,
@@ -3066,21 +3066,128 @@ fn char_span(text: &str, range: egui::text::CCursorRange) -> (usize, usize) {
     (a.index.0.min(n), b.index.0.min(n))
 }
 
-/// What another Floe asks of an open window through its one-window port:
-/// `q` (the server or client quit) closes it, anything else brings it to the
-/// front.
-fn answer(l: &std::net::TcpListener, ctx: &egui::Context) {
-    let Ok((mut s, _)) = l.accept() else {
-        return;
+/// The one-window lock and where to reach the window of the settings
+/// ([`single_window`]).
+const SETTINGS_WINDOW: &str = "floe-settings";
+/// The same of the info window.
+const INFO_WINDOW: &str = "floe-info";
+
+/// Held while a settings or info window is open: its lock, `NAME.lock` in
+/// the user's own folder (`live::dir`), and the loopback port where another
+/// Floe of this user asks it to come to the front or close. The port and a
+/// random key that must come first are in `NAME.port` beside the lock,
+/// which only this user may read: other users can neither take the lock
+/// nor tell the window anything.
+#[derive(Default)]
+struct Single {
+    /// `None` when there is no folder to keep it in.
+    _lock: Option<std::fs::File>,
+    /// The listener, not blocking, and the key.
+    wake: Option<(std::net::TcpListener, String)>,
+}
+
+/// Takes the one-window lock `name` and listens for other Floes, or asks
+/// the window holding it to come to the front and returns `None`.
+fn single_window(name: &str) -> Option<Single> {
+    match crate::live::dir() {
+        Some(dir) => single_in(&dir, name),
+        None => {
+            eprintln!("floe: no one-window lock: set XDG_RUNTIME_DIR or HOME");
+            Some(Single::default())
+        }
+    }
+}
+
+/// [`single_window`] in `dir`.
+fn single_in(dir: &Path, name: &str) -> Option<Single> {
+    let lock = match crate::live::lock_in(dir, &format!("{name}.lock"), Duration::ZERO) {
+        Ok(Some(f)) => f,
+        Ok(None) => {
+            poke(dir, name, b'f');
+            return None;
+        }
+        Err(e) => {
+            eprintln!("floe: no one-window lock: {e}");
+            return Some(Single::default());
+        }
     };
-    let _ = s.set_nonblocking(false);
-    let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
-    let mut b = [0u8; 1];
-    if matches!(std::io::Read::read(&mut s, &mut b), Ok(1)) && b[0] == b'q' {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-    } else {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    let wake = (|| {
+        use ring::rand::{SecureRandom, SystemRandom};
+        let l = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        // Not blocking, or the window would wait in `accept` on every frame.
+        // Set on this handle itself: on Windows a clone does not keep it.
+        l.set_nonblocking(true)?;
+        let mut key = [0u8; 16];
+        SystemRandom::new()
+            .fill(&mut key)
+            .map_err(|_| std::io::Error::other("no random bytes"))?;
+        let key: String = key.iter().map(|b| format!("{b:02x}")).collect();
+        let port = l.local_addr()?.port();
+        crate::live::write_private(
+            &dir.join(format!("{name}.port")),
+            format!("{port} {key}\n").as_bytes(),
+        )?;
+        Ok::<_, std::io::Error>((l, key))
+    })();
+    let wake = wake
+        .map_err(|e| eprintln!("floe: other Floes cannot reach this window: {e}"))
+        .ok();
+    Some(Single {
+        _lock: Some(lock),
+        wake,
+    })
+}
+
+/// Sends `what` to the window `name` that is open in `dir` (see [`heard`]):
+/// whether it was reached.
+fn poke(dir: &Path, name: &str, what: u8) -> bool {
+    let Ok(text) = std::fs::read_to_string(dir.join(format!("{name}.port"))) else {
+        return false;
+    };
+    let Some((port, key)) = text.trim().split_once(' ') else {
+        return false;
+    };
+    let Ok(port) = port.parse::<u16>() else {
+        return false;
+    };
+    let addr = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+    let Ok(mut s) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)) else {
+        return false;
+    };
+    let mut m = key.as_bytes().to_vec();
+    m.push(what);
+    std::io::Write::write_all(&mut s, &m).is_ok()
+}
+
+/// Whether the window `name` is open in `dir`: someone holds its lock.
+fn is_open(dir: &Path, name: &str) -> bool {
+    let lock = format!("{name}.lock");
+    dir.join(&lock).exists() && matches!(crate::live::lock_in(dir, &lock, Duration::ZERO), Ok(None))
+}
+
+/// What another Floe of this user asked of the window holding `s`, if one
+/// did since the last look: the byte after the key ([`poke`]).
+fn heard(s: &Single) -> Option<u8> {
+    let (l, key) = s.wake.as_ref()?;
+    let (mut c, _) = l.accept().ok()?;
+    let _ = c.set_nonblocking(false);
+    let _ = c.set_read_timeout(Some(Duration::from_millis(200)));
+    let mut b = vec![0u8; key.len() + 1];
+    std::io::Read::read_exact(&mut c, &mut b).ok()?;
+    let (got, what) = b.split_at(key.len());
+    (got == key.as_bytes()).then_some(what[0])
+}
+
+/// What another Floe asks of an open window ([`heard`]): `q` (the server or
+/// client quit) closes it, anything else brings it to the front.
+fn answer(s: &Single, ctx: &egui::Context) {
+    match heard(s) {
+        Some(b'q') => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        Some(_) => {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        None => {}
     }
 }
 
@@ -3117,35 +3224,31 @@ impl OpenWindows {
 /// Closes the open settings and info windows, as the server or client
 /// quits, and says which were open.
 pub fn close_windows() -> OpenWindows {
-    let close = |port: u16| {
-        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-        match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)) {
-            Ok(mut s) => {
-                let _ = std::io::Write::write_all(&mut s, b"q");
-                true
-            }
-            Err(_) => false,
-        }
+    let Some(dir) = crate::live::dir() else {
+        return OpenWindows::default();
     };
+    let close = |name: &str| is_open(&dir, name) && poke(&dir, name, b'q');
     OpenWindows {
-        settings: close(SINGLE_PORT),
-        info: close(INFO_PORT),
+        settings: close(SETTINGS_WINDOW),
+        info: close(INFO_WINDOW),
     }
 }
 
-/// Longest wait in [`reopen`] for a closing window to let go of its port.
+/// Longest wait in [`reopen`] for a closing window to let go of its lock.
 const REOPEN_WAIT: Duration = Duration::from_secs(5);
 
 /// Opens `windows` again, from this program, once the ones closed before
-/// it started again let go of their ports; on a thread of its own.
+/// it started again let go of their locks; on a thread of its own.
 pub fn reopen(windows: OpenWindows) {
     if windows == OpenWindows::default() {
         return;
     }
-    let free = |port: u16| {
-        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let free = |name: &str| {
+        let Some(dir) = crate::live::dir() else {
+            return;
+        };
         let until = Instant::now() + REOPEN_WAIT;
-        while std::net::TcpListener::bind(addr).is_err() && Instant::now() < until {
+        while is_open(&dir, name) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(100));
         }
     };
@@ -3153,11 +3256,11 @@ pub fn reopen(windows: OpenWindows) {
         .name("reopen".into())
         .spawn(move || {
             if windows.info {
-                free(INFO_PORT);
+                free(INFO_WINDOW);
                 tray::open_info();
             }
             if windows.settings {
-                free(SINGLE_PORT);
+                free(SETTINGS_WINDOW);
                 tray::open_settings();
             }
         });
@@ -3191,15 +3294,12 @@ pub fn tray_labels() -> [String; tray::LABEL_COUNT] {
 /// OpenGL everywhere: wgpu on Windows flashed the window white.
 const RENDERER: eframe::Renderer = eframe::Renderer::Glow;
 
-/// The port one open info window holds on the loopback interface.
-const INFO_PORT: u16 = 24907;
-
 /// The info window: the program and what the running server or client does,
 /// read once a second.
 struct InfoApp {
     lang: Lang,
     styled: bool,
-    single: Option<std::net::TcpListener>,
+    single: Option<Single>,
     live: Option<(Instant, Option<(String, String, Option<String>)>)>,
     /// Height last asked for, and when.
     fitted_h: f32,
@@ -3390,13 +3490,8 @@ impl eframe::App for InfoApp {
 
 /// Opens the info window, or brings the open one to the front.
 pub fn run_info() -> ExitCode {
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], INFO_PORT));
-    let single = match std::net::TcpListener::bind(addr) {
-        Ok(l) if l.set_nonblocking(true).is_ok() => l,
-        _ => {
-            let _ = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1));
-            return ExitCode::SUCCESS;
-        }
+    let Some(single) = single_window(INFO_WINDOW) else {
+        return ExitCode::SUCCESS;
     };
     #[cfg(target_os = "linux")]
     {
@@ -3465,24 +3560,6 @@ fn host_name() -> String {
         .unwrap_or_default()
 }
 
-/// The port one open settings window holds on the loopback interface.
-const SINGLE_PORT: u16 = 24908;
-
-/// Takes the one-window port, or asks the window holding it to come to the
-/// front and returns `None`.
-fn single_window() -> Option<std::net::TcpListener> {
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], SINGLE_PORT));
-    match std::net::TcpListener::bind(addr) {
-        // Not blocking, or the window would wait in `accept` on every frame.
-        // Set on this handle itself: on Windows a clone does not keep it.
-        Ok(l) => l.set_nonblocking(true).is_ok().then_some(l),
-        Err(_) => {
-            let _ = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1));
-            None
-        }
-    }
-}
-
 /// What Install did, for the note under it: where the program went (or why
 /// not), and whether it runs now.
 fn install_note(
@@ -3541,7 +3618,7 @@ pub fn run_until_ready() -> ExitCode {
 }
 
 fn run_settings(args: &[String], start_when_ready: bool) -> ExitCode {
-    let Some(single) = single_window() else {
+    let Some(single) = single_window(SETTINGS_WINDOW) else {
         eprintln!("floe settings: the settings window is open already");
         return ExitCode::SUCCESS;
     };
@@ -4121,14 +4198,66 @@ mod tests {
     }
 
     #[test]
-    fn the_one_window_port_never_blocks() {
-        let Some(l) = single_window() else {
-            return; // a settings window is open on this machine
-        };
+    fn one_window_at_a_time_and_only_this_user_tells_it_anything() {
+        let dir = std::env::temp_dir()
+            .join(format!("floe-single-{}", std::process::id()))
+            .join("own");
+        let s = single_in(&dir, "w").unwrap();
         let started = std::time::Instant::now();
-        assert!(l.accept().is_err());
-        assert!(started.elapsed() < Duration::from_secs(1));
-        assert!(single_window().is_none());
+        assert_eq!(heard(&s), None, "nobody asked");
+        assert!(started.elapsed() < Duration::from_secs(1), "never blocks");
+        assert!(is_open(&dir, "w"));
+        assert!(!is_open(&dir, "other"));
+
+        // A second one asks the open one to come to the front.
+        assert!(single_in(&dir, "w").is_none());
+        assert!(wait_heard(&s).is_some_and(|b| b != b'q'));
+        assert!(poke(&dir, "w", b'q'));
+        assert_eq!(wait_heard(&s), Some(b'q'));
+
+        // One without the key is not listened to.
+        let port = s.wake.as_ref().unwrap().0.local_addr().unwrap();
+        let mut c = std::net::TcpStream::connect(port).unwrap();
+        let mut wrong = vec![b'0'; 32];
+        wrong.push(b'q');
+        std::io::Write::write_all(&mut c, &wrong).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(heard(&s), None);
+        c.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let got = std::io::Read::read(&mut c, &mut [0u8; 1]);
+        assert!(matches!(got, Ok(0)), "taken and closed: {got:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join("w.port"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+        }
+
+        drop(s);
+        assert!(!is_open(&dir, "w"));
+        let again = single_in(&dir, "w");
+        assert!(again.is_some(), "free once the window closed");
+        drop(again);
+        assert!(!dir.join("other.lock").exists());
+        for f in ["w.lock", "w.port"] {
+            std::fs::remove_file(dir.join(f)).unwrap();
+        }
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::remove_dir(dir.parent().unwrap()).unwrap();
+    }
+
+    /// [`heard`] within a second.
+    fn wait_heard(s: &Single) -> Option<u8> {
+        for _ in 0..50 {
+            if let Some(b) = heard(s) {
+                return Some(b);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        None
     }
 
     #[test]

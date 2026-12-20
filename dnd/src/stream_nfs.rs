@@ -86,6 +86,14 @@ const POLL: Duration = Duration::from_millis(50);
 const MAX_HELD: usize = 64;
 /// Most connections at once; more are closed at once.
 const MAX_CONNS: usize = 16;
+/// How long a connection has to show that it is the system's before it is
+/// closed, so that ones left open by others on this computer do not take up
+/// [`MAX_CONNS`]. It shows that by a call with a handle of this server (each
+/// carries the server's random key), or by the MNT that got the root
+/// handle. The system's own connections are never closed for being quiet:
+/// the system did not get a read through on a mount whose quiet connection
+/// had been closed (it failed with `ETIMEDOUT`).
+const PROVE_WITHIN: Duration = Duration::from_secs(30);
 /// Longest RPC message taken.
 const MAX_RECORD: usize = 4 << 20;
 /// Most bytes one read gives.
@@ -753,6 +761,14 @@ fn random() -> io::Result<[u8; 16]> {
     Ok(b)
 }
 
+/// An open connection of a [`Server`].
+struct Open {
+    stream: TcpStream,
+    since: Instant,
+    /// It showed that it is the system's ([`PROVE_WITHIN`]).
+    proven: bool,
+}
+
 /// The NFS and MOUNT server of one copy.
 struct Server {
     key: u64,
@@ -765,6 +781,8 @@ struct Server {
     gid: u32,
     time: (u32, u32),
     hold: Duration,
+    /// [`PROVE_WITHIN`], or shorter in tests.
+    prove_within: Duration,
     port: AtomicU16,
     /// Set while `mount_nfs` runs, until an MNT takes the root handle: one
     /// MNT gets it, once.
@@ -775,7 +793,7 @@ struct Server {
     held: AtomicUsize,
     stop: AtomicBool,
     /// The open connections, by number.
-    conns: Mutex<HashMap<u64, TcpStream>>,
+    conns: Mutex<HashMap<u64, Open>>,
     next_conn: AtomicU64,
     listener: Mutex<Option<JoinHandle<()>>>,
 }
@@ -805,6 +823,7 @@ impl Server {
             gid: owner.1,
             time: (now.as_secs() as u32, now.subsec_nanos()),
             hold,
+            prove_within: PROVE_WITHIN,
             port: AtomicU16::new(0),
             mnt_open: AtomicBool::new(false),
             phase: AtomicU8::new(OPEN),
@@ -1221,6 +1240,10 @@ impl Server {
         let addr = listener.local_addr()?;
         self.port.store(addr.port(), Ordering::SeqCst);
         let me = self.clone();
+        thread::Builder::new()
+            .name("stream-nfs-unproven".into())
+            .spawn(move || me.close_unproven())?;
+        let me = self.clone();
         let t = thread::Builder::new()
             .name("stream-nfs".into())
             .spawn(move || me.accept(listener))?;
@@ -1252,7 +1275,14 @@ impl Server {
                     // Dropping it closes it.
                     continue;
                 }
-                conns.insert(n, kept);
+                conns.insert(
+                    n,
+                    Open {
+                        stream: kept,
+                        since: Instant::now(),
+                        proven: false,
+                    },
+                );
             }
             let _ = conn.set_nodelay(true);
             let me = self.clone();
@@ -1268,16 +1298,32 @@ impl Server {
     /// Answers the calls of connection `n` until it closes.
     fn serve(self: Arc<Self>, conn: TcpStream, n: u64) {
         if let Ok(w) = conn.try_clone() {
-            self.serve_on(BufReader::new(conn), Arc::new(Mutex::new(w)));
+            self.serve_on(BufReader::new(conn), Arc::new(Mutex::new(w)), n);
         }
         if let Some(c) = lock(&self.conns).remove(&n) {
-            let _ = c.shutdown(Shutdown::Both);
+            let _ = c.stream.shutdown(Shutdown::Both);
         }
     }
 
-    fn serve_on(self: &Arc<Self>, mut r: BufReader<TcpStream>, writer: Arc<Mutex<TcpStream>>) {
+    fn serve_on(
+        self: &Arc<Self>,
+        mut r: BufReader<TcpStream>,
+        writer: Arc<Mutex<TcpStream>>,
+        n: u64,
+    ) {
+        let mut proven = false;
         while let Ok(msg) = read_record(&mut r, MAX_RECORD) {
-            match self.handle(&msg) {
+            let could_mount = self.mnt_open.load(Ordering::SeqCst);
+            let out = self.handle(&msg);
+            if !proven
+                && (self.has_handle(&msg) || could_mount && !self.mnt_open.load(Ordering::SeqCst))
+            {
+                proven = true;
+                if let Some(c) = lock(&self.conns).get_mut(&n) {
+                    c.proven = true;
+                }
+            }
+            match out {
                 Out::Reply(m) => {
                     if send(&writer, &m).is_err() {
                         break;
@@ -1332,10 +1378,39 @@ impl Server {
     }
 
     /// Closes every connection and stops listening.
+    /// Whether `msg` is an NFS call with a handle of this server.
+    fn has_handle(&self, msg: &[u8]) -> bool {
+        let Msg::Call(c) = parse(msg) else {
+            return false;
+        };
+        c.prog == NFS_PROG
+            && c.vers == NFS_VERSION
+            && c.proc_ != NFSPROC3_NULL
+            && Dec(c.args)
+                .opaque(FHSIZE)
+                .is_ok_and(|fh| self.node(fh).is_ok())
+    }
+
+    /// Closes the connections that did not show in time that they are the
+    /// system's ([`PROVE_WITHIN`]), until the server stops; on a thread of
+    /// its own.
+    fn close_unproven(self: Arc<Self>) {
+        let every = (self.prove_within / 4).min(Duration::from_secs(1));
+        while !self.stop.load(Ordering::SeqCst) {
+            thread::sleep(every);
+            for c in lock(&self.conns).values() {
+                if !c.proven && c.since.elapsed() >= self.prove_within {
+                    // Its thread then ends and takes it away.
+                    let _ = c.stream.shutdown(Shutdown::Both);
+                }
+            }
+        }
+    }
+
     fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
         for (_, c) in lock(&self.conns).drain() {
-            let _ = c.shutdown(Shutdown::Both);
+            let _ = c.stream.shutdown(Shutdown::Both);
         }
         let Some(t) = lock(&self.listener).take() else {
             return;
@@ -1649,6 +1724,17 @@ impl Mount {
 
     /// [`Mount::new`] under `root` in place of [`root`].
     pub fn at(root: &Path, paths: &[PathBuf], feed: Arc<Feed>) -> Result<Mount, String> {
+        Mount::at_with(root, paths, feed, PROVE_WITHIN)
+    }
+
+    /// [`Mount::at`], giving connections `prove_within` (see
+    /// [`PROVE_WITHIN`]).
+    fn at_with(
+        root: &Path,
+        paths: &[PathBuf],
+        feed: Arc<Feed>,
+        prove_within: Duration,
+    ) -> Result<Mount, String> {
         let names = paths
             .iter()
             .map(|p| {
@@ -1673,13 +1759,14 @@ impl Mount {
             .and_then(|meta| {
                 let source = FeedSource::new(feed.clone())
                     .map_err(|e| format!("cannot watch the copy: {e}"))?;
-                let server = Server::new(
+                let mut server = Server::new(
                     feed.id(),
                     feed.entries(),
                     source.clone(),
                     (meta.uid(), meta.gid()),
                     HOLD,
                 )?;
+                server.prove_within = prove_within;
                 Ok((source, server))
             });
         let (source, server) = match made {
@@ -2759,6 +2846,64 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_that_shows_no_handle_in_time_is_closed() {
+        let mut s = server(&[file("a", 1)], FakeSource::new(vec![vec![1]]));
+        s.prove_within = Duration::from_millis(300);
+        let s = Arc::new(s);
+        let addr = s.start().unwrap();
+        let connect = || {
+            let c = TcpStream::connect(addr).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            Client(c)
+        };
+        let (mut quiet, mut pinging, mut system) = (connect(), connect(), connect());
+        let status = |b: Vec<u8>| u32::from_be_bytes(b[..4].try_into().unwrap());
+        let root = s.handle_of(0);
+        let wrong = handle(s.key ^ 1, s.id, 0);
+        assert_eq!(
+            status(system.call(1, NFSPROC3_GETATTR, &fh_args(&wrong, &[]))),
+            NFS3ERR_STALE
+        );
+        assert_eq!(
+            status(system.call(2, NFSPROC3_GETATTR, &fh_args(&root, &[]))),
+            NFS3_OK
+        );
+        let started = Instant::now();
+        let mut xid = 3;
+        while started.elapsed() < Duration::from_millis(900) {
+            let _ = pinging
+                .0
+                .write_all(&record(&call(xid, NFS_PROG, 3, 0, &[])));
+            xid += 1;
+            thread::sleep(Duration::from_millis(100));
+        }
+        let closed = |c: &mut Client| {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                match c.0.read(&mut buf) {
+                    Ok(0) => return true,
+                    Ok(_) => continue,
+                    Err(e) => {
+                        return !matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        );
+                    }
+                }
+            }
+        };
+        assert!(closed(&mut quiet), "quiet");
+        assert!(closed(&mut pinging), "NULL calls show nothing");
+        assert!(soon(|| lock(&s.conns).len() == 1));
+        assert_eq!(
+            status(system.call(xid, NFSPROC3_GETATTR, &fh_args(&root, &[]))),
+            NFS3_OK,
+            "the system's stays"
+        );
+        s.stop();
+    }
+
+    #[test]
     fn over_tcp_one_that_took_the_mnt_first_reads_nothing() {
         let t = TempDir::new("tcp-rogue");
         let body = data(300_000, 8);
@@ -3041,6 +3186,42 @@ map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)";
             keeper.join().unwrap();
             assert!(!mounted(&dir));
             assert!(!dir.exists());
+        }
+
+        #[test]
+        fn the_systems_connection_stays_while_quiet_and_others_are_closed() {
+            let t = TempDir::new("mount-quiet");
+            let (a, b) = (data(5000, 3), data(7000, 4));
+            let feed = copy(
+                &t,
+                vec![file("a.bin", a.len() as u64), file("b.bin", b.len() as u64)],
+            );
+            fs::write(feed.dir().join("a.bin"), &a).unwrap();
+            fs::write(feed.dir().join("b.bin"), &b).unwrap();
+            feed.done();
+            let root = t.0.join("stream");
+            let within = Duration::from_secs(1);
+            let paths = [feed.dir().join("a.bin"), feed.dir().join("b.bin")];
+            let m = Mount::at_with(&root, &paths, feed.clone(), within).unwrap();
+            assert_eq!(fs::read(&m.paths()[0]).unwrap(), a);
+            let port = m.server.port.load(Ordering::SeqCst);
+            let mut other = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            other
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            thread::sleep(within * 4);
+            let got = other.read(&mut [0u8; 1]);
+            assert!(matches!(got, Ok(0)), "another's is closed: {got:?}");
+            assert!(
+                lock(&m.server.conns).values().any(|c| c.proven),
+                "the system's is open"
+            );
+            let started = Instant::now();
+            assert_eq!(fs::read(&m.paths()[1]).unwrap(), b);
+            assert!(started.elapsed() < Duration::from_secs(5));
+            let dir = m.paths()[0].parent().unwrap().to_owned();
+            drop(m);
+            assert!(!mounted(&dir));
         }
 
         #[test]
