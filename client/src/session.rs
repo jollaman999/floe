@@ -150,8 +150,65 @@ pub(crate) fn serve(
     serve_with(cfg, screen, inj, status, events_tx, events, &mode)
 }
 
+/// Notes of a server's key taken on first use, each written on a thread of
+/// its own, with the file of keys it goes to: a synced write can take
+/// seconds on a busy disk, longer than the server waits for `Hello`.
+/// [`noted`] waits for them before a connection looks up the key to expect,
+/// and as the client ends, so no connection takes a key without the one
+/// noted before it.
+type Noting = Vec<(std::path::PathBuf, JoinHandle<()>)>;
+static NOTING: Mutex<Noting> = Mutex::new(Vec::new());
+
+fn lock_noting() -> std::sync::MutexGuard<'static, Noting> {
+    NOTING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Waits for the notes of keys still being written to the file of `trust`.
+fn noted(trust: &proto::Trust) {
+    let proto::Trust::FirstUse(path) = trust else {
+        return;
+    };
+    let writing: Vec<JoinHandle<()>> = {
+        let mut noting = lock_noting();
+        let (mine, others) = std::mem::take(&mut *noting)
+            .into_iter()
+            .partition(|(p, _)| p == path);
+        *noting = others;
+        mine.into_iter().map(|(_, t)| t).collect()
+    };
+    for t in writing {
+        let _ = t.join();
+    }
+}
+
+/// Notes `key` as the server of `secret` (see [`proto::Trust::remember`]).
+fn note_key(trust: &proto::Trust, secret: &str, key: proto::Fingerprint) {
+    #[cfg(test)]
+    tests::held_note(trust);
+    match trust.remember(secret, key) {
+        Ok(()) => log(format!(
+            "took the server's key {key} on first use; only it is taken from now on"
+        )),
+        Err(e) => log(format!("cannot note the server's key {key}: {e}")),
+    }
+}
+
 /// [`serve`], connected only on this side's turn (`mode`).
 pub(crate) fn serve_with(
+    cfg: &ClientConfig,
+    screen: Screen,
+    inj: &InjectorHandle,
+    status: &Status,
+    events_tx: &Sender<Event>,
+    events: &Receiver<Event>,
+    mode: &Mode,
+) -> Result<(), ClientError> {
+    let r = serve_turns(cfg, screen, inj, status, events_tx, events, mode);
+    noted(&cfg.trust);
+    r
+}
+
+fn serve_turns(
     cfg: &ClientConfig,
     mut screen: Screen,
     inj: &InjectorHandle,
@@ -436,6 +493,7 @@ impl Connection {
         // Windows every handle of a socket keeps a timeout of its own.
         stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
         timeouts.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+        noted(&cfg.trust);
         let expect = cfg.trust.expected(&cfg.secret)?;
         let mut conn = Conn::client(stream, &cfg.secret, expect.as_ref())?;
         let server_key = conn
@@ -443,11 +501,16 @@ impl Connection {
             .ok_or_else(|| ClientError::Protocol("the server proved no key".into()))?
             .fingerprint();
         if expect.is_none() {
-            match cfg.trust.remember(&cfg.secret, server_key) {
-                Ok(()) => log(format!(
-                    "took the server's key {server_key} on first use; only it is taken from now on"
-                )),
-                Err(e) => log(format!("cannot note the server's key {server_key}: {e}")),
+            let (trust, secret) = (cfg.trust.clone(), cfg.secret.clone());
+            let spawned = thread::Builder::new()
+                .name("note key".into())
+                .spawn(move || note_key(&trust, &secret, server_key));
+            match (spawned, &cfg.trust) {
+                (Ok(t), proto::Trust::FirstUse(path)) => lock_noting().push((path.clone(), t)),
+                (Ok(t), _) => {
+                    let _ = t.join();
+                }
+                (Err(_), _) => note_key(&cfg.trust, &cfg.secret, server_key),
             }
         }
         conn.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
@@ -1327,31 +1390,9 @@ mod tests {
 
     /// Accepts the client's next connection and answers its Hello.
     fn accept(listener: &TcpListener) -> Conn {
-        accept_after(listener, || true)
-    }
-
-    /// [`accept`], taking the Hello once `sent` says the client is past what
-    /// it does before sending it. A connection the client gave up on (its
-    /// handshake was not answered in time) is left for its next one.
-    fn accept_after(listener: &TcpListener, sent: impl Fn() -> bool) -> Conn {
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let mut conn = loop {
-            let (s, _) = listener.accept().unwrap();
-            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            let probe = s.try_clone().unwrap();
-            let conn = Conn::server(s, "pw", server_id()).unwrap();
-            probe.set_nonblocking(true).unwrap();
-            let mut ended = false;
-            while !sent() && !ended {
-                assert!(Instant::now() < deadline, "the client sent no Hello");
-                ended = matches!(probe.peek(&mut [0u8]), Ok(0));
-                thread::sleep(Duration::from_millis(10));
-            }
-            probe.set_nonblocking(false).unwrap();
-            if !ended || sent() {
-                break conn;
-            }
-        };
+        let (s, _) = listener.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut conn = Conn::server(s, "pw", server_id()).unwrap();
         assert!(matches!(conn.recv().unwrap(), Msg::Hello { .. }));
         conn.send(&Msg::Welcome {
             version: PROTOCOL_VERSION,
@@ -2475,9 +2516,13 @@ mod tests {
             name: "test-desk".into(),
         };
         let client = serving(cfg, status.clone());
-        // The client notes the key on disk, synced, before its Hello: under
-        // load that takes longer than the Hello is waited for.
-        let conn = accept_after(&listener, || trust.expected("pw").unwrap().is_some());
+        let conn = accept(&listener);
+        // The key is noted on disk while the connection goes on.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while trust.expected("pw").unwrap().is_none() {
+            assert!(Instant::now() < deadline, "the key was never noted");
+            thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(
             trust.expected("pw").unwrap(),
             Some(server_id().fingerprint())
@@ -2489,6 +2534,81 @@ mod tests {
         assert!(snap.error.contains("identity changed"), "{}", snap.error);
         fake.join().unwrap();
         // Still the first one noted.
+        assert_eq!(
+            trust.expected("pw").unwrap(),
+            Some(server_id().fingerprint())
+        );
+        status.request_quit();
+        assert!(client.join().unwrap().is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Notes of a key for the trust file named here wait for a go.
+    static NOTES_HELD: Mutex<Vec<(std::path::PathBuf, mpsc::Receiver<()>)>> =
+        Mutex::new(Vec::new());
+
+    /// Holds the note of a key for `trust` if a test asked to.
+    pub(super) fn held_note(trust: &proto::Trust) {
+        let proto::Trust::FirstUse(path) = trust else {
+            return;
+        };
+        let go = {
+            let mut held = NOTES_HELD.lock().unwrap();
+            let i = held.iter().position(|(p, _)| p == path);
+            i.map(|i| held.remove(i).1)
+        };
+        if let Some(go) = go {
+            let _ = go.recv();
+        }
+    }
+
+    #[test]
+    fn a_slow_note_of_the_first_key_holds_up_no_hello_and_the_next_connection_waits_for_it() {
+        let dir = std::env::temp_dir().join(format!("floe-slow-note-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let trust = proto::Trust::FirstUse(dir.join("known_servers"));
+        let (go, held) = mpsc::channel();
+        NOTES_HELD
+            .lock()
+            .unwrap()
+            .push((dir.join("known_servers"), held));
+        let (listener, _udp) = loopback_ports();
+        let addr = listener.local_addr().unwrap();
+        let status = Arc::new(Status::new());
+        let cfg = ClientConfig {
+            server: addr,
+            secret: "pw".into(),
+            trust: trust.clone(),
+            name: "test-desk".into(),
+        };
+        let client = serving(cfg, status.clone());
+        // The note of the key does not go on: the Hello comes all the same.
+        let conn = accept(&listener);
+        assert_eq!(trust.expected("pw").unwrap(), None);
+        // The server goes; the client connects to another that holds the
+        // secret while the note is still held.
+        drop(conn);
+        let (asked_tx, asked) = mpsc::channel();
+        let fake = thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            asked_tx.send(()).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let other = proto::Identity::generate().unwrap();
+            let _ = Conn::server(s, "pw", &other);
+        });
+        asked
+            .recv_timeout(Duration::from_secs(10))
+            .expect("not connected again");
+        // Noted only now: that connection waited for it, and refuses the other.
+        go.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while trust.expected("pw").unwrap().is_none() {
+            assert!(Instant::now() < deadline, "the key was never noted");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let snap = wait_changed(&status);
+        assert!(snap.error.contains("identity changed"), "{}", snap.error);
+        fake.join().unwrap();
         assert_eq!(
             trust.expected("pw").unwrap(),
             Some(server_id().fingerprint())
