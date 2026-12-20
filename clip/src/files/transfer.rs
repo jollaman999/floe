@@ -72,7 +72,7 @@ pub fn send(
     cancelled: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(u64),
 ) -> Result<SendEnd, SendError> {
-    let mut going = Outgoing::new(id, drag, entries.to_vec());
+    let mut going = Outgoing::new(id, drag, 0, entries.to_vec());
     let mut buf = vec![0u8; FILE_CHUNK_MAX];
     loop {
         if going.offered() && cancelled() {
@@ -130,6 +130,9 @@ pub struct Outgoing {
     id: u64,
     /// A drag's, else one for the clipboard: its offer says so.
     drag: bool,
+    /// Where it falls among the sender's clipboard changes, for its offer
+    /// (see `Msg::FileOffer`).
+    seq: u32,
     entries: Vec<Entry>,
     offered: bool,
     /// The entries before this one went out in parts of the offer.
@@ -147,10 +150,11 @@ pub struct Outgoing {
 }
 
 impl Outgoing {
-    pub fn new(id: u64, drag: bool, entries: Vec<Entry>) -> Outgoing {
+    pub fn new(id: u64, drag: bool, seq: u32, entries: Vec<Entry>) -> Outgoing {
         Outgoing {
             id,
             drag,
+            seq,
             entries,
             offered: false,
             offer_at: 0,
@@ -164,16 +168,16 @@ impl Outgoing {
         }
     }
 
-    /// Copy `id`, for the clipboard, of the copy coming in through `feed`,
-    /// sent on as it comes:
+    /// Copy `id`, for the clipboard as change `seq`, of the copy coming in
+    /// through `feed`, sent on as it comes:
     /// each file is read as far as it is in ([`Feed::forward`]), and a step
     /// finding nothing more in yet is [`Step::Behind`]. `FileDone` goes
     /// only once the copy coming in is whole and its SHA-256 checked, so
     /// the receiver, which holds back the end of every file until its copy
     /// is checked ([`super::stream::TAIL`]), gives no end out before; a copy
     /// coming in that fails calls this one off.
-    pub fn fed(id: u64, feed: Arc<Feed>) -> Outgoing {
-        let mut me = Outgoing::new(id, false, feed.entries().to_vec());
+    pub fn fed(id: u64, seq: u32, feed: Arc<Feed>) -> Outgoing {
+        let mut me = Outgoing::new(id, false, seq, feed.entries().to_vec());
         me.feed = Some(feed);
         me
     }
@@ -218,6 +222,7 @@ impl Outgoing {
                 out(&Msg::FileOffer {
                     transfer_id: self.id,
                     drag: self.drag,
+                    seq: 0,
                     files: Vec::new(),
                 })
                 .map_err(SendError::Channel)?;
@@ -257,6 +262,7 @@ impl Outgoing {
         out(&Msg::FileOffer {
             transfer_id,
             drag,
+            seq: self.seq,
             files,
         })?;
         self.offered = true;
@@ -1056,8 +1062,8 @@ mod tests {
         let (paths, files) = sample(&t.path().join("src"));
         let entries = list::expand(&paths).unwrap();
         let mut going = [
-            Outgoing::new(1, false, entries.clone()),
-            Outgoing::new(2, true, list::expand(&paths[1..2]).unwrap()),
+            Outgoing::new(1, false, 5, entries.clone()),
+            Outgoing::new(2, true, 0, list::expand(&paths[1..2]).unwrap()),
         ];
         let mut ended = [false; 2];
         let mut buf = vec![0u8; FILE_CHUNK_MAX];
@@ -1225,7 +1231,7 @@ mod tests {
             let here = t.path().join("here");
             let mut inc = Incoming::start(&here, 7, offer).unwrap();
             let feed = Feed::new(7, here.join(dir_name(7)), Arc::from(inc.entries()));
-            let mut going = Outgoing::fed(8, feed.clone());
+            let mut going = Outgoing::fed(8, 3, feed.clone());
             let mut buf = vec![0u8; FILE_CHUNK_MAX];
             let mut out = Vec::new();
             let mut step = |g: &mut Outgoing, out: &mut Vec<Msg>| step_into(g, &mut buf, out);
@@ -1288,6 +1294,7 @@ mod tests {
                     Some(&Msg::FileOffer {
                         transfer_id: 8,
                         drag: false,
+                        seq: 0,
                         files: Vec::new()
                     }),
                     "called off"
@@ -1338,6 +1345,7 @@ mod tests {
             Some(&Msg::FileOffer {
                 transfer_id: 3,
                 drag: false,
+                seq: 0,
                 files: Vec::new()
             })
         );
@@ -1477,8 +1485,8 @@ mod tests {
         // Two copies stepped in turn: the parts of their offers come
         // between each other, and each is put back together whole.
         let mut going = [
-            Outgoing::new(1, false, entries.clone()),
-            Outgoing::new(2, true, entries.clone()),
+            Outgoing::new(1, false, 5, entries.clone()),
+            Outgoing::new(2, true, 0, entries.clone()),
         ];
         let mut buf = vec![0u8; FILE_CHUNK_MAX];
         let mut msgs = Vec::new();
@@ -1583,6 +1591,7 @@ mod tests {
             Msg::FileOffer {
                 transfer_id: 8,
                 drag: false,
+                seq: 0,
                 files: vec![f("tail")],
             },
         ];

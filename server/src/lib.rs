@@ -21,7 +21,7 @@ use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
@@ -1431,8 +1431,9 @@ struct Member {
     tx: mpsc::Sender<Event>,
     clip: Arc<ClipSlot>,
     /// The offer put in its slot last, for a `ClipClear` of it: from a
-    /// client (`Some` session) or the server's own, and its `seq`.
-    clip_last: Option<(Option<u64>, u32)>,
+    /// client (`Some` session) or the server's own, its `seq` there, and
+    /// the `seq` it went to this client as.
+    clip_last: Option<(Option<u64>, u32, u32)>,
     socket: TcpStream,
     /// The `DragEdges` sides it was sent last.
     edges: Option<u8>,
@@ -1499,6 +1500,12 @@ struct Hub<F, C> {
     /// The client offer put on the local clipboard last (session, seq),
     /// for a `ClipClear` of it.
     clip_local: Option<(u64, u32)>,
+    /// The `seq` of the next clipboard change the clients hear of from
+    /// here: the server's own, a copy of files sent to them, and a client's
+    /// offer passed on to the others, numbered anew. Each client numbers
+    /// its own; passed on as they are, those of two clients would not tell
+    /// which came first (see `Msg::ClipOffer`).
+    clip_seq: Arc<AtomicU32>,
     /// Where received files go; `None` turns file copy off.
     files_root: Option<PathBuf>,
     /// File copy with the clients, while any is connected; apart from the
@@ -1549,6 +1556,7 @@ where
             capture: None,
             clip: None,
             clip_local: None,
+            clip_seq: Arc::default(),
             files_root: None,
             files: None,
             early_files: Vec::new(),
@@ -1583,7 +1591,7 @@ where
                     self.clip_local = None;
                     for m in &mut self.members {
                         m.clip.put(&m.tx, seq, formats.clone());
-                        m.clip_last = Some((None, seq));
+                        m.clip_last = Some((None, seq, seq));
                     }
                 }
                 Event::ClipLocal(Msg::ClipClear { seq }) => self.clear_members(None, seq),
@@ -2229,7 +2237,9 @@ where
             if self.files.is_none()
                 && let Some(root) = &self.files_root
             {
-                let f = Arc::new(filelink::FileShare::new(root.clone()));
+                let f = Arc::new(
+                    filelink::FileShare::new(root.clone()).numbered(self.clip_seq.clone()),
+                );
                 self.drag_files_through(&f);
                 self.files = Some(f);
             }
@@ -2237,6 +2247,7 @@ where
                 match (self.open_clipboard)()
                     .map_err(|e| e.to_string())
                     .and_then(|cb| cliplink::ClipLink::start(cb).map_err(|e| e.to_string()))
+                    .map(|link| link.numbered(self.clip_seq.clone()))
                 {
                     Ok(link) => {
                         let tx = self.tx.clone();
@@ -2370,19 +2381,32 @@ where
     }
 
     /// Puts a client's offer on the local clipboard and passes it on to the
-    /// other clients. The copies of files passed on between the clients
-    /// before it are called off.
+    /// other clients, numbered anew (`clip_seq`). The copies of files
+    /// passed on between the clients before it are called off. One older
+    /// than files the client copied after it, which came first on its file
+    /// channel, is dropped, and calls nothing off.
     fn clip_from(&mut self, id: u64, seq: u32, formats: Formats) {
-        let others = self.members.iter().filter(|m| m.id != id).count();
-        if others > 0 {
+        if let Some(f) = &self.files
+            && !f.clip_from(id, seq)
+        {
             log!(
-                "clipboard {seq} from client {:?} passed on to {others} other client(s)",
+                "clipboard {seq} from client {:?}: files copied there after it came first; dropped",
+                self.name_of(id),
+            );
+            return;
+        }
+        let others = self.members.iter().filter(|m| m.id != id).count();
+        let mut out = 0;
+        if others > 0 {
+            out = self.clip_seq.fetch_add(1, Ordering::Relaxed);
+            log!(
+                "clipboard {seq} from client {:?} passed on to {others} other client(s) as {out}",
                 self.name_of(id),
             );
         }
         for m in self.members.iter_mut().filter(|m| m.id != id) {
-            m.clip.put(&m.tx, seq, formats.clone());
-            m.clip_last = Some((Some(id), seq));
+            m.clip.put(&m.tx, out, formats.clone());
+            m.clip_last = Some((Some(id), seq, out));
         }
         // Newer than the copies passed on between the clients.
         if let Some(f) = &self.files {
@@ -2416,12 +2440,15 @@ where
     /// they still hold it; one yet to send drops it instead.
     fn clear_members(&mut self, from: Option<u64>, seq: u32) {
         for m in &mut self.members {
-            if m.clip_last != Some((from, seq)) {
+            let Some((f, s, sent)) = m.clip_last else {
+                continue;
+            };
+            if (f, s) != (from, seq) {
                 continue;
             }
             m.clip_last = None;
-            if !m.clip.take_if(seq) {
-                let _ = m.tx.send(Event::Send(Msg::ClipClear { seq }));
+            if !m.clip.take_if(sent) {
+                let _ = m.tx.send(Event::Send(Msg::ClipClear { seq: sent }));
             }
         }
     }
@@ -2467,7 +2494,7 @@ fn msg_name(m: &Msg) -> &'static str {
         Msg::DragOver { .. } => "DragOver",
         Msg::DragSend { .. } => "DragSend",
         Msg::ClipClear { .. } => "ClipClear",
-        Msg::FileClipChange => "FileClipChange",
+        Msg::FileClipChange { .. } => "FileClipChange",
     }
 }
 
@@ -2821,10 +2848,11 @@ mod tests {
             formats: text("copied on a"),
         })
         .unwrap();
+        // Numbered anew among the server's own.
         assert_eq!(
             next(&mut b),
             Msg::ClipOffer {
-                seq: 3,
+                seq: 0,
                 formats: text("copied on a")
             }
         );
@@ -2852,34 +2880,36 @@ mod tests {
             formats: text(t),
         };
 
+        // Passed on numbered anew among the server's own; emptied by the
+        // number b knows it by.
         a.send(&offer(3, "pw")).unwrap();
-        assert_eq!(next(&mut b), offer(3, "pw"));
+        assert_eq!(next(&mut b), offer(0, "pw"));
         assert_eq!(fake.wait_sets(1), vec![text("pw")]);
         a.send(&Msg::ClipClear { seq: 3 }).unwrap();
-        assert_eq!(next(&mut b), Msg::ClipClear { seq: 3 });
+        assert_eq!(next(&mut b), Msg::ClipClear { seq: 0 });
         assert_eq!(fake.wait_sets(2), vec![text("pw"), Formats::new()]);
 
         // The server copied since: a's offer is held nowhere any more.
         a.send(&offer(4, "pw2")).unwrap();
-        assert_eq!(next(&mut b), offer(4, "pw2"));
+        assert_eq!(next(&mut b), offer(1, "pw2"));
         assert_eq!(fake.wait_sets(3).len(), 3);
         fake.change(text("server copy"));
-        assert_eq!(next(&mut a), offer(0, "server copy"));
-        assert_eq!(next(&mut b), offer(0, "server copy"));
+        assert_eq!(next(&mut a), offer(2, "server copy"));
+        assert_eq!(next(&mut b), offer(2, "server copy"));
         a.send(&Msg::ClipClear { seq: 4 }).unwrap();
         a.send(&offer(5, "after")).unwrap();
-        assert_eq!(next(&mut b), offer(5, "after"));
+        assert_eq!(next(&mut b), offer(3, "after"));
         assert_eq!(fake.wait_sets(4)[3], text("after"));
 
         // The server's own, emptied, is emptied on the client still holding
         // it only.
         fake.change(text("server again"));
-        assert_eq!(next(&mut a), offer(1, "server again"));
-        assert_eq!(next(&mut b), offer(1, "server again"));
+        assert_eq!(next(&mut a), offer(4, "server again"));
+        assert_eq!(next(&mut b), offer(4, "server again"));
         b.send(&offer(8, "b's")).unwrap();
-        assert_eq!(next(&mut a), offer(8, "b's"));
+        assert_eq!(next(&mut a), offer(5, "b's"));
         fake.change(Formats::new());
-        assert_eq!(next(&mut b), Msg::ClipClear { seq: 1 });
+        assert_eq!(next(&mut b), Msg::ClipClear { seq: 4 });
         a.send(&Msg::Ping { t_us: 2 }).unwrap();
         assert_eq!(next(&mut a), Msg::Pong { t_us: 2 });
         assert_eq!(fake.wait_sets(5)[4], text("b's"));
@@ -3713,6 +3743,17 @@ mod tests {
         session: u64,
         dir: &std::path::Path,
     ) -> (clip::files::Files, Copies) {
+        file_channel_numbered(addr, session, dir, Arc::default())
+    }
+
+    /// [`file_channel`], the client's clipboard changes numbered by
+    /// `changes`, as its `ClipOffer`s are.
+    fn file_channel_numbered(
+        addr: SocketAddr,
+        session: u64,
+        dir: &std::path::Path,
+        changes: Arc<AtomicU32>,
+    ) -> (clip::files::Files, Copies) {
         let s = TcpStream::connect(addr).unwrap();
         let socket = s.try_clone().unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -3724,7 +3765,7 @@ mod tests {
             app: String::new(),
         })
         .unwrap();
-        let files = clip::files::Files::new(dir.to_path_buf(), Box::new(|_| {}));
+        let files = clip::files::Files::with_changes(dir.to_path_buf(), Box::new(|_| {}), changes);
         let (tx, rx) = mpsc::channel();
         let tx = Mutex::new(tx);
         files.watch(Box::new(move |f| {
@@ -4077,6 +4118,122 @@ mod tests {
     }
 
     #[test]
+    fn a_clients_offer_goes_on_numbered_among_the_copies_and_one_older_than_its_files_goes_nowhere()
+    {
+        let two = two_clients("relay-seq", false, false);
+        // a has been copying for a while: its numbers are far past the
+        // server's.
+        let changes = Arc::new(AtomicU32::new(1000));
+        let (a_files, a_got) =
+            file_channel_numbered(two.addr, two.a_id, &two._t.0.join("a"), changes.clone());
+        thread::sleep(Duration::from_millis(300));
+        let (b_files, b_got) = &two.b_files;
+        let clip_offer = |m: Msg| match m {
+            Msg::ClipOffer { seq, formats } => Some((seq, formats)),
+            _ => None,
+        };
+
+        let text = changes.fetch_add(1, Ordering::Relaxed);
+        two.say_a(Msg::ClipOffer {
+            seq: text,
+            formats: cliplink::tests::text("copied on a"),
+        });
+        let (_, (seq, formats)) = wait_got(&two.b, 5, clip_offer);
+        assert_eq!(formats, cliplink::tests::text("copied on a"));
+        // What b's clipboard link does with it.
+        assert!(b_files.peer_change(seq));
+
+        // Files a copied after it go on to b numbered after it there.
+        let path = two.file("copied.txt");
+        let mut got = None;
+        for _ in 0..20 {
+            a_files.send(vec![path.clone()]).unwrap();
+            if let Ok(g) = b_got.recv_timeout(Duration::from_millis(500)) {
+                got = Some(g);
+                break;
+            }
+        }
+        let (_, got) = got.expect("b refused the files copied on a after its text");
+        assert_eq!(got, vec![("copied.txt".to_owned(), b"copied.txt".to_vec())]);
+        assert!(
+            a_got.recv_timeout(Duration::from_millis(300)).is_err(),
+            "a got its own files back"
+        );
+
+        // Text a copied before those files, coming after them, goes nowhere.
+        two.say_a(Msg::ClipOffer {
+            seq: text,
+            formats: cliplink::tests::text("late"),
+        });
+        none_within(&two.b, 500, |m| matches!(m, Msg::ClipOffer { .. }));
+        // A newer one goes on.
+        two.say_a(Msg::ClipOffer {
+            seq: changes.fetch_add(1, Ordering::Relaxed),
+            formats: cliplink::tests::text("newer"),
+        });
+        let (_, (newer, formats)) = wait_got(&two.b, 5, clip_offer);
+        assert_eq!(formats, cliplink::tests::text("newer"));
+        assert!(newer > seq);
+        assert!(b_files.peer_change(newer));
+    }
+
+    #[test]
+    fn files_passed_on_as_they_come_are_numbered_after_the_text_before_them_and_older_text_leaves_them()
+     {
+        let two = two_clients("relay-fed-seq", true, false);
+        let changes = Arc::new(AtomicU32::new(1000));
+        // a's files come in slowly, so they still come when the late text
+        // does: about 3 s for these.
+        let via = slow_link(two.addr, 2 << 20);
+        let (a_files, _a_got) =
+            file_channel_numbered(via, two.a_id, &two._t.0.join("a"), changes.clone());
+        thread::sleep(Duration::from_millis(300));
+        let (b_files, b_got) = &two.b_files;
+        let clip_offer = |m: Msg| match m {
+            Msg::ClipOffer { seq, formats } => Some((seq, formats)),
+            _ => None,
+        };
+        let text = changes.fetch_add(1, Ordering::Relaxed);
+        two.say_a(Msg::ClipOffer {
+            seq: text,
+            formats: cliplink::tests::text("copied on a"),
+        });
+        let (_, (seq, _)) = wait_got(&two.b, 5, clip_offer);
+        // What b's clipboard link does with it.
+        assert!(b_files.peer_change(seq));
+
+        let body: Vec<u8> = (0..6u32 << 20).map(|i| (i % 241) as u8).collect();
+        let big = two.src.join("big.bin");
+        std::fs::write(&big, &body).unwrap();
+        let id = a_files.send(vec![big]).unwrap();
+        wait_for("the copy to start coming in on the server", || {
+            two.server_copy(id).exists()
+        });
+        // b is offered it as it comes, numbered after the text there: the
+        // text is older now.
+        wait_for("b to be offered the copy", || !b_files.peer_change(seq));
+
+        // Text a copied before the files, coming after them, goes nowhere
+        // and calls nothing off.
+        two.say_a(Msg::ClipOffer {
+            seq: text,
+            formats: cliplink::tests::text("late"),
+        });
+        none_within(&two.b, 500, |m| matches!(m, Msg::ClipOffer { .. }));
+        assert!(two.server_copy(id).exists(), "still coming in");
+        let (_, got) = b_got
+            .recv_timeout(Duration::from_secs(60))
+            .expect("b did not get the files passed on");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, "big.bin");
+        assert!(got[0].1 == body, "b got other bytes");
+        assert!(
+            !lock(&two.fake.sets).contains(&cliplink::tests::text("late")),
+            "the late text went on the server's clipboard"
+        );
+    }
+
+    #[test]
     fn without_a_clipboard_files_copied_on_a_go_to_b_and_not_back() {
         let two = two_clients("relay-copy", false, true);
         let path = two.file("copied.txt");
@@ -4339,6 +4496,7 @@ mod tests {
             .send(&Msg::FileOffer {
                 transfer_id: id,
                 drag: true,
+                seq: 0,
                 files: Vec::new(),
             })
             .unwrap();
@@ -4358,6 +4516,7 @@ mod tests {
             .send(&Msg::FileOffer {
                 transfer_id: id,
                 drag: true,
+                seq: 0,
                 files: Vec::new(),
             })
             .unwrap();

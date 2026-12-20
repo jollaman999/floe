@@ -312,7 +312,8 @@ type FilesSlot = Mutex<Option<Arc<Files>>>;
 
 pub(crate) struct ClipLink {
     inner: Arc<Inner>,
-    /// `seq` of the next `ClipOffer`; kept across connections.
+    /// `seq` of the next clipboard change here, a copy of files among them
+    /// ([`Files::with_changes`]); kept across connections.
     seq: Arc<AtomicU32>,
     /// `seq` and fingerprint of the peer's offer put last, for its
     /// `ClipClear`.
@@ -372,7 +373,11 @@ impl ClipLink {
         let inner = self.inner.clone();
         let paste = lock(&self.inner.clipboard).paste();
         let paste = paste.or_else(|| self.mount_paste());
-        let f = Files::new(root, Box::new(move |formats| inner.queue(formats)));
+        let f = Files::with_changes(
+            root,
+            Box::new(move |formats| inner.queue(formats)),
+            self.seq.clone(),
+        );
         f.paste_to(paste);
         #[cfg(target_os = "linux")]
         dnd::stream_linux::stop_copies_with(log, clip::files::cancel_copy);
@@ -467,12 +472,12 @@ impl ClipLink {
             }
             sent = None;
             let shared = lock(&files).clone();
-            let formats = match shared {
+            let (change, formats) = match shared {
                 Some(f) => match f.route(formats) {
-                    Some(rest) => rest,
+                    Some((change, rest)) => (Some(change), rest),
                     None => return,
                 },
-                None => files::without_files(formats),
+                None => (None, files::without_files(formats)),
             };
             // A format with no bytes says nothing; a desktop that failed to
             // take the peer's clipboard can report one (Plasma 6.5), and
@@ -489,7 +494,7 @@ impl ClipLink {
                 ));
                 return;
             }
-            let seq = seq.fetch_add(1, Ordering::Relaxed);
+            let seq = change.unwrap_or_else(|| seq.fetch_add(1, Ordering::Relaxed));
             note(&format!(
                 "clipboard {seq} to the peer: {}",
                 describe(&formats)
@@ -526,14 +531,21 @@ impl ClipLink {
     }
 
     /// Puts what the peer offered on the clipboard, soon; returns at once.
+    /// Dropped when files the peer copied after it came first on the file
+    /// channel ([`Files::peer_change`]).
     pub fn offer(&self, seq: u32, formats: Formats) {
         note(&format!(
             "clipboard {seq} from the peer: {}",
             describe(&formats)
         ));
         let shared = lock(&self.files).clone();
-        if let Some(f) = shared {
-            f.cancel_incoming();
+        if let Some(f) = shared
+            && !f.peer_change(seq)
+        {
+            note(&format!(
+                "clipboard {seq} from the peer: a newer change of the peer came first; dropped"
+            ));
+            return;
         }
         let formats = files::without_files(formats);
         *lock(&self.last) = clip::fingerprint(&formats).map(|fp| (seq, fp));
@@ -844,6 +856,55 @@ pub(crate) mod tests {
             fake.wait_sets(4),
             vec![text("pw"), Formats::new(), text("q"), text("r")]
         );
+    }
+
+    #[test]
+    fn an_offer_older_than_a_change_of_the_peer_heard_first_is_dropped() {
+        let fake = FakeClipboard::default();
+        let link = ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap();
+        // Files on, with no channel: nothing is written under the folder.
+        let root = std::env::temp_dir().join(format!(
+            "floe-cliplink-test-order-{}-{:x}",
+            std::process::id(),
+            files::copy_id()
+        ));
+        let f = Arc::new(Files::with_changes(
+            root,
+            Box::new(|_| {}),
+            link.seq.clone(),
+        ));
+        *lock(&link.files) = Some(f.clone());
+        let last = |link: &ClipLink| lock(&link.last).map(|(seq, _)| seq);
+
+        link.offer(6, text("newer"));
+        assert_eq!(fake.wait_sets(1), vec![text("newer")]);
+        // Copied before it on the peer, come after it.
+        link.offer(4, text("older"));
+        assert_eq!(last(&link), Some(6), "dropped");
+        // Files the peer copied after this text came first on the file
+        // channel.
+        assert!(f.peer_change(8));
+        link.offer(7, text("older than the files"));
+        assert_eq!(last(&link), Some(6), "dropped");
+        // Another run of the peer numbers its changes anew.
+        link.detach_files();
+        link.offer(0, text("restarted"));
+        assert_eq!(last(&link), Some(0));
+        assert_eq!(fake.wait_sets(2), vec![text("newer"), text("restarted")]);
+
+        // Changes here take their numbers from the same count as the
+        // copies of files.
+        let (got, send) = collector();
+        link.connect(send);
+        fake.change(text("a"));
+        assert_eq!(
+            *lock(&got),
+            vec![Msg::ClipOffer {
+                seq: 0,
+                formats: text("a")
+            }]
+        );
+        assert_eq!(f.route(text("b")).map(|(seq, _)| seq), Some(1));
     }
 
     #[test]

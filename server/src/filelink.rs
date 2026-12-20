@@ -13,6 +13,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU32;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread;
@@ -749,6 +750,9 @@ pub(crate) struct FileShare {
     /// The clipboard, when it takes copies before they are in.
     paste: Mutex<Option<Arc<dyn Paste>>>,
     relays: Arc<Mutex<Relays>>,
+    /// The `seq` of the next clipboard change the clients hear of from
+    /// here, a copy sent to them among them (see `Files::with_changes`).
+    changes: Arc<AtomicU32>,
 }
 
 impl FileShare {
@@ -759,7 +763,16 @@ impl FileShare {
             deliver: Arc::default(),
             paste: Mutex::default(),
             relays: Arc::default(),
+            changes: Arc::default(),
         }
+    }
+
+    /// Numbers the copies sent to the clients with `changes`, in place of
+    /// a count of its own: the server's clipboard changes and the offers
+    /// the hub passes on take theirs from it too.
+    pub(crate) fn numbered(mut self, changes: Arc<AtomicU32>) -> FileShare {
+        self.changes = changes;
+        self
     }
 
     fn passing(&self) -> Passing {
@@ -814,12 +827,13 @@ impl FileShare {
                 .files
                 .entry(session)
                 .or_insert_with(|| {
-                    let f = Files::new(
+                    let f = Files::with_changes(
                         self.root.clone(),
                         Box::new(move |formats| match lock(&deliver).clone() {
                             Some(d) => d(formats),
                             None => log!("received files not put anywhere: no clipboard"),
                         }),
+                        self.changes.clone(),
                     );
                     f.watch(passing.watcher(session, watcher));
                     f.paste_to(lock(&self.paste).clone());
@@ -890,22 +904,40 @@ impl FileShare {
         }
     }
 
-    /// A newer clipboard change: calls off copies for the clipboard on their
-    /// way, both ways, but those a paste reads (going out, the client calls
-    /// off those it offered when it hears of the change); a drag's goes on.
-    pub(crate) fn cancel_all(&self) {
+    /// A newer clipboard change here, numbered `seq`: calls off copies for
+    /// the clipboard on their way, both ways, but those a paste reads
+    /// (going out, the client calls off those it offered when it hears of
+    /// the change); a drag's goes on.
+    pub(crate) fn cancel_all(&self, seq: u32) {
         for f in self.all() {
-            f.cancel_outgoing();
+            f.cancel_outgoing(seq);
             f.cancel_incoming();
         }
     }
 
-    /// A client offered a newer clipboard: calls off copies coming in for
-    /// the clipboard that no paste reads.
-    pub(crate) fn cancel_incoming(&self) {
-        for f in self.all() {
-            f.cancel_incoming();
+    /// The client of `session` offered its clipboard change `seq`
+    /// (`ClipOffer`): false when files it copied after it came first, and
+    /// the offer is to be dropped. Else calls off the copies for the
+    /// clipboard coming in from it that it offered before the change, and
+    /// those coming in from the other clients, but those a paste reads; a
+    /// drag's goes on.
+    pub(crate) fn clip_from(&self, session: u64, seq: u32) -> bool {
+        let all: Vec<(u64, Arc<Files>)> = lock(&self.peers)
+            .files
+            .iter()
+            .map(|(s, f)| (*s, f.clone()))
+            .collect();
+        if let Some((_, f)) = all.iter().find(|(s, _)| *s == session)
+            && !f.peer_change(seq)
+        {
+            return false;
         }
+        for (s, f) in &all {
+            if *s != session {
+                f.cancel_incoming();
+            }
+        }
+        true
     }
 
     /// Calls off copy `id` wherever it is being sent.
@@ -1233,7 +1265,8 @@ mod tests {
             } else {
                 share.send_to_all(vec![big.clone()]);
             }
-            share.cancel_all();
+            // Numbered after the copy, as the clipboard link does.
+            share.cancel_all(1);
             let drain = thread::spawn(move || {
                 let mut b = vec![0u8; 1 << 16];
                 while matches!(io::Read::read(&mut &far, &mut b), Ok(n) if n > 0) {}

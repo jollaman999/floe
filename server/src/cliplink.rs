@@ -307,7 +307,9 @@ type FilesSlot = Mutex<Option<Arc<FileShare>>>;
 
 pub(crate) struct ClipLink {
     inner: Arc<Inner>,
-    /// `seq` of the next `ClipOffer`; kept across connections.
+    /// `seq` of the next clipboard change here; kept across connections,
+    /// and shared with what else numbers the changes the clients hear of
+    /// ([`ClipLink::numbered`]).
     seq: Arc<AtomicU32>,
     /// `seq` and fingerprint of the client's offer put last, for its
     /// `ClipClear`.
@@ -355,6 +357,15 @@ impl ClipLink {
             peer: Arc::default(),
             watching: Once::new(),
         })
+    }
+
+    /// Numbers the clipboard changes here with `seq`, the `seq` of the next
+    /// one, in place of a count of its own: the hub numbers the offers it
+    /// passes on, and the file share its copies, from the same count (see
+    /// `Msg::ClipOffer`).
+    pub fn numbered(mut self, seq: Arc<AtomicU32>) -> ClipLink {
+        self.seq = seq;
+        self
     }
 
     /// Shares copied files through `share` too, and puts the copies it
@@ -451,11 +462,16 @@ impl ClipLink {
             }
             sent = None;
             let shared = lock(&files).clone();
+            let mut change = None;
             if let Some(f) = &shared {
                 match files::files_of(&formats) {
                     Some(paths) => return f.send_to_all(paths),
                     // Newer than copies on their way.
-                    None => f.cancel_all(),
+                    None => {
+                        let n = seq.fetch_add(1, Ordering::Relaxed);
+                        f.cancel_all(n);
+                        change = Some(n);
+                    }
                 }
             }
             let formats = files::without_files(formats);
@@ -470,7 +486,7 @@ impl ClipLink {
                 ));
                 return;
             }
-            let seq = seq.fetch_add(1, Ordering::Relaxed);
+            let seq = change.unwrap_or_else(|| seq.fetch_add(1, Ordering::Relaxed));
             note(&format!(
                 "clipboard {seq} to the peer: {}",
                 describe(&formats)
@@ -507,15 +523,13 @@ impl ClipLink {
     }
 
     /// Puts what the peer offered on the clipboard, soon; returns at once.
+    /// The hub calls off the copies it is newer than first
+    /// ([`FileShare::clip_from`]).
     pub fn offer(&self, seq: u32, formats: Formats) {
         note(&format!(
             "clipboard {seq} from the peer: {}",
             describe(&formats)
         ));
-        let shared = lock(&self.files).clone();
-        if let Some(f) = shared {
-            f.cancel_incoming();
-        }
         let formats = files::without_files(formats);
         *lock(&self.last) = clip::fingerprint(&formats).map(|fp| (seq, fp));
         if !formats.is_empty() {

@@ -50,13 +50,23 @@
 //! whether the copy is a drag's, so the receiver knows as it starts.
 //! A copy called off on either side leaves the others going. What happens
 //! to a copy is told to the user through [`notice`].
+//!
+//! The sender numbers its clipboard changes in the order it made them, a
+//! copy of files for the clipboard among them: the offer of the copy, the
+//! `ClipOffer` and the `FileClipChange` say the number (`seq`). The two
+//! channels may bring them in another order (a large text copied before
+//! files comes slowly), so the receiver keeps the newest number it heard
+//! of the peer and takes a change only when it is not older: an older
+//! copy is refused as it is offered, an older `ClipOffer` dropped
+//! ([`Files::peer_change`]), and a newer change calls off only the copies
+//! numbered before it.
 
 use std::collections::VecDeque;
 use std::fs;
 use std::io;
 use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -405,13 +415,15 @@ pub enum Finished {
 pub type Watcher = Box<dyn Fn(&Finished) -> bool + Send + Sync>;
 
 /// A copy waiting for its turn to be sent; `drag` when it is a drag's,
-/// which a newer clipboard change leaves. One with a `feed` is sent from
-/// it as it comes in ([`Files::send_fed`]): `paths` are its top-level
-/// items there.
+/// which a newer clipboard change leaves. `seq` places one for the
+/// clipboard among the clipboard changes here (see `Msg::FileOffer`). One
+/// with a `feed` is sent from it as it comes in ([`Files::send_fed`]):
+/// `paths` are its top-level items there.
 struct Queued {
     id: u64,
     paths: Vec<PathBuf>,
     drag: bool,
+    seq: u32,
     feed: Option<Arc<Feed>>,
 }
 
@@ -466,9 +478,10 @@ struct Out {
     /// (see [`crate::files_not_shared`]).
     clip: Option<(u64, u64)>,
     /// The clipboard changed to something other than files after copies
-    /// for the clipboard were offered: the writer tells the peer
-    /// (`Msg::FileClipChange`) before the offers of the copies after.
-    clip_changed: bool,
+    /// for the clipboard were offered, as change `seq` (the newest if
+    /// more): the writer tells the peer (`Msg::FileClipChange`) before the
+    /// offers of the copies after.
+    clip_changed: Option<u32>,
 }
 
 /// Copy `id` went out, whole or in part.
@@ -487,6 +500,8 @@ struct Taking {
     id: u64,
     /// Tells this copy from one of the same id before it.
     serial: u64,
+    /// Where it falls among the peer's clipboard changes (its offer says).
+    seq: u32,
     /// `None` while it starts and while the read thread writes into it.
     inc: Option<Incoming>,
     /// A drag's (its offer or the watcher said so).
@@ -507,10 +522,11 @@ struct Taking {
 impl Taking {
     /// Copy `id` of offer `files` starting to come in, before its folder
     /// is made.
-    fn starting(id: u64, serial: u64, files: &[(String, u64)]) -> Taking {
+    fn starting(id: u64, serial: u64, seq: u32, files: &[(String, u64)]) -> Taking {
         Taking {
             id,
             serial,
+            seq,
             inc: None,
             drag: false,
             items: 0,
@@ -542,9 +558,22 @@ struct In {
     last: Vec<u64>,
     /// The serial of the copy that started last.
     serials: u64,
+    /// The newest of the peer's clipboard changes heard of, by its `seq`:
+    /// one older that comes after it is not taken.
+    newest: Option<u32>,
 }
 
 impl In {
+    /// Takes the peer's clipboard change `seq` as the newest; false when a
+    /// newer one came before it.
+    fn newer(&mut self, seq: u32) -> bool {
+        if self.newest.is_some_and(|n| seq < n) {
+            return false;
+        }
+        self.newest = Some(seq);
+        true
+    }
+
     fn find(&self, id: u64) -> Option<&Taking> {
         self.copies.iter().find(|t| t.id == id)
     }
@@ -608,6 +637,9 @@ impl Chan {
 struct Shared {
     root: PathBuf,
     deliver: Deliver,
+    /// The `seq` of the next clipboard change here, shared with what
+    /// numbers the `ClipOffer`s (see [`Files::with_changes`]).
+    changes: Arc<AtomicU32>,
     out: Mutex<Out>,
     wake: Condvar,
     incoming: Mutex<In>,
@@ -935,10 +967,19 @@ impl Files {
     /// Receives into folders under `root`; `deliver` puts a received copy on
     /// the clipboard.
     pub fn new(root: PathBuf, deliver: Deliver) -> Files {
+        Files::with_changes(root, deliver, Arc::default())
+    }
+
+    /// [`Files::new`], the clipboard changes here numbered by `changes`,
+    /// the `seq` of the next one: what numbers the `ClipOffer`s takes from
+    /// it too, so that the peer can tell which came first (see
+    /// `Msg::ClipOffer`).
+    pub fn with_changes(root: PathBuf, deliver: Deliver, changes: Arc<AtomicU32>) -> Files {
         let f = Files {
             shared: Arc::new(Shared {
                 root,
                 deliver,
+                changes,
                 out: Mutex::new(Out::default()),
                 wake: Condvar::new(),
                 incoming: Mutex::new(In::default()),
@@ -1011,9 +1052,12 @@ impl Files {
     }
 
     /// Closes the file channel, calling off copies on their way both ways.
+    /// The peer's clipboard changes are numbered anew from now on: the
+    /// next peer may be another run of it.
     pub fn detach(&self) {
         let _swap = lock(&self.shared.swap);
         close(&self.shared);
+        lock(&self.shared.incoming).newest = None;
     }
 
     /// [`Files::detach`] as this program ends: the copies on their way are
@@ -1078,6 +1122,13 @@ impl Files {
             return false;
         }
         let mut replaced = Vec::new();
+        // Taken under `out`, so that copies go out in the order of their
+        // numbers.
+        let seq = if drag {
+            0
+        } else {
+            self.shared.changes.fetch_add(1, Ordering::Relaxed)
+        };
         if !drag {
             out.clip = Some((id, crate::gate::files_fingerprint(&paths)));
             // The copies for the clipboard before it not offered yet go
@@ -1096,6 +1147,7 @@ impl Files {
             id,
             paths,
             drag,
+            seq,
             feed,
         });
         drop(out);
@@ -1131,12 +1183,13 @@ impl Files {
         self.shared.root.join(dir_name(id))
     }
 
-    /// A newer clipboard change of something other than files: calls off
-    /// the copies for the clipboard queued and not offered yet (not a
-    /// drag's). Those offered go on: the peer is told of the change after
-    /// their offers, and calls them off but one a paste reads already,
-    /// which comes in whole (see [`clip_changed`]).
-    pub fn cancel_outgoing(&self) {
+    /// A newer clipboard change of something other than files, numbered
+    /// `seq` (see [`Files::with_changes`]): calls off the copies for the
+    /// clipboard queued and not offered yet (not a drag's). Those offered
+    /// go on: the peer is told of the change after their offers, and calls
+    /// them off but one a paste reads already, which comes in whole (see
+    /// [`clip_changed`]).
+    pub fn cancel_outgoing(&self, seq: u32) {
         let pending = {
             let mut out = lock(&self.shared.out);
             let mut pending = Vec::new();
@@ -1153,7 +1206,7 @@ impl Files {
             });
             out.called_off.extend_from_slice(&pending);
             if out.active.iter().any(|a| !a.drag && a.stop.is_none()) {
-                out.clip_changed = true;
+                out.clip_changed = Some(out.clip_changed.map_or(seq, |c| c.max(seq)));
             }
             pending
         };
@@ -1222,7 +1275,16 @@ impl Files {
     /// peer stop sending them. Returns at once: the folders are removed on
     /// another thread.
     pub fn cancel_incoming(&self) {
-        clip_changed(&self.shared, "a newer clipboard change");
+        clip_changed(&self.shared, None, "a newer clipboard change");
+    }
+
+    /// The peer's clipboard change `seq` came on the control channel
+    /// (`ClipOffer`): false when a newer change of the peer came before it
+    /// (a copy of files, or a `Msg::FileClipChange`), and it is to be
+    /// dropped. Else it is the newest, and [`Files::cancel_incoming`] for
+    /// the copies the peer offered before it; those offered after it go on.
+    pub fn peer_change(&self, seq: u32) -> bool {
+        peer_changed(&self.shared, seq, "a newer clipboard change on the peer")
     }
 
     /// Drops copy `id` with its folder if it is being received, whatever it
@@ -1235,15 +1297,17 @@ impl Files {
     /// What of a local clipboard change goes to the peer as `ClipOffer`: a
     /// file list is sent as files here, and `None` returned; anything else
     /// calls off copies on their way for the clipboard (it is newer; a
-    /// drag's and one a paste reads go on) and is returned.
-    pub fn route(&self, formats: Formats) -> Option<Formats> {
+    /// drag's and one a paste reads go on) and is returned with the `seq`
+    /// it takes (see [`Files::with_changes`]).
+    pub fn route(&self, formats: Formats) -> Option<(u32, Formats)> {
         if let Some(paths) = files_of(&formats) {
             self.send(paths);
             return None;
         }
-        self.cancel_outgoing();
+        let seq = self.shared.changes.fetch_add(1, Ordering::Relaxed);
+        self.cancel_outgoing(seq);
         self.cancel_incoming();
-        Some(without_files(formats))
+        Some((seq, without_files(formats)))
     }
 }
 
@@ -1293,7 +1357,7 @@ fn close(s: &Shared) {
         let mut out = lock(&s.out);
         out.refuse.clear();
         out.called_off.clear();
-        out.clip_changed = false;
+        out.clip_changed = None;
         out.queue.drain(..).map(|q| q.id).collect()
     };
     let (why, reason) = if s.quitting.load(Ordering::Acquire) {
@@ -1418,6 +1482,7 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
             Msg::FileOffer {
                 transfer_id,
                 drag,
+                seq,
                 files,
             } => {
                 let (files, over) = joiner.join(transfer_id, files);
@@ -1425,6 +1490,7 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
                     Msg::FileOffer {
                         transfer_id,
                         drag,
+                        seq,
                         files,
                     },
                     over,
@@ -1443,8 +1509,9 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
             Msg::FileOffer {
                 transfer_id,
                 drag,
+                seq,
                 files,
-            } => offered(s, transfer_id, drag, &files, over, stop),
+            } => offered(s, transfer_id, drag, seq, &files, over, stop),
             Msg::FileChunk {
                 transfer_id,
                 index,
@@ -1455,7 +1522,13 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
                 transfer_id,
                 sha256,
             } => done(s, transfer_id, sha256),
-            Msg::FileClipChange => clip_changed(s, "a newer clipboard change on the peer"),
+            Msg::FileClipChange { seq } => {
+                if !peer_changed(s, seq, "a newer clipboard change on the peer") {
+                    note(&format!(
+                        "clipboard change {seq} of the peer: a newer one came first; left"
+                    ));
+                }
+            }
             Msg::Bye => break,
             #[cfg(test)]
             Msg::Ping { .. } => {
@@ -1487,12 +1560,26 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
     }
 }
 
-/// A newer clipboard change, `change` (here, or on the peer after the
-/// copies it offered so far: `Msg::FileClipChange`): drops the copies being
+/// The peer's clipboard change `seq`, `change`: false, and nothing done,
+/// when a newer one of the peer came before it. Else it is the newest, and
+/// the copies the peer offered before it go as for [`clip_changed`].
+fn peer_changed(s: &Shared, seq: u32, change: &str) -> bool {
+    if !lock(&s.incoming).newer(seq) {
+        return false;
+    }
+    clip_changed(s, Some(seq), change);
+    true
+}
+
+/// A newer clipboard change, `change` (here, or on the peer: before it, the
+/// copies the peer offered numbered before `before`): drops the copies being
 /// received but a drag's and one a paste reads already, and has the peer
 /// stop sending them.
-fn clip_changed(s: &Shared, change: &str) {
+fn clip_changed(s: &Shared, before: Option<u32>, change: &str) {
     let dropped = drop_incoming(s, |t, pasting| {
+        if before.is_some_and(|b| t.seq >= b) {
+            return false;
+        }
         if t.drag {
             note(&format!(
                 "copy {:016x} is a drag's: {change} leaves it",
@@ -1537,14 +1624,17 @@ fn listed(files: &[(String, u64)]) -> (usize, usize) {
     (files.len(), names)
 }
 
-/// The offer of copy `id`, a drag's when `drag`: it starts coming in,
-/// beside the copies coming in already, if there is room for it and they are not too many (see
+/// The offer of copy `id`, a drag's when `drag`, else clipboard change
+/// `seq` of the peer: it starts coming in, beside the copies coming in
+/// already, if there is room for it and they are not too many (see
 /// [`In::crowded`]); refused for `over` when its parts went past the limits
-/// of one offer (see [`transfer::Joiner`]).
+/// of one offer (see [`transfer::Joiner`]), and one for the clipboard when
+/// a newer change of the peer came before it.
 fn offered(
     s: &Shared,
     id: u64,
     drag: bool,
+    seq: u32,
     files: &[(String, u64)],
     over: Option<Reason>,
     stop: &AtomicBool,
@@ -1553,13 +1643,22 @@ fn offered(
     // folder is made outside.
     let (serial, others, prev, again, over) = {
         let mut st = lock(&s.incoming);
+        if !drag && !st.newer(seq) {
+            drop(st);
+            note(&format!(
+                "copy {id:016x} is clipboard change {seq} of the peer, older than one that came first: refused"
+            ));
+            s.refuse(id);
+            s.not_received(id, Reason::of(notice::WHY_REPLACED));
+            return;
+        }
         let again = st.copies.iter().position(|t| t.id == id);
         let again = again.map(|i| st.copies.remove(i));
         let over = over.or_else(|| st.crowded(files));
         st.serials += 1;
         let serial = st.serials;
         let others = st.others_left(id);
-        st.copies.push(Taking::starting(id, serial, files));
+        st.copies.push(Taking::starting(id, serial, seq, files));
         (serial, others, std::mem::take(&mut st.last), again, over)
     };
     // Offered again: what came of it before goes.
@@ -2002,8 +2101,9 @@ struct Work {
     stopped: Vec<(u64, Stop)>,
     /// Copies of ours that start.
     start: Vec<Queued>,
-    /// Tell the peer of a newer clipboard change, before these start.
-    clip_changed: bool,
+    /// Tell the peer of a newer clipboard change, numbered so, before these
+    /// start.
+    clip_changed: Option<u32>,
 }
 
 /// Takes what there is for the writer to do; when there is nothing, waits
@@ -2044,8 +2144,10 @@ fn take_work(s: &Shared, stop: &AtomicBool, wait: Option<Duration>) -> Option<Wo
             w.start.push(q);
         }
         let left = until.map(|u| u.saturating_duration_since(Instant::now()));
-        let some =
-            !w.refuse.is_empty() || !w.stopped.is_empty() || !w.start.is_empty() || w.clip_changed;
+        let some = !w.refuse.is_empty()
+            || !w.stopped.is_empty()
+            || !w.start.is_empty()
+            || w.clip_changed.is_some();
         if some || left.is_some_and(|l| l.is_zero()) {
             return Some(w);
         }
@@ -2066,6 +2168,7 @@ fn empty_offer(id: u64) -> Msg {
     Msg::FileOffer {
         transfer_id: id,
         drag: false,
+        seq: 0,
         files: Vec::new(),
     }
 }
@@ -2088,7 +2191,7 @@ fn write_loop(s: &Shared, mut writer: ConnWriter, stop: &AtomicBool) {
         out.active.clear();
         out.refuse.clear();
         out.called_off.clear();
-        out.clip_changed = false;
+        out.clip_changed = None;
         out.queue.drain(..).map(|q| q.id).collect()
     };
     let why = if quit { WHY_QUIT } else { WHY_CLOSED };
@@ -2136,10 +2239,12 @@ fn send_all(
         }
         // After the offers of the copies before the change (every copy the
         // writer had is offered), before those of the copies after it.
-        if w.clip_changed {
-            note("newer clipboard change: telling the peer after the copies offered before it");
+        if let Some(seq) = w.clip_changed {
+            note(&format!(
+                "newer clipboard change {seq}: telling the peer after the copies offered before it"
+            ));
             writer
-                .send(&Msg::FileClipChange)
+                .send(&Msg::FileClipChange { seq })
                 .map_err(|e| e.to_string())?;
         }
         for (id, why) in w.stopped {
@@ -2328,7 +2433,7 @@ fn start(s: &Shared, q: Queued) -> Option<Going> {
             feed.entries().len(),
             mib(total)
         ));
-        return Some(going(Outgoing::fed(q.id, feed), total));
+        return Some(going(Outgoing::fed(q.id, q.seq, feed), total));
     }
     let listed = match list::list(&q.paths) {
         Ok(l) if l.entries.is_empty() => {
@@ -2370,7 +2475,7 @@ fn start(s: &Shared, q: Queued) -> Option<Going> {
         entries.len(),
         mib(total)
     ));
-    Some(going(Outgoing::new(q.id, q.drag, entries), total))
+    Some(going(Outgoing::new(q.id, q.drag, q.seq, entries), total))
 }
 
 /// Copy `out` of `total` bytes, to start sending.
@@ -2417,6 +2522,13 @@ pub(crate) mod tests {
     use std::net::TcpListener;
     use std::sync::atomic::AtomicU64;
     use std::sync::mpsc;
+
+    /// The `seq` of a clipboard change of a sender driven by hand: each
+    /// newer than the one before.
+    fn next_seq() -> u32 {
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
 
     /// A folder removed again when dropped.
     pub(crate) struct TempDir(PathBuf);
@@ -2568,9 +2680,10 @@ pub(crate) mod tests {
         }
         assert!(!dir.exists(), "the copy before is removed");
 
+        // Numbered after the two copies a made.
         assert_eq!(
             a.route(vec![(crate::MIME_TEXT.to_owned(), b"t".to_vec())]),
-            Some(vec![(crate::MIME_TEXT.to_owned(), b"t".to_vec())])
+            Some((2, vec![(crate::MIME_TEXT.to_owned(), b"t".to_vec())]))
         );
     }
 
@@ -2604,7 +2717,7 @@ pub(crate) mod tests {
         }
         assert_eq!(
             a.route(vec![(crate::MIME_TEXT.to_owned(), b"newer".to_vec())]),
-            Some(vec![(crate::MIME_TEXT.to_owned(), b"newer".to_vec())])
+            Some((3, vec![(crate::MIME_TEXT.to_owned(), b"newer".to_vec())]))
         );
         let deadline = Instant::now() + Duration::from_secs(10);
         while !lock(&b.shared.incoming).copies.is_empty() && Instant::now() < deadline {
@@ -3129,7 +3242,7 @@ pub(crate) mod tests {
                 assert!(started.elapsed() < wait, "{case}: the copy never started");
                 thread::sleep(Duration::from_millis(5));
             }
-            assert_eq!(f.route(text()), Some(text()), "{case}");
+            assert_eq!(f.route(text()).map(|(_, t)| t), Some(text()), "{case}");
             match case {
                 "drag-cancel" => f.cancel_sending(id),
                 "drag-refused" => assert!(f.shared.refused_by_peer(id)),
@@ -3557,6 +3670,7 @@ pub(crate) mod tests {
         let offer = |id: u64| Msg::FileOffer {
             transfer_id: id,
             drag: false,
+            seq: next_seq(),
             files: vec![
                 ("a.txt".into(), 10),
                 ("d/".into(), 0),
@@ -3608,6 +3722,7 @@ pub(crate) mod tests {
                 Msg::FileOffer {
                     transfer_id: id,
                     drag: false,
+                    seq: 0,
                     files: Vec::new()
                 },
                 "{what}"
@@ -3642,6 +3757,7 @@ pub(crate) mod tests {
                 .send(&Msg::FileOffer {
                     transfer_id: id,
                     drag: false,
+                    seq: next_seq(),
                     files: vec![("f".into(), 1 << 20)],
                 })
                 .unwrap();
@@ -3693,6 +3809,7 @@ pub(crate) mod tests {
                 .send(&Msg::FileOffer {
                     transfer_id: id,
                     drag: false,
+                    seq: next_seq(),
                     files: vec![("f".into(), 0)],
                 })
                 .unwrap();
@@ -3727,7 +3844,7 @@ pub(crate) mod tests {
     #[test]
     fn the_copies_coming_in_hold_so_many_entries_and_names_at_most() {
         let mut st = In::default();
-        let mut held = Taking::starting(1, 1, &[]);
+        let mut held = Taking::starting(1, 1, 0, &[]);
         held.listed = (COMING_ENTRIES_MAX - 2, COMING_NAMES_MAX - 13);
         st.copies.push(held);
         let file = |n: &str| (n.to_owned(), 0u64);
@@ -3750,6 +3867,7 @@ pub(crate) mod tests {
             .send(&Msg::FileOffer {
                 transfer_id: 1,
                 drag: false,
+                seq: next_seq(),
                 files: vec![("f".into(), 1 << 20)],
             })
             .unwrap();
@@ -4032,6 +4150,7 @@ pub(crate) mod tests {
                 .send(&Msg::FileOffer {
                     transfer_id: 9,
                     drag: false,
+                    seq: next_seq(),
                     files: vec![("evil.sh".into(), 5)],
                 })
                 .unwrap();
@@ -4136,10 +4255,16 @@ pub(crate) mod tests {
 
         /// Offers copy `id`, saying it is a drag's when `drag`.
         fn offer_as(&mut self, id: u64, size: u64, drag: bool) {
+            self.offer_numbered(id, size, drag, next_seq());
+        }
+
+        /// Offers copy `id` as clipboard change `seq` of the sender.
+        fn offer_numbered(&mut self, id: u64, size: u64, drag: bool, seq: u32) {
             self.sender
                 .send(&Msg::FileOffer {
                     transfer_id: id,
                     drag,
+                    seq,
                     files: vec![("a.bin".into(), size)],
                 })
                 .unwrap();
@@ -4517,7 +4642,9 @@ pub(crate) mod tests {
         p.wait_coming(2);
         p.offer_as(3, 100, true);
         p.wait_coming(3);
-        p.sender.send(&Msg::FileClipChange).unwrap();
+        p.sender
+            .send(&Msg::FileClipChange { seq: next_seq() })
+            .unwrap();
         p.offer(4, 100);
         p.wait_coming(4);
         let left: Vec<u64> = lock(&p.f.shared.incoming)
@@ -5112,8 +5239,9 @@ pub(crate) mod tests {
         };
         // Text copied on the sender: what `route` does there, and what its
         // `ClipOffer` does here.
-        a.cancel_outgoing();
-        b.cancel_incoming();
+        let change = a.shared.changes.fetch_add(1, Ordering::Relaxed);
+        a.cancel_outgoing(change);
+        assert!(b.peer_change(change));
         assert_eq!(ends_of(&sent, &[first]), [Finished::Sent { id: first }]);
         assert!(matches!(
             &ends_of(&got, &[first])[0],
@@ -5142,7 +5270,7 @@ pub(crate) mod tests {
         coming_in(&b, &[first], |t| !t.entries.is_empty());
         // The change's `ClipOffer` is not here yet: the file channel tells
         // the receiver, before the copy after it.
-        a.cancel_outgoing();
+        a.cancel_outgoing(a.shared.changes.fetch_add(1, Ordering::Relaxed));
         let second = a.send(vec![src.join("small.txt")]).unwrap();
         assert_eq!(
             ends_of(&sent, &[first, second]),
@@ -5179,7 +5307,7 @@ pub(crate) mod tests {
         }
         let drag = copy_id();
         assert!(f.send_as(drag, vec![src.join("small.txt")]));
-        f.cancel_outgoing();
+        f.cancel_outgoing(f.shared.changes.fetch_add(1, Ordering::Relaxed));
         let second = f.send(vec![src.join("small.txt")]).unwrap();
         f.shared.hold.store(false, Ordering::Release);
         far.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -5190,7 +5318,7 @@ pub(crate) mod tests {
                     transfer_id, files, ..
                 } if files.is_empty() => seen.push(format!("off {transfer_id:x}")),
                 Msg::FileOffer { transfer_id, .. } => seen.push(format!("offer {transfer_id:x}")),
-                Msg::FileClipChange => seen.push("change".into()),
+                Msg::FileClipChange { .. } => seen.push("change".into()),
                 _ => {}
             }
         }
@@ -5298,6 +5426,91 @@ pub(crate) mod tests {
                 .is_err(),
             "on the clipboard since it began"
         );
+    }
+
+    #[test]
+    fn an_older_clipboard_offer_after_a_newer_copy_is_dropped_and_leaves_it() {
+        let t = TempDir::new("older-offer");
+        let mut p = pasting(&t);
+        // Text copied on the peer, then files: the files' offer comes first.
+        let text = next_seq();
+        p.offer(1, 100);
+        p.wait_coming(1);
+        assert!(!p.f.peer_change(text), "older than the copy");
+        assert_eq!(p.receiving(), Some(1), "the copy goes on");
+        // The text's word on the file channel comes late too.
+        p.sender.send(&Msg::FileClipChange { seq: text }).unwrap();
+        p.dealt_with();
+        assert_eq!(p.receiving(), Some(1), "the copy goes on");
+
+        // A change newer than the copy calls it off.
+        assert!(p.f.peer_change(next_seq()));
+        assert_eq!(
+            next_notice(&p.says),
+            Notice::NotReceived {
+                id: 1,
+                why: Reason::CalledOff
+            }
+        );
+        assert_eq!(p.receiving(), None);
+    }
+
+    #[test]
+    fn an_older_copy_after_a_newer_clipboard_change_is_refused() {
+        let t = TempDir::new("older-copy");
+        let mut p = pasting(&t);
+        // Files copied on the peer, then text: the text comes first.
+        let files = next_seq();
+        assert!(p.f.peer_change(next_seq()));
+        p.offer_numbered(1, 100, false, files);
+        assert_eq!(
+            next_notice(&p.says),
+            Notice::NotReceived {
+                id: 1,
+                why: Reason::CalledOff
+            }
+        );
+        assert_eq!(p.receiving(), None);
+        assert!(lock(&p.paste.offered).is_empty(), "never on the clipboard");
+        p.sender
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let stopped = loop {
+            match p.sender.recv().unwrap() {
+                Msg::FileOffer {
+                    transfer_id, files, ..
+                } if files.is_empty() => break transfer_id,
+                _ => continue,
+            }
+        };
+        assert_eq!(stopped, 1, "the peer stops it");
+
+        // A drag's is no clipboard change: it comes in.
+        *lock(&p.drag) = Some(2);
+        p.offer_numbered(2, 100, true, files);
+        p.wait_coming(2);
+        // A copy newer than the change comes in, and on the clipboard.
+        p.offer(3, 100);
+        p.wait_coming(3);
+        let left: Vec<u64> = lock(&p.f.shared.incoming)
+            .copies
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(left, [2, 3]);
+        let on: Vec<u64> = lock(&p.paste.offered).iter().map(|f| f.id()).collect();
+        assert_eq!(on, [3], "the drag's never went on the clipboard");
+    }
+
+    #[test]
+    fn the_peers_changes_are_numbered_anew_once_its_channel_goes() {
+        let t = TempDir::new("seq-reset");
+        let f = Files::new(t.path().join("in"), Box::new(|_| {}));
+        assert!(f.peer_change(5));
+        assert!(f.peer_change(5), "the same change again");
+        assert!(!f.peer_change(4));
+        f.detach();
+        assert!(f.peer_change(0), "another run of the peer");
     }
 
     #[test]
@@ -5569,6 +5782,7 @@ pub(crate) mod tests {
             .send(&Msg::FileOffer {
                 transfer_id: 1,
                 drag: false,
+                seq: next_seq(),
                 files: vec![("a.bin".into(), 100)],
             })
             .unwrap();

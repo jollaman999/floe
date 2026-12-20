@@ -38,7 +38,7 @@ use std::io::{self, BufRead, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -187,7 +187,10 @@ fn serve(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind(addr)?;
     let udp = UdpSocket::bind(addr)?;
-    let files = Arc::new(Files::new(
+    // Offers and copies of files numbered in the order they are made, as
+    // the client takes them (see `Msg::ClipOffer`).
+    let seq = Arc::new(AtomicU32::new(0));
+    let files = Arc::new(Files::with_changes(
         incoming,
         Box::new(|formats| {
             let paths = files::files_of(&formats).unwrap_or_default();
@@ -196,6 +199,7 @@ fn serve(
             }
             say(&format!("got files {}", paths.len()));
         }),
+        seq.clone(),
     ));
     let identity = Arc::new(Identity::generate()?);
     say(&format!("key {}", identity.fingerprint()));
@@ -279,7 +283,7 @@ fn serve(
         let mut s = Script {
             writer,
             motion,
-            seq: 0,
+            seq: seq.clone(),
             files: files.clone(),
         };
         loop {
@@ -341,7 +345,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Script {
     writer: Arc<Mutex<ConnWriter>>,
     motion: MotionSender,
-    seq: u32,
+    seq: Arc<AtomicU32>,
     files: Arc<Files>,
 }
 
@@ -408,9 +412,8 @@ impl Script {
                 for p in pairs.chunks(2) {
                     formats.push((p[0].to_owned(), std::fs::read(p[1])?));
                 }
-                self.seq = self.seq.wrapping_add(1);
                 lock(&self.writer).send(&Msg::ClipOffer {
-                    seq: self.seq,
+                    seq: self.seq.fetch_add(1, Ordering::Relaxed),
                     formats,
                 })?;
             }

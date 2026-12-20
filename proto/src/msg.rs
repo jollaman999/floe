@@ -73,7 +73,12 @@ pub enum Msg {
         dx: i32,
         dy: i32,
     },
-    /// Clipboard contents as (mime type, data) pairs.
+    /// Clipboard contents as (mime type, data) pairs. `seq` numbers the
+    /// sender's clipboard changes in the order they were made, with its
+    /// copies of files for the clipboard (`FileOffer`) and its
+    /// `FileClipChange`s: the two channels may bring them in another order,
+    /// and the receiver takes one only when no newer one came before it. A
+    /// server passing a client's offer on numbers it anew, among its own.
     ClipOffer {
         seq: u32,
         formats: Vec<(String, Vec<u8>)>,
@@ -92,10 +97,13 @@ pub enum Msg {
     /// `transfer_id` only (its `drag` says nothing): several copies may be
     /// on their way at once, their `FileChunk`s taking turns, and one may be
     /// offered well before its first piece comes (it waits for its turn on
-    /// the sender).
+    /// the sender). `seq` places a copy for the clipboard among the
+    /// sender's clipboard changes, as in `ClipOffer`; a drag's and an empty
+    /// offer say nothing by it.
     FileOffer {
         transfer_id: u64,
         drag: bool,
+        seq: u32,
         files: Vec<(String, u64)>,
     },
     /// File channel: the first entries of the offer of copy `transfer_id`,
@@ -189,8 +197,11 @@ pub enum Msg {
     /// so this tells where the change falls among them. The sender's copies
     /// for the clipboard offered before this one are out of date: the
     /// receiver calls them off but one a paste reads already, which comes in
-    /// whole. A drag's goes on, as do copies offered after it.
-    FileClipChange,
+    /// whole. A drag's goes on, as do copies offered after it. `seq` is
+    /// that of the change, as in `ClipOffer`.
+    FileClipChange {
+        seq: u32,
+    },
 }
 
 const TAG_HELLO: u8 = 1;
@@ -257,28 +268,17 @@ fn check_chunk(len: usize) -> Result<(), ProtoError> {
     Ok(())
 }
 
-/// `FileOffer` and `FileOfferMore`: `transfer_id`, `drag`, then (name,
-/// size) pairs.
-fn file_offer(
-    tag: u8,
-    transfer_id: u64,
-    drag: bool,
-    files: &[(String, u64)],
-) -> Result<Enc, ProtoError> {
-    let mut e = Enc::new(tag);
-    e.u64(transfer_id);
-    e.bool(drag);
+/// The (name, size) pairs that end `FileOffer` and `FileOfferMore`.
+fn file_list(e: &mut Enc, files: &[(String, u64)]) -> Result<(), ProtoError> {
     e.count(files.len())?;
     for (name, size) in files {
         e.str(name)?;
         e.u64(*size);
     }
-    Ok(e)
+    Ok(())
 }
 
-fn read_file_offer(d: &mut Dec<'_>) -> Result<(u64, bool, Vec<(String, u64)>), ProtoError> {
-    let transfer_id = d.u64()?;
-    let drag = d.bool()?;
+fn read_file_list(d: &mut Dec<'_>) -> Result<Vec<(String, u64)>, ProtoError> {
     let n = d.count()?;
     let mut files = Vec::new();
     for _ in 0..n {
@@ -286,7 +286,7 @@ fn read_file_offer(d: &mut Dec<'_>) -> Result<(u64, bool, Vec<(String, u64)>), P
         let size = d.u64()?;
         files.push((name, size));
     }
-    Ok((transfer_id, drag, files))
+    Ok(files)
 }
 
 impl Msg {
@@ -380,13 +380,27 @@ impl Msg {
             Msg::FileOffer {
                 transfer_id,
                 drag,
+                seq,
                 files,
-            } => file_offer(TAG_FILE_OFFER, *transfer_id, *drag, files)?,
+            } => {
+                let mut e = Enc::new(TAG_FILE_OFFER);
+                e.u64(*transfer_id);
+                e.bool(*drag);
+                e.u32(*seq);
+                file_list(&mut e, files)?;
+                e
+            }
             Msg::FileOfferMore {
                 transfer_id,
                 drag,
                 files,
-            } => file_offer(TAG_FILE_OFFER_MORE, *transfer_id, *drag, files)?,
+            } => {
+                let mut e = Enc::new(TAG_FILE_OFFER_MORE);
+                e.u64(*transfer_id);
+                e.bool(*drag);
+                file_list(&mut e, files)?;
+                e
+            }
             Msg::FileChunk {
                 transfer_id,
                 index,
@@ -480,7 +494,11 @@ impl Msg {
                 e.u32(*seq);
                 e
             }
-            Msg::FileClipChange => Enc::new(TAG_FILE_CLIP_CHANGE),
+            Msg::FileClipChange { seq } => {
+                let mut e = Enc::new(TAG_FILE_CLIP_CHANGE);
+                e.u32(*seq);
+                e
+            }
         };
         if e.0.len() > MAX_FRAME_LEN {
             return Err(ProtoError::TooLarge {
@@ -570,15 +588,21 @@ impl Msg {
                 mime: d.string()?,
             },
             TAG_FILE_OFFER => {
-                let (transfer_id, drag, files) = read_file_offer(&mut d)?;
+                let transfer_id = d.u64()?;
+                let drag = d.bool()?;
+                let seq = d.u32()?;
+                let files = read_file_list(&mut d)?;
                 Msg::FileOffer {
                     transfer_id,
                     drag,
+                    seq,
                     files,
                 }
             }
             TAG_FILE_OFFER_MORE => {
-                let (transfer_id, drag, files) = read_file_offer(&mut d)?;
+                let transfer_id = d.u64()?;
+                let drag = d.bool()?;
+                let files = read_file_list(&mut d)?;
                 Msg::FileOfferMore {
                     transfer_id,
                     drag,
@@ -650,7 +674,7 @@ impl Msg {
                 transfer_id: d.u64()?,
             },
             TAG_CLIP_CLEAR => Msg::ClipClear { seq: d.u32()? },
-            TAG_FILE_CLIP_CHANGE => Msg::FileClipChange,
+            TAG_FILE_CLIP_CHANGE => Msg::FileClipChange { seq: d.u32()? },
             t => return Err(ProtoError::UnknownTag(t)),
         };
         d.finish()?;
@@ -720,11 +744,13 @@ mod tests {
             Msg::FileOffer {
                 transfer_id: 9,
                 drag: false,
+                seq: 12,
                 files: vec![("a.txt".into(), 3), ("b.bin".into(), u64::MAX)],
             },
             Msg::FileOffer {
                 transfer_id: 10,
                 drag: true,
+                seq: 0,
                 files: Vec::new(),
             },
             Msg::FileOfferMore {
@@ -775,7 +801,7 @@ mod tests {
                 transfer_id: u64::MAX,
             },
             Msg::ClipClear { seq: u32::MAX },
-            Msg::FileClipChange,
+            Msg::FileClipChange { seq: 13 },
         ]
     }
 
@@ -894,26 +920,32 @@ mod tests {
     }
 
     #[test]
-    fn a_clipboard_change_on_the_file_channel_is_its_tag_alone() {
-        let buf = Msg::FileClipChange.encode().unwrap();
-        assert_eq!(buf, [TAG_FILE_CLIP_CHANGE]);
-        assert_eq!(Msg::decode(&buf).unwrap(), Msg::FileClipChange);
+    fn a_clipboard_change_on_the_file_channel_is_its_tag_and_seq() {
+        let buf = Msg::FileClipChange { seq: 0x0102_0304 }.encode().unwrap();
+        assert_eq!(buf, [TAG_FILE_CLIP_CHANGE, 1, 2, 3, 4]);
+        assert_eq!(
+            Msg::decode(&buf).unwrap(),
+            Msg::FileClipChange { seq: 0x0102_0304 }
+        );
         assert!(matches!(
-            Msg::decode(&[TAG_FILE_CLIP_CHANGE, 0]),
+            Msg::decode(&[TAG_FILE_CLIP_CHANGE, 0, 0, 0, 0, 0]),
             Err(ProtoError::TrailingBytes)
         ));
+        assert!(Msg::decode(&[TAG_FILE_CLIP_CHANGE]).is_err());
     }
 
     #[test]
-    fn a_file_offer_says_whether_it_is_a_drags() {
+    fn a_file_offer_says_whether_it_is_a_drags_and_its_seq() {
         let buf = Msg::FileOffer {
             transfer_id: 1,
             drag: true,
+            seq: 0x0A0B_0C0D,
             files: vec![("ab".into(), 2)],
         }
         .encode()
         .unwrap();
         let mut want = vec![TAG_FILE_OFFER, 0, 0, 0, 0, 0, 0, 0, 1, 1];
+        want.extend_from_slice(&[0x0A, 0x0B, 0x0C, 0x0D]);
         want.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 2, b'a', b'b']);
         want.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 2]);
         assert_eq!(buf, want);
