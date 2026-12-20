@@ -1883,12 +1883,17 @@ mod tests {
         assert!(at(&Cmd::Leave) < at(&Cmd::Disconnected), "{got:?}");
     }
 
-    /// A turn switched by the test.
-    struct Flag(AtomicBool);
+    /// A turn switched by the test; notes when the client first found it
+    /// ended.
+    struct Flag(AtomicBool, Mutex<Option<Instant>>);
 
     impl Turn for Flag {
         fn mine(&self) -> bool {
-            self.0.load(Ordering::Acquire)
+            let mine = self.0.load(Ordering::Acquire);
+            if !mine {
+                self.1.lock().unwrap().get_or_insert_with(Instant::now);
+            }
+            mine
         }
     }
 
@@ -1932,7 +1937,7 @@ mod tests {
             trust: pinned(),
             name: "test-desk".into(),
         };
-        let turn = Arc::new(Flag(AtomicBool::new(false)));
+        let turn = Arc::new(Flag(AtomicBool::new(false), Mutex::new(None)));
         let grace = Duration::from_millis(600);
         let client = {
             let (ev_tx, turn) = (ev_tx.clone(), turn.clone());
@@ -1976,11 +1981,19 @@ mod tests {
                 {
                     assert!(ended.elapsed() < Duration::from_secs(5), "still open");
                 }
-                Err(_) => break ended.elapsed(),
+                Err(_) => break Instant::now(),
             }
         };
-        assert!(closed >= grace, "closed after {closed:?}");
-        assert!(closed < grace + TURN_POLL * 3, "closed after {closed:?}");
+        let found = turn.1.lock().unwrap().expect("the client never asked");
+        let closed = closed - found;
+        assert!(
+            closed >= grace,
+            "closed {closed:?} after it found the turn ended"
+        );
+        assert!(
+            closed < grace + TURN_POLL * 3,
+            "closed {closed:?} after it found the turn ended"
+        );
 
         // A turn that ends and comes back within the grace keeps it.
         turn.0.store(true, Ordering::Release);
