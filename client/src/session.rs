@@ -1322,6 +1322,13 @@ mod tests {
 
         ev_tx.send(Event::Stop).unwrap();
         assert!(client.join().unwrap().is_ok());
+        // The setter lets the clipboard go on its own thread, not waited for.
+        for _ in 0..500 {
+            if *fake.dropped.lock().unwrap() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
         assert!(*fake.dropped.lock().unwrap());
         assert_eq!(fake.wait_sets(1).len(), 1);
     }

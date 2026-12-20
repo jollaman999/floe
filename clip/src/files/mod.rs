@@ -4846,11 +4846,35 @@ pub(crate) mod tests {
         let sent = watched(&a, false);
         let drag = copy_id();
         let got = watched_drag(&b, drag);
-        slowed(&b);
+        // The read thread is held at the first piece of each: of the drag's
+        // until both are queued, of the other until the newer one is.
+        let (queued_tx, queued_rx) = mpsc::channel::<()>();
+        let (both_tx, both_rx) = mpsc::channel::<()>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let mut at_drag = Some(queued_rx);
+        let mut at_other = Some((both_tx, go_rx));
+        *lock(&b.shared.after_write) = Some(Box::new(move |id| {
+            if id == drag {
+                if let Some(queued) = at_drag.take() {
+                    let _ = queued.recv();
+                }
+            } else if let Some((both, go)) = at_other.take() {
+                let _ = both.send(());
+                let _ = go.recv();
+            }
+        }));
         assert!(a.send_as(drag, vec![src.join("big.bin")]));
         let first = a.send(vec![src.join("big.bin")]).unwrap();
-        coming_in(&b, &[drag, first], |_| true);
+        queued_tx.send(()).unwrap();
+        both_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the copies never came");
+        {
+            let st = lock(&b.shared.incoming);
+            assert!(st.find(drag).is_some() && st.find(first).is_some());
+        }
         let second = a.send(vec![src.join("small.txt")]).unwrap();
+        go_tx.send(()).unwrap();
         // The receiver calls it off as the newer one starts there.
         assert_eq!(
             ends_of(&sent, &[drag, first, second]),
