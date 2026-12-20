@@ -1359,6 +1359,9 @@ impl Form {
                     return Err("server is required: the server's HOST or HOST:PORT".into());
                 }
                 out.push(("server".to_string(), Some(server.to_string())));
+                if let Some(e) = self.name_error() {
+                    return Err(e);
+                }
                 let name = self.name.trim();
                 out.push((
                     "name".to_string(),
@@ -1367,6 +1370,18 @@ impl Form {
             }
         }
         Ok(out)
+    }
+
+    /// Why this computer's client name cannot be written to the file and
+    /// read back the same, or `None` when it can (or is left empty).
+    fn name_error(&self) -> Option<String> {
+        let name = self.name.trim();
+        (!name.is_empty() && !config::name_chars_ok(name)).then(|| {
+            format!(
+                "name {name:?}: use up to {} letters, digits, '-', '_' or '.'",
+                config::NAME_MAX
+            )
+        })
     }
 }
 
@@ -2029,6 +2044,9 @@ impl SettingsApp {
             }
         };
         let form = Form::from_config(&cfg, role);
+        // A name written by hand that the window would not save shows at its
+        // row, to be fixed there.
+        let error = error.or_else(|| (role == Role::Client).then(|| form.name_error()).flatten());
         // What the file holds, so options a running one was started with and
         // the file lacks can be saved.
         let loaded = Form::from_config(&file_cfg, role);
@@ -5008,6 +5026,36 @@ mod tests {
         assert_eq!(cfg.side, Some(Side::Left));
         assert_eq!(cfg.align, Some(Align::Center));
         assert_eq!(cfg.listen, Some("0.0.0.0:25000".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_client_name_the_file_cannot_hold_is_refused_and_an_old_one_shown_to_fix() {
+        let (path, dir) = temp_conf("client-name");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = format!("role = client\nserver = example.invalid\nsecret = {SECRET}\n");
+        std::fs::write(&path, &file).unwrap();
+        let mut app = SettingsApp::new(Some(path.clone()));
+        // `#` starts a comment: written, `a#b` would be read back as `a`.
+        app.form_mut().name = "a#b".into();
+        let saved = app.save();
+        let cfg = config::load(&path).unwrap();
+        let e = app.error().unwrap_or_default().to_string();
+        app.form_mut().name = "노트북".into();
+        assert!(app.save(), "{:?}", app.error());
+        let again = config::load(&path).unwrap();
+        // Written by hand before: read as it is, and the row says to fix it.
+        std::fs::write(&path, format!("{file}name = my pc\n")).unwrap();
+        let old = SettingsApp::new(Some(path.clone()));
+        let old_cfg = config::load(&path);
+        remove(&path, &dir);
+        assert_eq!(cfg.name, None, "the name saved as {:?}", cfg.name);
+        assert!(!saved);
+        assert_eq!(error_key(&e), Some("name"), "{e}");
+        assert_eq!(again.name.as_deref(), Some("노트북"));
+        assert_eq!(old_cfg.unwrap().name.as_deref(), Some("my pc"));
+        assert_eq!(old.form().name, "my pc");
+        let e = old.error().unwrap_or_default();
+        assert_eq!(error_key(e), Some("name"), "{e}");
     }
 
     #[test]
