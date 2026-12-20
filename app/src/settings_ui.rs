@@ -1438,7 +1438,19 @@ impl Form {
     /// read back the same, or `None` when it can (or is left empty).
     fn name_error(&self) -> Option<String> {
         let name = self.name.trim();
-        (!name.is_empty() && !config::name_chars_ok(name)).then(|| {
+        (!name.is_empty() && !config::name_chars_ok(name))
+            .then(|| format!("name {name:?}: use letters, digits, '-', '_' or '.'"))
+    }
+
+    /// Why the client name, changed from `loaded`'s, is not taken: longer
+    /// than [`config::NAME_MAX`]. One that long from the file is kept.
+    fn new_name_error(&self, loaded: &Form) -> Option<String> {
+        let name = self.name.trim();
+        (self.role == Role::Client
+            && !name.is_empty()
+            && name != loaded.name.trim()
+            && !config::name_ok(name))
+        .then(|| {
             format!(
                 "name {name:?}: use up to {} letters, digits, '-', '_' or '.'",
                 config::NAME_MAX
@@ -2205,7 +2217,11 @@ impl SettingsApp {
         let Some(path) = &self.path else {
             return false;
         };
-        match save(path, &self.form) {
+        let saved = match self.form.new_name_error(&self.loaded) {
+            Some(e) => Err(e),
+            None => save(path, &self.form),
+        };
+        match saved {
             Ok(()) => {
                 self.loaded = self.form.clone();
                 self.error = None;
@@ -5133,6 +5149,56 @@ mod tests {
         assert_eq!(old.form().name, "my pc");
         let e = old.error().unwrap_or_default();
         assert_eq!(error_key(e), Some("name"), "{e}");
+    }
+
+    #[test]
+    fn a_name_past_the_limit_is_kept_from_the_file_but_not_taken_new() {
+        let long = format!("{}x", "desktop-livingroom-".repeat(4));
+        let (path, dir) = temp_conf("long-name");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // A client's own name, written by hand before names had a limit.
+        let file = format!("role = client\nserver = example.invalid\nsecret = {SECRET}\n");
+        std::fs::write(&path, format!("{file}name = {long}\n")).unwrap();
+        let mut app = SettingsApp::new(Some(path.clone()));
+        let loaded_error = app.error().map(str::to_string);
+        app.form_mut().notify = false;
+        let kept = app.save();
+        let kept_error = app.error().map(str::to_string);
+        app.form_mut().name = format!("{long}y");
+        let typed = app.save();
+        let typed_error = app.error().unwrap_or_default().to_string();
+        let client = config::load(&path).unwrap();
+        // Left empty: the host name.
+        app.form_mut().name = String::new();
+        let cleared = app.save();
+        let cleared_error = app.error().map(str::to_string);
+        let cleared_name = config::load(&path).unwrap().name;
+        // A screen of the server's layout, likewise.
+        std::fs::write(
+            &path,
+            format!("role = server\nsecret = {SECRET}\nclient.{long}.side = right\n"),
+        )
+        .unwrap();
+        let mut app = SettingsApp::new(Some(path.clone())).with_monitors(two_monitors());
+        let screen = app.form().screens[0].name.clone();
+        app.form_mut().notify = false;
+        let server_kept = app.save();
+        let server_error = app.error().map(str::to_string);
+        let server = config::load(&path).unwrap();
+        let new = layout::check_name(&app.form().screens, &format!("{long}y"));
+        remove(&path, &dir);
+        assert_eq!(loaded_error, None);
+        assert!(kept, "{kept_error:?}");
+        assert!(!typed);
+        assert_eq!(error_key(&typed_error), Some("name"), "{typed_error}");
+        assert_eq!(client.name.as_deref(), Some(long.as_str()));
+        assert_eq!(client.notify, Some(false));
+        assert!(cleared, "{cleared_error:?}");
+        assert_eq!(cleared_name, None);
+        assert_eq!(screen, long);
+        assert!(server_kept, "{server_error:?}");
+        assert_eq!(server.clients[0].name, long);
+        assert!(matches!(new, Err(layout::NameError::Made(_))), "{new:?}");
     }
 
     #[test]

@@ -467,8 +467,8 @@ impl std::fmt::Display for NameError {
     }
 }
 
-/// `name` trimmed, if it can name a new screen: made as the settings file
-/// takes a client name ([`config::name_chars_ok`]), not `server`, and not
+/// `name` trimmed, if it can name a new screen: made as the settings window
+/// takes a new client name ([`config::name_ok`]), not `server`, and not
 /// taken by another screen ([`same_name`]).
 pub fn check_name(screens: &[Screen], name: &str) -> Result<String, NameError> {
     check_name_beside(screens, None, name)
@@ -484,7 +484,7 @@ fn check_name_beside(
     if name.is_empty() {
         return Err(NameError::Empty);
     }
-    if !config::name_chars_ok(name) {
+    if !config::name_ok(name) {
         return Err(NameError::Made(name.to_string()));
     }
     if config::is_server_name(name) {

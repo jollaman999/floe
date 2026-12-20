@@ -81,24 +81,29 @@ pub struct ClientKeys {
     pub server_monitor: Option<usize>,
 }
 
-/// The most characters a client name may have: as many as error texts and
-/// notifications show of a name the peer chose.
+/// The most characters of a client name the settings window takes new: as
+/// many as error texts and notifications show of a name the peer chose. A
+/// longer one written before there was a limit still reads.
 pub const NAME_MAX: usize = 64;
 
 /// Characters a client name may have besides letters and digits.
 const NAME_PUNCT: &[char] = &['-', '_', '.'];
 
-/// Whether `name` is made as a client name must be: 1 to [`NAME_MAX`]
-/// letters or digits of any script, `-`, `_` or `.`. No space, control or
-/// direction character, `#` or `=`, so it stays one word in a
-/// `client.NAME.side` line. The settings window and the settings file both
-/// check names with it.
+/// Whether `name` is made as a client name must be: letters or digits of
+/// any script, `-`, `_` or `.`, at least one. No space, control or direction
+/// character, `#` or `=`, so it stays one word in a `client.NAME.side` line.
+/// The settings file checks names with it.
 pub fn name_chars_ok(name: &str) -> bool {
     !name.is_empty()
-        && name.chars().count() <= NAME_MAX
         && name
             .chars()
             .all(|c| c.is_alphanumeric() || NAME_PUNCT.contains(&c))
+}
+
+/// Whether the settings window takes `name` as a new client name:
+/// [`name_chars_ok`] and at most [`NAME_MAX`] characters.
+pub fn name_ok(name: &str) -> bool {
+    name_chars_ok(name) && name.chars().count() <= NAME_MAX
 }
 
 /// Whether `name` is the server's own, which no client can have.
@@ -109,7 +114,7 @@ pub fn is_server_name(name: &str) -> bool {
 fn check_name(name: &str) -> Result<(), String> {
     if !name_chars_ok(name) {
         return Err(format!(
-            "client name {name:?}: use up to {NAME_MAX} letters, digits, '-', '_' or '.'"
+            "client name {name:?}: use letters, digits, '-', '_' or '.'"
         ));
     }
     if is_server_name(name) {
@@ -1238,8 +1243,7 @@ mod tests {
         let max = "가".repeat(NAME_MAX);
         assert!(parse(&format!("client.{max}.side = left\n")).is_ok());
         for bad in [
-            format!("client.{max}가.side = left\n"),
-            "client.a\u{202e}b.side = left\n".into(),
+            "client.a\u{202e}b.side = left\n".to_string(),
             "client.a\u{7}b.side = left\n".into(),
             "client.a=b.side = left\n".into(),
             "client.노트북.of = 노 트북\n".into(),
@@ -1253,6 +1257,28 @@ mod tests {
         for name in ["", "a b", "a#b", "a=b", "a\tb", "a\u{200f}b"] {
             assert!(!name_chars_ok(name), "{name:?}");
         }
+    }
+
+    #[test]
+    fn a_long_name_written_before_names_had_a_limit_still_reads() {
+        // ASCII names had no limit then; the settings window keeps new ones
+        // to NAME_MAX.
+        let long = format!("{}x", "desktop-livingroom-".repeat(4));
+        assert!(long.chars().count() > NAME_MAX);
+        let text = format!(
+            "client.{long}.side = left\nclient.b.side = top\nclient.b.of = {long}\n\
+             client.{long}가.side = right\nname = {long}\nsecret = {SECRET}\n"
+        );
+        let cfg = parse(&text).unwrap();
+        assert_eq!(cfg.clients[0].name, long);
+        assert_eq!(cfg.clients[1].of.as_deref(), Some(long.as_str()));
+        assert_eq!(cfg.clients[2].name, format!("{long}가"));
+        assert_eq!(cfg.name.as_deref(), Some(long.as_str()));
+        let s = server_settings(Config::default(), cfg, None, id()).unwrap();
+        assert_eq!(s.clients[0].name.as_deref(), Some(long.as_str()));
+        assert!(name_chars_ok(&long));
+        assert!(!name_ok(&long));
+        assert!(name_ok(&"가".repeat(NAME_MAX)));
     }
 
     #[test]
