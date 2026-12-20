@@ -121,27 +121,27 @@ pub struct ConnReader {
 #[derive(Clone)]
 pub struct LastHeard {
     base: Instant,
-    /// Milliseconds after `base`.
-    at_ms: Arc<AtomicU64>,
+    /// Nanoseconds after `base`.
+    at_ns: Arc<AtomicU64>,
 }
 
 impl LastHeard {
     fn new() -> Self {
         LastHeard {
             base: Instant::now(),
-            at_ms: Arc::new(AtomicU64::new(0)),
+            at_ns: Arc::new(AtomicU64::new(0)),
         }
     }
 
     fn touch(&self) {
-        let ms = self.base.elapsed().as_millis() as u64;
-        self.at_ms.store(ms, Ordering::Relaxed);
+        let ns = self.base.elapsed().as_nanos() as u64;
+        self.at_ns.store(ns, Ordering::Relaxed);
     }
 
     /// How long ago bytes last came; counted from the end of the handshake
     /// until the first do.
     pub fn since(&self) -> Duration {
-        let at = Duration::from_millis(self.at_ms.load(Ordering::Relaxed));
+        let at = Duration::from_nanos(self.at_ns.load(Ordering::Relaxed));
         self.base.elapsed().saturating_sub(at)
     }
 }
@@ -1097,5 +1097,18 @@ mod tests {
             write_frame(&mut Vec::new(), &key(), &mut c, &Msg::Bye),
             Err(ProtoError::NonceExhausted)
         ));
+    }
+
+    #[test]
+    fn the_silence_since_bytes_came_is_never_more_than_it_was() {
+        let heard = LastHeard::new();
+        // Late in a millisecond after `base`: the most a whole millisecond
+        // would take off when the bytes came.
+        while heard.base.elapsed().subsec_micros() % 1000 < 900 {}
+        let came = Instant::now();
+        heard.touch();
+        let silent = heard.since();
+        let real = came.elapsed();
+        assert!(silent <= real, "{silent:?} > {real:?}");
     }
 }
