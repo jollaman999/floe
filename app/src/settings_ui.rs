@@ -3611,12 +3611,7 @@ impl eframe::App for InfoApp {
         // The size from the viewport, not `inner_rect`: Wayland tells no
         // window position, and without one there is no `inner_rect`.
         if (size.y - want).abs() > 2.0 && again {
-            // Not resizable: its smallest and largest size are its size, and
-            // a Wayland compositor holds the window to those.
-            let fit = egui::vec2(size.x, want);
-            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(fit));
-            ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(fit));
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(fit));
+            set_inner_size(&ctx, egui::vec2(size.x, want));
             self.fitted_h = want;
             self.asked_at = Some(Instant::now());
             ctx.request_repaint_after(Duration::from_millis(100));
