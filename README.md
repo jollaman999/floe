@@ -109,6 +109,13 @@ at the median and at the 99th percentile.
   other. Sending starts as soon as you copy, over a separate connection so keys
   are never held up, as large as the receiver has free disk space for, checked
   with SHA-256 on arrival.
+  On Linux with FUSE a copy is on the clipboard while it still comes in, so a
+  terminal can take it too: `wl-paste -t text/uri-list` (Wayland) or
+  `xclip -selection clipboard -o -t text/uri-list` (X11) prints
+  `file:///run/user/<uid>/floe/stream/paste/<id>/<name>`, and `cp` from that
+  path copies the file as it comes in. Stopping `cp` after it read 1 MiB or
+  more calls the copy off 3 seconds later. The folder goes once its files were
+  read and the clipboard holds something else.
 - Back at once: press Scroll Lock on the server to bring the cursor straight
   back. A Mac sees a PC keyboard's Scroll Lock as F14, so press F14 there.
 - When the connection drops: every key and button held on the client is

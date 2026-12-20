@@ -95,6 +95,12 @@ Lan Mouse 0.71 毫秒，Deskflow 1.82 毫秒）：光标在 Floe 客户端上移
 - 文件和文件夹：在一台电脑的文件管理器中复制，到另一台的文件管理器中粘贴。复制的
   同时就开始传输，使用单独的连接，不会拖慢按键，大小只受接收方磁盘剩余空间限制，接收后用 SHA-256
   校验。
+  在有 FUSE 的 Linux 上，文件还在接收时就已放到剪贴板，所以也能在终端里取：
+  `wl-paste -t text/uri-list`（Wayland）或
+  `xclip -selection clipboard -o -t text/uri-list`（X11）会输出
+  `file:///run/user/<uid>/floe/stream/paste/<id>/<名称>`，从该路径 `cp` 即可边收边
+  复制。`cp` 读了 1 MiB 及以上后中止，3 秒后接收也会取消。文件全部读完且剪贴板
+  换成别的内容后，这个文件夹就会消失。
 - 一键回到服务端：在服务端按 Scroll Lock，光标立即回到服务端。Mac 会把 PC 键盘的
   Scroll Lock 识别为 F14，所以在 Mac 上按 F14。
 - 连接断开时：客户端上按住的所有按键和按钮都会松开，服务端收回鼠标，客户端持续尝试
