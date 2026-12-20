@@ -8,6 +8,7 @@ use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use proto::{BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, Msg};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -60,6 +61,10 @@ const WM_REHOOK: u32 = WM_APP + 2;
 /// While remote, how far the server's cursor may wander from the anchor
 /// before it is put back.
 const RECENTER_AT: i32 = 200;
+/// How long the cursor stays where it went over to a client for the veil to
+/// blank it (see [`Ctx::hold_pending`]) before the hook puts it on the
+/// anchor anyway.
+const BLANK_WAIT: Duration = Duration::from_millis(50);
 /// Remote moves are the moves Windows makes of the server's own cursor, with
 /// its pointer speed, "Enhance pointer precision" and sub-pixel remainder,
 /// as the user feels them locally. Raw Input counts are only the fallback.
@@ -191,6 +196,16 @@ struct Ctx {
     last_abs: Option<(i32, i32)>,
     /// Where the server's cursor was at the last hooked move while remote.
     last_pt: Option<(i32, i32)>,
+    /// Since when the cursor went over to a client and is not on the anchor
+    /// yet. It is put there once the veil has blanked it (see
+    /// [`veil_proc`]): put there at once, from the hook, it was seen in the
+    /// middle of the monitor for some milliseconds, still an arrow, until
+    /// the veil got `WM_SETCURSOR`. Moves meanwhile are measured from where
+    /// it went over.
+    hold_pending: Option<Instant>,
+    /// Where the veil took the cursor from to put it on the anchor. The next
+    /// hooked move may have been worked out from there.
+    warped_from: Option<(i32, i32)>,
     /// Lines for the `capture-log` thread to log.
     log: mpsc::Sender<String>,
     /// Drops here the files of a drag from a client, if this server can.
@@ -250,7 +265,6 @@ impl Ctx {
                         server.0, server.1, client.0, client.1, at.0, at.1
                     ));
                     self.anchor.hold(at);
-                    self.last_pt = Some(at);
                     let pct = monitor_scale_pct(at);
                     self.engine.set_source_scale_pct(pct);
                     if let Some(m) = monitor_at(at) {
@@ -259,19 +273,34 @@ impl Ctx {
                             (m.bottom - m.top).max(0) as u32,
                         );
                     }
-                    // The veil goes up and the cursor goes blank before the
-                    // cursor is put on the anchor, here in the hook, on the
-                    // thread the veil belongs to: shown later from the
-                    // message loop, the cursor was seen in the middle of the
-                    // monitor for a moment on its way to the client.
+                    // The veil goes up and the cursor goes blank here in the
+                    // hook, on the thread the veil belongs to: shown later
+                    // from the message loop, the cursor was seen in the
+                    // middle of the monitor for a moment on its way to the
+                    // client. The blank takes only once the veil gets
+                    // `WM_SETCURSOR`, which puts the cursor on the anchor.
                     let veil = monitor_at(server).unwrap_or_else(virtual_screen);
                     VEIL_AT.with(|v| v.set(veil));
                     show_veil(veil);
                     unsafe { SetCursor(null_mut()) };
-                    warp = Some(at);
+                    self.warped_from = None;
+                    if VEIL.with(|v| v.get()).is_null() {
+                        self.hold_pending = None;
+                        self.last_pt = Some(at);
+                        warp = Some(at);
+                    } else {
+                        let mut p = POINT { x: 0, y: 0 };
+                        let here = if unsafe { GetCursorPos(&mut p) } != 0 {
+                            (p.x, p.y)
+                        } else {
+                            server
+                        };
+                        self.last_pt = Some(here);
+                        self.hold_pending = Some(Instant::now());
+                    }
                     unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_VEIL, 1, 0) };
                     // A file drag came along: its button is let go here
-                    // once the cursor is on the anchor under the veil.
+                    // once the cursor is under the veil.
                     let carried = self.engine.drag_buttons();
                     if carried != 0 {
                         unsafe {
@@ -291,6 +320,8 @@ impl Ctx {
                 }
                 Out::Left { reason, warp: to } => {
                     self.last_pt = None;
+                    self.hold_pending = None;
+                    self.warped_from = None;
                     unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_VEIL, 0, 0) };
                     let _ = self.events.send(Event::Send(Msg::Leave));
                     let _ = self.log.send(format!(
@@ -333,7 +364,12 @@ impl Ctx {
                     // Not swallowing it keeps Windows' sub-pixel remainder,
                     // which a cursor held in place loses.
                     let pt = (info.pt.x, info.pt.y);
-                    let from = self.last_pt.or(self.anchor.held()).unwrap_or(pt);
+                    let from = measure_from(
+                        pt,
+                        self.last_pt,
+                        self.anchor.held(),
+                        self.warped_from.take(),
+                    );
                     self.last_pt = Some(pt);
                     let (dx, dy) = (pt.0 - from.0, pt.1 - from.1);
                     if dx != 0 || dy != 0 {
@@ -344,9 +380,31 @@ impl Ctx {
                         // cursor at the edge; Windows must not move it on.
                         return true;
                     }
-                    if let Some((ax, ay)) = self.anchor.held()
-                        && ((pt.0 - ax).abs() > RECENTER_AT || (pt.1 - ay).abs() > RECENTER_AT)
+                    if let Some(since) = self.hold_pending {
+                        if since.elapsed() < BLANK_WAIT {
+                            // Not on the anchor yet: the veil puts it there.
+                            return false;
+                        }
+                        // No `WM_SETCURSOR` came (another window holds the
+                        // mouse capture, say): put on the anchor as before,
+                        // or the cursor stays held at the edge.
+                        self.hold_pending = None;
+                        if let Some((ax, ay)) = self.anchor.held() {
+                            unsafe { SetCursorPos(ax, ay) };
+                            self.last_pt = Some((ax, ay));
+                            if proto::status::verbose() {
+                                self.log(format!(
+                                    "enter: the veil did not blank the cursor within {} ms; put on the anchor from the hook",
+                                    BLANK_WAIT.as_millis()
+                                ));
+                            }
+                            return true;
+                        }
+                    }
+                    if let Some(at) = self.anchor.held()
+                        && far_from(pt, at)
                     {
+                        let (ax, ay) = at;
                         // Put back here, inside the hook, with this move
                         // swallowed: Windows works out the next move only
                         // after the hook returns, so it starts from the
@@ -434,6 +492,40 @@ impl Ctx {
         }
     }
 
+    /// The veil blanked the cursor: puts it on the anchor if it is not there
+    /// yet. Returns where it was put.
+    fn on_blank(&mut self) -> Option<(i32, i32)> {
+        let since = self.hold_pending.take()?;
+        if !self.engine.is_remote() {
+            return None;
+        }
+        let at = self.anchor.held()?;
+        let mut p = POINT { x: 0, y: 0 };
+        let here = if unsafe { GetCursorPos(&mut p) } != 0 {
+            (p.x, p.y)
+        } else {
+            self.last_pt.unwrap_or(at)
+        };
+        self.warped_from = Some(here);
+        self.last_pt = Some(at);
+        if proto::status::verbose() {
+            let client = self
+                .engine
+                .virtual_cursor()
+                .map(|(x, y)| format!(", client cursor ({x}, {y})"))
+                .unwrap_or_default();
+            self.log(format!(
+                "enter: cursor blank after {:.1} ms, put on the anchor ({}, {}) from ({}, {}){client}",
+                since.elapsed().as_secs_f64() * 1000.0,
+                at.0,
+                at.1,
+                here.0,
+                here.1
+            ));
+        }
+        Some(at)
+    }
+
     /// At most one line per second, only while something happens and only when
     /// verbose logging is on.
     /// Whether the mouse hook stopped seeing moves while remote: none came in
@@ -480,6 +572,27 @@ impl Ctx {
     /// Logs a line through the `capture-log` thread (see [`capture_thread`]).
     fn log(&self, line: String) {
         let _ = self.log.send(line);
+    }
+}
+
+/// Whether `pt` is far enough from the anchor `at` to put the cursor back.
+fn far_from(pt: (i32, i32), at: (i32, i32)) -> bool {
+    (pt.0 - at.0).abs() > RECENTER_AT || (pt.1 - at.1).abs() > RECENTER_AT
+}
+
+/// Where a hooked move to `pt` while remote is measured from: the last
+/// hooked position, else the anchor. Right after the veil put the cursor on
+/// the anchor from `warped_from`, a move Windows had already worked out from
+/// there lands far from the anchor: it is measured from there instead.
+fn measure_from(
+    pt: (i32, i32),
+    last: Option<(i32, i32)>,
+    anchor: Option<(i32, i32)>,
+    warped_from: Option<(i32, i32)>,
+) -> (i32, i32) {
+    match (warped_from, anchor) {
+        (Some(w), Some(a)) if far_from(pt, a) => w,
+        _ => last.or(anchor).unwrap_or(pt),
     }
 }
 
@@ -1032,6 +1145,10 @@ unsafe extern "system" fn veil_proc(
     match msg {
         WM_SETCURSOR => {
             unsafe { SetCursor(null_mut()) };
+            // Blank now: the cursor goes on the anchor without being seen.
+            if let Some((x, y)) = with_ctx(|c| c.on_blank()).flatten() {
+                unsafe { SetCursorPos(x, y) };
+            }
             1
         }
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
@@ -1286,6 +1403,8 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
             stats: Stats::default(),
             last_abs: None,
             last_pt: None,
+            hold_pending: None,
+            warped_from: None,
             log: log_tx.clone(),
             sink: p.sink,
             sink_out: Vec::new(),
@@ -1353,5 +1472,47 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
         log!("input capture stopped while remote, local input released");
     } else {
         log!("input capture stopped");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moves_are_measured_from_the_last_position_else_the_anchor() {
+        assert_eq!(
+            measure_from((2559, 480), Some((2558, 480)), Some((1280, 720)), None),
+            (2558, 480)
+        );
+        assert_eq!(
+            measure_from((1290, 720), None, Some((1280, 720)), None),
+            (1280, 720)
+        );
+        assert_eq!(measure_from((5, 6), None, None, None), (5, 6));
+    }
+
+    #[test]
+    fn a_move_worked_out_before_the_veil_put_the_cursor_on_the_anchor_is_measured_from_before() {
+        // Worked out from the border, where the cursor was: 3 px, not 1279.
+        assert_eq!(
+            measure_from(
+                (2559, 482),
+                Some((1280, 720)),
+                Some((1280, 720)),
+                Some((2556, 480))
+            ),
+            (2556, 480)
+        );
+        // Worked out from the anchor: measured from there as always.
+        assert_eq!(
+            measure_from(
+                (1284, 721),
+                Some((1280, 720)),
+                Some((1280, 720)),
+                Some((2556, 480))
+            ),
+            (1280, 720)
+        );
     }
 }
