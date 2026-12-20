@@ -1591,6 +1591,59 @@ mod tests {
         assert!(p.to_empty(2, at(20_000)).is_empty(), "another copy");
     }
 
+    /// The processor time this thread took so far: unlike the time that
+    /// passed, not longer while other programs keep the processors busy.
+    #[cfg(unix)]
+    fn thread_time() -> Duration {
+        use std::ffi::{c_int, c_long};
+        #[repr(C)]
+        struct Timespec {
+            sec: c_long,
+            nsec: c_long,
+        }
+        unsafe extern "C" {
+            fn clock_gettime(clock: c_int, t: *mut Timespec) -> c_int;
+        }
+        #[cfg(target_os = "macos")]
+        const CLOCK_THREAD_CPUTIME_ID: c_int = 16;
+        #[cfg(not(target_os = "macos"))]
+        const CLOCK_THREAD_CPUTIME_ID: c_int = 3;
+        let mut t = Timespec { sec: 0, nsec: 0 };
+        // SAFETY: `t` is writable for the call.
+        assert_eq!(unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut t) }, 0);
+        Duration::new(t.sec as u64, t.nsec as u32)
+    }
+
+    #[cfg(windows)]
+    fn thread_time() -> Duration {
+        use std::ffi::c_void;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThread() -> *mut c_void;
+            fn GetThreadTimes(
+                thread: *mut c_void,
+                created: *mut u64,
+                exited: *mut u64,
+                kernel: *mut u64,
+                user: *mut u64,
+            ) -> i32;
+        }
+        let (mut created, mut exited, mut kernel, mut user) = (0u64, 0u64, 0u64, 0u64);
+        // SAFETY: four writable FILETIMEs (two u32 each, as a u64) for the
+        // call, about this thread.
+        let ok = unsafe {
+            GetThreadTimes(
+                GetCurrentThread(),
+                &mut created,
+                &mut exited,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        assert_ne!(ok, 0);
+        Duration::from_nanos((kernel + user) * 100)
+    }
+
     #[test]
     fn a_copy_of_many_files_is_kept_track_of_without_slowing_down() {
         const N: usize = 100_000;
@@ -1600,7 +1653,7 @@ mod tests {
         let mut p = Placements::default();
         let t0 = Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
-        let started = Instant::now();
+        let started = thread_time();
         p.own(&f, t0);
         p.opened(1, t0);
         for i in (0..N).rev() {
@@ -1615,7 +1668,7 @@ mod tests {
         assert_eq!(empty[0], "f0");
         assert_eq!(empty[N - 1], format!("f{}", N - 1), "in order");
         assert!(p.to_empty(1, at(6000)).is_empty());
-        let took = started.elapsed();
+        let took = thread_time() - started;
         assert!(took < Duration::from_secs(5), "took {took:?}");
     }
 

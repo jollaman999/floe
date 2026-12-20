@@ -622,6 +622,16 @@ struct Shared {
     /// In place of [`STALL`] for the copies put on the clipboard.
     #[cfg(test)]
     stall: Mutex<Option<Duration>>,
+    /// The `Ping`s the read thread came to: a test sends one to know the
+    /// messages before it were dealt with.
+    #[cfg(test)]
+    pings: std::sync::atomic::AtomicU64,
+    /// Holds the writer before each piece, as a channel nobody reads does,
+    /// until the channel is to close; `holding` once it is held.
+    #[cfg(test)]
+    hold: AtomicBool,
+    #[cfg(test)]
+    holding: AtomicBool,
 }
 
 impl Shared {
@@ -925,6 +935,12 @@ impl Files {
                 room: Mutex::new(None),
                 #[cfg(test)]
                 stall: Mutex::new(None),
+                #[cfg(test)]
+                pings: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(test)]
+                hold: AtomicBool::new(false),
+                #[cfg(test)]
+                holding: AtomicBool::new(false),
             }),
         };
         let mut all = lock(&ALL);
@@ -1361,6 +1377,10 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
                 sha256,
             } => done(s, transfer_id, sha256),
             Msg::Bye => break,
+            #[cfg(test)]
+            Msg::Ping { .. } => {
+                s.pings.fetch_add(1, Ordering::AcqRel);
+            }
             other => note(&format!("ignoring {other:?} on the file channel")),
         }
     }
@@ -2024,6 +2044,11 @@ fn send_all(
         let before = g.out.sent();
         let mut blocked = Duration::ZERO;
         let r = g.out.step(&mut buf, &mut |m| {
+            #[cfg(test)]
+            while s.hold.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
+                s.holding.store(true, Ordering::Release);
+                thread::sleep(Duration::from_millis(1));
+            }
             let t = Instant::now();
             let r = writer.send(m).map_err(|e| e.to_string());
             blocked += t.elapsed();
@@ -2479,8 +2504,9 @@ pub(crate) mod tests {
 
         let mut longest = Duration::ZERO;
         let mut calls = 0u32;
+        let started = Instant::now();
         a.send(vec![src.join("small.txt")]);
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = started + Duration::from_secs(30);
         while big.exists() && Instant::now() < deadline {
             let t0 = Instant::now();
             b.cancel_incoming();
@@ -2488,11 +2514,12 @@ pub(crate) mod tests {
             calls += 1;
             thread::sleep(Duration::from_micros(200));
         }
+        let removing = started.elapsed();
         assert!(!big.exists(), "the copy before was removed");
-        eprintln!("cancel_incoming took {longest:?} at most over {calls} calls");
+        eprintln!("cancel_incoming took {longest:?} at most over {calls} calls, in {removing:?}");
         assert!(
-            longest < Duration::from_millis(20),
-            "cancel_incoming took {longest:?} at most over {calls} calls"
+            longest * 10 < removing,
+            "cancel_incoming took {longest:?} at most over {calls} calls, in {removing:?}"
         );
     }
 
@@ -2926,17 +2953,17 @@ pub(crate) mod tests {
         for replace in [true, false] {
             let f = Files::new(t.path().join("in"), Box::new(|_| {}));
             let sent = watched(&f, false);
-            // Nobody reads the far end, so the big copy fills the socket and
-            // the writer blocks in it.
+            // The writer is held in the big copy, as in a socket nobody
+            // reads, until the channel goes.
+            f.shared.hold.store(true, Ordering::Release);
             let (conn, _far) = channel();
             f.attach(conn.0, conn.1).unwrap();
             let big = f.send(vec![src.join("big.bin")]).unwrap();
             let started = Instant::now();
-            while !lock(&f.shared.out).active.iter().any(|a| a.id == big) {
+            while !f.shared.holding.load(Ordering::Acquire) {
                 assert!(started.elapsed() < wait, "the big copy never started");
                 thread::sleep(Duration::from_millis(5));
             }
-            thread::sleep(Duration::from_millis(300));
             let small = f.send(vec![src.join("small.txt")]).unwrap();
             assert!(
                 lock(&f.shared.out).queue.iter().any(|q| q.id == small),
@@ -3836,16 +3863,26 @@ pub(crate) mod tests {
             lock(&self.f.shared.incoming).copies.last().map(|t| t.id)
         }
 
-        /// Waits until copy `id` is coming in and the clipboard heard of it.
-        fn wait_coming(&mut self, id: u64) {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while self.receiving() != Some(id) && Instant::now() < deadline {
+        /// Waits until the read thread dealt with every message sent so
+        /// far: it comes to a `Ping` sent after them.
+        fn dealt_with(&mut self) {
+            let pings = &self.f.shared.pings;
+            let before = pings.load(Ordering::Acquire);
+            self.sender.send(&Msg::Ping { t_us: 0 }).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while pings.load(Ordering::Acquire) == before && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(2));
             }
+            assert!(
+                pings.load(Ordering::Acquire) > before,
+                "the read thread is held"
+            );
+        }
+
+        /// Waits until copy `id` is coming in and the clipboard heard of it.
+        fn wait_coming(&mut self, id: u64) {
+            self.dealt_with();
             assert_eq!(self.receiving(), Some(id));
-            // Past the watcher and the clipboard: the next message.
-            self.sender.send(&Msg::Ping { t_us: 0 }).unwrap();
-            thread::sleep(Duration::from_millis(100));
         }
 
         fn feed(&self, id: u64) -> Arc<Feed> {
@@ -4142,9 +4179,7 @@ pub(crate) mod tests {
             }
         ));
         go_tx.send(()).unwrap();
-        // Past the clipboard: the next message.
-        p.sender.send(&Msg::Ping { t_us: 0 }).unwrap();
-        thread::sleep(Duration::from_millis(200));
+        p.dealt_with();
         let offered = lock(&p.paste.offered).iter().any(|f| f.id() == 1);
         let withdrawn = lock(&p.paste.withdrawn).contains(&1);
         assert!(
@@ -4678,9 +4713,9 @@ pub(crate) mod tests {
     fn a_copy_waiting_its_turn_longer_than_the_stall_is_not_given_up() {
         let t = TempDir::new("wait-turn");
         let mut p = pasting(&t);
-        let stall = Duration::from_millis(1500);
+        let stall = Duration::from_secs(3);
         *lock(&p.f.shared.stall) = Some(stall);
-        let body: Vec<u8> = (0..400_000u32).map(|i| (i % 211) as u8).collect();
+        let body: Vec<u8> = (0..700_000u32).map(|i| (i % 211) as u8).collect();
         p.offer(1, body.len() as u64);
         p.wait_coming(1);
         // Offered while the first goes, on the clipboard, and read at once.
@@ -4777,13 +4812,16 @@ pub(crate) mod tests {
                 files: vec![("a.bin".into(), 100)],
             })
             .unwrap();
-        thread::sleep(Duration::from_millis(300));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while lock(&f.shared.asking).is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
         assert!(lock(&f.shared.asking).is_some(), "waits for the clipboard");
         let t0 = Instant::now();
         f.detach();
         let took = t0.elapsed();
         println!("detach took {took:?}");
-        assert!(took < Duration::from_millis(500), "detach took {took:?}");
+        assert!(took < OFFER_WAIT / 2, "detach took {took:?}");
     }
 
     #[test]

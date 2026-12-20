@@ -683,9 +683,15 @@ pub fn remove_dir(dir: &Path) {
 /// still kept. For the end of the program: what keeps them reads them for
 /// this program (a [`super::stream::Feed`]), so nothing does after it.
 pub fn remove_kept_asked() {
+    remove_kept_asked_of(|_| true);
+}
+
+/// [`remove_kept_asked`] of the folders `which` picks.
+fn remove_kept_asked_of(which: impl Fn(&Path) -> bool) {
     let asked: Vec<PathBuf> = {
         let mut kept = super::lock(&KEPT);
-        let (go, stay): (Vec<Kept>, Vec<Kept>) = kept.drain(..).partition(|k| k.remove);
+        let (go, stay): (Vec<Kept>, Vec<Kept>) =
+            kept.drain(..).partition(|k| k.remove && which(&k.dir));
         *kept = stay;
         go.into_iter().map(|k| k.dir).collect()
     };
@@ -868,7 +874,7 @@ mod tests {
         fs::create_dir_all(&stays).unwrap();
         let (a, b) = (keep(&asked), keep(&stays));
         remove_dir(&asked);
-        remove_kept_asked();
+        remove_kept_asked_of(|d| d.starts_with(&root));
         assert!(!asked.exists() && !part_mark(&asked).exists());
         assert!(stays.exists());
         drop((a, b));
