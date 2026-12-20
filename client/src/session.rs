@@ -861,10 +861,30 @@ mod tests {
         (rx, server.udp_tx_key(), tx, to)
     }
 
+    /// Drains until `done` holds or a second has passed, adding up what each
+    /// drain passed over. A datagram sent on loopback can still be on its way
+    /// when `send_to` returns (seen on macOS), so one drain may find only part
+    /// of what was sent.
+    fn drain_until(
+        rx: &mut MotionReceiver,
+        first: (i32, i32),
+        done: impl Fn(&MotionReceiver, (i32, i32)) -> bool,
+    ) -> ((i32, i32), u64) {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let (mut latest, mut superseded) = drain_newest(rx, first);
+        while !done(rx, latest) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+            let (l, s) = drain_newest(rx, latest);
+            latest = l;
+            superseded += s;
+        }
+        (latest, superseded)
+    }
+
     #[test]
     fn drain_keeps_the_newest_accepted_and_leaves_the_socket_blocking() {
         let (mut rx, key, tx, to) = motion_pair();
-        // Waiting in the socket: 0, 2, a late 1, garbage, 3, 3 again, 4.
+        // Sent: 0, 2, a late 1, garbage, 3, 3 again, 4.
         for p in [
             &key.seal(0, 0, 10, 1)[..],
             &key.seal(2, 0, 12, 1),
@@ -878,7 +898,13 @@ mod tests {
         }
         let (first, _) = rx.recv().unwrap();
         assert_eq!((first.seq, first.x), (0, 10));
-        assert_eq!(drain_newest(&mut rx, (first.x, first.y)), ((14, 1), 3));
+        let all_in = |rx: &MotionReceiver, at: (i32, i32)| {
+            at == (14, 1) && (rx.dropped_stale(), rx.dropped_bad()) == (2, 1)
+        };
+        assert_eq!(
+            drain_until(&mut rx, (first.x, first.y), all_in),
+            ((14, 1), 3)
+        );
         assert_eq!((rx.dropped_stale(), rx.dropped_bad()), (2, 1));
 
         // Nothing waiting: the drain returns at once with the position given.
@@ -912,7 +938,8 @@ mod tests {
         tx.send_to(&key.seal(5, 0, 15, 1), to).unwrap();
         let (m, _) = rx.recv().unwrap();
         assert_eq!((m.seq, m.x), (6, 16));
-        assert_eq!(drain_newest(&mut rx, (m.x, m.y)), ((16, 1), 0));
+        let all_in = |rx: &MotionReceiver, _: (i32, i32)| rx.dropped_stale() == 4;
+        assert_eq!(drain_until(&mut rx, (m.x, m.y), all_in), ((16, 1), 0));
         assert_eq!((rx.dropped_stale(), rx.dropped_bad()), (4, 1));
     }
 
