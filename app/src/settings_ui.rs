@@ -162,6 +162,14 @@ enum T {
     HelperNoSettings,
     HelperNoKey,
     HelperFailed,
+    CannotConnect,
+    WhyRefused,
+    WhyTimedOut,
+    WhyUnreachable,
+    WhyClosed,
+    WhySecret,
+    WhyNotFloe,
+    WhyServerChanged,
 }
 
 impl T {
@@ -386,6 +394,14 @@ impl T {
                 "It did not work; an administrator can read why in {log}",
                 "되지 않았습니다. 관리자는 {log} 에서 이유를 볼 수 있습니다",
             ),
+            CannotConnect => ("Cannot connect ({why})", "연결할 수 없음({why})"),
+            WhyRefused => ("refused", "거부됨"),
+            WhyTimedOut => ("no answer", "응답 없음"),
+            WhyUnreachable => ("unreachable", "닿지 않음"),
+            WhyClosed => ("closed while connecting", "연결 도중 끊김"),
+            WhySecret => ("secret differs", "비밀 다름"),
+            WhyNotFloe => ("not a Floe server", "Floe 서버 아님"),
+            WhyServerChanged => ("server key changed", "서버 키 바뀜"),
         };
         match lang {
             Lang::En => en,
@@ -1123,6 +1139,70 @@ impl T {
                 "Das hat nicht geklappt; ein Administrator findet den Grund in {log}",
                 "Cela n'a pas fonctionné ; un administrateur peut en lire la raison dans {log}",
                 "No funcionó; un administrador puede leer el motivo en {log}",
+            ],
+            CannotConnect => [
+                "接続できません（{why}）",
+                "无法连接（{why}）",
+                "無法連線（{why}）",
+                "Keine Verbindung ({why})",
+                "Connexion impossible ({why})",
+                "No se puede conectar ({why})",
+            ],
+            WhyRefused => [
+                "拒否",
+                "被拒绝",
+                "被拒絕",
+                "abgewiesen",
+                "refusée",
+                "rechazada",
+            ],
+            WhyTimedOut => [
+                "応答なし",
+                "无响应",
+                "無回應",
+                "keine Antwort",
+                "pas de réponse",
+                "sin respuesta",
+            ],
+            WhyUnreachable => [
+                "届かない",
+                "无法到达",
+                "無法到達",
+                "nicht erreichbar",
+                "injoignable",
+                "inalcanzable",
+            ],
+            WhyClosed => [
+                "接続中に切断",
+                "连接中被断开",
+                "連線中被中斷",
+                "beim Verbinden getrennt",
+                "fermée pendant la connexion",
+                "cerrada al conectar",
+            ],
+            WhySecret => [
+                "シークレット不一致",
+                "密钥不符",
+                "密鑰不符",
+                "anderes Geheimnis",
+                "secret différent",
+                "secreto distinto",
+            ],
+            WhyNotFloe => [
+                "Floe サーバーではない",
+                "不是 Floe 服务器",
+                "不是 Floe 伺服器",
+                "kein Floe-Server",
+                "pas un serveur Floe",
+                "no es un servidor de Floe",
+            ],
+            WhyServerChanged => [
+                "サーバーの鍵が変更",
+                "服务器密钥已变",
+                "伺服器金鑰已變",
+                "Serverschlüssel geändert",
+                "clé du serveur changée",
+                "clave del servidor cambiada",
             ],
         };
         match lang {
@@ -2131,10 +2211,7 @@ impl SettingsApp {
             // a title changing that often makes the window stutter while resized.
             self.live = Some((
                 Instant::now(),
-                crate::live::read_running(self.lang).map(|r| match r.peer {
-                    Some(p) => format!("{} \u{b7} {p}", r.status),
-                    None => r.status,
-                }),
+                crate::live::read_running(self.lang).map(|r| r.title),
             ));
         }
         let live = self
@@ -3837,6 +3914,24 @@ pub fn tray_labels_in(lang: Lang) -> [String; tray::LABEL_COUNT] {
     ]
 }
 
+/// What the window title says of a client that cannot connect for `why`, in
+/// `lang`: short, without the server, which the title names after it. `None`
+/// for a reason it has no words for.
+pub fn cannot_connect(why: proto::status::Failure, lang: Lang) -> Option<String> {
+    use proto::status::Failure;
+    let why = match why {
+        Failure::Other => return None,
+        Failure::Refused => T::WhyRefused,
+        Failure::TimedOut => T::WhyTimedOut,
+        Failure::Unreachable => T::WhyUnreachable,
+        Failure::Closed => T::WhyClosed,
+        Failure::SecretMismatch => T::WhySecret,
+        Failure::NotFloe => T::WhyNotFloe,
+        Failure::ServerChanged => T::WhyServerChanged,
+    };
+    Some(T::CannotConnect.text(lang).replace("{why}", why.text(lang)))
+}
+
 /// Asks for an inner size of `size`. The window is not resizable: its
 /// smallest and largest size are its size, and a Wayland compositor holds it
 /// to those.
@@ -4080,6 +4175,7 @@ impl eframe::App for InfoApp {
                                 status,
                                 peer,
                                 detail,
+                                ..
                             }) => {
                                 egui::Grid::new("running").num_columns(2).show(ui, |ui| {
                                     let role = if role == "server" {

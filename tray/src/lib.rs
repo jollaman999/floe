@@ -101,7 +101,7 @@ impl View {
         };
         let peer_line = match (role, s.state) {
             (_, LinkState::Connecting) => None,
-            _ if s.peer.is_empty() => None,
+            _ if s.peer.is_empty() || status_line.contains(s.peer.as_str()) => None,
             (Role::Server, _) => Some(format!("{}: {}", label(7), s.peer)),
             (Role::Client, _) => Some(format!("{}: {}", label(8), s.peer)),
         };
@@ -478,7 +478,7 @@ mod tests {
                 .starts_with("Cannot connect to 10.0.0.1:24900: x")
         );
         assert!(v.status_line.ends_with('…'));
-        assert_eq!(v.peer_line.as_deref(), Some("Server: 10.0.0.1:24900"));
+        assert_eq!(v.peer_line, None, "the line names the server already");
 
         let v = View::new(
             Role::Client,
@@ -538,6 +538,14 @@ mod tests {
         for f in all {
             assert!(!line(f).contains('{'), "{f:?}");
         }
+        // The server under the line only when the line does not name it.
+        let peer = |f| View::new(Role::Client, &s(f)).peer_line;
+        assert_eq!(peer(Failure::Refused), None);
+        assert_eq!(peer(Failure::Other), None);
+        assert_eq!(
+            peer(Failure::SecretMismatch).as_deref(),
+            Some("Server: 10.0.0.1:24900")
+        );
     }
 
     #[test]

@@ -337,6 +337,9 @@ pub struct Running {
     /// The error in full, as the log has it, when `status` says it in
     /// other words.
     pub detail: Option<String>,
+    /// The state and the other end for a window title, short, the other
+    /// end named once.
+    pub title: String,
 }
 
 /// The running server or client, if one runs, in the words of `lang`.
@@ -353,6 +356,7 @@ fn running_of(text: &str, lang: Lang) -> Option<Running> {
         let status = lines.next()?.to_string();
         let peer = lines.next().filter(|p| !p.is_empty()).map(str::to_string);
         return Some(Running {
+            title: joined(&status, peer.as_deref()),
             role,
             status,
             peer,
@@ -366,6 +370,19 @@ fn running_of(text: &str, lang: Lang) -> Option<Running> {
     };
     let labels = crate::settings_ui::tray_labels_in(lang);
     let view = tray::View::in_labels(as_role, &snap, &labels);
+    let short = if as_role == tray::Role::Client
+        && snap.state == LinkState::Error
+        && snap.mismatch.is_none()
+    {
+        crate::settings_ui::cannot_connect(snap.failure, lang)
+    } else {
+        None
+    };
+    let title = match short {
+        Some(s) if snap.peer.is_empty() => s,
+        Some(s) => format!("{s} \u{b7} {}", snap.peer),
+        None => joined(&view.status_line, view.peer_line.as_deref()),
+    };
     let detail = (snap.state == LinkState::Error && view.status_line != snap.error)
         .then_some(snap.error)
         .filter(|e| !e.is_empty());
@@ -374,7 +391,16 @@ fn running_of(text: &str, lang: Lang) -> Option<Running> {
         status: view.status_line,
         peer: view.peer_line,
         detail,
+        title,
     })
+}
+
+/// `status`, and `peer` after it when there is one.
+fn joined(status: &str, peer: Option<&str>) -> String {
+    match peer {
+        Some(p) => format!("{status} \u{b7} {p}"),
+        None => status.to_string(),
+    }
 }
 
 /// The role (`server` or `client`) of the running one, if one runs.
@@ -587,6 +613,7 @@ mod tests {
                 status: "Connected".into(),
                 peer: Some("Client: desk (10.0.0.2)".into()),
                 detail: None,
+                title: "Connected \u{b7} Client: desk (10.0.0.2)".into(),
             }
         );
         assert_eq!(run(Lang::Ko).status, "연결됨");
@@ -636,6 +663,7 @@ mod tests {
                 status: "Verbunden".into(),
                 peer: Some("Server: h".into()),
                 detail: None,
+                title: "Verbunden \u{b7} Server: h".into(),
             })
         );
     }
@@ -673,6 +701,56 @@ mod tests {
         let text = status_text(tray::Role::Client, &s.snapshot(), "");
         let other = running_of(text.trim(), Lang::Ko).unwrap();
         assert_eq!((other.status.as_str(), other.detail), (error, None));
+    }
+
+    #[test]
+    fn the_title_says_why_in_a_few_words_and_the_server_once() {
+        let addr = "10.0.0.1:24900";
+        let s = Status::new();
+        s.set_connecting(addr);
+        let error =
+            "Cannot connect to 10.0.0.1:24900: i/o error: Connection reset by peer (os error 104)";
+        let text = |f| {
+            s.set_failed(f, error);
+            status_text(tray::Role::Client, &s.snapshot(), "")
+        };
+        let closed = text(Failure::Closed);
+        let run = |lang| running_of(closed.trim(), lang).unwrap();
+        assert_eq!(
+            run(Lang::Ko).title,
+            "연결할 수 없음(연결 도중 끊김) \u{b7} 10.0.0.1:24900"
+        );
+        assert_eq!(
+            run(Lang::En).title,
+            "Cannot connect (closed while connecting) \u{b7} 10.0.0.1:24900"
+        );
+        for (f, _) in FAILURES {
+            let text = text(f);
+            for lang in Lang::ALL {
+                let r = running_of(text.trim(), lang).unwrap();
+                let shown = format!("{lang:?} {f:?}: {r:?}");
+                assert_eq!(r.title.matches(addr).count(), 1, "{shown}");
+                assert!(r.title.ends_with(&format!(" \u{b7} {addr}")), "{shown}");
+                assert!(!r.title.contains("{why}"), "{shown}");
+                assert_ne!(r.title, joined(&r.status, r.peer.as_deref()), "{shown}");
+                // The info window's lines name it once too.
+                let lines = joined(&r.status, r.peer.as_deref());
+                assert_eq!(lines.matches(addr).count(), 1, "{shown}");
+                assert_eq!(r.detail.as_deref(), Some(error), "{shown}");
+            }
+        }
+        // A reason without words: its sentence, the server in it once.
+        let r = running_of(text(Failure::Other).trim(), Lang::Ko).unwrap();
+        assert_eq!(r.title.matches(addr).count(), 1, "{r:?}");
+        assert!(r.title.starts_with("Cannot connect to"), "{r:?}");
+        // A server's state is as it was.
+        let server = Status::new();
+        server.set_connected("desk (10.0.0.2)");
+        let text = status_text(tray::Role::Server, &server.snapshot(), "");
+        assert_eq!(
+            running_of(text.trim(), Lang::Ko).unwrap().title,
+            "연결됨 \u{b7} 클라이언트: desk (10.0.0.2)"
+        );
     }
 
     #[test]
