@@ -74,6 +74,49 @@ pub fn descriptor(entries: &[Entry]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// `TYMED_HGLOBAL` and `TYMED_ISTREAM`, the media of stored formats.
+const TYMED_MEMORY: u32 = 0x1;
+const TYMED_STREAM: u32 = 0x4;
+
+/// How a format another program stored with `SetData` goes back to a
+/// `GetData` that takes the media `tymed` (`TYMED_*` bits), whichever
+/// medium it came in: as memory when it takes that, else as a stream. The
+/// shell's drag image helper stores `DragContext` as a stream.
+#[derive(Debug, PartialEq, Eq)]
+enum Medium {
+    Memory,
+    Stream,
+}
+
+fn medium_for(tymed: u32) -> Option<Medium> {
+    if tymed & TYMED_MEMORY != 0 {
+        Some(Medium::Memory)
+    } else if tymed & TYMED_STREAM != 0 {
+        Some(Medium::Stream)
+    } else {
+        None
+    }
+}
+
+/// All a stream holds, read with `read` (the bytes it put in the buffer,
+/// 0 at the end, `None` on an error), or `None` when it fails or holds
+/// more than `max` bytes.
+fn read_all(mut read: impl FnMut(&mut [u8]) -> Option<usize>, max: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match read(&mut buf)? {
+            0 => return Some(out),
+            n => {
+                if out.len() + n > max {
+                    return None;
+                }
+                out.extend_from_slice(&buf[..n.min(buf.len())]);
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 pub use imp::{AddRef, Contents, Log, Offered, QueryInterface, query};
 
@@ -106,10 +149,11 @@ mod imp {
     use windows_sys::Win32::System::Ole::ReleaseStgMedium;
     use windows_sys::Win32::UI::Shell::{
         CFSTR_FILECONTENTS, FD_ATTRIBUTES, FD_FILESIZE, FD_PROGRESSUI, FD_UNICODE, FILEDESCRIPTORW,
-        SHCreateStdEnumFmtEtc,
+        SHCreateMemStream, SHCreateStdEnumFmtEtc,
     };
     use windows_sys::core::{BOOL, GUID, HRESULT};
 
+    use super::{Medium, medium_for, read_all};
     use crate::files::stream::{Feed, Reader};
 
     /// Where a log line goes.
@@ -137,6 +181,8 @@ mod imp {
         assert!(FD_FILESIZE as u32 == super::FD_FILESIZE);
         assert!(FD_PROGRESSUI as u32 == super::FD_PROGRESSUI);
         assert!(FD_UNICODE as u32 == super::FD_UNICODE);
+        assert!(TYMED_HGLOBAL as u32 == super::TYMED_MEMORY);
+        assert!(TYMED_ISTREAM as u32 == super::TYMED_STREAM);
     };
 
     /// A clipboard format by name; an error when it cannot be had.
@@ -148,6 +194,43 @@ mod imp {
                 io::Error::last_os_error()
             )),
             f => Ok(f as u16),
+        }
+    }
+
+    /// All of the `IStream` `stream` from its start, through its table;
+    /// `None` when it fails or holds more than [`SET_DATA_MAX`] bytes.
+    ///
+    /// # Safety
+    /// `stream` is a live `IStream`.
+    unsafe fn read_stream(stream: *mut c_void) -> Option<Vec<u8>> {
+        // SAFETY: as the caller says; `IStream::Read` is fourth in the
+        // table and `IStream::Seek` sixth.
+        unsafe {
+            let vtable = *(stream as *const *const usize);
+            let read: unsafe extern "system" fn(
+                *mut c_void,
+                *mut c_void,
+                u32,
+                *mut u32,
+            ) -> HRESULT = std::mem::transmute(*vtable.add(3));
+            let seek: unsafe extern "system" fn(*mut c_void, i64, u32, *mut u64) -> HRESULT =
+                std::mem::transmute(*vtable.add(5));
+            if seek(stream, 0, STREAM_SEEK_SET as u32, null_mut()) < 0 {
+                return None;
+            }
+            read_all(
+                |buf| {
+                    let mut n = 0u32;
+                    let hr = read(
+                        stream,
+                        buf.as_mut_ptr() as *mut c_void,
+                        buf.len() as u32,
+                        &mut n,
+                    );
+                    (hr >= 0).then_some(n as usize)
+                },
+                SET_DATA_MAX,
+            )
         }
     }
 
@@ -414,7 +497,7 @@ mod imp {
 
         /// The bytes for `format`, if it asks for memory of a format here.
         fn find(&self, format: &FORMATETC) -> Option<Vec<u8>> {
-            if format.tymed & TYMED_HGLOBAL as u32 == 0 {
+            if medium_for(format.tymed) != Some(Medium::Memory) {
                 return None;
             }
             if let Some((_, b)) = self.offered.iter().find(|(cf, _)| *cf == format.cfFormat) {
@@ -422,6 +505,19 @@ mod imp {
                     return None;
                 }
                 return Some(b.clone());
+            }
+            self.stored
+                .borrow()
+                .iter()
+                .find(|(cf, _)| *cf == format.cfFormat)
+                .map(|(_, b)| b.clone())
+        }
+
+        /// The bytes stored for `format`, if it asks for them as a stream
+        /// only.
+        fn find_stream(&self, format: &FORMATETC) -> Option<Vec<u8>> {
+            if medium_for(format.tymed) != Some(Medium::Stream) {
+                return None;
             }
             self.stored
                 .borrow()
@@ -492,6 +588,20 @@ mod imp {
                     m.u.pstm = stream;
                     return S_OK;
                 }
+                if let Some(bytes) = me.find_stream(&*format) {
+                    let Ok(len) = u32::try_from(bytes.len()) else {
+                        return E_OUTOFMEMORY;
+                    };
+                    let stream = SHCreateMemStream(bytes.as_ptr(), len);
+                    if stream.is_null() {
+                        return E_OUTOFMEMORY;
+                    }
+                    let m = &mut *medium;
+                    *m = zeroed();
+                    m.tymed = TYMED_ISTREAM as u32;
+                    m.u.pstm = stream;
+                    return S_OK;
+                }
                 let Some(bytes) = me.find(&*format) else {
                     return DV_E_FORMATETC;
                 };
@@ -531,7 +641,10 @@ mod imp {
             }
             // SAFETY: checked for null.
             let (me, format) = unsafe { (Self::this(this), &*format) };
-            if me.contents_of(format).is_some() || me.find(format).is_some() {
+            if me.contents_of(format).is_some()
+                || me.find(format).is_some()
+                || me.find_stream(format).is_some()
+            {
                 S_OK
             } else {
                 DV_E_FORMATETC
@@ -563,23 +676,30 @@ mod imp {
             if format.is_null() || medium.is_null() {
                 return E_INVALIDARG;
             }
-            // SAFETY: checked for null; the medium is read between lock and
-            // unlock, and released here when the caller gave it away.
+            // SAFETY: checked for null; the memory is read between lock and
+            // unlock, a stream through its own table, and the medium is
+            // released here when the caller gave it away.
             unsafe {
                 let f = &*format;
                 let m = &*medium;
-                if f.tymed & TYMED_HGLOBAL as u32 == 0 || m.tymed != TYMED_HGLOBAL as u32 {
-                    return E_NOTIMPL;
-                }
-                let h = m.u.hGlobal;
-                let size = GlobalSize(h);
                 let mut bytes = None;
-                if size <= SET_DATA_MAX {
-                    let p = GlobalLock(h);
-                    if !p.is_null() {
-                        bytes = Some(std::slice::from_raw_parts(p as *const u8, size).to_vec());
-                        GlobalUnlock(h);
+                if m.tymed == TYMED_HGLOBAL as u32 && f.tymed & TYMED_HGLOBAL as u32 != 0 {
+                    let h = m.u.hGlobal;
+                    let size = GlobalSize(h);
+                    if size <= SET_DATA_MAX {
+                        let p = GlobalLock(h);
+                        if !p.is_null() {
+                            bytes = Some(std::slice::from_raw_parts(p as *const u8, size).to_vec());
+                            GlobalUnlock(h);
+                        }
                     }
+                } else if m.tymed == TYMED_ISTREAM as u32
+                    && f.tymed & TYMED_ISTREAM as u32 != 0
+                    && !m.u.pstm.is_null()
+                {
+                    bytes = read_stream(m.u.pstm as *mut c_void);
+                } else {
+                    return E_NOTIMPL;
                 }
                 if release != 0 {
                     ReleaseStgMedium(medium as *mut STGMEDIUM);
@@ -1080,6 +1200,59 @@ mod imp {
 mod tests {
     use super::*;
     use crate::files::stream::tests::{file, folder};
+
+    #[test]
+    fn stored_formats_go_back_as_memory_else_as_a_stream() {
+        assert_eq!(medium_for(TYMED_MEMORY), Some(Medium::Memory));
+        assert_eq!(
+            medium_for(TYMED_MEMORY | TYMED_STREAM),
+            Some(Medium::Memory)
+        );
+        assert_eq!(medium_for(TYMED_STREAM), Some(Medium::Stream));
+        assert_eq!(medium_for(0x2), None, "a file name only");
+        assert_eq!(medium_for(0), None);
+    }
+
+    /// A reader of `data` in pieces of at most `piece` bytes, failing
+    /// after `fail_after` calls.
+    fn pieces(
+        data: &[u8],
+        piece: usize,
+        fail_after: usize,
+    ) -> impl FnMut(&mut [u8]) -> Option<usize> + '_ {
+        let mut at = 0;
+        let mut calls = 0;
+        move |buf| {
+            calls += 1;
+            if calls > fail_after {
+                return None;
+            }
+            let n = piece.min(buf.len()).min(data.len() - at);
+            buf[..n].copy_from_slice(&data[at..at + n]);
+            at += n;
+            Some(n)
+        }
+    }
+
+    #[test]
+    fn a_stored_stream_is_read_to_its_end() {
+        let data: Vec<u8> = (0..10_000u32).map(|i| i as u8).collect();
+        assert_eq!(
+            read_all(pieces(&data, 3000, 99), 1 << 20),
+            Some(data.clone())
+        );
+        assert_eq!(
+            read_all(pieces(&data, 5000, 99), 1 << 20),
+            Some(data.clone())
+        );
+        assert_eq!(read_all(pieces(&[], 10, 99), 16), Some(Vec::new()));
+        assert_eq!(
+            read_all(pieces(&data, 3000, 99), 10_000),
+            Some(data.clone())
+        );
+        assert_eq!(read_all(pieces(&data, 3000, 99), 9_999), None, "too long");
+        assert_eq!(read_all(pieces(&data, 3000, 2), 1 << 20), None, "failed");
+    }
 
     fn u32_at(b: &[u8], at: usize) -> u32 {
         u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
