@@ -81,20 +81,38 @@ pub struct ClientKeys {
     pub server_monitor: Option<usize>,
 }
 
-/// Characters a client name in a key may have besides ASCII letters and digits.
+/// The most characters a client name may have: as many as error texts and
+/// notifications show of a name the peer chose.
+pub const NAME_MAX: usize = 64;
+
+/// Characters a client name may have besides letters and digits.
 const NAME_PUNCT: &[char] = &['-', '_', '.'];
 
-fn check_name(name: &str) -> Result<(), String> {
-    if name.is_empty()
-        || !name
+/// Whether `name` is made as a client name must be: 1 to [`NAME_MAX`]
+/// letters or digits of any script, `-`, `_` or `.`. No space, control or
+/// direction character, `#` or `=`, so it stays one word in a
+/// `client.NAME.side` line. The settings window and the settings file both
+/// check names with it.
+pub fn name_chars_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().count() <= NAME_MAX
+        && name
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || NAME_PUNCT.contains(&c))
-    {
+            .all(|c| c.is_alphanumeric() || NAME_PUNCT.contains(&c))
+}
+
+/// Whether `name` is the server's own, which no client can have.
+pub fn is_server_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("server")
+}
+
+fn check_name(name: &str) -> Result<(), String> {
+    if !name_chars_ok(name) {
         return Err(format!(
-            "client name {name:?}: use letters, digits, '-', '_' and '.'"
+            "client name {name:?}: use up to {NAME_MAX} letters, digits, '-', '_' or '.'"
         ));
     }
-    if name.eq_ignore_ascii_case("server") {
+    if is_server_name(name) {
         return Err("\"server\" cannot be a client name".into());
     }
     Ok(())
@@ -1204,6 +1222,37 @@ mod tests {
             settings("client.a.side = left\nclient.a.offset = 3\n").unwrap_err(),
             "client a: offset needs align = top, center or bottom"
         );
+    }
+
+    #[test]
+    fn client_names_take_letters_of_any_script_as_the_settings_window_does() {
+        let long = "가나다라마바사아자차카타";
+        let text = format!(
+            "client.노트북.side = left\nclient.{long}.side = top\nclient.{long}.of = 노트북\n\
+             client.old-pc_2.side = right\n"
+        );
+        let cfg = parse(&text).unwrap();
+        let names: Vec<_> = cfg.clients.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["노트북", long, "old-pc_2"]);
+        assert_eq!(cfg.clients[1].of.as_deref(), Some("노트북"));
+        let max = "가".repeat(NAME_MAX);
+        assert!(parse(&format!("client.{max}.side = left\n")).is_ok());
+        for bad in [
+            format!("client.{max}가.side = left\n"),
+            "client.a\u{202e}b.side = left\n".into(),
+            "client.a\u{7}b.side = left\n".into(),
+            "client.a=b.side = left\n".into(),
+            "client.노트북.of = 노 트북\n".into(),
+            "client.SERVER.side = left\n".into(),
+        ] {
+            assert!(parse(&bad).is_err(), "{bad:?}");
+        }
+        for name in ["노트북", long, "desk-2", "a.b", "x"] {
+            assert!(name_chars_ok(name), "{name}");
+        }
+        for name in ["", "a b", "a#b", "a=b", "a\tb", "a\u{200f}b"] {
+            assert!(!name_chars_ok(name), "{name:?}");
+        }
     }
 
     #[test]

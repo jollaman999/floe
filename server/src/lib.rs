@@ -3229,6 +3229,28 @@ mod tests {
     }
 
     #[test]
+    fn a_client_named_in_hangul_is_placed_by_its_name() {
+        let stopped = Arc::new(AtomicU32::new(0));
+        let name = "가나다라마바사아자차카타";
+        let cfg = config(vec![Placement {
+            name: Some(name.into()),
+            ..Placement::unnamed(Side::Right)
+        }]);
+        let (addr, watch) = start(cfg, fake_capture(stopped.clone()), no_clipboard);
+        let mut client = hello(addr, name, 100, 100);
+        assert_eq!(next(&mut client), Msg::Enter { x: 0, y: 7 });
+        let s = watch.get();
+        assert_eq!(s.clients.len(), 1);
+        assert_eq!(s.clients[0].name, name);
+        assert!(s.clients[0].placed);
+        assert_eq!(s.cursor, Cursor::Client(name.into()));
+        client.send(&Msg::Bye).unwrap();
+        wait_for("the capture to stop", || {
+            stopped.load(Ordering::Acquire) == 1
+        });
+    }
+
+    #[test]
     fn the_same_name_again_closes_the_older_connection() {
         let stopped = Arc::new(AtomicU32::new(0));
         let cfg = config(vec![Placement {

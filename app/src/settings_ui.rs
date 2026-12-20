@@ -5169,6 +5169,36 @@ mod tests {
     }
 
     #[test]
+    fn a_screen_named_in_hangul_is_saved_and_read_back() {
+        let (path, dir) = temp_conf("hangul");
+        let (ctx, mut app) = server_app(&path);
+        let mons: Vec<Rect> = two_monitors().iter().map(|m| m.rect).collect();
+        let name = layout::check_name(&app.form().screens, "노트북").unwrap();
+        layout::add(&mons, &mut app.form_mut().screens, name);
+        let long = "가나다라마바사아자차카타";
+        assert_eq!(long.chars().count(), 12);
+        layout::rename(&mut app.form_mut().screens, 1, long).unwrap();
+        frame(&ctx, &mut app, vec![]);
+        assert!(app.save(), "{:?}", app.error());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(&format!("client.{long}.side = ")), "{text}");
+        let cfg = config::load(&path).unwrap();
+        let identity = config::server_identity(Some(&path)).unwrap();
+        let s = config::server_settings(Config::default(), cfg, None, identity).unwrap();
+        let (_, again) = server_app(&path);
+        remove(&path, &dir);
+        let placed: Vec<_> = s.clients.iter().filter_map(|p| p.name.as_deref()).collect();
+        assert!(placed.contains(&long), "{placed:?}");
+        let names: Vec<_> = again
+            .form()
+            .screens
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert!(names.contains(&long), "{names:?}");
+    }
+
+    #[test]
     fn a_save_shows_saved_a_moment_and_a_failed_one_why_until_saved_again() {
         let (path, dir) = temp_conf("notice");
         let (_ctx, mut app) = server_app(&path);

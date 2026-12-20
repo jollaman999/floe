@@ -12,6 +12,8 @@
 
 use server::{Align, Side};
 
+use crate::config;
+
 /// Rectangle in server pixels; `right` and `bottom` are exclusive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {
@@ -422,21 +424,22 @@ pub fn on_monitor(monitors: &[Rect], p: Placement, server_monitor: Option<usize>
     }
 }
 
-/// `name` trimmed, if it can name a new screen: not empty, at most 64 letters,
-/// digits, `-`, `_` or `.`, and not taken.
+/// `name` trimmed, if it can name a new screen: made as the settings file
+/// takes a client name ([`config::name_chars_ok`]), not `server`, and not
+/// taken.
 pub fn check_name(screens: &[Screen], name: &str) -> Result<String, String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("name is required".into());
     }
-    if name.chars().count() > 64
-        || !name
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    {
+    if !config::name_chars_ok(name) {
         return Err(format!(
-            "name {name:?}: use up to 64 letters, digits, -, _ or ."
+            "name {name:?}: use up to {} letters, digits, -, _ or .",
+            config::NAME_MAX
         ));
+    }
+    if config::is_server_name(name) {
+        return Err(format!("name {name:?} is the server's"));
     }
     if index_of(screens, name).is_some() {
         return Err(format!("name {name:?} is taken"));
@@ -953,6 +956,11 @@ mod tests {
         assert!(check_name(&s, "  ").is_err());
         assert!(check_name(&s, "two words").is_err());
         assert!(check_name(&s, &"x".repeat(65)).is_err());
+        assert_eq!(check_name(&s, &"x".repeat(64)), Ok("x".repeat(64)));
+        assert!(check_name(&s, "Server").unwrap_err().contains("server's"));
+        for bad in ["a#b", "a=b", "a\u{7}b", "a\u{202e}b"] {
+            assert!(check_name(&s, bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
