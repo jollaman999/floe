@@ -31,6 +31,7 @@ pub enum E {
     NotHostPort,
     BadRole,
     BadLanguage,
+    BadTheme,
     BadNotify,
     BadSecureDesktop,
     NotOnOff,
@@ -202,7 +203,7 @@ pub enum E {
 
 impl E {
     #[cfg(test)]
-    const ALL: [E; 178] = [
+    const ALL: [E; 179] = [
         E::WeakSecret,
         E::NotASize,
         E::ZeroSize,
@@ -214,6 +215,7 @@ impl E {
         E::NotHostPort,
         E::BadRole,
         E::BadLanguage,
+        E::BadTheme,
         E::BadNotify,
         E::BadSecureDesktop,
         E::NotOnOff,
@@ -511,6 +513,16 @@ impl E {
                 "language: {a} ist keiner von system, en, ko, ja, zh-CN, zh-TW, de, fr, es",
                 "language : {a} n'est pas l'un de system, en, ko, ja, zh-CN, zh-TW, de, fr, es",
                 "language: {a} no es uno de system, en, ko, ja, zh-CN, zh-TW, de, fr, es",
+            ],
+            E::BadTheme => [
+                "theme: {a} is not system, light or dark",
+                "theme 값은 system, light, dark 중 하나여야 합니다: {a}",
+                "theme は system、light、dark のいずれかにしてください: {a}",
+                "theme 必须是 system、light 或 dark，而不是 {a}",
+                "theme 必須是 system、light 或 dark，而不是 {a}",
+                "theme: {a} ist keiner von system, light, dark",
+                "theme : {a} n'est ni system, ni light, ni dark",
+                "theme: {a} no es system, light ni dark",
             ],
             E::BadNotify => [
                 "notify: {a} is not on or off",
@@ -2327,6 +2339,7 @@ pub fn config(e: &Error, lang: Lang) -> String {
         Error::NotHostPort(v) => one(E::NotHostPort, &quoted(v)),
         Error::BadRole(v) => one(E::BadRole, &quoted(v)),
         Error::BadLanguage(v) => one(E::BadLanguage, &quoted(v)),
+        Error::BadTheme(v) => one(E::BadTheme, &quoted(v)),
         Error::BadNotify(v) => one(E::BadNotify, &quoted(v)),
         Error::BadSecureDesktop(v) => one(E::BadSecureDesktop, &quoted(v)),
         Error::NotOnOff(v) => one(E::NotOnOff, &quoted(v)),
@@ -2619,6 +2632,7 @@ mod tests {
             Error::NotHostPort("a b".into()),
             Error::BadRole("both".into()),
             Error::BadLanguage("xx".into()),
+            Error::BadTheme("blue".into()),
             Error::BadNotify("maybe".into()),
             Error::BadSecureDesktop("yes".into()),
             Error::NotOnOff("yes".into()),
@@ -2664,6 +2678,7 @@ mod tests {
                 | Error::NotHostPort(_)
                 | Error::BadRole(_)
                 | Error::BadLanguage(_)
+                | Error::BadTheme(_)
                 | Error::BadNotify(_)
                 | Error::BadSecureDesktop(_)
                 | Error::NotOnOff(_)

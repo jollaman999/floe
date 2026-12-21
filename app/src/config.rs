@@ -85,6 +85,8 @@ pub enum Error {
     BadRole(String),
     /// A language that is not one of the window's.
     BadLanguage(String),
+    /// A theme other than system, light or dark.
+    BadTheme(String),
     /// A notify value other than on or off.
     BadNotify(String),
     /// A secure_desktop value other than on or off.
@@ -163,6 +165,7 @@ impl std::fmt::Display for Error {
                 f,
                 "language: {v:?} is not one of system, en, ko, ja, zh-CN, zh-TW, de, fr, es"
             ),
+            Error::BadTheme(v) => write!(f, "theme: {v:?} is not system, light or dark"),
             Error::BadNotify(v) => write!(f, "notify: {v:?} is not on or off"),
             Error::BadSecureDesktop(v) => write!(f, "secure_desktop: {v:?} is not on or off"),
             Error::NotOnOff(v) => write!(f, "{v:?} is not on or off"),
@@ -232,6 +235,9 @@ pub struct Config {
     pub name: Option<String>,
     /// Language of the settings window: a `Lang` code; none for the system's.
     pub language: Option<String>,
+    /// Look of the settings and info windows: `light` or `dark`; none
+    /// follows the system.
+    pub theme: Option<String>,
     /// `server` or `client`, as the settings window last saved it.
     pub role: Option<String>,
     /// Desktop notifications about file copies; `None` = on.
@@ -428,6 +434,12 @@ impl Config {
                 }
                 self.language = (value != "system").then(|| value.to_string());
             }
+            "theme" => {
+                if !["system", "light", "dark"].contains(&value) {
+                    return Err(Error::BadTheme(value.to_string()));
+                }
+                self.theme = (value != "system").then(|| value.to_string());
+            }
             "notify" => {
                 self.notify = Some(match value {
                     "on" => true,
@@ -531,6 +543,7 @@ impl Config {
             server: self.server.or(under.server),
             name: self.name.or(under.name),
             language: self.language.or(under.language),
+            theme: self.theme.or(under.theme),
             role: self.role.or(under.role),
             notify: self.notify.or(under.notify),
             max_copy_size: self.max_copy_size.or(under.max_copy_size),
@@ -548,8 +561,9 @@ impl Config {
     /// Whether a server or client running with these settings has to run
     /// again to take `after`, which cuts off the file copies going. Not for
     /// the language, the notifications and the largest copy received, which
-    /// it takes as it goes (`notify::apply_settings`), nor for the input
-    /// helper, which the settings window turns on or off: the rest
+    /// it takes as it goes (`notify::apply_settings`), nor for the theme,
+    /// which only the windows read, nor for the input helper, which the
+    /// settings window turns on or off: the rest
     /// is read only as it starts ([`ReadAtStart`]).
     pub fn reruns(&self, after: &Config) -> bool {
         ReadAtStart::of(self) != ReadAtStart::of(after)
@@ -998,6 +1012,7 @@ mod tests {
             Config {
                 secret: Some(SECRET.into()),
                 language: None,
+                theme: None,
                 role: None,
                 listen: Some("192.0.2.1:25000".parse().unwrap()),
                 side: Some(Side::Right),
@@ -1744,6 +1759,26 @@ mod tests {
     }
 
     #[test]
+    fn the_theme_is_light_dark_or_left_to_the_system() {
+        assert_eq!(parse("").unwrap().theme, None);
+        assert_eq!(parse("theme = system\n").unwrap().theme, None);
+        assert_eq!(
+            parse("theme = light\n").unwrap().theme.as_deref(),
+            Some("light")
+        );
+        assert_eq!(
+            parse("theme = dark\n").unwrap().theme.as_deref(),
+            Some("dark")
+        );
+        assert_eq!(
+            parse("theme = Dark\n").unwrap_err(),
+            Error::Line(1, Box::new(Error::BadTheme("Dark".into())))
+        );
+        let file = parse("theme = dark\n").unwrap();
+        assert_eq!(Config::default().over(file).theme.as_deref(), Some("dark"));
+    }
+
+    #[test]
     fn only_what_is_read_as_it_starts_runs_it_again() {
         let text =
             format!("role = server\nsecret = {SECRET}\nlanguage = en\nclient.desk.side = right\n");
@@ -1757,6 +1792,7 @@ mod tests {
         for (key, value) in [
             ("language", "ko"),
             ("language", "system"),
+            ("theme", "dark"),
             ("notify", "off"),
             ("max_copy_size", "1G"),
             ("secure_desktop", "off"),

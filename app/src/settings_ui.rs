@@ -63,7 +63,10 @@ fn gap_text(gap: crate::service::Gap, version: Option<&str>, lang: Lang) -> (Str
         Gap::OtherVersion => (T::HelperOtherVersion, T::Update),
         Gap::StillOn => (T::HelperStillOn, T::Uninstall),
     };
-    let why = why.text(lang).replace("{version}", version.unwrap_or("?"));
+    let why = match (gap, version) {
+        (Gap::OtherVersion, None) => T::HelperUnknownVersion.text(lang).to_string(),
+        (_, v) => why.text(lang).replace("{version}", v.unwrap_or_default()),
+    };
     (why, button.text(lang))
 }
 
@@ -258,6 +261,14 @@ enum T {
     NotRunningHere,
     HintInstall,
     HintStart,
+    InstalledUnknown,
+    HintUnknown,
+    Start,
+    More,
+    VersionUnknown,
+    ThemeSummary,
+    ThemeLight,
+    ThemeDark,
     LanguageSummary,
     SystemLanguage,
     SectionFiles,
@@ -287,6 +298,7 @@ enum T {
     HelperDeclinedOff,
     HelperStopped,
     HelperOtherVersion,
+    HelperUnknownVersion,
     HelperStillOn,
     HelperOn,
     CopiesCutOne,
@@ -491,6 +503,20 @@ impl T {
                 "Press {button} to start Floe.",
                 "{button}를 누르면 Floe 를 시작합니다.",
             ),
+            InstalledUnknown => ("Installed, version unknown", "설치됨, 버전 알 수 없음"),
+            HintUnknown => (
+                "Press {button} to bring it to this version.",
+                "{button}를 누르면 이 버전으로 맞춥니다.",
+            ),
+            Start => ("Start", "시작"),
+            More => ("More", "더 보기"),
+            VersionUnknown => ("Version unknown", "버전 알 수 없음"),
+            ThemeSummary => (
+                "Light or dark, here and in About Floe",
+                "이 창과 Floe 정보 창을 밝게 또는 어둡게 표시합니다",
+            ),
+            ThemeLight => ("Light", "밝게"),
+            ThemeDark => ("Dark", "어둡게"),
             SystemLanguage => ("As the system", "시스템 설정 따르기"),
             SectionFiles => ("File copy", "파일 복사"),
             NotifyOn => ("Show notifications", "알림 표시"),
@@ -584,6 +610,10 @@ impl T {
             HelperOtherVersion => (
                 "The helper is another version: {version}",
                 "도우미가 다른 버전입니다: {version}",
+            ),
+            HelperUnknownVersion => (
+                "The helper's version is unknown; updating brings it to this one.",
+                "도우미 버전을 알 수 없습니다. 업데이트하면 맞춰집니다.",
             ),
             HelperStillOn => (
                 "Turned off, but the helper is still installed.",
@@ -1136,6 +1166,42 @@ impl T {
                 "Appuyez sur {button} pour lancer Floe.",
                 "Pulse {button} para iniciar Floe.",
             ],
+            InstalledUnknown => [
+                "インストール済み (バージョン不明)",
+                "已安装（版本未知）",
+                "已安裝（版本不明）",
+                "Installiert, Version unbekannt",
+                "Installé, version inconnue",
+                "Instalado, versión desconocida",
+            ],
+            HintUnknown => [
+                "{button}を押すと、このバージョンにそろえます。",
+                "点{button}即可换成这个版本。",
+                "按{button}即可換成這個版本。",
+                "{button} drücken, um es auf diese Version zu bringen.",
+                "Appuyez sur {button} pour passer à cette version.",
+                "Pulse {button} para pasar a esta versión.",
+            ],
+            Start => ["起動", "启动", "啟動", "Starten", "Démarrer", "Iniciar"],
+            More => ["その他", "更多", "更多", "Mehr", "Plus", "Más"],
+            VersionUnknown => [
+                "バージョン不明",
+                "版本未知",
+                "版本不明",
+                "Version unbekannt",
+                "Version inconnue",
+                "Versión desconocida",
+            ],
+            ThemeSummary => [
+                "この画面と「Floe について」を明るく、または暗く表示します",
+                "此窗口和“关于 Floe”使用浅色或深色",
+                "此視窗和「關於 Floe」使用淺色或深色",
+                "Hell oder dunkel, hier und in „Über Floe“",
+                "Clair ou sombre, ici et dans « À propos de Floe »",
+                "Claro u oscuro, aquí y en «Acerca de Floe»",
+            ],
+            ThemeLight => ["ライト", "浅色", "淺色", "Hell", "Clair", "Claro"],
+            ThemeDark => ["ダーク", "深色", "深色", "Dunkel", "Sombre", "Oscuro"],
             InfoTitle => [
                 "Floe について",
                 "关于 Floe",
@@ -1552,6 +1618,14 @@ impl T {
                 "L'assistant est d'une autre version : {version}",
                 "El asistente es de otra versión: {version}",
             ],
+            HelperUnknownVersion => [
+                "ヘルパーのバージョンが分かりません。アップデートするとそろいます。",
+                "无法得知助手的版本，更新后即可一致。",
+                "無法得知助手的版本，更新後即可一致。",
+                "Die Version des Helfers ist unbekannt; ein Update gleicht sie an.",
+                "La version de l'assistant est inconnue ; la mise à jour l'aligne.",
+                "Se desconoce la versión del asistente; al actualizar se iguala.",
+            ],
             HelperStillOn => [
                 "オフにしましたが、ヘルパーはまだインストールされています。",
                 "已关闭，但助手还没有卸载。",
@@ -1773,6 +1847,55 @@ pub fn role_of(cfg: &Config, windows: bool) -> Role {
     }
 }
 
+/// The look of the settings and info windows (`theme`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Theme {
+    /// As the desktop is set.
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Theme {
+    const ALL: [Theme; 3] = [Theme::System, Theme::Light, Theme::Dark];
+
+    /// The theme a `theme` value of the settings stands for; none, or one
+    /// not known, follows the system.
+    pub fn of(code: Option<&str>) -> Theme {
+        match code {
+            Some("light") => Theme::Light,
+            Some("dark") => Theme::Dark,
+            _ => Theme::System,
+        }
+    }
+
+    /// The value written to the file; `None` leaves the key out.
+    fn code(self) -> Option<&'static str> {
+        match self {
+            Theme::System => None,
+            Theme::Light => Some("light"),
+            Theme::Dark => Some("dark"),
+        }
+    }
+
+    fn preference(self) -> egui::ThemePreference {
+        match self {
+            Theme::System => egui::ThemePreference::System,
+            Theme::Light => egui::ThemePreference::Light,
+            Theme::Dark => egui::ThemePreference::Dark,
+        }
+    }
+
+    fn name(self, lang: Lang) -> &'static str {
+        match self {
+            Theme::System => T::SystemLanguage.text(lang),
+            Theme::Light => T::ThemeLight.text(lang),
+            Theme::Dark => T::ThemeDark.text(lang),
+        }
+    }
+}
+
 /// What the window edits.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Form {
@@ -1785,6 +1908,7 @@ pub struct Form {
     pub name: String,
     /// Language of the window; `None` follows the system.
     pub language: Option<Lang>,
+    pub theme: Theme,
     /// The server's listen address, kept as the file has it; the window only
     /// edits the port.
     pub listen_ip: IpAddr,
@@ -1831,6 +1955,7 @@ impl Form {
             server: cfg.server.clone().unwrap_or_default(),
             name: cfg.name.clone().unwrap_or_default(),
             language: cfg.language.as_deref().and_then(Lang::from_code),
+            theme: Theme::of(cfg.theme.as_deref()),
             listen_ip: listen.ip(),
             port: listen.port().to_string(),
             screens,
@@ -1854,6 +1979,7 @@ impl Form {
                 "language".to_string(),
                 self.language.map(|l| l.code().to_string()),
             ),
+            ("theme".to_string(), self.theme.code().map(String::from)),
             (
                 "role".to_string(),
                 Some(
@@ -2320,11 +2446,21 @@ const CANVAS_HEIGHT: f32 = 170.0;
 /// Corner radius of the monitor and client boxes in the layout box.
 const BOX_ROUNDING: u8 = 6;
 
-/// Blue of the button of the main action, and of the client box, with white
-/// text on it.
+/// Blue of the button of the main action, with white text on it.
 const PRIMARY_FILL: egui::Color32 = egui::Color32::from_rgb(26, 95, 180);
-/// Client boxes other than the selected one.
-const OTHER_FILL: egui::Color32 = egui::Color32::from_rgb(98, 140, 196);
+/// The screen of a monitor of this computer in the layout box, from its top
+/// to its bottom: blue.
+const SERVER_SCREEN: (egui::Color32, egui::Color32) = (
+    egui::Color32::from_rgb(82, 146, 226),
+    egui::Color32::from_rgb(26, 64, 138),
+);
+/// The screen of a client: violet.
+const CLIENT_SCREEN: (egui::Color32, egui::Color32) = (
+    egui::Color32::from_rgb(156, 118, 230),
+    egui::Color32::from_rgb(76, 46, 148),
+);
+/// The lines under a screen's name, on its screen.
+const SCREEN_WEAK_TEXT: egui::Color32 = egui::Color32::from_rgb(214, 224, 242);
 /// Edge of the selected box and the edge it is attached to.
 const SELECTED: egui::Color32 = egui::Color32::from_rgb(245, 160, 0);
 
@@ -2355,24 +2491,19 @@ fn badge(ui: &mut egui::Ui, text: &str, tone: Tone) {
         Tone::Off => v.weak_text_color(),
         Tone::Warn => v.warn_fg_color,
     };
-    egui::Frame::new()
-        .fill(color.gamma_multiply(0.12))
-        .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.55)))
-        .corner_radius(10)
-        .inner_margin(egui::Margin::symmetric(8, 2))
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            ui.horizontal(|ui| {
-                let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                if tone == Tone::Off {
-                    ui.painter()
-                        .circle_stroke(dot.center(), 3.0, egui::Stroke::new(1.2, color));
-                } else {
-                    ui.painter().circle_filled(dot.center(), 3.5, color);
-                }
-                ui.add(egui::Label::new(egui::RichText::new(text).color(color).small()).wrap());
-            });
+    chip_frame(color).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        ui.horizontal(|ui| {
+            let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+            if tone == Tone::Off {
+                ui.painter()
+                    .circle_stroke(dot.center(), 3.0, egui::Stroke::new(1.2, color));
+            } else {
+                ui.painter().circle_filled(dot.center(), 3.5, color);
+            }
+            ui.add(egui::Label::new(egui::RichText::new(text).color(color).small()).wrap());
         });
+    });
 }
 
 /// The width a button labelled `text` takes in `ui`, with the space before it.
@@ -2386,14 +2517,276 @@ fn button_width(ui: &egui::Ui, text: &str) -> f32 {
     w + 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x
 }
 
+/// Corner radius of the cards the sections are drawn in.
+const CARD_ROUNDING: u8 = 10;
+
+/// The colours of the window's background, its cards and the screens of the
+/// layout, for the light or the dark theme. egui blurs nothing behind a
+/// shape, so a card looks like frosted glass by a see-through fill that
+/// fades from top to bottom and a lighter line along its top edge.
+struct Glass {
+    back_top: egui::Color32,
+    back_bottom: egui::Color32,
+    card_top: egui::Color32,
+    card_bottom: egui::Color32,
+    edge: egui::Color32,
+    shine: egui::Color32,
+    shadow: egui::Color32,
+    /// The layout box the screens are placed in.
+    desk_top: egui::Color32,
+    desk_bottom: egui::Color32,
+    /// The frame and stand of a screen.
+    bezel: egui::Color32,
+    bezel_edge: egui::Color32,
+}
+
+fn glass(dark: bool) -> Glass {
+    use egui::Color32 as C;
+    if dark {
+        Glass {
+            back_top: C::from_rgb(36, 41, 54),
+            back_bottom: C::from_rgb(20, 22, 29),
+            card_top: C::from_white_alpha(17),
+            card_bottom: C::from_white_alpha(6),
+            edge: C::from_white_alpha(26),
+            shine: C::from_white_alpha(48),
+            shadow: C::TRANSPARENT,
+            desk_top: C::from_rgb(15, 17, 23),
+            desk_bottom: C::from_rgb(27, 31, 41),
+            bezel: C::from_rgb(12, 13, 16),
+            bezel_edge: C::from_gray(78),
+        }
+    } else {
+        Glass {
+            back_top: C::from_rgb(234, 240, 249),
+            back_bottom: C::from_rgb(214, 222, 236),
+            card_top: C::from_white_alpha(238),
+            card_bottom: C::from_white_alpha(188),
+            edge: C::from_rgba_unmultiplied(110, 130, 165, 70),
+            shine: C::WHITE,
+            shadow: C::from_black_alpha(22),
+            desk_top: C::from_rgb(207, 216, 230),
+            desk_bottom: C::from_rgb(229, 235, 244),
+            bezel: C::from_rgb(40, 44, 52),
+            bezel_edge: C::from_gray(20),
+        }
+    }
+}
+
+/// `a` turned `t` (0 to 1) of the way to `b`.
+fn mix(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let m = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
+    egui::Color32::from_rgba_premultiplied(
+        m(a.r(), b.r()),
+        m(a.g(), b.g()),
+        m(a.b(), b.b()),
+        m(a.a(), b.a()),
+    )
+}
+
+/// A shape filling `rect`, its corners rounded by `radius`, in `top` along
+/// its top edge fading to `bottom` along its bottom one: egui fills a shape
+/// with one colour only, a mesh takes one per corner point.
+fn gradient_rect(
+    rect: egui::Rect,
+    radius: f32,
+    top: egui::Color32,
+    bottom: egui::Color32,
+) -> egui::Shape {
+    const STEPS: usize = 6;
+    let r = radius
+        .min(rect.width() / 2.0)
+        .min(rect.height() / 2.0)
+        .max(0.0);
+    let at = |p: egui::Pos2| {
+        let t = if rect.height() > 0.0 {
+            (p.y - rect.top()) / rect.height()
+        } else {
+            0.0
+        };
+        mix(top, bottom, t)
+    };
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.center(), at(rect.center()));
+    // Around the edge, each corner a quarter circle, clockwise from the top
+    // right one.
+    let corners = [
+        (egui::pos2(rect.right() - r, rect.top() + r), -90.0_f32),
+        (egui::pos2(rect.right() - r, rect.bottom() - r), 0.0),
+        (egui::pos2(rect.left() + r, rect.bottom() - r), 90.0),
+        (egui::pos2(rect.left() + r, rect.top() + r), 180.0),
+    ];
+    for (center, from) in corners {
+        for i in 0..=STEPS {
+            let a = (from + 90.0 * i as f32 / STEPS as f32).to_radians();
+            let p = center + r * egui::vec2(a.cos(), a.sin());
+            mesh.colored_vertex(p, at(p));
+        }
+    }
+    let n = mesh.vertices.len() as u32 - 1;
+    for i in 1..=n {
+        mesh.add_triangle(0, i, if i == n { 1 } else { i + 1 });
+    }
+    egui::Shape::mesh(mesh)
+}
+
+/// The window's background, from `glass`'s top colour to its bottom one.
+fn paint_back(ui: &egui::Ui) {
+    let g = glass(ui.visuals().dark_mode);
+    ui.painter()
+        .add(gradient_rect(ui.max_rect(), 0.0, g.back_top, g.back_bottom));
+}
+
+/// A central panel drawn over [`paint_back`]: no fill of its own.
+fn clear_panel(style: &egui::Style) -> egui::CentralPanel {
+    egui::CentralPanel::default()
+        .frame(egui::Frame::central_panel(style).fill(egui::Color32::TRANSPARENT))
+}
+
+/// A glass card as wide as `ui` holding what `add` draws.
+fn glass_card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let g = glass(ui.visuals().dark_mode);
+    // The card goes under what it holds, which is drawn before its size is
+    // known.
+    let under = ui.painter().add(egui::Shape::Noop);
+    let rect = egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        })
+        .response
+        .rect;
+    let radius = f32::from(CARD_ROUNDING);
+    let mut card = Vec::new();
+    if g.shadow != egui::Color32::TRANSPARENT {
+        let shadow = egui::Shadow {
+            offset: [0, 2],
+            blur: 8,
+            spread: 0,
+            color: g.shadow,
+        };
+        card.push(shadow.as_shape(rect, CARD_ROUNDING).into());
+    }
+    card.push(gradient_rect(rect, radius, g.card_top, g.card_bottom));
+    card.push(egui::Shape::rect_stroke(
+        rect,
+        CARD_ROUNDING,
+        egui::Stroke::new(1.0, g.edge),
+        egui::StrokeKind::Inside,
+    ));
+    card.push(egui::Shape::line_segment(
+        [
+            egui::pos2(rect.left() + radius, rect.top() + 0.5),
+            egui::pos2(rect.right() - radius, rect.top() + 0.5),
+        ],
+        egui::Stroke::new(1.0, g.shine),
+    ));
+    ui.painter().set(under, egui::Shape::Vec(card));
+}
+
+/// The title of a section.
+fn section_title(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(8.0);
+    ui.label(egui::RichText::new(title).size(TITLE_SIZE).strong());
+}
+
+/// The frame of a badge or switch chip, in `color`.
+fn chip_frame(color: egui::Color32) -> egui::Frame {
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.12))
+        .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.55)))
+        .corner_radius(10)
+        .inner_margin(egui::Margin::symmetric(8, 2))
+}
+
+/// A chip with `text` and a switch, which turns `on` over when it is
+/// clicked anywhere: a checkbox that sits in a row of badges.
+fn toggle_chip(ui: &mut egui::Ui, on: &mut bool, text: &str) -> egui::Response {
+    let v = ui.visuals().clone();
+    let id = ui.next_auto_id().with("toggle chip");
+    let shown = egui::Frame {
+        inner_margin: egui::Margin {
+            left: 8,
+            right: 4,
+            top: 2,
+            bottom: 2,
+        },
+        ..chip_frame(v.weak_text_color())
+    }
+    .show(ui, |ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.horizontal(|ui| {
+            let label = egui::RichText::new(text).color(v.text_color()).small();
+            ui.add(egui::Label::new(label).selectable(false));
+            ui.allocate_exact_size(egui::vec2(26.0, 14.0), egui::Sense::hover())
+                .0
+        })
+        .inner
+    });
+    let mut r = ui.interact(shown.response.rect, id, egui::Sense::click());
+    if r.clicked() {
+        *on = !*on;
+        r.mark_changed();
+    }
+    let enabled = ui.is_enabled();
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, *on, text));
+    if r.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let how_on = ui.ctx().animate_bool_responsive(id, *on);
+    let track = shown.inner;
+    let off = if v.dark_mode {
+        egui::Color32::from_gray(85)
+    } else {
+        egui::Color32::from_gray(185)
+    };
+    let fill = mix(off, ok_color(&v), how_on);
+    let knob_r = track.height() / 2.0 - 2.0;
+    let x = egui::lerp(
+        (track.left() + knob_r + 2.0)..=(track.right() - knob_r - 2.0),
+        how_on,
+    );
+    let painter = ui.painter();
+    painter.rect_filled(track, track.height() / 2.0, fill);
+    painter.circle_filled(
+        egui::pos2(x, track.center().y),
+        knob_r,
+        egui::Color32::WHITE,
+    );
+    if r.has_focus() {
+        painter.rect_stroke(
+            track.expand(2.0),
+            track.height() / 2.0 + 2.0,
+            v.selection.stroke,
+            egui::StrokeKind::Outside,
+        );
+    }
+    r
+}
+
+/// The main button of a card: white on blue.
+fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let text = egui::RichText::new(label).color(egui::Color32::WHITE);
+    ui.add(egui::Button::new(text).fill(PRIMARY_FILL))
+}
+
+/// What a card is about, at the start of its first row.
+fn caption(ui: &mut egui::Ui, text: &str) {
+    ui.add(egui::Label::new(egui::RichText::new(text).strong()).selectable(false));
+}
+
 /// What the install section shows: a badge of the installed Floe and one of
-/// the one running here, the button that installs, and the line under them
-/// that says what that button does when something is not done yet.
+/// the one running here, the main button when something is left to do, and
+/// the line under them that says what that button does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct InstallStatus {
     installed: (String, Tone),
     running: (&'static str, Tone),
-    button: T,
+    /// Install, Update or Start, all of which install this program and
+    /// start it; `None` when this version is installed and runs.
+    button: Option<T>,
     hint: Option<String>,
 }
 
@@ -2411,18 +2804,36 @@ fn install_status(
     lang: Lang,
 ) -> InstallStatus {
     let t = |k: T| k.text(lang);
-    let (installed, button) = match (installed, version) {
-        (false, _) => ((t(T::NotInstalled).to_string(), Tone::Off), T::Install),
-        (true, Some(v)) if v == own => (
-            (t(T::InstalledVersion).replace("{version}", v), Tone::Ok),
-            T::InstallAgain,
-        ),
-        (true, v) => (
+    let ((installed, button), hint) = match (installed, version) {
+        (false, _) => (
             (
-                t(T::OtherInstalled).replace("{version}", v.unwrap_or("?")),
-                Tone::Warn,
+                (t(T::NotInstalled).to_string(), Tone::Off),
+                Some(T::Install),
             ),
-            T::Update,
+            Some(t(T::HintInstall).replace("{button}", t(T::Install))),
+        ),
+        (true, Some(v)) if v == own => (
+            (
+                (t(T::InstalledVersion).replace("{version}", v), Tone::Ok),
+                running.is_none().then_some(T::Start),
+            ),
+            None,
+        ),
+        (true, Some(v)) => (
+            (
+                (t(T::OtherInstalled).replace("{version}", v), Tone::Warn),
+                Some(T::Update),
+            ),
+            running
+                .is_none()
+                .then(|| t(T::HintStart).replace("{button}", t(T::Update))),
+        ),
+        (true, None) => (
+            (
+                (t(T::InstalledUnknown).to_string(), Tone::Warn),
+                Some(T::Update),
+            ),
+            Some(t(T::HintUnknown).replace("{button}", t(T::Update))),
         ),
     };
     let form = match role {
@@ -2439,13 +2850,6 @@ fn install_status(
             (text, if r == form { Tone::Ok } else { Tone::Warn })
         }
         None => (t(T::NotRunningHere), Tone::Off),
-    };
-    let hint = if button == T::Install {
-        Some(t(T::HintInstall).replace("{button}", t(T::Install)))
-    } else if running.is_none() {
-        Some(t(T::HintStart).replace("{button}", t(button)))
-    } else {
-        None
     };
     InstallStatus {
         installed,
@@ -2475,16 +2879,11 @@ fn style(ctx: &egui::Context) {
     });
 }
 
-/// A title and below it a frame as wide as `ui` holding what `add` draws.
+/// A title and below it a glass card as wide as `ui` holding what `add`
+/// draws.
 fn group(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
-    ui.add_space(8.0);
-    ui.label(egui::RichText::new(title).size(TITLE_SIZE).strong());
-    egui::Frame::group(ui.style())
-        .inner_margin(egui::Margin::symmetric(12, 8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            add(ui);
-        });
+    section_title(ui, title);
+    glass_card(ui, add);
 }
 
 /// Rows of key, widget and summary. `add` gets the width of the third column.
@@ -2575,6 +2974,66 @@ fn box_label(
     }
 }
 
+/// A screen of the layout drawn in `r` as a monitor: a dark frame with
+/// rounded corners around a screen fading from `tint`'s top colour to its
+/// bottom one, with a soft shine from its top left corner. Gives the rect of
+/// the screen inside the frame.
+fn paint_monitor(
+    painter: &egui::Painter,
+    r: egui::Rect,
+    tint: (egui::Color32, egui::Color32),
+    g: &Glass,
+) -> egui::Rect {
+    let frame = (r.width().min(r.height()) * 0.07).clamp(2.5, 5.0);
+    painter.rect(
+        r,
+        BOX_ROUNDING,
+        g.bezel,
+        egui::Stroke::new(1.0, g.bezel_edge),
+        egui::StrokeKind::Inside,
+    );
+    let screen = r.shrink(frame);
+    painter.add(gradient_rect(screen, 2.0, tint.0, tint.1));
+    let mut shine = egui::Mesh::default();
+    let corner = screen.left_top() + egui::vec2(1.0, 1.0);
+    shine.colored_vertex(corner, egui::Color32::from_white_alpha(52));
+    shine.colored_vertex(
+        corner + egui::vec2(screen.width() * 0.7, 0.0),
+        egui::Color32::TRANSPARENT,
+    );
+    shine.colored_vertex(
+        corner + egui::vec2(0.0, screen.height() * 0.9),
+        egui::Color32::TRANSPARENT,
+    );
+    shine.add_triangle(0, 1, 2);
+    painter.add(egui::Shape::mesh(shine));
+    screen
+}
+
+/// The stand under a monitor drawn in `r`: a neck and a foot.
+fn monitor_stand(r: egui::Rect, g: &Glass) -> egui::Shape {
+    let neck = egui::Rect::from_min_size(
+        egui::pos2(
+            r.center().x - (r.width() * 0.08).clamp(4.0, 12.0) / 2.0,
+            r.bottom() - 1.0,
+        ),
+        egui::vec2(
+            (r.width() * 0.08).clamp(4.0, 12.0),
+            (r.height() * 0.12).clamp(3.0, 9.0) + 1.0,
+        ),
+    );
+    let foot = egui::Rect::from_center_size(
+        egui::pos2(r.center().x, neck.bottom() + 1.5),
+        egui::vec2((r.width() * 0.34).clamp(14.0, 56.0), 3.0),
+    );
+    let edge = egui::Stroke::new(1.0, g.bezel_edge);
+    egui::Shape::Vec(vec![
+        egui::Shape::rect_filled(neck, 0.0, g.bezel),
+        egui::Shape::rect_stroke(foot, 1.5, edge, egui::StrokeKind::Outside),
+        egui::Shape::rect_filled(foot, 1.5, g.bezel),
+    ])
+}
+
 /// The label of the row for settings key `key`, in `lang`.
 fn key_label(key: &str, lang: Lang) -> &str {
     let names: [&'static str; 8] = match key {
@@ -2583,6 +3042,16 @@ fn key_label(key: &str, lang: Lang) -> &str {
         ],
         "language" => [
             "language", "언어", "言語", "语言", "語言", "Sprache", "Langue", "Idioma",
+        ],
+        "theme" => [
+            "theme",
+            "테마",
+            "テーマ",
+            "主题",
+            "主題",
+            "Farbschema",
+            "Thème",
+            "Tema",
         ],
         "secret" => [
             "secret",
@@ -3532,14 +4001,19 @@ impl SettingsApp {
         );
         let canvas = resp.rect;
         let visuals = ui.visuals().clone();
-        painter.rect(
+        let g = glass(visuals.dark_mode);
+        painter.add(gradient_rect(canvas, 8.0, g.desk_top, g.desk_bottom));
+        painter.rect_stroke(
             canvas,
             8,
-            visuals.extreme_bg_color,
             visuals.widgets.noninteractive.bg_stroke,
             egui::StrokeKind::Inside,
         );
         let painter = painter.with_clip_rect(canvas);
+        // The stands go under every screen, those of the clients too, whose
+        // place is known only further down.
+        let stands_at = painter.add(egui::Shape::Noop);
+        let mut stands = Vec::new();
         let scale =
             (canvas.width() / world.width() as f32).min(canvas.height() / world.height() as f32);
         let origin =
@@ -3564,20 +4038,6 @@ impl SettingsApp {
             }
         };
 
-        let (mon_fill, mon_text, mon_weak) = if visuals.dark_mode {
-            (
-                egui::Color32::from_gray(62),
-                egui::Color32::from_gray(230),
-                egui::Color32::from_gray(165),
-            )
-        } else {
-            (
-                egui::Color32::from_rgb(226, 231, 239),
-                egui::Color32::from_gray(35),
-                egui::Color32::from_gray(95),
-            )
-        };
-        let edge_stroke = egui::Stroke::new(1.0, visuals.widgets.inactive.fg_stroke.color);
         let shadow = egui::Shadow {
             offset: [0, 1],
             blur: 4,
@@ -3587,14 +4047,9 @@ impl SettingsApp {
         let many = self.monitors.len() > 1;
         for (i, m) in self.monitors.iter().enumerate() {
             let r = to_screen(m.rect).shrink(1.5);
+            stands.push(monitor_stand(r, &g));
             painter.add(shadow.as_shape(r, BOX_ROUNDING));
-            painter.rect(
-                r,
-                BOX_ROUNDING,
-                mon_fill,
-                edge_stroke,
-                egui::StrokeKind::Inside,
-            );
+            let screen = paint_monitor(&painter, r, SERVER_SCREEN, &g);
             let mut lines = Vec::new();
             if many {
                 let n = T::Monitor.text(lang).replace("{n}", &i.to_string());
@@ -3610,11 +4065,11 @@ impl SettingsApp {
             }
             box_label(
                 &painter,
-                r,
+                screen,
                 T::ThisComputer.text(lang),
                 &lines,
-                mon_text,
-                mon_weak,
+                egui::Color32::WHITE,
+                SCREEN_WEAK_TEXT,
             );
         }
 
@@ -3734,11 +4189,6 @@ impl SettingsApp {
             painter.extend(egui::Shape::dashed_line(&pts, dash, 6.0, 4.0));
         }
         self.screen_boxes.clear();
-        let edge = if visuals.dark_mode {
-            egui::Color32::from_white_alpha(110)
-        } else {
-            PRIMARY_FILL
-        };
         for (i, placed) in boxes {
             let follows = dragged.is_some_and(|d| layout::hangs_off(&screens, i, d));
             let shown = if follows {
@@ -3747,14 +4197,8 @@ impl SettingsApp {
                 placed
             };
             let selected = i == self.selected;
-            let fill = if follows {
-                PRIMARY_FILL.gamma_multiply(0.85)
-            } else if selected {
-                PRIMARY_FILL
-            } else {
-                OTHER_FILL
-            };
             let boxed = shown.shrink(1.5);
+            stands.push(monitor_stand(boxed, &g));
             painter.add(shadow.as_shape(boxed, BOX_ROUNDING));
             if selected {
                 painter.rect_stroke(
@@ -3764,22 +4208,26 @@ impl SettingsApp {
                     egui::StrokeKind::Outside,
                 );
             }
-            let stroke = if selected {
-                egui::Stroke::new(2.0, SELECTED)
-            } else {
-                egui::Stroke::new(1.0, edge)
-            };
-            painter.rect(boxed, BOX_ROUNDING, fill, stroke, egui::StrokeKind::Inside);
+            let screen = paint_monitor(&painter, boxed, CLIENT_SCREEN, &g);
+            if selected {
+                painter.rect_stroke(
+                    boxed,
+                    BOX_ROUNDING,
+                    egui::Stroke::new(2.0, SELECTED),
+                    egui::StrokeKind::Inside,
+                );
+            }
             box_label(
                 &painter,
-                boxed,
+                screen,
                 &screens[i].name,
                 &[],
                 egui::Color32::WHITE,
-                egui::Color32::WHITE,
+                SCREEN_WEAK_TEXT,
             );
             self.screen_boxes.push((i, shown));
         }
+        painter.set(stands_at, egui::Shape::Vec(stands));
         let lost: Vec<&str> = screens
             .iter()
             .zip(&rects)
@@ -3840,6 +4288,16 @@ impl SettingsApp {
                             ui.selectable_value(&mut form.language, None, system);
                             for l in Lang::ALL {
                                 ui.selectable_value(&mut form.language, Some(l), l.native_name());
+                            }
+                        });
+                });
+                row(ui, w, "theme", t(T::ThemeSummary), None, |ui| {
+                    egui::ComboBox::from_id_salt("theme")
+                        .width(INPUT_WIDTH)
+                        .selected_text(form.theme.name(lang))
+                        .show_ui(ui, |ui| {
+                            for theme in Theme::ALL {
+                                ui.selectable_value(&mut form.theme, theme, theme.name(lang));
                             }
                         });
                 });
@@ -4241,90 +4699,83 @@ impl SettingsApp {
             Role::Server => "server",
             Role::Client => "client",
         };
-        group(ui, t(T::SectionInstall), |ui| {
-            if self
-                .installed
-                .as_ref()
-                .is_none_or(|(at, ..)| at.elapsed() >= HELPER_CHECK_EVERY)
-            {
-                self.installed = Some((
-                    Instant::now(),
-                    crate::install::installed(),
-                    crate::install::installed_version(),
-                ));
-            }
-            let (installed, version) = self
-                .installed
-                .as_ref()
-                .map_or((false, None), |(_, i, v)| (*i, v.clone()));
-            let status = install_status(
-                installed,
-                version.as_deref(),
-                crate::install::OWN_VERSION,
-                self.running_now.as_deref(),
-                self.form.role,
-                lang,
-            );
-            let mut install = false;
-            let mut uninstall = false;
+        section_title(ui, t(T::SectionInstall));
+        if self
+            .installed
+            .as_ref()
+            .is_none_or(|(at, ..)| at.elapsed() >= HELPER_CHECK_EVERY)
+        {
+            self.installed = Some((
+                Instant::now(),
+                crate::install::installed(),
+                crate::install::installed_version(),
+            ));
+        }
+        let (installed, version) = self
+            .installed
+            .as_ref()
+            .map_or((false, None), |(_, i, v)| (*i, v.clone()));
+        let status = install_status(
+            installed,
+            version.as_deref(),
+            crate::install::OWN_VERSION,
+            self.running_now.as_deref(),
+            self.form.role,
+            lang,
+        );
+        let helper = crate::service::available();
+        let mut install = false;
+        let mut uninstall = false;
+        glass_card(ui, |ui| {
             ui.horizontal(|ui| {
-                let primary = status.button != T::InstallAgain;
-                let mut buttons = [t(status.button), t(T::Uninstall)]
-                    .iter()
-                    .take(if installed { 2 } else { 1 })
-                    .map(|b| button_width(ui, b))
-                    .sum::<f32>();
-                buttons += ui.spacing().item_spacing.x;
-                let room = (ui.available_width() - buttons).max(80.0);
-                let (text, tone) = &status.installed;
-                ui.allocate_ui(egui::vec2(room, ui.spacing().interact_size.y), |ui| {
-                    badge(ui, text, *tone)
-                });
+                let more = "\u{2026}";
+                let mut buttons = status.button.map_or(0.0, |b| button_width(ui, t(b)));
+                if installed {
+                    buttons += button_width(ui, more);
+                }
+                let room = (ui.available_width() - buttons).max(120.0);
+                let row = egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(room, ui.spacing().interact_size.y),
+                    row,
+                    |ui| {
+                        caption(ui, "Floe");
+                        let (text, tone) = &status.installed;
+                        badge(ui, text, *tone);
+                        let (text, tone) = status.running;
+                        badge(ui, text, tone);
+                        if toggle_chip(ui, &mut self.autostart, t(T::StartAtLogin)).changed()
+                            && let Err(e) = crate::install::set_autostart(role, self.autostart)
+                        {
+                            self.autostart = !self.autostart;
+                            let e = crate::error_text::install(&e, lang);
+                            self.install_note = Some(E::AutostartFailed.fill(lang, &e, ""));
+                        }
+                    },
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // The main action stands out until this program is the
-                    // one installed.
-                    let label = t(status.button);
-                    install = if primary {
-                        let text = egui::RichText::new(label).color(egui::Color32::WHITE);
-                        ui.add(egui::Button::new(text).fill(PRIMARY_FILL)).clicked()
-                    } else {
-                        ui.button(label).clicked()
-                    };
-                    uninstall = installed && ui.button(t(T::Uninstall)).clicked();
+                    // What is seldom pressed waits behind "…": installing
+                    // this version again, and uninstalling.
+                    if installed {
+                        ui.menu_button(more, |ui| {
+                            if status.button.is_none() && ui.button(t(T::InstallAgain)).clicked() {
+                                install = true;
+                            }
+                            if ui.button(t(T::Uninstall)).clicked() {
+                                uninstall = true;
+                            }
+                        })
+                        .response
+                        .on_hover_text(t(T::More));
+                    }
+                    if let Some(b) = status.button {
+                        install |= primary_button(ui, t(b)).clicked();
+                    }
                 });
-            });
-            // Installed already, the running one quits for the program put
-            // in place, and so it does to uninstall: asked first while it
-            // has copies going.
-            if install {
-                match crate::live::copies_going() {
-                    n if installed && n > 0 => self.asking = Some((Ask::InstallAgain, n)),
-                    _ => self.install_now(),
-                }
-            }
-            if uninstall {
-                match crate::live::copies_going() {
-                    0 => self.uninstall_now(),
-                    n => self.asking = Some((Ask::Uninstall, n)),
-                }
-            }
-            ui.horizontal(|ui| {
-                let (text, tone) = status.running;
-                badge(ui, text, tone);
-                ui.add_space(6.0);
-                if ui
-                    .checkbox(&mut self.autostart, t(T::StartAtLogin))
-                    .changed()
-                    && let Err(e) = crate::install::set_autostart(role, self.autostart)
-                {
-                    self.autostart = !self.autostart;
-                    let e = crate::error_text::install(&e, lang);
-                    self.install_note = Some(E::AutostartFailed.fill(lang, &e, ""));
-                }
             });
             ui.horizontal(|ui| {
                 let form = &mut self.form;
-                ui.checkbox(&mut form.update_check, t(T::UpdateCheck));
+                toggle_chip(ui, &mut form.update_check, t(T::UpdateCheck));
                 ui.add_enabled_ui(form.update_check, |ui| {
                     let shown = UPDATE_EVERY
                         .iter()
@@ -4345,15 +4796,34 @@ impl SettingsApp {
             if let Some(h) = &status.hint {
                 ui.label(egui::RichText::new(h).weak().small());
             }
-            if crate::service::available() {
-                ui.add_space(4.0);
-                ui.separator();
-                self.draw_helper(ui);
-            }
-            if let Some(n) = &self.install_note {
+            if !helper && let Some(n) = &self.install_note {
                 ui.label(egui::RichText::new(n).weak().small());
             }
         });
+        // Installed already, the running one quits for the program put
+        // in place, and so it does to uninstall: asked first while it
+        // has copies going.
+        if install {
+            match crate::live::copies_going() {
+                n if installed && n > 0 => self.asking = Some((Ask::InstallAgain, n)),
+                _ => self.install_now(),
+            }
+        }
+        if uninstall {
+            match crate::live::copies_going() {
+                0 => self.uninstall_now(),
+                n => self.asking = Some((Ask::Uninstall, n)),
+            }
+        }
+        if helper {
+            ui.add_space(6.0);
+            glass_card(ui, |ui| {
+                self.draw_helper(ui);
+                if let Some(n) = &self.install_note {
+                    ui.label(egui::RichText::new(n).weak().small());
+                }
+            });
+        }
         self.esc_taken = typing;
     }
 
@@ -4471,13 +4941,6 @@ impl SettingsApp {
             Role::Client => (T::SecureDesktop, T::SecureDesktopNote),
             Role::Server => (T::ServerHelper, T::ServerHelperNote),
         };
-        if ui.checkbox(&mut on, t(label)).changed() {
-            if on {
-                self.helper_on(state.on);
-            } else {
-                self.helper_off(state.on);
-            }
-        }
         // Not turned on by itself, a file without the key included: the
         // user presses the button, which asks for administrator approval.
         let gap = crate::service::gap(wanted, &state);
@@ -4494,19 +4957,30 @@ impl SettingsApp {
             None => (None, Tone::Off, None),
         };
         let mut pressed = false;
-        if let Some(status) = status {
-            ui.horizontal(|ui| {
-                let button_w = action.map_or(0.0, |b| button_width(ui, b));
-                let room = (ui.available_width() - button_w).max(80.0);
-                ui.allocate_ui(egui::vec2(room, ui.spacing().interact_size.y), |ui| {
-                    badge(ui, &status, tone)
-                });
-                if let Some(b) = action {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        pressed = ui.button(b).clicked();
-                    });
+        let mut turned = false;
+        ui.horizontal(|ui| {
+            let button_w = action.map_or(0.0, |b| button_width(ui, b));
+            let room = (ui.available_width() - button_w).max(120.0);
+            let row = egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true);
+            ui.allocate_ui_with_layout(egui::vec2(room, ui.spacing().interact_size.y), row, |ui| {
+                caption(ui, t(T::Helper));
+                turned = toggle_chip(ui, &mut on, t(label)).changed();
+                if let Some(status) = &status {
+                    badge(ui, status, tone);
                 }
             });
+            if let Some(b) = action {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    pressed = ui.button(b).clicked();
+                });
+            }
+        });
+        if turned {
+            if on {
+                self.helper_on(state.on);
+            } else {
+                self.helper_off(state.on);
+            }
         }
         if pressed {
             match gap {
@@ -4689,12 +5163,14 @@ pub fn layout(app: &mut SettingsApp, ui: &mut egui::Ui) {
     app.forget_stale_error();
     app.follow_file(ui.ctx());
     app.follow_language(ui.ctx());
+    follow_theme(ui.ctx(), app.form.theme);
     ROW_LANG.with(|l| l.set(app.lang));
     app.read_monitors(ui.ctx());
     app.fit_role(ui.ctx());
     app.answer_others(ui.ctx());
     app.keys(ui.ctx());
-    egui::CentralPanel::default().show(ui, |ui| {
+    paint_back(ui);
+    clear_panel(ui.style()).show(ui, |ui| {
         let out = egui::ScrollArea::both()
             .auto_shrink([false, true])
             .show(ui, |ui| {
@@ -4841,6 +5317,15 @@ pub fn native_options(role: Role) -> eframe::NativeOptions {
 /// does not frame Wayland windows, when an X server (Xwayland) is there.
 pub fn prefer_x11(desktop: Option<&str>, x11: bool) -> bool {
     x11 && desktop.is_some_and(|d| d.split(':').any(|p| p.eq_ignore_ascii_case("gnome")))
+}
+
+/// Draws the window in `theme` from the next frame on, when it is not so
+/// already.
+fn follow_theme(ctx: &egui::Context, theme: Theme) {
+    let want = theme.preference();
+    if ctx.options(|o| o.theme_preference) != want {
+        ctx.set_theme(want);
+    }
 }
 
 /// Takes the light or dark setting of the desktop from the XDG desktop portal.
@@ -5630,6 +6115,8 @@ const NOT_GL: Option<eframe::Renderer> = None;
 /// read once a second.
 struct InfoApp {
     lang: Lang,
+    /// As the settings say, looked at with `live`.
+    theme: Theme,
     styled: bool,
     /// Whether the update check was started.
     checked: bool,
@@ -5721,7 +6208,9 @@ impl eframe::App for InfoApp {
         {
             self.live = Some((Instant::now(), crate::live::read_running(self.lang)));
             self.versions = crate::live::versions();
+            self.theme = theme_in_file();
         }
+        follow_theme(&ctx, self.theme);
         if crate::service::available()
             && self
                 .helper
@@ -5748,7 +6237,8 @@ impl eframe::App for InfoApp {
             ui.end_row();
         };
         // What does not fit on the monitor scrolls.
-        let panel = egui::CentralPanel::default().show(ui, |ui| {
+        paint_back(ui);
+        let panel = clear_panel(ui.style()).show(ui, |ui| {
             let out = egui::ScrollArea::vertical()
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
@@ -5766,7 +6256,7 @@ impl eframe::App for InfoApp {
                                 ui.label(egui::RichText::new(t(T::Helper)).weak());
                                 let value_w = ui.available_width();
                                 as_tall_as_drawn(ui, value_w, |ui| {
-                                    ui.label(h.version.as_deref().unwrap_or("?"));
+                                    ui.label(h.version.as_deref().unwrap_or(t(T::VersionUnknown)));
                                     let note = self
                                         .helper_note
                                         .lock()
@@ -5998,6 +6488,7 @@ pub fn run_info(display: Display) -> ExitCode {
         .unwrap_or_else(crate::i18n::detect);
     let app = InfoApp {
         lang,
+        theme: theme_in_file(),
         styled: false,
         checked: false,
         single: Some(single),
@@ -6035,6 +6526,12 @@ pub fn run_info(display: Display) -> ExitCode {
         opened
     });
     closed(&display, drawn.get(), true, r)
+}
+
+/// The theme the settings file says, or the system's.
+fn theme_in_file() -> Theme {
+    let cfg = crate::config::path().and_then(|p| crate::config::load_keeping_secret(&p).ok());
+    Theme::of(cfg.as_ref().and_then(|(c, _)| c.theme.as_deref()))
 }
 
 /// Why a screen cannot take a name, in `lang`.
@@ -6710,6 +7207,7 @@ mod tests {
             server: String::new(),
             name: String::new(),
             language: None,
+            theme: Theme::System,
             listen_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             port: "24900".into(),
             screens: vec![Screen {
@@ -6775,8 +7273,12 @@ mod tests {
         );
         assert_eq!(
             gap_text(Gap::OtherVersion, None, Lang::Ko).0,
-            "도우미가 다른 버전입니다: ?"
+            "도우미 버전을 알 수 없습니다. 업데이트하면 맞춰집니다."
         );
+        for lang in Lang::ALL {
+            let (why, _) = gap_text(Gap::OtherVersion, None, lang);
+            assert!(!why.contains('?') && !why.contains('{'), "{lang:?}: {why}");
+        }
         assert_eq!(gap_text(Gap::StillOn, None, Lang::En).1, "Uninstall");
     }
 
@@ -6791,28 +7293,30 @@ mod tests {
             InstallStatus {
                 installed: ("Not installed".into(), Tone::Off),
                 running: ("Not running", Tone::Off),
-                button: T::Install,
+                button: Some(T::Install),
                 hint: Some(
                     "Press Install to keep Floe on this computer and start it at every login."
                         .into()
                 ),
             }
         );
+        // This version, not running: Start, which says what it does.
         assert_eq!(
             en(true, Some(OWN), None, Role::Client),
             InstallStatus {
                 installed: ("Installed 0.9.0 (abc1234)".into(), Tone::Ok),
                 running: ("Not running", Tone::Off),
-                button: T::InstallAgain,
-                hint: Some("Press Install again to start Floe.".into()),
+                button: Some(T::Start),
+                hint: None,
             }
         );
+        // Nothing left to do: no main button.
         assert_eq!(
             en(true, Some(OWN), Some("server"), Role::Server),
             InstallStatus {
                 installed: ("Installed 0.9.0 (abc1234)".into(), Tone::Ok),
                 running: ("Running as server", Tone::Ok),
-                button: T::InstallAgain,
+                button: None,
                 hint: None,
             }
         );
@@ -6825,22 +7329,32 @@ mod tests {
                     Tone::Warn
                 ),
                 running: ("Running as server", Tone::Ok),
-                button: T::Update,
+                button: Some(T::Update),
                 hint: None,
             }
+        );
+        assert_eq!(
+            en(true, Some("0.8.0 (1234567)"), None, Role::Server)
+                .hint
+                .as_deref(),
+            Some("Press Update to start Floe.")
         );
         // Put in place by a Floe that wrote no version file.
         let unknown = en(true, None, None, Role::Server);
         assert_eq!(
             unknown.installed,
-            (
-                "The installed Floe is another version: ?".into(),
-                Tone::Warn
-            )
+            ("Installed, version unknown".into(), Tone::Warn)
         );
         assert_eq!(
             (unknown.button, unknown.hint.as_deref()),
-            (T::Update, Some("Press Update to start Floe."))
+            (
+                Some(T::Update),
+                Some("Press Update to bring it to this version.")
+            )
+        );
+        assert_eq!(
+            en(true, None, Some("server"), Role::Server).button,
+            Some(T::Update)
         );
         // Running as the other role than the form's: it switches once saved.
         assert_eq!(
@@ -6864,16 +7378,19 @@ mod tests {
                 (false, None, None),
                 (true, Some(OWN), None),
                 (true, Some("0.8.0 (1234567)"), Some("server")),
+                (true, None, None),
             ] {
                 let s = install_status(installed, version, OWN, running, Role::Server, lang);
                 let en = install_status(installed, version, OWN, running, Role::Server, Lang::En);
                 assert!(!s.installed.0.contains('{'), "{lang:?}: {}", s.installed.0);
+                assert!(!s.installed.0.contains('?'), "{lang:?}: {}", s.installed.0);
                 if let Some(v) = version {
                     assert!(s.installed.0.contains(v), "{lang:?}: {}", s.installed.0);
                 }
                 if let Some(h) = &s.hint {
                     assert!(!h.contains('{'), "{lang:?}: {h}");
-                    assert!(h.contains(s.button.text(lang)), "{lang:?}: {h}");
+                    let b = s.button.expect("a hint names the button");
+                    assert!(h.contains(b.text(lang)), "{lang:?}: {h}");
                 }
                 if lang != Lang::En {
                     assert_ne!(s.installed.0, en.installed.0, "{lang:?}");
@@ -7124,6 +7641,7 @@ mod tests {
             .filter(|(k, _)| {
                 ![
                     "language",
+                    "theme",
                     "role",
                     "notify",
                     "max_copy_size",
@@ -7308,6 +7826,39 @@ mod tests {
         assert_eq!(cfg.side, Some(Side::Left));
         assert_eq!(cfg.server_monitor, None);
         assert_eq!(cfg.name.as_deref(), Some("desk"));
+    }
+
+    #[test]
+    fn the_theme_is_saved_and_read_back_and_system_leaves_it_out() {
+        let (path, dir) = temp_conf("theme");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut f = server_form();
+        let mut said = Vec::new();
+        for theme in [Theme::Dark, Theme::Light, Theme::System] {
+            f.theme = theme;
+            let r = save(&path, &f);
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            let back = config::parse(&text).map(|c| Form::from_config(&c, Role::Server).theme);
+            said.push((
+                r.is_ok(),
+                text.lines().any(|l| l.starts_with("theme")),
+                back,
+            ));
+        }
+        remove(&path, &dir);
+        assert_eq!(
+            said,
+            [
+                (true, true, Ok(Theme::Dark)),
+                (true, true, Ok(Theme::Light)),
+                (true, false, Ok(Theme::System)),
+            ]
+        );
+        assert_eq!(
+            Theme::of(Some("dark")).preference(),
+            egui::ThemePreference::Dark
+        );
+        assert_eq!(Theme::of(None).preference(), egui::ThemePreference::System);
     }
 
     #[test]
