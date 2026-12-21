@@ -54,7 +54,7 @@ use proto::status::Status;
 use crate::ClientError;
 use crate::cliplink::ClipLink;
 use crate::inject::{
-    Cmd, CmdReceiver, Ignored, InputCost, MoveNow, Op, Rect, Screen, Shared, State, Tally,
+    Cmd, CmdReceiver, Ignored, InputCost, MoveNow, Op, Picked, Rect, Screen, Shared, State, Tally,
     cmd_channel, coalesce,
 };
 use crate::session::{Event, InjectorHandle};
@@ -138,6 +138,8 @@ pub(crate) fn start(
             coalesced: 0,
             stroke_in: 0,
             stroke_out: 0,
+            stroke_shape: 0,
+            stroke_short: 0,
             stats_at: Instant::now(),
             ignored_logged: Ignored::default(),
             unmapped: Vec::new(),
@@ -303,6 +305,11 @@ struct Injector {
     /// those put in (see [`MoveNow::path_now`]), since the last stats.
     stroke_in: u64,
     stroke_out: u64,
+    /// Of those put in, the ones picked to keep a stroke's shape where not
+    /// every one fit, and how many times the shape took more than fit (see
+    /// [`crate::inject::pick`]).
+    stroke_shape: u64,
+    stroke_short: u64,
     stats_at: Instant,
     ignored_logged: Ignored,
     /// Key codes and buttons already logged as having no Windows mapping.
@@ -496,7 +503,7 @@ impl Injector {
                 t.received(c, self.paused);
             }
         }
-        self.coalesced += coalesce(batch, &self.state.state, self.cost.most()) as u64;
+        self.coalesced += coalesce(batch, &self.state.state, self.cost.keep()) as u64;
         let mut ops = Vec::new();
         let was = self.state.state.entered();
         let was_away = self.state.state.away();
@@ -591,22 +598,30 @@ impl Injector {
         }
         if self.moves > 0 && proto::status::verbose() {
             let (alone, more) = self.cost.micros();
+            let keep = self.cost.keep();
             log(format!(
                 "injected {}/s absolute moves (coalesced {}, failed batches {}); SendInput \
                  {alone:.0} µs alone, {more:.0} µs each input more, up to {} positions at once \
-                 with a button held; of {} positions that came at once with one held, {} went in",
+                 with a button held, or {} picked to keep the shape; of {} positions that came \
+                 at once with one held, {} went in, {} of them picked to keep the shape \
+                 ({} times it took more)",
                 (self.moves as f64 / elapsed.as_secs_f64()).round(),
                 self.coalesced,
                 self.failures,
-                self.cost.most(),
+                keep.all,
+                keep.most,
                 self.stroke_in,
                 self.stroke_out,
+                self.stroke_shape,
+                self.stroke_short,
             ));
         }
         self.moves = 0;
         self.coalesced = 0;
         self.stroke_in = 0;
         self.stroke_out = 0;
+        self.stroke_shape = 0;
+        self.stroke_short = 0;
         self.failures = 0;
         self.stats_at = Instant::now();
     }
@@ -636,14 +651,18 @@ impl MoveNow for Injector {
     }
 
     /// One `SendInput` of an absolute move for each place [`State::path`]
-    /// keeps: the newest is at most [`crate::inject::STROKE_BUDGET`] later
+    /// keeps: the newest is at most [`crate::inject::SHAPE_BUDGET`] later
     /// than alone.
     fn path_now(&mut self, points: &[(i32, i32)]) -> bool {
         let mut places = std::mem::take(&mut self.places);
         let mut records = std::mem::take(&mut self.records);
-        self.state.state.path(points, self.cost.most(), &mut places);
+        let picked = self.state.state.path(points, self.cost.keep(), &mut places);
         self.stroke_in += points.len() as u64;
         self.stroke_out += places.len() as u64;
+        if let Picked::Shape { short } = picked {
+            self.stroke_shape += places.len() as u64;
+            self.stroke_short += u64::from(short);
+        }
         records.clear();
         for &(x, y) in &places {
             self.inputs.clear();

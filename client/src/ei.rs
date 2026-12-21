@@ -545,7 +545,7 @@ impl Injector {
         let Some(state) = &mut core.state else {
             return;
         };
-        self.coalesced += coalesce(batch, state, MOVE_COST.most()) as u64;
+        self.coalesced += coalesce(batch, state, MOVE_COST.keep()) as u64;
         let ops = &mut self.ops;
         ops.clear();
         let was = state.entered();
@@ -670,7 +670,7 @@ impl MoveNow for Injector {
             return false;
         };
         let mut places = std::mem::take(&mut self.places);
-        state.path(points, MOVE_COST.most(), &mut places);
+        state.path(points, MOVE_COST.keep(), &mut places);
         if !places.is_empty() {
             self.start_window();
             self.ops.clear();

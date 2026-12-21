@@ -512,7 +512,7 @@ impl Injector {
     }
 
     fn apply(&mut self, batch: &mut Vec<Cmd>) -> Result<(), String> {
-        self.coalesced += coalesce(batch, &self.state, MOVE_COST.most()) as u64;
+        self.coalesced += coalesce(batch, &self.state, MOVE_COST.keep()) as u64;
         let mut ops = Vec::new();
         let was = self.state.entered();
         for c in batch.iter() {
@@ -591,7 +591,7 @@ impl MoveNow for Injector {
     /// the X server moves through them in order.
     fn path_now(&mut self, points: &[(i32, i32)]) -> bool {
         let mut places = std::mem::take(&mut self.places);
-        self.state.path(points, MOVE_COST.most(), &mut places);
+        self.state.path(points, MOVE_COST.keep(), &mut places);
         let mut sent = Ok(());
         for &(x, y) in &places {
             self.count_move();

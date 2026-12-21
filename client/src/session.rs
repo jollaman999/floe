@@ -1160,8 +1160,8 @@ fn motion_loop(
 
 /// Puts the positions of a read (oldest first) in: the newest alone, unless
 /// a button is held and more came at once (held up on a wireless network,
-/// say): then all of them, for the injector to keep as many as it can
-/// without holding the newest up much (see [`crate::inject::STROKE_BUDGET`]),
+/// say): then all of them, for the injector to keep as many as its shape
+/// takes without holding the newest up much (see [`crate::inject::pick`]),
 /// so a stroke in a paint program keeps its shape. Injected right here when
 /// nothing sent before waits for the injector thread; queued behind it
 /// otherwise. False when the injector is gone.

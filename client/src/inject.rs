@@ -420,11 +420,28 @@ impl<T: MoveNow> DirectMotion for Shared<T> {
 }
 
 /// How much later the newest of the positions that came at once may go in,
-/// while a button is held, than it would alone, so that positions before it
-/// go in with it and a stroke in a paint program keeps its shape. Half the
-/// usual gap between the moves a server sends (0.9 ms at the median, measured
-/// on a wireless network): the newest is in before the next one would come.
+/// while a button is held, than it would alone, with every one of them before
+/// it. Half the usual gap between the moves a server sends (0.9 ms at the
+/// median, measured on a wireless network): the newest is in before the next
+/// one would come.
 pub const STROKE_BUDGET: Duration = Duration::from_micros(500);
+
+/// How much later the newest may go in than alone where not every position
+/// fits in [`STROKE_BUDGET`] and some of them are picked to keep a stroke's
+/// shape (see [`pick`]). Where each input costs more than half a millisecond
+/// (`SendInput` with other programs' mouse hooks in the way), the newest
+/// alone left the moves held up in one call to go in as one straight line.
+/// Only as many go in as the shape takes, so this is the most, not the usual.
+pub const SHAPE_BUDGET: Duration = Duration::from_millis(4);
+
+/// How far, in pixels, the line through the positions picked to go in may
+/// pass from those left out.
+pub const SHAPE_TOLERANCE: f64 = 1.0;
+
+/// After this many injections of a lone input in a row, the next stroke
+/// puts two positions in at once, to measure again what one more costs
+/// (see [`InputCost::keep`]): about half a second of moves.
+pub const PROBE_EVERY: u32 = 500;
 
 /// What one more position in an injection costs, measured as it goes where
 /// the injection returns once done (`SendInput`, `CGEventPost`), or a figure
@@ -435,12 +452,18 @@ pub struct InputCost {
     us: f64,
     /// One injection of a lone input, in µs (see [`InputCost::measured_call`]).
     alone: f64,
+    /// Injections of a lone input since the last of more.
+    lone: u32,
 }
 
 impl InputCost {
     pub const fn new(each: Duration) -> InputCost {
         let us = each.as_nanos() as f64 / 1000.0;
-        InputCost { us, alone: us }
+        InputCost {
+            us,
+            alone: us,
+            lone: 0,
+        }
     }
 
     /// `inputs` positions (and other input) took `took`, each posted on its
@@ -462,17 +485,30 @@ impl InputCost {
     /// injected one at a time nearly always, that would keep the positions
     /// of a stroke to the newest alone once a lone `SendInput` passed
     /// [`STROKE_BUDGET`].
+    ///
+    /// One more input costs no more than a lone injection, which is that
+    /// input and what the injection costs besides: what one more costs is
+    /// held to it. Measured after [`PROBE_EVERY`] lone ones, one more is
+    /// averaged in at a quarter: what was measured of it that long ago may
+    /// have changed (another program's mouse hook gone), and is seldom
+    /// measured again while it stays too dear to put more in.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn measured_call(&mut self, took: Duration, inputs: usize) {
         let took = took.as_nanos() as f64 / 1000.0;
         match inputs {
             0 => {}
-            1 => self.alone += (took - self.alone) / 32.0,
+            1 => {
+                self.alone += (took - self.alone) / 32.0;
+                self.lone = self.lone.saturating_add(1);
+            }
             n => {
                 let each = ((took - self.alone) / (n - 1) as f64).max(0.0);
-                self.us += (each - self.us) / 32.0;
+                let weight = if self.lone >= PROBE_EVERY { 4.0 } else { 32.0 };
+                self.us += (each - self.us) / weight;
+                self.lone = 0;
             }
         }
+        self.us = self.us.min(self.alone);
     }
 
     /// What one injection of a lone input and one more input cost, in µs,
@@ -482,31 +518,138 @@ impl InputCost {
         (self.alone, self.us)
     }
 
-    /// How many positions go in together: the newest and as many before it
-    /// as fit in [`STROKE_BUDGET`].
-    pub fn most(&self) -> usize {
-        let budget = STROKE_BUDGET.as_nanos() as f64 / 1000.0;
-        1 + (budget / self.us.max(1.0)) as usize
+    /// How many positions of a stroke go in together: the newest and as
+    /// many before it as fit in [`STROKE_BUDGET`], every one, or as fit in
+    /// [`SHAPE_BUDGET`], picked. Two at least after [`PROBE_EVERY`] lone
+    /// injections, so that what one more costs is measured again.
+    pub fn keep(&self) -> Keep {
+        let fit =
+            |budget: Duration| 1 + (budget.as_nanos() as f64 / 1000.0 / self.us.max(1.0)) as usize;
+        let mut all = fit(STROKE_BUDGET);
+        if self.lone >= PROBE_EVERY {
+            all = all.max(2);
+        }
+        Keep {
+            all,
+            most: fit(SHAPE_BUDGET).max(all),
+        }
     }
 }
 
-/// `most` of `n` positions (indices, oldest first), evenly spread and the
-/// newest last; all of them when there are no more than `most`.
-pub fn spread(n: usize, most: usize) -> impl Iterator<Item = usize> {
-    let keep = most.clamp(1, n.max(1));
-    (1..=keep)
-        .map(move |k| k * n / keep)
-        .filter(|&i| i > 0)
-        .map(|i| i - 1)
+/// How many of the positions of a stroke that came at once go in (see
+/// [`pick`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Keep {
+    /// Up to this many came: every one.
+    pub all: usize,
+    /// More came: at most this many, picked to keep the shape.
+    pub most: usize,
+}
+
+/// What [`pick`] did with the positions that came at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Picked {
+    /// No button held: the newest alone.
+    Newest,
+    /// Every one.
+    Whole,
+    /// Some, the line through them within [`SHAPE_TOLERANCE`] of the rest,
+    /// unless `short`: [`Keep::most`] went in and the shape took more.
+    Shape { short: bool },
+}
+
+/// Which of `points`, positions of a stroke that came at once (oldest first,
+/// the cursor at `from` before them), go in: into `out`, as indices, oldest
+/// first and the newest last. Every one when no more than `keep.all` came.
+/// Otherwise the newest (and the first, with nowhere for the cursor yet),
+/// then the one farthest from the line through those picked so far, and so
+/// on until that line passes within [`SHAPE_TOLERANCE`] of every position
+/// left out or `keep.most` are picked: where the stroke turns, not evenly
+/// spread, and past `keep.all` only as many as its shape takes, each one
+/// more holding the newest up. Up to `keep.all` go in all the same, those
+/// past what the shape takes evenly spread.
+pub fn pick(
+    from: Option<(i32, i32)>,
+    points: &[(i32, i32)],
+    keep: Keep,
+    out: &mut Vec<usize>,
+) -> Picked {
+    out.clear();
+    let n = points.len();
+    if n <= keep.all.max(1) {
+        out.extend(0..n);
+        return Picked::Whole;
+    }
+    let most = keep.most.max(1);
+    if from.is_none() && most > 1 {
+        out.push(0);
+    }
+    out.push(n - 1);
+    let start = from.unwrap_or(points[0]);
+    loop {
+        let mut farthest = (0.0, 0);
+        let mut seg = 0;
+        let mut a = start;
+        for (i, &p) in points.iter().enumerate() {
+            if i == out[seg] {
+                a = p;
+                seg += 1;
+                continue;
+            }
+            let d = off_segment(p, a, points[out[seg]]);
+            if d > farthest.0 {
+                farthest = (d, i);
+            }
+        }
+        let shaped = farthest.0 <= SHAPE_TOLERANCE;
+        if out.len() >= most || (shaped && out.len() >= keep.all) {
+            return Picked::Shape { short: !shaped };
+        }
+        let next = if shaped { widest_gap(out) } else { farthest.1 };
+        let at = out.partition_point(|&i| i < next);
+        out.insert(at, next);
+    }
+}
+
+/// The position halfway along the longest run of those left out between
+/// the picked ones `picked` (indices, in order, the newest picked).
+fn widest_gap(picked: &[usize]) -> usize {
+    let mut lo = -1;
+    let mut widest = (0, 0);
+    for &hi in picked {
+        let hi = hi as isize;
+        if hi - lo > widest.0 {
+            widest = (hi - lo, (lo + (hi - lo) / 2) as usize);
+        }
+        lo = hi;
+    }
+    widest.1
+}
+
+/// How far `p` is from the segment from `a` to `b`, in pixels.
+fn off_segment(p: (i32, i32), a: (i32, i32), b: (i32, i32)) -> f64 {
+    let f = |(x, y): (i32, i32)| (f64::from(x), f64::from(y));
+    let ((px, py), (ax, ay), (bx, by)) = (f(p), f(a), f(b));
+    let (dx, dy) = (bx - ax, by - ay);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 == 0.0 {
+        0.0
+    } else {
+        (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0)
+    };
+    (px - ax - t * dx).hypot(py - ay - t * dy)
 }
 
 /// Thins every run of `Motion`s: only the newest absolute position matters,
 /// unless a button is held (in `state`, then as the commands before the run
-/// press and let go): then `most` of the run, evenly spread and the newest
-/// last, so a stroke keeps its shape. Returns how many were dropped.
-pub fn coalesce(cmds: &mut Vec<Cmd>, state: &State, most: usize) -> usize {
+/// press and let go): then those [`pick`] keeps of the run, so a stroke
+/// keeps its shape. Returns how many were dropped.
+pub fn coalesce(cmds: &mut Vec<Cmd>, state: &State, keep: Keep) -> usize {
     let before = cmds.len();
     let mut held = state.held();
+    let mut at = state.at;
+    let mut places = Vec::new();
+    let mut picked = Vec::new();
     let mut kept = 0;
     let mut i = 0;
     while i < before {
@@ -515,8 +658,20 @@ pub fn coalesce(cmds: &mut Vec<Cmd>, state: &State, most: usize) -> usize {
             .take_while(|c| matches!(c, Cmd::Motion { .. }))
             .count();
         if run > 0 {
-            let keep = if held == 0 { 1 } else { most };
-            for k in spread(run, keep) {
+            let place = |c: &Cmd| match *c {
+                Cmd::Motion { x, y } => state.screen.map(x, y),
+                _ => unreachable!("a run of motions"),
+            };
+            picked.clear();
+            if held == 0 {
+                picked.push(run - 1);
+            } else {
+                places.clear();
+                places.extend(cmds[i..i + run].iter().map(place));
+                pick(at, &places, keep, &mut picked);
+            }
+            at = Some(place(&cmds[i + run - 1]));
+            for &k in &picked {
                 cmds[kept] = cmds[i + k];
                 kept += 1;
             }
@@ -529,7 +684,11 @@ pub fn coalesce(cmds: &mut Vec<Cmd>, state: &State, most: usize) -> usize {
                     held = if down { held | bit } else { held & !bit };
                 }
             }
-            Cmd::Leave | Cmd::Disconnected => held = 0,
+            Cmd::Enter { x, y } => at = Some(state.screen.map(x, y)),
+            Cmd::Leave | Cmd::Disconnected => {
+                held = 0;
+                at = None;
+            }
             _ => {}
         }
         cmds[kept] = cmds[i];
@@ -626,6 +785,8 @@ pub struct State {
     keys: BTreeSet<u32>,
     buttons: BTreeSet<u32>,
     pub ignored: Ignored,
+    /// Kept from path to path (see [`State::path`]).
+    picked: Vec<usize>,
 }
 
 impl State {
@@ -638,6 +799,7 @@ impl State {
             keys: BTreeSet::new(),
             buttons: BTreeSet::new(),
             ignored: Ignored::default(),
+            picked: Vec::new(),
         }
     }
 
@@ -703,19 +865,33 @@ impl State {
 
     /// Server positions that came at once, oldest first: where to move the
     /// cursor through, into `out`. The newest alone, as [`State::motion`],
-    /// unless a button is held: then `most` of them, evenly spread and the
-    /// newest last. Places the cursor is at already are left out.
-    pub fn path(&mut self, points: &[(i32, i32)], most: usize, out: &mut Vec<(i32, i32)>) {
+    /// unless a button is held: then those [`pick`] keeps, the newest last.
+    /// Places the cursor is at already are left out.
+    pub fn path(&mut self, points: &[(i32, i32)], keep: Keep, out: &mut Vec<(i32, i32)>) -> Picked {
         out.clear();
         if !self.entered {
             self.ignored.outside += 1;
-            return;
+            return Picked::Newest;
         }
-        let keep = if self.held() == 0 { 1 } else { most };
-        for i in spread(points.len(), keep) {
-            let (x, y) = points[i];
-            out.extend(self.place(x, y));
+        if self.held() == 0 {
+            out.extend(points.last().and_then(|&(x, y)| self.place(x, y)));
+            return Picked::Newest;
         }
+        out.extend(points.iter().map(|&(x, y)| self.screen.map(x, y)));
+        let mut picked = std::mem::take(&mut self.picked);
+        let how = pick(self.at, out, keep, &mut picked);
+        let mut kept = 0;
+        for &i in &picked {
+            let p = out[i];
+            if self.at != Some(p) {
+                self.at = Some(p);
+                out[kept] = p;
+                kept += 1;
+            }
+        }
+        out.truncate(kept);
+        self.picked = picked;
+        how
     }
 
     /// The buttons held, one bit each (see [`button_bit`]).
@@ -974,7 +1150,7 @@ mod tests {
         ];
         let mut held = cmds.clone();
         let no_button = State::new(one());
-        assert_eq!(coalesce(&mut cmds, &no_button, 1), 3);
+        assert_eq!(coalesce(&mut cmds, &no_button, keep(1, 1)), 3);
         assert_eq!(
             cmds,
             vec![
@@ -989,11 +1165,11 @@ mod tests {
             ]
         );
         let mut none = vec![Cmd::Leave];
-        assert_eq!(coalesce(&mut none, &no_button, 1), 0);
+        assert_eq!(coalesce(&mut none, &no_button, keep(1, 1)), 0);
 
-        // While the button is held, as many as asked of the run, in order;
-        // before it and after the Leave, only the newest.
-        assert_eq!(coalesce(&mut held, &no_button, 2), 2);
+        // While the button is held, every one of the run that fits, in
+        // order; before it and after the Leave, only the newest.
+        assert_eq!(coalesce(&mut held, &no_button, keep(3, 3)), 1);
         assert_eq!(
             held,
             vec![
@@ -1003,6 +1179,7 @@ mod tests {
                     down: true
                 },
                 Cmd::Motion { x: 3, y: 3 },
+                Cmd::Motion { x: 4, y: 4 },
                 Cmd::Motion { x: 5, y: 5 },
                 Cmd::Leave,
                 Cmd::Motion { x: 6, y: 6 },
@@ -1031,7 +1208,7 @@ mod tests {
             m(7),
             m(8),
         ];
-        assert_eq!(coalesce(&mut cmds, &st, 10), 1);
+        assert_eq!(coalesce(&mut cmds, &st, keep(10, 10)), 1);
         assert_eq!(
             cmds,
             vec![
@@ -1047,38 +1224,111 @@ mod tests {
                 m(8),
             ]
         );
-        // A long run is thinned to the most asked, evenly, the newest last.
+        // More than fit: as many as fit, evenly spread on a straight run,
+        // the newest last; of one where none more fits, the newest alone,
+        // and of one that turns, the turn.
         let mut long: Vec<Cmd> = (0..13).map(m).collect();
-        assert_eq!(coalesce(&mut long, &st, 4), 9);
+        let mut straight = long.clone();
+        assert_eq!(coalesce(&mut long, &st, keep(4, 4)), 9);
         assert_eq!(long, vec![m(2), m(5), m(8), m(12)]);
+        assert_eq!(coalesce(&mut straight, &st, keep(1, 4)), 12);
+        assert_eq!(straight, vec![m(12)]);
+        let corner = |i: i32| Cmd::Motion {
+            x: i.min(6),
+            y: (i - 6).max(0),
+        };
+        let mut turn: Vec<Cmd> = (1..13).map(corner).collect();
+        assert_eq!(coalesce(&mut turn, &st, keep(1, 4)), 10);
+        assert_eq!(turn, vec![corner(6), corner(12)]);
         // A button with no evdev mapping does not count as held.
         let mut free = State::new(one());
         run(&mut free, &[Cmd::Enter { x: 0, y: 0 }]);
         let mut cmds = vec![button(9, true), m(1), m(2)];
-        assert_eq!(coalesce(&mut cmds, &free, 10), 1);
+        assert_eq!(coalesce(&mut cmds, &free, keep(10, 10)), 1);
         assert_eq!(cmds, vec![button(9, true), m(2)]);
     }
 
+    fn keep(all: usize, most: usize) -> Keep {
+        Keep { all, most }
+    }
+
     #[test]
-    fn spread_keeps_the_newest_and_evenly_spaced_ones_in_order() {
-        let got = |n, most| spread(n, most).collect::<Vec<_>>();
-        assert_eq!(got(13, 4), [2, 5, 8, 12]);
-        assert_eq!(got(300, 6), [49, 99, 149, 199, 249, 299]);
-        assert_eq!(got(3, 6), [0, 1, 2]);
-        assert_eq!(got(5, 1), [4]);
-        assert_eq!(got(5, 0), [4]);
-        assert!(got(0, 3).is_empty());
+    fn pick_keeps_what_fits_or_where_the_stroke_turns() {
+        let mut out = vec![7];
+        let got = |from, points: &[(i32, i32)], keep, out: &mut Vec<usize>| {
+            let how = pick(from, points, keep, out);
+            (how, out.clone())
+        };
+        assert_eq!(
+            got(None, &[], keep(2, 4), &mut out),
+            (Picked::Whole, vec![])
+        );
+        let line: Vec<(i32, i32)> = (1..=10).map(|i| (i, 2 * i)).collect();
+        assert_eq!(
+            got(Some((0, 0)), &line[..3], keep(3, 9), &mut out),
+            (Picked::Whole, vec![0, 1, 2])
+        );
+        // Straight on from the cursor: the newest alone, or as many as fit
+        // evenly spread.
+        let straight = Picked::Shape { short: false };
+        assert_eq!(
+            got(Some((0, 0)), &line, keep(1, 9), &mut out),
+            (straight, vec![9])
+        );
+        assert_eq!(
+            got(Some((0, 0)), &line, keep(3, 9), &mut out),
+            (straight, vec![1, 4, 9])
+        );
+        // Within the tolerance of a straight line: the same.
+        let wobble: Vec<(i32, i32)> = (1..=10).map(|i| (i, i % 2)).collect();
+        assert_eq!(
+            got(Some((0, 0)), &wobble, keep(1, 9), &mut out),
+            (straight, vec![9])
+        );
+        // From where the cursor is not on the line: where it turns.
+        assert_eq!(
+            got(Some((9, 0)), &line, keep(1, 9), &mut out),
+            (straight, vec![0, 9])
+        );
+        // An L: its corner, however long its legs.
+        let l: Vec<(i32, i32)> = (1..=40)
+            .map(|i: i32| (i.min(20), (i - 20).max(0)))
+            .collect();
+        assert_eq!(
+            got(Some((0, 0)), &l, keep(1, 9), &mut out),
+            (straight, vec![19, 39])
+        );
+        // A zigzag, two corners kept of three with room for three: the
+        // farthest out first, the newest last, and cut short.
+        let zig = [(10, 0), (20, 8), (30, 0), (40, 20), (50, 0)];
+        assert_eq!(
+            got(Some((0, 0)), &zig, keep(1, 3), &mut out),
+            (Picked::Shape { short: true }, vec![2, 3, 4])
+        );
+        // Nowhere for the cursor yet: from the first, which goes in.
+        assert_eq!(
+            got(None, &l, keep(1, 9), &mut out),
+            (straight, vec![0, 19, 39])
+        );
+        assert_eq!(
+            got(None, &l, keep(1, 1), &mut out),
+            (Picked::Shape { short: true }, vec![39])
+        );
     }
 
     #[test]
     fn the_budget_takes_as_many_positions_as_their_cost_allows() {
         let us = Duration::from_micros;
-        // SendInput, a third of a millisecond each: one more.
-        assert_eq!(InputCost::new(us(350)).most(), 2);
-        assert_eq!(InputCost::new(us(50)).most(), 11);
-        // Dearer than the budget: the newest alone.
-        assert_eq!(InputCost::new(us(900)).most(), 1);
-        assert_eq!(InputCost::new(Duration::ZERO).most(), 501);
+        // SendInput, a third of a millisecond each: one more, or eleven
+        // more picked.
+        assert_eq!(InputCost::new(us(350)).keep(), keep(2, 12));
+        assert_eq!(InputCost::new(us(50)).keep(), keep(11, 81));
+        // Dearer than the budget for each: the newest alone, or six more
+        // picked of those SendInput takes 600 µs more for each.
+        assert_eq!(InputCost::new(us(600)).keep(), keep(1, 7));
+        assert_eq!(InputCost::new(us(900)).keep(), keep(1, 5));
+        assert_eq!(InputCost::new(us(5000)).keep(), keep(1, 1));
+        assert_eq!(InputCost::new(Duration::ZERO).keep(), keep(501, 4001));
         // Measured cost moves the average a 32nd of the way.
         let mut c = InputCost::new(us(350));
         c.measured(us(3 * 30), 3);
@@ -1097,13 +1347,13 @@ mod tests {
         }
         let (alone, _) = c.micros();
         assert!((alone - 600.0).abs() < 1.0, "{alone}");
-        assert_eq!(c.most(), 2, "nothing measured of more inputs yet");
+        assert_eq!(c.keep().all, 2, "nothing measured of more inputs yet");
         // Taken as the cost of each input, the lone one would leave one.
         let mut per_input = InputCost::new(us(350));
         for _ in 0..400 {
             per_input.measured(us(600), 1);
         }
-        assert_eq!(per_input.most(), 1);
+        assert_eq!(per_input.keep().all, 1);
         for _ in 0..400 {
             c.measured_call(us(600 + 20), 2);
             c.measured_call(us(600), 1);
@@ -1111,14 +1361,14 @@ mod tests {
         let (alone, more) = c.micros();
         assert!((alone - 600.0).abs() < 1.0, "{alone}");
         assert!((more - 20.0).abs() < 1.0, "{more}");
-        assert!((25..=26).contains(&c.most()), "{}", c.most());
+        assert!((25..=26).contains(&c.keep().all), "{:?}", c.keep());
         // Linear in the inputs: one more costs what one alone does.
         let mut linear = InputCost::new(us(350));
         for _ in 0..400 {
             linear.measured_call(us(400), 1);
             linear.measured_call(us(1200), 3);
         }
-        assert_eq!(linear.most(), 2);
+        assert_eq!(linear.keep().all, 2);
         // Faster than the lone one measured: no less than nothing.
         let mut c = InputCost::new(us(350));
         c.measured_call(us(100), 4);
@@ -1128,15 +1378,190 @@ mod tests {
     }
 
     #[test]
+    fn a_cost_measured_dear_is_measured_again_once_it_is_cheap() {
+        let us = Duration::from_micros;
+        // Another program's mouse hook: a lone SendInput 1400 µs, each
+        // input more 1265 µs.
+        let mut c = InputCost::new(us(350));
+        for _ in 0..200 {
+            c.measured_call(us(1400), 1);
+            c.measured_call(us(1400 + 3 * 1265), 4);
+        }
+        assert!((c.micros().1 - 1265.0).abs() < 5.0, "{:?}", c.micros());
+        assert_eq!(c.keep().all, 1);
+        // The hook is gone: a lone one 730 µs, each more 40 µs. Calls of
+        // more go in only as `keep` lets them, 1400 calls a second.
+        let mut calls = 0;
+        while c.keep().all < 2 || c.micros().1 > 100.0 {
+            calls += 1;
+            assert!(
+                calls < 4 * 1400,
+                "after {calls} calls still {:?}",
+                c.micros()
+            );
+            let inputs = c.keep().all.min(2);
+            c.measured_call(us(730 + 40 * (inputs as u64 - 1)), inputs);
+        }
+        eprintln!(
+            "measured again after {calls} calls: {:?}, {:?}",
+            c.micros(),
+            c.keep()
+        );
+        assert!(calls < 1400, "{calls}");
+        // A lone one cheaper than one more was measured at: one more is
+        // held to it, and more go in at once from the next stroke on.
+        let mut c = InputCost::new(us(350));
+        for _ in 0..200 {
+            c.measured_call(us(1400), 1);
+            c.measured_call(us(1400 + 1265), 2);
+        }
+        assert_eq!(c.keep().all, 1);
+        for _ in 0..200 {
+            c.measured_call(us(436), 1);
+        }
+        let (alone, more) = c.micros();
+        assert!(more <= alone && alone < 450.0, "{alone} {more}");
+        assert_eq!(c.keep().all, 2);
+    }
+
+    /// A circle of radius 100 drawn four times a second, its positions
+    /// coming 4500 a second, put in with a button held by an injector whose
+    /// calls take `alone` µs and `each` µs more for every input past the
+    /// first, every `stall_every`th call `stall` µs more, keeping of what
+    /// came at once what `rule` keeps. Returns how far the line through
+    /// what went in passes from the circle at most, in pixels; how long the
+    /// newest of what came waited at most to go in, in µs (while more came
+    /// after it); and how many went in.
+    fn draw_circle(
+        rule: &mut dyn FnMut(&mut State, &[(i32, i32)], &mut Vec<(i32, i32)>),
+        alone: f64,
+        each: f64,
+        (stall_every, stall): (usize, f64),
+    ) -> (f64, f64, usize) {
+        let (cx, cy, r, rate, n) = (500.0, 500.0, 100.0, 4500.0, 4500);
+        let at = |j: usize| {
+            let a = std::f64::consts::TAU * 4.0 * j as f64 / rate;
+            (
+                (cx + r * a.cos()).round() as i32,
+                (cy + r * a.sin()).round() as i32,
+            )
+        };
+        let came = |j: usize| j as f64 * 1e6 / rate;
+        let mut st = State::new(one());
+        let held = Cmd::Button {
+            button: BUTTON_LEFT,
+            down: true,
+        };
+        run(&mut st, &[Cmd::Enter { x: 600, y: 500 }, held]);
+        let mut drawn = vec![(600, 500)];
+        let (mut t, mut next, mut calls, mut waited) = (0.0f64, 1, 0, 0.0f64);
+        let (mut points, mut places) = (Vec::new(), Vec::new());
+        while next < n {
+            t = t.max(came(next));
+            let mut last = next;
+            while last + 1 < n && came(last + 1) <= t {
+                last += 1;
+            }
+            points.clear();
+            points.extend((next..=last).map(at));
+            next = last + 1;
+            rule(&mut st, &points, &mut places);
+            if places.is_empty() {
+                continue;
+            }
+            calls += 1;
+            t += alone + each * (places.len() - 1) as f64;
+            if stall_every > 0 && calls % stall_every == 0 {
+                t += stall;
+            }
+            if next < n {
+                waited = waited.max(t - came(last));
+            }
+            drawn.extend_from_slice(&places);
+        }
+        let mut off = 0.0f64;
+        for w in drawn.windows(2) {
+            for k in 0..=16 {
+                let f = f64::from(k) / 16.0;
+                let x = f64::from(w[0].0) + f * f64::from(w[1].0 - w[0].0);
+                let y = f64::from(w[0].1) + f * f64::from(w[1].1 - w[0].1);
+                off = off.max(((x - cx).hypot(y - cy) - r).abs());
+            }
+        }
+        (off, waited, drawn.len() - 1)
+    }
+
+    #[test]
+    fn a_stroke_keeps_its_shape_where_each_input_is_dear() {
+        let us = Duration::from_micros;
+        // The rule before: as many as fit in STROKE_BUDGET, evenly spread.
+        let before = |each: f64| {
+            let most = 1 + (STROKE_BUDGET.as_nanos() as f64 / 1000.0 / each) as usize;
+            move |_: &mut State, points: &[(i32, i32)], out: &mut Vec<(i32, i32)>| {
+                out.clear();
+                let k = most.clamp(1, points.len());
+                out.extend((1..=k).map(|j| points[j * points.len() / k - 1]));
+            }
+        };
+        let now = |each: u64| {
+            let keep = InputCost::new(us(each)).keep();
+            move |st: &mut State, points: &[(i32, i32)], out: &mut Vec<(i32, i32)>| {
+                st.path(points, keep, out);
+            }
+        };
+        // SendInput with a mouse hook in the way: 1.5 ms a call, 0.6 ms
+        // each input more; steady, and every 50th call held up 20 ms.
+        for stalls in [(0, 0.0), (50, 20_000.0)] {
+            let old = draw_circle(&mut before(600.0), 1500.0, 600.0, stalls);
+            let new = draw_circle(&mut now(600), 1500.0, 600.0, stalls);
+            eprintln!(
+                "stalls {stalls:?}: before {:.2} px off, newest {:.0} µs late, {} in; \
+                 now {:.2} px off, {:.0} µs late, {} in",
+                old.0, old.1, old.2, new.0, new.1, new.2
+            );
+            let most_late = 1500.0 + SHAPE_BUDGET.as_secs_f64() * 1e6 + stalls.1 + 1e6 / 4500.0;
+            assert!(new.1 <= most_late, "{} µs late", new.1);
+            assert!(new.0 <= old.0 + 0.01, "{} px off, {} before", new.0, old.0);
+            if stalls.0 > 0 {
+                assert!(
+                    old.0 > 3.0 && new.0 <= 1.5,
+                    "{} px off, {} before",
+                    new.0,
+                    old.0
+                );
+                assert!(
+                    new.1 <= old.1 + 1000.0,
+                    "{} µs late, {} before",
+                    new.1,
+                    old.1
+                );
+            }
+        }
+        // Cheap inputs: every position goes in, as before.
+        let mut all = 0;
+        let mut every = |st: &mut State, points: &[(i32, i32)], out: &mut Vec<(i32, i32)>| {
+            all += points.len();
+            st.path(points, InputCost::new(us(20)).keep(), out);
+        };
+        let cheap = draw_circle(&mut every, 20.0, 20.0, (0, 0.0));
+        let old = draw_circle(&mut before(20.0), 20.0, 20.0, (0, 0.0));
+        eprintln!(
+            "cheap: {} of {all} in, {:.2} px off, {:.2} before",
+            cheap.2, cheap.0, old.0
+        );
+        assert_eq!(cheap.0, old.0);
+    }
+
+    #[test]
     fn a_path_is_the_newest_alone_unless_a_button_is_held() {
         let mut st = State::new(one());
         let mut out = vec![(9, 9)];
         let burst = [(1, 1), (2, 2), (2, 2), (4, 4), (5, 5)];
-        st.path(&burst, 10, &mut out);
+        assert_eq!(st.path(&burst, keep(10, 10), &mut out), Picked::Newest);
         assert!(out.is_empty());
         assert_eq!(st.ignored.outside, 1);
         run(&mut st, &[Cmd::Enter { x: 0, y: 0 }]);
-        st.path(&burst, 10, &mut out);
+        assert_eq!(st.path(&burst, keep(10, 10), &mut out), Picked::Newest);
         assert_eq!(out, [(5, 5)]);
         // Held: each, in order, a position the cursor is at already left out.
         run(
@@ -1147,12 +1572,15 @@ mod tests {
             }],
         );
         let more = [(6, 6), (7, 7), (7, 7), (9, 9), (10, 10)];
-        st.path(&more, 10, &mut out);
+        assert_eq!(st.path(&more, keep(10, 10), &mut out), Picked::Whole);
         assert_eq!(out, [(6, 6), (7, 7), (9, 9), (10, 10)]);
-        // Thinned to the most asked, the newest last.
+        // More than fit: where it turns from the cursor, the newest last.
         let long: Vec<(i32, i32)> = (11..24).map(|i| (i, 0)).collect();
-        st.path(&long, 4, &mut out);
-        assert_eq!(out, [(13, 0), (16, 0), (19, 0), (23, 0)]);
+        assert_eq!(
+            st.path(&long, keep(1, 4), &mut out),
+            Picked::Shape { short: false }
+        );
+        assert_eq!(out, [(11, 0), (23, 0)]);
         // Let go: the newest alone again.
         run(
             &mut st,
@@ -1161,7 +1589,7 @@ mod tests {
                 down: false,
             }],
         );
-        st.path(&[(30, 0), (31, 0)], 10, &mut out);
+        st.path(&[(30, 0), (31, 0)], keep(10, 10), &mut out);
         assert_eq!(out, [(31, 0)]);
     }
 

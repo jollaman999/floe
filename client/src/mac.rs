@@ -364,7 +364,7 @@ impl Injector {
     }
 
     fn apply(&mut self, batch: &mut Vec<Cmd>) {
-        self.coalesced += coalesce(batch, &self.state, self.cost.most()) as u64;
+        self.coalesced += coalesce(batch, &self.state, self.cost.keep()) as u64;
         let mut ops = Vec::new();
         let was = self.state.entered();
         for c in batch.iter() {
