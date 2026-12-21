@@ -5301,16 +5301,8 @@ pub fn run_info() -> ExitCode {
         return ExitCode::SUCCESS;
     };
     #[cfg(target_os = "linux")]
-    {
-        crate::install::ensure_window_icon();
-        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
-        let x11 = std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty());
-        let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
-        if wayland && prefer_x11(desktop.as_deref(), x11) {
-            // SAFETY: no other thread exists yet in this process.
-            unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
-        }
-    }
+    crate::install::ensure_window_icon();
+    let display = choose_display();
     let lang = crate::config::path()
         .and_then(|p| crate::config::load_keeping_secret(&p).ok())
         .and_then(|(c, _)| c.language)
@@ -5332,6 +5324,7 @@ pub fn run_info() -> ExitCode {
     };
     let kept = std::cell::RefCell::new(Some(app));
     let place = std::cell::Cell::new(None);
+    let drawn = std::cell::Cell::new(false);
     let r = open_until_closed(|renderer| {
         let mut viewport = egui::ViewportBuilder::default()
             .with_app_id(APP_ID)
@@ -5349,16 +5342,11 @@ pub fn run_info() -> ExitCode {
             renderer,
             ..Default::default()
         };
-        open_kept(&kept, &place, options)
+        let opened = open_kept(&kept, &place, options);
+        drawn.set(drawn.get() || opened.created);
+        opened
     });
-    match r {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(errors) => {
-            eprintln!("floe: cannot open the info window: {}", errors.join("; "));
-            tell_not_opened(true, &errors);
-            ExitCode::FAILURE
-        }
-    }
+    closed(&display, drawn.get(), true, r)
 }
 
 /// Why a screen cannot take a name, in `lang`.
@@ -5477,59 +5465,137 @@ fn run_settings(args: &[String], start_when_ready: bool) -> ExitCode {
         Some(p) => eprintln!("settings file: {}", p.display()),
         None => eprintln!("no settings folder: set HOME (APPDATA on Windows)"),
     }
-    let wayland = std::env::var_os("WAYLAND_DISPLAY");
-    let x11 = std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty());
-    let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
-    let via_x11 =
-        cfg!(target_os = "linux") && wayland.is_some() && prefer_x11(desktop.as_deref(), x11);
-    if via_x11 {
-        if let Some(w) = &wayland {
-            let _ = HIDDEN_WAYLAND.set(w.clone());
-        }
-        // SAFETY: no other thread exists yet in this process.
-        unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
+    let display = choose_display();
+    if display.via_x11
+        && let Some(w) = &display.wayland
+    {
+        let _ = HIDDEN_WAYLAND.set(w.clone());
     }
     let mut app = SettingsApp::with_running(path, running);
     app.single = Some(single);
     app.start_when_ready = start_when_ready;
     let kept = std::cell::RefCell::new(Some(app));
     let place = std::cell::Cell::new(None);
-    let mut through_wayland = !via_x11;
+    let drawn = std::cell::Cell::new(false);
     let result = open_until_closed(|renderer| {
         let role = kept.borrow().as_ref().map_or(Role::Client, |a| a.form.role);
-        let options = || {
-            let mut options = native_options(role);
-            options.renderer = renderer;
-            if let Some(at) = place.get() {
-                options.viewport = options.viewport.with_position(at);
-            }
-            options
-        };
-        let opened = open_kept(&kept, &place, options());
-        if opened.result.is_err() && !opened.created && !through_wayland {
-            through_wayland = true;
-            if let Err(e) = &opened.result {
-                eprintln!("cannot open the settings window through X11 ({e}), trying Wayland");
-            }
-            if let Some(w) = &wayland {
-                // SAFETY: the failed window left no threads behind that read the environment.
-                unsafe { std::env::set_var("WAYLAND_DISPLAY", w) };
-            }
-            return open_kept(&kept, &place, options());
+        let mut options = native_options(role);
+        options.renderer = renderer;
+        if let Some(at) = place.get() {
+            options.viewport = options.viewport.with_position(at);
         }
+        let opened = open_kept(&kept, &place, options);
+        drawn.set(drawn.get() || opened.created);
         opened
     });
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(errors) => {
-            eprintln!(
-                "floe: cannot open the settings window: {}",
-                errors.join("; ")
-            );
-            tell_not_opened(false, &errors);
-            ExitCode::FAILURE
-        }
+    closed(&display, drawn.get(), false, result)
+}
+
+/// Set for a window's process started again to open it through Wayland,
+/// for that process only: what opening it through X11 said, a line each.
+const X11_FAILED: &str = "FLOE_X11_FAILED";
+
+/// Where the window of this process opens.
+#[derive(Debug, Default)]
+struct Display {
+    /// `WAYLAND_DISPLAY` as this process got it.
+    wayland: Option<std::ffi::OsString>,
+    /// Whether it opens through X11, with `WAYLAND_DISPLAY` taken away.
+    via_x11: bool,
+    /// What [`X11_FAILED`] said: the window opens through Wayland.
+    x11_failed: Option<String>,
+}
+
+/// Chooses where the window of this process opens: through X11 where
+/// [`prefer_x11`] says so, unless it failed there and this process was
+/// started again for Wayland.
+fn choose_display() -> Display {
+    let wayland = std::env::var_os("WAYLAND_DISPLAY");
+    let x11_failed = std::env::var_os(X11_FAILED).map(|s| s.to_string_lossy().into_owned());
+    if x11_failed.is_some() {
+        // SAFETY: no other thread exists yet in this process.
+        unsafe { std::env::remove_var(X11_FAILED) };
     }
+    let x11 = std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty());
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
+    let via_x11 = cfg!(target_os = "linux")
+        && x11_failed.is_none()
+        && wayland.is_some()
+        && prefer_x11(desktop.as_deref(), x11);
+    if via_x11 {
+        // SAFETY: no other thread exists yet in this process.
+        unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
+    }
+    Display {
+        wayland,
+        via_x11,
+        x11_failed,
+    }
+}
+
+/// The Wayland display to open the window through in a new process, when
+/// it opened through X11 (`display`) and no window was `drawn`. winit makes
+/// one event loop a process, so that X11 failed to give one (Xwayland
+/// without its XAUTHORITY) leaves this process none to open Wayland with.
+fn through_wayland_next(display: &Display, drawn: bool) -> Option<&std::ffi::OsStr> {
+    if !display.via_x11 || drawn {
+        return None;
+    }
+    display.wayland.as_deref()
+}
+
+/// Puts a new run of this program in this process's place, with the same
+/// arguments, to open the window through `wayland`; told by [`X11_FAILED`]
+/// what X11 said, `errors`. Returns only when it could not start.
+fn open_through_wayland(wayland: &std::ffi::OsStr, errors: &[String]) -> std::io::Error {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let exe = match proto::exe::current_exe() {
+            Ok(exe) => exe,
+            Err(e) => return e,
+        };
+        eprintln!("floe: cannot open the window through X11; opening it through Wayland");
+        std::process::Command::new(exe)
+            .args(std::env::args_os().skip(1))
+            .env("WAYLAND_DISPLAY", wayland)
+            .env(X11_FAILED, errors.join("\n"))
+            .exec()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (wayland, errors);
+        std::io::ErrorKind::Unsupported.into()
+    }
+}
+
+/// What a window that came to `result` ends this process with (the info
+/// window with `info`): it opens again through Wayland where X11 gave it
+/// nothing ([`through_wayland_next`]), and else is told when it did not
+/// open, with what X11 said before.
+fn closed(display: &Display, drawn: bool, info: bool, result: Result<(), Vec<String>>) -> ExitCode {
+    let Err(mut errors) = result else {
+        return ExitCode::SUCCESS;
+    };
+    if let Some(wayland) = through_wayland_next(display, drawn) {
+        let e = open_through_wayland(wayland, &errors);
+        errors.push(format!("cannot open the window through Wayland: {e}"));
+    }
+    let errors = with_x11_failed(display.x11_failed.as_deref(), errors);
+    let name = if info { "info" } else { "settings" };
+    eprintln!("floe: cannot open the {name} window: {}", errors.join("; "));
+    tell_not_opened(info, &errors);
+    ExitCode::FAILURE
+}
+
+/// `errors` after what X11 said in the process before ([`X11_FAILED`]).
+fn with_x11_failed(x11_failed: Option<&str>, errors: Vec<String>) -> Vec<String> {
+    x11_failed
+        .into_iter()
+        .flat_map(str::lines)
+        .map(String::from)
+        .chain(errors)
+        .collect()
 }
 
 /// What a window opened once ([`open_kept`]) came to.
@@ -5542,6 +5608,11 @@ struct Opened {
     /// Whether it closed to open again: the session went from the console
     /// to a remote desktop or back, and with it the graphics driver.
     again: bool,
+    /// Whether its event loop could not be made: eframe, which keeps the
+    /// one it made, tried to make one and it failed. winit makes one a
+    /// process and none after it, even when that one failed: no window
+    /// opens in this process any more.
+    no_loop: bool,
 }
 
 /// Most windows in a row that may end in an error before none is opened
@@ -5563,7 +5634,7 @@ fn next_renderer(
     match &opened.result {
         Ok(()) if opened.again => Some(Glow),
         Ok(()) => None,
-        Err(_) if failures >= OPEN_FAILURES => None,
+        Err(_) if failures >= OPEN_FAILURES || opened.no_loop => None,
         Err(_) if drawn == Glow => Some(Wgpu),
         // wgpu did not start either: there is nothing else to draw with.
         Err(_) if !opened.created => None,
@@ -5638,10 +5709,13 @@ impl Redrawn for InfoApp {
 fn open_kept<A: Redrawn>(
     slot: &std::cell::RefCell<Option<A>>,
     place: &std::cell::Cell<Option<egui::Pos2>>,
-    options: eframe::NativeOptions,
+    mut options: eframe::NativeOptions,
 ) -> Opened {
     let created = std::cell::Cell::new(false);
     let again = std::cell::Cell::new(false);
+    let making_loop = std::rc::Rc::new(std::cell::Cell::new(false));
+    let making = making_loop.clone();
+    options.event_loop_builder = Some(Box::new(move |_| making.set(true)));
     let result = eframe::run_native(
         TITLE,
         options,
@@ -5662,17 +5736,20 @@ fn open_kept<A: Redrawn>(
                 session: SessionWatch::new(Instant::now(), remote_session()),
             }))
         }),
-    )
-    .map_err(|e| e.to_string());
+    );
+    let no_loop = making_loop.get()
+        && !created.get()
+        && matches!(result, Err(eframe::Error::WinitEventLoop(_)));
     if let Some(app) = slot.borrow_mut().as_mut()
         && created.get()
     {
         app.for_new_window();
     }
     Opened {
-        result,
+        result: result.map_err(|e| e.to_string()),
         created: created.get(),
         again: again.get(),
+        no_loop,
     }
 }
 
@@ -7024,9 +7101,61 @@ mod tests {
                 result: result.map_err(String::from),
                 created,
                 again,
+                no_loop: false,
             }
         });
         (drawn, r)
+    }
+
+    #[test]
+    fn no_window_opens_again_in_a_process_whose_event_loop_failed() {
+        use eframe::Renderer::Glow;
+        const NO_X: &str = "winit EventLoopError: os error: Failed to open connection to X server";
+        let mut drawn = Vec::new();
+        let r = open_until_closed(|renderer| {
+            drawn.push(renderer);
+            Opened {
+                result: Err(NO_X.into()),
+                created: false,
+                again: false,
+                no_loop: true,
+            }
+        });
+        assert_eq!((drawn, r), (vec![Glow], Err(vec![NO_X.to_string()])));
+    }
+
+    #[test]
+    fn a_window_x11_gave_nothing_opens_through_wayland_in_a_new_process() {
+        let x11 = Display {
+            wayland: Some("wayland-0".into()),
+            via_x11: true,
+            x11_failed: None,
+        };
+        assert_eq!(
+            through_wayland_next(&x11, false),
+            Some(std::ffi::OsStr::new("wayland-0"))
+        );
+        // A window was drawn through X11: it broke off later, not for want
+        // of X11.
+        assert_eq!(through_wayland_next(&x11, true), None);
+        // Through Wayland already, or started again for it: nothing else.
+        let wayland = Display {
+            wayland: Some("wayland-0".into()),
+            via_x11: false,
+            x11_failed: Some("no X".into()),
+        };
+        assert_eq!(through_wayland_next(&wayland, false), None);
+        assert_eq!(through_wayland_next(&Display::default(), false), None);
+    }
+
+    #[test]
+    fn what_x11_said_comes_before_what_wayland_said() {
+        let wayland = vec!["no EGL".to_string(), "no adapter".to_string()];
+        assert_eq!(
+            with_x11_failed(Some("no X\nno GLX"), wayland.clone()),
+            ["no X", "no GLX", "no EGL", "no adapter"]
+        );
+        assert_eq!(with_x11_failed(None, wayland.clone()), wayland);
     }
 
     #[test]
