@@ -19,3 +19,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# macOS: AppKit on the main thread, where the test harness does not run tests.
+[[test]]
+name = "menu_bar"
+harness = false

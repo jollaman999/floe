@@ -6,8 +6,8 @@
 //! client is being started again with new settings.
 //!
 //! Linux shows a StatusNotifierItem (KDE, GNOME with the AppIndicator
-//! extension, XFCE and others), Windows a notification area icon. The tray
-//! reads the shared [`Status`] once a second.
+//! extension, XFCE and others), Windows a notification area icon, macOS an
+//! item in the menu bar. The tray reads the shared [`Status`] once a second.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,10 +17,18 @@ use std::time::Duration;
 use proto::status::{Failure, LinkState, Mismatch, Rate, Snapshot, Status};
 
 pub mod icon;
+#[cfg(target_os = "macos")]
+mod mac;
 #[cfg(target_os = "linux")]
 mod sni;
 #[cfg(windows)]
 mod windows;
+
+/// For the macOS test and example only: the program's main thread runs
+/// `server::pump_main`.
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub use mac::probe as menu_bar;
 
 #[cfg(windows)]
 pub use windows::balloon;
@@ -129,7 +137,10 @@ impl View {
 
 /// The menu from top to bottom.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", windows, target_os = "macos")),
+    allow(dead_code)
+)]
 pub(crate) enum Entry {
     /// A line of text that cannot be clicked.
     Line(String),
@@ -176,7 +187,10 @@ pub fn open_settings() {
 /// The options of this program passed on to the settings window: not
 /// `--verbose`, and not `--secret` with its value, which a command line shows
 /// to every user of the computer (`ps`, Task Manager).
-#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", windows, target_os = "macos")),
+    allow(dead_code)
+)]
 fn settings_args(args: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut out = Vec::new();
     let mut args = args.into_iter();
@@ -193,7 +207,10 @@ fn settings_args(args: impl IntoIterator<Item = String>) -> Vec<String> {
     out
 }
 
-#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", windows, target_os = "macos")),
+    allow(dead_code)
+)]
 pub(crate) fn menu(view: &View) -> Vec<Entry> {
     let mut entries = vec![Entry::Line(view.status_line.clone())];
     if let Some(p) = &view.peer_line {
@@ -203,11 +220,50 @@ pub(crate) fn menu(view: &View) -> Vec<Entry> {
     entries
 }
 
+/// A change to a shown menu, made in place so that a menu open at the time
+/// shows it too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) enum Edit {
+    /// The line at this index says this now.
+    Retitle(usize, String),
+    /// A new line at this index.
+    Insert(usize, String),
+    /// The entry at this index goes.
+    Remove(usize),
+}
+
+/// The edits, in order, that turn the menu `old` into `new`; None when they
+/// differ below their lines at the top, and the menu is to be made anew.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn edits(old: &[Entry], new: &[Entry]) -> Option<Vec<Edit>> {
+    let lines = |m: &[Entry]| m.iter().take_while(|e| matches!(e, Entry::Line(_))).count();
+    let (had, has) = (lines(old), lines(new));
+    if old[had..] != new[has..] {
+        return None;
+    }
+    let mut out = Vec::new();
+    for (i, (was, is)) in old.iter().zip(new).take(had.min(has)).enumerate() {
+        if let (true, Entry::Line(s)) = (was != is, is) {
+            out.push(Edit::Retitle(i, s.clone()));
+        }
+    }
+    for (i, is) in new.iter().enumerate().take(has).skip(had) {
+        if let Entry::Line(s) = is {
+            out.push(Edit::Insert(i, s.clone()));
+        }
+    }
+    out.extend((has..had).map(|_| Edit::Remove(has)));
+    Some(out)
+}
+
 enum Backend {
     #[cfg(target_os = "linux")]
     Sni(sni::Handle),
     #[cfg(windows)]
     Windows(windows::Handle),
+    #[cfg(target_os = "macos")]
+    Mac(mac::Handle),
 }
 
 impl Backend {
@@ -217,8 +273,10 @@ impl Backend {
             Backend::Sni(h) => h.update(view),
             #[cfg(windows)]
             Backend::Windows(h) => h.update(view),
-            // No backend here (macOS): `open` fails, so there is never one.
-            #[cfg(not(any(target_os = "linux", windows)))]
+            #[cfg(target_os = "macos")]
+            Backend::Mac(h) => h.update(view),
+            // No backend here: `open` fails, so there is never one.
+            #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
             _ => drop(view),
         }
     }
@@ -243,14 +301,20 @@ impl Drop for Tray {
 /// the server or client to let go of the input and return. The mark comes
 /// first, so whoever sees the request sees the mark too.
 #[derive(Clone)]
-#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", windows, target_os = "macos")),
+    allow(dead_code)
+)]
 pub(crate) struct Quit {
     status: Arc<Status>,
     exit: Arc<AtomicBool>,
 }
 
 impl Quit {
-    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "linux", windows, target_os = "macos")),
+        allow(dead_code)
+    )]
     pub(crate) fn quit(&self) {
         self.exit.store(true, Ordering::Release);
         self.status.request_quit();
@@ -267,7 +331,12 @@ fn open(view: View, quit: Quit) -> Result<Backend, String> {
     windows::spawn(view, quit).map(Backend::Windows)
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(target_os = "macos")]
+fn open(view: View, quit: Quit) -> Result<Backend, String> {
+    mac::spawn(view, quit).map(Backend::Mac)
+}
+
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 fn open(_view: View, _quit: Quit) -> Result<Backend, String> {
     Err("no tray on this platform".into())
 }
@@ -344,6 +413,9 @@ pub(crate) fn label(i: usize) -> String {
 }
 
 /// Shows the tray icon. Quit in its menu sets `exit` and asks `status` to quit.
+/// On macOS it is called on the main thread, which then runs an AppKit event
+/// loop (`server::pump_main`): the menu bar item is made there at once, and
+/// its changes wait for that loop.
 pub fn spawn(role: Role, status: Arc<Status>, exit: Arc<AtomicBool>) -> Result<Tray, String> {
     let mut view = View::new(role, &status.snapshot());
     let quit = Quit {
@@ -592,6 +664,79 @@ mod tests {
             View::new(Role::Server, &s).status_line,
             "Connected · last 500 Hz"
         );
+    }
+
+    /// `edits` applied to `old`, as the macOS menu applies them.
+    fn edited(old: &[Entry], new: &[Entry]) -> Option<Vec<Entry>> {
+        let mut m = old.to_vec();
+        for e in edits(old, new)? {
+            match e {
+                Edit::Retitle(i, s) => m[i] = Entry::Line(s),
+                Edit::Insert(i, s) => m.insert(i, Entry::Line(s)),
+                Edit::Remove(i) => {
+                    m.remove(i);
+                }
+            }
+        }
+        Some(m)
+    }
+
+    #[test]
+    fn a_shown_menu_is_changed_in_place() {
+        let view = |status: &str, peer: Option<&str>| View {
+            dot: Dot::Gray,
+            status_line: status.into(),
+            peer_line: peer.map(Into::into),
+            tooltip: String::new(),
+        };
+        let waiting = menu(&view("Waiting", None));
+        let connected = menu(&view("Connected", Some("Client: desk")));
+        let other = menu(&view("Connected", Some("Client: lap")));
+        assert_eq!(edits(&waiting, &waiting), Some(vec![]));
+        assert_eq!(
+            edits(&waiting, &connected),
+            Some(vec![
+                Edit::Retitle(0, "Connected".into()),
+                Edit::Insert(1, "Client: desk".into())
+            ])
+        );
+        assert_eq!(
+            edits(&connected, &waiting),
+            Some(vec![Edit::Retitle(0, "Waiting".into()), Edit::Remove(1)])
+        );
+        assert_eq!(
+            edits(&connected, &other),
+            Some(vec![Edit::Retitle(1, "Client: lap".into())])
+        );
+        // Lines coming and going all at once.
+        let tail = [Entry::Separator, Entry::Settings, Entry::Info, Entry::Quit];
+        let bare = tail.to_vec();
+        let two = [
+            vec![Entry::Line("a".into()), Entry::Line("b".into())],
+            bare.clone(),
+        ]
+        .concat();
+        assert_eq!(
+            edits(&bare, &two),
+            Some(vec![
+                Edit::Insert(0, "a".into()),
+                Edit::Insert(1, "b".into())
+            ])
+        );
+        assert_eq!(
+            edits(&two, &bare),
+            Some(vec![Edit::Remove(0), Edit::Remove(0)])
+        );
+        for old in [&waiting, &connected, &other, &bare, &two] {
+            for new in [&waiting, &connected, &other, &bare, &two] {
+                assert_eq!(edited(old, new).as_ref(), Some(new), "{old:?} -> {new:?}");
+            }
+        }
+        // Anything but the lines differs: the menu is made anew.
+        let mut short = waiting.clone();
+        short.pop();
+        assert_eq!(edits(&waiting, &short), None);
+        assert_eq!(edits(&short, &waiting), None);
     }
 
     #[test]

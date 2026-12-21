@@ -167,8 +167,15 @@ Floe 按客户端屏幕与服务端屏幕的尺寸之比缩放移动距离，因
      ```
 
      在文件管理器中双击可能无法运行。
-   - macOS：解压出 Floe.app，去掉浏览器给下载文件加的隔离属性，再在终端中运行。
-     带有隔离属性且未经 Apple 公证的程序，macOS 不会启动。
+   - macOS：最简单的方法是用 [Homebrew](https://brew.sh)：
+
+     ```sh
+     brew install jollaman999/floe/floe
+     floe
+     ```
+
+     不用 Homebrew 的话，下载 Floe.app 并解压，去掉浏览器加上的隔离属性，然后在终端中
+     运行：
 
      ```sh
      ditto -x -k floe-macos-aarch64.app.zip .
@@ -176,15 +183,11 @@ Floe 按客户端屏幕与服务端屏幕的尺寸之比缩放移动距离，因
      ./Floe.app/Contents/MacOS/floe
      ```
 
-     Intel 的 Mac 上文件名为 `floe-macos-x86_64.app.zip`。如果 Safari 已经解压，
-     从 `xattr` 这一行开始。用 `curl` 下载的文件没有隔离属性，此时 `xattr` 会提示
-     `No such xattr`，可以忽略。发布中仍然提供单个程序文件（`floe-macos-aarch64`、
-     `floe-macos-x86_64`）：用 `chmod +x` 加上可执行权限，用
-     `xattr -d com.apple.quarantine` 去掉隔离属性，再按同样的方式运行。安装后，
-     它会被放进 Floe.app。如果它就是该版本发布中的程序（校验和在 `SHA256SUMS` 中），
-     会下载同一版本发布中的 Floe.app 来用，并做与更新相同的检查。否则（例如从源码
-     构建的程序），会在它外面套一个 Floe.app。macOS 不把这样做出的 Floe.app 视为
-     已封印。
+     Floe 用自己的证书签名，但没有经过 Apple 公证（公证需要 Apple Developer ID），
+     所以带着隔离属性时，无论是否双击，macOS 都不会启动它。Homebrew 不会给 formula
+     下载的文件加隔离属性。Intel Mac 上的文件是 `floe-macos-x86_64.app.zip`。如果
+     Safari 已经解压好了，从 `xattr` 那一行开始。用 `curl` 下载的文件没有隔离属性，
+     `xattr` 会提示 `No such xattr`，可以忽略。
 
 3. 设置窗口会打开：
 
@@ -210,29 +213,20 @@ Floe 按客户端屏幕与服务端屏幕的尺寸之比缩放移动距离，因
    如果拒绝，Floe 会在没有它的情况下运行，设置窗口的**也可操作锁屏和 UAC 窗口**下方会
    说明原因，并提供稍后安装的按钮。不需要它时，取消勾选即可（也可以在设置文件中写入
    `secure_desktop = off`）。
-   在 macOS 上，Floe 会放到 `~/Applications/Floe.app`，登录时通过启动代理
-   （`~/Library/LaunchAgents/io.github.jollaman999.floe.plist`）启动。它不再在终端里
-   运行，所以 macOS 询问时，请在系统设置 > 隐私与安全性 > 辅助功能中允许 Floe 本身；
-   服务端还要允许输入监控。Floe.app 还会询问一次能否显示通知。允许后，正在接收的
-   复制内容的通知上会有取消按钮。macOS 上暂时没有托盘图标：用
-   `~/Applications/Floe.app/Contents/MacOS/floe settings` 打开设置窗口，用
-   `~/Applications/Floe.app/Contents/MacOS/floe uninstall` 卸载。
-   Floe 0.1.x 把程序放在 `~/.local/bin/floe`。新版 Floe 在安装时或更新后首次启动时，
-   会把这个安装移到 Floe.app；这时 macOS 可能会再次请求辅助功能和通知权限（辅助功能
-   列表中旧的 `floe` 条目可以删除）。
-
-   获得允许之前，Floe 不会退出，而是等待。通知会说明在哪里允许，允许后 Floe 会自动
-   重新启动。
-   从 0.1.3 之后的版本起，macOS 程序使用 Floe 自己的证书签名。从 Floe.app（0.2.0
-   及以后）更新时，会整体替换为同样签名的 Floe.app，因此权限得以保留。从 0.1.x 的
-   单个程序安装移到 Floe.app 时，如上所述可能会再询问一次。0.1.3 及更早的版本没有
-   签名，从这些版本首次更新时，macOS 不再认可原来的条目：请在辅助功能列表中删除
-   `floe`（− 按钮），然后重新允许。
+   在 macOS 上，Floe 会放到 `~/Applications/Floe.app`（用 Homebrew 安装时，就从
+   Homebrew 放置的位置运行），登录时通过启动代理启动。macOS 询问时，请在系统设置 >
+   隐私与安全性 > 辅助功能中允许 Floe；服务端还要允许输入监控。获得允许之前 Floe 会
+   等待，允许后自动重新启动。之后菜单栏里会出现 Floe 图标，可以在它的菜单中查看状态、
+   打开设置窗口。Floe.app 还会询问一次能否显示通知。允许后，正在接收的复制内容的通知
+   上会有取消按钮（用 Homebrew 安装的 Floe 不是应用包，通知上没有这个按钮）。卸载用
+   `~/Applications/Floe.app/Contents/MacOS/floe uninstall`；用 Homebrew 安装的，先
+   运行 `floe uninstall`，再运行 `brew uninstall floe`。
 
    在终端中，`floe install server` 或 `floe install client` 的作用相同（把 `floe` 换成
    下载的文件名；macOS 上为 `./Floe.app/Contents/MacOS/floe install client`）。
 
-   之后要再次打开设置窗口，请点击托盘图标（GNOME 上：双击，或按中键）。
+   之后要再次打开设置窗口，请点击托盘图标（GNOME 上：双击，或按中键；macOS 上：在菜单栏
+   图标的菜单中选“Floe 设置”）。
 
 桌面会在服务端询问是否允许输入捕获，在客户端询问是否允许远程交互，请允许。在
 GNOME 46 上，服务端每次启动都会被询问，而且不共享自己的剪贴板，因为它的输入捕获

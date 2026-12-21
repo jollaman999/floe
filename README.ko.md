@@ -184,9 +184,15 @@ Lan Mouse 0.73ms, Deskflow 1.82ms). 커서가 Floe 클라이언트 위에서 움
      ```
 
      파일 관리자에서 더블 클릭하면 실행되지 않을 수 있습니다.
-   - macOS: Floe.app을 풀고, 브라우저가 내려받은 파일에 붙인 격리 표시를 지운
-     뒤 터미널에서 실행합니다. 격리 표시가 붙어 있고 Apple 공증을 받지 않은
-     프로그램은 macOS가 실행하지 않습니다.
+   - macOS: [Homebrew](https://brew.sh)로 설치하는 것이 가장 쉽습니다.
+
+     ```sh
+     brew install jollaman999/floe/floe
+     floe
+     ```
+
+     Homebrew 없이 하려면 Floe.app을 내려받아 풀고, 브라우저가 붙인 격리 표시를
+     지운 뒤 터미널에서 실행합니다.
 
      ```sh
      ditto -x -k floe-macos-aarch64.app.zip .
@@ -194,17 +200,13 @@ Lan Mouse 0.73ms, Deskflow 1.82ms). 커서가 Floe 클라이언트 위에서 움
      ./Floe.app/Contents/MacOS/floe
      ```
 
-     Intel Mac에서는 파일 이름이 `floe-macos-x86_64.app.zip`입니다. Safari가 이미
-     풀어 두었다면 `xattr` 줄부터 하세요. `curl`로 받은 파일에는 격리 표시가
-     없어서 `xattr`가 `No such xattr`라고 하는데, 무시해도 됩니다. 프로그램
-     하나짜리 파일(`floe-macos-aarch64`, `floe-macos-x86_64`)도 릴리스에 계속
-     있습니다. `chmod +x`로 실행 권한을 주고 `xattr -d com.apple.quarantine`으로
-     격리 표시를 지운 뒤 같은 방법으로 실행합니다. 설치하면 Floe.app으로
-     놓입니다. 그 파일이 해당 버전 릴리스의 프로그램이면(체크섬이 `SHA256SUMS`에
-     있으면) 같은 버전 릴리스의 Floe.app을 내려받아 씁니다. 이때 업데이트와 같은
-     확인을 거칩니다. 소스에서 빌드한 것처럼 그렇지 않으면 프로그램을 감싸는
-     Floe.app을 만듭니다. 이렇게 만든 Floe.app은 macOS가 봉인된 것으로 보지
-     않습니다.
+     Floe는 자체 인증서로 서명되어 있지만 Apple 공증은 받지 않았습니다(공증에는
+     Apple Developer ID가 필요합니다). 그래서 격리 표시가 붙은 채로는 더블
+     클릭하든 아니든 macOS가 실행하지 않습니다. Homebrew는 formula로 내려받은
+     파일에 이 표시를 붙이지 않습니다. Intel Mac에서는 파일 이름이
+     `floe-macos-x86_64.app.zip`입니다. Safari가 이미 풀어 두었다면 `xattr`
+     줄부터 하세요. `curl`로 받은 파일에는 격리 표시가 없어서 `xattr`가
+     `No such xattr`라고 하는데, 무시해도 됩니다.
 
 3. 설정 창이 열립니다.
 
@@ -237,34 +239,25 @@ Lan Mouse 0.73ms, Deskflow 1.82ms). 커서가 Floe 클라이언트 위에서 움
    실행되고, 설정 창의 **잠금 화면과 UAC 창에서도 조작** 아래에 그 이유와 나중에
    설치할 버튼이 나옵니다. 도우미 없이 쓰려면 그 체크를 끄세요(설정 파일에
    `secure_desktop = off`를 넣어도 됩니다).
-   macOS에서는 Floe가 `~/Applications/Floe.app`에 놓이고, 로그인할 때 런치
-   에이전트(`~/Library/LaunchAgents/io.github.jollaman999.floe.plist`)로
-   시작합니다. 이제 터미널 안에서 돌지 않습니다. 그러니 macOS가 물으면 시스템 설정 >
-   개인정보 보호 및 보안 > 손쉬운 사용에서 Floe 자체를 허용하세요. 서버라면 입력
-   모니터링도 허용하세요. Floe.app은 알림을 보여도 되는지도 한 번 묻습니다.
-   허용하면 받는 중인 복사의 알림에 취소 버튼이 붙습니다. macOS에는 아직 트레이
-   아이콘이 없습니다. 설정 창은 `~/Applications/Floe.app/Contents/MacOS/floe settings`로
-   열고, 제거는 `~/Applications/Floe.app/Contents/MacOS/floe uninstall`로 합니다.
-   Floe 0.1.x는 프로그램을 `~/.local/bin/floe`에 두었습니다. 새 Floe는 설치할
-   때나 업데이트 뒤 처음 시작할 때 이 설치를 Floe.app으로 옮깁니다. 이때 macOS가
-   손쉬운 사용과 알림 허용을 한 번 더 물을 수 있습니다(손쉬운 사용 목록의 예전
-   `floe` 항목은 지워도 됩니다).
-
-   허용하기 전까지 Floe는 끝나지 않고 기다립니다. 어디서 허용하는지 알림으로
-   알려 주고, 허용하면 저절로 다시 시작합니다.
-   0.1.3 다음 릴리스부터 macOS 프로그램은 Floe 자체 인증서로 서명됩니다.
-   Floe.app(0.2.0 이후)에서 업데이트하면 같은 방법으로 서명된 Floe.app을 통째로
-   바꾸므로 권한이 유지됩니다. 0.1.x의 프로그램 하나짜리 설치에서 Floe.app으로
-   옮길 때는 위에 적은 대로 한 번 더 물을 수 있습니다. 0.1.3 이하는 서명되지
-   않았습니다. 그래서 그 버전에서 처음 업데이트하면 macOS가 예전 항목을 인정하지
-   않습니다. 손쉬운 사용 목록에서 `floe`를 지우고(− 버튼) 다시 허용하세요.
+   macOS에서는 Floe가 `~/Applications/Floe.app`에 놓이고(Homebrew로 설치했다면
+   Homebrew가 둔 자리에서 실행됩니다), 로그인할 때 런치 에이전트로 시작합니다.
+   macOS가 물으면 시스템 설정 > 개인정보 보호 및 보안 > 손쉬운 사용에서 Floe를
+   허용하세요. 서버라면 입력 모니터링도 허용합니다. 허용하기 전까지 Floe는
+   기다리고, 허용하면 저절로 다시 시작합니다. 그러면 메뉴 막대에 Floe 아이콘이
+   생기고, 그 메뉴에서 상태를 보고 설정 창을 엽니다. Floe.app은 알림을 보여도
+   되는지도 한 번 묻습니다. 허용하면 받는 중인 복사의 알림에 취소 버튼이
+   붙습니다(Homebrew로 설치한 Floe는 앱 번들이 아니어서 이 버튼 없이 알림을
+   보입니다). 제거는 `~/Applications/Floe.app/Contents/MacOS/floe uninstall`로
+   하고, Homebrew로 설치했다면 `floe uninstall` 뒤에 `brew uninstall floe`를
+   실행합니다.
 
    터미널에서는 `floe install server`나 `floe install client`로 같은 일을
    합니다(`floe` 자리에는 내려받은 파일 이름을 씁니다. macOS에서는
    `./Floe.app/Contents/MacOS/floe install client`).
 
    나중에 설정 창을 다시 열려면 트레이 아이콘을 클릭합니다(GNOME에서는 더블
-   클릭하거나 가운데 버튼).
+   클릭하거나 가운데 버튼, macOS에서는 메뉴 막대 아이콘의 메뉴에서
+   Floe 설정).
 
 데스크톱이 서버에서는 입력 캡처를, 클라이언트에서는 원격 상호작용을 허용할지
 묻습니다. 허용하세요. GNOME 46에서는 서버가 시작할 때마다 묻고, 서버 자신의

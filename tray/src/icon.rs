@@ -2,6 +2,11 @@
 //! lower right (light green while connected, grey while waiting or
 //! connecting, red on an error), drawn with a thin black edge so it reads on
 //! light and dark panels.
+//!
+//! The macOS menu bar takes a picture in one colour instead ([`template`]),
+//! which it draws dark or light to match the bar: the light parts of the
+//! icon (the floes, the cursor and its trail), and beside them a mark for
+//! the state.
 
 use std::sync::{Arc, Mutex};
 
@@ -164,6 +169,109 @@ pub fn cached(size: u32, dot: Dot) -> Arc<Image> {
     image
 }
 
+/// The menu bar picture's size in points: the glyph in a square as high as
+/// the bar's pictures, and the state mark to its right.
+pub const MENU_BAR: (u32, u32) = (25, 18);
+/// How light (the least of red, green and blue) a pixel of the icon must be
+/// to begin to be part of the glyph: the blue square is darker.
+const GLYPH_FROM: f32 = 90.0;
+/// The mark, in heights of the picture: its centre's distance from the
+/// right and bottom edges, its radius, the width of the ring and half the
+/// width of the cross's strokes.
+const MARK_INSET: f32 = 0.17;
+const MARK_R: f32 = 0.14;
+const RING: f32 = 0.065;
+const STROKE: f32 = 0.045;
+
+/// A picture in one colour: how much of each pixel it covers, rows top to
+/// bottom.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mask {
+    pub width: u32,
+    pub height: u32,
+    pub alpha: Vec<u8>,
+}
+
+impl Mask {
+    pub fn at(&self, x: u32, y: u32) -> u8 {
+        self.alpha[(y * self.width + x) as usize]
+    }
+}
+
+/// The light parts of the icon, cut to the square around them, at `size`.
+fn glyph(size: u32) -> image::GrayImage {
+    let icon = base(PNGS[PNGS.len() - 1].0);
+    let side = icon.size;
+    let light = image::GrayImage::from_fn(side, side, |x, y| {
+        let [r, g, b, a] = icon.pixel(x, y);
+        let l = ((r.min(g).min(b) as f32 - GLYPH_FROM) / (255.0 - GLYPH_FROM)).clamp(0.0, 1.0);
+        image::Luma([(l * a as f32).round() as u8])
+    });
+    let (mut x0, mut y0, mut x1, mut y1) = (side, side, 0, 0);
+    for (x, y, p) in light.enumerate_pixels() {
+        if p.0[0] > 127 {
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
+        }
+    }
+    let cut = (x1.saturating_sub(x0))
+        .max(y1.saturating_sub(y0))
+        .clamp(1, side);
+    let left = ((x0 + x1) / 2).saturating_sub(cut / 2).min(side - cut);
+    let top = ((y0 + y1) / 2).saturating_sub(cut / 2).min(side - cut);
+    let square = image::imageops::crop_imm(&light, left, top, cut, cut).to_image();
+    image::imageops::resize(&square, size, size, image::imageops::FilterType::Lanczos3)
+}
+
+/// Whether the mark for `dot` covers the point `(u, v)` away from its
+/// centre, in heights of the picture: a dot while connected, a ring while
+/// waiting or connecting, a cross on an error.
+fn on_mark(dot: Dot, u: f32, v: f32) -> bool {
+    let d = (u * u + v * v).sqrt();
+    match dot {
+        Dot::Green => d <= MARK_R,
+        Dot::Gray => d <= MARK_R && d >= MARK_R - RING,
+        Dot::Red => {
+            let reach = MARK_R * 0.8;
+            let line = STROKE * std::f32::consts::SQRT_2;
+            u.abs() <= reach && v.abs() <= reach && ((u - v).abs() <= line || (u + v).abs() <= line)
+        }
+    }
+}
+
+/// The menu bar picture for `dot`, [`MENU_BAR`] times `scale` pixels.
+pub fn template(scale: u32, dot: Dot) -> Mask {
+    let (width, height) = (MENU_BAR.0 * scale, MENU_BAR.1 * scale);
+    let glyph = glyph(height);
+    let h = height as f32;
+    let (cx, cy) = (width as f32 / h - MARK_INSET, 1.0 - MARK_INSET);
+    let n = 8u32;
+    let mut alpha = Vec::with_capacity((width * height) as usize);
+    for py in 0..height {
+        for px in 0..width {
+            let mut on = 0u32;
+            for sy in 0..n {
+                for sx in 0..n {
+                    let u = (px as f32 + (sx as f32 + 0.5) / n as f32) / h;
+                    let v = (py as f32 + (sy as f32 + 0.5) / n as f32) / h;
+                    on += on_mark(dot, u - cx, v - cy) as u32;
+                }
+            }
+            let mark = (on * 255 + n * n / 2) / (n * n);
+            let glyph = if px < height {
+                glyph.get_pixel(px, py).0[0] as u32
+            } else {
+                0
+            };
+            alpha.push(mark.max(glyph) as u8);
+        }
+    }
+    Mask {
+        width,
+        height,
+        alpha,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,6 +307,55 @@ mod tests {
         }
         assert_ne!(*cached(32, Dot::Green), *cached(32, Dot::Red));
         assert!(Arc::ptr_eq(&cached(16, Dot::Gray), &cached(16, Dot::Gray)));
+    }
+
+    #[test]
+    fn the_menu_bar_picture_is_the_glyph_and_a_mark() {
+        for scale in [1, 2] {
+            let m = template(scale, Dot::Green);
+            assert_eq!((m.width, m.height), (25 * scale, 18 * scale));
+            assert_eq!(m.alpha.len(), (m.width * m.height) as usize);
+        }
+        let h = 36.0;
+        // The mark's centre, a point on its rim and one on its diagonal
+        // (on the cross).
+        let at = |m: &Mask, u: f32, v: f32| {
+            let (cx, cy) = (50.0 / h - MARK_INSET, 1.0 - MARK_INSET);
+            m.at(((cx + u) * h) as u32, ((cy + v) * h) as u32)
+        };
+        let (rim, diag) = (MARK_R - RING / 2.0, MARK_R * 0.5);
+        let green = template(2, Dot::Green);
+        let gray = template(2, Dot::Gray);
+        let red = template(2, Dot::Red);
+        assert_eq!(at(&green, 0.0, 0.0), 255);
+        assert_eq!(at(&green, rim, 0.0), 255);
+        assert_eq!(at(&gray, 0.0, 0.0), 0);
+        assert_eq!(at(&gray, rim, 0.0), 255);
+        assert_eq!(at(&red, 0.0, 0.0), 255);
+        assert_eq!(at(&red, diag, diag), 255);
+        assert_eq!(at(&red, rim, 0.0), 0);
+        // Between the glyph and the mark, and above the mark: nothing.
+        for m in [&green, &gray, &red] {
+            for y in 0..36 {
+                assert_eq!(m.at(37, y), 0, "{y}");
+            }
+            assert!((36..50).all(|x| m.at(x, 2) == 0));
+        }
+        // The glyph is the same in each, and its light parts only: the
+        // middle of the cursor and of the right floe, not the blue around
+        // them nor the picture's corner.
+        for x in 0..36 {
+            for y in 0..36 {
+                assert_eq!(green.at(x, y), red.at(x, y), "{x},{y}");
+            }
+        }
+        let floe = green.at(31, 31);
+        let cursor = green.at(26, 8);
+        assert!(floe > 220 && cursor > 220, "{floe} {cursor}");
+        assert_eq!(green.at(0, 0), 0);
+        assert!(green.at(4, 4) < 30, "{}", green.at(4, 4));
+        // In one colour: macOS takes the coverage alone.
+        assert!(green.alpha.iter().any(|&a| a > 0 && a < 255));
     }
 
     #[test]

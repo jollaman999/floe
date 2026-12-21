@@ -1,6 +1,7 @@
 //! Shows the tray with a made-up status (connected, the cursor moving about
 //! 1000 times a second), for looking at it on a desktop or checking it on a
-//! test bus (`tests/sni/run.sh`). Ends on Quit or after SECONDS.
+//! test bus (`tests/sni/run.sh`). Ends on Quit or after SECONDS. On macOS
+//! the main thread runs the AppKit event loop the menu bar item needs.
 //!
 //! Usage: show server|client [SECONDS]
 
@@ -46,6 +47,9 @@ fn main() -> std::process::ExitCode {
     println!("tray shown");
     let until = Instant::now() + Duration::from_secs(seconds);
     while !status.quit_requested() && Instant::now() < until {
+        #[cfg(target_os = "macos")]
+        tray::menu_bar::pump(Duration::from_millis(50));
+        #[cfg(not(target_os = "macos"))]
         thread::sleep(Duration::from_millis(50));
     }
     let quit = status.quit_requested();
