@@ -932,6 +932,19 @@ impl Drag {
         }
     }
 
+    /// The drag of copy `id` goes on somewhere else (the server carried it
+    /// on to a client with the cursor): called off here without telling
+    /// anyone, and its copy is no longer this core's, neither to tell of
+    /// nor to call off nor to remove.
+    pub fn hand_on(&mut self, id: u64) {
+        lock(&self.copies).copies.retain(|c| c.id != id);
+        self.heard.retain(|(h, _)| *h != id);
+        self.early.retain(|(e, _)| *e != id);
+        if self.active.as_ref().is_some_and(|a| a.id == id) {
+            self.call_off_as(Why::Quiet, "carried on to a client", Tell::Never);
+        }
+    }
+
     /// A command from the server on its way to the injector: returns it
     /// when it goes on now, `None` when the drag holds it back or injected
     /// it itself.
@@ -1370,6 +1383,11 @@ impl DragCtl {
 
     pub fn server_cancel(&self, id: u64) {
         self.shared.with(|d| d.server_cancel(id));
+    }
+
+    /// See [`Drag::hand_on`].
+    pub fn hand_on(&self, id: u64) {
+        self.shared.with(|d| d.hand_on(id));
     }
 
     /// See [`Drag::dropped_not_coming`].
@@ -2700,6 +2718,44 @@ pub(crate) mod tests {
         assert_eq!(r.drag.cmd(UP, now), None);
         assert_eq!(r.calls().last(), Some(&Call::Dropped));
         l
+    }
+
+    #[test]
+    fn a_drag_handed_on_is_called_off_quietly_and_its_copy_left_alone() {
+        let mut r = rig();
+        let removed = removals(&r);
+        let told = told(&r);
+        let now = Instant::now();
+        // Still coming.
+        r.begin();
+        r.drag.hand_on(42);
+        assert!(!r.drag.active());
+        assert_eq!(r.calls().last(), Some(&Call::Cancel));
+        assert_eq!(r.replies(), [], "nobody is told");
+        assert!(lock(&told).is_empty(), "not told as a drop not taken");
+        assert!(!r.drag.finished(&received(42)), "not this core's");
+        assert!(lock(&removed).is_empty());
+        assert_eq!(r.drag.cmd(UP, now), Some(UP), "no drag holds the button");
+
+        // In before it went on.
+        let dir = Path::new("/in").join(clip::files::dir_name(43));
+        r.drag.files(43, &names(), Some(&dir));
+        assert_eq!(r.drag.cmd(DOWN, now), None);
+        assert!(r.drag.finished(&received(43)));
+        r.drag.hand_on(43);
+        assert!(!r.drag.active());
+        assert_eq!(r.replies(), []);
+        assert!(lock(&told).is_empty());
+        assert!(lock(&removed).is_empty(), "the copy is not removed here");
+
+        // Called off the usual way: removed and told.
+        let dir = Path::new("/in").join(clip::files::dir_name(44));
+        r.drag.files(44, &names(), Some(&dir));
+        assert_eq!(r.drag.cmd(DOWN, now), None);
+        assert!(r.drag.finished(&received(44)));
+        assert_eq!(r.drag.cmd(Cmd::Leave, now), Some(Cmd::Leave));
+        assert_eq!(r.replies(), [Msg::DragCancel { transfer_id: 44 }]);
+        assert_eq!(*lock(&removed), [44]);
     }
 
     #[test]

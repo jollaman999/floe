@@ -75,6 +75,8 @@ const KEYCODE_OFFSET: u8 = 8;
 /// Evdev code of Escape.
 const KEY_ESC: u32 = 1;
 const NOTCH: i32 = proto::WHEEL_DELTA;
+/// `XIAllDevices`.
+const ALL_DEVICES: u16 = 0;
 /// `XIAllMasterDevices`.
 const ALL_MASTER_DEVICES: u16 = 1;
 /// How many X errors are logged before the rest are only counted.
@@ -125,6 +127,19 @@ fn open_clipboard() -> Result<Box<dyn Clipboard + Send>, ClipError> {
     Ok(Box::new(clip::x11::X11Clipboard::new()?))
 }
 
+/// The XTEST pointer device: its events are put in by clients (the sink's
+/// buttons among them), not by a mouse.
+fn xtest_pointer(raw: &RustConnection) -> Option<u16> {
+    let reply = raw.xinput_xi_query_device(ALL_DEVICES).ok()?.reply().ok()?;
+    reply
+        .infos
+        .iter()
+        .find(|d| {
+            d.type_ == xinput::DeviceType::SLAVE_POINTER && d.name.ends_with(b"XTEST pointer")
+        })
+        .map(|d| d.deviceid)
+}
+
 /// The X connections and what the capture uses of them.
 struct X {
     /// Grabs, pointer queries and warps; the grabbed input arrives here.
@@ -137,6 +152,8 @@ struct X {
     xfixes: bool,
     /// An empty cursor, shown while the pointer is grabbed.
     blank: xproto::Cursor,
+    /// The XTEST pointer, through which the sink puts its buttons in.
+    xtest_pointer: Option<u16>,
 }
 
 impl X {
@@ -176,6 +193,7 @@ impl X {
             .and_then(|c| c.reply().ok())
             .is_some_and(|v| v.major_version >= 4);
         let blank = blank_cursor(&conn, root).map_err(|e| format!("X connection: {e}"))?;
+        let xtest_pointer = xtest_pointer(&raw);
         Ok(X {
             conn,
             raw,
@@ -183,6 +201,7 @@ impl X {
             randr,
             xfixes,
             blank,
+            xtest_pointer,
         })
     }
 
@@ -709,9 +728,13 @@ impl Ctx {
             }
             // While local, buttons held matter (the engine does not cross
             // with one held, but for a file drag). While remote the grab
-            // reports them, or these do when there is no pointer grab.
+            // reports them, or these do when there is no pointer grab; but
+            // for those put in through XTEST here (the sink letting go of a
+            // drag that went over with the cursor), which are not the
+            // user's.
             XEvent::XinputRawButtonPress(e) | XEvent::XinputRawButtonRelease(e)
-                if !self.engine.is_remote() || self.ungrabbed.is_some() =>
+                if !self.engine.is_remote()
+                    || self.ungrabbed.is_some() && Some(e.sourceid) != self.x.xtest_pointer =>
             {
                 let down = e.event_type == xinput::RAW_BUTTON_PRESS_EVENT;
                 if let Some(u) = &mut self.ungrabbed

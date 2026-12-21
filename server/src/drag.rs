@@ -318,6 +318,9 @@ pub(crate) struct RemoteDrag {
     /// `inner.over` is `Some`: lets the engine look without the lock.
     over: AtomicBool,
     inner: Mutex<RemoteInner>,
+    /// The copy of the last drag from a client the engine carried on from
+    /// the server to a client (see [`RemoteDrag::carry_on`]).
+    carried_on: Mutex<Option<u64>>,
 }
 
 impl RemoteDrag {
@@ -383,6 +386,20 @@ impl RemoteDrag {
         }
         self.over.store(false, Ordering::Release);
         inner.over.take().map(|o| o.1)
+    }
+
+    /// The drag of copy `id`, which came over from a client to the server,
+    /// went on to a client with the cursor, its button still held: the
+    /// server sink lets go of it without calling it off, and its copy goes
+    /// on to that client. Told before the sink hears that the cursor left.
+    pub fn carry_on(&self, id: u64) {
+        *lock(&self.carried_on) = Some(id);
+    }
+
+    /// Whether the drag of copy `id` went on from the server to a client
+    /// (see [`RemoteDrag::carry_on`]).
+    pub fn carried_on(&self, id: u64) -> bool {
+        *lock(&self.carried_on) == Some(id)
     }
 }
 

@@ -17,7 +17,8 @@
 //! ends there. Otherwise the drop happens when the files are in, and is
 //! called off when nothing of them came for [`dnd::sink::HOLD_TIMEOUT`].
 //! [`SinkFiles::cancel`] calls it off without a drop, and so do the cursor
-//! leaving for a client ([`ServerSink::leave`]), Escape here
+//! leaving for a client ([`ServerSink::leave`]) but for a drag that goes on
+//! there with it (see [`CarriedOn`]: the hub relays its copy), Escape here
 //! ([`ServerSink::escape`]) and the capture stopping ([`ServerSink::stop`]).
 //! A drag called off here is told to the hub ([`CalledOff`]), which stops
 //! its copy where it comes from if it is still coming.
@@ -132,15 +133,21 @@ pub(crate) type CalledOff = Arc<dyn Fn(u64) + Send + Sync>;
 /// Told when what [`ServerSink::drops`] says may have changed.
 pub(crate) type DropsChanged = Arc<dyn Fn() + Send + Sync>;
 
+/// Whether the drag of a copy went on from the server to a client with the
+/// cursor (see `drag::RemoteDrag::carry_on`): the cursor leaving then hands
+/// it on instead of calling it off, and its copy is the hub's from then on.
+pub(crate) type CarriedOn = Arc<dyn Fn(u64) -> bool + Send + Sync>;
+
 /// The server sink of this system, telling `sinking` when its drag goes on,
 /// `called_off` when it calls one off and `drops_changed` when it may have
-/// come to drop or not; `None` when it has none (no dropping on the
-/// server).
+/// come to drop or not, and asking `carried_on` whether a drag the cursor
+/// left with went on; `None` when it has none (no dropping on the server).
 pub(crate) fn open_server_sink(
     log: Log,
     sinking: Sinking,
     called_off: CalledOff,
     drops_changed: DropsChanged,
+    carried_on: CarriedOn,
 ) -> Option<Arc<dyn ServerSink>> {
     // Only the portal's sink may come to drop or not.
     #[cfg(not(target_os = "linux"))]
@@ -151,7 +158,7 @@ pub(crate) fn open_server_sink(
         let sink = Box::new(dnd::WinSink::new(log));
         queued(
             Dropper::new(sink, host, clip::files::incoming_root(), sinking)
-                .map(|d| d.telling(called_off)),
+                .map(|d| d.telling(called_off).carrying(carried_on)),
             log,
         )
     }
@@ -159,10 +166,10 @@ pub(crate) fn open_server_sink(
     {
         if !crate::x11::x11_session() {
             if crate::wlr::running() || std::env::var_os("WAYLAND_DISPLAY").is_none() {
-                let _ = sinking;
+                let _ = (sinking, carried_on);
                 return None;
             }
-            return open_portal_sink(log, sinking, called_off, drops_changed);
+            return open_portal_sink(log, sinking, called_off, drops_changed, carried_on);
         }
         let host = match dnd::sink_x11::XtestButtons::open() {
             Ok(buttons) => X11Host { log, buttons },
@@ -174,7 +181,7 @@ pub(crate) fn open_server_sink(
         let sink = Box::new(dnd::sink_x11::X11Sink::grabbing(log));
         queued(
             Dropper::new(sink, host, clip::files::incoming_root(), sinking)
-                .map(|d| d.telling(called_off)),
+                .map(|d| d.telling(called_off).carrying(carried_on)),
             log,
         )
     }
@@ -187,13 +194,13 @@ pub(crate) fn open_server_sink(
         dnd::sink_mac::stop_copies_with(clip::files::cancel_copy);
         queued(
             Dropper::new(sink, host, clip::files::incoming_root(), sinking)
-                .map(|d| d.telling(called_off)),
+                .map(|d| d.telling(called_off).carrying(carried_on)),
             log,
         )
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
-        let _ = (log, sinking, called_off);
+        let _ = (log, sinking, called_off, carried_on);
         None
     }
 }
@@ -206,6 +213,7 @@ fn open_portal_sink(
     sinking: Sinking,
     called_off: CalledOff,
     drops_changed: DropsChanged,
+    carried_on: CarriedOn,
 ) -> Option<Arc<dyn ServerSink>> {
     let slot: ReleaseSlot = Arc::default();
     let told = slot.clone();
@@ -242,7 +250,7 @@ fn open_portal_sink(
     });
     let host = PortalHost { log, pressed };
     let d = Dropper::new(sink, host, clip::files::incoming_root(), sinking)
-        .map(|d| d.telling(called_off));
+        .map(|d| d.telling(called_off).carrying(carried_on));
     match d.and_then(|d| Queued::start(d, Some(slot))) {
         Ok(mut q) => {
             // Asked for still: drags go over meanwhile, until the answer.
@@ -380,6 +388,10 @@ struct Dropper<H> {
     told: Arc<Mutex<Option<CalledOff>>>,
     /// How the core removes the copies of its drags.
     remove: Arc<Mutex<Remove>>,
+    /// See [`CarriedOn`].
+    carried_on: CarriedOn,
+    /// The copy whose drag went on to a client last.
+    handed_on: Option<u64>,
 }
 
 impl<H: Host + Clone + 'static> Dropper<H> {
@@ -447,7 +459,15 @@ impl<H: Host + Clone + 'static> Dropper<H> {
             ins,
             told: told_to,
             remove,
+            carried_on: Arc::new(|_| false),
+            handed_on: None,
         })
+    }
+
+    /// Asks `carried_on` whether a drag the cursor left with went on.
+    fn carrying(mut self, carried_on: CarriedOn) -> Self {
+        self.carried_on = carried_on;
+        self
     }
 
     /// Tells `called_off` of the drags called off here from now on.
@@ -538,6 +558,12 @@ impl<H: Host + Clone + 'static> Dropper<H> {
             }
             return;
         }
+        if self.handed_on == Some(id) {
+            self.log(format_args!(
+                "file drag from a client: files of copy {id:016x} in; its drag went on to a client"
+            ));
+            return;
+        }
         if self.started == Some(id) {
             // Its drag is over: the core removes it.
             self.log(format_args!(
@@ -613,6 +639,18 @@ impl<H: Host + Clone + 'static> Dropper<H> {
     }
 
     fn leave(&mut self) {
+        let handing = self
+            .started
+            .filter(|&id| self.handed_on != Some(id) && (self.carried_on)(id));
+        if let Some(id) = handing {
+            self.log(format_args!(
+                "file drag from a client: copy {id:016x} went on to a client with the cursor"
+            ));
+            self.handed_on = Some(id);
+            self.take_early(id);
+            self.ctl.hand_on(id);
+            return;
+        }
         if self.dragging.load(Ordering::Acquire) {
             self.log(format_args!(
                 "file drag from a client: the cursor left the server before the drop"
@@ -1425,6 +1463,43 @@ mod tests {
         r.d.leave();
         assert_eq!(*lock(&removed), [42]);
         assert!(lock(&told).is_empty());
+    }
+
+    #[test]
+    fn a_drag_carried_on_to_a_client_is_handed_on_and_its_copy_left_alone() {
+        let carried = |r: Rig, id: u64| Rig {
+            d: r.d.carrying(Arc::new(move |c| c == id)),
+            ..r
+        };
+        for in_first in [false, true] {
+            let mut r = carried(rig(true), 42);
+            let (removed, told) = removals(&r.d);
+            r.start();
+            if in_first {
+                r.d.files(42, paths());
+            }
+            r.d.leave();
+            assert_eq!(r.calls().last(), Some(&SinkCall::Cancel), "in: {in_first}");
+            assert!(!r.dragging());
+            // The engine lets go of the button the sink put in down.
+            r.d.up(BUTTON_LEFT);
+            assert_eq!(r.put(), [UP], "no drop");
+            if !in_first {
+                r.d.files(42, paths());
+            }
+            r.d.leave();
+            assert!(lock(&told).is_empty(), "not called off at its source");
+            assert!(lock(&removed).is_empty(), "the hub sends it on");
+        }
+
+        // Another copy carried on: this one is called off as before.
+        let mut r = carried(rig(true), 7);
+        let (removed, told) = removals(&r.d);
+        r.start();
+        r.d.leave();
+        assert_eq!(*lock(&told), [42]);
+        r.d.files(42, paths());
+        assert_eq!(*lock(&removed), [42]);
     }
 
     #[test]
