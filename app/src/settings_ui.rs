@@ -244,6 +244,14 @@ enum T {
     AlreadyRunning,
     RunningAs,
     NotStarted,
+    InstalledVersion,
+    OtherInstalled,
+    NotInstalled,
+    RunningServer,
+    RunningClient,
+    NotRunningHere,
+    HintInstall,
+    HintStart,
     LanguageSummary,
     SystemLanguage,
     SectionFiles,
@@ -274,6 +282,7 @@ enum T {
     HelperStopped,
     HelperOtherVersion,
     HelperStillOn,
+    HelperOn,
     CopiesCutOne,
     CopiesCutMany,
     AskRole,
@@ -453,6 +462,23 @@ impl T {
                 "시작하지 않음: 이 컴퓨터에서 Floe 가 이미 {role}(으)로 실행 중입니다. 먼저 트레이에서 종료하세요",
             ),
             NotStarted => ("Not started: {e}", "시작하지 못함: {e}"),
+            InstalledVersion => ("Installed {version}", "설치됨 {version}"),
+            OtherInstalled => (
+                "The installed Floe is another version: {version}",
+                "설치된 Floe 가 다른 버전입니다: {version}",
+            ),
+            NotInstalled => ("Not installed", "설치 안 됨"),
+            RunningServer => ("Running as server", "서버로 실행 중"),
+            RunningClient => ("Running as client", "클라이언트로 실행 중"),
+            NotRunningHere => ("Not running", "실행 중 아님"),
+            HintInstall => (
+                "Press {button} to keep Floe on this computer and start it at every login.",
+                "{button}를 누르면 Floe 를 이 컴퓨터에 두고 로그인할 때마다 시작합니다.",
+            ),
+            HintStart => (
+                "Press {button} to start Floe.",
+                "{button}를 누르면 Floe 를 시작합니다.",
+            ),
             SystemLanguage => ("As the system", "시스템 설정 따르기"),
             SectionFiles => ("File copy", "파일 복사"),
             NotifyOn => ("Show notifications", "알림 표시"),
@@ -551,6 +577,7 @@ impl T {
                 "Turned off, but the helper is still installed.",
                 "꺼 두었지만 도우미가 아직 설치되어 있습니다.",
             ),
+            HelperOn => ("On and running", "켜져 있고 실행 중"),
             CopiesCutOne => (
                 "A file copy in progress will be cut off.",
                 "진행 중인 복사 1개가 끊깁니다.",
@@ -985,6 +1012,70 @@ impl T {
                 "Non démarré : {e}",
                 "No iniciado: {e}",
             ],
+            InstalledVersion => [
+                "インストール済み {version}",
+                "已安装 {version}",
+                "已安裝 {version}",
+                "Installiert: {version}",
+                "Installé : {version}",
+                "Instalado: {version}",
+            ],
+            OtherInstalled => [
+                "インストール済みの Floe は別のバージョンです: {version}",
+                "已安装的 Floe 是另一个版本：{version}",
+                "已安裝的 Floe 是另一個版本：{version}",
+                "Das installierte Floe hat eine andere Version: {version}",
+                "Le Floe installé est d'une autre version : {version}",
+                "El Floe instalado es de otra versión: {version}",
+            ],
+            NotInstalled => [
+                "未インストール",
+                "未安装",
+                "未安裝",
+                "Nicht installiert",
+                "Non installé",
+                "No instalado",
+            ],
+            RunningServer => [
+                "サーバーとして実行中",
+                "正作为服务器运行",
+                "正以伺服器身分執行",
+                "Läuft als Server",
+                "Actif en tant que serveur",
+                "En ejecución como servidor",
+            ],
+            RunningClient => [
+                "クライアントとして実行中",
+                "正作为客户端运行",
+                "正以用戶端身分執行",
+                "Läuft als Client",
+                "Actif en tant que client",
+                "En ejecución como cliente",
+            ],
+            NotRunningHere => [
+                "実行していません",
+                "未运行",
+                "未執行",
+                "Läuft nicht",
+                "Inactif",
+                "No está en ejecución",
+            ],
+            HintInstall => [
+                "{button}を押すと、Floe をこのコンピューターに置いてログインのたびに起動します。",
+                "点{button}，Floe 就会装在这台电脑上，每次登录时启动。",
+                "按{button}，Floe 就會裝在這台電腦上，每次登入時啟動。",
+                "{button} drücken: Floe bleibt auf diesem Computer und startet bei jeder Anmeldung.",
+                "Appuyez sur {button} pour garder Floe sur cet ordinateur et le lancer à chaque connexion.",
+                "Pulse {button} para dejar Floe en este equipo y abrirlo en cada inicio de sesión.",
+            ],
+            HintStart => [
+                "{button}を押すと Floe を起動します。",
+                "点{button}即可启动 Floe。",
+                "按{button}即可啟動 Floe。",
+                "{button} drücken, um Floe zu starten.",
+                "Appuyez sur {button} pour lancer Floe.",
+                "Pulse {button} para iniciar Floe.",
+            ],
             InfoTitle => [
                 "Floe について",
                 "关于 Floe",
@@ -1408,6 +1499,14 @@ impl T {
                 "Ausgeschaltet, aber der Helfer ist noch installiert.",
                 "Désactivé, mais l'assistant est encore installé.",
                 "Desactivado, pero el asistente sigue instalado.",
+            ],
+            HelperOn => [
+                "オンで実行中",
+                "已开启，正在运行",
+                "已開啟，正在執行",
+                "An und aktiv",
+                "Activé et en marche",
+                "Activado y en ejecución",
             ],
             CopiesCutOne => [
                 "進行中のファイルのコピー 1 件が中断されます。",
@@ -2037,6 +2136,8 @@ const COLUMN_GAP: f32 = 14.0;
 /// Size of the section titles, above the 14 of the rows.
 const TITLE_SIZE: f32 = 15.0;
 const CANVAS_HEIGHT: f32 = 170.0;
+/// Corner radius of the monitor and client boxes in the layout box.
+const BOX_ROUNDING: u8 = 6;
 
 /// Blue of the button of the main action, and of the client box, with white
 /// text on it.
@@ -2052,6 +2153,124 @@ fn ok_color(v: &egui::Visuals) -> egui::Color32 {
         egui::Color32::from_rgb(90, 200, 120)
     } else {
         egui::Color32::from_rgb(20, 130, 50)
+    }
+}
+
+/// How a badge of the install section reads: as it should be, not done
+/// (nothing wrong), or not as the settings want it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tone {
+    Ok,
+    Off,
+    Warn,
+}
+
+/// A small rounded badge: a dot and `text`, in the green of what went well,
+/// the weak text colour or the warning colour of `tone`.
+fn badge(ui: &mut egui::Ui, text: &str, tone: Tone) {
+    let v = ui.visuals();
+    let color = match tone {
+        Tone::Ok => ok_color(v),
+        Tone::Off => v.weak_text_color(),
+        Tone::Warn => v.warn_fg_color,
+    };
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.12))
+        .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.55)))
+        .corner_radius(10)
+        .inner_margin(egui::Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                if tone == Tone::Off {
+                    ui.painter()
+                        .circle_stroke(dot.center(), 3.0, egui::Stroke::new(1.2, color));
+                } else {
+                    ui.painter().circle_filled(dot.center(), 3.5, color);
+                }
+                ui.add(egui::Label::new(egui::RichText::new(text).color(color).small()).wrap());
+            });
+        });
+}
+
+/// The width a button labelled `text` takes in `ui`, with the space before it.
+fn button_width(ui: &egui::Ui, text: &str) -> f32 {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let w = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font, egui::Color32::WHITE)
+        .size()
+        .x;
+    w + 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x
+}
+
+/// What the install section shows: a badge of the installed Floe and one of
+/// the one running here, the button that installs, and the line under them
+/// that says what that button does when something is not done yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InstallStatus {
+    installed: (String, Tone),
+    running: (&'static str, Tone),
+    button: T,
+    hint: Option<String>,
+}
+
+/// [`InstallStatus`] of Floe `installed` or not, with the version its
+/// version file says (`version`, `None` without one) beside this program's
+/// (`own`), and the role it runs as here (`running`, `server` or `client`)
+/// beside the one on the form (`role`). Another version installed, or one
+/// that does not say which, is updated with this program.
+fn install_status(
+    installed: bool,
+    version: Option<&str>,
+    own: &str,
+    running: Option<&str>,
+    role: Role,
+    lang: Lang,
+) -> InstallStatus {
+    let t = |k: T| k.text(lang);
+    let (installed, button) = match (installed, version) {
+        (false, _) => ((t(T::NotInstalled).to_string(), Tone::Off), T::Install),
+        (true, Some(v)) if v == own => (
+            (t(T::InstalledVersion).replace("{version}", v), Tone::Ok),
+            T::InstallAgain,
+        ),
+        (true, v) => (
+            (
+                t(T::OtherInstalled).replace("{version}", v.unwrap_or("?")),
+                Tone::Warn,
+            ),
+            T::Update,
+        ),
+    };
+    let form = match role {
+        Role::Server => "server",
+        Role::Client => "client",
+    };
+    let running_badge = match running {
+        Some(r) => {
+            let text = if r == "server" {
+                t(T::RunningServer)
+            } else {
+                t(T::RunningClient)
+            };
+            (text, if r == form { Tone::Ok } else { Tone::Warn })
+        }
+        None => (t(T::NotRunningHere), Tone::Off),
+    };
+    let hint = if button == T::Install {
+        Some(t(T::HintInstall).replace("{button}", t(T::Install)))
+    } else if running.is_none() {
+        Some(t(T::HintStart).replace("{button}", t(button)))
+    } else {
+        None
+    };
+    InstallStatus {
+        installed,
+        running: running_badge,
+        button,
+        hint,
     }
 }
 
@@ -2138,6 +2357,41 @@ fn fitting_text(
         })
         .collect();
     (lines.join("\n"), f)
+}
+
+/// `title` in `color` over `lines` in `weak`, each line centred in `r`
+/// and made smaller or cut short by [`fitting_text`] to fit its width; the
+/// last of `lines` are left out while they do not fit under the others.
+fn box_label(
+    painter: &egui::Painter,
+    r: egui::Rect,
+    title: &str,
+    lines: &[String],
+    color: egui::Color32,
+    weak: egui::Color32,
+) {
+    const GAP: f32 = 1.0;
+    let fit = |text: &str, size: f32, c: egui::Color32| {
+        let font = egui::FontId::proportional(size);
+        let (text, font) = fitting_text(painter, text, r.size(), &font);
+        painter.layout_no_wrap(text, font, c)
+    };
+    let mut rows = vec![fit(title, 13.0, color)];
+    rows.extend(lines.iter().map(|l| fit(l, 11.0, weak)));
+    let height = |rows: &[std::sync::Arc<egui::Galley>]| {
+        rows.iter().map(|g| g.size().y + GAP).sum::<f32>() - GAP
+    };
+    while rows.len() > 1 && height(&rows) > r.height() - 4.0 {
+        rows.pop();
+    }
+    let clipped = painter.with_clip_rect(r);
+    let mut y = r.center().y - height(&rows) / 2.0;
+    for g in rows {
+        let h = g.size().y;
+        let at = egui::pos2(r.center().x - g.size().x / 2.0, y);
+        clipped.galley(at, g, color);
+        y += h + GAP;
+    }
 }
 
 /// The label of the row for settings key `key`, in `lang`.
@@ -2430,6 +2684,9 @@ pub struct SettingsApp {
     copied_at: Option<Instant>,
     /// The running one's status line, read once a second.
     live: Option<(Instant, Option<String>)>,
+    /// The role (`server` or `client`) of the one running here, read with
+    /// `live`.
+    running_now: Option<String>,
     /// What the running one knows of the other side's Floe, read with `live`.
     versions: crate::live::Versions,
     /// The title last given to the window.
@@ -2453,6 +2710,9 @@ pub struct SettingsApp {
     sized_for: Option<Role>,
     /// Whether Floe starts at login, as the checkbox shows it.
     autostart: bool,
+    /// When Floe was last looked at being installed, whether it is, and the
+    /// version its version file says.
+    installed: Option<(Instant, bool, Option<String>)>,
     /// What Install, Uninstall or the checkboxes did last.
     install_note: Option<String>,
     /// The input helper as last looked at (Windows client).
@@ -2567,6 +2827,7 @@ impl SettingsApp {
             saved_at: None,
             copied_at: None,
             live: None,
+            running_now: None,
             versions: Default::default(),
             title: None,
             last_form,
@@ -2583,6 +2844,7 @@ impl SettingsApp {
             sized_for: None,
             single: None,
             autostart: crate::install::autostart_enabled(),
+            installed: None,
             install_note: None,
             helper: None,
             asking: None,
@@ -2839,12 +3101,11 @@ impl SettingsApp {
                 .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(1))
         {
             self.versions = crate::live::versions();
+            let running = crate::live::read_running(self.lang);
+            self.running_now = running.as_ref().map(|r| r.role.clone());
             // State and the other end only: the rate changes every second, and
             // a title changing that often makes the window stutter while resized.
-            self.live = Some((
-                Instant::now(),
-                crate::live::read_running(self.lang).map(|r| r.title),
-            ));
+            self.live = Some((Instant::now(), running.map(|r| r.title)));
         }
         let live = self
             .live
@@ -3089,7 +3350,13 @@ impl SettingsApp {
         );
         let canvas = resp.rect;
         let visuals = ui.visuals().clone();
-        painter.rect_filled(canvas, 6, visuals.extreme_bg_color);
+        painter.rect(
+            canvas,
+            8,
+            visuals.extreme_bg_color,
+            visuals.widgets.noninteractive.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
         let painter = painter.with_clip_rect(canvas);
         let scale =
             (canvas.width() / world.width() as f32).min(canvas.height() / world.height() as f32);
@@ -3115,55 +3382,58 @@ impl SettingsApp {
             }
         };
 
-        let (mon_fill, mon_text) = if visuals.dark_mode {
-            (egui::Color32::from_gray(70), egui::Color32::from_gray(225))
+        let (mon_fill, mon_text, mon_weak) = if visuals.dark_mode {
+            (
+                egui::Color32::from_gray(62),
+                egui::Color32::from_gray(230),
+                egui::Color32::from_gray(165),
+            )
         } else {
             (
-                egui::Color32::from_rgb(222, 228, 237),
-                egui::Color32::from_gray(40),
+                egui::Color32::from_rgb(226, 231, 239),
+                egui::Color32::from_gray(35),
+                egui::Color32::from_gray(95),
             )
         };
         let edge_stroke = egui::Stroke::new(1.0, visuals.widgets.inactive.fg_stroke.color);
-        let font = egui::FontId::proportional(12.0);
+        let shadow = egui::Shadow {
+            offset: [0, 1],
+            blur: 4,
+            spread: 0,
+            color: egui::Color32::from_black_alpha(if visuals.dark_mode { 90 } else { 40 }),
+        };
         let many = self.monitors.len() > 1;
         for (i, m) in self.monitors.iter().enumerate() {
-            let r = to_screen(m.rect).shrink(1.0);
-            painter.rect(r, 3, mon_fill, edge_stroke, egui::StrokeKind::Inside);
-            let mut label = T::ThisComputer.text(lang).to_string();
-            if many {
-                label = format!(
-                    "{label}\n{}",
-                    T::Monitor.text(lang).replace("{n}", &i.to_string())
-                );
-                if m.primary {
-                    label = format!("{label}\n({})", T::Primary.text(lang));
-                }
-            }
-            let (label, font) = fitting_text(&painter, &label, r.size(), &font);
-            painter.with_clip_rect(r).text(
-                r.center(),
-                egui::Align2::CENTER_CENTER,
-                label,
-                font,
-                mon_text,
+            let r = to_screen(m.rect).shrink(1.5);
+            painter.add(shadow.as_shape(r, BOX_ROUNDING));
+            painter.rect(
+                r,
+                BOX_ROUNDING,
+                mon_fill,
+                edge_stroke,
+                egui::StrokeKind::Inside,
             );
-        }
-
-        // The edge the selected screen is attached to.
-        if let Some(s) = screens.get(self.selected) {
-            let anchor = match &s.of {
-                Of::Server => Some(layout::target(&mons, s.placement.server_monitor)),
-                Of::Client(name) => layout::index_of(&screens, name).and_then(|k| rects[k]),
-            };
-            if let Some(t) = anchor.map(to_screen) {
-                let (a, b) = match s.placement.side {
-                    Side::Left => (t.left_top(), t.left_bottom()),
-                    Side::Right => (t.right_top(), t.right_bottom()),
-                    Side::Top => (t.left_top(), t.right_top()),
-                    Side::Bottom => (t.left_bottom(), t.right_bottom()),
-                };
-                painter.line_segment([a, b], egui::Stroke::new(3.0, SELECTED));
+            let mut lines = Vec::new();
+            if many {
+                let n = T::Monitor.text(lang).replace("{n}", &i.to_string());
+                lines.push(if m.primary {
+                    format!("{n} \u{b7} {}", T::Primary.text(lang))
+                } else {
+                    n
+                });
             }
+            // The size of the one standing for all monitors is not theirs.
+            if !self.monitors_as_one {
+                lines.push(format!("{} \u{d7} {}", m.rect.width(), m.rect.height()));
+            }
+            box_label(
+                &painter,
+                r,
+                T::ThisComputer.text(lang),
+                &lines,
+                mon_text,
+                mon_weak,
+            );
         }
 
         // Hit areas first, so a drag that started last frame keeps its box.
@@ -3224,6 +3494,7 @@ impl SettingsApp {
         // hang off it moved along.
         let mut moved = egui::Vec2::ZERO;
         let mut dragged = None;
+        let mut preview = None;
         if let Some((d, at)) = self.drag
             && let Some(r) = rects.get(d).copied().flatten()
         {
@@ -3236,23 +3507,56 @@ impl SettingsApp {
                 from_screen(at),
                 screens[d].placement.align,
             );
-            let mut preview = screens.clone();
-            preview[d].of = of;
-            preview[d].placement = p;
-            if let Some(g) = layout::screen_rects(&mons, &preview)[d] {
-                let ghost = to_screen(g).shrink(1.0);
-                let pts = [
-                    ghost.left_top(),
-                    ghost.right_top(),
-                    ghost.right_bottom(),
-                    ghost.left_bottom(),
-                    ghost.left_top(),
-                ];
-                let dash = egui::Stroke::new(1.5, SELECTED);
-                painter.extend(egui::Shape::dashed_line(&pts, dash, 6.0, 4.0));
+            let mut snapped = screens.clone();
+            snapped[d].of = of;
+            snapped[d].placement = p;
+            preview = Some(snapped);
+        }
+
+        // The edge the selected screen is attached to, or while one is
+        // dragged, the edge it would be attached to.
+        let (shown_screens, shown_rects, shown_i) = match &preview {
+            Some(p) => (p, layout::screen_rects(&mons, p), dragged.unwrap_or(0)),
+            None => (&screens, rects.clone(), self.selected),
+        };
+        if let Some(s) = shown_screens.get(shown_i) {
+            let anchor = match &s.of {
+                Of::Server => Some(layout::target(&mons, s.placement.server_monitor)),
+                Of::Client(name) => {
+                    layout::index_of(shown_screens, name).and_then(|k| shown_rects[k])
+                }
+            };
+            if let Some(t) = anchor.map(to_screen) {
+                let t = t.shrink(1.5);
+                let (a, b) = match s.placement.side {
+                    Side::Left => (t.left_top(), t.left_bottom()),
+                    Side::Right => (t.right_top(), t.right_bottom()),
+                    Side::Top => (t.left_top(), t.right_top()),
+                    Side::Bottom => (t.left_bottom(), t.right_bottom()),
+                };
+                let width = if preview.is_some() { 5.0 } else { 3.5 };
+                painter.line_segment([a, b], egui::Stroke::new(width, SELECTED));
             }
         }
+        if let Some(g) = preview.and_then(|_| dragged.and_then(|d| shown_rects[d])) {
+            let ghost = to_screen(g).shrink(1.5);
+            painter.rect_filled(ghost, BOX_ROUNDING, SELECTED.gamma_multiply(0.18));
+            let pts = [
+                ghost.left_top(),
+                ghost.right_top(),
+                ghost.right_bottom(),
+                ghost.left_bottom(),
+                ghost.left_top(),
+            ];
+            let dash = egui::Stroke::new(1.5, SELECTED);
+            painter.extend(egui::Shape::dashed_line(&pts, dash, 6.0, 4.0));
+        }
         self.screen_boxes.clear();
+        let edge = if visuals.dark_mode {
+            egui::Color32::from_white_alpha(110)
+        } else {
+            PRIMARY_FILL
+        };
         for (i, placed) in boxes {
             let follows = dragged.is_some_and(|d| layout::hangs_off(&screens, i, d));
             let shown = if follows {
@@ -3262,25 +3566,34 @@ impl SettingsApp {
             };
             let selected = i == self.selected;
             let fill = if follows {
-                PRIMARY_FILL.gamma_multiply(0.8)
+                PRIMARY_FILL.gamma_multiply(0.85)
             } else if selected {
                 PRIMARY_FILL
             } else {
                 OTHER_FILL
             };
+            let boxed = shown.shrink(1.5);
+            painter.add(shadow.as_shape(boxed, BOX_ROUNDING));
+            if selected {
+                painter.rect_stroke(
+                    boxed.expand(2.0),
+                    BOX_ROUNDING + 2,
+                    egui::Stroke::new(3.0, SELECTED.gamma_multiply(0.35)),
+                    egui::StrokeKind::Outside,
+                );
+            }
             let stroke = if selected {
                 egui::Stroke::new(2.0, SELECTED)
             } else {
-                egui::Stroke::new(1.0, egui::Color32::WHITE)
+                egui::Stroke::new(1.0, edge)
             };
-            let boxed = shown.shrink(1.0);
-            painter.rect(boxed, 3, fill, stroke, egui::StrokeKind::Inside);
-            let (name, name_font) = fitting_text(&painter, &screens[i].name, boxed.size(), &font);
-            painter.with_clip_rect(boxed).text(
-                boxed.center(),
-                egui::Align2::CENTER_CENTER,
-                name,
-                name_font,
+            painter.rect(boxed, BOX_ROUNDING, fill, stroke, egui::StrokeKind::Inside);
+            box_label(
+                &painter,
+                boxed,
+                &screens[i].name,
+                &[],
+                egui::Color32::WHITE,
                 egui::Color32::WHITE,
             );
             self.screen_boxes.push((i, shown));
@@ -3747,7 +4060,76 @@ impl SettingsApp {
             Role::Client => "client",
         };
         group(ui, t(T::SectionInstall), |ui| {
+            if self
+                .installed
+                .as_ref()
+                .is_none_or(|(at, ..)| at.elapsed() >= HELPER_CHECK_EVERY)
+            {
+                self.installed = Some((
+                    Instant::now(),
+                    crate::install::installed(),
+                    crate::install::installed_version(),
+                ));
+            }
+            let (installed, version) = self
+                .installed
+                .as_ref()
+                .map_or((false, None), |(_, i, v)| (*i, v.clone()));
+            let status = install_status(
+                installed,
+                version.as_deref(),
+                crate::install::OWN_VERSION,
+                self.running_now.as_deref(),
+                self.form.role,
+                lang,
+            );
+            let mut install = false;
+            let mut uninstall = false;
             ui.horizontal(|ui| {
+                let primary = status.button != T::InstallAgain;
+                let mut buttons = [t(status.button), t(T::Uninstall)]
+                    .iter()
+                    .take(if installed { 2 } else { 1 })
+                    .map(|b| button_width(ui, b))
+                    .sum::<f32>();
+                buttons += ui.spacing().item_spacing.x;
+                let room = (ui.available_width() - buttons).max(80.0);
+                let (text, tone) = &status.installed;
+                ui.allocate_ui(egui::vec2(room, ui.spacing().interact_size.y), |ui| {
+                    badge(ui, text, *tone)
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // The main action stands out until this program is the
+                    // one installed.
+                    let label = t(status.button);
+                    install = if primary {
+                        let text = egui::RichText::new(label).color(egui::Color32::WHITE);
+                        ui.add(egui::Button::new(text).fill(PRIMARY_FILL)).clicked()
+                    } else {
+                        ui.button(label).clicked()
+                    };
+                    uninstall = installed && ui.button(t(T::Uninstall)).clicked();
+                });
+            });
+            // Installed already, the running one quits for the program put
+            // in place, and so it does to uninstall: asked first while it
+            // has copies going.
+            if install {
+                match crate::live::copies_going() {
+                    n if installed && n > 0 => self.asking = Some((Ask::InstallAgain, n)),
+                    _ => self.install_now(),
+                }
+            }
+            if uninstall {
+                match crate::live::copies_going() {
+                    0 => self.uninstall_now(),
+                    n => self.asking = Some((Ask::Uninstall, n)),
+                }
+            }
+            ui.horizontal(|ui| {
+                let (text, tone) = status.running;
+                badge(ui, text, tone);
+                ui.add_space(6.0);
                 if ui
                     .checkbox(&mut self.autostart, t(T::StartAtLogin))
                     .changed()
@@ -3757,29 +4139,13 @@ impl SettingsApp {
                     let e = crate::error_text::install(&e, lang);
                     self.install_note = Some(E::AutostartFailed.fill(lang, &e, ""));
                 }
-                let installed = crate::install::installed();
-                let label = if installed {
-                    T::InstallAgain
-                } else {
-                    T::Install
-                };
-                // Installed already, the running one quits for the program
-                // put in place, and so it does to uninstall: asked first
-                // while it has copies going.
-                if ui.button(t(label)).clicked() {
-                    match crate::live::copies_going() {
-                        n if installed && n > 0 => self.asking = Some((Ask::InstallAgain, n)),
-                        _ => self.install_now(),
-                    }
-                }
-                if installed && ui.button(t(T::Uninstall)).clicked() {
-                    match crate::live::copies_going() {
-                        0 => self.uninstall_now(),
-                        n => self.asking = Some((Ask::Uninstall, n)),
-                    }
-                }
             });
+            if let Some(h) = &status.hint {
+                ui.label(egui::RichText::new(h).weak().small());
+            }
             if crate::service::available() {
+                ui.add_space(4.0);
+                ui.separator();
                 self.draw_helper(ui);
             }
             if let Some(n) = &self.install_note {
@@ -3828,6 +4194,7 @@ impl SettingsApp {
         }
         self.install_note = Some(note);
         self.autostart = crate::install::autostart_enabled();
+        self.installed = None;
         self.helper = None;
     }
 
@@ -3838,6 +4205,7 @@ impl SettingsApp {
             Err(e) => E::UninstallFailed.fill(lang, &crate::error_text::install(&e, lang), ""),
         });
         self.autostart = crate::install::autostart_enabled();
+        self.installed = None;
         self.helper = None;
     }
 
@@ -3910,32 +4278,48 @@ impl SettingsApp {
         }
         // Not turned on by itself, a file without the key included: the
         // user presses the button, which asks for administrator approval.
-        if let Some(gap) = crate::service::gap(wanted, &state) {
-            let (why, button) = gap_text(gap, state.version.as_deref(), lang);
-            let mut mend = false;
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    egui::RichText::new(why)
-                        .color(ui.visuals().warn_fg_color)
-                        .small(),
-                );
-                mend = ui.small_button(button).clicked();
+        let gap = crate::service::gap(wanted, &state);
+        let (status, tone, action) = match gap {
+            Some(g) => {
+                let (why, button) = gap_text(g, state.version.as_deref(), lang);
+                (Some(why), Tone::Warn, Some(button))
+            }
+            None if wanted && state.on => (
+                Some(t(T::HelperOn).to_string()),
+                Tone::Ok,
+                state.stale.then(|| t(T::HelperGive)),
+            ),
+            None => (None, Tone::Off, None),
+        };
+        let mut pressed = false;
+        if let Some(status) = status {
+            ui.horizontal(|ui| {
+                let button_w = action.map_or(0.0, |b| button_width(ui, b));
+                let room = (ui.available_width() - button_w).max(80.0);
+                ui.allocate_ui(egui::vec2(room, ui.spacing().interact_size.y), |ui| {
+                    badge(ui, &status, tone)
+                });
+                if let Some(b) = action {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        pressed = ui.button(b).clicked();
+                    });
+                }
             });
-            if mend {
-                match gap {
-                    crate::service::Gap::StillOn => self.helper_off(true),
-                    _ => self.helper_on(state.on),
+        }
+        if pressed {
+            match gap {
+                Some(crate::service::Gap::StillOn) => self.helper_off(true),
+                Some(_) => self.helper_on(state.on),
+                None => {
+                    self.install_note = Some(match crate::service::give_settings() {
+                        Ok(()) => t(T::Saved).to_string(),
+                        Err(p) => helper_problem(&p, lang),
+                    });
+                    self.helper = None;
                 }
             }
         }
         ui.label(egui::RichText::new(t(note)).weak().small());
-        if state.on && state.stale && ui.button(t(T::HelperGive)).clicked() {
-            self.install_note = Some(match crate::service::give_settings() {
-                Ok(()) => t(T::Saved).to_string(),
-                Err(p) => helper_problem(&p, lang),
-            });
-            self.helper = None;
-        }
     }
 
     /// The buttons and what saving did.
@@ -6190,6 +6574,109 @@ mod tests {
             "도우미가 다른 버전입니다: ?"
         );
         assert_eq!(gap_text(Gap::StillOn, None, Lang::En).1, "Uninstall");
+    }
+
+    #[test]
+    fn the_install_section_says_what_is_done_and_which_button_does_the_rest() {
+        const OWN: &str = "0.9.0 (abc1234)";
+        let en = |installed, version, running, role| {
+            install_status(installed, version, OWN, running, role, Lang::En)
+        };
+        assert_eq!(
+            en(false, None, None, Role::Server),
+            InstallStatus {
+                installed: ("Not installed".into(), Tone::Off),
+                running: ("Not running", Tone::Off),
+                button: T::Install,
+                hint: Some(
+                    "Press Install to keep Floe on this computer and start it at every login."
+                        .into()
+                ),
+            }
+        );
+        assert_eq!(
+            en(true, Some(OWN), None, Role::Client),
+            InstallStatus {
+                installed: ("Installed 0.9.0 (abc1234)".into(), Tone::Ok),
+                running: ("Not running", Tone::Off),
+                button: T::InstallAgain,
+                hint: Some("Press Install again to start Floe.".into()),
+            }
+        );
+        assert_eq!(
+            en(true, Some(OWN), Some("server"), Role::Server),
+            InstallStatus {
+                installed: ("Installed 0.9.0 (abc1234)".into(), Tone::Ok),
+                running: ("Running as server", Tone::Ok),
+                button: T::InstallAgain,
+                hint: None,
+            }
+        );
+        // Another build of the same version is another version too.
+        assert_eq!(
+            en(true, Some("0.9.0 (def5678)"), Some("server"), Role::Server),
+            InstallStatus {
+                installed: (
+                    "The installed Floe is another version: 0.9.0 (def5678)".into(),
+                    Tone::Warn
+                ),
+                running: ("Running as server", Tone::Ok),
+                button: T::Update,
+                hint: None,
+            }
+        );
+        // Put in place by a Floe that wrote no version file.
+        let unknown = en(true, None, None, Role::Server);
+        assert_eq!(
+            unknown.installed,
+            (
+                "The installed Floe is another version: ?".into(),
+                Tone::Warn
+            )
+        );
+        assert_eq!(
+            (unknown.button, unknown.hint.as_deref()),
+            (T::Update, Some("Press Update to start Floe."))
+        );
+        // Running as the other role than the form's: it switches once saved.
+        assert_eq!(
+            en(true, Some(OWN), Some("client"), Role::Server).running,
+            ("Running as client", Tone::Warn)
+        );
+        let ko = |installed, version| {
+            install_status(installed, version, OWN, None, Role::Client, Lang::Ko)
+        };
+        assert_eq!(
+            ko(false, None).hint.as_deref(),
+            Some("설치를 누르면 Floe 를 이 컴퓨터에 두고 로그인할 때마다 시작합니다.")
+        );
+        assert_eq!(
+            ko(true, Some("0.8.0 (1234567)")).installed.0,
+            "설치된 Floe 가 다른 버전입니다: 0.8.0 (1234567)"
+        );
+        assert_eq!(ko(true, Some(OWN)).installed.0, "설치됨 0.9.0 (abc1234)");
+        for lang in Lang::ALL {
+            for (installed, version, running) in [
+                (false, None, None),
+                (true, Some(OWN), None),
+                (true, Some("0.8.0 (1234567)"), Some("server")),
+            ] {
+                let s = install_status(installed, version, OWN, running, Role::Server, lang);
+                let en = install_status(installed, version, OWN, running, Role::Server, Lang::En);
+                assert!(!s.installed.0.contains('{'), "{lang:?}: {}", s.installed.0);
+                if let Some(v) = version {
+                    assert!(s.installed.0.contains(v), "{lang:?}: {}", s.installed.0);
+                }
+                if let Some(h) = &s.hint {
+                    assert!(!h.contains('{'), "{lang:?}: {h}");
+                    assert!(h.contains(s.button.text(lang)), "{lang:?}: {h}");
+                }
+                if lang != Lang::En {
+                    assert_ne!(s.installed.0, en.installed.0, "{lang:?}");
+                    assert_ne!(s.running.0, en.running.0, "{lang:?}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -844,6 +844,75 @@ pub fn installed() -> bool {
     }
 }
 
+/// This program's version and the commit it was built from, as the
+/// installed program's version file has it.
+pub const OWN_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("FLOE_COMMIT"), ")");
+
+/// The name of the file beside the installed program saying its version.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", windows)),
+    allow(dead_code)
+)]
+const VERSION_FILE: &str = "floe.version";
+
+/// The version of the installed Floe, as its version file says; this
+/// program's when a package manager keeps it, as that is the one installed.
+/// `None` without the file: put in place by a Floe from before it was
+/// written.
+pub fn installed_version() -> Option<String> {
+    if managed().is_some() {
+        return Some(OWN_VERSION.to_string());
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    {
+        version_in(&fs::read_to_string(paths::version()).ok()?)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        None
+    }
+}
+
+/// The version a version file holding `text` says; `None` when empty.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", windows)),
+    allow(dead_code)
+)]
+fn version_in(text: &str) -> Option<String> {
+    Some(text.trim())
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+}
+
+/// Writes this program's version beside it when it is the one Install put
+/// in place: run as a server or client starts, so the file follows an
+/// update that replaced the program too.
+pub fn note_installed_version() {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    {
+        let me = proto::exe::current_exe()
+            .ok()
+            .and_then(|e| fs::canonicalize(e).ok());
+        if managed().is_none()
+            && me.is_some()
+            && me == fs::canonicalize(paths::bin()).ok()
+            && let Err(e) = write_version()
+        {
+            eprintln!("floe: cannot write {}: {e}", paths::version().display());
+        }
+    }
+}
+
+/// Writes this program's version as the installed one's.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn write_version() -> std::io::Result<()> {
+    let path = paths::version();
+    if let Some(d) = path.parent() {
+        fs::create_dir_all(d)?;
+    }
+    fs::write(path, OWN_VERSION)
+}
+
 /// Installs for `role` (`server` or `client`) and starts it: where the
 /// program went, and what starting it did (none when installing failed and
 /// nothing had to be started again).
@@ -1131,6 +1200,16 @@ mod paths {
     pub fn bin() -> PathBuf {
         home().join(".local/bin/floe")
     }
+    /// The installed program's version file: beside it, and on macOS
+    /// outside the bundle, which a file put in would break the signature of.
+    #[cfg(target_os = "linux")]
+    pub fn version() -> PathBuf {
+        bin().with_file_name(super::VERSION_FILE)
+    }
+    #[cfg(target_os = "macos")]
+    pub fn version() -> PathBuf {
+        state().join(super::VERSION_FILE)
+    }
     /// The program in the app bundle.
     #[cfg(target_os = "macos")]
     pub fn bin() -> PathBuf {
@@ -1272,6 +1351,9 @@ fn do_install(role: &str) -> Result<PathBuf, Error> {
         None => {
             let bin = paths::bin();
             copy_self(&bin).map_err(make(Part::CopyProgram))?;
+            if let Err(e) = write_version() {
+                eprintln!("floe: cannot write {}: {e}", paths::version().display());
+            }
             bin
         }
     };
@@ -1301,6 +1383,7 @@ fn do_uninstall(purge: bool) -> Vec<(Part, Result<(), Error>)> {
     }
     if managed.is_none() {
         out.push((Part::Program, said(remove(&paths::bin()))));
+        let _ = remove(&paths::version());
     }
     if purge {
         out.push((Part::Permissions, said(remove_dir(&paths::state()))));
@@ -1323,6 +1406,9 @@ mod paths {
     }
     pub fn bin() -> PathBuf {
         dir().join("floe.exe")
+    }
+    pub fn version() -> PathBuf {
+        dir().join(super::VERSION_FILE)
     }
     pub fn icon() -> PathBuf {
         dir().join("floe.ico")
@@ -1427,6 +1513,9 @@ fn do_install(role: &str) -> Result<PathBuf, Error> {
         None => {
             let bin = paths::bin();
             copy_self(&bin).map_err(make(Part::CopyProgram))?;
+            if let Err(e) = write_version() {
+                eprintln!("floe: cannot write {}: {e}", paths::version().display());
+            }
             bin
         }
     };
@@ -1618,6 +1707,7 @@ fn do_uninstall(purge: bool) -> Vec<(Part, Result<(), Error>)> {
     // A package's program goes with the package.
     if managed().is_none() {
         out.push((Part::Program, said(remove(&paths::bin()))));
+        let _ = remove(&paths::version());
     }
     // Asks for UAC only when the service is there.
     out.push((
@@ -1807,6 +1897,9 @@ fn do_install(role: &str) -> Result<PathBuf, Error> {
         Some(m) => m.program,
         None => {
             put_bundle(&paths::app())?;
+            if let Err(e) = write_version() {
+                eprintln!("floe: cannot write {}: {e}", paths::version().display());
+            }
             paths::app()
         }
     };
@@ -1833,6 +1926,7 @@ fn do_uninstall(purge: bool) -> Vec<(Part, Result<(), Error>)> {
         }
         out.push((Part::Program, said(remove_dir(&app))));
         out.push((Part::OldProgram, said(remove(&paths::old_bin()))));
+        let _ = remove(&paths::version());
     }
     if purge {
         out.push((Part::ReceivedFiles, said(remove_dir(&paths::cache()))));
@@ -2890,6 +2984,23 @@ mod mac_bundle_tests {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_version_file_says_this_program_as_it_reads_back() {
+        assert_eq!(version_in(OWN_VERSION).as_deref(), Some(OWN_VERSION));
+        assert_eq!(
+            version_in("0.9.0 (abc1234)\r\n").as_deref(),
+            Some("0.9.0 (abc1234)")
+        );
+        assert_eq!(version_in(" \n"), None);
+        assert!(OWN_VERSION.starts_with(env!("CARGO_PKG_VERSION")));
+        assert!(OWN_VERSION.ends_with(concat!("(", env!("FLOE_COMMIT"), ")")));
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        assert_eq!(
+            paths::version().file_name().and_then(|n| n.to_str()),
+            Some(VERSION_FILE)
+        );
+    }
 
     #[test]
     fn a_package_install_is_told_by_where_the_program_is() {

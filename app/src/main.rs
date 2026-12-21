@@ -470,6 +470,7 @@ fn with_tray(
         settings_ui::OpenWindows::default()
     };
     update::clean_old();
+    install::note_installed_version();
     notify::start();
     if lock.as_ref().is_some_and(|l| l._file.is_some()) {
         clip::files::receiving_alone();
