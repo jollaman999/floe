@@ -177,7 +177,7 @@ enum T {
     Monitor,
     Primary,
     ClientSizeNote,
-    LinuxMonitorsNote,
+    MonitorsAsOneNote,
     SideSummary,
     AlignSummary,
     ScreensSummary,
@@ -347,9 +347,9 @@ impl T {
                 "The client is drawn as large as the monitor it is next to; its real size is known once it connects.",
                 "클라이언트 칸은 붙인 모니터 크기로 그립니다. 실제 크기는 연결할 때 알 수 있습니다.",
             ),
-            LinuxMonitorsNote => (
-                "On Linux all monitors are shown as one for now.",
-                "Linux 에서는 아직 모니터를 하나로 보여 줍니다.",
+            MonitorsAsOneNote => (
+                "The monitors could not be read, so they are shown as one.",
+                "모니터 목록을 읽지 못해 모니터를 하나로 보여 줍니다.",
             ),
             SideSummary => (
                 "Edge of this screen the client is behind",
@@ -760,13 +760,13 @@ impl T {
                 "Le client est dessiné à la taille de l'écran voisin ; sa vraie taille est connue à la connexion.",
                 "El cliente se dibuja del tamaño del monitor de al lado; su tamaño real se conoce al conectar.",
             ],
-            LinuxMonitorsNote => [
-                "Linux では今のところ全モニターを一つとして表示します。",
-                "在 Linux 上目前把所有显示器显示为一个。",
-                "在 Linux 上目前把所有顯示器顯示為一個。",
-                "Unter Linux werden alle Monitore vorerst als einer gezeigt.",
-                "Sous Linux, tous les écrans sont pour l'instant montrés comme un seul.",
-                "En Linux, por ahora todos los monitores se muestran como uno.",
+            MonitorsAsOneNote => [
+                "モニターの一覧を読めなかったため、一つとして表示します。",
+                "无法读取显示器列表，因此显示为一个。",
+                "無法讀取顯示器清單，因此顯示為一個。",
+                "Die Monitore ließen sich nicht auslesen und werden als einer gezeigt.",
+                "Les écrans n'ont pas pu être lus, ils sont donc montrés comme un seul.",
+                "No se pudieron leer los monitores, así que se muestran como uno.",
             ],
             SideSummary => [
                 "クライアントが接するこの画面の端",
@@ -2153,9 +2153,106 @@ pub fn system_monitors() -> Option<Vec<Monitor>> {
     win::monitors()
 }
 
-#[cfg(not(windows))]
+/// The monitors as the server reads them: RandR's on X11, the outputs on
+/// Wayland.
+#[cfg(target_os = "linux")]
+pub fn system_monitors() -> Option<Vec<Monitor>> {
+    let list: Vec<Monitor> = server::monitors()
+        .into_iter()
+        .map(|(r, primary)| Monitor {
+            rect: Rect {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+            },
+            primary,
+        })
+        .collect();
+    (!list.is_empty()).then_some(list)
+}
+
+#[cfg(target_os = "macos")]
+pub fn system_monitors() -> Option<Vec<Monitor>> {
+    mac::monitors()
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn system_monitors() -> Option<Vec<Monitor>> {
     None
+}
+
+/// The displays `ids` in their order, where `bounds` puts each, the empty
+/// ones left out and `main` the primary one (macOS).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn displays(ids: &[u32], main: u32, bounds: impl Fn(u32) -> Rect) -> Vec<Monitor> {
+    ids.iter()
+        .map(|&id| Monitor {
+            rect: bounds(id),
+            primary: id == main,
+        })
+        .filter(|m| m.rect.width() > 0 && m.rect.height() > 0)
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use super::{Monitor, displays};
+    use crate::layout::Rect;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
+        fn CGDisplayBounds(display: u32) -> CGRect;
+        fn CGMainDisplayID() -> u32;
+    }
+
+    /// The active displays in `CGGetActiveDisplayList` order, as the server
+    /// numbers them, in global display points.
+    pub fn monitors() -> Option<Vec<Monitor>> {
+        let mut ids = [0u32; 32];
+        let mut n = 0u32;
+        // SAFETY: the list has room for the count passed.
+        if unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut n) } != 0 {
+            return None;
+        }
+        // SAFETY: a plain call.
+        let main = unsafe { CGMainDisplayID() };
+        let ids = &ids[..(n as usize).min(ids.len())];
+        let list = displays(ids, main, |id| {
+            // SAFETY: a display id from the list.
+            let r = unsafe { CGDisplayBounds(id) };
+            let (left, top) = (r.origin.x.floor() as i32, r.origin.y.floor() as i32);
+            Rect {
+                left,
+                top,
+                right: left + r.size.width.round() as i32,
+                bottom: top + r.size.height.round() as i32,
+            }
+        });
+        (!list.is_empty()).then_some(list)
+    }
 }
 
 #[cfg(windows)]
@@ -2786,7 +2883,7 @@ pub struct SettingsApp {
     changed_at: Option<Instant>,
     /// Monitors from the system, or one standing for all of them.
     monitors: Vec<Monitor>,
-    /// True while `monitors` is that stand-in (Linux).
+    /// True while `monitors` is that stand-in.
     monitors_as_one: bool,
     monitors_read: bool,
     monitors_checked_at: Option<Instant>,
@@ -3125,8 +3222,9 @@ impl SettingsApp {
     }
 
     /// Reads the monitors once the window is up: on Windows the coordinates
-    /// are those of a DPI aware process only then. Elsewhere one monitor of
-    /// the size of the one the window is on stands for all.
+    /// are those of a DPI aware process only then. Where the system's list
+    /// cannot be read, one monitor of the size of the one the window is on
+    /// stands for all.
     fn read_monitors(&mut self, ctx: &egui::Context) {
         // The system's list is read again now and then, so a monitor plugged
         // in or out shows at once.
@@ -3827,7 +3925,7 @@ impl SettingsApp {
                 self.draw_canvas(ui);
                 let mut note = t(T::ClientSizeNote).to_string();
                 if self.monitors_as_one {
-                    note = format!("{note} {}", t(T::LinuxMonitorsNote));
+                    note = format!("{note} {}", t(T::MonitorsAsOneNote));
                 }
                 ui.label(egui::RichText::new(note).weak().small());
                 if let Some(e) = error_of("layout") {
@@ -7889,6 +7987,35 @@ mod tests {
         assert_eq!(top_to_fit(78.0, 500.0, 800.0), None);
         assert_eq!(top_to_fit(220.0, 500.0, 800.0), None);
         assert_eq!(top_to_fit(221.0, 500.0, 800.0), Some(TOP_GAP));
+    }
+
+    #[test]
+    fn displays_keep_their_order_and_the_main_one_is_primary() {
+        // The main display listed second stays second; an empty one is left out.
+        let bounds = |id| match id {
+            7 => Rect::new(-1440, 0, 1440, 900),
+            3 => Rect::new(0, 0, 1728, 1117),
+            9 => Rect::new(0, 0, 0, 0),
+            _ => Rect::new(1728, -200, 2560, 1440),
+        };
+        assert_eq!(
+            displays(&[7, 3, 9, 5], 3, bounds),
+            [
+                Monitor {
+                    rect: Rect::new(-1440, 0, 1440, 900),
+                    primary: false,
+                },
+                Monitor {
+                    rect: Rect::new(0, 0, 1728, 1117),
+                    primary: true,
+                },
+                Monitor {
+                    rect: Rect::new(1728, -200, 2560, 1440),
+                    primary: false,
+                },
+            ]
+        );
+        assert!(displays(&[], 3, bounds).is_empty());
     }
 
     fn two_monitors() -> Vec<Monitor> {

@@ -986,6 +986,33 @@ pub fn monitors() -> Vec<Monitor> {
             return x;
         }
     }
+    outputs()
+}
+
+/// [`monitors`], each with whether it is the primary one. A Wayland output
+/// is not marked primary; the one at the place and of the size of the
+/// monitor Xwayland's RandR marks primary is taken to be it.
+pub fn monitors_marked() -> Vec<(Monitor, bool)> {
+    let x = crate::source_x11::monitors_marked();
+    if has_layer_shell() == Some(false) && !x.is_empty() {
+        return x;
+    }
+    mark_primary(outputs(), &x)
+}
+
+/// `outputs` in their order, the one whose place and size are those of a
+/// primary monitor of `xwayland` marked primary.
+fn mark_primary(outputs: Vec<Monitor>, xwayland: &[(Monitor, bool)]) -> Vec<(Monitor, bool)> {
+    outputs
+        .into_iter()
+        .map(|m| (m, xwayland.iter().any(|&(x, primary)| primary && x == m)))
+        .collect()
+}
+
+/// The `wl_output`s in the order the compositor announces them, where each
+/// lies in its layout (see [`monitors`]); none when the display cannot be
+/// reached.
+fn outputs() -> Vec<Monitor> {
     let Ok(conn) = Connection::connect_to_env() else {
         return Vec::new();
     };
@@ -1801,6 +1828,33 @@ mod tests {
     use super::*;
 
     const SIZE: (i32, i32) = (1213, 688);
+
+    #[test]
+    fn outputs_keep_their_order_and_take_xwaylands_primary() {
+        let m = |left, top, right, bottom| Monitor {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let outputs = vec![m(0, 0, 1920, 1080), m(1920, 0, 3200, 800)];
+        // Xwayland lists them the other way round, the second one primary.
+        let x = [(m(1920, 0, 3200, 800), true), (m(0, 0, 1920, 1080), false)];
+        assert_eq!(
+            mark_primary(outputs.clone(), &x),
+            [(outputs[0], false), (outputs[1], true)]
+        );
+        // Scaled differently there: nothing matches, nothing is marked.
+        let x = [(m(0, 0, 3840, 2160), true)];
+        assert_eq!(
+            mark_primary(outputs.clone(), &x),
+            [(outputs[0], false), (outputs[1], false)]
+        );
+        assert_eq!(
+            mark_primary(outputs.clone(), &[]),
+            [(outputs[0], false), (outputs[1], false)]
+        );
+    }
 
     #[test]
     fn only_a_clients_toplevels_go_as_floes_own_app() {

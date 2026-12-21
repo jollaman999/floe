@@ -85,6 +85,19 @@ pub use dnd::Side;
 pub use edge::Align;
 pub use layout::Placement;
 
+/// The monitors in the order `server_monitor` numbers them, each with whether
+/// it is the primary one; none when the display cannot be reached. On X11
+/// RandR's monitors, which the server reads too; on Wayland the outputs the
+/// drop strips are numbered by (see `dnd::source_wayland::monitors`).
+#[cfg(target_os = "linux")]
+pub fn monitors() -> Vec<(dnd::Rect, bool)> {
+    if x11::x11_session() {
+        dnd::source_x11::monitors_marked()
+    } else {
+        dnd::source_wayland::monitors_marked()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     /// TCP control and UDP motion address (same port).

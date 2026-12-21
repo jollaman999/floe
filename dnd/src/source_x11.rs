@@ -1253,9 +1253,26 @@ pub fn monitors() -> Vec<Rect> {
     }
 }
 
+/// The monitors of the display in `DISPLAY` as [`monitors`] lists them, each
+/// with whether RandR marks it the primary one.
+pub fn monitors_marked() -> Vec<(Rect, bool)> {
+    match RustConnection::connect(None) {
+        Ok((conn, screen)) => {
+            let root = conn.setup().roots[screen].root;
+            marked_of(&conn, root)
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
 /// The RandR monitors, or the whole root window when RandR lists none.
 fn monitors_of(conn: &RustConnection, root: u32) -> Vec<Rect> {
-    let mut out = Vec::new();
+    marked_of(conn, root).into_iter().map(|(r, _)| r).collect()
+}
+
+/// [`monitors_of`], each with whether it is the primary one.
+fn marked_of(conn: &RustConnection, root: u32) -> Vec<(Rect, bool)> {
+    let mut listed = Vec::new();
     if conn
         .extension_information(randr::X11_EXTENSION_NAME)
         .ok()
@@ -1263,23 +1280,50 @@ fn monitors_of(conn: &RustConnection, root: u32) -> Vec<Rect> {
         .is_some()
         && let Ok(Ok(m)) = randr::get_monitors(conn, root, true).map(|c| c.reply())
     {
-        out.extend(m.monitors.iter().map(|m| Rect {
-            left: i32::from(m.x),
-            top: i32::from(m.y),
-            right: i32::from(m.x) + i32::from(m.width),
-            bottom: i32::from(m.y) + i32::from(m.height),
-        }));
+        listed.extend(
+            m.monitors
+                .iter()
+                .map(|m| (m.x, m.y, m.width, m.height, m.primary)),
+        );
     }
-    out.retain(|r| r.width() > 0 && r.height() > 0);
+    randr_monitors(&listed, || {
+        let g = conn.get_geometry(root).ok()?.reply().ok()?;
+        Some((g.width, g.height))
+    })
+}
+
+/// RandR's monitors `(x, y, width, height, primary)` in the order it lists
+/// them, the empty ones left out; with none left, the root window of
+/// `root_size`, as the primary one.
+fn randr_monitors(
+    listed: &[(i16, i16, u16, u16, bool)],
+    root_size: impl FnOnce() -> Option<(u16, u16)>,
+) -> Vec<(Rect, bool)> {
+    let mut out: Vec<(Rect, bool)> = listed
+        .iter()
+        .map(|&(x, y, w, h, primary)| {
+            let r = Rect {
+                left: i32::from(x),
+                top: i32::from(y),
+                right: i32::from(x) + i32::from(w),
+                bottom: i32::from(y) + i32::from(h),
+            };
+            (r, primary)
+        })
+        .filter(|(r, _)| r.width() > 0 && r.height() > 0)
+        .collect();
     if out.is_empty()
-        && let Ok(Ok(g)) = conn.get_geometry(root).map(|c| c.reply())
+        && let Some((w, h)) = root_size()
     {
-        out.push(Rect {
-            left: 0,
-            top: 0,
-            right: i32::from(g.width),
-            bottom: i32::from(g.height),
-        });
+        out.push((
+            Rect {
+                left: 0,
+                top: 0,
+                right: i32::from(w),
+                bottom: i32::from(h),
+            },
+            true,
+        ));
     }
     out
 }
@@ -1307,6 +1351,32 @@ mod tests {
         // Its files went to a client with it: still taken, so the
         // button-up after the crossing drops it here and it is done.
         assert!(takes(true, true, true));
+    }
+
+    #[test]
+    fn randr_monitors_keep_their_order_and_primary_mark() {
+        // The primary one listed second stays second; an empty one is left out.
+        let listed = [
+            (-1280, 0, 1280, 1024, false),
+            (0, 0, 1920, 1080, true),
+            (1920, 0, 0, 0, false),
+            (1920, 0, 2560, 1440, false),
+        ];
+        let got = randr_monitors(&listed, || unreachable!());
+        assert_eq!(
+            got,
+            [
+                (r(-1280, 0, 0, 1024), false),
+                (r(0, 0, 1920, 1080), true),
+                (r(1920, 0, 4480, 1440), false),
+            ]
+        );
+        // None listed: the root window, as the primary one.
+        assert_eq!(
+            randr_monitors(&[], || Some((3840, 1080))),
+            [(r(0, 0, 3840, 1080), true)]
+        );
+        assert!(randr_monitors(&[(0, 0, 0, 0, true)], || None).is_empty());
     }
 
     #[test]
