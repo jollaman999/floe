@@ -40,6 +40,10 @@ pub const REFRESH: Duration = Duration::from_secs(1);
 /// The first menu line is cut to this many characters (long errors).
 const LINE_MAX: usize = 100;
 
+/// The most characters of what the system said that the menu's failure line
+/// shows: the menu stays narrow, and the info window shows it whole.
+const WHY_MAX: usize = 40;
+
 /// Which program the tray belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -77,16 +81,23 @@ fn cut(s: &str, max: usize) -> String {
 
 impl View {
     pub fn new(role: Role, s: &Snapshot) -> View {
-        View::with_labels(role, s, label)
+        View::with_labels(role, s, label, WHY_MAX)
     }
 
     /// [`View::new`] in `labels` (see [`LABEL_COUNT`]) rather than the
     /// tray's words: another window, in its own language.
     pub fn in_labels(role: Role, s: &Snapshot, labels: &[String; LABEL_COUNT]) -> View {
-        View::with_labels(role, s, |i| labels[i].clone())
+        View::with_labels(role, s, |i| labels[i].clone(), LINE_MAX)
     }
 
-    fn with_labels(role: Role, s: &Snapshot, label: impl Fn(usize) -> String) -> View {
+    /// `why_max`: the most characters of what the system said that a
+    /// failure line shows.
+    fn with_labels(
+        role: Role,
+        s: &Snapshot,
+        label: impl Fn(usize) -> String,
+        why_max: usize,
+    ) -> View {
         let dot = match s.state {
             _ if s.mismatch.is_some() => Dot::Red,
             LinkState::Connected => Dot::Green,
@@ -109,7 +120,7 @@ impl View {
                     Some(why) if !s.peer.is_empty() => cut(
                         &label(CANNOT_CONNECT)
                             .replace("{peer}", &s.peer)
-                            .replace("{why}", why),
+                            .replace("{why}", &cut(why, why_max)),
                         LINE_MAX,
                     ),
                     _ => cut(&s.error, LINE_MAX),
@@ -342,7 +353,7 @@ fn open(_view: View, _quit: Quit) -> Result<Backend, String> {
 }
 
 /// The label that says `f`, in the user's language, if one does.
-fn failure_label(f: Failure) -> Option<usize> {
+pub fn failure_label(f: Failure) -> Option<usize> {
     Some(match f {
         Failure::Other => return None,
         Failure::ServerChanged => 10,
@@ -357,19 +368,20 @@ fn failure_label(f: Failure) -> Option<usize> {
     })
 }
 
-/// The label of a failure to connect without words of its own: `{peer}`
-/// and `{why}`, what the system said, stand in it.
-const CANNOT_CONNECT: usize = 19;
+/// The label of a failure to connect without words of its own: `{why}`,
+/// what the system said, stands in it, and `{peer}` if it names the server.
+pub const CANNOT_CONNECT: usize = 19;
 
 /// Shows the tray icon for `role`, or says why it cannot.
 /// The tray's words, in this order: Settings, About Floe, Quit, Connected,
 /// last, Waiting for the client, Connecting to, Client, Server, the line for
 /// a peer refused for another version, `{peer}` standing for it, what a
 /// client shows when its server's identity changed, and when it cannot
-/// connect: refused, no answer, unreachable, closed, another secret, not
-/// Floe (`{peer}` standing for the server); on macOS, waiting for
-/// Accessibility (a client) and for Input Monitoring too (a server); and
-/// any other failure to connect, `{why}` standing for what the system said.
+/// connect, short, the server being on the line under it: refused, no
+/// answer, unreachable, closed, another secret, not Floe; on macOS, waiting
+/// for Accessibility (a client) and for Input Monitoring too (a server); and
+/// any other failure to connect, `{why}` standing for what the system said
+/// (`{peer}`, if a label has it, stands for the server).
 pub const LABEL_COUNT: usize = 20;
 const ENGLISH: [&str; LABEL_COUNT] = [
     "Settings",
@@ -383,18 +395,18 @@ const ENGLISH: [&str; LABEL_COUNT] = [
     "Server",
     "Floe at {peer} is another version",
     "The server's identity changed: pair again",
-    "Cannot connect to {peer}: no Floe server takes connections there",
-    "Cannot connect to {peer}: no answer in time",
-    "Cannot connect to {peer}: the network does not reach it",
-    "Cannot connect to {peer}: the connection was closed",
+    "Cannot connect (refused)",
+    "Cannot connect (no answer)",
+    "Cannot connect (unreachable)",
+    "Cannot connect (closed while connecting)",
     "The secret differs from the server's: copy it from the server again",
-    "Cannot connect to {peer}: it is not a Floe server",
+    "Cannot connect (not a Floe server)",
     "Waiting for Accessibility: allow Floe (or the terminal it runs in) under System \
      Settings > Privacy & Security > Accessibility; it goes on by itself",
     "Waiting for Accessibility: allow Floe (or the terminal it runs in) under System \
      Settings > Privacy & Security > Accessibility, and Input Monitoring too; it goes on by \
      itself",
-    "Cannot connect to {peer}: {why}",
+    "Cannot connect ({why})",
 ];
 
 static LABELS: std::sync::OnceLock<[String; LABEL_COUNT]> = std::sync::OnceLock::new();
@@ -567,13 +579,12 @@ mod tests {
             &snap(LinkState::Error, "10.0.0.1:24900", &long, Rate::Unknown),
         );
         assert_eq!(v.dot, Dot::Red);
-        assert_eq!(v.status_line.chars().count(), LINE_MAX);
-        assert!(
-            v.status_line
-                .starts_with("Cannot connect to 10.0.0.1:24900: x")
+        // What the system said, cut short: the menu stays narrow.
+        assert_eq!(
+            v.status_line,
+            format!("Cannot connect ({}…)", "x".repeat(WHY_MAX - 1))
         );
-        assert!(v.status_line.ends_with('…'));
-        assert_eq!(v.peer_line, None, "the line names the server already");
+        assert_eq!(v.peer_line.as_deref(), Some("Server: 10.0.0.1:24900"));
 
         let v = View::new(
             Role::Client,
@@ -605,17 +616,14 @@ mod tests {
             )
         };
         let line = |f| View::new(Role::Client, &s(f)).status_line;
-        assert_eq!(
-            line(Failure::Refused),
-            "Cannot connect to 10.0.0.1:24900: no Floe server takes connections there"
-        );
+        assert_eq!(line(Failure::Refused), "Cannot connect (refused)");
         assert_eq!(
             line(Failure::SecretMismatch),
             "The secret differs from the server's: copy it from the server again"
         );
         assert_eq!(
             line(Failure::Other),
-            "Cannot connect to 10.0.0.1:24900: i/o error: Connection refused (os error 111)"
+            "Cannot connect (i/o error: Connection refused (os error…)"
         );
         // Each its own label, and every label in use.
         let all = [
@@ -638,8 +646,14 @@ mod tests {
         }
         // The server under the line only when the line does not name it.
         let peer = |f| View::new(Role::Client, &s(f)).peer_line;
-        assert_eq!(peer(Failure::Refused), None);
-        assert_eq!(peer(Failure::Other), None);
+        assert_eq!(
+            peer(Failure::Refused).as_deref(),
+            Some("Server: 10.0.0.1:24900")
+        );
+        assert_eq!(
+            peer(Failure::Other).as_deref(),
+            Some("Server: 10.0.0.1:24900")
+        );
         assert_eq!(
             peer(Failure::SecretMismatch).as_deref(),
             Some("Server: 10.0.0.1:24900")

@@ -4853,7 +4853,28 @@ pub fn tray_labels() -> [String; tray::LABEL_COUNT] {
         .and_then(|(c, _)| c.language)
         .and_then(|c| Lang::from_code(&c))
         .unwrap_or_else(crate::i18n::detect);
-    tray_labels_in(lang)
+    tray_menu_labels(lang)
+}
+
+/// The tray menu's words in `lang`: those of [`tray_labels_in`], a failure
+/// to connect said short, as the info window's title says it. The menu
+/// names the server on the line under it.
+fn tray_menu_labels(lang: Lang) -> [String; tray::LABEL_COUNT] {
+    use proto::status::Failure;
+    let mut labels = tray_labels_in(lang);
+    for f in [
+        Failure::Refused,
+        Failure::TimedOut,
+        Failure::Unreachable,
+        Failure::Closed,
+        Failure::NotFloe,
+    ] {
+        if let (Some(i), Some(short)) = (tray::failure_label(f), cannot_connect(f, lang)) {
+            labels[i] = short;
+        }
+    }
+    labels[tray::CANNOT_CONNECT] = T::CannotConnect.text(lang).to_string();
+    labels
 }
 
 /// The tray's words (see [`tray::LABEL_COUNT`]) in `lang`.
@@ -8413,5 +8434,52 @@ mod tests {
         let frames = f.pick(1);
         assert_eq!(frames[0].copied, vec![chosen]);
         assert_eq!(f.text, "hello wörld 한글");
+    }
+
+    #[test]
+    fn the_tray_menu_says_a_failure_to_connect_in_a_few_words() {
+        use proto::status::{Failure, LinkState, Rate, Snapshot};
+        let s = |failure, error: &str| Snapshot {
+            state: LinkState::Error,
+            peer: "10.0.0.1:24900".into(),
+            error: error.into(),
+            failure,
+            rate: Rate::Unknown,
+            mismatch: None,
+            peer_apps: Vec::new(),
+        };
+        let refused = s(Failure::Refused, "");
+        let other = s(
+            Failure::Other,
+            "Cannot connect to 10.0.0.1:24900: i/o error: Host is down (os error 64), and more words",
+        );
+        for lang in Lang::ALL {
+            let words = tray_menu_labels(lang);
+            let v = tray::View::in_labels(tray::Role::Client, &refused, &words);
+            assert_eq!(
+                Some(v.status_line.clone()),
+                cannot_connect(Failure::Refused, lang)
+            );
+            assert!(v.peer_line.unwrap().ends_with("10.0.0.1:24900"), "{lang:?}");
+            let v = tray::View::in_labels(tray::Role::Client, &other, &words);
+            assert!(
+                !v.status_line.contains("10.0.0.1"),
+                "{lang:?}: {}",
+                v.status_line
+            );
+            assert!(
+                v.status_line.contains("Host is down"),
+                "{lang:?}: {}",
+                v.status_line
+            );
+            for i in (11..=16).chain([tray::CANNOT_CONNECT]) {
+                assert!(!words[i].contains("{peer}"), "{lang:?}: {}", words[i]);
+            }
+        }
+        assert_eq!(
+            tray::View::in_labels(tray::Role::Client, &refused, &tray_menu_labels(Lang::Ko))
+                .status_line,
+            "연결할 수 없음(거부됨)"
+        );
     }
 }
