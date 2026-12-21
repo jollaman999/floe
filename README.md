@@ -62,7 +62,7 @@ the cursor moving freely and smoothly between machines.
 | | Deskflow (and Synergy, built on it) | Lan Mouse | Floe |
 |---|---|---|---|
 | Cursor moves | TCP, in order: every move is sent as the new position, and one late packet holds up every move behind it | UDP (DTLS): every move is sent as its own packet, as a step from the last position | UDP: every move is sent as the new position, so a late or lost packet holds nothing up and the next one simply replaces it |
-| A busy desktop | When more input has already arrived, the client jumps to the newest position; moves held up on the network still wait for the late packet | Every move is replayed in order, none merged; a lost packet's step is lost | When the client falls behind, it hands the desktop only the newest position; nothing waits behind a lost packet |
+| A busy desktop | When more input has already arrived, the client jumps to the newest position; moves held up on the network still wait for the late packet | Every move is replayed in order, none merged; a lost packet's step is lost | When the client falls behind, it hands the desktop only the newest position (with a button held, also the positions that came with it, as many as hold the newest up by half a millisecond at most, so a stroke keeps its shape); nothing waits behind a lost packet |
 | Keys, buttons | TCP, on the same connection as the moves | UDP, on the same channel as the moves, with no resend | TCP, in order, on a connection of their own beside the UDP moves, so no key is lost or repeated |
 | Encryption | TLS, on by default, checking the other computer's certificate fingerprint | DTLS, always on; the receiving computer accepts only fingerprints you authorized, but the sending side does not check the receiver's certificate | Always on: only computers holding the same pairing secret connect (CPace, so a recorded connection gives nothing to guess the secret with), and the server proves itself with a key of its own, so another computer holding the secret cannot pass for it; each connection makes its own key, and keys (TCP) and cursor moves (UDP) are both encrypted with ChaCha20-Poly1305 |
 | Clipboard | Text, HTML and images; on Wayland text and images only, and only when the desktop portal allows clipboard access | None (still an open item in its README) | Text, HTML and images, both ways (a server on GNOME up to 50 or KDE Plasma before 6.7 has no clipboard, as its input capture portal gives none: it cannot share its own, and what a client copies cannot be pasted on it, but still goes on to the other clients) |
@@ -323,6 +323,9 @@ identity changed. Copy the pairing string from the server's settings window
 to each client again. While the cursor is on a client, the server sends its
 position over UDP to the same port number. The client keeps only the newest
 position it has and puts the cursor there through the system's own input API.
+While a button is held, positions that came at once go in with the newest, as
+many as hold it up by half a millisecond at most, so a stroke in a paint
+program keeps its shape.
 Keys, buttons, the wheel and the clipboard go over the TCP connection, and
 copied files over a second connection beside it.
 
