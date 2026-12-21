@@ -1132,6 +1132,24 @@ mod tests {
     }
 
     #[test]
+    fn many_copies_dropped_one_after_another_each_end_their_own_drop_once() {
+        let mut r = stream_rig();
+        let ids: Vec<u64> = (1..=8).collect();
+        let feeds = drop_each(&mut r, &ids);
+        let calls = lock(&r.calls).len();
+        for (f, &id) in feeds.iter().zip(&ids) {
+            assert_eq!(f.state(), dnd::stream::State::Coming, "copy {id}");
+        }
+        for (f, &id) in feeds.iter().zip(&ids) {
+            r.d.files(id, paths());
+            assert_eq!(f.state(), dnd::stream::State::Done, "copy {id}");
+        }
+        assert!(r.d.in_early.is_empty(), "taken as in before a drag");
+        assert!(r.put().is_empty(), "nothing put in again");
+        assert_eq!(lock(&r.calls).len(), calls, "no drop again");
+    }
+
+    #[test]
     fn the_queued_sink_drops_a_streamed_copy_at_the_release() {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let feed = Arc::new(Mutex::new(None));

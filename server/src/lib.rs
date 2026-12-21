@@ -1867,7 +1867,7 @@ where
         let sink = lock(&self.sink).clone();
         match sink {
             Some(sink) => {
-                log!("dragged files (copy {id:016x}) in: dropping them on the server");
+                log!("dragged files (copy {id:016x}) in: handing them to the drop on the server");
                 sink.files(id, paths);
             }
             None => {
