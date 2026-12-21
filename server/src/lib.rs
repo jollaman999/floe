@@ -785,7 +785,11 @@ fn send_queued(targets: &Motions, q: &Queued) -> Option<bool> {
             let addr = *lock(&t.peer.addr);
             t.sender.set_peer(addr);
         }
-        t.sender.send(q.at.0, q.at.1).is_ok()
+        let sent = t.sender.send(q.at.0, q.at.1).is_ok();
+        if let Some((ip, e)) = t.sender.take_source_failure() {
+            log!("motion could not go out from {ip}, so it goes from where routing picks: {e}");
+        }
+        sent
     })
 }
 
@@ -1304,8 +1308,10 @@ pub(crate) fn session(
         changed: AtomicBool::new(false),
         addr: Mutex::new(default_peer),
     });
+    let mut sender = conn.motion_sender(net.udp.try_clone_private()?, default_peer);
+    sender.set_source(control.local_addr()?.ip());
     let motion = MotionTarget {
-        sender: conn.motion_sender(net.udp.try_clone_private()?, default_peer),
+        sender,
         peer: peer.clone(),
     };
     let punchers = net.punchers.clone();
@@ -3203,9 +3209,14 @@ mod tests {
     /// server has them. The port the system picks for TCP may be taken for
     /// UDP (by another test process); then another one is tried.
     fn loopback_ports() -> (TcpListener, UdpSocket) {
+        ports_on("127.0.0.1:0")
+    }
+
+    /// [`loopback_ports`] on `at`.
+    fn ports_on(at: &str) -> (TcpListener, UdpSocket) {
         more_files();
         for _ in 0..100 {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let listener = TcpListener::bind(at).unwrap();
             match UdpSocket::bind(listener.local_addr().unwrap()) {
                 Ok(udp) => return (listener, udp),
                 Err(e) if e.kind() == io::ErrorKind::AddrInUse => {}
@@ -3260,7 +3271,20 @@ mod tests {
     where
         C: Fn() -> Result<Box<dyn Clipboard + Send>, ClipError> + Send + 'static,
     {
-        let (listener, udp) = loopback_ports();
+        start_on(loopback_ports(), files_root, cfg, capture, clipboard)
+    }
+
+    /// [`start_in`], on `ports`.
+    fn start_on<C>(
+        (listener, udp): (TcpListener, UdpSocket),
+        files_root: Option<std::path::PathBuf>,
+        cfg: ServerConfig,
+        capture: Factory,
+        clipboard: C,
+    ) -> (SocketAddr, Running)
+    where
+        C: Fn() -> Result<Box<dyn Clipboard + Send>, ClipError> + Send + 'static,
+    {
         let addr = listener.local_addr().unwrap();
         let watch = Arc::new(Watch::default());
         let status = Arc::new(Status::new());
@@ -3540,6 +3564,27 @@ mod tests {
         wait_for("the capture to stop", || {
             stopped.load(Ordering::Acquire) == 1
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn motion_goes_from_the_address_the_client_connected_to() {
+        let stopped = Arc::new(AtomicU32::new(0));
+        let (addr, _server) = start_on(
+            ports_on("0.0.0.0:0"),
+            None,
+            single(),
+            fake_capture(stopped),
+            no_clipboard,
+        );
+        let second = SocketAddr::from(([127, 0, 0, 2], addr.port()));
+        let mut client = hello(second, "test", 2560, 1440);
+        assert_eq!(next(&mut client), Msg::Enter { x: 0, y: 101 });
+        let mut receiver = punch(&client, second);
+        let (_, from) = receiver
+            .recv()
+            .expect("no motion reached the punched address");
+        assert_eq!(from, second);
     }
 
     fn net() -> (Net, TcpListener, mpsc::Receiver<Event>) {

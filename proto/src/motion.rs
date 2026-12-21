@@ -1,11 +1,12 @@
 use std::fmt;
 use std::io;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::time::Instant;
 
 use ring::aead::LessSafeKey;
 
 use crate::crypto::{self, TAG_LEN};
+use crate::sock;
 
 const HEADER_LEN: usize = 4;
 const BODY_LEN: usize = 12;
@@ -135,6 +136,8 @@ pub struct MotionSender {
     key: MotionKey,
     next: u64,
     start: Instant,
+    source: Option<IpAddr>,
+    source_failed: Option<(IpAddr, io::Error)>,
 }
 
 impl MotionSender {
@@ -145,11 +148,27 @@ impl MotionSender {
             key,
             next: 0,
             start: Instant::now(),
+            source: None,
+            source_failed: None,
         }
     }
 
     pub fn set_peer(&mut self, peer: SocketAddr) {
         self.peer = peer;
+    }
+
+    /// Sends from the local address `ip` (see [`sock::send_from`]), the one
+    /// the peer sends to. Once that fails where a plain send goes out, the
+    /// datagrams go from where routing picks, and
+    /// [`MotionSender::take_source_failure`] tells why.
+    pub fn set_source(&mut self, ip: IpAddr) {
+        self.source = Some(ip);
+    }
+
+    /// The address given to [`MotionSender::set_source`] and why sending
+    /// from it failed, once.
+    pub fn take_source_failure(&mut self) -> Option<(IpAddr, io::Error)> {
+        self.source_failed.take()
     }
 
     pub fn socket(&self) -> &UdpSocket {
@@ -162,6 +181,17 @@ impl MotionSender {
         self.next += 1;
         let t_us = self.start.elapsed().as_micros() as u32;
         let packet = self.key.seal(index, t_us, x, y);
+        if let Some(ip) = self.source {
+            match sock::send_from(&self.socket, &packet, ip, self.peer) {
+                Ok(_) => return Ok(index as u32),
+                Err(e) => {
+                    self.socket.send_to(&packet, self.peer)?;
+                    self.source = None;
+                    self.source_failed = Some((ip, e));
+                    return Ok(index as u32);
+                }
+            }
+        }
         self.socket.send_to(&packet, self.peer)?;
         Ok(index as u32)
     }
@@ -236,6 +266,56 @@ mod tests {
 
     fn key(b: u8) -> MotionKey {
         MotionKey::new(crypto::aead_key(&[b; 32]))
+    }
+
+    /// Where `n` motions `sender` sends to a new loopback socket come from.
+    #[cfg(target_os = "linux")]
+    fn sent_by(sender: &mut MotionSender, k: &MotionKey, n: i32) -> Vec<SocketAddr> {
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        sender.set_peer(rx.local_addr().unwrap());
+        let mut rx = MotionReceiver::new(rx, k.clone());
+        (0..n)
+            .map(|i| {
+                sender.send(i, 0).unwrap();
+                let (m, from) = rx.recv().unwrap();
+                assert_eq!(m.x, i);
+                from
+            })
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn motion_goes_from_the_source_given() {
+        let k = key(1);
+        let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let to = socket.local_addr().unwrap();
+        let mut sender = MotionSender::new(socket, to, k.clone());
+        let second = SocketAddr::from(([127, 0, 0, 2], port));
+        sender.set_source(second.ip());
+        assert_eq!(sent_by(&mut sender, &k, 2), [second, second]);
+        assert!(sender.take_source_failure().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn motion_goes_from_where_routing_picks_once_the_source_fails() {
+        let k = key(1);
+        let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let to = socket.local_addr().unwrap();
+        let mut sender = MotionSender::new(socket, to, k.clone());
+        let gone: IpAddr = [192, 0, 2, 1].into();
+        sender.set_source(gone);
+        let first = SocketAddr::from(([127, 0, 0, 1], port));
+        assert_eq!(sent_by(&mut sender, &k, 1), [first]);
+        let (ip, _) = sender.take_source_failure().expect("the source failed");
+        assert_eq!(ip, gone);
+        assert_eq!(sent_by(&mut sender, &k, 1), [first]);
+        assert!(sender.take_source_failure().is_none());
     }
 
     #[test]

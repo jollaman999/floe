@@ -1,4 +1,5 @@
-//! Copies of sockets that the programs started later do not inherit.
+//! Copies of sockets that the programs started later do not inherit, and
+//! datagrams sent from a local address of the sender's choosing.
 //!
 //! On Windows `try_clone` makes the copy from the socket's protocol info, and
 //! that copy is inheritable although std makes the socket itself not so. A
@@ -7,7 +8,7 @@
 //! again for an update could not take the port while the window stayed open.
 
 use std::io;
-use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 
 /// `try_clone`, with a copy that the programs started later do not inherit.
 pub trait PrivateClone: Sized {
@@ -28,6 +29,269 @@ macro_rules! private_clone {
 }
 
 private_clone!(TcpListener, TcpStream, UdpSocket);
+
+/// Sends `buf` to `to` from the local address `from`, on a socket bound to
+/// the unspecified address. Such a socket otherwise goes out from the address
+/// routing picks, which on a computer with more than one (a VPN, say) need
+/// not be the one the peer sent to: a firewall in front of the peer that lets
+/// datagrams in only as answers to its own drops those from anywhere else.
+/// `from` is taken in the family of `to`, an IPv4 address mapped into IPv6 on
+/// a dual-stack socket.
+pub fn send_from(
+    socket: &UdpSocket,
+    buf: &[u8],
+    from: IpAddr,
+    to: SocketAddr,
+) -> io::Result<usize> {
+    let from = match (to, from) {
+        (SocketAddr::V4(_), IpAddr::V4(ip)) => IpAddr::V4(ip),
+        (SocketAddr::V4(_), IpAddr::V6(ip)) => match ip.to_ipv4_mapped() {
+            Some(ip) => IpAddr::V4(ip),
+            None => return Err(other_family(from, to)),
+        },
+        (SocketAddr::V6(_), IpAddr::V4(ip)) => IpAddr::V6(ip.to_ipv6_mapped()),
+        (SocketAddr::V6(_), IpAddr::V6(ip)) => IpAddr::V6(ip),
+    };
+    send_from_os(socket, buf, from, to)
+}
+
+fn other_family(from: IpAddr, to: SocketAddr) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{from} cannot send to {to}"),
+    )
+}
+
+fn v6(ip: IpAddr) -> Ipv6Addr {
+    match ip {
+        IpAddr::V4(ip) => ip.to_ipv6_mapped(),
+        IpAddr::V6(ip) => ip,
+    }
+}
+
+/// The control buffer of one message: room for an `in6_pktinfo` and its
+/// header, aligned for either.
+type Control = [u64; 8];
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn send_from_os(socket: &UdpSocket, buf: &[u8], from: IpAddr, to: SocketAddr) -> io::Result<usize> {
+    use std::mem::zeroed;
+    use std::os::fd::AsRawFd;
+
+    /// Puts `data` as the only control message of `msg`.
+    ///
+    /// SAFETY: `msg.msg_control` points to a zeroed [`Control`] that
+    /// `msg.msg_controllen` gives the size of.
+    unsafe fn put<T: Copy>(msg: &mut libc::msghdr, level: i32, kind: i32, data: T) {
+        let len = size_of::<T>() as u32;
+        unsafe {
+            let cm = libc::CMSG_FIRSTHDR(msg);
+            (*cm).cmsg_level = level;
+            (*cm).cmsg_type = kind;
+            (*cm).cmsg_len = libc::CMSG_LEN(len) as _;
+            std::ptr::write_unaligned(libc::CMSG_DATA(cm).cast::<T>(), data);
+            msg.msg_controllen = libc::CMSG_SPACE(len) as _;
+        }
+    }
+
+    let mut iov = libc::iovec {
+        iov_base: buf.as_ptr().cast_mut().cast(),
+        iov_len: buf.len(),
+    };
+    let mut control: Control = [0; 8];
+    // SAFETY: C structs, for which all zeros is a valid value.
+    let mut name: libc::sockaddr_storage = unsafe { zeroed() };
+    let mut msg: libc::msghdr = unsafe { zeroed() };
+    msg.msg_name = (&raw mut name).cast();
+    msg.msg_iov = &raw mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast();
+    msg.msg_controllen = size_of::<Control>() as _;
+    match (to, from) {
+        (SocketAddr::V4(to), IpAddr::V4(from)) => {
+            // SAFETY: as above, and a sockaddr_storage holds a sockaddr_in.
+            let mut sin: libc::sockaddr_in = unsafe { zeroed() };
+            #[cfg(target_os = "macos")]
+            {
+                sin.sin_len = size_of::<libc::sockaddr_in>() as u8;
+            }
+            sin.sin_family = libc::AF_INET as _;
+            sin.sin_port = to.port().to_be();
+            sin.sin_addr.s_addr = u32::from_ne_bytes(to.ip().octets());
+            unsafe { std::ptr::write((&raw mut name).cast(), sin) };
+            msg.msg_namelen = size_of::<libc::sockaddr_in>() as _;
+            let mut info: libc::in_pktinfo = unsafe { zeroed() };
+            info.ipi_spec_dst.s_addr = u32::from_ne_bytes(from.octets());
+            // SAFETY: the control buffer is set up as `put` needs.
+            unsafe { put(&mut msg, libc::IPPROTO_IP, libc::IP_PKTINFO, info) };
+        }
+        (to, from) => {
+            let SocketAddr::V6(to) = to else {
+                return Err(other_family(from, to));
+            };
+            // SAFETY: as above, and a sockaddr_storage holds a sockaddr_in6.
+            let mut sin6: libc::sockaddr_in6 = unsafe { zeroed() };
+            #[cfg(target_os = "macos")]
+            {
+                sin6.sin6_len = size_of::<libc::sockaddr_in6>() as u8;
+            }
+            sin6.sin6_family = libc::AF_INET6 as _;
+            sin6.sin6_port = to.port().to_be();
+            sin6.sin6_flowinfo = to.flowinfo();
+            sin6.sin6_addr.s6_addr = to.ip().octets();
+            sin6.sin6_scope_id = to.scope_id();
+            unsafe { std::ptr::write((&raw mut name).cast(), sin6) };
+            msg.msg_namelen = size_of::<libc::sockaddr_in6>() as _;
+            let mut info: libc::in6_pktinfo = unsafe { zeroed() };
+            info.ipi6_addr.s6_addr = v6(from).octets();
+            // SAFETY: the control buffer is set up as `put` needs.
+            unsafe { put(&mut msg, libc::IPPROTO_IPV6, libc::IPV6_PKTINFO, info) };
+        }
+    }
+    // SAFETY: every pointer in `msg` is to a local that outlives the call.
+    let n = unsafe { libc::sendmsg(socket.as_raw_fd(), &msg, 0) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(n as usize)
+}
+
+#[cfg(windows)]
+fn send_from_os(socket: &UdpSocket, buf: &[u8], from: IpAddr, to: SocketAddr) -> io::Result<usize> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, AF_INET6, CMSGHDR, IN_ADDR, IN_ADDR_0, IN_PKTINFO, IN6_ADDR, IN6_ADDR_0,
+        IN6_PKTINFO, IP_PKTINFO, IPPROTO_IP, IPPROTO_IPV6, IPV6_PKTINFO, SOCKADDR, SOCKADDR_IN,
+        SOCKADDR_IN6, SOCKADDR_IN6_0, SOCKADDR_STORAGE, WSABUF, WSAGetLastError, WSAMSG,
+        WSASendMsg,
+    };
+
+    /// `n` rounded up as WSA_CMSG_SPACE and WSA_CMSGDATA_ALIGN do.
+    const fn align(n: usize) -> usize {
+        let a = align_of::<usize>();
+        (n + a - 1) & !(a - 1)
+    }
+
+    /// Puts `data` as the only control message in `control`; returns the
+    /// length of the buffer it takes.
+    fn put<T: Copy>(control: &mut Control, level: i32, kind: i32, data: T) -> u32 {
+        let at = align(size_of::<CMSGHDR>());
+        let header = CMSGHDR {
+            cmsg_len: at + size_of::<T>(),
+            cmsg_level: level,
+            cmsg_type: kind,
+        };
+        assert!(at + align(size_of::<T>()) <= size_of::<Control>());
+        let base = control.as_mut_ptr().cast::<u8>();
+        // SAFETY: both writes stay inside `control`, checked above.
+        unsafe {
+            std::ptr::write_unaligned(base.cast::<CMSGHDR>(), header);
+            std::ptr::write_unaligned(base.add(at).cast::<T>(), data);
+        }
+        (at + align(size_of::<T>())) as u32
+    }
+
+    let mut control: Control = [0; 8];
+    // SAFETY: C structs, for which all zeros is a valid value.
+    let mut name: SOCKADDR_STORAGE = unsafe { std::mem::zeroed() };
+    let (namelen, controllen) = match (to, from) {
+        (SocketAddr::V4(to), IpAddr::V4(from)) => {
+            let sin = SOCKADDR_IN {
+                sin_family: AF_INET,
+                sin_port: to.port().to_be(),
+                sin_addr: IN_ADDR {
+                    S_un: IN_ADDR_0 {
+                        S_addr: u32::from_ne_bytes(to.ip().octets()),
+                    },
+                },
+                sin_zero: [0; 8],
+            };
+            // SAFETY: a SOCKADDR_STORAGE holds a SOCKADDR_IN.
+            unsafe { std::ptr::write((&raw mut name).cast(), sin) };
+            let info = IN_PKTINFO {
+                ipi_addr: IN_ADDR {
+                    S_un: IN_ADDR_0 {
+                        S_addr: u32::from_ne_bytes(from.octets()),
+                    },
+                },
+                ipi_ifindex: 0,
+            };
+            (
+                size_of::<SOCKADDR_IN>(),
+                put(&mut control, IPPROTO_IP, IP_PKTINFO, info),
+            )
+        }
+        (to, from) => {
+            let SocketAddr::V6(to) = to else {
+                return Err(other_family(from, to));
+            };
+            let sin6 = SOCKADDR_IN6 {
+                sin6_family: AF_INET6,
+                sin6_port: to.port().to_be(),
+                sin6_flowinfo: to.flowinfo(),
+                sin6_addr: IN6_ADDR {
+                    u: IN6_ADDR_0 {
+                        Byte: to.ip().octets(),
+                    },
+                },
+                Anonymous: SOCKADDR_IN6_0 {
+                    sin6_scope_id: to.scope_id(),
+                },
+            };
+            // SAFETY: a SOCKADDR_STORAGE holds a SOCKADDR_IN6.
+            unsafe { std::ptr::write((&raw mut name).cast(), sin6) };
+            let info = IN6_PKTINFO {
+                ipi6_addr: IN6_ADDR {
+                    u: IN6_ADDR_0 {
+                        Byte: v6(from).octets(),
+                    },
+                },
+                ipi6_ifindex: 0,
+            };
+            (
+                size_of::<SOCKADDR_IN6>(),
+                put(&mut control, IPPROTO_IPV6, IPV6_PKTINFO, info),
+            )
+        }
+    };
+    let mut data = WSABUF {
+        len: buf.len() as u32,
+        buf: buf.as_ptr().cast_mut(),
+    };
+    let msg = WSAMSG {
+        name: (&raw mut name).cast::<SOCKADDR>(),
+        namelen: namelen as i32,
+        lpBuffers: &raw mut data,
+        dwBufferCount: 1,
+        Control: WSABUF {
+            len: controllen,
+            buf: control.as_mut_ptr().cast(),
+        },
+        dwFlags: 0,
+    };
+    let mut sent = 0u32;
+    // SAFETY: every pointer in `msg` is to a local that outlives the call,
+    // which is not overlapped.
+    let r = unsafe {
+        WSASendMsg(
+            socket.as_raw_socket() as usize,
+            &msg,
+            0,
+            &mut sent,
+            std::ptr::null_mut(),
+            None,
+        )
+    };
+    if r != 0 {
+        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+    }
+    Ok(sent as usize)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn send_from_os(_: &UdpSocket, _: &[u8], _: IpAddr, _: SocketAddr) -> io::Result<usize> {
+    Err(io::ErrorKind::Unsupported.into())
+}
 
 #[cfg(windows)]
 fn not_inherited(socket: u64) -> io::Result<()> {
@@ -54,6 +318,84 @@ mod tests {
         let s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let sc = s.try_clone_private().unwrap();
         assert_eq!(s.peer_addr().unwrap(), sc.peer_addr().unwrap());
+    }
+
+    /// The address a datagram `send` sends to a new socket on `at` comes from.
+    #[cfg(target_os = "linux")]
+    fn source_of(at: &str, send: impl FnOnce(SocketAddr)) -> SocketAddr {
+        let rx = UdpSocket::bind(at).unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        send(rx.local_addr().unwrap());
+        let mut buf = [0u8; 8];
+        let (n, from) = rx.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"motion");
+        from
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_datagram_goes_from_the_address_given() {
+        let tx = UdpSocket::bind("0.0.0.0:0").unwrap();
+        let port = tx.local_addr().unwrap().port();
+        let plain = source_of("127.0.0.1:0", |to| {
+            tx.send_to(b"motion", to).unwrap();
+        });
+        assert_eq!(plain, SocketAddr::from(([127, 0, 0, 1], port)));
+        let pinned = source_of("127.0.0.1:0", |to| {
+            send_from(&tx, b"motion", [127, 0, 0, 2].into(), to).unwrap();
+        });
+        assert_eq!(pinned, SocketAddr::from(([127, 0, 0, 2], port)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_dual_stack_socket_goes_from_the_ipv4_address_given() {
+        let Ok(tx) = UdpSocket::bind("[::]:0") else {
+            return;
+        };
+        let port = tx.local_addr().unwrap().port();
+        let pinned = source_of("127.0.0.1:0", |to| {
+            let to = SocketAddr::new(
+                match to.ip() {
+                    IpAddr::V4(ip) => ip.to_ipv6_mapped().into(),
+                    ip => ip,
+                },
+                to.port(),
+            );
+            send_from(&tx, b"motion", [127, 0, 0, 2].into(), to).unwrap();
+        });
+        assert_eq!(pinned, SocketAddr::from(([127, 0, 0, 2], port)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_ipv6_datagram_goes_from_the_address_given() {
+        let Ok(tx) = UdpSocket::bind("[::]:0") else {
+            return;
+        };
+        if UdpSocket::bind("[::1]:0").is_err() {
+            return;
+        }
+        let port = tx.local_addr().unwrap().port();
+        let pinned = source_of("[::1]:0", |to| {
+            send_from(&tx, b"motion", Ipv6Addr::LOCALHOST.into(), to).unwrap();
+        });
+        assert_eq!(pinned, SocketAddr::new(Ipv6Addr::LOCALHOST.into(), port));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sending_from_an_address_not_here_fails() {
+        let tx = UdpSocket::bind("0.0.0.0:0").unwrap();
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = rx.local_addr().unwrap();
+        assert!(send_from(&tx, b"motion", [192, 0, 2, 1].into(), to).is_err());
+        let v6 = "2001:db8::1".parse::<IpAddr>().unwrap();
+        assert_eq!(
+            send_from(&tx, b"motion", v6, to).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 
     #[cfg(windows)]
