@@ -130,6 +130,7 @@ pub enum E {
     InstNoAppProgram,
     InstDownloadLink,
     InstNoRole,
+    InstNotSetUp,
     UpdNoRelease,
     UpdNoAppRelease,
     UpdGet,
@@ -191,11 +192,15 @@ pub enum E {
     FaultSaid,
     NeedsAccess,
     NeedsAccessInput,
+    NoSettingsWindow,
+    NoInfoWindow,
+    NoOpenGl,
+    SetUpInFile,
 }
 
 impl E {
     #[cfg(test)]
-    const ALL: [E; 171] = [
+    const ALL: [E; 176] = [
         E::WeakSecret,
         E::NotASize,
         E::ZeroSize,
@@ -306,6 +311,7 @@ impl E {
         E::InstNoAppProgram,
         E::InstDownloadLink,
         E::InstNoRole,
+        E::InstNotSetUp,
         E::UpdNoRelease,
         E::UpdNoAppRelease,
         E::UpdGet,
@@ -367,6 +373,10 @@ impl E {
         E::FaultSaid,
         E::NeedsAccess,
         E::NeedsAccessInput,
+        E::NoSettingsWindow,
+        E::NoInfoWindow,
+        E::NoOpenGl,
+        E::SetUpInFile,
     ];
 
     fn all(self) -> [&'static str; 8] {
@@ -1522,6 +1532,22 @@ impl E {
                 "ni la commande ni le fichier de réglages n'indiquent server ou client",
                 "ni la orden ni el archivo de ajustes indican server o client",
             ],
+            E::InstNotSetUp => [
+                "the settings are not enough to run it yet: {a}. Set them in the settings \
+                 window (`floe settings`) first",
+                "아직 실행할 만큼 설정되지 않았습니다: {a}. 설정 창(`floe settings`)에서 먼저 \
+                 설정하세요",
+                "まだ実行に必要な設定がそろっていません: {a}。先に設定ウィンドウ \
+                 (`floe settings`) で設定してください",
+                "设置还不足以运行：{a}。请先在设置窗口(`floe settings`)中完成设置",
+                "設定還不足以執行：{a}。請先在設定視窗(`floe settings`)中完成設定",
+                "die Einstellungen reichen noch nicht zum Starten: {a}. Zuerst im \
+                 Einstellungsfenster (`floe settings`) einrichten",
+                "les réglages ne suffisent pas encore pour le lancer : {a}. Complétez-les \
+                 d'abord dans la fenêtre des réglages (`floe settings`)",
+                "los ajustes aún no bastan para iniciarlo: {a}. Complételos primero en la \
+                 ventana de ajustes (`floe settings`)",
+            ],
             E::UpdNoRelease => [
                 "no release for this system",
                 "이 시스템용 릴리스가 없습니다",
@@ -2132,6 +2158,104 @@ impl E {
                 "En attente d'Accessibilité : autorisez Floe (ou le terminal où il tourne) dans Réglages Système > Confidentialité et sécurité > Accessibilité, ainsi que dans Surveillance de l'entrée ; il reprend tout seul",
                 "Esperando Accesibilidad: permita Floe (o el terminal en que se ejecuta) en Ajustes del Sistema > Privacidad y seguridad > Accesibilidad, y también en Monitorización de entrada; continúa solo",
             ],
+            E::NoSettingsWindow => [
+                "The settings window cannot open.",
+                "설정 창을 열 수 없습니다.",
+                "設定ウィンドウを開けません。",
+                "无法打开设置窗口。",
+                "無法開啟設定視窗。",
+                "Das Einstellungsfenster lässt sich nicht öffnen.",
+                "Impossible d'ouvrir la fenêtre des réglages.",
+                "No se puede abrir la ventana de ajustes.",
+            ],
+            E::NoInfoWindow => [
+                "The About Floe window cannot open.",
+                "Floe 정보 창을 열 수 없습니다.",
+                "「Floe について」ウィンドウを開けません。",
+                "无法打开“关于 Floe”窗口。",
+                "無法開啟「關於 Floe」視窗。",
+                "Das Fenster „Über Floe“ lässt sich nicht öffnen.",
+                "Impossible d'ouvrir la fenêtre « À propos de Floe ».",
+                "No se puede abrir la ventana «Acerca de Floe».",
+            ],
+            E::NoOpenGl => [
+                "This computer's graphics driver does not support OpenGL 2.0, and drawing the \
+                 window another way did not work either. This can happen over Remote Desktop \
+                 and in virtual machines.",
+                "이 컴퓨터의 그래픽 드라이버가 OpenGL 2.0 을 지원하지 않고, 다른 방식으로 창을 \
+                 그리는 것도 되지 않았습니다. 원격 데스크톱이나 가상 머신에서 이런 일이 있습니다.",
+                "このコンピューターのグラフィックドライバーは OpenGL 2.0 に対応しておらず、ほかの\
+                 方法でもウィンドウを描画できませんでした。リモートデスクトップや仮想マシンで起こる\
+                 ことがあります。",
+                "这台电脑的显卡驱动不支持 OpenGL 2.0，换用其他方式绘制窗口也没有成功。远程桌面和\
+                 虚拟机中可能出现这种情况。",
+                "這台電腦的顯示卡驅動程式不支援 OpenGL 2.0，改用其他方式繪製視窗也沒有成功。遠端\
+                 桌面和虛擬機器中可能出現這種情況。",
+                "Der Grafiktreiber dieses Computers unterstützt OpenGL 2.0 nicht, und auch auf \
+                 anderem Weg ließ sich das Fenster nicht zeichnen. Das kommt über Remotedesktop \
+                 und in virtuellen Maschinen vor.",
+                "Le pilote graphique de cet ordinateur ne prend pas en charge OpenGL 2.0, et \
+                 l'affichage de la fenêtre par un autre moyen a échoué aussi. Cela arrive via le \
+                 Bureau à distance et dans les machines virtuelles.",
+                "El controlador gráfico de este equipo no admite OpenGL 2.0, y dibujar la ventana \
+                 de otra forma tampoco funcionó. Puede ocurrir en Escritorio remoto y en máquinas \
+                 virtuales.",
+            ],
+            E::SetUpInFile => [
+                "Floe can be set up without the window, in the settings file {a}:\n\
+                 - on the server, run `floe pair --save` and add the line `side = right` (the \
+                 side the client's screen is on: left, right, top or bottom);\n\
+                 - on a client, add `server = ` followed by the server's address, and \
+                 `secret = ` followed by the pairing string `floe pair --save` printed on the \
+                 server.\n\
+                 Then run `floe install server` or `floe install client`.",
+                "창 없이도 설정 파일 {a} 에서 설정할 수 있습니다.\n\
+                 - 서버: `floe pair --save` 를 실행하고 `side = right` 줄을 넣습니다(클라이언트 \
+                 화면이 있는 쪽: left, right, top, bottom).\n\
+                 - 클라이언트: `server = ` 뒤에 서버 주소를, `secret = ` 뒤에 서버에서 \
+                 `floe pair --save` 가 출력한 페어링 문자열을 적습니다.\n\
+                 그다음 `floe install server` 나 `floe install client` 를 실행합니다.",
+                "ウィンドウがなくても、設定ファイル {a} で設定できます。\n\
+                 - サーバー: `floe pair --save` を実行し、`side = right` の行を加えます(クライアント\
+                 の画面がある側: left、right、top、bottom)。\n\
+                 - クライアント: `server = ` の後にサーバーのアドレスを、`secret = ` の後にサーバー\
+                 で `floe pair --save` が表示したペアリング文字列を書きます。\n\
+                 そのあと `floe install server` または `floe install client` を実行します。",
+                "没有窗口也可以在设置文件 {a} 中设置：\n\
+                 - 服务器：运行 `floe pair --save`，并加入一行 `side = right`(客户端屏幕所在的\
+                 一侧：left、right、top 或 bottom)。\n\
+                 - 客户端：在 `server = ` 后写服务器地址，在 `secret = ` 后写服务器上 \
+                 `floe pair --save` 输出的配对字符串。\n\
+                 然后运行 `floe install server` 或 `floe install client`。",
+                "沒有視窗也可以在設定檔 {a} 中設定：\n\
+                 - 伺服器：執行 `floe pair --save`，並加入一行 `side = right`(用戶端螢幕所在的\
+                 一側：left、right、top 或 bottom)。\n\
+                 - 用戶端：在 `server = ` 後寫伺服器位址，在 `secret = ` 後寫伺服器上 \
+                 `floe pair --save` 輸出的配對字串。\n\
+                 然後執行 `floe install server` 或 `floe install client`。",
+                "Floe lässt sich auch ohne das Fenster einrichten, in der Einstellungsdatei {a}:\n\
+                 - auf dem Server `floe pair --save` ausführen und die Zeile `side = right` \
+                 hinzufügen (die Seite, auf der der Bildschirm des Clients liegt: left, right, top \
+                 oder bottom);\n\
+                 - auf einem Client `server = ` mit der Adresse des Servers eintragen und \
+                 `secret = ` mit der Kopplungszeichenfolge, die `floe pair --save` auf dem Server \
+                 ausgegeben hat.\n\
+                 Danach `floe install server` oder `floe install client` ausführen.",
+                "Floe peut se configurer sans la fenêtre, dans le fichier de réglages {a} :\n\
+                 - sur le serveur, lancez `floe pair --save` et ajoutez la ligne `side = right` \
+                 (le côté où se trouve l'écran du client : left, right, top ou bottom) ;\n\
+                 - sur un client, ajoutez `server = ` suivi de l'adresse du serveur, et \
+                 `secret = ` suivi de la chaîne d'appairage affichée par `floe pair --save` sur \
+                 le serveur.\n\
+                 Lancez ensuite `floe install server` ou `floe install client`.",
+                "Floe se puede configurar sin la ventana, en el archivo de ajustes {a}:\n\
+                 - en el servidor, ejecute `floe pair --save` y añada la línea `side = right` (el \
+                 lado en que está la pantalla del cliente: left, right, top o bottom);\n\
+                 - en un cliente, añada `server = ` seguido de la dirección del servidor, y \
+                 `secret = ` seguido de la cadena de emparejamiento que mostró `floe pair --save` \
+                 en el servidor.\n\
+                 Después ejecute `floe install server` o `floe install client`.",
+            ],
         }
     }
 
@@ -2289,6 +2413,7 @@ pub fn install(e: &InstallError, lang: Lang) -> String {
         I::NoAppProgram => text(E::InstNoAppProgram),
         I::DownloadLink(p) => one(E::InstDownloadLink, &path(p)),
         I::NoRole => text(E::InstNoRole),
+        I::NotSetUp(why) => one(E::InstNotSetUp, why),
     }
 }
 
@@ -2661,6 +2786,7 @@ mod tests {
             I::NoAppProgram,
             I::DownloadLink(path()),
             I::NoRole,
+            I::NotSetUp("--server is required".into()),
         ]);
         for e in &all {
             match e {
@@ -2692,7 +2818,8 @@ mod tests {
                 | I::ZipLink(_)
                 | I::NoAppProgram
                 | I::DownloadLink(_)
-                | I::NoRole => {}
+                | I::NoRole
+                | I::NotSetUp(_) => {}
             }
         }
         all

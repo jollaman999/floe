@@ -223,7 +223,9 @@ Floe 按客户端屏幕与服务端屏幕的尺寸之比缩放移动距离，因
    运行 `floe uninstall`，再运行 `brew uninstall floe`。
 
    在终端中，`floe install server` 或 `floe install client` 的作用相同（把 `floe` 换成
-   下载的文件名；macOS 上为 `./Floe.app/Contents/MacOS/floe install client`）。
+   下载的文件名；macOS 上为 `./Floe.app/Contents/MacOS/floe install client`）。在
+   Windows PowerShell 5.1 中，由于 Floe 不是控制台程序，`> out.txt` 无法保存它的输出；
+   请改用 `| Out-File out.txt`，或在 cmd 中运行。
 
    之后要再次打开设置窗口，请点击托盘图标（GNOME 上：双击，或按中键；macOS 上：在菜单栏
    图标的菜单中选“Floe 设置”）。
@@ -246,6 +248,12 @@ KDE 程序里：KDE 程序最多只等一秒。GNOME 程序会等到传完。在
 地址，并像 Synergy 那样把客户端屏幕拖到服务端显示器周围。设置窗口也可以从托盘菜单
 打开。保存的内容会立即作用于正在运行的服务端或客户端。服务端和客户端都在该端口上
 同时使用 TCP 和 UDP：请在服务端放行入站连接，在客户端放行出站连接。
+
+在没有 OpenGL 2.0 的环境中（远程桌面、没有显卡驱动的虚拟机等），窗口改用 wgpu 绘制
+（Direct3D 12 或 Vulkan，都没有时用 WARP 等软件渲染器）。在 Windows 上，窗口开着时在
+本机控制台和远程桌面之间切换，窗口会在原来的位置、带着正在输入的内容重新打开。所有
+方式都无法绘制时，会用消息框（Linux 和 macOS 上为通知）说明原因，以及如何改在设置
+文件中完成设置。
 
 ## 工作原理
 

@@ -347,6 +347,9 @@ pub enum Error {
     /// Not started: this runs as administrator through UAC, and what it
     /// started would too.
     Elevated,
+    /// The settings are not enough to run the role: what they lack, as the
+    /// command line says it.
+    NotSetUp(String),
 }
 
 impl std::fmt::Display for Error {
@@ -404,6 +407,11 @@ impl std::fmt::Display for Error {
                 "this runs as administrator, and Floe started from here would too: \
                  start Floe from the Start menu, or it starts at the next login",
             ),
+            Error::NotSetUp(e) => write!(
+                f,
+                "the settings are not enough to run it yet: {e}. Set them in the settings \
+                 window (`floe settings`) first"
+            ),
         }
     }
 }
@@ -440,7 +448,31 @@ fn start(role: &str) -> Started {
     if let Some(s) = already(role, running()) {
         return s;
     }
-    start_program(role)
+    when_set_up(role, set_up, || start_program(role))
+}
+
+/// Starts `role` with `start` once its settings are enough to run it
+/// (`check`): one started without them ends at once, on Windows before its
+/// log is open, and why would be lost.
+fn when_set_up(
+    role: &str,
+    check: impl FnOnce(&str) -> Result<(), String>,
+    start: impl FnOnce() -> Started,
+) -> Started {
+    match check(role) {
+        Ok(()) => start(),
+        Err(e) => Started::Failed(Error::NotSetUp(e)),
+    }
+}
+
+/// Whether the settings are enough to run `role`, as the server or client
+/// checks them first when it starts.
+fn set_up(role: &str) -> Result<(), String> {
+    if role == "server" {
+        config::server_config(&[]).map(drop)
+    } else {
+        config::client_config(&[]).map(drop)
+    }
 }
 
 /// Whether a server or client runs here: `None` if not, else its role, if
@@ -477,10 +509,10 @@ pub fn start_here(role: &str) -> Started {
     if let Some(s) = already(role, running()) {
         return s;
     }
-    match proto::exe::current_exe() {
+    when_set_up(role, set_up, || match proto::exe::current_exe() {
         Ok(exe) => spawn_detached(&exe, role),
         Err(e) => Started::Failed(Error::NoProgram(e.to_string())),
-    }
+    })
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -835,7 +867,7 @@ fn start_reopening(role: &str, older: bool) -> Started {
     reopening(
         crate::settings_ui::close_other_windows(older),
         config::path().map(|p| p.with_file_name(REOPEN_MARK)),
-        || start_program(role),
+        || when_set_up(role, set_up, || start_program(role)),
         open_here,
     )
 }
@@ -2274,6 +2306,31 @@ mod start_tests {
         });
         assert!(std_held >= Duration::from_secs(2), "{std_held:?}");
         assert!(ours < Duration::from_secs(1), "{ours:?}");
+    }
+
+    #[test]
+    fn a_role_not_set_up_is_not_started_and_says_why() {
+        let started = std::cell::Cell::new(false);
+        let start = || {
+            started.set(true);
+            Started::Now
+        };
+        let lacks = |role: &str| {
+            assert_eq!(role, "client");
+            Err("--server is required".to_string())
+        };
+        assert_eq!(
+            when_set_up("client", lacks, start),
+            Started::Failed(Error::NotSetUp("--server is required".into()))
+        );
+        assert!(!started.get(), "started without its settings");
+        assert_eq!(when_set_up("client", |_| Ok(()), start), Started::Now);
+        assert!(started.get());
+        assert_eq!(
+            Error::NotSetUp("--server is required".into()).to_string(),
+            "the settings are not enough to run it yet: --server is required. Set them in \
+             the settings window (`floe settings`) first"
+        );
     }
 
     #[test]

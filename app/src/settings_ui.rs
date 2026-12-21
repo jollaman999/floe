@@ -4934,7 +4934,8 @@ fn set_inner_size(ctx: &egui::Context, size: egui::Vec2) {
     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
 }
 
-/// OpenGL everywhere: wgpu on Windows flashed the window white.
+/// OpenGL first: wgpu on Windows flashed the window white. See
+/// [`next_renderer`] for when wgpu draws instead.
 const RENDERER: eframe::Renderer = eframe::Renderer::Glow;
 
 /// The info window: the program and what the running server or client does,
@@ -4942,6 +4943,8 @@ const RENDERER: eframe::Renderer = eframe::Renderer::Glow;
 struct InfoApp {
     lang: Lang,
     styled: bool,
+    /// Whether the update check was started.
+    checked: bool,
     single: Option<Single>,
     live: Option<(Instant, Option<crate::live::Running>)>,
     /// What the running one knows of the other side's Floe, read with `live`.
@@ -5011,6 +5014,9 @@ impl eframe::App for InfoApp {
                 T::InfoTitle.text(self.lang).to_string(),
             ));
             self.styled = true;
+        }
+        if !self.checked {
+            self.checked = true;
             run_update(&self.update, &ctx, || match crate::update::check() {
                 Ok(Some(r)) => UpdateState::Available(r),
                 Ok(None) => UpdateState::UpToDate,
@@ -5310,17 +5316,10 @@ pub fn run_info() -> ExitCode {
         .and_then(|(c, _)| c.language)
         .and_then(|c| Lang::from_code(&c))
         .unwrap_or_else(crate::i18n::detect);
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_app_id(APP_ID)
-        .with_title(TITLE)
-        .with_inner_size([480.0, 420.0])
-        .with_resizable(false);
-    if let Some(icon) = window_icon() {
-        viewport = viewport.with_icon(icon);
-    }
     let app = InfoApp {
         lang,
         styled: false,
+        checked: false,
         single: Some(single),
         live: None,
         versions: Default::default(),
@@ -5331,25 +5330,32 @@ pub fn run_info() -> ExitCode {
         helper_note: Default::default(),
         asking_update: None,
     };
-    let r = eframe::run_native(
-        TITLE,
-        eframe::NativeOptions {
+    let kept = std::cell::RefCell::new(Some(app));
+    let place = std::cell::Cell::new(None);
+    let r = open_until_closed(|renderer| {
+        let mut viewport = egui::ViewportBuilder::default()
+            .with_app_id(APP_ID)
+            .with_title(TITLE)
+            .with_inner_size([480.0, 420.0])
+            .with_resizable(false);
+        if let Some(icon) = window_icon() {
+            viewport = viewport.with_icon(icon);
+        }
+        if let Some(at) = place.get() {
+            viewport = viewport.with_position(at);
+        }
+        let options = eframe::NativeOptions {
             viewport,
-            renderer: RENDERER,
+            renderer,
             ..Default::default()
-        },
-        Box::new(|cc| {
-            #[cfg(target_os = "linux")]
-            system_theme::follow(cc.egui_ctx.clone());
-            #[cfg(not(target_os = "linux"))]
-            let _ = cc;
-            Ok(Box::new(app))
-        }),
-    );
+        };
+        open_kept(&kept, &place, options)
+    });
     match r {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("floe: cannot open the info window: {e}");
+        Err(errors) => {
+            eprintln!("floe: cannot open the info window: {}", errors.join("; "));
+            tell_not_opened(true, &errors);
             ExitCode::FAILURE
         }
     }
@@ -5483,41 +5489,341 @@ fn run_settings(args: &[String], start_when_ready: bool) -> ExitCode {
         // SAFETY: no other thread exists yet in this process.
         unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
     }
-    let mut single = Some(single);
-    let mut open = |path: Option<PathBuf>| {
-        let mut app = SettingsApp::with_running(path, running.clone());
-        app.single = single.take();
-        app.start_when_ready = start_when_ready;
-        let role = app.form.role;
-        eframe::run_native(
-            TITLE,
-            native_options(role),
-            Box::new(|cc| {
-                #[cfg(target_os = "linux")]
-                system_theme::follow(cc.egui_ctx.clone());
-                #[cfg(not(target_os = "linux"))]
-                let _ = cc;
-                Ok(Box::new(app))
-            }),
-        )
-        .map_err(|e| e.to_string())
-    };
-    let mut result = open(path.clone());
-    if let (Err(e), true) = (&result, via_x11) {
-        eprintln!("cannot open the settings window through X11 ({e}), trying Wayland");
-        if let Some(w) = &wayland {
-            // SAFETY: the failed window left no threads behind that read the environment.
-            unsafe { std::env::set_var("WAYLAND_DISPLAY", w) };
+    let mut app = SettingsApp::with_running(path, running);
+    app.single = Some(single);
+    app.start_when_ready = start_when_ready;
+    let kept = std::cell::RefCell::new(Some(app));
+    let place = std::cell::Cell::new(None);
+    let mut through_wayland = !via_x11;
+    let result = open_until_closed(|renderer| {
+        let role = kept.borrow().as_ref().map_or(Role::Client, |a| a.form.role);
+        let options = || {
+            let mut options = native_options(role);
+            options.renderer = renderer;
+            if let Some(at) = place.get() {
+                options.viewport = options.viewport.with_position(at);
+            }
+            options
+        };
+        let opened = open_kept(&kept, &place, options());
+        if opened.result.is_err() && !opened.created && !through_wayland {
+            through_wayland = true;
+            if let Err(e) = &opened.result {
+                eprintln!("cannot open the settings window through X11 ({e}), trying Wayland");
+            }
+            if let Some(w) = &wayland {
+                // SAFETY: the failed window left no threads behind that read the environment.
+                unsafe { std::env::set_var("WAYLAND_DISPLAY", w) };
+            }
+            return open_kept(&kept, &place, options());
         }
-        result = open(path);
-    }
+        opened
+    });
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("floe: cannot open the settings window: {e}");
+        Err(errors) => {
+            eprintln!(
+                "floe: cannot open the settings window: {}",
+                errors.join("; ")
+            );
+            tell_not_opened(false, &errors);
             ExitCode::FAILURE
         }
     }
+}
+
+/// What a window opened once ([`open_kept`]) came to.
+#[derive(Debug)]
+struct Opened {
+    /// What its event loop returned.
+    result: Result<(), String>,
+    /// Whether its app was given the window: drawing had started.
+    created: bool,
+    /// Whether it closed to open again: the session went from the console
+    /// to a remote desktop or back, and with it the graphics driver.
+    again: bool,
+}
+
+/// Most windows in a row that may end in an error before none is opened
+/// again.
+const OPEN_FAILURES: usize = 3;
+
+/// What to draw a window with next, after it was drawn with `drawn` and
+/// came to `opened`, the `failures`-th error in a row; `None` when it stays
+/// closed. OpenGL where it works: wgpu on Windows flashed the window white.
+/// wgpu (Direct3D 12 or Vulkan, else a software adapter such as WARP) where
+/// OpenGL 2.0 is missing: Remote Desktop, a virtual machine without a
+/// graphics driver.
+fn next_renderer(
+    opened: &Opened,
+    drawn: eframe::Renderer,
+    failures: usize,
+) -> Option<eframe::Renderer> {
+    use eframe::Renderer::{Glow, Wgpu};
+    match &opened.result {
+        Ok(()) if opened.again => Some(Glow),
+        Ok(()) => None,
+        Err(_) if failures >= OPEN_FAILURES => None,
+        Err(_) if drawn == Glow => Some(Wgpu),
+        // wgpu did not start either: there is nothing else to draw with.
+        Err(_) if !opened.created => None,
+        // Drawing with wgpu broke off: OpenGL may work again.
+        Err(_) => Some(Glow),
+    }
+}
+
+/// Opens a window with `open`, drawn with what [`next_renderer`] says,
+/// until it closes for good: the errors of the windows that failed in a row
+/// when the last one failed too.
+fn open_until_closed(mut open: impl FnMut(eframe::Renderer) -> Opened) -> Result<(), Vec<String>> {
+    let mut renderer = RENDERER;
+    let mut errors = Vec::new();
+    loop {
+        let opened = open(renderer);
+        match &opened.result {
+            Ok(()) => errors.clear(),
+            Err(e) => {
+                eprintln!("floe: the window drawn with {renderer:?} ended: {e}");
+                errors.push(e.clone());
+            }
+        }
+        match next_renderer(&opened, renderer, errors.len()) {
+            Some(next) => {
+                eprintln!("floe: opening the window again, drawn with {next:?}");
+                renderer = next;
+            }
+            None if opened.result.is_ok() => return Ok(()),
+            None => return Err(errors),
+        }
+    }
+}
+
+/// A window's app that can be drawn again in a new window.
+trait Redrawn: eframe::App {
+    /// Forgets what belonged to the window it was drawn in: its style,
+    /// fonts, title and the size asked for are given again to the next.
+    fn for_new_window(&mut self);
+}
+
+impl Redrawn for SettingsApp {
+    fn for_new_window(&mut self) {
+        self.styled = false;
+        self.fonts_for = None;
+        self.title = None;
+        self.sized_for = None;
+        self.fitted_for = None;
+        self.last_h = 0.0;
+        self.same_frames = 0;
+        self.fit_tries = 0;
+        self.drag = None;
+        self.screen_boxes.clear();
+        if self.monitors_as_one {
+            self.monitors_as_one = false;
+            self.monitors_read = false;
+        }
+    }
+}
+
+impl Redrawn for InfoApp {
+    fn for_new_window(&mut self) {
+        self.styled = false;
+        self.fitted_h = 0.0;
+        self.asked_at = None;
+    }
+}
+
+/// Opens the app in `slot` in a window with `options`, and puts it back
+/// there when the window closes or fails, with what was typed in it and not
+/// saved: to be drawn again in a new window at `place`, where this one was.
+fn open_kept<A: Redrawn>(
+    slot: &std::cell::RefCell<Option<A>>,
+    place: &std::cell::Cell<Option<egui::Pos2>>,
+    options: eframe::NativeOptions,
+) -> Opened {
+    let created = std::cell::Cell::new(false);
+    let again = std::cell::Cell::new(false);
+    let result = eframe::run_native(
+        TITLE,
+        options,
+        Box::new(|cc| {
+            #[cfg(target_os = "linux")]
+            system_theme::follow(cc.egui_ctx.clone());
+            #[cfg(not(target_os = "linux"))]
+            let _ = cc;
+            let Some(app) = slot.borrow_mut().take() else {
+                return Err("the window's app is gone".into());
+            };
+            created.set(true);
+            Ok(Box::new(Kept {
+                app: Some(app),
+                slot,
+                place,
+                again: &again,
+                session: SessionWatch::new(Instant::now(), remote_session()),
+            }))
+        }),
+    )
+    .map_err(|e| e.to_string());
+    if let Some(app) = slot.borrow_mut().as_mut()
+        && created.get()
+    {
+        app.for_new_window();
+    }
+    Opened {
+        result,
+        created: created.get(),
+        again: again.get(),
+    }
+}
+
+/// The app of a window, given back to `slot` when eframe lets go of it.
+struct Kept<'a, A: Redrawn> {
+    app: Option<A>,
+    slot: &'a std::cell::RefCell<Option<A>>,
+    place: &'a std::cell::Cell<Option<egui::Pos2>>,
+    again: &'a std::cell::Cell<bool>,
+    session: SessionWatch,
+}
+
+impl<A: Redrawn> Kept<'_, A> {
+    /// After a frame: notes where the window is, and closes it to be opened
+    /// again when the session moved (`remote` says what it is now).
+    fn after_frame(&mut self, ctx: &egui::Context, remote: impl FnOnce() -> bool) {
+        if let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
+            self.place.set(Some(outer.min));
+        }
+        if self.session.moved(Instant::now(), remote) {
+            eprintln!(
+                "floe: the session moved to or from a remote desktop; opening the window again"
+            );
+            self.again.set(true);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        ctx.request_repaint_after(SESSION_LOOK);
+    }
+}
+
+impl<A: Redrawn> eframe::App for Kept<'_, A> {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if let Some(app) = &mut self.app {
+            app.ui(ui, frame);
+        }
+        let ctx = ui.ctx().clone();
+        self.after_frame(&ctx, remote_session);
+    }
+}
+
+impl<A: Redrawn> Drop for Kept<'_, A> {
+    fn drop(&mut self) {
+        if let Some(app) = self.app.take() {
+            *self.slot.borrow_mut() = Some(app);
+        }
+    }
+}
+
+/// How often a window looks whether the session moved.
+const SESSION_LOOK: Duration = Duration::from_secs(1);
+
+/// Whether the session a window runs in went from the console to a remote
+/// desktop or back since it opened: the graphics driver changes with it, and
+/// OpenGL may stop drawing (Remote Desktop has no OpenGL 2.0 of its own).
+struct SessionWatch {
+    remote: bool,
+    looked_at: Instant,
+}
+
+impl SessionWatch {
+    /// Opened at `now`, in a remote session or not.
+    fn new(now: Instant, remote: bool) -> SessionWatch {
+        SessionWatch {
+            remote,
+            looked_at: now,
+        }
+    }
+
+    /// Whether the session moved, looking (`remote`) once every
+    /// [`SESSION_LOOK`].
+    fn moved(&mut self, now: Instant, remote: impl FnOnce() -> bool) -> bool {
+        if now.saturating_duration_since(self.looked_at) < SESSION_LOOK {
+            return false;
+        }
+        self.looked_at = now;
+        remote() != self.remote
+    }
+}
+
+/// Whether this process runs in a remote desktop session.
+fn remote_session() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
+        // SAFETY: a plain call.
+        unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+/// What says that the settings window (the info window with `info`) could
+/// not open, in `lang`: a title and the text under it. `errors` are what
+/// each way of drawing it said; `settings` is the settings file.
+fn not_opened_text(
+    lang: Lang,
+    info: bool,
+    errors: &[String],
+    settings: Option<&Path>,
+) -> (String, String) {
+    let title = if info {
+        E::NoInfoWindow
+    } else {
+        E::NoSettingsWindow
+    };
+    let mut parts = Vec::new();
+    if errors
+        .iter()
+        .any(|e| e.to_ascii_lowercase().contains("opengl 2.0"))
+    {
+        parts.push(E::NoOpenGl.text(lang).to_string());
+    }
+    if !info {
+        let file = settings.map_or_else(|| "floe.conf".into(), |p| p.display().to_string());
+        parts.push(E::SetUpInFile.fill(lang, &file, ""));
+    }
+    parts.push(errors.join("\n"));
+    (title.text(lang).to_string(), parts.join("\n\n"))
+}
+
+/// Says that a window could not open, where no window opens: a message box
+/// on Windows, a notification elsewhere.
+fn tell_not_opened(info: bool, errors: &[String]) {
+    let path = config::path();
+    let lang = path
+        .as_deref()
+        .and_then(|p| config::load_keeping_secret(p).ok())
+        .and_then(|(c, _)| c.language)
+        .and_then(|c| Lang::from_code(&c))
+        .unwrap_or_else(crate::i18n::detect);
+    let (title, body) = not_opened_text(lang, info, errors, path.as_deref());
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MessageBoxW,
+        };
+        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        let (text, caption) = (wide(&format!("{title}\n\n{body}")), wide("Floe"));
+        // SAFETY: both strings end in a NUL and outlive the call; no owner
+        // window.
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                caption.as_ptr(),
+                MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
+            )
+        };
+    }
+    #[cfg(not(windows))]
+    crate::notify::window_not_opened(title, body);
 }
 
 #[cfg(test)]
@@ -6702,6 +7008,156 @@ mod tests {
         frame(&ctx, &mut app, vec![]);
         frame(&ctx, &mut app, vec![]);
         (ctx, app)
+    }
+
+    /// [`open_until_closed`] with windows that come to `script` in turn:
+    /// the renderers they were drawn with, and what it returned.
+    fn opened_in_turn(
+        script: Vec<(Result<(), &str>, bool, bool)>,
+    ) -> (Vec<eframe::Renderer>, Result<(), Vec<String>>) {
+        let mut drawn = Vec::new();
+        let mut script = script.into_iter();
+        let r = open_until_closed(|renderer| {
+            drawn.push(renderer);
+            let (result, created, again) = script.next().expect("opened once too often");
+            Opened {
+                result: result.map_err(String::from),
+                created,
+                again,
+            }
+        });
+        (drawn, r)
+    }
+
+    #[test]
+    fn a_window_falls_back_to_wgpu_only_where_opengl_fails() {
+        use eframe::Renderer::{Glow, Wgpu};
+        const NO_GL: &str = "egui_glow: OpenGL: egui_glow requires opengl 2.0+. ";
+        // OpenGL works: drawn with it alone.
+        assert_eq!(
+            opened_in_turn(vec![(Ok(()), true, false)]),
+            (vec![Glow], Ok(()))
+        );
+        // No OpenGL 2.0 (Remote Desktop, a VM without a driver): wgpu.
+        assert_eq!(
+            opened_in_turn(vec![(Err(NO_GL), false, false), (Ok(()), true, false)]),
+            (vec![Glow, Wgpu], Ok(()))
+        );
+        // Neither: the errors of both, to be told.
+        assert_eq!(
+            opened_in_turn(vec![
+                (Err(NO_GL), false, false),
+                (Err("no adapter"), false, false)
+            ]),
+            (
+                vec![Glow, Wgpu],
+                Err(vec![NO_GL.into(), "no adapter".into()])
+            )
+        );
+        // The session moved: opened again, OpenGL first, then wgpu where
+        // OpenGL is gone; and back.
+        assert_eq!(
+            opened_in_turn(vec![
+                (Ok(()), true, true),
+                (Err(NO_GL), false, false),
+                (Ok(()), true, true),
+                (Ok(()), true, false),
+            ]),
+            (vec![Glow, Glow, Wgpu, Glow], Ok(()))
+        );
+        // Drawing broke off after the window came: the other way, and not
+        // forever.
+        assert_eq!(
+            opened_in_turn(vec![
+                (Err("context lost"), true, false),
+                (Err("device lost"), true, false),
+                (Err("context lost"), true, false),
+            ]),
+            (
+                vec![Glow, Wgpu, Glow],
+                Err(vec![
+                    "context lost".into(),
+                    "device lost".into(),
+                    "context lost".into()
+                ])
+            )
+        );
+    }
+
+    #[test]
+    fn the_session_is_looked_at_once_a_second() {
+        let t = Instant::now();
+        let mut w = SessionWatch::new(t, false);
+        assert!(!w.moved(t + SESSION_LOOK / 2, || true), "looked too soon");
+        assert!(!w.moved(t + SESSION_LOOK, || false));
+        assert!(w.moved(t + SESSION_LOOK * 2, || true));
+        let mut remote = SessionWatch::new(t, true);
+        assert!(remote.moved(t + SESSION_LOOK, || false));
+    }
+
+    #[test]
+    fn a_window_opened_again_keeps_what_was_typed_and_where_it_was() {
+        use std::cell::{Cell, RefCell};
+        let (path, dir) = temp_conf("kept");
+        let (ctx, mut app) = server_app(&path);
+        app.new_name = "desk".into();
+        app.form_mut().port = "25000".into();
+        let slot = RefCell::new(None);
+        let place = Cell::new(None);
+        let again = Cell::new(false);
+        let mut kept = Kept {
+            app: Some(app),
+            slot: &slot,
+            place: &place,
+            again: &again,
+            session: SessionWatch::new(Instant::now(), false),
+        };
+        kept.after_frame(&ctx, || true);
+        assert!(!again.get(), "looked too soon");
+        kept.session = SessionWatch::new(Instant::now() - SESSION_LOOK, false);
+        kept.after_frame(&ctx, || false);
+        assert!(!again.get(), "the session did not move");
+        kept.session = SessionWatch::new(Instant::now() - SESSION_LOOK, false);
+        kept.after_frame(&ctx, || true);
+        assert!(again.get(), "the session moved: opened again");
+        drop(kept);
+        let mut app = slot.borrow_mut().take().expect("given back");
+        assert_eq!(app.new_name, "desk");
+        assert_eq!(app.form().port, "25000");
+        // Drawn again in a new window: styled and sized there anew.
+        app.for_new_window();
+        assert!(!app.styled && app.sized_for.is_none() && app.fonts_for.is_none());
+        let ctx = egui::Context::default();
+        frame(&ctx, &mut app, vec![]);
+        assert!(app.styled);
+        assert_eq!(app.new_name, "desk");
+        assert_eq!(app.form().port, "25000");
+        remove(&path, &dir);
+    }
+
+    #[test]
+    fn a_window_that_cannot_open_says_why_and_how_to_set_floe_up() {
+        let gl = vec!["egui_glow: OpenGL: egui_glow requires opengl 2.0+. ".to_string()];
+        let file = Path::new("/cfg/floe/floe.conf");
+        for lang in Lang::ALL {
+            let (title, body) = not_opened_text(lang, false, &gl, Some(file));
+            assert_eq!(title, E::NoSettingsWindow.text(lang));
+            assert!(body.contains(E::NoOpenGl.text(lang)), "{lang:?}: {body}");
+            assert!(body.contains("/cfg/floe/floe.conf"), "{lang:?}: {body}");
+            assert!(body.contains("floe pair --save"), "{lang:?}: {body}");
+            assert!(body.ends_with(&gl[0]), "{lang:?}: {body}");
+            // The info window: why, without how to set Floe up.
+            let (title, body) = not_opened_text(lang, true, &gl, Some(file));
+            assert_eq!(title, E::NoInfoWindow.text(lang));
+            assert!(body.contains(E::NoOpenGl.text(lang)), "{lang:?}: {body}");
+            assert!(!body.contains("floe pair"), "{lang:?}: {body}");
+        }
+        // Another failure: what was said, without the words on OpenGL.
+        let other = vec!["no display".to_string(), "no adapter".to_string()];
+        let (_, body) = not_opened_text(Lang::En, true, &other, None);
+        assert_eq!(body, "no display\nno adapter");
+        let (_, body) = not_opened_text(Lang::En, false, &other, None);
+        assert!(body.contains("in the settings file floe.conf:"), "{body}");
     }
 
     #[test]

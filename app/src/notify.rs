@@ -1319,6 +1319,9 @@ enum Msg {
     ServerChanged,
     InputDropped,
     OtherVersion(Sender<()>),
+    /// A note of its own (title, text), told on the sender once shown.
+    #[cfg_attr(windows, allow(dead_code))]
+    Said(String, String, Sender<()>),
     /// The cancel button of copy `id`'s notification was pressed.
     Cancel(u64),
 }
@@ -1427,6 +1430,21 @@ pub fn other_version_running() {
     }
 }
 
+/// Says that a window of Floe could not open (`title`, `body`), whatever
+/// `notify` is, and waits a moment at most for it to be shown: the process
+/// ends next. On Windows a message box says it instead.
+#[cfg(not(windows))]
+pub fn window_not_opened(title: String, body: String) {
+    start();
+    let (done, shown) = mpsc::channel();
+    let Some(tx) = lock(&TO_THREAD).clone() else {
+        return;
+    };
+    if tx.send(Msg::Said(title, body, done)).is_ok() {
+        let _ = shown.recv_timeout(SHOWN_WAIT);
+    }
+}
+
 /// Shows notifications on one system.
 pub trait Backend {
     /// Shows `s`; with a button reading `cancel` where the system can show
@@ -1482,6 +1500,18 @@ fn run(rx: Receiver<Msg>, mut backend: Box<dyn Backend>, cancel: impl Fn(u64)) {
             }
             Some(Msg::OtherVersion(done)) => {
                 backend.show(&planner.other_version(), planner.cancel_text());
+                let _ = done.send(());
+            }
+            Some(Msg::Said(title, body, done)) => {
+                let s = Show::Note {
+                    title,
+                    body,
+                    kind: Kind::Failed,
+                    copy: None,
+                    amount: String::new(),
+                    group: None,
+                };
+                backend.show(&s, planner.cancel_text());
                 let _ = done.send(());
             }
             Some(Msg::Cancel(id)) => {

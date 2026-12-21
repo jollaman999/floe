@@ -262,7 +262,9 @@ rates, at the median and at the 99th percentile.
 
    From a terminal, the same is `floe install server` or `floe install client`
    (use the downloaded file's name for `floe`; on macOS,
-   `./Floe.app/Contents/MacOS/floe install client`).
+   `./Floe.app/Contents/MacOS/floe install client`). In Windows PowerShell 5.1,
+   `> out.txt` saves nothing of what Floe prints, as Floe is a Windows program
+   rather than a console one: use `| Out-File out.txt` there, or run it in cmd.
 
    To open the settings window again later, click the tray icon (on GNOME,
    double-click it or use the middle button; on macOS, choose Floe settings in
@@ -294,6 +296,14 @@ screens around the server's monitors by dragging them, Synergy style. Open it
 from the tray menu. What you save applies at once to the running server or
 client. The server and the client both use TCP and UDP on the port: allow
 incoming traffic on the server, and outgoing traffic on the client.
+
+Where OpenGL 2.0 is missing, as over Remote Desktop or in a virtual machine
+without a graphics driver, the windows are drawn with wgpu instead (Direct3D 12
+or Vulkan, else a software renderer such as WARP). On Windows, a window left
+open while the session moves between the console and a remote desktop opens
+again by itself, where it was and with what was typed in it. If no way of
+drawing works, Floe says why in a message box (a notification on Linux and
+macOS), with how to set it up in the settings file instead.
 
 ## How it works
 

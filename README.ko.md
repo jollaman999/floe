@@ -253,7 +253,9 @@ Lan Mouse 0.73ms, Deskflow 1.82ms). 커서가 Floe 클라이언트 위에서 움
 
    터미널에서는 `floe install server`나 `floe install client`로 같은 일을
    합니다(`floe` 자리에는 내려받은 파일 이름을 씁니다. macOS에서는
-   `./Floe.app/Contents/MacOS/floe install client`).
+   `./Floe.app/Contents/MacOS/floe install client`). Windows PowerShell 5.1에서는
+   Floe가 콘솔 프로그램이 아니라서 `> out.txt`로 출력을 저장할 수 없습니다.
+   `| Out-File out.txt`를 쓰거나 cmd에서 실행하세요.
 
    나중에 설정 창을 다시 열려면 트레이 아이콘을 클릭합니다(GNOME에서는 더블
    클릭하거나 가운데 버튼, macOS에서는 메뉴 막대 아이콘의 메뉴에서
@@ -284,6 +286,13 @@ GNOME 서버에서는 파일을 클라이언트로 끌어 놓고 돌아온 뒤 �
 실행 중인 서버나 클라이언트에 바로 적용됩니다. 서버와 클라이언트는 둘 다 그
 포트에서 TCP와 UDP를 씁니다. 서버에서는 들어오는 연결을, 클라이언트에서는 나가는
 연결을 허용하세요.
+
+OpenGL 2.0이 없는 곳(원격 데스크톱, 그래픽 드라이버가 없는 가상 머신 등)에서는
+창을 wgpu로 대신 그립니다(Direct3D 12나 Vulkan, 없으면 WARP 같은 소프트웨어
+렌더러). Windows에서는 창을 열어 둔 채 콘솔과 원격 데스크톱 사이를 오가면 창이
+같은 자리에, 입력하던 내용 그대로 다시 열립니다. 어느 방식으로도 그리지 못하면
+그 이유와 설정 파일로 설정하는 방법을 메시지 상자로(Linux와 macOS에서는
+알림으로) 알려 줍니다.
 
 ## 동작 방식
 
