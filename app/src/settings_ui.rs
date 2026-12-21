@@ -3817,6 +3817,15 @@ impl SettingsApp {
             // Declined, the line under the checkbox says so.
             note = format!("{note}\n{}", helper_problem(&p, lang));
         }
+        // A helper on another build of this version or an older one would
+        // stay behind the program just put in place: as `floe install` does,
+        // it is put in place there too.
+        if installed
+            && crate::service::behind_this()
+            && let Err(p) = crate::service::turn_on()
+        {
+            note = format!("{note}\n{}", helper_problem(&p, lang));
+        }
         self.install_note = Some(note);
         self.autostart = crate::install::autostart_enabled();
         self.helper = None;

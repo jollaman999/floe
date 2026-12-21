@@ -40,8 +40,9 @@
 //! this program started through UAC. It reads the user's settings from the
 //! file named on its command line, never the secret itself from there, and
 //! tells how it went in its exit code only: it writes nothing where the
-//! user may. `update` downloads this version's release and checks it as an
-//! update is, instead of copying the user's program.
+//! user may. `install` and `update` put in place the program UAC started,
+//! which already runs as administrator: the user's, of whatever version or
+//! build, released or not.
 
 // Elsewhere only the parts its tests try are used.
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -336,6 +337,20 @@ fn other_version(text: &str) -> bool {
     text.trim() != OWN_VERSION
 }
 
+/// Whether the helper's `log`, past its first `from` bytes, says the helper
+/// started as this program. A log shorter than `from` was started anew
+/// (kept as `agent.log.old`), and is read from its start.
+fn agent_started_in(log: &[u8], from: u64) -> bool {
+    let from = usize::try_from(from)
+        .ok()
+        .filter(|&f| f <= log.len())
+        .unwrap_or(0);
+    let said = format!("floe agent: Floe {OWN_VERSION}");
+    String::from_utf8_lossy(&log[from..])
+        .lines()
+        .any(|l| l.trim_end() == said)
+}
+
 /// Whether the version file's `text` names a program this one is to take
 /// the place of: another build of this version or an older version, as a
 /// window gives way to a newer program (`settings_ui`).
@@ -409,6 +424,17 @@ pub fn gap(wanted: bool, s: &State) -> Option<Gap> {
     }
 }
 
+/// Whether the helper, as `s` finds it, is on and runs another build of
+/// this version or an older version than this program ([`behind`]).
+pub fn behind_in(s: &State) -> bool {
+    s.on && s.version.as_deref().is_none_or(behind)
+}
+
+/// Whether the helper is on and behind this program ([`behind_in`]).
+pub fn behind_this() -> bool {
+    behind_in(&state())
+}
+
 /// Whether installing a client for the first time asks to turn the helper
 /// on too: the settings want it, and it is neither on nor declined before.
 /// Installed already, it is not asked: a user of a Floe from before the
@@ -420,11 +446,6 @@ pub fn ask_on_first_install(first: bool, wanted: bool, s: &State) -> bool {
 #[cfg(not(windows))]
 pub fn state() -> State {
     State::default()
-}
-
-#[cfg(not(windows))]
-pub fn behind_this() -> bool {
-    false
 }
 
 #[cfg(not(windows))]
@@ -465,9 +486,7 @@ pub fn agent() -> std::process::ExitCode {
 }
 
 #[cfg(windows)]
-pub use win::{
-    agent, behind_this, command, give_settings, state, turn_off, turn_on, turn_on_after, update,
-};
+pub use win::{agent, command, give_settings, state, turn_off, turn_on, turn_on_after, update};
 
 #[cfg(windows)]
 mod win {
@@ -522,8 +541,10 @@ mod win {
     const RAN_LONG: Duration = Duration::from_secs(30);
     /// How long the service is given to stop.
     const STOP_WAIT: Duration = Duration::from_secs(15);
-    /// The longest the elevated process is waited for (`update` downloads).
+    /// The longest the elevated process is waited for.
     const ELEVATED_WAIT: Duration = Duration::from_secs(300);
+    /// How long the helper is given to start as the program put in place.
+    const AGENT_WAIT: Duration = Duration::from_secs(20);
     /// A log past this size is kept as `agent.log.old` when the service starts.
     const LOG_LIMIT: u64 = 10 * 1024 * 1024;
 
@@ -616,15 +637,6 @@ mod win {
             other_version,
             stale,
         }
-    }
-
-    /// Whether the helper is on and runs another build of this version or
-    /// an older version than this program ([`behind`]).
-    pub fn behind_this() -> bool {
-        registered()
-            && fs::read_to_string(program_dir().join(VERSION_FILE))
-                .ok()
-                .is_none_or(|v| behind(&v))
     }
 
     /// Runs this program as `floe service ARGS` through UAC and waits for it.
@@ -751,7 +763,8 @@ mod win {
         Ok(())
     }
 
-    /// Puts this version's release in place of the helper's program.
+    /// Puts this program in place of the helper's, as installing it again
+    /// does, but leaves its settings and log as they are.
     pub fn update() -> Result<(), Problem> {
         elevated(&["update"])
     }
@@ -813,7 +826,9 @@ mod win {
             write_conf(&text)?;
             put_program(&fs::read(&exe).map_err(|e| format!("{}: {e}", exe.display()))?)?;
             register()?;
-            start_service()
+            let from = log_len();
+            start_service()?;
+            runs_as_this(from)
         })();
         done(r)
     }
@@ -843,14 +858,55 @@ mod win {
             if !registered() {
                 return Err("the input helper is not installed".into());
             }
-            let program = crate::update::own_release()?;
+            let exe = proto::exe::current_exe().map_err(|e| e.to_string())?;
+            let program = fs::read(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
             stop_service()?;
             put_program(&program)?;
             describe_registered();
             log(format!("updated to Floe {OWN_VERSION}"));
-            start_service()
+            let from = log_len();
+            start_service()?;
+            runs_as_this(from)
         })();
         done(r)
+    }
+
+    fn log_len() -> u64 {
+        fs::metadata(data_dir().join(AGENT_LOG)).map_or(0, |m| m.len())
+    }
+
+    /// Waits up to [`AGENT_WAIT`] for the service just started, from the
+    /// log's first `from` bytes on, to have the helper run as this program,
+    /// and for the program put aside (`floe.old.exe`) to be let go: a
+    /// service or helper from before that still runs holds it.
+    fn runs_as_this(from: u64) -> Result<(), String> {
+        let log = data_dir().join(AGENT_LOG);
+        let old = program_dir().join("floe.old.exe");
+        let until = Instant::now() + AGENT_WAIT;
+        loop {
+            let started = fs::read(&log).is_ok_and(|l| agent_started_in(&l, from));
+            let let_go = match fs::remove_file(&old) {
+                Ok(()) => true,
+                Err(e) => e.kind() == io::ErrorKind::NotFound,
+            };
+            if started && let_go {
+                return Ok(());
+            }
+            if Instant::now() >= until {
+                return Err(if let_go {
+                    format!(
+                        "the helper did not start as Floe {OWN_VERSION} within {} s",
+                        AGENT_WAIT.as_secs()
+                    )
+                } else {
+                    format!(
+                        "{} is still in use: a helper from before still runs",
+                        old.display()
+                    )
+                });
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
     }
 
     /// Not logged: the log goes with the folder.
@@ -1533,6 +1589,63 @@ mod tests {
             ..State::default()
         };
         assert!(!ask_on_first_install(true, true, &on));
+    }
+
+    #[test]
+    fn installing_puts_this_program_in_place_of_a_helper_behind_it() {
+        let own = format!("{} ({})", env!("CARGO_PKG_VERSION"), env!("FLOE_COMMIT"));
+        let helper = |version: Option<&str>| State {
+            on: true,
+            running: true,
+            version: version.map(str::to_string),
+            ..State::default()
+        };
+        assert!(behind_in(&helper(Some("0.0.1 (abc1234)"))), "older");
+        assert!(
+            behind_in(&helper(Some(&format!("{own}x")))),
+            "another build"
+        );
+        assert!(behind_in(&helper(None)), "no version file");
+        assert!(!behind_in(&helper(Some(&own))), "this very build");
+        assert!(!behind_in(&helper(Some("999.0.0 (abc1234)"))), "newer");
+        let off = State {
+            version: Some("0.0.1 (abc1234)".into()),
+            ..State::default()
+        };
+        assert!(!behind_in(&off), "not on");
+    }
+
+    #[test]
+    fn the_helper_is_told_started_by_its_own_line_after_the_update() {
+        let before = "floe service: Floe 0.0.1 (abc1234) started\r\n\
+                      floe agent: Floe 0.0.1 (abc1234)\r\n";
+        let from = before.len() as u64;
+        let after = format!(
+            "{before}floe service: updated to Floe {OWN_VERSION}\r\n\
+             floe agent: Floe {OWN_VERSION}\r\n"
+        );
+        assert!(agent_started_in(after.as_bytes(), from));
+        assert!(
+            !agent_started_in(before.as_bytes(), 0),
+            "only the helper from before"
+        );
+        let service_only = format!("{before}floe service: Floe {OWN_VERSION} started\r\n");
+        assert!(
+            !agent_started_in(service_only.as_bytes(), from),
+            "the service, not yet the helper"
+        );
+        let earlier = format!("floe agent: Floe {OWN_VERSION}\r\n{before}");
+        assert!(
+            !agent_started_in(earlier.as_bytes(), earlier.len() as u64),
+            "a line from before the start"
+        );
+        let anew = format!("floe agent: Floe {OWN_VERSION}\n");
+        assert!(
+            agent_started_in(anew.as_bytes(), 10_000),
+            "a log begun anew"
+        );
+        let other = format!("floe agent: Floe {OWN_VERSION}x\n");
+        assert!(!agent_started_in(other.as_bytes(), 0), "another build");
     }
 
     #[test]
