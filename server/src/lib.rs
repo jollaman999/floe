@@ -1677,6 +1677,8 @@ struct Member {
     claims: bool,
     /// When it last said it has the turn, as [`Hub::turns`] counts.
     claimed: Option<u64>,
+    /// When it last let go of the turn, counted the same way.
+    released: Option<u64>,
     /// Its placement; `None` when its name is not placed.
     slot: Option<usize>,
     tx: mpsc::Sender<Event>,
@@ -2792,6 +2794,7 @@ where
             },
             claims: !j.helper,
             claimed: None,
+            released: None,
             slot,
             tx: j.tx,
             clip: j.clip,
@@ -2873,6 +2876,9 @@ where
         if mine {
             self.turns += 1;
             m.claimed = Some(self.turns);
+        } else if m.claims {
+            self.turns += 1;
+            m.released = Some(self.turns);
         }
         if m.claims != mine || mine {
             log!(
@@ -2915,6 +2921,7 @@ where
                 helper: m.helper,
                 claims: m.claims,
                 claimed: m.claimed,
+                released: m.released,
             })
             .collect();
         let want = turn_holder(&states).map(|i| legs[i]);
@@ -3303,24 +3310,35 @@ struct Leg {
     claims: bool,
     /// When it last said so, counted up: later is greater.
     claimed: Option<u64>,
+    /// When it last let go, counted the same way.
+    released: Option<u64>,
 }
 
 /// Which of the connections `legs` of one client (its user's Floe's and
 /// its input helper's) gets the client's input. The one that says it
-/// has the turn; when both do, or neither does, the one that said so
-/// last, and of two that never did, the user's Floe. A connection alone
-/// gets it only while it says it has the turn: a helper alone whose turn
-/// it is not cannot inject on the user's desktop, and the cursor does not
-/// go there, as before it kept its connection.
+/// has the turn; when both do, the one that said so last. When neither
+/// does, the one that let go longest ago, or never: the side that just
+/// let go is the one leaving, and the input goes on at the other at once
+/// rather than to nobody until the other's own look catches up; of two
+/// alike, the user's Floe. A connection alone gets it only while it says
+/// it has the turn: a helper alone whose turn it is not cannot inject on
+/// the user's desktop, and the cursor does not go there.
 fn turn_holder(legs: &[Leg]) -> Option<usize> {
     let claiming = legs.iter().any(|l| l.claims);
     if !claiming && legs.len() < 2 {
         return None;
     }
+    if claiming {
+        return legs
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.claims)
+            .max_by_key(|(_, l)| (l.claimed, !l.helper))
+            .map(|(i, _)| i);
+    }
     legs.iter()
         .enumerate()
-        .filter(|(_, l)| l.claims || !claiming)
-        .max_by_key(|(_, l)| (l.claimed, !l.helper))
+        .min_by_key(|(_, l)| (l.released.unwrap_or(0), l.helper))
         .map(|(i, _)| i)
 }
 
@@ -4508,14 +4526,10 @@ mod tests {
         quiet(&mut user, 200);
 
         // The user's Floe says the turn is not its own, then the helper
-        // lets go of it too: the helper said it had it last and keeps it.
+        // lets go of it too: the helper is the one leaving, and the input
+        // goes back to the user's Floe at once, before it says it has it.
         turn(&mut user, false);
         turn(&mut helper, false);
-        script.send(Input::Raw(1, 0)).unwrap();
-        assert_eq!(pos(&mut helper_motion), (102, 305));
-        quiet(&mut user, 100);
-        // Then the user's Floe says it has it: the turn goes back there.
-        turn(&mut user, true);
         script.send(Input::Raw(1, 0)).unwrap();
         assert_eq!(
             answered(&mut helper),
@@ -4525,8 +4539,13 @@ mod tests {
             }
         );
         assert_eq!(answered(&mut helper), Msg::Turn { mine: false });
-        assert_eq!(answered(&mut user), Msg::Enter { x: 102, y: 305 });
+        assert_eq!(answered(&mut user), Msg::Enter { x: 101, y: 305 });
+        assert_eq!(pos(&mut user_motion), (102, 305));
+        // Then the user's Floe says it has it: it keeps it.
+        turn(&mut user, true);
+        script.send(Input::Raw(1, 0)).unwrap();
         assert_eq!(pos(&mut user_motion), (103, 305));
+        quiet(&mut helper, 100);
         // Both said they have it: the one that said so last does.
         turn(&mut helper, true);
         script.send(Input::Raw(1, 0)).unwrap();
@@ -4653,6 +4672,13 @@ mod tests {
             helper,
             claims,
             claimed,
+            released: None,
+        };
+        let gone = |helper, claimed, released| Leg {
+            helper,
+            claims: false,
+            claimed,
+            released: Some(released),
         };
         // Neither said anything: the user's Floe, which has it until it
         // says otherwise.
@@ -4666,10 +4692,16 @@ mod tests {
         // Then the user's Floe, later.
         let user = leg(false, true, Some(2));
         assert_eq!(turn_holder(&[user, helper]), Some(0));
-        // Neither has it: the one that said it had it last.
-        let (u, h) = (leg(false, false, Some(2)), leg(true, false, Some(1)));
+        // Neither has it: not the one that just let go, the other, at
+        // once. The helper let go (4) after the user's Floe did (2): the
+        // user's Floe.
+        let (u, h) = (gone(false, Some(1), 2), gone(true, Some(3), 4));
         assert_eq!(turn_holder(&[u, h]), Some(0));
-        let (u, h) = (leg(false, false, Some(2)), leg(true, false, Some(3)));
+        // The user's Floe let go (5), the helper has not said it has it
+        // yet: the helper.
+        let (u, h) = (gone(false, Some(1), 5), gone(true, Some(3), 4));
+        assert_eq!(turn_holder(&[u, h]), Some(1));
+        let (u, h) = (gone(false, None, 3), leg(true, false, None));
         assert_eq!(turn_holder(&[u, h]), Some(1));
         // Neither ever had it: the user's Floe.
         let (u, h) = (leg(false, false, None), leg(true, false, None));
