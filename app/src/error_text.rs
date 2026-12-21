@@ -114,6 +114,7 @@ pub enum E {
     InstOlderDidNotQuit,
     InstSpawn,
     InstEndedAtOnce,
+    InstElevated,
     InstUnsupported,
     InstRegFailed,
     InstFirewall,
@@ -194,7 +195,7 @@ pub enum E {
 
 impl E {
     #[cfg(test)]
-    const ALL: [E; 170] = [
+    const ALL: [E; 171] = [
         E::WeakSecret,
         E::NotASize,
         E::ZeroSize,
@@ -289,6 +290,7 @@ impl E {
         E::InstOlderDidNotQuit,
         E::InstSpawn,
         E::InstEndedAtOnce,
+        E::InstElevated,
         E::InstUnsupported,
         E::InstRegFailed,
         E::InstFirewall,
@@ -1352,6 +1354,24 @@ impl E {
                 "il s'est arrêté aussitôt ({a}) ; voir {b}",
                 "terminó enseguida ({a}); vea {b}",
             ],
+            E::InstElevated => [
+                "this runs as administrator, and Floe started from here would too: \
+                 start Floe from the Start menu, or it starts at the next login",
+                "관리자 권한으로 실행 중이라 여기서 시작하면 Floe 도 관리자 권한으로 실행됩니다. \
+                 시작 메뉴에서 Floe 를 시작하세요. 다음 로그인 때에는 저절로 시작됩니다",
+                "管理者として実行中のため、ここから起動すると Floe も管理者として動きます。\
+                 スタートメニューから Floe を起動してください。次回のログイン時には自動で起動します",
+                "当前以管理员身份运行，从这里启动的 Floe 也会以管理员身份运行。\
+                 请从开始菜单启动 Floe；下次登录时它会自动启动",
+                "目前以系統管理員身分執行，從這裡啟動的 Floe 也會以系統管理員身分執行。\
+                 請從開始功能表啟動 Floe；下次登入時它會自動啟動",
+                "dies läuft als Administrator, und ein von hier gestartetes Floe täte es auch: \
+                 starten Sie Floe über das Startmenü, sonst startet es beim nächsten Anmelden",
+                "ceci s'exécute en administrateur, et Floe lancé d'ici le serait aussi : \
+                 lancez Floe depuis le menu Démarrer, sinon il démarre à la prochaine ouverture de session",
+                "esto se ejecuta como administrador, y Floe iniciado desde aquí también lo haría: \
+                 inicie Floe desde el menú Inicio, o se iniciará al próximo inicio de sesión",
+            ],
             E::InstUnsupported => [
                 "not available on this system yet",
                 "이 시스템에서는 아직 쓸 수 없습니다",
@@ -2252,6 +2272,7 @@ pub fn install(e: &InstallError, lang: Lang) -> String {
         I::OlderDidNotQuit => text(E::InstOlderDidNotQuit),
         I::Spawn(p, why) => E::InstSpawn.fill(lang, &path(p), why),
         I::EndedAtOnce(status, log) => E::InstEndedAtOnce.fill(lang, status, &path(log)),
+        I::Elevated => text(E::InstElevated),
         I::Unsupported => text(E::InstUnsupported),
         I::RegFailed => text(E::InstRegFailed),
         I::Firewall(at) => one(E::InstFirewall, &path(at)),
@@ -2620,6 +2641,7 @@ mod tests {
             I::OlderDidNotQuit,
             I::Spawn(path(), why()),
             I::EndedAtOnce("exit status: 1".into(), PathBuf::from("/h/floe.log")),
+            I::Elevated,
             I::Unsupported,
             I::RegFailed,
             I::Firewall(path()),
@@ -2654,6 +2676,7 @@ mod tests {
                 | I::OlderDidNotQuit
                 | I::Spawn(..)
                 | I::EndedAtOnce(..)
+                | I::Elevated
                 | I::Unsupported
                 | I::RegFailed
                 | I::Firewall(_)

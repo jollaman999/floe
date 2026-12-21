@@ -344,6 +344,9 @@ pub enum Error {
     DownloadLink(PathBuf),
     /// Neither the command nor the settings file says server or client.
     NoRole,
+    /// Not started: this runs as administrator through UAC, and what it
+    /// started would too.
+    Elevated,
 }
 
 impl std::fmt::Display for Error {
@@ -397,6 +400,10 @@ impl std::fmt::Display for Error {
             Error::NoRole => {
                 f.write_str("neither the command nor the settings file says server or client")
             }
+            Error::Elevated => f.write_str(
+                "this runs as administrator, and Floe started from here would too: \
+                 start Floe from the Start menu, or it starts at the next login",
+            ),
         }
     }
 }
@@ -545,9 +552,14 @@ fn spawn_detached(program: &Path, role: &str) -> Started {
 
 /// Starts `program` as `role` ([`detached::spawn`]): no console, so it
 /// writes its own log file, and none of this process's handles, so a file
-/// or pipe this one's output goes to is not held open by it.
+/// or pipe this one's output goes to is not held open by it. Not when this
+/// runs as administrator through UAC: it would run so too, and the windows
+/// it opens with it, above the user's others.
 #[cfg(windows)]
 fn spawn_detached(program: &Path, role: &str) -> Started {
+    if detached::elevated() {
+        return Started::Failed(Error::Elevated);
+    }
     // Marked as started again: its log goes on after the lines of the one
     // it replaces (Install again) instead of wiping them.
     let child = match detached::spawn(program, &[role], &[(crate::RESTARTED, "1")]) {
@@ -595,10 +607,14 @@ pub(crate) mod detached {
     use std::ptr::null;
 
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION_TYPE, TOKEN_QUERY, TokenElevationType,
+        TokenElevationTypeFull,
+    };
     use windows_sys::Win32::System::Threading::{
         CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-        DETACHED_PROCESS, GetExitCodeProcess, PROCESS_INFORMATION, STARTUPINFOW,
-        WaitForSingleObject,
+        DETACHED_PROCESS, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken,
+        PROCESS_INFORMATION, STARTUPINFOW, WaitForSingleObject,
     };
 
     /// A program started, its handle closed when dropped.
@@ -629,6 +645,39 @@ pub(crate) mod detached {
                 }
             }
         }
+    }
+
+    /// How this process runs as to UAC: `TokenElevationTypeDefault` (no UAC
+    /// split: UAC off, a standard user), `TokenElevationTypeFull` (run as
+    /// administrator) or `TokenElevationTypeLimited`. `None` when its token
+    /// cannot be read.
+    pub(super) fn elevation_type() -> Option<TOKEN_ELEVATION_TYPE> {
+        // SAFETY: this process's own token, opened, read into a local and
+        // closed here.
+        unsafe {
+            let mut token: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return None;
+            }
+            let mut t: TOKEN_ELEVATION_TYPE = 0;
+            let mut len = 0;
+            let read = GetTokenInformation(
+                token,
+                TokenElevationType,
+                (&raw mut t).cast::<c_void>(),
+                size_of::<TOKEN_ELEVATION_TYPE>() as u32,
+                &mut len,
+            );
+            CloseHandle(token);
+            (read != 0).then_some(t)
+        }
+    }
+
+    /// Whether this process runs as administrator through UAC, while the
+    /// user's desktop (and what starts at login) runs without. With UAC off
+    /// everything runs as this does, and this is false.
+    pub fn elevated() -> bool {
+        elevation_type() == Some(TokenElevationTypeFull)
     }
 
     /// The environment block `CreateProcessW` takes, of `vars` with `add`
@@ -793,7 +842,8 @@ fn start_reopening(role: &str, older: bool) -> Started {
 
 /// Opens `windows` from this process, when the program put in place could
 /// not be started. On Windows as [`spawn_detached`] starts that: holding
-/// none of this process's handles.
+/// none of this process's handles. Not when it was not started for running
+/// as administrator ([`reopening`]).
 fn open_here(windows: crate::settings_ui::OpenWindows) {
     #[cfg(windows)]
     crate::settings_ui::reopen_now_by(windows, |what| {
@@ -807,7 +857,9 @@ fn open_here(windows: crate::settings_ui::OpenWindows) {
 }
 
 /// [`start_reopening`] of the windows `closed`, the reopen mark at `mark`:
-/// `start` starts the program, `open_here` opens the windows from this one.
+/// `start` starts the program, `open_here` opens the windows from this one,
+/// unless it was not started for running as administrator: they would run
+/// so too.
 fn reopening(
     closed: crate::settings_ui::OpenWindows,
     mark: Option<PathBuf>,
@@ -820,7 +872,9 @@ fn reopening(
         if let Some(m) = mark {
             let _ = fs::remove_file(m);
         }
-        if closed != crate::settings_ui::OpenWindows::default() {
+        if closed != crate::settings_ui::OpenWindows::default()
+            && started != Started::Failed(Error::Elevated)
+        {
             open_here(closed);
         }
     }
@@ -2126,6 +2180,29 @@ mod start_tests {
         assert_eq!(detached::environment([], &[]), vec![0u16, 0]);
     }
 
+    /// The elevation type read from the token agrees with the integrity level
+    /// `whoami` sees: high when run as administrator, not when limited.
+    #[cfg(windows)]
+    #[test]
+    fn elevated_as_whoami_sees_it() {
+        use windows_sys::Win32::Security::{
+            TokenElevationTypeDefault, TokenElevationTypeFull, TokenElevationTypeLimited,
+        };
+        let out = Command::new("whoami").arg("/groups").output().unwrap();
+        let groups = String::from_utf8_lossy(&out.stdout);
+        let high = groups.contains("S-1-16-12288");
+        let t = detached::elevation_type().unwrap();
+        if t == TokenElevationTypeFull {
+            assert!(high, "{groups}");
+        } else if t == TokenElevationTypeLimited {
+            assert!(!high, "{groups}");
+        } else {
+            assert_eq!(t, TokenElevationTypeDefault);
+        }
+        assert_eq!(detached::elevated(), t == TokenElevationTypeFull);
+        eprintln!("elevation type {t}, high integrity {high}");
+    }
+
     /// Waits for `p` to end: its exit code.
     #[cfg(windows)]
     fn ended(p: &detached::Process) -> u32 {
@@ -2298,6 +2375,19 @@ mod start_tests {
             |w| here = Some(w),
         );
         assert_eq!(here, Some(both));
+
+        // Not started as this runs as administrator: not opened from here
+        // either, as they would run so too.
+        let mut here = None;
+        let started = reopening(
+            both,
+            Some(mark.clone()),
+            || Started::Failed(Error::Elevated),
+            |w| here = Some(w),
+        );
+        assert_eq!(started, Started::Failed(Error::Elevated));
+        assert_eq!(here, None);
+        assert!(!mark.exists());
 
         // None were closed: none to open.
         let mut here = None;
