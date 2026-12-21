@@ -77,6 +77,7 @@ pub enum E {
     HelperCannotAsk,
     HelperNotStarted,
     HelperNoFolder,
+    HelperFirewall,
     InstallFailed,
     UninstallFailed,
     AutostartFailed,
@@ -203,7 +204,7 @@ pub enum E {
 
 impl E {
     #[cfg(test)]
-    const ALL: [E; 179] = [
+    const ALL: [E; 180] = [
         E::WeakSecret,
         E::NotASize,
         E::ZeroSize,
@@ -261,6 +262,7 @@ impl E {
         E::HelperCannotAsk,
         E::HelperNotStarted,
         E::HelperNoFolder,
+        E::HelperFirewall,
         E::InstallFailed,
         E::UninstallFailed,
         E::AutostartFailed,
@@ -999,6 +1001,16 @@ impl E {
                 "Kein Einstellungsordner: APPDATA setzen",
                 "Aucun dossier de réglages : définissez APPDATA",
                 "No hay carpeta de ajustes: defina APPDATA",
+            ],
+            E::HelperFirewall => [
+                "The input helper runs, but Windows Firewall was not told to let it take the mouse's movements (UDP), so the cursor may not move here: turn the helper off and on again to try once more",
+                "입력 도우미는 실행 중이지만 Windows 방화벽에 마우스 움직임(UDP)을 받도록 허용하지 못해 이 컴퓨터에서 커서가 움직이지 않을 수 있습니다. 도우미를 껐다 다시 켜면 한 번 더 시도합니다",
+                "入力ヘルパーは動いていますが、Windows ファイアウォールでマウスの動き(UDP)の受信を許可できなかったため、このコンピューターではカーソルが動かないことがあります。ヘルパーをオフにしてからオンにすると、もう一度試します",
+                "输入助手正在运行，但未能让 Windows 防火墙放行鼠标移动(UDP)，因此本机的光标可能不动；关闭再打开输入助手即可重试",
+                "輸入助手正在執行，但未能讓 Windows 防火牆放行滑鼠移動(UDP)，因此本機的游標可能不動；關閉再開啟輸入助手即可重試",
+                "Der Eingabehelfer läuft, aber die Windows-Firewall lässt die Mausbewegungen (UDP) nicht zu ihm durch, daher bewegt sich der Mauszeiger hier vielleicht nicht: den Helfer aus- und wieder einschalten, um es noch einmal zu versuchen",
+                "L'assistant de saisie fonctionne, mais le pare-feu Windows n'a pas été autorisé à lui laisser passer les mouvements de la souris (UDP) : le curseur risque de ne pas bouger ici ; désactivez puis réactivez l'assistant pour réessayer",
+                "El asistente de entrada funciona, pero no se pudo permitir en el Firewall de Windows que reciba los movimientos del ratón (UDP), así que el cursor puede no moverse aquí: desactive y vuelva a activar el asistente para intentarlo de nuevo",
             ],
             E::InstallFailed => [
                 "Not installed: {a}",

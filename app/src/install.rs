@@ -154,6 +154,7 @@ pub fn install(args: &[String]) -> ExitCode {
         };
         match crate::service::turn_on_after(SERVER_KEY_WAIT, asking) {
             Ok(()) => println!("floe: the input helper runs this build"),
+            Err(e @ crate::service::Problem::NoFirewall) => eprintln!("floe: {e}"),
             Err(e) => eprintln!("floe: the input helper was not updated: {e}"),
         }
     }
@@ -170,6 +171,7 @@ pub fn install(args: &[String]) -> ExitCode {
         };
         match helper_on_first_install(first, SERVER_KEY_WAIT, asking) {
             Some(Ok(())) => println!("floe: the input helper runs"),
+            Some(Err(e @ crate::service::Problem::NoFirewall)) => eprintln!("floe: {e}"),
             Some(Err(e)) => eprintln!(
                 "floe: the input helper is not on: {e}; Floe runs without it, and the \
                  settings window says why under its checkbox"
@@ -188,6 +190,10 @@ pub fn install(args: &[String]) -> ExitCode {
         return match crate::service::turn_on_after(SERVER_KEY_WAIT, asking) {
             Ok(()) => {
                 println!("floe: the input helper runs");
+                ExitCode::SUCCESS
+            }
+            Err(e @ crate::service::Problem::NoFirewall) => {
+                eprintln!("floe: {e}");
                 ExitCode::SUCCESS
             }
             Err(e) => fail(&format!("install: the input helper: {e}")),
@@ -1588,7 +1594,7 @@ pub(crate) fn hidden(program: &str) -> Command {
 /// Runs PowerShell with `script`; with `elevated`, in a new PowerShell
 /// started through UAC, waiting for it.
 #[cfg(windows)]
-fn powershell(script: &str, elevated: bool) -> std::io::Result<bool> {
+pub(crate) fn powershell(script: &str, elevated: bool) -> std::io::Result<bool> {
     let script = if elevated {
         format!(
             "try {{ $p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop -ArgumentList '-NoProfile','-Command',\"{}\"; exit $p.ExitCode }} catch {{ exit 1 }}",
@@ -1610,6 +1616,17 @@ pub fn autostart_enabled() -> bool {
         .args(["query", RUN_KEY, "/v", "Floe"])
         .output()
         .is_ok_and(|o| o.status.success())
+}
+
+/// The program of this user's Floe: the package's when a package manager
+/// keeps Floe, else the copy Install put in its place, else this one.
+#[cfg(windows)]
+pub(crate) fn user_program() -> Option<PathBuf> {
+    match managed() {
+        Some(m) => Some(m.program),
+        None if paths::bin().exists() => Some(paths::bin()),
+        None => std::env::current_exe().ok(),
+    }
 }
 
 /// Makes Floe start at login as `role`, or not.
@@ -1851,7 +1868,7 @@ fn do_uninstall(purge: bool) -> Vec<(Part, Result<(), Error>)> {
     // Asks for UAC only when the service is there.
     out.push((
         Part::Helper,
-        crate::service::turn_off().map_err(Error::Helper),
+        crate::service::turn_off_with_floe().map_err(Error::Helper),
     ));
     if purge {
         out.push((Part::ReceivedFiles, said(remove_dir(&paths::dir()))));
@@ -1867,7 +1884,7 @@ fn do_uninstall(purge: bool) -> Vec<(Part, Result<(), Error>)> {
     .unwrap_or(false)
     {
         let _ = powershell(
-            "Remove-NetFirewallRule -DisplayName 'Floe server (TCP)','Floe server (UDP)' -ErrorAction SilentlyContinue",
+            "Remove-NetFirewallRule -DisplayName 'Floe server (TCP)','Floe server (UDP)','Floe (UDP)' -ErrorAction SilentlyContinue",
             true,
         );
     }

@@ -49,6 +49,7 @@ pub(crate) fn helper_problem(p: &crate::service::Problem, lang: Lang) -> String 
         Problem::CannotAsk(e) => E::HelperCannotAsk.fill(lang, e, ""),
         Problem::NotStarted => E::HelperNotStarted.text(lang).to_string(),
         Problem::NoFolder => E::HelperNoFolder.text(lang).to_string(),
+        Problem::NoFirewall => E::HelperFirewall.text(lang).to_string(),
     }
 }
 

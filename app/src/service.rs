@@ -75,6 +75,8 @@ const FAILED: u32 = 1;
 const USAGE: u32 = 2;
 const NO_SETTINGS: u32 = 3;
 const NO_SERVER_KEY: u32 = 4;
+/// All was done but the firewall rules ([`udp_rules`]).
+const NO_FIREWALL: u32 = 5;
 /// What starting it through UAC gives when the prompt was declined
 /// (`ERROR_CANCELLED`).
 const CANCELLED: u32 = 1223;
@@ -90,6 +92,9 @@ pub enum Problem {
     NoSettings,
     /// The server's key is not known yet.
     NoServerKey,
+    /// All was done but the firewall rules: the helper runs, and Windows
+    /// may drop the mouse's movements to it.
+    NoFirewall,
     /// The elevated process failed with this exit code: why is in
     /// [`log_path`], for administrators.
     Failed(u32),
@@ -115,9 +120,16 @@ impl Problem {
             CANCELLED => Some(Problem::Declined),
             NO_SETTINGS => Some(Problem::NoSettings),
             NO_SERVER_KEY => Some(Problem::NoServerKey),
+            NO_FIREWALL => Some(Problem::NoFirewall),
             code => Some(Problem::Failed(code)),
         }
     }
+}
+
+/// Whether the elevated process did what it was asked, as `r` says: all
+/// of it, or all but the firewall rules.
+fn went(r: &Result<(), Problem>) -> bool {
+    matches!(r, Ok(()) | Err(Problem::NoFirewall))
 }
 
 impl std::fmt::Display for Problem {
@@ -130,6 +142,11 @@ impl std::fmt::Display for Problem {
             Problem::NoServerKey => f.write_str(
                 "the server's key is not known yet: let this client connect to the server \
                  once, then try again",
+            ),
+            Problem::NoFirewall => f.write_str(
+                "the input helper runs, but Windows Firewall was not told to let it take \
+                 the mouse's movements (UDP), so the cursor may not move here: turn the \
+                 helper off and on again to try once more",
             ),
             Problem::Failed(code) => write!(
                 f,
@@ -302,6 +319,73 @@ pub(crate) fn quote_arg(a: &str) -> String {
     out.extend(std::iter::repeat_n('\\', slashes * 2));
     out.push('"');
     out
+}
+
+/// The Windows Firewall rule that lets the helper's program take UDP. A
+/// service gets no prompt to allow it, so without the rule Windows drops
+/// what comes to it over UDP, the mouse's movements, without a word.
+const HELPER_UDP_RULE: &str = "Floe input helper (UDP)";
+/// The rule that lets the user's Floe take UDP, made with the helper's:
+/// the one Windows made when it asked, as the user's Floe first ran, may
+/// be for some network types alone, or a block.
+const FLOE_UDP_RULE: &str = "Floe (UDP)";
+
+/// `s` as a PowerShell string in single quotes, where only a quote is
+/// read, written twice.
+fn ps_quoted(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// The PowerShell that takes away the firewall rules named `names`, where
+/// there are such.
+fn udp_rules_gone(names: &[&str]) -> String {
+    let names: Vec<String> = names.iter().map(|n| ps_quoted(n)).collect();
+    format!(
+        "Remove-NetFirewallRule -DisplayName {} -ErrorAction SilentlyContinue",
+        names.join(",")
+    )
+}
+
+/// The PowerShell that lets each `(rule name, program)` of `rules` take UDP
+/// on any port, on every network type, as a client's UDP port is any free
+/// one: rules of those names made anew, failing when one is not made.
+fn udp_rules(rules: &[(&str, &Path)]) -> String {
+    let names: Vec<&str> = rules.iter().map(|(name, _)| *name).collect();
+    let mut script = udp_rules_gone(&names);
+    for (name, program) in rules {
+        script.push_str(&format!(
+            "; New-NetFirewallRule -DisplayName {} -Direction Inbound -Program {} \
+             -Protocol UDP -Profile Any -Action Allow -ErrorAction Stop | Out-Null",
+            ps_quoted(name),
+            ps_quoted(&program.display().to_string())
+        ));
+    }
+    script
+}
+
+/// The firewall rules for the helper at `helper` and the user's Floe at
+/// `floe`, if named: a client's helper takes the mouse's movements over
+/// UDP, so both are let in; a server's takes nothing from the network, and
+/// its Floe has the server's own rules: the two go.
+fn helper_udp_rules(server: bool, helper: &Path, floe: Option<&Path>) -> String {
+    if server {
+        return udp_rules_gone(&[HELPER_UDP_RULE, FLOE_UDP_RULE]);
+    }
+    let mut rules = vec![(HELPER_UDP_RULE, helper)];
+    if let Some(floe) = floe {
+        rules.push((FLOE_UDP_RULE, floe));
+    }
+    udp_rules(&rules)
+}
+
+/// The arguments of the elevated `floe service` without the last
+/// `--program PATH`, and that path: the user's Floe, for its firewall
+/// rule.
+fn split_program<'a>(args: &'a [&'a str]) -> (&'a [&'a str], Option<&'a str>) {
+    match args {
+        [rest @ .., "--program", program] => (rest, Some(program)),
+        _ => (args, None),
+    }
 }
 
 /// The `icacls` arguments that leave `dir` and what is made in it to SYSTEM
@@ -538,7 +622,10 @@ pub fn agent() -> std::process::ExitCode {
 }
 
 #[cfg(windows)]
-pub use win::{agent, command, give_settings, state, turn_off, turn_on, turn_on_after, update};
+pub use win::{
+    agent, command, give_settings, state, turn_off, turn_off_with_floe, turn_on, turn_on_after,
+    update,
+};
 
 #[cfg(windows)]
 mod win {
@@ -730,6 +817,17 @@ mod win {
         }
     }
 
+    /// [`elevated`] with `args` and, last, the user's Floe, for its
+    /// firewall rule.
+    fn elevated_naming_floe(args: &[&str]) -> Result<(), Problem> {
+        let floe = crate::install::user_program().map(|p| p.display().to_string());
+        let mut all = args.to_vec();
+        if let Some(floe) = &floe {
+            all.extend(["--program", floe]);
+        }
+        elevated(&all)
+    }
+
     /// Notes that the helper has the settings of now.
     fn note_given(conf: &Path) {
         if let Ok(text) = agent_text(conf) {
@@ -754,16 +852,20 @@ mod win {
         let conf = user_conf()?;
         let from = conf.display().to_string();
         let declined = conf.with_file_name(DECLINED_FILE);
-        match on_asking(&conf, asking, || elevated(&["install", "--from", &from])) {
+        let r = on_asking(&conf, asking, || {
+            elevated_naming_floe(&["install", "--from", &from])
+        });
+        match r {
             Err(Problem::Declined) if !registered() => {
                 let _ = fs::write(&declined, b"");
                 return Err(Problem::Declined);
             }
-            r => r?,
+            ref r if !went(r) => return r.clone(),
+            _ => {}
         }
         let _ = fs::remove_file(&declined);
         note_given(&conf);
-        Ok(())
+        r
     }
 
     /// [`turn_on`] once the helper's settings can be made, waiting up to
@@ -778,8 +880,19 @@ mod win {
         turn_on_asking(asking)
     }
 
-    /// Turns the helper off: the service, its program and its folder go.
+    /// Turns the helper off: the service, its program, its folder and its
+    /// firewall rule go.
     pub fn turn_off() -> Result<(), Problem> {
+        take_away(&["uninstall"])
+    }
+
+    /// [`turn_off`] as Floe goes: the firewall rule of the user's Floe made
+    /// with the helper's goes too.
+    pub fn turn_off_with_floe() -> Result<(), Problem> {
+        take_away(&["uninstall", "--floe-too"])
+    }
+
+    fn take_away(args: &[&str]) -> Result<(), Problem> {
         let conf = user_conf().ok();
         if let Some(conf) = &conf {
             let _ = fs::remove_file(conf.with_file_name(DECLINED_FILE));
@@ -787,7 +900,7 @@ mod win {
         if !registered() {
             return Ok(());
         }
-        elevated(&["uninstall"])?;
+        elevated(args)?;
         if let Some(conf) = &conf {
             let _ = fs::remove_file(conf.with_file_name(GIVEN_FILE));
         }
@@ -799,33 +912,78 @@ mod win {
         let conf = user_conf()?;
         agent_text(&conf).map_err(refused)?;
         let from = conf.display().to_string();
-        elevated(&["config", "--from", &from])?;
-        note_given(&conf);
-        Ok(())
+        let r = elevated_naming_floe(&["config", "--from", &from]);
+        if went(&r) {
+            note_given(&conf);
+        }
+        r
     }
 
     /// Puts this program in place of the helper's, as installing it again
     /// does, but leaves its settings and log as they are.
     pub fn update() -> Result<(), Problem> {
-        elevated(&["update"])
+        elevated_naming_floe(&["update"])
     }
 
     // ---- The elevated process ----
 
-    /// `floe service [install --from FILE | config --from FILE | update |
-    /// uninstall]`; with no arguments, the service itself, as the service
-    /// manager starts it.
+    /// `floe service [install --from FILE | config --from FILE | update]
+    /// [--program FLOE]`, `floe service uninstall [--floe-too]`; with no
+    /// arguments, the service itself, as the service manager starts it.
+    /// FLOE is the user's Floe, let take UDP with the helper.
     pub fn command(args: &[String]) -> ExitCode {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let code = match args[..] {
+        let (args, floe) = split_program(&args);
+        let code = match *args {
             [] => return run_service(),
             ["install", "--from", from] => install(Path::new(from)),
             ["config", "--from", from] => give(Path::new(from)),
             ["update"] => replace_program(),
-            ["uninstall"] => uninstall(),
+            ["uninstall"] | ["uninstall", "--floe-too"] => uninstall(),
             _ => USAGE,
         };
+        let code = match *args {
+            _ if code != OK => code,
+            ["install", ..] | ["config", ..] | ["update"] => allow_udp(floe.map(Path::new)),
+            ["uninstall"] => forget_udp(&[HELPER_UDP_RULE]),
+            ["uninstall", _] => forget_udp(&[HELPER_UDP_RULE, FLOE_UDP_RULE]),
+            _ => code,
+        };
         ExitCode::from(code as u8)
+    }
+
+    /// Lets the helper, and the user's Floe at `floe`, take UDP through
+    /// Windows Firewall, or not on a server ([`helper_udp_rules`]). Not
+    /// done, all else stays as it was done.
+    fn allow_udp(floe: Option<&Path>) -> u32 {
+        let server = crate::config::load(&data_dir().join(AGENT_CONF))
+            .is_ok_and(|c| c.role.as_deref() == Some("server"));
+        let script = helper_udp_rules(server, &program_dir().join("floe.exe"), floe);
+        match crate::install::powershell(&script, false) {
+            Ok(true) => {
+                if !server {
+                    log(format!(
+                        "Windows Firewall lets {HELPER_UDP_RULE:?} take UDP"
+                    ));
+                }
+                OK
+            }
+            r => {
+                log(format!(
+                    "the firewall rules for UDP were not made ({}): Windows may drop the \
+                     mouse's movements to the helper",
+                    r.map_or_else(|e| e.to_string(), |_| "PowerShell failed".into())
+                ));
+                NO_FIREWALL
+            }
+        }
+    }
+
+    /// Takes the firewall rules `names` away. Not logged: the log went
+    /// with the helper's folder.
+    fn forget_udp(names: &[&str]) -> u32 {
+        let _ = crate::install::powershell(&udp_rules_gone(names), false);
+        OK
     }
 
     /// Sends the output to the helper's log, kept in bounds when `turn`.
@@ -1819,6 +1977,70 @@ mod tests {
         assert_eq!(quote_arg(r#"say "hi""#), r#""say \"hi\"""#);
         assert_eq!(quote_arg(r#"a\"b"#), r#""a\\\"b""#);
         assert_eq!(quote_arg(""), r#""""#);
+    }
+
+    #[test]
+    fn a_clients_helper_and_floe_are_let_take_udp_by_rules_made_anew() {
+        let helper = Path::new(r"C:\Program Files\Floe\floe.exe");
+        let floe = Path::new(r"C:\Users\O'Neil\AppData\Local\floe\floe.exe");
+        assert_eq!(
+            helper_udp_rules(false, helper, Some(floe)),
+            "Remove-NetFirewallRule -DisplayName 'Floe input helper (UDP)','Floe (UDP)' \
+             -ErrorAction SilentlyContinue; \
+             New-NetFirewallRule -DisplayName 'Floe input helper (UDP)' -Direction Inbound \
+             -Program 'C:\\Program Files\\Floe\\floe.exe' -Protocol UDP -Profile Any \
+             -Action Allow -ErrorAction Stop | Out-Null; \
+             New-NetFirewallRule -DisplayName 'Floe (UDP)' -Direction Inbound \
+             -Program 'C:\\Users\\O''Neil\\AppData\\Local\\floe\\floe.exe' -Protocol UDP \
+             -Profile Any -Action Allow -ErrorAction Stop | Out-Null"
+        );
+        // The user's Floe not named: its rule is left as it is.
+        assert_eq!(
+            helper_udp_rules(false, helper, None),
+            "Remove-NetFirewallRule -DisplayName 'Floe input helper (UDP)' \
+             -ErrorAction SilentlyContinue; \
+             New-NetFirewallRule -DisplayName 'Floe input helper (UDP)' -Direction Inbound \
+             -Program 'C:\\Program Files\\Floe\\floe.exe' -Protocol UDP -Profile Any \
+             -Action Allow -ErrorAction Stop | Out-Null"
+        );
+        // A server's helper takes nothing from the network: both go.
+        assert_eq!(
+            helper_udp_rules(true, helper, Some(floe)),
+            "Remove-NetFirewallRule -DisplayName 'Floe input helper (UDP)','Floe (UDP)' \
+             -ErrorAction SilentlyContinue"
+        );
+        assert_eq!(
+            udp_rules_gone(&[HELPER_UDP_RULE]),
+            "Remove-NetFirewallRule -DisplayName 'Floe input helper (UDP)' \
+             -ErrorAction SilentlyContinue"
+        );
+    }
+
+    #[test]
+    fn the_users_floe_is_read_off_the_end_of_the_elevated_arguments() {
+        let floe = r"C:\Users\Kim Lee\AppData\Local\floe\floe.exe";
+        let args = ["install", "--from", "x.conf", "--program", floe];
+        assert_eq!(
+            split_program(&args),
+            (&["install", "--from", "x.conf"][..], Some(floe))
+        );
+        let args = ["update", "--program", floe];
+        assert_eq!(split_program(&args), (&["update"][..], Some(floe)));
+        let args = ["update"];
+        assert_eq!(split_program(&args), (&["update"][..], None));
+        let args = ["uninstall", "--floe-too"];
+        assert_eq!(split_program(&args), (&args[..], None));
+        let args: [&str; 0] = [];
+        assert_eq!(split_program(&args), (&args[..], None));
+    }
+
+    #[test]
+    fn all_but_the_firewall_done_is_done_and_told() {
+        assert_eq!(Problem::of_exit(NO_FIREWALL), Some(Problem::NoFirewall));
+        assert!(went(&Ok(())));
+        assert!(went(&Err(Problem::NoFirewall)));
+        assert!(!went(&Err(Problem::Failed(FAILED))));
+        assert!(!went(&Err(Problem::Declined)));
     }
 
     #[test]

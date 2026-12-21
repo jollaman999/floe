@@ -261,7 +261,11 @@ loss and 2 ms jitter Floe is lowest at both rates, at the median and at the
    On a Windows client, the first install also asks once through UAC for the
    input helper, a Floe service that lets the server's mouse and
    keyboard reach the lock screen, UAC prompts and windows run as
-   administrator. If you decline, Floe runs without it, and the
+   administrator. The same approval lets the service and Floe take UDP,
+   which brings the mouse's movements, through the firewall (the rules
+   "Floe input helper (UDP)" and "Floe (UDP)"): Windows never asks to
+   allow a service, and would drop them without a word. Turning the
+   service off takes its rule away. If you decline, Floe runs without it, and the
    settings window says why under **Also on the lock screen and UAC prompts**, with a
    button to install it later. Untick that box (or put
    `secure_desktop = off` in the settings file) to go without it.
