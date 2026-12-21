@@ -2078,7 +2078,7 @@ where
         let _ = m.tx.send(Event::Send(msg));
         let id = m.id;
         if let Some(c) = cursor {
-            self.watch.update(|s| s.cursor = c);
+            self.cursor_to(c);
         }
         if let Some(transfer) = dragged {
             self.send_dragged(id, transfer);
@@ -2252,8 +2252,18 @@ where
             .remove(&m.id);
         if !replaced && self.target == Some(m.id) {
             self.target = None;
-            self.watch.update(|s| s.cursor = layout::Cursor::Server);
+            self.cursor_to(layout::Cursor::Server);
         }
+    }
+
+    /// The cursor is at `c` now. While it is on a client, the files sent
+    /// to the clients are paced so that they do not hold up its moves
+    /// (see `FileShare::pace`).
+    fn cursor_to(&self, c: layout::Cursor) {
+        if let Some(f) = &self.files {
+            f.pace(matches!(c, layout::Cursor::Client(_)));
+        }
+        self.watch.update(|s| s.cursor = c);
     }
 
     /// Runs the capture while a placed client is connected and shares the
@@ -2311,6 +2321,7 @@ where
                 let f = Arc::new(
                     filelink::FileShare::new(root.clone()).numbered(self.clip_seq.clone()),
                 );
+                f.pace(matches!(self.watch.get().cursor, layout::Cursor::Client(_)));
                 self.drag_files_through(&f);
                 self.files = Some(f);
             }

@@ -82,6 +82,7 @@ pub mod cloud_win;
 pub mod hdrop;
 pub mod list;
 pub mod notice;
+mod pace;
 pub mod paste;
 pub mod space;
 pub mod stream;
@@ -657,6 +658,9 @@ struct Shared {
     /// This program is ending ([`quit_all`]): copies dropped as the channel
     /// closes are told as dropped for that.
     quitting: AtomicBool,
+    /// The pieces go at most a share of the speed of the link (see
+    /// [`Files::set_paced`]).
+    paced: AtomicBool,
     /// The clipboard's answer the read thread waits for, if any.
     asking: Mutex<Option<Answer>>,
     /// Run by the read thread after writing a piece, before it puts the copy
@@ -987,6 +991,7 @@ impl Files {
                 pasting: Mutex::new(Pasting::default()),
                 swap: Mutex::new(()),
                 quitting: AtomicBool::new(false),
+                paced: AtomicBool::new(false),
                 asking: Mutex::new(None),
                 #[cfg(test)]
                 after_write: Mutex::new(None),
@@ -1263,6 +1268,19 @@ impl Files {
     /// so) still comes in.
     pub fn set_clipboard(&self, there: bool) {
         self.shared.clipboard.store(there, Ordering::Release);
+    }
+
+    /// While `paced`, the copies sent go at most [`pace::SHARE`] of the
+    /// speed the channel was found to carry, so they do not fill the queue
+    /// the cursor and keys wait in on their way to the peer (see [`pace`]);
+    /// as fast as they can otherwise.
+    pub fn set_paced(&self, paced: bool) {
+        self.shared.paced.store(paced, Ordering::Release);
+    }
+
+    /// Whether the copies sent are paced ([`Files::set_paced`]).
+    pub fn paced(&self) -> bool {
+        self.shared.paced.load(Ordering::Acquire)
     }
 
     /// Puts copies on `paste` as soon as they start coming in, from the next
@@ -2257,6 +2275,8 @@ fn send_all(
     let mut buf = vec![0u8; proto::FILE_CHUNK_MAX];
     let mut turn = 0;
     let mut slots = Slots::new(Instant::now());
+    let mut pacer = pace::Pacer::new(Instant::now());
+    let mut paced_logged = None;
     let mut wait = None;
     loop {
         let Some(w) = take_work(s, stop, wait) else {
@@ -2356,6 +2376,22 @@ fn send_all(
             });
             continue;
         };
+        if let Some(d) = pacer.wait(s.paced.load(Ordering::Acquire), now) {
+            // Held up as by a full channel: no more copies at once for it.
+            slots.sent(0, d);
+            wait = Some(d);
+            continue;
+        }
+        if let Some(rate) = pacer.rate().map(|r| r as u64)
+            && paced_logged.is_none_or(|l: u64| l.abs_diff(rate) > l / 10)
+        {
+            paced_logged = Some(rate);
+            note(&format!(
+                "copies paced: at most {}/s, the channel carries {}/s",
+                mib(rate),
+                mib(pacer.speed().unwrap_or_default() as u64)
+            ));
+        }
         wait = Some(Duration::ZERO);
         let g = &mut going[i];
         let id = g.out.id();
@@ -2373,6 +2409,7 @@ fn send_all(
             r
         });
         slots.sent(g.out.sent() - before, blocked);
+        pacer.sent(g.out.sent() - before, blocked, Instant::now());
         match r {
             Ok(Step::More) => {
                 let sent = g.out.sent();

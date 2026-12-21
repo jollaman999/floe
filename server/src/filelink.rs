@@ -13,7 +13,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread;
@@ -753,6 +753,8 @@ pub(crate) struct FileShare {
     /// The `seq` of the next clipboard change the clients hear of from
     /// here, a copy sent to them among them (see `Files::with_changes`).
     changes: Arc<AtomicU32>,
+    /// The copies sent to the clients are paced ([`FileShare::pace`]).
+    paced: AtomicBool,
 }
 
 impl FileShare {
@@ -764,6 +766,7 @@ impl FileShare {
             paste: Mutex::default(),
             relays: Arc::default(),
             changes: Arc::default(),
+            paced: AtomicBool::new(false),
         }
     }
 
@@ -804,6 +807,17 @@ impl FileShare {
         *lock(&self.paste) = paste;
     }
 
+    /// Paces the copies sent to every client while `paced` (see
+    /// `Files::set_paced`): for while the cursor is on a client, as they
+    /// all leave through the same link.
+    pub(crate) fn pace(&self, paced: bool) {
+        let p = lock(&self.peers);
+        self.paced.store(paced, Ordering::Release);
+        for f in p.files.values() {
+            f.set_paced(paced);
+        }
+    }
+
     /// Calls `watcher` with every copy that ends, with any client.
     pub(crate) fn watch(&self, watcher: Option<Watcher>) {
         let passing = self.passing();
@@ -837,6 +851,7 @@ impl FileShare {
                     );
                     f.watch(passing.watcher(session, watcher));
                     f.paste_to(lock(&self.paste).clone());
+                    f.set_paced(self.paced.load(Ordering::Acquire));
                     Arc::new(f)
                 })
                 .clone();
@@ -1479,6 +1494,21 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         f()
+    }
+
+    #[test]
+    fn the_copies_to_every_client_are_paced_while_the_cursor_is_on_one() {
+        let scratch = Scratch::new("paced");
+        let share = FileShare::new(scratch.0.join("in"));
+        let (_a, _) = client(&share, 1, scratch.0.join("a"), Duration::ZERO);
+        let paced = |s: u64| share.of(s).unwrap().paced();
+        assert!(!paced(1));
+        share.pace(true);
+        // One that comes while the cursor is on a client is paced too.
+        let (_b, _) = client(&share, 2, scratch.0.join("b"), Duration::ZERO);
+        assert!(paced(1) && paced(2));
+        share.pace(false);
+        assert!(!paced(1) && !paced(2));
     }
 
     /// A folder in the temp folder, removed again when dropped.
