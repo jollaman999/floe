@@ -2745,10 +2745,44 @@ mod tests {
         Err(ClipError::Closed)
     }
 
+    /// Lets this test process open as many files as the system allows:
+    /// the tests run side by side, each with servers and connections of
+    /// its own, and on a machine with many cores 1024 at once (a common
+    /// soft limit) ran out ("Too many open files").
+    fn more_files() {
+        #[cfg(target_os = "linux")]
+        {
+            use std::ffi::{c_int, c_ulong};
+            const RLIMIT_NOFILE: c_int = 7;
+            #[repr(C)]
+            struct Rlimit {
+                cur: c_ulong,
+                max: c_ulong,
+            }
+            unsafe extern "C" {
+                fn getrlimit(resource: c_int, rlim: *mut Rlimit) -> c_int;
+                fn setrlimit(resource: c_int, rlim: *const Rlimit) -> c_int;
+            }
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                let mut r = Rlimit { cur: 0, max: 0 };
+                // SAFETY: plain calls with a valid pointer to a struct of
+                // the kernel's layout.
+                unsafe {
+                    if getrlimit(RLIMIT_NOFILE, &mut r) == 0 && r.cur < r.max {
+                        r.cur = r.max;
+                        setrlimit(RLIMIT_NOFILE, &r);
+                    }
+                }
+            });
+        }
+    }
+
     /// A loopback TCP listener and a UDP socket on the same port, as the
     /// server has them. The port the system picks for TCP may be taken for
     /// UDP (by another test process); then another one is tried.
     fn loopback_ports() -> (TcpListener, UdpSocket) {
+        more_files();
         for _ in 0..100 {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             match UdpSocket::bind(listener.local_addr().unwrap()) {
