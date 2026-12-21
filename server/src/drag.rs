@@ -321,6 +321,10 @@ pub(crate) struct RemoteDrag {
     /// The copy of the last drag from a client the engine carried on from
     /// the server to a client (see [`RemoteDrag::carry_on`]).
     carried_on: Mutex<Option<u64>>,
+    /// The copy of the last drag relayed to a client that went on from it
+    /// with the cursor, and where (see [`RemoteDrag::hand_on`]), until the
+    /// hub takes it.
+    handed_on: Mutex<Option<(u64, Option<u64>)>>,
 }
 
 impl RemoteDrag {
@@ -400,6 +404,29 @@ impl RemoteDrag {
     /// (see [`RemoteDrag::carry_on`]).
     pub fn carried_on(&self, id: u64) -> bool {
         *lock(&self.carried_on) == Some(id)
+    }
+
+    /// The drag of copy `id`, relayed to the client the cursor is on, goes
+    /// on with the cursor, its button still held, to the client of session
+    /// `to` or to the server (`None`). Told before that client is sent the
+    /// `DragCancel` that lets go of its drag of it: the hub takes this for
+    /// it ([`RemoteDrag::take_handed_on`]) and sends the copy on instead of
+    /// calling it off at its source.
+    pub fn hand_on(&self, id: u64, to: Option<u64>) {
+        *lock(&self.handed_on) = Some((id, to));
+    }
+
+    /// Where the drag of copy `id` went on to, if it did (see
+    /// [`RemoteDrag::hand_on`]); once.
+    pub fn take_handed_on(&self, id: u64) -> Option<Option<u64>> {
+        let mut handed = lock(&self.handed_on);
+        match *handed {
+            Some((h, to)) if h == id => {
+                *handed = None;
+                Some(to)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -637,5 +664,19 @@ mod tests {
         assert_eq!(drag_edges(&plan, &all, 3, false), top);
         assert_eq!(drag_edges(&plan, &some, 0, false), right);
         assert_eq!(drag_edges(&plan, &none, 3, false), 0, "b is gone");
+    }
+
+    #[test]
+    fn a_hand_on_is_taken_once_and_only_for_its_copy() {
+        let r = RemoteDrag::new();
+        assert_eq!(r.take_handed_on(7), None);
+        r.hand_on(7, None);
+        assert_eq!(r.take_handed_on(8), None, "another copy");
+        assert_eq!(r.take_handed_on(7), Some(None));
+        assert_eq!(r.take_handed_on(7), None, "taken");
+        r.hand_on(7, Some(20));
+        r.hand_on(9, Some(10));
+        assert_eq!(r.take_handed_on(7), None, "the newer one counts");
+        assert_eq!(r.take_handed_on(9), Some(Some(10)));
     }
 }

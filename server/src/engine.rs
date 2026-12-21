@@ -116,8 +116,10 @@ pub struct Engine {
     drag: Option<Arc<DragState>>,
     /// Bit `n` set: button `n` holds a file drag carried to the client.
     drag_buttons: u32,
-    /// The copy of the carried drag when it came from another client.
-    relayed: Option<u64>,
+    /// The copy and top-level names of the carried drag when it came from
+    /// another client: it goes on with the cursor while its buttons are
+    /// held.
+    relayed: Option<(u64, Vec<String>)>,
     /// What the clients report of their file drags.
     remote: Arc<RemoteDrag>,
     /// Bit `n` set: button `n` holds a file drag that came over from a
@@ -471,12 +473,12 @@ impl Engine {
                 self.carry_drag(
                     Msg::DragFiles {
                         transfer_id: id,
-                        names,
+                        names: names.clone(),
                     },
                     sinking,
                     out,
                 );
-                self.relayed = Some(id);
+                self.relayed = Some((id, names));
                 return true;
             }
             match dragged {
@@ -547,6 +549,8 @@ impl Engine {
         }
         let id = self
             .relayed
+            .as_ref()
+            .map(|r| r.0)
             .or_else(|| self.drag.as_ref().and_then(|d| d.local()));
         if let Some(id) = id {
             out.push(Out::Send(Msg::DragCancel { transfer_id: id }));
@@ -570,7 +574,12 @@ impl Engine {
     /// With a button held on the client the cursor stays there (moving a
     /// window or selecting text), except while that client reports a file
     /// drag over the side it goes out by: then the drag goes over to the
-    /// server or the next client too.
+    /// server or the next client too. A drag relayed to the client from
+    /// another one goes on with the cursor the same way while its button
+    /// is held, as the same copy: the client lets go of its drag of it
+    /// (told `DragCancel`, which the hub takes for the hand-on, see
+    /// [`RemoteDrag::hand_on`]) and the server or the next client drags it
+    /// on.
     pub fn on_raw_motion(&mut self, dx: i32, dy: i32, out: &mut Vec<Out>) {
         self.check_live(out);
         self.carry_late_drag(out);
@@ -616,6 +625,14 @@ impl Engine {
         } else {
             None
         };
+        let handed = match &self.relayed {
+            Some((id, names)) if self.drag_buttons != 0 => Some((*id, names.clone())),
+            _ => None,
+        };
+        if let Some((id, _)) = &handed {
+            // Before the hub hears of the `DragCancel` below.
+            self.remote.hand_on(*id, next.map(|n| n.id));
+        }
         match hop {
             Hop::Stay => {}
             Hop::Server => {
@@ -624,12 +641,14 @@ impl Engine {
                     r.root_v = at;
                 }
                 self.mode = Mode::Remote(r);
-                let Some((id, names)) = dragged else {
+                let Some((id, names)) = dragged.clone().or(handed) else {
                     self.leave(LeaveReason::Edge, out);
                     return;
                 };
                 let buttons = self.held_buttons;
-                out.push(Out::Send(Msg::DragSend { transfer_id: id }));
+                if dragged.is_some() {
+                    out.push(Out::Send(Msg::DragSend { transfer_id: id }));
+                }
                 self.leave(LeaveReason::Edge, out);
                 self.sink_copy = Some((id, names.clone()));
                 out.push(Out::SinkStart { id, names, buttons });
@@ -660,17 +679,17 @@ impl Engine {
                     r.root_v = v;
                 }
                 self.mode = Mode::Remote(r);
-                if let Some((id, names)) = dragged {
+                if let Some((id, names)) = dragged.or(handed) {
                     self.orphan_buttons &= !carried;
                     self.carry_drag(
                         Msg::DragFiles {
                             transfer_id: id,
-                            names,
+                            names: names.clone(),
                         },
                         carried,
                         out,
                     );
-                    self.relayed = Some(id);
+                    self.relayed = Some((id, names));
                 }
             }
         }
@@ -1649,18 +1668,27 @@ pub(crate) mod tests {
         );
         assert!(r.carried_on(id));
         out.clear();
-        // Leaving g with it held calls it off there, as any relayed drag.
+        // Leaving g with it held lets go of it there and brings it back
+        // here, as the same copy, as any relayed drag.
         e.on_raw_motion(-5, 0, &mut out);
         assert!(!e.is_remote());
         assert_eq!(out[0], Out::Send(Msg::DragCancel { transfer_id: id }));
+        assert_eq!(
+            out.last(),
+            Some(&Out::SinkStart {
+                id,
+                names: vec!["a.txt".into()],
+                buttons: bit(BUTTON_LEFT)
+            })
+        );
         out.clear();
-        // Its release is the server's again.
-        assert!(!e.on_button(BUTTON_LEFT, false, &mut out));
-        assert!(out.is_empty(), "{out:?}");
+        // Its release is the drop here.
+        assert!(e.on_button(BUTTON_LEFT, false, &mut out));
+        assert_eq!(out, [Out::SinkUp(BUTTON_LEFT)]);
     }
 
     #[test]
-    fn a_drag_from_a_client_left_on_the_client_lets_its_release_through_back_here() {
+    fn a_drag_from_a_client_back_on_the_client_comes_back_here_and_drops_at_its_release() {
         let r = RemoteDrag::new();
         let mut e = single(RIGHT, CLIENT).with_remote_drag(r.clone());
         let mut out = Vec::new();
@@ -1668,13 +1696,22 @@ pub(crate) mod tests {
         assert!(e.on_button(BUTTON_LEFT, true, &mut out));
         assert!(r.set_over(1, 0, vec!["a.txt".into()]));
         e.on_raw_motion(-5, 0, &mut out);
+        let id = drag_send(&out);
         assert!(e.on_local_move(&hit(1919, 540), &mut out));
-        // Back on the server with the button still held: nothing holds it.
+        // Back on the server with the button still held: the drag comes
+        // with it, its release the drop here.
+        out.clear();
         e.on_raw_motion(-5, 0, &mut out);
         assert!(!e.is_remote());
+        assert!(
+            matches!(out.last(), Some(Out::SinkStart { id: i, .. }) if *i == id),
+            "{out:?}"
+        );
         out.clear();
-        assert!(!e.on_button(BUTTON_LEFT, false, &mut out));
-        assert!(out.is_empty(), "{out:?}");
+        assert!(e.on_button(BUTTON_LEFT, false, &mut out));
+        assert_eq!(out, [Out::SinkUp(BUTTON_LEFT)]);
+        out.clear();
+        // Nothing is held after it.
         assert!(e.on_local_move(&hit(1919, 540), &mut out));
     }
 
@@ -1901,6 +1938,7 @@ pub(crate) mod tests {
                     "{out:?}"
                 );
             } else {
+                // Back onto A, its source: the drag goes on there.
                 e.on_raw_motion(-1, 0, &mut out);
                 assert_eq!(
                     out[..2],
@@ -1915,11 +1953,105 @@ pub(crate) mod tests {
                 );
                 assert_eq!(out[2..4], [Out::Send(Msg::Leave), Out::Target(10)]);
                 out.clear();
-                // Its release afterwards goes nowhere.
                 assert!(e.on_button(BUTTON_LEFT, false, &mut out));
-                assert!(out.is_empty(), "{out:?}");
+                assert_eq!(
+                    out,
+                    [Out::Send(Msg::Button {
+                        button: BUTTON_LEFT,
+                        down: false
+                    })]
+                );
             }
         }
+    }
+
+    /// server | A | B with a drag of `a.txt` begun on B and relayed to A,
+    /// the cursor on A's right border: the engine and its copy id.
+    fn relayed_from_b_to_a() -> (Engine, Arc<RemoteDrag>, u64) {
+        let r = RemoteDrag::new();
+        let (e, _s) = row();
+        let mut e = e.with_remote_drag(r.clone());
+        let mut out = Vec::new();
+        assert!(e.on_local_move(&hit(1919, 300), &mut out));
+        e.on_raw_motion(1919, 0, &mut out);
+        e.on_raw_motion(1, 0, &mut out);
+        assert!(e.on_button(BUTTON_LEFT, true, &mut out));
+        assert!(r.set_over(20, 0, vec!["a.txt".into()]));
+        out.clear();
+        e.on_raw_motion(-1, 0, &mut out);
+        let id = drag_send(&out);
+        assert!(out.contains(&Out::Send(Msg::DragFiles {
+            transfer_id: id,
+            names: vec!["a.txt".into()]
+        })));
+        (e, r, id)
+    }
+
+    #[test]
+    fn a_drag_relayed_to_a_client_goes_on_to_the_server_with_the_cursor() {
+        let (mut e, _r, id) = relayed_from_b_to_a();
+        let mut out = Vec::new();
+        // No report from A: the drag it was relayed is known here.
+        e.on_raw_motion(-1919, 0, &mut out);
+        out.clear();
+        e.on_raw_motion(-1, 0, &mut out);
+        assert!(!e.is_remote());
+        assert!(
+            !out.iter()
+                .any(|o| matches!(o, Out::Send(Msg::DragSend { .. }))),
+            "A is not its source: {out:?}"
+        );
+        assert_eq!(
+            out[..2],
+            [
+                Out::Send(Msg::DragCancel { transfer_id: id }),
+                Out::Send(Msg::Button {
+                    button: BUTTON_LEFT,
+                    down: false
+                }),
+            ],
+            "A lets go of its drag of it first: {out:?}"
+        );
+        assert_eq!(
+            out.last(),
+            Some(&Out::SinkStart {
+                id,
+                names: vec!["a.txt".into()],
+                buttons: bit(BUTTON_LEFT)
+            }),
+            "{out:?}"
+        );
+        out.clear();
+        // Its release is the drop on the server.
+        assert!(e.on_button(BUTTON_LEFT, false, &mut out));
+        assert_eq!(out, [Out::SinkUp(BUTTON_LEFT)]);
+    }
+
+    #[test]
+    fn a_drag_relayed_to_a_client_goes_on_from_the_server_as_it_came() {
+        let (mut e, _r, id) = relayed_from_b_to_a();
+        let mut out = Vec::new();
+        e.on_raw_motion(-1920, 0, &mut out);
+        assert!(!e.is_remote());
+        out.clear();
+        // Out again onto A with the button held: relayed to A again.
+        assert!(e.on_local_move(&hit(1919, 300), &mut out));
+        assert!(
+            out.contains(&Out::Send(Msg::DragFiles {
+                transfer_id: id,
+                names: vec!["a.txt".into()]
+            })),
+            "{out:?}"
+        );
+        out.clear();
+        assert!(e.on_button(BUTTON_LEFT, false, &mut out));
+        assert_eq!(
+            out,
+            [Out::Send(Msg::Button {
+                button: BUTTON_LEFT,
+                down: false
+            })]
+        );
     }
 
     #[test]

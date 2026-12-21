@@ -545,6 +545,10 @@ impl<H: Host + Clone + 'static> Dropper<H> {
             .root
             .as_ref()
             .map(|r| r.join(clip::files::dir_name(id)));
+        if self.handed_on == Some(id) {
+            // Back here after it went on to a client and on from there.
+            self.handed_on = None;
+        }
         self.started = Some(id);
         self.ctl.files(id, &names, dir.as_deref());
         match self.ctl.cmd(Input::Button { button, down: true }) {
