@@ -17,6 +17,11 @@ use windows_sys::Win32::Graphics::Gdi::{
     MonitorFromPoint,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSFreeMemory,
+    WTSINFOEXW, WTSQuerySessionInformationW, WTSRegisterSessionNotification, WTSSessionInfoEx,
+    WTSUnRegisterSessionNotification,
+};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::HiDpi::{
@@ -44,9 +49,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, UnregisterClassW,
     WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_INPUT, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WM_XBUTTONDOWN,
-    WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP, WindowFromPoint, XBUTTON1, XBUTTON2,
+    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WM_WTSSESSION_CHANGE,
+    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WindowFromPoint, XBUTTON1, XBUTTON2,
 };
 
 use crate::edge::Rect;
@@ -54,6 +59,7 @@ use crate::engine::{Engine, Out};
 use crate::helper::{self, Answer, INJECTED, INJECTED_SINK};
 use crate::layout::{self, Entry, Plan, Root};
 use crate::pointer::{self, Anchor};
+use crate::session_lock;
 use crate::{Capture, CaptureParams, Event, MotionOut, ServerError, SinkSlot};
 
 /// Posted to the capture thread to end it.
@@ -996,6 +1002,52 @@ fn log_screens(plan: &Plan) {
     }
 }
 
+/// Whether this session is locked or not the active one (see
+/// [`session_lock::windows_held`]); `None` when Windows does not tell.
+fn session_held() -> Option<bool> {
+    let mut buf: *mut u16 = null_mut();
+    let mut len = 0u32;
+    // SAFETY: Windows allocates the buffer, read as the structure it holds
+    // when long enough, and freed here.
+    unsafe {
+        if WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            WTS_CURRENT_SESSION,
+            WTSSessionInfoEx,
+            &mut buf,
+            &mut len,
+        ) == 0
+            || buf.is_null()
+        {
+            return None;
+        }
+        let held = (len as usize >= size_of::<WTSINFOEXW>()).then(|| {
+            let info = &*(buf as *const WTSINFOEXW);
+            let l1 = info.Data.WTSInfoExLevel1;
+            (info.Level == 1).then(|| session_lock::windows_held(l1.SessionState, l1.SessionFlags))
+        });
+        WTSFreeMemory(buf.cast());
+        held.flatten()
+    }
+}
+
+/// Looks at whether this session is locked or not the active one; once it
+/// is, brings the cursor back to the server.
+fn follow_session() {
+    let Some(held) = session_held() else {
+        return;
+    };
+    if session_lock::set(held) && held {
+        warp(
+            with_ctx(|c| {
+                c.engine.check_lock(&mut c.out);
+                c.flush()
+            })
+            .flatten(),
+        );
+    }
+}
+
 fn warp(to: Option<(i32, i32)>) {
     if let Some((x, y)) = to {
         put_cursor(x, y);
@@ -1285,7 +1337,12 @@ unsafe extern "system" fn wnd_proc(
                 );
             }
         }
+        WM_WTSSESSION_CHANGE => {
+            follow_session();
+            return 0;
+        }
         WM_TIMER if wparam == STATS_TIMER => {
+            follow_session();
             let remote = with_ctx(|c| {
                 if c.mouse_hook_lost() {
                     rehook_mouse();
@@ -1584,6 +1641,8 @@ struct Resources {
     raw_registered: bool,
     /// Tells us when another window comes to the front.
     foreground: HWINEVENTHOOK,
+    /// The window gets the session's notifications (`WM_WTSSESSION_CHANGE`).
+    session_notes: bool,
 }
 
 impl Resources {
@@ -1622,6 +1681,7 @@ impl Resources {
             hwnd,
             raw_registered: false,
             foreground: null_mut(),
+            session_notes: false,
         };
         if hwnd.is_null() {
             return Err(format!(
@@ -1644,6 +1704,9 @@ impl Resources {
         let mut res = res;
         res.raw_registered = true;
         unsafe { SetTimer(hwnd, STATS_TIMER, 1000, None) };
+        // The lock comes at once through these, else at the timer.
+        res.session_notes =
+            unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) } != 0;
         Ok(res)
     }
 
@@ -1705,6 +1768,9 @@ impl Drop for Resources {
                     hwndTarget: null_mut(),
                 };
                 RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32);
+            }
+            if self.session_notes {
+                WTSUnRegisterSessionNotification(self.hwnd);
             }
             if !self.hwnd.is_null() {
                 KillTimer(self.hwnd, STATS_TIMER);
@@ -1775,6 +1841,7 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
     }
     let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
     let _ = log_tx.send("input capture started".into());
+    follow_session();
 
     let mut msg: MSG = unsafe { zeroed() };
     loop {

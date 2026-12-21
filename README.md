@@ -148,6 +148,12 @@ loss and 2 ms jitter Floe is lowest at both rates, at the median and at the
   that path out of KDE's clipboard history (Klipper).
 - Back at once: press Scroll Lock on the server to bring the cursor straight
   back. A Mac sees a PC keyboard's Scroll Lock as F14, so press F14 there.
+- Locked server: while the server is locked, or another user's session has
+  its screen, the cursor comes back to the server and does not go over, so
+  no one at the locked server works a client. On Windows it comes back as
+  the server locks; on Linux (GNOME and KDE Plasma, which tell logind) and
+  macOS at the next move or key there. A client's own lock screen still
+  takes the server's mouse and keyboard.
 - When the connection drops: every key and button held on the client is
   released, the server takes its mouse back, and the client keeps
   reconnecting. A client also notices within a few seconds when the server
@@ -260,8 +266,14 @@ loss and 2 ms jitter Floe is lowest at both rates, at the median and at the
    service, which lets the cursor go over to a client while a window run as
    administrator, such as Task Manager, is in front: Windows keeps the mouse
    and keyboard from Floe then. The service reads them only then, and only
-   while the cursor is on a client; a program running under your account
-   could then also read what is typed into windows run as administrator.
+   while the cursor is on a client, and hands them only to Floe: a window
+   of the very program the service runs (the same version), in the session
+   at the console. A program running under your account can still start
+   Floe and put its own code into it, and so read what is typed into
+   windows run as administrator; the check keeps out only programs that do
+   not go that far. After updating Floe, update the service too when the
+   settings window says it is another version, or the cursor stops at the
+   border again while such a window is in front.
    The server's own UAC prompts and lock and logon screens take its mouse
    and keyboard as they are. Its box on a server is **Also while a window
    run as administrator is in front**.

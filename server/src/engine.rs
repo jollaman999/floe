@@ -2,6 +2,7 @@
 //! which client screen the cursor is on and what is sent to it.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use proto::{BUTTON_FORWARD, BUTTON_LEFT, Msg};
@@ -10,6 +11,7 @@ use crate::drag::{DragState, RemoteDrag};
 use crate::edge::{self, Border, Size, Step};
 use crate::keymap;
 use crate::layout::{self, Entry, Hop, Live, Plan, Present, Root};
+use crate::session_lock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeaveReason {
@@ -19,6 +21,9 @@ pub enum LeaveReason {
     Gone,
     /// The capture is stopping (quit, or the session ended).
     Stopped,
+    /// The server's session is locked or not at the console (see
+    /// `session_lock`).
+    Locked,
 }
 
 /// What the capture layer has to do after an event.
@@ -146,6 +151,9 @@ pub struct Engine {
     source_scale_pct: u16,
     source_size: Option<(u32, u32)>,
     remainder: (i64, i64),
+    /// Set while the server's session is locked or not at the console: the
+    /// cursor comes back and stays on the server.
+    lock: &'static AtomicBool,
 }
 
 /// How long after a crossing a file drag the source reports is still
@@ -169,7 +177,11 @@ fn scale(d: i32, (num, den): (u32, u32), rem: &mut i64) -> i32 {
 }
 
 impl Engine {
+    /// Starts following whether the server's session is locked, where a
+    /// thread does that (see `session_lock`).
     pub(crate) fn new(shared: layout::Shared) -> Self {
+        #[cfg(not(test))]
+        session_lock::watch();
         let seen = (shared.live.generation(), shared.live.read());
         Self {
             plan: shared.plan,
@@ -194,6 +206,7 @@ impl Engine {
             source_scale_pct: 100,
             source_size: None,
             remainder: (0, 0),
+            lock: &session_lock::LOCKED,
         }
     }
 
@@ -305,7 +318,7 @@ impl Engine {
     /// connected client. Buttons held are not looked at. Does not go over.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn would_enter(&mut self, hits: &[Entry]) -> bool {
-        if self.is_remote() {
+        if self.is_remote() || self.locked() {
             return false;
         }
         let generation = self.live.generation();
@@ -323,10 +336,12 @@ impl Engine {
     }
 
     /// Reads which clients are connected if that changed, and comes back to the
-    /// server if the client the cursor is on is gone. When the same client
+    /// server if the client the cursor is on is gone, or the server's session
+    /// is locked (see [`Engine::check_lock`]). When the same client
     /// connected again in its place, the cursor stays and goes over to the
     /// new session.
     fn check_live(&mut self, out: &mut Vec<Out>) {
+        self.check_lock(out);
         let generation = self.live.generation();
         if generation == self.seen.0 {
             return;
@@ -375,14 +390,15 @@ impl Engine {
     /// button of a drag that came over from a client and is not let go yet
     /// does not hold the cursor either: that drag goes on to the client,
     /// relayed as one from a client to another, and its button-up there is
-    /// that client's drop.
+    /// that client's drop. While the server's session is locked the cursor
+    /// does not go over.
     pub fn on_local_move(&mut self, hits: &[Entry], out: &mut Vec<Out>) -> bool {
         let was_remote = self.is_remote();
         self.check_live(out);
         if was_remote {
             return true;
         }
-        if hits.is_empty() {
+        if hits.is_empty() || self.locked() {
             return false;
         }
         let file_drag = self.drag.as_ref().is_some_and(|d| d.file_drag());
@@ -883,6 +899,19 @@ impl Engine {
         }
     }
 
+    /// Comes back to the server, if remote, while the server's session is
+    /// locked or not at the console. Each event does this first; the
+    /// capture calls it too when it learns of the lock.
+    pub fn check_lock(&mut self, out: &mut Vec<Out>) {
+        if self.locked() {
+            self.leave(LeaveReason::Locked, out);
+        }
+    }
+
+    fn locked(&self) -> bool {
+        self.lock.load(Ordering::Relaxed)
+    }
+
     /// Leaves remote mode, if in it, before the capture stops.
     pub fn release(&mut self, out: &mut Vec<Out>) {
         self.leave(LeaveReason::Stopped, out);
@@ -1023,6 +1052,53 @@ pub(crate) mod tests {
             }]
         );
         assert!(!e.is_remote());
+    }
+
+    #[test]
+    fn a_locked_session_brings_the_cursor_back_and_keeps_it_on_the_server() {
+        static LOCK: AtomicBool = AtomicBool::new(false);
+        let left = |out: &[Out]| {
+            out.iter().any(|o| {
+                matches!(
+                    o,
+                    Out::Left {
+                        reason: LeaveReason::Locked,
+                        ..
+                    }
+                )
+            })
+        };
+        // Locked while remote: the next event comes back, and goes no further.
+        let (mut e, mut out) = entered();
+        e.lock = &LOCK;
+        LOCK.store(true, Ordering::Relaxed);
+        out.clear();
+        assert!(!e.on_key(VK_A, 0x1E, false, true, &mut out));
+        assert!(left(&out), "{out:?}");
+        assert!(!out.iter().any(|o| matches!(o, Out::Send(Msg::Key { .. }))));
+        assert!(!e.is_remote());
+        // The capture learns of the lock: it comes back at once.
+        LOCK.store(false, Ordering::Relaxed);
+        let (mut e, mut out) = entered();
+        e.lock = &LOCK;
+        LOCK.store(true, Ordering::Relaxed);
+        out.clear();
+        e.check_lock(&mut out);
+        assert!(left(&out), "{out:?}");
+        assert!(!e.is_remote());
+        // While locked the cursor does not go over, nor would it.
+        out.clear();
+        assert!(!e.would_enter(&hit(1919, 540)));
+        assert!(!e.on_local_move(&hit(1919, 540), &mut out));
+        e.on_raw_motion(50, 0, &mut out);
+        assert!(!e.on_wheel(0, WHEEL_DELTA, &mut out));
+        assert!(out.is_empty(), "{out:?}");
+        assert!(!e.is_remote());
+        // Unlocked, it goes over again.
+        LOCK.store(false, Ordering::Relaxed);
+        assert!(e.would_enter(&hit(1919, 540)));
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        assert!(e.is_remote());
     }
 
     #[test]

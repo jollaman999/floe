@@ -29,7 +29,9 @@ pub const AGENT_CLASS: &str = "FloeServerHelper";
 
 const WM_APP: u32 = 0x8000;
 /// Server to helper (posted): wparam the server's window. The helper
-/// answers with [`RAISED`].
+/// answers with [`RAISED`], and takes the window as the server's only when
+/// its process is in the session at the console and runs the helper's own
+/// program ([`same_program`]).
 pub const HELLO: u32 = WM_APP + 0x40;
 /// Server to helper (posted): wparam the server's window, lparam 1 to hand
 /// it the input, 0 to stop.
@@ -219,6 +221,27 @@ impl Passed {
     }
 }
 
+/// Whether the programs at `a` and `b` are the same, byte for byte.
+pub fn same_program(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let (mut a, mut b) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
+    if a.metadata()?.len() != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut x, mut y) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
+    loop {
+        let n = a.read(&mut x)?;
+        if n == 0 {
+            // As long as `a`: `b` has no more either, unless it grew.
+            return Ok(b.read(&mut y[..1])? == 0);
+        }
+        b.read_exact(&mut y[..n])?;
+        if x[..n] != y[..n] {
+            return Ok(false);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,5 +351,33 @@ mod tests {
         assert!(!ours(0));
         assert!(ours(INJECTED));
         assert!(ours(INJECTED_SINK));
+    }
+
+    #[test]
+    fn only_the_same_program_byte_for_byte_is_the_same() {
+        let dir = std::env::temp_dir().join(format!("floe-same-program-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        let mut changed = big.clone();
+        changed[299_999] ^= 1;
+        let files = [
+            ("a", &big[..]),
+            ("b", &big[..]),
+            ("changed", &changed[..]),
+            ("short", &big[..1000]),
+        ];
+        for (name, bytes) in files {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        let same = |a: &str, b: &str| same_program(&dir.join(a), &dir.join(b));
+        assert!(same("a", "b").unwrap());
+        assert!(!same("a", "changed").unwrap(), "one byte at the end");
+        assert!(!same("a", "short").unwrap(), "a beginning of it");
+        assert!(!same("short", "a").unwrap());
+        assert!(same("a", "missing").is_err());
+        for (name, _) in files {
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+        std::fs::remove_dir(&dir).unwrap();
     }
 }

@@ -6,14 +6,27 @@
 //! window above the user's integrity level is in front, puts the cursor
 //! where the server asks, and hooks the mouse and keyboard only while that
 //! server asks for the input and such a window is in front.
+//!
+//! Any program of the user can post to the window. A window says hello as
+//! the server only when its process runs in the session at the console and
+//! its program is this helper's, byte for byte (see [`trusted`]); the
+//! others' messages are dropped. That keeps out a program that posts from a
+//! window of its own. It does not keep out one that starts Floe and puts
+//! its code into it: a program of the user can do that, and no check of
+//! the helper's tells it apart.
 
 use std::cell::RefCell;
-use std::ffi::c_void;
+use std::ffi::{OsString, c_void};
 use std::mem::{size_of, zeroed};
+use std::os::windows::ffi::OsStringExt;
+use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::RemoteDesktop::{
+    ProcessIdToSessionId, WTSGetActiveConsoleSessionId,
+};
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
@@ -47,6 +60,8 @@ struct State {
     raised_now: Box<dyn Fn() -> bool>,
     /// The server's window, once it said hello.
     server: HWND,
+    /// The last window whose hello was refused (see [`trusted`]).
+    refused: HWND,
     /// The server asks for the input.
     wants: bool,
     /// As last told the server.
@@ -65,8 +80,8 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
     STATE.with(|s| s.try_borrow_mut().ok()?.as_mut().map(f))
 }
 
-/// The process of the window `w` and its program, for the log.
-fn owner_of(w: HWND) -> String {
+/// The process of the window `w` and its program, if Windows tells.
+fn image_of(w: HWND) -> (u32, Option<PathBuf>) {
     let mut pid = 0u32;
     // SAFETY: plain calls; the handle is closed before returning and the
     // path is read from the buffer it was written into.
@@ -74,7 +89,7 @@ fn owner_of(w: HWND) -> String {
         GetWindowThreadProcessId(w, &mut pid);
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if process.is_null() {
-            return format!("process {pid}");
+            return (pid, None);
         }
         let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
@@ -82,13 +97,46 @@ fn owner_of(w: HWND) -> String {
             QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len)
                 != 0;
         CloseHandle(process);
-        if !read {
-            return format!("process {pid}");
-        }
-        format!(
-            "process {pid}, {}",
-            String::from_utf16_lossy(&buf[..len as usize])
-        )
+        let path = read.then(|| PathBuf::from(OsString::from_wide(&buf[..len as usize])));
+        (pid, path)
+    }
+}
+
+/// The process of the window `w` and its program, for the log.
+fn owner_of(w: HWND) -> String {
+    match image_of(w) {
+        (pid, Some(path)) => format!("process {pid}, {}", path.display()),
+        (pid, None) => format!("process {pid}"),
+    }
+}
+
+/// Whether the window `w` may say hello as the server: its process runs
+/// in the session at the console and its program is this helper's, byte
+/// for byte (another build or version is not). Why not, if not.
+fn trusted(w: HWND) -> Result<(), String> {
+    let (pid, path) = image_of(w);
+    let mut session = u32::MAX;
+    // SAFETY: plain calls; the session is written into a local.
+    let console = unsafe { WTSGetActiveConsoleSessionId() };
+    if unsafe { ProcessIdToSessionId(pid, &mut session) } == 0 || session != console {
+        return Err(format!(
+            "process {pid} is not in the session at the console ({console})"
+        ));
+    }
+    let path = path.ok_or_else(|| format!("the program of process {pid} cannot be read"))?;
+    let own = proto::exe::current_exe().map_err(|e| format!("this helper's program: {e}"))?;
+    match helper::same_program(&path, &own) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!(
+            "{} (process {pid}) is not this helper's program {}",
+            path.display(),
+            own.display()
+        )),
+        Err(e) => Err(format!(
+            "cannot compare {} with {}: {e}",
+            path.display(),
+            own.display()
+        )),
     }
 }
 
@@ -170,10 +218,15 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         helper::HELLO => {
             with_state(|s| {
-                if from.is_null() || unsafe { IsWindow(from) } == 0 {
+                if from.is_null() || unsafe { IsWindow(from) } == 0 || from == s.refused {
                     return;
                 }
                 if from != s.server {
+                    if let Err(why) = trusted(from) {
+                        say(&format!("refused the hello of window {from:?}: {why}"));
+                        s.refused = from;
+                        return;
+                    }
                     say(&format!(
                         "a server said hello: window {from:?} of {}",
                         owner_of(from)
@@ -370,6 +423,7 @@ pub fn run(raised_now: impl Fn() -> bool + 'static) -> Result<(), String> {
             window,
             raised_now: Box::new(raised_now),
             server: null_mut(),
+            refused: null_mut(),
             wants: false,
             raised: false,
             mouse: null_mut(),

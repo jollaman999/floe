@@ -69,6 +69,7 @@ mod pointer;
 mod portal;
 #[cfg(target_os = "linux")]
 mod remote_desktop;
+mod session_lock;
 mod sink;
 #[cfg(windows)]
 mod win;
