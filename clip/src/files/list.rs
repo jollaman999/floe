@@ -836,8 +836,10 @@ pub fn uri_list(paths: &[PathBuf]) -> Vec<u8> {
     out.into_bytes()
 }
 
-/// The URIs of a `text/uri-list`, comment and blank lines left out.
+/// The URIs of a `text/uri-list`, comment and blank lines left out, as is a
+/// NUL byte ending it, which PCManFM (libfm) sends.
 fn uris(data: &[u8]) -> Option<Vec<&str>> {
+    let data = data.strip_suffix(b"\0").unwrap_or(data);
     let text = std::str::from_utf8(data).ok()?;
     Some(
         text.split(['\r', '\n'])
@@ -1095,6 +1097,17 @@ mod tests {
         );
         assert_eq!(parse_gnome_copied_files(b"move\nfile:///x"), None);
         assert_eq!(parse_gnome_copied_files(b"copy"), None);
+
+        // PCManFM (libfm) ends both lists with a NUL byte.
+        assert_eq!(
+            parse_uri_list(b"file:///tmp/a%20b\r\nfile:///tmp/d\0").unwrap(),
+            paths
+        );
+        assert_eq!(
+            parse_gnome_copied_files(b"copy\nfile:///tmp/a%20b\nfile:///tmp/d\0").unwrap(),
+            paths
+        );
+        assert_eq!(parse_uri_list(b"file:///tmp/a\0b"), None);
     }
 
     #[test]

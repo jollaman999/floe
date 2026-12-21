@@ -762,6 +762,59 @@ mod tests {
         assert!(owner.offered.is_empty());
     }
 
+    /// Files copied in PCManFM read as files: libfm ends both of its lists
+    /// with a NUL byte. Needs an X server (`DISPLAY`).
+    #[test]
+    fn files_copied_in_pcmanfm_are_read() {
+        let _display = display();
+        let (conn, window, atoms) = match open() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("no X server here ({e}): X11 clipboard test skipped");
+                return;
+            }
+        };
+        let mut owner = Owner {
+            conn,
+            window,
+            atoms,
+            reader: open().unwrap(),
+            gate: Arc::new(Gate::new()),
+            offered: Formats::new(),
+        };
+        let (sets, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(Wake::new().unwrap());
+        let (stop2, wake2) = (stop.clone(), wake.clone());
+        let thread = thread::spawn(move || owner.run(&rx, &stop2, &wake2));
+        // As PCManFM 1.4.0 (libfm 1.4.1) offered two copied files.
+        let gnome = b"copy\nfile:///home/u/a.txt\nfile:///home/u/b%20c.txt\0".to_vec();
+        let uris = b"file:///home/u/a.txt\r\nfile:///home/u/b%20c.txt\0".to_vec();
+        let paths = vec![
+            PathBuf::from("/home/u/a.txt"),
+            PathBuf::from("/home/u/b c.txt"),
+        ];
+        let reader = open().unwrap();
+        for offered in [
+            vec![
+                (MIME_FILES.to_owned(), uris.clone()),
+                (GNOME_FILES.to_owned(), gnome),
+            ],
+            vec![(MIME_FILES.to_owned(), uris)],
+        ] {
+            sets.send(offered).unwrap();
+            wake.wake();
+            thread::sleep(Duration::from_millis(500));
+            let Read::Formats(got) = read(&reader).unwrap() else {
+                panic!("read as a secret");
+            };
+            assert_eq!(files::files_of(&got), Some(paths.clone()));
+        }
+        stop.store(true, Ordering::Release);
+        wake.wake();
+        thread.join().unwrap();
+    }
+
     /// Files put with [`mark::kde_secret_hint`] offer it, for clipboard
     /// history to leave them out; without it they read back as files.
     /// Needs an X server (`DISPLAY`).
