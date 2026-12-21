@@ -1819,10 +1819,7 @@ pub(crate) fn hidden(program: &str) -> Command {
 #[cfg(windows)]
 pub(crate) fn powershell(script: &str, elevated: bool) -> std::io::Result<bool> {
     let script = if elevated {
-        format!(
-            "try {{ $p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop -ArgumentList '-NoProfile','-Command',\"{}\"; exit $p.ExitCode }} catch {{ exit 1 }}",
-            script.replace('"', "`\"")
-        )
+        elevated_script(script)
     } else {
         script.to_string()
     };
@@ -1830,6 +1827,21 @@ pub(crate) fn powershell(script: &str, elevated: bool) -> std::io::Result<bool> 
         .args(["-NoProfile", "-Command", &script])
         .status()
         .map(|s| s.success())
+}
+
+/// The PowerShell that runs `script` in a new PowerShell started through
+/// UAC, waits for it and ends as it did. The script is one argument of the
+/// new PowerShell's command line, quoted as Windows reads it back, and that
+/// line one single-quoted string here: neither PowerShell reads a `$`, a
+/// backtick or a quote of a path in it.
+#[cfg(any(windows, test))]
+fn elevated_script(script: &str) -> String {
+    let line = format!("-NoProfile -Command {}", crate::service::quote_arg(script));
+    format!(
+        "try {{ $p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden \
+         -ErrorAction Stop -ArgumentList {}; exit $p.ExitCode }} catch {{ exit 1 }}",
+        crate::service::ps_quoted(&line)
+    )
 }
 
 /// Whether Floe starts at login.
@@ -1931,9 +1943,78 @@ fn do_install(role: &str) -> Result<PathBuf, Error> {
         if !powershell(&rules, true).unwrap_or(false) {
             return Err(Error::Firewall(bin));
         }
+        if let Some(asked) = firewall_asked() {
+            let _ = fs::remove_file(asked);
+        }
     }
     Ok(bin)
 }
+
+/// Beside the settings: the port a server started as the installed Floe
+/// last asked Windows to let in on ([`allow_server`]), while that was not
+/// done since.
+#[cfg(windows)]
+fn firewall_asked() -> Option<PathBuf> {
+    Some(config::path()?.with_file_name("firewall.asked"))
+}
+
+/// Install makes the server's firewall rules only for a server: one
+/// installed as a client and turned into a server since, in the settings
+/// window or the settings file, has none, and its clients cannot connect.
+/// Started as the installed Floe, a server without its rules for the port
+/// it listens on asks for them (UAC), on a thread of its own, once for that
+/// port: declined, it is not asked again at each login, until a client
+/// starts here or the port changes; Install again asks once more. Left as
+/// they are when a client starts: a UAC prompt at each change of role for
+/// rules that only let Floe's own program in on the server's port.
+#[cfg(windows)]
+pub fn allow_server(role: &str) {
+    let Some(asked) = firewall_asked() else {
+        return;
+    };
+    if role != "server" {
+        let _ = fs::remove_file(&asked);
+        return;
+    }
+    let port = server_port();
+    let said = fs::read_to_string(&asked).ok();
+    if !asks_server_rules(role, compared(), said.as_deref(), port) {
+        return;
+    }
+    let Some(bin) = user_program() else {
+        return;
+    };
+    let asking = move || {
+        if powershell(&server_rules_found(port), false).unwrap_or(false) {
+            return;
+        }
+        // Noted before the prompt: a server started again meanwhile (the
+        // settings saved once more) does not ask too.
+        let _ = fs::write(&asked, port.to_string());
+        eprintln!(
+            "floe: asking Windows to allow the server through the firewall \
+             (TCP and UDP port {port}, on private, domain and public networks)"
+        );
+        if powershell(&firewall_rules(&bin, port), true).unwrap_or(false) {
+            let _ = fs::remove_file(&asked);
+            eprintln!("floe: Windows Firewall lets the server in on port {port}");
+        } else {
+            eprintln!(
+                "floe: the firewall was not allowed (UAC cancelled?): clients cannot \
+                 connect until it is; Install again in the settings window asks once more"
+            );
+        }
+    };
+    if let Err(e) = std::thread::Builder::new()
+        .name("firewall".into())
+        .spawn(asking)
+    {
+        eprintln!("floe: cannot ask to allow the server through the firewall: {e}");
+    }
+}
+
+#[cfg(not(windows))]
+pub fn allow_server(_role: &str) {}
 
 /// The Start menu entry: it runs `bin` through conhost, without a
 /// console window, shows the program's icon, and carries the app id of
@@ -2111,19 +2192,75 @@ fn do_uninstall(purge: bool) -> Vec<(Part, Result<(), Error>)> {
             out.push((Part::Settings, said(remove_dir(&dir))));
         }
     }
-    // Asks for UAC only when a server installed rules.
-    if powershell(
-        "if (-not (Get-NetFirewallRule -DisplayName 'Floe server (TCP)','Floe server (UDP)' -ErrorAction SilentlyContinue)) { exit 1 }",
-        false,
-    )
-    .unwrap_or(false)
-    {
-        let _ = powershell(
-            "Remove-NetFirewallRule -DisplayName 'Floe server (TCP)','Floe server (UDP)','Floe (UDP)' -ErrorAction SilentlyContinue",
-            true,
-        );
+    // Asks for UAC only when a server installed rules, or the input helper
+    // made the user's Floe's and was turned off before.
+    let (found, gone) = uninstall_firewall();
+    if powershell(&found, false).unwrap_or(false) {
+        let _ = powershell(&gone, true);
     }
     out
+}
+
+/// Whether a server or client starting as `role`, this program being as
+/// `compared` to the installed one, asks Windows to let the server in on
+/// `port`, the asking noted for the port `asked` says.
+#[cfg(any(windows, test))]
+fn asks_server_rules(role: &str, compared: Compared, asked: Option<&str>, port: u16) -> bool {
+    role == "server"
+        && matches!(compared, Compared::Installed | Compared::Managed)
+        && asked.map(str::trim) != Some(port.to_string().as_str())
+}
+
+/// The PowerShell that ends 1 unless the server's rules are there for
+/// `port`.
+#[cfg(any(windows, test))]
+fn server_rules_found(port: u16) -> String {
+    let names: Vec<String> = SERVER_RULES
+        .iter()
+        .map(|n| crate::service::ps_quoted(n))
+        .collect();
+    format!(
+        "$f = Get-NetFirewallRule -DisplayName {} -ErrorAction SilentlyContinue | \
+         Get-NetFirewallPortFilter; \
+         if (@($f | Where-Object {{ $_.LocalPort -eq '{port}' }}).Count -lt 2) {{ exit 1 }}",
+        names.join(",")
+    )
+}
+
+/// The firewall rules a server's install makes.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const SERVER_RULES: [&str; 2] = ["Floe server (TCP)", "Floe server (UDP)"];
+
+/// The firewall rules uninstalling takes away: the server's, and the
+/// user's Floe's the input helper made, left when the helper was turned
+/// off before.
+#[cfg(any(windows, test))]
+const UNINSTALL_RULES: [&str; 3] = [
+    SERVER_RULES[0],
+    SERVER_RULES[1],
+    crate::service::FLOE_UDP_RULE,
+];
+
+/// The PowerShell uninstalling runs to tell whether a firewall rule of
+/// Floe's is left, ending 1 when none is, and the one that takes them
+/// away, through UAC.
+#[cfg(any(windows, test))]
+fn uninstall_firewall() -> (String, String) {
+    (
+        rules_found(&UNINSTALL_RULES),
+        crate::service::udp_rules_gone(&UNINSTALL_RULES),
+    )
+}
+
+/// The PowerShell that ends 1 when no firewall rule named in `names` is
+/// there.
+#[cfg(any(windows, test))]
+fn rules_found(names: &[&str]) -> String {
+    let names: Vec<String> = names.iter().map(|n| crate::service::ps_quoted(n)).collect();
+    format!(
+        "if (-not (Get-NetFirewallRule -DisplayName {} -ErrorAction SilentlyContinue)) {{ exit 1 }}",
+        names.join(",")
+    )
 }
 
 /// The launch agent's name, as launchd and `launchctl` know it.
@@ -3009,8 +3146,168 @@ mod firewall_tests {
             );
             assert!(r.contains(&rule), "{r}");
         }
-        // Passed inside double quotes to the elevated PowerShell.
-        assert!(!r.contains('"'), "{r}");
+    }
+
+    /// What PowerShell reads from the single-quoted string at the start
+    /// of `s`, and what follows it.
+    fn ps_unquoted(s: &str) -> (String, &str) {
+        let mut out = String::new();
+        let mut rest = s.strip_prefix('\'').expect("a single-quoted string");
+        loop {
+            let at = rest.find('\'').expect("a closing quote");
+            out.push_str(&rest[..at]);
+            rest = &rest[at + 1..];
+            match rest.strip_prefix('\'') {
+                Some(r) => {
+                    out.push('\'');
+                    rest = r;
+                }
+                None => return (out, rest),
+            }
+        }
+    }
+
+    /// `line` split into arguments as `CommandLineToArgvW` does.
+    fn argv(line: &str) -> Vec<String> {
+        let mut args = Vec::new();
+        let mut chars = line.chars().peekable();
+        loop {
+            while chars.next_if(|c| *c == ' ' || *c == '\t').is_some() {}
+            if chars.peek().is_none() {
+                return args;
+            }
+            let (mut arg, mut quoted) = (String::new(), false);
+            while let Some(&c) = chars.peek() {
+                if !quoted && (c == ' ' || c == '\t') {
+                    break;
+                }
+                chars.next();
+                match c {
+                    '\\' => {
+                        let mut n = 1;
+                        while chars.next_if_eq(&'\\').is_some() {
+                            n += 1;
+                        }
+                        if chars.peek() == Some(&'"') {
+                            arg.extend(std::iter::repeat_n('\\', n / 2));
+                            if n % 2 == 1 {
+                                chars.next();
+                                arg.push('"');
+                            }
+                        } else {
+                            arg.extend(std::iter::repeat_n('\\', n));
+                        }
+                    }
+                    '"' if quoted && chars.peek() == Some(&'"') => {
+                        chars.next();
+                        arg.push('"');
+                    }
+                    '"' => quoted = !quoted,
+                    c => arg.push(c),
+                }
+            }
+            args.push(arg);
+        }
+    }
+
+    /// The command line the elevated PowerShell is started with, as
+    /// `elevated_script` gives it to `Start-Process` in one string.
+    fn elevated_line(outer: &str) -> String {
+        let at = outer.find("-ArgumentList ").expect("-ArgumentList") + "-ArgumentList ".len();
+        let (line, rest) = ps_unquoted(&outer[at..]);
+        assert!(rest.starts_with("; exit $p.ExitCode }"), "{outer}");
+        line
+    }
+
+    #[test]
+    fn the_elevated_powershell_gets_the_script_as_written() {
+        let program = r"C:\Users\a$x `b'c  d\floe.exe";
+        let script = format!(
+            "{}; Write-Output \"done\" ",
+            firewall_rules(Path::new(program), 24900)
+        );
+        let outer = elevated_script(&script);
+        assert!(
+            outer.starts_with(
+                "try { $p = Start-Process powershell -Verb RunAs -Wait -PassThru \
+                 -WindowStyle Hidden -ErrorAction Stop -ArgumentList '"
+            ),
+            "{outer}"
+        );
+        let line = elevated_line(&outer);
+        assert_eq!(
+            argv(&line),
+            ["-NoProfile", "-Command", script.as_str()],
+            "{line}"
+        );
+        // The outer PowerShell reads nothing in the script: it is inside
+        // its single-quoted string.
+        let before = &outer[..outer.find("-ArgumentList '").unwrap()];
+        assert!(!before.contains("$x") && !before.contains('`'), "{outer}");
+        let after = &outer[outer.find("; exit $p.ExitCode").unwrap()..];
+        assert!(!after.contains("$x") && !after.contains('`'), "{after}");
+        // The program path survives inside the inner script, quote doubled.
+        assert!(
+            script.contains(r"-Program 'C:\Users\a$x `b''c  d\floe.exe'"),
+            "{script}"
+        );
+    }
+
+    #[test]
+    fn the_argv_reader_reads_as_windows_does() {
+        assert_eq!(argv(r#"a "b c" d"#), ["a", "b c", "d"]);
+        assert_eq!(argv(r#""a\"b""#), [r#"a"b"#]);
+        assert_eq!(argv(r#""a\\" b"#), [r"a\", "b"]);
+        assert_eq!(argv(r"a\\b"), [r"a\\b"]);
+        assert_eq!(ps_unquoted("'it''s' x"), ("it's".to_string(), " x"));
+    }
+
+    #[test]
+    fn uninstalling_looks_for_every_rule_it_takes_away() {
+        let (check, gone) = uninstall_firewall();
+        assert_eq!(
+            check,
+            "if (-not (Get-NetFirewallRule -DisplayName 'Floe server (TCP)',\
+             'Floe server (UDP)','Floe (UDP)' -ErrorAction SilentlyContinue)) { exit 1 }"
+        );
+        assert_eq!(
+            gone,
+            "Remove-NetFirewallRule -DisplayName 'Floe server (TCP)','Floe server (UDP)',\
+             'Floe (UDP)' -ErrorAction SilentlyContinue"
+        );
+    }
+
+    #[test]
+    fn a_server_started_as_the_installed_floe_asks_for_its_rules_once_per_port() {
+        use Compared::*;
+        for (role, compared, asked, port, asks) in [
+            ("server", Installed, None, 24900, true),
+            ("server", Managed, None, 24900, true),
+            ("server", Installed, Some("24900"), 24900, false),
+            ("server", Installed, Some("24900\n"), 24900, false),
+            ("server", Installed, Some("24900"), 25000, true),
+            ("client", Installed, None, 24900, false),
+            ("server", Older, None, 24900, false),
+            ("server", Newer, None, 24900, false),
+            ("server", Same, None, 24900, false),
+            ("server", NotInstalled, None, 24900, false),
+        ] {
+            assert_eq!(
+                asks_server_rules(role, compared, asked, port),
+                asks,
+                "{role} {compared:?} {asked:?} {port}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_rules_are_found_only_for_the_port() {
+        let s = server_rules_found(25000);
+        for name in SERVER_RULES {
+            assert!(s.contains(&format!("'{name}'")), "{s}");
+        }
+        assert!(s.contains("$_.LocalPort -eq '25000'"), "{s}");
+        assert!(s.contains("-lt 2) { exit 1 }"), "{s}");
     }
 
     #[test]

@@ -328,7 +328,7 @@ const HELPER_UDP_RULE: &str = "Floe input helper (UDP)";
 /// The rule that lets the user's Floe take UDP, made with the helper's:
 /// the one Windows made when it asked, as the user's Floe first ran, may
 /// be for some network types alone, or a block.
-const FLOE_UDP_RULE: &str = "Floe (UDP)";
+pub(crate) const FLOE_UDP_RULE: &str = "Floe (UDP)";
 
 /// `s` as a PowerShell string in single quotes, where only a quote is
 /// read, written twice.
@@ -338,7 +338,7 @@ pub(crate) fn ps_quoted(s: &str) -> String {
 
 /// The PowerShell that takes away the firewall rules named `names`, where
 /// there are such.
-fn udp_rules_gone(names: &[&str]) -> String {
+pub(crate) fn udp_rules_gone(names: &[&str]) -> String {
     let names: Vec<String> = names.iter().map(|n| ps_quoted(n)).collect();
     format!(
         "Remove-NetFirewallRule -DisplayName {} -ErrorAction SilentlyContinue",
@@ -376,6 +376,42 @@ fn helper_udp_rules(server: bool, helper: &Path, floe: Option<&Path>) -> String 
         rules.push((FLOE_UDP_RULE, floe));
     }
     udp_rules(&rules)
+}
+
+/// The firewall rules `floe service uninstall` takes away: the helper's,
+/// and with `floe_too`, as Floe goes, the user's Floe's and the server's
+/// too, so that uninstalling asks for one UAC approval, not two.
+fn uninstall_rules(floe_too: bool) -> Vec<&'static str> {
+    let mut rules = vec![HELPER_UDP_RULE];
+    if floe_too {
+        rules.push(FLOE_UDP_RULE);
+        rules.extend(crate::install::SERVER_RULES);
+    }
+    rules
+}
+
+/// The program the elevated `floe service` runs, the one it puts in place
+/// of the helper: this one, at `me`, but the installed one, at `installed`,
+/// when this is older than it (`compared`): a settings window of an older
+/// Floe started by hand would put the helper back to that version.
+fn helper_program(
+    compared: crate::install::Compared,
+    me: PathBuf,
+    installed: Option<PathBuf>,
+) -> PathBuf {
+    match installed {
+        Some(p) if compared == crate::install::Compared::Older => p,
+        _ => me,
+    }
+}
+
+/// The version the helper is to run, as [`helper_program`] has it: this
+/// program's, but the installed one's, `installed`, when this is older.
+fn helper_version(compared: crate::install::Compared, installed: Option<String>) -> String {
+    match installed {
+        Some(v) if compared == crate::install::Compared::Older => v.trim().to_string(),
+        _ => OWN_VERSION.to_string(),
+    }
 }
 
 /// The arguments of the elevated `floe service` without the last
@@ -423,7 +459,13 @@ const OWN_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("FLOE_CO
 /// Whether the version file's `text` names another program than this one:
 /// another version, or another build of this version (its commit).
 fn other_version(text: &str) -> bool {
-    text.trim() != OWN_VERSION
+    other_version_than(text, OWN_VERSION)
+}
+
+/// Whether the version file's `text` names another program than the one
+/// of version `want`.
+fn other_version_than(text: &str, want: &str) -> bool {
+    text.trim() != want.trim()
 }
 
 /// The version the helper runs, as it wrote it in its program's folder
@@ -460,9 +502,12 @@ fn forget_running(dir: &Path) -> std::io::Result<()> {
 /// What is found of a helper that is on: its service `running`, the
 /// version the helper runs ([`running_version`]), and whether the user's
 /// settings changed since it was given them (`stale`). A version not told
-/// is another one than this program's.
-fn on_state(running: bool, version: Option<String>, stale: bool) -> State {
-    let other_version = version.as_deref().is_none_or(other_version);
+/// is another one than `want`, the one the helper is to run
+/// ([`helper_version`]).
+fn on_state(running: bool, version: Option<String>, stale: bool, want: &str) -> State {
+    let other_version = version
+        .as_deref()
+        .is_none_or(|v| other_version_than(v, want));
     State {
         on: true,
         running,
@@ -764,7 +809,11 @@ mod win {
                 Some(given.as_deref().map(str::trim) != Some(sum(&text).as_str()))
             })
             .unwrap_or(false);
-        on_state(running, running_version(&program_dir()), stale)
+        let want = helper_version(
+            crate::install::compared(),
+            crate::install::installed_version(),
+        );
+        on_state(running, running_version(&program_dir()), stale, &want)
     }
 
     /// Runs this program as `floe service ARGS` through UAC and waits for it.
@@ -773,7 +822,9 @@ mod win {
             SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
         };
         use windows::core::PCWSTR;
-        let exe = proto::exe::current_exe().map_err(|e| Problem::NoProgram(e.to_string()))?;
+        let me = proto::exe::current_exe().map_err(|e| Problem::NoProgram(e.to_string()))?;
+        let installed = crate::install::user_program().filter(|p| p.exists());
+        let exe = helper_program(crate::install::compared(), me, installed);
         let params = std::iter::once("service")
             .chain(args.iter().copied())
             .map(quote_arg)
@@ -945,8 +996,8 @@ mod win {
         let code = match *args {
             _ if code != OK => code,
             ["install", ..] | ["config", ..] | ["update"] => allow_udp(floe.map(Path::new)),
-            ["uninstall"] => forget_udp(&[HELPER_UDP_RULE]),
-            ["uninstall", _] => forget_udp(&[HELPER_UDP_RULE, FLOE_UDP_RULE]),
+            ["uninstall"] => forget_udp(&uninstall_rules(false)),
+            ["uninstall", _] => forget_udp(&uninstall_rules(true)),
             _ => code,
         };
         ExitCode::from(code as u8)
@@ -2086,7 +2137,7 @@ mod tests {
     #[test]
     fn the_settings_window_compares_the_version_the_helper_runs() {
         let dir = temp_dir("running");
-        let found = || on_state(true, running_version(&dir), false);
+        let found = || on_state(true, running_version(&dir), false, OWN_VERSION);
         // A helper from before Floe wrote it, or none started since the
         // program was put in place: whatever the version file says.
         std::fs::write(dir.join(VERSION_FILE), OWN_VERSION).unwrap();
@@ -2113,11 +2164,63 @@ mod tests {
         assert_eq!(found().version, None, "nothing said");
         // Stopped is told before the version.
         note_running(&dir).unwrap();
-        let stopped = on_state(false, running_version(&dir), false);
+        let stopped = on_state(false, running_version(&dir), false, OWN_VERSION);
         assert_eq!(gap(true, &stopped), Some(Gap::Stopped));
         forget_running(&dir).unwrap();
         assert_eq!(gap(true, &found()), Some(Gap::OtherVersion));
         forget_running(&dir).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn floe_going_takes_its_server_rules_with_the_helper() {
+        assert_eq!(uninstall_rules(false), [HELPER_UDP_RULE]);
+        assert_eq!(
+            uninstall_rules(true),
+            [
+                HELPER_UDP_RULE,
+                FLOE_UDP_RULE,
+                "Floe server (TCP)",
+                "Floe server (UDP)"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_older_floe_puts_the_installed_one_in_place_of_the_helper() {
+        use crate::install::Compared::*;
+        let me = PathBuf::from(r"C:\Users\u\Downloads\floe.exe");
+        let installed = PathBuf::from(r"C:\Users\u\AppData\Local\floe\floe.exe");
+        assert_eq!(
+            helper_program(Older, me.clone(), Some(installed.clone())),
+            installed
+        );
+        assert_eq!(helper_program(Older, me.clone(), None), me);
+        for c in [Newer, Same, NotInstalled, Managed, Installed] {
+            assert_eq!(
+                helper_program(c, me.clone(), Some(installed.clone())),
+                me,
+                "{c:?}"
+            );
+        }
+        assert_eq!(
+            helper_version(Older, Some("9.9.9 (abc1234)".into())),
+            "9.9.9 (abc1234)"
+        );
+        assert_eq!(helper_version(Older, None), OWN_VERSION);
+        assert_eq!(
+            helper_version(Installed, Some("9.9.9 (abc1234)".into())),
+            OWN_VERSION
+        );
+        // Running the installed version, the helper is not behind there.
+        let s = on_state(
+            true,
+            Some("9.9.9 (abc1234)".into()),
+            false,
+            "9.9.9 (abc1234)",
+        );
+        assert!(!s.other_version, "{s:?}");
+        let s = on_state(true, Some(OWN_VERSION.into()), false, "9.9.9 (abc1234)");
+        assert!(s.other_version, "{s:?}");
     }
 }

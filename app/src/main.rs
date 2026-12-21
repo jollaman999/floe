@@ -599,6 +599,7 @@ fn with_tray(
     update::clean_old();
     install::note_installed_version();
     install::refresh_entries(command);
+    install::allow_server(command);
     notify::start();
     update_check::start();
     if lock.as_ref().is_some_and(|l| l._file.is_some()) {

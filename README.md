@@ -271,7 +271,10 @@ loss and 2 ms jitter Floe is lowest at both rates, at the median and at the
    UAC to let Floe through the firewall: TCP and UDP on the server's port
    (24900 unless changed in the settings), on private, domain and public
    networks alike (the rules "Floe server (TCP)" and "Floe server (UDP)").
-   After changing the port, press **Install again**.
+   Installed as a client and switched to the server later, or with the port
+   changed, the server asks the same way when it starts. If you decline, it
+   does not ask again at every login: press **Install again** to be asked
+   once more.
    On a Windows client, the first install also asks once through UAC for the
    input helper, a Floe service that lets the server's mouse and
    keyboard reach the lock screen, UAC prompts and windows run as
