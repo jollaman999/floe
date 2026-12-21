@@ -220,6 +220,17 @@ impl DragState {
         lock(&self.inner).crossed
     }
 
+    /// The crossed drag `id` goes on with the cursor from the client it
+    /// went to on to another one, its local drag living on: its files are
+    /// sent anew, to that one, and it ends as if it crossed again. Returns
+    /// whether they were still being sent to the one it left.
+    pub fn hand_on(&self, id: u64) -> bool {
+        let mut inner = lock(&self.inner);
+        let sending = inner.crossed == Some(id);
+        inner.crossed = Some(id);
+        sending
+    }
+
     /// Transfer `id` ended (sent, failed or called off): true when it was
     /// the crossed drag's, which is then over.
     pub fn end(&self, id: u64) -> bool {

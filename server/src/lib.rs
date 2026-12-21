@@ -1620,6 +1620,10 @@ struct Hub<F, C> {
     /// The files of the drag that crossed last, by transfer, until its
     /// `DragFiles` goes to a client.
     dragged: Option<(u64, Vec<PathBuf>)>,
+    /// The files of the drag that crossed last, by transfer, once they went
+    /// to a client and while its local drag lives on: the drag may go on
+    /// to another client with the cursor (see [`Hub::hand_on`]).
+    own_drag: Option<(u64, Vec<PathBuf>)>,
     /// The relayed copy handed to the drop on the server last (its id,
     /// source session and paths): its drag may still go on to a client
     /// with the cursor (see [`Hub::relay_on_from_server`]).
@@ -1631,7 +1635,8 @@ struct Hub<F, C> {
     /// says of them after, as it lets go of its drag, is not passed on.
     left: VecDeque<(u64, u64)>,
     /// A copy whose sending to the client its drag went on from was
-    /// stopped: the first failure told of it is that sending's.
+    /// stopped: the first end told of it, failed or, when it was all sent
+    /// just before, done, is that sending's.
     stale_send: Option<u64>,
     /// A drag that went on to a client whose `DragFiles` is still to go
     /// there, and its copy's source and paths when they are here: sent on
@@ -1708,6 +1713,7 @@ where
             files: None,
             early_files: Vec::new(),
             dragged: None,
+            own_drag: None,
             sunk: None,
             kept: None,
             left: VecDeque::new(),
@@ -1767,6 +1773,9 @@ where
                 Event::Files(session, conn, socket) => self.files_from(session, conn, socket),
                 Event::DragEnded(id) => {
                     log!("drag of copy {id:016x} over: ending the local drag");
+                    if self.own_drag.as_ref().is_some_and(|(o, _)| *o == id) {
+                        self.own_drag = None;
+                    }
                     if let Some(s) = &mut self.source {
                         s.end_drag();
                     }
@@ -2056,7 +2065,9 @@ where
     /// drag from now on is not passed on. The copy goes on as it comes
     /// from its source: where the drag went gets it once it is in, or at
     /// once when it is in here already. A drag whose copy is called off or
-    /// gone is called off where it went.
+    /// gone is called off where it went. A drag from the server's own
+    /// source (see [`Hub::own_drag`]) has its files sent anew from here to
+    /// the client it went to, as when it first crossed.
     fn hand_on(&mut self, from: u64, id: u64, to: Option<u64>) {
         let where_to = match to {
             Some(s) => format!("client {:?}", self.name_of(s)),
@@ -2071,6 +2082,18 @@ where
             self.left.pop_front();
         }
         self.left.push_back((id, from));
+        if let Some((_, paths)) = self.own_drag.as_ref().filter(|(o, _)| *o == id) {
+            let paths = paths.clone();
+            if self.drag.hand_on(id) {
+                // Still being sent to `from`: stopped there.
+                if let Some(f) = self.files.as_ref().and_then(|f| f.of(from)) {
+                    f.cancel_sending(id);
+                }
+                self.stale_send = Some(id);
+            }
+            self.dragged = Some((id, paths));
+            return;
+        }
         let kept = match self.kept.take() {
             Some(k) if k.id == id => Some(k),
             other => {
@@ -2249,9 +2272,13 @@ where
     /// The copy of a dragged file list ended: a failed one calls the drag
     /// off on the client, which would otherwise wait for it.
     fn drag_sent(&mut self, id: u64, r: Result<(), String>) {
-        if r.is_err() && self.stale_send == Some(id) {
+        if self.stale_send == Some(id) {
             self.stale_send = None;
-            log!("passing dragged files (copy {id:016x}) on to the client its drag left stopped");
+            if r.is_err() {
+                log!(
+                    "passing dragged files (copy {id:016x}) on to the client its drag left stopped"
+                );
+            }
             return;
         }
         if let Some(relay) = self.relay(id) {
@@ -2473,11 +2500,13 @@ where
             .files
             .as_ref()
             .and_then(|f| f.of(session))
-            .is_some_and(|f| f.send_as(id, paths));
+            .is_some_and(|f| f.send_as(id, paths.clone()));
         if !sent {
             let why = format!("client {:?} has no file channel", self.name_of(session));
             self.drag_not_sent(id, why);
+            return;
         }
+        self.own_drag = Some((id, paths));
     }
 
     /// The files of drag `id` cannot go. Queued behind what the capture sent
@@ -4789,6 +4818,38 @@ mod tests {
                 .is_err(),
             "b got the dragged files"
         );
+    }
+
+    #[test]
+    fn a_drag_from_the_server_goes_on_from_a_client_to_the_next_with_its_files() {
+        let two = two_clients("drag-on-to-b", true, true);
+        let id = two.drag_onto_a("dragged.txt");
+        // On to b with the button held, whether or not a has the files yet.
+        two.script.send(Input::Raw(3000, 0)).unwrap();
+        wait_got(&two.a, 5, |m| {
+            (m == Msg::DragCancel { transfer_id: id }).then_some(())
+        });
+        wait_got(&two.b, 5, |m| {
+            matches!(m, Msg::DragFiles { transfer_id, .. } if transfer_id == id).then_some(())
+        });
+        let (got_id, got) = loop {
+            let (got_id, got) = two
+                .b_files
+                .1
+                .recv_timeout(Duration::from_secs(10))
+                .expect("b did not get the dragged files");
+            if got_id == id {
+                break (got_id, got);
+            }
+        };
+        assert_eq!(got_id, id);
+        assert_eq!(
+            got,
+            vec![("dragged.txt".to_owned(), b"dragged.txt".to_vec())]
+        );
+        // a letting go of its drag is not taken for b's.
+        two.say_a(Msg::DragCancel { transfer_id: id });
+        none_within(&two.b, 300, |m| matches!(m, Msg::DragCancel { .. }));
     }
 
     #[test]
