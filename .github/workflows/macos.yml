@@ -144,7 +144,7 @@ jobs:
           launchctl print "$job" | tee "$RUNNER_TEMP/job.txt"
           grep "state = running" "$RUNNER_TEMP/job.txt"
           pid=$(sed -n 's/^[[:space:]]*pid = //p' "$RUNNER_TEMP/job.txt" | head -n1)
-          ps -o command= -p "$pid" | grep -F "$app/Contents/MacOS/floe client"
+          ps -o command= -p "$pid" | grep -F "$app/Contents/MacOS/floe run"
           grep "waiting for Accessibility" "$log"
           grep "notifications from Floe.app" "$log"
           grep "notification categories registered: 1" "$log" || true
@@ -267,7 +267,7 @@ jobs:
           launchctl print "$job" | tee "$RUNNER_TEMP/job.txt"
           grep "state = running" "$RUNNER_TEMP/job.txt"
           pid=$(sed -n 's/^[[:space:]]*pid = //p' "$RUNNER_TEMP/job.txt" | head -n1)
-          ps -o command= -p "$pid" | grep -F "$app/Contents/MacOS/floe client"
+          ps -o command= -p "$pid" | grep -F "$app/Contents/MacOS/floe run"
           grep "notifications from Floe.app" "$log"
           "$app/Contents/MacOS/floe" uninstall
           test ! -e "$app"
