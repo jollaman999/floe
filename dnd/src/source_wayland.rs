@@ -67,7 +67,10 @@
 //! cursor at a border while a button is down, until a file drag is reported
 //! there, and puts the button-up in right after the crossing, over the
 //! strip that declines it, so the drag ends there and its program gets
-//! `cancelled`: nothing sweeps and no Escape goes in. So that the button-up
+//! `cancelled`: nothing sweeps and no Escape goes in. The strip still takes
+//! that drag for a copy ([`answer`]): the button-up drops it there and the
+//! offer goes unfinished, rather than ending it as a drag no one took, whose
+//! icon GNOME flies back to where the drag started. So that the button-up
 //! finds the drag declined, [`DragSource::crossed`] returns once the
 //! compositor answered a sync sent after the decline. The strips take input
 //! only while a drag may be on its way to them ([`OnFiles::near`]: a button
@@ -395,6 +398,9 @@ struct Over {
     reported: bool,
     /// It offers a file list.
     files: bool,
+    /// On a client: it crossed to the client with its files (see
+    /// [`answer`]).
+    carried: bool,
 }
 
 struct St {
@@ -831,8 +837,10 @@ impl St {
                 (self.on_files)(Vec::new());
             }
             o.reported = false;
-            o.offer.accept(o.serial, None);
-            o.offer.set_actions(DndAction::empty(), DndAction::empty());
+            o.carried = carried && self.hold && o.files;
+            let (mime, actions, preferred) = answer(o.files, true, o.carried);
+            o.offer.set_actions(actions, preferred);
+            o.offer.accept(o.serial, mime.map(String::from));
         }
     }
 
@@ -1091,6 +1099,32 @@ fn toplevel_input(
 /// Whether point `at` lies in rectangle `r`.
 fn inside(r: Rect, at: (i32, i32)) -> bool {
     at.0 >= r.0 && at.0 < r.0 + r.2 && at.1 >= r.1 && at.1 < r.1 + r.3
+}
+
+/// What the strips answer a drag over them with: the type they take (`None`
+/// refuses a drop) and the actions they take and prefer. A drag `carried` to
+/// a client with its files is still taken, for a copy only, though declined
+/// here: the button-up that comes right after the crossing then drops it on
+/// the strip, where its offer is let go unfinished, so its program gets
+/// `cancelled` all the same. Refused, GNOME would end it as a failed drag
+/// and fly its icon back to where it started, on the screen the cursor
+/// just left.
+fn answer(
+    files: bool,
+    declining: bool,
+    carried: bool,
+) -> (Option<&'static str>, DndAction, DndAction) {
+    if carried && files {
+        (Some(URI_LIST), DndAction::Copy, DndAction::Copy)
+    } else if declining || !files {
+        (None, DndAction::empty(), DndAction::empty())
+    } else {
+        (
+            Some(URI_LIST),
+            DndAction::Copy | DndAction::Move,
+            DndAction::Copy,
+        )
+    }
 }
 
 /// Whether a drag last at `last` (before that at `prev`) on the toplevel of
@@ -1563,13 +1597,10 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for St {
                 if files && !st.declining {
                     st.seen = Some(Instant::now());
                 }
-                if st.declining || !files {
-                    offer.accept(serial, None);
-                    offer.set_actions(DndAction::empty(), DndAction::empty());
-                } else {
-                    offer.set_actions(DndAction::Copy | DndAction::Move, DndAction::Copy);
-                    offer.accept(serial, Some(URI_LIST.into()));
-                }
+                let carried = same && st.over.as_ref().is_some_and(|o| o.carried);
+                let (mime, actions, preferred) = answer(files, st.declining, carried);
+                offer.set_actions(actions, preferred);
+                offer.accept(serial, mime.map(String::from));
                 match &mut st.over {
                     Some(o) if same => o.serial = serial,
                     _ => {
@@ -1581,6 +1612,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for St {
                             serial,
                             reported: false,
                             files,
+                            carried: false,
                         });
                     }
                 }
@@ -1679,6 +1711,29 @@ mod tests {
         assert_eq!(
             strip_rects(&[Side::Right, Side::Bottom], (10, 8), 16),
             vec![(0, 0, 10, 8), (0, 0, 10, 8)]
+        );
+    }
+
+    #[test]
+    fn a_drag_carried_to_a_client_is_still_taken_for_a_copy() {
+        let none = (None, DndAction::empty(), DndAction::empty());
+        // A file drag on its way: a copy or a move, a copy preferred.
+        assert_eq!(
+            answer(true, false, false),
+            (
+                Some(URI_LIST),
+                DndAction::Copy | DndAction::Move,
+                DndAction::Copy
+            )
+        );
+        // No file list, or declined after the crossing: nothing taken.
+        assert_eq!(answer(false, false, false), none);
+        assert_eq!(answer(true, true, false), none);
+        // Its files went to a client with it: taken for a copy only, so
+        // the button-up after the crossing drops it here.
+        assert_eq!(
+            answer(true, true, true),
+            (Some(URI_LIST), DndAction::Copy, DndAction::Copy)
         );
     }
 

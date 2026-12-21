@@ -8,18 +8,21 @@
 //! that offers `text/uri-list` reaches a strip, the list is read from the
 //! `XdndSelection` and its local paths go to the hub; `XdndStatus` accepts
 //! the drag so the drag source keeps sending positions. A drop on a strip is
-//! always declined (`XdndFinished` not accepted): the files go to a client,
-//! not here. Once the drag crossed to a client the strips decline it right
-//! away, so letting go anywhere ends it without a drop.
+//! declined (`XdndFinished` not accepted): the files go to a client, not
+//! here. Once the drag crossed to a client the strips decline it right
+//! away, so letting go anywhere ends it without a drop (on a client, see
+//! below, it is done there as a copy instead).
 //!
 //! On a client ([`X11Source::holding`]) the server puts the button-up in
 //! right after the crossing, over the strip that declines it, so the drag
 //! there ends by itself: a button still held when the cursor comes back is
 //! the one of a drag the server carries in, and no Escape goes in for it.
-//! [`DragSource::crossed`] returns there once the X server has the decline
-//! (`XdndStatus` not accepting) on its way to the drag source, before the
-//! button-up the client puts in after it: the source lets go over a strip
-//! that declines it, and leaves instead of dropping.
+//! The strip still takes that drag for a copy ([`takes`]): it drops there
+//! and is done as the copy its files went to the client as, rather than
+//! ending as a drag no one took, whose icon GTK flies back to where the
+//! drag started. [`DragSource::crossed`] returns there once the X server
+//! has that `XdndStatus` on its way to the drag source, before the
+//! button-up the client puts in after it.
 //!
 //! The parts that are not X11 ([`parse_uri_list`], [`strips`]) are shared with
 //! the Wayland source.
@@ -332,6 +335,9 @@ struct Over {
     asked: bool,
     /// Its paths went to the hub.
     reported: bool,
+    /// On a client: it crossed to the client with its files (see
+    /// [`takes`]).
+    carried: bool,
 }
 
 /// The X side of the source thread.
@@ -576,7 +582,8 @@ impl Xdnd {
                         declining = true;
                         if let Some(o) = &mut over {
                             o.reported = false;
-                            self.status(o, false);
+                            o.carried = self.hold && o.uri_list;
+                            self.status(o, takes(o.uri_list, true, o.carried));
                         }
                         if let Some(tx) = told {
                             // Answered once the X server handled the decline
@@ -682,6 +689,7 @@ impl Xdnd {
                             uri_list: types.contains(&self.atoms.uri_list),
                             asked: false,
                             reported: false,
+                            carried: false,
                         });
                     } else if e.type_ == self.atoms.position {
                         let Some(o) = over.as_mut().filter(|o| o.source == d[0]) else {
@@ -698,7 +706,7 @@ impl Xdnd {
                                 d[3],
                             );
                         }
-                        let accept = o.uri_list && !declining;
+                        let accept = takes(o.uri_list, declining, o.carried);
                         let o = over.as_ref().expect("set above");
                         self.status(o, accept);
                     } else if e.type_ == self.atoms.leave {
@@ -709,19 +717,27 @@ impl Xdnd {
                         }
                     } else if e.type_ == self.atoms.drop {
                         if let Some(o) = over.take() {
+                            let taken = takes(o.uri_list, true, o.carried);
                             (self.log)(format_args!(
-                                "file drag: dropped on the border strip{}; declined",
-                                if declining {
-                                    ""
+                                "file drag: dropped on the border strip{}",
+                                if taken {
+                                    " after its files went to the client: done as a copy"
+                                } else if declining {
+                                    "; declined"
                                 } else {
-                                    " before it was declined"
+                                    " before it was declined; declined"
                                 }
                             ));
                             // Never a drop here: the files go to a client.
+                            let (flags, action) = if taken {
+                                (1, self.atoms.copy)
+                            } else {
+                                (0, x11rb::NONE)
+                            };
                             self.client_message(
                                 o.source,
                                 self.atoms.finished,
-                                [strip, 0, x11rb::NONE, 0, 0],
+                                [strip, flags, action, 0, 0],
                             );
                             if o.reported {
                                 on_files(Vec::new());
@@ -765,6 +781,17 @@ impl Xdnd {
         }
         let _ = self.conn.flush();
     }
+}
+
+/// Whether the strips take a drag over them: `XdndStatus` accepting a copy
+/// and, dropped there, `XdndFinished` done. A drag `carried` to a client
+/// with its files is still taken, though declined here: the button-up that
+/// comes right after the crossing drops it on the strip, and it is done as
+/// the copy it was on the client. Refused, or dropped and not done, GTK
+/// would fly its icon back to where it started, on the screen the cursor
+/// just left.
+fn takes(uri_list: bool, declining: bool, carried: bool) -> bool {
+    uri_list && (!declining || carried)
 }
 
 /// The monitors of the display in `DISPLAY`, in the order
@@ -822,6 +849,18 @@ mod tests {
             right,
             bottom,
         }
+    }
+
+    #[test]
+    fn a_drag_carried_to_a_client_is_still_taken_for_a_copy() {
+        // A file drag on its way is taken; one with no file list is not.
+        assert!(takes(true, false, false));
+        assert!(!takes(false, false, false));
+        // Declined after the crossing: refused.
+        assert!(!takes(true, true, false));
+        // Its files went to a client with it: still taken, so the
+        // button-up after the crossing drops it here and it is done.
+        assert!(takes(true, true, true));
     }
 
     #[test]
