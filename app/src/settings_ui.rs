@@ -256,6 +256,7 @@ enum T {
     NotStarted,
     InstalledVersion,
     OtherInstalled,
+    NewerInstalled,
     NotInstalled,
     RunningServer,
     RunningClient,
@@ -490,6 +491,10 @@ impl T {
             OtherInstalled => (
                 "The installed Floe is another version: {version}",
                 "설치된 Floe 가 다른 버전입니다: {version}",
+            ),
+            NewerInstalled => (
+                "A newer version is installed: {version}",
+                "더 새 버전이 설치되어 있습니다: {version}",
             ),
             NotInstalled => ("Not installed", "설치 안 됨"),
             RunningServer => ("Running as server", "서버로 실행 중"),
@@ -1116,6 +1121,14 @@ impl T {
                 "Das installierte Floe hat eine andere Version: {version}",
                 "Le Floe installé est d'une autre version : {version}",
                 "El Floe instalado es de otra versión: {version}",
+            ],
+            NewerInstalled => [
+                "より新しいバージョンがインストールされています: {version}",
+                "已安装更新的版本：{version}",
+                "已安裝較新的版本：{version}",
+                "Eine neuere Version ist installiert: {version}",
+                "Une version plus récente est installée : {version}",
+                "Hay una versión más reciente instalada: {version}",
             ],
             NotInstalled => [
                 "未インストール",
@@ -3120,16 +3133,20 @@ struct InstallStatus {
     installed: (String, Tone),
     running: (&'static str, Tone),
     /// Install, Update or Start, all of which install this program and
-    /// start it; `None` when this version is installed and runs.
+    /// start it; `None` when this version is installed and runs, or a
+    /// newer one is installed.
     button: Option<T>,
     hint: Option<String>,
+    /// Whether Install again is offered when there is no main button.
+    again: bool,
 }
 
 /// [`InstallStatus`] of Floe `installed` or not, with the version its
 /// version file says (`version`, `None` without one) beside this program's
 /// (`own`), and the role it runs as here (`running`, `server` or `client`)
-/// beside the one on the form (`role`). Another version installed, or one
-/// that does not say which, is updated with this program.
+/// beside the one on the form (`role`). An older version installed,
+/// another build of this one, or one that does not say which, is updated
+/// with this program; a newer one is left as it is.
 fn install_status(
     installed: bool,
     version: Option<&str>,
@@ -3138,7 +3155,9 @@ fn install_status(
     role: Role,
     lang: Lang,
 ) -> InstallStatus {
+    use crate::install::Compared;
     let t = |k: T| k.text(lang);
+    let compared = crate::install::compare(own, false, installed, false, version);
     let ((installed, button), hint) = match (installed, version) {
         (false, _) => (
             (
@@ -3151,6 +3170,13 @@ fn install_status(
             (
                 (t(T::InstalledVersion).replace("{version}", v), Tone::Ok),
                 running.is_none().then_some(T::Start),
+            ),
+            None,
+        ),
+        (true, Some(v)) if compared == Compared::Older => (
+            (
+                (t(T::NewerInstalled).replace("{version}", v), Tone::Warn),
+                None,
             ),
             None,
         ),
@@ -3191,6 +3217,7 @@ fn install_status(
         running: running_badge,
         button,
         hint,
+        again: !matches!(compared, Compared::NotInstalled | Compared::Older),
     }
 }
 
@@ -5151,7 +5178,7 @@ impl SettingsApp {
                 button_row(ui, |ui| {
                     if let Some(b) = status.button {
                         install |= primary_button(ui, t(b)).clicked();
-                    } else if installed {
+                    } else if status.again {
                         install |= ui.button(t(T::InstallAgain)).clicked();
                     }
                     if installed {
@@ -7812,6 +7839,7 @@ mod tests {
                     "Press Install to keep Floe on this computer and start it at every login."
                         .into()
                 ),
+                again: false,
             }
         );
         // This version, not running: Start, which says what it does.
@@ -7822,6 +7850,7 @@ mod tests {
                 running: ("Not running", Tone::Off),
                 button: Some(T::Start),
                 hint: None,
+                again: true,
             }
         );
         // Nothing left to do: no main button.
@@ -7832,6 +7861,7 @@ mod tests {
                 running: ("Running as server", Tone::Ok),
                 button: None,
                 hint: None,
+                again: true,
             }
         );
         // Another build of the same version is another version too.
@@ -7845,6 +7875,7 @@ mod tests {
                 running: ("Running as server", Tone::Ok),
                 button: Some(T::Update),
                 hint: None,
+                again: true,
             }
         );
         assert_eq!(
@@ -7853,6 +7884,35 @@ mod tests {
                 .as_deref(),
             Some("Press Update to start Floe.")
         );
+        // A newer version installed is not taken back to this one.
+        for running in [None, Some("server")] {
+            assert_eq!(
+                en(true, Some("0.10.0 (fedcba9)"), running, Role::Server),
+                InstallStatus {
+                    installed: (
+                        "A newer version is installed: 0.10.0 (fedcba9)".into(),
+                        Tone::Warn
+                    ),
+                    running: if running.is_some() {
+                        ("Running as server", Tone::Ok)
+                    } else {
+                        ("Not running", Tone::Off)
+                    },
+                    button: None,
+                    hint: None,
+                    again: false,
+                }
+            );
+        }
+        // An older one, or another build of this one, is updated, and this
+        // one can be installed again over itself.
+        assert_eq!(
+            en(true, Some("0.8.0 (1234567)"), None, Role::Server).button,
+            Some(T::Update)
+        );
+        assert!(en(true, Some(OWN), Some("server"), Role::Server).again);
+        assert!(en(true, None, None, Role::Server).again);
+        assert!(!en(false, None, None, Role::Server).again);
         // Put in place by a Floe that wrote no version file.
         let unknown = en(true, None, None, Role::Server);
         assert_eq!(
@@ -7887,11 +7947,16 @@ mod tests {
             "설치된 Floe 가 다른 버전입니다: 0.8.0 (1234567)"
         );
         assert_eq!(ko(true, Some(OWN)).installed.0, "설치됨 0.9.0 (abc1234)");
+        assert_eq!(
+            ko(true, Some("1.0.0 (fedcba9)")).installed.0,
+            "더 새 버전이 설치되어 있습니다: 1.0.0 (fedcba9)"
+        );
         for lang in Lang::ALL {
             for (installed, version, running) in [
                 (false, None, None),
                 (true, Some(OWN), None),
                 (true, Some("0.8.0 (1234567)"), Some("server")),
+                (true, Some("1.0.0 (fedcba9)"), None),
                 (true, None, None),
             ] {
                 let s = install_status(installed, version, OWN, running, Role::Server, lang);

@@ -988,7 +988,7 @@ pub fn compared() -> Compared {
 /// being the installed one (`here`), and the installed one's version file
 /// saying `version`. A Floe installed without the version file is from
 /// before every one that compares: older.
-fn compare(
+pub(crate) fn compare(
     own: &str,
     managed: bool,
     installed: bool,
