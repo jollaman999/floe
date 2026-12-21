@@ -16,6 +16,10 @@
 //! right after the crossing, over the strip that declines it, so the drag
 //! there ends by itself: a button still held when the cursor comes back is
 //! the one of a drag the server carries in, and no Escape goes in for it.
+//! [`DragSource::crossed`] returns there once the X server has the decline
+//! (`XdndStatus` not accepting) on its way to the drag source, before the
+//! button-up the client puts in after it: the source lets go over a strip
+//! that declines it, and leaves instead of dropping.
 //!
 //! The parts that are not X11 ([`parse_uri_list`], [`strips`]) are shared with
 //! the Wayland source.
@@ -25,7 +29,7 @@ use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -58,6 +62,8 @@ const RAISE_EVERY: Duration = Duration::from_millis(250);
 const END_SETTLE: Duration = Duration::from_millis(150);
 /// XDND protocol version spoken.
 const XDND_VERSION: u32 = 5;
+/// How long `crossed` on a client waits at most for the decline to be sent.
+const DECLINE_WAIT: Duration = Duration::from_millis(200);
 /// `XIAllMasterDevices`.
 const ALL_MASTER_DEVICES: u16 = 1;
 /// The longest `text/uri-list` read, in 32-bit units.
@@ -156,7 +162,8 @@ pub fn strips(edges: &[Edge], monitors: &[Rect], thick: i32) -> Vec<Rect> {
 
 /// What the hub asks of the source thread.
 enum Cmd {
-    Crossed,
+    /// Told back once the decline went out (see [`X11Source::holding`]).
+    Crossed(Option<SyncSender<()>>),
     EndDrag,
 }
 
@@ -213,7 +220,19 @@ impl DragSource for X11Source {
     }
 
     fn crossed(&mut self) {
-        self.send(Cmd::Crossed);
+        if !self.hold {
+            self.send(Cmd::Crossed(None));
+            return;
+        }
+        // On a client the button-up comes right after: the drag source has
+        // to hear of the decline before it.
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Cmd::Crossed(Some(tx)));
+        if rx.recv_timeout(DECLINE_WAIT).is_err() {
+            (self.log)(format_args!(
+                "file drag: the drop target did not decline the drag in time"
+            ));
+        }
     }
 
     fn end_drag(&mut self) {
@@ -551,11 +570,19 @@ impl Xdnd {
             }
             loop {
                 match cmds.try_recv() {
-                    Ok(Cmd::Crossed) => {
+                    Ok(Cmd::Crossed(told)) => {
                         declining = true;
                         if let Some(o) = &mut over {
                             o.reported = false;
                             self.status(o, false);
+                        }
+                        if let Some(tx) = told {
+                            // Answered once the X server handled the decline
+                            // sent before it.
+                            if let Ok(c) = self.conn.get_input_focus() {
+                                let _ = c.reply();
+                            }
+                            let _ = tx.send(());
                         }
                     }
                     Ok(Cmd::EndDrag) => {
@@ -680,6 +707,14 @@ impl Xdnd {
                         }
                     } else if e.type_ == self.atoms.drop {
                         if let Some(o) = over.take() {
+                            (self.log)(format_args!(
+                                "file drag: dropped on the border strip{}; declined",
+                                if declining {
+                                    ""
+                                } else {
+                                    " before it was declined"
+                                }
+                            ));
                             // Never a drop here: the files go to a client.
                             self.client_message(
                                 o.source,
