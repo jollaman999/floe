@@ -875,7 +875,18 @@ impl Shared {
             id,
             why: why.to_string(),
         });
-        self.notice(Notice::NotSent { why });
+        self.notice_for(id, Notice::NotSent { why });
+    }
+
+    /// Tells the user copies `ids` were not sent, for `why`: those of a
+    /// drag each as its drop says, the others once.
+    fn not_sent_all(&self, ids: &[(u64, bool)], why: Reason) {
+        for &(id, _) in ids.iter().filter(|(_, drag)| *drag) {
+            self.notice_for(id, Notice::NotSent { why: why.clone() });
+        }
+        if ids.iter().any(|(_, drag)| !drag) {
+            self.notice(Notice::NotSent { why });
+        }
     }
 
     /// How much room there is where copies land, and the most one may take.
@@ -1124,6 +1135,9 @@ impl Files {
     /// Queues copy `id` of `paths`, a drag's when `drag`, sent from `feed`
     /// when there is one; false when there is no file channel.
     fn queue(&self, id: u64, paths: Vec<PathBuf>, drag: bool, feed: Option<Arc<Feed>>) -> bool {
+        if drag {
+            notice::hold_sent(id);
+        }
         // Looked at under `out`, which the writer marks the channel gone
         // under as it takes what is queued: nothing queued after is left.
         let open = lock(&self.shared.chan).is_some() && lock(&self.shared.out).open;
@@ -1134,9 +1148,12 @@ impl Files {
             if !drag {
                 crate::files_not_shared(&paths);
             }
-            self.shared.notice(Notice::NotSent {
-                why: Reason::NoChannel,
-            });
+            self.shared.notice_for(
+                id,
+                Notice::NotSent {
+                    why: Reason::NoChannel,
+                },
+            );
             return false;
         }
         let mut replaced = Vec::new();
@@ -1411,28 +1428,26 @@ fn close(s: &Shared) {
     }
     // Copies the writer never took go with the channel: say so, or
     // whoever waits for them waits for nothing.
-    let queued: Vec<u64> = {
+    let queued: Vec<(u64, bool)> = {
         let mut out = lock(&s.out);
         out.refuse.clear();
         out.called_off.clear();
         out.clip_changed = None;
-        out.queue.drain(..).map(|q| q.id).collect()
+        out.queue.drain(..).map(|q| (q.id, q.drag)).collect()
     };
     let (why, reason) = if s.quitting.load(Ordering::Acquire) {
         (WHY_QUIT, Reason::Quit)
     } else {
         (WHY_CLOSED, Reason::ConnectionLost)
     };
-    for &id in &queued {
+    for &(id, _) in &queued {
         note(&format!("copy {id:016x} not sent: {why}"));
         s.finished(&Finished::SendFailed {
             id,
             why: why.into(),
         });
     }
-    if !queued.is_empty() {
-        s.notice(Notice::NotSent { why: reason });
-    }
+    s.not_sent_all(&queued, reason);
     drop_incoming(s, |_, _| true);
 }
 
@@ -2260,21 +2275,21 @@ fn write_loop(s: &Shared, mut writer: ConnWriter, stop: &AtomicBool) {
     }
     // The copies still on their way go with the channel, and those queued
     // for it: none is queued after, and whoever waits for one hears.
-    let queued: Vec<u64> = {
+    let queued: Vec<(u64, bool)> = {
         let mut out = lock(&s.out);
         out.open = false;
         out.active.clear();
         out.refuse.clear();
         out.called_off.clear();
         out.clip_changed = None;
-        out.queue.drain(..).map(|q| q.id).collect()
+        out.queue.drain(..).map(|q| (q.id, q.drag)).collect()
     };
     let why = if quit { WHY_QUIT } else { WHY_CLOSED };
     let failed = r.is_err();
     for id in going
         .iter()
         .map(|g| g.out.id())
-        .chain(queued.iter().copied())
+        .chain(queued.iter().map(|&(id, _)| id))
     {
         note(&format!("copy {id:016x} not sent: {why}"));
         s.finished(&Finished::SendFailed {
@@ -2282,14 +2297,15 @@ fn write_loop(s: &Shared, mut writer: ConnWriter, stop: &AtomicBool) {
             why: why.into(),
         });
     }
-    if !queued.is_empty() && !failed {
-        s.notice(Notice::NotSent {
-            why: if quit {
+    if !failed {
+        s.not_sent_all(
+            &queued,
+            if quit {
                 Reason::Quit
             } else {
                 Reason::ConnectionLost
             },
-        });
+        );
     }
 }
 
@@ -2548,10 +2564,13 @@ fn start(s: &Shared, q: Queued) -> Option<Going> {
         }
         Ok(l) => {
             if l.renamed > 0 || l.left_out > 0 {
-                s.notice(Notice::Renamed {
-                    renamed: l.renamed,
-                    left_out: l.left_out,
-                });
+                s.notice_for(
+                    q.id,
+                    Notice::Renamed {
+                        renamed: l.renamed,
+                        left_out: l.left_out,
+                    },
+                );
             }
             Ok(l.entries)
         }

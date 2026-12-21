@@ -202,6 +202,15 @@ pub enum Msg {
     FileClipChange {
         seq: u32,
     },
+    /// Either way, the receiver of a drag to its source: the drop of copy
+    /// `transfer_id` was taken (`taken`), or the drag ended with nothing
+    /// taking it. The source tells its user of the copy only once it hears
+    /// this, and then only when taken. The server passes one for a drag it
+    /// carried off a client on to that client.
+    DragLanded {
+        transfer_id: u64,
+        taken: bool,
+    },
 }
 
 const TAG_HELLO: u8 = 1;
@@ -229,6 +238,7 @@ const TAG_DRAG_SEND: u8 = 22;
 const TAG_FILE_OFFER_MORE: u8 = 23;
 const TAG_CLIP_CLEAR: u8 = 24;
 const TAG_FILE_CLIP_CHANGE: u8 = 25;
+const TAG_DRAG_LANDED: u8 = 26;
 
 /// Sides in `DragOver` are 0..=3; `DragEdges` has one bit for each.
 const SIDES: u8 = 4;
@@ -499,6 +509,12 @@ impl Msg {
                 e.u32(*seq);
                 e
             }
+            Msg::DragLanded { transfer_id, taken } => {
+                let mut e = Enc::new(TAG_DRAG_LANDED);
+                e.u64(*transfer_id);
+                e.bool(*taken);
+                e
+            }
         };
         if e.0.len() > MAX_FRAME_LEN {
             return Err(ProtoError::TooLarge {
@@ -675,6 +691,10 @@ impl Msg {
             },
             TAG_CLIP_CLEAR => Msg::ClipClear { seq: d.u32()? },
             TAG_FILE_CLIP_CHANGE => Msg::FileClipChange { seq: d.u32()? },
+            TAG_DRAG_LANDED => Msg::DragLanded {
+                transfer_id: d.u64()?,
+                taken: d.bool()?,
+            },
             t => return Err(ProtoError::UnknownTag(t)),
         };
         d.finish()?;
@@ -802,6 +822,14 @@ mod tests {
             },
             Msg::ClipClear { seq: u32::MAX },
             Msg::FileClipChange { seq: 13 },
+            Msg::DragLanded {
+                transfer_id: 0xF00D,
+                taken: true,
+            },
+            Msg::DragLanded {
+                transfer_id: u64::MAX,
+                taken: false,
+            },
         ]
     }
 
@@ -814,7 +842,7 @@ mod tests {
             tags.insert(buf[0]);
             assert_eq!(&Msg::decode(&buf).unwrap(), m);
         }
-        assert_eq!(tags.len(), 25, "a sample of every variant");
+        assert_eq!(tags.len(), 26, "a sample of every variant");
     }
 
     #[test]
@@ -917,6 +945,13 @@ mod tests {
         assert_eq!(buf, [TAG_DRAG_OVER, 2, 0, 0, 0, 1, 0, 0, 0, 2, b'a', b'b']);
         let buf = Msg::DragSend { transfer_id: 3 }.encode().unwrap();
         assert_eq!(buf, [TAG_DRAG_SEND, 0, 0, 0, 0, 0, 0, 0, 3]);
+        let buf = Msg::DragLanded {
+            transfer_id: 4,
+            taken: true,
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(buf, [TAG_DRAG_LANDED, 0, 0, 0, 0, 0, 0, 0, 4, 1]);
     }
 
     #[test]

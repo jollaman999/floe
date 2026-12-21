@@ -21,7 +21,9 @@
 //! there with it (see [`CarriedOn`]: the hub relays its copy), Escape here
 //! ([`ServerSink::escape`]) and the capture stopping ([`ServerSink::stop`]).
 //! A drag called off here is told to the hub ([`CalledOff`]), which stops
-//! its copy where it comes from if it is still coming.
+//! its copy where it comes from if it is still coming. How each drop ended
+//! is told to the hub too ([`Landed`]), which tells the client the drag
+//! came from.
 //!
 //! The copy is the core's to remove once its drag is over and it is in
 //! (see `dnd::sink`): at once when the drag was called off, and when it
@@ -130,6 +132,10 @@ pub(crate) type Sinking = Box<dyn Fn(bool) + Send + Sync>;
 /// Told the copy id of a drag the sink called off (see the module comment).
 pub(crate) type CalledOff = Arc<dyn Fn(u64) + Send + Sync>;
 
+/// Told the copy id of a drag whose drop ended here, and whether it was
+/// taken (`Msg::DragLanded` of the core).
+pub(crate) type Landed = Arc<dyn Fn(u64, bool) + Send + Sync>;
+
 /// Told when what [`ServerSink::drops`] says may have changed.
 pub(crate) type DropsChanged = Arc<dyn Fn() + Send + Sync>;
 
@@ -139,13 +145,15 @@ pub(crate) type DropsChanged = Arc<dyn Fn() + Send + Sync>;
 pub(crate) type CarriedOn = Arc<dyn Fn(u64) -> bool + Send + Sync>;
 
 /// The server sink of this system, telling `sinking` when its drag goes on,
-/// `called_off` when it calls one off and `drops_changed` when it may have
-/// come to drop or not, and asking `carried_on` whether a drag the cursor
-/// left with went on; `None` when it has none (no dropping on the server).
+/// `called_off` when it calls one off, `landed` how each drop ended and
+/// `drops_changed` when it may have come to drop or not, and asking
+/// `carried_on` whether a drag the cursor left with went on; `None` when it
+/// has none (no dropping on the server).
 pub(crate) fn open_server_sink(
     log: Log,
     sinking: Sinking,
     called_off: CalledOff,
+    landed: Landed,
     drops_changed: DropsChanged,
     carried_on: CarriedOn,
 ) -> Option<Arc<dyn ServerSink>> {
@@ -158,7 +166,7 @@ pub(crate) fn open_server_sink(
         let sink = Box::new(dnd::WinSink::new(log));
         queued(
             Dropper::new(sink, host, clip::files::incoming_root(), sinking)
-                .map(|d| d.telling(called_off).carrying(carried_on)),
+                .map(|d| d.telling(called_off, landed).carrying(carried_on)),
             log,
         )
     }
@@ -169,7 +177,7 @@ pub(crate) fn open_server_sink(
                 let _ = (sinking, carried_on);
                 return None;
             }
-            return open_portal_sink(log, sinking, called_off, drops_changed, carried_on);
+            return open_portal_sink(log, sinking, called_off, landed, drops_changed, carried_on);
         }
         let host = match dnd::sink_x11::XtestButtons::open() {
             Ok(buttons) => X11Host { log, buttons },
@@ -181,7 +189,7 @@ pub(crate) fn open_server_sink(
         let sink = Box::new(dnd::sink_x11::X11Sink::grabbing(log));
         queued(
             Dropper::new(sink, host, clip::files::incoming_root(), sinking)
-                .map(|d| d.telling(called_off).carrying(carried_on)),
+                .map(|d| d.telling(called_off, landed).carrying(carried_on)),
             log,
         )
     }
@@ -194,13 +202,13 @@ pub(crate) fn open_server_sink(
         dnd::sink_mac::stop_copies_with(clip::files::cancel_copy);
         queued(
             Dropper::new(sink, host, clip::files::incoming_root(), sinking)
-                .map(|d| d.telling(called_off).carrying(carried_on)),
+                .map(|d| d.telling(called_off, landed).carrying(carried_on)),
             log,
         )
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
-        let _ = (log, sinking, called_off, carried_on);
+        let _ = (log, sinking, called_off, landed, carried_on);
         None
     }
 }
@@ -212,6 +220,7 @@ fn open_portal_sink(
     log: Log,
     sinking: Sinking,
     called_off: CalledOff,
+    landed: Landed,
     drops_changed: DropsChanged,
     carried_on: CarriedOn,
 ) -> Option<Arc<dyn ServerSink>> {
@@ -250,7 +259,7 @@ fn open_portal_sink(
     });
     let host = PortalHost { log, pressed };
     let d = Dropper::new(sink, host, clip::files::incoming_root(), sinking)
-        .map(|d| d.telling(called_off).carrying(carried_on));
+        .map(|d| d.telling(called_off, landed).carrying(carried_on));
     match d.and_then(|d| Queued::start(d, Some(slot))) {
         Ok(mut q) => {
             // Asked for still: drags go over meanwhile, until the answer.
@@ -386,6 +395,8 @@ struct Dropper<H> {
     ins: Arc<Mutex<VecDeque<u64>>>,
     /// Where the core tells of a drag it called off.
     told: Arc<Mutex<Option<CalledOff>>>,
+    /// Where the core tells how the drop of a drag ended.
+    landed: Arc<Mutex<Option<Landed>>>,
     /// How the core removes the copies of its drags.
     remove: Arc<Mutex<Remove>>,
     /// See [`CarriedOn`].
@@ -417,12 +428,18 @@ impl<H: Host + Clone + 'static> Dropper<H> {
             sinking,
         });
         let (log, told_to) = (host.clone(), Arc::new(Mutex::new(None::<CalledOff>)));
+        let landed_to = Arc::new(Mutex::new(None::<Landed>));
         let ins = Arc::new(Mutex::new(VecDeque::new()));
         // The core tells the server of a drag it calls off: the hub stops
         // the copy if it still comes (the core removes it once it is in).
         let reply = {
-            let (ins, told) = (ins.clone(), told_to.clone());
+            let (ins, told, landed) = (ins.clone(), told_to.clone(), landed_to.clone());
             Box::new(move |m: Msg| {
+                if let Msg::DragLanded { transfer_id, taken } = m
+                    && let Some(f) = &*lock(&landed)
+                {
+                    f(transfer_id, taken);
+                }
                 if let Msg::DragCancel { transfer_id } = m {
                     log.log(format_args!(
                         "file drag from a client: drop of copy {transfer_id:016x} called off here"
@@ -458,6 +475,7 @@ impl<H: Host + Clone + 'static> Dropper<H> {
             called_off: VecDeque::new(),
             ins,
             told: told_to,
+            landed: landed_to,
             remove,
             carried_on: Arc::new(|_| false),
             handed_on: None,
@@ -470,9 +488,11 @@ impl<H: Host + Clone + 'static> Dropper<H> {
         self
     }
 
-    /// Tells `called_off` of the drags called off here from now on.
-    fn telling(self, called_off: CalledOff) -> Self {
+    /// Tells `called_off` of the drags called off here from now on, and
+    /// `landed` how their drops ended.
+    fn telling(self, called_off: CalledOff, landed: Landed) -> Self {
         *lock(&self.told) = Some(called_off);
+        *lock(&self.landed) = Some(landed);
         self
     }
 
@@ -1463,6 +1483,45 @@ mod tests {
         r.d.leave();
         assert_eq!(*lock(&removed), [42]);
         assert!(lock(&told).is_empty());
+    }
+
+    /// Records how the core said the drops here ended ([`Landed`]).
+    fn landings(d: &Dropper<FakeHost>) -> Arc<Mutex<Vec<(u64, bool)>>> {
+        let landed: Arc<Mutex<Vec<(u64, bool)>>> = Arc::default();
+        let l = Arc::clone(&landed);
+        *lock(&d.landed) = Some(Arc::new(move |id, taken| lock(&l).push((id, taken))));
+        landed
+    }
+
+    #[test]
+    fn a_drag_carried_on_to_a_client_says_nothing_of_its_drop_here() {
+        // The client it went on to says how it landed, to its source.
+        for in_first in [false, true] {
+            let mut r = rig(true);
+            r.d = r.d.carrying(Arc::new(|c| c == 42));
+            let landed = landings(&r.d);
+            r.start();
+            if in_first {
+                r.d.files(42, paths());
+            }
+            r.d.leave();
+            r.d.up(BUTTON_LEFT);
+            if !in_first {
+                r.d.files(42, paths());
+            }
+            let landing = lock(&r.landing).take();
+            if let Some(l) = landing {
+                l.landed(false);
+            }
+            assert!(lock(&landed).is_empty(), "in first: {in_first}");
+        }
+
+        // Not carried on: the cursor leaving calls it off, not taken.
+        let mut r = rig(true);
+        let landed = landings(&r.d);
+        r.start();
+        r.d.leave();
+        assert_eq!(*lock(&landed), [(42, false)]);
     }
 
     #[test]

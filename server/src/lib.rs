@@ -19,7 +19,7 @@
 //! is copied there after.
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -453,6 +453,9 @@ pub(crate) enum Event {
     RelayComing(clip::files::Finished),
     /// To the hub: the server sink called off the drop of copy `id`.
     SinkCalledOff(u64),
+    /// To the hub: the drop of copy `id` ended on client `session` (`None`:
+    /// the server sink), taken or not (`Msg::DragLanded`).
+    DragLanded(Option<u64>, u64, bool),
     /// To the hub: whether the server sink drops may have changed.
     SinkDrops,
 }
@@ -1378,6 +1381,10 @@ pub(crate) fn session(
                         let _ = hub.send(Event::DragCancelFrom(id, transfer_id));
                         continue;
                     }
+                    Ok(Msg::DragLanded { transfer_id, taken }) => {
+                        let _ = hub.send(Event::DragLanded(Some(id), transfer_id, taken));
+                        continue;
+                    }
                     Ok(Msg::DragOver { side, names }) => {
                         let _ = hub.send(Event::DragOverFrom(id, side, names));
                         continue;
@@ -1522,6 +1529,10 @@ struct EarlyFiles {
     socket: TcpStream,
 }
 
+/// Most drags carried off clients the hub keeps the source of
+/// ([`Hub::drag_landed`]); the oldest goes first.
+const SOURCES_MAX: usize = 64;
+
 /// How long [`EarlyFiles`] waits for its session, and how many wait at most.
 const EARLY_FILES_WAIT: Duration = Duration::from_secs(10);
 const MAX_EARLY_FILES: usize = 16;
@@ -1537,6 +1548,10 @@ struct Hub<F, C> {
     /// Drags carried off a client, by copy id; read by the file channels'
     /// watcher, which takes their copies in.
     relays: Arc<Mutex<HashMap<u64, Relay>>>,
+    /// The drags carried off a client last, newest last, as (copy id,
+    /// session of the client): told how their drops ended, long after
+    /// their relays may be over.
+    sources: VecDeque<(u64, u64)>,
     /// Where files dragged over from a client to the server go, shared with
     /// the capture.
     sink: SinkSlot,
@@ -1603,11 +1618,15 @@ where
             None
         } else {
             let (off, drops) = (Mutex::new(tx.clone()), Mutex::new(tx.clone()));
+            let landed = Mutex::new(tx.clone());
             sink::open_server_sink(
                 log_line,
                 Box::new(move |on| sinking.set_sinking(on)),
                 Arc::new(move |id| {
                     let _ = lock(&off).send(Event::SinkCalledOff(id));
+                }),
+                Arc::new(move |id, taken| {
+                    let _ = lock(&landed).send(Event::DragLanded(None, id, taken));
                 }),
                 Arc::new(move || {
                     let _ = lock(&drops).send(Event::SinkDrops);
@@ -1626,6 +1645,7 @@ where
             drag,
             remote,
             relays: Arc::default(),
+            sources: VecDeque::new(),
             sink: Arc::new(Mutex::new(sink)),
             source: None,
             motions: Arc::default(),
@@ -1746,6 +1766,7 @@ where
                         self.call_off_relay(id, true, false);
                     }
                 }
+                Event::DragLanded(from, id, taken) => self.drag_landed(from, id, taken),
                 Event::SinkDrops => self.send_edges(),
                 Event::Clip | Event::ClipAcked(_) | Event::Closed(_) => {}
             }
@@ -1788,11 +1809,16 @@ where
 
     /// `DragSend` of copy `id` went to the client of `session`: the drag
     /// is carried off it, and its files come here as that copy.
-    fn relay_from(&self, session: u64, id: u64) {
+    fn relay_from(&mut self, session: u64, id: u64) {
         log!(
             "files dragged off client {:?} as copy {id:016x}",
             self.name_of(session)
         );
+        self.sources.retain(|&(i, _)| i != id);
+        if self.sources.len() == SOURCES_MAX {
+            self.sources.pop_front();
+        }
+        self.sources.push_back((id, session));
         lock(&self.relays).insert(
             id,
             Relay {
@@ -1979,6 +2005,43 @@ where
             } else {
                 self.call_off_relay(id, true, false);
             }
+        }
+    }
+
+    /// The drop of copy `id` ended where it went, on the client of `from`
+    /// or on the server (`None`), `taken` or not: the client the drag came
+    /// from hears, else it came from here and what is told of its copy
+    /// goes or not (see `clip::files::notice`).
+    fn drag_landed(&mut self, from: Option<u64>, id: u64, taken: bool) {
+        let how = if taken { "taken" } else { "not taken" };
+        match self.sources.iter().position(|&(i, _)| i == id) {
+            Some(i) => {
+                let source = self.sources[i].1;
+                if from == Some(source) {
+                    return;
+                }
+                self.sources.remove(i);
+                log!(
+                    "drop of copy {id:016x} {how}: telling client {:?}",
+                    self.name_of(source)
+                );
+                self.send_to(
+                    source,
+                    Msg::DragLanded {
+                        transfer_id: id,
+                        taken,
+                    },
+                );
+            }
+            None if from.is_some() => {
+                log!("drop of copy {id:016x} {how} on the client");
+                if taken {
+                    clip::files::notice::drop_taken(id);
+                } else {
+                    clip::files::notice::drop_not_taken(id);
+                }
+            }
+            None => {}
         }
     }
 
@@ -2680,6 +2743,7 @@ fn msg_name(m: &Msg) -> &'static str {
         Msg::DragSend { .. } => "DragSend",
         Msg::ClipClear { .. } => "ClipClear",
         Msg::FileClipChange { .. } => "FileClipChange",
+        Msg::DragLanded { .. } => "DragLanded",
     }
 }
 
@@ -4794,6 +4858,27 @@ mod tests {
             if !in_first {
                 assert!(sunk.try_recv().is_err(), "the sink got the copy");
             }
+            // How the drop it went on to ended reaches its source once,
+            // whatever the server's drop said before: b stands in for a
+            // third client the drag went on to (here it went back to a,
+            // whose own word is not passed back to it).
+            none_within(&two.a, 300, |m| matches!(m, Msg::DragLanded { .. }));
+            two.say_a(Msg::DragLanded {
+                transfer_id: id,
+                taken: in_first,
+            });
+            none_within(&two.a, 300, |m| matches!(m, Msg::DragLanded { .. }));
+            two.say_b(Msg::DragLanded {
+                transfer_id: id,
+                taken: in_first,
+            });
+            wait_got(&two.a, 5, |m| {
+                (m == Msg::DragLanded {
+                    transfer_id: id,
+                    taken: in_first,
+                })
+                .then_some(())
+            });
         }
     }
 
@@ -5060,6 +5145,46 @@ mod tests {
             .unwrap();
         wait_got(&two.a, 5, |m| {
             (m == Msg::DragCancel { transfer_id: id }).then_some(())
+        });
+    }
+
+    #[test]
+    fn how_the_drop_of_a_relayed_drag_ended_goes_back_to_a() {
+        let two = two_clients("relay-landed", true, true);
+        let id = two.relayed_to_b();
+        // Said by the source itself: not passed back.
+        two.say_a(Msg::DragLanded {
+            transfer_id: id,
+            taken: true,
+        });
+        none_within(&two.a, 300, |m| matches!(m, Msg::DragLanded { .. }));
+        two.say_b(Msg::DragLanded {
+            transfer_id: id,
+            taken: false,
+        });
+        wait_got(&two.a, 5, |m| {
+            (m == Msg::DragLanded {
+                transfer_id: id,
+                taken: false,
+            })
+            .then_some(())
+        });
+        none_within(&two.b, 300, |m| matches!(m, Msg::DragLanded { .. }));
+
+        // Dropped on the server: its sink tells.
+        let two = two_clients("relay-landed-sink", false, false);
+        let _sunk = with_sink(&two);
+        two.press_on_a();
+        let id = two.drag_off_a(0, "dragged.txt", -100);
+        two.script
+            .send(Input::Hub(Event::DragLanded(None, id, true)))
+            .unwrap();
+        wait_got(&two.a, 5, |m| {
+            (m == Msg::DragLanded {
+                transfer_id: id,
+                taken: true,
+            })
+            .then_some(())
         });
     }
 

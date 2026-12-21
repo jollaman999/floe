@@ -9,7 +9,10 @@
 //! file channel as that copy, and the drag here is called off, since its
 //! button-up (sent next by the server) must not drop it on any window here:
 //! the strips stay up and refuse it until the buttons are up. A
-//! `Msg::DragCancel` for that copy stops sending it.
+//! `Msg::DragCancel` for that copy stops sending it. What the user is told
+//! of the copy going out waits for `Msg::DragLanded`: it goes once the drop
+//! over there was taken, and never when it was not (see
+//! `clip::files::notice`).
 //!
 //! The drag this client's own sink started (files coming from the server,
 //! `Msg::DragFiles`) is not reported. Its copy is this client's own from its
@@ -598,6 +601,18 @@ impl DragOut {
                     .collect();
                 self.shared.own(*transfer_id, dirs);
                 false
+            }
+            Msg::DragLanded { transfer_id, taken } => {
+                log(format!(
+                    "drop of copy {transfer_id:016x} {} over there",
+                    if *taken { "taken" } else { "not taken" }
+                ));
+                if *taken {
+                    clip::files::notice::drop_taken(*transfer_id);
+                } else {
+                    clip::files::notice::drop_not_taken(*transfer_id);
+                }
+                true
             }
             Msg::DragCancel { transfer_id } => {
                 if self.sending == Some(*transfer_id) {

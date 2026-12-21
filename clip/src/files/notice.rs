@@ -12,11 +12,17 @@
 //! off. What is told of it waits ([`Drags`]) until the drag core says its
 //! drop was taken ([`drop_taken`]), and goes then; nothing of it goes when
 //! the drop was not ([`drop_not_taken`]).
+//!
+//! What the source of a drag tells of its copy going out (a name changed
+//! to fit, a copy not sent) waits the same way ([`hold_sent`]), for the
+//! receiver to say how the drop ended (`Msg::DragLanded`); it goes for
+//! good once the receiver has not said for [`SENT_WAIT`].
 
 use std::collections::VecDeque;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use super::list::{DEPTH_MAX, NAME_MAX, OFFER_MAX, PART_MAX, shown};
 use super::{COMING_ENTRIES_MAX, COMING_MAX, COMING_NAMES_MAX, MAX_ENTRIES, lock};
@@ -398,7 +404,11 @@ pub fn report(notice: &Notice) {
 /// [`report`] for `notice`, which is about copy `id` but does not say so
 /// itself ([`Notice::Renamed`]).
 pub(crate) fn report_for(id: u64, notice: &Notice) {
-    if lock(&DRAGS).pass(id, notice) {
+    let mut d = lock(&DRAGS);
+    d.expire(Instant::now());
+    let pass = d.pass(id, notice);
+    drop(d);
+    if pass {
         tell(notice);
     }
 }
@@ -417,10 +427,23 @@ pub(crate) fn hold_drag(id: u64) {
     lock(&DRAGS).hold(id);
 }
 
+/// Copy `id` going out is a drag's: what is told of it waits from now on
+/// until the receiver says its drop was taken, for [`SENT_WAIT`] at most.
+pub(crate) fn hold_sent(id: u64) {
+    let now = Instant::now();
+    let mut d = lock(&DRAGS);
+    d.expire(now);
+    d.hold_until(id, now + SENT_WAIT);
+}
+
 /// The drop of copy `id` was taken (or let go of, where the drop waits for
 /// the files): what waited of it is told now, and the rest as it comes.
 pub fn drop_taken(id: u64) {
-    let waited = lock(&DRAGS).open(id);
+    let waited = {
+        let mut d = lock(&DRAGS);
+        d.expire(Instant::now());
+        d.open(id)
+    };
     for n in &waited {
         tell(n);
     }
@@ -429,7 +452,9 @@ pub fn drop_taken(id: u64) {
 /// The drag of copy `id` ended without its drop being taken: nothing of
 /// the copy is told, neither what waited nor what comes after.
 pub fn drop_not_taken(id: u64) {
-    lock(&DRAGS).shut(id);
+    let mut d = lock(&DRAGS);
+    d.expire(Instant::now());
+    d.shut(id);
 }
 
 impl Notice {
@@ -447,6 +472,11 @@ impl Notice {
 
 /// Most drags' copies [`Drags`] keeps track of; the oldest goes first.
 const DRAGS_MAX: usize = 64;
+
+/// Longest what a drag's copy going out tells waits for the receiver to say
+/// how its drop ended: one connection lost meanwhile never says. A drop
+/// whose target reads the copy as it comes says once it is read.
+pub const SENT_WAIT: Duration = Duration::from_secs(10 * 60);
 
 static DRAGS: Mutex<Drags> = Mutex::new(Drags::new());
 
@@ -468,6 +498,9 @@ struct Held {
     /// What waits, oldest first: the latest progress, and what came after
     /// it.
     kept: Vec<Notice>,
+    /// When it is shut if it still waits; `None`: it waits as long as it
+    /// takes.
+    until: Option<Instant>,
 }
 
 /// The copies of the drags heard of last, newest last, and whether what is
@@ -497,6 +530,7 @@ impl Drags {
             id,
             gate,
             kept: Vec::new(),
+            until: None,
         });
     }
 
@@ -504,6 +538,27 @@ impl Drags {
     fn hold(&mut self, id: u64) {
         if self.find(id).is_none() {
             self.add(id, Gate::Waiting);
+        }
+    }
+
+    /// See [`hold_sent`]: as [`Drags::hold`], shut at `until` if it still
+    /// waits then.
+    fn hold_until(&mut self, id: u64, until: Instant) {
+        if self.find(id).is_none() {
+            self.add(id, Gate::Waiting);
+            if let Some(h) = self.held.back_mut() {
+                h.until = Some(until);
+            }
+        }
+    }
+
+    /// Shuts the gates still waiting whose time is up by `now`.
+    fn expire(&mut self, now: Instant) {
+        for h in &mut self.held {
+            if h.gate == Gate::Waiting && h.until.is_some_and(|u| u <= now) {
+                h.gate = Gate::Shut;
+                h.kept.clear();
+            }
         }
     }
 
@@ -663,6 +718,41 @@ mod tests {
         };
         assert!(passed(&mut d, 5, &[coming(5, 60), done.clone()]).is_empty());
         assert_eq!(d.open(5), [coming(5, 60), done]);
+    }
+
+    #[test]
+    fn what_a_sent_drags_copy_tells_waits_for_the_peers_word_and_no_longer() {
+        let mut d = Drags::new();
+        let now = Instant::now();
+        let renamed = Notice::Renamed {
+            renamed: 1,
+            left_out: 0,
+        };
+        let not_sent = Notice::NotSent {
+            why: Reason::ConnectionLost,
+        };
+        d.hold_until(1, now + SENT_WAIT);
+        d.hold_until(2, now + SENT_WAIT);
+        d.hold_until(3, now + SENT_WAIT);
+        for id in [1, 2, 3] {
+            assert!(passed(&mut d, id, &[renamed.clone()]).is_empty());
+        }
+        d.expire(now + SENT_WAIT - Duration::from_secs(1));
+        assert_eq!(d.open(1), [renamed.clone()], "taken over there");
+        assert_eq!(passed(&mut d, 1, &[not_sent.clone()]), [not_sent.clone()]);
+        d.shut(2);
+        assert!(passed(&mut d, 2, &[not_sent.clone()]).is_empty());
+
+        // The peer never said: given up on, and nothing of it goes after.
+        d.expire(now + SENT_WAIT);
+        assert!(d.open(3).is_empty());
+        assert!(passed(&mut d, 3, &[not_sent]).is_empty());
+
+        // A copy coming in waits for its drop as long as it takes.
+        d.hold(4);
+        d.expire(now + SENT_WAIT * 10);
+        assert!(passed(&mut d, 4, &[coming(4, 1)]).is_empty());
+        assert_eq!(d.open(4), [coming(4, 1)]);
     }
 
     #[test]

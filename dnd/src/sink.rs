@@ -41,7 +41,9 @@
 //! a copy still coming for a drop nothing took is called off on both sides
 //! (see [`Notices`]). A drop that would wait for its files is called off at
 //! the button-up when the target under the cursor said it takes nothing
-//! ([`DragSink::taking`]), rather than once they are all in.
+//! ([`DragSink::taking`]), rather than once they are all in. The source
+//! hears how the drop ended as it is known (`Msg::DragLanded`), so that it
+//! tells its user of the copy only when the drop was taken.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -300,6 +302,8 @@ struct Copies {
     copies: VecDeque<Leftover>,
     remove: Remove,
     notices: Notices,
+    /// To the server, as [`Drag`] replies.
+    reply: Reply,
 }
 
 impl Copies {
@@ -333,6 +337,10 @@ impl Copies {
         f(c);
         if let Some(taken) = c.notices() {
             c.told = Some(taken);
+            (lock(&self.reply))(Msg::DragLanded {
+                transfer_id: id,
+                taken,
+            });
             (self.notices)(id, taken, !c.is_in);
         }
         if c.due(Instant::now()) {
@@ -659,12 +667,16 @@ enum Refused {
     Up(u8),
 }
 
+/// Where a [`Drag`] sends its messages to the server; shared with what
+/// tells how the drops of its copies ended, on the sink's threads.
+type Reply = Arc<Mutex<Box<dyn Fn(Msg) + Send>>>;
+
 /// The drag state of one connection; see the module comment.
 pub struct Drag {
     sink: SharedSink,
     host: Box<dyn Host>,
     /// To the server.
-    reply: Box<dyn Fn(Msg) + Send>,
+    reply: Reply,
     active: Option<Active>,
     /// The paths of an active drag that waits for its press to begin, and
     /// its feed when it drops at once.
@@ -700,10 +712,11 @@ impl Drag {
         host: impl Host + 'static,
         reply: Box<dyn Fn(Msg) + Send>,
     ) -> Drag {
+        let reply: Reply = Arc::new(Mutex::new(reply));
         Drag {
             sink,
             host: Box::new(host),
-            reply,
+            reply: reply.clone(),
             active: None,
             waiting: None,
             sizing: None,
@@ -717,6 +730,7 @@ impl Drag {
                 copies: VecDeque::new(),
                 remove: Arc::new(|_, dir| remove_later(dir)),
                 notices: notices(),
+                reply,
             })),
         }
     }
@@ -730,6 +744,10 @@ impl Drag {
 
     fn copy(&self, id: u64, f: impl FnOnce(&mut Leftover)) {
         lock(&self.copies).with(id, f);
+    }
+
+    fn reply(&self, m: Msg) {
+        (lock(&self.reply))(m);
     }
 
     fn over(&self, id: u64, over: Over) {
@@ -818,7 +836,7 @@ impl Drag {
                     .log(format_args!("drag of copy {id:016x} refused: {e}"));
                 self.active = None;
                 self.over(id, Over::CalledOff);
-                (self.reply)(Msg::DragCancel { transfer_id: id });
+                self.reply(Msg::DragCancel { transfer_id: id });
             }
             _ => {}
         }
@@ -918,7 +936,7 @@ impl Drag {
                 let press = self.press.take().map(|(b, _)| b);
                 self.refuse_press(press, now);
                 self.over(id, Over::CalledOff);
-                (self.reply)(Msg::DragCancel { transfer_id: id });
+                self.reply(Msg::DragCancel { transfer_id: id });
                 return;
             }
         };
@@ -1374,7 +1392,7 @@ impl Drag {
         }
         self.over(a.id, Over::CalledOff);
         if why == Why::Here {
-            (self.reply)(Msg::DragCancel { transfer_id: a.id });
+            self.reply(Msg::DragCancel { transfer_id: a.id });
         }
     }
 }
@@ -1607,25 +1625,39 @@ pub(crate) mod tests {
         calls: Arc<Mutex<Vec<Call>>>,
         injected: Receiver<Cmd>,
         replies: Receiver<Msg>,
+        landed: Receiver<Msg>,
+    }
+
+    /// Replies to `replies` but `Msg::DragLanded`, which goes to `landed`:
+    /// what the source hears of how a drop ended, apart from the rest.
+    fn replying(replies: mpsc::Sender<Msg>, landed: mpsc::Sender<Msg>) -> Box<dyn Fn(Msg) + Send> {
+        let (replies, landed) = (Mutex::new(replies), Mutex::new(landed));
+        Box::new(move |m| {
+            let to = if matches!(m, Msg::DragLanded { .. }) {
+                &landed
+            } else {
+                &replies
+            };
+            let _ = lock(to).send(m);
+        })
     }
 
     fn rig_with(sink: FakeSink) -> Rig {
         let calls = sink.calls.clone();
         let (inject, injected) = mpsc::channel();
         let (reply_tx, replies) = mpsc::channel();
-        let reply_tx = Mutex::new(reply_tx);
+        let (landed_tx, landed) = mpsc::channel();
         let drag = Drag::new(
             Arc::new(Mutex::new(Box::new(sink))),
             inject,
-            Box::new(move |m| {
-                let _ = lock(&reply_tx).send(m);
-            }),
+            replying(reply_tx, landed_tx),
         );
         Rig {
             drag,
             calls,
             injected,
             replies,
+            landed,
         }
     }
 
@@ -1669,6 +1701,10 @@ pub(crate) mod tests {
 
         fn replies(&self) -> Vec<Msg> {
             self.replies.try_iter().collect()
+        }
+
+        fn landed(&self) -> Vec<Msg> {
+            self.landed.try_iter().collect()
         }
 
         /// DragFiles then the press, as the server sends them: the press
@@ -2162,13 +2198,10 @@ pub(crate) mod tests {
         let calls = sink.calls.clone();
         let (inject, injected) = mpsc::channel();
         let (reply_tx, replies) = mpsc::channel();
-        let reply_tx = Mutex::new(reply_tx);
         let ctl = DragCtl::start(Drag::new(
             Arc::new(Mutex::new(Box::new(sink))),
             inject,
-            Box::new(move |m| {
-                let _ = lock(&reply_tx).send(m);
-            }),
+            replying(reply_tx, mpsc::channel().0),
         ))
         .unwrap();
         assert_eq!(ctl.cmd(UP), Some(UP), "no drag: passed on");
@@ -2886,7 +2919,9 @@ pub(crate) mod tests {
 
     #[test]
     fn a_drag_handed_on_is_called_off_quietly_and_its_copy_left_alone() {
-        let mut r = rig();
+        let sink = FakeSink::default();
+        let landing = sink.landing.clone();
+        let mut r = rig_with(sink);
         let removed = removals(&r);
         let told = told(&r);
         let now = Instant::now();
@@ -2897,6 +2932,9 @@ pub(crate) mod tests {
         assert_eq!(r.calls().last(), Some(&Call::Cancel));
         assert_eq!(r.replies(), [], "nobody is told");
         assert!(lock(&told).is_empty(), "not told as a drop not taken");
+        // Nor its source: the side it went on to tells how it landed.
+        lock(&landing).take().expect("begun").landed(false);
+        assert!(r.landed().is_empty(), "its source is not told");
         assert!(!r.drag.finished(&received(42)), "not this core's");
         assert!(lock(&removed).is_empty());
         assert_eq!(r.drag.cmd(UP, now), Some(UP), "no drag holds the button");
@@ -2909,6 +2947,7 @@ pub(crate) mod tests {
         r.drag.hand_on(43);
         assert!(!r.drag.active());
         assert_eq!(r.replies(), []);
+        assert!(r.landed().is_empty());
         assert!(lock(&told).is_empty());
         assert!(lock(&removed).is_empty(), "the copy is not removed here");
 
@@ -2919,6 +2958,13 @@ pub(crate) mod tests {
         assert!(r.drag.finished(&received(44)));
         assert_eq!(r.drag.cmd(Cmd::Leave, now), Some(Cmd::Leave));
         assert_eq!(r.replies(), [Msg::DragCancel { transfer_id: 44 }]);
+        assert_eq!(
+            r.landed(),
+            [Msg::DragLanded {
+                transfer_id: 44,
+                taken: false
+            }]
+        );
         assert_eq!(*lock(&removed), [44]);
     }
 
@@ -3045,6 +3091,55 @@ pub(crate) mod tests {
         drop(lock(&landing).take());
         assert_eq!(lock(&told)[5..], [(47, true, true)]);
         assert!(r.replies().iter().all(|m| !matches!(m, Msg::DragCancel { transfer_id } if *transfer_id == 42 || *transfer_id == 47)));
+    }
+
+    #[test]
+    fn the_source_hears_once_whether_the_drop_of_its_copy_was_taken() {
+        let sink = streaming();
+        let landing = sink.landing.clone();
+        let mut r = rig_with(sink);
+        let _told = told(&r);
+        let now = Instant::now();
+        for (id, took) in [(42, true), (43, false)] {
+            r.drag.files_at(
+                id,
+                &names(),
+                Some(&Path::new("/in").join(clip::files::dir_name(id))),
+                now,
+            );
+            assert_eq!(r.drag.cmd(DOWN, now), None);
+            r.drag.receiving(id, &entries(9), now);
+            assert_eq!(r.drag.cmd(UP, now), None);
+            assert!(r.landed().is_empty(), "not known before the sink tells");
+            lock(&landing).take().unwrap().landed(took);
+            assert_eq!(
+                r.landed(),
+                [Msg::DragLanded {
+                    transfer_id: id,
+                    taken: took
+                }]
+            );
+        }
+
+        // Called off before its drop: not taken, told at once.
+        r.drag.files_at(
+            44,
+            &names(),
+            Some(&Path::new("/in").join(clip::files::dir_name(44))),
+            now,
+        );
+        assert_eq!(r.drag.cmd(DOWN, now), None);
+        r.drag.receiving(44, &entries(9), now);
+        assert_eq!(r.drag.cmd(Cmd::Leave, now), Some(Cmd::Leave));
+        assert_eq!(
+            r.landed(),
+            [Msg::DragLanded {
+                transfer_id: 44,
+                taken: false
+            }]
+        );
+        lock(&landing).take().unwrap().landed(true);
+        assert!(r.landed().is_empty(), "once");
     }
 
     #[test]
