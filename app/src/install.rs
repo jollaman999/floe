@@ -1802,12 +1802,12 @@ fn server_port() -> u16 {
 /// opened, and only clients holding the pairing secret get past the handshake.
 #[cfg(any(windows, test))]
 fn firewall_rules(bin: &Path, port: u16) -> String {
+    let program = crate::service::ps_quoted(&bin.display().to_string());
     let rule = |proto: &str| {
         format!(
             "New-NetFirewallRule -DisplayName 'Floe server ({proto})' -Direction Inbound \
-             -Program '{}' -Protocol {proto} -LocalPort {port} -Profile Any \
-             -Action Allow",
-            bin.display()
+             -Program {program} -Protocol {proto} -LocalPort {port} -Profile Any \
+             -Action Allow"
         )
     };
     format!(
@@ -2773,6 +2773,22 @@ mod firewall_tests {
         }
         // Passed inside double quotes to the elevated PowerShell.
         assert!(!r.contains('"'), "{r}");
+    }
+
+    #[test]
+    fn a_quote_in_the_program_path_is_written_twice() {
+        let r = firewall_rules(
+            Path::new(r"C:\Users\O'Neil\AppData\Local\floe\floe.exe"),
+            25000,
+        );
+        for proto in ["TCP", "UDP"] {
+            let rule = format!(
+                "-Program 'C:\\Users\\O''Neil\\AppData\\Local\\floe\\floe.exe' -Protocol {proto} "
+            );
+            assert!(r.contains(&rule), "{r}");
+        }
+        assert_eq!(r.matches("O''Neil").count(), 2, "{r}");
+        assert!(!r.contains("O'N"), "{r}");
     }
 }
 

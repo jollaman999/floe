@@ -332,7 +332,7 @@ const FLOE_UDP_RULE: &str = "Floe (UDP)";
 
 /// `s` as a PowerShell string in single quotes, where only a quote is
 /// read, written twice.
-fn ps_quoted(s: &str) -> String {
+pub(crate) fn ps_quoted(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
