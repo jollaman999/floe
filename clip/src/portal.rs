@@ -19,7 +19,8 @@
 //!
 //! The server joins an InputCapture session (version 2) the same way. The
 //! portal lets it read the clipboard only while it captures input; see
-//! [`Refresh`].
+//! [`Refresh`]. A clipboard nobody took a [`Refresh`] of reads a change it
+//! could not read again by itself, a few times ([`Unread`]).
 //!
 //! The portal tells the types of each change: none is a clipboard emptied
 //! ([`Gate::emptied`]), and a copy offering [`mark::KDE_HINT`] is read as
@@ -68,6 +69,10 @@ pub(crate) const GNOME_FILES: &str = "x-special/gnome-copied-files";
 pub(crate) const MATE_FILES: &str = "x-special/mate-copied-files";
 /// Largest file list read.
 pub(crate) const FILES_MAX: usize = 4 << 20;
+/// How many times a change that could not be read is read again by itself,
+/// and the wait before the first time, doubled each time after ([`Unread`]).
+const READ_AGAIN: u32 = 3;
+const READ_AGAIN_WAIT: Duration = Duration::from_secs(1);
 /// Longest a `SetSelection` waits for its owner change: an owner change
 /// coming before it, sooner than this after the call, was made before the
 /// call and is overtaken by it (see [`Owning`]).
@@ -119,13 +124,60 @@ struct Shared {
     closed: AtomicBool,
     /// Read generation of the latest change another program made.
     latest: AtomicU64,
-    /// Types of the latest change when it could not be read, for [`Refresh`].
-    unread: Mutex<Option<Vec<String>>>,
+    /// The latest change when it could not be read.
+    unread: Mutex<Unread>,
     /// A read failed and was logged; the next failures are not, until a
     /// read works (see [`read_failed`]).
     read_failing: AtomicBool,
     owning: Mutex<Owning>,
     reading: Mutex<Reading>,
+}
+
+/// The latest change another program made when it could not be read, to
+/// read again: through a [`Refresh`], or when nobody took one, by itself
+/// [`READ_AGAIN`] times.
+struct Unread {
+    /// Its types.
+    types: Option<Vec<String>>,
+    /// Times it was read again by itself.
+    again: u32,
+    /// Read again by itself.
+    by_itself: bool,
+}
+
+impl Default for Unread {
+    fn default() -> Self {
+        Unread {
+            types: None,
+            again: 0,
+            by_itself: true,
+        }
+    }
+}
+
+impl Unread {
+    /// A newer change came: the one kept is not read again.
+    fn newer(&mut self) {
+        self.types = None;
+        self.again = 0;
+    }
+
+    /// The change offering `types` could not be read: kept, and when it is
+    /// read again by itself, returns the wait before.
+    fn failed(&mut self, types: Vec<String>) -> Option<Duration> {
+        self.types = Some(types);
+        if !self.by_itself || self.again >= READ_AGAIN {
+            return None;
+        }
+        let wait = READ_AGAIN_WAIT * 2u32.pow(self.again);
+        self.again += 1;
+        Some(wait)
+    }
+
+    /// The change kept, to read again now.
+    fn take(&mut self) -> Option<Vec<String>> {
+        self.types.take()
+    }
 }
 
 /// Changes are read one at a time: GNOME refuses a read while one of the
@@ -264,7 +316,7 @@ impl PortalClipboard {
             offered: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
             latest: AtomicU64::new(0),
-            unread: Mutex::new(None),
+            unread: Mutex::default(),
             read_failing: AtomicBool::new(false),
             owning: Mutex::new(Owning::default()),
             reading: Mutex::new(Reading::default()),
@@ -280,15 +332,18 @@ impl PortalClipboard {
 
 impl PortalClipboard {
     /// A handle that reads the latest change again if it could not be read
-    /// when it came.
+    /// when it came. Taken, the clipboard no longer does so by itself: the
+    /// holder knows when a read can work.
     pub fn refresher(&self) -> Refresh {
+        lock(&self.shared.unread).by_itself = false;
         Refresh(Arc::downgrade(&self.shared))
     }
 }
 
 /// Reads again a change that could not be read when it came. The portal lets
 /// an InputCapture session read the clipboard only while it captures input,
-/// so the server calls [`Refresh::refresh`] when a capture starts.
+/// so the server calls [`Refresh::refresh`] when a capture starts. The
+/// clipboard reads again by itself with one too ([`Unread`]).
 #[derive(Clone)]
 pub struct Refresh(Weak<Shared>);
 
@@ -326,7 +381,7 @@ fn start_read(s: &Arc<Shared>, types: Vec<String>) {
 }
 
 /// Reads the change offering `types`, then each one kept meanwhile.
-fn read_changes(s: &Shared, mut types: Vec<String>, mut generation: u64) {
+fn read_changes(s: &Arc<Shared>, mut types: Vec<String>, mut generation: u64) {
     loop {
         read_change(s, &types, generation);
         match lock(&s.reading).done() {
@@ -598,7 +653,7 @@ fn signals(iter: MessageIterator, s: Arc<Shared>) {
                 if !lock(&s.owning).changed(is_owner, Instant::now()) || is_owner {
                     continue;
                 }
-                *lock(&s.unread) = None;
+                lock(&s.unread).newer();
                 lock(&s.reading).next = None;
                 if mime_types.is_empty() {
                     let generation = s.gate.begin_read();
@@ -630,7 +685,7 @@ fn signals(iter: MessageIterator, s: Arc<Shared>) {
 }
 
 /// Reads what another program offers and reports it.
-fn read_change(s: &Shared, offered: &[String], generation: u64) {
+fn read_change(s: &Arc<Shared>, offered: &[String], generation: u64) {
     if let Some(hint) = mark::kde_hint(offered) {
         // Not read, it is taken for a secret: a copy kept back rather
         // than a password sent.
@@ -687,7 +742,10 @@ fn read_change(s: &Shared, offered: &[String], generation: u64) {
         }
     }
     if failed && formats.is_empty() && s.latest.load(Ordering::Relaxed) == generation {
-        *lock(&s.unread) = Some(offered.to_vec());
+        let again = lock(&s.unread).failed(offered.to_vec());
+        if let Some(wait) = again {
+            read_again_after(s, wait);
+        }
     }
     let nothing = !failed && formats.is_empty();
     match s.gate.deliver(generation, formats) {
@@ -700,6 +758,25 @@ fn read_change(s: &Shared, offered: &[String], generation: u64) {
                 eprintln!("clip: clipboard change not sent: {why}");
             }
         }
+    }
+}
+
+/// Reads the change kept in [`Unread`] again after `wait`, if no newer
+/// change came and nothing read it since.
+fn read_again_after(s: &Arc<Shared>, wait: Duration) {
+    eprintln!(
+        "clip: clipboard change not read: reading it again in {} s",
+        wait.as_secs()
+    );
+    let again = Refresh(Arc::downgrade(s));
+    let spawned = thread::Builder::new()
+        .name("clip-read-again".into())
+        .spawn(move || {
+            thread::sleep(wait);
+            again.refresh();
+        });
+    if let Err(e) = spawned {
+        eprintln!("clip: clipboard change not read again: {e}");
     }
 }
 
@@ -874,6 +951,31 @@ pub(crate) fn read_all(fd: OwnedFd, limit: usize, wait: Duration) -> io::Result<
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_change_not_read_is_read_again_by_itself_a_few_times() {
+        let t = |m: &str| vec![m.to_string()];
+        let secs = |n| Some(std::time::Duration::from_secs(n));
+        let mut u = super::Unread::default();
+        assert_eq!(u.take(), None);
+        assert_eq!(u.failed(t("a")), secs(1));
+        assert_eq!(u.take(), Some(t("a")));
+        assert_eq!(u.take(), None, "once");
+        assert_eq!(u.failed(t("a")), secs(2));
+        assert_eq!(u.failed(t("a")), secs(4));
+        assert_eq!(u.failed(t("a")), None, "given up on");
+        assert_eq!(u.take(), Some(t("a")), "still kept");
+        // A newer change: read again from the start.
+        u.failed(t("a"));
+        u.newer();
+        assert_eq!(u.take(), None);
+        assert_eq!(u.failed(t("b")), secs(1));
+        // Read again only through a refresh once one is taken.
+        u.newer();
+        u.by_itself = false;
+        assert_eq!(u.failed(t("c")), None);
+        assert_eq!(u.take(), Some(t("c")));
+    }
 
     #[test]
     fn changes_are_read_one_at_a_time_the_newest_kept_for_after() {
