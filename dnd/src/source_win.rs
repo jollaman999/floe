@@ -15,7 +15,10 @@
 //! [`POLL_MS`]): shown all the time, they would take clicks at the screen
 //! border, such as on a scroll bar or the taskbar. On a client a button the
 //! server holds near the border counts too ([`OnFiles::near`]), and while
-//! up the strips are put back on top at every poll.
+//! up a strip is put back on top at a poll that finds another window at
+//! its middle ([`raise_again`]), not at every poll: the order of the
+//! windows stays as it is while a button is held for anything else, such
+//! as drawing in a paint program.
 //!
 //! [`OnFiles::near`]: crate::source::OnFiles::near
 //!
@@ -138,6 +141,14 @@ fn press(read: bool, near: bool, near_before: bool) -> Press {
     }
 }
 
+/// Whether a shown strip is put back on top, given the window found at its
+/// middle (`over`, 0 for none): only when that is another window, which
+/// would take the drag. None there means the point is off the screen, as
+/// while the monitors change, where raising does nothing.
+fn raise_again(strip: usize, over: usize) -> bool {
+    over != 0 && over != strip
+}
+
 /// Holding strips ([`WinSource::holding`]): whether they should be up, and
 /// whether the crossing is over. Up while a button is down; after a
 /// crossing, also for [`HOLD_POLLS`] polls once no button is down. `up_polls`
@@ -204,7 +215,7 @@ mod imp {
     };
     use windows_sys::core::{BOOL, GUID, HRESULT};
 
-    use super::{POLL_MS, Press, effect, hold_strips, press, strips, want_strips};
+    use super::{POLL_MS, Press, effect, hold_strips, press, raise_again, strips, want_strips};
     use crate::source::{DragSource, Edge, OnFiles};
     use crate::{Log, Rect};
 
@@ -457,25 +468,26 @@ mod imp {
             self.shown = false;
         }
 
-        /// Puts the shown strips back on top: a window made topmost after
-        /// them would lie over them and take the drag.
+        /// Puts a shown strip back on top when another window lies over
+        /// its middle: a window made topmost after them would take the drag.
         fn keep_on_top(&mut self) {
             for (hwnd, r) in self.windows.iter().zip(&self.rects) {
+                let at = POINT {
+                    x: r.left + r.width() / 2,
+                    y: r.top + r.height() / 2,
+                };
+                // SAFETY: plain call.
+                let over = unsafe { WindowFromPoint(at) };
+                if !raise_again(*hwnd as usize, over as usize) {
+                    continue;
+                }
                 if !self.covered && proto::status::verbose() {
-                    let at = POINT {
-                        x: r.left + r.width() / 2,
-                        y: r.top + r.height() / 2,
-                    };
-                    // SAFETY: plain call.
-                    let over = unsafe { WindowFromPoint(at) };
-                    if over != *hwnd {
-                        self.covered = true;
-                        (self.log)(format_args!(
-                            "file drag source: the strip at {r:?} is not the window at its \
-                             middle, {}",
-                            describe(over)
-                        ));
-                    }
+                    self.covered = true;
+                    (self.log)(format_args!(
+                        "file drag source: the strip at {r:?} is not the window at its \
+                         middle, {}; put back on top",
+                        describe(over)
+                    ));
                 }
                 // SAFETY: a window of this thread.
                 unsafe {
@@ -1144,6 +1156,13 @@ mod tests {
             hold_strips(press(false, true, true).down(), false, &mut up),
             (true, false)
         );
+    }
+
+    #[test]
+    fn a_strip_is_raised_again_only_under_another_window() {
+        assert!(!raise_again(0x40, 0x40), "the strip is on top");
+        assert!(raise_again(0x40, 0x80), "another window over it");
+        assert!(!raise_again(0x40, 0), "off the screen");
     }
 
     #[test]
