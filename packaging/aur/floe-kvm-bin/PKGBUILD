@@ -7,7 +7,8 @@ pkgdesc='Low-latency, pixel-precise KVM built for high polling rate mice.'
 arch=('x86_64')
 url='https://github.com/jollaman999/floe'
 license=('Apache-2.0')
-depends=('glibc' 'gcc-libs')
+depends=('glibc' 'gcc-libs' 'libx11' 'libxcursor' 'libxi' 'libxkbcommon' 'libxkbcommon-x11'
+         'wayland' 'libglvnd')
 options=('!debug')
 provides=("floe-kvm=${pkgver}")
 conflicts=("${_name}")

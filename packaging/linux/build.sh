@@ -55,6 +55,12 @@ for s in 16 24 32 48 64 128 256 512; do
     install -Dm644 "$root/assets/floe-$s.png" "$stage/usr/share/icons/hicolor/${s}x${s}/apps/floe.png"
 done
 
+# The libraries Floe opens as it runs rather than links: the settings and
+# info windows through X11 (libX11, libX11-xcb, libXcursor, libXi,
+# libxkbcommon, libxkbcommon-x11) or Wayland (libwayland-client,
+# libwayland-egl, libxkbcommon), and the OpenGL they draw with through GLX
+# (libGL) or EGL (libEGL).
+
 # Debian and Ubuntu
 deb="$tmp/deb"
 mkdir -p "$deb/DEBIAN"
@@ -67,7 +73,7 @@ Version: $ver
 Architecture: amd64
 Maintainer: jollaman999 <7971489+jollaman999@users.noreply.github.com>
 Installed-Size: $size
-Depends: libc6 (>= 2.31), libgcc-s1
+Depends: libc6 (>= 2.31), libgcc-s1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-egl1, libgl1, libegl1
 Section: utils
 Priority: optional
 Homepage: https://github.com/jollaman999/floe
@@ -87,6 +93,10 @@ License: Apache-2.0
 URL: https://github.com/jollaman999/floe
 BuildArch: x86_64
 Requires: glibc >= 2.31
+Requires: libX11.so.6()(64bit), libX11-xcb.so.1()(64bit), libXcursor.so.1()(64bit), libXi.so.6()(64bit)
+Requires: libxkbcommon.so.0()(64bit), libxkbcommon-x11.so.0()(64bit)
+Requires: libwayland-client.so.0()(64bit), libwayland-egl.so.1()(64bit)
+Requires: libGL.so.1()(64bit), libEGL.so.1()(64bit)
 %global debug_package %{nil}
 %global __os_install_post %{nil}
 %define _buildhost floe-release

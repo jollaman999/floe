@@ -44,6 +44,13 @@ menu entry and the icons, and the release attaches both and lists them in
 as the package is not signed) and update by installing the next release's
 package the same way. There is no apt or dnf repository.
 
+Besides glibc, both packages depend on the libraries Floe opens as it runs
+rather than links, so the settings and info windows open on a minimal desktop
+too: libX11, libX11-xcb, libXcursor, libXi, libxkbcommon and libxkbcommon-x11
+for X11, libwayland-client and libwayland-egl for Wayland, and libGL and libEGL
+for OpenGL. The `.rpm` names them by library file (`libX11.so.6()(64bit)`),
+which Fedora, RHEL and openSUSE all resolve, as their package names differ.
+
 ## Bumping to a new version
 
 After the release `vX.Y.Z` is published with its `SHA256SUMS`:
@@ -98,8 +105,10 @@ Test before pushing: `scoop install ./floe.json` on Windows.
 ## AUR
 
 `floe-kvm-bin` installs the prebuilt Linux binary to `/usr/bin/floe` and the license
-to `/usr/share/licenses/floe-kvm-bin/`. It depends on `glibc` and `gcc-libs`; the
-binary needs glibc 2.31 or newer, which Arch always has. The `.SRCINFO` is kept
+to `/usr/share/licenses/floe-kvm-bin/`. It depends on `glibc` and `gcc-libs`, and
+on the libraries the windows open as they run (`libx11`, `libxcursor`, `libxi`,
+`libxkbcommon`, `libxkbcommon-x11`, `wayland`, `libglvnd`, as for the `.deb`
+above); the binary needs glibc 2.31 or newer, which Arch always has. The `.SRCINFO` is kept
 by hand in step with the `PKGBUILD` (`bump.sh` rewrites both).
 
 The name `floe-bin` is taken on the AUR by another program called floe (a file
