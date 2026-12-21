@@ -1003,6 +1003,8 @@ fn motion_loop(
     let mut interval_start = Instant::now();
     let (mut stale_seen, mut bad_seen) = (0, 0);
     let mut last_motion = None;
+    // The positions of a read, kept from read to read.
+    let mut path = Vec::new();
     #[cfg(not(target_os = "linux"))]
     let mut wait = MOTION_POLL;
     while !stop.load(Ordering::Relaxed) {
@@ -1034,16 +1036,12 @@ fn motion_loop(
         match got {
             Ok((m, _)) => {
                 last_motion = Some(Instant::now());
-                let (latest, superseded) = drain_newest(&mut rx, (m.x, m.y));
+                let (latest, superseded) = drain_newest(&mut rx, (m.x, m.y), &mut path);
                 stats.accepted += 1 + superseded;
                 stats.superseded += superseded;
-                // Injected right here when nothing sent before it waits for
-                // the injector thread; queued behind it otherwise.
                 let (x, y) = latest;
                 pointer.moved(x, y);
-                if !direct.as_ref().is_some_and(|d| d.motion(x, y))
-                    && cmds.send(Cmd::Motion { x, y }).is_err()
-                {
+                if !put_in(&path, cmds.button_held(), direct.as_deref(), &cmds) {
                     return;
                 }
             }
@@ -1073,22 +1071,55 @@ fn motion_loop(
     }
 }
 
+/// Puts the positions of a read (oldest first) in: the newest alone, unless
+/// a button is held and more came at once (held up on a wireless network,
+/// say): then all of them, for the injector to keep as many as it can
+/// without holding the newest up much (see [`crate::inject::STROKE_BUDGET`]),
+/// so a stroke in a paint program keeps its shape. Injected right here when
+/// nothing sent before waits for the injector thread; queued behind it
+/// otherwise. False when the injector is gone.
+fn put_in(
+    path: &[(i32, i32)],
+    held: bool,
+    direct: Option<&dyn DirectMotion>,
+    cmds: &CmdSender,
+) -> bool {
+    let Some(&(x, y)) = path.last() else {
+        return true;
+    };
+    if !held || path.len() == 1 {
+        return direct.is_some_and(|d| d.motion(x, y)) || cmds.send(Cmd::Motion { x, y }).is_ok();
+    }
+    direct.is_some_and(|d| d.path(path))
+        || path
+            .iter()
+            .all(|&(x, y)| cmds.send(Cmd::Motion { x, y }).is_ok())
+}
+
 /// Reads whatever accepted datagrams are already waiting and returns the newest
-/// position with how many were passed over.
+/// position with how many were passed over; `path` gets every position, the
+/// first and the newest included.
 ///
 /// `MSG_DONTWAIT` reads without waiting while the socket stays blocking for
 /// the next wait in [`motion_loop`]: one `recvfrom` per waiting datagram and
 /// one that finds none, where switching the socket to non-blocking and back
 /// cost two more system calls per motion.
 #[cfg(target_os = "linux")]
-fn drain_newest(rx: &mut MotionReceiver, first: (i32, i32)) -> ((i32, i32), u64) {
+fn drain_newest(
+    rx: &mut MotionReceiver,
+    first: (i32, i32),
+    path: &mut Vec<(i32, i32)>,
+) -> ((i32, i32), u64) {
     use rustix::net::{RecvFlags, recv};
+    path.clear();
+    path.push(first);
     let mut latest = first;
     let mut superseded = 0;
     let mut buf = [0u8; proto::MOTION_PACKET_LEN + 1];
     while let Ok((n, _)) = recv(rx.socket(), &mut buf[..], RecvFlags::DONTWAIT) {
         if let Some(m) = rx.accept(&buf[..n]) {
             latest = (m.x, m.y);
+            path.push(latest);
             superseded += 1;
         }
     }
@@ -1096,15 +1127,22 @@ fn drain_newest(rx: &mut MotionReceiver, first: (i32, i32)) -> ((i32, i32), u64)
 }
 
 /// Reads whatever accepted datagrams are already waiting and returns the newest
-/// position with how many were passed over.
+/// position with how many were passed over; `path` gets every position, the
+/// first and the newest included.
 ///
 /// Windows has no `MSG_DONTWAIT`: asking how much waiting data there is
 /// (`FIONREAD`) and reading only then costs one system call per motion,
 /// where switching the socket to non-blocking and back cost three.
 #[cfg(windows)]
-fn drain_newest(rx: &mut MotionReceiver, first: (i32, i32)) -> ((i32, i32), u64) {
+fn drain_newest(
+    rx: &mut MotionReceiver,
+    first: (i32, i32),
+    path: &mut Vec<(i32, i32)>,
+) -> ((i32, i32), u64) {
     use std::os::windows::io::AsRawSocket;
     use windows_sys::Win32::Networking::WinSock::{FIONREAD, SOCKET, ioctlsocket};
+    path.clear();
+    path.push(first);
     let mut latest = first;
     let mut superseded = 0;
     let mut buf = [0u8; proto::MOTION_PACKET_LEN + 1];
@@ -1128,6 +1166,7 @@ fn drain_newest(rx: &mut MotionReceiver, first: (i32, i32)) -> ((i32, i32), u64)
         };
         if let Some(m) = rx.accept(&buf[..n]) {
             latest = (m.x, m.y);
+            path.push(latest);
             superseded += 1;
         }
     }
@@ -1135,9 +1174,16 @@ fn drain_newest(rx: &mut MotionReceiver, first: (i32, i32)) -> ((i32, i32), u64)
 }
 
 /// Reads whatever accepted datagrams are already waiting and returns the newest
-/// position with how many were passed over.
+/// position with how many were passed over; `path` gets every position, the
+/// first and the newest included.
 #[cfg(not(any(target_os = "linux", windows)))]
-fn drain_newest(rx: &mut MotionReceiver, first: (i32, i32)) -> ((i32, i32), u64) {
+fn drain_newest(
+    rx: &mut MotionReceiver,
+    first: (i32, i32),
+    path: &mut Vec<(i32, i32)>,
+) -> ((i32, i32), u64) {
+    path.clear();
+    path.push(first);
     let mut latest = first;
     let mut superseded = 0;
     if rx.socket().set_nonblocking(true).is_err() {
@@ -1145,6 +1191,7 @@ fn drain_newest(rx: &mut MotionReceiver, first: (i32, i32)) -> ((i32, i32), u64)
     }
     while let Ok((m, _)) = rx.recv() {
         latest = (m.x, m.y);
+        path.push(latest);
         superseded += 1;
     }
     let _ = rx.socket().set_nonblocking(false);
@@ -1191,19 +1238,23 @@ mod tests {
     }
 
     /// Drains until `done` holds or a second has passed, adding up what each
-    /// drain passed over. A datagram sent on loopback can still be on its way
-    /// when `send_to` returns (seen on macOS), so one drain may find only part
-    /// of what was sent.
+    /// drain passed over and the positions each found into `path`. A
+    /// datagram sent on loopback can still be on its way when `send_to`
+    /// returns (seen on macOS), so one drain may find only part of what was
+    /// sent.
     fn drain_until(
         rx: &mut MotionReceiver,
         first: (i32, i32),
+        path: &mut Vec<(i32, i32)>,
         done: impl Fn(&MotionReceiver, (i32, i32)) -> bool,
     ) -> ((i32, i32), u64) {
         let deadline = Instant::now() + Duration::from_secs(1);
-        let (mut latest, mut superseded) = drain_newest(rx, first);
+        let (mut latest, mut superseded) = drain_newest(rx, first, path);
+        let mut more = Vec::new();
         while !done(rx, latest) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(1));
-            let (l, s) = drain_newest(rx, latest);
+            let (l, s) = drain_newest(rx, latest, &mut more);
+            path.extend_from_slice(&more[1..]);
             latest = l;
             superseded += s;
         }
@@ -1230,15 +1281,18 @@ mod tests {
         let all_in = |rx: &MotionReceiver, at: (i32, i32)| {
             at == (14, 1) && (rx.dropped_stale(), rx.dropped_bad()) == (2, 1)
         };
+        let mut path = Vec::new();
         assert_eq!(
-            drain_until(&mut rx, (first.x, first.y), all_in),
+            drain_until(&mut rx, (first.x, first.y), &mut path, all_in),
             ((14, 1), 3)
         );
         assert_eq!((rx.dropped_stale(), rx.dropped_bad()), (2, 1));
+        assert_eq!(path, [(10, 1), (12, 1), (13, 1), (14, 1)]);
 
         // Nothing waiting: the drain returns at once with the position given.
         let t = Instant::now();
-        assert_eq!(drain_newest(&mut rx, (14, 1)), ((14, 1), 0));
+        assert_eq!(drain_newest(&mut rx, (14, 1), &mut path), ((14, 1), 0));
+        assert_eq!(path, [(14, 1)]);
         assert!(
             t.elapsed() < Duration::from_millis(100),
             "{:?}",
@@ -1268,7 +1322,10 @@ mod tests {
         let (m, _) = rx.recv().unwrap();
         assert_eq!((m.seq, m.x), (6, 16));
         let all_in = |rx: &MotionReceiver, _: (i32, i32)| rx.dropped_stale() == 4;
-        assert_eq!(drain_until(&mut rx, (m.x, m.y), all_in), ((16, 1), 0));
+        assert_eq!(
+            drain_until(&mut rx, (m.x, m.y), &mut Vec::new(), all_in),
+            ((16, 1), 0)
+        );
         assert_eq!((rx.dropped_stale(), rx.dropped_bad()), (4, 1));
     }
 
@@ -1845,6 +1902,57 @@ mod tests {
             self.0.push(Cmd::Motion { x, y });
             true
         }
+
+        fn path_now(&mut self, points: &[(i32, i32)]) -> bool {
+            self.0
+                .extend(points.iter().map(|&(x, y)| Cmd::Motion { x, y }));
+            true
+        }
+    }
+
+    #[test]
+    fn positions_that_came_at_once_all_go_in_only_while_a_button_is_held() {
+        use crate::inject::{Shared, cmd_channel};
+        let motions = |p: &[(i32, i32)]| -> Vec<Cmd> {
+            p.iter().map(|&(x, y)| Cmd::Motion { x, y }).collect()
+        };
+        let burst = [(1, 1), (2, 2), (3, 3), (4, 4)];
+        let (tx, rx) = cmd_channel();
+        let shared = Shared::new(Log(Vec::new()), &rx);
+        let direct: Option<&dyn DirectMotion> = Some(&shared);
+
+        // No button: the newest alone, as before.
+        assert!(put_in(&burst, false, direct, &tx));
+        assert_eq!(shared.lock().0, motions(&[(4, 4)]));
+        // A button held: every position, oldest first.
+        shared.lock().0.clear();
+        assert!(put_in(&burst, true, direct, &tx));
+        assert_eq!(shared.lock().0, motions(&burst));
+        // One position alone goes in as a motion.
+        shared.lock().0.clear();
+        assert!(put_in(&[(5, 5)], true, direct, &tx));
+        assert_eq!(shared.lock().0, motions(&[(5, 5)]));
+        assert!(rx.try_iter().next().is_none());
+
+        // Queued behind a command not applied yet: the same, in the queue.
+        tx.send(Cmd::Leave).unwrap();
+        assert!(put_in(&burst, false, direct, &tx));
+        assert!(put_in(&burst, true, direct, &tx));
+        let mut want = vec![Cmd::Leave, Cmd::Motion { x: 4, y: 4 }];
+        want.extend(motions(&burst));
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), want);
+        assert_eq!(shared.lock().0, motions(&[(5, 5)]));
+
+        // No injector on the motion thread (macOS): the queue too.
+        let (tx, rx) = cmd_channel();
+        assert!(put_in(&burst, false, None, &tx));
+        assert!(put_in(&burst, true, None, &tx));
+        let mut want = vec![Cmd::Motion { x: 4, y: 4 }];
+        want.extend(motions(&burst));
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), want);
+        drop(rx);
+        assert!(!put_in(&burst, false, None, &tx));
+        assert!(!put_in(&burst, true, None, &tx));
     }
 
     #[test]

@@ -42,7 +42,8 @@ use proto::status::Status;
 use crate::ClientError;
 use crate::cliplink::ClipLink;
 use crate::inject::{
-    Cmd, CmdReceiver, Ignored, MoveNow, Op, Rect, Screen, Shared, State, cmd_channel, coalesce,
+    Cmd, CmdReceiver, Ignored, InputCost, MoveNow, Op, Rect, Screen, Shared, State, cmd_channel,
+    coalesce,
 };
 use crate::session::{Event, InjectorHandle};
 use crate::winmap::{self, Input, Repeating};
@@ -51,6 +52,9 @@ const SCREEN_POLL: Duration = Duration::from_secs(1);
 const STATS_EVERY: Duration = Duration::from_secs(1);
 /// How often the lock screen helper looks for another input desktop.
 const DESKTOP_POLL: Duration = Duration::from_millis(200);
+/// What one input costs `SendInput` before it is measured here: about a
+/// third of a millisecond, as measured on Windows before.
+const INPUT_COST: InputCost = InputCost::new(Duration::from_micros(350));
 
 const _: () = {
     assert!(winmap::MOUSEEVENTF_MOVE == km::MOUSEEVENTF_MOVE);
@@ -115,6 +119,9 @@ pub(crate) fn start(
             failing: false,
             failures: 0,
             paused: agent,
+            cost: INPUT_COST,
+            places: Vec::new(),
+            records: Vec::new(),
         },
         &rx,
     ));
@@ -277,6 +284,11 @@ struct Injector {
     /// the user's desktop with no window above the user's integrity level in
     /// front, which is the user's client's.
     paused: bool,
+    /// What one input takes `SendInput` here, averaged as it goes.
+    cost: InputCost,
+    /// Kept from path to path, so a path allocates only when it is longer.
+    places: Vec<(i32, i32)>,
+    records: Vec<INPUT>,
 }
 
 /// The `inject` thread: runs until the connection side goes away; returns
@@ -385,7 +397,7 @@ impl Injector {
     }
 
     fn apply(&mut self, batch: &mut Vec<Cmd>) {
-        self.coalesced += coalesce(batch) as u64;
+        self.coalesced += coalesce(batch, &self.state.state, self.cost.most()) as u64;
         let mut ops = Vec::new();
         let was = self.state.state.entered();
         for c in batch.iter() {
@@ -430,6 +442,7 @@ impl Injector {
 
     /// `SendInput`, logging when it starts and stops failing.
     fn send(&mut self, records: &[INPUT]) {
+        let started = Instant::now();
         let sent = unsafe {
             SendInput(
                 records.len() as u32,
@@ -437,6 +450,7 @@ impl Injector {
                 size_of::<INPUT>() as i32,
             )
         };
+        self.cost.measured(started.elapsed(), records.len());
         if sent as usize == records.len() {
             if self.failing {
                 log("SendInput works again");
@@ -497,6 +511,35 @@ impl MoveNow for Injector {
             let record = [to_win(&self.inputs[0])];
             self.send(&record);
         }
+        self.log_stats();
+        true
+    }
+
+    /// One `SendInput` of an absolute move for each place [`State::path`]
+    /// keeps: the newest is at most [`crate::inject::STROKE_BUDGET`] later
+    /// than alone.
+    fn path_now(&mut self, points: &[(i32, i32)]) -> bool {
+        let mut places = std::mem::take(&mut self.places);
+        let mut records = std::mem::take(&mut self.records);
+        self.state.state.path(points, self.cost.most(), &mut places);
+        records.clear();
+        for &(x, y) in &places {
+            self.inputs.clear();
+            let op = Op::MoveTo {
+                x: x as f32,
+                y: y as f32,
+            };
+            if winmap::inputs_of(&op, &self.layout.desk, &mut self.inputs) {
+                records.push(to_win(&self.inputs[0]));
+                self.moves += 1;
+                self.status.count_motion();
+            }
+        }
+        if !records.is_empty() {
+            self.send(&records);
+        }
+        self.places = places;
+        self.records = records;
         self.log_stats();
         true
     }
