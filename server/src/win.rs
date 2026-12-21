@@ -390,6 +390,8 @@ struct Stats {
     raw: u64,
     motions_logged: u64,
     errors_logged: u64,
+    behind_logged: u64,
+    dropped_logged: u64,
 }
 
 struct Ctx {
@@ -826,11 +828,15 @@ impl Ctx {
         let errors = self.motion.send_errors() - self.stats.errors_logged;
         let moves = self.stats.hook_moves;
         let raw = self.stats.raw;
+        let behind = self.motion.behind() - self.stats.behind_logged;
+        let dropped = self.motion.dropped() - self.stats.dropped_logged;
         self.stats = Stats {
             hook_moves: 0,
             raw: 0,
             motions_logged: self.motion.sent(),
             errors_logged: self.motion.send_errors(),
+            behind_logged: self.motion.behind(),
+            dropped_logged: self.motion.dropped(),
         };
         if (motions == 0 && moves == 0 && errors == 0) || !proto::status::verbose() {
             return;
@@ -841,7 +847,8 @@ impl Ctx {
             .map(|(x, y)| format!(", client cursor ({x}, {y})"))
             .unwrap_or_default();
         self.log(format!(
-            "current rate {motions} Hz (raw {raw}/s, hook moves {moves}/s, send errors {errors}){at}"
+            "current rate {motions} Hz (raw {raw}/s, hook moves {moves}/s, send errors {errors}, \
+             positions that waited behind another {behind}, dropped {dropped}){at}"
         ));
     }
 

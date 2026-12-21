@@ -599,7 +599,9 @@ const RESEND_AFTER: [Duration; 3] = [
 /// By default [`MotionOut::send`] only hands the position, with the session
 /// [`MotionOut::select`] chose, to that thread, which sends it, so the
 /// low-level hook that calls it never waits on the socket. When positions
-/// come faster than they go out, only the newest is sent.
+/// come faster than they go out, they wait in order, up to [`QUEUE_MAX`]:
+/// a client puts in every position of a stroke drawn with a button held,
+/// and one dropped there is a straight line.
 ///
 /// A capture that reads its input in a loop of its own (X11, wlroots, the
 /// portal) calls [`MotionOut::set_direct`] instead: then `send` keeps the
@@ -635,10 +637,15 @@ struct Queued {
     selection: u64,
 }
 
+/// Most positions waiting for the sending thread. It sends one in a few
+/// microseconds; this many wait only once it was kept from running for
+/// tens of milliseconds, and then the oldest go first.
+const QUEUE_MAX: usize = 64;
+
 #[derive(Default)]
 struct Pending {
-    /// Position not sent yet.
-    pos: Option<Queued>,
+    /// Positions not sent yet, oldest first, at most [`QUEUE_MAX`].
+    queue: VecDeque<Queued>,
     /// Counts [`MotionOut::select`] calls. A position queued under an older
     /// one is not sent again: the cursor entered or left a screen since, and
     /// a position from before that must not follow the Enter.
@@ -662,6 +669,10 @@ struct MotionShared {
     ready: Condvar,
     sent: AtomicU64,
     errors: AtomicU64,
+    /// Positions that came while an older one still waited.
+    behind: AtomicU64,
+    /// Positions dropped unsent, past [`QUEUE_MAX`].
+    dropped: AtomicU64,
     /// Re-sends of a last position, for tests.
     #[cfg(test)]
     resent: AtomicU64,
@@ -713,7 +724,8 @@ impl MotionOut {
         lock(&self.shared.pending).selection += 1;
     }
 
-    /// Queues (x, y) for the selected client, replacing a position not sent yet.
+    /// Queues (x, y) for the selected client after the positions not sent
+    /// yet.
     pub fn send(&mut self, x: i32, y: i32) {
         let Some(id) = self.current else {
             self.shared.errors.fetch_add(1, Ordering::Relaxed);
@@ -724,11 +736,19 @@ impl MotionOut {
             return;
         }
         let mut p = lock(&self.shared.pending);
-        p.pos = Some(Queued {
+        let q = Queued {
             id,
             at: (x, y),
             selection: p.selection,
-        });
+        };
+        if !p.queue.is_empty() {
+            self.shared.behind.fetch_add(1, Ordering::Relaxed);
+        }
+        if p.queue.len() == QUEUE_MAX {
+            p.queue.pop_front();
+            self.shared.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        p.queue.push_back(q);
         drop(p);
         self.shared.ready.notify_one();
     }
@@ -774,6 +794,20 @@ impl MotionOut {
     pub fn send_errors(&self) -> u64 {
         self.shared.errors.load(Ordering::Relaxed)
     }
+
+    /// Positions so far that came while an older one still waited for the
+    /// sending thread: before they waited in order, only the newest went
+    /// out.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn behind(&self) -> u64 {
+        self.shared.behind.load(Ordering::Relaxed)
+    }
+
+    /// Positions so far dropped unsent, past [`QUEUE_MAX`].
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn dropped(&self) -> u64 {
+        self.shared.dropped.load(Ordering::Relaxed)
+    }
 }
 
 /// Sends `q` to its session: `None` when the session is gone, else whether
@@ -818,7 +852,7 @@ fn motion_loop(shared: &MotionShared, targets: &Motions, status: &Status) {
     let mut p = lock(&shared.pending);
     loop {
         let (q, again) = loop {
-            if let Some(q) = p.pos.take() {
+            if let Some(q) = p.queue.pop_front() {
                 break (q, false);
             }
             if p.stop {
@@ -941,7 +975,7 @@ mod motion_tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let p = lock(&out.shared.pending);
-            if p.idle && p.pos.is_none() && p.last.is_none() {
+            if p.idle && p.queue.is_empty() && p.last.is_none() {
                 break;
             }
             drop(p);
@@ -1137,6 +1171,85 @@ mod motion_tests {
         drop(out);
         let (m, _) = rx.recv().unwrap();
         assert_eq!((m.x, m.y), (9, 7));
+    }
+
+    /// The x of each position in `got`, each once: re-sends of the last one
+    /// go out between and after.
+    fn xs(got: &[proto::Motion]) -> Vec<i32> {
+        let mut xs: Vec<i32> = got.iter().map(|m| m.x).collect();
+        xs.dedup();
+        xs
+    }
+
+    #[test]
+    fn every_position_of_a_fast_stroke_goes_out_though_the_sender_stalls() {
+        let sock = client_socket(Duration::from_millis(300));
+        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let mut rx = client.motion_receiver(sock);
+        // Read as they come: the socket's buffer does not hold them all.
+        let reader = thread::spawn(move || {
+            let mut got = Vec::new();
+            while let Ok((m, _)) = rx.recv() {
+                got.push(m);
+            }
+            got
+        });
+        // Keeps the sending thread from sending 3 ms out of every 10, as a
+        // thread that does not get its turn at once.
+        let stop = Arc::new(AtomicBool::new(false));
+        let staller = {
+            let (targets, stop) = (out.targets.clone(), stop.clone());
+            thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    let held = lock(&targets);
+                    thread::sleep(Duration::from_millis(3));
+                    drop(held);
+                    thread::sleep(Duration::from_millis(7));
+                }
+            })
+        };
+        // 2000 positions a second, as a fast mouse moved quickly.
+        let n = 400;
+        let start = Instant::now();
+        for x in 0..n {
+            out.send(x, 7);
+            let due = start + Duration::from_micros(500 * (x as u64 + 1));
+            thread::sleep(due.saturating_duration_since(Instant::now()));
+        }
+        stop.store(true, Ordering::Release);
+        staller.join().unwrap();
+        // The reader stops once nothing came for its read timeout, after
+        // the re-sends of the last position.
+        let got = xs(&reader.join().unwrap());
+        let lost = (0..n).filter(|x| !got.contains(x)).count();
+        assert_eq!(lost, 0, "{lost} of {n} positions never went out");
+        assert_eq!(got, (0..n).collect::<Vec<_>>());
+        assert_eq!(out.send_errors(), 0);
+        assert!(out.behind() > 0, "the sender never fell behind");
+        assert_eq!(out.dropped(), 0);
+    }
+
+    #[test]
+    fn a_sender_kept_back_long_sends_the_newest_positions_it_holds() {
+        let sock = client_socket(Duration::from_millis(300));
+        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let mut rx = client.motion_receiver(sock);
+        let n = QUEUE_MAX as i32 + 10;
+        let targets = out.targets.clone();
+        let held = lock(&targets);
+        // The thread may have taken the first one before it waits.
+        out.send(-1, 7);
+        thread::sleep(Duration::from_millis(20));
+        for x in 0..n {
+            out.send(x, 7);
+        }
+        drop(held);
+        let got = xs(&arrivals(&mut rx, &out, 0));
+        let kept: Vec<i32> = (10..n).collect();
+        assert!(got.ends_with(&kept), "{got:?}");
+        assert!(got.len() <= kept.len() + 1, "{got:?}");
+        assert!((10..=11).contains(&out.dropped()), "{}", out.dropped());
+        assert_eq!(out.send_errors(), 0);
     }
 }
 
