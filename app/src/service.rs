@@ -9,7 +9,9 @@
 //!
 //! - the program is copied to `%ProgramFiles%\Floe\floe.exe`, where users
 //!   cannot change it, with its version beside it (`floe.version`), which
-//!   users can read;
+//!   users can read; the helper, as it starts, writes there the version it
+//!   runs (`floe.running`), which the settings window compares with its
+//!   own: the program put in place may not be the one that runs;
 //! - `%ProgramData%\floe` is made anew, for SYSTEM and Administrators
 //!   alone, and holds the helper's settings (`agent.conf`: the server, the
 //!   pairing string with the server's key, the client's name, as the user's
@@ -57,6 +59,9 @@ const AGENT_CONF: &str = "agent.conf";
 const AGENT_LOG: &str = "agent.log";
 /// The helper's program version, beside its program.
 const VERSION_FILE: &str = "floe.version";
+/// Beside the helper's program: the version of the helper that runs, as
+/// it wrote it when it started.
+const RUNNING_FILE: &str = "floe.running";
 /// Beside the user's settings: a hash of the helper's settings as last
 /// given, to tell when they are out of date.
 const GIVEN_FILE: &str = "helper.sum";
@@ -337,6 +342,53 @@ fn other_version(text: &str) -> bool {
     text.trim() != OWN_VERSION
 }
 
+/// The version the helper runs, as it wrote it in its program's folder
+/// `dir` when it started; `None` when no helper of the program in place
+/// did: none started since it was put there, or one from before Floe
+/// wrote it. A Floe from before puts its program and version file in
+/// place, and starts its service, without forgetting what the helper
+/// wrote: what the helper wrote is taken only while the version file,
+/// written then too, says the same.
+fn running_version(dir: &Path) -> Option<String> {
+    let read = |name: &str| {
+        let text = std::fs::read_to_string(dir.join(name)).ok()?;
+        let text = text.trim();
+        (!text.is_empty()).then(|| text.to_string())
+    };
+    read(RUNNING_FILE).filter(|r| read(VERSION_FILE).as_ref() == Some(r))
+}
+
+/// Notes in the helper's program folder `dir` that a helper of this
+/// program runs.
+fn note_running(dir: &Path) -> std::io::Result<()> {
+    std::fs::write(dir.join(RUNNING_FILE), OWN_VERSION)
+}
+
+/// Forgets in the helper's program folder `dir` which helper runs, as its
+/// program is replaced.
+fn forget_running(dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(dir.join(RUNNING_FILE)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// What is found of a helper that is on: its service `running`, the
+/// version the helper runs ([`running_version`]), and whether the user's
+/// settings changed since it was given them (`stale`). A version not told
+/// is another one than this program's.
+fn on_state(running: bool, version: Option<String>, stale: bool) -> State {
+    let other_version = version.as_deref().is_none_or(other_version);
+    State {
+        on: true,
+        running,
+        declined: false,
+        version,
+        other_version,
+        stale,
+    }
+}
+
 /// Whether the helper's `log`, past its first `from` bytes, says the helper
 /// started as this program. A log shorter than `from` was started anew
 /// (kept as `agent.log.old`), and is read from its start.
@@ -373,7 +425,7 @@ pub struct State {
     pub running: bool,
     /// Not registered: the UAC prompt to turn it on was declined last.
     pub declined: bool,
-    /// The helper's version, as its version file says.
+    /// The version the helper runs, as it said when it started.
     pub version: Option<String>,
     /// That is another version than this program's.
     pub other_version: bool,
@@ -618,10 +670,6 @@ mod win {
             .is_ok_and(|st| {
                 st.dwCurrentState == SERVICE_RUNNING || st.dwCurrentState == SERVICE_START_PENDING
             });
-        let version = fs::read_to_string(program_dir().join(VERSION_FILE))
-            .ok()
-            .map(|v| v.trim().to_string());
-        let other_version = version.as_deref().is_none_or(other_version);
         let stale = crate::config::path()
             .and_then(|p| {
                 let text = agent_text(&p).ok()?;
@@ -629,14 +677,7 @@ mod win {
                 Some(given.as_deref().map(str::trim) != Some(sum(&text).as_str()))
             })
             .unwrap_or(false);
-        State {
-            on,
-            running,
-            declined: false,
-            version,
-            other_version,
-            stale,
-        }
+        on_state(running, running_version(&program_dir()), stale)
     }
 
     /// Runs this program as `floe service ARGS` through UAC and waits for it.
@@ -994,6 +1035,7 @@ mod win {
         let new = bin.with_extension("new");
         let old = bin.with_extension("old.exe");
         let r = (|| {
+            forget_running(&dir)?;
             fs::write(&new, program)?;
             let _ = fs::remove_file(&old);
             if bin.exists() {
@@ -1467,6 +1509,10 @@ mod win {
         log_to_file(false);
         let say = |m: &str| eprintln!("floe agent: {m}");
         say(&format!("Floe {OWN_VERSION}"));
+        let dir = program_dir();
+        if let Err(e) = note_running(&dir) {
+            say(&format!("{}: {e}", dir.join(RUNNING_FILE).display()));
+        }
         let path = data_dir().join(AGENT_CONF);
         let file = crate::config::load(&path).map_err(String::from);
         if let Ok(f) = &file
@@ -1813,5 +1859,43 @@ mod tests {
         assert_eq!(Problem::of_exit(USAGE), Some(Problem::Failed(USAGE)));
         assert!(Problem::NoServerKey.to_string().contains("connect"));
         assert!(Problem::Failed(FAILED).to_string().contains(AGENT_LOG));
+    }
+
+    #[test]
+    fn the_settings_window_compares_the_version_the_helper_runs() {
+        let dir = temp_dir("running");
+        let found = || on_state(true, running_version(&dir), false);
+        // A helper from before Floe wrote it, or none started since the
+        // program was put in place: whatever the version file says.
+        std::fs::write(dir.join(VERSION_FILE), OWN_VERSION).unwrap();
+        assert_eq!(found().version, None);
+        assert_eq!(gap(true, &found()), Some(Gap::OtherVersion));
+        assert!(behind_in(&found()));
+        note_running(&dir).unwrap();
+        assert_eq!(found().version.as_deref(), Some(OWN_VERSION));
+        assert_eq!(gap(true, &found()), None);
+        assert!(!behind_in(&found()));
+        // Another build of this version runs, put in place by itself.
+        let other = format!("{OWN_VERSION}x");
+        std::fs::write(dir.join(VERSION_FILE), &other).unwrap();
+        std::fs::write(dir.join(RUNNING_FILE), format!("{other}\r\n")).unwrap();
+        assert_eq!(found().version, Some(other.clone()));
+        assert_eq!(gap(true, &found()), Some(Gap::OtherVersion));
+        // A Floe from before put its program in place of this one's: it
+        // wrote the version file and not what runs.
+        note_running(&dir).unwrap();
+        assert_eq!(found().version, None, "what this helper wrote is stale");
+        assert_eq!(gap(true, &found()), Some(Gap::OtherVersion));
+        std::fs::write(dir.join(VERSION_FILE), OWN_VERSION).unwrap();
+        std::fs::write(dir.join(RUNNING_FILE), " \n").unwrap();
+        assert_eq!(found().version, None, "nothing said");
+        // Stopped is told before the version.
+        note_running(&dir).unwrap();
+        let stopped = on_state(false, running_version(&dir), false);
+        assert_eq!(gap(true, &stopped), Some(Gap::Stopped));
+        forget_running(&dir).unwrap();
+        assert_eq!(gap(true, &found()), Some(Gap::OtherVersion));
+        forget_running(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
