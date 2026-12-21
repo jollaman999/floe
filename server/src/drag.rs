@@ -271,16 +271,28 @@ pub(crate) fn side_number(side: Side) -> u8 {
     }
 }
 
-/// The sides of the screen of the client in `slot` that lead to another
-/// screen, as `Msg::DragEdges` has them (bit [`side_number`] set): the side
-/// back to the screen it is placed next to (the server, or a client that
-/// is not connected leads back to the server too) and each side with a
-/// connected client next to it.
-pub(crate) fn drag_edges(plan: &Plan, live: &[Option<Present>], slot: usize) -> u8 {
+/// The sides of the screen of the client in `slot` that a drag of files
+/// may leave by, as `Msg::DragEdges` has them (bit [`side_number`] set):
+/// the side back to the screen it is placed next to and each side with a
+/// connected client next to it. The way back leads to the server when it
+/// is placed next to the server or to a client that is not connected; it
+/// counts only when `to_server`: the server can take the drop.
+pub(crate) fn drag_edges(
+    plan: &Plan,
+    live: &[Option<Present>],
+    slot: usize,
+    to_server: bool,
+) -> u8 {
     let Some(p) = plan.placements().get(slot) else {
         return 0;
     };
-    let mut sides = 1 << side_number(p.side.opposite());
+    let back_to_client = plan
+        .parent(slot)
+        .is_some_and(|i| live.get(i).copied().flatten().is_some());
+    let mut sides = 0;
+    if back_to_client || to_server {
+        sides |= 1 << side_number(p.side.opposite());
+    }
     for (i, c) in plan.placements().iter().enumerate() {
         if plan.parent(i) == Some(slot) && live.get(i).copied().flatten().is_some() {
             sides |= 1 << side_number(c.side);
@@ -586,19 +598,27 @@ mod tests {
         };
         let (left, right, top, bottom) = (1, 2, 4, 8);
         let all = [present(1), present(2), present(3), present(4)];
-        assert_eq!(drag_edges(&plan, &all, 0), left | right | top);
-        assert_eq!(drag_edges(&plan, &all, 1), left | bottom);
-        assert_eq!(drag_edges(&plan, &all, 2), bottom);
-        assert_eq!(drag_edges(&plan, &all, 3), top);
-        assert_eq!(drag_edges(&plan, &all, 4), 0, "no such placement");
+        assert_eq!(drag_edges(&plan, &all, 0, true), left | right | top);
+        assert_eq!(drag_edges(&plan, &all, 1, true), left | bottom);
+        assert_eq!(drag_edges(&plan, &all, 2, true), bottom);
+        assert_eq!(drag_edges(&plan, &all, 3, true), top);
+        assert_eq!(drag_edges(&plan, &all, 4, true), 0, "no such placement");
 
-        // Screens that are not connected lead nowhere; the way back always
-        // leads somewhere (to the server when the screen there is gone).
+        // Screens that are not connected lead nowhere; the way back leads
+        // to the server when the screen there is gone.
         let some = [present(1), present(2), None, None];
-        assert_eq!(drag_edges(&plan, &some, 0), left | right);
-        assert_eq!(drag_edges(&plan, &some, 1), left);
+        assert_eq!(drag_edges(&plan, &some, 0, true), left | right);
+        assert_eq!(drag_edges(&plan, &some, 1, true), left);
         let none = [None, None, None, None];
-        assert_eq!(drag_edges(&plan, &none, 0), left);
-        assert_eq!(drag_edges(&plan, &none, 3), top);
+        assert_eq!(drag_edges(&plan, &none, 0, true), left);
+        assert_eq!(drag_edges(&plan, &none, 3, true), top);
+
+        // A server that takes no drop: the way back to it is closed, the
+        // way back to a connected client is not.
+        assert_eq!(drag_edges(&plan, &all, 0, false), right | top);
+        assert_eq!(drag_edges(&plan, &all, 1, false), left | bottom);
+        assert_eq!(drag_edges(&plan, &all, 3, false), top);
+        assert_eq!(drag_edges(&plan, &some, 0, false), right);
+        assert_eq!(drag_edges(&plan, &none, 3, false), 0, "b is gone");
     }
 }

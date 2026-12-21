@@ -14,6 +14,13 @@
 //! The clipboard joins the same portal session when the portal grants it
 //! (InputCapture version 2, GNOME 51 and later).
 //!
+//! Right after the input capture's session the server opens a RemoteDesktop
+//! session (`remote_desktop`, one more dialog the first time) to put in the
+//! press that starts a drop here of files dragged over from a client. The
+//! release of that drag goes to the compositor, not to the capture: the
+//! sink tells when its drag is over (`ServerSink::on_release`), and the
+//! engine gets the release then.
+//!
 //! The capture thread sleeps in `poll` on the libei socket and on a [`Wake`]
 //! that the portal's signals and the commands from other threads use, so it
 //! does not wake up while nothing happens.
@@ -42,7 +49,8 @@ use crate::layout::{self, Root};
 use crate::mac_logic::source_size;
 use crate::portal::{self, Barrier, Portal, Signal};
 use crate::{
-    Capture, CaptureParams, Event, MotionOut, ServerConfig, ServerError, Side, serve, start_time,
+    Capture, CaptureParams, Event, MotionOut, ServerConfig, ServerError, Side, SinkSlot, serve,
+    start_time,
 };
 
 /// How long input that arrives before the portal's `Activated` waits for it.
@@ -130,6 +138,7 @@ impl Backend {
         let fd = portal.connect_to_eis().map_err(ServerError::Capture)?;
         // Nothing is captured until a client is connected.
         let _ = portal.disable();
+        crate::remote_desktop::open();
         let refresh: Arc<Mutex<Option<Refresh>>> = Arc::default();
         let wake = portal.waker();
         let (tx, rx) = mpsc::channel();
@@ -262,6 +271,11 @@ fn proto_button(code: u32) -> Option<u8> {
     })
 }
 
+/// The buttons whose bits are set in `buttons` (bit `n`: button `n`).
+fn held(buttons: u32) -> impl Iterator<Item = u8> {
+    (0..u32::BITS as u8).filter(move |b| buttons & (1u32 << b) != 0)
+}
+
 /// Turns fractional libei amounts into whole units, keeping the remainder.
 #[derive(Debug, Default, Clone, Copy)]
 struct Accum {
@@ -305,6 +319,11 @@ struct Active {
     /// the same wheel turn and is dropped.
     frame_discrete: bool,
     frame_scroll: (f32, f32),
+    /// Where a file drag that comes over from a client is dropped.
+    sink: SinkSlot,
+    /// Bit `n`: button `n` holds a drag of the sink, whose release the
+    /// capture does not see.
+    sink_buttons: u32,
 }
 
 #[derive(Default)]
@@ -332,6 +351,10 @@ struct Capturer {
     /// The portal lets the session read the clipboard only while it
     /// captures, so a change made before is read again on entering.
     refresh: Arc<Mutex<Option<Refresh>>>,
+    /// How the sink's drags ended (see `ServerSink::on_release`), and
+    /// where the sink tells it.
+    released: Receiver<bool>,
+    released_tx: Sender<bool>,
 }
 
 impl Capturer {
@@ -341,11 +364,14 @@ impl Capturer {
         conv: EiEventConverter,
         refresh: Arc<Mutex<Option<Refresh>>>,
     ) -> Capturer {
+        let (released_tx, released) = mpsc::channel();
         Capturer {
             portal,
             ctx,
             conv,
             refresh,
+            released,
+            released_tx,
             active: None,
             out: Vec::new(),
             stats: Stats::default(),
@@ -379,6 +405,9 @@ impl Capturer {
                 self.stop();
                 return why;
             }
+            while let Ok(dropped) = self.released.try_recv() {
+                self.sink_released(dropped);
+            }
             if self.stats.is_empty() {
                 // The window of the next statistics starts with their first input.
                 self.stats_at = Instant::now();
@@ -407,10 +436,20 @@ impl Capturer {
         let mut motion = p.motion;
         // This loop reads the input itself: positions go out from here.
         motion.set_direct();
+        if let Some(sink) = crate::lock(&p.sink).clone() {
+            let tx = self.released_tx.clone();
+            let wake = self.portal.waker();
+            sink.on_release(Box::new(move |dropped| {
+                let _ = tx.send(dropped);
+                wake.wake();
+            }));
+        }
         let mut a = Active {
             engine: p.engine,
             motion,
             events: p.events,
+            sink: p.sink,
+            sink_buttons: 0,
             roots,
             zones: Vec::new(),
             barriers: Vec::new(),
@@ -477,6 +516,11 @@ impl Capturer {
         let was_remote = a.engine.is_remote();
         a.engine.release(&mut self.out);
         self.flush();
+        if let Some(a) = &self.active
+            && let Some(sink) = crate::lock(&a.sink).clone()
+        {
+            sink.stop();
+        }
         if let Err(e) = self.portal.disable() {
             log!("disabling the input capture: {e}");
         }
@@ -582,12 +626,41 @@ impl Capturer {
         Ok(())
     }
 
+    /// The sink's drag is over (see `ServerSink::on_release`): its
+    /// buttons went up where the capture does not see them. Called off
+    /// first when it did not drop.
+    fn sink_released(&mut self, dropped: bool) {
+        let Some(a) = &mut self.active else {
+            return;
+        };
+        let buttons = std::mem::take(&mut a.sink_buttons);
+        if buttons == 0 {
+            return;
+        }
+        let sink = crate::lock(&a.sink).clone();
+        if !dropped && let Some(sink) = &sink {
+            sink.escape();
+        }
+        for button in held(buttons) {
+            if a.engine.is_remote() {
+                // The cursor left: the sink only lets go of the press.
+                if let Some(sink) = &sink {
+                    sink.up(button);
+                }
+            } else {
+                a.engine.on_button(button, false, &mut self.out);
+            }
+        }
+        self.flush();
+    }
+
     /// Carries out queued outputs.
     fn flush(&mut self) {
         let Some(a) = &mut self.active else {
             self.out.clear();
             return;
         };
+        let mut unsunk = false;
         for out in self.out.drain(..) {
             if !matches!(out, Out::Motion(..)) {
                 // Motion so far goes out before what follows it.
@@ -620,6 +693,11 @@ impl Capturer {
                     if let Some(r) = &*self.refresh.lock().unwrap_or_else(|e| e.into_inner()) {
                         r.refresh();
                     }
+                    // A drop the sink still holds would land on the server
+                    // wherever the cursor is when its files come.
+                    if let Some(sink) = crate::lock(&a.sink).clone() {
+                        sink.leave();
+                    }
                 }
                 Out::Left { reason, warp } => {
                     let _ = a.events.send(Event::Send(Msg::Leave));
@@ -637,8 +715,31 @@ impl Capturer {
                         log!("releasing the capture: {e}");
                     }
                 }
-                Out::SinkStart { .. } | Out::SinkUp(_) => {}
+                Out::SinkStart { id, names, buttons } => {
+                    // The compositor counts these down (their presses came
+                    // while captured): KWin keeps the pointer where it was
+                    // until they go up, and the sink's press lands on its
+                    // drag surface only after. GNOME ignores a release of
+                    // a button this session never pressed.
+                    for button in held(buttons) {
+                        let _ = crate::remote_desktop::button(button, false);
+                    }
+                    a.sink_buttons |= buttons;
+                    match crate::lock(&a.sink).clone() {
+                        Some(sink) => sink.start(id, names, buttons),
+                        None => unsunk = true,
+                    }
+                }
+                Out::SinkUp(button) => {
+                    if let Some(sink) = crate::lock(&a.sink).clone() {
+                        sink.up(button);
+                    }
+                }
             }
+        }
+        if unsunk {
+            // Nothing drops here: the buttons count as up at once.
+            self.sink_released(false);
         }
     }
 
@@ -820,6 +921,14 @@ mod tests {
         assert_eq!(proto_button(BTN_SIDE), Some(BUTTON_BACK));
         assert_eq!(proto_button(BTN_EXTRA), Some(BUTTON_FORWARD));
         assert_eq!(proto_button(0x115), None);
+    }
+
+    #[test]
+    fn held_buttons_are_read_off_their_bits() {
+        assert_eq!(held(0).count(), 0);
+        let b: Vec<u8> = held((1 << BUTTON_LEFT) | (1 << BUTTON_FORWARD)).collect();
+        assert_eq!(b, [BUTTON_LEFT, BUTTON_FORWARD]);
+        assert_eq!(held(1 << 31).collect::<Vec<_>>(), [31]);
     }
 
     #[test]

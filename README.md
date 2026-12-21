@@ -67,7 +67,7 @@ the cursor moving freely and smoothly between machines.
 | Encryption | TLS, on by default, checking the other computer's certificate fingerprint | DTLS, always on; the receiving computer accepts only fingerprints you authorized, but the sending side does not check the receiver's certificate | Always on: only computers holding the same pairing secret connect (CPace, so a recorded connection gives nothing to guess the secret with), and the server proves itself with a key of its own, so another computer holding the secret cannot pass for it; each connection makes its own key, and keys (TCP) and cursor moves (UDP) are both encrypted with ChaCha20-Poly1305 |
 | Clipboard | Text, HTML and images; on Wayland text and images only, and only when the desktop portal allows clipboard access | None (still an open item in its README) | Text, HTML and images, both ways (a server on GNOME up to 50 or KDE Plasma before 6.7 has no clipboard, as its input capture portal gives none: it cannot share its own, and what a client copies cannot be pasted on it, but still goes on to the other clients) |
 | Copied passwords | Not handled (it reads none of the marks password managers and private browser windows put on a copy) | None (it shares no clipboard) | A copy a password manager marks secret, or one made in a Chrome or Firefox private window, is not sent (Chrome on macOS excepted); when the side that copied it empties its clipboard, the other side's is emptied too (KDE and GNOME may put it back, see Features) |
-| Files | Not in Deskflow (the old Synergy file-transfer messages are still defined but do nothing); Synergy 4 (early access, paid tiers) adds file transfer | None | Copy and paste, or drag across the edge, between file managers; checked with SHA-256 |
+| Files | Not in Deskflow (the old Synergy file-transfer messages are still defined but do nothing); Synergy 4 (early access, paid tiers) adds file transfer | None | Copy and paste, or drag across the edge, between file managers; checked with SHA-256 (files dragged from a client cannot be dropped on a server on a wlroots desktop) |
 | Linux on Wayland | GNOME 46+ and KDE Plasma 6.1+ through the InputCapture and RemoteDesktop portals (clipboard only from GNOME 50 and Plasma 6.7.1); no server on wlroots desktops | GNOME 45+, KDE Plasma 6.1+, Sway, Hyprland and other wlroots desktops | GNOME 45+, KDE Plasma 6.1+, and wlroots desktops such as Sway and Hyprland, server and client |
 | Linux on X11 | Server and client | Receiving side only | Server and client |
 | Screen layout | Screens around each other | Each client left, right, above or below | Dragged in the settings window to match how the monitors really sit, offset or of different sizes; clients can sit beside clients |
@@ -270,8 +270,10 @@ The desktop asks you to allow input capture on a server and remote
 interaction on a client; allow it. On GNOME 46 the server is asked every time
 it starts and does not share its own clipboard, because its input capture
 portal offers neither. On KDE Plasma, tick "without asking next time" in that
-dialog. A KDE Plasma server also asks once for remote control: it presses
-Escape after a file drag to a client, so the drag ends on the server too. On
+dialog. A GNOME or KDE Plasma server then asks once more, to control the
+desktop: with that, files dragged from a client can be dropped on the server,
+and a KDE Plasma server presses Escape after a file drag to a client, so the
+drag ends on the server too. Without it, everything else works as before. On
 a GNOME server, the first click back on the server after a file drag to a
 client only ends that drag. In an X11 session nothing asks, as Floe uses the
 X server's XInput 2 and XTEST extensions. About Floe in the tray menu shows the version, the live state and

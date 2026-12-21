@@ -61,6 +61,8 @@ mod mac_logic;
 mod pointer;
 #[cfg(target_os = "linux")]
 mod portal;
+#[cfg(target_os = "linux")]
+mod remote_desktop;
 mod sink;
 #[cfg(windows)]
 mod win;
@@ -2331,11 +2333,14 @@ where
     /// client that is not placed is told nothing: the cursor never leaves it.
     fn send_edges(&mut self) {
         let live = self.shared.live.read();
+        // Without a sink here, a drag that went over to the server would
+        // only lose its files: the client keeps it.
+        let to_server = lock(&self.sink).as_ref().is_some_and(|s| s.drops());
         for m in &mut self.members {
             let Some(slot) = m.slot else {
                 continue;
             };
-            let sides = drag::drag_edges(&self.shared.plan, &live, slot);
+            let sides = drag::drag_edges(&self.shared.plan, &live, slot, to_server);
             if m.edges != Some(sides) {
                 m.edges = Some(sides);
                 let _ = m.tx.send(Event::Send(Msg::DragEdges { sides }));
@@ -4711,10 +4716,12 @@ mod tests {
         let two = two_clients("drag-edges", false, true);
         let (left, right) = (1, 2);
         let edges = |want: u8| move |m: Msg| (m == Msg::DragEdges { sides: want }).then_some(());
-        wait_got(&two.a, 5, edges(left | right));
+        // A test server has no sink: the way back to it is not a way for
+        // a drag.
+        wait_got(&two.a, 5, edges(right));
         wait_got(&two.b, 5, edges(left));
         lock(&two.b_say).shutdown().unwrap();
-        wait_got(&two.a, 5, edges(left));
+        wait_got(&two.a, 5, edges(0));
     }
 
     #[test]

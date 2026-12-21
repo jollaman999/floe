@@ -1542,7 +1542,10 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for St {
                 {
                     st.hole(None, qh);
                 }
-                let files = st.mimes(&offer).iter().any(|m| m == URI_LIST);
+                // Floe's own drag (`crate::sink_wayland`) is declined.
+                let mimes = st.mimes(&offer);
+                let files = mimes.iter().any(|m| m == URI_LIST)
+                    && !mimes.iter().any(|m| m == crate::sink_wayland::OWN);
                 let same = st.over.as_ref().is_some_and(|o| o.offer == offer);
                 if !same {
                     st.forget();

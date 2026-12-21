@@ -29,10 +29,19 @@
 //! drag grabs the pointer and the real release drops, whatever the core
 //! holds back; a copy not all in yet has its file list held back instead
 //! (see `dnd::sink_x11`).
+//!
+//! In a Wayland session with the input capture portal (GNOME, KDE Plasma)
+//! the same goes, and the capture does not even see the release: the
+//! compositor gets it. The press goes in through the RemoteDesktop portal
+//! (`remote_desktop`), and the sink's drag tells how it ended
+//! ([`ServerSink::on_release`]) for the capture to hand the release to the
+//! engine. Without the pointer granted there no drag starts here.
 
 use std::collections::VecDeque;
 use std::fmt;
 use std::path::PathBuf;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -40,7 +49,7 @@ use std::thread;
 
 use clip::files::{Finished, Reason, Watcher};
 use dnd::Log;
-use dnd::sink::{Drag, DragCtl, DragSink, Host, Input};
+use dnd::sink::{Drag, DragCtl, DragSink, Host, Input, SharedSink};
 use dnd::stream::Feed;
 use proto::Msg;
 
@@ -72,7 +81,32 @@ pub(crate) trait ServerSink: SinkFiles {
     /// the drag off and lets go of the buttons put in down for it. Does
     /// nothing by default.
     fn stop(&self) {}
+
+    /// Where the capture does not see the drag's button go up (the input
+    /// capture portal): `released` is told when the system's drag of the
+    /// sink is over there, `true` when it dropped (the button went up over
+    /// a target) and `false` when it ended any other way, or did not start.
+    /// Replaces what was told before. Does nothing by default: the capture
+    /// sees the release itself.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn on_release(&self, released: Released) {
+        let _ = released;
+    }
+
+    /// Whether drags can be dropped here: false once what the sink needs
+    /// of the system was refused (the RemoteDesktop pointer). True by
+    /// default.
+    fn drops(&self) -> bool {
+        true
+    }
 }
+
+/// See [`ServerSink::on_release`].
+pub(crate) type Released = Box<dyn Fn(bool) + Send>;
+
+/// Where a sink keeps what [`ServerSink::on_release`] was told.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+type ReleaseSlot = Arc<Mutex<Option<Released>>>;
 
 /// Told `true` when a drag of the sink begins here and `false` when it ends
 /// (dropped or called off; a drop that goes before the files are in ends it
@@ -95,8 +129,11 @@ pub(crate) fn open_server_sink(log: Log, sinking: Sinking) -> Option<Arc<dyn Ser
     #[cfg(target_os = "linux")]
     {
         if !crate::x11::x11_session() {
-            let _ = sinking;
-            return None;
+            if crate::wlr::running() || std::env::var_os("WAYLAND_DISPLAY").is_none() {
+                let _ = sinking;
+                return None;
+            }
+            return open_portal_sink(log, sinking);
         }
         let host = match dnd::sink_x11::XtestButtons::open() {
             Ok(buttons) => X11Host { log, buttons },
@@ -130,6 +167,58 @@ pub(crate) fn open_server_sink(log: Log, sinking: Sinking) -> Option<Arc<dyn Ser
     }
 }
 
+/// The sink of a Wayland session with the input capture portal (see the
+/// module comment).
+#[cfg(target_os = "linux")]
+fn open_portal_sink(log: Log, sinking: Sinking) -> Option<Arc<dyn ServerSink>> {
+    let slot: ReleaseSlot = Arc::default();
+    let told = slot.clone();
+    let ended: dnd::sink_wayland::Ended = Arc::new(move |dropped| {
+        if let Some(f) = &*lock(&told) {
+            f(dropped);
+        }
+    });
+    let pressed = Arc::new(AtomicU8::new(NONE));
+    let down = pressed.clone();
+    let click = Arc::new(move || {
+        let held = down.swap(NONE, Ordering::AcqRel);
+        if held != NONE {
+            let _ = crate::remote_desktop::button(held, false);
+        }
+        let other = if held == proto::BUTTON_MIDDLE {
+            proto::BUTTON_RIGHT
+        } else {
+            proto::BUTTON_MIDDLE
+        };
+        for down in [true, false] {
+            if let Err(e) = crate::remote_desktop::button(other, down) {
+                log(format_args!("file drag from a client: click: {e}"));
+            }
+        }
+    });
+    let held = dnd::sink_wayland::Held {
+        ended: ended.clone(),
+        click,
+    };
+    let sink = Box::new(Pressed {
+        inner: Box::new(dnd::sink_wayland::WaylandSink::held(log, held)),
+        ended,
+    });
+    let host = PortalHost { log, pressed };
+    let d = Dropper::new(sink, host, clip::files::incoming_root(), sinking);
+    match d.and_then(|d| Queued::start(d, Some(slot))) {
+        Ok(mut q) => {
+            // Asked for still: drags go over meanwhile.
+            q.drops = || crate::remote_desktop::pointer() != crate::remote_desktop::Grant::No;
+            Some(Arc::new(q))
+        }
+        Err(e) => {
+            log(format_args!("file drag from a client: off: {e}"));
+            None
+        }
+    }
+}
+
 /// `d` on a thread of its own, or `None` (logged) when it did not start.
 #[cfg_attr(
     not(any(windows, target_os = "linux", target_os = "macos")),
@@ -139,7 +228,7 @@ fn queued<H: Host + Clone + 'static>(
     d: Result<Dropper<H>, String>,
     log: Log,
 ) -> Option<Arc<dyn ServerSink>> {
-    match d.and_then(Queued::start) {
+    match d.and_then(|d| Queued::start(d, None)) {
         Ok(q) => Some(Arc::new(q)),
         Err(e) => {
             log(format_args!("file drag from a client: off: {e}"));
@@ -210,12 +299,20 @@ impl DragSink for Tracked {
     fn press_after_begin(&self) -> bool {
         self.inner.press_after_begin()
     }
+
+    fn files_in(&mut self) {
+        self.inner.files_in();
+    }
 }
 
 /// The drop on this computer: [`Drag`] with `H` putting the buttons in.
 /// Calls block (the sink's `begin` waits for its window).
 struct Dropper<H> {
     ctl: DragCtl,
+    /// The sink the core drives.
+    sink: SharedSink,
+    /// Copies in before their drag came, newest last.
+    in_early: VecDeque<u64>,
     watcher: Watcher,
     host: H,
     /// Where received copies go; `None`: file copy is off.
@@ -252,15 +349,14 @@ impl<H: Host + Clone + 'static> Dropper<H> {
                 ));
             }
         });
-        let ctl = DragCtl::start(Drag::new(
-            Arc::new(Mutex::new(tracked)),
-            host.clone(),
-            reply,
-        ))
-        .map_err(|e| format!("starting the drag timer: {e}"))?;
+        let sink: SharedSink = Arc::new(Mutex::new(tracked));
+        let ctl = DragCtl::start(Drag::new(sink.clone(), host.clone(), reply))
+            .map_err(|e| format!("starting the drag timer: {e}"))?;
         let watcher = ctl.watcher();
         Ok(Dropper {
             ctl,
+            sink,
+            in_early: VecDeque::new(),
             watcher,
             host,
             root,
@@ -310,6 +406,12 @@ impl<H: Host + Clone + 'static> Dropper<H> {
                 "file drag from a client: copy {id:016x} is not dragged here; button {button} stays up"
             )),
         }
+        if let Some(i) = self.in_early.iter().position(|&c| c == id) {
+            self.in_early.remove(i);
+            if self.dragging.load(Ordering::Acquire) {
+                lock(&self.sink).files_in();
+            }
+        }
     }
 
     fn files(&mut self, id: u64, paths: Vec<PathBuf>) {
@@ -317,6 +419,12 @@ impl<H: Host + Clone + 'static> Dropper<H> {
             self.log(format_args!(
                 "file drag from a client: files of copy {id:016x} in before its drag, or without one"
             ));
+            if self.in_early.len() == CALLED_OFF_MAX {
+                self.in_early.pop_front();
+            }
+            self.in_early.push_back(id);
+        } else if self.started == Some(id) && self.dragging.load(Ordering::Acquire) {
+            lock(&self.sink).files_in();
         }
     }
 
@@ -415,10 +523,18 @@ enum Call {
 /// hub never wait for it; calls run in the order they are made.
 struct Queued {
     calls: Mutex<Sender<Call>>,
+    /// Where the sink's drag tells how it ended, when it does.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    released: Option<ReleaseSlot>,
+    /// See [`ServerSink::drops`].
+    drops: fn() -> bool,
 }
 
 impl Queued {
-    fn start<H: Host + Clone + 'static>(mut d: Dropper<H>) -> Result<Queued, String> {
+    fn start<H: Host + Clone + 'static>(
+        mut d: Dropper<H>,
+        released: Option<ReleaseSlot>,
+    ) -> Result<Queued, String> {
         let (tx, rx) = mpsc::channel();
         thread::Builder::new()
             .name("server-sink".into())
@@ -439,6 +555,8 @@ impl Queued {
             .map_err(|e| format!("starting the sink thread: {e}"))?;
         Ok(Queued {
             calls: Mutex::new(tx),
+            released,
+            drops: || true,
         })
     }
 
@@ -481,6 +599,16 @@ impl ServerSink for Queued {
     fn stop(&self) {
         self.call(Call::Stop);
     }
+
+    fn on_release(&self, released: Released) {
+        if let Some(slot) = &self.released {
+            *lock(slot) = Some(released);
+        }
+    }
+
+    fn drops(&self) -> bool {
+        (self.drops)()
+    }
 }
 
 /// Puts the buttons in on Windows, marked so the capture hook passes them on.
@@ -521,6 +649,110 @@ impl Host for MacHost {
     fn button(&self, button: u8, down: bool) {
         let what = if down { "down" } else { "up" };
         match crate::mac::put_sink_button(button, down) {
+            Ok(()) => (self.log)(format_args!(
+                "file drag from a client: put button {button} {what} in"
+            )),
+            Err(e) => (self.log)(format_args!(
+                "file drag from a client: putting button {button} {what} in: {e}"
+            )),
+        }
+    }
+
+    fn log(&self, args: fmt::Arguments<'_>) {
+        (self.log)(args);
+    }
+}
+
+/// The Wayland sink of a server, which starts a drag only while the
+/// RemoteDesktop session can put its press in. A drag that does not start
+/// is told as ended, so that the capture lets go of its button.
+#[cfg(target_os = "linux")]
+struct Pressed {
+    inner: Box<dyn DragSink>,
+    ended: dnd::sink_wayland::Ended,
+}
+
+#[cfg(target_os = "linux")]
+impl Pressed {
+    fn can_press(&self) -> Result<(), String> {
+        let why = match crate::remote_desktop::pointer() {
+            crate::remote_desktop::Grant::Yes => return Ok(()),
+            crate::remote_desktop::Grant::Pending => {
+                "the remote desktop permission is not answered yet"
+            }
+            crate::remote_desktop::Grant::No => "no remote desktop session with the pointer",
+        };
+        (self.ended)(false);
+        Err(why.into())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl DragSink for Pressed {
+    fn begin(&mut self, paths: Vec<PathBuf>) -> Result<(), String> {
+        self.can_press()?;
+        self.inner.begin(paths)
+    }
+
+    fn cancel(&mut self) {
+        self.inner.cancel();
+    }
+
+    fn dropped(&mut self) {
+        self.inner.dropped();
+    }
+
+    fn streams(&self) -> bool {
+        self.inner.streams()
+    }
+
+    fn begin_streamed(&mut self, paths: Vec<PathBuf>, feed: Arc<Feed>) -> Result<(), String> {
+        self.can_press()?;
+        self.inner.begin_streamed(paths, feed)
+    }
+
+    fn press_after_begin(&self) -> bool {
+        self.inner.press_after_begin()
+    }
+
+    fn keep(&mut self, lease: dnd::sink::Lease) {
+        self.inner.keep(lease);
+    }
+
+    fn files_in(&mut self) {
+        self.inner.files_in();
+    }
+}
+
+/// No button in [`PortalHost::pressed`].
+#[cfg(target_os = "linux")]
+const NONE: u8 = u8::MAX;
+
+/// Puts the buttons in through the RemoteDesktop portal.
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct PortalHost {
+    log: Log,
+    /// The button put in down and not let go of yet, or [`NONE`]: the
+    /// sink's click lets go of it first.
+    pressed: Arc<AtomicU8>,
+}
+
+#[cfg(target_os = "linux")]
+impl Host for PortalHost {
+    fn button(&self, button: u8, down: bool) {
+        let what = if down { "down" } else { "up" };
+        if down {
+            self.pressed.store(button, Ordering::Release);
+        } else if self
+            .pressed
+            .compare_exchange(button, NONE, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            // The click let go of it already.
+            return;
+        }
+        match crate::remote_desktop::button(button, down) {
             Ok(()) => (self.log)(format_args!(
                 "file drag from a client: put button {button} {what} in"
             )),
@@ -858,7 +1090,7 @@ mod tests {
         });
         let (told, sinking) = recorder();
         let d = Dropper::new(sink, FakeHost(tx), Some(root()), sinking).unwrap();
-        let q: Arc<dyn ServerSink> = Arc::new(Queued::start(d).unwrap());
+        let q: Arc<dyn ServerSink> = Arc::new(Queued::start(d, None).unwrap());
         q.coming(receiving(0));
         q.start(42, names(), LEFT);
         q.up(BUTTON_LEFT);
@@ -1109,7 +1341,7 @@ mod tests {
         });
         let (told, sinking) = recorder();
         let d = Dropper::new(sink, FakeHost(tx), Some(root()), sinking).unwrap();
-        let q: Arc<dyn ServerSink> = Arc::new(Queued::start(d).unwrap());
+        let q: Arc<dyn ServerSink> = Arc::new(Queued::start(d, None).unwrap());
         let wait = Duration::from_secs(60);
         for n in 0..3 {
             q.start(42, names(), LEFT);
@@ -1141,7 +1373,7 @@ mod tests {
         });
         let (told, sinking) = recorder();
         let d = Dropper::new(sink, FakeHost(tx), Some(root()), sinking).unwrap();
-        let q: Arc<dyn ServerSink> = Arc::new(Queued::start(d).unwrap());
+        let q: Arc<dyn ServerSink> = Arc::new(Queued::start(d, None).unwrap());
         q.start(42, names(), LEFT);
         q.up(BUTTON_LEFT);
         q.files(42, paths());
@@ -1157,6 +1389,123 @@ mod tests {
         assert_eq!(*lock(&told), [true, false]);
     }
 
+    /// A sink that counts how often it was told its files are in.
+    struct InSink(Arc<Mutex<Vec<&'static str>>>);
+
+    impl DragSink for InSink {
+        fn begin(&mut self, _paths: Vec<PathBuf>) -> Result<(), String> {
+            lock(&self.0).push("begin");
+            Ok(())
+        }
+
+        fn cancel(&mut self) {
+            lock(&self.0).push("cancel");
+        }
+
+        fn dropped(&mut self) {
+            lock(&self.0).push("dropped");
+        }
+
+        fn press_after_begin(&self) -> bool {
+            true
+        }
+
+        fn files_in(&mut self) {
+            lock(&self.0).push("in");
+        }
+    }
+
+    #[test]
+    fn the_sink_hears_the_files_are_in_before_the_release() {
+        let in_rig = || {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let (tx, put) = mpsc::channel();
+            let (_, sinking) = recorder();
+            let sink = Box::new(InSink(calls.clone()));
+            let d = Dropper::new(sink, FakeHost(tx), Some(root()), sinking).unwrap();
+            (d, calls, put)
+        };
+        // In after the drag began: told at once, then dropped at the release.
+        let (mut d, calls, put) = in_rig();
+        d.start(42, names(), LEFT);
+        d.files(7, Vec::new());
+        assert_eq!(*lock(&calls), ["begin"], "another copy");
+        d.files(42, paths());
+        assert_eq!(*lock(&calls), ["begin", "in"]);
+        d.up(BUTTON_LEFT);
+        assert_eq!(*lock(&calls), ["begin", "in", "dropped"]);
+        assert_eq!(put.try_iter().collect::<Vec<_>>(), [DOWN, UP]);
+
+        // In before the drag came: told once it began.
+        let (mut d, calls, _) = in_rig();
+        d.files(42, paths());
+        d.start(42, names(), LEFT);
+        assert_eq!(*lock(&calls), ["begin", "in"]);
+        // Once: a later drag of the same copy is not told again.
+        d.up(BUTTON_LEFT);
+        d.start(42, names(), LEFT);
+        assert_eq!(*lock(&calls), ["begin", "in", "dropped", "begin"]);
+
+        // A drag that did not begin is not told.
+        let (mut d, calls, _) = in_rig();
+        d.files(42, paths());
+        d.start(42, Vec::new(), LEFT);
+        assert!(lock(&calls).is_empty());
+    }
+
+    #[test]
+    fn the_queued_sink_hands_on_how_its_drag_ended_where_it_can() {
+        let fake = || {
+            let (tx, _) = mpsc::channel();
+            let sink = Box::new(FakeSink {
+                calls: Arc::default(),
+                press_after: true,
+            });
+            let (_, sinking) = recorder();
+            Dropper::new(sink, FakeHost(tx), Some(root()), sinking).unwrap()
+        };
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let g = got.clone();
+        let slot: ReleaseSlot = Arc::default();
+        let q = Queued::start(fake(), Some(slot.clone())).unwrap();
+        q.on_release(Box::new(move |d| lock(&g).push(d)));
+        let told = lock(&slot);
+        let f = told.as_ref().expect("kept");
+        f(true);
+        f(false);
+        assert_eq!(*lock(&got), [true, false]);
+        assert!(q.drops());
+
+        // A sink that sees the release itself keeps nothing.
+        let q = Queued::start(fake(), None).unwrap();
+        q.on_release(Box::new(|_| panic!("told")));
+        assert!(q.drops());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_portal_sink_starts_no_drag_without_the_pointer_and_says_it_ended() {
+        // No test opens the remote desktop session: not granted yet.
+        assert_eq!(
+            crate::remote_desktop::pointer(),
+            crate::remote_desktop::Grant::Pending
+        );
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let t = told.clone();
+        let mut p = Pressed {
+            inner: Box::new(FakeSink {
+                calls: calls.clone(),
+                press_after: true,
+            }),
+            ended: Arc::new(move |d| lock(&t).push(d)),
+        };
+        assert!(p.press_after_begin());
+        assert!(p.begin(paths()).is_err());
+        assert!(lock(&calls).is_empty(), "begun");
+        assert_eq!(*lock(&told), [false], "the capture lets go of its button");
+    }
+
     #[test]
     fn the_queued_sink_keeps_a_cancel_that_came_before_the_drag() {
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -1167,7 +1516,7 @@ mod tests {
         });
         let (told, sinking) = recorder();
         let d = Dropper::new(sink, FakeHost(tx), Some(root()), sinking).unwrap();
-        let q: Arc<dyn ServerSink> = Arc::new(Queued::start(d).unwrap());
+        let q: Arc<dyn ServerSink> = Arc::new(Queued::start(d, None).unwrap());
         // The hub calls copy 42 off before the capture hands its drag on.
         q.cancel(42);
         q.start(42, names(), LEFT);

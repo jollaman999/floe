@@ -17,10 +17,33 @@
 //! once (`begin_streamed`) as in the X11 sink. The lease on the copy
 //! ([`DragSink::keep`]) is let go of once the drag thread is done, when
 //! other programs have seen the last of the drag.
+//!
+//! On a server ([`WaylandSink::held`]) the drag's button is down already
+//! when the drag begins: the input capture swallowed its press while the
+//! cursor was on a client, and the compositor gets the real button-up. The
+//! press the server puts in (through the RemoteDesktop portal) starts the
+//! drag as above on KWin (the server lets that button go first: KWin keeps
+//! the pointer where it was while it counts a button down). GNOME counts
+//! the real button down and drops a second press of it, so when no press
+//! comes for [`CLICK_AFTER`] the sink asks for a click of another button
+//! ([`Held::click`]) and starts the drag with the serial of its release:
+//! GNOME takes the serial of the last button event on the surface while a
+//! button is down. Either way the real button-up drops the drag, whatever
+//! the core holds back. So the server learns of the drop from the
+//! compositor ([`Held::ended`]), and for a copy that is not all in then,
+//! requests for the `text/uri-list` are answered once the files are in
+//! ([`DragSink::files_in`], or the core letting the drop go,
+//! [`DragSink::dropped`]), and closed unanswered when the drag is called
+//! off; how long a target waits for that is its own. GTK 4 asks as the
+//! drag comes over and holds the drop until the answer comes; Qt gives up
+//! a read after a second. The drag also offers [`OWN`], so that Floe's own
+//! drop target strips leave it alone. On GNOME the toplevel is full
+//! screen: the cursor comes back at the screen edge, where the dock or the
+//! top bar may be.
 
 use std::fs::File;
 use std::io::Write;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
@@ -46,10 +69,16 @@ use crate::stream::Feed;
 use crate::stream_linux::Mount;
 
 const URI_LIST: &str = "text/uri-list";
+/// Offered along with the list by every drag of this sink: a drag that
+/// offers it is Floe's own.
+pub const OWN: &str = "application/x-floe-own-drag";
 /// Longest wait for the surface to be under the cursor.
 const READY_WAIT: Duration = Duration::from_secs(1);
 /// Longest wait for the button-down after `begin`.
 const PRESS_WAIT: Duration = Duration::from_secs(5);
+/// How long the press put in after `begin` may take to reach the surface
+/// before the sink asks for a click instead (see the module comment).
+const CLICK_AFTER: Duration = Duration::from_millis(500);
 /// Longest a drag may last before it is given up.
 const DRAG_MAX: Duration = Duration::from_secs(600);
 /// Longest wait on the Wayland connection before commands are looked at.
@@ -57,9 +86,28 @@ const POLL: Duration = Duration::from_millis(20);
 /// evdev codes of the left, right and middle buttons.
 const BUTTONS: [u32; 3] = [0x110, 0x111, 0x112];
 
-/// What `cancel` tells the drag thread.
+/// See [`Held::ended`].
+pub type Ended = Arc<dyn Fn(bool) + Send + Sync>;
+
+/// What the sink of a server needs of it (see the module comment). Both are
+/// called from the drag thread.
+#[derive(Clone)]
+pub struct Held {
+    /// Told once when the compositor's side of a drag that began is over:
+    /// `true` when the button went up over a target that takes the drop,
+    /// `false` when it ended any other way (let go over nothing, Escape,
+    /// called off, or no press came).
+    pub ended: Ended,
+    /// Lets go of the press put in after `begin`, then presses and lets go
+    /// of another button.
+    pub click: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// What the sink tells the drag thread.
 enum Cmd {
     Cancel,
+    /// The files are in: the file list may be handed out.
+    Ready,
 }
 
 /// The Wayland drag sink; see the module comment.
@@ -70,6 +118,8 @@ pub struct WaylandSink {
     kept: Option<Arc<Kept>>,
     /// Copies still coming in can be mounted to drop at once.
     streams: bool,
+    /// Set on a server: the drag begins with its button down already.
+    held: Option<Held>,
 }
 
 impl WaylandSink {
@@ -79,17 +129,26 @@ impl WaylandSink {
             cmds: None,
             kept: None,
             streams: crate::stream_linux::ready(log),
+            held: None,
         }
     }
-}
 
-impl DragSink for WaylandSink {
-    fn begin(&mut self, paths: Vec<PathBuf>) -> Result<(), String> {
+    /// A sink whose drags begin with their button down already (see the
+    /// module comment).
+    pub fn held(log: Log, held: Held) -> WaylandSink {
+        WaylandSink {
+            held: Some(held),
+            ..WaylandSink::new(log)
+        }
+    }
+
+    /// Starts the drag thread; `ready`: the files can be read already.
+    fn start(&mut self, paths: Vec<PathBuf>, ready: bool) -> Result<(), String> {
         if paths.is_empty() {
             return Err("no files to drag".into());
         }
         let list = format_uri_list(&paths);
-        let log = self.log;
+        let (log, held) = (self.log, self.held.clone());
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (tx, rx) = mpsc::channel();
         let kept = Arc::new(Kept::default());
@@ -97,8 +156,20 @@ impl DragSink for WaylandSink {
         thread::Builder::new()
             .name("drag-wayland".into())
             .spawn(move || {
-                match St::open(list, log) {
-                    Ok((conn, queue, st)) => run(conn, queue, st, &ready_tx, &rx),
+                let (ended, click) = match held {
+                    Some(h) => (Some(h.ended), Some(h.click)),
+                    None => (None, None),
+                };
+                let mut told = Told(ended);
+                match St::open(list, log, click) {
+                    Ok((conn, queue, mut st)) => {
+                        st.asks = Asks::new(ready);
+                        // A drag that never began is not told: `begin`
+                        // failed, and the core may try again.
+                        if run(conn, queue, st, &ready_tx, &rx, &mut told) {
+                            told.tell(false);
+                        }
+                    }
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
                     }
@@ -119,6 +190,14 @@ impl DragSink for WaylandSink {
             }
         }
     }
+}
+
+impl DragSink for WaylandSink {
+    fn begin(&mut self, paths: Vec<PathBuf>) -> Result<(), String> {
+        // Where the button-up waits for the files the list is ready; where
+        // it drops at once it waits for `dropped`.
+        self.start(paths, self.held.is_none())
+    }
 
     fn cancel(&mut self) {
         if let Some(tx) = self.cmds.take() {
@@ -126,8 +205,17 @@ impl DragSink for WaylandSink {
         }
     }
 
+    fn files_in(&mut self) {
+        if let Some(tx) = &self.cmds {
+            let _ = tx.send(Cmd::Ready);
+        }
+    }
+
     fn dropped(&mut self) {
-        self.cmds = None;
+        // The thread ends after the target finished.
+        if let Some(tx) = self.cmds.take() {
+            let _ = tx.send(Cmd::Ready);
+        }
     }
 
     fn streams(&self) -> bool {
@@ -136,7 +224,7 @@ impl DragSink for WaylandSink {
 
     fn begin_streamed(&mut self, paths: Vec<PathBuf>, feed: Arc<Feed>) -> Result<(), String> {
         let mount = Mount::new(&paths, feed)?;
-        self.begin(mount.paths().to_vec())?;
+        self.start(mount.paths().to_vec(), true)?;
         mount.keep(self.log);
         Ok(())
     }
@@ -153,12 +241,24 @@ impl DragSink for WaylandSink {
     }
 }
 
+/// [`Ended`], told once.
+struct Told(Option<Ended>);
+
+impl Told {
+    fn tell(&mut self, dropped: bool) {
+        if let Some(f) = self.0.take() {
+            f(dropped);
+        }
+    }
+}
+
 /// Where the drag is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     /// Waiting for the surface to be mapped and under the pointer.
     Mapping,
-    /// Under the pointer, waiting for the button-down.
+    /// Under the pointer, waiting for the button-down (or, once the click
+    /// was asked for, its button-up).
     Armed,
     /// The drag runs.
     Dragging,
@@ -186,10 +286,25 @@ struct St {
     dropped: bool,
     /// The target took it (`dnd_finished`).
     finished: bool,
+    /// The drag began with its button down already (a server).
+    held: bool,
+    /// Asks for a click when the press does not come (see [`Held::click`]).
+    click: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// The click was asked for: its button-up starts the drag.
+    clicked: bool,
+    /// Requests for the list.
+    asks: Asks<OwnedFd>,
+    /// The button went up or the drag ended on the compositor's side.
+    over: Option<bool>,
 }
 
 impl St {
-    fn open(list: String, log: Log) -> Result<(Connection, EventQueue<St>, St), String> {
+    fn open(
+        list: String,
+        log: Log,
+        click: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<(Connection, EventQueue<St>, St), String> {
+        let held = click.is_some();
         let conn = Connection::connect_to_env()
             .map_err(|e| format!("cannot connect to the Wayland display: {e}"))?;
         let mut queue = conn.new_event_queue();
@@ -213,6 +328,11 @@ impl St {
             phase: Phase::Mapping,
             dropped: false,
             finished: false,
+            held,
+            click,
+            clicked: false,
+            asks: Asks::new(true),
+            over: None,
         };
         queue.roundtrip(&mut st).map_err(|e| e.to_string())?;
         let (Some(compositor), Some(_), Some(seat), Some(ddm)) = (
@@ -248,7 +368,11 @@ impl St {
             let tl = xs.get_toplevel(&qh, ());
             tl.set_title("Floe".into());
             tl.set_app_id("floe-drag".into());
-            tl.set_maximized();
+            if held {
+                tl.set_fullscreen(None);
+            } else {
+                tl.set_maximized();
+            }
             st.toplevel = Some((xs, tl));
         } else {
             return Err("the compositor has neither the layer shell nor xdg-shell".into());
@@ -292,8 +416,12 @@ impl St {
         };
         let source = ddm.create_data_source(qh, ());
         source.offer(URI_LIST.into());
+        source.offer(OWN.into());
         source.set_actions(DndAction::Copy | DndAction::Move);
         device.start_drag(Some(&source), &surface, None, serial);
+        if self.held {
+            (self.log)(format_args!("drag: the press landed; the drag starts here"));
+        }
         surface.attach(None, 0, 0);
         surface.commit();
         self.source = Some(source);
@@ -305,7 +433,91 @@ impl St {
             // A destroyed source ends its drag without a drop.
             s.destroy();
         }
+        // Closed unanswered: the target reads an empty list.
+        self.asks.cancel();
         self.phase = Phase::Done;
+    }
+
+    /// The files are in: answers the requests that wait.
+    fn ready(&mut self) {
+        for fd in self.asks.ready() {
+            self.send(fd);
+        }
+    }
+
+    /// Writes the list to `fd`, on a thread: a slow reader must not hold up
+    /// the drag.
+    fn send(&self, fd: OwnedFd) {
+        let list = self.list.clone();
+        let _ = thread::Builder::new()
+            .name("drag-send".into())
+            .spawn(move || {
+                let _ = File::from(fd).write_all(list.as_bytes());
+            });
+    }
+
+    /// A request for the list: answered now or once the files are in.
+    fn asked(&mut self, fd: OwnedFd) {
+        match self.asks.ask(fd) {
+            Some(fd) => self.send(fd),
+            None => (self.log)(format_args!(
+                "drag: the list is asked for before the files are in; it waits"
+            )),
+        }
+    }
+}
+
+/// Whether a button event on the armed surface starts the drag: a press,
+/// or once the click was asked for, a button-up (the press of that click
+/// is let go of right after it: a drag begun on it would drop then).
+fn starts(state: wl_pointer::ButtonState, clicked: bool) -> bool {
+    match state {
+        wl_pointer::ButtonState::Pressed => !clicked,
+        wl_pointer::ButtonState::Released => clicked,
+        _ => false,
+    }
+}
+
+/// Requests for the list: answered at once when the files can be read,
+/// else kept until they can be ([`Asks::ready`]) or the drag is called off
+/// ([`Asks::cancel`], they are dropped unanswered).
+struct Asks<T> {
+    ready: bool,
+    closed: bool,
+    waiting: Vec<T>,
+}
+
+impl<T> Asks<T> {
+    fn new(ready: bool) -> Asks<T> {
+        Asks {
+            ready,
+            closed: false,
+            waiting: Vec::new(),
+        }
+    }
+
+    /// A request: returned when it is to be answered now.
+    fn ask(&mut self, t: T) -> Option<T> {
+        if self.ready && !self.closed {
+            return Some(t);
+        }
+        if !self.closed {
+            self.waiting.push(t);
+        }
+        None
+    }
+
+    /// The files can be read: the requests to answer now.
+    fn ready(&mut self) -> Vec<T> {
+        self.ready = true;
+        std::mem::take(&mut self.waiting)
+    }
+
+    /// The drag is called off: the requests that waited go unanswered, and
+    /// so do later ones.
+    fn cancel(&mut self) {
+        self.closed = true;
+        self.waiting.clear();
     }
 }
 
@@ -315,14 +527,19 @@ fn run(
     mut st: St,
     ready: &SyncSender<Result<(), String>>,
     cmds: &Receiver<Cmd>,
-) {
+    ended: &mut Told,
+) -> bool {
     let started = Instant::now();
     let mut armed_at = None;
     let mut told = false;
     loop {
         match cmds.try_recv() {
             Ok(Cmd::Cancel) => st.cancel(),
+            Ok(Cmd::Ready) => st.ready(),
             Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => {}
+        }
+        if let Some(dropped) = st.over.take() {
+            ended.tell(dropped);
         }
         if st.phase == Phase::Armed && armed_at.is_none() {
             armed_at = Some(Instant::now());
@@ -334,6 +551,17 @@ fn run(
                 "the drag surface is not under the cursor (on a panel or the dock?)".into(),
             ));
             break;
+        }
+        if st.phase == Phase::Armed
+            && !st.clicked
+            && armed_at.is_some_and(|t| t.elapsed() >= CLICK_AFTER)
+            && let Some(click) = st.click.clone()
+        {
+            (st.log)(format_args!(
+                "drag: the press did not reach the drag surface; a click starts the drag"
+            ));
+            st.clicked = true;
+            click();
         }
         if armed_at.is_some_and(|t| t.elapsed() >= PRESS_WAIT) && st.phase == Phase::Armed {
             (st.log)(format_args!(
@@ -386,6 +614,7 @@ fn run(
         s.destroy();
     }
     let _ = conn.flush();
+    told
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for St {
@@ -556,9 +785,14 @@ impl Dispatch<wl_pointer::WlPointer, ()> for St {
             wl_pointer::Event::Button {
                 serial,
                 button,
-                state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+                state: WEnum::Value(state),
                 ..
-            } if st.phase == Phase::Armed && BUTTONS.contains(&button) => st.start(serial, qh),
+            } if st.phase == Phase::Armed
+                && BUTTONS.contains(&button)
+                && starts(state, st.clicked) =>
+            {
+                st.start(serial, qh)
+            }
             _ => {}
         }
     }
@@ -576,16 +810,13 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for St {
         match ev {
             wl_data_source::Event::Send { mime_type, fd } => {
                 if mime_type == URI_LIST {
-                    let list = st.list.clone();
-                    // A slow reader must not hold up the drag.
-                    let _ = thread::Builder::new()
-                        .name("drag-send".into())
-                        .spawn(move || {
-                            let _ = File::from(fd).write_all(list.as_bytes());
-                        });
+                    st.asked(fd);
                 }
             }
-            wl_data_source::Event::DndDropPerformed => st.dropped = true,
+            wl_data_source::Event::DndDropPerformed => {
+                st.dropped = true;
+                st.over = Some(true);
+            }
             wl_data_source::Event::DndFinished => {
                 st.finished = true;
                 (st.log)(format_args!("drag: dropped; the target took it"));
@@ -604,11 +835,62 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for St {
                         }
                     ));
                 }
+                st.over = Some(st.dropped);
+                st.asks.cancel();
                 source.destroy();
                 st.source = None;
                 st.phase = Phase::Done;
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn the_list_waits_for_the_files() {
+        // Ready from the start (a client, or a copy that drops at once).
+        let mut a = Asks::new(true);
+        assert_eq!(a.ask(1), Some(1));
+        // Not yet: kept, answered all at once, then answered at once.
+        let mut a = Asks::new(false);
+        assert_eq!(a.ask(1), None);
+        assert_eq!(a.ask(2), None);
+        assert_eq!(a.ready(), [1, 2]);
+        assert_eq!(a.ready(), Vec::<i32>::new(), "answered once");
+        assert_eq!(a.ask(3), Some(3));
+        // Called off: what waited and what comes later go unanswered.
+        let mut a = Asks::new(false);
+        assert_eq!(a.ask(1), None);
+        a.cancel();
+        assert_eq!(a.ask(2), None);
+        assert_eq!(a.ready(), Vec::<i32>::new());
+        assert_eq!(a.ask(3), None);
+    }
+
+    #[test]
+    fn a_press_starts_the_drag_and_after_a_click_its_release_does() {
+        use wl_pointer::ButtonState::{Pressed, Released};
+        assert!(starts(Pressed, false));
+        assert!(!starts(Released, false));
+        assert!(!starts(Pressed, true));
+        assert!(starts(Released, true));
+    }
+
+    #[test]
+    fn how_a_drag_ended_is_told_once() {
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let g = got.clone();
+        let mut told = Told(Some(Arc::new(move |d| g.lock().unwrap().push(d))));
+        told.tell(true);
+        told.tell(false);
+        assert_eq!(*got.lock().unwrap(), [true]);
+        // A sink with nobody to tell (a client).
+        let mut none = Told(None);
+        none.tell(false);
     }
 }

@@ -97,6 +97,12 @@ pub trait DragSink: Send {
         false
     }
 
+    /// The files of the drag begun last are all in and checked, while its
+    /// button may still be down: a sink that holds back what a target
+    /// asks for until the drop may hand it out now. Does nothing by
+    /// default.
+    fn files_in(&mut self) {}
+
     /// Keeps `lease` (see [`Host::lease`]) for as long as other programs can
     /// still see the drag begun last: until the thread that runs it is done.
     /// Called right after a `begin` that went through. Drops it at once by
