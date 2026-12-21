@@ -43,7 +43,8 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 use crate::ClientError;
 use crate::cliplink::ClipLink;
 use crate::inject::{
-    Cmd, CmdReceiver, Ignored, MoveNow, Op, Rect, Screen, Shared, State, cmd_channel, coalesce,
+    Cmd, CmdReceiver, Ignored, InputCost, MoveNow, Op, Rect, Screen, Shared, State, cmd_channel,
+    coalesce,
 };
 use crate::portal;
 use crate::session::{Event, InjectorHandle};
@@ -59,6 +60,11 @@ const KEYMAP_MAX: u32 = 4 << 20;
 const KEYCODE_OFFSET: u32 = 8;
 const POINTER_MANAGER: &str = "zwlr_virtual_pointer_manager_v1";
 const KEYBOARD_MANAGER: &str = "zwp_virtual_keyboard_manager_v1";
+/// How much later one more virtual pointer move and frame before the newest
+/// of a burst makes the newest (see [`crate::inject::STROKE_BUDGET`]). The
+/// requests are only written, so it is not measured as it goes: taken as for
+/// an X server, not measured on a compositor.
+const MOVE_COST: InputCost = InputCost::new(Duration::from_micros(50));
 
 fn log(msg: impl AsRef<str>) {
     eprintln!("{} client: {}", crate::APP, msg.as_ref());
@@ -219,6 +225,7 @@ pub(crate) fn start(
             coalesced: 0,
             stats_at: Instant::now(),
             ignored_logged: Ignored::default(),
+            places: Vec::new(),
         },
         &rx,
     ));
@@ -901,6 +908,8 @@ struct Injector {
     coalesced: u64,
     stats_at: Instant,
     ignored_logged: Ignored,
+    /// Kept from path to path, so a path allocates nothing.
+    places: Vec<(i32, i32)>,
 }
 
 /// The `inject` thread: runs until the connection side goes away or the
@@ -1011,7 +1020,7 @@ impl Injector {
     }
 
     fn apply(&mut self, batch: &mut Vec<Cmd>) {
-        self.coalesced += coalesce(batch) as u64;
+        self.coalesced += coalesce(batch, &self.state, MOVE_COST.most()) as u64;
         let mut ops = Vec::new();
         let was = self.state.entered();
         for c in batch.iter() {
@@ -1108,6 +1117,26 @@ impl MoveNow for Injector {
         self.pointer.motion_absolute(now_ms(), x, y, w, h);
         self.pointer.frame();
         let flushed = self.queue.flush().is_ok();
+        self.log_stats();
+        flushed
+    }
+
+    /// A move and its frame for each place [`State::path`] keeps, and one
+    /// flush: the compositor moves through them in order.
+    fn path_now(&mut self, points: &[(i32, i32)]) -> bool {
+        let mut places = std::mem::take(&mut self.places);
+        self.state.path(points, MOVE_COST.most(), &mut places);
+        let bounds = self.state.screen().bounds();
+        let t = now_ms();
+        for &(x, y) in &places {
+            self.moves += 1;
+            self.status.count_motion();
+            let (x, y, w, h) = absolute(bounds, x as f32, y as f32);
+            self.pointer.motion_absolute(t, x, y, w, h);
+            self.pointer.frame();
+        }
+        let flushed = places.is_empty() || self.queue.flush().is_ok();
+        self.places = places;
         self.log_stats();
         flushed
     }

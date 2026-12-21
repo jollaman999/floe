@@ -20,7 +20,7 @@ use proto::status::Status;
 
 use crate::ClientError;
 use crate::cliplink::ClipLink;
-use crate::inject::{Cmd, Ignored, Op, Rect, Screen, State, coalesce};
+use crate::inject::{Cmd, Ignored, InputCost, Op, Rect, Screen, State, coalesce};
 use crate::mac_logic::{Clicks, Modifiers, WheelLines, mac_button};
 use crate::session::{Event, InjectorHandle};
 
@@ -129,6 +129,9 @@ const MOUSE_DELTA_Y: u32 = 5;
 const POLL: Duration = Duration::from_millis(100);
 const SCREEN_EVERY: Duration = Duration::from_secs(1);
 const STATS_EVERY: Duration = Duration::from_secs(1);
+/// What posting one move costs before it is measured here: taken as dear as
+/// `SendInput` on Windows, not measured on a Mac.
+const MOVE_COST: InputCost = InputCost::new(Duration::from_micros(350));
 
 /// What the status says while the needed permission is missing.
 pub(crate) const ACCESS_WAIT: &str = "waiting for Accessibility: allow Floe (or the terminal it \
@@ -275,6 +278,8 @@ struct Injector {
     stats_at: Instant,
     screen_at: Instant,
     ignored_logged: Ignored,
+    /// What posting a move takes here, averaged as it goes.
+    cost: InputCost,
 }
 
 impl Injector {
@@ -312,6 +317,7 @@ impl Injector {
             stats_at: Instant::now(),
             screen_at: Instant::now(),
             ignored_logged: Ignored::default(),
+            cost: MOVE_COST,
         }
     }
 
@@ -358,7 +364,7 @@ impl Injector {
     }
 
     fn apply(&mut self, batch: &mut Vec<Cmd>) {
-        self.coalesced += coalesce(batch) as u64;
+        self.coalesced += coalesce(batch, &self.state, self.cost.most()) as u64;
         let mut ops = Vec::new();
         let was = self.state.entered();
         for c in batch.iter() {
@@ -447,7 +453,11 @@ impl Injector {
                 return;
             }
             CGEventSetFlags(event, self.modifiers.flags());
+            let started = Instant::now();
             CGEventPost(HID_EVENT_TAP, event);
+            if matches!(op, Op::MoveTo { .. }) {
+                self.cost.measured(started.elapsed(), 1);
+            }
             CFRelease(event);
         }
     }

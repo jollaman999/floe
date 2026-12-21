@@ -30,8 +30,8 @@ use x11rb::utils::RawFdContainer;
 
 use crate::ClientError;
 use crate::inject::{
-    BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE, Cmd, CmdReceiver, Ignored, MoveNow, Op,
-    Rect, Screen, Shared, State, cmd_channel, coalesce,
+    BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE, Cmd, CmdReceiver, Ignored, InputCost,
+    MoveNow, Op, Rect, Screen, Shared, State, cmd_channel, coalesce,
 };
 use crate::session::{Event, InjectorHandle};
 
@@ -42,6 +42,12 @@ const KEYCODE_OFFSET: u32 = 8;
 const NOTCH: i32 = proto::WHEEL_DELTA;
 /// How many X errors are logged before the rest are only counted.
 const ERRORS_LOGGED: u64 = 10;
+/// How much later one more `FakeInput` motion before the newest of a burst
+/// makes the newest (see [`crate::inject::STROKE_BUDGET`]). The request is
+/// only written, so it is not measured as it goes. Measured once on Xvfb: the
+/// X server took 10 us for each, a paint program drawing every motion had
+/// each 27 us later at the median and 47 us at the most.
+const MOVE_COST: InputCost = InputCost::new(Duration::from_micros(50));
 
 fn log(msg: impl AsRef<str>) {
     eprintln!("{} client: {}", crate::APP, msg.as_ref());
@@ -120,6 +126,7 @@ pub(crate) fn start(
             stats_at: Instant::now(),
             ignored_logged: Ignored::default(),
             unmapped: Vec::new(),
+            places: Vec::new(),
         },
         &rx,
     ));
@@ -379,6 +386,8 @@ struct Injector {
     ignored_logged: Ignored,
     /// Key codes and buttons already logged as having no X mapping.
     unmapped: Vec<String>,
+    /// Kept from path to path, so a path allocates nothing.
+    places: Vec<(i32, i32)>,
 }
 
 /// The `inject` thread: applies the commands, follows the monitors and
@@ -503,7 +512,7 @@ impl Injector {
     }
 
     fn apply(&mut self, batch: &mut Vec<Cmd>) -> Result<(), String> {
-        self.coalesced += coalesce(batch) as u64;
+        self.coalesced += coalesce(batch, &self.state, MOVE_COST.most()) as u64;
         let mut ops = Vec::new();
         let was = self.state.entered();
         for c in batch.iter() {
@@ -574,6 +583,24 @@ impl MoveNow for Injector {
         let sent = self
             .fake(Fake::move_to(x as f32, y as f32))
             .and_then(|()| self.flush());
+        self.log_stats();
+        sent.is_ok()
+    }
+
+    /// A `FakeInput` for each place [`State::path`] keeps and one flush:
+    /// the X server moves through them in order.
+    fn path_now(&mut self, points: &[(i32, i32)]) -> bool {
+        let mut places = std::mem::take(&mut self.places);
+        self.state.path(points, MOVE_COST.most(), &mut places);
+        let mut sent = Ok(());
+        for &(x, y) in &places {
+            self.count_move();
+            sent = sent.and_then(|()| self.fake(Fake::move_to(x as f32, y as f32)));
+        }
+        if !places.is_empty() {
+            sent = sent.and_then(|()| self.flush());
+        }
+        self.places = places;
         self.log_stats();
         sent.is_ok()
     }

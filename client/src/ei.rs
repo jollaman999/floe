@@ -27,7 +27,8 @@ use reis::event::{DeviceCapability, EiEvent, EiEventConverter};
 use crate::ClientError;
 use crate::cliplink::ClipLink;
 use crate::inject::{
-    Cmd, CmdReceiver, Ignored, MoveNow, Op, Rect, Screen, Shared, State, cmd_channel, coalesce,
+    Cmd, CmdReceiver, Ignored, InputCost, MoveNow, Op, Rect, Screen, Shared, State, cmd_channel,
+    coalesce,
 };
 use crate::portal;
 use crate::session::{Event, InjectorHandle};
@@ -35,6 +36,11 @@ use crate::session::{Event, InjectorHandle};
 /// Longest wait for libei to offer an absolute pointer after the session starts.
 const DEVICE_WAIT: Duration = Duration::from_secs(10);
 const STATS_EVERY: Duration = Duration::from_secs(1);
+/// How much later one more absolute move and frame before the newest of a
+/// burst makes the newest (see [`crate::inject::STROKE_BUDGET`]). The
+/// requests are only written, so it is not measured as it goes: taken as for
+/// an X server, not measured on a compositor.
+const MOVE_COST: InputCost = InputCost::new(Duration::from_micros(50));
 
 fn log(msg: impl AsRef<str>) {
     eprintln!("{} client: {}", crate::APP, msg.as_ref());
@@ -137,6 +143,7 @@ pub(crate) fn start(
                 stats_at: Instant::now(),
                 ops: Vec::new(),
                 touched: Vec::new(),
+                places: Vec::new(),
             });
             run(&shared, &rx);
             stop.store(true, Ordering::Release);
@@ -324,6 +331,7 @@ struct Injector {
     /// Kept from batch to batch, so a batch allocates nothing.
     ops: Vec<Op>,
     touched: Vec<usize>,
+    places: Vec<(i32, i32)>,
 }
 
 /// The `libei` thread: reads the libei socket and watches the portal session.
@@ -537,7 +545,7 @@ impl Injector {
         let Some(state) = &mut core.state else {
             return;
         };
-        self.coalesced += coalesce(batch) as u64;
+        self.coalesced += coalesce(batch, state, MOVE_COST.most()) as u64;
         let ops = &mut self.ops;
         ops.clear();
         let was = state.entered();
@@ -552,11 +560,14 @@ impl Injector {
     }
 
     /// Sends `self.ops` to the devices that take them, a frame on each
-    /// device used, and flushes (one write to the socket).
+    /// device used, and flushes (one write to the socket). Moves one after
+    /// the other (a path) go in a frame each.
     fn send_ops(&mut self, core: &mut Core) {
         let ops = &self.ops;
         let touched = &mut self.touched;
         touched.clear();
+        // A move is in the frame being filled; some frame was ended.
+        let (mut moved, mut framed) = (false, false);
         for op in ops.iter() {
             let Some(i) = pick(&core.infos, op) else {
                 if core.unroutable.insert(op_kind(op)) {
@@ -564,6 +575,11 @@ impl Injector {
                 }
                 continue;
             };
+            let is_move = matches!(op, Op::MoveTo { .. });
+            if is_move && moved {
+                end_frame(&self.conn, core, touched);
+                framed = true;
+            }
             let dev = &core.devices[i].dev;
             let sent = match *op {
                 Op::MoveTo { x, y } => {
@@ -596,18 +612,26 @@ impl Injector {
                     )
                 }),
             };
-            if sent.is_some() && !touched.contains(&i) {
-                touched.push(i);
+            if sent.is_some() {
+                moved |= is_move;
+                if !touched.contains(&i) {
+                    touched.push(i);
+                }
             }
         }
-        if touched.is_empty() {
+        if touched.is_empty() && !framed {
             return;
         }
-        let (serial, t) = (self.conn.serial(), now_us());
-        for &i in touched.iter() {
-            core.devices[i].dev.device().frame(serial, t);
-        }
+        end_frame(&self.conn, core, touched);
         let _ = self.ctx.flush();
+    }
+}
+
+/// Ends the frame on each device in `touched`, which is emptied.
+fn end_frame(conn: &reis::event::Connection, core: &Core, touched: &mut Vec<usize>) {
+    let (serial, t) = (conn.serial(), now_us());
+    for i in touched.drain(..) {
+        core.devices[i].dev.device().frame(serial, t);
     }
 }
 
@@ -632,6 +656,32 @@ impl MoveNow for Injector {
         });
         self.send_ops(core);
         self.log_stats();
+        true
+    }
+
+    /// A move in a frame of its own for each place [`State::path`] keeps,
+    /// and one flush.
+    fn path_now(&mut self, points: &[(i32, i32)]) -> bool {
+        let core = self.core.clone();
+        let mut core = lock(&core);
+        let core = &mut *core;
+        let Some(state) = &mut core.state else {
+            // No screen yet: the injector thread drops it.
+            return false;
+        };
+        let mut places = std::mem::take(&mut self.places);
+        state.path(points, MOVE_COST.most(), &mut places);
+        if !places.is_empty() {
+            self.start_window();
+            self.ops.clear();
+            self.ops.extend(places.iter().map(|&(x, y)| Op::MoveTo {
+                x: x as f32,
+                y: y as f32,
+            }));
+            self.send_ops(core);
+            self.log_stats();
+        }
+        self.places = places;
         true
     }
 }
