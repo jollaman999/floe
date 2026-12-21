@@ -99,7 +99,8 @@ loss and 2 ms jitter Floe is lowest at both rates, at the median and at the
 - Cross at the screen edge: move the cursor past the edge you set and it
   carries on to the computer beside it. Move it back across that edge and it
   returns. While the cursor is on a client, the server's cursor stays where it
-  was and all mouse and keyboard input goes to the client.
+  was and all mouse and keyboard input goes to the client. A Windows client
+  hides its own cursor while the cursor is on another screen.
 - Screens as they really sit: in the settings window, drag each screen to
   where it sits on your desk, whether a little higher or lower, a different
   size, or half off to the side. The cursor crosses at the point that lines up
@@ -146,6 +147,11 @@ loss and 2 ms jitter Floe is lowest at both rates, at the median and at the
   more, the copy is called off 3 seconds later. The folder goes away once its
   files have been read and the clipboard holds something else, so Floe keeps
   that path out of KDE's clipboard history (Klipper).
+- Dragging files: drag files from a file manager across the edge and drop
+  them on the other screen, from the server to a client, from a client to
+  the server, or from one client to another. The drag follows the cursor:
+  across the server's screen to a client on its far side, or from a client
+  on to the server or the next client.
 - Back at once: press Scroll Lock on the server to bring the cursor straight
   back. A Mac sees a PC keyboard's Scroll Lock as F14, so press F14 there.
 - Locked server: while the server is locked, or another user's session has
@@ -154,19 +160,23 @@ loss and 2 ms jitter Floe is lowest at both rates, at the median and at the
   the server locks; on Linux (GNOME and KDE Plasma, which tell logind) and
   macOS at the next move or key there. A client's own lock screen still
   takes the server's mouse and keyboard.
+- Remote sessions: while the computer is used through a remote session,
+  Floe passes no mouse and keyboard to or from the other computers and says
+  so once in a notification. It goes on by itself when the remote session
+  ends. It sees Windows Remote Desktop; xrdp, an X display forwarded over
+  SSH and other remote logins on Linux; and Screen Sharing or Remote
+  Management on macOS. On Linux it does not see a desktop shared as it is
+  (GNOME Remote Desktop, KRdp, KRFB), so input still passes while such a
+  desktop is shared.
 - When the connection drops: every key and button held on the client is
   released, the server takes its mouse back, and the client keeps
   reconnecting. A client also notices within a few seconds when the server
   stops answering.
 - Permission once: on GNOME and KDE Plasma the client asks once for permission
   to control the desktop and remembers the answer.
-- Settings window and tray icon: in eight languages. Changes apply at once,
-  without restarting. Updates come from "About Floe" in the tray menu. A
-  running Floe also looks for a newer one every 6 hours and tells of it in a
-  notification with an Update button, which updates the Windows input helper
-  too; "Check for updates automatically" in the settings window turns this
-  off or sets how often. Opening a newer downloaded Floe than the one
-  installed updates the installed one the same way.
+- Settings window and tray icon: in eight languages, light or dark. Changes
+  apply at once, without restarting. New releases are told of and installed
+  from there too (see Updating below).
 
 ## Quick start
 
@@ -182,6 +192,11 @@ loss and 2 ms jitter Floe is lowest at both rates, at the median and at the
    | Ubuntu, Debian (x86_64) | `floe_X.Y.Z_amd64.deb` |
    | RHEL 9+, Rocky Linux 9+, Fedora, openSUSE (x86_64) | `floe-X.Y.Z-1.x86_64.rpm` |
 
+   The `.deb` and `.rpm` also install the X11 and Wayland libraries the
+   settings and info windows open through. With `floe-linux-x86_64` on a
+   minimal desktop, install them yourself if a window does not open, for
+   example `sudo apt install libxkbcommon-x11-0` on Ubuntu.
+
    `SHA256SUMS` in the release lists their checksums. Use the same Floe
    version on every computer, as different versions may not connect.
 
@@ -195,9 +210,7 @@ loss and 2 ms jitter Floe is lowest at both rates, at the median and at the
    | RHEL 9+, Rocky Linux 9+, Fedora (the `.rpm` above) | `sudo dnf install ./floe-X.Y.Z-1.x86_64.rpm` |
    | openSUSE (the `.rpm` above) | `sudo zypper install --allow-unsigned-rpm ./floe-X.Y.Z-1.x86_64.rpm` |
 
-   Installed that way, run `floe` in place of the file names below. To update
-   a `.deb` or `.rpm` install, download the new release's package and install
-   it the same way.
+   Installed that way, run `floe` in place of the file names below.
 
 2. Run it:
 
@@ -257,7 +270,8 @@ loss and 2 ms jitter Floe is lowest at both rates, at the median and at the
    turns that off and on). On a Windows server, installing asks once through
    UAC to let Floe through the firewall: TCP and UDP on the server's port
    (24900 unless changed in the settings), on private, domain and public
-   networks alike. After changing the port, press **Install again**.
+   networks alike (the rules "Floe server (TCP)" and "Floe server (UDP)").
+   After changing the port, press **Install again**.
    On a Windows client, the first install also asks once through UAC for the
    input helper, a Floe service that lets the server's mouse and
    keyboard reach the lock screen, UAC prompts and windows run as
@@ -325,6 +339,35 @@ client only ends that drag. In an X11 session nothing asks, as Floe uses the
 X server's XInput 2 and XTEST extensions. About Floe in the tray menu shows the version, the live state and
 rate, and offers updates.
 
+## Updating
+
+Update every computer, the server and its clients, to the same version:
+different versions may not connect. A computer running another version
+shows in the About Floe and settings windows, in the tray menu and in one
+notification, with which side to update.
+
+- **About Floe** in the tray menu looks for a new release and installs it.
+  It installs only a release whose signature checks out.
+- A running Floe also looks every 6 hours, and soon after it starts if it
+  has not looked in the last hour. It tells of each new version once, in a
+  notification with an **Update** button, and the tray menu gets an
+  **Update to Floe X.Y.Z** entry. Under **Install** in the settings window,
+  **Check for updates automatically** turns this off or sets how often:
+  every hour, 6 hours, 12 hours, day or week.
+- Opening a newer downloaded Floe than the one installed puts it in place
+  of the installed one and starts it from there.
+- On Windows, updating Floe also updates the input helper when it is on, in
+  one UAC prompt. When the helper alone is left on another version, a
+  notification offers to update it.
+- A Floe installed with a package manager does not update itself: the
+  notification names the command instead, such as `brew upgrade floe` or
+  `scoop update floe`. For a `.deb` or `.rpm`, download the new release's
+  package and install it the same way as the first time.
+- On macOS, a Floe that an earlier version installed as `~/.local/bin/floe`
+  moves to `~/Applications/Floe.app` the first time the new one starts.
+  macOS may then ask once more to allow Floe under Accessibility (and Input
+  Monitoring on a server) and to show notifications.
+
 ## Settings
 
 `floe settings`, or `floe` run without arguments, opens a settings window.
@@ -334,13 +377,46 @@ from the tray menu. What you save applies at once to the running server or
 client. The server and the client both use TCP and UDP on the port: allow
 incoming traffic on the server, and outgoing traffic on the client.
 
+Under **This computer**, **theme** shows the settings and About Floe
+windows light, dark, or as the system has it (the default). On a server,
+the screen layout shows each of the server's monitors, on Linux and macOS
+as on Windows, and a client can sit next to any of them or next to another
+client.
+
 On Windows, where OpenGL 2.0 is missing, as over Remote Desktop or in a
 virtual machine without a graphics driver, the windows are drawn with wgpu and
 Direct3D 12 instead (its WARP software renderer where no driver is). A window left
 open while the session moves between the console and a remote desktop opens
-again by itself, where it was and with what was typed in it. If no way of
+again by itself, where it was and with what was typed in it. On a Linux
+desktop that offers both Wayland and X11, the windows open through the other
+one where a library the first needs is missing. If no way of
 drawing works, Floe says why in a message box (a notification on Linux and
 macOS), with how to set it up in the settings file instead.
+
+### The settings file
+
+The settings window keeps everything in a text file, one `key = value` per
+line (`#` starts a comment): `%APPDATA%\floe\floe.conf` on Windows, and
+`~/.config/floe/floe.conf` elsewhere (`$XDG_CONFIG_HOME/floe/floe.conf`
+when that is set). Every key is optional. Floe names the line of an unknown
+key, a key given twice or a bad value.
+
+| Key | Value |
+|---|---|
+| `role` | `server` or `client` |
+| `secret` | the pairing string |
+| `listen` | on a server, the address and port it takes connections on: `0.0.0.0:24900` by default |
+| `server` | on a client, its server: `HOST` or `HOST:PORT` |
+| `name` | on a client, the name the server places this screen by: the host name by default |
+| `side`, `align`, `offset`, `server_monitor` | on a server, where a client of any name sits: `left`, `right`, `top` or `bottom`; `proportional` (default), `top`, `center` or `bottom`; pixels along that side; the number of the server's monitor |
+| `client.NAME.side`, `.of`, `.align`, `.offset`, `.server_monitor` | on a server, where the client called NAME sits: as above, and `of` is `server` (default) or another client's NAME |
+| `language` | `en`, `ko`, `ja`, `zh-CN`, `zh-TW`, `de`, `fr`, `es`, or `system` (default) |
+| `theme` | `system` (default), `light` or `dark` |
+| `notify` | `on` (default) or `off`: notifications about file copies |
+| `max_copy_size` | the largest copy taken from another computer, such as `64G`, or `off` (default) |
+| `secure_desktop` | `on` (default) or `off`: the Windows input helper |
+| `update_check` | `on` (default) or `off`: looking for a new release |
+| `update_check_every` | how often it looks: `6h` (default), or hours, days or weeks, such as `1h`, `1d` or `1w` |
 
 ## How it works
 
@@ -359,7 +435,10 @@ If the server's key changes, for example when it is set up again with its
 settings removed, the client stops connecting and reports that the server's
 identity changed. Copy the pairing string from the server's settings window
 to each client again. While the cursor is on a client, the server sends its
-position over UDP to the same port number. The client keeps only the newest
+position over UDP to the same port number, from the address the client
+connected to: on a server with more than one address (a VPN beside the local
+network, say), the client's firewall still takes the positions as the answer
+to the client's own keepalives. The client keeps only the newest
 position it has and puts the cursor there through the system's own input API.
 While a button is held, positions that came at once go in with the newest, as
 many as hold it up by half a millisecond at most, so a stroke in a paint
