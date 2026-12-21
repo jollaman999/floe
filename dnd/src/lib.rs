@@ -23,6 +23,8 @@ pub mod sink_x11;
 pub mod source;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub mod source_mac;
+#[cfg(target_os = "linux")]
+pub mod source_wayland;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod source_win;
 #[cfg(target_os = "linux")]

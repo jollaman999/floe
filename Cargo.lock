@@ -664,6 +664,9 @@ dependencies = [
  "fuser",
  "proto",
  "rustix 1.1.6",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
  "windows-sys 0.61.2",
  "x11rb 0.14.0",
 ]

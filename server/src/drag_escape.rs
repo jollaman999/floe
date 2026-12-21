@@ -31,6 +31,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use dnd::source_wayland::StaleEscape;
 use zbus::blocking::{Connection, MessageIterator};
 use zbus::message::Type;
 use zbus::zvariant::{OwnedObjectPath, Value};
@@ -72,11 +73,10 @@ impl DragEscape {
             sent_for: None,
         }
     }
+}
 
-    /// A drag is over the drop target (a `wl_data_device` enter or motion);
-    /// `sweeping` is when the drop target started sweeping, `None` when it
-    /// does not.
-    pub(crate) fn drag_seen(&mut self, sweeping: Option<Instant>) {
+impl StaleEscape for DragEscape {
+    fn drag_seen(&mut self, sweeping: Option<Instant>) {
         if !press_now(self.on, sweeping, self.sent_for) {
             return;
         }

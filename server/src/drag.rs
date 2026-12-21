@@ -58,7 +58,11 @@ pub(crate) fn open_source() -> Box<dyn DragSource> {
             // a drop target strip on top would cover.
             Box::new(NoSource)
         } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            Box::new(crate::drag_wayland::WaylandSource::new())
+            Box::new(dnd::source_wayland::WaylandSource::new(
+                crate::log_line,
+                crate::engine::LATE_DRAG,
+                || Box::new(crate::drag_escape::DragEscape::start()),
+            ))
         } else {
             Box::new(NoSource)
         }

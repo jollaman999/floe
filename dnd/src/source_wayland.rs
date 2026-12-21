@@ -23,7 +23,8 @@
 //! and the next button-up ends it declined instead of dropping the files on
 //! whatever is under the cursor. They shrink back as soon as that drag ends
 //! or the plain pointer (no drag) shows up on them. KWin gives them no
-//! button-up for it, so on the layer shell `drag_escape` ends it with Escape.
+//! button-up for it, so on the layer shell a [`StaleEscape`] ends it with
+//! Escape.
 //!
 //! On GNOME the capture cannot see the held button, so a drag that is not
 //! over a strip any more when the cursor reaches the edge crosses as a plain
@@ -83,11 +84,9 @@ use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, event
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
-use crate::drag_escape::DragEscape;
-use crate::engine::LATE_DRAG;
-use dnd::Side;
-use dnd::source::{DragSource, Edge, OnFiles};
-use dnd::source_x11::{STRIP, parse_uri_list};
+use crate::source::{DragSource, Edge, OnFiles};
+use crate::source_x11::{STRIP, parse_uri_list};
+use crate::{Log, Side};
 
 const URI_LIST: &str = "text/uri-list";
 /// Longest wait on the Wayland connection before commands are looked at.
@@ -128,16 +127,36 @@ enum Cmd {
     EndDrag,
 }
 
+/// Ends a stale drag on the layer shell with an Escape press (see the module
+/// comment).
+pub trait StaleEscape: Send {
+    /// A drag is over the drop target (a `wl_data_device` enter or motion);
+    /// `sweeping` is when the drop target started sweeping, `None` when it
+    /// does not.
+    fn drag_seen(&mut self, sweeping: Option<Instant>);
+}
+
+/// Opens the [`StaleEscape`] of a source on the layer shell.
+pub type OpenEscape = fn() -> Box<dyn StaleEscape>;
+
 /// The Wayland drag source; see the module comment.
-pub(crate) struct WaylandSource {
+pub struct WaylandSource {
+    log: Log,
+    /// How long after the cursor crossed files reported still go over with
+    /// it.
+    late_drag: Duration,
+    escape: OpenEscape,
     stop: Arc<AtomicBool>,
     cmds: Option<Sender<Cmd>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl WaylandSource {
-    pub fn new() -> WaylandSource {
+    pub fn new(log: Log, late_drag: Duration, escape: OpenEscape) -> WaylandSource {
         WaylandSource {
+            log,
+            late_drag,
+            escape,
             stop: Arc::new(AtomicBool::new(false)),
             cmds: None,
             thread: None,
@@ -157,7 +176,7 @@ impl DragSource for WaylandSource {
         if edges.is_empty() {
             return Err("no screen border leads to a client".into());
         }
-        let (conn, queue, st) = St::open(edges, on_files)?;
+        let (conn, queue, st) = St::open(edges, on_files, self.log, self.late_drag, self.escape)?;
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         self.stop = stop.clone();
@@ -287,6 +306,8 @@ struct Over {
 }
 
 struct St {
+    log: Log,
+    late_drag: Duration,
     on_files: OnFiles,
     compositor: Option<wl_compositor::WlCompositor>,
     subcompositor: Option<wl_subcompositor::WlSubcompositor>,
@@ -330,13 +351,16 @@ struct St {
     lists: Receiver<(u32, Vec<PathBuf>)>,
     errors: u32,
     /// Ends a stale drag with Escape (layer shell only).
-    escape: DragEscape,
+    escape: Option<Box<dyn StaleEscape>>,
 }
 
 impl St {
     fn open(
         edges: Vec<Edge>,
         on_files: OnFiles,
+        log: Log,
+        late_drag: Duration,
+        escape: OpenEscape,
     ) -> Result<(Connection, EventQueue<St>, St), String> {
         let conn = Connection::connect_to_env()
             .map_err(|e| format!("cannot connect to the Wayland display: {e}"))?;
@@ -345,6 +369,8 @@ impl St {
         conn.display().get_registry(&qh, ());
         let (lists_tx, lists) = mpsc::channel();
         let mut st = St {
+            log,
+            late_drag,
             on_files,
             compositor: None,
             subcompositor: None,
@@ -372,7 +398,7 @@ impl St {
             lists_tx,
             lists,
             errors: 0,
-            escape: DragEscape::default(),
+            escape: None,
         };
         queue.roundtrip(&mut st).map_err(|e| e.to_string())?;
         let (Some(compositor), Some(_), Some(seat), Some(ddm)) =
@@ -392,7 +418,7 @@ impl St {
             }
         }
         if let Some(shell) = st.layer_shell.clone() {
-            st.escape = DragEscape::start();
+            st.escape = Some(escape());
             for e in &edges {
                 let surface = compositor.create_surface(&qh, ());
                 let output = e.server_monitor.and_then(|i| st.outputs.get(i));
@@ -649,9 +675,11 @@ impl St {
             }
         }
         // Files reported right after the crossing still go over within
-        // `LATE_DRAG`: then the hub says `Crossed` first.
-        if self.crossed.is_some_and(|t| t.elapsed() >= LATE_DRAG) {
-            log!("file drag: the cursor crossed without the drag; it ends here declined");
+        // `late_drag`: then the hub says `Crossed` first.
+        if self.crossed.is_some_and(|t| t.elapsed() >= self.late_drag) {
+            (self.log)(format_args!(
+                "file drag: the cursor crossed without the drag; it ends here declined"
+            ));
             self.decline(false);
             self.sweep(true, qh);
         }
@@ -841,7 +869,10 @@ fn run(
                 && !st.declining
             {
                 o.reported = true;
-                log!("file drag at the edge: {} item(s)", paths.len());
+                (st.log)(format_args!(
+                    "file drag at the edge: {} item(s)",
+                    paths.len()
+                ));
                 (st.on_files)(paths);
             }
         }
@@ -858,7 +889,7 @@ fn run(
             st.sweep(false, &qh);
         }
         if let Err(e) = queue.dispatch_pending(&mut st) {
-            log!("file drag: Wayland: {e}");
+            (st.log)(format_args!("file drag: Wayland: {e}"));
             return;
         }
         if conn.flush().is_err() {
@@ -875,7 +906,7 @@ fn run(
             });
             let ready = rustix::event::poll(&mut fds, Some(&t)).unwrap_or(0) > 0;
             if ready && let Err(e) = guard.read() {
-                log!("file drag: Wayland connection lost: {e}");
+                (st.log)(format_args!("file drag: Wayland connection lost: {e}"));
                 return;
             }
         }
@@ -1137,7 +1168,9 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for St {
                 x,
                 y,
             } => {
-                st.escape.drag_seen(st.sweeping);
+                if let Some(e) = &mut st.escape {
+                    e.drag_seen(st.sweeping);
+                }
                 let Some(offer) = id else {
                     return;
                 };
@@ -1184,7 +1217,9 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for St {
                 }
             }
             wl_data_device::Event::Motion { x, y, .. } => {
-                st.escape.drag_seen(st.sweeping);
+                if let Some(e) = &mut st.escape {
+                    e.drag_seen(st.sweeping);
+                }
                 st.moved(x, y);
             }
             wl_data_device::Event::Leave => {
@@ -1270,14 +1305,6 @@ mod tests {
             strip_rects(&[Side::Right, Side::Bottom], (10, 8), 16),
             vec![(0, 0, 10, 8), (0, 0, 10, 8)]
         );
-    }
-
-    /// Whether rectangle `r` holds rectangle `inner`.
-    fn holds(r: Rect, inner: Rect) -> bool {
-        r.0 <= inner.0
-            && r.1 <= inner.1
-            && r.0 + r.2 >= inner.0 + inner.2
-            && r.1 + r.3 >= inner.1 + inner.3
     }
 
     #[test]

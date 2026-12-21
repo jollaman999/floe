@@ -47,8 +47,6 @@ mod cliplink;
 mod drag;
 #[cfg(target_os = "linux")]
 mod drag_escape;
-#[cfg(target_os = "linux")]
-mod drag_wayland;
 mod edge;
 mod engine;
 mod filelink;
