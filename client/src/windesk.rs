@@ -211,6 +211,12 @@ fn steady_raised() -> bool {
     let raised = input_raised();
     let mut steady = STEADY.lock().unwrap_or_else(|e| e.into_inner());
     let (before, changing) = (steady.raised(), steady.changing());
+    // While a mouse button is held (a drag, a stroke) the turn stays: the
+    // side taking it over would start with the button let go of, and the
+    // drag would drop. The change is taken once the buttons are up.
+    if button_held() {
+        return before;
+    }
     let taken = steady.step(raised, Instant::now());
     if taken != before {
         eprintln!(
@@ -231,6 +237,18 @@ fn steady_raised() -> bool {
         );
     }
     taken
+}
+
+/// Whether a mouse button is down on the input desktop, as Windows has it
+/// (Floe's own injected presses included).
+fn button_held() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+    };
+    // SAFETY: plain calls; the high bit is "down now".
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
+        .into_iter()
+        .any(|k| unsafe { GetAsyncKeyState(k as i32) } < 0)
 }
 
 /// The window in front and the one under the cursor, with their process

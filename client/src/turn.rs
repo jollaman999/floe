@@ -73,7 +73,7 @@ pub(crate) fn dropped(front: Option<Option<u32>>, under: Option<Option<u32>>) ->
 
 /// How long a window that drops the user's client's input must stay in
 /// front or under the cursor, or stay away, before a side takes the change.
-pub(crate) const STEADY: Duration = Duration::from_millis(150);
+pub(crate) const STEADY: Duration = Duration::from_millis(60);
 
 /// [`dropped`] as both sides take it: a change counts once every look for
 /// [`STEADY`] saw it. A look after a pause longer than [`STEADY`] starts
