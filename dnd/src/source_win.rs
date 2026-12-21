@@ -35,6 +35,11 @@ use crate::{Rect, Side};
 const STRIP: i32 = 2;
 /// How often the mouse buttons are looked at, in milliseconds.
 const POLL_MS: u32 = 40;
+/// How near a strip's border the cursor has to be, in pixels, for a held
+/// button to bring the strips up: a click or a stroke farther in leaves the
+/// windows above it as they are, so the program under the cursor keeps the
+/// cursor it set (a drawing program's cross, for one).
+const NEAR_STRIP: i32 = 200;
 /// Holding strips stay up this many polls after the buttons of a crossed
 /// drag went up, for the drop that button-up makes to land on them.
 const HOLD_POLLS: u32 = 2;
@@ -141,6 +146,16 @@ fn press(read: bool, near: bool, near_before: bool) -> Press {
     }
 }
 
+/// Whether `p` is within `margin` pixels of any of `rects`.
+fn near_strip(p: (i32, i32), rects: &[Rect], margin: i32) -> bool {
+    rects.iter().any(|r| {
+        p.0 >= r.left - margin
+            && p.0 < r.right + margin
+            && p.1 >= r.top - margin
+            && p.1 < r.bottom + margin
+    })
+}
+
 /// Whether a shown strip is put back on top, given the window found at its
 /// middle (`over`, 0 for none): only when that is another window, which
 /// would take the drag. None there means the point is off the screen, as
@@ -205,17 +220,21 @@ mod imp {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GUITHREADINFO,
-        GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetSystemMetrics,
-        GetWindowThreadProcessId, HWND_TOPMOST, KillTimer, LWA_ALPHA, MA_NOACTIVATE, MSG,
-        PostMessageW, PostThreadMessageW, RegisterClassExW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, WM_APP,
-        WM_KEYDOWN, WM_KEYUP, WM_MOUSEACTIVATE, WM_QUIT, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
+        GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetMessageW,
+        GetSystemMetrics, GetWindowThreadProcessId, HWND_TOPMOST, KillTimer, LWA_ALPHA,
+        MA_NOACTIVATE, MSG, PostMessageW, PostThreadMessageW, RegisterClassExW, SM_CXVIRTUALSCREEN,
+        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetTimer, SetWindowPos,
+        ShowWindow, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_MOUSEACTIVATE, WM_QUIT, WM_TIMER, WNDCLASSEXW,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        WindowFromPoint,
     };
     use windows_sys::core::{BOOL, GUID, HRESULT};
 
-    use super::{POLL_MS, Press, effect, hold_strips, press, raise_again, strips, want_strips};
+    use super::{
+        NEAR_STRIP, POLL_MS, Press, effect, hold_strips, near_strip, press, raise_again, strips,
+        want_strips,
+    };
     use crate::source::{DragSource, Edge, OnFiles};
     use crate::{Log, Rect};
 
@@ -504,6 +523,18 @@ mod imp {
             }
         }
 
+        /// Whether the cursor is within [`NEAR_STRIP`] of where a strip
+        /// would go.
+        fn cursor_near(&self) -> bool {
+            let mut p = POINT { x: 0, y: 0 };
+            // SAFETY: plain call with a local out pointer.
+            if unsafe { GetCursorPos(&mut p) } == 0 {
+                return true;
+            }
+            let rects = strips(&self.edges, virtual_screen(), &list_monitors());
+            near_strip((p.x, p.y), &rects, NEAR_STRIP)
+        }
+
         fn poll(&mut self, shared: &Shared, on_files: &OnFiles) {
             // SAFETY: plain calls. The high bit is "down now"; left and right
             // cover swapped buttons, since this reads the physical ones.
@@ -536,6 +567,10 @@ mod imp {
                 }
                 want_strips(down, &mut self.armed)
             };
+            // Up only near a border: strips shown at every press change the
+            // windows on top, and the program under the cursor loses the
+            // cursor it set.
+            let want = want && (self.shown || self.cursor_near());
             if want && !self.shown {
                 self.show();
             } else if !want && self.shown {
@@ -1156,6 +1191,25 @@ mod tests {
             hold_strips(press(false, true, true).down(), false, &mut up),
             (true, false)
         );
+    }
+
+    #[test]
+    fn strips_come_up_only_near_a_border() {
+        let r = |left, top, right, bottom| crate::Rect {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        // A strip along the left border of a 2560x1440 screen.
+        let strips = [r(0, 0, 2, 1440)];
+        assert!(near_strip((0, 700), &strips, 200), "on it");
+        assert!(near_strip((150, 700), &strips, 200), "near it");
+        assert!(
+            !near_strip((1200, 700), &strips, 200),
+            "a click in the middle"
+        );
+        assert!(!near_strip((150, 700), &[], 200), "no strips");
     }
 
     #[test]
