@@ -292,19 +292,26 @@ fn fail(msg: &str) -> ExitCode {
 /// `-`, is never drawn), in groups of five for reading aloud.
 fn new_secret() -> Result<String, String> {
     use ring::rand::{SecureRandom, SystemRandom};
-    let mut bytes = [0u8; SECRET_GROUPS * SECRET_GROUP_LEN];
-    SystemRandom::new()
-        .fill(&mut bytes)
-        .map_err(|_| "no random numbers from the system".to_string())?;
-    let letters: Vec<char> = bytes
-        .iter()
-        .map(|b| ALPHABET[(*b % 31) as usize] as char)
-        .collect();
+    let rng = SystemRandom::new();
+    let mut letters = Vec::with_capacity(SECRET_GROUPS * SECRET_GROUP_LEN);
+    while letters.len() < SECRET_GROUPS * SECRET_GROUP_LEN {
+        let mut bytes = [0u8; 64];
+        rng.fill(&mut bytes)
+            .map_err(|_| "no random numbers from the system".to_string())?;
+        letters.extend(bytes.iter().filter_map(|&b| letter(b)));
+    }
+    letters.truncate(SECRET_GROUPS * SECRET_GROUP_LEN);
     Ok(letters
         .chunks(SECRET_GROUP_LEN)
         .map(|c| c.iter().collect::<String>())
         .collect::<Vec<_>>()
         .join("-"))
+}
+
+/// The letter random byte `b` stands for, each of the 31 drawn as often as
+/// any other: the bytes past the last whole 31 (248 to 255) stand for none.
+fn letter(b: u8) -> Option<char> {
+    (b < 248).then(|| ALPHABET[(b % 31) as usize] as char)
 }
 
 fn pair(args: &[String]) -> ExitCode {
@@ -1071,6 +1078,19 @@ fn start_again(command: &str, reopen: settings_ui::OpenWindows) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_letter_of_a_secret_is_as_likely_as_any_other() {
+        let mut count = [0u32; 31];
+        for b in 0..=255u8 {
+            if let Some(c) = letter(b) {
+                count[ALPHABET.iter().position(|&a| a as char == c).unwrap()] += 1;
+            }
+        }
+        assert_eq!(count, [8; 31], "each letter from 8 of the 256 bytes");
+        assert_eq!((248..=255u8).filter_map(letter).count(), 0);
+        assert!(!(0..=255u8).filter_map(letter).any(|c| c == '-'));
+    }
+
     use super::*;
 
     #[test]
