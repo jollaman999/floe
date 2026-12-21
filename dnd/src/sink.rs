@@ -672,6 +672,21 @@ impl Drag {
         false
     }
 
+    /// Copy `id`, dropped before it was in, is not coming (`why`): its
+    /// target stops reading it at once. False when no such drop waits for
+    /// it.
+    pub fn dropped_not_coming(&mut self, id: u64, why: &str) -> bool {
+        let Some(i) = self.flowing.iter().position(|f| f.id() == id) else {
+            return false;
+        };
+        let feed = self.flowing.remove(i).expect("found above");
+        self.host.log(format_args!(
+            "files of copy {id:016x}, dropped before they were in, did not come: {why}"
+        ));
+        feed.fail(why);
+        true
+    }
+
     /// Whether copy `id` is this drag's or one dropped before it was in.
     fn ours(&self, id: u64) -> bool {
         self.active.as_ref().is_some_and(|a| a.id == id)
@@ -922,6 +937,11 @@ impl DragCtl {
 
     pub fn server_cancel(&self, id: u64) {
         self.shared.with(|d| d.server_cancel(id));
+    }
+
+    /// See [`Drag::dropped_not_coming`].
+    pub fn dropped_not_coming(&self, id: u64, why: &str) -> bool {
+        self.shared.with(|d| d.dropped_not_coming(id, why))
     }
 
     /// A handle for the file copy's watcher.

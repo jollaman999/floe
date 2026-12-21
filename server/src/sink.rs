@@ -441,6 +441,13 @@ impl<H: Host + Clone + 'static> Dropper<H> {
             });
             return;
         }
+        // Dropped before a drag that came after it: its target reads it.
+        if self
+            .ctl
+            .dropped_not_coming(id, &Reason::CalledOff.to_string())
+        {
+            return;
+        }
         if self.called_off.len() == CALLED_OFF_MAX {
             self.called_off.pop_front();
         }
@@ -958,6 +965,11 @@ mod tests {
 
     /// What copy 42 of [`names`] holds, as the file copy tells it.
     fn receiving(got: u64) -> Finished {
+        receiving_of(42, got)
+    }
+
+    /// What copy `id` of [`names`] holds, as the file copy tells it.
+    fn receiving_of(id: u64, got: u64) -> Finished {
         let entries = vec![
             clip::files::Entry {
                 name: "a.txt".into(),
@@ -973,7 +985,7 @@ mod tests {
             },
         ];
         Finished::Receiving {
-            id: 42,
+            id,
             entries: Arc::from(entries),
             got,
             total: 5,
@@ -1077,6 +1089,46 @@ mod tests {
             *lock(&r.calls),
             [SinkCall::Begin(paths()), SinkCall::Dropped]
         );
+    }
+
+    /// Drops copies `ids` streamed one after another, as a user dragging
+    /// one file after another: the feed of each.
+    fn drop_each(r: &mut StreamRig, ids: &[u64]) -> Vec<Arc<Feed>> {
+        let mut feeds = Vec::new();
+        for &id in ids {
+            r.d.coming(receiving_of(id, 0));
+            r.d.start(id, names(), LEFT);
+            r.d.up(BUTTON_LEFT);
+            assert_eq!(r.put(), [DOWN, UP], "copy {id} dropped at once");
+            let f = r.feed();
+            assert_eq!(f.id(), id);
+            feeds.push(f);
+        }
+        feeds
+    }
+
+    #[test]
+    fn a_cancel_of_a_copy_dropped_before_the_last_drag_stops_its_target_reading() {
+        let mut r = stream_rig();
+        let feeds = drop_each(&mut r, &[41, 42, 43]);
+        // The file channel closed: every copy still coming is called off,
+        // the one dropped first as well as the last.
+        for (i, id) in [41u64, 42, 43].into_iter().enumerate() {
+            r.d.cancel(id);
+            assert!(
+                matches!(feeds[i].state(), dnd::stream::State::Failed(_)),
+                "copy {id}: {:?}",
+                feeds[i].state()
+            );
+            // This one's, and the rig's of the last: the drag core let go
+            // of it, so its folder can go.
+            let held = if id == 43 { 2 } else { 1 };
+            assert_eq!(Arc::strong_count(&feeds[i]), held, "copy {id}");
+        }
+        assert!(r.put().is_empty());
+        // Called off after its drop: a later drag of it is not kept from
+        // starting.
+        assert!(r.d.called_off.is_empty(), "{:?}", r.d.called_off);
     }
 
     #[test]
