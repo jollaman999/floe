@@ -10,13 +10,15 @@
 //! (GNOME) a maximized toplevel, which covers the work area (not the top bar
 //! or the dock). On the press the drag starts with a `text/uri-list` of the
 //! paths and the surface is unmapped, so the window under the cursor gets
-//! the drag. The injected button-up drops it; the target reads the list and
-//! `dnd_finished` ends it (a `cancelled` right after is the compositor
-//! retiring the source). [`WaylandSink::cancel`] destroys the data source,
-//! which ends the drag without a drop. A copy still coming in drops at
-//! once (`begin_streamed`) as in the X11 sink. The lease on the copy
-//! ([`DragSink::keep`]) is let go of once the drag thread is done, when
-//! other programs have seen the last of the drag.
+//! the drag; the toplevel's roles are destroyed then, as GNOME shows a
+//! toplevel in the dock until it goes, unmapped or not. The injected
+//! button-up drops it; the target reads the list and `dnd_finished` ends it
+//! (a `cancelled` right after is the compositor retiring the source).
+//! [`WaylandSink::cancel`] destroys the data source, which ends the drag
+//! without a drop. A copy still coming in drops at once (`begin_streamed`)
+//! as in the X11 sink. The lease on the copy ([`DragSink::keep`]) is let
+//! go of once the drag thread is done, when other programs have seen the
+//! last of the drag.
 //!
 //! On a client ([`WaylandSink::repressing`]) a press that does not reach
 //! the surface in [`CLICK_AFTER`] goes in again, up and down: the press
@@ -435,7 +437,7 @@ impl St {
             let xs = wm.get_xdg_surface(&surface, &qh, ());
             let tl = xs.get_toplevel(&qh, ());
             tl.set_title("Floe".into());
-            tl.set_app_id("floe-drag".into());
+            tl.set_app_id("floe".into());
             if held {
                 tl.set_fullscreen(None);
             } else {
@@ -490,8 +492,13 @@ impl St {
         if self.held {
             (self.log)(format_args!("drag: the press landed; the drag starts here"));
         }
-        surface.attach(None, 0, 0);
-        surface.commit();
+        if let Some((xs, tl)) = self.toplevel.take() {
+            tl.destroy();
+            xs.destroy();
+        } else {
+            surface.attach(None, 0, 0);
+            surface.commit();
+        }
         self.source = Some(source);
         self.phase = Phase::Dragging;
     }

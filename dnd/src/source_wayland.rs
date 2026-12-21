@@ -580,7 +580,7 @@ impl St {
         let surface = compositor.create_surface(qh, ());
         let xs = wm.get_xdg_surface(&surface, qh, Role::Strips);
         let tl = xs.get_toplevel(qh, Role::Strips);
-        dress(&tl);
+        dress(&tl, self.hold);
         if let (Some(sc), Some(shm)) = (&self.subcompositor, &self.shm) {
             self.nudge = Nudge::new(&surface, &compositor, sc, shm, qh);
         }
@@ -798,7 +798,7 @@ impl St {
         let surface = compositor.create_surface(qh, ());
         let xdg = wm.get_xdg_surface(&surface, qh, Role::Cover);
         let toplevel = xdg.get_toplevel(qh, Role::Cover);
-        dress(&toplevel);
+        dress(&toplevel, self.hold);
         surface.commit();
         self.cover = Some(Cover {
             surface,
@@ -1118,10 +1118,17 @@ fn went_out(sides: &[Side], size: (i32, i32), last: (f64, f64), prev: Option<(f6
 }
 
 /// What the toplevel asks for before it is mapped; unmapping forgets it.
-fn dress(tl: &xdg_toplevel::XdgToplevel) {
+fn dress(tl: &xdg_toplevel::XdgToplevel, hold: bool) {
     tl.set_title("Floe".into());
-    tl.set_app_id("floe-drag".into());
+    tl.set_app_id(app_id(hold).into());
     tl.set_maximized();
+}
+
+/// The app id of the toplevels, under which GNOME's dock shows them. A
+/// server's strips stay up: as Floe's own, launching Floe would only raise
+/// them, not open the settings window.
+fn app_id(hold: bool) -> &'static str {
+    if hold { "floe" } else { "floe-drag" }
 }
 
 /// Anchors `layer` as a strip along `side`, over panels.
@@ -1625,6 +1632,12 @@ mod tests {
     use super::*;
 
     const SIZE: (i32, i32) = (1213, 688);
+
+    #[test]
+    fn only_a_clients_toplevels_go_as_floes_own_app() {
+        assert_eq!(app_id(true), "floe");
+        assert_eq!(app_id(false), "floe-drag");
+    }
 
     #[test]
     fn a_drag_leaving_toward_the_border_went_out() {
