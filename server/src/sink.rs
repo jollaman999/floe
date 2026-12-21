@@ -26,8 +26,9 @@
 //! (see `dnd::sink`): at once when the drag was called off, and when it
 //! dropped streamed, once the target is done reading it (the mount it
 //! reads through keeps the folder till then, see `clip::files::keep`). A
-//! copy dropped as files of their own stays for the next copy to remove:
-//! nothing tells when its target is done.
+//! copy dropped as files of their own goes at once when the sink tells
+//! that nothing took the drop; else it stays for the next copy to remove,
+//! or a while: nothing tells when its target is done.
 //!
 //! On macOS the sink is the clients' (`dnd::sink_mac`): the press lands on
 //! its panel under the cursor and starts an `NSDraggingSession` there. Its
@@ -58,7 +59,7 @@ use std::thread;
 
 use clip::files::{Finished, Reason, Watcher};
 use dnd::Log;
-use dnd::sink::{Drag, DragCtl, DragSink, Host, Input, Remove, SharedSink};
+use dnd::sink::{Drag, DragCtl, DragSink, Host, Input, Landing, Remove, SharedSink};
 use dnd::stream::Feed;
 use proto::Msg;
 
@@ -337,6 +338,10 @@ impl DragSink for Tracked {
 
     fn files_in(&mut self) {
         self.inner.files_in();
+    }
+
+    fn landing(&mut self, landing: Landing) {
+        self.inner.landing(landing);
     }
 }
 
@@ -813,6 +818,10 @@ impl DragSink for Pressed {
     fn files_in(&mut self) {
         self.inner.files_in();
     }
+
+    fn landing(&mut self, landing: Landing) {
+        self.inner.landing(landing);
+    }
 }
 
 /// No button in [`PortalHost::pressed`].
@@ -903,6 +912,8 @@ mod tests {
     struct FakeSink {
         calls: Arc<Mutex<Vec<SinkCall>>>,
         press_after: bool,
+        /// Where to tell how the drag begun last ended.
+        landing: Arc<Mutex<Option<Landing>>>,
     }
 
     impl DragSink for FakeSink {
@@ -921,6 +932,10 @@ mod tests {
 
         fn press_after_begin(&self) -> bool {
             self.press_after
+        }
+
+        fn landing(&mut self, landing: Landing) {
+            *lock(&self.landing) = Some(landing);
         }
     }
 
@@ -982,6 +997,7 @@ mod tests {
         calls: Arc<Mutex<Vec<SinkCall>>>,
         put: Receiver<(u8, bool)>,
         told: Arc<Mutex<Vec<bool>>>,
+        landing: Arc<Mutex<Option<Landing>>>,
     }
 
     /// A [`Sinking`] that records what it is told.
@@ -1007,9 +1023,11 @@ mod tests {
     fn rig(press_after: bool) -> Rig {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let (tx, put) = mpsc::channel();
+        let landing = Arc::new(Mutex::new(None));
         let sink = Box::new(FakeSink {
             calls: calls.clone(),
             press_after,
+            landing: landing.clone(),
         });
         let (told, sinking) = recorder();
         let d = Dropper::new(sink, FakeHost(tx), Some(root()), sinking).unwrap();
@@ -1018,6 +1036,7 @@ mod tests {
             calls,
             put,
             told,
+            landing,
         }
     }
 
@@ -1379,6 +1398,22 @@ mod tests {
     }
 
     #[test]
+    fn a_drop_nothing_took_on_the_server_removes_its_copy() {
+        let mut r = rig(true);
+        let (removed, told) = removals(&r.d);
+        r.start();
+        r.d.files(42, paths());
+        r.d.up(BUTTON_LEFT);
+        assert_eq!(r.calls().last(), Some(&SinkCall::Dropped));
+        assert!(lock(&removed).is_empty(), "its target may read it");
+        // Let go where nothing takes files (an X11 sink).
+        let landing = lock(&r.landing).take().expect("told by the core");
+        landing.landed(false);
+        assert_eq!(*lock(&removed), [42]);
+        assert!(lock(&told).is_empty());
+    }
+
+    #[test]
     fn a_cancel_drops_nothing_and_lets_the_button_go() {
         // Before the release: the drag ends, the release later only lets go.
         let mut r = rig(true);
@@ -1446,6 +1481,7 @@ mod tests {
         let sink = Box::new(FakeSink {
             calls: calls.clone(),
             press_after: true,
+            landing: Arc::default(),
         });
         let (_, sinking) = recorder();
         let mut d = Dropper::new(sink, FakeHost(tx), None, sinking).unwrap();
@@ -1556,6 +1592,7 @@ mod tests {
         let sink = Box::new(FakeSink {
             calls: calls.clone(),
             press_after: true,
+            landing: Arc::default(),
         });
         let (told, sinking) = recorder();
         let d = Dropper::new(sink, FakeHost(tx), Some(root()), sinking).unwrap();
@@ -1588,6 +1625,7 @@ mod tests {
         let sink = Box::new(FakeSink {
             calls: calls.clone(),
             press_after: true,
+            landing: Arc::default(),
         });
         let (told, sinking) = recorder();
         let d = Dropper::new(sink, FakeHost(tx), Some(root()), sinking).unwrap();
@@ -1678,6 +1716,7 @@ mod tests {
             let sink = Box::new(FakeSink {
                 calls: Arc::default(),
                 press_after: true,
+                landing: Arc::default(),
             });
             let (_, sinking) = recorder();
             Dropper::new(sink, FakeHost(tx), Some(root()), sinking).unwrap()
@@ -1715,6 +1754,7 @@ mod tests {
             inner: Box::new(FakeSink {
                 calls: calls.clone(),
                 press_after: true,
+                landing: Arc::default(),
             }),
             ended: Arc::new(move |d| lock(&t).push(d)),
         };
@@ -1731,6 +1771,7 @@ mod tests {
         let sink = Box::new(FakeSink {
             calls: calls.clone(),
             press_after: true,
+            landing: Arc::default(),
         });
         let (told, sinking) = recorder();
         let d = Dropper::new(sink, FakeHost(tx), Some(root()), sinking).unwrap();

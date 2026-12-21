@@ -24,14 +24,17 @@
 //! copy is in (see [`Copies`]): at once when the drag was called off, and
 //! when it dropped streamed, once the target is done reading it (what it
 //! reads through, a mount, placeholders or promised files, keeps the folder
-//! till then, see `clip::files::keep`). A copy dropped as paths stays for
-//! the next copy to remove: nothing tells when its target is done.
+//! till then, see `clip::files::keep`). A copy dropped as paths goes at
+//! once when the sink tells that nothing took the drop
+//! ([`DragSink::landing`]); else nothing tells when its target is done
+//! with the paths, and it stays for the next copy to remove, or for
+//! [`KEPT_AFTER_DROP`].
 
 use std::collections::VecDeque;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -52,6 +55,12 @@ const KEY_ESC: u32 = 1;
 const EARLY_MAX: usize = 4;
 /// Copies of the drags that came last [`Copies`] keeps track of.
 const COPIES_MAX: usize = 8;
+/// How long the copy of a drop of its paths stays after the drop, when no
+/// newer copy removed it first (see the module comment). Nothing tells when
+/// its target is done with the paths: this is as long as a copy folder
+/// never completed that nothing changed in is left before it is taken for
+/// left behind (`clip::files::UNFINISHED_AFTER`).
+pub const KEPT_AFTER_DROP: Duration = clip::files::UNFINISHED_AFTER;
 /// How long a button-down right after an Enter waits for a `DragFiles`
 /// that may come after it (a server that sends the press first).
 pub const PRESS_WAIT: Duration = Duration::from_millis(50);
@@ -118,6 +127,14 @@ pub trait DragSink: Send {
     /// default.
     fn files_in(&mut self) {}
 
+    /// Where to tell how the drag begun last ended, once its thread knows
+    /// ([`Landing::landed`]). Called right after a `begin` that went
+    /// through, before `keep`. Tells nothing by default: a drop is then
+    /// taken as one its target took.
+    fn landing(&mut self, landing: Landing) {
+        drop(landing);
+    }
+
     /// Keeps `lease` (see [`Host::lease`]) for as long as other programs can
     /// still see the drag begun last: until the thread that runs it is done.
     /// Called right after a `begin` that went through. Drops it at once by
@@ -180,13 +197,32 @@ struct Leftover {
     /// what keeps its folder while it does.
     streamed: bool,
     over: Option<Over>,
+    /// What the sink told of the drop ([`Landing::landed`]).
+    landed: Option<bool>,
+    /// Dropped as paths: removed then.
+    until: Option<Instant>,
     /// Removed already.
     removed: bool,
 }
 
+impl Leftover {
+    /// Whether it is to be removed at `now`.
+    fn due(&self, now: Instant) -> bool {
+        let gone = match self.over {
+            Some(Over::CalledOff) => true,
+            Some(Over::Dropped) => {
+                self.streamed || self.landed == Some(false) || self.until.is_some_and(|t| now >= t)
+            }
+            None => false,
+        };
+        self.is_in && gone && !self.removed
+    }
+}
+
 /// The copies of the drags that came last, newest last, each removed once
-/// its drag is over and it is in: when the drag was called off, or dropped
-/// streamed (see the module comment).
+/// its drag is over and it is in: when the drag was called off, dropped
+/// streamed, or dropped on nothing that took it, and a while after a drop
+/// of its paths (see the module comment).
 struct Copies {
     copies: VecDeque<Leftover>,
     remove: Remove,
@@ -205,6 +241,8 @@ impl Copies {
             is_in: false,
             streamed: false,
             over: None,
+            landed: None,
+            until: None,
             removed: false,
         });
     }
@@ -216,15 +254,27 @@ impl Copies {
             return;
         };
         f(c);
-        let gone = match c.over {
-            Some(Over::CalledOff) => true,
-            Some(Over::Dropped) => c.streamed,
-            None => false,
-        };
-        if c.is_in && gone && !c.removed {
+        if c.due(Instant::now()) {
             c.removed = true;
             (self.remove)(id, &c.dir);
         }
+    }
+
+    /// Removes the copies whose time came by `now`.
+    fn sweep(&mut self, now: Instant) {
+        for c in self.copies.iter_mut().filter(|c| c.due(now)) {
+            c.removed = true;
+            (self.remove)(c.id, &c.dir);
+        }
+    }
+
+    /// When the next copy dropped as paths is to be removed.
+    fn next(&self) -> Option<Instant> {
+        self.copies
+            .iter()
+            .filter(|c| c.is_in && !c.removed)
+            .filter_map(|c| c.until)
+            .min()
     }
 
     fn over(&mut self, id: u64, over: Over) {
@@ -234,21 +284,101 @@ impl Copies {
     }
 }
 
+/// Where a sink tells how the drag of a copy ended; see
+/// [`DragSink::landing`].
+pub struct Landing {
+    id: u64,
+    copies: Weak<Mutex<Copies>>,
+}
+
+impl Landing {
+    /// The drag dropped and its target took it (`took`), or it ended with
+    /// nothing taking it: let go where nothing takes files, a drop the
+    /// target declined, or called off.
+    pub fn landed(self, took: bool) {
+        if let Some(c) = self.copies.upgrade() {
+            lock(&c).with(self.id, |c| {
+                c.landed.get_or_insert(took);
+            });
+        }
+    }
+}
+
 /// Where a sink's drag thread holds the [`Lease`] of its drag: let go of
 /// once the thread is done ([`Kept::done`]), or at once when it is done
-/// already.
+/// already. It tells the [`Landing`] of its drag how the drag ended once
+/// it has both that and what the thread knows ([`Kept::landed`]), in
+/// either order.
 #[derive(Default)]
-pub(crate) struct Kept(Mutex<(bool, Option<Lease>)>);
+pub(crate) struct Kept(Mutex<KeptState>);
+
+#[derive(Default)]
+struct KeptState {
+    done: bool,
+    lease: Option<Lease>,
+    landing: Option<Landing>,
+    landed: Option<bool>,
+    /// Told when nothing took the drop.
+    not_taken: Option<Box<dyn FnOnce() + Send>>,
+}
 
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 impl Kept {
     pub(crate) fn keep(&self, lease: Lease) {
         let mut k = lock(&self.0);
-        if k.0 {
+        if k.done {
             drop(k);
             drop(lease);
         } else {
-            k.1 = Some(lease);
+            k.lease = Some(lease);
+        }
+    }
+
+    /// See [`DragSink::landing`].
+    pub(crate) fn landing(&self, landing: Landing) {
+        let landed = {
+            let mut k = lock(&self.0);
+            if k.landed.is_none() {
+                k.landing = Some(landing);
+                return;
+            }
+            k.landed
+        };
+        if let Some(took) = landed {
+            landing.landed(took);
+        }
+    }
+
+    /// Calls `f` when the drag ends with nothing taking the drop (a mount
+    /// nothing is to read, say); at once when it did already.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn if_not_taken(&self, f: Box<dyn FnOnce() + Send>) {
+        let mut k = lock(&self.0);
+        if k.landed == Some(false) {
+            drop(k);
+            f();
+        } else {
+            k.not_taken = Some(f);
+        }
+    }
+
+    /// The drag thread knows how its drag ended: its target took the drop
+    /// (`took`), or nothing took it. Once.
+    pub(crate) fn landed(&self, took: bool) {
+        let (landing, not_taken) = {
+            let mut k = lock(&self.0);
+            if k.landed.is_some() {
+                return;
+            }
+            k.landed = Some(took);
+            let not_taken = if took { None } else { k.not_taken.take() };
+            (k.landing.take(), not_taken)
+        };
+        if let Some(l) = landing {
+            l.landed(took);
+        }
+        if let Some(f) = not_taken {
+            f();
         }
     }
 
@@ -256,8 +386,8 @@ impl Kept {
     pub(crate) fn done(&self) {
         let lease = {
             let mut k = lock(&self.0);
-            k.0 = true;
-            k.1.take()
+            k.done = true;
+            k.lease.take()
         };
         drop(lease);
     }
@@ -519,6 +649,10 @@ impl Drag {
             (Ok(()), Some(a)) => {
                 a.begun = true;
                 let id = a.id;
+                lock(&self.sink).landing(Landing {
+                    id,
+                    copies: Arc::downgrade(&self.copies),
+                });
                 lock(&self.sink).keep(self.host.lease(id));
                 if feed.is_some() {
                     lock(&self.copies).with(id, |c| c.streamed = true);
@@ -738,7 +872,7 @@ impl Drag {
                 down: false,
             } if a.held.is_none() => {
                 if a.done {
-                    self.drop_now(button);
+                    self.drop_now(button, now);
                     return None;
                 }
                 if a.feed.is_some() {
@@ -884,13 +1018,16 @@ impl Drag {
         let held = self.active.as_ref().and_then(|a| a.held).map(|(_, t)| t);
         let press = self.press.map(|(_, t)| t);
         let sizing = self.sizing.as_ref().map(|s| s.until);
-        [held, press, sizing].into_iter().flatten().min()
+        let copy = lock(&self.copies).next();
+        [held, press, sizing, copy].into_iter().flatten().min()
     }
 
     /// Injects a held press whose `DragFiles` did not come, begins a drag
-    /// whose entries did not come, and calls the drag off when the drop heard
-    /// nothing of its files for too long.
+    /// whose entries did not come, calls the drag off when the drop heard
+    /// nothing of its files for too long, and removes the copies dropped as
+    /// paths whose time came.
     pub fn tick(&mut self, now: Instant) {
+        lock(&self.copies).sweep(now);
         if self.press.is_some_and(|(_, t)| now >= t) {
             self.let_press_go();
         }
@@ -952,7 +1089,7 @@ impl Drag {
             f.done();
         }
         match a.held {
-            Some((button, _)) => self.drop_now(button),
+            Some((button, _)) => self.drop_now(button, now),
             None => {
                 a.done = true;
                 self.active = Some(a);
@@ -962,7 +1099,7 @@ impl Drag {
         }
     }
 
-    fn drop_now(&mut self, button: u8) {
+    fn drop_now(&mut self, button: u8, now: Instant) {
         let Some(a) = self.active.take() else {
             return;
         };
@@ -970,7 +1107,12 @@ impl Drag {
             .log(format_args!("files of copy {:016x} in: dropping", a.id));
         self.button(button, false);
         lock(&self.sink).dropped();
-        self.over(a.id, Over::Dropped);
+        self.copy(a.id, |c| {
+            c.over.get_or_insert(Over::Dropped);
+            if !c.streamed {
+                c.until = Some(now + KEPT_AFTER_DROP);
+            }
+        });
     }
 
     /// Drops the active drag, begun with `begin_streamed`, while its files
@@ -1194,6 +1336,8 @@ pub(crate) mod tests {
         pub kept: Arc<Mutex<Vec<Lease>>>,
         /// The buttons `pressed` told.
         pub pressed: Arc<Mutex<Vec<u8>>>,
+        /// Where to tell how the drag begun last ended.
+        pub landing: Arc<Mutex<Option<Landing>>>,
     }
 
     impl DragSink for FakeSink {
@@ -1236,6 +1380,10 @@ pub(crate) mod tests {
 
         fn pressed(&mut self, button: u8) {
             lock(&self.pressed).push(button);
+        }
+
+        fn landing(&mut self, landing: Landing) {
+            *lock(&self.landing) = Some(landing);
         }
     }
 
@@ -2394,5 +2542,114 @@ pub(crate) mod tests {
         assert_eq!(r.drag.cmd(UP, now), None);
         assert_eq!(r.calls().last(), Some(&Call::Dropped));
         assert!(stays(&dir), "its target reads the paths");
+    }
+
+    /// Records the copies removed instead of removing them.
+    fn removals(r: &Rig) -> Arc<Mutex<Vec<u64>>> {
+        let removed: Arc<Mutex<Vec<u64>>> = Arc::default();
+        let to = removed.clone();
+        lock(&r.drag.copies).remove = Arc::new(move |id, dir| {
+            assert_eq!(dir, Path::new("/in").join(clip::files::dir_name(id)));
+            lock(&to).push(id);
+        });
+        removed
+    }
+
+    /// Begins a drag of copy `id`, whose files are in, and lets go of it:
+    /// the drop goes at once. Where to tell how it landed.
+    fn plain_drop(r: &mut Rig, landing: &Mutex<Option<Landing>>, id: u64, now: Instant) -> Landing {
+        let dir = Path::new("/in").join(clip::files::dir_name(id));
+        r.drag.files(id, &names(), Some(&dir));
+        assert_eq!(r.drag.cmd(DOWN, now), None);
+        assert!(r.drag.finished(&received(id)));
+        let l = lock(landing).take().expect("told where to tell");
+        assert_eq!(r.drag.cmd(UP, now), None);
+        assert_eq!(r.calls().last(), Some(&Call::Dropped));
+        l
+    }
+
+    #[test]
+    fn a_drop_nothing_took_removes_its_copy_at_once() {
+        let sink = FakeSink::default();
+        let landing = sink.landing.clone();
+        let mut r = rig_with(sink);
+        let removed = removals(&r);
+        let now = Instant::now();
+        let l = plain_drop(&mut r, &landing, 42, now);
+        assert!(lock(&removed).is_empty(), "its target may read it");
+        l.landed(false);
+        assert_eq!(*lock(&removed), [42]);
+
+        // Told before the core let go of the button: once it did.
+        r.drag.files(
+            43,
+            &names(),
+            Some(&Path::new("/in").join(clip::files::dir_name(43))),
+        );
+        assert_eq!(r.drag.cmd(DOWN, now), None);
+        assert!(r.drag.finished(&received(43)));
+        lock(&landing).take().unwrap().landed(false);
+        assert_eq!(*lock(&removed), [42]);
+        assert_eq!(r.drag.cmd(UP, now), None);
+        assert_eq!(*lock(&removed), [42, 43]);
+    }
+
+    #[test]
+    fn a_drop_its_target_took_keeps_its_copy_for_a_while() {
+        let sink = FakeSink::default();
+        let landing = sink.landing.clone();
+        let mut r = rig_with(sink);
+        let removed = removals(&r);
+        let now = Instant::now();
+        let l = plain_drop(&mut r, &landing, 42, now);
+        l.landed(true);
+        assert!(lock(&removed).is_empty());
+        let until = now + KEPT_AFTER_DROP;
+        assert_eq!(r.drag.deadline(), Some(until));
+        r.drag.tick(until - Duration::from_secs(1));
+        assert!(lock(&removed).is_empty());
+        r.drag.tick(until);
+        assert_eq!(*lock(&removed), [42]);
+        assert_eq!(r.drag.deadline(), None);
+
+        // As long when the sink does not tell.
+        let _ = plain_drop(&mut r, &landing, 43, now);
+        assert_eq!(r.drag.deadline(), Some(until));
+        r.drag.tick(until);
+        assert_eq!(*lock(&removed), [42, 43]);
+    }
+
+    #[test]
+    fn the_thread_of_a_drag_tells_its_landing_whichever_comes_first() {
+        let sink = FakeSink::default();
+        let landing = sink.landing.clone();
+        let mut r = rig_with(sink);
+        let removed = removals(&r);
+        let now = Instant::now();
+        let off = Arc::new(AtomicBool::new(false));
+        // The thread knew first, and nothing took the drop.
+        let l = plain_drop(&mut r, &landing, 42, now);
+        let k = Kept::default();
+        let o = off.clone();
+        k.if_not_taken(Box::new(move || o.store(true, Ordering::Release)));
+        k.landed(false);
+        assert!(off.load(Ordering::Acquire), "its mount goes");
+        k.landed(true);
+        assert!(lock(&removed).is_empty());
+        k.landing(l);
+        assert_eq!(*lock(&removed), [42]);
+
+        // Told where first; its target took it.
+        let l = plain_drop(&mut r, &landing, 43, now);
+        let k = Kept::default();
+        k.landing(l);
+        k.landed(true);
+        let o = off.clone();
+        off.store(false, Ordering::Release);
+        k.if_not_taken(Box::new(move || o.store(true, Ordering::Release)));
+        assert!(!off.load(Ordering::Acquire));
+        assert_eq!(*lock(&removed), [42], "kept for its target");
+        r.drag.tick(now + KEPT_AFTER_DROP);
+        assert_eq!(*lock(&removed), [42, 43]);
     }
 }

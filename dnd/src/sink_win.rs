@@ -186,7 +186,7 @@ mod imp {
 
     use super::{ARM_WAIT, GRIP, Hold, Step, count_text, over, pill};
     use crate::Log;
-    use crate::sink::{DragSink, Kept, Lease};
+    use crate::sink::{DragSink, Kept, Landing, Lease};
     use crate::stream::Feed;
 
     const IID_IDROPSOURCE: GUID = GUID::from_u128(0x00000121_0000_0000_c000_000000000046);
@@ -269,7 +269,7 @@ mod imp {
                 .spawn(move || {
                     // `DoDragDrop` calls the drop targets in it, and returns
                     // only once its last one was told the drag is over.
-                    drag_thread(offer, flag, tx, log);
+                    drag_thread(offer, flag, tx, log, &done);
                     done.done();
                 })
                 .map_err(|e| format!("starting the drag thread: {e}"))?;
@@ -347,6 +347,13 @@ mod imp {
         /// The press must land on the grip `begin` puts under the cursor.
         fn press_after_begin(&self) -> bool {
             true
+        }
+
+        fn landing(&mut self, landing: Landing) {
+            match &self.kept {
+                Some(k) => k.landing(landing),
+                None => drop(landing),
+            }
         }
 
         fn keep(&mut self, lease: Lease) {
@@ -513,6 +520,7 @@ mod imp {
         cancelled: Arc<AtomicBool>,
         ready: mpsc::SyncSender<Result<(), String>>,
         log: Log,
+        landed: &Kept,
     ) {
         // SAFETY: once on this thread, undone at the end of it.
         let hr = unsafe { OleInitialize(null()) };
@@ -593,10 +601,17 @@ mod imp {
             };
             match hr {
                 DRAGDROP_S_DROP if effect != 0 => {
-                    log(format_args!("file drag: dropped {items} item(s)"))
+                    log(format_args!("file drag: dropped {items} item(s)"));
+                    landed.landed(true);
                 }
-                DRAGDROP_S_DROP => log(format_args!("file drag: let go where nothing takes files")),
-                DRAGDROP_S_CANCEL => log(format_args!("file drag: cancelled")),
+                DRAGDROP_S_DROP => {
+                    log(format_args!("file drag: let go where nothing takes files"));
+                    landed.landed(false);
+                }
+                DRAGDROP_S_CANCEL => {
+                    log(format_args!("file drag: cancelled"));
+                    landed.landed(false);
+                }
                 _ => log(format_args!("file drag: DoDragDrop failed: {hr:#010x}")),
             }
             if let Some(id) = streamed
@@ -610,10 +625,13 @@ mod imp {
             drop(data);
             // SAFETY: the reference `create` made.
             unsafe { DropSource::release(source as *mut c_void) };
-        } else if !cancelled.load(Ordering::SeqCst) {
-            log(format_args!(
-                "file drag: the button-down never came; no drag"
-            ));
+        } else {
+            if !cancelled.load(Ordering::SeqCst) {
+                log(format_args!(
+                    "file drag: the button-down never came; no drag"
+                ));
+            }
+            landed.landed(false);
         }
         // SAFETY: what this thread made, taken down on it.
         unsafe {

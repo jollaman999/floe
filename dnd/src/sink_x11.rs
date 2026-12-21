@@ -49,7 +49,7 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 use crate::Log;
-use crate::sink::{DragSink, Kept, Lease};
+use crate::sink::{DragSink, Kept, Landing, Lease};
 use crate::stream::Feed;
 use crate::stream_linux::{CalledOff, Mount};
 
@@ -203,7 +203,10 @@ impl X11Sink {
                 match Drag::open(paths, log, grab) {
                     Ok(mut d) => {
                         d.ready = ready;
-                        d.run(&ready_tx, &rx)
+                        d.run(&ready_tx, &rx);
+                        if let Some(took) = d.took {
+                            done.landed(took);
+                        }
                     }
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
@@ -271,12 +274,25 @@ impl DragSink for X11Sink {
         self.mount = None;
         let mount = Mount::new(&paths, feed)?;
         self.start(mount.paths().to_vec(), true)?;
-        self.mount = Some(mount.keep(self.log));
+        let off = mount.keep(self.log);
+        if let Some(k) = &self.kept {
+            let off = off.clone();
+            // Nothing is to read it.
+            k.if_not_taken(Box::new(move || off.call_off()));
+        }
+        self.mount = Some(off);
         Ok(())
     }
 
     fn press_after_begin(&self) -> bool {
         true
+    }
+
+    fn landing(&mut self, landing: Landing) {
+        match &self.kept {
+            Some(k) => k.landing(landing),
+            None => drop(landing),
+        }
     }
 
     fn keep(&mut self, lease: Lease) {
@@ -395,6 +411,9 @@ struct Drag {
     release: Option<u32>,
     /// The files can be read: a drop goes at the button-up.
     ready: bool,
+    /// How the drag ended, when that is known: the target took the drop,
+    /// or nothing did.
+    took: Option<bool>,
 }
 
 impl Drag {
@@ -420,6 +439,7 @@ impl Drag {
             pending: None,
             release: None,
             ready: true,
+            took: None,
         })
     }
 
@@ -583,6 +603,7 @@ impl Drag {
                     (self.log)(format_args!(
                         "drag: the button-down did not come; drag called off"
                     ));
+                    self.took = Some(false);
                     return;
                 }
                 Phase::Cancelled if waited >= RELEASE_WAIT => return,
@@ -661,6 +682,7 @@ impl Drag {
                             "drag: dropped; the target {} it",
                             if accepted { "took" } else { "declined" }
                         ));
+                        self.took = Some(accepted);
                         return;
                     }
                 }
@@ -696,6 +718,9 @@ impl Drag {
     }
 
     fn cancel(&mut self, since: &mut Instant) {
+        if self.phase != Phase::Dropped {
+            self.took = Some(false);
+        }
         match self.phase {
             Phase::Armed => {
                 // No button yet: nothing to undo but the window.
@@ -838,6 +863,7 @@ impl Drag {
                 (self.log)(format_args!(
                     "drag: let go where nothing takes files; no drop"
                 ));
+                self.took = Some(false);
                 self.leave();
                 self.phase = Phase::Cancelled;
             }

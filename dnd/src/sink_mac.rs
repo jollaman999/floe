@@ -168,7 +168,7 @@ mod imp {
         fill_cancelled, fill_ended, operations, promises,
     };
     use crate::Log;
-    use crate::sink::DragSink;
+    use crate::sink::{DragSink, Landing};
     use crate::stream::{Feed, State};
 
     type Id = *mut c_void;
@@ -400,6 +400,8 @@ mod imp {
         generation: u64,
         /// Its session drags promised files (see [`PROMISED`]).
         promised: bool,
+        /// Where to tell how it ended.
+        landing: Option<Landing>,
     }
 
     /// The files a drag promised, what its delegate answers from.
@@ -546,6 +548,9 @@ mod imp {
             }
             if cur.promised {
                 forget_later(cur.generation, dropped);
+            }
+            if let Some(l) = cur.landing {
+                l.landed(dropped);
             }
             // SAFETY: on the main thread; the window of the drag that ended.
             unsafe { close(cur.window) };
@@ -1101,6 +1106,7 @@ mod imp {
                     cancelled: false,
                     generation,
                     promised: false,
+                    landing: None,
                 })
             });
             drop_unpressed_later(generation);
@@ -1418,6 +1424,17 @@ mod imp {
             // The button-up comes right after: the drop must be refused by
             // then.
             let _ = rx.recv_timeout(CANCEL_WAIT);
+        }
+
+        fn landing(&mut self, landing: Landing) {
+            // After the job that began the drag.
+            on_main(move || {
+                CURRENT.with(|c| {
+                    if let Some(c) = c.borrow_mut().as_mut() {
+                        c.landing = Some(landing);
+                    }
+                });
+            });
         }
 
         fn dropped(&mut self) {

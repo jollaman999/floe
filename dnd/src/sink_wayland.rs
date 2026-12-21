@@ -68,7 +68,7 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
 use crate::Log;
-use crate::sink::{DragSink, Kept, Lease};
+use crate::sink::{DragSink, Kept, Landing, Lease};
 use crate::sink_x11::format_uri_list;
 use crate::stream::Feed;
 use crate::stream_linux::{CalledOff, Mount};
@@ -195,7 +195,7 @@ impl WaylandSink {
                         st.repress = repress;
                         // A drag that never began is not told: `begin`
                         // failed, and the core may try again.
-                        if run(conn, queue, st, &ready_tx, &rx, &mut told) {
+                        if run(conn, queue, st, &ready_tx, &rx, &mut told, &done) {
                             told.tell(false);
                         }
                     }
@@ -266,12 +266,25 @@ impl DragSink for WaylandSink {
         self.mount = None;
         let mount = Mount::new(&paths, feed)?;
         self.start(mount.paths().to_vec(), true)?;
-        self.mount = Some(mount.keep(self.log));
+        let off = mount.keep(self.log);
+        if let Some(k) = &self.kept {
+            let off = off.clone();
+            // Nothing is to read it.
+            k.if_not_taken(Box::new(move || off.call_off()));
+        }
+        self.mount = Some(off);
         Ok(())
     }
 
     fn press_after_begin(&self) -> bool {
         true
+    }
+
+    fn landing(&mut self, landing: Landing) {
+        match &self.kept {
+            Some(k) => k.landing(landing),
+            None => drop(landing),
+        }
     }
 
     fn keep(&mut self, lease: Lease) {
@@ -344,6 +357,9 @@ struct St {
     asks: Asks<OwnedFd>,
     /// The button went up or the drag ended on the compositor's side.
     over: Option<bool>,
+    /// How the drag ended, when that is known: the target took the drop,
+    /// or nothing did.
+    took: Option<bool>,
 }
 
 impl St {
@@ -384,6 +400,7 @@ impl St {
             let_go: false,
             asks: Asks::new(true),
             over: None,
+            took: None,
         };
         queue.roundtrip(&mut st).map_err(|e| e.to_string())?;
         let (Some(compositor), Some(_), Some(seat), Some(ddm)) = (
@@ -480,6 +497,7 @@ impl St {
     }
 
     fn cancel(&mut self) {
+        self.took.get_or_insert(false);
         if let Some(s) = self.source.take() {
             // A destroyed source ends its drag without a drop.
             s.destroy();
@@ -579,6 +597,7 @@ fn run(
     ready: &SyncSender<Result<(), String>>,
     cmds: &Receiver<Cmd>,
     ended: &mut Told,
+    landed: &Kept,
 ) -> bool {
     let started = Instant::now();
     let mut armed_at = None;
@@ -632,6 +651,7 @@ fn run(
             (st.log)(format_args!(
                 "drag: the button-down did not come; drag called off"
             ));
+            st.took = Some(false);
             break;
         }
         if st.phase == Phase::Dragging && started.elapsed() >= DRAG_MAX {
@@ -664,6 +684,9 @@ fn run(
                 break;
             }
         }
+    }
+    if let Some(took) = st.took {
+        landed.landed(took);
     }
     if let Some(s) = st.source.take() {
         s.destroy();
@@ -884,6 +907,7 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for St {
             }
             wl_data_source::Event::DndFinished => {
                 st.finished = true;
+                st.took = Some(true);
                 (st.log)(format_args!("drag: dropped; the target took it"));
                 source.destroy();
                 st.source = None;
@@ -901,6 +925,7 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for St {
                     ));
                 }
                 st.over = Some(st.dropped);
+                st.took.get_or_insert(false);
                 st.asks.cancel();
                 source.destroy();
                 st.source = None;
