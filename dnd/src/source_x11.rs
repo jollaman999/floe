@@ -48,9 +48,12 @@
 //! went to the client, so `end_drag` (and such a crossing) puts up the
 //! cover, one more such window over the whole screen that declines it: the
 //! next button-up ends that drag there instead of dropping the files on
-//! whatever is under the cursor. The cover goes down when that drag ends
-//! on it, when the plain pointer comes onto it while the cursor is on the
-//! server, or `SWEEP_MAX` after the cursor came back with no drag over it.
+//! whatever is under the cursor. While the cursor is on the server the
+//! cover goes down as soon as that drag ends (dropped on the cover, gone
+//! from it, or its `XdndSelection` owner gone), when the plain pointer
+//! comes onto it, or `SWEEP_MAX` after the cursor came back with no drag
+//! over it: a click right after the drag, with no move first, goes to what
+//! is below.
 //! No Escape goes in: it would reach X programs only.
 //!
 //! The parts that are not X11 ([`parse_uri_list`], [`strips`]) are shared with
@@ -536,7 +539,9 @@ impl Xdnd {
             .xfixes_select_selection_input(
                 x.root,
                 x.atoms.selection,
-                xfixes::SelectionEventMask::SET_SELECTION_OWNER,
+                xfixes::SelectionEventMask::SET_SELECTION_OWNER
+                    | xfixes::SelectionEventMask::SELECTION_WINDOW_DESTROY
+                    | xfixes::SelectionEventMask::SELECTION_CLIENT_CLOSE,
             )
             .map_err(|e| e.to_string())?;
         // On Xwayland they come only while the pointer is on an X window.
@@ -802,7 +807,11 @@ impl Xdnd {
         if on_files.away() && wl.sweeping.is_some() {
             wl.sweeping = Some(Instant::now());
         }
-        if over.is_none() && wl.sweeping.is_some_and(|t| t.elapsed() >= SWEEP_MAX) {
+        let now = Instant::now();
+        if wl
+            .sweeping
+            .is_some_and(|t| !cover_stays(on_files.away(), over.is_some(), false, t, now))
+        {
             *declining = false;
             self.sweep(wl, false);
         }
@@ -842,6 +851,26 @@ impl Xdnd {
         if self.mapped {
             self.map(false);
         }
+    }
+
+    /// The drag on the cover ended, `how`: with the cursor on the server
+    /// the cover goes down now, so that the next click, moved or not, goes
+    /// to what is below. On a client the cover stays for the button-up
+    /// there to end the drag on it.
+    fn cover_ended(&mut self, how: &str, wl: &mut Wl, declining: &mut bool, on_files: &OnFiles) {
+        let Some(since) = wl.sweeping else {
+            return;
+        };
+        if cover_stays(on_files.away(), false, true, since, Instant::now()) {
+            return;
+        }
+        (self.log)(format_args!(
+            "file drag: the drag on the cover {how}; it goes down"
+        ));
+        wl.seen = None;
+        wl.started = None;
+        *declining = false;
+        self.sweep(wl, false);
     }
 
     fn run(mut self, stop: &AtomicBool, cmds: &Receiver<Cmd>, on_files: &OnFiles) {
@@ -984,7 +1013,11 @@ impl Xdnd {
             match ev {
                 XEvent::XfixesSelectionNotify(e) if e.selection == self.atoms.selection => {
                     // A drag starts (or a new one: the owner is set anew).
-                    if e.owner == x11rb::NONE {
+                    if e.owner == x11rb::NONE
+                        || e.subtype != xfixes::SelectionEvent::SET_SELECTION_OWNER
+                    {
+                        // Its owner is gone: no drag goes on.
+                        self.cover_ended("lost its owner", &mut wl, &mut declining, on_files);
                         continue;
                     }
                     if self.wayland.is_some() {
@@ -1069,6 +1102,11 @@ impl Xdnd {
                             if o.uri_list && !declining {
                                 wl.seen = Some(Instant::now());
                             }
+                        }
+                        // The cover lies over everything: a drag leaves it
+                        // when it ends there declined.
+                        if self.cover() == Some(strip) {
+                            self.cover_ended("ended", &mut wl, &mut declining, on_files);
                         }
                     } else if e.type_ == self.atoms.drop {
                         if let Some(o) = over.take() {
@@ -1172,6 +1210,14 @@ fn takes(uri_list: bool, declining: bool, carried: bool) -> bool {
 fn strips_up(hold: bool, over: bool, since: Option<Instant>, now: Instant) -> bool {
     let keep = if hold { LINGER } else { IDLE };
     over || since.is_some_and(|t| now.duration_since(t) < keep)
+}
+
+/// Whether the cover of a server on Xwayland stays up at `now`, the cursor
+/// back on the server (or the cover up) `since` then: the cursor is `away`
+/// on a client, or the drag on the cover did not end (`ended`) and either is
+/// `over` it or came back less than `SWEEP_MAX` ago.
+fn cover_stays(away: bool, over: bool, ended: bool, since: Instant, now: Instant) -> bool {
+    away || !ended && (over || now.duration_since(since) < SWEEP_MAX)
 }
 
 /// What the source on Xwayland keeps track of (see the module comment).
@@ -1350,6 +1396,22 @@ mod tests {
         // A drag over them keeps them up; nothing at all, down.
         assert!(strips_up(false, true, None, after(IDLE)));
         assert!(!strips_up(true, false, None, t));
+    }
+
+    #[test]
+    fn the_cover_goes_down_once_the_drag_on_it_ends() {
+        let t = Instant::now();
+        // Back on the server, the drag dropped on it, left it or lost its
+        // owner: down at once, with no move of the pointer first.
+        assert!(!cover_stays(false, false, true, t, t));
+        assert!(!cover_stays(false, true, true, t, t));
+        // On a client: up, for the button-up there to end the drag on it.
+        assert!(cover_stays(true, false, true, t, t + SWEEP_MAX * 2));
+        // A drag over it keeps it up.
+        assert!(cover_stays(false, true, false, t, t + SWEEP_MAX * 2));
+        // No word of a drag: up for a short while only.
+        assert!(cover_stays(false, false, false, t, t + SWEEP_MAX / 2));
+        assert!(!cover_stays(false, false, false, t, t + SWEEP_MAX));
     }
 
     #[test]
