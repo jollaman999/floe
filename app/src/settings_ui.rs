@@ -2416,10 +2416,11 @@ fn line_key(line: &str) -> Option<&str> {
     Some(text.split_once('=').map_or(text, |(k, _)| k).trim())
 }
 
-/// `text` without the lines of `key`; other lines are kept as they are.
+/// `text` without the lines of `key`; other lines are kept as they are, a
+/// byte order mark is not (see [`config::without_bom`]).
 pub fn drop_key(text: &str, key: &str) -> String {
     let mut out = String::new();
-    for line in text.lines() {
+    for line in config::without_bom(text).lines() {
         if line_key(line) != Some(key) {
             out.push_str(line);
             out.push('\n');
@@ -2432,7 +2433,7 @@ pub fn drop_key(text: &str, key: &str) -> String {
 /// layout saved before.
 fn drop_client_keys(text: &str) -> String {
     let mut out = String::new();
-    for line in text.lines() {
+    for line in config::without_bom(text).lines() {
         if !line_key(line)
             .is_some_and(|k| layout_conf::is_client_key(k) || layout_conf::is_profile_key(k))
         {
@@ -2534,9 +2535,11 @@ impl From<config::Error> for FormError {
     }
 }
 
+/// The text of the file at `path`, without a byte order mark (see
+/// [`config::without_bom`]); empty when there is no such file.
 fn read_text(path: &Path) -> Result<String, FormError> {
     match std::fs::read_to_string(path) {
-        Ok(t) => Ok(t),
+        Ok(t) => Ok(config::without_bom(&t).to_string()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
         Err(e) => Err(config::Error::Read(path.into(), e.to_string()).into()),
     }
@@ -9371,6 +9374,35 @@ mod tests {
         assert_eq!(cfg.side, Some(Side::Left));
         assert_eq!(cfg.server_monitor, None);
         assert_eq!(cfg.name.as_deref(), Some("desk"));
+    }
+
+    #[test]
+    fn a_settings_file_with_a_byte_order_mark_is_saved_and_read_back_without_it() {
+        let (path, dir) = temp_conf("bom");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "\u{feff}role = server\n# my floe\nname = desk\nserver = example.invalid\n",
+        )
+        .unwrap();
+        let f = server_form();
+        let first = save(&path, &f);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let second = save(&path, &f);
+        let again = std::fs::read_to_string(&path).unwrap();
+        remove(&path, &dir);
+        first.unwrap();
+        second.unwrap();
+        assert!(text.starts_with("role = server\n# my floe\n"), "{text:?}");
+        assert_eq!(text.lines().filter(|l| l.contains("role")).count(), 1);
+        let cfg = config::parse(&text).unwrap();
+        assert_eq!(cfg.role.as_deref(), Some("server"));
+        assert_eq!(cfg.name.as_deref(), Some("desk"));
+        assert_eq!(again, text);
+        assert_eq!(
+            drop_key("\u{feff}side = left\nname = desk\n", "side"),
+            "name = desk\n"
+        );
     }
 
     #[test]

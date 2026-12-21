@@ -790,6 +790,12 @@ pub fn size_value(n: u64) -> String {
     n.to_string()
 }
 
+/// `text` without the UTF-8 byte order mark an editor may put first
+/// (Notepad does): read as nothing, and not written back.
+pub fn without_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
 /// The key of a settings line, or `None` for a blank or comment line.
 fn line_key(line: &str) -> Option<&str> {
     let text = line.split('#').next().unwrap_or("").trim();
@@ -811,8 +817,7 @@ fn parse_with(text: &str, strict: bool) -> Result<(Config, Option<Error>), Error
     let mut cfg = Config::default();
     let mut refused = None;
     let mut seen: Vec<(String, usize)> = Vec::new();
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    for (i, line) in text.lines().enumerate() {
+    for (i, line) in without_bom(text).lines().enumerate() {
         let n = i + 1;
         let text = line.split('#').next().unwrap_or("").trim();
         if text.is_empty() {
@@ -883,7 +888,7 @@ fn is_profile_line_key(key: &str) -> bool {
 /// in [`Config::profile`] and [`Config::profiles`]; any other key is an
 /// error, as one the settings file does not know is.
 pub fn parse_profiles(text: &str) -> Result<Config, Error> {
-    for (i, line) in text.lines().enumerate() {
+    for (i, line) in without_bom(text).lines().enumerate() {
         if let Some(key) = line_key(line)
             && !is_profile_line_key(key)
         {
@@ -908,7 +913,7 @@ pub fn load_profiles(path: &Path) -> Result<Config, Error> {
 /// are kept as they are.
 pub fn drop_profile_keys(text: &str) -> String {
     let mut out = String::new();
-    for line in text.lines() {
+    for line in without_bom(text).lines() {
         if !line_key(line).is_some_and(is_profile_line_key) {
             out.push_str(line);
             out.push('\n');
@@ -925,6 +930,7 @@ pub const PROFILES_HEAD: &str = "# Screen layout profiles of Floe's settings win
 /// profile lines of settings file text `settings` moved into it: its
 /// `profile`, and each of its profiles in place of one of the same name.
 fn moved_profiles(old: &str, settings: &str) -> String {
+    let old = without_bom(old);
     let mut out = if old.is_empty() {
         PROFILES_HEAD.to_string()
     } else {
@@ -936,7 +942,7 @@ fn moved_profiles(old: &str, settings: &str) -> String {
             .map(|(name, _)| composed(name))
     };
     let mut moved: Vec<(String, String)> = Vec::new();
-    for line in settings.lines() {
+    for line in without_bom(settings).lines() {
         let Some(key) = line_key(line) else {
             continue;
         };
@@ -1020,11 +1026,12 @@ pub fn write_file(path: &Path, text: &str) -> io::Result<()> {
 }
 
 /// `text` with `key = value` in place of the first `key` line, later `key`
-/// lines dropped, or added at the end. Other lines are kept as they are.
+/// lines dropped, or added at the end. Other lines are kept as they are; a
+/// byte order mark is not (see [`without_bom`]).
 pub fn set_value(text: &str, key: &str, value: &str) -> String {
     let mut out = String::new();
     let mut done = false;
-    for line in text.lines() {
+    for line in without_bom(text).lines() {
         if line_key(line) == Some(key) {
             if !done {
                 out.push_str(&format!("{key} = {value}\n"));
@@ -1249,6 +1256,29 @@ mod tests {
 
     fn id() -> Arc<Identity> {
         Arc::new(Identity::generate().unwrap())
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_read_as_nothing_and_not_written_back() {
+        let text = "\u{feff}role = server\nside = left\n";
+        assert_eq!(parse(text).unwrap().role.as_deref(), Some("server"));
+        let role = set_value(text, "role", "client");
+        assert_eq!(role, "role = client\nside = left\n");
+        assert_eq!(parse(&role).unwrap().role.as_deref(), Some("client"));
+        assert_eq!(
+            set_value(text, "side", "top"),
+            "role = server\nside = top\n"
+        );
+        let profiles = "\u{feff}profile = home\nprofile.home.client.a.side = left\n";
+        assert_eq!(
+            parse_profiles(profiles).unwrap().profile.as_deref(),
+            Some("home")
+        );
+        assert_eq!(drop_profile_keys(profiles), "");
+        assert_eq!(
+            moved_profiles(profiles, "\u{feff}profile = work\n"),
+            "profile = work\nprofile.home.client.a.side = left\n"
+        );
     }
 
     #[test]
