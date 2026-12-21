@@ -24,6 +24,35 @@
 //! has that `XdndStatus` on its way to the drag source, before the
 //! button-up the client puts in after it.
 //!
+//! In a Wayland session on GNOME ([`X11Source::on_xwayland`]) the strips are
+//! windows on Xwayland: GNOME shows a window of a Wayland client in the dock,
+//! and a client cannot ask it not to, but an override-redirect X window is
+//! not shown there. GNOME puts such a window above the other windows, the
+//! dock and the top bar, so the strips lie on the screen edge, and it hands a
+//! Wayland drag over them on as XDND. It gives no surface to an `InputOnly`
+//! window, so they are transparent 32-bit windows. The X server learns of
+//! the pointer only while it is over an X window, so the raw buttons tell
+//! nothing there:
+//! - A client puts its strips up while the server says a button is held
+//!   near the border ([`OnFiles::near`]) and for `LINGER` after, as the
+//!   Wayland source does.
+//! - A server sees no button. GNOME takes the `XdndSelection` when any drag
+//!   starts, so the strips come up then, `SERVER_STRIP` thick. They go down
+//!   when the plain pointer (no drag) comes onto one, which it does right
+//!   after a drop on them, or `IDLE` after the drag started.
+//!
+//! As with the Wayland source on GNOME, the server's capture cannot see the
+//! held button: when the cursor crosses with a file drag seen on the strips
+//! shortly before (`RECENT`) and not carried, that drag is declined. The
+//! compositor's drag of a crossed drag lives on after the button-up that
+//! went to the client, so `end_drag` (and such a crossing) puts up the
+//! cover, one more such window over the whole screen that declines it: the
+//! next button-up ends that drag there instead of dropping the files on
+//! whatever is under the cursor. The cover goes down when that drag ends
+//! on it, when the plain pointer comes onto it while the cursor is on the
+//! server, or `SWEEP_MAX` after the cursor came back with no drag over it.
+//! No Escape goes in: it would reach X programs only.
+//!
 //! The parts that are not X11 ([`parse_uri_list`], [`strips`]) are shared with
 //! the Wayland source.
 
@@ -71,6 +100,20 @@ const DECLINE_WAIT: Duration = Duration::from_millis(200);
 const ALL_MASTER_DEVICES: u16 = 1;
 /// The longest `text/uri-list` read, in 32-bit units.
 const LIST_MAX: u32 = 1 << 20;
+/// How thick a server's strips are on Xwayland: its capture cannot hold
+/// the cursor at the border until a file drag is reported there, so a drag
+/// coming at the edge several pixels per event has to land on one before
+/// it reaches the edge.
+const SERVER_STRIP: i32 = 16;
+/// On Xwayland, how long a server's strips stay up after a drag started
+/// while neither that drag nor the plain pointer came onto them.
+const IDLE: Duration = Duration::from_secs(30);
+/// On Xwayland, how recently a file drag must have been on a strip for a
+/// plain crossing to count as that drag's (see the module comment).
+const RECENT: Duration = Duration::from_secs(3);
+/// On Xwayland, how long the cover stays up at most while the cursor is
+/// back and no drag is over it.
+const SWEEP_MAX: Duration = Duration::from_secs(30);
 
 /// The local paths of the `file:` URIs in a `text/uri-list` (RFC 2483):
 /// lines end in CRLF (a bare LF is taken too), `#` starts a comment line,
@@ -177,6 +220,8 @@ pub struct X11Source {
     log: Log,
     /// See [`X11Source::holding`].
     hold: bool,
+    /// Opened by [`X11Source::on_xwayland`], not started yet.
+    ready: Option<Xdnd>,
     stop: Arc<AtomicBool>,
     cmds: Option<Sender<Cmd>>,
     thread: Option<JoinHandle<()>>,
@@ -187,6 +232,7 @@ impl X11Source {
         X11Source {
             log,
             hold: false,
+            ready: None,
             stop: Arc::new(AtomicBool::new(false)),
             cmds: None,
             thread: None,
@@ -200,6 +246,25 @@ impl X11Source {
         s
     }
 
+    /// Drop targets on Xwayland for the Wayland source on GNOME (see the
+    /// module comment): on a client when `hold`, else on a server, where
+    /// files reported within `late_drag` after the cursor crossed still go
+    /// over with it. `edges` number the monitors as [`monitors`] does. The
+    /// edges [`DragSource::start`] is given after are not looked at; it
+    /// starts the source once.
+    pub fn on_xwayland(
+        log: Log,
+        hold: bool,
+        late_drag: Duration,
+        edges: &[Edge],
+    ) -> Result<X11Source, String> {
+        let x = Xdnd::open(edges, log, Some(late_drag), hold)?;
+        let mut s = X11Source::new(log);
+        s.hold = hold;
+        s.ready = Some(x);
+        Ok(s)
+    }
+
     fn send(&self, cmd: Cmd) {
         if let Some(tx) = &self.cmds {
             let _ = tx.send(cmd);
@@ -210,8 +275,10 @@ impl X11Source {
 impl DragSource for X11Source {
     fn start(&mut self, edges: Vec<Edge>, on_files: OnFiles) -> Result<(), String> {
         self.stop();
-        let mut x = Xdnd::open(&edges, self.log)?;
-        x.hold = self.hold;
+        let x = match self.ready.take() {
+            Some(x) => x,
+            None => Xdnd::open(&edges, self.log, None, self.hold)?,
+        };
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         self.stop = stop.clone();
@@ -278,6 +345,8 @@ struct Atoms {
     incr: u32,
     /// Where the `text/uri-list` of a drag is put for reading.
     prop: u32,
+    /// What Floe's own drag on Wayland offers too (see `crate::sink_wayland`).
+    own: u32,
 }
 
 impl Atoms {
@@ -296,6 +365,7 @@ impl Atoms {
             "text/uri-list",
             "INCR",
             "FLOE_DRAG_FILES",
+            crate::sink_wayland::OWN,
         ];
         let cookies: Vec<_> = names
             .iter()
@@ -320,6 +390,7 @@ impl Atoms {
             uri_list: a[10],
             incr: a[11],
             prop: a[12],
+            own: a[13],
         })
     }
 }
@@ -340,6 +411,19 @@ struct Over {
     carried: bool,
 }
 
+/// A source on Xwayland: what its windows are drawn with and what it was
+/// told (see the module comment).
+struct OnWayland {
+    /// The 32-bit visual and its colormap.
+    visual: u32,
+    colormap: u32,
+    /// How long after the cursor crossed files reported still go over with
+    /// it (a server).
+    late_drag: Duration,
+    /// The window over the whole screen that takes a stale drag (a server).
+    cover: Option<u32>,
+}
+
 /// The X side of the source thread.
 struct Xdnd {
     log: Log,
@@ -351,10 +435,19 @@ struct Xdnd {
     /// The strip windows, with where they lie.
     strips: Vec<(u32, Rect)>,
     mapped: bool,
+    /// On Xwayland (see [`X11Source::on_xwayland`]).
+    wayland: Option<OnWayland>,
 }
 
 impl Xdnd {
-    fn open(edges: &[Edge], log: Log) -> Result<Xdnd, String> {
+    /// `wayland`: on Xwayland, the `late_drag` (see
+    /// [`X11Source::on_xwayland`]).
+    fn open(
+        edges: &[Edge],
+        log: Log,
+        wayland: Option<Duration>,
+        hold: bool,
+    ) -> Result<Xdnd, String> {
         let (conn, screen) =
             RustConnection::connect(None).map_err(|e| format!("cannot open the X display: {e}"))?;
         let root = conn.setup().roots[screen].root;
@@ -376,22 +469,68 @@ impl Xdnd {
             .reply()
             .map_err(|e| e.to_string())?;
         let monitors = monitors_of(&conn, root);
-        let rects = strips(edges, &monitors, STRIP);
+        let thick = if wayland.is_some() && !hold {
+            SERVER_STRIP
+        } else {
+            STRIP
+        };
+        let rects = strips(edges, &monitors, thick);
         if rects.is_empty() {
             return Err("no screen border leads to a client".into());
         }
+        let on_wayland = match wayland {
+            Some(late_drag) => {
+                let visual = conn.setup().roots[screen]
+                    .allowed_depths
+                    .iter()
+                    .filter(|d| d.depth == 32)
+                    .flat_map(|d| &d.visuals)
+                    .find(|v| v.class == xproto::VisualClass::TRUE_COLOR)
+                    .map(|v| v.visual_id)
+                    .ok_or("the X server has no 32-bit visual")?;
+                let colormap = conn.generate_id().map_err(|e| e.to_string())?;
+                conn.create_colormap(xproto::ColormapAlloc::NONE, colormap, root, visual)
+                    .map_err(|e| e.to_string())?;
+                Some(OnWayland {
+                    visual,
+                    colormap,
+                    late_drag,
+                    cover: None,
+                })
+            }
+            None => None,
+        };
         let mut x = Xdnd {
             log,
-            hold: false,
+            hold,
             conn,
             root,
             atoms,
             strips: Vec::new(),
             mapped: false,
+            wayland: on_wayland,
         };
         for r in rects {
             let w = x.strip_window(r).map_err(|e| e.to_string())?;
             x.strips.push((w, r));
+        }
+        if x.wayland.is_some() && !hold {
+            let g = x
+                .conn
+                .get_geometry(x.root)
+                .map_err(|e| e.to_string())?
+                .reply()
+                .map_err(|e| e.to_string())?;
+            let all = Rect {
+                left: 0,
+                top: 0,
+                right: i32::from(g.width),
+                bottom: i32::from(g.height),
+            };
+            let cover = x.strip_window(all).map_err(|e| e.to_string())?;
+            if let Some(w) = &mut x.wayland {
+                w.cover = Some(cover);
+            }
         }
         x.conn
             .xfixes_select_selection_input(
@@ -400,36 +539,66 @@ impl Xdnd {
                 xfixes::SelectionEventMask::SET_SELECTION_OWNER,
             )
             .map_err(|e| e.to_string())?;
-        let mask = xinput::XIEventMask::RAW_BUTTON_PRESS | xinput::XIEventMask::RAW_BUTTON_RELEASE;
-        x.conn
-            .xinput_xi_select_events(
-                x.root,
-                &[xinput::EventMask {
-                    deviceid: ALL_MASTER_DEVICES,
-                    mask: vec![mask],
-                }],
-            )
-            .map_err(|e| e.to_string())?;
+        // On Xwayland they come only while the pointer is on an X window.
+        if x.wayland.is_none() {
+            let mask =
+                xinput::XIEventMask::RAW_BUTTON_PRESS | xinput::XIEventMask::RAW_BUTTON_RELEASE;
+            x.conn
+                .xinput_xi_select_events(
+                    x.root,
+                    &[xinput::EventMask {
+                        deviceid: ALL_MASTER_DEVICES,
+                        mask: vec![mask],
+                    }],
+                )
+                .map_err(|e| e.to_string())?;
+        }
         x.conn.flush().map_err(|e| e.to_string())?;
         Ok(x)
     }
 
-    /// An unmapped `InputOnly` window over `r` that takes XDND drops.
+    /// An unmapped override-redirect window over `r` that takes XDND drops:
+    /// `InputOnly`, or on Xwayland a transparent one that also tells of the
+    /// plain pointer on it.
     fn strip_window(&self, r: Rect) -> Result<u32, Box<dyn std::error::Error>> {
         let w = self.conn.generate_id()?;
-        self.conn.create_window(
-            0,
-            w,
-            self.root,
-            r.left as i16,
-            r.top as i16,
-            r.width() as u16,
-            r.height() as u16,
-            0,
-            xproto::WindowClass::INPUT_ONLY,
-            0,
-            &xproto::CreateWindowAux::new().override_redirect(1),
-        )?;
+        let (x, y) = (r.left as i16, r.top as i16);
+        let (width, height) = (r.width() as u16, r.height() as u16);
+        match &self.wayland {
+            None => self.conn.create_window(
+                0,
+                w,
+                self.root,
+                x,
+                y,
+                width,
+                height,
+                0,
+                xproto::WindowClass::INPUT_ONLY,
+                0,
+                &xproto::CreateWindowAux::new().override_redirect(1),
+            )?,
+            Some(on) => self.conn.create_window(
+                32,
+                w,
+                self.root,
+                x,
+                y,
+                width,
+                height,
+                0,
+                xproto::WindowClass::INPUT_OUTPUT,
+                on.visual,
+                &xproto::CreateWindowAux::new()
+                    .override_redirect(1)
+                    .colormap(on.colormap)
+                    .border_pixel(0)
+                    .background_pixel(0)
+                    .event_mask(
+                        xproto::EventMask::POINTER_MOTION | xproto::EventMask::BUTTON_PRESS,
+                    ),
+            )?,
+        };
         self.conn.change_property32(
             xproto::PropMode::REPLACE,
             w,
@@ -549,6 +718,132 @@ impl Xdnd {
         Ok(r.value)
     }
 
+    /// The cover, on Xwayland on a server.
+    fn cover(&self) -> Option<u32> {
+        self.wayland.as_ref().and_then(|w| w.cover)
+    }
+
+    /// Puts the cover up (raised) or takes it down, on Xwayland.
+    fn sweep(&mut self, wl: &mut Wl, on: bool) {
+        let Some(cover) = self.cover() else {
+            return;
+        };
+        if wl.sweeping.is_some() == on {
+            return;
+        }
+        wl.sweeping = on.then(Instant::now);
+        if on {
+            let aux = xproto::ConfigureWindowAux::new().stack_mode(xproto::StackMode::ABOVE);
+            let _ = self.conn.configure_window(cover, &aux);
+            let _ = self.conn.map_window(cover);
+        } else {
+            let _ = self.conn.unmap_window(cover);
+        }
+        let _ = self.conn.flush();
+    }
+
+    /// Whether the strips on Xwayland are to be up now (see the module
+    /// comment); `over`: a drag is over them.
+    fn wanted(&self, wl: &mut Wl, over: bool, on_files: &OnFiles) -> bool {
+        let now = Instant::now();
+        let since = if self.hold {
+            if !on_files.near() {
+                wl.quiet = false;
+            } else if !wl.quiet {
+                wl.wanted = Some(now);
+            }
+            wl.wanted
+        } else {
+            wl.started
+        };
+        strips_up(self.hold, over, since, now)
+    }
+
+    /// The server's part of a crossing on Xwayland (see the module comment):
+    /// a file drag recent on the strips that did not go over with the
+    /// cursor is declined and the cover comes up, for as long as the cursor
+    /// is away and `SWEEP_MAX` after.
+    fn watch_crossings(
+        &mut self,
+        wl: &mut Wl,
+        over: &mut Option<Over>,
+        declining: &mut bool,
+        on_files: &OnFiles,
+    ) {
+        let Some(late_drag) = self.wayland.as_ref().map(|w| w.late_drag) else {
+            return;
+        };
+        let n = on_files.crossings();
+        if n != wl.crossings {
+            wl.crossings = n;
+            let recent = over.as_ref().is_some_and(|o| o.uri_list)
+                || wl.seen.is_some_and(|t| t.elapsed() < RECENT);
+            if recent && !*declining {
+                wl.crossed = Some(Instant::now());
+            }
+        }
+        // Files reported right after the crossing still go over within
+        // `late_drag`: then the hub says `Crossed` first.
+        if wl.crossed.is_some_and(|t| t.elapsed() >= late_drag) {
+            (self.log)(format_args!(
+                "file drag: the cursor crossed without the drag; it ends here declined"
+            ));
+            *declining = true;
+            wl.crossed = None;
+            if let Some(o) = over {
+                if o.reported {
+                    on_files(Vec::new());
+                }
+                o.reported = false;
+                self.status(o, false);
+            }
+            self.sweep(wl, true);
+        }
+        if on_files.away() && wl.sweeping.is_some() {
+            wl.sweeping = Some(Instant::now());
+        }
+        if over.is_none() && wl.sweeping.is_some_and(|t| t.elapsed() >= SWEEP_MAX) {
+            *declining = false;
+            self.sweep(wl, false);
+        }
+    }
+
+    /// The plain pointer (no drag) moved or pressed on window `w`, on
+    /// Xwayland: no drag goes on. (An enter says nothing: the X server
+    /// sends one when a window comes up where it last saw the pointer.) A drag still taken as over the windows ended without
+    /// a word (GNOME tells of the pointer before the leave, and nothing
+    /// when the drag's program quits). The cover goes down, and so do the
+    /// strips, so that a click goes to what is below them. Not while the
+    /// cursor is on a client: GNOME then gives the pointer to a window that
+    /// comes up under the cursor it holds at the border, the cover over a
+    /// stale drag too.
+    fn plain(
+        &mut self,
+        w: u32,
+        wl: &mut Wl,
+        over: &mut Option<Over>,
+        declining: &mut bool,
+        on_files: &OnFiles,
+    ) {
+        let ours = self.cover() == Some(w) || self.strips.iter().any(|(s, _)| *s == w);
+        if !ours || on_files.away() || self.wayland.is_none() {
+            return;
+        }
+        if let Some(o) = over.take()
+            && o.reported
+        {
+            on_files(Vec::new());
+        }
+        *declining = false;
+        self.sweep(wl, false);
+        wl.started = None;
+        wl.wanted = None;
+        wl.quiet = self.hold;
+        if self.mapped {
+            self.map(false);
+        }
+    }
+
     fn run(mut self, stop: &AtomicBool, cmds: &Receiver<Cmd>, on_files: &OnFiles) {
         let mut over: Option<Over> = None;
         // From `crossed` until the local drag ends: every drop is declined.
@@ -557,6 +852,10 @@ impl Xdnd {
         let mut released_at: Option<Instant> = None;
         let mut raised = Instant::now();
         let mut end_at: Option<Instant> = None;
+        let mut wl = Wl {
+            crossings: on_files.crossings(),
+            ..Wl::default()
+        };
         // The last catch-up asked for, and the one to answer once the events
         // queued before it are handled.
         let mut asked = 0;
@@ -580,6 +879,7 @@ impl Xdnd {
                 match cmds.try_recv() {
                     Ok(Cmd::Crossed(told)) => {
                         declining = true;
+                        wl.crossed = None;
                         if let Some(o) = &mut over {
                             o.reported = false;
                             o.carried = self.hold && o.uri_list;
@@ -594,6 +894,16 @@ impl Xdnd {
                             let _ = tx.send(());
                         }
                     }
+                    // On a client on Xwayland the button-up went in over the
+                    // strips: a drag still over them is that one, ended there
+                    // declined.
+                    Ok(Cmd::EndDrag) if self.wayland.is_some() && self.hold => {
+                        declining = over.is_some();
+                    }
+                    Ok(Cmd::EndDrag) if self.wayland.is_some() => {
+                        declining = true;
+                        self.sweep(&mut wl, true);
+                    }
                     Ok(Cmd::EndDrag) => {
                         // Decided once the raw button events that led to
                         // it are in.
@@ -604,27 +914,52 @@ impl Xdnd {
                     Err(TryRecvError::Disconnected) => return,
                 }
             }
-            if end_at.is_some_and(|t| Instant::now() >= t) {
-                end_at = None;
-                if held == 0 {
-                    // The button went up while on the client: the file
-                    // manager dropped on a strip, which declined it.
-                    declining = over.is_some();
-                } else if !self.hold {
-                    // Back on the server with the button still held: the
-                    // drag would go on over the windows here. Escape ends
-                    // it in the file manager.
-                    self.press_escape();
+            if self.wayland.is_some() {
+                if !self.hold {
+                    self.watch_crossings(&mut wl, &mut over, &mut declining, on_files);
                 }
-            }
-            if self.mapped && held == 0 && over.is_none() && !declining {
-                if released_at.is_some_and(|t| t.elapsed() >= LINGER) {
-                    self.map(false);
-                    released_at = None;
+                let on = self.wanted(&mut wl, over.is_some(), on_files);
+                if on != self.mapped {
+                    self.map(on);
+                    raised = Instant::now();
+                    if !on && self.hold {
+                        declining = false;
+                    }
+                } else if raised.elapsed() >= RAISE_EVERY {
+                    if self.mapped {
+                        self.map(true);
+                    }
+                    if let Some(c) = self.cover().filter(|_| wl.sweeping.is_some()) {
+                        let aux =
+                            xproto::ConfigureWindowAux::new().stack_mode(xproto::StackMode::ABOVE);
+                        let _ = self.conn.configure_window(c, &aux);
+                        let _ = self.conn.flush();
+                    }
+                    raised = Instant::now();
                 }
-            } else if self.mapped && raised.elapsed() >= RAISE_EVERY {
-                self.map(true);
-                raised = Instant::now();
+            } else {
+                if end_at.is_some_and(|t| Instant::now() >= t) {
+                    end_at = None;
+                    if held == 0 {
+                        // The button went up while on the client: the file
+                        // manager dropped on a strip, which declined it.
+                        declining = over.is_some();
+                    } else if !self.hold {
+                        // Back on the server with the button still held: the
+                        // drag would go on over the windows here. Escape ends
+                        // it in the file manager.
+                        self.press_escape();
+                    }
+                }
+                if self.mapped && held == 0 && over.is_none() && !declining {
+                    if released_at.is_some_and(|t| t.elapsed() >= LINGER) {
+                        self.map(false);
+                        released_at = None;
+                    }
+                } else if self.mapped && raised.elapsed() >= RAISE_EVERY {
+                    self.map(true);
+                    raised = Instant::now();
+                }
             }
             let ev = match self.conn.poll_for_event() {
                 Ok(Some(ev)) => ev,
@@ -649,7 +984,14 @@ impl Xdnd {
             match ev {
                 XEvent::XfixesSelectionNotify(e) if e.selection == self.atoms.selection => {
                     // A drag starts (or a new one: the owner is set anew).
-                    if e.owner != x11rb::NONE && held > 0 {
+                    if e.owner == x11rb::NONE {
+                        continue;
+                    }
+                    if self.wayland.is_some() {
+                        if !self.hold {
+                            wl.started = Some(Instant::now());
+                        }
+                    } else if held > 0 {
                         self.map(true);
                         raised = Instant::now();
                     }
@@ -667,10 +1009,15 @@ impl Xdnd {
                         }
                     }
                 }
+                XEvent::MotionNotify(xproto::MotionNotifyEvent { event: w, .. })
+                | XEvent::ButtonPress(xproto::ButtonPressEvent { event: w, .. }) => {
+                    self.plain(w, &mut wl, &mut over, &mut declining, on_files);
+                }
                 XEvent::ClientMessage(e) => {
                     let d = e.data.as_data32();
                     let strip = e.window;
-                    if !self.strips.iter().any(|(w, _)| *w == strip) {
+                    if !self.strips.iter().any(|(w, _)| *w == strip) && self.cover() != Some(strip)
+                    {
                         continue;
                     }
                     if e.type_ == self.atoms.enter {
@@ -683,10 +1030,12 @@ impl Xdnd {
                             let _ = o;
                             on_files(Vec::new());
                         }
+                        // Floe's own drag on Wayland is declined.
                         over = Some(Over {
                             source: d[0],
                             strip,
-                            uri_list: types.contains(&self.atoms.uri_list),
+                            uri_list: types.contains(&self.atoms.uri_list)
+                                && !types.contains(&self.atoms.own),
                             asked: false,
                             reported: false,
                             carried: false,
@@ -706,20 +1055,31 @@ impl Xdnd {
                                 d[3],
                             );
                         }
+                        if o.uri_list && !declining {
+                            wl.seen = Some(Instant::now());
+                        }
                         let accept = takes(o.uri_list, declining, o.carried);
                         let o = over.as_ref().expect("set above");
                         self.status(o, accept);
                     } else if e.type_ == self.atoms.leave {
-                        if let Some(o) = over.take()
-                            && o.reported
-                        {
-                            on_files(Vec::new());
+                        if let Some(o) = over.take() {
+                            if o.reported {
+                                on_files(Vec::new());
+                            }
+                            if o.uri_list && !declining {
+                                wl.seen = Some(Instant::now());
+                            }
                         }
                     } else if e.type_ == self.atoms.drop {
                         if let Some(o) = over.take() {
                             let taken = takes(o.uri_list, true, o.carried);
                             (self.log)(format_args!(
-                                "file drag: dropped on the border strip{}",
+                                "file drag: dropped on the {}{}",
+                                if self.cover() == Some(strip) {
+                                    "cover"
+                                } else {
+                                    "border strip"
+                                },
                                 if taken {
                                     " after its files went to the client: done as a copy"
                                 } else if declining {
@@ -743,7 +1103,13 @@ impl Xdnd {
                                 on_files(Vec::new());
                             }
                         }
-                        if held == 0 {
+                        if self.wayland.is_some() {
+                            // That drag is over.
+                            wl.seen = None;
+                            wl.started = None;
+                            declining = false;
+                            self.sweep(&mut wl, false);
+                        } else if held == 0 {
                             declining = false;
                         }
                     }
@@ -779,6 +1145,12 @@ impl Xdnd {
         for (w, _) in &self.strips {
             let _ = self.conn.destroy_window(*w);
         }
+        if let Some(on) = &self.wayland {
+            if let Some(c) = on.cover {
+                let _ = self.conn.destroy_window(c);
+            }
+            let _ = self.conn.free_colormap(on.colormap);
+        }
         let _ = self.conn.flush();
     }
 }
@@ -792,6 +1164,34 @@ impl Xdnd {
 /// just left.
 fn takes(uri_list: bool, declining: bool, carried: bool) -> bool {
     uri_list && (!declining || carried)
+}
+
+/// Whether the strips on Xwayland are up at `now`: a drag is `over` them,
+/// or `since` is when a client last heard a drag may be on its way (up for
+/// `LINGER` after) or a server saw a drag start (up for `IDLE` after).
+fn strips_up(hold: bool, over: bool, since: Option<Instant>, now: Instant) -> bool {
+    let keep = if hold { LINGER } else { IDLE };
+    over || since.is_some_and(|t| now.duration_since(t) < keep)
+}
+
+/// What the source on Xwayland keeps track of (see the module comment).
+#[derive(Default)]
+struct Wl {
+    /// A client: when the server last said a drag may be on its way.
+    wanted: Option<Instant>,
+    /// A client: the plain pointer came onto a strip; they stay down until
+    /// no drag may be on its way any more.
+    quiet: bool,
+    /// A server: when the drag going on started.
+    started: Option<Instant>,
+    /// A server: when a file drag (not declined) was last over a strip.
+    seen: Option<Instant>,
+    /// [`OnFiles::crossings`] as last looked at.
+    crossings: u64,
+    /// A server: the cursor crossed while a file drag was recent: when.
+    crossed: Option<Instant>,
+    /// A server: since when the cover is up (or the cursor came back).
+    sweeping: Option<Instant>,
 }
 
 /// The monitors of the display in `DISPLAY`, in the order
@@ -935,6 +1335,21 @@ mod tests {
             strips(&[e(Side::Right, None), e(Side::Right, Some(1))], &mons, 2).len(),
             1
         );
+    }
+
+    #[test]
+    fn strips_on_xwayland_stay_up_for_a_while() {
+        let t = Instant::now();
+        let after = |d: Duration| t + d;
+        // A client: up while a drag may come and LINGER after.
+        assert!(strips_up(true, false, Some(t), after(LINGER / 2)));
+        assert!(!strips_up(true, false, Some(t), after(LINGER)));
+        // A server: up for IDLE after a drag started.
+        assert!(strips_up(false, false, Some(t), after(LINGER)));
+        assert!(!strips_up(false, false, Some(t), after(IDLE)));
+        // A drag over them keeps them up; nothing at all, down.
+        assert!(strips_up(false, true, None, after(IDLE)));
+        assert!(!strips_up(true, false, None, t));
     }
 
     #[test]

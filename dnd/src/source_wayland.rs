@@ -2,7 +2,9 @@
 //! along the borders that lead to clients, taking `wl_data_device` drags.
 //!
 //! Where the compositor has the layer shell (KDE Plasma, wlroots) each border
-//! gets an overlay layer surface `STRIP` pixels thick. Elsewhere (GNOME) a
+//! gets an overlay layer surface `STRIP` pixels thick. Elsewhere (GNOME) the
+//! strips are X windows on Xwayland ([`X11Source::on_xwayland`]): a toplevel
+//! of Floe would show in GNOME's dock while it is up. Without Xwayland a
 //! client cannot place a window, so one transparent maximized toplevel holds
 //! the strips in its input region along its own borders: those are the work
 //! area's, so a strip lies next to the dock or the top bar rather than on the
@@ -108,7 +110,7 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
 use crate::source::{DragSource, Edge, OnFiles};
-use crate::source_x11::{STRIP, parse_uri_list};
+use crate::source_x11::{STRIP, X11Source, parse_uri_list};
 use crate::{Log, Rect as Monitor, Side};
 
 const URI_LIST: &str = "text/uri-list";
@@ -191,6 +193,8 @@ pub struct WaylandSource {
     stop: Arc<AtomicBool>,
     cmds: Option<Sender<Cmd>>,
     thread: Option<JoinHandle<()>>,
+    /// The strips on Xwayland, when they are there (see the module comment).
+    xwayland: Option<X11Source>,
 }
 
 impl WaylandSource {
@@ -203,6 +207,7 @@ impl WaylandSource {
             stop: Arc::new(AtomicBool::new(false)),
             cmds: None,
             thread: None,
+            xwayland: None,
         }
     }
 
@@ -217,6 +222,7 @@ impl WaylandSource {
             stop: Arc::new(AtomicBool::new(false)),
             cmds: None,
             thread: None,
+            xwayland: None,
         }
     }
 
@@ -232,6 +238,19 @@ impl DragSource for WaylandSource {
         self.stop();
         if edges.is_empty() {
             return Err("no screen border leads to a client".into());
+        }
+        if has_layer_shell() == Some(false) {
+            match X11Source::on_xwayland(self.log, self.hold, self.late_drag, &edges) {
+                Ok(mut x) => {
+                    x.start(edges, on_files)?;
+                    (self.log)(format_args!("file drag: drop targets on Xwayland"));
+                    self.xwayland = Some(x);
+                    return Ok(());
+                }
+                Err(e) => (self.log)(format_args!(
+                    "file drag: no drop targets on Xwayland ({e}); a window holds them"
+                )),
+            }
         }
         let (conn, queue, st) = St::open(
             edges,
@@ -253,6 +272,10 @@ impl DragSource for WaylandSource {
     }
 
     fn crossed(&mut self) {
+        if let Some(x) = &mut self.xwayland {
+            x.crossed();
+            return;
+        }
         if !self.hold {
             self.send(Cmd::Crossed(None));
             return;
@@ -269,14 +292,24 @@ impl DragSource for WaylandSource {
     }
 
     fn end_drag(&mut self) {
+        if let Some(x) = &mut self.xwayland {
+            x.end_drag();
+            return;
+        }
         self.send(Cmd::EndDrag);
     }
 
     fn catches_up(&self) -> bool {
-        self.hold
+        match &self.xwayland {
+            Some(x) => x.catches_up(),
+            None => self.hold,
+        }
     }
 
     fn stop(&mut self) {
+        if let Some(mut x) = self.xwayland.take() {
+            x.stop();
+        }
         self.stop.store(true, Ordering::Relaxed);
         self.cmds = None;
         if let Some(t) = self.thread.take() {
@@ -939,8 +972,17 @@ type Rect = (i32, i32, i32, i32);
 /// The outputs, in the order the source numbers them
 /// ([`Edge::server_monitor`]), where each lies in the compositor's layout:
 /// position, current mode, scale and transform of `wl_output`. None when
-/// the display cannot be reached.
+/// the display cannot be reached. Where the strips are on Xwayland (GNOME),
+/// Xwayland's monitors ([`crate::source_x11::monitors`]): GNOME gives a
+/// Wayland client the scale of an output only in whole numbers, and
+/// Xwayland lays the outputs out as GNOME does, all scaled alike.
 pub fn monitors() -> Vec<Monitor> {
+    if has_layer_shell() == Some(false) {
+        let x = crate::source_x11::monitors();
+        if !x.is_empty() {
+            return x;
+        }
+    }
     let Ok(conn) = Connection::connect_to_env() else {
         return Vec::new();
     };
@@ -955,6 +997,37 @@ pub fn monitors() -> Vec<Monitor> {
         }
     }
     o.0.iter().filter_map(Output::rect).collect()
+}
+
+/// Whether the compositor has the layer shell; `None` when the display
+/// cannot be reached.
+fn has_layer_shell() -> Option<bool> {
+    let conn = Connection::connect_to_env().ok()?;
+    let mut queue = conn.new_event_queue();
+    let qh = queue.handle();
+    conn.display().get_registry(&qh, ());
+    let mut g = Globals::default();
+    queue.roundtrip(&mut g).ok()?;
+    Some(g.0.iter().any(|i| i == "zwlr_layer_shell_v1"))
+}
+
+/// The interfaces the compositor offers.
+#[derive(Default)]
+struct Globals(Vec<String>);
+
+impl Dispatch<wl_registry::WlRegistry, ()> for Globals {
+    fn event(
+        g: &mut Self,
+        _: &wl_registry::WlRegistry,
+        ev: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global { interface, .. } = ev {
+            g.0.push(interface);
+        }
+    }
 }
 
 /// What a `wl_output` told.

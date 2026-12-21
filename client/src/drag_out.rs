@@ -44,8 +44,8 @@ const SIDES: [Side; 4] = [Side::Left, Side::Right, Side::Top, Side::Bottom];
 const RECENT: Duration = Duration::from_secs(2);
 /// How close to a border, in pixels, the cursor with a button held counts
 /// as a drag on its way there: on GNOME the drop target comes up then, and
-/// lies next to the dock or the top bar, which the drag still has to reach
-/// and cross.
+/// without Xwayland lies next to the dock or the top bar, which the drag
+/// still has to reach and cross.
 const NEAR: i32 = 320;
 /// [`Shared::at`] when the cursor position is not known.
 const NOWHERE: u64 = u64::MAX;
