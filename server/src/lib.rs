@@ -445,6 +445,10 @@ pub(crate) enum Event {
     /// To the hub: the copy of a drag relayed from a client is coming in
     /// (a [`clip::files::Finished::Receiving`]).
     RelayComing(clip::files::Finished),
+    /// To the hub: the server sink called off the drop of copy `id`.
+    SinkCalledOff(u64),
+    /// To the hub: whether the server sink drops may have changed.
+    SinkDrops,
 }
 
 /// A session that finished the handshake, as the hub keeps it.
@@ -1577,7 +1581,17 @@ where
         let sink = if cfg!(test) {
             None
         } else {
-            sink::open_server_sink(log_line, Box::new(move |on| sinking.set_sinking(on)))
+            let (off, drops) = (Mutex::new(tx.clone()), Mutex::new(tx.clone()));
+            sink::open_server_sink(
+                log_line,
+                Box::new(move |on| sinking.set_sinking(on)),
+                Arc::new(move |id| {
+                    let _ = lock(&off).send(Event::SinkCalledOff(id));
+                }),
+                Arc::new(move || {
+                    let _ = lock(&drops).send(Event::SinkDrops);
+                }),
+            )
         };
         Hub {
             shared: layout::Shared {
@@ -1692,6 +1706,16 @@ where
                 }
                 Event::RelayIn(id, r) => self.relay_in(id, r),
                 Event::RelayComing(f) => self.relay_coming(f),
+                Event::SinkCalledOff(id) => {
+                    if self.relay(id).is_some() {
+                        log!(
+                            "the drop of copy {id:016x} on the server was called off: \
+                             stopping its copy"
+                        );
+                        self.call_off_relay(id, true, false);
+                    }
+                }
+                Event::SinkDrops => self.send_edges(),
                 Event::Clip | Event::ClipAcked(_) | Event::Closed(_) => {}
             }
         }
@@ -2625,6 +2649,8 @@ mod tests {
         Button(u8, bool),
         /// Files dragged over from a client to the server go here.
         Sink(Arc<dyn sink::ServerSink>),
+        /// Straight to the hub, as the sink would send it.
+        Hub(Event),
     }
 
     fn apply(e: &mut Engine, input: Input, out: &mut Vec<Out>) {
@@ -2640,7 +2666,7 @@ mod tests {
             Input::Button(button, down) => {
                 e.on_button(button, down, out);
             }
-            Input::Drag(_) | Input::Sink(_) => {}
+            Input::Drag(_) | Input::Sink(_) | Input::Hub(_) => {}
         }
     }
 
@@ -2690,6 +2716,9 @@ mod tests {
                 match input {
                     Ok(Input::Drag(paths)) => drag.set_files(paths),
                     Ok(Input::Sink(f)) => *lock(&sink) = Some(f),
+                    Ok(Input::Hub(ev)) => {
+                        let _ = p.events.send(ev);
+                    }
                     Ok(i) => apply(&mut e, i, &mut out),
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => break,
@@ -4720,8 +4749,31 @@ mod tests {
         // a drag.
         wait_got(&two.a, 5, edges(right));
         wait_got(&two.b, 5, edges(left));
+        // A sink whose permission is still asked for: the way back counts.
+        let (_sunk, _coming, drops) = with_sink_dropping(&two);
+        two.script.send(Input::Hub(Event::SinkDrops)).unwrap();
+        wait_got(&two.a, 5, edges(left | right));
+        // Refused once the client is on: told again.
+        drops.store(false, Ordering::Release);
+        two.script.send(Input::Hub(Event::SinkDrops)).unwrap();
+        wait_got(&two.a, 5, edges(right));
         lock(&two.b_say).shutdown().unwrap();
         wait_got(&two.a, 5, edges(0));
+    }
+
+    #[test]
+    fn a_drop_called_off_on_the_server_stops_the_copy_on_a() {
+        let two = two_clients("relay-sink-off", false, false);
+        let _sunk = with_sink(&two);
+        two.press_on_a();
+        let id = two.drag_off_a(0, "dragged.txt", -100);
+        none_within(&two.a, 300, |m| matches!(m, Msg::DragCancel { .. }));
+        two.script
+            .send(Input::Hub(Event::SinkCalledOff(id)))
+            .unwrap();
+        wait_got(&two.a, 5, |m| {
+            (m == Msg::DragCancel { transfer_id: id }).then_some(())
+        });
     }
 
     #[test]

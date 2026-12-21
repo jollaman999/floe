@@ -66,7 +66,7 @@ use crate::Log;
 use crate::sink::{DragSink, Kept, Lease};
 use crate::sink_x11::format_uri_list;
 use crate::stream::Feed;
-use crate::stream_linux::Mount;
+use crate::stream_linux::{CalledOff, Mount};
 
 const URI_LIST: &str = "text/uri-list";
 /// Offered along with the list by every drag of this sink: a drag that
@@ -194,6 +194,7 @@ impl WaylandSink {
 
 impl DragSink for WaylandSink {
     fn begin(&mut self, paths: Vec<PathBuf>) -> Result<(), String> {
+        self.mount = None;
         // Where the button-up waits for the files the list is ready; where
         // it drops at once it waits for `dropped`.
         self.start(paths, self.held.is_none())
@@ -203,6 +204,9 @@ impl DragSink for WaylandSink {
         if let Some(tx) = self.cmds.take() {
             let _ = tx.send(Cmd::Cancel);
         }
+        if let Some(m) = self.mount.take() {
+            m.call_off();
+        }
     }
 
     fn files_in(&mut self) {
@@ -211,7 +215,14 @@ impl DragSink for WaylandSink {
         }
     }
 
+    fn pressed(&mut self, button: u8) {
+        if let Some(tx) = &self.cmds {
+            let _ = tx.send(Cmd::Pressed(button));
+        }
+    }
+
     fn dropped(&mut self) {
+        self.mount = None;
         // The thread ends after the target finished.
         if let Some(tx) = self.cmds.take() {
             let _ = tx.send(Cmd::Ready);
@@ -223,9 +234,10 @@ impl DragSink for WaylandSink {
     }
 
     fn begin_streamed(&mut self, paths: Vec<PathBuf>, feed: Arc<Feed>) -> Result<(), String> {
+        self.mount = None;
         let mount = Mount::new(&paths, feed)?;
         self.start(mount.paths().to_vec(), true)?;
-        mount.keep(self.log);
+        self.mount = Some(mount.keep(self.log));
         Ok(())
     }
 

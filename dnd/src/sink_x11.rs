@@ -47,7 +47,7 @@ use x11rb::wrapper::ConnectionExt as _;
 use crate::Log;
 use crate::sink::{DragSink, Kept, Lease};
 use crate::stream::Feed;
-use crate::stream_linux::Mount;
+use crate::stream_linux::{CalledOff, Mount};
 
 /// Longest wait for the drag window to be mapped under the cursor, or for
 /// the pointer grab.
@@ -105,6 +105,8 @@ pub struct X11Sink {
     grab: bool,
     /// Where the thread of the drag begun last keeps its lease.
     kept: Option<Arc<Kept>>,
+    /// The mount of the drag begun last, while it may be called off.
+    mount: Option<CalledOff>,
 }
 
 impl X11Sink {
@@ -115,6 +117,7 @@ impl X11Sink {
             streams: crate::stream_linux::ready(log),
             grab: false,
             kept: None,
+            mount: None,
         }
     }
 
@@ -225,6 +228,7 @@ impl X11Sink {
 
 impl DragSink for X11Sink {
     fn begin(&mut self, paths: Vec<PathBuf>) -> Result<(), String> {
+        self.mount = None;
         // Where the button-up waits for the files the list is ready; where
         // it drops at once it waits for `dropped`.
         self.start(paths, !self.grab)
@@ -234,9 +238,19 @@ impl DragSink for X11Sink {
         if let Some(tx) = self.cmds.take() {
             let _ = tx.send(Cmd::Cancel);
         }
+        if let Some(m) = self.mount.take() {
+            m.call_off();
+        }
+    }
+
+    fn files_in(&mut self) {
+        if let Some(tx) = &self.cmds {
+            let _ = tx.send(Cmd::Ready);
+        }
     }
 
     fn dropped(&mut self) {
+        self.mount = None;
         // The button-up drops by itself (or did, see the module comment);
         // the thread ends after the target finished.
         if let Some(tx) = self.cmds.take() {
@@ -249,9 +263,10 @@ impl DragSink for X11Sink {
     }
 
     fn begin_streamed(&mut self, paths: Vec<PathBuf>, feed: Arc<Feed>) -> Result<(), String> {
+        self.mount = None;
         let mount = Mount::new(&paths, feed)?;
         self.start(mount.paths().to_vec(), true)?;
-        mount.keep(self.log);
+        self.mount = Some(mount.keep(self.log));
         Ok(())
     }
 

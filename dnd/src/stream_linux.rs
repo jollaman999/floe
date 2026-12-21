@@ -16,8 +16,9 @@
 //! or for [`UNREAD`] when some file was not (the target took the paths
 //! only, or waits for the user), and no file of it is open: the unmount is
 //! a plain one, which the kernel refuses while one is. A file held open and
-//! unread for [`HOLD_MAX`] is let go of anyway. The [`Feed`], and with it
-//! the copy's folder, lives as long as the mount.
+//! unread for [`HOLD_MAX`] is let go of anyway. A mount whose drag was
+//! called off ([`CalledOff`]) goes as one of a copy that failed. The
+//! [`Feed`], and with it the copy's folder, lives as long as the mount.
 //!
 //! A copy the target gives up on while it still comes in is called off
 //! ([`stop_copies_with`]): a file manager whose copy the user cancels says
@@ -39,6 +40,7 @@ use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Once, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -617,6 +619,19 @@ pub struct Mount {
     feed: Arc<Feed>,
     paths: Vec<PathBuf>,
     mounted: Mounted,
+    off: Arc<AtomicBool>,
+}
+
+/// Tells a mount kept by [`Mount::keep`] that its drag ended without a
+/// drop: nothing is to read it any more, so it goes as soon as nothing
+/// does, as one of a copy that failed, rather than after [`UNREAD`].
+#[derive(Clone)]
+pub struct CalledOff(Arc<AtomicBool>);
+
+impl CalledOff {
+    pub fn call_off(&self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 impl Drop for Mount {
@@ -676,6 +691,7 @@ impl Mount {
             feed,
             paths,
             mounted,
+            off: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -685,15 +701,18 @@ impl Mount {
     }
 
     /// Keeps the mount until the target is done with it, on a thread of
-    /// its own.
-    pub fn keep(self, log: Log) {
+    /// its own; the drag ending without a drop tells it through what this
+    /// returns.
+    pub fn keep(self, log: Log) -> CalledOff {
         let dir = self.mounted.path().to_owned();
+        let off = CalledOff(self.off.clone());
         if let Err(e) = self.spawn(TIMES, log) {
             log(format_args!(
                 "cannot watch {}: {e}; unmounted",
                 dir.display()
             ));
         }
+        off
     }
 
     fn spawn(self, t: Times, log: Log) -> io::Result<JoinHandle<()>> {
@@ -715,6 +734,7 @@ impl Mount {
         let mut refused = false;
         loop {
             let now = Instant::now();
+            let failed = failed || self.off.load(Ordering::Acquire);
             let what = next(failed, &lock(&self.stream.seen), ended, now, &t);
             match what {
                 Next::Wait => {}
@@ -1222,6 +1242,38 @@ mod tests {
             feed.progress();
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn the_mount_of_a_drag_called_off_goes_unread_and_lets_its_folder_go() {
+        if !can_mount() {
+            return;
+        }
+        let t = TempDir::new("mount-off");
+        let body = data(4000, 3);
+        let feed = copy(&t, vec![file("a.bin", body.len() as u64)]);
+        fs::write(feed.dir().join("a.bin"), &body).unwrap();
+        feed.done();
+        let folder = feed.dir().to_owned();
+        let root = t.0.join("stream");
+        let m = Mount::at(&root, &[folder.join("a.bin")], feed).unwrap();
+        let dir = root.join("000000000000002a");
+        let off = CalledOff(m.off.clone());
+        let keeper = m.spawn(SHORT, quiet).unwrap();
+        // Nothing read it: kept for a target to come.
+        thread::sleep(SHORT.quiet * 3);
+        assert!(mounted(&dir));
+        // A copy dropped meanwhile waits for the mount to go.
+        clip::files::remove_dir(&folder);
+        assert!(folder.exists(), "kept while mounted");
+        off.call_off();
+        keeper.join().unwrap();
+        assert!(!mounted(&dir));
+        let until = Instant::now() + Duration::from_secs(10);
+        while folder.exists() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!folder.exists(), "removed once the mount went");
     }
 
     #[test]

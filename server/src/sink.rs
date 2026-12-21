@@ -19,6 +19,15 @@
 //! [`SinkFiles::cancel`] calls it off without a drop, and so do the cursor
 //! leaving for a client ([`ServerSink::leave`]), Escape here
 //! ([`ServerSink::escape`]) and the capture stopping ([`ServerSink::stop`]).
+//! A drag called off here is told to the hub ([`CalledOff`]), which stops
+//! its copy where it comes from if it is still coming.
+//!
+//! The copy is the sink's to remove once its drag is over and it is in
+//! (see [`Copies`]): at once when the drag was called off, and when it
+//! dropped while it came, once the target is done reading it (the mount it
+//! reads through keeps the folder till then, see `clip::files::keep`). A
+//! copy dropped as files of their own, all in before the drag began, stays
+//! for the next copy to remove: nothing tells when its target is done.
 //!
 //! On macOS the sink is the clients' (`dnd::sink_mac`): the press lands on
 //! its panel under the cursor and starts an `NSDraggingSession` there. Its
@@ -114,15 +123,32 @@ type ReleaseSlot = Arc<Mutex<Option<Released>>>;
 /// must not carry it back to a client meanwhile.
 pub(crate) type Sinking = Box<dyn Fn(bool) + Send + Sync>;
 
-/// The server sink of this system, telling `sinking` when its drag goes on;
-/// `None` when it has none (no dropping on the server).
-pub(crate) fn open_server_sink(log: Log, sinking: Sinking) -> Option<Arc<dyn ServerSink>> {
+/// Told the copy id of a drag the sink called off (see the module comment).
+pub(crate) type CalledOff = Arc<dyn Fn(u64) + Send + Sync>;
+
+/// Told when what [`ServerSink::drops`] says may have changed.
+pub(crate) type DropsChanged = Arc<dyn Fn() + Send + Sync>;
+
+/// The server sink of this system, telling `sinking` when its drag goes on,
+/// `called_off` when it calls one off and `drops_changed` when it may have
+/// come to drop or not; `None` when it has none (no dropping on the
+/// server).
+pub(crate) fn open_server_sink(
+    log: Log,
+    sinking: Sinking,
+    called_off: CalledOff,
+    drops_changed: DropsChanged,
+) -> Option<Arc<dyn ServerSink>> {
+    // Only the portal's sink may come to drop or not.
+    #[cfg(not(target_os = "linux"))]
+    let _ = drops_changed;
     #[cfg(windows)]
     {
         let host = WinHost { log };
         let sink = Box::new(dnd::WinSink::new(log));
         queued(
-            Dropper::new(sink, host, clip::files::incoming_root(), sinking),
+            Dropper::new(sink, host, clip::files::incoming_root(), sinking)
+                .map(|d| d.telling(called_off)),
             log,
         )
     }
@@ -133,7 +159,7 @@ pub(crate) fn open_server_sink(log: Log, sinking: Sinking) -> Option<Arc<dyn Ser
                 let _ = sinking;
                 return None;
             }
-            return open_portal_sink(log, sinking);
+            return open_portal_sink(log, sinking, called_off, drops_changed);
         }
         let host = match dnd::sink_x11::XtestButtons::open() {
             Ok(buttons) => X11Host { log, buttons },
@@ -144,7 +170,8 @@ pub(crate) fn open_server_sink(log: Log, sinking: Sinking) -> Option<Arc<dyn Ser
         };
         let sink = Box::new(dnd::sink_x11::X11Sink::grabbing(log));
         queued(
-            Dropper::new(sink, host, clip::files::incoming_root(), sinking),
+            Dropper::new(sink, host, clip::files::incoming_root(), sinking)
+                .map(|d| d.telling(called_off)),
             log,
         )
     }
@@ -156,13 +183,14 @@ pub(crate) fn open_server_sink(log: Log, sinking: Sinking) -> Option<Arc<dyn Ser
         // read by anything any more.
         dnd::sink_mac::stop_copies_with(clip::files::cancel_copy);
         queued(
-            Dropper::new(sink, host, clip::files::incoming_root(), sinking),
+            Dropper::new(sink, host, clip::files::incoming_root(), sinking)
+                .map(|d| d.telling(called_off)),
             log,
         )
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
-        let _ = (log, sinking);
+        let _ = (log, sinking, called_off);
         None
     }
 }
@@ -170,7 +198,12 @@ pub(crate) fn open_server_sink(log: Log, sinking: Sinking) -> Option<Arc<dyn Ser
 /// The sink of a Wayland session with the input capture portal (see the
 /// module comment).
 #[cfg(target_os = "linux")]
-fn open_portal_sink(log: Log, sinking: Sinking) -> Option<Arc<dyn ServerSink>> {
+fn open_portal_sink(
+    log: Log,
+    sinking: Sinking,
+    called_off: CalledOff,
+    drops_changed: DropsChanged,
+) -> Option<Arc<dyn ServerSink>> {
     let slot: ReleaseSlot = Arc::default();
     let told = slot.clone();
     let ended: dnd::sink_wayland::Ended = Arc::new(move |dropped| {
@@ -205,11 +238,13 @@ fn open_portal_sink(log: Log, sinking: Sinking) -> Option<Arc<dyn ServerSink>> {
         ended,
     });
     let host = PortalHost { log, pressed };
-    let d = Dropper::new(sink, host, clip::files::incoming_root(), sinking);
+    let d = Dropper::new(sink, host, clip::files::incoming_root(), sinking)
+        .map(|d| d.telling(called_off));
     match d.and_then(|d| Queued::start(d, Some(slot))) {
         Ok(mut q) => {
-            // Asked for still: drags go over meanwhile.
+            // Asked for still: drags go over meanwhile, until the answer.
             q.drops = || crate::remote_desktop::pointer() != crate::remote_desktop::Grant::No;
+            crate::remote_desktop::on_answer(Box::new(move || drops_changed()));
             Some(Arc::new(q))
         }
         Err(e) => {
@@ -255,11 +290,119 @@ fn bit(button: u8) -> u32 {
     1u32.checked_shl(u32::from(button)).unwrap_or(0)
 }
 
-/// A [`DragSink`] that says whether its drag goes on.
+/// How the drag of a copy ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Over {
+    Dropped,
+    CalledOff,
+}
+
+/// What became of the copy of a drag that came over.
+#[derive(Debug, Clone, Copy)]
+struct Leftover {
+    id: u64,
+    /// It came in whole.
+    is_in: bool,
+    /// Its drag began with `begin_streamed`: the target reads it through a
+    /// mount, which keeps its folder while it does.
+    streamed: bool,
+    over: Option<Over>,
+    /// Removed already.
+    removed: bool,
+}
+
+/// The copies of the drags that came last, the one begun last at the back,
+/// each removed once its drag is over and it is in: when the drag was
+/// called off, or dropped streaming (see the module comment).
+struct Copies {
+    copies: VecDeque<Leftover>,
+    /// Removes the received copy of an id.
+    remove: Box<dyn Fn(u64) + Send>,
+}
+
+impl Copies {
+    fn new(remove: Box<dyn Fn(u64) + Send>) -> Copies {
+        Copies {
+            copies: VecDeque::new(),
+            remove,
+        }
+    }
+
+    fn of(&mut self, id: u64) -> &mut Leftover {
+        let i = match self.copies.iter().position(|c| c.id == id) {
+            Some(i) => i,
+            None => {
+                if self.copies.len() == CALLED_OFF_MAX {
+                    self.copies.pop_front();
+                }
+                self.copies.push_back(Leftover {
+                    id,
+                    is_in: false,
+                    streamed: false,
+                    over: None,
+                    removed: false,
+                });
+                self.copies.len() - 1
+            }
+        };
+        &mut self.copies[i]
+    }
+
+    /// The drag of copy `id` came: it is the one begun last.
+    fn came(&mut self, id: u64) {
+        let c = *self.of(id);
+        self.copies.retain(|o| o.id != id);
+        self.copies.push_back(c);
+    }
+
+    /// The drag begun last began (`streamed` said) or dropped.
+    fn last(&mut self, f: impl FnOnce(&mut Leftover)) {
+        if let Some(c) = self.copies.back_mut() {
+            f(c);
+            let id = c.id;
+            self.settle(id);
+        }
+    }
+
+    fn over(&mut self, id: u64, over: Over) {
+        let c = self.of(id);
+        c.over.get_or_insert(over);
+        self.settle(id);
+    }
+
+    fn is_in(&mut self, id: u64) {
+        self.of(id).is_in = true;
+        self.settle(id);
+    }
+
+    /// Removes copy `id` when the time came.
+    fn settle(&mut self, id: u64) {
+        let Some(c) = self.copies.iter_mut().find(|c| c.id == id) else {
+            return;
+        };
+        let gone = match c.over {
+            Some(Over::CalledOff) => true,
+            Some(Over::Dropped) => c.streamed,
+            None => false,
+        };
+        if c.is_in && gone && !c.removed {
+            c.removed = true;
+            (self.remove)(id);
+        }
+    }
+
+    /// Whether copy `id` came in whole.
+    fn came_in(&self, id: u64) -> bool {
+        self.copies.iter().any(|c| c.id == id && c.is_in)
+    }
+}
+
+/// A [`DragSink`] that says whether its drag goes on, and how it ended.
 struct Tracked {
     inner: Box<dyn DragSink>,
     dragging: Arc<AtomicBool>,
     sinking: Sinking,
+    copies: Arc<Mutex<Copies>>,
 }
 
 impl Tracked {
@@ -283,10 +426,15 @@ impl DragSink for Tracked {
     fn begin_streamed(&mut self, paths: Vec<PathBuf>, feed: Arc<Feed>) -> Result<(), String> {
         let r = self.inner.begin_streamed(paths, feed);
         self.set(r.is_ok());
+        if r.is_ok() {
+            lock(&self.copies).last(|c| c.streamed = true);
+        }
         r
     }
 
     fn cancel(&mut self) {
+        // The core says which copy it called off (`Msg::DragCancel`): this
+        // may be the drag before the one begun last.
         self.inner.cancel();
         self.set(false);
     }
@@ -294,6 +442,9 @@ impl DragSink for Tracked {
     fn dropped(&mut self) {
         self.inner.dropped();
         self.set(false);
+        lock(&self.copies).last(|c| {
+            c.over.get_or_insert(Over::Dropped);
+        });
     }
 
     fn press_after_begin(&self) -> bool {
@@ -325,6 +476,10 @@ struct Dropper<H> {
     /// Copies called off before their drag came, newest last: the hub's
     /// calls and the capture's are not in step.
     called_off: VecDeque<u64>,
+    /// What became of the copies of the drags that came, to remove them.
+    copies: Arc<Mutex<Copies>>,
+    /// Where the core tells of a drag it called off.
+    told: Arc<Mutex<Option<CalledOff>>>,
 }
 
 impl<H: Host + Clone + 'static> Dropper<H> {
@@ -335,20 +490,49 @@ impl<H: Host + Clone + 'static> Dropper<H> {
         sinking: Sinking,
     ) -> Result<Self, String> {
         let dragging = Arc::new(AtomicBool::new(false));
+        let remove = {
+            let (root, host) = (root.clone(), Mutex::new(host.clone()));
+            Box::new(move |id: u64| {
+                let Some(root) = &root else {
+                    return;
+                };
+                lock(&host).log(format_args!(
+                    "file drag from a client: copy {id:016x} removed once nothing reads it"
+                ));
+                let dir = root.join(clip::files::dir_name(id));
+                let _ = thread::Builder::new()
+                    .name("files-rm".into())
+                    .spawn(move || clip::files::remove_dir(&dir));
+            })
+        };
+        let copies = Arc::new(Mutex::new(Copies::new(remove)));
         let tracked: Box<dyn DragSink> = Box::new(Tracked {
             inner: sink,
             dragging: dragging.clone(),
             sinking,
+            copies: copies.clone(),
         });
-        let told = host.clone();
-        // The core tells the server of a drag it calls off; here, only the log.
-        let reply = Box::new(move |m: Msg| {
-            if let Msg::DragCancel { transfer_id } = m {
-                told.log(format_args!(
-                    "file drag from a client: drop of copy {transfer_id:016x} called off here"
-                ));
-            }
-        });
+        let (log, told_to) = (host.clone(), Arc::new(Mutex::new(None::<CalledOff>)));
+        // The core tells the server of a drag it calls off: the hub stops
+        // the copy if it still comes, and the copy goes once it is in.
+        let reply = {
+            let (copies, told) = (copies.clone(), told_to.clone());
+            Box::new(move |m: Msg| {
+                if let Msg::DragCancel { transfer_id } = m {
+                    log.log(format_args!(
+                        "file drag from a client: drop of copy {transfer_id:016x} called off here"
+                    ));
+                    let still_coming = {
+                        let mut c = lock(&copies);
+                        c.over(transfer_id, Over::CalledOff);
+                        !c.came_in(transfer_id)
+                    };
+                    if still_coming && let Some(f) = &*lock(&told) {
+                        f(transfer_id);
+                    }
+                }
+            })
+        };
         let sink: SharedSink = Arc::new(Mutex::new(tracked));
         let ctl = DragCtl::start(Drag::new(sink.clone(), host.clone(), reply))
             .map_err(|e| format!("starting the drag timer: {e}"))?;
@@ -364,7 +548,15 @@ impl<H: Host + Clone + 'static> Dropper<H> {
             dragging,
             started: None,
             called_off: VecDeque::new(),
+            copies,
+            told: told_to,
         })
+    }
+
+    /// Tells `called_off` of the drags called off here from now on.
+    fn telling(self, called_off: CalledOff) -> Self {
+        *lock(&self.told) = Some(called_off);
+        self
     }
 
     fn log(&self, args: fmt::Arguments<'_>) {
@@ -394,6 +586,9 @@ impl<H: Host + Clone + 'static> Dropper<H> {
             .as_ref()
             .map(|r| r.join(clip::files::dir_name(id)));
         self.started = Some(id);
+        // Before the core hears of it: a sink that streams may begin it
+        // right away.
+        lock(&self.copies).came(id);
         self.ctl.files(id, &names, dir.as_deref());
         match self.ctl.cmd(Input::Button { button, down: true }) {
             // The core put the press in itself.
@@ -415,7 +610,12 @@ impl<H: Host + Clone + 'static> Dropper<H> {
     }
 
     fn files(&mut self, id: u64, paths: Vec<PathBuf>) {
-        if !(self.watcher)(&Finished::Received { id, paths }) {
+        // Its drag may end in here (a drop that waited for it), as one
+        // whose copy is in.
+        lock(&self.copies).of(id).is_in = true;
+        let taken = (self.watcher)(&Finished::Received { id, paths });
+        lock(&self.copies).is_in(id);
+        if !taken {
             self.log(format_args!(
                 "file drag from a client: files of copy {id:016x} in before its drag, or without one"
             ));
@@ -1228,6 +1428,67 @@ mod tests {
         r.d.up(BUTTON_LEFT);
         assert_eq!(r.put(), [UP]);
         assert_eq!(r.calls().last(), Some(&SinkCall::Dropped));
+    }
+
+    /// Records the copies removed, and those told called off.
+    fn removals(d: &Dropper<FakeHost>) -> (Arc<Mutex<Vec<u64>>>, Arc<Mutex<Vec<u64>>>) {
+        let (removed, told) = (Arc::default(), Arc::default());
+        let r: Arc<Mutex<Vec<u64>>> = Arc::clone(&removed);
+        lock(&d.copies).remove = Box::new(move |id| lock(&r).push(id));
+        let t: Arc<Mutex<Vec<u64>>> = Arc::clone(&told);
+        *lock(&d.told) = Some(Arc::new(move |id| lock(&t).push(id)));
+        (removed, told)
+    }
+
+    #[test]
+    fn the_copy_of_a_drop_called_off_goes_once_it_is_in() {
+        // Called off while the copy still comes: the hub hears of it.
+        let mut r = rig(true);
+        let (removed, told) = removals(&r.d);
+        r.start();
+        r.d.escape();
+        assert_eq!(r.calls().last(), Some(&SinkCall::Cancel));
+        assert_eq!(*lock(&told), [42]);
+        assert!(lock(&removed).is_empty(), "not in yet");
+        r.d.files(42, paths());
+        assert_eq!(*lock(&removed), [42]);
+        assert!(r.put().iter().all(|&(_, down)| !down), "no drop");
+
+        // Called off once in: removed at once, nothing to stop.
+        let mut r = rig(true);
+        let (removed, told) = removals(&r.d);
+        r.start();
+        r.d.files(42, paths());
+        assert!(lock(&removed).is_empty(), "the drag goes on");
+        r.d.leave();
+        assert_eq!(*lock(&removed), [42]);
+        assert!(lock(&told).is_empty());
+    }
+
+    #[test]
+    fn a_streamed_drop_s_copy_goes_once_in_and_a_plain_drop_s_stays() {
+        let mut r = stream_rig();
+        let (removed, told) = removals(&r.d);
+        r.dropped(true);
+        assert!(lock(&removed).is_empty(), "still coming");
+        r.d.files(42, paths());
+        // Once the mount the target reads it through lets go of it.
+        assert_eq!(*lock(&removed), [42]);
+        assert!(lock(&told).is_empty());
+
+        // Dropped as files of their own: the target reads them there.
+        let mut r = rig(true);
+        let (removed, _) = removals(&r.d);
+        r.start();
+        r.d.files(42, paths());
+        r.d.up(BUTTON_LEFT);
+        assert_eq!(r.calls().last(), Some(&SinkCall::Dropped));
+        assert!(lock(&removed).is_empty());
+        // Nor is it removed when the next drag comes and is called off.
+        r.d.start(43, names(), LEFT);
+        r.d.escape();
+        r.d.files(43, paths());
+        assert_eq!(*lock(&removed), [43]);
     }
 
     #[test]
