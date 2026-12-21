@@ -35,12 +35,13 @@ use windows_sys::Win32::UI::Input::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    EVENT_SYSTEM_FOREGROUND, GetClassNameW, GetCursorPos, GetMessageW, GetSystemMetrics, HC_ACTION,
-    HHOOK, HWND_MESSAGE, HWND_TOPMOST, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, LLKHF_UP,
-    LWA_ALPHA, MA_NOACTIVATE, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
-    RegisterClassExW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor, SetCursorPos, SetLayeredWindowAttributes,
-    SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, UnregisterClassW,
+    EVENT_SYSTEM_FOREGROUND, FindWindowExW, GetClassNameW, GetCursorPos, GetMessageW,
+    GetSystemMetrics, GetWindowThreadProcessId, HC_ACTION, HHOOK, HWND_MESSAGE, HWND_TOPMOST,
+    IsWindow, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, LLKHF_UP, LWA_ALPHA, MA_NOACTIVATE,
+    MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, PostMessageW, PostThreadMessageW, RegisterClassExW,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE,
+    SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor, SetCursorPos, SetLayeredWindowAttributes, SetTimer,
+    SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, UnregisterClassW,
     WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_INPUT, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WM_XBUTTONDOWN,
@@ -50,6 +51,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::edge::Rect;
 use crate::engine::{Engine, Out};
+use crate::helper::{self, Answer, INJECTED, INJECTED_SINK};
 use crate::layout::{self, Entry, Plan, Root};
 use crate::pointer::{self, Anchor};
 use crate::{Capture, CaptureParams, Event, MotionOut, ServerError, SinkSlot};
@@ -78,14 +80,6 @@ const WM_DRAG_UP: u32 = WM_APP + 5;
 /// Asks the capture thread to hand the server sink its queued calls, after
 /// the hook that queued them put the cursor where they belong.
 const WM_SINK: u32 = WM_APP + 6;
-/// In `dwExtraInfo` of the input Floe puts in with `SendInput` ("Floe" in
-/// ASCII). The hooks pass it on untouched: it is not the user's, and the
-/// engine must not see it.
-const INJECTED: usize = 0x466C_6F65;
-/// In `dwExtraInfo` of the buttons the server sink puts in (see
-/// [`put_sink_button`]): passed on like [`INJECTED`], but its button-ups
-/// land wherever the cursor is, not only on the veil.
-const INJECTED_SINK: usize = 0x466C_6F66;
 /// The `SendInput` up of each button: button, flags, `mouseData`.
 const BUTTON_UPS: [(u8, u32, u32); 5] = [
     (BUTTON_LEFT, MOUSEEVENTF_LEFTUP, 0),
@@ -103,6 +97,11 @@ const BUTTON_DOWNS: [(u8, u32, u32); 5] = [
     (BUTTON_FORWARD, MOUSEEVENTF_XDOWN, XBUTTON2 as u32),
 ];
 const STATS_TIMER: usize = 1;
+/// While a window above this process's integrity level is in front and
+/// the cursor is here, how often the cursor is looked for at a client's
+/// border (see [`Link`]).
+const POLL_TIMER: usize = 2;
+const POLL_EVERY_MS: u32 = 16;
 
 type HookProc = unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT;
 
@@ -164,11 +163,214 @@ thread_local! {
     static VEIL_AT: std::cell::Cell<Rect> = const {
         std::cell::Cell::new(Rect { left: 0, top: 0, right: 0, bottom: 0 })
     };
+    /// The capture thread's message-only window, which the input
+    /// helper sends the input to.
+    static WINDOW: std::cell::Cell<HWND> = const { std::cell::Cell::new(null_mut()) };
+    static LINK: RefCell<Link> = RefCell::new(Link::new());
+    /// Lines for the `capture-log` thread, where the capture state is out of
+    /// reach.
+    static LOG: RefCell<Option<mpsc::Sender<String>>> = const { RefCell::new(None) };
 }
 
 /// Runs `f` on the capture state unless it is missing or already borrowed.
 fn with_ctx<R>(f: impl FnOnce(&mut Ctx) -> R) -> Option<R> {
     CTX.with(|c| c.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+/// Logs a line through the `capture-log` thread.
+fn say(line: String) {
+    LOG.with(|l| {
+        if let Some(tx) = l.borrow().as_ref() {
+            let _ = tx.send(line);
+        }
+    });
+}
+
+/// The input helper of this computer (see `helper`), if its service
+/// runs: what the server knows of it.
+struct Link {
+    /// The helper's window, once found.
+    agent: HWND,
+    /// It answered [`helper::HELLO`].
+    answered: bool,
+    /// It last said a window above this process's integrity level is in
+    /// front.
+    raised: bool,
+    /// It was asked to hand on the input.
+    relay: bool,
+    /// [`POLL_TIMER`] runs.
+    polling: bool,
+    /// Where [`POLL_TIMER`] last saw the cursor.
+    poll_last: Option<(i32, i32)>,
+    /// Events handed on and let through (see [`helper::Passed`]).
+    passed: helper::Passed,
+    /// While an event handed on is worked out: the answer so far, where
+    /// [`put_cursor`] notes where the helper is to put the cursor.
+    answer: Option<Answer>,
+}
+
+impl Link {
+    fn new() -> Link {
+        Link {
+            agent: null_mut(),
+            answered: false,
+            raised: false,
+            relay: false,
+            polling: false,
+            poll_last: None,
+            passed: helper::Passed::default(),
+            answer: None,
+        }
+    }
+
+    fn linked(&self) -> bool {
+        !self.agent.is_null() && self.answered
+    }
+}
+
+/// Looks for the input helper's window if none is known, says hello
+/// to it until it answers, and forgets it once it is gone.
+fn look_for_helper(remote: bool) {
+    let window = WINDOW.with(|w| w.get());
+    if window.is_null() {
+        return;
+    }
+    let mut lines = Vec::new();
+    LINK.with(|l| {
+        let mut l = l.borrow_mut();
+        if !l.agent.is_null() && unsafe { IsWindow(l.agent) } == 0 {
+            lines.push("the input helper's window is gone".to_string());
+            *l = Link::new();
+        }
+        if l.agent.is_null() {
+            let class = wide(helper::AGENT_CLASS);
+            let found = unsafe { FindWindowExW(HWND_MESSAGE, null_mut(), class.as_ptr(), null()) };
+            if found.is_null() {
+                return;
+            }
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(found, &mut pid) };
+            lines.push(format!("found the input helper's window (process {pid})"));
+            l.agent = found;
+        }
+        if !l.answered {
+            unsafe { PostMessageW(l.agent, helper::HELLO, window as WPARAM, 0) };
+        }
+    });
+    lines.into_iter().for_each(say);
+    follow_helper(remote);
+}
+
+/// Asks the helper to hand on the input or not, and looks for the cursor at
+/// a client's border or not, as [`helper::relay_wanted`] and
+/// [`helper::polls`] say for `remote`.
+fn follow_helper(remote: bool) {
+    let window = WINDOW.with(|w| w.get());
+    if window.is_null() {
+        return;
+    }
+    let mut lines = Vec::new();
+    LINK.with(|l| {
+        let mut l = l.borrow_mut();
+        let (linked, raised) = (l.linked(), l.raised);
+        let relay = helper::relay_wanted(linked, raised, remote);
+        if relay != l.relay {
+            l.relay = relay;
+            if !l.agent.is_null() {
+                unsafe { PostMessageW(l.agent, helper::RELAY, window as WPARAM, relay as LPARAM) };
+            }
+            lines.push(if relay {
+                "a window above this process's integrity level is in front: the input helper hands on the input while the cursor is on the client".to_string()
+            } else {
+                "the input helper no longer hands on the input".to_string()
+            });
+        }
+        let poll = helper::polls(linked, raised, remote);
+        if poll != l.polling {
+            l.polling = poll;
+            l.poll_last = None;
+            unsafe {
+                if poll {
+                    SetTimer(window, POLL_TIMER, POLL_EVERY_MS, None);
+                } else {
+                    KillTimer(window, POLL_TIMER);
+                }
+            }
+        }
+    });
+    lines.into_iter().for_each(say);
+}
+
+/// Stops the helper handing on the input, as the capture ends.
+fn let_go_of_helper() {
+    let window = WINDOW.with(|w| w.get());
+    LINK.with(|l| {
+        let mut l = l.borrow_mut();
+        if l.relay && !l.agent.is_null() {
+            unsafe { PostMessageW(l.agent, helper::RELAY, window as WPARAM, 0) };
+        }
+        if l.polling && !window.is_null() {
+            unsafe { KillTimer(window, POLL_TIMER) };
+        }
+        *l = Link::new();
+    });
+}
+
+/// Puts the server's cursor at (x, y). While an event the helper handed on
+/// is worked out, the helper does it as its hook returns. While a window
+/// above this process's integrity level is in front, where `SetCursorPos`
+/// fails, or when it failed, the helper is asked to.
+fn put_cursor(x: i32, y: i32) {
+    let (answering, through_helper) = LINK.with(|l| {
+        let mut l = l.borrow_mut();
+        if let Some(a) = l.answer.as_mut() {
+            a.warp = Some((x, y));
+            return (true, false);
+        }
+        (false, l.linked() && l.raised)
+    });
+    if answering {
+        return;
+    }
+    if !through_helper && unsafe { SetCursorPos(x, y) } != 0 {
+        return;
+    }
+    let window = WINDOW.with(|w| w.get());
+    LINK.with(|l| {
+        let l = l.borrow();
+        if l.linked() {
+            unsafe {
+                PostMessageW(
+                    l.agent,
+                    helper::WARP,
+                    window as WPARAM,
+                    helper::pack_xy(x, y),
+                )
+            };
+        }
+    });
+}
+
+/// Works out an event the helper handed on with `f` (the hooks' own code):
+/// what to answer it.
+fn answer_handed_on(ev: helper::Event, f: impl FnOnce() -> Option<bool>) -> LRESULT {
+    LINK.with(|l| l.borrow_mut().answer = Some(Answer::default()));
+    let swallow = f().unwrap_or(false);
+    LINK.with(|l| {
+        let mut l = l.borrow_mut();
+        let mut a = l.answer.take().unwrap_or_default();
+        a.swallow = swallow;
+        if !swallow {
+            l.passed.note(ev, Instant::now());
+        }
+        a.to_lresult()
+    })
+}
+
+/// Whether the server's own hook sees `ev` after the helper handed it on
+/// and it was let through: skipped then.
+fn handed_on_already(ev: helper::Event) -> bool {
+    LINK.with(|l| l.borrow_mut().passed.take(ev, Instant::now()))
 }
 
 #[derive(Default)]
@@ -343,7 +545,33 @@ impl Ctx {
                 Out::SinkUp(button) => queue_sink(&mut self.sink_out, SinkCall::Up(button)),
             }
         }
+        follow_helper(self.engine.is_remote());
         warp
+    }
+
+    /// With a window above this process's integrity level in front, where
+    /// the hooks see nothing: the cursor taken where Windows put it, as a
+    /// hooked move would be, so it goes over at a client's border. Returns
+    /// where to put the cursor, as [`Ctx::flush`].
+    fn poll_border(&mut self) -> Option<(i32, i32)> {
+        if self.engine.is_remote() {
+            return None;
+        }
+        let at = cursor_pos()?;
+        let moved = LINK.with(|l| l.borrow_mut().poll_last.replace(at) != Some(at));
+        if !moved {
+            return None;
+        }
+        self.local_pt = Some(at);
+        let hits = probe(&self.roots, POINT { x: at.0, y: at.1 }, &mut self.monitors);
+        self.engine.on_local_move(&hits, &mut self.out);
+        if self.engine.is_remote() {
+            self.log(format!(
+                "enter: seen at ({}, {}) with a window above this process's integrity level in front",
+                at.0, at.1
+            ));
+        }
+        self.flush()
     }
 
     fn on_mouse(&mut self, msg: u32, info: &MSLLHOOKSTRUCT) -> bool {
@@ -394,7 +622,7 @@ impl Ctx {
                         // or the cursor stays held at the edge.
                         self.hold_pending = None;
                         if let Some((ax, ay)) = self.anchor.held() {
-                            unsafe { SetCursorPos(ax, ay) };
+                            put_cursor(ax, ay);
                             self.last_pt = Some((ax, ay));
                             if proto::status::verbose() {
                                 self.log(format!(
@@ -413,7 +641,7 @@ impl Ctx {
                         // swallowed: Windows works out the next move only
                         // after the hook returns, so it starts from the
                         // anchor and no move is measured from the wrong place.
-                        unsafe { SetCursorPos(ax, ay) };
+                        put_cursor(ax, ay);
                         self.last_pt = Some((ax, ay));
                         return true;
                     }
@@ -492,7 +720,7 @@ impl Ctx {
     /// Puts the server's cursor back on the anchor; moves are measured from there.
     fn recenter(&mut self) {
         if let Some((x, y)) = self.anchor.held() {
-            unsafe { SetCursorPos(x, y) };
+            put_cursor(x, y);
             self.last_pt = Some((x, y));
         }
     }
@@ -770,9 +998,7 @@ fn log_screens(plan: &Plan) {
 
 fn warp(to: Option<(i32, i32)>) {
     if let Some((x, y)) = to {
-        unsafe {
-            SetCursorPos(x, y);
-        }
+        put_cursor(x, y);
     }
 }
 
@@ -807,49 +1033,80 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
         }
         if info.dwExtraInfo != INJECTED
             && info.dwExtraInfo != INJECTED_SINK
-            && let Some((swallow, to)) = with_ctx(|c| {
-                let s = c.on_mouse(wparam as u32, info);
-                if c.engine.take_waiting_click() {
-                    c.log(
-                        "file drag from a client: a click while the drop waits for the files, swallowed"
-                            .into(),
-                    );
-                }
-                (s, c.flush())
-            })
+            && !handed_on_already(mouse_event_of(wparam as u32, info))
+            && mouse_event(wparam as u32, info) == Some(true)
         {
-            warp(to);
-            if swallow {
-                return 1;
-            }
+            return 1;
         }
     }
     unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+}
+
+/// A mouse event as the helper hands it on.
+fn mouse_event_of(msg: u32, info: &MSLLHOOKSTRUCT) -> helper::Event {
+    helper::Event::Mouse {
+        msg,
+        data: info.mouseData,
+        x: info.pt.x,
+        y: info.pt.y,
+    }
+}
+
+/// A key as the helper hands it on.
+fn key_event_of(info: &KBDLLHOOKSTRUCT) -> helper::Event {
+    helper::Event::Key {
+        vk: info.vkCode,
+        flags: info.flags,
+        time: info.time,
+    }
+}
+
+/// The user's mouse event `msg`, from the hook or handed on by the helper:
+/// whether it is swallowed; `None` without the capture state.
+fn mouse_event(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<bool> {
+    let (swallow, to) = with_ctx(|c| {
+        let s = c.on_mouse(msg, info);
+        if c.engine.take_waiting_click() {
+            c.log(
+                "file drag from a client: a click while the drop waits for the files, swallowed"
+                    .into(),
+            );
+        }
+        (s, c.flush())
+    })?;
+    warp(to);
+    Some(swallow)
+}
+
+/// The user's key, from the hook or handed on by the helper: whether it is
+/// swallowed; `None` without the capture state.
+fn key_event(info: &KBDLLHOOKSTRUCT) -> Option<bool> {
+    let down = info.flags & LLKHF_UP == 0;
+    let extended = info.flags & LLKHF_EXTENDED != 0;
+    let (swallow, to) = with_ctx(|c| {
+        let s = c
+            .engine
+            .on_key(info.vkCode, info.scanCode, extended, down, &mut c.out);
+        // Windows' drag loop ends at Escape; the sink's drag would
+        // keep its button down.
+        if down && info.vkCode == u32::from(VK_ESCAPE) && !c.engine.is_remote() {
+            queue_sink(&mut c.sink_out, SinkCall::Escape);
+        }
+        (s, c.flush())
+    })?;
+    warp(to);
+    Some(swallow)
 }
 
 /// Input marked [`INJECTED`] goes on without the engine seeing it.
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-        let down = info.flags & LLKHF_UP == 0;
-        let extended = info.flags & LLKHF_EXTENDED != 0;
         if info.dwExtraInfo != INJECTED
-            && let Some((swallow, to)) = with_ctx(|c| {
-                let s = c
-                    .engine
-                    .on_key(info.vkCode, info.scanCode, extended, down, &mut c.out);
-                // Windows' drag loop ends at Escape; the sink's drag would
-                // keep its button down.
-                if down && info.vkCode == u32::from(VK_ESCAPE) && !c.engine.is_remote() {
-                    queue_sink(&mut c.sink_out, SinkCall::Escape);
-                }
-                (s, c.flush())
-            })
+            && !handed_on_already(key_event_of(info))
+            && key_event(info) == Some(true)
         {
-            warp(to);
-            if swallow {
-                return 1;
-            }
+            return 1;
         }
     }
     unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
@@ -1041,7 +1298,53 @@ unsafe extern "system" fn wnd_proc(
             if remote == Some(true) {
                 rehook_keyboard();
             }
+            look_for_helper(remote == Some(true));
             return 0;
+        }
+        WM_TIMER if wparam == POLL_TIMER => {
+            warp(with_ctx(|c| c.poll_border()).flatten());
+            return 0;
+        }
+        helper::RAISED => {
+            let raised = wparam != 0;
+            let was = LINK.with(|l| {
+                let mut l = l.borrow_mut();
+                l.answered = true;
+                std::mem::replace(&mut l.raised, raised)
+            });
+            if was != raised {
+                say(if raised {
+                    "the input helper says a window above this process's integrity level is in front".into()
+                } else {
+                    "the input helper says no window above this process's integrity level is in front".into()
+                });
+            }
+            follow_helper(with_ctx(|c| c.engine.is_remote()) == Some(true));
+            return 0;
+        }
+        helper::MOUSE => {
+            let (msg, data) = helper::unpack_mouse(wparam);
+            let (x, y) = helper::unpack_xy(lparam);
+            let info = MSLLHOOKSTRUCT {
+                pt: POINT { x, y },
+                mouseData: data,
+                flags: 0,
+                time: 0,
+                dwExtraInfo: 0,
+            };
+            return answer_handed_on(mouse_event_of(msg, &info), || mouse_event(msg, &info));
+        }
+        helper::KEY => {
+            let (vk, scan) = helper::unpack_key(wparam);
+            let (flags, time) = helper::unpack_key_flags(lparam);
+            let info = KBDLLHOOKSTRUCT {
+                vkCode: vk,
+                scanCode: scan,
+                flags,
+                time,
+                dwExtraInfo: 0,
+            };
+            return answer_handed_on(key_event_of(&info), || key_event(&info));
         }
         _ => {}
     }
@@ -1197,7 +1500,7 @@ unsafe extern "system" fn veil_proc(
             unsafe { SetCursor(null_mut()) };
             // Blank now: the cursor goes on the anchor without being seen.
             if let Some((x, y)) = with_ctx(|c| c.on_blank()).flatten() {
-                unsafe { SetCursorPos(x, y) };
+                put_cursor(x, y);
             }
             1
         }
@@ -1312,6 +1615,7 @@ impl Resources {
             )
         };
         create_veil(hinstance);
+        WINDOW.with(|w| w.set(hwnd));
         let res = Resources {
             class,
             hinstance,
@@ -1406,6 +1710,7 @@ impl Drop for Resources {
                 KillTimer(self.hwnd, STATS_TIMER);
                 DestroyWindow(self.hwnd);
             }
+            WINDOW.with(|w| w.set(null_mut()));
             UnregisterClassW(self.class.as_ptr(), self.hinstance);
         }
     }
@@ -1433,6 +1738,7 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
                 log!("{line}");
             }
         });
+    LOG.with(|l| *l.borrow_mut() = Some(log_tx.clone()));
     CTX.with(|c| {
         *c.borrow_mut() = Some(Ctx {
             roots: p.engine.roots(),
@@ -1500,6 +1806,7 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
         unsafe { DispatchMessageW(&msg) };
     }
 
+    let_go_of_helper();
     drop(res);
     let released = with_ctx(|c| {
         let was_remote = c.engine.is_remote();
@@ -1516,6 +1823,7 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
     let (was_remote, to) = released.unwrap_or((false, None));
     warp(to);
     // The hooks are out: lines still queued are written before the last one.
+    LOG.with(|l| l.borrow_mut().take());
     drop(log_tx);
     if let Ok(t) = logger {
         let _ = t.join();

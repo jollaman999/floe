@@ -66,7 +66,7 @@ pub(crate) const TURN_GRACE: Duration = Duration::from_secs(3);
 const SCREEN_SETTLE: Duration = Duration::from_secs(5);
 
 /// Whether this side is to be connected now: on a Windows client whose
-/// lock screen helper runs, the user's client and the helper take turns
+/// input helper runs, the user's client and the helper take turns
 /// (see `turn`).
 pub(crate) trait Turn: Send + Sync {
     fn mine(&self) -> bool;
@@ -87,7 +87,7 @@ pub(crate) struct Mode<'a> {
     pub turn: &'a dyn Turn,
     /// See [`TURN_GRACE`].
     pub grace: Duration,
-    /// Files dragged to and from the server; off for the lock screen helper.
+    /// Files dragged to and from the server; off for the input helper.
     pub drags: bool,
 }
 

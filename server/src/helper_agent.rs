@@ -1,0 +1,389 @@
+//! The input helper's side of `helper`, on a Windows server: runs in
+//! `floe agent` as SYSTEM, on the user's desktop of the session at the
+//! console.
+//!
+//! It keeps a hidden window, tells the server that says hello whether a
+//! window above the user's integrity level is in front, puts the cursor
+//! where the server asks, and hooks the mouse and keyboard only while that
+//! server asks for the input and such a window is in front.
+
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::mem::{size_of, zeroed};
+use std::ptr::{null, null_mut};
+
+use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DispatchMessageW,
+    GetMessageW, GetWindowThreadProcessId, HC_ACTION, HHOOK, HWND_MESSAGE, IsWindow,
+    KBDLLHOOKSTRUCT, MSG, MSGFLT_ALLOW, MSLLHOOKSTRUCT, PostMessageW, RegisterClassExW,
+    SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, SetCursorPos, SetTimer, SetWindowsHookExW,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_TIMER, WNDCLASSEXW,
+};
+
+use crate::helper::{self, Answer};
+
+/// How often the window in front and the server's window are looked at.
+const LOOK_EVERY_MS: u32 = 200;
+const LOOK_TIMER: usize = 1;
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+fn say(line: &str) {
+    eprintln!("floe agent: {line}");
+}
+
+/// What the helper knows, on the thread of its window and hooks.
+struct State {
+    window: HWND,
+    /// Whether a window above the user's integrity level is in front of
+    /// the user's desktop, while that gets the input.
+    raised_now: Box<dyn Fn() -> bool>,
+    /// The server's window, once it said hello.
+    server: HWND,
+    /// The server asks for the input.
+    wants: bool,
+    /// As last told the server.
+    raised: bool,
+    mouse: HHOOK,
+    keys: HHOOK,
+    /// Events the server did not answer in time, in a row.
+    unanswered: u32,
+}
+
+thread_local! {
+    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+}
+
+fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
+    STATE.with(|s| s.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+/// The process of the window `w` and its program, for the log.
+fn owner_of(w: HWND) -> String {
+    let mut pid = 0u32;
+    // SAFETY: plain calls; the handle is closed before returning and the
+    // path is read from the buffer it was written into.
+    unsafe {
+        GetWindowThreadProcessId(w, &mut pid);
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return format!("process {pid}");
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let read =
+            QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len)
+                != 0;
+        CloseHandle(process);
+        if !read {
+            return format!("process {pid}");
+        }
+        format!(
+            "process {pid}, {}",
+            String::from_utf16_lossy(&buf[..len as usize])
+        )
+    }
+}
+
+/// Hooks the mouse and keyboard while the server asks for the input and a
+/// window above the user's integrity level is in front; unhooks otherwise.
+fn apply(s: &mut State) {
+    let want = !s.server.is_null() && s.wants && s.raised;
+    let hooked = !s.mouse.is_null();
+    if want == hooked {
+        return;
+    }
+    // SAFETY: plain calls; the hooks are this thread's.
+    unsafe {
+        if want {
+            let module = GetModuleHandleW(null());
+            s.mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), module, 0);
+            s.keys = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), module, 0);
+            if s.mouse.is_null() || s.keys.is_null() {
+                say(&format!(
+                    "cannot hook the mouse and keyboard: {}",
+                    std::io::Error::last_os_error()
+                ));
+                for h in [s.mouse, s.keys] {
+                    if !h.is_null() {
+                        UnhookWindowsHookEx(h);
+                    }
+                }
+                s.mouse = null_mut();
+                s.keys = null_mut();
+                s.wants = false;
+            } else {
+                say(
+                    "handing the server the input: a window above the user's integrity level is in front and the cursor is on a client",
+                );
+            }
+            s.unanswered = 0;
+        } else {
+            if !s.mouse.is_null() {
+                UnhookWindowsHookEx(s.mouse);
+            }
+            if !s.keys.is_null() {
+                UnhookWindowsHookEx(s.keys);
+            }
+            say("no longer handing the server the input");
+        }
+    }
+    if !want {
+        s.mouse = null_mut();
+        s.keys = null_mut();
+    }
+}
+
+/// Looks at the window in front and at the server's window, and tells the
+/// server when the one changed.
+fn look(s: &mut State) {
+    if !s.server.is_null() && unsafe { IsWindow(s.server) } == 0 {
+        say("the server's window is gone");
+        s.server = null_mut();
+        s.wants = false;
+    }
+    let raised = (s.raised_now)();
+    if raised != s.raised {
+        s.raised = raised;
+        if !s.server.is_null() {
+            // SAFETY: a plain call; the window may be gone, which fails it.
+            unsafe { PostMessageW(s.server, helper::RAISED, raised as WPARAM, 0) };
+        }
+    }
+    apply(s);
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let from = wparam as HWND;
+    match msg {
+        helper::HELLO => {
+            with_state(|s| {
+                if from.is_null() || unsafe { IsWindow(from) } == 0 {
+                    return;
+                }
+                if from != s.server {
+                    say(&format!(
+                        "a server said hello: window {from:?} of {}",
+                        owner_of(from)
+                    ));
+                    s.server = from;
+                    s.wants = false;
+                }
+                // SAFETY: a plain call.
+                unsafe { PostMessageW(from, helper::RAISED, s.raised as WPARAM, 0) };
+                apply(s);
+            });
+            0
+        }
+        helper::RELAY => {
+            with_state(|s| {
+                if from == s.server && !from.is_null() {
+                    s.wants = lparam != 0;
+                    apply(s);
+                }
+            });
+            0
+        }
+        helper::WARP => {
+            let ours = with_state(|s| from == s.server && !from.is_null()) == Some(true);
+            if ours {
+                let (x, y) = helper::unpack_xy(lparam);
+                // SAFETY: a plain call.
+                unsafe { SetCursorPos(x, y) };
+            }
+            0
+        }
+        helper::RELAY_OFF => {
+            with_state(|s| {
+                say(&format!(
+                    "the server did not answer {} events in a row",
+                    helper::UNANSWERED_MAX
+                ));
+                s.wants = false;
+                apply(s);
+            });
+            0
+        }
+        WM_TIMER if wparam == LOOK_TIMER => {
+            with_state(look);
+            0
+        }
+        // SAFETY: the arguments are the window procedure's own.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Sends an event to the server and waits up to `helper::ANSWER_WAIT` for
+/// its answer; `None` when there is none (no server, or it did not answer).
+fn ask(msg: u32, w: WPARAM, l: LPARAM) -> Option<Answer> {
+    let (server, window) = with_state(|s| (s.server, s.window))?;
+    if server.is_null() {
+        return None;
+    }
+    let mut result = 0usize;
+    // SAFETY: a plain call; the result is written into a local.
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            server,
+            msg,
+            w,
+            l,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            helper::ANSWER_WAIT.as_millis() as u32,
+            &mut result,
+        )
+    } != 0;
+    let off = with_state(|s| {
+        if ok {
+            s.unanswered = 0;
+            false
+        } else {
+            s.unanswered += 1;
+            s.unanswered == helper::UNANSWERED_MAX
+        }
+    }) == Some(true);
+    if off {
+        // Not from inside the hook: the window takes the hooks out.
+        // SAFETY: a plain call.
+        unsafe { PostMessageW(window, helper::RELAY_OFF, 0, 0) };
+    }
+    ok.then(|| Answer::from_lresult(result as isize))
+}
+
+/// Does what the server answered, inside the hook: puts the cursor where it
+/// says and tells whether the event goes no further.
+fn carry_out(a: Option<Answer>) -> bool {
+    let Some(a) = a else {
+        return false;
+    };
+    if let Some((x, y)) = a.warp {
+        // SAFETY: a plain call.
+        unsafe { SetCursorPos(x, y) };
+    }
+    a.swallow
+}
+
+/// Hands each mouse event to the server, but Floe's own (see
+/// `helper::ours`).
+unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        // SAFETY: Windows passes this structure with the hook code.
+        let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
+        if !helper::ours(info.dwExtraInfo) {
+            let answer = ask(
+                helper::MOUSE,
+                helper::pack_mouse(wparam as u32, info.mouseData),
+                helper::pack_xy(info.pt.x, info.pt.y),
+            );
+            if carry_out(answer) {
+                return 1;
+            }
+        }
+    }
+    // SAFETY: the arguments are the hook's own.
+    unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+}
+
+/// Hands each key to the server, but Floe's own (see `helper::ours`).
+unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        // SAFETY: Windows passes this structure with the hook code.
+        let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+        if !helper::ours(info.dwExtraInfo) {
+            let answer = ask(
+                helper::KEY,
+                helper::pack_key(info.vkCode, info.scanCode),
+                helper::pack_key_flags(info.flags, info.time),
+            );
+            if carry_out(answer) {
+                return 1;
+            }
+        }
+    }
+    // SAFETY: the arguments are the hook's own.
+    unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+}
+
+/// Runs the helper until its window's message loop ends. `raised_now`
+/// tells whether a window above the user's integrity level is in front of
+/// the user's desktop, while that gets the input.
+pub fn run(raised_now: impl Fn() -> bool + 'static) -> Result<(), String> {
+    let class = wide(helper::AGENT_CLASS);
+    // SAFETY: the class name lives through the calls; the window is this
+    // thread's until the process ends.
+    let window = unsafe {
+        let module = GetModuleHandleW(null());
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: module,
+            lpszClassName: class.as_ptr(),
+            ..zeroed()
+        };
+        RegisterClassExW(&wc);
+        CreateWindowExW(
+            0,
+            class.as_ptr(),
+            class.as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            null_mut(),
+            module,
+            null::<c_void>(),
+        )
+    };
+    if window.is_null() {
+        return Err(format!(
+            "cannot make the helper's window: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // The server runs with less than SYSTEM's integrity level: its posts
+    // are let through, these three alone.
+    for m in [helper::HELLO, helper::RELAY, helper::WARP] {
+        // SAFETY: a plain call.
+        if unsafe { ChangeWindowMessageFilterEx(window, m, MSGFLT_ALLOW, null_mut()) } == 0 {
+            return Err(format!(
+                "cannot let the server's messages through: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    STATE.with(|s| {
+        *s.borrow_mut() = Some(State {
+            window,
+            raised_now: Box::new(raised_now),
+            server: null_mut(),
+            wants: false,
+            raised: false,
+            mouse: null_mut(),
+            keys: null_mut(),
+            unanswered: 0,
+        })
+    });
+    // SAFETY: plain calls on this thread's window and queue.
+    unsafe {
+        SetTimer(window, LOOK_TIMER, LOOK_EVERY_MS, None);
+        let mut msg: MSG = zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            DispatchMessageW(&msg);
+        }
+    }
+    Ok(())
+}

@@ -10,7 +10,7 @@
 //!
 //! Windows drops the input of the user's client while a window above the
 //! user's integrity level is in front (UIPI), and `SendInput` does not say
-//! so. Without the lock screen helper, which injects there instead, the
+//! so. Without the input helper, which injects there instead, the
 //! user's client looks every `SCREEN_POLL` while the cursor is here and
 //! sets `Status::set_input_dropped`.
 
@@ -50,7 +50,7 @@ use crate::winmap::{self, Input, Repeating};
 
 const SCREEN_POLL: Duration = Duration::from_secs(1);
 const STATS_EVERY: Duration = Duration::from_secs(1);
-/// How often the lock screen helper looks for another input desktop.
+/// How often the input helper looks for another input desktop.
 const DESKTOP_POLL: Duration = Duration::from_millis(200);
 /// What one input costs `SendInput` before it is measured here: about a
 /// third of a millisecond, as measured on Windows before.
@@ -88,7 +88,7 @@ fn log(msg: impl AsRef<str>) {
 
 /// Makes the process DPI aware, opens the clipboard and starts the injector
 /// thread. The first screen layout is sent as [`Event::Screen`] before this
-/// returns. The lock screen helper (`agent`) opens no clipboard, injects
+/// returns. The input helper (`agent`) opens no clipboard, injects
 /// only on its thread, and moves that thread to the input desktop, injecting
 /// while that is another than the user's.
 pub(crate) fn start(
@@ -280,7 +280,7 @@ struct Injector {
     failing: bool,
     failures: u64,
     /// Nothing is pressed, only what was is let go (see
-    /// `Repeating::handle_paused`): the lock screen helper's thread is on
+    /// `Repeating::handle_paused`): the input helper's thread is on
     /// the user's desktop with no window above the user's integrity level in
     /// front, which is the user's client's.
     paused: bool,
@@ -292,7 +292,7 @@ struct Injector {
 }
 
 /// The `inject` thread: runs until the connection side goes away; returns
-/// why. With `follow` (the lock screen helper), the thread goes where the
+/// why. With `follow` (the input helper), the thread goes where the
 /// input goes, every [`DESKTOP_POLL`].
 fn run(
     shared: &Shared<Injector>,
@@ -372,7 +372,7 @@ fn check_dropped(status: &Status, entered: bool) {
     if dropped {
         log(
             "a window above the user's integrity level is in front: Windows drops the input \
-             injected here (the lock screen helper, which could inject there, is off)",
+             injected here (the input helper, which could inject there, is off)",
         );
     } else {
         log("the input injected here is no longer dropped (the window or the cursor left)");

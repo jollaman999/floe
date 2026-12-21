@@ -115,9 +115,9 @@ pub fn install(args: &[String]) -> ExitCode {
     };
     let secure = match args.get(1..).unwrap_or_default() {
         [] => false,
-        [a] if a == "--secure-desktop" && role == "client" && crate::service::available() => true,
+        [a] if a == "--secure-desktop" && crate::service::available() => true,
         [a] if a == "--secure-desktop" => {
-            return fail("install: --secure-desktop is for a Windows client");
+            return fail("install: --secure-desktop is for Windows");
         }
         [other, ..] => return fail(&format!("install: unknown option {other}")),
     };
@@ -145,16 +145,16 @@ pub fn install(args: &[String]) -> ExitCode {
     }
     // A helper on another build of this version or an older one would stay
     // behind the client just put in place.
-    if !secure && role == "client" && code == ExitCode::SUCCESS && crate::service::behind_this() {
+    if !secure && code == ExitCode::SUCCESS && crate::service::behind_this() {
         let asking = || {
             println!(
-                "floe: the lock screen helper runs another build of Floe; asking Windows for \
+                "floe: the input helper runs another build of Floe; asking Windows for \
                  administrator approval to put this one in its place"
             )
         };
         match crate::service::turn_on_after(SERVER_KEY_WAIT, asking) {
-            Ok(()) => println!("floe: the lock screen helper runs this build"),
-            Err(e) => eprintln!("floe: the lock screen helper was not updated: {e}"),
+            Ok(()) => println!("floe: the input helper runs this build"),
+            Err(e) => eprintln!("floe: the input helper was not updated: {e}"),
         }
     }
     // The settings want the helper unless they say otherwise: asked once,
@@ -163,15 +163,15 @@ pub fn install(args: &[String]) -> ExitCode {
     if !secure && code == ExitCode::SUCCESS {
         let asking = || {
             println!(
-                "floe: asking Windows for administrator approval to let the server reach \
-                 the UAC prompt, the lock and logon screens and windows run as administrator \
-                 (secure_desktop = off in the settings leaves this out)"
+                "floe: asking Windows for administrator approval {} \
+                 (secure_desktop = off in the settings leaves this out)",
+                helper_purpose(&role)
             )
         };
-        match helper_on_first_install(&role, first, SERVER_KEY_WAIT, asking) {
-            Some(Ok(())) => println!("floe: the lock screen helper runs"),
+        match helper_on_first_install(first, SERVER_KEY_WAIT, asking) {
+            Some(Ok(())) => println!("floe: the input helper runs"),
             Some(Err(e)) => eprintln!(
-                "floe: the lock screen helper is not on: {e}; Floe runs without it, and the \
+                "floe: the input helper is not on: {e}; Floe runs without it, and the \
                  settings window says why under its checkbox"
             ),
             None => {}
@@ -180,41 +180,51 @@ pub fn install(args: &[String]) -> ExitCode {
     if secure && code == ExitCode::SUCCESS {
         let asking = || {
             println!(
-                "floe: asking Windows for administrator approval to let the server reach \
-                 the UAC prompt, the lock and logon screens and windows run as administrator"
+                "floe: asking Windows for administrator approval {}",
+                helper_purpose(&role)
             )
         };
         // The client just started may still be taking the server's key.
         return match crate::service::turn_on_after(SERVER_KEY_WAIT, asking) {
             Ok(()) => {
-                println!("floe: the lock screen helper runs");
+                println!("floe: the input helper runs");
                 ExitCode::SUCCESS
             }
-            Err(e) => fail(&format!("install: the lock screen helper: {e}")),
+            Err(e) => fail(&format!("install: the input helper: {e}")),
         };
     }
     code
 }
 
 /// How long `install client --secure-desktop` waits for the client it
-/// started to take the server's key, which the lock screen helper is given.
+/// started to take the server's key, which the input helper is given.
 const SERVER_KEY_WAIT: Duration = Duration::from_secs(15);
 
-/// After installing as `role`, the first time here when `first`: turns the
-/// lock screen helper on, as a client's settings want it unless they say
-/// `secure_desktop = off`, waiting up to `wait` for the server's key, and
-/// calling `asking` right before the UAC prompt: not when the settings
-/// cannot give the helper a server and its key, as then there is none.
-/// `None` when it is not asked for (see
+/// What the input helper does for `role`, as said before its UAC
+/// prompt.
+fn helper_purpose(role: &str) -> &'static str {
+    if role == "server" {
+        "to let the cursor go over to a client while a window run as administrator \
+         is in front"
+    } else {
+        "to let the server reach the UAC prompt, the lock and logon screens and \
+         windows run as administrator"
+    }
+}
+
+/// After installing, the first time here when `first`: turns the input
+/// helper on, as the settings of a client or a server want it unless
+/// they say `secure_desktop = off`, waiting up to `wait` for a client's
+/// server's key, and calling `asking` right before the UAC prompt: not when
+/// a client's settings cannot give the helper a server and its key, as then
+/// there is none. `None` when it is not asked for (see
 /// [`crate::service::ask_on_first_install`]).
 pub fn helper_on_first_install(
-    role: &str,
     first: bool,
     wait: Duration,
     asking: impl FnOnce(),
 ) -> Option<Result<(), crate::service::Problem>> {
-    let ask = role == "client"
-        && crate::service::available()
+    let ask = crate::service::available()
         && crate::service::ask_on_first_install(
             first,
             crate::service::wanted(),
@@ -276,7 +286,7 @@ impl Part {
             Part::NotificationName => "notification name",
             Part::NotificationIcon => "notification icon",
             Part::RunningFloe => "running Floe",
-            Part::Helper => "lock screen helper",
+            Part::Helper => "Floe input helper",
             Part::ReceivedFiles => "received files",
             Part::Settings => "settings",
             Part::Permissions => "remembered permissions",
@@ -323,7 +333,7 @@ pub enum Error {
     RegFailed,
     /// Installed at `.0`, but the firewall was not allowed.
     Firewall(PathBuf),
-    /// The lock screen helper refused.
+    /// The input helper refused.
     Helper(crate::service::Problem),
     /// The tool `.0` (with its first argument) failed: what it said.
     Tool(String, String),

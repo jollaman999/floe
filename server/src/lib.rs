@@ -50,6 +50,9 @@ mod drag_escape;
 mod edge;
 mod engine;
 mod filelink;
+pub mod helper;
+#[cfg(windows)]
+pub mod helper_agent;
 mod keymap;
 pub mod layout;
 #[cfg(target_os = "linux")]
@@ -2146,7 +2149,7 @@ where
         let slot = plan.slot_for(&j.name);
         // The older session of this very client in the same place: a cursor
         // on it goes over to this one (a Windows client hands its connection
-        // to its lock screen helper and back).
+        // to its input helper and back).
         let mut handed = None;
         while let Some(i) = self.members.iter().position(|m| {
             m.name.eq_ignore_ascii_case(&j.name) || (slot.is_some() && m.slot == slot)
@@ -3471,7 +3474,7 @@ mod tests {
         let (m, _) = first_motion.recv().expect("no motion");
         assert_eq!((m.x, m.y), (100, 305));
 
-        // The same client again (its lock screen helper): the older
+        // The same client again (its input helper): the older
         // connection closes, and the cursor goes on there, not home.
         let mut second = hello(addr, "a", 1920, 1080);
         assert!(

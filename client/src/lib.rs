@@ -197,7 +197,7 @@ pub fn run_with(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientErro
             filelink::enable(link);
         }
         let screen = session::wait_screen(&events)?;
-        // Takes turns with the lock screen helper when its service runs.
+        // Takes turns with the input helper when its service runs.
         let mode = session::Mode {
             turn: &windesk::UserTurn::new(),
             grace: session::TURN_GRACE,
@@ -215,7 +215,7 @@ pub fn run_with(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientErro
     }
 }
 
-/// The lock screen helper of a Windows client (`floe agent`, run as SYSTEM
+/// The input helper of a Windows client (`floe agent`, run as SYSTEM
 /// in the session at the console by the `Floe` service): connected under
 /// the client's name while the UAC prompt, the lock screen or the logon
 /// screen gets the input, where the user's client cannot inject. Input

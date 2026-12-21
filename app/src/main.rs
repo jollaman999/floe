@@ -196,7 +196,7 @@ enum Command {
     Pair,
     Server,
     Client,
-    /// Not in the usage: the lock screen helper's service and the helper
+    /// Not in the usage: the input helper's service and the helper
     /// itself (service.rs).
     Service,
     Agent,
@@ -520,7 +520,7 @@ fn with_tray(
     // it does.
     let mut changed = false;
     // Whether the input injected here was told dropped (a Windows client
-    // without the lock screen helper, under a window above the user's
+    // without the input helper, under a window above the user's
     // integrity level), once per process.
     let mut told_dropped = false;
     // Whether the cursor held at a client's border by a window above the

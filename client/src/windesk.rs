@@ -1,4 +1,4 @@
-//! Windows desktops for the turns of the user's client and the lock screen
+//! Windows desktops for the turns of the user's client and the input
 //! helper (see `turn`): which desktop gets the input, whether the window in
 //! front there drops the user's client's input, whether this process is in
 //! the session at the console, whether the helper's service runs, and
@@ -31,7 +31,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindow
 use crate::session::Turn;
 use crate::turn::{self, Who};
 
-/// The service that starts the lock screen helper.
+/// The service that starts the input helper.
 pub const SERVICE: &str = "Floe";
 
 /// How long the user's client takes the service's state as it last saw it.
@@ -71,7 +71,7 @@ fn name_of(desk: HDESK) -> Option<String> {
 }
 
 /// The name of the desktop that gets the input, if this process may open it.
-pub(crate) fn input_desktop() -> Option<String> {
+pub fn input_desktop() -> Option<String> {
     let desk = open_input(DESKTOP_READOBJECTS)?;
     let name = name_of(desk);
     // SAFETY: opened above, not set on any thread.
@@ -140,7 +140,7 @@ pub(crate) fn on_console() -> bool {
     known && mine == unsafe { WTSGetActiveConsoleSessionId() }
 }
 
-/// Whether the lock screen helper's service runs. Any user may ask.
+/// Whether the input helper's service runs. Any user may ask.
 pub fn service_running() -> bool {
     let name = wide(SERVICE);
     // SAFETY: the handles are closed before returning; the status is
@@ -205,7 +205,7 @@ impl Turn for UserTurn {
     }
 }
 
-/// The lock screen helper's turn: while another desktop than the user's, or
+/// The input helper's turn: while another desktop than the user's, or
 /// a window in front on the user's that drops the user's client's input,
 /// gets the input in the session at the console.
 pub(crate) struct AgentTurn;
@@ -221,7 +221,7 @@ impl Turn for AgentTurn {
     }
 }
 
-/// The desktop the injecting thread of the lock screen helper is on, kept
+/// The desktop the injecting thread of the input helper is on, kept
 /// the one that gets the input: `SendInput` reaches only the desktop of the
 /// thread that calls it.
 pub(crate) struct Follow {

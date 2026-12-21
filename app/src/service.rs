@@ -1,4 +1,4 @@
-//! The lock screen helper of a Windows client: the input reaches the UAC
+//! The input helper of a Windows client: the input reaches the UAC
 //! prompt, the lock screen and the logon screen too.
 //!
 //! Those are on secure desktops, which only SYSTEM opens, so the user's
@@ -25,6 +25,16 @@
 //! the user's client lets go then, and the server hands the cursor from one
 //! to the other (see the client's `turn`).
 //! It injects input and nothing else: no clipboard, files or drags.
+//!
+//! On a Windows server (`role = server` in the helper's settings, from the
+//! user's settings) the helper reads instead of injecting, and only on the
+//! user's desktop: while a window above the user's integrity level is in
+//! front, Windows keeps the mouse and keyboard from the user's server and
+//! its `SetCursorPos` fails, so the cursor stops at a client's border. The
+//! helper then puts the cursor where the server asks, and hands it the
+//! input while the cursor is on a client (see the server's `helper`). The
+//! UAC prompt and the lock and logon screens are left alone: the server's
+//! own mouse and keyboard reach them as they are.
 //!
 //! The elevated process (`floe service install|config|update|uninstall`) is
 //! this program started through UAC. It reads the user's settings from the
@@ -77,7 +87,7 @@ pub enum Problem {
     /// The elevated process failed with this exit code: why is in
     /// [`log_path`], for administrators.
     Failed(u32),
-    /// The lock screen helper is for Windows only.
+    /// The input helper is for Windows only.
     #[cfg_attr(windows, allow(dead_code))]
     NotWindows,
     /// Where this program is could not be found: what the system said.
@@ -120,7 +130,7 @@ impl std::fmt::Display for Problem {
                 "it did not work (exit code {code}); an administrator can read why in {}",
                 log_path().display()
             ),
-            Problem::NotWindows => f.write_str("the lock screen helper is for Windows"),
+            Problem::NotWindows => f.write_str("the input helper is for Windows"),
             Problem::NoProgram(e) => write!(f, "cannot find this program: {e}"),
             Problem::CannotAsk(e) => write!(f, "cannot ask for administrator approval: {e}"),
             Problem::NotStarted => f.write_str("the elevated program did not start"),
@@ -141,8 +151,28 @@ struct Refusal {
     why: String,
 }
 
-/// The helper's settings file, from the user's settings `cfg`: the same
-/// server and name, and the pairing string with the key of the server, as
+/// The role the helper's settings are made for, from the user's settings
+/// `cfg`: as `role` says, else a server where clients are placed and a
+/// client where a server is named, as `floe install` reads them; `None`
+/// when they say neither.
+fn helper_role(cfg: &config::Config) -> Option<&'static str> {
+    match cfg.role.as_deref() {
+        Some("server") => Some("server"),
+        Some(_) => Some("client"),
+        None if cfg.side.is_some() || !cfg.clients.is_empty() => Some("server"),
+        None if cfg.server.is_some() => Some("client"),
+        None => None,
+    }
+}
+
+/// The helper's settings for a server: the role alone.
+const SERVER_AGENT_TEXT: &str = "# The settings of Floe's input helper, for the server of this\n\
+     # computer's user. Written by `floe service`; only SYSTEM and\n\
+     # Administrators may read this file.\n\
+     role = server\n";
+
+/// The helper's settings file, from the user's settings `cfg`: for a
+/// server, the role alone; for a client, the same server and name, and the pairing string with the key of the server, as
 /// the pairing string names it or as the client took it on first use
 /// (noted in `known`). Without a key the helper would take another server
 /// than the user's client does: refused until one is known.
@@ -151,6 +181,9 @@ fn agent_text_of(
     known: &Path,
     hostname: Option<String>,
 ) -> Result<String, Refusal> {
+    if helper_role(cfg) == Some("server") {
+        return Ok(SERVER_AGENT_TEXT.to_string());
+    }
     let no_settings = |what: &str| Refusal {
         code: NO_SETTINGS,
         why: format!("the settings have no {what}"),
@@ -187,7 +220,7 @@ fn agent_text_of(
         .or(hostname)
         .unwrap_or_else(|| "floe-client".into());
     Ok(format!(
-        "# The settings of Floe's lock screen helper, as the client of this\n\
+        "# The settings of Floe's input helper, as the client of this\n\
          # computer's user has them. Written by `floe service`; only SYSTEM and\n\
          # Administrators may read this file.\n\
          server = {server}\n\
@@ -421,13 +454,13 @@ pub fn update() -> Result<(), Problem> {
 
 #[cfg(not(windows))]
 pub fn command(_args: &[String]) -> std::process::ExitCode {
-    eprintln!("floe: the lock screen helper is for Windows");
+    eprintln!("floe: the input helper is for Windows");
     std::process::ExitCode::FAILURE
 }
 
 #[cfg(not(windows))]
 pub fn agent() -> std::process::ExitCode {
-    eprintln!("floe: the lock screen helper is for Windows");
+    eprintln!("floe: the input helper is for Windows");
     std::process::ExitCode::FAILURE
 }
 
@@ -457,17 +490,17 @@ mod win {
     use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
     use windows_sys::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
     use windows_sys::Win32::System::Services::{
-        ChangeServiceConfig2W, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
-        OpenSCManagerW, OpenServiceW, QueryServiceStatus, RegisterServiceCtrlHandlerExW, SC_ACTION,
-        SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT,
-        SERVICE_ACCEPT_SESSIONCHANGE, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
-        SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION,
-        SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SESSIONCHANGE,
-        SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL,
-        SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING,
-        SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STOPPED,
-        SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus,
-        StartServiceCtrlDispatcherW, StartServiceW,
+        ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
+        CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
+        RegisterServiceCtrlHandlerExW, SC_ACTION, SC_ACTION_RESTART, SC_HANDLE,
+        SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT, SERVICE_ACCEPT_SESSIONCHANGE,
+        SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
+        SERVICE_CONFIG_DESCRIPTION, SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_INTERROGATE,
+        SERVICE_CONTROL_SESSIONCHANGE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
+        SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_NO_CHANGE,
+        SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
+        SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW,
+        SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
     };
     use windows_sys::Win32::System::Threading::{
         CREATE_NO_WINDOW, CreateEventW, CreateProcessAsUserW, GetCurrentProcess,
@@ -478,6 +511,8 @@ mod win {
     use super::*;
 
     const SERVICE: &str = client::windesk::SERVICE;
+    /// The service's name as Windows shows it.
+    const SHOWN_NAME: &str = "Floe input helper";
     /// How often the service looks at the console session and the helper,
     /// besides when told of a session change.
     const LOOK_EVERY: Duration = Duration::from_secs(1);
@@ -774,9 +809,7 @@ mod win {
             stop_service()?;
             fresh_data_dir()?;
             log_to_file(false);
-            log(format!(
-                "installing Floe {OWN_VERSION} as the lock screen helper"
-            ));
+            log(format!("installing Floe {OWN_VERSION} as the input helper"));
             write_conf(&text)?;
             put_program(&fs::read(&exe).map_err(|e| format!("{}: {e}", exe.display()))?)?;
             register()?;
@@ -793,10 +826,11 @@ mod win {
         log_to_file(false);
         let r = (|| -> Result<(), String> {
             if !data_dir().is_dir() || !registered() {
-                return Err("the lock screen helper is not installed".into());
+                return Err("the input helper is not installed".into());
             }
             stop_service()?;
             write_conf(&text)?;
+            describe_registered();
             log("the helper's settings were given again");
             start_service()
         })();
@@ -807,11 +841,12 @@ mod win {
         log_to_file(false);
         let r = (|| -> Result<(), String> {
             if !registered() {
-                return Err("the lock screen helper is not installed".into());
+                return Err("the input helper is not installed".into());
             }
             let program = crate::update::own_release()?;
             stop_service()?;
             put_program(&program)?;
+            describe_registered();
             log(format!("updated to Floe {OWN_VERSION}"));
             start_service()
         })();
@@ -926,7 +961,7 @@ mod win {
             Err(_) => {
                 let bin = program_dir().join("floe.exe");
                 let cmd = wide(format!("\"{}\" service", bin.display()));
-                let (name, shown) = (wide(SERVICE), wide("Floe lock screen helper"));
+                let (name, shown) = (wide(SERVICE), wide(SHOWN_NAME));
                 // SAFETY: the strings live through the call; LocalSystem is
                 // the account when none is named.
                 let h = unsafe {
@@ -955,9 +990,50 @@ mod win {
                 Sc(h)
             }
         };
+        describe(&svc);
+        Ok(())
+    }
+
+    /// Gives the registered service its name, description and restarts on
+    /// failure as this version has them: a service registered by an older
+    /// one keeps its key (`Floe`) and gets the rest here.
+    fn describe_registered() {
+        let svc = manager(SC_MANAGER_ALL_ACCESS).and_then(|m| open_service(&m, SERVICE_ALL_ACCESS));
+        match svc {
+            Ok(svc) => describe(&svc),
+            Err(e) => log(format!("cannot name the service: {e}")),
+        }
+    }
+
+    fn describe(svc: &Sc) {
+        let shown = wide(SHOWN_NAME);
+        // SAFETY: the name lives through the call; the rest is left as it is.
+        let renamed = unsafe {
+            ChangeServiceConfigW(
+                svc.0,
+                SERVICE_NO_CHANGE,
+                SERVICE_NO_CHANGE,
+                SERVICE_NO_CHANGE,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                shown.as_ptr(),
+            )
+        } != 0;
+        if !renamed {
+            log(format!(
+                "cannot name the service {SHOWN_NAME:?}: {}",
+                io::Error::last_os_error()
+            ));
+        }
         let mut text = wide(
-            "Lets the mouse and keyboard of the Floe server reach the UAC prompt, \
-             the lock screen and the logon screen of this computer.",
+            "Floe's input helper: lets the mouse and keyboard of a Floe server reach the \
+             UAC prompt, the lock and logon screens and windows run as administrator of \
+             this computer, or on a Floe server lets the cursor go over to a client while \
+             such a window is in front.",
         );
         let description = SERVICE_DESCRIPTIONW {
             lpDescription: text.as_mut_ptr(),
@@ -986,7 +1062,6 @@ mod win {
                 (&failure as *const SERVICE_FAILURE_ACTIONSW).cast(),
             );
         }
-        Ok(())
     }
 
     /// Waits for the service to be in `state`, up to [`STOP_WAIT`].
@@ -1337,16 +1412,31 @@ mod win {
         let say = |m: &str| eprintln!("floe agent: {m}");
         say(&format!("Floe {OWN_VERSION}"));
         let path = data_dir().join(AGENT_CONF);
-        let cfg = crate::config::load(&path)
-            .map_err(String::from)
-            .and_then(|file| {
-                crate::config::client_settings(
-                    crate::config::Config::default(),
-                    file,
-                    Some(&path),
-                    None,
-                )
-            });
+        let file = crate::config::load(&path).map_err(String::from);
+        if let Ok(f) = &file
+            && f.role.as_deref() == Some("server")
+        {
+            say("the helper of a server");
+            let raised = || {
+                client::windesk::input_desktop().is_some_and(|d| d.eq_ignore_ascii_case("Default"))
+                    && client::windesk::front_raised()
+            };
+            return match server::helper_agent::run(raised) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    say(&e);
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        let cfg = file.and_then(|file| {
+            crate::config::client_settings(
+                crate::config::Config::default(),
+                file,
+                Some(&path),
+                None,
+            )
+        });
         let cfg = match cfg {
             Ok(c) => c,
             Err(e) => {
@@ -1481,6 +1571,40 @@ mod tests {
             agent_text_of(&cfg, &known, None).unwrap_err().code,
             NO_SETTINGS
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_servers_helper_is_given_the_role_alone() {
+        let dir = temp_dir("server");
+        let known = dir.join(config::KNOWN_FILE);
+        for text in [
+            "role = server\n".to_string(),
+            format!("side = right\nsecret = {SECRET}\n"),
+            "client.laptop.side = left\n".to_string(),
+            // The role wins over a server named from before.
+            format!("role = server\nserver = desk.lan\nsecret = {SECRET}\n"),
+        ] {
+            let cfg = config::parse(&text).unwrap();
+            let given = agent_text_of(&cfg, &known, None).unwrap();
+            let back = config::parse(&given).unwrap();
+            assert_eq!(back.role.as_deref(), Some("server"), "{text}");
+            assert_eq!(back.server, None, "{text}");
+            assert_eq!(back.secret, None, "no secret for a server's helper: {text}");
+        }
+        // A client still needs its server, said or not.
+        for text in [
+            "role = client\n".to_string(),
+            format!("role = client\nsecret = {SECRET}\n"),
+            format!("secret = {SECRET}\n"),
+        ] {
+            let cfg = config::parse(&text).unwrap();
+            assert_eq!(
+                agent_text_of(&cfg, &known, None).unwrap_err().code,
+                NO_SETTINGS,
+                "{text}"
+            );
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

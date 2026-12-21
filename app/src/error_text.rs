@@ -915,14 +915,14 @@ impl E {
                 "el sistema no da números aleatorios",
             ],
             E::HelperNotWindows => [
-                "The lock screen helper is for Windows",
-                "잠금 화면 도우미는 Windows 전용입니다",
-                "ロック画面ヘルパーは Windows 専用です",
-                "锁屏助手仅适用于 Windows",
-                "鎖定畫面助手僅適用於 Windows",
-                "Den Sperrbildschirm-Helfer gibt es nur unter Windows",
-                "L'assistant de l'écran de verrouillage est réservé à Windows",
-                "El asistente de la pantalla de bloqueo es solo para Windows",
+                "The input helper is for Windows",
+                "입력 도우미는 Windows 전용입니다",
+                "入力ヘルパーは Windows 専用です",
+                "输入助手仅适用于 Windows",
+                "輸入助手僅適用於 Windows",
+                "Den Eingabehelfer gibt es nur unter Windows",
+                "L'assistant de saisie est réservé à Windows",
+                "El asistente de entrada es solo para Windows",
             ],
             E::HelperNoProgram => [
                 "Cannot find this program: {a}",
@@ -1215,14 +1215,14 @@ impl E {
                 "Floe en ejecución",
             ],
             E::PartHelper => [
-                "lock screen helper",
-                "잠금 화면 도우미",
-                "ロック画面ヘルパー",
-                "锁屏助手",
-                "鎖定畫面助手",
-                "Sperrbildschirm-Helfer",
-                "l'assistant de l'écran de verrouillage",
-                "el asistente de la pantalla de bloqueo",
+                "Floe input helper",
+                "Floe 입력 도우미",
+                "Floe 入力ヘルパー",
+                "Floe 输入助手",
+                "Floe 輸入助手",
+                "Floe-Eingabehelfer",
+                "l'assistant de saisie Floe",
+                "el asistente de entrada de Floe",
             ],
             E::PartReceivedFiles => [
                 "received files",
@@ -2922,7 +2922,7 @@ mod tests {
 
     #[test]
     fn install_and_update_errors_are_said_in_every_language() {
-        // The lock screen helper says its own words in English too.
+        // The input helper says its own words in English too.
         let helper = |e: &InstallError| matches!(e, InstallError::Remove(_, b) if matches!(**b, InstallError::Helper(_)));
         for e in install_errors().iter().filter(|e| !helper(e)) {
             assert_eq!(install(e, Lang::En), e.to_string());

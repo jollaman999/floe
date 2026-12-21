@@ -2186,7 +2186,7 @@ pub(crate) mod tests {
         let mut out = Vec::new();
         assert!(e.on_local_move(&hit(1919, 540), &mut out));
         let v = e.virtual_cursor().unwrap();
-        // The client's lock screen helper connects in place of session 1.
+        // The client's input helper connects in place of session 1.
         live.hand_over(
             0,
             1,
@@ -2520,7 +2520,7 @@ pub(crate) mod tests {
         e.on_raw_motion(100, 0, &mut out);
         assert!(e.on_key(VK_A, 0x1E, false, true, &mut out));
         out.clear();
-        // B connects again (its lock screen helper, say), on a smaller screen.
+        // B connects again (its input helper, say), on a smaller screen.
         let again = Present {
             id: 21,
             size: Size { w: 64, h: 720 },

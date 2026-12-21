@@ -3,8 +3,8 @@
 //! received and ready to paste, one that failed and why, a drag called off.
 //! Also some that do not depend on `notify`: the server or client waits for
 //! the Accessibility permission on macOS, the other side runs a Floe of
-//! another protocol version, and on a Windows client without the lock
-//! screen helper, a window above the user's integrity level drops the input.
+//! another protocol version, and on a Windows client without the input
+//! helper, a window above the user's integrity level drops the input.
 //!
 //! The file copy says what happened as a [`Notice`] (see
 //! `clip::files::notice`); a thread of its own here turns it into a
@@ -418,7 +418,7 @@ impl Planner {
     }
 
     /// A window above the user's integrity level drops the input injected
-    /// on this Windows client, and the lock screen helper is off.
+    /// on this Windows client, and the input helper is off.
     pub fn input_dropped(&self) -> Show {
         Show::Note {
             title: M::InputDropped.text(self.lang).to_owned(),
@@ -882,14 +882,14 @@ impl M {
                 "Hay una ventana de administrador al frente: el cursor no puede pasar al otro equipo",
             ],
             M::CrossUnseenBody => [
-                "While a window run as administrator, such as Task Manager, is in front, Windows keeps the mouse and keyboard from Floe. Click another window, then move the cursor to the other computer again.",
-                "작업 관리자처럼 관리자 권한으로 도는 창이 앞에 있는 동안 Windows는 Floe가 마우스와 키보드를 보지 못하게 합니다. 다른 창을 클릭한 뒤 커서를 다시 다른 컴퓨터로 옮기세요.",
-                "タスク マネージャーのように管理者権限で動くウィンドウが前面にある間、Windows は Floe にマウスとキーボードを見せません。ほかのウィンドウをクリックしてから、もう一度カーソルを別のコンピューターへ移してください。",
-                "当任务管理器等以管理员权限运行的窗口在最前面时，Windows 不让 Floe 读取鼠标和键盘。请先点击其他窗口，再把光标移到另一台电脑。",
-                "當工作管理員等以系統管理員權限執行的視窗在最前面時，Windows 不讓 Floe 讀取滑鼠和鍵盤。請先按一下其他視窗，再把游標移到另一台電腦。",
-                "Solange ein Fenster mit Administratorrechten wie der Task-Manager vorne ist, hält Windows Maus und Tastatur von Floe fern. Klicken Sie ein anderes Fenster an und bewegen Sie den Mauszeiger dann erneut zum anderen Computer.",
-                "Tant qu'une fenêtre lancée en administrateur, comme le Gestionnaire des tâches, est au premier plan, Windows empêche Floe de lire la souris et le clavier. Cliquez sur une autre fenêtre, puis amenez de nouveau le curseur vers l'autre ordinateur.",
-                "Mientras una ventana que se ejecuta como administrador, como el Administrador de tareas, está al frente, Windows no deja que Floe lea el ratón y el teclado. Haga clic en otra ventana y vuelva a llevar el cursor al otro equipo.",
+                "While a window run as administrator, such as Task Manager, is in front, Windows keeps the mouse and keyboard from Floe. Click another window, then move the cursor to the other computer again, or turn on \"Also while a window run as administrator is in front\" in Floe's settings.",
+                "작업 관리자처럼 관리자 권한으로 도는 창이 앞에 있는 동안 Windows는 Floe가 마우스와 키보드를 보지 못하게 합니다. 다른 창을 클릭한 뒤 커서를 다시 다른 컴퓨터로 옮기거나, Floe 설정에서 \"관리자 권한 창이 앞에 있을 때도 조작\"을 켜세요.",
+                "タスク マネージャーのように管理者権限で動くウィンドウが前面にある間、Windows は Floe にマウスとキーボードを見せません。ほかのウィンドウをクリックしてから、もう一度カーソルを別のコンピューターへ移すか、Floe の設定で「管理者として実行中のウィンドウが前面にあるときも操作」をオンにしてください。",
+                "当任务管理器等以管理员权限运行的窗口在最前面时，Windows 不让 Floe 读取鼠标和键盘。请先点击其他窗口，再把光标移到另一台电脑；或在 Floe 设置中打开“以管理员身份运行的窗口在前台时也可操作”。",
+                "當工作管理員等以系統管理員權限執行的視窗在最前面時，Windows 不讓 Floe 讀取滑鼠和鍵盤。請先按一下其他視窗，再把游標移到另一台電腦；或在 Floe 設定中開啟「以系統管理員身分執行的視窗在前景時也可操作」。",
+                "Solange ein Fenster mit Administratorrechten wie der Task-Manager vorne ist, hält Windows Maus und Tastatur von Floe fern. Klicken Sie ein anderes Fenster an und bewegen Sie den Mauszeiger dann erneut zum anderen Computer, oder schalten Sie in den Floe-Einstellungen „Auch wenn ein Fenster mit Administratorrechten im Vordergrund ist“ ein.",
+                "Tant qu'une fenêtre lancée en administrateur, comme le Gestionnaire des tâches, est au premier plan, Windows empêche Floe de lire la souris et le clavier. Cliquez sur une autre fenêtre, puis amenez de nouveau le curseur vers l'autre ordinateur, ou activez « Aussi quand une fenêtre lancée en administrateur est au premier plan » dans les réglages de Floe.",
+                "Mientras una ventana que se ejecuta como administrador, como el Administrador de tareas, está al frente, Windows no deja que Floe lea el ratón y el teclado. Haga clic en otra ventana y vuelva a llevar el cursor al otro equipo, o active \"También cuando hay una ventana ejecutada como administrador al frente\" en los ajustes de Floe.",
             ],
             M::OtherVersion => [
                 "Another version of Floe is already running",

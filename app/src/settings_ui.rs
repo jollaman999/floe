@@ -30,10 +30,10 @@ pub const APP_ID: &str = "floe";
 const SAVED_SHOWN: Duration = Duration::from_millis(2000);
 const SAVED_FADE: Duration = Duration::from_millis(400);
 
-/// How often the settings and info windows look at the lock screen helper.
+/// How often the settings and info windows look at the input helper.
 const HELPER_CHECK_EVERY: Duration = Duration::from_secs(2);
 
-/// Why the lock screen helper was not turned on or off, given the settings
+/// Why the input helper was not turned on or off, given the settings
 /// or updated, in `lang`. What Windows itself said stays as it said it.
 pub(crate) fn helper_problem(p: &crate::service::Problem, lang: Lang) -> String {
     use crate::service::Problem;
@@ -52,7 +52,7 @@ pub(crate) fn helper_problem(p: &crate::service::Problem, lang: Lang) -> String 
     }
 }
 
-/// What the line under the lock screen helper's checkbox says of `gap` in
+/// What the line under the input helper's checkbox says of `gap` in
 /// `lang`, the helper's `version` filled in, and the button that mends it.
 fn gap_text(gap: crate::service::Gap, version: Option<&str>, lang: Lang) -> (String, &'static str) {
     use crate::service::Gap;
@@ -261,6 +261,8 @@ enum T {
     Details,
     SecureDesktop,
     SecureDesktopNote,
+    ServerHelper,
+    ServerHelperNote,
     HelperGive,
     Helper,
     HelperDeclined,
@@ -503,11 +505,19 @@ impl T {
                 "Runs a Floe service as SYSTEM, after asking for administrator approval. Whoever holds the pairing secret can then also answer UAC prompts, type on the lock screen of this computer and type into windows run as administrator (Windows Security, installers), even one someone opened as administrator in a standard account.",
                 "관리자 승인을 받아 Floe 서비스를 SYSTEM 으로 실행합니다. 그러면 페어링 비밀을 가진 사람은 이 컴퓨터의 UAC 창에 답하고 잠금 화면에 입력할 수 있으며, 관리자 권한으로 실행된 창(Windows 보안, 설치 프로그램)에도 입력할 수 있습니다. 표준 계정에서 누군가 관리자 권한으로 열어 둔 창도 마찬가지입니다.",
             ),
-            HelperGive => (
-                "Give the lock screen helper these settings",
-                "잠금 화면 도우미에 이 설정 적용",
+            ServerHelper => (
+                "Also while a window run as administrator is in front",
+                "관리자 권한 창이 앞에 있을 때도 조작",
             ),
-            Helper => ("Lock screen helper", "잠금 화면 도우미"),
+            ServerHelperNote => (
+                "Runs a Floe service as SYSTEM, after asking for administrator approval. While a window run as administrator, such as Task Manager, is in front, Windows keeps the mouse and keyboard from Floe: the service then takes the cursor over to a client and hands Floe what is typed while it is there. A program running under your account could then also read what is typed into windows run as administrator.",
+                "관리자 승인을 받아 Floe 서비스를 SYSTEM 으로 실행합니다. 작업 관리자처럼 관리자 권한으로 실행된 창이 앞에 있으면 Windows 가 마우스와 키보드를 Floe 에 보여 주지 않는데, 그때 이 서비스가 커서를 클라이언트로 넘기고 커서가 거기 있는 동안 치는 입력을 Floe 에 전달합니다. 대신 이 계정으로 실행되는 프로그램도 관리자 권한 창에 치는 입력을 읽을 수 있게 됩니다.",
+            ),
+            HelperGive => (
+                "Give the input helper these settings",
+                "입력 도우미에 이 설정 적용",
+            ),
+            Helper => ("Floe input helper", "Floe 입력 도우미"),
             HelperDeclined => (
                 "The administrator approval was declined",
                 "관리자 승인이 거절되었습니다",
@@ -1295,21 +1305,37 @@ impl T {
                 "Lance un service Floe en tant que SYSTEM, après accord d'un administrateur. Qui détient le secret d'appairage peut alors aussi répondre aux invites UAC de cet ordinateur, taper sur l'écran de verrouillage et taper dans les fenêtres lancées en administrateur (Sécurité Windows, programmes d'installation), même celle que quelqu'un a ouverte en administrateur dans un compte standard.",
                 "Ejecuta un servicio de Floe como SYSTEM, tras la aprobación de un administrador. Quien tenga el secreto de emparejamiento podrá también responder a los avisos de UAC de este equipo, escribir en la pantalla de bloqueo y escribir en las ventanas que se ejecutan como administrador (Seguridad de Windows, instaladores), incluso en una que alguien abrió como administrador en una cuenta estándar.",
             ],
+            ServerHelper => [
+                "管理者として実行中のウィンドウが前面にあるときも操作",
+                "以管理员身份运行的窗口在前台时也可操作",
+                "以系統管理員身分執行的視窗在前景時也可操作",
+                "Auch wenn ein Fenster mit Administratorrechten im Vordergrund ist",
+                "Aussi quand une fenêtre lancée en administrateur est au premier plan",
+                "También cuando hay una ventana ejecutada como administrador al frente",
+            ],
+            ServerHelperNote => [
+                "管理者の承認を得て Floe のサービスを SYSTEM として動かします。タスク マネージャーのように管理者として動くウィンドウが前面にあると、Windows はマウスとキーボードを Floe に見せません。そのときこのサービスがカーソルをクライアントへ移し、カーソルがそこにある間に打った入力を Floe に渡します。その代わり、このアカウントで動くプログラムも、管理者として動くウィンドウに打った入力を読めるようになります。",
+                "经管理员批准后以 SYSTEM 身份运行 Floe 服务。任务管理器等以管理员身份运行的窗口在前台时，Windows 不让 Floe 读取鼠标和键盘；这时该服务会把光标移到客户端，并把光标在那里时输入的内容交给 Floe。代价是，以此账户运行的程序也能读取在管理员窗口中输入的内容。",
+                "經管理員核准後以 SYSTEM 身分執行 Floe 服務。工作管理員等以系統管理員身分執行的視窗在前景時，Windows 不讓 Floe 讀取滑鼠和鍵盤；這時該服務會把游標移到用戶端，並把游標在那裡時輸入的內容交給 Floe。代價是，以此帳戶執行的程式也能讀取在系統管理員視窗中輸入的內容。",
+                "Startet nach Zustimmung eines Administrators einen Floe-Dienst als SYSTEM. Solange ein Fenster mit Administratorrechten wie der Task-Manager im Vordergrund ist, hält Windows Maus und Tastatur von Floe fern: Der Dienst bringt den Mauszeiger dann zum Client und gibt Floe weiter, was getippt wird, während er dort ist. Dafür können Programme unter Ihrem Konto dann auch lesen, was in Fenster mit Administratorrechten getippt wird.",
+                "Lance un service Floe en tant que SYSTEM, après accord d'un administrateur. Tant qu'une fenêtre lancée en administrateur, comme le Gestionnaire des tâches, est au premier plan, Windows empêche Floe de lire la souris et le clavier : le service amène alors le curseur sur le client et transmet à Floe ce qui est tapé pendant qu'il y est. En contrepartie, un programme lancé sous votre compte pourrait aussi lire ce qui est tapé dans les fenêtres lancées en administrateur.",
+                "Ejecuta un servicio de Floe como SYSTEM, tras la aprobación de un administrador. Mientras una ventana que se ejecuta como administrador, como el Administrador de tareas, está al frente, Windows no deja que Floe lea el ratón y el teclado: el servicio lleva entonces el cursor al cliente y pasa a Floe lo que se escribe mientras está allí. A cambio, un programa que se ejecute con su cuenta también podría leer lo que se escribe en las ventanas que se ejecutan como administrador.",
+            ],
             HelperGive => [
-                "ロック画面ヘルパーにこの設定を渡す",
-                "将这些设置交给锁屏助手",
-                "將這些設定交給鎖定畫面助手",
-                "Diese Einstellungen an den Sperrbildschirm-Helfer geben",
-                "Donner ces réglages à l'assistant de l'écran de verrouillage",
-                "Dar estos ajustes al asistente de la pantalla de bloqueo",
+                "入力ヘルパーにこの設定を渡す",
+                "将这些设置交给输入助手",
+                "將這些設定交給輸入助手",
+                "Diese Einstellungen an den Eingabehelfer geben",
+                "Donner ces réglages à l'assistant de saisie",
+                "Dar estos ajustes al asistente de entrada",
             ],
             Helper => [
-                "ロック画面ヘルパー",
-                "锁屏助手",
-                "鎖定畫面助手",
-                "Sperrbildschirm-Helfer",
-                "Assistant de l'écran de verrouillage",
-                "Asistente de la pantalla de bloqueo",
+                "Floe 入力ヘルパー",
+                "Floe 输入助手",
+                "Floe 輸入助手",
+                "Floe-Eingabehelfer",
+                "Assistant de saisie Floe",
+                "Asistente de entrada de Floe",
             ],
             HelperDeclined => [
                 "管理者の承認が拒否されました",
@@ -1610,7 +1636,7 @@ pub struct Form {
     pub notify: bool,
     /// `max_copy_size` as typed (`64G`); empty for none.
     pub max_copy: String,
-    /// A Windows client's lock screen helper is wanted (`secure_desktop`).
+    /// The Windows input helper is wanted (`secure_desktop`).
     pub secure_desktop: bool,
 }
 
@@ -2429,7 +2455,7 @@ pub struct SettingsApp {
     autostart: bool,
     /// What Install, Uninstall or the checkboxes did last.
     install_note: Option<String>,
-    /// The lock screen helper as last looked at (Windows client).
+    /// The input helper as last looked at (Windows client).
     helper: Option<(Instant, crate::service::State)>,
     /// What waits for the user's word, as it would cut off this many file
     /// copies in progress.
@@ -3753,7 +3779,7 @@ impl SettingsApp {
                     }
                 }
             });
-            if crate::service::available() && self.form.role == Role::Client {
+            if crate::service::available() {
                 self.draw_helper(ui);
             }
             if let Some(n) = &self.install_note {
@@ -3763,8 +3789,8 @@ impl SettingsApp {
         self.esc_taken = typing;
     }
 
-    /// Installs as the role on the form; the first time, a client's lock
-    /// screen helper too, as the settings want it unless they say off.
+    /// Installs as the role on the form; the first time, the input
+    /// helper too, as the settings want it unless they say off.
     fn install_now(&mut self) {
         let lang = self.lang;
         let role = match self.form.role {
@@ -3785,7 +3811,7 @@ impl SettingsApp {
         let mut note = install_note(lang, r, started);
         if installed
             && let Some(Err(p)) =
-                crate::install::helper_on_first_install(role, first, Duration::ZERO, || {})
+                crate::install::helper_on_first_install(first, Duration::ZERO, || {})
             && p != crate::service::Problem::Declined
         {
             // Declined, the line under the checkbox says so.
@@ -3806,7 +3832,7 @@ impl SettingsApp {
         self.helper = None;
     }
 
-    /// Turns the lock screen helper on (UAC), as the settings then want it.
+    /// Turns the input helper on (UAC), as the settings then want it.
     /// `was_on`: it was on already, so this installs it again.
     fn helper_on(&mut self, was_on: bool) {
         self.form.secure_desktop = true;
@@ -3824,7 +3850,7 @@ impl SettingsApp {
         self.helper = None;
     }
 
-    /// Turns the lock screen helper off (UAC when it is on), and then the
+    /// Turns the input helper off (UAC when it is on), and then the
     /// settings say off; still on when that did not go.
     fn helper_off(&mut self, was_on: bool) {
         match crate::service::turn_off() {
@@ -3841,7 +3867,7 @@ impl SettingsApp {
         self.helper = None;
     }
 
-    /// The lock screen helper's checkbox (service.rs), as the settings
+    /// The input helper's checkbox (service.rs), as the settings
     /// want it; under it why the helper is not so, with a button that
     /// mends it; and a button to give it the settings when they changed
     /// since.
@@ -3862,7 +3888,11 @@ impl SettingsApp {
             .unwrap_or_default();
         let wanted = self.form.secure_desktop;
         let mut on = wanted;
-        if ui.checkbox(&mut on, t(T::SecureDesktop)).changed() {
+        let (label, note) = match self.form.role {
+            Role::Client => (T::SecureDesktop, T::SecureDesktopNote),
+            Role::Server => (T::ServerHelper, T::ServerHelperNote),
+        };
+        if ui.checkbox(&mut on, t(label)).changed() {
             if on {
                 self.helper_on(state.on);
             } else {
@@ -3889,7 +3919,7 @@ impl SettingsApp {
                 }
             }
         }
-        ui.label(egui::RichText::new(t(T::SecureDesktopNote)).weak().small());
+        ui.label(egui::RichText::new(t(note)).weak().small());
         if state.on && state.stale && ui.button(t(T::HelperGive)).clicked() {
             self.install_note = Some(match crate::service::give_settings() {
                 Ok(()) => t(T::Saved).to_string(),
@@ -5007,7 +5037,7 @@ struct InfoApp {
     asked_at: Option<Instant>,
     /// The update check or install running, and what it said last.
     update: std::sync::Arc<std::sync::Mutex<UpdateState>>,
-    /// The lock screen helper as last looked at, and what updating it said.
+    /// The input helper as last looked at, and what updating it said.
     helper: Option<(Instant, crate::service::State)>,
     helper_note: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// The release to install once the user says the file copies going,

@@ -18,9 +18,10 @@
 //! - `max_copy_size`: the largest copy taken from the other computer, such
 //!   as `64G` (K, M, G, T: binary units), or `off` (default): only the free
 //!   space where it lands limits it
-//! - `secure_desktop`: `on` (default) or `off`, a Windows client's lock
-//!   screen helper: the input also reaches the lock screen and UAC prompts
-//!   (see `service`)
+//! - `secure_desktop`: `on` (default) or `off`, the Windows input
+//!   helper: on a client the input also reaches the lock screen and UAC
+//!   prompts, on a server the cursor also goes over to a client while a
+//!   window run as administrator is in front (see `service`)
 //!
 //! `side`, `align`, `offset` and `server_monitor` place one client next to the
 //! server whatever its name. More clients are placed by name, file only:
@@ -226,7 +227,7 @@ pub struct Config {
     pub notify: Option<bool>,
     /// Largest copy received, in bytes; `None` = off.
     pub max_copy_size: Option<u64>,
-    /// A Windows client's lock screen helper; `None` = on.
+    /// The Windows input helper (client or server); `None` = on.
     pub secure_desktop: Option<bool>,
     /// `client.NAME.*` keys, in the order each name first appears.
     pub clients: Vec<ClientKeys>,
@@ -514,8 +515,8 @@ impl Config {
     /// Whether a server or client running with these settings has to run
     /// again to take `after`, which cuts off the file copies going. Not for
     /// the language, the notifications and the largest copy received, which
-    /// it takes as it goes (`notify::apply_settings`), nor for the lock
-    /// screen helper, which the settings window turns on or off: the rest
+    /// it takes as it goes (`notify::apply_settings`), nor for the input
+    /// helper, which the settings window turns on or off: the rest
     /// is read only as it starts ([`ReadAtStart`]).
     pub fn reruns(&self, after: &Config) -> bool {
         ReadAtStart::of(self) != ReadAtStart::of(after)

@@ -170,7 +170,7 @@ impl std::fmt::Display for Error {
     }
 }
 
-/// For the lock screen helper's log, which says errors as text.
+/// For the input helper's log, which says errors as text.
 impl From<Error> for String {
     fn from(e: Error) -> String {
         e.to_string()
@@ -466,7 +466,7 @@ pub fn own_bundle(me: &Path) -> Result<Vec<u8>, Error> {
 
 /// This very version's program, from its release, checked as an update
 /// is: SHA256SUMS signed by the release key and naming this version's tag,
-/// the program's SHA-256 in it. For the lock screen helper's copy of the
+/// the program's SHA-256 in it. For the input helper's copy of the
 /// program (service.rs), which is not taken from the user's.
 #[cfg(windows)]
 pub fn own_release() -> Result<Vec<u8>, Error> {

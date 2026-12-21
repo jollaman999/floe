@@ -351,7 +351,7 @@ impl Status {
 
     /// Windows client: whether the cursor is here and the system drops the
     /// input injected here, because a window above the user's integrity
-    /// level is in front and the lock screen helper, which could inject
+    /// level is in front and the input helper, which could inject
     /// there, is not running.
     pub fn set_input_dropped(&self, on: bool) {
         self.dropped.store(on, Ordering::Release);

@@ -244,7 +244,7 @@ loss and 2 ms jitter Floe is lowest at both rates, at the median and at the
    (24900 unless changed in the settings), on private, domain and public
    networks alike. After changing the port, press **Install again**.
    On a Windows client, the first install also asks once through UAC for the
-   lock screen helper, a Floe service that lets the server's mouse and
+   input helper, a Floe service that lets the server's mouse and
    keyboard reach the lock screen, UAC prompts and windows run as
    administrator. A window run as administrator that sits behind an ordinary
    window takes input only once you bring it to the front (with Alt+Tab or the
@@ -252,6 +252,15 @@ loss and 2 ms jitter Floe is lowest at both rates, at the median and at the
    settings window says why under **Also on the lock screen and UAC prompts**, with a
    button to install it later. Untick that box (or put
    `secure_desktop = off` in the settings file) to go without it.
+   On a Windows server, the first install asks the same way for the same
+   service, which lets the cursor go over to a client while a window run as
+   administrator, such as Task Manager, is in front: Windows keeps the mouse
+   and keyboard from Floe then. The service reads them only then, and only
+   while the cursor is on a client; a program running under your account
+   could then also read what is typed into windows run as administrator.
+   The server's own UAC prompts and lock and logon screens take its mouse
+   and keyboard as they are. Its box on a server is **Also while a window
+   run as administrator is in front**.
    On macOS, Floe goes to `~/Applications/Floe.app` (installed with
    Homebrew, it runs from where Homebrew put it) and starts at login through
    a launch agent. When macOS asks, allow Floe under System Settings >

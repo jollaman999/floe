@@ -1,4 +1,4 @@
-//! Whose turn it is to be connected on a Windows client whose lock screen
+//! Whose turn it is to be connected on a Windows client whose input
 //! helper runs.
 //!
 //! The user's client injects on the user's desktop (`Default`). The UAC
@@ -18,9 +18,9 @@
 /// Which side asks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Who {
-    /// The user's client; `service`: the lock screen helper's service runs.
+    /// The user's client; `service`: the input helper's service runs.
     User { service: bool },
-    /// The lock screen helper.
+    /// The input helper.
     Agent,
 }
 

@@ -1,0 +1,332 @@
+//! The messages between a Windows server and its input helper.
+//!
+//! While a window of a process above the user's integrity level (an
+//! elevated program such as Task Manager) is in front, Windows calls
+//! neither the server's hooks nor Raw Input, and its `SetCursorPos` fails:
+//! the cursor stops at a client's border. The helper (`floe agent`, run as
+//! SYSTEM in the session at the console by the `Floe` service) is not kept
+//! from them. It keeps a hidden window of the class [`AGENT_CLASS`] and
+//! tells the server that says [`HELLO`] whether such a window is in front
+//! ([`RAISED`]). Then the server puts the cursor where it holds it through
+//! the helper ([`WARP`]), and while the cursor is on a client asks the
+//! helper to hand it the input ([`RELAY`]): the helper hooks the mouse and
+//! keyboard and sends each event to the server's window ([`MOUSE`],
+//! [`KEY`]), which answers whether to swallow it and where to put the
+//! cursor ([`Answer`]). The helper reads nothing while the cursor is on the
+//! server, and nothing on another desktop than the user's (the UAC prompt,
+//! the lock and logon screens), where the server's own input reaches
+//! Windows as it is.
+//!
+//! The windows are each side's own, so the numbers are in the `WM_APP`
+//! range. They fit the 64-bit `WPARAM`, `LPARAM` and `LRESULT` of the one
+//! Windows target.
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+/// The class of the helper's hidden window.
+pub const AGENT_CLASS: &str = "FloeServerHelper";
+
+const WM_APP: u32 = 0x8000;
+/// Server to helper (posted): wparam the server's window. The helper
+/// answers with [`RAISED`].
+pub const HELLO: u32 = WM_APP + 0x40;
+/// Server to helper (posted): wparam the server's window, lparam 1 to hand
+/// it the input, 0 to stop.
+pub const RELAY: u32 = WM_APP + 0x41;
+/// Server to helper (posted): wparam the server's window, lparam the place
+/// ([`pack_xy`]) to put the cursor.
+pub const WARP: u32 = WM_APP + 0x42;
+/// Helper to server (posted): wparam 1 while a window above the user's
+/// integrity level is in front of the user's desktop, else 0.
+pub const RAISED: u32 = WM_APP + 0x43;
+/// Helper to server (sent): a hooked mouse event, wparam [`pack_mouse`],
+/// lparam its place ([`pack_xy`]); the result is an [`Answer`].
+pub const MOUSE: u32 = WM_APP + 0x44;
+/// Helper to server (sent): a hooked key, wparam [`pack_key`], lparam
+/// [`pack_key_flags`]; the result is an [`Answer`].
+pub const KEY: u32 = WM_APP + 0x45;
+/// Helper to itself: stop handing on the input.
+pub const RELAY_OFF: u32 = WM_APP + 0x46;
+
+/// How long the helper waits for the server's answer to an event.
+pub const ANSWER_WAIT: Duration = Duration::from_millis(100);
+/// Unanswered events in a row after which the helper stops handing them on.
+pub const UNANSWERED_MAX: u32 = 10;
+
+/// In `dwExtraInfo` of the input Floe puts in with `SendInput` ("Floe" in
+/// ASCII). The hooks pass it on untouched: it is not the user's, and the
+/// engine must not see it.
+pub const INJECTED: usize = 0x466C_6F65;
+/// In `dwExtraInfo` of the buttons the server sink puts in: passed on like
+/// [`INJECTED`], but its button-ups land wherever the cursor is, not only
+/// on the veil.
+pub const INJECTED_SINK: usize = 0x466C_6F66;
+
+/// Whether `extra` (`dwExtraInfo`) marks input Floe put in.
+pub fn ours(extra: usize) -> bool {
+    extra == INJECTED || extra == INJECTED_SINK
+}
+
+/// A place as an `LPARAM`: x in the low half, y in the high.
+pub fn pack_xy(x: i32, y: i32) -> isize {
+    (u64::from(x as u32) | (u64::from(y as u32) << 32)) as isize
+}
+
+/// The place [`pack_xy`] made.
+pub fn unpack_xy(l: isize) -> (i32, i32) {
+    let l = l as u64;
+    (l as u32 as i32, (l >> 32) as u32 as i32)
+}
+
+/// A mouse hook's message and `mouseData` as a `WPARAM`.
+pub fn pack_mouse(msg: u32, data: u32) -> usize {
+    (u64::from(msg) | (u64::from(data) << 32)) as usize
+}
+
+/// The message and `mouseData` [`pack_mouse`] made.
+pub fn unpack_mouse(w: usize) -> (u32, u32) {
+    let w = w as u64;
+    (w as u32, (w >> 32) as u32)
+}
+
+/// A key's virtual key and scan code as a `WPARAM`.
+pub fn pack_key(vk: u32, scan: u32) -> usize {
+    (u64::from(vk) | (u64::from(scan) << 32)) as usize
+}
+
+/// The virtual key and scan code [`pack_key`] made.
+pub fn unpack_key(w: usize) -> (u32, u32) {
+    unpack_mouse(w)
+}
+
+/// A key's hook flags and time as an `LPARAM`.
+pub fn pack_key_flags(flags: u32, time: u32) -> isize {
+    pack_xy(flags as i32, time as i32)
+}
+
+/// The flags and time [`pack_key_flags`] made.
+pub fn unpack_key_flags(l: isize) -> (u32, u32) {
+    let (f, t) = unpack_xy(l);
+    (f as u32, t as u32)
+}
+
+/// The server's answer to an event the helper handed on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Answer {
+    /// The event goes no further.
+    pub swallow: bool,
+    /// Where to put the cursor before the hook returns.
+    pub warp: Option<(i32, i32)>,
+}
+
+/// The bits of a coordinate in an answer, signed.
+const COORD_BITS: u32 = 24;
+const COORD_MAX: i32 = (1 << (COORD_BITS - 1)) - 1;
+const COORD_MIN: i32 = -(1 << (COORD_BITS - 1));
+
+impl Answer {
+    /// As the `LRESULT` of the event's message: bit 0 swallow, bit 1 a
+    /// place follows, x and y as 24-bit numbers from bit 16 and bit 40. A
+    /// place past what that holds is none.
+    pub fn to_lresult(self) -> isize {
+        let mut r = u64::from(self.swallow);
+        if let Some((x, y)) = self.warp
+            && (COORD_MIN..=COORD_MAX).contains(&x)
+            && (COORD_MIN..=COORD_MAX).contains(&y)
+        {
+            let mask = (1u64 << COORD_BITS) - 1;
+            r |= 2 | ((x as u64 & mask) << 16) | ((y as u64 & mask) << 40);
+        }
+        r as isize
+    }
+
+    /// The answer [`Answer::to_lresult`] made.
+    pub fn from_lresult(r: isize) -> Answer {
+        let r = r as u64;
+        let coord = |at: u32| (((r >> at) as i64) << (64 - COORD_BITS) >> (64 - COORD_BITS)) as i32;
+        Answer {
+            swallow: r & 1 != 0,
+            warp: (r & 2 != 0).then(|| (coord(16), coord(40))),
+        }
+    }
+}
+
+/// Whether the server wants the helper to hand it the input: the helper is
+/// there, a window above the user's integrity level is in front, and the
+/// cursor is on a client. On the server the input stays unread.
+pub fn relay_wanted(linked: bool, raised: bool, remote: bool) -> bool {
+    linked && raised && remote
+}
+
+/// Whether the server looks for the cursor at a client's border itself:
+/// with a window above the user's integrity level in front, its hook does
+/// not see the cursor get there.
+pub fn polls(linked: bool, raised: bool, remote: bool) -> bool {
+    linked && raised && !remote
+}
+
+/// An event the helper handed on, as both hooks see it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    Mouse { msg: u32, data: u32, x: i32, y: i32 },
+    Key { vk: u32, flags: u32, time: u32 },
+}
+
+/// How long an event handed on and let through is remembered.
+const PASSED_FOR: Duration = Duration::from_millis(100);
+
+/// The events the helper handed on and the server let through, which the
+/// server's own hook may see next (the window above its integrity level
+/// left the front meanwhile): it skips them once.
+#[derive(Debug, Default)]
+pub struct Passed(VecDeque<(Instant, Event)>);
+
+impl Passed {
+    /// Notes `ev`, let through at `now`.
+    pub fn note(&mut self, ev: Event, now: Instant) {
+        self.forget_before(now);
+        if self.0.len() >= 64 {
+            self.0.pop_front();
+        }
+        self.0.push_back((now, ev));
+    }
+
+    /// Whether `ev`, seen by the server's own hook at `now`, was handed on
+    /// already; forgotten then.
+    pub fn take(&mut self, ev: Event, now: Instant) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        self.forget_before(now);
+        match self.0.iter().position(|(_, e)| *e == ev) {
+            Some(i) => {
+                self.0.remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn forget_before(&mut self, now: Instant) {
+        while self
+            .0
+            .front()
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) > PASSED_FOR)
+        {
+            self.0.pop_front();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn places_and_events_read_back_as_packed() {
+        for (x, y) in [(0, 0), (1279, 799), (-1920, -5), (i32::MAX, i32::MIN)] {
+            assert_eq!(unpack_xy(pack_xy(x, y)), (x, y));
+        }
+        assert_eq!(
+            unpack_mouse(pack_mouse(0x020A, 0xFF88_0000)),
+            (0x020A, 0xFF88_0000)
+        );
+        assert_eq!(unpack_key(pack_key(0x41, 0x1E)), (0x41, 0x1E));
+        assert_eq!(
+            unpack_key_flags(pack_key_flags(0x81, 0xFFFF_FFF0)),
+            (0x81, 0xFFFF_FFF0)
+        );
+    }
+
+    #[test]
+    fn an_answer_reads_back_as_given() {
+        let cases = [
+            Answer::default(),
+            Answer {
+                swallow: true,
+                warp: None,
+            },
+            Answer {
+                swallow: true,
+                warp: Some((640, 400)),
+            },
+            Answer {
+                swallow: false,
+                warp: Some((-3840, -1)),
+            },
+            Answer {
+                swallow: true,
+                warp: Some((COORD_MAX, COORD_MIN)),
+            },
+        ];
+        for a in cases {
+            assert_eq!(Answer::from_lresult(a.to_lresult()), a, "{a:?}");
+        }
+        // Past 24 bits: no place, rather than a wrong one.
+        let far = Answer {
+            swallow: true,
+            warp: Some((COORD_MAX + 1, 0)),
+        };
+        assert_eq!(
+            Answer::from_lresult(far.to_lresult()),
+            Answer {
+                swallow: true,
+                warp: None
+            }
+        );
+        assert_eq!(Answer::from_lresult(0), Answer::default());
+    }
+
+    #[test]
+    fn the_input_is_handed_on_only_while_the_cursor_is_on_a_client() {
+        assert!(relay_wanted(true, true, true));
+        assert!(!relay_wanted(true, true, false), "on the server");
+        assert!(!relay_wanted(true, false, true), "nothing raised in front");
+        assert!(!relay_wanted(false, true, true), "no helper");
+        assert!(polls(true, true, false));
+        assert!(!polls(true, true, true));
+        assert!(!polls(true, false, false));
+        assert!(!polls(false, true, false));
+        for linked in [false, true] {
+            for raised in [false, true] {
+                for remote in [false, true] {
+                    assert!(
+                        !(relay_wanted(linked, raised, remote) && polls(linked, raised, remote)),
+                        "{linked} {raised} {remote}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_event_let_through_is_skipped_once_by_the_servers_own_hook() {
+        let t = Instant::now();
+        let mut p = Passed::default();
+        let mv = Event::Mouse {
+            msg: 0x200,
+            data: 0,
+            x: 10,
+            y: 20,
+        };
+        let key = Event::Key {
+            vk: 0x41,
+            flags: 0,
+            time: 7,
+        };
+        assert!(!p.take(mv, t));
+        p.note(mv, t);
+        assert!(!p.take(key, t), "another event");
+        assert!(p.take(mv, t + Duration::from_millis(5)));
+        assert!(!p.take(mv, t + Duration::from_millis(6)), "only once");
+        p.note(key, t);
+        assert!(
+            !p.take(key, t + PASSED_FOR + Duration::from_millis(1)),
+            "too long ago"
+        );
+        assert!(!ours(0));
+        assert!(ours(INJECTED));
+        assert!(ours(INJECTED_SINK));
+    }
+}

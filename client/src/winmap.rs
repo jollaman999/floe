@@ -226,7 +226,7 @@ impl Repeating {
         }
     }
 
-    /// [`Repeating::handle`] off this side's turn (the lock screen helper
+    /// [`Repeating::handle`] off this side's turn (the input helper
     /// while the input is the user's client's): nothing is pressed, so
     /// nothing pressed now is held either, and only the releases of what was
     /// held go out. The server's release of a click that brought a window of
