@@ -20,6 +20,9 @@ use crate::error_text::E;
 use crate::layout::{self, Of, Placement, Rect, Screen};
 use crate::layout_conf;
 
+/// How many screen layout profiles the settings window makes at most.
+pub const MAX_PROFILES: usize = 20;
+
 /// The application name eframe runs the window under.
 pub const TITLE: &str = "Floe settings";
 /// The name the window gives the desktop (Wayland app id, X11 class).
@@ -382,6 +385,7 @@ enum T {
     AskRemoveProfile,
     ProfileTaken,
     ProfileNameMade,
+    ProfilesFull,
 }
 
 impl T {
@@ -744,6 +748,10 @@ impl T {
             ProfileNameMade => (
                 "Use up to {max} characters, without . # or =",
                 ". # = 없이 {max}자까지 씁니다",
+            ),
+            ProfilesFull => (
+                "There are {max} profiles, the most there can be: remove one to add another",
+                "프로필은 {max}개까지 만들 수 있습니다. 하나를 삭제하면 다시 추가할 수 있습니다",
             ),
         };
         match lang {
@@ -1960,6 +1968,14 @@ impl T {
                 "{max} caractères au plus, sans . # ni =",
                 "Hasta {max} caracteres, sin . # ni =",
             ],
+            ProfilesFull => [
+                "プロファイルは {max} 個まで作れます。1 つ削除すると追加できます",
+                "最多可以有 {max} 个方案：删除一个后才能再添加",
+                "最多可以有 {max} 個方案：刪除一個後才能再新增",
+                "Es gibt schon {max} Profile, mehr geht nicht: eines löschen, um ein neues anzulegen",
+                "Il y a déjà {max} profils, le maximum : supprimez-en un pour en ajouter un autre",
+                "Ya hay {max} perfiles, el máximo: quite uno para añadir otro",
+            ],
         };
         match lang {
             Lang::Ja => ja,
@@ -2286,6 +2302,12 @@ impl Form {
             .map(|n| T::ProfileNumbered.text(lang).replace("{n}", &n.to_string()))
             .find(|name| self.check_profile_name(name, lang, false).is_ok())
             .unwrap_or_default()
+    }
+
+    /// Whether another profile may be made: at most [`MAX_PROFILES`],
+    /// counting the one in use. A file with more keeps them all.
+    pub fn can_add_profile(&self) -> bool {
+        self.profiles.len() + 1 < MAX_PROFILES
     }
 
     /// Makes a profile `name` (checked) with the layout in use, and uses it.
@@ -5998,9 +6020,16 @@ impl SettingsApp {
                     self.profile_error = None;
                     self.asking = Some((Ask::RemoveProfile, 0));
                 }
+                let can_add = self.form.can_add_profile();
+                let why = if can_add {
+                    t(T::ProfileAddHelp).to_string()
+                } else {
+                    t(T::ProfilesFull).replace("{max}", &MAX_PROFILES.to_string())
+                };
                 if ui
-                    .button(t(T::Add))
-                    .on_hover_text(t(T::ProfileAddHelp))
+                    .add_enabled(can_add, egui::Button::new(t(T::Add)))
+                    .on_hover_text(why.clone())
+                    .on_disabled_hover_text(why)
                     .clicked()
                 {
                     self.profile_edit = Some((ProfileEdit::Add, self.form.new_profile_name(lang)));
@@ -8753,6 +8782,31 @@ mod tests {
         };
         let e = bad.changes().unwrap_err();
         assert_eq!(e.row(), Some("max_copy_size"), "{e:?}");
+    }
+
+    #[test]
+    fn no_more_than_twenty_profiles_are_made_but_more_in_a_file_stay() {
+        let ko = Lang::Ko;
+        let mut f = server_form();
+        for _ in 1..MAX_PROFILES {
+            assert!(f.can_add_profile());
+            let name = f.new_profile_name(ko);
+            f.add_profile(f.check_profile_name(&name, ko, false).unwrap());
+        }
+        assert_eq!(f.profile_names().len(), MAX_PROFILES);
+        assert!(!f.can_add_profile(), "the twentieth is the last");
+        f.remove_profile();
+        assert!(f.can_add_profile(), "one removed, one may be added");
+        // A file that holds more is read in full.
+        for n in 0..5 {
+            f.profiles.push((format!("more {n}"), f.screens.clone()));
+        }
+        assert_eq!(f.profile_names().len(), MAX_PROFILES + 4);
+        assert!(!f.can_add_profile());
+        let full = T::ProfilesFull
+            .text(ko)
+            .replace("{max}", &MAX_PROFILES.to_string());
+        assert!(full.contains("20"), "{full}");
     }
 
     #[test]
