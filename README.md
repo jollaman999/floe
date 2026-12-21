@@ -94,6 +94,12 @@ sleep in the 8 ms between moves. On a clean network Floe also has the lowest
 loss and 2 ms jitter Floe is lowest at both rates, at the median and at the
 99th percentile.
 
+A program that hooks every mouse move of the whole system, such as
+Volumouse, slows the cursor on both sides: Windows hands each move, read on the
+server or put in on a client, to that hook first. On a Windows client with such
+a program, a stroke drawn with a button held can lag and cut corners; closing it
+brings the cursor back to speed.
+
 ## Features
 
 - Cross at the screen edge: move the cursor past the edge you set and it
@@ -389,7 +395,8 @@ as on Windows, and a client can sit next to any of them or next to another
 client. A layout can be kept as a profile: the list at the top right of the
 screen layout card switches between profiles, and the server takes the one
 picked at once. **Add** makes a new profile from the layout shown, the pencil
-renames the one in use, and **Remove** deletes it (the last one stays).
+renames the one in use, and **Remove** deletes it (the last one stays). Up to
+twenty profiles can be made.
 
 On Windows, where OpenGL 2.0 is missing, as over Remote Desktop or in a
 virtual machine without a graphics driver, the windows are drawn with wgpu and
