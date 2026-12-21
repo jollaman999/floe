@@ -14,6 +14,8 @@
 //! toplevel in the dock until it goes, unmapped or not. The injected
 //! button-up drops it; the target reads the list and `dnd_finished` ends it
 //! (a `cancelled` right after is the compositor retiring the source).
+//! The source's `target` and `action` events tell whether the window under
+//! the cursor takes the drop ([`DragSink::taking`]).
 //! [`WaylandSink::cancel`] destroys the data source, which ends the drag
 //! without a drop. A copy still coming in drops at once (`begin_streamed`)
 //! as in the X11 sink. The lease on the copy ([`DragSink::keep`]) is let
@@ -70,7 +72,7 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
 use crate::Log;
-use crate::sink::{DragSink, Kept, Landing, Lease};
+use crate::sink::{DragSink, Kept, Landing, Lease, Taking};
 use crate::sink_x11::format_uri_list;
 use crate::stream::Feed;
 use crate::stream_linux::{CalledOff, Mount};
@@ -138,6 +140,8 @@ pub struct WaylandSink {
     repress: Option<Repress>,
     /// The mount of the drag begun last, while it may be called off.
     mount: Option<CalledOff>,
+    /// What the target under the cursor said of the drag begun last.
+    taking: Option<Arc<Taking>>,
 }
 
 impl WaylandSink {
@@ -150,6 +154,7 @@ impl WaylandSink {
             held: None,
             repress: None,
             mount: None,
+            taking: None,
         }
     }
 
@@ -183,6 +188,8 @@ impl WaylandSink {
         let (tx, rx) = mpsc::channel();
         let kept = Arc::new(Kept::default());
         let done = kept.clone();
+        let taking = Arc::new(Taking::default());
+        let said = taking.clone();
         thread::Builder::new()
             .name("drag-wayland".into())
             .spawn(move || {
@@ -195,6 +202,7 @@ impl WaylandSink {
                     Ok((conn, queue, mut st)) => {
                         st.asks = Asks::new(ready);
                         st.repress = repress;
+                        st.taking = said;
                         // A drag that never began is not told: `begin`
                         // failed, and the core may try again.
                         if run(conn, queue, st, &ready_tx, &rx, &mut told, &done) {
@@ -212,6 +220,7 @@ impl WaylandSink {
             Ok(Ok(())) => {
                 self.cmds = Some(tx);
                 self.kept = Some(kept);
+                self.taking = Some(taking);
                 Ok(())
             }
             Ok(Err(e)) => Err(e),
@@ -280,6 +289,10 @@ impl DragSink for WaylandSink {
 
     fn press_after_begin(&self) -> bool {
         true
+    }
+
+    fn taking(&self) -> Option<bool> {
+        self.taking.as_ref()?.get()
     }
 
     fn landing(&mut self, landing: Landing) {
@@ -362,6 +375,9 @@ struct St {
     /// How the drag ended, when that is known: the target took the drop,
     /// or nothing did.
     took: Option<bool>,
+    /// What the target under the cursor said; see [`DragSink::taking`].
+    said: Said,
+    taking: Arc<Taking>,
 }
 
 impl St {
@@ -403,6 +419,8 @@ impl St {
             asks: Asks::new(true),
             over: None,
             took: None,
+            said: Said::default(),
+            taking: Arc::default(),
         };
         queue.roundtrip(&mut st).map_err(|e| e.to_string())?;
         let (Some(compositor), Some(_), Some(seat), Some(ddm)) = (
@@ -594,6 +612,35 @@ impl<T> Asks<T> {
     fn cancel(&mut self) {
         self.closed = true;
         self.waiting.clear();
+    }
+}
+
+/// What the target under the cursor said of the drop, from the drag
+/// source's events; see [`DragSink::taking`].
+#[derive(Debug, Default)]
+struct Said {
+    /// It accepts a type of the drag (`target`).
+    accepts: Option<bool>,
+    /// The compositor chose an action for the drop (`action`).
+    acts: Option<bool>,
+}
+
+impl Said {
+    fn target(&mut self, mime: Option<&str>) {
+        self.accepts = Some(mime.is_some());
+    }
+
+    fn action(&mut self, action: DndAction) {
+        self.acts = Some(!action.is_empty());
+    }
+
+    /// Mutter sends a `target` of none as the drag leaves a surface, so a
+    /// drag over the top bar or a bare desktop is told as not taken.
+    fn taking(&self) -> Option<bool> {
+        match self.accepts? {
+            true => Some(self.acts != Some(false)),
+            false => Some(false),
+        }
     }
 }
 
@@ -908,6 +955,16 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for St {
                     st.asked(fd);
                 }
             }
+            wl_data_source::Event::Target { mime_type } => {
+                st.said.target(mime_type.as_deref());
+                st.taking.set(st.said.taking());
+            }
+            wl_data_source::Event::Action {
+                dnd_action: WEnum::Value(action),
+            } => {
+                st.said.action(action);
+                st.taking.set(st.said.taking());
+            }
             wl_data_source::Event::DndDropPerformed => {
                 st.dropped = true;
                 st.over = Some(true);
@@ -976,6 +1033,31 @@ mod tests {
         assert!(!starts(Released, false));
         assert!(!starts(Pressed, true));
         assert!(starts(Released, true));
+    }
+
+    #[test]
+    fn a_target_takes_the_drop_once_it_accepts_with_an_action() {
+        let mut s = Said::default();
+        assert_eq!(s.taking(), None, "nothing said yet");
+        // The drag left Floe's own surface: no target yet.
+        s.target(None);
+        assert_eq!(s.taking(), Some(false));
+        // A window that takes files.
+        s.action(DndAction::Copy);
+        s.target(Some(URI_LIST));
+        assert_eq!(s.taking(), Some(true));
+        // It accepts, but no action was agreed: no drop.
+        s.action(DndAction::empty());
+        assert_eq!(s.taking(), Some(false));
+        s.action(DndAction::Move);
+        assert_eq!(s.taking(), Some(true));
+        // The top bar or a bare desktop.
+        s.target(None);
+        assert_eq!(s.taking(), Some(false));
+        // A compositor that tells no action (a version 1 source).
+        let mut s = Said::default();
+        s.target(Some(URI_LIST));
+        assert_eq!(s.taking(), Some(true));
     }
 
     #[test]
