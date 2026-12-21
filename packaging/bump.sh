@@ -26,8 +26,13 @@ sum() {
 }
 win="$(sum floe-windows-x86_64.exe)"
 lin="$(sum floe-linux-x86_64)"
-arm="$(sum floe-macos-aarch64)"
-x86="$(sum floe-macos-x86_64)"
+# The macOS programs may come to the release after the rest (its runners can
+# keep a release waiting): without them the Homebrew formula stays as it is.
+arm="" x86=""
+if grep -q ' floe-macos-aarch64$' "$tmp/SHA256SUMS" && grep -q ' floe-macos-x86_64$' "$tmp/SHA256SUMS"; then
+    arm="$(sum floe-macos-aarch64)"
+    x86="$(sum floe-macos-x86_64)"
+fi
 lic="$(sha256sum "$tmp/LICENSE" | awk '{ print $1 }')"
 winu="$(printf '%s' "$win" | tr 'a-f' 'A-F')"
 
@@ -73,7 +78,8 @@ rm -f -- "$tmp/SRCINFO.new"
 
 # Homebrew: urls, and the sha256 line right after each url (Homebrew reads the
 # version from the url; a version line fails brew audit as redundant)
-sed -E -i \
+[ -z "$arm" ] && echo "no macOS programs in the release yet: the Homebrew formula is left as it is"
+[ -n "$arm" ] && sed -E -i \
     -e "s|$dl|$newdl|" \
     -e "/floe-macos-aarch64\"/{n;s|(sha256 \")[0-9a-f]{64}|\1$arm|;}" \
     -e "/floe-macos-x86_64\"/{n;s|(sha256 \")[0-9a-f]{64}|\1$x86|;}" \
@@ -83,7 +89,7 @@ sed -E -i \
 echo "bumped to $ver"
 echo "  windows $win"
 echo "  linux   $lin"
-echo "  macos-a $arm"
-echo "  macos-x $x86"
+echo "  macos-a ${arm:-not in the release yet}"
+echo "  macos-x ${x86:-not in the release yet}"
 echo "  LICENSE $lic"
 echo "review with: git -C \"$here\" diff -- ."

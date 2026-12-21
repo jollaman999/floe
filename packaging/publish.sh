@@ -65,7 +65,11 @@ push_copy() {
 }
 
 step "Homebrew tap"
-push_copy homebrew-floe "$here/homebrew/floe.rb" Formula/floe.rb || fail "Homebrew tap"
+if grep -q "/download/v$ver/" "$here/homebrew/floe.rb"; then
+    push_copy homebrew-floe "$here/homebrew/floe.rb" Formula/floe.rb || fail "Homebrew tap"
+else
+    echo "skipped: the macOS programs are not in the release yet; run this again once they are"
+fi
 
 step "Scoop bucket"
 push_copy scoop-floe "$here/scoop/floe.json" bucket/floe.json || fail "Scoop bucket"
