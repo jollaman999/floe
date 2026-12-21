@@ -14,14 +14,16 @@
 //! `dnd_finished` ends it (a `cancelled` right after is the compositor
 //! retiring the source). [`WaylandSink::cancel`] destroys the data source,
 //! which ends the drag without a drop. A copy still coming in drops at
-//! once (`begin_streamed`) as in the X11 sink.
+//! once (`begin_streamed`) as in the X11 sink. The lease on the copy
+//! ([`DragSink::keep`]) is let go of once the drag thread is done, when
+//! other programs have seen the last of the drag.
 
 use std::fs::File;
 use std::io::Write;
 use std::os::fd::AsFd;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -37,7 +39,7 @@ use wayland_client::{
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
-use dnd::sink::DragSink;
+use dnd::sink::{DragSink, Lease};
 use dnd::sink_x11::format_uri_list;
 use dnd::stream::Feed;
 use dnd::stream_linux::Mount;
@@ -63,9 +65,41 @@ enum Cmd {
     Cancel,
 }
 
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Where a drag thread holds the lease of its drag: whether the thread is
+/// done, and the lease until it is.
+#[derive(Default)]
+struct Kept(Mutex<(bool, Option<Lease>)>);
+
+impl Kept {
+    fn keep(&self, lease: Lease) {
+        let mut k = lock(&self.0);
+        if k.0 {
+            drop(k);
+            drop(lease);
+        } else {
+            k.1 = Some(lease);
+        }
+    }
+
+    fn done(&self) {
+        let lease = {
+            let mut k = lock(&self.0);
+            k.0 = true;
+            k.1.take()
+        };
+        drop(lease);
+    }
+}
+
 /// The Wayland drag sink; see the module comment.
 pub(crate) struct WaylandSink {
     cmds: Option<Sender<Cmd>>,
+    /// Where the thread of the drag begun last keeps its lease.
+    kept: Option<Arc<Kept>>,
     /// Copies still coming in can be mounted to drop at once.
     streams: bool,
 }
@@ -74,6 +108,7 @@ impl WaylandSink {
     pub fn new() -> WaylandSink {
         WaylandSink {
             cmds: None,
+            kept: None,
             streams: dnd::stream_linux::ready(|args| log(args.to_string())),
         }
     }
@@ -87,18 +122,24 @@ impl DragSink for WaylandSink {
         let list = format_uri_list(&paths);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (tx, rx) = mpsc::channel();
+        let kept = Arc::new(Kept::default());
+        let done = kept.clone();
         thread::Builder::new()
             .name("drag-wayland".into())
-            .spawn(move || match St::open(list) {
-                Ok((conn, queue, st)) => run(conn, queue, st, &ready_tx, &rx),
-                Err(e) => {
-                    let _ = ready_tx.send(Err(e));
+            .spawn(move || {
+                match St::open(list) {
+                    Ok((conn, queue, st)) => run(conn, queue, st, &ready_tx, &rx),
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                    }
                 }
+                done.done();
             })
             .map_err(|e| format!("cannot start the drag thread: {e}"))?;
         match ready_rx.recv_timeout(READY_WAIT + Duration::from_millis(500)) {
             Ok(Ok(())) => {
                 self.cmds = Some(tx);
+                self.kept = Some(kept);
                 Ok(())
             }
             Ok(Err(e)) => Err(e),
@@ -132,6 +173,13 @@ impl DragSink for WaylandSink {
 
     fn press_after_begin(&self) -> bool {
         true
+    }
+
+    fn keep(&mut self, lease: Lease) {
+        match self.kept.take() {
+            Some(k) => k.keep(lease),
+            None => drop(lease),
+        }
     }
 }
 

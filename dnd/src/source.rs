@@ -26,6 +26,12 @@ pub trait CursorState: Send + Sync {
     fn caught_up(&self, n: u64) {
         let _ = n;
     }
+
+    /// Whether a drag may be on its way to the border the source watches: a
+    /// button is held with the cursor near it. Always, by default.
+    fn near(&self) -> bool {
+        true
+    }
 }
 
 /// Called by a source with the files of a drag; see [`DragSource::start`].
@@ -74,6 +80,12 @@ impl OnFiles {
     /// was handled (and its files reported).
     pub fn caught_up(&self, n: u64) {
         self.state.caught_up(n);
+    }
+
+    /// Whether a drag may be on its way to the border the source watches
+    /// (see [`CursorState::near`]).
+    pub fn near(&self) -> bool {
+        self.state.near()
     }
 }
 

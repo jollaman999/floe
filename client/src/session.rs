@@ -21,7 +21,7 @@ use proto::{
 
 use crate::cliplink::ClipLink;
 use crate::drag::{self, DragHost};
-use crate::drag_out::{self, DragOut};
+use crate::drag_out::{self, DragOut, Pointer};
 use crate::inject::{Cmd, CmdSender, DirectMotion, Screen};
 use crate::{ClientConfig, ClientError};
 use proto::sock::PrivateClone;
@@ -580,6 +580,7 @@ impl Connection {
                 }),
             )
         };
+        drag_out.set_screen(b.w, b.h);
         let drag = {
             let out = out_tx.clone();
             let host = DragHost {
@@ -600,9 +601,10 @@ impl Connection {
 
         let motion = {
             let (stop, cmds, direct) = (stop.clone(), inj.cmds.clone(), inj.direct.clone());
+            let pointer = drag_out.pointer();
             thread::Builder::new()
                 .name("motion".into())
-                .spawn(move || motion_loop(receiver, sender, cmds, direct, &stop))?
+                .spawn(move || motion_loop(receiver, sender, cmds, direct, &pointer, &stop))?
         };
         let writer = {
             let (stop, slot) = (stop.clone(), clip_slot.clone());
@@ -988,6 +990,7 @@ fn motion_loop(
     mut keepalive: MotionSender,
     cmds: CmdSender,
     direct: Option<Arc<dyn DirectMotion>>,
+    pointer: &Pointer,
     stop: &AtomicBool,
 ) {
     proto::prio::raise_current_thread("motion in");
@@ -1037,6 +1040,7 @@ fn motion_loop(
                 // Injected right here when nothing sent before it waits for
                 // the injector thread; queued behind it otherwise.
                 let (x, y) = latest;
+                pointer.moved(x, y);
                 if !direct.as_ref().is_some_and(|d| d.motion(x, y))
                     && cmds.send(Cmd::Motion { x, y }).is_err()
                 {

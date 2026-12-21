@@ -18,8 +18,15 @@
 //! still see its drag. Then the sources that report late catch up
 //! ([`DragSource::catches_up`]), and a source that saw it has to see it go.
 //! Until all that, a drag of files all in one of its folders is that drag.
+//!
+//! A source that needs it learns whether a drag may be on its way to its
+//! border ([`CursorState::near`]): a button the server put in is held, the
+//! cursor (from `Enter` and the motion channel, [`Pointer`]) is within
+//! `NEAR` of that border, and the button is not the one of the sink's drag
+//! (no lease on a copy is held).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -35,6 +42,13 @@ const SIDES: [Side; 4] = [Side::Left, Side::Right, Side::Top, Side::Bottom];
 /// How long after a drag was seen at a border a crossing with none over it
 /// still ends that drag here.
 const RECENT: Duration = Duration::from_secs(2);
+/// How close to a border, in pixels, the cursor with a button held counts
+/// as a drag on its way there: on GNOME the drop target comes up then, and
+/// lies next to the dock or the top bar, which the drag still has to reach
+/// and cross.
+const NEAR: i32 = 320;
+/// [`Shared::at`] when the cursor position is not known.
+const NOWHERE: u64 = u64::MAX;
 
 fn log(msg: impl AsRef<str>) {
     eprintln!("{} client: {}", crate::APP, msg.as_ref());
@@ -116,6 +130,31 @@ fn path_key(path: &Path) -> String {
         .to_lowercase()
         .trim_end_matches('/')
         .to_string()
+}
+
+/// Whether the cursor at `at` on a screen of `size` is within `NEAR` of its
+/// `side` border; true when either is not known.
+fn near(side: Side, at: Option<(i32, i32)>, size: Option<(u32, u32)>) -> bool {
+    let (Some((x, y)), Some((w, h))) = (at, size) else {
+        return true;
+    };
+    let (w, h) = (i64::from(w), i64::from(h));
+    let (x, y, near) = (i64::from(x), i64::from(y), i64::from(NEAR));
+    match side {
+        Side::Left => x < near,
+        Side::Right => x >= w - near,
+        Side::Top => y < near,
+        Side::Bottom => y >= h - near,
+    }
+}
+
+/// `(x, y)` in one word, for [`Shared::at`].
+fn pack(x: i32, y: i32) -> u64 {
+    (u64::from(x as u32) << 32) | u64::from(y as u32)
+}
+
+fn unpack(v: u64) -> Option<(i32, i32)> {
+    (v != NOWHERE).then_some(((v >> 32) as u32 as i32, v as u32 as i32))
 }
 
 /// Whether every one of `paths` is in one of `dirs` (the sink's folders).
@@ -202,6 +241,19 @@ pub(crate) fn system() -> System {
                 sink_dirs: Box::new(|id| dnd::stream_linux::drag_dir(id).into_iter().collect()),
             };
         }
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            return System {
+                source: Box::new(|| {
+                    Some(
+                        Box::new(dnd::source_wayland::WaylandSource::holding(|args| {
+                            log(args.to_string())
+                        })) as Box<dyn DragSource>,
+                    )
+                }),
+                monitors: Box::new(dnd::source_wayland::monitors),
+                sink_dirs: Box::new(|id| dnd::stream_linux::drag_dir(id).into_iter().collect()),
+            };
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -257,6 +309,10 @@ struct Seen {
     away: bool,
     /// How many times the cursor left this screen.
     crossings: u64,
+    /// The buttons the server holds down here, a bit each.
+    buttons: u32,
+    /// The size of this screen, as the server's positions see it.
+    size: Option<(u32, u32)>,
 }
 
 impl Seen {
@@ -291,6 +347,9 @@ struct Shared {
     seen: Mutex<Seen>,
     /// To the server.
     send: Box<dyn Fn(Msg) + Send + Sync>,
+    /// Where the cursor is ([`pack`]), [`NOWHERE`] when not known; set on
+    /// the motion thread without the lock.
+    at: AtomicU64,
 }
 
 /// What the source on one side reports into.
@@ -319,6 +378,26 @@ impl CursorState for Watch {
             *c = (*c).max(n);
         }
         seen.sweep();
+    }
+
+    fn near(&self) -> bool {
+        let at = unpack(self.shared.at.load(Ordering::Relaxed));
+        let seen = lock(&self.shared.seen);
+        // The sink's drag holds the button: its press must land on the
+        // sink's window, not on a strip, and its drag is no drag out.
+        let sinking = seen.own.iter().any(|o| o.leases > 0);
+        seen.buttons != 0 && !sinking && near(self.side, at, seen.size)
+    }
+}
+
+/// Tells the drags out where the cursor is; see [`DragOut::pointer`].
+#[derive(Clone)]
+pub(crate) struct Pointer(Arc<Shared>);
+
+impl Pointer {
+    /// The server moved the cursor to `(x, y)` on this screen.
+    pub fn moved(&self, x: i32, y: i32) {
+        self.0.at.store(pack(x, y), Ordering::Relaxed);
     }
 }
 
@@ -479,6 +558,7 @@ impl DragOut {
                     ..Seen::default()
                 }),
                 send,
+                at: AtomicU64::new(NOWHERE),
             }),
             sources: Vec::new(),
             edges: Vec::new(),
@@ -486,6 +566,16 @@ impl DragOut {
             sending: None,
             no_source: false,
         }
+    }
+
+    /// Where the motion channel tells the cursor's moves.
+    pub fn pointer(&self) -> Pointer {
+        Pointer(self.shared.clone())
+    }
+
+    /// This screen is `w` x `h`, as the server's positions see it.
+    pub fn set_screen(&mut self, w: u32, h: u32) {
+        lock(&self.shared.seen).size = Some((w, h));
     }
 
     /// A control message from the server, in order: true when it was for
@@ -520,7 +610,8 @@ impl DragOut {
                 }
                 false
             }
-            Msg::Enter { .. } => {
+            Msg::Enter { x, y } => {
+                self.shared.at.store(pack(*x, *y), Ordering::Relaxed);
                 lock(&self.shared.seen).away = false;
                 self.end_crossed();
                 false
@@ -529,6 +620,17 @@ impl DragOut {
                 let mut seen = lock(&self.shared.seen);
                 seen.away = true;
                 seen.crossings += 1;
+                seen.buttons = 0;
+                false
+            }
+            Msg::Button { button, down } => {
+                let bit = 1u32 << u32::from(*button).min(31);
+                let mut seen = lock(&self.shared.seen);
+                if *down {
+                    seen.buttons |= bit;
+                } else {
+                    seen.buttons &= !bit;
+                }
                 false
             }
             _ => false,
@@ -1145,6 +1247,95 @@ mod tests {
         assert_eq!(r.away(), (false, 0));
         r.msg(Msg::Leave);
         assert_eq!(r.away(), (true, 1));
+    }
+
+    #[test]
+    fn near_is_within_near_of_that_border() {
+        let size = Some((1920, 1080));
+        let at = |x, y| Some((x, y));
+        assert!(near(Side::Left, at(0, 500), size));
+        assert!(near(Side::Left, at(NEAR - 1, 500), size));
+        assert!(!near(Side::Left, at(NEAR, 500), size));
+        assert!(near(Side::Right, at(1919, 0), size));
+        assert!(near(Side::Right, at(1920 - NEAR, 0), size));
+        assert!(!near(Side::Right, at(1920 - NEAR - 1, 0), size));
+        assert!(near(Side::Top, at(900, NEAR - 1), size));
+        assert!(!near(Side::Top, at(900, NEAR), size));
+        assert!(near(Side::Bottom, at(5, 1080 - NEAR), size));
+        assert!(!near(Side::Bottom, at(5, 1080 - NEAR - 1), size));
+        // Not known: near.
+        assert!(near(Side::Left, None, size));
+        assert!(near(Side::Left, at(1000, 500), None));
+        // Positions off the screen, as a negative one, pack and unpack.
+        for (x, y) in [(0, 0), (-5, 7), (i32::MAX, i32::MIN), (1919, -1)] {
+            assert_eq!(unpack(pack(x, y)), Some((x, y)));
+        }
+        assert_eq!(unpack(NOWHERE), None);
+    }
+
+    #[test]
+    fn a_held_button_near_a_border_says_a_drag_may_come_there() {
+        let mut r = rig();
+        r.out.set_screen(1920, 1080);
+        r.msg(Msg::DragEdges { sides: 0b0011 });
+        let on = |n: usize| lock(&r.made).on_files[n].clone().expect("started");
+        let (left, right) = (on(0), on(1));
+        let pointer = r.out.pointer();
+        r.msg(Msg::Enter { x: 1000, y: 500 });
+        assert!(!left.near() && !right.near(), "no button");
+        r.msg(Msg::Button {
+            button: 1,
+            down: true,
+        });
+        assert!(!left.near() && !right.near(), "away from both borders");
+        pointer.moved(40, 500);
+        assert!(left.near() && !right.near());
+        pointer.moved(1900, 500);
+        assert!(!left.near() && right.near());
+        // Another button goes up: the first is still held.
+        r.msg(Msg::Button {
+            button: 3,
+            down: true,
+        });
+        r.msg(Msg::Button {
+            button: 3,
+            down: false,
+        });
+        assert!(right.near());
+        r.msg(Msg::Button {
+            button: 1,
+            down: false,
+        });
+        assert!(!right.near(), "all up");
+        // Leaving lets go of the buttons; Enter tells where the cursor is.
+        r.msg(Msg::Button {
+            button: 1,
+            down: true,
+        });
+        r.msg(Msg::Leave);
+        assert!(!right.near());
+        r.msg(Msg::Enter { x: 0, y: 300 });
+        r.msg(Msg::Button {
+            button: 1,
+            down: true,
+        });
+        assert!(left.near() && !right.near());
+        r.msg(Msg::Button {
+            button: 1,
+            down: false,
+        });
+        // A drag the server carries in: its button is the sink's.
+        let own = r.out.own_drags();
+        r.drag_files(0x81, &["a"]);
+        let lease = own.lease(0x81);
+        r.msg(Msg::Button {
+            button: 1,
+            down: true,
+        });
+        assert!(!left.near(), "the sink's drag");
+        drop(lease);
+        assert!(left.near(), "over");
+        assert!(r.to_server().is_empty());
     }
 
     #[test]

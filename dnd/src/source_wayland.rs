@@ -62,6 +62,26 @@
 //! cursor crossing to a client. The hole is only as wide as the strip
 //! (and `HOLE_EDGE`), so the ring lies right next to the strip, in front
 //! of a window that is a little away from it.
+//!
+//! On a client ([`WaylandSource::holding`]) the server's engine holds the
+//! cursor at a border while a button is down, until a file drag is reported
+//! there, and puts the button-up in right after the crossing, over the
+//! strip that declines it, so the drag ends there and its program gets
+//! `cancelled`: nothing sweeps and no Escape goes in. So that the button-up
+//! finds the drag declined, [`DragSource::crossed`] returns once the
+//! compositor answered a sync sent after the decline. The strips take input
+//! only while a drag may be on its way to them ([`OnFiles::near`]: a button
+//! held near the border) and for `LINGER` after, so the screen edge stays
+//! clickable otherwise. A drag that left them still counts as over them
+//! while the button is held near the border: the engine holds the cursor
+//! there, past the strip (over the dock, say), until it crosses. On GNOME the toplevel is mapped only then: mapped
+//! anew, it comes up above the windows, where the drag reaches it even over
+//! a maximized file manager, and it takes the keyboard focus only once that
+//! drag ends (GNOME gives it back to the window that had it when it is
+//! destroyed). The drag the client's own sink starts may pass over the
+//! strips, so the source catches up ([`DragSource::catches_up`]): it answers
+//! once the compositor's events sent before the catch-up (a `wl_display`
+//! sync) and the file list read for the drag over the strips are handled.
 
 use std::fs::File;
 use std::io::Read;
@@ -69,15 +89,15 @@ use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec};
 use wayland_client::protocol::wl_data_device_manager::DndAction;
 use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_output,
-    wl_pointer, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor,
+    wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
+    wl_output, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor,
     wl_subsurface, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, event_created_child};
@@ -86,7 +106,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_l
 
 use crate::source::{DragSource, Edge, OnFiles};
 use crate::source_x11::{STRIP, parse_uri_list};
-use crate::{Log, Side};
+use crate::{Log, Rect as Monitor, Side};
 
 const URI_LIST: &str = "text/uri-list";
 /// Longest wait on the Wayland connection before commands are looked at.
@@ -120,11 +140,28 @@ const RECENT: Duration = Duration::from_secs(3);
 const SWEEP_MAX: Duration = Duration::from_secs(30);
 /// The longest `text/uri-list` read.
 const LIST_MAX: u64 = 4 << 20;
+/// How long the strips of a client stay up after a drag may no longer be on
+/// its way to them, so that the drop (or leave) that follows the release
+/// still reaches them.
+const LINGER: Duration = Duration::from_millis(500);
+/// How long a catch-up waits at most for the file list being read.
+const LIST_WAIT: Duration = Duration::from_secs(2);
+/// How long `crossed` on a client waits at most for the compositor to have
+/// the drag declined.
+const DECLINE_WAIT: Duration = Duration::from_millis(200);
 
 /// What the hub asks of the source thread.
 enum Cmd {
-    Crossed,
+    /// Told back on the sender once the compositor has the drag declined.
+    Crossed(Option<SyncSender<()>>),
     EndDrag,
+}
+
+/// What a `wl_display` sync is for.
+#[derive(Clone, Copy)]
+enum Mark {
+    CatchUp(u64),
+    Crossed,
 }
 
 /// Ends a stale drag on the layer shell with an Escape press (see the module
@@ -145,7 +182,9 @@ pub struct WaylandSource {
     /// How long after the cursor crossed files reported still go over with
     /// it.
     late_drag: Duration,
-    escape: OpenEscape,
+    escape: Option<OpenEscape>,
+    /// See [`WaylandSource::holding`].
+    hold: bool,
     stop: Arc<AtomicBool>,
     cmds: Option<Sender<Cmd>>,
     thread: Option<JoinHandle<()>>,
@@ -156,7 +195,22 @@ impl WaylandSource {
         WaylandSource {
             log,
             late_drag,
-            escape,
+            escape: Some(escape),
+            hold: false,
+            stop: Arc::new(AtomicBool::new(false)),
+            cmds: None,
+            thread: None,
+        }
+    }
+
+    /// A source on a client: strips up only while a drag may come, no sweep
+    /// and no Escape (see the module comment).
+    pub fn holding(log: Log) -> WaylandSource {
+        WaylandSource {
+            log,
+            late_drag: Duration::ZERO,
+            escape: None,
+            hold: true,
             stop: Arc::new(AtomicBool::new(false)),
             cmds: None,
             thread: None,
@@ -176,7 +230,13 @@ impl DragSource for WaylandSource {
         if edges.is_empty() {
             return Err("no screen border leads to a client".into());
         }
-        let (conn, queue, st) = St::open(edges, on_files, self.log, self.late_drag, self.escape)?;
+        let (conn, queue, st) = St::open(
+            edges,
+            on_files,
+            self.log,
+            (self.late_drag, self.escape),
+            self.hold,
+        )?;
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         self.stop = stop.clone();
@@ -190,11 +250,27 @@ impl DragSource for WaylandSource {
     }
 
     fn crossed(&mut self) {
-        self.send(Cmd::Crossed);
+        if !self.hold {
+            self.send(Cmd::Crossed(None));
+            return;
+        }
+        // On a client the button-up comes right after: it must find the
+        // drag declined, or the drop on the strip goes through.
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Cmd::Crossed(Some(tx)));
+        if rx.recv_timeout(DECLINE_WAIT).is_err() {
+            (self.log)(format_args!(
+                "file drag: the drop target did not decline the drag in time"
+            ));
+        }
     }
 
     fn end_drag(&mut self) {
         self.send(Cmd::EndDrag);
+    }
+
+    fn catches_up(&self) -> bool {
+        self.hold
     }
 
     fn stop(&mut self) {
@@ -219,10 +295,26 @@ struct Strip {
     /// toplevel.
     sides: Vec<Side>,
     layer: Option<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1>,
-    /// The toplevel's role, for the toplevel.
+    /// The toplevel's roles, for the toplevel.
+    xdg: Option<xdg_surface::XdgSurface>,
     toplevel: Option<xdg_toplevel::XdgToplevel>,
     size: (i32, i32),
     configured: bool,
+}
+
+impl Strip {
+    fn destroy(self) {
+        if let Some(l) = self.layer {
+            l.destroy();
+        }
+        if let Some(t) = self.toplevel {
+            t.destroy();
+        }
+        if let Some(x) = self.xdg {
+            x.destroy();
+        }
+        self.surface.destroy();
+    }
 }
 
 /// Which toplevel an `xdg_surface` or `xdg_toplevel` is for.
@@ -352,6 +444,21 @@ struct St {
     errors: u32,
     /// Ends a stale drag with Escape (layer shell only).
     escape: Option<Box<dyn StaleEscape>>,
+    /// On a client (see [`WaylandSource::holding`]).
+    hold: bool,
+    /// The borders the toplevel's strips lie along.
+    sides: Vec<Side>,
+    /// On a client: the strips take input (the toplevel is mapped).
+    active: bool,
+    /// On a client: when a drag was last said to be on its way.
+    wanted: Option<Instant>,
+    /// The offer whose file list is being read, and since when.
+    reading: Option<(u32, Instant)>,
+    /// The last catch-up asked for, and the newest whose sync came back.
+    asked: u64,
+    synced: Option<u64>,
+    /// Told once the compositor has the drag declined (see [`Cmd::Crossed`]).
+    declined: Vec<SyncSender<()>>,
 }
 
 impl St {
@@ -359,8 +466,8 @@ impl St {
         edges: Vec<Edge>,
         on_files: OnFiles,
         log: Log,
-        late_drag: Duration,
-        escape: OpenEscape,
+        (late_drag, escape): (Duration, Option<OpenEscape>),
+        hold: bool,
     ) -> Result<(Connection, EventQueue<St>, St), String> {
         let conn = Connection::connect_to_env()
             .map_err(|e| format!("cannot connect to the Wayland display: {e}"))?;
@@ -399,6 +506,14 @@ impl St {
             lists,
             errors: 0,
             escape: None,
+            hold,
+            sides: Vec::new(),
+            active: false,
+            wanted: None,
+            reading: None,
+            asked: 0,
+            synced: None,
+            declined: Vec::new(),
         };
         queue.roundtrip(&mut st).map_err(|e| e.to_string())?;
         let (Some(compositor), Some(_), Some(seat), Some(ddm)) =
@@ -418,7 +533,7 @@ impl St {
             }
         }
         if let Some(shell) = st.layer_shell.clone() {
-            st.escape = Some(escape());
+            st.escape = escape.map(|open| open());
             for e in &edges {
                 let surface = compositor.create_surface(&qh, ());
                 let output = e.server_monitor.and_then(|i| st.outputs.get(i));
@@ -436,35 +551,107 @@ impl St {
                     surface,
                     sides: vec![e.side],
                     layer: Some(layer),
+                    xdg: None,
                     toplevel: None,
                     size: (0, 0),
                     configured: false,
                 });
             }
-        } else if let Some(wm) = st.wm.clone() {
+        } else if st.wm.is_some() {
             st.toplevel = true;
-            let surface = compositor.create_surface(&qh, ());
-            let xs = wm.get_xdg_surface(&surface, &qh, Role::Strips);
-            let tl = xs.get_toplevel(&qh, Role::Strips);
-            dress(&tl);
-            if let (Some(sc), Some(shm)) = (&st.subcompositor, &st.shm) {
-                st.nudge = Nudge::new(&surface, &compositor, sc, shm, &qh);
+            st.sides = sides;
+            // On a client it is mapped while a drag may come.
+            if !hold {
+                st.map_toplevel(&qh);
             }
-            surface.commit();
-            st.strips.push(Strip {
-                surface,
-                sides,
-                layer: None,
-                toplevel: Some(tl),
-                size: (0, 0),
-                configured: false,
-            });
         } else {
             return Err("the compositor has neither the layer shell nor xdg-shell".into());
         }
         st.crossings = st.on_files.crossings();
         queue.roundtrip(&mut st).map_err(|e| e.to_string())?;
         Ok((conn, queue, st))
+    }
+
+    /// Maps the toplevel with the strips: GNOME puts it above the windows.
+    fn map_toplevel(&mut self, qh: &QueueHandle<St>) {
+        let (Some(compositor), Some(wm)) = (self.compositor.clone(), self.wm.clone()) else {
+            return;
+        };
+        let surface = compositor.create_surface(qh, ());
+        let xs = wm.get_xdg_surface(&surface, qh, Role::Strips);
+        let tl = xs.get_toplevel(qh, Role::Strips);
+        dress(&tl);
+        if let (Some(sc), Some(shm)) = (&self.subcompositor, &self.shm) {
+            self.nudge = Nudge::new(&surface, &compositor, sc, shm, qh);
+        }
+        surface.commit();
+        self.strips.push(Strip {
+            surface,
+            sides: self.sides.clone(),
+            layer: None,
+            xdg: Some(xs),
+            toplevel: Some(tl),
+            size: (0, 0),
+            configured: false,
+        });
+    }
+
+    /// Destroys the toplevel with the strips.
+    fn unmap_toplevel(&mut self) {
+        self.hole = None;
+        if let Some(n) = self.nudge.take() {
+            n.destroy();
+        }
+        let (gone, kept) = std::mem::take(&mut self.strips)
+            .into_iter()
+            .partition(|s| s.toplevel.is_some());
+        self.strips = kept;
+        for s in gone {
+            s.destroy();
+        }
+    }
+
+    /// On a client: puts the strips up while a drag may be on its way to
+    /// them, a drag is over them, and for `LINGER` after.
+    fn arm(&mut self, qh: &QueueHandle<St>) {
+        let now = Instant::now();
+        if self.on_files.near() {
+            self.wanted = Some(now);
+        }
+        let on = self.over.is_some() || self.wanted.is_some_and(|t| now.duration_since(t) < LINGER);
+        if on == self.active {
+            return;
+        }
+        self.active = on;
+        if self.toplevel {
+            if on {
+                self.map_toplevel(qh);
+            } else {
+                self.unmap_toplevel();
+            }
+            return;
+        }
+        for i in 0..self.strips.len() {
+            if self.strips[i].configured {
+                self.set_input(i, qh);
+            }
+        }
+    }
+
+    /// Answers the catch-up asked for once the events before it and the
+    /// file list being read are handled (see the module comment).
+    fn catch_up(&mut self, conn: &Connection, qh: &QueueHandle<St>) {
+        let want = self.on_files.catch_up();
+        if want > self.asked {
+            self.asked = want;
+            conn.display().sync(qh, Mark::CatchUp(want));
+        }
+        if self.reading.is_some_and(|(_, t)| t.elapsed() < LIST_WAIT) {
+            return;
+        }
+        if let Some(n) = self.synced.take() {
+            self.on_files.caught_up(n);
+        }
     }
 
     /// Draws strip `i` (fully transparent) at its configured size and sets
@@ -496,6 +683,8 @@ impl St {
         let region = compositor.create_region(qh, ());
         if s.layer.is_some() && self.sweeping.is_some() {
             region.add(0, 0, w, h);
+        } else if s.layer.is_some() && self.hold && !self.active {
+            // No input: the edge stays clickable.
         } else if s.layer.is_some() {
             for &(x, y, rw, rh) in &strip_rects(&s.sides, (w, h), STRIP) {
                 region.add(x, y, rw, rh);
@@ -690,8 +879,12 @@ impl St {
 
     /// A drag over the strips moved to `(x, y)`.
     fn moved(&mut self, x: f64, y: f64) {
-        self.prev = self.pos;
-        self.pos = Some((x, y));
+        // A motion where the drag already is (as right after the enter)
+        // would hide which way it was going.
+        if self.pos != Some((x, y)) {
+            self.prev = self.pos;
+            self.pos = Some((x, y));
+        }
         if self.over.as_ref().is_some_and(|o| o.files) && !self.declining {
             self.seen = Some(Instant::now());
         }
@@ -705,8 +898,9 @@ impl St {
             .unwrap_or_default()
     }
 
-    /// Starts reading the uri list of `offer` on a thread of its own.
-    fn read_list(&self, offer: &wl_data_offer::WlDataOffer, conn: &Connection) {
+    /// Starts reading the uri list of `offer` on a thread of its own; it
+    /// sends what it read, nothing when the read failed.
+    fn read_list(&mut self, offer: &wl_data_offer::WlDataOffer, conn: &Connection) {
         let Ok((r, w)) = std::io::pipe() else {
             return;
         };
@@ -715,19 +909,139 @@ impl St {
         drop(w);
         let id = offer.id().protocol_id();
         let tx = self.lists_tx.clone();
-        let _ = thread::Builder::new()
+        let spawned = thread::Builder::new()
             .name("drag-list".into())
             .spawn(move || {
                 let mut data = Vec::new();
-                if r.take(LIST_MAX).read_to_end(&mut data).is_ok() {
-                    let _ = tx.send((id, parse_uri_list(&data)));
-                }
+                let paths = match r.take(LIST_MAX).read_to_end(&mut data) {
+                    Ok(_) => parse_uri_list(&data),
+                    Err(_) => Vec::new(),
+                };
+                let _ = tx.send((id, paths));
             });
+        if spawned.is_ok() {
+            self.reading = Some((id, Instant::now()));
+        }
     }
 }
 
 /// A rectangle: x, y, width, height.
 type Rect = (i32, i32, i32, i32);
+
+/// The outputs, in the order the source numbers them
+/// ([`Edge::server_monitor`]), where each lies in the compositor's layout:
+/// position, current mode, scale and transform of `wl_output`. None when
+/// the display cannot be reached.
+pub fn monitors() -> Vec<Monitor> {
+    let Ok(conn) = Connection::connect_to_env() else {
+        return Vec::new();
+    };
+    let mut queue = conn.new_event_queue();
+    let qh = queue.handle();
+    conn.display().get_registry(&qh, ());
+    let mut o = Outputs::default();
+    // The outputs, then what they tell.
+    for _ in 0..2 {
+        if queue.roundtrip(&mut o).is_err() {
+            return Vec::new();
+        }
+    }
+    o.0.iter().filter_map(Output::rect).collect()
+}
+
+/// What a `wl_output` told.
+#[derive(Default, Clone, Copy)]
+struct Output {
+    at: (i32, i32),
+    mode: Option<(i32, i32)>,
+    scale: i32,
+    /// Turned a quarter or three quarters.
+    turned: bool,
+}
+
+impl Output {
+    fn rect(&self) -> Option<Monitor> {
+        let (mut w, mut h) = self.mode?;
+        if self.turned {
+            (w, h) = (h, w);
+        }
+        let s = self.scale.max(1);
+        Some(Monitor {
+            left: self.at.0,
+            top: self.at.1,
+            right: self.at.0 + w / s,
+            bottom: self.at.1 + h / s,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Outputs(Vec<Output>);
+
+impl Dispatch<wl_registry::WlRegistry, ()> for Outputs {
+    fn event(
+        o: &mut Self,
+        reg: &wl_registry::WlRegistry,
+        ev: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = ev
+            && interface == "wl_output"
+        {
+            let _: wl_output::WlOutput = reg.bind(name, version.min(2), qh, o.0.len());
+            o.0.push(Output {
+                scale: 1,
+                ..Output::default()
+            });
+        }
+    }
+}
+
+impl Dispatch<wl_output::WlOutput, usize> for Outputs {
+    fn event(
+        o: &mut Self,
+        _: &wl_output::WlOutput,
+        ev: wl_output::Event,
+        i: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(out) = o.0.get_mut(*i) else {
+            return;
+        };
+        match ev {
+            wl_output::Event::Geometry {
+                x, y, transform, ..
+            } => {
+                use wl_output::Transform as T;
+                out.at = (x, y);
+                out.turned = matches!(
+                    transform.into_result(),
+                    Ok(T::_90 | T::_270 | T::Flipped90 | T::Flipped270)
+                );
+            }
+            wl_output::Event::Mode {
+                flags,
+                width,
+                height,
+                ..
+            } if flags
+                .into_result()
+                .is_ok_and(|f| f.contains(wl_output::Mode::Current)) =>
+            {
+                out.mode = Some((width, height));
+            }
+            wl_output::Event::Scale { factor } => out.scale = factor,
+            _ => {}
+        }
+    }
+}
 
 /// The rectangles of strips `t` thick along `sides` of a surface of `size`.
 fn strip_rects(sides: &[Side], size: (i32, i32), t: i32) -> Vec<Rect> {
@@ -853,7 +1167,16 @@ fn run(
     while !stop.load(Ordering::Relaxed) {
         loop {
             match cmds.try_recv() {
-                Ok(Cmd::Crossed) => st.decline(true),
+                Ok(Cmd::Crossed(ack)) => {
+                    st.decline(true);
+                    if let Some(ack) = ack {
+                        conn.display().sync(&qh, Mark::Crossed);
+                        st.declined.push(ack);
+                    }
+                }
+                // On a client the button-up went in over the strips: a drag
+                // still over them is that one, ended there declined.
+                Ok(Cmd::EndDrag) if st.hold => st.declining = st.over.is_some(),
                 Ok(Cmd::EndDrag) => {
                     st.declining = true;
                     st.sweep(true, &qh);
@@ -863,6 +1186,9 @@ fn run(
             }
         }
         while let Ok((id, paths)) = st.lists.try_recv() {
+            if st.reading.is_some_and(|(r, _)| r == id) {
+                st.reading = None;
+            }
             if let Some(o) = &mut st.over
                 && o.offer.id().protocol_id() == id
                 && !paths.is_empty()
@@ -876,10 +1202,23 @@ fn run(
                 (st.on_files)(paths);
             }
         }
+        // On a client the engine holds the cursor at the border while the
+        // button is down: a drag that left the strips stays over them as
+        // long as it may still cross (next to the dock, say).
+        if st.hold
+            && let Some((t, grace)) = &mut st.left
+            && t.elapsed() < *grace
+            && st.on_files.near()
+        {
+            *t = Instant::now();
+        }
         if st.left.is_some_and(|(t, grace)| t.elapsed() >= grace) {
             st.forget();
         }
-        if st.toplevel {
+        if st.hold {
+            st.arm(&qh);
+            st.catch_up(&conn, &qh);
+        } else if st.toplevel {
             st.watch_crossings(&qh);
         }
         // A stale drag on the surfaces keeps them up until it ends; with
@@ -919,10 +1258,7 @@ fn run(
         n.destroy();
     }
     for s in st.strips.drain(..) {
-        if let Some(l) = s.layer {
-            l.destroy();
-        }
-        s.surface.destroy();
+        s.destroy();
     }
     let _ = conn.flush();
 }
@@ -982,6 +1318,29 @@ ignore!(
     wl_data_device_manager::WlDataDeviceManager,
     zwlr_layer_shell_v1::ZwlrLayerShellV1
 );
+
+// A sync came back: the compositor handled what was asked before it.
+impl Dispatch<wl_callback::WlCallback, Mark> for St {
+    fn event(
+        st: &mut Self,
+        _: &wl_callback::WlCallback,
+        ev: wl_callback::Event,
+        mark: &Mark,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = ev {
+            match *mark {
+                Mark::CatchUp(n) => st.synced = Some(st.synced.map_or(n, |s| s.max(n))),
+                Mark::Crossed => {
+                    for ack in st.declined.drain(..) {
+                        let _ = ack.try_send(());
+                    }
+                }
+            }
+        }
+    }
+}
 
 impl Dispatch<xdg_wm_base::XdgWmBase, ()> for St {
     fn event(
@@ -1386,6 +1745,30 @@ mod tests {
         ] {
             assert!(!takes(hole, at), "past the ring {at:?}");
         }
+    }
+
+    #[test]
+    fn an_output_lies_where_its_mode_scale_and_transform_put_it() {
+        let o = Output {
+            at: (1920, -180),
+            mode: Some((2560, 1440)),
+            scale: 1,
+            turned: false,
+        };
+        let r = |l, t, rt, b| Monitor {
+            left: l,
+            top: t,
+            right: rt,
+            bottom: b,
+        };
+        assert_eq!(o.rect(), Some(r(1920, -180, 4480, 1260)));
+        let scaled = Output { scale: 2, ..o };
+        assert_eq!(scaled.rect(), Some(r(1920, -180, 3200, 540)));
+        let turned = Output { turned: true, ..o };
+        assert_eq!(turned.rect(), Some(r(1920, -180, 3360, 2380)));
+        // Scale 0 (never sent as such) is taken as 1; no current mode: none.
+        assert_eq!(Output { scale: 0, ..o }.rect(), o.rect());
+        assert_eq!(Output { mode: None, ..o }.rect(), None);
     }
 
     #[test]
