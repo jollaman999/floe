@@ -6760,6 +6760,10 @@ pub unsafe fn choose_display() -> Display {
         std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
         FAILED_BEFORE.get(),
     );
+    let (display, why) = with_libraries(display, missing_library);
+    if let Some(why) = why {
+        eprintln!("floe: {why}");
+    }
     if display.through == Some(Backend::X11)
         && let Some(w) = std::env::var_os("WAYLAND_DISPLAY")
     {
@@ -6798,6 +6802,90 @@ fn display_for(
         other_next,
         failed_before,
     }
+}
+
+/// The libraries a window needs through `way`, as winit and glutin open
+/// them when it opens: winit panics, rather than fails, where
+/// libxkbcommon-x11 is missing through X11 and glutin where libwayland-egl
+/// is through Wayland.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn libraries_for(way: Backend) -> &'static [&'static std::ffi::CStr] {
+    match way {
+        Backend::X11 => &[
+            c"libX11.so.6",
+            c"libX11-xcb.so.1",
+            c"libXcursor.so.1",
+            c"libXi.so.6",
+            c"libxkbcommon.so.0",
+            c"libxkbcommon-x11.so.0",
+        ],
+        Backend::Wayland => &[
+            c"libwayland-client.so.0",
+            c"libwayland-egl.so.1",
+            c"libxkbcommon.so.0",
+        ],
+    }
+}
+
+/// The first of the libraries a window needs through `way`
+/// ([`libraries_for`]) that does not load here.
+#[cfg(target_os = "linux")]
+fn missing_library(way: Backend) -> Option<&'static std::ffi::CStr> {
+    use std::ffi::{c_char, c_int, c_void};
+    unsafe extern "C" {
+        fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
+    }
+    const RTLD_LAZY: c_int = 1;
+    libraries_for(way).iter().copied().find(|name| {
+        // SAFETY: a NUL-terminated name; a library that loads is let go
+        // of at once, and winit loads it again for itself.
+        let handle = unsafe { dlopen(name.as_ptr(), RTLD_LAZY) };
+        if handle.is_null() {
+            return true;
+        }
+        // SAFETY: the handle dlopen just gave.
+        unsafe { dlclose(handle) };
+        false
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn missing_library(_way: Backend) -> Option<&'static std::ffi::CStr> {
+    None
+}
+
+/// `display` where its first way, that of [`display_for`], is missing a
+/// library it needs (`missing` names the first a way is missing): the other
+/// way from the start, with nothing after it, where that one is missing
+/// none. With it the line that says why. Unchanged where both are missing
+/// one, or the way is chosen after the other failed.
+fn with_libraries(
+    display: Display,
+    missing: impl Fn(Backend) -> Option<&'static std::ffi::CStr>,
+) -> (Display, Option<String>) {
+    let Some(way) = display.through.filter(|_| display.other_next) else {
+        return (display, None);
+    };
+    let Some(lib) = missing(way) else {
+        return (display, None);
+    };
+    let other = way.other();
+    if missing(other).is_some() {
+        return (display, None);
+    }
+    let said = format!(
+        "{} does not load, which a window through {} needs",
+        lib.to_string_lossy(),
+        way.name()
+    );
+    let why = format!("{said}; opening the window through {}", other.name());
+    let display = Display {
+        through: Some(other),
+        other_next: false,
+        failed_before: Some(said),
+    };
+    (display, Some(why))
 }
 
 /// The way to open the window through in a new process, when it opened the
@@ -6841,6 +6929,34 @@ fn open_through(way: Backend, errors: &[String]) -> std::io::Error {
     {
         let _ = (way, errors);
         std::io::ErrorKind::Unsupported.into()
+    }
+}
+
+/// What a window's event loop, `run`, came to: its error, or that it
+/// panicked, as text; and whether that left this process no event loop.
+/// winit panics where a library it needs does not load (libxkbcommon-x11
+/// through X11), after it took the one event loop of the process: a panic
+/// leaves none, and the window opens the other way in a new process
+/// ([`other_way`]). `made_loop` and `created` are as in [`open_kept`].
+fn ran(
+    run: std::thread::Result<Result<(), eframe::Error>>,
+    made_loop: bool,
+    created: bool,
+) -> (Result<(), String>, bool) {
+    match run {
+        Ok(result) => {
+            let no_loop =
+                made_loop && !created && matches!(result, Err(eframe::Error::WinitEventLoop(_)));
+            (result.map_err(|e| e.to_string()), no_loop)
+        }
+        Err(payload) => {
+            let said = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("no message");
+            (Err(format!("the window panicked: {said}")), true)
+        }
     }
 }
 
@@ -6994,37 +7110,37 @@ fn open_kept<A: Redrawn>(
     let making_loop = std::rc::Rc::new(std::cell::Cell::new(false));
     let making = making_loop.clone();
     options.event_loop_builder = Some(Box::new(move |_| making.set(true)));
-    let result = eframe::run_native(
-        TITLE,
-        options,
-        Box::new(|cc| {
-            #[cfg(target_os = "linux")]
-            system_theme::follow(cc.egui_ctx.clone());
-            #[cfg(not(target_os = "linux"))]
-            let _ = cc;
-            let Some(app) = slot.borrow_mut().take() else {
-                return Err("the window's app is gone".into());
-            };
-            created.set(true);
-            Ok(Box::new(Kept {
-                app: Some(app),
-                slot,
-                place,
-                again: &again,
-                session: SessionWatch::new(Instant::now(), remote_session()),
-            }))
-        }),
-    );
-    let no_loop = making_loop.get()
-        && !created.get()
-        && matches!(result, Err(eframe::Error::WinitEventLoop(_)));
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        eframe::run_native(
+            TITLE,
+            options,
+            Box::new(|cc| {
+                #[cfg(target_os = "linux")]
+                system_theme::follow(cc.egui_ctx.clone());
+                #[cfg(not(target_os = "linux"))]
+                let _ = cc;
+                let Some(app) = slot.borrow_mut().take() else {
+                    return Err("the window's app is gone".into());
+                };
+                created.set(true);
+                Ok(Box::new(Kept {
+                    app: Some(app),
+                    slot,
+                    place,
+                    again: &again,
+                    session: SessionWatch::new(Instant::now(), remote_session()),
+                }))
+            }),
+        )
+    }));
+    let (result, no_loop) = ran(run, making_loop.get(), created.get());
     if let Some(app) = slot.borrow_mut().as_mut()
         && created.get()
     {
         app.for_new_window();
     }
     Opened {
-        result: result.map_err(|e| e.to_string()),
+        result,
         created: created.get(),
         again: again.get(),
         no_loop,
@@ -8701,6 +8817,108 @@ mod tests {
         let again = display_for(true, true, true, None, Some(&(X11, String::new())));
         assert_eq!(other_way(&again, false), None);
         assert_eq!(other_way(&Display::default(), false), None);
+    }
+
+    #[test]
+    fn a_window_missing_a_library_one_way_opens_the_other_way_from_the_start() {
+        use Backend::{Wayland, X11};
+        let lacks = |way: Backend, lib: &'static std::ffi::CStr| {
+            move |w: Backend| (w == way).then_some(lib)
+        };
+        let gnome = display_for(true, true, true, Some("ubuntu:GNOME"), None);
+        let (display, why) = with_libraries(
+            display_for(true, true, true, Some("ubuntu:GNOME"), None),
+            lacks(X11, c"libxkbcommon-x11.so.0"),
+        );
+        let said = "libxkbcommon-x11.so.0 does not load, which a window through X11 needs";
+        assert_eq!(
+            display,
+            Display {
+                through: Some(Wayland),
+                other_next: false,
+                failed_before: Some(said.into()),
+            }
+        );
+        assert_eq!(
+            why.as_deref(),
+            Some(&*format!("{said}; opening the window through Wayland"))
+        );
+        assert_eq!(other_way(&display, false), None);
+
+        let kde = display_for(true, true, true, Some("KDE"), None);
+        let (display, why) = with_libraries(
+            display_for(true, true, true, Some("KDE"), None),
+            lacks(Wayland, c"libwayland-egl.so.1"),
+        );
+        assert_eq!(display.through, Some(X11));
+        assert!(!display.other_next);
+        assert!(why.is_some_and(|w| w.starts_with("libwayland-egl.so.1 does not load")));
+
+        // Nothing missing, or the library missing is another way's: as chosen.
+        let none = |_| None;
+        assert_eq!(
+            with_libraries(display_for(true, true, true, Some("GNOME"), None), none),
+            (gnome, None)
+        );
+        assert_eq!(
+            with_libraries(
+                display_for(true, true, true, Some("GNOME"), None),
+                lacks(Wayland, c"libwayland-client.so.0")
+            ),
+            (display_for(true, true, true, Some("GNOME"), None), None)
+        );
+        // Both ways missing one (a static build that loads none): as chosen,
+        // and the other way after it still.
+        let both = |w: Backend| Some(libraries_for(w)[0]);
+        assert_eq!(
+            with_libraries(display_for(true, true, true, Some("KDE"), None), both),
+            (kde, None)
+        );
+        // Started again after the other way failed, or one way only: as chosen.
+        let again = || display_for(true, true, true, None, Some(&(X11, "no X".into())));
+        assert_eq!(
+            with_libraries(again(), lacks(Wayland, c"libxkbcommon.so.0")),
+            (again(), None)
+        );
+        assert_eq!(
+            with_libraries(Display::default(), lacks(X11, c"libX11.so.6")),
+            (Display::default(), None)
+        );
+    }
+
+    #[test]
+    fn a_window_that_panics_leaves_no_event_loop_and_says_why() {
+        let panicked = std::panic::catch_unwind(|| -> Result<(), eframe::Error> {
+            panic!("Library libxkbcommon-x11.so could not be loaded.")
+        });
+        assert_eq!(
+            ran(panicked, true, false),
+            (
+                Err("the window panicked: Library libxkbcommon-x11.so could not be loaded.".into()),
+                true
+            )
+        );
+        let formatted = std::panic::catch_unwind(|| -> Result<(), eframe::Error> {
+            std::panic::panic_any(format!(
+                "Library {} could not be loaded.",
+                "libwayland-egl.so"
+            ))
+        });
+        assert_eq!(
+            ran(formatted, false, false),
+            (
+                Err("the window panicked: Library libwayland-egl.so could not be loaded.".into()),
+                true
+            )
+        );
+        assert_eq!(ran(Ok(Ok(())), true, true), (Ok(()), false));
+        // An error that is not the event loop's: the loop is there still.
+        let app = ran(
+            Ok(Err(eframe::Error::AppCreation("gone".into()))),
+            true,
+            false,
+        );
+        assert!(app.0.is_err() && !app.1);
     }
 
     #[test]
