@@ -25,7 +25,10 @@
 //! A file drag that comes back from a client with its button held is
 //! dropped here by the server sink (`dnd::sink_x11`): the capture hands it
 //! `Out::SinkStart` and `Out::SinkUp`, Escape pressed here (seen in the raw
-//! keys) and the cursor leaving again call its drag off.
+//! keys) and the cursor leaving again call its drag off. The sink's drag
+//! holds the pointer grab, so a cursor that leaves with its button still
+//! held goes remote without the pointer grab as above until the button is
+//! up.
 //!
 //! The clipboard is shared through the `CLIPBOARD` selection (text, HTML and
 //! PNG; see `clip::x11`).
@@ -642,8 +645,9 @@ const REGRAB_EVERY: Duration = Duration::from_millis(100);
 enum CursorAction {
     /// Grab, hide the cursor and hold it at the point.
     Hold((i32, i32)),
-    /// A file drag crossed: as `Hold`, but when the pointer cannot be
-    /// grabbed (the file manager holds it) the cursor is held at the edge
+    /// A file drag crossed, or the sink's drag was called off by the
+    /// crossing: as `Hold`, but when the pointer cannot be grabbed (the
+    /// file manager or the sink holds it) the cursor is held at the edge
     /// point `.1` without the grab.
     HoldDrag((i32, i32), (i32, i32)),
     /// Let go and put the cursor at the point.
@@ -858,7 +862,7 @@ impl Ctx {
                         });
                         self.moves = Accum::default();
                         log!(
-                            "file drag: the file manager holds the pointer; remote without the \
+                            "file drag: a drag holds the pointer; remote without the \
                              pointer grab{}, cursor kept at ({}, {})",
                             if keyboard {
                                 ""
@@ -963,6 +967,9 @@ impl Ctx {
                     }
                 }
                 Out::SinkUp(button) => {
+                    // Gone over to a client with the button of the sink's
+                    // drag held: that drag may hold the pointer still.
+                    carrying |= self.engine.is_remote();
                     if let Some(sink) = crate::lock(&self.sink).clone() {
                         sink.up(button);
                     }

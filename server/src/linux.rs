@@ -731,6 +731,9 @@ impl Capturer {
                     }
                 }
                 Out::SinkUp(button) => {
+                    // Let go of here already: the cursor went over to a
+                    // client with it held.
+                    a.sink_buttons &= !(1u32 << button);
                     if let Some(sink) = crate::lock(&a.sink).clone() {
                         sink.up(button);
                     }

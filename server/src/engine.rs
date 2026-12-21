@@ -50,7 +50,9 @@ pub enum Out {
         buttons: u32,
     },
     /// The local button of the drag `SinkStart` started went up (and was
-    /// swallowed): the drop.
+    /// swallowed): the drop. Also right after `Entered` when the cursor
+    /// went over to a client with it still held: the drag was called off
+    /// there, and the button counts as up here.
     SinkUp(u8),
 }
 
@@ -338,7 +340,10 @@ impl Engine {
     ///
     /// With a button held the cursor stays on the server (moving a window or
     /// selecting text there), except while the drag source reports a file
-    /// drag over the edge: then the drag goes over to the client too.
+    /// drag over the edge: then the drag goes over to the client too. The
+    /// button of a drag that came over from a client and is not let go yet
+    /// does not hold the cursor either: going over calls that drag off
+    /// here, and its button-up there is swallowed.
     pub fn on_local_move(&mut self, hits: &[Entry], out: &mut Vec<Out>) -> bool {
         let was_remote = self.is_remote();
         self.check_live(out);
@@ -349,7 +354,8 @@ impl Engine {
             return false;
         }
         let file_drag = self.drag.as_ref().is_some_and(|d| d.file_drag());
-        if self.local_buttons != 0 && !file_drag {
+        let sinking = self.sink_buttons & self.local_buttons;
+        if self.local_buttons & !sinking != 0 && !file_drag {
             return false;
         }
         for hit in hits {
@@ -392,9 +398,21 @@ impl Engine {
             }
             // Leaving calls a drop that waits off.
             self.sink_dropped = 0;
+            if sinking != 0 {
+                // The sink calls its drag off at the Enter, then lets go of
+                // what it put in down for these buttons.
+                self.sink_buttons &= !sinking;
+                self.local_buttons &= !sinking;
+                self.orphan_buttons |= sinking;
+                for button in BUTTON_LEFT..=BUTTON_FORWARD {
+                    if sinking & bit(button) != 0 {
+                        out.push(Out::SinkUp(button));
+                    }
+                }
+            }
             match dragged {
                 Some(m) => self.carry_drag(m, self.dragging_buttons(), out),
-                None if self.local_buttons == 0 && self.drag.is_some() => {
+                None if self.local_buttons == 0 && sinking == 0 && self.drag.is_some() => {
                     self.late_drag = Some(Instant::now() + LATE_DRAG);
                 }
                 None => {}
@@ -1331,9 +1349,6 @@ pub(crate) mod tests {
         e.on_raw_motion(-5, 0, &mut out);
         assert!(!e.is_remote());
         out.clear();
-        // The button is held on the server now: the cursor stays here.
-        assert!(!e.on_local_move(&hit(1919, 540), &mut out));
-        assert!(out.is_empty(), "{out:?}");
         // Another button is not the drag's.
         assert!(!e.on_button(BUTTON_RIGHT, true, &mut out));
         assert!(!e.on_button(BUTTON_RIGHT, false, &mut out));
@@ -1343,6 +1358,69 @@ pub(crate) mod tests {
         out.clear();
         // Once.
         assert!(!e.on_button(BUTTON_LEFT, true, &mut out));
+        assert!(!e.on_button(BUTTON_LEFT, false, &mut out));
+        assert!(out.is_empty(), "{out:?}");
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+    }
+
+    #[test]
+    fn a_drag_from_a_client_goes_back_over_with_its_button_and_ends_here() {
+        let r = RemoteDrag::new();
+        let mut e = single(RIGHT, CLIENT).with_remote_drag(r.clone());
+        let mut out = Vec::new();
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        assert!(e.on_button(BUTTON_LEFT, true, &mut out));
+        assert!(r.set_over(1, 0, vec!["a.txt".into()]));
+        e.on_raw_motion(-5, 0, &mut out);
+        assert!(!e.is_remote());
+        out.clear();
+        // Another button held on the server holds the cursor here.
+        assert!(!e.on_button(BUTTON_RIGHT, true, &mut out));
+        assert!(!e.on_local_move(&hit(1919, 540), &mut out));
+        assert!(!e.on_button(BUTTON_RIGHT, false, &mut out));
+        assert!(out.is_empty(), "{out:?}");
+        // The drag's own button does not: the drag ends at the Enter, and
+        // the sink lets go of what it put in down after.
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        assert_eq!(
+            out,
+            [
+                Out::Target(1),
+                Out::Entered {
+                    client: (0, 720),
+                    server: (1919, 540)
+                },
+                Out::SinkUp(BUTTON_LEFT),
+            ]
+        );
+        assert!(!e.take_waiting_click());
+        out.clear();
+        // Its release on the client is no click there.
+        assert!(e.on_button(BUTTON_LEFT, false, &mut out));
+        assert!(out.is_empty(), "{out:?}");
+        // Nor a drop on coming back.
+        e.on_raw_motion(-5, 0, &mut out);
+        assert!(!e.is_remote());
+        out.clear();
+        assert!(!e.on_button(BUTTON_LEFT, true, &mut out));
+        assert!(!e.on_button(BUTTON_LEFT, false, &mut out));
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn a_drag_from_a_client_left_on_the_client_lets_its_release_through_back_here() {
+        let r = RemoteDrag::new();
+        let mut e = single(RIGHT, CLIENT).with_remote_drag(r.clone());
+        let mut out = Vec::new();
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        assert!(e.on_button(BUTTON_LEFT, true, &mut out));
+        assert!(r.set_over(1, 0, vec!["a.txt".into()]));
+        e.on_raw_motion(-5, 0, &mut out);
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        // Back on the server with the button still held: nothing holds it.
+        e.on_raw_motion(-5, 0, &mut out);
+        assert!(!e.is_remote());
+        out.clear();
         assert!(!e.on_button(BUTTON_LEFT, false, &mut out));
         assert!(out.is_empty(), "{out:?}");
         assert!(e.on_local_move(&hit(1919, 540), &mut out));
