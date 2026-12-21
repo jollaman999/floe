@@ -431,24 +431,55 @@ pub const STROKE_BUDGET: Duration = Duration::from_micros(500);
 /// measured once where it only writes to a socket.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct InputCost {
+    /// One more position, in µs.
     us: f64,
+    /// One injection of a lone input, in µs (see [`InputCost::measured_call`]).
+    alone: f64,
 }
 
 impl InputCost {
     pub const fn new(each: Duration) -> InputCost {
-        InputCost {
-            us: each.as_nanos() as f64 / 1000.0,
-        }
+        let us = each.as_nanos() as f64 / 1000.0;
+        InputCost { us, alone: us }
     }
 
-    /// `inputs` positions (and other input) took `took`: averaged in.
-    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+    /// `inputs` positions (and other input) took `took`, each posted on its
+    /// own: averaged in.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn measured(&mut self, took: Duration, inputs: usize) {
         if inputs == 0 {
             return;
         }
         let each = took.as_nanos() as f64 / 1000.0 / inputs as f64;
         self.us += (each - self.us) / 32.0;
+    }
+
+    /// One injection of `inputs` inputs together (`SendInput`) took `took`:
+    /// a lone input is what one injection costs, and the inputs past the
+    /// first of a larger one are what one more costs, each averaged in. One
+    /// injection can cost far more than one more input in it, so what a
+    /// lone input costs is not taken for what one more costs: with moves
+    /// injected one at a time nearly always, that would keep the positions
+    /// of a stroke to the newest alone once a lone `SendInput` passed
+    /// [`STROKE_BUDGET`].
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn measured_call(&mut self, took: Duration, inputs: usize) {
+        let took = took.as_nanos() as f64 / 1000.0;
+        match inputs {
+            0 => {}
+            1 => self.alone += (took - self.alone) / 32.0,
+            n => {
+                let each = ((took - self.alone) / (n - 1) as f64).max(0.0);
+                self.us += (each - self.us) / 32.0;
+            }
+        }
+    }
+
+    /// What one injection of a lone input and one more input cost, in µs,
+    /// for the log.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn micros(&self) -> (f64, f64) {
+        (self.alone, self.us)
     }
 
     /// How many positions go in together: the newest and as many before it
@@ -1051,9 +1082,49 @@ mod tests {
         // Measured cost moves the average a 32nd of the way.
         let mut c = InputCost::new(us(350));
         c.measured(us(3 * 30), 3);
-        assert_eq!(c, InputCost::new(us(340)));
+        assert_eq!(c.micros(), (350.0, 340.0));
         c.measured(us(5), 0);
-        assert_eq!(c, InputCost::new(us(340)));
+        assert_eq!(c.micros(), (350.0, 340.0));
+    }
+
+    #[test]
+    fn a_dear_lone_injection_does_not_keep_a_stroke_to_its_newest_position() {
+        let us = Duration::from_micros;
+        // A lone SendInput takes 600 µs, each input more in it 20 µs.
+        let mut c = InputCost::new(us(350));
+        for _ in 0..400 {
+            c.measured_call(us(600), 1);
+        }
+        let (alone, _) = c.micros();
+        assert!((alone - 600.0).abs() < 1.0, "{alone}");
+        assert_eq!(c.most(), 2, "nothing measured of more inputs yet");
+        // Taken as the cost of each input, the lone one would leave one.
+        let mut per_input = InputCost::new(us(350));
+        for _ in 0..400 {
+            per_input.measured(us(600), 1);
+        }
+        assert_eq!(per_input.most(), 1);
+        for _ in 0..400 {
+            c.measured_call(us(600 + 20), 2);
+            c.measured_call(us(600), 1);
+        }
+        let (alone, more) = c.micros();
+        assert!((alone - 600.0).abs() < 1.0, "{alone}");
+        assert!((more - 20.0).abs() < 1.0, "{more}");
+        assert!((25..=26).contains(&c.most()), "{}", c.most());
+        // Linear in the inputs: one more costs what one alone does.
+        let mut linear = InputCost::new(us(350));
+        for _ in 0..400 {
+            linear.measured_call(us(400), 1);
+            linear.measured_call(us(1200), 3);
+        }
+        assert_eq!(linear.most(), 2);
+        // Faster than the lone one measured: no less than nothing.
+        let mut c = InputCost::new(us(350));
+        c.measured_call(us(100), 4);
+        assert_eq!(c.micros(), (350.0, 350.0 - 350.0 / 32.0));
+        c.measured_call(us(5), 0);
+        assert_eq!(c.micros(), (350.0, 350.0 - 350.0 / 32.0));
     }
 
     #[test]

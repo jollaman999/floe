@@ -136,6 +136,8 @@ pub(crate) fn start(
             status,
             moves: 0,
             coalesced: 0,
+            stroke_in: 0,
+            stroke_out: 0,
             stats_at: Instant::now(),
             ignored_logged: Ignored::default(),
             unmapped: Vec::new(),
@@ -297,6 +299,10 @@ struct Injector {
     status: Arc<Status>,
     moves: u64,
     coalesced: u64,
+    /// Positions that came at once while a button was held, and of them
+    /// those put in (see [`MoveNow::path_now`]), since the last stats.
+    stroke_in: u64,
+    stroke_out: u64,
     stats_at: Instant,
     ignored_logged: Ignored,
     /// Key codes and buttons already logged as having no Windows mapping.
@@ -553,7 +559,7 @@ impl Injector {
                 size_of::<INPUT>() as i32,
             )
         };
-        self.cost.measured(started.elapsed(), records.len());
+        self.cost.measured_call(started.elapsed(), records.len());
         if let Some(t) = &mut self.tally {
             t.sent(sent as usize, records.len());
         }
@@ -584,15 +590,23 @@ impl Injector {
             return;
         }
         if self.moves > 0 && proto::status::verbose() {
+            let (alone, more) = self.cost.micros();
             log(format!(
-                "injected {}/s absolute moves (coalesced {}, failed batches {})",
+                "injected {}/s absolute moves (coalesced {}, failed batches {}); SendInput \
+                 {alone:.0} µs alone, {more:.0} µs each input more, up to {} positions at once \
+                 with a button held; of {} positions that came at once with one held, {} went in",
                 (self.moves as f64 / elapsed.as_secs_f64()).round(),
                 self.coalesced,
-                self.failures
+                self.failures,
+                self.cost.most(),
+                self.stroke_in,
+                self.stroke_out,
             ));
         }
         self.moves = 0;
         self.coalesced = 0;
+        self.stroke_in = 0;
+        self.stroke_out = 0;
         self.failures = 0;
         self.stats_at = Instant::now();
     }
@@ -628,6 +642,8 @@ impl MoveNow for Injector {
         let mut places = std::mem::take(&mut self.places);
         let mut records = std::mem::take(&mut self.records);
         self.state.state.path(points, self.cost.most(), &mut places);
+        self.stroke_in += points.len() as u64;
+        self.stroke_out += places.len() as u64;
         records.clear();
         for &(x, y) in &places {
             self.inputs.clear();
