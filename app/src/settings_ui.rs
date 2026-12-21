@@ -4435,6 +4435,9 @@ impl SettingsApp {
     pub fn with_monitors(mut self, monitors: Vec<Monitor>) -> Self {
         self.monitors = monitors;
         self.monitors_read = true;
+        // The list given stays: the system's is not read over it, which on a
+        // computer that can list its monitors (macOS, Windows) it would be.
+        self.monitors_checked_at = Instant::now().checked_add(Duration::from_secs(365 * 24 * 3600));
         self
     }
 
