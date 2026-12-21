@@ -32,6 +32,7 @@ pub enum E {
     BadRole,
     BadLanguage,
     BadNotify,
+    BadSecureDesktop,
     ClientMonitor,
     UnknownKey,
     BadName,
@@ -193,7 +194,7 @@ pub enum E {
 
 impl E {
     #[cfg(test)]
-    const ALL: [E; 169] = [
+    const ALL: [E; 170] = [
         E::WeakSecret,
         E::NotASize,
         E::ZeroSize,
@@ -206,6 +207,7 @@ impl E {
         E::BadRole,
         E::BadLanguage,
         E::BadNotify,
+        E::BadSecureDesktop,
         E::ClientMonitor,
         E::UnknownKey,
         E::BadName,
@@ -503,6 +505,16 @@ impl E {
                 "notify: {a} ist weder on noch off",
                 "notify : {a} n'est ni on ni off",
                 "notify: {a} no es on ni off",
+            ],
+            E::BadSecureDesktop => [
+                "secure_desktop: {a} is not on or off",
+                "secure_desktop 값은 on 또는 off 여야 합니다: {a}",
+                "secure_desktop は on か off にしてください: {a}",
+                "secure_desktop 必须是 on 或 off，而不是 {a}",
+                "secure_desktop 必須是 on 或 off，而不是 {a}",
+                "secure_desktop: {a} ist weder on noch off",
+                "secure_desktop : {a} n'est ni on ni off",
+                "secure_desktop: {a} no es on ni off",
             ],
             E::ClientMonitor => [
                 "client_monitor is not supported yet",
@@ -2148,6 +2160,7 @@ pub fn config(e: &Error, lang: Lang) -> String {
         Error::BadRole(v) => one(E::BadRole, &quoted(v)),
         Error::BadLanguage(v) => one(E::BadLanguage, &quoted(v)),
         Error::BadNotify(v) => one(E::BadNotify, &quoted(v)),
+        Error::BadSecureDesktop(v) => one(E::BadSecureDesktop, &quoted(v)),
         Error::ClientMonitor => E::ClientMonitor.text(lang).to_string(),
         Error::UnknownKey(k) => one(E::UnknownKey, &quoted(k)),
         Error::BadName(n) => one(E::BadName, &quoted(n)),
@@ -2435,6 +2448,7 @@ mod tests {
             Error::BadRole("both".into()),
             Error::BadLanguage("xx".into()),
             Error::BadNotify("maybe".into()),
+            Error::BadSecureDesktop("yes".into()),
             Error::ClientMonitor,
             Error::UnknownKey("colour".into()),
             Error::BadName("a b".into()),
@@ -2477,6 +2491,7 @@ mod tests {
                 | Error::BadRole(_)
                 | Error::BadLanguage(_)
                 | Error::BadNotify(_)
+                | Error::BadSecureDesktop(_)
                 | Error::ClientMonitor
                 | Error::UnknownKey(_)
                 | Error::BadName(_)

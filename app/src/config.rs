@@ -18,6 +18,9 @@
 //! - `max_copy_size`: the largest copy taken from the other computer, such
 //!   as `64G` (K, M, G, T: binary units), or `off` (default): only the free
 //!   space where it lands limits it
+//! - `secure_desktop`: `on` (default) or `off`, a Windows client's lock
+//!   screen helper: the input also reaches the lock screen and UAC prompts
+//!   (see `service`)
 //!
 //! `side`, `align`, `offset` and `server_monitor` place one client next to the
 //! server whatever its name. More clients are placed by name, file only:
@@ -78,6 +81,8 @@ pub enum Error {
     BadLanguage(String),
     /// A notify value other than on or off.
     BadNotify(String),
+    /// A secure_desktop value other than on or off.
+    BadSecureDesktop(String),
     /// `client_monitor`, not taken yet.
     ClientMonitor,
     UnknownKey(String),
@@ -149,6 +154,7 @@ impl std::fmt::Display for Error {
                 "language: {v:?} is not one of system, en, ko, ja, zh-CN, zh-TW, de, fr, es"
             ),
             Error::BadNotify(v) => write!(f, "notify: {v:?} is not on or off"),
+            Error::BadSecureDesktop(v) => write!(f, "secure_desktop: {v:?} is not on or off"),
             Error::ClientMonitor => f.write_str("client_monitor is not supported yet"),
             Error::UnknownKey(k) => write!(f, "unknown key {k:?}"),
             Error::BadName(n) => {
@@ -220,6 +226,8 @@ pub struct Config {
     pub notify: Option<bool>,
     /// Largest copy received, in bytes; `None` = off.
     pub max_copy_size: Option<u64>,
+    /// A Windows client's lock screen helper; `None` = on.
+    pub secure_desktop: Option<bool>,
     /// `client.NAME.*` keys, in the order each name first appears.
     pub clients: Vec<ClientKeys>,
 }
@@ -411,6 +419,13 @@ impl Config {
                     _ => return Err(Error::BadNotify(value.to_string())),
                 })
             }
+            "secure_desktop" => {
+                self.secure_desktop = Some(match value {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(Error::BadSecureDesktop(value.to_string())),
+                })
+            }
             "max_copy_size" => {
                 self.max_copy_size =
                     parse_size(value).map_err(|e| Error::Key(key.into(), Box::new(e)))?
@@ -487,6 +502,7 @@ impl Config {
             role: self.role.or(under.role),
             notify: self.notify.or(under.notify),
             max_copy_size: self.max_copy_size.or(under.max_copy_size),
+            secure_desktop: self.secure_desktop.or(under.secure_desktop),
             clients: if self.clients.is_empty() {
                 under.clients
             } else {
@@ -879,6 +895,7 @@ mod tests {
                 name: Some("desk".into()),
                 notify: None,
                 max_copy_size: None,
+                secure_desktop: None,
                 clients: Vec::new(),
             }
         );
@@ -1549,5 +1566,25 @@ mod tests {
         }
         assert_eq!(size_value(64 << 30), "64G");
         assert_eq!(size_value(1536 << 20), "1536M");
+    }
+
+    #[test]
+    fn secure_desktop_is_read_and_left_out_means_none() {
+        assert_eq!(parse("").unwrap().secure_desktop, None);
+        assert_eq!(
+            parse("secure_desktop = off\n").unwrap().secure_desktop,
+            Some(false)
+        );
+        assert_eq!(
+            parse("secure_desktop = on\n").unwrap().secure_desktop,
+            Some(true)
+        );
+        let e = parse("secure_desktop = yes\n").unwrap_err();
+        assert_eq!(
+            e,
+            Error::Line(1, Box::new(Error::BadSecureDesktop("yes".into())))
+        );
+        let file = parse("secure_desktop = off\n").unwrap();
+        assert_eq!(Config::default().over(file).secure_desktop, Some(false));
     }
 }

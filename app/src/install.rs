@@ -121,6 +121,7 @@ pub fn install(args: &[String]) -> ExitCode {
         }
         [other, ..] => return fail(&format!("install: unknown option {other}")),
     };
+    let first = !installed();
     let (installed, started) = install_and_start(&role);
     let code = match installed {
         Ok(at) => {
@@ -154,6 +155,26 @@ pub fn install(args: &[String]) -> ExitCode {
             Err(e) => eprintln!("floe: the lock screen helper was not updated: {e}"),
         }
     }
+    // The settings want the helper unless they say otherwise: asked once,
+    // as Floe is first installed. Declined, Floe runs without it, and the
+    // settings window says why under its checkbox.
+    if !secure && code == ExitCode::SUCCESS {
+        let asking = || {
+            println!(
+                "floe: asking Windows for administrator approval to let the server reach \
+                 the UAC prompt, the lock and logon screens and windows run as administrator \
+                 (secure_desktop = off in the settings leaves this out)"
+            )
+        };
+        match helper_on_first_install(&role, first, SERVER_KEY_WAIT, asking) {
+            Some(Ok(())) => println!("floe: the lock screen helper runs"),
+            Some(Err(e)) => eprintln!(
+                "floe: the lock screen helper is not on: {e}; Floe runs without it, and the \
+                 settings window says why under its checkbox"
+            ),
+            None => {}
+        }
+    }
     if secure && code == ExitCode::SUCCESS {
         println!(
             "floe: asking Windows for administrator approval to let the server reach \
@@ -174,6 +195,31 @@ pub fn install(args: &[String]) -> ExitCode {
 /// How long `install client --secure-desktop` waits for the client it
 /// started to take the server's key, which the lock screen helper is given.
 const SERVER_KEY_WAIT: Duration = Duration::from_secs(15);
+
+/// After installing as `role`, the first time here when `first`: turns the
+/// lock screen helper on, as a client's settings want it unless they say
+/// `secure_desktop = off`, waiting up to `wait` for the server's key, and
+/// calling `asking` before the UAC prompt. `None` when it is not asked
+/// for (see [`crate::service::ask_on_first_install`]).
+pub fn helper_on_first_install(
+    role: &str,
+    first: bool,
+    wait: Duration,
+    asking: impl FnOnce(),
+) -> Option<Result<(), crate::service::Problem>> {
+    let ask = role == "client"
+        && crate::service::available()
+        && crate::service::ask_on_first_install(
+            first,
+            crate::service::wanted(),
+            &crate::service::state(),
+        );
+    if !ask {
+        return None;
+    }
+    asking();
+    Some(crate::service::turn_on_after(wait))
+}
 
 /// A part of an installation: what was made, or could not be made or taken
 /// away.

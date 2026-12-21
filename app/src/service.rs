@@ -2,7 +2,9 @@
 //! prompt, the lock screen and the logon screen too.
 //!
 //! Those are on secure desktops, which only SYSTEM opens, so the user's
-//! client cannot inject there. Turned on (the settings window, or
+//! client cannot inject there. The settings want it unless they say
+//! `secure_desktop = off`. Turned on (the settings window, the first
+//! `floe install client` while the settings want it, or
 //! `floe install client --secure-desktop`), after one UAC prompt:
 //!
 //! - the program is copied to `%ProgramFiles%\Floe\floe.exe`, where users
@@ -47,6 +49,9 @@ const VERSION_FILE: &str = "floe.version";
 /// Beside the user's settings: a hash of the helper's settings as last
 /// given, to tell when they are out of date.
 const GIVEN_FILE: &str = "helper.sum";
+/// Beside the user's settings: the UAC prompt to turn the helper on was
+/// declined, and it was not turned on since.
+const DECLINED_FILE: &str = "helper.declined";
 
 /// Exit codes of the elevated `floe service`.
 const OK: u32 = 0;
@@ -294,12 +299,67 @@ pub fn available() -> bool {
 pub struct State {
     /// The service is registered.
     pub on: bool,
+    /// The service runs (or is starting).
+    pub running: bool,
+    /// Not registered: the UAC prompt to turn it on was declined last.
+    pub declined: bool,
     /// The helper's version, as its version file says.
     pub version: Option<String>,
     /// That is another version than this program's.
     pub other_version: bool,
     /// The user's settings changed since the helper was given them.
     pub stale: bool,
+}
+
+/// Whether the settings `cfg` want the helper: on unless they say
+/// `secure_desktop = off`.
+pub fn wanted_in(cfg: &config::Config) -> bool {
+    cfg.secure_desktop.unwrap_or(true)
+}
+
+/// Whether the user's settings want the helper; on when they cannot be
+/// read.
+pub fn wanted() -> bool {
+    config::path()
+        .and_then(|p| config::load(&p).ok())
+        .is_none_or(|c| wanted_in(&c))
+}
+
+/// Why the helper does not do what the settings ask, for the line under
+/// its checkbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gap {
+    /// Wanted, and never turned on: it needs administrator approval.
+    NotInstalled,
+    /// Wanted, and the UAC prompt to turn it on was declined.
+    Declined,
+    /// Turned on, but its service does not run.
+    Stopped,
+    /// Turned on, with another version or build than this program.
+    OtherVersion,
+    /// Not wanted, but still turned on.
+    StillOn,
+}
+
+/// The [`Gap`] between the settings wanting the helper (`wanted`) and the
+/// helper as `s` finds it; `None` when it is as they ask.
+pub fn gap(wanted: bool, s: &State) -> Option<Gap> {
+    match (wanted, s.on) {
+        (true, false) if s.declined => Some(Gap::Declined),
+        (true, false) => Some(Gap::NotInstalled),
+        (true, true) if !s.running => Some(Gap::Stopped),
+        (true, true) if s.other_version => Some(Gap::OtherVersion),
+        (true, true) => None,
+        (false, on) => on.then_some(Gap::StillOn),
+    }
+}
+
+/// Whether installing a client for the first time asks to turn the helper
+/// on too: the settings want it, and it is neither on nor declined before.
+/// Installed already, it is not asked: a user of a Floe from before the
+/// helper was on by default turns it on in the settings window.
+pub fn ask_on_first_install(first: bool, wanted: bool, s: &State) -> bool {
+    first && wanted && !s.on && !s.declined
 }
 
 #[cfg(not(windows))]
@@ -467,8 +527,19 @@ mod win {
     pub fn state() -> State {
         let on = registered();
         if !on {
-            return State::default();
+            let declined =
+                crate::config::path().is_some_and(|p| p.with_file_name(DECLINED_FILE).exists());
+            return State {
+                declined,
+                ..State::default()
+            };
         }
+        let running = manager(SC_MANAGER_CONNECT)
+            .and_then(|m| open_service(&m, SERVICE_QUERY_STATUS))
+            .and_then(|svc| query(&svc))
+            .is_ok_and(|st| {
+                st.dwCurrentState == SERVICE_RUNNING || st.dwCurrentState == SERVICE_START_PENDING
+            });
         let version = fs::read_to_string(program_dir().join(VERSION_FILE))
             .ok()
             .map(|v| v.trim().to_string());
@@ -482,6 +553,8 @@ mod win {
             .unwrap_or(false);
         State {
             on,
+            running,
+            declined: false,
             version,
             other_version,
             stale,
@@ -565,13 +638,22 @@ mod win {
     }
 
     /// Turns the helper on, or installs it again: asks for administrator
-    /// approval once.
+    /// approval once. A prompt declined while the helper is off is noted
+    /// beside the settings, for the settings window to tell.
     pub fn turn_on() -> Result<(), Problem> {
         let conf = user_conf()?;
         // Refused here already, without a UAC prompt for nothing.
         agent_text(&conf).map_err(refused)?;
         let from = conf.display().to_string();
-        elevated(&["install", "--from", &from])?;
+        let declined = conf.with_file_name(DECLINED_FILE);
+        match elevated(&["install", "--from", &from]) {
+            Err(Problem::Declined) if !registered() => {
+                let _ = fs::write(&declined, b"");
+                return Err(Problem::Declined);
+            }
+            r => r?,
+        }
+        let _ = fs::remove_file(&declined);
         note_given(&conf);
         Ok(())
     }
@@ -589,11 +671,15 @@ mod win {
 
     /// Turns the helper off: the service, its program and its folder go.
     pub fn turn_off() -> Result<(), Problem> {
+        let conf = user_conf().ok();
+        if let Some(conf) = &conf {
+            let _ = fs::remove_file(conf.with_file_name(DECLINED_FILE));
+        }
         if !registered() {
             return Ok(());
         }
         elevated(&["uninstall"])?;
-        if let Ok(conf) = user_conf() {
+        if let Some(conf) = &conf {
             let _ = fs::remove_file(conf.with_file_name(GIVEN_FILE));
         }
         Ok(())
@@ -1269,6 +1355,73 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn the_settings_want_the_helper_unless_they_say_off() {
+        let read = |t: &str| wanted_in(&config::parse(t).unwrap());
+        assert!(read(""), "a file without the key, as before it was written");
+        assert!(read("secure_desktop = on\n"));
+        assert!(!read("secure_desktop = off\n"));
+    }
+
+    #[test]
+    fn the_line_under_the_checkbox_says_why_the_helper_is_not_as_asked() {
+        let off = State::default();
+        let declined = State {
+            declined: true,
+            ..State::default()
+        };
+        let runs = State {
+            on: true,
+            running: true,
+            ..State::default()
+        };
+        let stopped = State {
+            running: false,
+            ..runs.clone()
+        };
+        let other = State {
+            other_version: true,
+            ..runs.clone()
+        };
+        assert_eq!(gap(true, &off), Some(Gap::NotInstalled));
+        assert_eq!(gap(true, &declined), Some(Gap::Declined));
+        assert_eq!(gap(true, &runs), None);
+        assert_eq!(gap(true, &stopped), Some(Gap::Stopped));
+        // Installing again starts it and puts this program in place.
+        let both = State {
+            other_version: true,
+            ..stopped.clone()
+        };
+        assert_eq!(gap(true, &both), Some(Gap::Stopped));
+        assert_eq!(gap(true, &other), Some(Gap::OtherVersion));
+        assert_eq!(gap(false, &off), None);
+        assert_eq!(gap(false, &declined), None);
+        assert_eq!(gap(false, &runs), Some(Gap::StillOn));
+        assert_eq!(gap(false, &stopped), Some(Gap::StillOn));
+    }
+
+    #[test]
+    fn only_a_first_install_asks_for_the_helper_and_not_after_a_no() {
+        let off = State::default();
+        assert!(ask_on_first_install(true, true, &off));
+        assert!(!ask_on_first_install(false, true, &off), "installed before");
+        assert!(
+            !ask_on_first_install(true, false, &off),
+            "off in the settings"
+        );
+        let declined = State {
+            declined: true,
+            ..State::default()
+        };
+        assert!(!ask_on_first_install(true, true, &declined));
+        let on = State {
+            on: true,
+            running: true,
+            ..State::default()
+        };
+        assert!(!ask_on_first_install(true, true, &on));
     }
 
     #[test]

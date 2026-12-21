@@ -235,6 +235,13 @@ rates, at the median and at the 99th percentile.
    UAC to let Floe through the firewall: TCP and UDP on the server's port
    (24900 unless changed in the settings), on private, domain and public
    networks alike. After changing the port, press **Install again**.
+   On a Windows client, the first install also asks once through UAC for the
+   lock screen helper, a Floe service that lets the server's mouse and
+   keyboard reach the lock screen, UAC prompts and windows run as
+   administrator. If you decline, Floe runs without it, and the settings
+   window says why under **Also on the lock screen and UAC prompts**, with a
+   button to install it later. Untick that box (or put
+   `secure_desktop = off` in the settings file) to go without it.
    On macOS, Floe goes to `~/Applications/Floe.app` and starts at login
    through a launch agent (`~/Library/LaunchAgents/io.github.jollaman999.floe.plist`).
    It no longer runs inside the terminal, so when macOS asks, allow Floe

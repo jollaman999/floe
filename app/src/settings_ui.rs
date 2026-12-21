@@ -52,6 +52,21 @@ pub(crate) fn helper_problem(p: &crate::service::Problem, lang: Lang) -> String 
     }
 }
 
+/// What the line under the lock screen helper's checkbox says of `gap` in
+/// `lang`, the helper's `version` filled in, and the button that mends it.
+fn gap_text(gap: crate::service::Gap, version: Option<&str>, lang: Lang) -> (String, &'static str) {
+    use crate::service::Gap;
+    let (why, button) = match gap {
+        Gap::NotInstalled => (T::HelperNotInstalled, T::Install),
+        Gap::Declined => (T::HelperDeclinedOff, T::InstallAgain),
+        Gap::Stopped => (T::HelperStopped, T::InstallAgain),
+        Gap::OtherVersion => (T::HelperOtherVersion, T::Update),
+        Gap::StillOn => (T::HelperStillOn, T::Uninstall),
+    };
+    let why = why.text(lang).replace("{version}", version.unwrap_or("?"));
+    (why, button.text(lang))
+}
+
 /// How strongly the "Saved" notice shows `elapsed` after the save, 1 down to 0.
 fn saved_opacity(elapsed: Duration) -> f32 {
     let fading = elapsed.saturating_sub(SAVED_SHOWN);
@@ -171,6 +186,11 @@ enum T {
     HelperNoSettings,
     HelperNoKey,
     HelperFailed,
+    HelperNotInstalled,
+    HelperDeclinedOff,
+    HelperStopped,
+    HelperOtherVersion,
+    HelperStillOn,
     CannotConnect,
     WhyRefused,
     WhyTimedOut,
@@ -413,6 +433,23 @@ impl T {
             HelperFailed => (
                 "It did not work; an administrator can read why in {log}",
                 "되지 않았습니다. 관리자는 {log} 에서 이유를 볼 수 있습니다",
+            ),
+            HelperNotInstalled => (
+                "Not installed yet: it needs administrator approval.",
+                "아직 설치되지 않았습니다. 관리자 승인이 필요합니다.",
+            ),
+            HelperDeclinedOff => (
+                "Off, because installing it was declined.",
+                "설치를 거절해서 꺼져 있습니다.",
+            ),
+            HelperStopped => ("The helper is stopped.", "도우미가 멈춰 있습니다."),
+            HelperOtherVersion => (
+                "The helper is another version: {version}",
+                "도우미가 다른 버전입니다: {version}",
+            ),
+            HelperStillOn => (
+                "Turned off, but the helper is still installed.",
+                "꺼 두었지만 도우미가 아직 설치되어 있습니다.",
             ),
             CannotConnect => ("Cannot connect ({why})", "연결할 수 없음({why})"),
             WhyRefused => ("refused", "거부됨"),
@@ -1201,6 +1238,46 @@ impl T {
                 "Cela n'a pas fonctionné ; un administrateur peut en lire la raison dans {log}",
                 "No funcionó; un administrador puede leer el motivo en {log}",
             ],
+            HelperNotInstalled => [
+                "まだインストールされていません。管理者の承認が必要です。",
+                "尚未安装，需要管理员批准。",
+                "尚未安裝，需要管理員核准。",
+                "Noch nicht installiert: Dafür muss ein Administrator zustimmen.",
+                "Pas encore installé : il faut l'accord d'un administrateur.",
+                "Aún no está instalado: hace falta la aprobación de un administrador.",
+            ],
+            HelperDeclinedOff => [
+                "インストールを拒否したため、オフになっています。",
+                "安装被拒绝，所以没有开启。",
+                "安裝被拒絕，所以沒有開啟。",
+                "Aus, weil die Installation abgelehnt wurde.",
+                "Désactivé, car l'installation a été refusée.",
+                "Desactivado, porque se rechazó la instalación.",
+            ],
+            HelperStopped => [
+                "ヘルパーが停止しています。",
+                "助手已停止运行。",
+                "助手已停止執行。",
+                "Der Helfer ist angehalten.",
+                "L'assistant est arrêté.",
+                "El asistente está detenido.",
+            ],
+            HelperOtherVersion => [
+                "ヘルパーのバージョンが違います: {version}",
+                "助手的版本不同：{version}",
+                "助手的版本不同：{version}",
+                "Der Helfer hat eine andere Version: {version}",
+                "L'assistant est d'une autre version : {version}",
+                "El asistente es de otra versión: {version}",
+            ],
+            HelperStillOn => [
+                "オフにしましたが、ヘルパーはまだインストールされています。",
+                "已关闭，但助手还没有卸载。",
+                "已關閉，但助手還沒有解除安裝。",
+                "Ausgeschaltet, aber der Helfer ist noch installiert.",
+                "Désactivé, mais l'assistant est encore installé.",
+                "Desactivado, pero el asistente sigue instalado.",
+            ],
             CannotConnect => [
                 "接続できません（{why}）",
                 "无法连接（{why}）",
@@ -1370,6 +1447,8 @@ pub struct Form {
     pub notify: bool,
     /// `max_copy_size` as typed (`64G`); empty for none.
     pub max_copy: String,
+    /// A Windows client's lock screen helper is wanted (`secure_desktop`).
+    pub secure_desktop: bool,
 }
 
 impl Form {
@@ -1399,6 +1478,7 @@ impl Form {
                 .max_copy_size
                 .map(config::size_value)
                 .unwrap_or_default(),
+            secure_desktop: crate::service::wanted_in(cfg),
         }
     }
 
@@ -1459,6 +1539,11 @@ impl Form {
                 if server.is_empty() {
                     return Err(FormError::ServerRequired);
                 }
+                // On, the default, is left out of the file.
+                out.push((
+                    "secure_desktop".to_string(),
+                    (!self.secure_desktop).then(|| "off".to_string()),
+                ));
                 out.push(("server".to_string(), Some(server.to_string())));
                 if let Some(e) = self.name_error() {
                     return Err(e);
@@ -3426,24 +3511,10 @@ impl SettingsApp {
                     T::Install
                 };
                 if ui.button(t(label)).clicked() {
-                    // The port and role on the form are what install uses.
-                    if self.can_save() {
-                        self.changed_at = None;
-                        self.save();
-                    }
-                    let (r, started) = crate::install::run_install(role);
-                    self.install_note = Some(install_note(lang, r, started));
-                    self.autostart = crate::install::autostart_enabled();
+                    self.install_now();
                 }
                 if installed && ui.button(t(T::Uninstall)).clicked() {
-                    self.install_note = Some(match crate::install::run_uninstall(false) {
-                        Ok(()) => t(T::UninstallDone).to_string(),
-                        Err(e) => {
-                            E::UninstallFailed.fill(lang, &crate::error_text::install(&e, lang), "")
-                        }
-                    });
-                    self.autostart = crate::install::autostart_enabled();
-                    self.helper = None;
+                    self.uninstall_now();
                 }
             });
             if crate::service::available() && self.form.role == Role::Client {
@@ -3456,8 +3527,85 @@ impl SettingsApp {
         self.esc_taken = typing;
     }
 
-    /// The lock screen helper's checkbox (service.rs), and a button to give
-    /// it the settings when they changed since.
+    /// Installs as the role on the form; the first time, a client's lock
+    /// screen helper too, as the settings want it unless they say off.
+    fn install_now(&mut self) {
+        let lang = self.lang;
+        let role = match self.form.role {
+            Role::Server => "server",
+            Role::Client => "client",
+        };
+        let first = !crate::install::installed();
+        // The port and role on the form are what install uses.
+        if self.can_save() {
+            self.changed_at = None;
+            self.save();
+        }
+        let (r, started) = crate::install::run_install(role);
+        let installed = r.is_ok();
+        let mut note = install_note(lang, r, started);
+        if installed
+            && let Some(Err(p)) =
+                crate::install::helper_on_first_install(role, first, Duration::ZERO, || {})
+            && p != crate::service::Problem::Declined
+        {
+            // Declined, the line under the checkbox says so.
+            note = format!("{note}\n{}", helper_problem(&p, lang));
+        }
+        self.install_note = Some(note);
+        self.autostart = crate::install::autostart_enabled();
+        self.helper = None;
+    }
+
+    fn uninstall_now(&mut self) {
+        let lang = self.lang;
+        self.install_note = Some(match crate::install::run_uninstall(false) {
+            Ok(()) => T::UninstallDone.text(lang).to_string(),
+            Err(e) => E::UninstallFailed.fill(lang, &crate::error_text::install(&e, lang), ""),
+        });
+        self.autostart = crate::install::autostart_enabled();
+        self.helper = None;
+    }
+
+    /// Turns the lock screen helper on (UAC), as the settings then want it.
+    /// `was_on`: it was on already, so this installs it again.
+    fn helper_on(&mut self, was_on: bool) {
+        self.form.secure_desktop = true;
+        // The settings on the form are what the helper is given.
+        if self.can_save() {
+            self.changed_at = None;
+            self.save();
+        }
+        self.install_note = match crate::service::turn_on() {
+            Ok(()) => Some(T::InstallDone.text(self.lang).to_string()),
+            // Off and declined: the line under the checkbox says so.
+            Err(crate::service::Problem::Declined) if !was_on => None,
+            Err(p) => Some(helper_problem(&p, self.lang)),
+        };
+        self.helper = None;
+    }
+
+    /// Turns the lock screen helper off (UAC when it is on), and then the
+    /// settings say off; still on when that did not go.
+    fn helper_off(&mut self, was_on: bool) {
+        match crate::service::turn_off() {
+            Ok(()) => {
+                self.form.secure_desktop = false;
+                if self.can_save() {
+                    self.changed_at = None;
+                    self.save();
+                }
+                self.install_note = was_on.then(|| T::UninstallDone.text(self.lang).to_string());
+            }
+            Err(p) => self.install_note = Some(helper_problem(&p, self.lang)),
+        }
+        self.helper = None;
+    }
+
+    /// The lock screen helper's checkbox (service.rs), as the settings
+    /// want it; under it why the helper is not so, with a button that
+    /// mends it; and a button to give it the settings when they changed
+    /// since.
     fn draw_helper(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang;
         let t = |k: T| k.text(lang);
@@ -3473,24 +3621,34 @@ impl SettingsApp {
             .as_ref()
             .map(|(_, s)| s.clone())
             .unwrap_or_default();
-        let mut on = state.on;
+        let wanted = self.form.secure_desktop;
+        let mut on = wanted;
         if ui.checkbox(&mut on, t(T::SecureDesktop)).changed() {
-            // The settings on the form are what the helper is given.
-            if on && self.can_save() {
-                self.changed_at = None;
-                self.save();
-            }
-            let r = if on {
-                crate::service::turn_on()
+            if on {
+                self.helper_on(state.on);
             } else {
-                crate::service::turn_off()
-            };
-            self.install_note = Some(match r {
-                Ok(()) if on => t(T::InstallDone).to_string(),
-                Ok(()) => t(T::UninstallDone).to_string(),
-                Err(p) => helper_problem(&p, lang),
+                self.helper_off(state.on);
+            }
+        }
+        // Not turned on by itself, a file without the key included: the
+        // user presses the button, which asks for administrator approval.
+        if let Some(gap) = crate::service::gap(wanted, &state) {
+            let (why, button) = gap_text(gap, state.version.as_deref(), lang);
+            let mut mend = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(why)
+                        .color(ui.visuals().warn_fg_color)
+                        .small(),
+                );
+                mend = ui.small_button(button).clicked();
             });
-            self.helper = None;
+            if mend {
+                match gap {
+                    crate::service::Gap::StillOn => self.helper_off(true),
+                    _ => self.helper_on(state.on),
+                }
+            }
         }
         ui.label(egui::RichText::new(t(T::SecureDesktopNote)).weak().small());
         if state.on && state.stale && ui.button(t(T::HelperGive)).clicked() {
@@ -5132,7 +5290,58 @@ mod tests {
             }],
             notify: true,
             max_copy: String::new(),
+            secure_desktop: true,
         }
+    }
+
+    #[test]
+    fn the_line_under_the_helper_checkbox_is_in_every_language() {
+        use crate::service::Gap;
+        let gaps = [
+            Gap::NotInstalled,
+            Gap::Declined,
+            Gap::Stopped,
+            Gap::OtherVersion,
+            Gap::StillOn,
+        ];
+        let v = Some("0.9.0 (abc1234)");
+        for lang in Lang::ALL {
+            for g in gaps {
+                let (why, button) = gap_text(g, v, lang);
+                assert!(!why.is_empty() && !button.is_empty(), "{lang:?} {g:?}");
+                assert!(!why.contains('{'), "{lang:?} {g:?}: {why}");
+                if lang != Lang::En {
+                    assert_ne!(why, gap_text(g, v, Lang::En).0, "{lang:?} {g:?}");
+                }
+            }
+            let mut said: Vec<String> = gaps.iter().map(|g| gap_text(*g, v, lang).0).collect();
+            said.sort();
+            said.dedup();
+            assert_eq!(said.len(), gaps.len(), "{lang:?}: each gap says its own");
+        }
+        assert_eq!(
+            gap_text(Gap::NotInstalled, None, Lang::Ko),
+            (
+                "아직 설치되지 않았습니다. 관리자 승인이 필요합니다.".to_string(),
+                "설치"
+            )
+        );
+        assert_eq!(
+            gap_text(Gap::Declined, None, Lang::Ko),
+            ("설치를 거절해서 꺼져 있습니다.".to_string(), "다시 설치")
+        );
+        assert_eq!(
+            gap_text(Gap::OtherVersion, v, Lang::En),
+            (
+                "The helper is another version: 0.9.0 (abc1234)".to_string(),
+                "Update"
+            )
+        );
+        assert_eq!(
+            gap_text(Gap::OtherVersion, None, Lang::Ko).0,
+            "도우미가 다른 버전입니다: ?"
+        );
+        assert_eq!(gap_text(Gap::StillOn, None, Lang::En).1, "Uninstall");
     }
 
     #[test]
@@ -5341,9 +5550,33 @@ mod tests {
             owned(&f.changes().unwrap()),
             vec![
                 ("secret", Some(SECRET.to_string())),
+                ("secure_desktop", None),
                 ("server", Some("example.invalid:25000".to_string())),
                 ("name", None),
             ]
+        );
+        // Off is written, and read back so; a server's form leaves the key
+        // as the file has it.
+        let off = Form {
+            secure_desktop: false,
+            ..f.clone()
+        };
+        let c = off.changes().unwrap();
+        assert!(
+            owned(&c).contains(&("secure_desktop", Some("off".into()))),
+            "{c:?}"
+        );
+        let back = Form::from_config(&config::parse(&apply("", &c)).unwrap(), Role::Client);
+        assert!(!back.secure_desktop);
+        let back = Form::from_config(&config::parse("").unwrap(), Role::Client);
+        assert!(
+            back.secure_desktop,
+            "a file without the key wants the helper"
+        );
+        let server = server_form().changes().unwrap();
+        assert!(
+            server.iter().all(|(k, _)| k != "secure_desktop"),
+            "{server:?}"
         );
         let e = Form {
             server: String::new(),
