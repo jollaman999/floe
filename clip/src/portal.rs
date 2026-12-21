@@ -5,9 +5,9 @@
 //! session, which the input side opens. One session for both means one
 //! permission dialog. The session owner does this:
 //!
-//! 1. `RemoteDesktop.CreateSession`, `RemoteDesktop.SelectDevices`.
-//! 2. [`request_clipboard`] on the same connection and session. It must come
-//!    before `Start`.
+//! 1. `RemoteDesktop.CreateSession`.
+//! 2. [`request_clipboard`] on the same connection and session, then
+//!    `RemoteDesktop.SelectDevices`. It must come before `Start`.
 //! 3. `RemoteDesktop.Start`; its results say `clipboard_enabled`.
 //! 4. When that is true, [`PortalClipboard::attach`] with the connection and the
 //!    session path.
@@ -43,7 +43,9 @@ use zbus::{MatchRule, Message};
 
 use crate::convert::{normalize_html, normalize_text};
 use crate::files::{self, MIME_FILES};
-use crate::{ClipError, Clipboard, Formats, Gate, MIME_HTML, MIME_PNG, MIME_TEXT, OnChange, mark};
+use crate::{
+    ClipError, Clipboard, Delivery, Formats, Gate, MIME_HTML, MIME_PNG, MIME_TEXT, OnChange, mark,
+};
 
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
@@ -90,8 +92,8 @@ fn call_err(e: zbus::Error) -> ClipError {
     }
 }
 
-/// `Clipboard.RequestClipboard` on `session`; call it after `SelectDevices` and
-/// before `Start`, on the connection that created the session.
+/// `Clipboard.RequestClipboard` on `session`; call it before `Start`, on the
+/// connection that created the session.
 pub fn request_clipboard(conn: &Connection, session: &ObjectPath<'_>) -> Result<(), ClipError> {
     let none: HashMap<&str, Value> = HashMap::new();
     conn.call_method(
@@ -123,6 +125,38 @@ struct Shared {
     /// read works (see [`read_failed`]).
     read_failing: AtomicBool,
     owning: Mutex<Owning>,
+    reading: Mutex<Reading>,
+}
+
+/// Changes are read one at a time: GNOME refuses a read while one of the
+/// same session goes on ("Tried to read in parallel"), and the newer
+/// change, the one that counts, would be lost.
+#[derive(Default)]
+struct Reading {
+    /// A thread is reading.
+    busy: bool,
+    /// The change to read once it is done: its types and read generation.
+    next: Option<(Vec<String>, u64)>,
+}
+
+impl Reading {
+    /// A change to read came: returns it when it is to be read now, or
+    /// keeps it for after the read going on, in place of one kept before.
+    fn begin(&mut self, types: Vec<String>, generation: u64) -> Option<(Vec<String>, u64)> {
+        if self.busy {
+            self.next = Some((types, generation));
+            return None;
+        }
+        self.busy = true;
+        Some((types, generation))
+    }
+
+    /// A read is done: returns the change kept to read next, if any.
+    fn done(&mut self) -> Option<(Vec<String>, u64)> {
+        let next = self.next.take();
+        self.busy = next.is_some();
+        next
+    }
 }
 
 /// Whether this session owns the clipboard, as its owner changes tell.
@@ -233,6 +267,7 @@ impl PortalClipboard {
             unread: Mutex::new(None),
             read_failing: AtomicBool::new(false),
             owning: Mutex::new(Owning::default()),
+            reading: Mutex::new(Reading::default()),
         });
         let s = shared.clone();
         thread::Builder::new()
@@ -272,14 +307,33 @@ impl Refresh {
     }
 }
 
-/// Reads the change offering `types` on a thread of its own.
+/// Reads the change offering `types` on a thread of its own, after the
+/// read going on, if any (see [`Reading`]).
 fn start_read(s: &Arc<Shared>, types: Vec<String>) {
     let generation = s.gate.begin_read();
     s.latest.store(generation, Ordering::Relaxed);
-    let s = s.clone();
-    let _ = thread::Builder::new()
+    let Some((types, generation)) = lock(&s.reading).begin(types, generation) else {
+        return;
+    };
+    let reader = s.clone();
+    let spawned = thread::Builder::new()
         .name("clip-read".into())
-        .spawn(move || read_change(&s, &types, generation));
+        .spawn(move || read_changes(&reader, types, generation));
+    if let Err(e) = spawned {
+        eprintln!("clip: clipboard change not read: {e}");
+        let _ = lock(&s.reading).done();
+    }
+}
+
+/// Reads the change offering `types`, then each one kept meanwhile.
+fn read_changes(s: &Shared, mut types: Vec<String>, mut generation: u64) {
+    loop {
+        read_change(s, &types, generation);
+        match lock(&s.reading).done() {
+            Some((t, g)) => (types, generation) = (t, g),
+            None => return,
+        }
+    }
 }
 
 impl Drop for PortalClipboard {
@@ -545,6 +599,7 @@ fn signals(iter: MessageIterator, s: Arc<Shared>) {
                     continue;
                 }
                 *lock(&s.unread) = None;
+                lock(&s.reading).next = None;
                 if mime_types.is_empty() {
                     let generation = s.gate.begin_read();
                     s.latest.store(generation, Ordering::Relaxed);
@@ -634,7 +689,28 @@ fn read_change(s: &Shared, offered: &[String], generation: u64) {
     if failed && formats.is_empty() && s.latest.load(Ordering::Relaxed) == generation {
         *lock(&s.unread) = Some(offered.to_vec());
     }
-    s.gate.deliver(generation, formats);
+    let nothing = !failed && formats.is_empty();
+    match s.gate.deliver(generation, formats) {
+        Delivery::Empty if nothing => eprintln!(
+            "clip: clipboard change not sent: none of its types is shared ({})",
+            offered.join(", ")
+        ),
+        d => {
+            if let Some(why) = unsent(d) {
+                eprintln!("clip: clipboard change not sent: {why}");
+            }
+        }
+    }
+}
+
+/// Why a change read was not sent, for those not told elsewhere.
+fn unsent(d: Delivery) -> Option<&'static str> {
+    Some(match d {
+        Delivery::Echo => "the peer holds it already",
+        Delivery::Stale => "the clipboard changed again while it was read",
+        Delivery::NoWatcher => "nothing is connected yet",
+        _ => return None,
+    })
 }
 
 /// Logs that reading the clipboard as `mime` failed, unless a read failed
@@ -798,6 +874,23 @@ pub(crate) fn read_all(fd: OwnedFd, limit: usize, wait: Duration) -> io::Result<
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn changes_are_read_one_at_a_time_the_newest_kept_for_after() {
+        let t = |m: &str| vec![m.to_string()];
+        let mut r = super::Reading::default();
+        assert_eq!(r.begin(t("a"), 1), Some((t("a"), 1)));
+        // Two more while it is read: only the newest is read next.
+        assert_eq!(r.begin(t("b"), 2), None);
+        assert_eq!(r.begin(t("c"), 3), None);
+        assert_eq!(r.done(), Some((t("c"), 3)));
+        assert_eq!(r.begin(t("d"), 4), None);
+        assert_eq!(r.done(), Some((t("d"), 4)));
+        assert_eq!(r.done(), None);
+        // Nothing going on: the next is read at once.
+        assert_eq!(r.begin(t("e"), 5), Some((t("e"), 5)));
+        assert_eq!(r.done(), None);
+    }
 
     #[test]
     fn no_types_to_offer_is_a_selection_without_mime_types() {

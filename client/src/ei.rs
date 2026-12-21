@@ -88,7 +88,7 @@ pub(crate) fn start(
                 if session.clipboard_enabled() {
                     "granted"
                 } else {
-                    "not granted"
+                    "not granted: copies are not shared with the server either way"
                 }
             ));
             let core = Arc::new(Mutex::new(Core::default()));

@@ -521,8 +521,13 @@ impl ClipLink {
             let mut release = self.inner.releaser();
             lock(&self.inner.clipboard).watch(Box::new(move |formats| {
                 release();
-                if let Some(send) = lock(&peer).as_mut() {
-                    send(formats);
+                match lock(&peer).as_mut() {
+                    Some(send) => send(formats),
+                    None if formats.is_empty() => {}
+                    None => note(&format!(
+                        "clipboard change here not sent: not connected ({})",
+                        describe(&formats)
+                    )),
                 }
             }));
         });

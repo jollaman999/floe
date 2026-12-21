@@ -819,6 +819,13 @@ fn control_loop(
                 link.offer(seq, formats);
                 continue;
             }
+            (Msg::ClipOffer { seq, formats }, None) => {
+                log(format!(
+                    "clipboard {seq} from the server: {}; not put here, the clipboard is not shared on this desktop",
+                    crate::cliplink::describe(&formats)
+                ));
+                continue;
+            }
             (Msg::ClipClear { seq }, Some(link)) => {
                 if joiner.clear(seq) {
                     log(format!(
