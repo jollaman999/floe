@@ -235,6 +235,12 @@ enum T {
     State,
     SectionInstall,
     StartAtLogin,
+    UpdateCheck,
+    Hourly,
+    Every6h,
+    Every12h,
+    Daily,
+    Weekly,
     Install,
     Uninstall,
     InstallDone,
@@ -447,6 +453,12 @@ impl T {
             State => ("State", "상태"),
             SectionInstall => ("Install", "설치"),
             StartAtLogin => ("Start at login", "로그인할 때 시작"),
+            UpdateCheck => ("Check for updates automatically", "업데이트 자동 확인"),
+            Hourly => ("Every hour", "1시간마다"),
+            Every6h => ("Every 6 hours", "6시간마다"),
+            Every12h => ("Every 12 hours", "12시간마다"),
+            Daily => ("Every day", "하루마다"),
+            Weekly => ("Every week", "1주마다"),
             Install => ("Install", "설치"),
             Uninstall => ("Uninstall", "삭제"),
             InstallDone => ("Installed", "설치함"),
@@ -931,6 +943,54 @@ impl T {
                 "Installation",
                 "Installation",
                 "Instalación",
+            ],
+            UpdateCheck => [
+                "アップデートを自動で確認",
+                "自动检查更新",
+                "自動檢查更新",
+                "Automatisch nach Updates suchen",
+                "Rechercher les mises à jour automatiquement",
+                "Buscar actualizaciones automáticamente",
+            ],
+            Hourly => [
+                "1 時間ごと",
+                "每小时",
+                "每小時",
+                "Stündlich",
+                "Toutes les heures",
+                "Cada hora",
+            ],
+            Every6h => [
+                "6 時間ごと",
+                "每 6 小时",
+                "每 6 小時",
+                "Alle 6 Stunden",
+                "Toutes les 6 heures",
+                "Cada 6 horas",
+            ],
+            Every12h => [
+                "12 時間ごと",
+                "每 12 小时",
+                "每 12 小時",
+                "Alle 12 Stunden",
+                "Toutes les 12 heures",
+                "Cada 12 horas",
+            ],
+            Daily => [
+                "1 日ごと",
+                "每天",
+                "每天",
+                "Täglich",
+                "Tous les jours",
+                "Cada día",
+            ],
+            Weekly => [
+                "1 週間ごと",
+                "每周",
+                "每週",
+                "Wöchentlich",
+                "Toutes les semaines",
+                "Cada semana",
             ],
             StartAtLogin => [
                 "ログイン時に起動",
@@ -1737,7 +1797,20 @@ pub struct Form {
     pub max_copy: String,
     /// The Windows input helper is wanted (`secure_desktop`).
     pub secure_desktop: bool,
+    /// Looking for a newer Floe while running (`update_check`).
+    pub update_check: bool,
+    /// How often, in hours (`update_check_every`).
+    pub update_every: u32,
 }
+
+/// The choices of how often to look for updates: hours and their text.
+const UPDATE_EVERY: [(u32, T); 5] = [
+    (1, T::Hourly),
+    (6, T::Every6h),
+    (12, T::Every12h),
+    (24, T::Daily),
+    (24 * 7, T::Weekly),
+];
 
 impl Form {
     pub fn from_config(cfg: &Config, role: Role) -> Form {
@@ -1767,6 +1840,8 @@ impl Form {
                 .map(config::size_value)
                 .unwrap_or_default(),
             secure_desktop: crate::service::wanted_in(cfg),
+            update_check: cfg.update_check.unwrap_or(true),
+            update_every: cfg.update_check_every.unwrap_or(config::UPDATE_EVERY_HOURS),
         }
     }
 
@@ -1802,6 +1877,15 @@ impl Form {
             config::parse_size(max).map_err(|e| key_error("max_copy_size", e))?
         };
         out.push(("max_copy_size".to_string(), max.map(config::size_value)));
+        out.push((
+            "update_check".to_string(),
+            (!self.update_check).then(|| "off".to_string()),
+        ));
+        out.push((
+            "update_check_every".to_string(),
+            (self.update_every != config::UPDATE_EVERY_HOURS)
+                .then(|| config::every_value(self.update_every)),
+        ));
         // Left empty, the secret in the file stays as it is.
         if !secret.is_empty() {
             config::check_secret(secret).map_err(|e| key_error("secret", e))?;
@@ -4139,6 +4223,26 @@ impl SettingsApp {
                     let e = crate::error_text::install(&e, lang);
                     self.install_note = Some(E::AutostartFailed.fill(lang, &e, ""));
                 }
+            });
+            ui.horizontal(|ui| {
+                let form = &mut self.form;
+                ui.checkbox(&mut form.update_check, t(T::UpdateCheck));
+                ui.add_enabled_ui(form.update_check, |ui| {
+                    let shown = UPDATE_EVERY
+                        .iter()
+                        .find(|(h, _)| *h == form.update_every)
+                        .map_or_else(
+                            || config::every_value(form.update_every),
+                            |(_, k)| t(*k).to_string(),
+                        );
+                    egui::ComboBox::from_id_salt("update_every")
+                        .selected_text(shown)
+                        .show_ui(ui, |ui| {
+                            for (h, k) in UPDATE_EVERY {
+                                ui.selectable_value(&mut form.update_every, h, t(k));
+                            }
+                        });
+                });
             });
             if let Some(h) = &status.hint {
                 ui.label(egui::RichText::new(h).weak().small());
@@ -6523,6 +6627,8 @@ mod tests {
             notify: true,
             max_copy: String::new(),
             secure_desktop: true,
+            update_check: true,
+            update_every: 6,
         }
     }
 
@@ -6778,6 +6884,43 @@ mod tests {
     }
 
     #[test]
+    fn the_update_check_goes_into_the_file_unless_it_is_the_default() {
+        let key = |c: &[(String, Option<String>)], k: &str| {
+            c.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+        };
+        let d = Form::from_config(&Config::default(), Role::Client);
+        assert!(d.update_check);
+        assert_eq!(d.update_every, 6);
+        let c = server_form().changes().unwrap();
+        assert_eq!(key(&c, "update_check"), Some(None), "on is the default");
+        assert_eq!(
+            key(&c, "update_check_every"),
+            Some(None),
+            "6h is the default"
+        );
+        for (hours, _) in UPDATE_EVERY {
+            let f = Form {
+                update_check: false,
+                update_every: hours,
+                ..server_form()
+            };
+            let c = f.changes().unwrap();
+            assert_eq!(key(&c, "update_check"), Some(Some("off".into())));
+            let text = apply("", &c);
+            let back = Form::from_config(&config::parse(&text).unwrap(), Role::Server);
+            assert!(!back.update_check);
+            assert_eq!(back.update_every, hours, "{text}");
+        }
+        let c = Form {
+            update_every: 24 * 7,
+            ..server_form()
+        }
+        .changes()
+        .unwrap();
+        assert_eq!(key(&c, "update_check_every"), Some(Some("1w".into())));
+    }
+
+    #[test]
     fn notifications_and_the_copy_limit_go_into_the_file() {
         let key = |c: &[(String, Option<String>)], k: &str| {
             c.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
@@ -6880,7 +7023,17 @@ mod tests {
     fn owned(c: &[(String, Option<String>)]) -> Vec<(&str, Option<String>)> {
         // These lines are the same in every form here.
         c.iter()
-            .filter(|(k, _)| !["language", "role", "notify", "max_copy_size"].contains(&k.as_str()))
+            .filter(|(k, _)| {
+                ![
+                    "language",
+                    "role",
+                    "notify",
+                    "max_copy_size",
+                    "update_check",
+                    "update_check_every",
+                ]
+                .contains(&k.as_str())
+            })
             .map(|(k, v)| (k.as_str(), v.clone()))
             .collect()
     }

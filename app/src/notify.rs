@@ -91,6 +91,65 @@ impl Group {
     }
 }
 
+/// A notification about updates (see `update_check`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateNote {
+    /// A Floe newer than this one, `version`, is out. `managed`: the
+    /// command of the package manager this Floe came from, which updates it
+    /// there; there is no button then.
+    Out {
+        version: String,
+        managed: Option<&'static str>,
+    },
+    /// Installing `.0` started.
+    Updating(String),
+    /// Installing failed: why.
+    Failed(crate::update::Error),
+    /// The input helper runs another version than this Floe.
+    HelperBehind,
+    /// Updating the input helper failed: why.
+    HelperFailed(crate::service::Problem),
+}
+
+/// What the button of a notification about updates does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offer {
+    /// Installs the newer Floe, and puts it in place of the input helper.
+    Update,
+    /// Puts this Floe in place of the input helper.
+    Helper,
+}
+
+impl Offer {
+    /// What its button hands back when pressed.
+    #[cfg_attr(not(any(target_os = "linux", windows, test)), allow(dead_code))]
+    pub fn arg(self) -> &'static str {
+        match self {
+            Offer::Update => "floe-offer-update",
+            Offer::Helper => "floe-offer-helper",
+        }
+    }
+
+    /// The offer whose button handed back `arg`, if any.
+    #[cfg_attr(not(any(target_os = "linux", windows, test)), allow(dead_code))]
+    pub fn of(arg: &str) -> Option<Offer> {
+        [Offer::Update, Offer::Helper]
+            .into_iter()
+            .find(|o| o.arg() == arg)
+    }
+}
+
+/// A notification about updates as it is shown: its title and text, the
+/// offer it is about, which it takes the place of the one before about, and
+/// the text of the button that takes it, if it has one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Offered {
+    pub title: String,
+    pub body: String,
+    pub about: Offer,
+    pub button: Option<&'static str>,
+}
+
 impl Show {
     /// The title, text and kind it shows, if any.
     #[cfg(any(target_os = "linux", windows, target_os = "macos", test))]
@@ -469,6 +528,60 @@ impl Planner {
         }
     }
 
+    /// What a notification about updates says, and its button.
+    pub fn update_note(&self, n: &UpdateNote) -> Offered {
+        let t = |m: M| m.text(self.lang);
+        let (title, body, about, button) = match n {
+            UpdateNote::Out { version, managed } => {
+                let title = fill(t(M::UpdateOut), &[("{a}", version)]);
+                match managed {
+                    Some(command) => (
+                        title,
+                        fill(t(M::UpdateManagedBody), &[("{b}", command)]),
+                        Offer::Update,
+                        false,
+                    ),
+                    None => (
+                        title,
+                        fill(t(M::UpdateOutBody), &[("{b}", env!("CARGO_PKG_VERSION"))]),
+                        Offer::Update,
+                        true,
+                    ),
+                }
+            }
+            UpdateNote::Updating(version) => (
+                fill(t(M::Updating), &[("{a}", version)]),
+                t(M::UpdatingBody).to_owned(),
+                Offer::Update,
+                false,
+            ),
+            UpdateNote::Failed(e) => (
+                t(M::UpdateFailed).to_owned(),
+                crate::error_text::update(e, self.lang),
+                Offer::Update,
+                false,
+            ),
+            UpdateNote::HelperBehind => (
+                t(M::HelperBehind).to_owned(),
+                t(M::HelperBehindBody).to_owned(),
+                Offer::Helper,
+                true,
+            ),
+            UpdateNote::HelperFailed(p) => (
+                t(M::HelperFailed).to_owned(),
+                crate::settings_ui::helper_problem(p, self.lang),
+                Offer::Helper,
+                false,
+            ),
+        };
+        Offered {
+            title,
+            body,
+            about,
+            button: button.then(|| t(M::UpdateButton)),
+        }
+    }
+
     fn note(&self, title: M, body: String, kind: Kind, copy: Option<u64>) -> Option<Show> {
         Some(Show::Note {
             title: title.text(self.lang).to_owned(),
@@ -821,11 +934,132 @@ enum M {
     RemoteSession,
     RemoteSessionBody,
     Cancel,
+    UpdateOut,
+    UpdateOutBody,
+    UpdateManagedBody,
+    UpdateButton,
+    Updating,
+    UpdatingBody,
+    UpdateFailed,
+    HelperBehind,
+    HelperBehindBody,
+    HelperFailed,
+    UpdateTo,
 }
 
 impl M {
     fn all(self) -> [&'static str; 8] {
         match self {
+            M::UpdateOut => [
+                "Floe {a} is out",
+                "Floe {a} 버전이 나왔습니다",
+                "Floe {a} が公開されました",
+                "Floe {a} 已发布",
+                "Floe {a} 已發布",
+                "Floe {a} ist erschienen",
+                "Floe {a} est disponible",
+                "Floe {a} ya está disponible",
+            ],
+            M::UpdateOutBody => [
+                "This one is {b}. Update now, or later from About Floe in the tray.",
+                "지금 쓰는 버전은 {b}입니다. 지금 업데이트하거나, 나중에 트레이의 Floe 정보에서 업데이트하세요.",
+                "今のバージョンは {b} です。今すぐ、または後でトレイの「Floe について」からアップデートしてください。",
+                "当前版本为 {b}。可以立即更新，也可以稍后在托盘的“关于 Floe”中更新。",
+                "目前版本為 {b}。可以立即更新，也可以稍後在系統匣的「關於 Floe」中更新。",
+                "Diese ist {b}. Jetzt aktualisieren oder später über „Über Floe“ im Infobereich.",
+                "Celle-ci est la {b}. Mettez à jour maintenant, ou plus tard depuis « À propos de Floe » dans la zone de notification.",
+                "Esta es la {b}. Actualice ahora o más tarde desde \"Acerca de Floe\" en la bandeja.",
+            ],
+            M::UpdateManagedBody => [
+                "Update it with the package manager it was installed with: {b}",
+                "Floe를 설치한 패키지 관리자로 업데이트하세요: {b}",
+                "Floe をインストールしたパッケージマネージャーでアップデートしてください: {b}",
+                "请用安装 Floe 的包管理器更新：{b}",
+                "請用安裝 Floe 的套件管理員更新：{b}",
+                "Aktualisieren Sie es mit dem Paketmanager, mit dem es installiert wurde: {b}",
+                "Mettez-le à jour avec le gestionnaire de paquets qui l'a installé : {b}",
+                "Actualícelo con el gestor de paquetes con el que se instaló: {b}",
+            ],
+            M::UpdateTo => [
+                "Update to Floe {a}",
+                "Floe {a} 버전으로 업데이트",
+                "Floe {a} にアップデート",
+                "更新到 Floe {a}",
+                "更新到 Floe {a}",
+                "Auf Floe {a} aktualisieren",
+                "Mettre à jour vers Floe {a}",
+                "Actualizar a Floe {a}",
+            ],
+            M::UpdateButton => [
+                "Update",
+                "업데이트",
+                "アップデート",
+                "更新",
+                "更新",
+                "Aktualisieren",
+                "Mettre à jour",
+                "Actualizar",
+            ],
+            M::Updating => [
+                "Updating Floe to {a}",
+                "Floe를 {a} 버전으로 업데이트하는 중",
+                "Floe を {a} にアップデートしています",
+                "正在将 Floe 更新到 {a}",
+                "正在將 Floe 更新到 {a}",
+                "Floe wird auf {a} aktualisiert",
+                "Mise à jour de Floe vers la {a}",
+                "Actualizando Floe a la {a}",
+            ],
+            M::UpdatingBody => [
+                "Floe starts again once it is done.",
+                "끝나면 Floe가 다시 시작합니다.",
+                "終わると Floe が再起動します。",
+                "完成后 Floe 会重新启动。",
+                "完成後 Floe 會重新啟動。",
+                "Danach startet Floe neu.",
+                "Floe redémarre une fois la mise à jour faite.",
+                "Floe se reinicia al terminar.",
+            ],
+            M::UpdateFailed => [
+                "Floe was not updated",
+                "Floe를 업데이트하지 못했습니다",
+                "Floe をアップデートできませんでした",
+                "Floe 未能更新",
+                "Floe 未能更新",
+                "Floe wurde nicht aktualisiert",
+                "Floe n'a pas été mis à jour",
+                "Floe no se actualizó",
+            ],
+            M::HelperBehind => [
+                "The input helper runs another version than Floe",
+                "입력 도우미가 Floe와 다른 버전입니다",
+                "入力ヘルパーが Floe と別のバージョンです",
+                "输入助手与 Floe 的版本不同",
+                "輸入助手與 Floe 的版本不同",
+                "Der Eingabehelfer hat eine andere Version als Floe",
+                "L'assistant de saisie n'a pas la même version que Floe",
+                "El asistente de entrada tiene otra versión que Floe",
+            ],
+            M::HelperBehindBody => [
+                "Update it to this Floe. Windows asks for administrator approval once.",
+                "이 Floe와 같은 버전으로 업데이트하세요. Windows가 관리자 승인을 한 번 묻습니다.",
+                "この Floe と同じバージョンにアップデートしてください。Windows が管理者の承認を一度求めます。",
+                "请将其更新为与此 Floe 相同的版本。Windows 会请求一次管理员批准。",
+                "請將其更新為與此 Floe 相同的版本。Windows 會請求一次系統管理員核准。",
+                "Aktualisieren Sie ihn auf dieses Floe. Windows fragt einmal nach Administratorzustimmung.",
+                "Mettez-le à jour vers ce Floe. Windows demande une fois l'accord d'un administrateur.",
+                "Actualícelo a este Floe. Windows pide una vez la aprobación de un administrador.",
+            ],
+            M::HelperFailed => [
+                "The input helper was not updated",
+                "입력 도우미를 업데이트하지 못했습니다",
+                "入力ヘルパーをアップデートできませんでした",
+                "输入助手未能更新",
+                "輸入助手未能更新",
+                "Der Eingabehelfer wurde nicht aktualisiert",
+                "L'assistant de saisie n'a pas été mis à jour",
+                "El asistente de entrada no se actualizó",
+            ],
             M::NeedsAccess => [
                 "Floe is waiting for Accessibility",
                 "Floe가 손쉬운 사용 권한을 기다립니다",
@@ -1392,6 +1626,8 @@ enum Msg {
     CrossUnseen,
     RemoteSession,
     OtherVersion(Sender<()>),
+    /// A notification about updates.
+    Update(UpdateNote),
     /// A note of its own (title, text), told on the sender once shown.
     #[cfg_attr(windows, allow(dead_code))]
     Said(String, String, Sender<()>),
@@ -1400,6 +1636,10 @@ enum Msg {
 }
 
 static TO_THREAD: Mutex<Option<Sender<Msg>>> = Mutex::new(None);
+
+/// What the button of a notification about updates does ([`on_offer`]).
+type OnOffer = std::sync::Arc<dyn Fn(Offer) + Send + Sync>;
+static ON_OFFER: std::sync::OnceLock<OnOffer> = std::sync::OnceLock::new();
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -1504,6 +1744,35 @@ pub fn remote_session() {
     }
 }
 
+/// Tells of updates ([`UpdateNote`]), whatever `notify` is: the settings
+/// turn them off with `update_check`.
+pub fn update(n: UpdateNote) {
+    if let Some(tx) = lock(&TO_THREAD).as_ref() {
+        let _ = tx.send(Msg::Update(n));
+    }
+}
+
+/// The text of the tray's entry that updates to Floe `version`, in `lang`.
+pub fn update_entry(version: &str, lang: Lang) -> String {
+    fill(M::UpdateTo.text(lang), &[("{a}", version)])
+}
+
+/// Has the button of a notification about updates call `f` with its
+/// offer; once per process.
+pub fn on_offer(f: impl Fn(Offer) + Send + Sync + 'static) {
+    let _ = ON_OFFER.set(std::sync::Arc::new(f));
+}
+
+/// The button of a notification about updates offering `o` was pressed.
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+fn offer_pressed(o: Offer) {
+    eprintln!("floe: {} pressed", o.arg());
+    match ON_OFFER.get() {
+        Some(f) => f(o),
+        None => tray::open_info(),
+    }
+}
+
 /// Longest wait in [`other_version_running`] for the notification to be
 /// shown.
 const SHOWN_WAIT: Duration = Duration::from_secs(5);
@@ -1545,6 +1814,21 @@ pub trait Backend {
     /// How often the progress of a copy is shown.
     fn pace(&self) -> Pace {
         PACE
+    }
+
+    /// Shows a notification about updates, with its button where the
+    /// system can show one; in place of the one before with the same
+    /// button, if any. Without one here, a note.
+    fn offer(&mut self, o: &Offered) {
+        let s = Show::Note {
+            title: o.title.clone(),
+            body: o.body.clone(),
+            kind: Kind::Done,
+            copy: None,
+            amount: String::new(),
+            group: None,
+        };
+        self.show(&s, "");
     }
 }
 
@@ -1597,6 +1881,7 @@ fn run(rx: Receiver<Msg>, mut backend: Box<dyn Backend>, cancel: impl Fn(u64)) {
                 backend.show(&planner.other_version(), planner.cancel_text());
                 let _ = done.send(());
             }
+            Some(Msg::Update(n)) => backend.offer(&planner.update_note(&n)),
             Some(Msg::Said(title, body, done)) => {
                 let s = Show::Note {
                     title,
@@ -1815,6 +2100,53 @@ fn toast_xml(
     }
 }
 
+/// The XML of a Windows toast about updates: with `button`, the text of a
+/// button that takes the offer `about`. As the cancel button of a copy, it
+/// activates in the foreground, heard by the toast's `Activated` while Floe
+/// runs; a click elsewhere on the toast hands back [`OFFER_OPEN`].
+#[cfg(any(windows, test))]
+fn offer_xml(title: &str, body: &str, about: Offer, button: Option<&str>) -> String {
+    format!(
+        "<toast launch=\"{OFFER_OPEN}\" activationType=\"foreground\"><visual>\
+         <binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding>\
+         </visual>{}</toast>",
+        xml_text(title),
+        xml_text(body),
+        button.map_or_else(String::new, |text| format!(
+            "<actions><action content=\"{}\" arguments=\"{}\" \
+             activationType=\"foreground\"/></actions>",
+            xml_text(text),
+            about.arg()
+        ))
+    )
+}
+
+/// What a click on a Windows toast about updates, not on its button, hands
+/// back: it opens the info window, which offers the update too.
+#[cfg(any(windows, test))]
+const OFFER_OPEN: &str = "floe-offer-open";
+
+/// What a press on a notification about updates does: its button's offer
+/// is taken, a click elsewhere on it opens the info window. `None` when
+/// `arg` is neither.
+#[cfg(any(windows, test))]
+fn offer_press(arg: &str) -> Option<Option<Offer>> {
+    match Offer::of(arg) {
+        Some(o) => Some(Some(o)),
+        None if arg == OFFER_OPEN => Some(None),
+        None => None,
+    }
+}
+
+/// Takes `press` ([`offer_press`]).
+#[cfg(any(target_os = "linux", windows))]
+fn take_press(press: Option<Offer>) {
+    match press {
+        Some(o) => offer_pressed(o),
+        None => tray::open_info(),
+    }
+}
+
 /// The name of the text of a toast's data that fills in its text.
 #[cfg(any(windows, test))]
 const TOAST_BODY: &str = "noteBody";
@@ -1869,8 +2201,8 @@ mod backend {
     use zbus::zvariant::Value;
 
     use super::{
-        Backend, Group, Kind, OnCancel, PACE_LINUX, Pace, Show, cancel_arg, cancel_id, cancel_of,
-        lock,
+        Backend, Group, Kind, Offer, Offered, OnCancel, PACE_LINUX, Pace, Show, cancel_arg,
+        cancel_id, cancel_of, lock, take_press,
     };
 
     const DEST: &str = "org.freedesktop.Notifications";
@@ -1943,6 +2275,9 @@ mod backend {
         /// The id of the progress on screen written down in [`left_path`];
         /// 0 for none.
         noted: u32,
+        /// The notifications about updates shown, one per offer, and their
+        /// ids: their buttons are answered.
+        offers: Arc<Mutex<Vec<(Offer, u32)>>>,
     }
 
     pub fn open(on_cancel: OnCancel) -> Box<dyn Backend + Send> {
@@ -1957,6 +2292,7 @@ mod backend {
             watch: Arc::default(),
             closed: Arc::default(),
             noted: 0,
+            offers: Arc::default(),
         };
         bus.close_left();
         Box::new(bus)
@@ -2155,6 +2491,21 @@ mod backend {
     /// The copy that `ActionInvoked` of notification `id` with `key` calls
     /// off, when it is the cancel button of the notification `shown` (see
     /// [`Bus::button`]); other programs' notifications go by.
+    /// What the press of `key` on notification `id` does if it is one about
+    /// updates of `offers`: its button's offer is taken, a click elsewhere
+    /// on it (the specification's `default`) opens the info window.
+    pub(super) fn offer_pressed_on(
+        id: u32,
+        key: &str,
+        offers: &[(Offer, u32)],
+    ) -> Option<Option<Offer>> {
+        let (about, _) = offers.iter().find(|(_, i)| id != 0 && *i == id)?;
+        match key {
+            "default" => Some(None),
+            k => Offer::of(k).filter(|o| o == about).map(Some),
+        }
+    }
+
     pub(super) fn pressed(id: u32, key: &str, shown: u32) -> Option<u64> {
         if id == 0 || id != shown {
             return None;
@@ -2278,6 +2629,7 @@ mod backend {
             let signals = proxy.receive_all_signals().map_err(|e| e.to_string())?;
             let (button, on_cancel) = (self.button.clone(), self.on_cancel.clone());
             let (watch, closed) = (self.watch.clone(), self.closed.clone());
+            let offers = self.offers.clone();
             thread::Builder::new()
                 .name("notify-actions".into())
                 .spawn(move || {
@@ -2289,7 +2641,11 @@ mod backend {
                                 let Ok((id, key)) = m.body().deserialize::<(u32, String)>() else {
                                     continue;
                                 };
-                                if let Some(copy) = pressed(id, &key, button.load(Ordering::SeqCst))
+                                let offer = offer_pressed_on(id, &key, &lock(&offers));
+                                if let Some(press) = offer {
+                                    take_press(press);
+                                } else if let Some(copy) =
+                                    pressed(id, &key, button.load(Ordering::SeqCst))
                                 {
                                     eprintln!("floe: copy {copy:016x}: cancel pressed");
                                     on_cancel(copy);
@@ -2454,6 +2810,53 @@ mod backend {
         fn pace(&self) -> Pace {
             PACE_LINUX
         }
+
+        fn offer(&mut self, o: &Offered) {
+            let Some(conn) = self.conn() else {
+                return;
+            };
+            let server = self.server(&conn);
+            let replaces = lock(&self.offers)
+                .iter()
+                .find(|(a, _)| *a == o.about)
+                .map_or(0, |x| x.1);
+            let actions = match o.button {
+                Some(text) if server.actions => vec!["default", "", o.about.arg(), text],
+                _ => Vec::new(),
+            };
+            let mut hints: HashMap<&str, Value> = HashMap::new();
+            hints.insert("urgency", Value::from(NORMAL));
+            hints.insert("desktop-entry", Value::from(crate::settings_ui::APP_ID));
+            let body = body_text(&o.body, server.markup);
+            let r = conn
+                .call_method(
+                    Some(DEST),
+                    PATH,
+                    Some(DEST),
+                    "Notify",
+                    &(
+                        "Floe",
+                        replaces,
+                        "",
+                        o.title.as_str(),
+                        body.as_ref(),
+                        actions,
+                        hints,
+                        -1i32,
+                    ),
+                )
+                .and_then(|m| m.body().deserialize::<u32>());
+            match r {
+                Ok(id) => {
+                    let mut offers = lock(&self.offers);
+                    offers.retain(|(a, _)| *a != o.about);
+                    offers.push((o.about, id));
+                    drop(offers);
+                    self.failed = false;
+                }
+                Err(e) => self.fail(e),
+            }
+        }
     }
 }
 
@@ -2473,12 +2876,15 @@ mod backend {
     use windows::core::{HSTRING, IInspectable, Interface, PCWSTR, Ref};
 
     use super::{
-        APP_USER_MODEL_ID, Backend, Call, Group, Kind, LeftToast, OnCancel, OnScreen, Show,
-        TOAST_BODY, cancel_id, cancel_of, toast_icon, toast_value, toast_xml,
+        APP_USER_MODEL_ID, Backend, Call, Group, Kind, LeftToast, Offer, Offered, OnCancel,
+        OnScreen, Show, TOAST_BODY, cancel_id, cancel_of, offer_press, offer_xml, take_press,
+        toast_icon, toast_value, toast_xml,
     };
 
     /// The group of a copy's toast; its tag is the copy's id.
     const GROUP: &str = "files";
+    /// The group of a toast about updates; its tag is its offer's.
+    const OFFERS: &str = "updates";
 
     /// Toasts, or balloons of the tray icon where toasts cannot be shown.
     pub struct Windows {
@@ -2534,6 +2940,9 @@ mod backend {
         notes: u64,
         /// An update or removal failed and was logged.
         failed: bool,
+        /// The toasts about updates shown, kept so that their `Activated`
+        /// is heard: one per offer.
+        offers: Vec<(Offer, ToastNotification)>,
     }
 
     fn tag(copy: u64) -> HSTRING {
@@ -2622,6 +3031,19 @@ mod backend {
         }
     }
 
+    /// Takes the offer of the toast about updates whose button `args` (of
+    /// `Activated`) says was pressed, or opens the info window for a click
+    /// elsewhere on it.
+    fn offer_activated(args: &Ref<IInspectable>) {
+        let arg = args
+            .as_ref()
+            .and_then(|a| a.cast::<ToastActivatedEventArgs>().ok())
+            .and_then(|a| a.Arguments().ok());
+        if let Some(press) = arg.and_then(|a| offer_press(&a.to_string_lossy())) {
+            take_press(press);
+        }
+    }
+
     impl Toasts {
         fn open(on_cancel: OnCancel) -> Result<Toasts, String> {
             register()?;
@@ -2637,7 +3059,29 @@ mod backend {
                 runs: Vec::new(),
                 notes: 0,
                 failed: false,
+                offers: Vec::new(),
             })
+        }
+
+        /// Shows a toast about updates in place of the one about the same
+        /// offer, if any.
+        fn offer(&mut self, o: &Offered) -> windows::core::Result<()> {
+            let xml = XmlDocument::new()?;
+            xml.LoadXml(&HSTRING::from(offer_xml(
+                &o.title, &o.body, o.about, o.button,
+            )))?;
+            let toast = ToastNotification::CreateToastNotification(&xml)?;
+            toast.SetTag(&HSTRING::from(o.about.arg()))?;
+            toast.SetGroup(&HSTRING::from(OFFERS))?;
+            toast.Activated(&TypedEventHandler::new(
+                move |_: Ref<ToastNotification>, args: Ref<IInspectable>| {
+                    offer_activated(&args);
+                    Ok(())
+                },
+            ))?;
+            self.offers.retain(|(a, _)| *a != o.about);
+            self.offers.push((o.about, toast.clone()));
+            self.notifier.Show(&toast)
         }
 
         /// The data of a progress toast: the bar's value and status.
@@ -2831,6 +3275,26 @@ mod backend {
             }
             let on = self.toasts.as_ref().and(self.screen.progress());
             self.left.note(on);
+        }
+
+        fn offer(&mut self, o: &Offered) {
+            if let Some(t) = &mut self.toasts {
+                match t.offer(o) {
+                    Ok(()) => return,
+                    Err(e) => {
+                        eprintln!(
+                            "floe: no toasts from now on, notifications go to the tray icon: {e}"
+                        );
+                        self.toasts = None;
+                    }
+                }
+            }
+            if !tray::balloon(&o.title, &o.body, false, false) {
+                eprintln!(
+                    "floe: notification not shown (no tray icon): {}: {}",
+                    o.title, o.body
+                );
+            }
         }
     }
 }
@@ -4457,6 +4921,17 @@ mod tests {
             M::RemoteSession,
             M::RemoteSessionBody,
             M::Cancel,
+            M::UpdateOut,
+            M::UpdateOutBody,
+            M::UpdateManagedBody,
+            M::UpdateButton,
+            M::Updating,
+            M::UpdatingBody,
+            M::UpdateFailed,
+            M::HelperBehind,
+            M::HelperBehindBody,
+            M::HelperFailed,
+            M::UpdateTo,
         ];
         for m in all {
             let en = m.text(Lang::En);
@@ -4935,6 +5410,109 @@ mod tests {
         );
         // A balloon can be taken away; a macOS banner ignores it.
         assert_eq!(o.calls(&Show::Close, false), [Call::Remove(ID + 1)]);
+    }
+
+    #[test]
+    fn an_update_toast_has_its_button_only_when_it_offers_one() {
+        let xml = offer_xml(
+            "Floe 9.9.9 is out",
+            "a <b> & c",
+            Offer::Update,
+            Some("Update"),
+        );
+        assert!(xml.contains("<text>a &lt;b&gt; &amp; c</text>"), "{xml}");
+        assert!(
+            xml.contains("content=\"Update\" arguments=\"floe-offer-update\""),
+            "{xml}"
+        );
+        assert!(xml.contains(&format!("launch=\"{OFFER_OPEN}\"")), "{xml}");
+        let helper = offer_xml("t", "b", Offer::Helper, Some("Update"));
+        assert!(
+            helper.contains("arguments=\"floe-offer-helper\""),
+            "{helper}"
+        );
+        let plain = offer_xml("t", "b", Offer::Update, None);
+        assert!(!plain.contains("<actions>"), "{plain}");
+        // Every XML parser takes it: the elements close in order.
+        for x in [&xml, &helper, &plain] {
+            assert!(x.starts_with("<toast ") && x.ends_with("</toast>"), "{x}");
+        }
+    }
+
+    #[test]
+    fn an_update_button_hands_back_its_offer_and_a_click_opens_the_info_window() {
+        for o in [Offer::Update, Offer::Helper] {
+            assert_eq!(Offer::of(o.arg()), Some(o));
+            assert_eq!(offer_press(o.arg()), Some(Some(o)));
+        }
+        assert_eq!(offer_press(OFFER_OPEN), Some(None));
+        assert_eq!(offer_press(""), None);
+        assert_eq!(offer_press(&cancel_arg(7)), None, "a cancel button");
+        assert_eq!(Offer::of("floe-offer-"), None);
+        // Nor is a cancel button taken for one.
+        assert_eq!(cancel_id(Offer::Update.arg()), None);
+    }
+
+    #[test]
+    fn notes_about_updates_take_the_place_of_those_about_the_same_offer() {
+        let p = Planner::new(Lang::En, PACE);
+        let about = |n: UpdateNote| p.update_note(&n).about;
+        assert_eq!(about(UpdateNote::Updating("9.9.9".into())), Offer::Update);
+        assert_eq!(
+            about(UpdateNote::Failed(crate::update::Error::NoTag)),
+            Offer::Update
+        );
+        assert_eq!(about(UpdateNote::HelperBehind), Offer::Helper);
+        assert_eq!(
+            about(UpdateNote::HelperFailed(crate::service::Problem::Declined)),
+            Offer::Helper
+        );
+        let behind = p.update_note(&UpdateNote::HelperBehind);
+        assert_eq!(behind.button, Some("Update"));
+        let updating = p.update_note(&UpdateNote::Updating("9.9.9".into()));
+        assert_eq!(updating.title, "Updating Floe to 9.9.9");
+        assert_eq!(updating.button, None);
+        assert_eq!(
+            update_entry("9.9.9", Lang::Ko),
+            "Floe 9.9.9 버전으로 업데이트"
+        );
+        assert_eq!(update_entry("9.9.9", Lang::En), "Update to Floe 9.9.9");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_answers_only_the_buttons_of_its_own_update_notifications() {
+        let offers = [(Offer::Update, 12), (Offer::Helper, 13)];
+        assert_eq!(
+            backend::offer_pressed_on(12, Offer::Update.arg(), &offers),
+            Some(Some(Offer::Update))
+        );
+        assert_eq!(
+            backend::offer_pressed_on(13, Offer::Helper.arg(), &offers),
+            Some(Some(Offer::Helper))
+        );
+        assert_eq!(
+            backend::offer_pressed_on(12, "default", &offers),
+            Some(None),
+            "a click on it"
+        );
+        // Another notification's, or the other offer's key on this one.
+        assert_eq!(
+            backend::offer_pressed_on(14, Offer::Update.arg(), &offers),
+            None
+        );
+        assert_eq!(
+            backend::offer_pressed_on(12, Offer::Helper.arg(), &offers),
+            None
+        );
+        assert_eq!(
+            backend::offer_pressed_on(0, "default", &[(Offer::Update, 0)]),
+            None
+        );
+        assert_eq!(
+            backend::offer_pressed_on(12, &cancel_arg(12), &offers),
+            None
+        );
     }
 
     #[test]

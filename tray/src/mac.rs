@@ -226,6 +226,10 @@ unsafe extern "C" fn choose_info(_this: Id, _sel: Sel, _sender: Id) {
     super::open_info();
 }
 
+unsafe extern "C" fn choose_update(_this: Id, _sel: Sel, _sender: Id) {
+    super::press_update();
+}
+
 unsafe extern "C" fn choose_quit(_this: Id, _sel: Sel, _sender: Id) {
     let quit = SHOWN.with(|s| s.borrow().as_ref().map(|s| s.quit.clone()));
     if let Some(quit) = quit {
@@ -245,9 +249,10 @@ unsafe fn target_class() -> Id {
             if cls.is_null() {
                 return;
             }
-            let methods: [(&CStr, unsafe extern "C" fn(Id, Sel, Id)); 3] = [
+            let methods: [(&CStr, unsafe extern "C" fn(Id, Sel, Id)); 4] = [
                 (c"openSettings:", choose_settings),
                 (c"openInfo:", choose_info),
+                (c"updateFloe:", choose_update),
                 (c"quit:", choose_quit),
             ];
             for (name, imp) in methods {
@@ -273,6 +278,7 @@ unsafe fn menu_item(entry: &Entry, target: Id) -> Id {
         }
         Entry::Settings => (label(0), Some(c"openSettings:")),
         Entry::Info => (label(1), Some(c"openInfo:")),
+        Entry::Update(s) => (s.clone(), Some(c"updateFloe:")),
         Entry::Quit => (label(2), Some(c"quit:")),
     };
     unsafe {

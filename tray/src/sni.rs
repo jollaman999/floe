@@ -95,6 +95,12 @@ impl ksni::Tray for Item {
                     ..Default::default()
                 }
                 .into(),
+                Entry::Update(text) => StandardItem {
+                    label: escape_label(&text),
+                    activate: Box::new(|_: &mut Self| super::press_update()),
+                    ..Default::default()
+                }
+                .into(),
                 Entry::Quit => StandardItem {
                     label: super::label(2),
                     activate: Box::new(|this: &mut Self| this.quit.quit()),

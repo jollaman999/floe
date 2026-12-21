@@ -161,7 +161,11 @@ loss and 2 ms jitter Floe is lowest at both rates, at the median and at the
 - Permission once: on GNOME and KDE Plasma the client asks once for permission
   to control the desktop and remembers the answer.
 - Settings window and tray icon: in eight languages. Changes apply at once,
-  without restarting. Updates come from "About Floe" in the tray menu.
+  without restarting. Updates come from "About Floe" in the tray menu. A
+  running Floe also looks for a newer one every 6 hours and tells of it in a
+  notification with an Update button, which updates the Windows input helper
+  too; "Check for updates automatically" in the settings window turns this
+  off or sets how often.
 
 ## Quick start
 
@@ -378,7 +382,10 @@ the tag, and signs `SHA256SUMS` (first line `# floe vX.Y.Z`) into
 `~/floe/floe-jolla.key`). It needs Docker, `gh`, and the release notes as
 `RELEASE_NOTES=<file>`. Updates from the info window install only a release
 whose signature and version line check out. `make` produces a development
-build, whose updates skip the signature check.
+build, whose updates skip the signature check, and which asks `FLOE_LATEST`
+(a `file://` JSON as GitHub's latest release API gives it, its download URLs
+`file://` too) instead of GitHub when it is set, to try updates without a
+newer release.
 
 On a Mac the same commands work once the Xcode command line tools are installed
 (`xcode-select --install`).

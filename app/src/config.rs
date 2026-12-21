@@ -22,6 +22,11 @@
 //!   helper: on a client the input also reaches the lock screen and UAC
 //!   prompts, on a server the cursor also goes over to a client while a
 //!   window run as administrator is in front (see `service`)
+//! - `update_check`: `on` (default) or `off`, a running server or client
+//!   looks for a newer Floe now and then and tells of it (see
+//!   `update_check`)
+//! - `update_check_every`: how often it looks, as `1h`, `6h` (default),
+//!   `1d` or `1w` (hours, days, weeks)
 //!
 //! `side`, `align`, `offset` and `server_monitor` place one client next to the
 //! server whatever its name. More clients are placed by name, file only:
@@ -84,6 +89,10 @@ pub enum Error {
     BadNotify(String),
     /// A secure_desktop value other than on or off.
     BadSecureDesktop(String),
+    /// A value other than on or off.
+    NotOnOff(String),
+    /// Not a time such as `6h`, `1d` or `1w`.
+    NotAnEvery(String),
     /// `client_monitor`, not taken yet.
     ClientMonitor,
     UnknownKey(String),
@@ -156,6 +165,8 @@ impl std::fmt::Display for Error {
             ),
             Error::BadNotify(v) => write!(f, "notify: {v:?} is not on or off"),
             Error::BadSecureDesktop(v) => write!(f, "secure_desktop: {v:?} is not on or off"),
+            Error::NotOnOff(v) => write!(f, "{v:?} is not on or off"),
+            Error::NotAnEvery(v) => write!(f, "{v:?} is not a time such as 6h, 1d or 1w"),
             Error::ClientMonitor => f.write_str("client_monitor is not supported yet"),
             Error::UnknownKey(k) => write!(f, "unknown key {k:?}"),
             Error::BadName(n) => {
@@ -229,6 +240,10 @@ pub struct Config {
     pub max_copy_size: Option<u64>,
     /// The Windows input helper (client or server); `None` = on.
     pub secure_desktop: Option<bool>,
+    /// Looking for a newer Floe while running; `None` = on.
+    pub update_check: Option<bool>,
+    /// How often, in hours; `None` = [`UPDATE_EVERY_HOURS`].
+    pub update_check_every: Option<u32>,
     /// `client.NAME.*` keys, in the order each name first appears.
     pub clients: Vec<ClientKeys>,
 }
@@ -431,6 +446,22 @@ impl Config {
                 self.max_copy_size =
                     parse_size(value).map_err(|e| Error::Key(key.into(), Box::new(e)))?
             }
+            "update_check" => {
+                self.update_check = Some(match value {
+                    "on" => true,
+                    "off" => false,
+                    _ => {
+                        return Err(Error::Key(
+                            key.into(),
+                            Box::new(Error::NotOnOff(value.to_string())),
+                        ));
+                    }
+                })
+            }
+            "update_check_every" => {
+                self.update_check_every =
+                    Some(parse_every(value).map_err(|e| Error::Key(key.into(), Box::new(e)))?)
+            }
             "client_monitor" => return Err(Error::ClientMonitor),
             _ => match key
                 .strip_prefix("client.")
@@ -504,6 +535,8 @@ impl Config {
             notify: self.notify.or(under.notify),
             max_copy_size: self.max_copy_size.or(under.max_copy_size),
             secure_desktop: self.secure_desktop.or(under.secure_desktop),
+            update_check: self.update_check.or(under.update_check),
+            update_check_every: self.update_check_every.or(under.update_check_every),
             clients: if self.clients.is_empty() {
                 under.clients
             } else {
@@ -596,6 +629,38 @@ pub fn parse_size(text: &str) -> Result<Option<u64>, Error> {
     n.checked_mul(1u64 << shift)
         .map(Some)
         .ok_or_else(|| Error::SizeTooLarge(text.to_string()))
+}
+
+/// How often a running server or client looks for a newer Floe when
+/// `update_check_every` is not set: every 6 hours.
+pub const UPDATE_EVERY_HOURS: u32 = 6;
+
+/// A time as `update_check_every` takes it, in hours: a whole number with
+/// `h`, `d` or `w` (hours, days, weeks), an hour at least and a year at
+/// most.
+pub fn parse_every(text: &str) -> Result<u32, Error> {
+    let t = text.trim().to_ascii_lowercase();
+    let bad = || Error::NotAnEvery(text.to_string());
+    let (num, hours) = match t.char_indices().last() {
+        Some((i, 'h')) => (&t[..i], 1),
+        Some((i, 'd')) => (&t[..i], 24),
+        Some((i, 'w')) => (&t[..i], 24 * 7),
+        _ => return Err(bad()),
+    };
+    let n: u32 = num.trim().parse().map_err(|_| bad())?;
+    n.checked_mul(hours)
+        .filter(|h| (1..=24 * 366).contains(h))
+        .ok_or_else(bad)
+}
+
+/// `hours` as [`parse_every`] reads them back, in the largest unit that
+/// holds them whole: `1w`, `2d`, `6h`.
+pub fn every_value(hours: u32) -> String {
+    match hours {
+        h if h > 0 && h % (24 * 7) == 0 => format!("{}w", h / (24 * 7)),
+        h if h > 0 && h % 24 == 0 => format!("{}d", h / 24),
+        h => format!("{h}h"),
+    }
 }
 
 /// `n` bytes as [`parse_size`] reads them back, in the largest unit that
@@ -944,6 +1009,8 @@ mod tests {
                 notify: None,
                 max_copy_size: None,
                 secure_desktop: None,
+                update_check: None,
+                update_check_every: None,
                 clients: Vec::new(),
             }
         );
@@ -1580,6 +1647,46 @@ mod tests {
     }
 
     #[test]
+    fn update_check_and_how_often_are_read_and_written_back() {
+        let cfg = parse("update_check = off\nupdate_check_every = 1d\n").unwrap();
+        assert_eq!(
+            (cfg.update_check, cfg.update_check_every),
+            (Some(false), Some(24))
+        );
+        assert_eq!(
+            Config::default()
+                .update_check_every
+                .unwrap_or(UPDATE_EVERY_HOURS),
+            6
+        );
+        let e = parse("update_check = yes\n").unwrap_err().to_string();
+        assert!(e.contains("line 1") && e.contains("update_check"), "{e}");
+        for (text, want) in [
+            ("1h", Ok(1)),
+            ("6h", Ok(6)),
+            ("12H", Ok(12)),
+            ("1d", Ok(24)),
+            ("1w", Ok(168)),
+            (" 2 d ", Ok(48)),
+            ("0h", Err(())),
+            ("6", Err(())),
+            ("h", Err(())),
+            ("-1h", Err(())),
+            ("1y", Err(())),
+            ("53w", Err(())),
+            ("99999999999w", Err(())),
+        ] {
+            assert_eq!(parse_every(text).map_err(|_| ()), want, "{text}");
+        }
+        for hours in [1, 6, 12, 24, 48, 168, 336, 30] {
+            assert_eq!(parse_every(&every_value(hours)), Ok(hours), "{hours}");
+        }
+        assert_eq!(every_value(168), "1w");
+        assert_eq!(every_value(24), "1d");
+        assert_eq!(every_value(6), "6h");
+    }
+
+    #[test]
     fn notify_and_max_copy_size_are_read() {
         let cfg = parse("notify = off\nmax_copy_size = 64G\n").unwrap();
         assert_eq!(
@@ -1653,6 +1760,8 @@ mod tests {
             ("notify", "off"),
             ("max_copy_size", "1G"),
             ("secure_desktop", "off"),
+            ("update_check", "off"),
+            ("update_check_every", "1d"),
             // Written out as the settings window does, meaning the same.
             ("listen", "0.0.0.0:24900"),
             ("client.desk.align", "proportional"),

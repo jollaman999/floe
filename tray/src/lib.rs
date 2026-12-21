@@ -68,6 +68,9 @@ pub struct View {
     /// Second menu line: the other end, when known.
     pub peer_line: Option<String>,
     pub tooltip: String,
+    /// The entry that updates Floe, when a newer one is out
+    /// ([`offer_update`]).
+    pub update: Option<String>,
 }
 
 fn cut(s: &str, max: usize) -> String {
@@ -81,7 +84,10 @@ fn cut(s: &str, max: usize) -> String {
 
 impl View {
     pub fn new(role: Role, s: &Snapshot) -> View {
-        View::with_labels(role, s, label, WHY_MAX)
+        View {
+            update: lock(&UPDATE).as_ref().map(|(text, _)| text.clone()),
+            ..View::with_labels(role, s, label, WHY_MAX)
+        }
     }
 
     /// [`View::new`] in `labels` (see [`LABEL_COUNT`]) rather than the
@@ -142,6 +148,7 @@ impl View {
             tooltip: format!("{name} · {status_line}"),
             status_line,
             peer_line,
+            update: None,
         }
     }
 }
@@ -160,7 +167,43 @@ pub(crate) enum Entry {
     Settings,
     /// Opens the info window.
     Info,
+    /// Updates Floe ([`offer_update`]): its text.
+    Update(String),
     Quit,
+}
+
+/// What the update entry does.
+type OnUpdate = Arc<dyn Fn() + Send + Sync>;
+
+/// The update entry's text and what it does, while a newer Floe is out.
+static UPDATE: std::sync::Mutex<Option<(String, OnUpdate)>> = std::sync::Mutex::new(None);
+
+fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Puts an entry reading `text` in the menu, above Settings, that calls
+/// `on_press`. The menu shows it within [`REFRESH`].
+pub fn offer_update(text: String, on_press: impl Fn() + Send + Sync + 'static) {
+    *lock(&UPDATE) = Some((text, Arc::new(on_press)));
+}
+
+/// Takes the entry of [`offer_update`] away.
+pub fn withdraw_update() {
+    *lock(&UPDATE) = None;
+}
+
+/// The update entry was chosen.
+#[cfg_attr(
+    not(any(target_os = "linux", windows, target_os = "macos")),
+    allow(dead_code)
+)]
+pub(crate) fn press_update() {
+    let f = lock(&UPDATE).as_ref().map(|(_, f)| f.clone());
+    match f {
+        Some(f) => f(),
+        None => open_info(),
+    }
 }
 
 /// Starts this program again as `floe info`, the info window.
@@ -227,7 +270,9 @@ pub(crate) fn menu(view: &View) -> Vec<Entry> {
     if let Some(p) = &view.peer_line {
         entries.push(Entry::Line(p.clone()));
     }
-    entries.extend([Entry::Separator, Entry::Settings, Entry::Info, Entry::Quit]);
+    entries.push(Entry::Separator);
+    entries.extend(view.update.clone().map(Entry::Update));
+    entries.extend([Entry::Settings, Entry::Info, Entry::Quit]);
     entries
 }
 
@@ -696,12 +741,41 @@ mod tests {
     }
 
     #[test]
+    fn a_newer_floe_puts_its_entry_above_settings_and_the_menu_is_made_anew() {
+        let view = |update: Option<&str>| View {
+            dot: Dot::Gray,
+            status_line: "Waiting".into(),
+            peer_line: None,
+            tooltip: String::new(),
+            update: update.map(Into::into),
+        };
+        let with = menu(&view(Some("Update to Floe 9.9.9")));
+        assert_eq!(
+            with,
+            [
+                Entry::Line("Waiting".into()),
+                Entry::Separator,
+                Entry::Update("Update to Floe 9.9.9".into()),
+                Entry::Settings,
+                Entry::Info,
+                Entry::Quit
+            ]
+        );
+        let without = menu(&view(None));
+        assert!(!without.iter().any(|e| matches!(e, Entry::Update(_))));
+        // Below the lines: not changed in place.
+        assert_eq!(edits(&without, &with), None);
+        assert_eq!(edits(&with, &without), None);
+    }
+
+    #[test]
     fn a_shown_menu_is_changed_in_place() {
         let view = |status: &str, peer: Option<&str>| View {
             dot: Dot::Gray,
             status_line: status.into(),
             peer_line: peer.map(Into::into),
             tooltip: String::new(),
+            update: None,
         };
         let waiting = menu(&view("Waiting", None));
         let connected = menu(&view("Connected", Some("Client: desk")));

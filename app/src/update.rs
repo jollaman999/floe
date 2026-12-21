@@ -26,7 +26,10 @@
 //! A development build (the `dev` feature, which `make build` turns on)
 //! installs a release on its checksum alone, without the signature: it is
 //! built where the release key may not be, and is not one to run where a
-//! release is trusted. It says so in the log when it installs.
+//! release is trusted. It says so in the log when it installs. It also asks
+//! `FLOE_LATEST` instead of GitHub for the latest release when that is set,
+//! a `file://` JSON as GitHub gives it too, to try updates without a newer
+//! release on GitHub.
 
 #[path = "release_sums.rs"]
 pub mod release_sums;
@@ -265,11 +268,20 @@ pub(crate) fn version_key(v: &str) -> Vec<u64> {
         .collect()
 }
 
+/// Where the latest release is asked for: GitHub, or in a development
+/// build `FLOE_LATEST` when set.
+fn latest_url() -> String {
+    match std::env::var("FLOE_LATEST") {
+        Ok(url) if !CHECK_SIGNATURE && !url.is_empty() => url,
+        _ => LATEST_URL.to_string(),
+    }
+}
+
 /// Asks GitHub for the latest release: `Some` when it is newer than this
 /// program and has a program for this system.
 pub fn check() -> Result<Option<Release>, Error> {
     let name = asset_name().ok_or(Error::NoRelease)?;
-    let body = match get(&agent(), LATEST_URL) {
+    let body = match get(&agent(), &latest_url()) {
         // No release made yet: nothing newer.
         Err(Error::Get(_, e)) if e.contains("404") => return Ok(None),
         r => r?,
@@ -341,6 +353,15 @@ fn trust(
 /// asks a running server or client to start again with it. A failure goes
 /// to the log as well as back to the info window.
 pub fn install(rel: &Release) -> Result<(), Error> {
+    install_held(rel)?;
+    restart_running();
+    Ok(())
+}
+
+/// [`install`], but the running server or client is not asked to start
+/// again: [`restart_running`] does that once what goes with the update is
+/// done (the input helper put in place too).
+pub fn install_held(rel: &Release) -> Result<(), Error> {
     let r = install_checked(rel);
     if let Err(e) = &r {
         eprintln!("floe: update to {}: {e}", rel.tag);
@@ -387,11 +408,9 @@ fn install_checked(rel: &Release) -> Result<(), Error> {
     if let Some(app) = crate::install::running_bundle() {
         crate::install::replace_bundle(&app, &program)
             .map_err(|e| Error::ReplaceBundle(app.clone(), e))?;
-        restart_running();
         return Ok(());
     }
     replace(&me, &program).map_err(|e| Error::Replace(me.clone(), e.to_string()))?;
-    restart_running();
     Ok(())
 }
 
@@ -466,7 +485,7 @@ pub fn own_bundle(me: &Path) -> Result<Vec<u8>, Error> {
 
 /// Has the running server or client start the new program: the mark says
 /// so, and touching the settings file makes it look.
-fn restart_running() {
+pub fn restart_running() {
     if let Some(p) = crate::config::path() {
         let _ = std::fs::write(p.with_file_name(RESTART_MARK), b"");
         if let Ok(f) = std::fs::File::options().append(true).open(&p) {

@@ -33,6 +33,8 @@ pub enum E {
     BadLanguage,
     BadNotify,
     BadSecureDesktop,
+    NotOnOff,
+    NotAnEvery,
     ClientMonitor,
     UnknownKey,
     BadName,
@@ -200,7 +202,7 @@ pub enum E {
 
 impl E {
     #[cfg(test)]
-    const ALL: [E; 176] = [
+    const ALL: [E; 178] = [
         E::WeakSecret,
         E::NotASize,
         E::ZeroSize,
@@ -214,6 +216,8 @@ impl E {
         E::BadLanguage,
         E::BadNotify,
         E::BadSecureDesktop,
+        E::NotOnOff,
+        E::NotAnEvery,
         E::ClientMonitor,
         E::UnknownKey,
         E::BadName,
@@ -527,6 +531,26 @@ impl E {
                 "secure_desktop: {a} ist weder on noch off",
                 "secure_desktop : {a} n'est ni on ni off",
                 "secure_desktop: {a} no es on ni off",
+            ],
+            E::NotOnOff => [
+                "{a} is not on or off",
+                "on 또는 off 여야 합니다: {a}",
+                "on か off にしてください: {a}",
+                "必须是 on 或 off，而不是 {a}",
+                "必須是 on 或 off，而不是 {a}",
+                "{a} ist weder on noch off",
+                "{a} n'est ni on ni off",
+                "{a} no es on ni off",
+            ],
+            E::NotAnEvery => [
+                "{a} is not a time such as 6h, 1d or 1w",
+                "6h, 1d, 1w 같은 시간이어야 합니다: {a}",
+                "6h、1d、1w のような時間にしてください: {a}",
+                "必须是 6h、1d、1w 这样的时间，而不是 {a}",
+                "必須是 6h、1d、1w 這樣的時間，而不是 {a}",
+                "{a} ist keine Zeit wie 6h, 1d oder 1w",
+                "{a} n'est pas une durée comme 6h, 1d ou 1w",
+                "{a} no es un tiempo como 6h, 1d o 1w",
             ],
             E::ClientMonitor => [
                 "client_monitor is not supported yet",
@@ -2305,6 +2329,8 @@ pub fn config(e: &Error, lang: Lang) -> String {
         Error::BadLanguage(v) => one(E::BadLanguage, &quoted(v)),
         Error::BadNotify(v) => one(E::BadNotify, &quoted(v)),
         Error::BadSecureDesktop(v) => one(E::BadSecureDesktop, &quoted(v)),
+        Error::NotOnOff(v) => one(E::NotOnOff, &quoted(v)),
+        Error::NotAnEvery(v) => one(E::NotAnEvery, &quoted(v)),
         Error::ClientMonitor => E::ClientMonitor.text(lang).to_string(),
         Error::UnknownKey(k) => one(E::UnknownKey, &quoted(k)),
         Error::BadName(n) => one(E::BadName, &quoted(n)),
@@ -2595,6 +2621,8 @@ mod tests {
             Error::BadLanguage("xx".into()),
             Error::BadNotify("maybe".into()),
             Error::BadSecureDesktop("yes".into()),
+            Error::NotOnOff("yes".into()),
+            Error::NotAnEvery("6".into()),
             Error::ClientMonitor,
             Error::UnknownKey("colour".into()),
             Error::BadName("a b".into()),
@@ -2638,6 +2666,8 @@ mod tests {
                 | Error::BadLanguage(_)
                 | Error::BadNotify(_)
                 | Error::BadSecureDesktop(_)
+                | Error::NotOnOff(_)
+                | Error::NotAnEvery(_)
                 | Error::ClientMonitor
                 | Error::UnknownKey(_)
                 | Error::BadName(_)

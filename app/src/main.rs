@@ -31,6 +31,7 @@ mod peer_version;
 mod service;
 mod settings_ui;
 mod update;
+mod update_check;
 
 const USAGE: &str = "usage:
   floe
@@ -472,6 +473,7 @@ fn with_tray(
     update::clean_old();
     install::note_installed_version();
     notify::start();
+    update_check::start();
     if lock.as_ref().is_some_and(|l| l._file.is_some()) {
         clip::files::receiving_alone();
     }
