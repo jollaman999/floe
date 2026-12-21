@@ -373,6 +373,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
 /// tells whether a window above the user's integrity level is in front of
 /// the user's desktop, while that gets the input.
 pub fn run(raised_now: impl Fn() -> bool + 'static) -> Result<(), String> {
+    crate::win::init_process();
     let class = wide(helper::AGENT_CLASS);
     // SAFETY: the class name lives through the calls; the window is this
     // thread's until the process ends.
@@ -440,4 +441,76 @@ pub fn run(raised_now: impl Fn() -> bool + 'static) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::HiDpi::{
+        DPI_AWARENESS, DPI_AWARENESS_PER_MONITOR_AWARE, GetAwarenessFromDpiAwarenessContext,
+        GetThreadDpiAwarenessContext,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+
+    const CHILD: &str = "FLOE_HELPER_AGENT_DPI_CHILD";
+
+    fn awareness() -> DPI_AWARENESS {
+        unsafe { GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()) }
+    }
+
+    /// Where the server asks for the cursor in physical pixels and the
+    /// helper is not DPI aware, Windows scales the `SetCursorPos` of the
+    /// helper on a monitor scaled above 100%: the cursor held on a client
+    /// went off the anchor and came back to the server at once. In a
+    /// process of its own, as the awareness is the whole process's.
+    #[test]
+    fn the_helper_puts_the_cursor_in_physical_pixels() {
+        let exe = std::env::current_exe().unwrap();
+        let out = Command::new(exe)
+            .args([
+                "helper_agent::tests::helper_child",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "{text}");
+    }
+
+    #[test]
+    #[ignore = "run by the_helper_puts_the_cursor_in_physical_pixels"]
+    fn helper_child() {
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        if awareness() == DPI_AWARENESS_PER_MONITOR_AWARE {
+            // Measured: so from the start in session 0 (over ssh), where
+            // nothing is left to tell.
+            println!("aware before the helper ran: not looked at here");
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let helper = std::thread::spawn(move || {
+            tx.send(unsafe { GetCurrentThreadId() }).unwrap();
+            super::run(|| false)
+        });
+        let thread = rx.recv().unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while awareness() != DPI_AWARENESS_PER_MONITOR_AWARE && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let seen = awareness();
+        while unsafe { PostThreadMessageW(thread, WM_QUIT, 0, 0) } == 0 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        helper.join().unwrap().unwrap();
+        assert_eq!(seen, DPI_AWARENESS_PER_MONITOR_AWARE);
+    }
 }
