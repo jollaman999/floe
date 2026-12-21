@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use clip::Formats;
 use clip::files::stream::Feed;
-use clip::files::{Entry, Files, Finished, Paste, dir_name, remove_dir};
+use clip::files::{Entry, Files, Finished, LinkPace, Paste, dir_name, remove_dir};
 use proto::sock::PrivateClone;
 use proto::{Channel, Conn, Identity, Msg, PROTOCOL_VERSION, ProtoError};
 
@@ -755,6 +755,9 @@ pub(crate) struct FileShare {
     changes: Arc<AtomicU32>,
     /// The copies sent to the clients are paced ([`FileShare::pace`]).
     paced: AtomicBool,
+    /// The pace of the copies to all the clients together, as they leave
+    /// through the same link.
+    link: Arc<LinkPace>,
 }
 
 impl FileShare {
@@ -767,6 +770,7 @@ impl FileShare {
             relays: Arc::default(),
             changes: Arc::default(),
             paced: AtomicBool::new(false),
+            link: Arc::default(),
         }
     }
 
@@ -852,6 +856,7 @@ impl FileShare {
                     f.watch(passing.watcher(session, watcher));
                     f.paste_to(lock(&self.paste).clone());
                     f.set_paced(self.paced.load(Ordering::Acquire));
+                    f.pace_with(self.link.clone());
                     Arc::new(f)
                 })
                 .clone();

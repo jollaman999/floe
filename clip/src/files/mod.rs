@@ -90,6 +90,8 @@ mod transfer;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod virtual_win;
 
+pub use pace::LinkPace;
+
 pub use list::{
     Entry, check_name, gnome_copied_files, parse_gnome_copied_files, parse_uri_list, uri_list,
 };
@@ -661,6 +663,9 @@ struct Shared {
     /// The pieces go at most a share of the speed of the link (see
     /// [`Files::set_paced`]).
     paced: AtomicBool,
+    /// The pace shared with the channels that leave through the same link
+    /// ([`Files::pace_with`]).
+    link: Mutex<Option<Arc<LinkPace>>>,
     /// The clipboard's answer the read thread waits for, if any.
     asking: Mutex<Option<Answer>>,
     /// Run by the read thread after writing a piece, before it puts the copy
@@ -1002,6 +1007,7 @@ impl Files {
                 swap: Mutex::new(()),
                 quitting: AtomicBool::new(false),
                 paced: AtomicBool::new(false),
+                link: Mutex::new(None),
                 asking: Mutex::new(None),
                 #[cfg(test)]
                 after_write: Mutex::new(None),
@@ -1286,6 +1292,13 @@ impl Files {
     /// as fast as they can otherwise.
     pub fn set_paced(&self, paced: bool) {
         self.shared.paced.store(paced, Ordering::Release);
+    }
+
+    /// While paced, the copies sent also go at most their share of `link`
+    /// together with those of the other channels that go through it (a
+    /// server's to each client), from the next channel on.
+    pub fn pace_with(&self, link: Arc<LinkPace>) {
+        *lock(&self.shared.link) = Some(link);
     }
 
     /// Whether the copies sent are paced ([`Files::set_paced`]).
@@ -2292,6 +2305,8 @@ fn send_all(
     let mut turn = 0;
     let mut slots = Slots::new(Instant::now());
     let mut pacer = pace::Pacer::new(Instant::now());
+    let link = lock(&s.link).clone();
+    let part = link.as_ref().map_or(0, |l| l.part());
     let mut paced_logged = None;
     let mut wait = None;
     loop {
@@ -2392,19 +2407,24 @@ fn send_all(
             });
             continue;
         };
-        if let Some(d) = pacer.wait(s.paced.load(Ordering::Acquire), now) {
+        let paced = s.paced.load(Ordering::Acquire);
+        if let Some(d) = pacer.wait(paced, now).or_else(|| {
+            let d = link.as_ref().and_then(|l| l.wait(paced, now));
+            if d.is_some() {
+                pacer.held();
+            }
+            d
+        }) {
             // Held up as by a full channel: no more copies at once for it.
             slots.sent(0, d);
             wait = Some(d);
             continue;
         }
-        if let Some(rate) = pacer.rate().map(|r| r as u64)
-            && paced_logged.is_none_or(|l: u64| l.abs_diff(rate) > l / 10)
-        {
+        if let Some(rate) = pacer.news(paced_logged) {
             paced_logged = Some(rate);
             note(&format!(
                 "copies paced: at most {}/s, the channel carries {}/s",
-                mib(rate),
+                mib(rate as u64),
                 mib(pacer.speed().unwrap_or_default() as u64)
             ));
         }
@@ -2425,7 +2445,11 @@ fn send_all(
             r
         });
         slots.sent(g.out.sent() - before, blocked);
-        pacer.sent(g.out.sent() - before, blocked, Instant::now());
+        let at = Instant::now();
+        pacer.sent(g.out.sent() - before, blocked, at);
+        if let Some(l) = &link {
+            l.sent(part, g.out.sent() - before, blocked, at);
+        }
         match r {
             Ok(Step::More) => {
                 let sent = g.out.sent();

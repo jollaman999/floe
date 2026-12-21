@@ -35,9 +35,23 @@
 //! the channel was once seen to carry [`BELOW`] times the speed or more
 //! (the receiver was faster before), after [`CALM_SLOW`] otherwise; twice as
 //! many after each try that failed, up to [`CALM_MAX`].
+//!
+//! Channels that leave through the same link (a server's to each of its
+//! clients) each keep their own pace for the way to their peer, and go
+//! through a [`LinkPace`] too: one pacer for all their pieces, so that
+//! together they go at most [`SHARE`] of what the link carries. Its windows
+//! are held up only when every channel that sent in them was, as a link
+//! that carries no more holds them all up; one held up by its own peer
+//! alone is not the link's speed. A channel's window short of its own pace
+//! as it waited for the link's tells nothing of its way: it neither keeps
+//! nor fails a try.
 
 use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+use super::lock;
 
 /// How long the speed of the channel is measured over.
 pub const WINDOW: Duration = Duration::from_millis(200);
@@ -66,15 +80,21 @@ pub const BELOW: f64 = 4.0;
 pub const UP: f64 = 2.0;
 /// Windows kept up with after a try that keep the speed tried.
 pub const PROVE: usize = 2;
+/// Share of the pace told last it moves by before it is told again.
+const TELL: f64 = 0.3;
 
 pub struct Pacer {
     /// Bytes a second the channel carries, when found.
     speed: Option<f64>,
     since: Instant,
     bytes: u64,
-    blocked: Duration,
+    /// How long each channel that sent in the window was held up, by the
+    /// number it sends with.
+    blocked: Vec<(usize, Duration)>,
     /// Paced at some time in the window.
     paced_in_window: bool,
+    /// Waited for the pace of the link in the window ([`Pacer::held`]).
+    held: bool,
     /// Unpaced windows held up in a row.
     run: usize,
     /// The speeds of the last [`SETTLE`] of them, the first not counted.
@@ -104,8 +124,9 @@ impl Pacer {
             speed: None,
             since: at,
             bytes: 0,
-            blocked: Duration::ZERO,
+            blocked: Vec::new(),
             paced_in_window: false,
+            held: false,
             run: 0,
             recent: VecDeque::with_capacity(SETTLE),
             paced_full: None,
@@ -128,6 +149,15 @@ impl Pacer {
     /// The most the pieces go at now, bytes a second; `None` when unpaced.
     pub fn rate(&self) -> Option<f64> {
         self.speed.filter(|_| self.paced).map(|s| s * SHARE)
+    }
+
+    /// The pace to tell of now, after `told` (the one told last), if any:
+    /// once it holds (no try going on, so a climb is told once it ends),
+    /// and moved by more than [`TELL`] since.
+    pub fn news(&self, told: Option<f64>) -> Option<f64> {
+        let rate = self.rate().filter(|_| self.trying.is_none())?;
+        told.is_none_or(|t| (rate - t).abs() > t * TELL)
+            .then_some(rate)
     }
 
     /// How long to wait at `at` before the next piece, `paced` or not;
@@ -153,10 +183,25 @@ impl Pacer {
         Some(Duration::from_micros(micros as u64))
     }
 
+    /// The next piece waits for the pace of the link the channel shares
+    /// ([`LinkPace`]) rather than for this one.
+    pub fn held(&mut self) {
+        self.held = true;
+    }
+
     /// `n` bytes went out at `at`; the channel took `blocked` to take them.
     pub fn sent(&mut self, n: u64, blocked: Duration, at: Instant) {
+        self.sent_by(0, n, blocked, at);
+    }
+
+    /// As [`Pacer::sent`], by the channel numbered `part` among those that
+    /// share the pacer.
+    fn sent_by(&mut self, part: usize, n: u64, blocked: Duration, at: Instant) {
         self.bytes += n;
-        self.blocked += blocked;
+        match self.blocked.iter_mut().find(|(p, _)| *p == part) {
+            Some((_, b)) => *b += blocked,
+            None => self.blocked.push((part, blocked)),
+        }
         if self.rate().is_some() {
             self.credit -= n as f64;
         }
@@ -174,7 +219,9 @@ impl Pacer {
         if self.windows > 1 {
             self.peak = self.peak.max(speed);
         }
-        let full = self.blocked.as_secs_f64() >= dt.as_secs_f64() / 2.0 && speed > 0.0;
+        let blocked = self.blocked.iter().map(|(_, b)| *b).min();
+        let full =
+            blocked.is_some_and(|b| b.as_secs_f64() >= dt.as_secs_f64() / 2.0) && speed > 0.0;
         let short = self.rate().is_none_or(|r| speed < r * SHORT);
         match (full, self.paced_in_window) {
             (true, false) => {
@@ -217,6 +264,7 @@ impl Pacer {
                     self.speed = Some(now * UP);
                 }
             }
+            (false, true) if self.held => {}
             (full, true) if self.trying.is_some() => {
                 self.run = 0;
                 self.recent.clear();
@@ -247,8 +295,42 @@ impl Pacer {
         }
         self.since = at;
         self.bytes = 0;
-        self.blocked = Duration::ZERO;
+        self.blocked.clear();
+        self.held = false;
         self.paced_in_window = self.rate().is_some();
+    }
+}
+
+/// One pacer for the pieces of every channel that leaves through the same
+/// link, besides each one's own (see the module's notes).
+pub struct LinkPace {
+    pacer: Mutex<Pacer>,
+    parts: AtomicUsize,
+}
+
+impl Default for LinkPace {
+    fn default() -> LinkPace {
+        LinkPace {
+            pacer: Mutex::new(Pacer::new(Instant::now())),
+            parts: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl LinkPace {
+    /// A number for a channel to send with, its own.
+    pub fn part(&self) -> usize {
+        self.parts.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// As [`Pacer::wait`], for the pieces of all the channels together.
+    pub fn wait(&self, paced: bool, at: Instant) -> Option<Duration> {
+        lock(&self.pacer).wait(paced, at)
+    }
+
+    /// As [`Pacer::sent`], by the channel numbered `part`.
+    pub fn sent(&self, part: usize, n: u64, blocked: Duration, at: Instant) {
+        lock(&self.pacer).sent_by(part, n, blocked, at);
     }
 }
 
@@ -384,6 +466,183 @@ mod tests {
         let (sent, t3) = run(&mut p, t2, 5.0, 100.0 * MB, true);
         let speed = sent as f64 / t3.duration_since(t2).as_secs_f64();
         assert!(speed > 60.0 * MB, "{speed}");
+    }
+
+    #[test]
+    fn the_pace_is_told_once_found_and_once_it_holds_after_climbing() {
+        // Found while the receiver takes 1 MB/s for its first 2 s, then
+        // climbing back to the 100 MB/s link: one line for each, none for
+        // every try on the way.
+        let t = Instant::now();
+        let mut p = Pacer::new(t);
+        let piece = 64 * 1024u64;
+        let (mut now, mut told, mut lines) = (t, None, Vec::new());
+        while now < t + Duration::from_secs(45) {
+            if let Some(w) = p.wait(true, now) {
+                now += w;
+                continue;
+            }
+            let link = if now < t + Duration::from_secs(2) {
+                MB
+            } else {
+                100.0 * MB
+            };
+            let took = Duration::from_secs_f64(piece as f64 / link);
+            now += took;
+            p.sent(piece, took, now);
+            if let Some(r) = p.news(told) {
+                told = Some(r);
+                lines.push(r);
+            }
+        }
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0] < MB, "{lines:?}");
+        assert!(lines[1] > 60.0 * MB && lines[1] < 100.0 * MB, "{lines:?}");
+        // Something else takes most of the link: the pace goes down by more
+        // than it is told again for.
+        let (_, _) = run(&mut p, now, 1.0, 30.0 * MB, true);
+        let r = p.news(told).unwrap();
+        assert!((r - 30.0 * MB * SHARE).abs() < 2.0 * MB, "{r}");
+        assert_eq!(p.news(Some(r)), None);
+    }
+
+    /// Two channels sending 64 KiB pieces from `t` through one link of
+    /// `link` bytes a second, the second's peer taking `path` at most, with
+    /// their `own` pacers and both through `shared` when given. A write
+    /// waits only while 1 MB of its channel's is yet to go out. The second
+    /// starts at `join`; both are paced from `paced` on. Returns the bytes
+    /// each sent in the last `last` seconds of `secs`.
+    fn two(
+        mut own: [Pacer; 2],
+        shared: Option<&LinkPace>,
+        t: Instant,
+        [link, path]: [f64; 2],
+        [join, paced]: [f64; 2],
+        [secs, last]: [f64; 2],
+    ) -> [u64; 2] {
+        let piece = 64 * 1024u64;
+        let room = 16;
+        let at = |s: f64| t + Duration::from_secs_f64(s);
+        let (end, from) = (at(secs), at(secs - last));
+        let parts = shared.map_or([0, 0], |l| [l.part(), l.part()]);
+        let mut ready = [t, at(join)];
+        // When each piece of a channel's yet to go out goes.
+        let mut out: [VecDeque<Instant>; 2] = [VecDeque::new(), VecDeque::new()];
+        // A piece written: how long it blocked.
+        let mut going: [Option<Duration>; 2] = [None, None];
+        let (mut link_free, mut sent) = (t, [0u64; 2]);
+        loop {
+            let i = if ready[0] <= ready[1] { 0 } else { 1 };
+            let now = ready[i];
+            if now >= end {
+                return sent;
+            }
+            if let Some(took) = going[i].take() {
+                own[i].sent(piece, took, now);
+                if let Some(l) = shared {
+                    l.sent(parts[i], piece, took, now);
+                }
+                if now >= from {
+                    sent[i] += piece;
+                }
+            }
+            let p = now >= at(paced);
+            let w = own[i].wait(p, now).or_else(|| {
+                let w = shared.and_then(|l| l.wait(p, now));
+                if w.is_some() {
+                    own[i].held();
+                }
+                w
+            });
+            if let Some(w) = w {
+                ready[i] = now + w;
+                continue;
+            }
+            let q = &mut out[i];
+            while q.front().is_some_and(|&f| f <= now) {
+                q.pop_front();
+            }
+            let taken = if q.len() >= room {
+                q[q.len() - room]
+            } else {
+                now
+            };
+            let mut done = link_free.max(taken) + Duration::from_secs_f64(piece as f64 / link);
+            link_free = done;
+            if i == 1 {
+                let last = q.back().copied().unwrap_or(taken);
+                done = done.max(last + Duration::from_secs_f64(piece as f64 / path));
+            }
+            q.push_back(done);
+            going[i] = Some(taken - now);
+            ready[i] = taken;
+        }
+    }
+
+    #[test]
+    fn a_channel_that_joins_goes_within_the_pace_of_the_link() {
+        // The first finds the link alone and is paced; the second starts
+        // then: together they go no faster than the first alone.
+        let (link, t) = (100.0 * MB, Instant::now());
+        let shared = LinkPace::default();
+        let own = [Pacer::new(t), Pacer::new(t)];
+        let [a, b] = two(
+            own,
+            Some(&shared),
+            t,
+            [link, f64::INFINITY],
+            [4.0, 2.0],
+            [30.0, 20.0],
+        );
+        let speed = (a + b) as f64 / 20.0;
+        assert!(speed < link * SHARE * 1.05, "{speed}");
+        assert!(speed > link * SHARE * 0.8, "{speed}");
+        assert!(b as f64 / 20.0 > 10.0 * MB, "{b}");
+    }
+
+    #[test]
+    fn channels_that_found_the_link_apart_go_within_its_pace_together() {
+        // Each found the whole link while it sent alone, the link's pacer
+        // too; then both send, paced: each one's own pace is three
+        // quarters of the link, together they would fill it.
+        let (link, t) = (100.0 * MB, Instant::now());
+        let shared = LinkPace::default();
+        let mut own = [Pacer::new(t), Pacer::new(t)];
+        let (_, t1) = run(&mut own[0], t, 2.0, link, false);
+        run(&mut lock(&shared.pacer), t, 2.0, link, false);
+        let (_, t2) = run(&mut own[1], t1, 2.0, link, false);
+        run(&mut lock(&shared.pacer), t1, 2.0, link, false);
+        let [a, b] = two(
+            own,
+            Some(&shared),
+            t2,
+            [link, f64::INFINITY],
+            [0.0, 0.0],
+            [2.0, 2.0],
+        );
+        let speed = (a + b) as f64 / 2.0;
+        assert!(speed < link * SHARE * 1.05, "{speed}");
+        assert!(speed > link * SHARE * 0.8, "{speed}");
+    }
+
+    #[test]
+    fn a_channel_slow_to_its_peer_does_not_hold_the_pace_of_the_link_down() {
+        // The second's peer takes 10 MB/s: it is held up all the time, the
+        // link is not. Paced from the start.
+        let (link, t) = (100.0 * MB, Instant::now());
+        let shared = LinkPace::default();
+        let own = [Pacer::new(t), Pacer::new(t)];
+        let [a, b] = two(
+            own,
+            Some(&shared),
+            t,
+            [link, 10.0 * MB],
+            [0.0, 0.0],
+            [60.0, 20.0],
+        );
+        let (a, b) = (a as f64 / 20.0, b as f64 / 20.0);
+        assert!(a + b < link * SHARE * 1.05, "{a} {b}");
+        assert!(a > 0.6 * (link - 10.0 * MB), "{a} {b}");
     }
 
     #[test]

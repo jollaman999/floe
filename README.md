@@ -133,8 +133,9 @@ loss and 2 ms jitter Floe is lowest at both rates, at the median and at the
   connection so keys are never held up, can be as large as the receiver's free
   disk space, and are checked with SHA-256 on arrival. While the cursor is on
   a client, the server sends files at three quarters of the speed it measured
-  the link at, so that the cursor and keys do not wait behind them; with the
-  cursor on the server they go at full speed.
+  the link at, so that the cursor and keys do not wait behind them; when the
+  receiver slows down for a moment the files slow down too, then pick up
+  again. With the cursor on the server they go at full speed.
   Files copied on a client go on to the other clients too, through the server
   as they reach it, so another client can paste them while they still come in.
   On Linux with FUSE a copy is on the clipboard while it is still coming in,
