@@ -115,7 +115,8 @@ Floe 按客户端屏幕与服务端屏幕的尺寸之比缩放移动距离，因
   `xclip -selection clipboard -o -t text/uri-list`（X11）会输出
   `file:///run/user/<uid>/floe/stream/paste/<id>/<名称>`，从该路径 `cp` 即可边收边
   复制。`cp` 读了 1 MiB 及以上后中止，3 秒后接收也会取消。文件全部读完且剪贴板
-  换成别的内容后，这个文件夹就会消失。
+  换成别的内容后，这个文件夹就会消失，所以 Floe 不让 KDE 的剪贴板历史（Klipper）
+  保留这个路径。
 - 一键回到服务端：在服务端按 Scroll Lock，光标立即回到服务端。Mac 会把 PC 键盘的
   Scroll Lock 识别为 F14，所以在 Mac 上按 F14。
 - 连接断开时：客户端上按住的所有按键和按钮都会松开，服务端收回鼠标，客户端不断

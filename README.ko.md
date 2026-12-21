@@ -130,7 +130,8 @@ Lan Mouse 0.73ms, Deskflow 1.82ms). 커서가 Floe 클라이언트 위에서 움
   `xclip -selection clipboard -o -t text/uri-list`(X11)가
   `file:///run/user/<uid>/floe/stream/paste/<id>/<이름>`을 출력합니다. 그 경로에서
   `cp`하면 받는 대로 복사됩니다. `cp`가 1 MiB 이상 읽은 뒤 멈추면 3초 뒤에 받기도
-  취소됩니다. 이 폴더는 파일을 다 읽고 클립보드에 다른 것이 올라오면 사라집니다.
+  취소됩니다. 이 폴더는 파일을 다 읽고 클립보드에 다른 것이 올라오면 사라지므로,
+  Floe는 이 경로를 KDE 클립보드 기록(Klipper)에 남기지 않습니다.
 - 바로 돌아오기: 서버에서 Scroll Lock을 누르면 커서가 곧장 서버로 돌아옵니다.
   Mac은 PC 키보드의 Scroll Lock을 F14로 인식하므로 Mac에서는 F14를 누르세요.
 - 연결이 끊기면: 클라이언트에서 누르고 있던 키와 버튼을 모두 떼고, 서버는

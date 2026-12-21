@@ -74,9 +74,10 @@ pub trait Clipboard {
     fn watch(&mut self, on_change: OnChange);
 
     /// Puts `formats` on the desktop clipboard. A [`files::MIME_FILES`] list
-    /// is put as files, alone; otherwise types other than the three MIME
-    /// constants are skipped, and none of them left is
-    /// [`ClipError::NoUsableFormat`].
+    /// is put as files, alone; on Linux with [`mark::kde_secret_hint`] too
+    /// when `formats` hold it, for clipboard history not to keep them.
+    /// Otherwise types other than the three MIME constants are skipped, and
+    /// none of them left is [`ClipError::NoUsableFormat`].
     fn set(&mut self, formats: Formats) -> Result<(), ClipError>;
 
     /// Empties the desktop clipboard if it still holds what `set` put

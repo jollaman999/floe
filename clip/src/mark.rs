@@ -48,6 +48,21 @@ pub fn kde_secret(value: &[u8]) -> bool {
     v.is_empty() || v.eq_ignore_ascii_case(b"secret")
 }
 
+/// [`KDE_HINT`] as `secret`, to go with files given to `Clipboard::set`
+/// that clipboard history is not to keep: those of a copy still coming in,
+/// whose paths go away with it.
+pub fn kde_secret_hint() -> (String, Vec<u8>) {
+    (KDE_HINT.to_owned(), b"secret".to_vec())
+}
+
+/// Whether `formats` given to `Clipboard::set` hold [`KDE_HINT`] as
+/// `secret` ([`kde_secret_hint`]).
+pub fn kde_secret_in(formats: &[(String, Vec<u8>)]) -> bool {
+    formats
+        .iter()
+        .any(|(m, v)| m.eq_ignore_ascii_case(KDE_HINT) && kde_secret(v))
+}
+
 /// The mark among `present`, the [`WINDOWS`] formats the clipboard holds
 /// with their bytes (`None` when they could not be read). A DWORD that
 /// cannot be read is taken for 0: a copy is kept back rather than a
@@ -100,6 +115,15 @@ mod tests {
         for v in [&b"public"[..], b"secrets", b"not secret"] {
             assert!(!kde_secret(v), "{v:?}");
         }
+    }
+
+    #[test]
+    fn files_kept_out_of_history_carry_the_kde_hint() {
+        let files = ("text/uri-list".to_owned(), b"file:///a\r\n".to_vec());
+        assert!(!kde_secret_in(std::slice::from_ref(&files)));
+        assert!(kde_secret_in(&[files.clone(), kde_secret_hint()]));
+        let public = (KDE_HINT.to_owned(), b"public".to_vec());
+        assert!(!kde_secret_in(&[files, public]));
     }
 
     #[test]

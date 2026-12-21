@@ -185,7 +185,7 @@ impl Clipboard for X11Clipboard {
             Some(paths) => {
                 self.gate
                     .peer_set(&[(MIME_FILES.to_owned(), files::uri_list(&paths))]);
-                offer_files(&paths)
+                offer_files(&paths, mark::kde_secret_in(&formats))
             }
             None => {
                 let items = crate::usable(formats)?;
@@ -213,19 +213,25 @@ impl Clipboard for X11Clipboard {
 
 /// What to offer for copied files: GNOME's and MATE's own types, which file
 /// managers paste (Caja only its own), `text/uri-list` and, for anything that
-/// takes only text, the paths one per line.
-fn offer_files(paths: &[PathBuf]) -> Formats {
+/// takes only text, the paths one per line. With `secret`, also
+/// [`mark::KDE_HINT`] as `secret`, for clipboard history (KDE's Klipper)
+/// not to keep them (see [`mark::kde_secret_hint`]).
+fn offer_files(paths: &[PathBuf], secret: bool) -> Formats {
     let text: Vec<String> = paths
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
     let copied = files::gnome_copied_files(paths);
-    vec![
+    let mut offered = vec![
         (GNOME_FILES.to_owned(), copied.clone()),
         (MATE_FILES.to_owned(), copied),
         (MIME_FILES.to_owned(), files::uri_list(paths)),
         (MIME_TEXT.to_owned(), text.join("\n").into_bytes()),
-    ]
+    ];
+    if secret {
+        offered.push(mark::kde_secret_hint());
+    }
+    offered
 }
 
 /// The selection thread: takes the selection for what the peer sent, answers
@@ -358,6 +364,8 @@ impl Owner {
             MATE_FILES
         } else if target == a.uri_list {
             MIME_FILES
+        } else if target == a.kde_hint {
+            mark::KDE_HINT
         } else {
             return None;
         };
@@ -407,6 +415,7 @@ impl Owner {
                     GNOME_FILES => atoms.push(a.gnome_files),
                     MATE_FILES => atoms.push(a.mate_files),
                     MIME_FILES => atoms.push(a.uri_list),
+                    mark::KDE_HINT => atoms.push(a.kde_hint),
                     _ => {}
                 }
             }
@@ -634,7 +643,7 @@ mod tests {
     #[test]
     fn copied_files_are_offered_as_gnome_and_mate_files_uris_and_paths() {
         let paths = vec![PathBuf::from("/tmp/a b.txt"), PathBuf::from("/home/u/dir")];
-        let offered = offer_files(&paths);
+        let offered = offer_files(&paths, false);
         let get = |m: &str| {
             offered
                 .iter()
@@ -751,5 +760,35 @@ mod tests {
         owner.take(Formats::new());
         assert_eq!(owner_now(), other_window, "left to the other program");
         assert!(owner.offered.is_empty());
+    }
+
+    /// Files put with [`mark::kde_secret_hint`] offer it, for clipboard
+    /// history to leave them out; without it they read back as files.
+    /// Needs an X server (`DISPLAY`).
+    #[test]
+    fn files_put_with_the_kde_hint_offer_it() {
+        let _display = display();
+        let mut clip = match X11Clipboard::new() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("no X server here ({e}): X11 clipboard test skipped");
+                return;
+            }
+        };
+        let paths = vec![PathBuf::from("/tmp/floe-x11-hint/a.bin")];
+        let listed = vec![(MIME_FILES.to_owned(), files::uri_list(&paths))];
+        let mut kept_out = listed.clone();
+        kept_out.push(mark::kde_secret_hint());
+        clip.set(kept_out).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        let reader = open().unwrap();
+        assert!(matches!(read(&reader).unwrap(), Read::Secret(_)));
+
+        clip.set(listed.clone()).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        let Read::Formats(got) = read(&reader).unwrap() else {
+            panic!("read as a secret");
+        };
+        assert_eq!(files::files_of(&got), Some(paths));
     }
 }

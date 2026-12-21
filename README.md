@@ -135,7 +135,8 @@ rates, at the median and at the 99th percentile.
   `file:///run/user/<uid>/floe/stream/paste/<id>/<name>`, and `cp` from that
   path copies the file as it arrives. If `cp` stops after reading 1 MiB or
   more, the copy is called off 3 seconds later. The folder goes away once its
-  files have been read and the clipboard holds something else.
+  files have been read and the clipboard holds something else, so Floe keeps
+  that path out of KDE's clipboard history (Klipper).
 - Back at once: press Scroll Lock on the server to bring the cursor straight
   back. A Mac sees a PC keyboard's Scroll Lock as F14, so press F14 there.
 - When the connection drops: every key and button held on the client is

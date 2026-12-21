@@ -287,10 +287,15 @@ impl Inner {
     }
 }
 
-/// The paths of `mount`, as they go on the clipboard.
+/// The paths of `mount`, as they go on the clipboard: kept out of
+/// clipboard history ([`clip::mark::kde_secret_hint`]), as they go away
+/// with the mount.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn listed(mount: &Mount) -> Formats {
-    vec![(files::MIME_FILES.to_owned(), files::uri_list(mount.paths()))]
+    vec![
+        (files::MIME_FILES.to_owned(), files::uri_list(mount.paths())),
+        clip::mark::kde_secret_hint(),
+    ]
 }
 
 /// Leaves the mount the clipboard held to go once its files are read: a
@@ -967,7 +972,10 @@ pub(crate) mod tests {
         }
 
         fn paths(p: &Path) -> Formats {
-            vec![(MIME_FILES.to_owned(), files::uri_list(&[p.to_path_buf()]))]
+            vec![
+                (MIME_FILES.to_owned(), files::uri_list(&[p.to_path_buf()])),
+                clip::mark::kde_secret_hint(),
+            ]
         }
 
         #[test]

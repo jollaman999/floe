@@ -302,7 +302,7 @@ impl Clipboard for PortalClipboard {
             Some(paths) => {
                 s.gate
                     .peer_set(&[(MIME_FILES.to_owned(), files::uri_list(&paths))]);
-                offer_files(&paths)
+                offer_files(&paths, mark::kde_secret_in(&formats))
             }
             None => {
                 let items = crate::usable(formats)?;
@@ -380,16 +380,25 @@ pub(crate) fn offer(items: Formats) -> (HashMap<String, Arc<[u8]>>, Vec<&'static
 
 /// What to offer for copied files: GNOME's and MATE's own types, which
 /// GNOME Files and Caja paste, and `text/uri-list` for everything else.
+/// With `secret`, also [`mark::KDE_HINT`] as `secret`, for clipboard
+/// history (KDE's Klipper) not to keep them (see [`mark::kde_secret_hint`]).
 pub(crate) fn offer_files(
     paths: &[std::path::PathBuf],
+    secret: bool,
 ) -> (HashMap<String, Arc<[u8]>>, Vec<&'static str>) {
     let copied: Arc<[u8]> = Arc::from(files::gnome_copied_files(paths));
-    let map = HashMap::from([
+    let mut map = HashMap::from([
         (GNOME_FILES.to_owned(), copied.clone()),
         (MATE_FILES.to_owned(), copied),
         (MIME_FILES.to_owned(), Arc::from(files::uri_list(paths))),
     ]);
-    (map, vec![GNOME_FILES, MATE_FILES, MIME_FILES])
+    let mut types = vec![GNOME_FILES, MATE_FILES, MIME_FILES];
+    if secret {
+        let (hint, value) = mark::kde_secret_hint();
+        map.insert(hint, Arc::from(value));
+        types.push(mark::KDE_HINT);
+    }
+    (map, types)
 }
 
 /// The offered type to read a file list from, if any.
@@ -896,9 +905,15 @@ mod tests {
     fn files_are_offered_for_gnome_files_and_caja_and_read_back() {
         use std::path::PathBuf;
         let paths = vec![PathBuf::from("/c/in/a b.txt"), PathBuf::from("/c/in/d")];
-        let (map, types) = offer_files(&paths);
+        let (map, types) = offer_files(&paths, false);
         assert_eq!(types, [GNOME_FILES, MATE_FILES, MIME_FILES]);
         assert_eq!(map.len(), 3);
+        // A copy still coming in: kept out of clipboard history.
+        let (kept_out, types) = offer_files(&paths, true);
+        assert_eq!(types, [GNOME_FILES, MATE_FILES, MIME_FILES, mark::KDE_HINT]);
+        assert_eq!(&*kept_out[mark::KDE_HINT], b"secret");
+        assert!(mark::kde_secret(&kept_out[mark::KDE_HINT]));
+        assert_eq!(kept_out[MIME_FILES], map[MIME_FILES]);
         for t in [GNOME_FILES, MATE_FILES] {
             assert_eq!(&*map[t], b"copy\nfile:///c/in/a%20b.txt\nfile:///c/in/d");
             assert_eq!(parse_files(t, &map[t]).unwrap(), paths);

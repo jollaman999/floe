@@ -526,7 +526,13 @@ impl Clipboard for WlrClipboard {
 
     fn set(&mut self, formats: Formats) -> Result<(), ClipError> {
         let items = match files::files_of(&formats) {
-            Some(paths) => vec![(MIME_FILES.to_owned(), files::uri_list(&paths))],
+            Some(paths) => {
+                let mut items = vec![(MIME_FILES.to_owned(), files::uri_list(&paths))];
+                if mark::kde_secret_in(&formats) {
+                    items.push(mark::kde_secret_hint());
+                }
+                items
+            }
             None => crate::usable(formats)?,
         };
         self.gate.peer_set(&items);
@@ -653,7 +659,7 @@ impl Owner {
             return;
         }
         let (data, types) = match files::files_of(&items) {
-            Some(paths) => offer_files(&paths),
+            Some(paths) => offer_files(&paths, mark::kde_secret_in(&items)),
             None => offer(items),
         };
         let source = self.manager.source(&self.queue.handle());
@@ -751,5 +757,41 @@ mod tests {
         pump_for(&mut other, Duration::from_millis(300));
         assert!(other.state.own.is_some(), "left to the other program");
         assert!(owner.state.own.is_none());
+    }
+
+    /// Files put with [`mark::kde_secret_hint`] offer it, so another
+    /// program reads them as a secret; without it they are read as files.
+    /// Needs a compositor with data-control (`WAYLAND_DISPLAY`).
+    #[test]
+    fn files_put_with_the_kde_hint_offer_it() {
+        let _compositor = compositor();
+        let mut watcher = match WlrClipboard::new() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("no data-control here ({e}): wlroots clipboard test skipped");
+                return;
+            }
+        };
+        let seen: Arc<Mutex<Vec<Formats>>> = Arc::default();
+        let s = seen.clone();
+        watcher.watch(Box::new(move |f| s.lock().unwrap().push(f)));
+        let mut clip = WlrClipboard::new().unwrap();
+        let paths = vec![std::path::PathBuf::from("/tmp/floe-wlr-hint/a.bin")];
+        let listed = vec![(MIME_FILES.to_owned(), files::uri_list(&paths))];
+        let mut kept_out = listed.clone();
+        kept_out.push(mark::kde_secret_hint());
+        clip.set(kept_out).unwrap();
+        thread::sleep(Duration::from_millis(800));
+        let got = seen.lock().unwrap().clone();
+        assert!(got.iter().all(|f| files::files_of(f).is_none()), "{got:?}");
+
+        clip.set(listed).unwrap();
+        thread::sleep(Duration::from_millis(800));
+        let got = seen.lock().unwrap().clone();
+        assert!(
+            got.iter()
+                .any(|f| files::files_of(f) == Some(paths.clone())),
+            "{got:?}"
+        );
     }
 }
