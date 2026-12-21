@@ -37,6 +37,16 @@
 //! - `client.NAME.server_monitor`: as `server_monitor`, next to the server only
 //!
 //! A client whose name is not placed takes the place `side` gives, if any.
+//!
+//! The keys above are the layout in use. Other layouts are kept as
+//! profiles, file only, and the server reads none of them:
+//!
+//! - `profile`: the name of the profile in use, `default` when not given
+//! - `profile.NAME.KEY`: a layout key of profile NAME, such as
+//!   `profile.NAME.side` or `profile.NAME.client.LAPTOP.side`
+//!
+//! The settings window takes a profile in use by writing its keys as the
+//! layout keys, and keeps the one it leaves under `profile.NAME.`.
 //! An unknown key, a key given twice or a bad value stops the program with
 //! the line number.
 
@@ -100,6 +110,8 @@ pub enum Error {
     UnknownKey(String),
     /// A client name that is not letters, digits and [`NAME_PUNCT`].
     BadName(String),
+    /// A profile name that [`profile_name_ok`] refuses.
+    BadProfileName(String),
     /// `server` as a client name.
     ServerName,
     /// A line without `=`.
@@ -176,6 +188,11 @@ impl std::fmt::Display for Error {
                 write!(f, "client name {n:?}: use letters, digits, '-', '_' or '.'")
             }
             Error::ServerName => f.write_str("\"server\" cannot be a client name"),
+            Error::BadProfileName(n) => write!(
+                f,
+                "profile name {n:?}: at most {NAME_MAX} characters, without '.', '#', '=' \
+                 or a space at either end"
+            ),
             Error::NoEquals(t) => write!(f, "expected `key = value`, got {t:?}"),
             Error::SetTwice { key, first } => {
                 write!(f, "{key} is already set on line {first}")
@@ -252,7 +269,22 @@ pub struct Config {
     pub update_check_every: Option<u32>,
     /// `client.NAME.*` keys, in the order each name first appears.
     pub clients: Vec<ClientKeys>,
+    /// The name of the profile in use; `None` = [`DEFAULT_PROFILE`].
+    pub profile: Option<String>,
+    /// `profile.NAME.*` keys, in the order each name first appears.
+    pub profiles: Vec<ProfileKeys>,
 }
+
+/// The `profile.NAME.*` keys of one name: the layout keys after
+/// `profile.NAME.`, read as the same keys of the file are.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProfileKeys {
+    pub name: String,
+    pub layout: Config,
+}
+
+/// The name of the profile in use when `profile` is not given.
+pub const DEFAULT_PROFILE: &str = "default";
 
 /// The `client.NAME.*` keys of one name; `None` = not given.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -288,6 +320,26 @@ pub fn name_chars_ok(name: &str) -> bool {
 /// [`name_chars_ok`] and at most [`NAME_MAX`] characters.
 pub fn name_ok(name: &str) -> bool {
     name_chars_ok(name) && name.chars().count() <= NAME_MAX
+}
+
+/// Whether `name` can be a profile name: up to [`NAME_MAX`] characters,
+/// none of them `.`, `#`, `=` or a control character, and no space at
+/// either end, so it stays whole in a `profile.NAME.side` line.
+pub fn profile_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.trim() == name
+        && name.chars().count() <= NAME_MAX
+        && !name
+            .chars()
+            .any(|c| c.is_control() || ['.', '#', '='].contains(&c))
+}
+
+fn check_profile_name(name: &str) -> Result<(), Error> {
+    if profile_name_ok(name) {
+        Ok(())
+    } else {
+        Err(Error::BadProfileName(name.to_string()))
+    }
 }
 
 /// Whether `name` is the server's own, which no client can have.
@@ -475,15 +527,51 @@ impl Config {
                     Some(parse_every(value).map_err(|e| Error::Key(key.into(), Box::new(e)))?)
             }
             "client_monitor" => return Err(Error::ClientMonitor),
-            _ => match key
-                .strip_prefix("client.")
-                .and_then(|rest| rest.rsplit_once('.'))
-            {
-                Some((name, prop)) => self.set_client(name, prop, value)?,
-                None => return Err(Error::UnknownKey(key.to_string())),
-            },
+            "profile" => {
+                let name = composed(value);
+                check_profile_name(&name)?;
+                self.profile = Some(name);
+            }
+            _ => {
+                if let Some((name, rest)) = key
+                    .strip_prefix("profile.")
+                    .and_then(|rest| rest.split_once('.'))
+                {
+                    return self.set_profile(name, rest, value);
+                }
+                match key
+                    .strip_prefix("client.")
+                    .and_then(|rest| rest.rsplit_once('.'))
+                {
+                    Some((name, prop)) => self.set_client(name, prop, value)?,
+                    None => return Err(Error::UnknownKey(key.to_string())),
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Sets layout key `key` of profile `name` (`profile.NAME.KEY`).
+    /// Names are taken in NFC, as the settings window saves them.
+    fn set_profile(&mut self, name: &str, key: &str, value: &str) -> Result<(), Error> {
+        let name = composed(name);
+        check_profile_name(&name)?;
+        let layout_key = ["side", "align", "offset", "server_monitor"].contains(&key)
+            || key.starts_with("client.");
+        if !layout_key {
+            return Err(Error::UnknownKey(format!("profile.{name}.{key}")));
+        }
+        let i = match self.profiles.iter().position(|p| p.name == name) {
+            Some(i) => i,
+            None => {
+                self.profiles.push(ProfileKeys {
+                    name,
+                    ..ProfileKeys::default()
+                });
+                self.profiles.len() - 1
+            }
+        };
+        self.profiles[i].layout.set(key, value)
     }
 
     /// Sets the `client.NAME.PROP` key. Names are taken in NFC, as the
@@ -554,6 +642,12 @@ impl Config {
                 under.clients
             } else {
                 self.clients
+            },
+            profile: self.profile.or(under.profile),
+            profiles: if self.profiles.is_empty() {
+                under.profiles
+            } else {
+                self.profiles
             },
         }
     }
@@ -1027,10 +1121,75 @@ mod tests {
                 update_check: None,
                 update_check_every: None,
                 clients: Vec::new(),
+                profile: None,
+                profiles: Vec::new(),
             }
         );
         assert_eq!(parse("").unwrap(), Config::default());
         assert_eq!(parse("# only\n\n   \n").unwrap(), Config::default());
+    }
+
+    #[test]
+    fn profiles_are_read_beside_the_layout_in_use() {
+        let cfg = parse(
+            "side = left\nprofile = Home\nprofile.Office desk.side = top\n\
+             profile.Office desk.client.tab.side = right\nprofile.Office desk.client.tab.of = laptop\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.side, Some(Side::Left));
+        assert_eq!(cfg.profile.as_deref(), Some("Home"));
+        assert_eq!(cfg.profiles.len(), 1);
+        let p = &cfg.profiles[0];
+        assert_eq!(p.name, "Office desk");
+        assert_eq!(p.layout.side, Some(Side::Top));
+        assert_eq!(p.layout.clients[0].name, "tab");
+        assert_eq!(p.layout.clients[0].of.as_deref(), Some("laptop"));
+        assert!(p.layout.profiles.is_empty());
+        // The server's layout is the one in use only.
+        let s = server_settings(Config::default(), cfg, None, id()).unwrap_err();
+        assert_eq!(s, Error::NoSecret(None));
+        let with_secret = parse(&format!(
+            "secret = {SECRET}\nside = left\nprofile.x.side = top\nprofile.x.client.a.side = right\n"
+        ))
+        .unwrap();
+        let clients = server_settings(Config::default(), with_secret, None, id())
+            .unwrap()
+            .clients;
+        assert_eq!(clients.len(), 1);
+        assert_eq!(clients[0].side, Side::Left);
+    }
+
+    #[test]
+    fn bad_profile_keys_are_refused() {
+        let line = |text: &str| match parse(text) {
+            Err(Error::Line(1, e)) => *e,
+            other => panic!("{text}: {other:?}"),
+        };
+        assert_eq!(
+            line("profile.x.secret = a\n"),
+            Error::UnknownKey("profile.x.secret".into())
+        );
+        assert_eq!(
+            line("profile.x.profile.y.side = left\n"),
+            Error::UnknownKey("profile.x.profile.y.side".into())
+        );
+        assert_eq!(
+            line("profile.x.side = middle\n"),
+            Error::BadSide("middle".into())
+        );
+        assert_eq!(line("profile = a=b\n"), Error::BadProfileName("a=b".into()));
+        assert!(matches!(line("profile.x\n"), Error::NoEquals(_)));
+        assert_eq!(
+            line("profile..side = left\n"),
+            Error::BadProfileName(String::new())
+        );
+        assert!(profile_name_ok("Profile 2"));
+        assert!(profile_name_ok("프로필 2"));
+        for bad in ["", " a", "a ", "a.b", "a#b", "a=b", "a\tb"] {
+            assert!(!profile_name_ok(bad), "{bad:?}");
+        }
+        assert!(profile_name_ok(&"x".repeat(NAME_MAX)));
+        assert!(!profile_name_ok(&"x".repeat(NAME_MAX + 1)));
     }
 
     #[test]

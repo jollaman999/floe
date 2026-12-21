@@ -121,12 +121,23 @@ enum Ask {
     InstallAgain,
     /// Uninstall: the running one quits.
     Uninstall,
+    /// Remove the profile in use and its layout, which cannot be had back.
+    RemoveProfile,
+}
+
+/// What the name field under the profile list is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProfileEdit {
+    /// A new profile with the layout in use.
+    Add,
+    /// Another name for the profile in use.
+    Rename,
 }
 
 /// Over the window: that `n` file copies in progress would be cut off,
-/// then `question`. `Some(true)` once `yes` is pressed, `Some(false)` for
-/// Cancel, `None` until one is.
-fn ask_cut(ctx: &egui::Context, lang: Lang, n: usize, question: T, yes: T) -> Option<bool> {
+/// when any, then `question`. `Some(true)` once `yes` is pressed,
+/// `Some(false)` for Cancel, `None` until one is.
+fn ask_cut(ctx: &egui::Context, lang: Lang, n: usize, question: &str, yes: &str) -> Option<bool> {
     let mut answer = None;
     egui::Area::new(egui::Id::NULL.with("floe-copies-cut"))
         .order(egui::Order::Foreground)
@@ -134,7 +145,11 @@ fn ask_cut(ctx: &egui::Context, lang: Lang, n: usize, question: T, yes: T) -> Op
         .show(ctx, |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.set_max_width((ctx.content_rect().width() - 60.0).clamp(120.0, 520.0));
-                let text = format!("{}\n{}", copies_cut_text(n, lang), question.text(lang));
+                let text = if n > 0 {
+                    format!("{}\n{question}", copies_cut_text(n, lang))
+                } else {
+                    question.to_string()
+                };
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(text)
@@ -144,7 +159,7 @@ fn ask_cut(ctx: &egui::Context, lang: Lang, n: usize, question: T, yes: T) -> Op
                     .wrap(),
                 );
                 ui.horizontal(|ui| {
-                    if ui.button(yes.text(lang)).clicked() {
+                    if ui.button(yes).clicked() {
                         answer = Some(true);
                     }
                     if ui.button(T::Cancel.text(lang)).clicked() {
@@ -359,6 +374,14 @@ enum T {
     NameServer,
     NameTaken,
     NameTakenCase,
+    ProfileDefault,
+    ProfileNumbered,
+    ProfileName,
+    ProfileHelp,
+    ProfileAddHelp,
+    AskRemoveProfile,
+    ProfileTaken,
+    ProfileNameMade,
 }
 
 impl T {
@@ -698,6 +721,29 @@ impl T {
             NameTakenCase => (
                 "There is already a screen {other}: upper and lower case count as the same",
                 "{other} 화면이 이미 있습니다. 대문자와 소문자는 같은 이름으로 봅니다",
+            ),
+            ProfileDefault => ("Default", "기본"),
+            ProfileNumbered => ("Profile {n}", "프로필 {n}"),
+            ProfileName => ("profile name", "프로필 이름"),
+            ProfileHelp => (
+                "Saved screen layouts: the one picked is used at once",
+                "저장해 둔 화면 배치입니다. 고르면 그 배치를 바로 씁니다",
+            ),
+            ProfileAddHelp => (
+                "Save the layout as it is now as a new profile",
+                "지금 배치를 새 프로필로 저장합니다",
+            ),
+            AskRemoveProfile => (
+                "Remove the profile {name} and its screen layout?",
+                "{name} 프로필과 그 화면 배치를 삭제할까요?",
+            ),
+            ProfileTaken => (
+                "There is already a profile {name}",
+                "{name} 프로필이 이미 있습니다",
+            ),
+            ProfileNameMade => (
+                "Use up to {max} characters, without . # or =",
+                ". # = 없이 {max}자까지 씁니다",
             ),
         };
         match lang {
@@ -1850,6 +1896,70 @@ impl T {
                 "L'écran {other} existe déjà ; majuscules et minuscules ne comptent pas",
                 "Ya hay una pantalla {other}; mayúsculas y minúsculas no cuentan",
             ],
+            ProfileDefault => [
+                "標準",
+                "默认",
+                "預設",
+                "Standard",
+                "Par défaut",
+                "Predeterminado",
+            ],
+            ProfileNumbered => [
+                "プロファイル {n}",
+                "方案 {n}",
+                "方案 {n}",
+                "Profil {n}",
+                "Profil {n}",
+                "Perfil {n}",
+            ],
+            ProfileName => [
+                "プロファイル名",
+                "方案名称",
+                "方案名稱",
+                "Profilname",
+                "nom du profil",
+                "nombre del perfil",
+            ],
+            ProfileHelp => [
+                "保存した画面の配置です。選ぶとすぐその配置になります",
+                "已保存的屏幕布局，选中后立即使用",
+                "已儲存的螢幕配置，選了就立即使用",
+                "Gespeicherte Bildschirmanordnungen: die gewählte gilt sofort",
+                "Dispositions des écrans enregistrées : celle choisie s'applique tout de suite",
+                "Disposiciones de pantallas guardadas: la elegida se usa al momento",
+            ],
+            ProfileAddHelp => [
+                "今の配置を新しいプロファイルとして保存します",
+                "把当前布局另存为新方案",
+                "把目前的配置另存為新方案",
+                "Die jetzige Anordnung als neues Profil speichern",
+                "Enregistrer la disposition actuelle comme nouveau profil",
+                "Guardar la disposición actual como perfil nuevo",
+            ],
+            AskRemoveProfile => [
+                "プロファイル {name} とその画面の配置を削除しますか？",
+                "要删除方案 {name} 及其屏幕布局吗？",
+                "要刪除方案 {name} 及其螢幕配置嗎？",
+                "Profil {name} samt seiner Bildschirmanordnung löschen?",
+                "Supprimer le profil {name} et sa disposition des écrans ?",
+                "¿Quitar el perfil {name} y su disposición de pantallas?",
+            ],
+            ProfileTaken => [
+                "プロファイル {name} はもうあります",
+                "已有方案 {name}",
+                "已有方案 {name}",
+                "Ein Profil {name} gibt es schon",
+                "Le profil {name} existe déjà",
+                "Ya hay un perfil {name}",
+            ],
+            ProfileNameMade => [
+                ". # = を使わず {max} 文字までにします",
+                "最多 {max} 个字符，不能含 . # =",
+                "最多 {max} 個字元，不能含 . # =",
+                "Bis zu {max} Zeichen, ohne . # und =",
+                "{max} caractères au plus, sans . # ni =",
+                "Hasta {max} caracteres, sin . # ni =",
+            ],
         };
         match lang {
             Lang::Ja => ja,
@@ -1961,6 +2071,10 @@ pub struct Form {
     pub port: String,
     /// The client screens next to this server.
     pub screens: Vec<Screen>,
+    /// The name of the profile in use, whose layout `screens` is.
+    pub profile: String,
+    /// The other profiles, each with its screens, in the order of the file.
+    pub profiles: Vec<(String, Vec<Screen>)>,
     /// Desktop notifications about file copies.
     pub notify: bool,
     /// `max_copy_size` as typed (`64G`); empty for none.
@@ -1987,14 +2101,22 @@ impl Form {
         let listen = cfg
             .listen
             .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], proto::DEFAULT_PORT)));
-        let mut screens = layout_conf::screens_from(cfg);
-        if screens.is_empty() {
-            screens.push(Screen {
-                name: layout_conf::DEFAULT_NAME.to_string(),
-                of: Of::Server,
-                placement: Placement::default(),
-            });
-        }
+        let with_one = |mut screens: Vec<Screen>| {
+            if screens.is_empty() {
+                screens.push(Screen {
+                    name: layout_conf::DEFAULT_NAME.to_string(),
+                    of: Of::Server,
+                    placement: Placement::default(),
+                });
+            }
+            screens
+        };
+        let screens = with_one(layout_conf::screens_from(cfg));
+        let (profile, profiles) = layout_conf::profiles_from(cfg);
+        let profiles = profiles
+            .into_iter()
+            .map(|(n, s)| (n, with_one(s)))
+            .collect();
         Form {
             role,
             secret: cfg.secret.clone().unwrap_or_default(),
@@ -2005,6 +2127,8 @@ impl Form {
             listen_ip: listen.ip(),
             port: listen.port().to_string(),
             screens,
+            profile,
+            profiles,
             notify: cfg.notify.unwrap_or(true),
             max_copy: cfg
                 .max_copy_size
@@ -2077,6 +2201,7 @@ impl Form {
                     Some(SocketAddr::new(self.listen_ip, port).to_string()),
                 ));
                 out.extend(layout_conf::changes(&self.screens).ok_or(FormError::NoScreen)?);
+                out.extend(layout_conf::profile_changes(&self.profile, &self.profiles));
             }
             Role::Client => {
                 let server = self.server.trim();
@@ -2102,6 +2227,111 @@ impl Form {
         Ok(out)
     }
 
+    /// The names of all profiles, the one in use among them, as the list
+    /// shows them: the default first, then the others by name.
+    pub fn profile_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::iter::once(self.profile.clone())
+            .chain(self.profiles.iter().map(|(n, _)| n.clone()))
+            .collect();
+        names.sort_by(|a, b| {
+            (a != config::DEFAULT_PROFILE, a.to_lowercase(), a).cmp(&(
+                b != config::DEFAULT_PROFILE,
+                b.to_lowercase(),
+                b,
+            ))
+        });
+        names
+    }
+
+    /// `typed` as a profile name, or why it is not taken: empty, a
+    /// character the file cannot hold, or the name of another profile
+    /// (upper and lower case alike, the default one also by the name it is
+    /// shown with in `lang`). The profile in use may keep its own name when
+    /// `renaming` it.
+    pub fn check_profile_name(
+        &self,
+        typed: &str,
+        lang: Lang,
+        renaming: bool,
+    ) -> Result<String, ProfileNameError> {
+        let name = composed(typed.trim());
+        if name.is_empty() {
+            return Err(ProfileNameError::Required);
+        }
+        if !config::profile_name_ok(&name) {
+            return Err(ProfileNameError::Made);
+        }
+        let same = |n: &str| {
+            n.to_lowercase() == name.to_lowercase()
+                || (n == config::DEFAULT_PROFILE
+                    && profile_label(n, lang).to_lowercase() == name.to_lowercase())
+        };
+        let in_use = (!renaming).then_some(&self.profile);
+        match self
+            .profiles
+            .iter()
+            .map(|(n, _)| n)
+            .chain(in_use)
+            .find(|n| same(n))
+        {
+            Some(n) => Err(ProfileNameError::Taken(profile_label(n, lang))),
+            None => Ok(name),
+        }
+    }
+
+    /// A name for a new profile that no profile has: "Profile 2", or the
+    /// next number free, in `lang`.
+    pub fn new_profile_name(&self, lang: Lang) -> String {
+        (2..)
+            .map(|n| T::ProfileNumbered.text(lang).replace("{n}", &n.to_string()))
+            .find(|name| self.check_profile_name(name, lang, false).is_ok())
+            .unwrap_or_default()
+    }
+
+    /// Makes a profile `name` (checked) with the layout in use, and uses it.
+    pub fn add_profile(&mut self, name: String) {
+        let left = std::mem::replace(&mut self.profile, name);
+        self.profiles.push((left, self.screens.clone()));
+    }
+
+    /// Gives the profile in use the name `name` (checked).
+    pub fn rename_profile(&mut self, name: String) {
+        self.profile = name;
+    }
+
+    /// Uses profile `name`: its layout takes the place of the one in use,
+    /// which is kept under its own name. Nothing for the one in use or a
+    /// name there is no profile of.
+    pub fn use_profile(&mut self, name: &str) {
+        let Some(i) = self.profiles.iter().position(|(n, _)| n == name) else {
+            return;
+        };
+        let (name, screens) = self.profiles.remove(i);
+        let left = std::mem::replace(&mut self.profile, name);
+        let left_screens = std::mem::replace(&mut self.screens, screens);
+        self.profiles.insert(i, (left, left_screens));
+    }
+
+    /// Takes out the profile in use and uses the first of the others as
+    /// the list shows them. Nothing when it is the only one.
+    pub fn remove_profile(&mut self) {
+        let Some(next) = self
+            .profile_names()
+            .into_iter()
+            .find(|n| *n != self.profile)
+        else {
+            return;
+        };
+        let i = self
+            .profiles
+            .iter()
+            .position(|(n, _)| *n == next)
+            .expect("listed");
+        let (name, screens) = self.profiles.remove(i);
+        self.profile = name;
+        self.screens = screens;
+    }
+
     /// Why this computer's client name cannot be written to the file and
     /// read back the same, or `None` when it can (or is left empty).
     fn name_error(&self) -> Option<FormError> {
@@ -2118,6 +2348,37 @@ impl Form {
             && *name != composed(loaded.name.trim())
             && !config::name_ok(name))
         .then(|| FormError::LongName(name.clone()))
+    }
+}
+
+/// Why a name typed for a profile is not taken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileNameError {
+    Required,
+    /// A character the file cannot hold, or too long.
+    Made,
+    /// The name of another profile, as shown.
+    Taken(String),
+}
+
+impl ProfileNameError {
+    fn text(&self, lang: Lang) -> String {
+        match self {
+            ProfileNameError::Required => T::NameRequired.text(lang).to_string(),
+            ProfileNameError::Made => T::ProfileNameMade
+                .text(lang)
+                .replace("{max}", &config::NAME_MAX.to_string()),
+            ProfileNameError::Taken(n) => T::ProfileTaken.text(lang).replace("{name}", n),
+        }
+    }
+}
+
+/// Profile `name` as the window shows it: the default one in `lang`.
+fn profile_label(name: &str, lang: Lang) -> String {
+    if name == config::DEFAULT_PROFILE {
+        T::ProfileDefault.text(lang).to_string()
+    } else {
+        name.to_string()
     }
 }
 
@@ -2143,11 +2404,14 @@ pub fn drop_key(text: &str, key: &str) -> String {
     out
 }
 
-/// `text` without the `client.NAME.*` lines of a layout saved before.
+/// `text` without the `client.NAME.*` and `profile.NAME.*` lines of a
+/// layout saved before.
 fn drop_client_keys(text: &str) -> String {
     let mut out = String::new();
     for line in text.lines() {
-        if !line_key(line).is_some_and(layout_conf::is_client_key) {
+        if !line_key(line)
+            .is_some_and(|k| layout_conf::is_client_key(k) || layout_conf::is_profile_key(k))
+        {
             out.push_str(line);
             out.push('\n');
         }
@@ -2485,6 +2749,8 @@ mod win {
 const LABEL_WIDTH: f32 = 110.0;
 /// Width of every text field and list.
 const INPUT_WIDTH: f32 = 220.0;
+/// Width of the profile list beside the layout card's title.
+const PROFILE_PICK_WIDTH: f32 = 150.0;
 const COLUMN_GAP: f32 = 14.0;
 /// Room between the rows of a section.
 const ROW_GAP: f32 = 10.0;
@@ -3371,11 +3637,39 @@ fn style(ctx: &egui::Context) {
 /// A glass card as wide as `ui`, `title` at its top and under it what `add`
 /// draws.
 fn group(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
-    glass_card(ui, |ui| {
+    card(ui, |ui| {
         section_title(ui, title);
         add(ui);
     });
+}
+
+/// A glass card as wide as `ui` holding what `add` draws, its title too.
+fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    glass_card(ui, add);
     ui.add_space(CARD_GAP);
+}
+
+/// A small square button with a pencil on it, for editing a name.
+fn pencil_button(ui: &mut egui::Ui) -> egui::Response {
+    let side = ui.spacing().interact_size.y;
+    let r = ui.add(egui::Button::new("").min_size(egui::vec2(side, side)));
+    let k = look_of(ui);
+    let color = if r.hovered() || r.has_focus() {
+        k.accent
+    } else {
+        k.text
+    };
+    let c = r.rect.center();
+    let painter = ui.painter();
+    painter.line_segment(
+        [c + egui::vec2(4.5, -4.5), c + egui::vec2(-2.5, 2.5)],
+        egui::Stroke::new(2.6, color),
+    );
+    painter.line_segment(
+        [c + egui::vec2(-2.5, 2.5), c + egui::vec2(-4.6, 4.6)],
+        egui::Stroke::new(1.2, color),
+    );
+    r
 }
 
 /// Rows of key, widget and summary. `add` gets the width of the third column.
@@ -3899,6 +4193,11 @@ pub struct SettingsApp {
     /// refused.
     renaming: Option<(usize, String)>,
     rename_error: Option<layout::NameError>,
+    /// The profile being added or renamed and the name typed for it, why
+    /// that name was refused, and whether its field takes the keyboard now.
+    profile_edit: Option<(ProfileEdit, String)>,
+    profile_error: Option<ProfileNameError>,
+    focus_profile_edit: bool,
     lang: Lang,
     system: Lang,
     fonts_for: Option<Lang>,
@@ -4017,6 +4316,9 @@ impl SettingsApp {
             name_error: None,
             renaming: None,
             rename_error: None,
+            profile_edit: None,
+            profile_error: None,
+            focus_profile_edit: false,
             lang: Lang::En,
             system: crate::i18n::detect(),
             fonts_for: None,
@@ -4940,7 +5242,8 @@ impl SettingsApp {
         });
 
         if self.form.role == Role::Server {
-            group(ui, t(T::SectionLayout), |ui| {
+            card(ui, |ui| {
+                self.draw_profile_bar(ui, &mut typing);
                 note(ui, t(T::LayoutHelp));
                 ui.add_space(2.0);
                 self.draw_canvas(ui);
@@ -5671,19 +5974,150 @@ impl SettingsApp {
         }
     }
 
+    /// The layout card's title with, on its right, the profile list and
+    /// Edit name, Add and Remove; under it the name field of a profile
+    /// being added or renamed. Sets `typing` while that field has the
+    /// keyboard.
+    fn draw_profile_bar(&mut self, ui: &mut egui::Ui, typing: &mut bool) {
+        let lang = self.lang;
+        let t = |k: T| k.text(lang);
+        let mut chosen = None;
+        ui.horizontal(|ui| {
+            let title = egui::RichText::new(t(T::SectionLayout))
+                .size(TITLE_SIZE)
+                .strong()
+                .color(look_of(ui).text);
+            ui.add(egui::Label::new(title).selectable(false));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let can_remove = !self.form.profiles.is_empty();
+                let remove = ui
+                    .add_enabled_ui(can_remove, |ui| danger_button(ui, t(T::Remove)))
+                    .inner;
+                if remove.clicked() {
+                    self.profile_edit = None;
+                    self.profile_error = None;
+                    self.asking = Some((Ask::RemoveProfile, 0));
+                }
+                if ui
+                    .button(t(T::Add))
+                    .on_hover_text(t(T::ProfileAddHelp))
+                    .clicked()
+                {
+                    self.profile_edit = Some((ProfileEdit::Add, self.form.new_profile_name(lang)));
+                    self.profile_error = None;
+                    self.focus_profile_edit = true;
+                }
+                if pencil_button(ui).on_hover_text(t(T::Rename)).clicked() {
+                    let shown = profile_label(&self.form.profile, lang);
+                    self.profile_edit = Some((ProfileEdit::Rename, shown));
+                    self.profile_error = None;
+                    self.focus_profile_edit = true;
+                }
+                let names = self.form.profile_names();
+                let in_use = self.form.profile.clone();
+                pick("profile")
+                    .width(PROFILE_PICK_WIDTH)
+                    .truncate()
+                    .selected_text(profile_label(&in_use, lang))
+                    .show_ui(ui, |ui| {
+                        for n in names {
+                            let label = profile_label(&n, lang);
+                            if ui.selectable_label(n == in_use, label).clicked() && n != in_use {
+                                chosen = Some(n);
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text(t(T::ProfileHelp));
+            });
+        });
+        if let Some(n) = chosen {
+            self.form.use_profile(&n);
+            self.left_profile();
+        }
+        if let Some((kind, mut text)) = self.profile_edit.take() {
+            let mut done = false;
+            let mut cancel = false;
+            ui.horizontal_wrapped(|ui| {
+                let edit = egui::TextEdit::singleline(&mut text)
+                    .hint_text(t(T::ProfileName))
+                    .desired_width(PROFILE_PICK_WIDTH + 60.0);
+                let r = text_menu(ui, edit, false, [t(T::Cut), t(T::Copy), t(T::Paste)]);
+                if std::mem::take(&mut self.focus_profile_edit) {
+                    r.request_focus();
+                }
+                *typing |= r.has_focus();
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let ok = match kind {
+                    ProfileEdit::Add => T::Add,
+                    ProfileEdit::Rename => T::RenameDone,
+                };
+                done = ui.button(t(ok)).clicked() || enter;
+                cancel = ui.button(t(T::Cancel)).clicked();
+            });
+            if let Some(e) = &self.profile_error {
+                ui.colored_label(ui.visuals().error_fg_color, e.text(lang));
+            }
+            let unchanged = kind == ProfileEdit::Rename
+                && text.trim() == profile_label(&self.form.profile, lang);
+            if cancel || (done && unchanged) {
+                self.profile_error = None;
+            } else if done {
+                match self
+                    .form
+                    .check_profile_name(&text, lang, kind == ProfileEdit::Rename)
+                {
+                    Ok(name) => {
+                        match kind {
+                            ProfileEdit::Add => self.form.add_profile(name),
+                            ProfileEdit::Rename => self.form.rename_profile(name),
+                        }
+                        self.profile_error = None;
+                    }
+                    Err(e) => {
+                        self.profile_error = Some(e);
+                        self.profile_edit = Some((kind, text));
+                    }
+                }
+            } else {
+                self.profile_edit = Some((kind, text));
+            }
+        }
+        ui.add_space(6.0);
+    }
+
+    /// Forgets what the rows below the layout said of the screens of the
+    /// profile left, and the profile's name field.
+    fn left_profile(&mut self) {
+        self.selected = 0;
+        self.drag = None;
+        self.renaming = None;
+        self.rename_error = None;
+        self.name_error = None;
+        self.profile_edit = None;
+        self.profile_error = None;
+    }
+
     /// Asks before what would cut off the file copies going
     /// ([`Self::asking`]), and does it or not as answered.
     fn draw_asking(&mut self, ctx: &egui::Context) {
         let Some((ask, n)) = self.asking else {
             return;
         };
+        let lang = self.lang;
         let (question, yes) = match ask {
-            Ask::Role => (T::AskRole, T::Change),
-            Ask::Apply => (T::AskApply, T::ApplyNow),
-            Ask::InstallAgain => (T::AskInstallAgain, T::InstallAgain),
-            Ask::Uninstall => (T::AskUninstall, T::Uninstall),
+            Ask::Role => (T::AskRole.text(lang).to_string(), T::Change),
+            Ask::Apply => (T::AskApply.text(lang).to_string(), T::ApplyNow),
+            Ask::InstallAgain => (T::AskInstallAgain.text(lang).to_string(), T::InstallAgain),
+            Ask::Uninstall => (T::AskUninstall.text(lang).to_string(), T::Uninstall),
+            Ask::RemoveProfile => (
+                T::AskRemoveProfile
+                    .text(lang)
+                    .replace("{name}", &profile_label(&self.form.profile, lang)),
+                T::Remove,
+            ),
         };
-        let Some(go) = ask_cut(ctx, self.lang, n, question, yes) else {
+        let Some(go) = ask_cut(ctx, lang, n, &question, yes.text(lang)) else {
             return;
         };
         self.asking = None;
@@ -5701,6 +6135,10 @@ impl SettingsApp {
             (Ask::Role, false) => self.form.role = self.loaded.role,
             (Ask::InstallAgain, true) => self.install_now(),
             (Ask::Uninstall, true) => self.uninstall_now(),
+            (Ask::RemoveProfile, true) => {
+                self.form.remove_profile();
+                self.left_profile();
+            }
             (_, false) => {}
         }
     }
@@ -7024,7 +7462,13 @@ impl eframe::App for InfoApp {
             }
         }
         if let Some((r, n)) = self.asking_update.clone()
-            && let Some(go) = ask_cut(&ctx, self.lang, n, T::AskUpdate, T::InstallVersion)
+            && let Some(go) = ask_cut(
+                &ctx,
+                self.lang,
+                n,
+                T::AskUpdate.text(self.lang),
+                T::InstallVersion.text(self.lang),
+            )
         {
             self.asking_update = None;
             if go {
@@ -7927,6 +8371,8 @@ mod tests {
                     server_monitor: Some(1),
                 },
             }],
+            profile: config::DEFAULT_PROFILE.into(),
+            profiles: Vec::new(),
             notify: true,
             max_copy: String::new(),
             secure_desktop: true,
@@ -8309,6 +8755,111 @@ mod tests {
         assert_eq!(e.row(), Some("max_copy_size"), "{e:?}");
     }
 
+    #[test]
+    fn profiles_are_added_used_renamed_and_removed() {
+        let ko = Lang::Ko;
+        let mut f = server_form();
+        assert_eq!(f.profile_names(), [config::DEFAULT_PROFILE]);
+        // The only one cannot go.
+        f.remove_profile();
+        assert_eq!(f, server_form());
+        let first = f.screens.clone();
+        let name = f.new_profile_name(ko);
+        assert_eq!(name, "프로필 2");
+        f.add_profile(f.check_profile_name(&name, ko, false).unwrap());
+        assert_eq!(f.profile, "프로필 2");
+        assert_eq!(f.screens, first, "a new profile starts as a copy");
+        assert_eq!(f.new_profile_name(ko), "프로필 3");
+        // Names taken, whatever the case, the default one also as shown.
+        let taken = |f: &Form, n: &str| f.check_profile_name(n, ko, false).unwrap_err();
+        assert_eq!(
+            taken(&f, "프로필 2"),
+            ProfileNameError::Taken("프로필 2".into())
+        );
+        assert_eq!(taken(&f, "기본"), ProfileNameError::Taken("기본".into()));
+        assert_eq!(taken(&f, "DEFAULT"), ProfileNameError::Taken("기본".into()));
+        assert_eq!(taken(&f, "  "), ProfileNameError::Required);
+        assert_eq!(taken(&f, "a.b"), ProfileNameError::Made);
+        assert_eq!(
+            f.check_profile_name("프로필 2", ko, true),
+            Ok("프로필 2".into())
+        );
+        assert_eq!(f.check_profile_name(" 집 ", ko, false), Ok("집".into()));
+        // The new one changes on its own; the default keeps its layout.
+        f.screens[0].placement.side = Side::Top;
+        f.use_profile(config::DEFAULT_PROFILE);
+        assert_eq!(f.profile, config::DEFAULT_PROFILE);
+        assert_eq!(f.screens, first);
+        assert_eq!(f.profiles[0].0, "프로필 2");
+        assert_eq!(f.profiles[0].1[0].placement.side, Side::Top);
+        f.use_profile("none such");
+        assert_eq!(f.profile, config::DEFAULT_PROFILE);
+        f.use_profile("프로필 2");
+        f.rename_profile("집".into());
+        assert_eq!(f.profile_names(), [config::DEFAULT_PROFILE, "집"]);
+        // Removing the one in use goes to the first of the others.
+        f.remove_profile();
+        assert_eq!(f.profile, config::DEFAULT_PROFILE);
+        assert_eq!(f.screens, first);
+        assert!(f.profiles.is_empty());
+        f.remove_profile();
+        assert_eq!(f.profile, config::DEFAULT_PROFILE);
+    }
+
+    #[test]
+    fn a_profile_used_is_what_the_server_reads() {
+        let (path, dir) = temp_conf("profiles");
+        let _ = std::fs::create_dir_all(path.parent().unwrap());
+        // A file from before profiles: its layout is the default profile.
+        std::fs::write(&path, format!("secret = {SECRET}\nside = left\n# kept\n")).unwrap();
+        let cfg = config::load(&path).unwrap();
+        let mut f = Form::from_config(&cfg, Role::Server);
+        assert_eq!(f.profile, config::DEFAULT_PROFILE);
+        assert!(f.profiles.is_empty());
+        // Saved as it is, no profile key is written.
+        save(&path, &f).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("profile"), "{text}");
+        let server_side = |path: &Path| {
+            let c = config::load(path).unwrap();
+            let id = config::server_identity(Some(path)).unwrap();
+            let s = config::server_settings(Config::default(), c, Some(path), id).unwrap();
+            s.clients.iter().map(|p| p.side).collect::<Vec<_>>()
+        };
+        assert_eq!(server_side(&path), [Side::Left]);
+        f.add_profile("Office".into());
+        f.screens[0].placement.side = Side::Right;
+        save(&path, &f).unwrap();
+        assert_eq!(server_side(&path), [Side::Right]);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("profile = Office\n"), "{text}");
+        assert!(text.contains("profile.default.side = left\n"), "{text}");
+        assert!(text.contains("# kept\n"), "{text}");
+        // Read back, the form is the one saved.
+        let back = Form::from_config(&config::load(&path).unwrap(), Role::Server);
+        assert_eq!(back.profile, f.profile);
+        assert_eq!(back.profiles, f.profiles);
+        assert_eq!(back.screens, f.screens);
+        // Using the other profile changes what the server reads.
+        f.use_profile(config::DEFAULT_PROFILE);
+        save(&path, &f).unwrap();
+        assert_eq!(server_side(&path), [Side::Left]);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("profile.Office.side = right\n"), "{text}");
+        assert!(!text.contains("profile.default."), "{text}");
+        // Down to the default alone, the file has no profile keys again.
+        f.remove_profile();
+        assert_eq!(f.profile, "Office");
+        f.use_profile(config::DEFAULT_PROFILE);
+        assert_eq!(f.profile, "Office", "no other profile is left");
+        f.rename_profile(config::DEFAULT_PROFILE.into());
+        save(&path, &f).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("profile"), "{text}");
+        assert_eq!(server_side(&path), [Side::Right]);
+        remove(&path, &dir);
+    }
+
     fn temp_conf(name: &str) -> (PathBuf, PathBuf) {
         let dir = std::env::temp_dir().join(format!("floe-settings-{name}-{}", std::process::id()));
         (dir.join("floe").join("floe.conf"), dir)
@@ -8410,6 +8961,7 @@ mod tests {
             ("align", Some("center".into())),
             ("offset", Some("-40".into())),
             ("server_monitor", Some("1".into())),
+            ("profile", None),
         ];
         assert_eq!(owned(&c), want);
         // Proportional writes offset 0, which the server requires.

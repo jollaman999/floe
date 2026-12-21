@@ -304,6 +304,9 @@ KDE 程序里：KDE 程序最多只等一秒。GNOME 程序会等到传完。在
 在**这台电脑**的**主题**中，可以让设置窗口和“关于 Floe”窗口以浅色、深色或跟随系统
 （默认）显示。服务端的屏幕布局会逐一显示服务端的每台显示器，Linux 和 macOS 服务端也和
 Windows 一样；客户端可以放在其中任意一台显示器旁边，也可以放在另一台客户端旁边。
+布局可以存成多个方案：在屏幕布局卡片右上角的列表里选一个方案，服务端会立即改用它的
+布局。**添加**用当前显示的布局新建方案，铅笔按钮修改正在用的方案的名称，**删除**删掉
+这个方案（最后一个不能删）。
 
 在 Windows 上没有 OpenGL 2.0 的环境中（远程桌面、没有显卡驱动的虚拟机等），窗口改用
 wgpu 和 Direct3D 12 绘制（没有驱动时用软件渲染器 WARP）。窗口开着时在
@@ -329,6 +332,8 @@ Windows 上是 `%APPDATA%\floe\floe.conf`，其他系统上是 `~/.config/floe/f
 | `name` | 服务端摆放这台客户端屏幕时使用的名称，默认为主机名 |
 | `side`、`align`、`offset`、`server_monitor` | 服务端上不论名称、放置客户端的位置，依次为：`left`、`right`、`top`、`bottom` 之一；`proportional`（默认）、`top`、`center`、`bottom` 之一；沿该边平移的像素数；服务端显示器的编号 |
 | `client.NAME.side`、`.of`、`.align`、`.offset`、`.server_monitor` | 服务端上名为 NAME 的客户端的位置：取值同上，`of` 为 `server`（默认）或另一台客户端的 NAME |
+| `profile` | 服务端上正在用的方案的名称，上面那些键就是它的布局；不写时为 `default` |
+| `profile.NAME.KEY` | 服务端上其他方案的布局：在上面的键前加 `profile.NAME.`，如 `profile.Home.side`、`profile.Home.client.laptop.side`。服务端只读正在用的布局。旧版 Floe 会把这些键当作未知的键而停止 |
 | `language` | `en`、`ko`、`ja`、`zh-CN`、`zh-TW`、`de`、`fr`、`es` 或 `system`（默认） |
 | `theme` | `system`（默认）、`light` 或 `dark` |
 | `notify` | `on`（默认）或 `off`：文件复制的通知 |

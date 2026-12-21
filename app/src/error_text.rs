@@ -40,6 +40,7 @@ pub enum E {
     UnknownKey,
     BadName,
     ServerName,
+    BadProfileName,
     NoEquals,
     SetTwice,
     NoValue,
@@ -204,7 +205,7 @@ pub enum E {
 
 impl E {
     #[cfg(test)]
-    const ALL: [E; 180] = [
+    const ALL: [E; 181] = [
         E::WeakSecret,
         E::NotASize,
         E::ZeroSize,
@@ -225,6 +226,7 @@ impl E {
         E::UnknownKey,
         E::BadName,
         E::ServerName,
+        E::BadProfileName,
         E::NoEquals,
         E::SetTwice,
         E::NoValue,
@@ -605,6 +607,16 @@ impl E {
                 "\"server\" kann kein Client-Name sein",
                 "\"server\" ne peut pas être un nom de client",
                 "\"server\" no puede ser un nombre de cliente",
+            ],
+            E::BadProfileName => [
+                "profile name {a}: at most {b} characters, without '.', '#', '=' or a space at either end",
+                "프로필 이름 {a}: {b}자까지 쓰고 '.', '#', '=' 과 앞뒤 공백은 넣을 수 없습니다",
+                "プロファイル名 {a}: {b} 文字まで。'.'、'#'、'=' と前後の空白は使えません",
+                "方案名称 {a}：最多 {b} 个字符，不能含 '.'、'#'、'='，首尾不能有空格",
+                "方案名稱 {a}：最多 {b} 個字元，不能含 '.'、'#'、'='，首尾不能有空格",
+                "Profilname {a}: höchstens {b} Zeichen, ohne '.', '#', '=' und ohne Leerzeichen am Anfang oder Ende",
+                "nom de profil {a} : {b} caractères au plus, sans '.', '#', '=' ni espace au début ou à la fin",
+                "nombre de perfil {a}: {b} caracteres como mucho, sin '.', '#', '=' ni espacios al principio o al final",
             ],
             E::NoEquals => [
                 "expected `key = value`, got {a}",
@@ -2360,6 +2372,9 @@ pub fn config(e: &Error, lang: Lang) -> String {
         Error::UnknownKey(k) => one(E::UnknownKey, &quoted(k)),
         Error::BadName(n) => one(E::BadName, &quoted(n)),
         Error::ServerName => E::ServerName.text(lang).to_string(),
+        Error::BadProfileName(n) => {
+            E::BadProfileName.fill(lang, &quoted(n), &crate::config::NAME_MAX.to_string())
+        }
         Error::NoEquals(t) => one(E::NoEquals, &quoted(t)),
         Error::SetTwice { key, first } => E::SetTwice.fill(lang, key, &first.to_string()),
         Error::NoValue(k) => one(E::NoValue, k),
@@ -2653,6 +2668,7 @@ mod tests {
             Error::UnknownKey("colour".into()),
             Error::BadName("a b".into()),
             Error::ServerName,
+            Error::BadProfileName("a.b".into()),
             Error::NoEquals("side".into()),
             Error::SetTwice {
                 key: "side".into(),
@@ -2699,6 +2715,7 @@ mod tests {
                 | Error::UnknownKey(_)
                 | Error::BadName(_)
                 | Error::ServerName
+                | Error::BadProfileName(_)
                 | Error::NoEquals(_)
                 | Error::SetTwice { .. }
                 | Error::NoValue(_)

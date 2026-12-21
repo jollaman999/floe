@@ -5,10 +5,13 @@
 //! (`side`, `align`, `offset`, `server_monitor`), which any client takes. More
 //! screens, or one next to another client, are kept by name in
 //! `client.NAME.side`, `.of`, `.align`, `.offset` and `.server_monitor`.
+//!
+//! Those keys hold the layout of the profile in use, named by `profile`.
+//! Each other profile keeps the same keys after `profile.NAME.`.
 
 use server::Align;
 
-use crate::config::Config;
+use crate::config::{Config, DEFAULT_PROFILE};
 use crate::layout::{Of, Placement, Screen};
 
 /// The name the screen of the single-client keys is shown with.
@@ -55,6 +58,50 @@ pub fn screens_from(cfg: &Config) -> Vec<Screen> {
                 server_monitor: c.server_monitor,
             },
         });
+    }
+    out
+}
+
+/// The name of the profile in use in `cfg`, and each other profile with
+/// its screens, in the order of the file. A profile under the name of the
+/// one in use is left out: the layout keys are what the server takes.
+pub fn profiles_from(cfg: &Config) -> (String, Vec<(String, Vec<Screen>)>) {
+    let active = cfg
+        .profile
+        .clone()
+        .unwrap_or_else(|| DEFAULT_PROFILE.to_string());
+    let others = cfg
+        .profiles
+        .iter()
+        .filter(|p| p.name != active)
+        .map(|p| (p.name.clone(), screens_from(&p.layout)))
+        .collect();
+    (active, others)
+}
+
+/// Whether `key` is one of the `profile.NAME.*` keys, which
+/// [`profile_changes`] writes anew.
+pub fn is_profile_key(key: &str) -> bool {
+    key.starts_with("profile.")
+}
+
+/// The keys to write (`Some`) or take out of the file (`None`) for the
+/// profile in use named `active` and the other profiles `others`. Nothing
+/// is written of profiles while the only one is the default, so a file
+/// without profiles stays as it was. Old `profile.NAME.*` keys are not
+/// listed: see [`is_profile_key`].
+pub fn profile_changes(
+    active: &str,
+    others: &[(String, Vec<Screen>)],
+) -> Vec<(String, Option<String>)> {
+    let named = !others.is_empty() || active != DEFAULT_PROFILE;
+    let mut out = vec![("profile".to_string(), named.then(|| active.to_string()))];
+    for (name, screens) in others {
+        for (k, v) in changes(screens).into_iter().flatten() {
+            if let Some(v) = v {
+                out.push((format!("profile.{name}.{k}"), Some(v)));
+            }
+        }
     }
     out
 }
@@ -227,6 +274,57 @@ mod tests {
         }
         assert_eq!(screens_from(&config::parse(&text).unwrap()), screens);
         assert_eq!(changes(&[]), None);
+    }
+
+    #[test]
+    fn a_file_without_profiles_has_the_default_one() {
+        let cfg = config::parse("side = left\n").unwrap();
+        let (active, others) = profiles_from(&cfg);
+        assert_eq!(active, DEFAULT_PROFILE);
+        assert!(others.is_empty());
+        assert_eq!(
+            profile_changes(&active, &others),
+            pairs(&[("profile", None)])
+        );
+    }
+
+    #[test]
+    fn profiles_go_to_profile_keys_and_read_back() {
+        let p = Placement::default();
+        let home = vec![screen(
+            DEFAULT_NAME,
+            Of::Server,
+            Placement {
+                side: Side::Top,
+                align: Align::Center,
+                offset: 12,
+                server_monitor: Some(1),
+            },
+        )];
+        let office = vec![
+            screen("laptop", Of::Server, p),
+            screen(
+                "tablet",
+                Of::Client("laptop".into()),
+                Placement {
+                    side: Side::Bottom,
+                    ..p
+                },
+            ),
+        ];
+        let others = vec![("Home".to_string(), home), ("Office 2".to_string(), office)];
+        let c = profile_changes(DEFAULT_PROFILE, &others);
+        assert_eq!(c[0], ("profile".into(), Some(DEFAULT_PROFILE.into())));
+        assert!(c[1..].iter().all(|(k, v)| is_profile_key(k) && v.is_some()));
+        let mut text = String::from("side = right\n");
+        for (k, v) in &c {
+            if let Some(v) = v {
+                text.push_str(&format!("{k} = {v}\n"));
+            }
+        }
+        let cfg = config::parse(&text).unwrap();
+        assert_eq!(profiles_from(&cfg), (DEFAULT_PROFILE.to_string(), others));
+        assert_eq!(screens_from(&cfg)[0].placement.side, Side::Right);
     }
 
     #[test]

@@ -381,7 +381,10 @@ Under **This computer**, **theme** shows the settings and About Floe
 windows light, dark, or as the system has it (the default). On a server,
 the screen layout shows each of the server's monitors, on Linux and macOS
 as on Windows, and a client can sit next to any of them or next to another
-client.
+client. A layout can be kept as a profile: the list at the top right of the
+screen layout card switches between profiles, and the server takes the one
+picked at once. **Add** makes a new profile from the layout shown, the pencil
+renames the one in use, and **Remove** deletes it (the last one stays).
 
 On Windows, where OpenGL 2.0 is missing, as over Remote Desktop or in a
 virtual machine without a graphics driver, the windows are drawn with wgpu and
@@ -410,6 +413,8 @@ key, a key given twice or a bad value.
 | `name` | on a client, the name the server places this screen by: the host name by default |
 | `side`, `align`, `offset`, `server_monitor` | on a server, where a client of any name sits: `left`, `right`, `top` or `bottom`; `proportional` (default), `top`, `center` or `bottom`; pixels along that side; the number of the server's monitor |
 | `client.NAME.side`, `.of`, `.align`, `.offset`, `.server_monitor` | on a server, where the client called NAME sits: as above, and `of` is `server` (default) or another client's NAME |
+| `profile` | on a server, the name of the profile in use, whose layout the keys above hold: `default` when not given |
+| `profile.NAME.KEY` | on a server, the layout of another profile, as the keys above after `profile.NAME.`, such as `profile.Home.side` or `profile.Home.client.laptop.side`. The server reads only the layout in use. An older Floe stops at these keys as unknown ones |
 | `language` | `en`, `ko`, `ja`, `zh-CN`, `zh-TW`, `de`, `fr`, `es`, or `system` (default) |
 | `theme` | `system` (default), `light` or `dark` |
 | `notify` | `on` (default) or `off`: notifications about file copies |
