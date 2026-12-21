@@ -377,6 +377,7 @@ enum T {
     NameServer,
     NameTaken,
     NameTakenCase,
+    Profile,
     ProfileDefault,
     ProfileNumbered,
     ProfileName,
@@ -726,6 +727,7 @@ impl T {
                 "There is already a screen {other}: upper and lower case count as the same",
                 "{other} 화면이 이미 있습니다. 대문자와 소문자는 같은 이름으로 봅니다",
             ),
+            Profile => ("Profile", "프로필"),
             ProfileDefault => ("Default", "기본"),
             ProfileNumbered => ("Profile {n}", "프로필 {n}"),
             ProfileName => ("profile name", "프로필 이름"),
@@ -1904,6 +1906,7 @@ impl T {
                 "L'écran {other} existe déjà ; majuscules et minuscules ne comptent pas",
                 "Ya hay una pantalla {other}; mayúsculas y minúsculas no cuentan",
             ],
+            Profile => ["プロファイル", "方案", "方案", "Profil", "Profil", "Perfil"],
             ProfileDefault => [
                 "標準",
                 "默认",
@@ -6135,6 +6138,8 @@ impl SettingsApp {
                     })
                     .response
                     .on_hover_text(t(T::ProfileHelp));
+                // Says what the list is: right to left, so it shows before it.
+                ui.label(t(T::Profile)).on_hover_text(t(T::ProfileHelp));
             });
         });
         if let Some(n) = chosen {
