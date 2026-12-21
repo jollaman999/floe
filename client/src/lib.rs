@@ -213,6 +213,7 @@ pub fn run_with(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientErro
             turn: &windesk::UserTurn::new(),
             grace: session::TURN_GRACE,
             drags: true,
+            helper: false,
             remote: &remote_session,
         };
         let r = session::serve_with(&cfg, screen, &inj, &status, &events_tx, &events, &mode);
@@ -229,9 +230,11 @@ pub fn run_with(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientErro
 
 /// The input helper of a Windows client (`floe agent`, run as SYSTEM
 /// in the session at the console by the `Floe` service): connected under
-/// the client's name while the UAC prompt, the lock screen or the logon
-/// screen gets the input, where the user's client cannot inject. Input
-/// only: no clipboard, no files, no drags. Returns as [`run_with`] does.
+/// the client's name next to the user's client while its service runs,
+/// and sent the input while the UAC prompt, the lock screen or the logon
+/// screen gets it, where the user's client cannot inject (see `turn`).
+/// Input only: no clipboard, no files, no drags. Returns as [`run_with`]
+/// does.
 #[cfg(windows)]
 pub fn run_agent(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientError> {
     let (events_tx, events) = std::sync::mpsc::channel();
@@ -243,6 +246,7 @@ pub fn run_agent(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientErr
         turn: &windesk::AgentTurn::new(),
         grace: session::TURN_GRACE,
         drags: false,
+        helper: true,
         remote: &|| false,
     };
     let r = session::serve_with(&cfg, screen, &inj, &status, &events_tx, &events, &mode);

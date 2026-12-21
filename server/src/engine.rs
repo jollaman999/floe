@@ -363,14 +363,19 @@ impl Engine {
         }
     }
 
-    /// Moves the cursor from the session in `r` to `to`, the same client
-    /// connected again: `to` is entered where the cursor was, within its
+    /// Moves the cursor from the session in `r` to `to`, of the same
+    /// client: one connected again, or its other connection, whose turn it
+    /// is to inject. `to` is entered where the cursor was, within its
     /// screen. What was held down stays with the older session, and the
-    /// releases of it are swallowed, as when crossing to another client.
+    /// releases of it are swallowed, as when crossing to another client;
+    /// the older session, if it is still there, hears that the input goes
+    /// elsewhere (`Msg::Turn`) rather than a `Leave`, the cursor being
+    /// still on its screen.
     fn hand_over(&mut self, mut r: Remote, to: Present, out: &mut Vec<Out>) {
         self.late_drag = None;
         self.cancel_carried(out);
         self.release_held(true, out);
+        out.push(Out::Send(Msg::Turn { mine: false }));
         let v = (
             r.v.0.clamp(0, (to.size.w - 1).max(0)),
             r.v.1.clamp(0, (to.size.h - 1).max(0)),
@@ -2775,6 +2780,7 @@ pub(crate) mod tests {
         assert_eq!(
             out,
             [
+                Out::Send(Msg::Turn { mine: false }),
                 Out::Target(2),
                 Out::Send(Msg::Enter { x: v.0, y: v.1 }),
                 Out::Send(Msg::Key {
@@ -3108,6 +3114,7 @@ pub(crate) mod tests {
                     code: 30,
                     down: false
                 }),
+                Out::Send(Msg::Turn { mine: false }),
                 Out::Target(21),
                 Out::Send(Msg::Enter { x: 63, y: 300 }),
                 Out::Motion(62, 300),
@@ -3125,6 +3132,7 @@ pub(crate) mod tests {
         assert_eq!(
             out,
             [
+                Out::Send(Msg::Turn { mine: false }),
                 Out::Target(23),
                 Out::Send(Msg::Enter { x: 62, y: 300 }),
                 Out::Motion(61, 300),

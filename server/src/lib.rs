@@ -473,6 +473,9 @@ pub(crate) enum Event {
     DragLanded(Option<u64>, u64, bool),
     /// To the hub: whether the server sink drops may have changed.
     SinkDrops,
+    /// To the hub: client `session` says whether its connection has the
+    /// turn to inject (`Msg::Turn`).
+    TurnFrom(u64, bool),
 }
 
 /// A session that finished the handshake, as the hub keeps it.
@@ -481,6 +484,8 @@ pub(crate) struct Joined {
     name: String,
     /// Its Floe version.
     app: String,
+    /// The connection is the client's input helper's (`Msg::Hello`).
+    helper: bool,
     size: edge::Size,
     scale_pct: u16,
     monitors: layout::Monitors,
@@ -1300,12 +1305,14 @@ struct Greeting {
     monitors: layout::Monitors,
     /// Its Floe version.
     app: String,
+    /// It is the client's input helper.
+    helper: bool,
 }
 
 /// Reads `Hello`, answers `Welcome` with session `id`, which the client's
 /// file channel names, and returns what the client said of itself.
 fn greet(conn: &mut Conn, id: u64) -> Result<Greeting, ServerError> {
-    let (version, w, h, name, scale_pct, monitors, app) = match conn.recv()? {
+    let (version, w, h, name, scale_pct, monitors, app, helper) = match conn.recv()? {
         Msg::Hello {
             version,
             screen_w,
@@ -1314,7 +1321,10 @@ fn greet(conn: &mut Conn, id: u64) -> Result<Greeting, ServerError> {
             scale_pct,
             monitors,
             app,
-        } => (version, screen_w, screen_h, name, scale_pct, monitors, app),
+            helper,
+        } => (
+            version, screen_w, screen_h, name, scale_pct, monitors, app, helper,
+        ),
         other => {
             return Err(ServerError::Protocol(format!(
                 "expected Hello, got {other:?}"
@@ -1342,7 +1352,8 @@ fn greet(conn: &mut Conn, id: u64) -> Result<Greeting, ServerError> {
     };
     let monitors = layout::Monitors::new(&monitors);
     log!(
-        "client {name:?} Floe {app}, screen {w}x{h}, scale {scale_pct}%, {} monitor(s)",
+        "client {name:?}{} Floe {app}, screen {w}x{h}, scale {scale_pct}%, {} monitor(s)",
+        if helper { " (its input helper)" } else { "" },
         monitors.len()
     );
     let size = edge::Size {
@@ -1355,6 +1366,7 @@ fn greet(conn: &mut Conn, id: u64) -> Result<Greeting, ServerError> {
         scale_pct,
         monitors,
         app,
+        helper,
     })
 }
 
@@ -1444,6 +1456,7 @@ pub(crate) fn session(
         scale_pct,
         monitors,
         app,
+        helper,
     } = greet(&mut conn, id)?;
     conn.set_read_timeout(None)?;
     if !ticket.finish() {
@@ -1481,6 +1494,7 @@ pub(crate) fn session(
         id,
         name: name.clone(),
         app,
+        helper,
         size: client_size,
         scale_pct,
         monitors,
@@ -1556,6 +1570,10 @@ pub(crate) fn session(
                     }
                     Ok(Msg::DragOver { side, names }) => {
                         let _ = hub.send(Event::DragOverFrom(id, side, names));
+                        continue;
+                    }
+                    Ok(Msg::Turn { mine }) => {
+                        let _ = hub.send(Event::TurnFrom(id, mine));
                         continue;
                     }
                     Ok(other) => {
@@ -1646,7 +1664,19 @@ struct Member {
     name: String,
     /// Its Floe version.
     app: String,
+    /// The connection is the client's input helper's: one of two
+    /// connections of the client, next to its user's Floe's (see
+    /// [`turn_holder`]). Neither the clipboard nor files go to it.
+    helper: bool,
     size: edge::Size,
+    /// What its placement holds while this connection has the client's
+    /// input.
+    present: layout::Present,
+    /// It says it has the turn (`Msg::Turn`): a user's Floe until it says
+    /// otherwise, a helper once it says so.
+    claims: bool,
+    /// When it last said it has the turn, as [`Hub::turns`] counts.
+    claimed: Option<u64>,
     /// Its placement; `None` when its name is not placed.
     slot: Option<usize>,
     tx: mpsc::Sender<Event>,
@@ -1790,6 +1820,8 @@ struct Hub<F, C> {
     /// there, and its copy's source and paths when they are here: sent on
     /// to it once that went, else called off there.
     handing: Option<(u64, Option<(u64, Vec<PathBuf>)>)>,
+    /// Counts the `Turn`s that claimed the turn, to tell which came last.
+    turns: u64,
     tx: mpsc::Sender<Event>,
     watch: Arc<layout::Watch>,
     status: Arc<Status>,
@@ -1867,6 +1899,7 @@ where
             left: VecDeque::new(),
             stale_send: None,
             handing: None,
+            turns: 0,
             tx,
             watch,
             status,
@@ -1899,10 +1932,11 @@ where
                         self.settle();
                     }
                 }
+                Event::TurnFrom(id, mine) => self.turn_from(id, mine),
                 Event::ClipLocal(Msg::ClipOffer { seq, formats }) => {
                     self.clip_local = None;
                     self.clip_origin = Some((None, seq));
-                    for m in &mut self.members {
+                    for m in self.members.iter_mut().filter(|m| !m.helper) {
                         m.clip.put(&m.tx, seq, formats.clone());
                         m.clip_last = Some((None, seq, seq));
                     }
@@ -2692,19 +2726,21 @@ where
     fn join(&mut self, j: Joined) {
         let plan = self.shared.plan.clone();
         let slot = plan.slot_for(&j.name);
-        // The older session of this very client in the same place: a cursor
-        // on it goes over to this one (a Windows client hands its connection
-        // to its input helper and back).
-        let mut handed = None;
+        // The older connection of this very client, of the same kind (its
+        // user's Floe, or its input helper), and any other client in the
+        // same place, are closed. A connection of the other kind stays:
+        // the client's two connections take turns with its input.
         while let Some(i) = self.members.iter().position(|m| {
-            m.name.eq_ignore_ascii_case(&j.name) || (slot.is_some() && m.slot == slot)
+            let same = m.name.eq_ignore_ascii_case(&j.name);
+            (same && m.helper == j.helper) || (!same && slot.is_some() && m.slot == slot)
         }) {
             let old = &self.members[i];
             let again = old.name.eq_ignore_ascii_case(&j.name);
             if again {
                 log!(
-                    "client {:?} connected again: closing its older connection",
-                    j.name
+                    "client {:?} connected again: closing its older {}connection",
+                    j.name,
+                    if j.helper { "input helper's " } else { "" }
                 );
             } else {
                 log!(
@@ -2714,12 +2750,9 @@ where
                 );
             }
             let _ = old.socket.shutdown(std::net::Shutdown::Both);
-            if again && slot.is_some() && old.slot == slot {
-                handed = Some(old.id);
-                self.take_out(i, true);
-            } else {
-                self.remove(i);
-            }
+            // Its place, and the cursor on it, are left for the newer
+            // connection ([`Hub::seat`]).
+            self.take_out(i, again);
         }
         match slot {
             Some(s) => {
@@ -2730,16 +2763,6 @@ where
                     p.side,
                     p.of.as_deref().unwrap_or("the server")
                 );
-                let present = layout::Present {
-                    id: j.id,
-                    size: j.size,
-                    scale_pct: j.scale_pct,
-                    monitors: j.monitors,
-                };
-                match handed {
-                    Some(from) => self.shared.live.hand_over(s, from, present),
-                    None => self.shared.live.set(s, Some(present)),
-                }
             }
             None => log!(
                 "client {:?} is not in the layout: connected, but the cursor does not go there",
@@ -2759,7 +2782,16 @@ where
             id: j.id,
             name: j.name,
             app: j.app,
+            helper: j.helper,
             size: j.size,
+            present: layout::Present {
+                id: j.id,
+                size: j.size,
+                scale_pct: j.scale_pct,
+                monitors: j.monitors,
+            },
+            claims: !j.helper,
+            claimed: None,
             slot,
             tx: j.tx,
             clip: j.clip,
@@ -2767,6 +2799,10 @@ where
             socket,
             edges: None,
         });
+        if let Some(s) = slot {
+            self.seat(s);
+            self.home_if_gone(s);
+        }
         self.settle();
         self.clip_to_joined(j.id);
         let (early, rest) = std::mem::take(&mut self.early_files)
@@ -2778,14 +2814,38 @@ where
         }
     }
 
-    /// Forgets member `i`; its session ends on its own.
+    /// Forgets member `i`; its session ends on its own. The other
+    /// connection of the same client, if it has one, takes its place.
     fn remove(&mut self, i: usize) {
-        self.take_out(i, false);
+        let m = &self.members[i];
+        let (slot, id) = (m.slot, m.id);
+        let twin = self
+            .members
+            .iter()
+            .any(|o| o.id != id && o.slot.is_some() && o.slot == slot);
+        self.take_out(i, twin);
+        if twin && let Some(s) = slot {
+            self.seat(s);
+            self.home_if_gone(s);
+        }
     }
 
-    /// Forgets member `i`. With `replaced`, the same client connected again
-    /// and takes its place: its placement and the cursor are left for the
-    /// new session ([`layout::Live::hand_over`]).
+    /// The cursor was on a connection gone now, of the client in `slot`,
+    /// and no other connection of it took its place: the cursor is home.
+    fn home_if_gone(&mut self, slot: usize) {
+        let seated = self.shared.live.read().get(slot).copied().flatten();
+        if seated.is_none()
+            && let Some(t) = self.target
+            && !self.members.iter().any(|m| m.id == t)
+        {
+            self.target = None;
+            self.cursor_to(layout::Cursor::Server);
+        }
+    }
+
+    /// Forgets member `i`. With `replaced`, another connection of the same
+    /// client takes its place: its placement and the cursor are left for
+    /// [`Hub::seat`] to hand over ([`layout::Live::hand_over`]).
     fn take_out(&mut self, i: usize, replaced: bool) {
         let m = self.members.remove(i);
         if let Some(f) = &self.files {
@@ -2805,6 +2865,105 @@ where
         }
     }
 
+    /// Client `id` says whether its connection has the turn to inject.
+    fn turn_from(&mut self, id: u64, mine: bool) {
+        let Some(m) = self.members.iter_mut().find(|m| m.id == id) else {
+            return;
+        };
+        if mine {
+            self.turns += 1;
+            m.claimed = Some(self.turns);
+        }
+        if m.claims != mine || mine {
+            log!(
+                "client {:?}: its {} {}",
+                m.name,
+                if m.helper {
+                    "input helper"
+                } else {
+                    "user's Floe"
+                },
+                if mine {
+                    "has the turn"
+                } else {
+                    "let go of the turn"
+                }
+            );
+        }
+        m.claims = mine;
+        if let Some(s) = m.slot
+            && self.seat(s)
+        {
+            self.settle();
+        }
+    }
+
+    /// Puts the connection of the client in `slot` that has its input
+    /// ([`turn_holder`]) in the placement. Another connection of it there
+    /// hands the cursor over: what is held is let go of there, it is told
+    /// so (`Msg::Turn`), and this one is entered where the cursor is.
+    /// Returns whether the placement went from empty to taken or back.
+    fn seat(&mut self, slot: usize) -> bool {
+        let legs: Vec<&Member> = self
+            .members
+            .iter()
+            .filter(|m| m.slot == Some(slot))
+            .collect();
+        let states: Vec<Leg> = legs
+            .iter()
+            .map(|m| Leg {
+                helper: m.helper,
+                claims: m.claims,
+                claimed: m.claimed,
+            })
+            .collect();
+        let want = turn_holder(&states).map(|i| legs[i]);
+        let now = self.shared.live.read().get(slot).copied().flatten();
+        match (now, want) {
+            (Some(p), Some(m)) if p.id == m.id => false,
+            (Some(p), Some(m)) => {
+                log!(
+                    "client {:?}: the input goes to its {}",
+                    m.name,
+                    if m.helper {
+                        "input helper"
+                    } else {
+                        "user's Floe"
+                    }
+                );
+                self.shared.live.hand_over(slot, p.id, m.present);
+                false
+            }
+            (None, Some(m)) => {
+                self.shared.live.set(slot, Some(m.present));
+                true
+            }
+            (Some(_), None) => {
+                if let Some(m) = legs.first() {
+                    log!(
+                        "client {:?}: no connection of it has the turn; the cursor does not go there",
+                        m.name
+                    );
+                }
+                self.shared.live.set(slot, None);
+                true
+            }
+            (None, None) => false,
+        }
+    }
+
+    /// The members shown for their client: a user's Floe's connection,
+    /// or the helper's while it has none.
+    fn shown(&self) -> impl Iterator<Item = &Member> {
+        self.members.iter().filter(|m| {
+            !m.helper
+                || !self
+                    .members
+                    .iter()
+                    .any(|o| !o.helper && o.name.eq_ignore_ascii_case(&m.name))
+        })
+    }
+
     /// The cursor is at `c` now. While it is on a client, the files sent
     /// to the clients are paced so that they do not hold up its moves
     /// (see `FileShare::pace`).
@@ -2818,7 +2977,14 @@ where
     /// Runs the capture while a placed client is connected and shares the
     /// clipboard while any client is.
     fn settle(&mut self) {
-        let placed = self.members.iter().any(|m| m.slot.is_some());
+        // A placed client none of whose connections has the turn (its
+        // input helper alone, off its turn) takes no input.
+        let seated = self.shared.live.read();
+        let placed = self.members.iter().any(|m| {
+            m.slot
+                .and_then(|s| seated.get(s).copied().flatten())
+                .is_some_and(|p| p.id == m.id)
+        });
         if placed && self.capture.is_none() {
             let started = MotionOut::start(self.motions.clone(), self.status.clone())
                 .map_err(ServerError::from)
@@ -2886,18 +3052,16 @@ where
         if self.members.is_empty() {
             self.status.set_waiting();
         } else {
-            let names: Vec<&str> = self.members.iter().map(|m| m.name.as_str()).collect();
+            let names: Vec<&str> = self.shown().map(|m| m.name.as_str()).collect();
             self.status.set_connected(&names.join(", "));
             self.status.set_peer_apps(
-                self.members
-                    .iter()
+                self.shown()
                     .map(|m| (m.name.clone(), m.app.clone()))
                     .collect(),
             );
         }
         let clients = self
-            .members
-            .iter()
+            .shown()
             .map(|m| layout::Client {
                 name: m.name.clone(),
                 w: m.size.w,
@@ -2917,7 +3081,7 @@ where
         // Without a sink here, a drag that went over to the server would
         // only lose its files: the client keeps it.
         let to_server = lock(&self.sink).as_ref().is_some_and(|s| s.drops());
-        for m in &mut self.members {
+        for m in self.members.iter_mut().filter(|m| !m.helper) {
             let Some(slot) = m.slot else {
                 continue;
             };
@@ -3034,7 +3198,7 @@ where
         let Some(formats) = self.clip.as_ref().and_then(|l| l.joined()) else {
             return;
         };
-        let Some(m) = self.members.iter_mut().find(|m| m.id == id) else {
+        let Some(m) = self.members.iter_mut().find(|m| m.id == id && !m.helper) else {
             return;
         };
         let out = self.clip_seq.fetch_add(1, Ordering::Relaxed);
@@ -3062,7 +3226,11 @@ where
             );
             return;
         }
-        let others = self.members.iter().filter(|m| m.id != id).count();
+        let others = self
+            .members
+            .iter()
+            .filter(|m| m.id != id && !m.helper)
+            .count();
         let mut out = 0;
         if others > 0 {
             out = self.clip_seq.fetch_add(1, Ordering::Relaxed);
@@ -3071,7 +3239,7 @@ where
                 self.name_of(id),
             );
         }
-        for m in self.members.iter_mut().filter(|m| m.id != id) {
+        for m in self.members.iter_mut().filter(|m| m.id != id && !m.helper) {
             m.clip.put(&m.tx, out, formats.clone());
             m.clip_last = Some((Some(id), seq, out));
         }
@@ -3125,6 +3293,37 @@ where
     }
 }
 
+/// What the hub knows of one connection of a client, to tell which of
+/// its connections gets its input ([`turn_holder`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Leg {
+    /// The input helper's connection.
+    helper: bool,
+    /// It says it has the turn (`Msg::Turn`).
+    claims: bool,
+    /// When it last said so, counted up: later is greater.
+    claimed: Option<u64>,
+}
+
+/// Which of the connections `legs` of one client (its user's Floe's and
+/// its input helper's) gets the client's input. The one that says it
+/// has the turn; when both do, or neither does, the one that said so
+/// last, and of two that never did, the user's Floe. A connection alone
+/// gets it only while it says it has the turn: a helper alone whose turn
+/// it is not cannot inject on the user's desktop, and the cursor does not
+/// go there, as before it kept its connection.
+fn turn_holder(legs: &[Leg]) -> Option<usize> {
+    let claiming = legs.iter().any(|l| l.claims);
+    if !claiming && legs.len() < 2 {
+        return None;
+    }
+    legs.iter()
+        .enumerate()
+        .filter(|(_, l)| l.claims || !claiming)
+        .max_by_key(|(_, l)| (l.claimed, !l.helper))
+        .map(|(i, _)| i)
+}
+
 /// The top-level names a drag relayed through here goes on with: its copy
 /// lands here first, named as this system takes it, and goes on under
 /// those names (see `clip::files::list::local_top_names` and `names_of`).
@@ -3167,6 +3366,7 @@ fn msg_name(m: &Msg) -> &'static str {
         Msg::ClipClear { .. } => "ClipClear",
         Msg::FileClipChange { .. } => "FileClipChange",
         Msg::DragLanded { .. } => "DragLanded",
+        Msg::Turn { .. } => "Turn",
     }
 }
 
@@ -3485,6 +3685,11 @@ mod tests {
 
     /// [`hello`], with the session id Welcome gave.
     fn hello_session(addr: SocketAddr, name: &str, w: u32, h: u32) -> (Conn, u64) {
+        hello_as(addr, name, w, h, false)
+    }
+
+    /// [`hello_session`], as the client's input helper with `helper`.
+    fn hello_as(addr: SocketAddr, name: &str, w: u32, h: u32, helper: bool) -> (Conn, u64) {
         let stream = TcpStream::connect(addr).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -3499,6 +3704,7 @@ mod tests {
                 scale_pct: 100,
                 monitors: Vec::new(),
                 app: String::new(),
+                helper,
             })
             .unwrap();
         match client.recv().unwrap() {
@@ -3790,6 +3996,7 @@ mod tests {
                     scale_pct: 100,
                     monitors: Vec::new(),
                     app: String::new(),
+                    helper: false,
                 },
                 "version",
             ),
@@ -3802,6 +4009,7 @@ mod tests {
                     scale_pct: 100,
                     monitors: Vec::new(),
                     app: String::new(),
+                    helper: false,
                 },
                 "screen size",
             ),
@@ -3996,6 +4204,7 @@ mod tests {
                 scale_pct: 100,
                 monitors: Vec::new(),
                 app: String::new(),
+                helper: false,
             })
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -4068,6 +4277,7 @@ mod tests {
                 scale_pct: 100,
                 monitors: Vec::new(),
                 app: "0.9.9".into(),
+                helper: false,
             })
             .unwrap();
         match client.recv().unwrap() {
@@ -4152,8 +4362,8 @@ mod tests {
         let (m, _) = first_motion.recv().expect("no motion");
         assert_eq!((m.x, m.y), (100, 305));
 
-        // The same client again (its input helper): the older
-        // connection closes, and the cursor goes on there, not home.
+        // The same client again (started again): the older connection
+        // closes, and the cursor goes on there, not home.
         let mut second = hello(addr, "a", 1920, 1080);
         assert!(
             (0..10).any(|_| first.recv().is_err()),
@@ -4170,6 +4380,311 @@ mod tests {
         // Gone without another connection in its place: the cursor comes home.
         drop(second);
         wait_for("the cursor home", || watch.get().cursor == Cursor::Server);
+    }
+
+    /// The next message on `c` other than a ping, which is answered, or
+    /// `DragEdges`, within 5 seconds.
+    fn answered(c: &mut Conn) -> Msg {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match c.recv().unwrap() {
+                Msg::Ping { t_us } => c.send(&Msg::Pong { t_us }).unwrap(),
+                Msg::DragEdges { .. } => {}
+                m => return m,
+            }
+        }
+        panic!("only pings for 5 seconds");
+    }
+
+    /// Nothing but pings, which are answered, and `DragEdges` comes on `c`
+    /// for `ms` milliseconds.
+    fn quiet(c: &mut Conn, ms: u64) {
+        let until = Instant::now() + Duration::from_millis(ms);
+        c.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        while Instant::now() < until {
+            match c.recv() {
+                Ok(Msg::Ping { t_us }) => c.send(&Msg::Pong { t_us }).unwrap(),
+                Ok(Msg::DragEdges { .. }) => {}
+                Ok(m) => panic!("unexpected {m:?}"),
+                Err(ProtoError::Io(e))
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(e) => panic!("connection lost: {e}"),
+            }
+        }
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    }
+
+    /// One client, "a", on the right of the server, with a scripted
+    /// capture.
+    fn placed_a() -> (mpsc::Sender<Input>, SocketAddr, Running) {
+        let (script, inputs) = mpsc::channel();
+        let cfg = config(vec![Placement {
+            name: Some("a".into()),
+            ..Placement::unnamed(Side::Right)
+        }]);
+        let (addr, server) = start(cfg, scripted(Arc::default(), inputs), no_clipboard);
+        (script, addr, server)
+    }
+
+    /// The hub reads a `Turn` on a thread of its own: the next input waits
+    /// for it.
+    fn turn(c: &mut Conn, mine: bool) {
+        c.send(&Msg::Turn { mine }).unwrap();
+        thread::sleep(Duration::from_millis(200));
+    }
+
+    #[test]
+    fn a_client_keeps_both_connections_and_its_input_goes_to_the_one_with_the_turn() {
+        let (script, addr, watch) = placed_a();
+        let mut user = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        // Its input helper, under the same name: both stay, shown as one
+        // client of the user's Floe's screen.
+        let mut helper = hello_as(addr, "a", 1920, 1200, true).0;
+        thread::sleep(Duration::from_millis(200));
+        let s = watch.get();
+        assert_eq!(s.clients.len(), 1, "{:?}", s.clients);
+        assert_eq!((s.clients[0].w, s.clients[0].h), (1920, 1080));
+        let user_motion = punch(&user, addr);
+        let helper_motion = punch(&helper, addr);
+        thread::sleep(Duration::from_millis(200));
+        // The next position other than the last one, past its re-sends
+        // (`RESEND_AFTER`).
+        let pos = |(rx, last): &mut (MotionReceiver, Option<(i32, i32)>)| {
+            for _ in 0..10 {
+                let (m, _) = rx.recv().expect("no motion");
+                if last.replace((m.x, m.y)) != Some((m.x, m.y)) {
+                    return (m.x, m.y);
+                }
+            }
+            panic!("the same position again and again");
+        };
+        let (mut user_motion, mut helper_motion) = ((user_motion, None), (helper_motion, None));
+
+        // Neither said whose turn it is: the user's Floe has it.
+        script.send(Input::Local(1919, 300)).unwrap();
+        assert_eq!(answered(&mut user), Msg::Enter { x: 0, y: 300 });
+        script.send(Input::Raw(100, 5)).unwrap();
+        assert_eq!(pos(&mut user_motion), (100, 305));
+        script.send(Input::Key(0x41, 0x1E, true)).unwrap();
+        assert_eq!(
+            answered(&mut user),
+            Msg::Key {
+                code: 30,
+                down: true
+            }
+        );
+        quiet(&mut helper, 100);
+
+        // The helper takes the turn: the user's Floe lets go of the held A
+        // and hears the input goes elsewhere; the helper is entered where
+        // the cursor is, and gets the motion and the keys from now on.
+        turn(&mut helper, true);
+        script.send(Input::Raw(1, 0)).unwrap();
+        assert_eq!(
+            answered(&mut user),
+            Msg::Key {
+                code: 30,
+                down: false
+            }
+        );
+        assert_eq!(answered(&mut user), Msg::Turn { mine: false });
+        assert_eq!(answered(&mut helper), Msg::Enter { x: 100, y: 305 });
+        assert_eq!(pos(&mut helper_motion), (101, 305));
+        assert_eq!(watch.get().cursor, Cursor::Client("a".into()));
+        // The release of the A held before goes nowhere.
+        script.send(Input::Key(0x41, 0x1E, false)).unwrap();
+        script.send(Input::Key(0x42, 0x30, true)).unwrap();
+        assert_eq!(
+            answered(&mut helper),
+            Msg::Key {
+                code: 48,
+                down: true
+            }
+        );
+        quiet(&mut user, 200);
+
+        // The user's Floe says the turn is not its own, then the helper
+        // lets go of it too: the helper said it had it last and keeps it.
+        turn(&mut user, false);
+        turn(&mut helper, false);
+        script.send(Input::Raw(1, 0)).unwrap();
+        assert_eq!(pos(&mut helper_motion), (102, 305));
+        quiet(&mut user, 100);
+        // Then the user's Floe says it has it: the turn goes back there.
+        turn(&mut user, true);
+        script.send(Input::Raw(1, 0)).unwrap();
+        assert_eq!(
+            answered(&mut helper),
+            Msg::Key {
+                code: 48,
+                down: false
+            }
+        );
+        assert_eq!(answered(&mut helper), Msg::Turn { mine: false });
+        assert_eq!(answered(&mut user), Msg::Enter { x: 102, y: 305 });
+        assert_eq!(pos(&mut user_motion), (103, 305));
+        // Both said they have it: the one that said so last does.
+        turn(&mut helper, true);
+        script.send(Input::Raw(1, 0)).unwrap();
+        assert_eq!(answered(&mut user), Msg::Turn { mine: false });
+        assert_eq!(answered(&mut helper), Msg::Enter { x: 103, y: 305 });
+        turn(&mut user, true);
+        script.send(Input::Raw(1, 0)).unwrap();
+        assert_eq!(answered(&mut helper), Msg::Turn { mine: false });
+        assert_eq!(answered(&mut user), Msg::Enter { x: 104, y: 305 });
+
+        // Leaving the screen, the connection with the turn gets the Leave.
+        script.send(Input::Raw(-2000, 0)).unwrap();
+        assert_eq!(answered(&mut user), Msg::Leave);
+        wait_for("the cursor home", || watch.get().cursor == Cursor::Server);
+        quiet(&mut helper, 100);
+    }
+
+    #[test]
+    fn a_connection_gone_hands_the_turn_to_the_other_and_one_of_the_same_kind_closes_the_older() {
+        let (script, addr, watch) = placed_a();
+        let mut user = hello(addr, "a", 1920, 1080);
+        let mut helper = hello_as(addr, "a", 1920, 1080, true).0;
+        wait_for("the client", || watch.get().clients.len() == 1);
+        thread::sleep(Duration::from_millis(200));
+        turn(&mut helper, true);
+        script.send(Input::Local(1919, 300)).unwrap();
+        assert_eq!(answered(&mut helper), Msg::Enter { x: 0, y: 300 });
+        quiet(&mut user, 100);
+
+        // The helper goes with the turn: the user's Floe takes it over,
+        // entered where the cursor is.
+        drop(helper);
+        thread::sleep(Duration::from_millis(200));
+        script.send(Input::Raw(10, 0)).unwrap();
+        assert_eq!(answered(&mut user), Msg::Enter { x: 0, y: 300 });
+        assert_eq!(watch.get().cursor, Cursor::Client("a".into()));
+
+        // A helper again, with the turn.
+        let mut second = hello_as(addr, "a", 1920, 1080, true).0;
+        thread::sleep(Duration::from_millis(200));
+        turn(&mut second, true);
+        script.send(Input::Raw(1, 0)).unwrap();
+        assert_eq!(answered(&mut user), Msg::Turn { mine: false });
+        assert_eq!(answered(&mut second), Msg::Enter { x: 10, y: 300 });
+        // And a third: it closes the second, and the user's Floe stays.
+        // The new helper has not said it has the turn: the user's Floe does.
+        let mut third = hello_as(addr, "a", 1920, 1080, true).0;
+        assert!(
+            (0..10).any(|_| second.recv().is_err()),
+            "the older helper's connection is still open"
+        );
+        thread::sleep(Duration::from_millis(200));
+        script.send(Input::Raw(1, 0)).unwrap();
+        assert_eq!(answered(&mut user), Msg::Enter { x: 11, y: 300 });
+        quiet(&mut third, 100);
+        // A user's Floe again closes the older one's, and takes the turn.
+        let mut user2 = hello(addr, "a", 1920, 1080);
+        assert!(
+            (0..10).any(|_| user.recv().is_err()),
+            "the older user's Floe's connection is still open"
+        );
+        thread::sleep(Duration::from_millis(200));
+        script.send(Input::Raw(1, 0)).unwrap();
+        assert_eq!(answered(&mut user2), Msg::Enter { x: 12, y: 300 });
+        assert_eq!(watch.get().clients.len(), 1);
+
+        // The user's Floe goes and the helper left has not the turn: it
+        // cannot inject on the user's desktop, and the cursor comes home.
+        drop(user2);
+        wait_for("the cursor home", || watch.get().cursor == Cursor::Server);
+        script.send(Input::Local(1919, 300)).unwrap();
+        quiet(&mut third, 300);
+        // Once it has the turn (the logon screen), the cursor goes there.
+        turn(&mut third, true);
+        script.send(Input::Local(1919, 300)).unwrap();
+        assert_eq!(answered(&mut third), Msg::Enter { x: 0, y: 300 });
+    }
+
+    #[test]
+    fn the_clipboard_goes_to_the_user_floes_connection_only() {
+        use cliplink::tests::{Boxed, FakeClipboard, text};
+        let fake = FakeClipboard::default();
+        let f = fake.clone();
+        let cfg = config(vec![Placement {
+            name: Some("a".into()),
+            ..Placement::unnamed(Side::Right)
+        }]);
+        let (addr, watch) = start(
+            cfg,
+            scripted(Arc::default(), mpsc::channel().1),
+            move || Ok(Box::new(Boxed(f.clone())) as Box<dyn Clipboard + Send>),
+        );
+        let mut helper = hello_as(addr, "a", 100, 100, true).0;
+        let mut user = hello(addr, "a", 100, 100);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        thread::sleep(Duration::from_millis(200));
+        fake.change(text("from the server"));
+        assert_eq!(
+            answered(&mut user),
+            Msg::ClipOffer {
+                seq: 0,
+                formats: text("from the server")
+            }
+        );
+        quiet(&mut helper, 300);
+        // What another client copies goes to the user's Floe only.
+        let mut b = hello(addr, "b", 100, 100);
+        let formats = |m| match m {
+            Msg::ClipOffer { formats, .. } => formats,
+            other => panic!("expected ClipOffer, got {other:?}"),
+        };
+        b.send(&Msg::ClipOffer {
+            seq: 4,
+            formats: text("copied on b"),
+        })
+        .unwrap();
+        assert_eq!(formats(answered(&mut user)), text("copied on b"));
+        quiet(&mut helper, 300);
+    }
+
+    #[test]
+    fn the_connection_with_the_turn_is_the_one_that_said_so_last() {
+        let leg = |helper, claims, claimed| Leg {
+            helper,
+            claims,
+            claimed,
+        };
+        // Neither said anything: the user's Floe, which has it until it
+        // says otherwise.
+        let user = leg(false, true, None);
+        let helper = leg(true, false, None);
+        assert_eq!(turn_holder(&[user, helper]), Some(0));
+        assert_eq!(turn_holder(&[helper, user]), Some(1));
+        // The helper says it has it.
+        let helper = leg(true, true, Some(1));
+        assert_eq!(turn_holder(&[user, helper]), Some(1));
+        // Then the user's Floe, later.
+        let user = leg(false, true, Some(2));
+        assert_eq!(turn_holder(&[user, helper]), Some(0));
+        // Neither has it: the one that said it had it last.
+        let (u, h) = (leg(false, false, Some(2)), leg(true, false, Some(1)));
+        assert_eq!(turn_holder(&[u, h]), Some(0));
+        let (u, h) = (leg(false, false, Some(2)), leg(true, false, Some(3)));
+        assert_eq!(turn_holder(&[u, h]), Some(1));
+        // Neither ever had it: the user's Floe.
+        let (u, h) = (leg(false, false, None), leg(true, false, None));
+        assert_eq!(turn_holder(&[h, u]), Some(1));
+        // One that says it has it wins over one that said so later and let
+        // go.
+        let (u, h) = (leg(false, true, Some(2)), leg(true, false, Some(3)));
+        assert_eq!(turn_holder(&[u, h]), Some(0));
+        // Alone: only while it has the turn.
+        assert_eq!(turn_holder(&[leg(true, true, Some(1))]), Some(0));
+        assert_eq!(turn_holder(&[leg(true, false, Some(1))]), None);
+        assert_eq!(turn_holder(&[leg(true, false, None)]), None);
+        assert_eq!(turn_holder(&[leg(false, true, None)]), Some(0));
+        assert_eq!(turn_holder(&[leg(false, false, Some(1))]), None);
+        assert_eq!(turn_holder(&[]), None);
     }
 
     #[test]

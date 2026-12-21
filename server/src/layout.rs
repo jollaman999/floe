@@ -394,8 +394,9 @@ impl Live {
     }
 
     /// Puts `present` in `slot` in place of session `from` of the same
-    /// client, which connected again: the cursor on `from` goes over to it
-    /// (see [`Live::succeeds`]).
+    /// client, which connected again or whose other connection has the
+    /// turn now: the cursor on `from` goes over to it (see
+    /// [`Live::succeeds`]).
     pub fn hand_over(&self, slot: usize, from: u64, present: Present) {
         {
             let mut s = lock(&self.successors);

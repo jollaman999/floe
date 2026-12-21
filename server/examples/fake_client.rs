@@ -96,6 +96,7 @@ fn run(
         scale_pct: 100,
         monitors: vec![proto::Monitor { x: 0, y: 0, w, h }],
         app: proto::APP_VERSION.into(),
+        helper: false,
     })?;
     let welcome = conn.recv()?;
     log(start, &format!("got {welcome:?}"));

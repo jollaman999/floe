@@ -41,6 +41,12 @@ pub enum Msg {
         monitors: Vec<Monitor>,
         /// The client's Floe version ([`crate::APP_VERSION`]).
         app: String,
+        /// The connection is the client's input helper's (`floe agent` on
+        /// Windows), which injects where the user's Floe cannot. The server
+        /// keeps it next to the user's Floe's connection under the same
+        /// name, and sends the client's input to the one that has the turn
+        /// (`Turn`).
+        helper: bool,
     },
     /// Server -> client, reply to `Hello`. Also client -> server as the first
     /// message on a file channel, with the `session_id` of the control
@@ -211,6 +217,17 @@ pub enum Msg {
         transfer_id: u64,
         taken: bool,
     },
+    /// Client -> server: whether this connection has the turn to inject
+    /// the client's input now. A client with an input helper keeps both
+    /// connections and says which one has it; the server sends the
+    /// client's input to that one. Until it says otherwise, a user's
+    /// Floe's connection has the turn and a helper's does not.
+    /// Server -> client, with `mine: false`: the input goes to the
+    /// client's other connection from now on, the cursor staying on its
+    /// screen; this one lets go of what it holds.
+    Turn {
+        mine: bool,
+    },
 }
 
 const TAG_HELLO: u8 = 1;
@@ -239,6 +256,7 @@ const TAG_FILE_OFFER_MORE: u8 = 23;
 const TAG_CLIP_CLEAR: u8 = 24;
 const TAG_FILE_CLIP_CHANGE: u8 = 25;
 const TAG_DRAG_LANDED: u8 = 26;
+const TAG_TURN: u8 = 27;
 
 /// Sides in `DragOver` are 0..=3; `DragEdges` has one bit for each.
 const SIDES: u8 = 4;
@@ -312,6 +330,7 @@ impl Msg {
                 scale_pct,
                 monitors,
                 app,
+                helper,
             } => {
                 let mut e = Enc::new(TAG_HELLO);
                 e.u16(*version);
@@ -333,6 +352,7 @@ impl Msg {
                     e.u32(m.h);
                 }
                 e.str(app)?;
+                e.bool(*helper);
                 e
             }
             Msg::Welcome {
@@ -515,6 +535,11 @@ impl Msg {
                 e.bool(*taken);
                 e
             }
+            Msg::Turn { mine } => {
+                let mut e = Enc::new(TAG_TURN);
+                e.bool(*mine);
+                e
+            }
         };
         if e.0.len() > MAX_FRAME_LEN {
             return Err(ProtoError::TooLarge {
@@ -564,6 +589,7 @@ impl Msg {
                     scale_pct,
                     monitors,
                     app: d.string()?,
+                    helper: d.bool()?,
                 }
             }
             TAG_WELCOME => Msg::Welcome {
@@ -695,6 +721,7 @@ impl Msg {
                 transfer_id: d.u64()?,
                 taken: d.bool()?,
             },
+            TAG_TURN => Msg::Turn { mine: d.bool()? },
             t => return Err(ProtoError::UnknownTag(t)),
         };
         d.finish()?;
@@ -729,6 +756,17 @@ mod tests {
                     },
                 ],
                 app: "0.2.0".into(),
+                helper: false,
+            },
+            Msg::Hello {
+                version: 7,
+                screen_w: 1,
+                screen_h: 1,
+                name: String::new(),
+                scale_pct: 100,
+                monitors: Vec::new(),
+                app: String::new(),
+                helper: true,
             },
             Msg::Welcome {
                 version: 1,
@@ -830,6 +868,8 @@ mod tests {
                 transfer_id: u64::MAX,
                 taken: false,
             },
+            Msg::Turn { mine: true },
+            Msg::Turn { mine: false },
         ]
     }
 
@@ -842,7 +882,7 @@ mod tests {
             tags.insert(buf[0]);
             assert_eq!(&Msg::decode(&buf).unwrap(), m);
         }
-        assert_eq!(tags.len(), 26, "a sample of every variant");
+        assert_eq!(tags.len(), 27, "a sample of every variant");
     }
 
     #[test]
@@ -868,6 +908,7 @@ mod tests {
             scale_pct: 100,
             monitors: vec![Monitor::default(); n],
             app: String::new(),
+            helper: false,
         };
         let ok = hello(MAX_MONITORS).encode().unwrap();
         assert_eq!(Msg::decode(&ok).unwrap(), hello(MAX_MONITORS));
@@ -877,8 +918,9 @@ mod tests {
         ));
         // Said by a peer that does not hold to the limit.
         let mut too_many = ok.clone();
-        // Before the monitors and the empty app version after them.
-        let at = too_many.len() - 4 - MAX_MONITORS * 16 - 4;
+        // Before the monitors, and the empty app version and the helper
+        // flag after them.
+        let at = too_many.len() - 1 - 4 - MAX_MONITORS * 16 - 4;
         too_many[at..at + 4].copy_from_slice(&(MAX_MONITORS as u32 + 1).to_be_bytes());
         too_many.extend_from_slice(&[0; 16]);
         assert!(matches!(
@@ -952,6 +994,33 @@ mod tests {
         .encode()
         .unwrap();
         assert_eq!(buf, [TAG_DRAG_LANDED, 0, 0, 0, 0, 0, 0, 0, 4, 1]);
+    }
+
+    #[test]
+    fn a_turn_is_its_tag_and_a_bool_and_a_hello_ends_with_the_helper_flag() {
+        assert_eq!(Msg::Turn { mine: true }.encode().unwrap(), [TAG_TURN, 1]);
+        assert_eq!(Msg::Turn { mine: false }.encode().unwrap(), [TAG_TURN, 0]);
+        assert!(matches!(
+            Msg::decode(&[TAG_TURN, 2]),
+            Err(ProtoError::BadBool(2))
+        ));
+        assert!(Msg::decode(&[TAG_TURN]).is_err());
+        assert!(Msg::decode(&[TAG_TURN, 1, 0]).is_err());
+        let hello = |helper| Msg::Hello {
+            version: 7,
+            screen_w: 1,
+            screen_h: 1,
+            name: String::new(),
+            scale_pct: 100,
+            monitors: Vec::new(),
+            app: String::new(),
+            helper,
+        };
+        let buf = hello(true).encode().unwrap();
+        assert_eq!(buf.last(), Some(&1));
+        assert_eq!(hello(false).encode().unwrap().last(), Some(&0));
+        // A Hello without the flag is cut short.
+        assert!(Msg::decode(&buf[..buf.len() - 1]).is_err());
     }
 
     #[test]

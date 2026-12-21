@@ -455,6 +455,15 @@ impl Turn for UserTurn {
             on_console(),
         )
     }
+
+    fn stays(&self) -> bool {
+        turn::stays(
+            Who::User {
+                service: self.service.running(),
+            },
+            on_console(),
+        )
+    }
 }
 
 /// The input helper's turn: while the service that started it runs and
@@ -484,6 +493,15 @@ impl Turn for AgentTurn {
             Who::Agent { service },
             input_desktop().as_deref(),
             steady_raised(),
+            on_console(),
+        )
+    }
+
+    fn stays(&self) -> bool {
+        turn::stays(
+            Who::Agent {
+                service: self.service.running(),
+            },
             on_console(),
         )
     }

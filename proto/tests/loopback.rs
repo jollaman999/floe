@@ -40,6 +40,7 @@ fn handshake_then_hello_welcome_enter_key() {
             h: 1440,
         }],
         app: proto::APP_VERSION.into(),
+        helper: false,
     };
     client.send(&hello).unwrap();
     assert_eq!(server.recv().unwrap(), hello);

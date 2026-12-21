@@ -5,9 +5,13 @@
 //! prompt, the lock screen and the logon screen are on other desktops
 //! (`Winlogon`, `Screen-saver`), which only SYSTEM opens: there the helper
 //! (`floe agent`, started by the `Floe` service) injects instead. Both
-//! connect under the same name, and the server hands the cursor from one
-//! connection to the other. Each connects only on its turn, and lets go
-//! shortly after it ends.
+//! connect under the same name and, while the service runs, in the session
+//! at the console, both stay connected ([`stays`]): each tells the server
+//! whether the turn is its own (`Msg::Turn`), and the server sends the
+//! client's input to the connection that has it, handing the cursor from
+//! one to the other. Connecting again for each turn held the input up for
+//! a moment at every change. Otherwise a side connects only on its turn,
+//! and lets go shortly after it ends.
 //!
 //! On the user's desktop, a window of a process with a higher integrity
 //! level than the user's (an elevated program, the "Windows Security"
@@ -19,11 +23,12 @@
 //! Both sides read whether the helper's service runs, and only while it
 //! does do they take turns: a helper whose service stopped or is being
 //! started again leaves the turn to the user's client, which then has it
-//! whatever is in front. Otherwise both would take it and each connection
-//! would close the other's. The helper looks for the service process that
+//! whatever is in front. Otherwise both would take it, and the server would
+//! send the input to the one that said so last. The helper looks for the
+//! service process that
 //! started it: one ended without stopping its helper (killed, or crashed)
 //! is started again by the service manager, with a helper of its own, and
-//! two helpers would close each other's connections as well.
+//! two helpers would close each other's connections.
 //!
 //! The two sides look at what is in front and under the cursor each at
 //! its own moments: the helper every 100 ms while it waits for its turn,
@@ -147,6 +152,19 @@ pub(crate) fn mine(who: Who, desktop: Option<&str>, raised: bool, console: bool)
     }
 }
 
+/// Whether `who` stays connected while it is not its turn (see
+/// `session::Turn::stays`): while the helper's service runs, both sides in
+/// the session at the console do, and the turn goes from one connection to
+/// the other without either connecting again. Behind the session at the
+/// console, the user's client of another user would connect under the
+/// same name and the two would close each other's connections: there, and
+/// without the service, a side connects only on its turn.
+pub(crate) fn stays(who: Who, console: bool) -> bool {
+    match who {
+        Who::User { service } | Who::Agent { service } => service && console,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,6 +244,19 @@ mod tests {
                         "{service} {agent_desk:?} {raised}: user {u}, helper {a}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn both_sides_stay_connected_only_with_the_service_at_the_console() {
+        for who in [Who::User { service: true }, AGENT] {
+            assert!(stays(who, true), "{who:?}");
+            assert!(!stays(who, false), "{who:?} behind the console");
+        }
+        for who in [Who::User { service: false }, Who::Agent { service: false }] {
+            for console in [true, false] {
+                assert!(!stays(who, console), "{who:?} {console}");
             }
         }
     }
