@@ -847,7 +847,7 @@ fn install_and_start(role: &str) -> (Result<PathBuf, Error>, Option<Started>) {
             Err(e) => (Err(e), None),
         };
     }
-    let stopped = stop_running();
+    let stopped = stop_running(false);
     let installed = do_install(role);
     let started = match stopped {
         Err(e) => Some(Started::Failed(e)),
@@ -963,7 +963,21 @@ fn take_reopen_at(mark: &Path, now: std::time::SystemTime) -> crate::settings_ui
 
 /// Beside the settings file: the running server or client quits without
 /// starting again, as install run again starts the program it put in place.
+/// Uninstall writes [`QUIT_UNINSTALL`] in it.
 pub const QUIT_MARK: &str = "quit";
+/// What uninstall writes in the quit mark, so that the one quitting says
+/// why.
+const QUIT_UNINSTALL: &str = "uninstall";
+
+/// The line the running server or client logs as it takes the quit mark
+/// holding `text`.
+pub fn quit_note(text: &str) -> &'static str {
+    if text.trim() == QUIT_UNINSTALL {
+        "floe: uninstalled, quitting"
+    } else {
+        "floe: installed again, letting the new one start"
+    }
+}
 /// How long the running one is given to quit: it looks at the settings file
 /// every second and may then take a few seconds to let go of the input.
 const STOP_WAIT: Duration = Duration::from_secs(10);
@@ -980,8 +994,9 @@ struct Stopped {
 /// Asks the running server or client to quit and waits for it: which one
 /// ran, or why it is still running. One of a Floe from before 0.2.0, which
 /// holds a port in place of the lock, is asked as well (see `compat`).
-fn stop_running() -> Result<Stopped, Error> {
-    let current = stop_lock_holder()?;
+/// `uninstalling`: for uninstall, not for install run again.
+fn stop_running(uninstalling: bool) -> Result<Stopped, Error> {
+    let current = stop_lock_holder(uninstalling)?;
     Ok(Stopped {
         current,
         older: crate::compat::stop_older()?,
@@ -989,7 +1004,7 @@ fn stop_running() -> Result<Stopped, Error> {
 }
 
 /// [`stop_running`] for the one holding the one-instance lock.
-fn stop_lock_holder() -> Result<bool, Error> {
+fn stop_lock_holder(uninstalling: bool) -> Result<bool, Error> {
     if crate::take_lock(Duration::ZERO).is_some() {
         return Ok(false);
     }
@@ -999,7 +1014,7 @@ fn stop_lock_holder() -> Result<bool, Error> {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
-        fs::write(&mark, b"")?;
+        fs::write(&mark, if uninstalling { QUIT_UNINSTALL } else { "" })?;
         // Touching the settings file makes it look, as after an update.
         fs::File::options()
             .create(true)
@@ -1574,7 +1589,7 @@ fn forget_app_id() -> std::io::Result<()> {
 #[cfg(windows)]
 fn do_uninstall(purge: bool) -> Vec<(Part, Result<(), Error>)> {
     // A running floe.exe cannot be removed: it quits first.
-    if let Err(e) = stop_running() {
+    if let Err(e) = stop_running(true) {
         return vec![(Part::RunningFloe, Err(e))];
     }
     let _ = set_autostart("", false);
@@ -1792,7 +1807,7 @@ fn do_install(role: &str) -> Result<PathBuf, Error> {
 fn do_uninstall(purge: bool) -> Vec<(Part, Result<(), Error>)> {
     // Asked to quit first, so it lets go of the input; taking the agent away
     // would end it at once.
-    let _ = stop_running();
+    let _ = stop_running(true);
     let _ = launchctl(&["bootout", &format!("{}/{AGENT_LABEL}", agent_domain())]);
     let mut out = vec![(Part::LaunchAgent, said(remove(&paths::agent())))];
     // A package's program goes with the package.
@@ -2346,6 +2361,16 @@ mod start_tests {
         );
         // Running, its role not said yet.
         assert_eq!(already("server", Some(None)), Some(Started::Running));
+    }
+
+    #[test]
+    fn the_one_quitting_says_whether_it_was_uninstalled_or_installed_again() {
+        assert_eq!(quit_note(QUIT_UNINSTALL), "floe: uninstalled, quitting");
+        assert_eq!(quit_note("uninstall\n"), "floe: uninstalled, quitting");
+        // Install run again, and Floe 0.2.0, write it empty.
+        let again = "floe: installed again, letting the new one start";
+        assert_eq!(quit_note(""), again);
+        assert_eq!(quit_note("something else"), again);
     }
 
     #[test]

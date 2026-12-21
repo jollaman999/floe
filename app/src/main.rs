@@ -926,8 +926,9 @@ const SETTINGS_CHECK_EVERY: Duration = Duration::from_secs(1);
 /// with `reload` set, so it runs again with them in this process; with
 /// `restart` instead when an update put a new program in place
 /// ([`update::RESTART_MARK`] beside the settings file); with `exit` and
-/// `handed_over` when install was run again and starts the program itself
-/// ([`install::QUIT_MARK`]); `updated` says the restart is for an update.
+/// `handed_over` when install was run again and starts the program itself,
+/// or uninstall runs ([`install::QUIT_MARK`]); `updated` says the restart
+/// is for an update.
 fn watch_settings(
     status: Arc<Status>,
     restart: Arc<AtomicBool>,
@@ -955,8 +956,9 @@ fn watch_settings(
                     continue;
                 }
                 last = now;
+                let quit = std::fs::read_to_string(&quit_mark).unwrap_or_default();
                 if std::fs::remove_file(&quit_mark).is_ok() {
-                    eprintln!("floe: installed again, letting the new one start");
+                    eprintln!("{}", install::quit_note(&quit));
                     handed_over.store(true, Ordering::Release);
                     exit.store(true, Ordering::Release);
                     status.request_quit();
