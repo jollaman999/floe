@@ -23,11 +23,12 @@ use windows_sys::Win32::System::Services::{
     SERVICE_STATUS_PROCESS, SERVICE_STOP_PENDING, SERVICE_STOPPED,
 };
 use windows_sys::Win32::System::StationsAndDesktops::{
-    CloseDesktop, DESKTOP_READOBJECTS, GetUserObjectInformationW, HDESK, OpenInputDesktop,
-    SetThreadDesktop, UOI_NAME,
+    CloseDesktop, DESKTOP_READOBJECTS, GetThreadDesktop, GetUserObjectInformationW, HDESK,
+    OpenInputDesktop, SetThreadDesktop, UOI_NAME,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcessId, GetCurrentThreadId, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId,
@@ -83,6 +84,17 @@ pub fn input_desktop() -> Option<String> {
     // SAFETY: opened above, not set on any thread.
     unsafe { CloseDesktop(desk) };
     name
+}
+
+/// The name of the desktop the calling thread is on: the one its
+/// `SendInput` reaches.
+pub(crate) fn thread_desktop() -> Option<String> {
+    // SAFETY: plain calls; the handle is the thread's and not closed.
+    let desk = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+    if desk.is_null() {
+        return None;
+    }
+    name_of(desk)
 }
 
 /// How long the integrity level of a process is taken as read: the input
@@ -486,6 +498,8 @@ pub(crate) struct Follow {
     /// On the user's desktop: whether the window in front or under the
     /// cursor was last seen dropping the user's client's input.
     raised: bool,
+    /// The input desktop could not be opened last time (logged once).
+    unopened: bool,
 }
 
 // SAFETY: the desktop handle is a plain kernel handle; only the thread
@@ -498,7 +512,13 @@ impl Follow {
             desk: std::ptr::null_mut(),
             name: String::new(),
             raised: false,
+            unopened: false,
         }
+    }
+
+    /// The name of the desktop the thread was last moved to.
+    pub(crate) fn desktop(&self) -> &str {
+        &self.name
     }
 
     /// Moves the calling thread to the input desktop if that changed; true
@@ -508,8 +528,20 @@ impl Follow {
     /// move, and each such window coming and going.
     pub(crate) fn step(&mut self) -> bool {
         let Some(desk) = open_input(GENERIC_ALL) else {
+            if !self.unopened {
+                self.unopened = true;
+                eprintln!(
+                    "{} client: cannot open the input desktop: {} (not injecting until it opens)",
+                    crate::APP,
+                    std::io::Error::last_os_error()
+                );
+            }
             return false;
         };
+        if self.unopened {
+            self.unopened = false;
+            eprintln!("{} client: the input desktop opens again", crate::APP);
+        }
         let name = name_of(desk).unwrap_or_default();
         if name == self.name {
             // SAFETY: opened above, not set on any thread.
@@ -527,7 +559,12 @@ impl Follow {
             unsafe { CloseDesktop(desk) };
             return false;
         }
-        eprintln!("{} client: on the desktop {name:?}", crate::APP);
+        eprintln!(
+            "{} client: on the desktop {name:?} (thread {})",
+            crate::APP,
+            // SAFETY: a plain call.
+            unsafe { GetCurrentThreadId() }
+        );
         if !self.desk.is_null() {
             unsafe { CloseDesktop(self.desk) };
         }

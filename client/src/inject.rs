@@ -509,6 +509,62 @@ pub fn coalesce(cmds: &mut Vec<Cmd>, state: &State, most: usize) -> usize {
     before - kept
 }
 
+/// What the input helper of a Windows client did with the input over a
+/// while, for its log: what came from the server, what of it came off its
+/// turn (and so was not put in), and what `SendInput` took. Motion comes
+/// over UDP and the rest over TCP, so moves in at 0 with presses in above it
+/// say the motion datagrams do not reach it.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Tally {
+    /// Motions received.
+    pub moves_in: u64,
+    /// Keys, buttons and wheel received.
+    pub presses_in: u64,
+    /// Of those received, the ones that came off this side's turn.
+    pub off_turn: u64,
+    /// Absolute moves handed to the system.
+    pub moves_out: u64,
+    /// Inputs the system took.
+    pub taken: u64,
+    /// Inputs the system did not take.
+    pub refused: u64,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl Tally {
+    /// Counts `cmd` as received, off this side's turn when `paused`.
+    pub fn received(&mut self, cmd: &Cmd, paused: bool) {
+        match cmd {
+            Cmd::Motion { .. } => self.moves_in += 1,
+            Cmd::Key { .. } | Cmd::Button { .. } | Cmd::Wheel { .. } => self.presses_in += 1,
+            Cmd::Enter { .. } | Cmd::Leave | Cmd::Disconnected => return,
+        }
+        if paused {
+            self.off_turn += 1;
+        }
+    }
+
+    /// `took` of `of` inputs went in.
+    pub fn sent(&mut self, took: usize, of: usize) {
+        self.taken += took as u64;
+        self.refused += of.saturating_sub(took) as u64;
+    }
+
+    /// Nothing happened.
+    pub fn quiet(&self) -> bool {
+        *self == Tally::default()
+    }
+
+    pub fn line(&self) -> String {
+        format!(
+            "moves in {}, keys/buttons/wheel in {}, of them off its turn {}, moves out {}, \
+             inputs taken {}, refused {}",
+            self.moves_in, self.presses_in, self.off_turn, self.moves_out, self.taken, self.refused
+        )
+    }
+}
+
 /// Counts of input the state machine refused.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Ignored {
@@ -716,6 +772,52 @@ mod tests {
 
     fn one() -> Screen {
         Screen::new(vec![rect(0, 0, 1920, 1080)]).unwrap()
+    }
+
+    #[test]
+    fn the_helper_tally_tells_motion_from_presses_and_its_turn() {
+        let mut t = Tally::default();
+        assert!(t.quiet());
+        for c in [Cmd::Enter { x: 1, y: 1 }, Cmd::Leave, Cmd::Disconnected] {
+            t.received(&c, true);
+        }
+        assert!(t.quiet(), "crossings are not input: {t:?}");
+        t.received(&Cmd::Motion { x: 1, y: 2 }, false);
+        t.received(&Cmd::Motion { x: 3, y: 4 }, true);
+        t.received(
+            &Cmd::Key {
+                code: 30,
+                down: true,
+            },
+            true,
+        );
+        t.received(
+            &Cmd::Button {
+                button: 1,
+                down: true,
+            },
+            false,
+        );
+        t.received(&Cmd::Wheel { dx: 0, dy: 1 }, false);
+        t.sent(3, 5);
+        t.sent(2, 2);
+        assert_eq!(
+            t,
+            Tally {
+                moves_in: 2,
+                presses_in: 3,
+                off_turn: 2,
+                moves_out: 0,
+                taken: 5,
+                refused: 2,
+            }
+        );
+        assert!(!t.quiet());
+        assert_eq!(
+            t.line(),
+            "moves in 2, keys/buttons/wheel in 3, of them off its turn 2, moves out 0, \
+             inputs taken 5, refused 2"
+        );
     }
 
     fn run(state: &mut State, cmds: &[Cmd]) -> Vec<Op> {

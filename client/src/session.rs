@@ -651,9 +651,12 @@ impl Connection {
         let motion = {
             let (stop, cmds, direct) = (stop.clone(), inj.cmds.clone(), inj.direct.clone());
             let pointer = drag_out.pointer();
+            let server = cfg.server;
             thread::Builder::new()
                 .name("motion".into())
-                .spawn(move || motion_loop(receiver, sender, cmds, direct, &pointer, &stop))?
+                .spawn(move || {
+                    motion_loop(receiver, sender, server, cmds, direct, &pointer, &stop)
+                })?
         };
         let writer = {
             let (stop, slot) = (stop.clone(), clip_slot.clone());
@@ -1042,9 +1045,25 @@ fn ready_within(_: &MotionReceiver, _: Duration) -> bool {
     true
 }
 
+/// What to log of the first motion of a connection, which came from
+/// `from` while the keepalives go to `server` from the same socket: a
+/// firewall that lets the motion in only as an answer to them (Windows, for
+/// a program no rule lets in) drops it when it comes from anywhere else.
+fn first_motion_note(from: SocketAddr, server: SocketAddr) -> String {
+    if from == server {
+        format!("the first motion came from {from}, where the keepalives go")
+    } else {
+        format!(
+            "the first motion came from {from}, not from {server}, where the keepalives go: \
+             a firewall that takes the motion only as an answer to them drops it"
+        )
+    }
+}
+
 fn motion_loop(
     mut rx: MotionReceiver,
     mut keepalive: MotionSender,
+    server: SocketAddr,
     cmds: CmdSender,
     direct: Option<Arc<dyn DirectMotion>>,
     pointer: &Pointer,
@@ -1060,6 +1079,13 @@ fn motion_loop(
     let mut interval_start = Instant::now();
     let (mut stale_seen, mut bad_seen) = (0, 0);
     let mut last_motion = None;
+    match rx.socket().local_addr() {
+        Ok(at) => log(format!(
+            "motion: keepalives from {at} to {server}, motion taken on {at}"
+        )),
+        Err(e) => log(format!("motion socket: {e}")),
+    }
+    let mut first = true;
     // The positions of a read, kept from read to read.
     let mut path = Vec::new();
     #[cfg(not(target_os = "linux"))]
@@ -1091,7 +1117,11 @@ fn motion_loop(
             Err(io::ErrorKind::TimedOut.into())
         };
         match got {
-            Ok((m, _)) => {
+            Ok((m, from)) => {
+                if first {
+                    first = false;
+                    log(first_motion_note(from, server));
+                }
                 last_motion = Some(Instant::now());
                 let (latest, superseded) = drain_newest(&mut rx, (m.x, m.y), &mut path);
                 stats.accepted += 1 + superseded;
@@ -1258,6 +1288,24 @@ fn drain_newest(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_motion_from_elsewhere_than_the_keepalives_go_is_told() {
+        let server: SocketAddr = "192.0.2.5:24900".parse().unwrap();
+        assert_eq!(
+            first_motion_note(server, server),
+            "the first motion came from 192.0.2.5:24900, where the keepalives go"
+        );
+        for other in ["192.0.2.5:61946", "192.0.2.6:24900"] {
+            let note = first_motion_note(other.parse().unwrap(), server);
+            assert!(
+                note.starts_with(&format!(
+                    "the first motion came from {other}, not from 192.0.2.5:24900"
+                )),
+                "{note}"
+            );
+        }
+    }
     use crate::inject::Rect;
 
     #[test]

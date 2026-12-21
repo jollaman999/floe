@@ -54,8 +54,8 @@ use proto::status::Status;
 use crate::ClientError;
 use crate::cliplink::ClipLink;
 use crate::inject::{
-    Cmd, CmdReceiver, Ignored, InputCost, MoveNow, Op, Rect, Screen, Shared, State, cmd_channel,
-    coalesce,
+    Cmd, CmdReceiver, Ignored, InputCost, MoveNow, Op, Rect, Screen, Shared, State, Tally,
+    cmd_channel, coalesce,
 };
 use crate::session::{Event, InjectorHandle};
 use crate::winmap::{self, Input, Repeating};
@@ -64,6 +64,9 @@ const SCREEN_POLL: Duration = Duration::from_secs(1);
 const STATS_EVERY: Duration = Duration::from_secs(1);
 /// How often the input helper looks for another input desktop.
 const DESKTOP_POLL: Duration = Duration::from_millis(200);
+/// How often the input helper logs what it did with the input (see
+/// [`Tally`]), while it got any.
+const TALLY_EVERY: Duration = Duration::from_secs(2);
 /// What one input costs `SendInput` before it is measured here: about a
 /// third of a millisecond, as measured on Windows before.
 const INPUT_COST: InputCost = InputCost::new(Duration::from_micros(350));
@@ -119,6 +122,12 @@ pub(crate) fn start(
     let clip = if agent { None } else { join_clipboard() };
     let _ = events.send(Event::Screen(layout.screen.clone()));
     let (tx, rx) = cmd_channel();
+    let cover = if agent { None } else { Cover::start() };
+    log(match (agent, cover.is_some()) {
+        (true, _) => "no cursor cover (the input helper)",
+        (false, true) => "cursor cover made: it hides the cursor once it leaves",
+        (false, false) => "no cursor cover",
+    });
     let shared = Arc::new(Shared::new(
         Injector {
             state: Repeating::new(State::new(layout.screen.clone())),
@@ -137,7 +146,9 @@ pub(crate) fn start(
             cost: INPUT_COST,
             places: Vec::new(),
             records: Vec::new(),
-            cover: if agent { None } else { Cover::start() },
+            cover,
+            tally: agent.then(Tally::default),
+            last_put: None,
         },
         &rx,
     ));
@@ -307,6 +318,10 @@ struct Injector {
     records: Vec<INPUT>,
     /// Hides the cursor while it is away (the user's client only).
     cover: Option<Cover>,
+    /// What the input helper did with the input since it last logged it.
+    tally: Option<Tally>,
+    /// Where the last absolute move put the cursor, in physical pixels.
+    last_put: Option<(i32, i32)>,
 }
 
 /// The `inject` thread: runs until the connection side goes away; returns
@@ -320,6 +335,7 @@ fn run(
     let mut batch = Vec::new();
     let mut screen_at = Instant::now();
     let mut desk_at: Option<Instant> = None;
+    let mut tally_at = Instant::now();
     // The last read found no monitor; logged once until one is found.
     let mut monitorless = false;
     let wait = if follow.is_some() {
@@ -332,8 +348,27 @@ fn run(
             && desk_at.is_none_or(|at| at.elapsed() >= DESKTOP_POLL)
         {
             let injects = f.step();
-            shared.lock().paused = !injects;
+            let mut inj = shared.lock();
+            if inj.paused == injects {
+                log(if injects {
+                    format!(
+                        "the helper's turn: injecting on the desktop {:?}",
+                        f.desktop()
+                    )
+                } else {
+                    format!(
+                        "not the helper's turn any more: not injecting on the desktop {:?}",
+                        f.desktop()
+                    )
+                });
+            }
+            inj.paused = !injects;
+            drop(inj);
             desk_at = Some(Instant::now());
+        }
+        if follow.is_some() && tally_at.elapsed() >= TALLY_EVERY {
+            log_tally(shared, tally_at.elapsed());
+            tally_at = Instant::now();
         }
         match rx.recv_timeout(wait) {
             Ok(c) => {
@@ -379,6 +414,40 @@ fn run(
     }
 }
 
+/// The input helper: what it did with the input since it last said so, if
+/// anything, with the desktop its injecting thread (the caller) is on, the
+/// one that gets the input, and where the cursor is against where the last
+/// move put it.
+fn log_tally(shared: &Shared<Injector>, over: Duration) {
+    let (tally, paused, last_put) = {
+        let mut inj = shared.lock();
+        let Some(t) = inj.tally.as_mut() else {
+            return;
+        };
+        if t.quiet() {
+            return;
+        }
+        let tally = std::mem::take(t);
+        (tally, inj.paused, inj.last_put)
+    };
+    let mut at = POINT { x: 0, y: 0 };
+    let cursor = if unsafe { GetCursorPos(&mut at) } != 0 {
+        format!("({}, {})", at.x, at.y)
+    } else {
+        format!("not readable ({})", std::io::Error::last_os_error())
+    };
+    log(format!(
+        "helper input in {:.1} s: {}; {}; thread {} on the desktop {:?}, input desktop {:?}; \
+         cursor at {cursor}, last put at {last_put:?}",
+        over.as_secs_f32(),
+        tally.line(),
+        if paused { "not its turn" } else { "its turn" },
+        unsafe { GetCurrentThreadId() },
+        crate::windesk::thread_desktop().unwrap_or_default(),
+        crate::windesk::input_desktop().unwrap_or_default(),
+    ));
+}
+
 /// The user's client: whether the input injected while the cursor is here
 /// (`entered`) is dropped, see the module documentation. Looked at without
 /// the injector's lock; logs each change.
@@ -416,6 +485,11 @@ impl Injector {
     }
 
     fn apply(&mut self, batch: &mut Vec<Cmd>) {
+        if let Some(t) = &mut self.tally {
+            for c in batch.iter() {
+                t.received(c, self.paused);
+            }
+        }
         self.coalesced += coalesce(batch, &self.state.state, self.cost.most()) as u64;
         let mut ops = Vec::new();
         let was = self.state.state.entered();
@@ -442,9 +516,13 @@ impl Injector {
         }
         let mut inputs = Vec::with_capacity(ops.len());
         for op in &ops {
-            if matches!(op, Op::MoveTo { .. }) {
+            if let Op::MoveTo { x, y } = *op {
                 self.moves += 1;
                 self.status.count_motion();
+                self.last_put = Some((x as i32, y as i32));
+                if let Some(t) = &mut self.tally {
+                    t.moves_out += 1;
+                }
             }
             if !winmap::inputs_of(op, &self.layout.desk, &mut inputs) {
                 let what = match *op {
@@ -476,6 +554,9 @@ impl Injector {
             )
         };
         self.cost.measured(started.elapsed(), records.len());
+        if let Some(t) = &mut self.tally {
+            t.sent(sent as usize, records.len());
+        }
         if sent as usize == records.len() {
             if self.failing {
                 log("SendInput works again");
