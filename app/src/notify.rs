@@ -12,8 +12,9 @@
 //! notification stands for the copies coming in: where the system can,
 //! progress updates it in place and the end replaces it; elsewhere it shows
 //! at the start and at the end only (see [`OnScreen`]). Copies coming in at
-//! once share it, which says how many there are and how far they are
-//! together, and its cancel button calls all of them off (see [`Batch`]).
+//! once share it, which says how many items they hold, how many of those
+//! are in and how much of their size, and its cancel button calls all of
+//! them off (see [`Batch`]).
 //! Progress is shown no more often than [`PACE`] allows (`PACE_LINUX` on
 //! Linux). Copies that fail one after the other for the same reason are
 //! told in one notification, which says how many there were (see
@@ -185,18 +186,19 @@ fn came_in(copies: &[Coming]) -> Option<Got> {
 struct Shown {
     pct: u8,
     at: Instant,
-    /// How many copies it counted, and how many of them were in.
-    copies: usize,
+    /// How many items it counted, and how many of them were in.
+    items: usize,
     done: usize,
 }
 
 /// The copies coming in at once, from the first until none of them is
-/// coming in any more: one notification, with their count and their
+/// coming in any more: one notification, with their items and their
 /// progress together. Three files dragged one after the other, say, or a
-/// copy while a drag still comes. The count is in the text beside the bar,
-/// which is all a Windows toast shows of progress. Its cancel button calls
-/// all of them off: it stands for all of them, and names none of them
-/// alone.
+/// copy while a drag still comes. The items are counted, not the copies (a
+/// drag of two files is two, as the user sees them), in the text beside
+/// the bar, which is all a Windows toast shows of progress. Its cancel
+/// button calls all of them off: it stands for all of them, and names none
+/// of them alone.
 #[derive(Debug, Clone)]
 struct Batch {
     /// The notification's own: the id of the copy it began with, kept
@@ -455,15 +457,7 @@ impl Planner {
     /// once, `g`, in place of their progress (notification `copy`).
     fn got_note(&self, g: Got, copy: u64) -> Option<Show> {
         let lang = self.lang;
-        let items = items_text(g.items, lang);
-        let what = if g.copies == 1 {
-            items
-        } else {
-            fill(
-                M::Copies.text(lang),
-                &[("{n}", &g.copies.to_string()), ("{a}", &items)],
-            )
-        };
+        let what = items_text(g.items, lang);
         // Pasted while they came: in where they were pasted, not to be
         // pasted again.
         let text = if g.pasted {
@@ -607,15 +601,14 @@ impl Planner {
                 let (items, got, total) = b.copies.iter().fold((0, 0, 0), |(i, g, t), c| {
                     (i + c.items, g + c.got, t + c.total)
                 });
-                let copies = b.copies.len();
-                let done = b.copies.iter().filter(|c| c.done).count();
+                let done: usize = b.copies.iter().filter(|c| c.done).map(|c| c.items).sum();
                 let pct = percent(got, total);
                 let due = match b.shown {
                     None => now.saturating_duration_since(b.started) >= self.pace.first,
                     Some(s) => {
                         now.saturating_duration_since(s.at) >= self.pace.gap
                             && (pct >= s.pct.saturating_add(self.pace.step)
-                                || (copies, done) != (s.copies, s.done))
+                                || (items, done) != (s.items, s.done))
                     }
                 };
                 if !due || got == 0 {
@@ -624,26 +617,20 @@ impl Planner {
                 b.shown = Some(Shown {
                     pct,
                     at: now,
-                    copies,
+                    items,
                     done,
                 });
-                let items = items_text(items, lang);
-                let what = match (copies, done) {
-                    (1, _) => items,
-                    (n, 0) => fill(
-                        M::Copies.text(lang),
-                        &[("{n}", &n.to_string()), ("{a}", &items)],
-                    ),
-                    (n, k) => fill(
-                        M::CopiesIn.text(lang),
-                        &[
-                            ("{n}", &n.to_string()),
-                            ("{k}", &k.to_string()),
-                            ("{a}", &items),
-                        ],
+                let what = match done {
+                    0 => items_text(items, lang),
+                    k => fill(
+                        if k == 1 { M::ItemsInOne } else { M::ItemsIn }.text(lang),
+                        &[("{n}", &items.to_string()), ("{k}", &k.to_string())],
                     ),
                 };
-                let size = size_text(total);
+                let size = fill(
+                    M::SizeOf.text(lang),
+                    &[("{a}", &size_text(got)), ("{b}", &size_text(total))],
+                );
                 Some(Show::Note {
                     title: M::Receiving.text(lang).to_owned(),
                     body: fill(
@@ -790,8 +777,9 @@ enum M {
     Timeout,
     CalledOff,
     Quit,
-    Copies,
-    CopiesIn,
+    ItemsInOne,
+    ItemsIn,
+    SizeOf,
     Times,
     NeedsAccess,
     NeedsAccessBody,
@@ -1157,25 +1145,35 @@ impl M {
                 "Floe a été quitté sur cet ordinateur.",
                 "Floe se cerró en este equipo.",
             ],
-            M::Copies => [
-                "{n} copies, {a}",
-                "복사 {n}개, {a}",
-                "コピー {n} 件、{a}",
-                "{n} 次复制，{a}",
-                "{n} 次複製，{a}",
-                "{n} Kopien, {a}",
-                "{n} copies, {a}",
-                "{n} copias, {a}",
+            M::ItemsInOne => [
+                "1 of {n} items in",
+                "항목 {n}개 중 1개 받음",
+                "{n} 項目中 1 項目を受信済み",
+                "已接收 1/{n} 项",
+                "已接收 1/{n} 項",
+                "1 von {n} Elementen empfangen",
+                "1 élément reçu sur {n}",
+                "1 de {n} elementos recibidos",
             ],
-            M::CopiesIn => [
-                "{k} of {n} copies in, {a}",
-                "복사 {n}개 중 {k}개 받음, {a}",
-                "コピー {n} 件中 {k} 件受信済み、{a}",
-                "{n} 次复制中已接收 {k} 次，{a}",
-                "{n} 次複製中已接收 {k} 次，{a}",
-                "{k} von {n} Kopien empfangen, {a}",
-                "{k} copies sur {n} reçues, {a}",
-                "{k} de {n} copias recibidas, {a}",
+            M::ItemsIn => [
+                "{k} of {n} items in",
+                "항목 {n}개 중 {k}개 받음",
+                "{n} 項目中 {k} 項目を受信済み",
+                "已接收 {k}/{n} 项",
+                "已接收 {k}/{n} 項",
+                "{k} von {n} Elementen empfangen",
+                "{k} éléments reçus sur {n}",
+                "{k} de {n} elementos recibidos",
+            ],
+            M::SizeOf => [
+                "{a} of {b}",
+                "{b} 중 {a}",
+                "{a} / {b}",
+                "{a} / {b}",
+                "{a} / {b}",
+                "{a} von {b}",
+                "{a} sur {b}",
+                "{a} de {b}",
             ],
             M::Times => [
                 "{n} copies: {a}",
@@ -3391,10 +3389,10 @@ mod tests {
             p.plan(&receiving(gib, 10 * gib), s(1000)),
             Some(Show::Note {
                 title: "Receiving files".into(),
-                body: "3 items, 10.0 GiB: 10%".into(),
+                body: "3 items, 1.0 GiB of 10.0 GiB: 10%".into(),
                 kind: Kind::Progress(10),
                 copy: Some(ID),
-                amount: "3 items, 10.0 GiB".into(),
+                amount: "3 items, 1.0 GiB of 10.0 GiB".into(),
                 group: None,
             })
         );
@@ -3404,12 +3402,12 @@ mod tests {
         assert_eq!(p.plan(&receiving(gib + gib / 2, 10 * gib), s(2000)), None);
         assert_eq!(
             body(p.plan(&receiving(2 * gib, 10 * gib), s(2100))).as_deref(),
-            Some("3 items, 10.0 GiB: 20%")
+            Some("3 items, 2.0 GiB of 10.0 GiB: 20%")
         );
         // Past 4 GiB the percent is right.
         assert_eq!(
             body(p.plan(&receiving(9 * gib, 10 * gib), s(4000))).as_deref(),
-            Some("3 items, 10.0 GiB: 90%")
+            Some("3 items, 9.0 GiB of 10.0 GiB: 90%")
         );
 
         // The same, step 1 (Windows): every second.
@@ -3542,17 +3540,17 @@ mod tests {
             p.plan(&of(b, 30), s(1000)),
             Some(Show::Note {
                 title: "Receiving files".into(),
-                body: "3 copies, 3 items, 300 B: 10%".into(),
+                body: "3 items, 30 B of 300 B: 10%".into(),
                 kind: Kind::Progress(10),
                 copy: Some(a),
-                amount: "3 copies, 3 items, 300 B".into(),
+                amount: "3 items, 30 B of 300 B".into(),
                 group: None,
             })
         );
         assert_eq!(p.plan(&of(c, 60), s(1500)), None, "within a second");
         assert_eq!(
             body(p.plan(&of(a, 90), s(2000))).as_deref(),
-            Some("3 copies, 3 items, 300 B: 60%"),
+            Some("3 items, 180 B of 300 B: 60%"),
             "all of them together"
         );
         // One in: counted as in, the progress stays theirs.
@@ -3560,7 +3558,7 @@ mod tests {
         let next = p.plan(&of(b, 90), s(3000));
         assert_eq!(
             body(next.clone()).as_deref(),
-            Some("1 of 3 copies in, 3 items, 300 B: 83%")
+            Some("1 of 3 items in, 250 B of 300 B: 83%")
         );
         assert_eq!(copy_of(next), Some(Some(a)));
         assert_eq!(p.plan(&received(c, true), s(3100)), None);
@@ -3572,7 +3570,7 @@ mod tests {
         assert_eq!(p.plan(&of(d, 10), s(4000)), None);
         assert_eq!(
             body(p.plan(&of(d, 50), s(5000))).as_deref(),
-            Some("1 item, 100 B: 50%")
+            Some("1 item, 50 B of 100 B: 50%")
         );
 
         // The count changing shows though the percent stays.
@@ -3582,7 +3580,7 @@ mod tests {
         p.plan(&of(b, 50), s(1100));
         assert_eq!(
             body(p.plan(&of(a, 50), s(2000))).as_deref(),
-            Some("2 copies, 2 items, 200 B: 50%")
+            Some("2 items, 100 B of 200 B: 50%")
         );
 
         // In the settings' language.
@@ -3593,7 +3591,7 @@ mod tests {
         p.plan(&received(a, true), s(1100));
         assert_eq!(
             body(p.plan(&of(b, 50), s(2000))).as_deref(),
-            Some("복사 2개 중 1개 받음, 항목 2개, 200 B: 75%")
+            Some("항목 2개 중 1개 받음, 200 B 중 150 B: 75%")
         );
     }
 
@@ -3621,7 +3619,7 @@ mod tests {
             body(last.clone()).as_deref(),
             Some(
                 format!(
-                    "2 copies, 2 items, 200 B. Paste with {} or in a file manager.",
+                    "2 items, 200 B. Paste with {} or in a file manager.",
                     paste_key(Lang::En)
                 )
                 .as_str()
@@ -3680,7 +3678,10 @@ mod tests {
         ));
         assert_eq!(copy_of(failed), Some(None));
         let next = p.plan(&of(b, 70), s(2000));
-        assert_eq!(body(next.clone()).as_deref(), Some("1 item, 100 B: 70%"));
+        assert_eq!(
+            body(next.clone()).as_deref(),
+            Some("1 item, 70 B of 100 B: 70%")
+        );
         assert_eq!(copy_of(next), Some(Some(a)));
 
         // Before their progress shows, a failure is a note of its own.
@@ -3714,7 +3715,7 @@ mod tests {
         let last = p.plan(&pasted(c), s(1300));
         assert_eq!(
             body(last.clone()).as_deref(),
-            Some("복사 3개, 항목 3개, 300 B. 붙여 넣은 곳에 들어갔습니다.")
+            Some("항목 3개, 300 B. 붙여 넣은 곳에 들어갔습니다.")
         );
         assert_eq!(copy_of(last), Some(Some(a)), "in the progress's place");
         assert!(p.queued().is_empty());
@@ -3811,7 +3812,7 @@ mod tests {
         // `a` heard no more: counted no more.
         assert_eq!(
             body(p.plan(&of(b, 50), s(1000 + hold))).as_deref(),
-            Some("1 item, 100 B: 50%")
+            Some("1 item, 50 B of 100 B: 50%")
         );
         assert_eq!(p.called_off(a), [b]);
         // All gone quiet: the next one begins anew.
@@ -3832,13 +3833,13 @@ mod tests {
         }
         assert_eq!(
             body(p.plan(&of(ID, 30), s(1000))).as_deref(),
-            Some("6 copies, 6 items, 600 B: 5%")
+            Some("6 items, 30 B of 600 B: 5%")
         );
         // One of them in: counted so.
         assert_eq!(p.plan(&received(ID + 1, true), s(1100)), None);
         assert_eq!(
             body(p.plan(&of(ID, 60), s(2100))).as_deref(),
-            Some("1 of 6 copies in, 6 items, 600 B: 26%")
+            Some("1 of 6 items in, 160 B of 600 B: 26%")
         );
         // The connection goes: told once, and the progress goes.
         let lost = |id| Notice::NotReceived {
@@ -3872,6 +3873,170 @@ mod tests {
         };
         assert!(p.plan(&not_sent, s(9000)).is_some());
         assert_eq!(p.plan(&not_sent, s(9100)), None);
+    }
+
+    fn coming(id: u64, items: usize, got: u64, total: u64) -> Notice {
+        Notice::Receiving {
+            id,
+            items,
+            got,
+            total,
+        }
+    }
+
+    fn came(id: u64, items: usize, total: u64) -> Notice {
+        Notice::Received {
+            id,
+            items,
+            total,
+            dropped: false,
+            pasted: false,
+        }
+    }
+
+    fn pasted_note(what: &str) -> String {
+        format!(
+            "{what}. Paste with {} or in a file manager.",
+            paste_key(Lang::En)
+        )
+    }
+
+    #[test]
+    fn copies_coming_in_at_once_add_up_only_those_still_among_them() {
+        let t0 = Instant::now();
+        let s = |ms: u64| t0 + Duration::from_millis(ms);
+        let hold = HOLD.as_millis() as u64;
+        let (a, b, c, d) = (ID, ID + 1, ID + 2, ID + 3);
+
+        // One in, a small one of two items in at once among them, and one
+        // more after: their items counted, the three in among them.
+        let seen = |lang| {
+            let mut p = Planner::new(lang, PACE);
+            p.plan(&coming(a, 1, 0, 100), s(0));
+            p.plan(&coming(b, 1, 0, 300), s(10));
+            assert!(p.plan(&coming(a, 1, 50, 100), s(1000)).is_some());
+            p.plan(&coming(c, 2, 0, 20), s(1100));
+            assert_eq!(p.plan(&came(c, 2, 20), s(1100)), None);
+            assert_eq!(p.plan(&came(a, 1, 100), s(1500)), None);
+            p.plan(&coming(d, 1, 0, 500), s(1600));
+            body(p.plan(&coming(b, 1, 150, 300), s(2000)))
+        };
+        assert_eq!(
+            seen(Lang::En).as_deref(),
+            Some("3 of 5 items in, 270 B of 920 B: 29%")
+        );
+        assert_eq!(
+            seen(Lang::Ko).as_deref(),
+            Some("항목 5개 중 3개 받음, 920 B 중 270 B: 29%")
+        );
+
+        // One item in, in a language that says it in the singular.
+        let mut p = Planner::new(Lang::Fr, PACE);
+        p.plan(&coming(a, 1, 0, 100), s(0));
+        p.plan(&coming(b, 2, 0, 200), s(10));
+        assert!(p.plan(&coming(a, 1, 50, 100), s(1000)).is_some());
+        assert_eq!(p.plan(&came(a, 1, 100), s(1100)), None);
+        assert_eq!(
+            body(p.plan(&coming(b, 2, 50, 200), s(2000))).as_deref(),
+            Some("1 élément reçu sur 3, 150 B sur 300 B : 50 %")
+        );
+
+        // One that fails or is called off goes, with its items and size.
+        let mut p = Planner::new(Lang::En, PACE);
+        p.plan(&coming(a, 1, 0, 100), s(0));
+        p.plan(&coming(b, 2, 0, 200), s(10));
+        p.plan(&coming(c, 1, 0, 100), s(20));
+        assert_eq!(
+            body(p.plan(&coming(a, 1, 50, 100), s(1000))).as_deref(),
+            Some("4 items, 50 B of 400 B: 12%")
+        );
+        let refused = Notice::NotReceived {
+            id: b,
+            why: Reason::NoSpace {
+                needs: 300,
+                free: 0,
+            },
+        };
+        assert!(p.plan(&refused, s(1100)).is_some(), "told on its own");
+        assert_eq!(
+            body(p.plan(&coming(c, 1, 50, 100), s(2000))).as_deref(),
+            Some("2 items, 100 B of 200 B: 50%")
+        );
+        let off = Notice::NotReceived {
+            id: c,
+            why: Reason::CalledOff,
+        };
+        assert_eq!(p.plan(&off, s(2100)), None);
+        assert_eq!(
+            body(p.plan(&coming(a, 1, 70, 100), s(3000))).as_deref(),
+            Some("1 item, 70 B of 100 B: 70%")
+        );
+        assert_eq!(p.called_off(a), [a]);
+
+        // One gone quiet goes; heard again, it is back.
+        let mut p = Planner::new(Lang::En, PACE);
+        p.plan(&coming(a, 1, 0, 100), s(0));
+        p.plan(&coming(b, 1, 0, 100), s(10));
+        assert!(p.plan(&coming(a, 1, 20, 100), s(1000)).is_some());
+        assert_eq!(
+            body(p.plan(&coming(a, 1, 60, 100), s(1000 + hold))).as_deref(),
+            Some("1 item, 60 B of 100 B: 60%")
+        );
+        assert_eq!(
+            body(p.plan(&coming(b, 1, 40, 100), s(2000 + hold))).as_deref(),
+            Some("2 items, 100 B of 200 B: 50%")
+        );
+        assert_eq!(p.plan(&came(a, 1, 100), s(2100 + hold)), None);
+        assert_eq!(
+            body(p.plan(&came(b, 1, 100), s(2200 + hold))).as_deref(),
+            Some(pasted_note("2 items, 200 B").as_str())
+        );
+
+        // One whose end says other items than its progress: the end's.
+        let mut p = Planner::new(Lang::En, PACE);
+        p.plan(&coming(a, 3, 0, 300), s(0));
+        p.plan(&coming(b, 1, 0, 100), s(10));
+        assert_eq!(
+            body(p.plan(&coming(a, 3, 150, 300), s(1000))).as_deref(),
+            Some("4 items, 150 B of 400 B: 37%")
+        );
+        assert_eq!(p.plan(&came(a, 2, 250), s(1100)), None);
+        assert_eq!(
+            body(p.plan(&coming(b, 1, 50, 100), s(2000))).as_deref(),
+            Some("2 of 3 items in, 300 B of 350 B: 85%")
+        );
+        assert_eq!(
+            body(p.plan(&came(b, 1, 100), s(2100))).as_deref(),
+            Some(pasted_note("3 items, 350 B").as_str())
+        );
+
+        // The sender started again: those cut off go, the one in is told,
+        // and the next copy begins anew.
+        let mut p = Planner::new(Lang::En, PACE);
+        p.plan(&coming(a, 1, 0, 100), s(0));
+        p.plan(&coming(b, 1, 0, 100), s(10));
+        p.plan(&coming(c, 1, 0, 100), s(20));
+        assert!(p.plan(&coming(a, 1, 50, 100), s(1000)).is_some());
+        assert_eq!(p.plan(&came(a, 1, 100), s(1100)), None);
+        let lost = |id| Notice::NotReceived {
+            id,
+            why: Reason::ConnectionLost,
+        };
+        assert!(p.plan(&lost(b), s(1200)).is_some(), "told on its own");
+        let last = p.plan(&lost(c), s(1200));
+        assert_eq!(
+            body(last.clone()).as_deref(),
+            Some(pasted_note("1 item, 100 B").as_str())
+        );
+        assert_eq!(copy_of(last), Some(Some(a)));
+        assert!(p.queued().is_empty(), "the loss told once");
+        assert_eq!(p.plan(&coming(d, 1, 0, 100), s(3000)), None);
+        let next = p.plan(&coming(d, 1, 50, 100), s(4000));
+        assert_eq!(
+            body(next.clone()).as_deref(),
+            Some("1 item, 50 B of 100 B: 50%")
+        );
+        assert_eq!(copy_of(next), Some(Some(d)));
     }
 
     /// Drives `p` as the notification thread does: each of `notices` at
@@ -4150,8 +4315,9 @@ mod tests {
             M::Timeout,
             M::CalledOff,
             M::Quit,
-            M::Copies,
-            M::CopiesIn,
+            M::ItemsInOne,
+            M::ItemsIn,
+            M::SizeOf,
             M::Times,
             M::NeedsAccess,
             M::NeedsAccessBody,
@@ -5154,8 +5320,8 @@ mod tests {
         else {
             panic!("no progress");
         };
-        assert_eq!(amount, "3 项，2.0 KiB");
-        assert_eq!(body, "3 项，2.0 KiB：50%");
+        assert_eq!(amount, "3 项，1.0 KiB / 2.0 KiB");
+        assert_eq!(body, "3 项，1.0 KiB / 2.0 KiB：50%");
     }
 
     /// Sends real notifications to the session bus: the ones a copy of
