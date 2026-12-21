@@ -29,11 +29,21 @@
 //! ([`DragSink::landing`]); else nothing tells when its target is done
 //! with the paths, and it stays for the next copy to remove, or for
 //! [`KEPT_AFTER_DROP`].
+//!
+//! What the user is told of the copy of a drag (its progress, its end)
+//! waits until its drop is taken (`clip::files::notice::drop_taken`): when
+//! the button goes up, where the drop waits for the files, and once the
+//! sink tells that its target took it where it drops at once. A drag called
+//! off before its drop, or a drop nothing took, tells nothing of its copy;
+//! a copy still coming for a drop nothing took is called off on both sides
+//! (see [`Notices`]). A drop that would wait for its files is called off at
+//! the button-up when the target under the cursor said it takes nothing
+//! ([`DragSink::taking`]), rather than once they are all in.
 
 use std::collections::VecDeque;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -127,6 +137,15 @@ pub trait DragSink: Send {
     /// default.
     fn files_in(&mut self) {}
 
+    /// Whether the window under the cursor takes the drop of the drag
+    /// begun last, as its target said last; `None` when that is not known.
+    /// Asked as the button goes up while the files still come: a drop
+    /// nothing is to take is called off then rather than held until they
+    /// are in. Not known by default.
+    fn taking(&self) -> Option<bool> {
+        None
+    }
+
     /// Where to tell how the drag begun last ended, once its thread knows
     /// ([`Landing::landed`]). Called right after a `begin` that went
     /// through, before `keep`. Tells nothing by default: a drop is then
@@ -199,6 +218,13 @@ struct Leftover {
     over: Option<Over>,
     /// What the sink told of the drop ([`Landing::landed`]).
     landed: Option<bool>,
+    /// The sink let go of where to tell it without telling.
+    untold: bool,
+    /// The button went up for its drop: it dropped, or its drop waits for
+    /// the files.
+    released: bool,
+    /// What the user is told of it was let through (`true`) or shut out.
+    told: Option<bool>,
     /// Dropped as paths: removed then.
     until: Option<Instant>,
     /// Removed already.
@@ -217,6 +243,50 @@ impl Leftover {
         };
         self.is_in && gone && !self.removed
     }
+
+    /// Whether what the user is told of it goes from now on, when that is
+    /// known and was not decided before (see the module comment).
+    fn notices(&self) -> Option<bool> {
+        if self.told.is_some() {
+            return None;
+        }
+        if self.landed == Some(false) || self.over == Some(Over::CalledOff) && !self.released {
+            return Some(false);
+        }
+        if !self.released {
+            return None;
+        }
+        if !self.streamed || self.landed == Some(true) || self.untold {
+            return Some(true);
+        }
+        None
+    }
+}
+
+/// Tells the user of the copy of a drag once its drop is known: `id`,
+/// `taken` or not, and whether the copy still comes in (`coming`).
+pub(crate) type Notices = Arc<dyn Fn(u64, bool, bool) + Send + Sync>;
+
+/// [`Notices`] of the process: lets through or shuts out what is told of
+/// the copy, and calls one still coming off when nothing took its drop, on
+/// a thread of its own (the file copy tells the core, whose locks may be
+/// held here).
+fn notices() -> Notices {
+    Arc::new(|id, taken, coming| {
+        if taken {
+            clip::files::notice::drop_taken(id);
+            return;
+        }
+        clip::files::notice::drop_not_taken(id);
+        if coming {
+            let spawned = thread::Builder::new()
+                .name("files-off".into())
+                .spawn(move || clip::files::cancel_copy(id));
+            if spawned.is_err() {
+                clip::files::cancel_copy(id);
+            }
+        }
+    })
 }
 
 /// The copies of the drags that came last, newest last, each removed once
@@ -226,6 +296,7 @@ impl Leftover {
 struct Copies {
     copies: VecDeque<Leftover>,
     remove: Remove,
+    notices: Notices,
 }
 
 impl Copies {
@@ -242,6 +313,9 @@ impl Copies {
             streamed: false,
             over: None,
             landed: None,
+            untold: false,
+            released: false,
+            told: None,
             until: None,
             removed: false,
         });
@@ -254,6 +328,10 @@ impl Copies {
             return;
         };
         f(c);
+        if let Some(taken) = c.notices() {
+            c.told = Some(taken);
+            (self.notices)(id, taken, !c.is_in);
+        }
         if c.due(Instant::now()) {
             c.removed = true;
             (self.remove)(id, &c.dir);
@@ -286,20 +364,29 @@ impl Copies {
 
 /// Where a sink tells how the drag of a copy ended; see
 /// [`DragSink::landing`].
+/// Let go of without telling, the drop is taken as one its target took.
 pub struct Landing {
     id: u64,
-    copies: Weak<Mutex<Copies>>,
+    copies: Option<Weak<Mutex<Copies>>>,
 }
 
 impl Landing {
     /// The drag dropped and its target took it (`took`), or it ended with
     /// nothing taking it: let go where nothing takes files, a drop the
     /// target declined, or called off.
-    pub fn landed(self, took: bool) {
-        if let Some(c) = self.copies.upgrade() {
+    pub fn landed(mut self, took: bool) {
+        if let Some(c) = self.copies.take().and_then(|c| c.upgrade()) {
             lock(&c).with(self.id, |c| {
                 c.landed.get_or_insert(took);
             });
+        }
+    }
+}
+
+impl Drop for Landing {
+    fn drop(&mut self) {
+        if let Some(c) = self.copies.take().and_then(|c| c.upgrade()) {
+            lock(&c).with(self.id, |c| c.untold = true);
         }
     }
 }
@@ -390,6 +477,31 @@ impl Kept {
             k.lease.take()
         };
         drop(lease);
+    }
+}
+
+/// What the target under the cursor said last of the drop of a sink's
+/// drag, kept by its thread for [`DragSink::taking`].
+#[derive(Default)]
+pub(crate) struct Taking(AtomicU8);
+
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+impl Taking {
+    pub(crate) fn set(&self, takes: Option<bool>) {
+        let v = match takes {
+            None => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+        };
+        self.0.store(v, Ordering::Release);
+    }
+
+    pub(crate) fn get(&self) -> Option<bool> {
+        match self.0.load(Ordering::Acquire) {
+            1 => Some(true),
+            2 => Some(false),
+            _ => None,
+        }
     }
 }
 
@@ -587,6 +699,7 @@ impl Drag {
             copies: Arc::new(Mutex::new(Copies {
                 copies: VecDeque::new(),
                 remove: Arc::new(|_, dir| remove_later(dir)),
+                notices: notices(),
             })),
         }
     }
@@ -651,7 +764,7 @@ impl Drag {
                 let id = a.id;
                 lock(&self.sink).landing(Landing {
                     id,
-                    copies: Arc::downgrade(&self.copies),
+                    copies: Some(Arc::downgrade(&self.copies)),
                 });
                 lock(&self.sink).keep(self.host.lease(id));
                 if feed.is_some() {
@@ -879,11 +992,22 @@ impl Drag {
                     self.drop_streamed(button);
                     return None;
                 }
+                if lock(&self.sink).taking() == Some(false) {
+                    // Its press went in: the sink's cancel makes the
+                    // button-up drop nothing.
+                    self.call_off_as(
+                        Why::Here,
+                        "the button went up where nothing takes files",
+                        Tell::Never,
+                    );
+                    return Some(cmd);
+                }
                 self.host.log(format_args!(
                     "drop of copy {:016x} waits for the files",
                     a.id
                 ));
                 a.held = Some((button, now + HOLD_TIMEOUT));
+                self.copy(a.id, |c| c.released = true);
                 self.active = Some(a);
                 None
             }
@@ -1109,6 +1233,7 @@ impl Drag {
         lock(&self.sink).dropped();
         self.copy(a.id, |c| {
             c.over.get_or_insert(Over::Dropped);
+            c.released = true;
             if !c.streamed {
                 c.until = Some(now + KEPT_AFTER_DROP);
             }
@@ -1127,7 +1252,10 @@ impl Drag {
         ));
         self.button(button, false);
         lock(&self.sink).dropped();
-        self.over(a.id, Over::Dropped);
+        self.copy(a.id, |c| {
+            c.over.get_or_insert(Over::Dropped);
+            c.released = true;
+        });
         if let Some(f) = a.feed {
             self.flowing.push_back(f);
         }
@@ -1338,6 +1466,8 @@ pub(crate) mod tests {
         pub pressed: Arc<Mutex<Vec<u8>>>,
         /// Where to tell how the drag begun last ended.
         pub landing: Arc<Mutex<Option<Landing>>>,
+        /// What [`DragSink::taking`] says.
+        pub taking: Arc<Mutex<Option<bool>>>,
     }
 
     impl DragSink for FakeSink {
@@ -1384,6 +1514,10 @@ pub(crate) mod tests {
 
         fn landing(&mut self, landing: Landing) {
             *lock(&self.landing) = Some(landing);
+        }
+
+        fn taking(&self) -> Option<bool> {
+            *lock(&self.taking)
         }
     }
 
@@ -2617,6 +2751,174 @@ pub(crate) mod tests {
         assert_eq!(r.drag.deadline(), Some(until));
         r.drag.tick(until);
         assert_eq!(*lock(&removed), [42, 43]);
+    }
+
+    /// Records how the copies' drops were told ([`Notices`]): (id, taken,
+    /// still coming).
+    fn told(r: &Rig) -> Arc<Mutex<Vec<(u64, bool, bool)>>> {
+        let told: Arc<Mutex<Vec<(u64, bool, bool)>>> = Arc::default();
+        let to = told.clone();
+        lock(&r.drag.copies).notices = Arc::new(move |id, taken, coming| {
+            lock(&to).push((id, taken, coming));
+        });
+        told
+    }
+
+    #[test]
+    fn a_streamed_copy_is_told_once_its_target_took_the_drop_and_never_else() {
+        let sink = streaming();
+        let landing = sink.landing.clone();
+        let mut r = rig_with(sink);
+        let told = told(&r);
+        let now = Instant::now();
+        let drag = |r: &mut Rig, id: u64| {
+            r.drag.files_at(
+                id,
+                &names(),
+                Some(&Path::new("/in").join(clip::files::dir_name(id))),
+                now,
+            );
+            assert_eq!(r.drag.cmd(DOWN, now), None);
+            r.drag.receiving(id, &entries(9), now);
+            assert!(r.drag.active(), "its copy comes while the button is down");
+        };
+
+        drag(&mut r, 42);
+        r.drag.receiving(42, &entries(9), now);
+        assert!(lock(&told).is_empty(), "the button is still down");
+        assert_eq!(r.drag.cmd(UP, now), None);
+        assert!(lock(&told).is_empty(), "dropped, not taken yet");
+        lock(&landing).take().unwrap().landed(true);
+        assert_eq!(*lock(&told), [(42, true, true)]);
+
+        // Let go where nothing takes files: the copy still coming is called
+        // off, and nothing of it is told.
+        drag(&mut r, 43);
+        assert_eq!(r.drag.cmd(UP, now), None);
+        lock(&landing).take().unwrap().landed(false);
+        assert_eq!(lock(&told)[1..], [(43, false, true)]);
+
+        // The same once it is in: nothing to call off.
+        drag(&mut r, 44);
+        assert!(r.drag.finished(&received(44)));
+        assert_eq!(r.drag.cmd(UP, now), None);
+        lock(&landing).take().unwrap().landed(false);
+        assert_eq!(lock(&told)[2..], [(44, false, false)]);
+
+        // Called off before the drop: Escape, coming back.
+        drag(&mut r, 45);
+        let esc = Cmd::Key {
+            code: KEY_ESC,
+            down: true,
+        };
+        assert_eq!(r.drag.cmd(esc, now), Some(esc));
+        drag(&mut r, 46);
+        assert_eq!(r.drag.cmd(Cmd::Leave, now), Some(Cmd::Leave));
+        assert_eq!(lock(&told)[3..], [(45, false, true), (46, false, true)]);
+        // The sink telling after: once.
+        lock(&landing).take().unwrap().landed(true);
+        assert_eq!(lock(&told).len(), 5);
+
+        // A sink that lets go of where to tell without telling: taken.
+        drag(&mut r, 47);
+        assert_eq!(r.drag.cmd(UP, now), None);
+        drop(lock(&landing).take());
+        assert_eq!(lock(&told)[5..], [(47, true, true)]);
+        assert!(r.replies().iter().all(|m| !matches!(m, Msg::DragCancel { transfer_id } if *transfer_id == 42 || *transfer_id == 47)));
+    }
+
+    #[test]
+    fn a_drop_that_waits_for_its_files_is_told_as_the_button_goes_up() {
+        let sink = FakeSink::default();
+        let landing = sink.landing.clone();
+        let mut r = rig_with(sink);
+        let told = told(&r);
+        let now = Instant::now();
+        r.drag.files(
+            42,
+            &names(),
+            Some(&Path::new("/in").join(clip::files::dir_name(42))),
+        );
+        assert_eq!(r.drag.cmd(DOWN, now), None);
+        r.drag.receiving(42, &entries(9), now);
+        assert!(lock(&told).is_empty(), "the button is still down");
+        assert_eq!(r.drag.cmd(UP, now), None, "held");
+        assert_eq!(*lock(&told), [(42, true, true)]);
+        assert!(r.drag.finished(&received(42)));
+        lock(&landing).take().unwrap().landed(false);
+        assert_eq!(lock(&told).len(), 1, "told already");
+
+        // Called off while it waits: its end is told, as before.
+        r.drag.files(
+            43,
+            &names(),
+            Some(&Path::new("/in").join(clip::files::dir_name(43))),
+        );
+        assert_eq!(r.drag.cmd(DOWN, now), None);
+        assert_eq!(r.drag.cmd(UP, now), None);
+        r.drag.server_cancel(43);
+        assert_eq!(lock(&told)[1..], [(43, true, true)]);
+
+        // In before the button went up: told at the drop.
+        r.drag.files(
+            44,
+            &names(),
+            Some(&Path::new("/in").join(clip::files::dir_name(44))),
+        );
+        assert_eq!(r.drag.cmd(DOWN, now), None);
+        assert!(r.drag.finished(&received(44)));
+        assert_eq!(lock(&told).len(), 2);
+        assert_eq!(r.drag.cmd(UP, now), None);
+        assert_eq!(lock(&told)[2..], [(44, true, false)]);
+
+        // Refused as it came: never.
+        r.drag.files(
+            45,
+            &["../x".into()],
+            Some(&Path::new("/in").join(clip::files::dir_name(45))),
+        );
+        assert_eq!(lock(&told)[3..], [(45, false, true)]);
+    }
+
+    #[test]
+    fn a_drop_that_would_wait_where_nothing_takes_files_is_called_off() {
+        let sink = FakeSink::default();
+        let taking = sink.taking.clone();
+        let mut r = rig_with(sink);
+        let told = told(&r);
+        let now = Instant::now();
+        for (id, takes) in [(42, Some(true)), (43, None)] {
+            *lock(&taking) = takes;
+            r.drag.files(
+                id,
+                &names(),
+                Some(&Path::new("/in").join(clip::files::dir_name(id))),
+            );
+            assert_eq!(r.drag.cmd(DOWN, now), None);
+            assert_eq!(r.drag.cmd(UP, now), None, "waits for the files");
+            assert!(r.drag.active());
+            r.drag.server_cancel(id);
+        }
+        r.injected();
+
+        *lock(&taking) = Some(false);
+        r.drag.files(
+            44,
+            &names(),
+            Some(&Path::new("/in").join(clip::files::dir_name(44))),
+        );
+        assert_eq!(r.drag.cmd(DOWN, now), None);
+        assert_eq!(r.injected(), [DOWN]);
+        assert_eq!(r.drag.cmd(UP, now), Some(UP), "goes on after the cancel");
+        assert!(!r.drag.active());
+        assert_eq!(r.calls().last(), Some(&Call::Cancel));
+        assert_eq!(r.drag.deadline(), None, "nothing waits");
+        assert!(r.replies().contains(&Msg::DragCancel { transfer_id: 44 }));
+        assert_eq!(
+            lock(&told)[2..],
+            [(44, false, true)],
+            "not told, called off"
+        );
     }
 
     #[test]

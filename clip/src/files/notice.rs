@@ -6,7 +6,14 @@
 //! The reporter is process-wide ([`report_to`]), so the server and the client
 //! need not pass it through every layer between their settings and the file
 //! channel; a [`super::Files`] can be given one of its own instead (tests).
+//!
+//! A drag's copy starts coming in as the drag crosses over, long before it
+//! is dropped, and may never be: let go where nothing takes files, or called
+//! off. What is told of it waits ([`Drags`]) until the drag core says its
+//! drop was taken ([`drop_taken`]), and goes then; nothing of it goes when
+//! the drop was not ([`drop_not_taken`]).
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -379,11 +386,172 @@ pub fn report_to(reporter: Option<Reporter>) {
     *lock(&REPORTER) = reporter;
 }
 
-/// Hands `notice` to the reporter of the process, if any.
+/// Hands `notice` to the reporter of the process, if any; one of a drag's
+/// copy waits for its drop (see the module comment).
 pub fn report(notice: &Notice) {
+    match notice.copy() {
+        Some(id) => report_for(id, notice),
+        None => tell(notice),
+    }
+}
+
+/// [`report`] for `notice`, which is about copy `id` but does not say so
+/// itself ([`Notice::Renamed`]).
+pub(crate) fn report_for(id: u64, notice: &Notice) {
+    if lock(&DRAGS).pass(id, notice) {
+        tell(notice);
+    }
+}
+
+fn tell(notice: &Notice) {
     let r = lock(&REPORTER).clone();
     if let Some(r) = r {
         r(notice);
+    }
+}
+
+/// Copy `id` coming in is a drag's: what is told of it waits from now on
+/// until its drop is taken, unless the drag core told already how it
+/// ended.
+pub(crate) fn hold_drag(id: u64) {
+    lock(&DRAGS).hold(id);
+}
+
+/// The drop of copy `id` was taken (or let go of, where the drop waits for
+/// the files): what waited of it is told now, and the rest as it comes.
+pub fn drop_taken(id: u64) {
+    let waited = lock(&DRAGS).open(id);
+    for n in &waited {
+        tell(n);
+    }
+}
+
+/// The drag of copy `id` ended without its drop being taken: nothing of
+/// the copy is told, neither what waited nor what comes after.
+pub fn drop_not_taken(id: u64) {
+    lock(&DRAGS).shut(id);
+}
+
+impl Notice {
+    /// The copy it is about, when it says.
+    fn copy(&self) -> Option<u64> {
+        match self {
+            Notice::Receiving { id, .. }
+            | Notice::Received { id, .. }
+            | Notice::NotReceived { id, .. }
+            | Notice::DragCalledOff { id, .. } => Some(*id),
+            Notice::NotSent { .. } | Notice::Renamed { .. } => None,
+        }
+    }
+}
+
+/// Most drags' copies [`Drags`] keeps track of; the oldest goes first.
+const DRAGS_MAX: usize = 64;
+
+static DRAGS: Mutex<Drags> = Mutex::new(Drags::new());
+
+/// Whether what is told of a drag's copy goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    /// Its drop is not taken yet: it waits.
+    Waiting,
+    /// Taken: it goes.
+    Open,
+    /// Not taken, or called off before it dropped: it never goes.
+    Shut,
+}
+
+#[derive(Debug)]
+struct Held {
+    id: u64,
+    gate: Gate,
+    /// What waits, oldest first: the latest progress, and what came after
+    /// it.
+    kept: Vec<Notice>,
+}
+
+/// The copies of the drags heard of last, newest last, and whether what is
+/// told of each goes. A gate opens or shuts once; a copy not among them is
+/// told as it comes.
+#[derive(Debug)]
+struct Drags {
+    held: VecDeque<Held>,
+}
+
+impl Drags {
+    const fn new() -> Drags {
+        Drags {
+            held: VecDeque::new(),
+        }
+    }
+
+    fn find(&mut self, id: u64) -> Option<&mut Held> {
+        self.held.iter_mut().find(|h| h.id == id)
+    }
+
+    fn add(&mut self, id: u64, gate: Gate) {
+        if self.held.len() == DRAGS_MAX {
+            self.held.pop_front();
+        }
+        self.held.push_back(Held {
+            id,
+            gate,
+            kept: Vec::new(),
+        });
+    }
+
+    /// See [`hold_drag`].
+    fn hold(&mut self, id: u64) {
+        if self.find(id).is_none() {
+            self.add(id, Gate::Waiting);
+        }
+    }
+
+    /// See [`drop_taken`]: returns what waited.
+    fn open(&mut self, id: u64) -> Vec<Notice> {
+        match self.find(id) {
+            Some(h) if h.gate == Gate::Waiting => {
+                h.gate = Gate::Open;
+                std::mem::take(&mut h.kept)
+            }
+            Some(_) => Vec::new(),
+            // Its copy has not started coming in yet.
+            None => {
+                self.add(id, Gate::Open);
+                Vec::new()
+            }
+        }
+    }
+
+    /// See [`drop_not_taken`].
+    fn shut(&mut self, id: u64) {
+        match self.find(id) {
+            Some(h) if h.gate == Gate::Waiting => {
+                h.gate = Gate::Shut;
+                h.kept.clear();
+            }
+            Some(_) => {}
+            None => self.add(id, Gate::Shut),
+        }
+    }
+
+    /// Whether `n`, about copy `id`, goes now; kept when it waits, a newer
+    /// progress in place of the one before.
+    fn pass(&mut self, id: u64, n: &Notice) -> bool {
+        let Some(h) = self.find(id) else {
+            return true;
+        };
+        match h.gate {
+            Gate::Open => true,
+            Gate::Shut => false,
+            Gate::Waiting => {
+                if matches!(n, Notice::Receiving { .. }) {
+                    h.kept.retain(|k| !matches!(k, Notice::Receiving { .. }));
+                }
+                h.kept.push(n.clone());
+                false
+            }
+        }
     }
 }
 
@@ -425,6 +593,91 @@ mod tests {
         assert_eq!(percent(u64::MAX / 2, u64::MAX), 49);
         assert_eq!(percent(u64::MAX, u64::MAX), 100);
         assert_eq!(percent(9 << 30, 10 << 30), 90);
+    }
+
+    fn coming(id: u64, got: u64) -> Notice {
+        Notice::Receiving {
+            id,
+            items: 2,
+            got,
+            total: 100,
+        }
+    }
+
+    fn passed(d: &mut Drags, id: u64, notes: &[Notice]) -> Vec<Notice> {
+        notes.iter().filter(|n| d.pass(id, n)).cloned().collect()
+    }
+
+    #[test]
+    fn a_drags_copy_is_told_only_once_its_drop_is_taken() {
+        let mut d = Drags::new();
+        let renamed = Notice::Renamed {
+            renamed: 1,
+            left_out: 0,
+        };
+        // Not a drag's: told as it comes.
+        assert_eq!(passed(&mut d, 9, &[coming(9, 5)]), [coming(9, 5)]);
+
+        d.hold(1);
+        assert!(
+            passed(&mut d, 1, &[renamed.clone(), coming(1, 0), coming(1, 40)]).is_empty(),
+            "the drag is still going"
+        );
+        assert_eq!(
+            d.open(1),
+            [renamed, coming(1, 40)],
+            "the latest progress, in order"
+        );
+        assert_eq!(passed(&mut d, 1, &[coming(1, 70)]), [coming(1, 70)]);
+        d.shut(1);
+        assert_eq!(passed(&mut d, 1, &[coming(1, 90)]), [coming(1, 90)], "once");
+
+        // Let go where nothing takes files: nothing of it, ever.
+        d.hold(2);
+        let end = Notice::NotReceived {
+            id: 2,
+            why: Reason::CalledOff,
+        };
+        assert!(passed(&mut d, 2, &[coming(2, 30)]).is_empty());
+        d.shut(2);
+        assert!(passed(&mut d, 2, &[end.clone()]).is_empty());
+        assert!(d.open(2).is_empty());
+        assert!(passed(&mut d, 2, &[coming(2, 50), end]).is_empty());
+
+        // Its drop told before the copy started coming in.
+        d.shut(3);
+        d.hold(3);
+        assert!(passed(&mut d, 3, &[coming(3, 0)]).is_empty());
+        assert!(d.open(4).is_empty());
+        d.hold(4);
+        assert_eq!(passed(&mut d, 4, &[coming(4, 0)]), [coming(4, 0)]);
+
+        // In whole before the drop: the end waits with the progress.
+        d.hold(5);
+        let done = Notice::Received {
+            id: 5,
+            items: 2,
+            total: 100,
+            dropped: true,
+            pasted: false,
+        };
+        assert!(passed(&mut d, 5, &[coming(5, 60), done.clone()]).is_empty());
+        assert_eq!(d.open(5), [coming(5, 60), done]);
+    }
+
+    #[test]
+    fn only_so_many_drags_are_kept_track_of() {
+        let mut d = Drags::new();
+        for id in 0..DRAGS_MAX as u64 + 1 {
+            d.hold(id);
+        }
+        assert_eq!(d.held.len(), DRAGS_MAX);
+        assert_eq!(
+            passed(&mut d, 0, &[coming(0, 1)]),
+            [coming(0, 1)],
+            "forgotten"
+        );
+        assert!(passed(&mut d, 1, &[coming(1, 1)]).is_empty());
     }
 
     #[test]

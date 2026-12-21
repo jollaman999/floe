@@ -817,6 +817,16 @@ impl Shared {
         notice::report(&n);
     }
 
+    /// [`Shared::notice`] for `n`, about copy `id` without saying so.
+    fn notice_for(&self, id: u64, n: Notice) {
+        #[cfg(test)]
+        if let Some(r) = lock(&self.reporter).clone() {
+            r(&n);
+            return;
+        }
+        notice::report_for(id, &n);
+    }
+
     /// Copy `id` was not received: tells the watcher and the user.
     fn not_received(&self, id: u64, why: Reason) {
         stream::given_up(&self.root.join(dir_name(id)));
@@ -1771,12 +1781,18 @@ fn offered(
         }
         return;
     }
+    if drag {
+        notice::hold_drag(id);
+    }
     if renamed > 0 {
         note(&format!("copy {id:016x}: {renamed} renamed to fit here"));
-        s.notice(Notice::Renamed {
-            renamed,
-            left_out: 0,
-        });
+        s.notice_for(
+            id,
+            Notice::Renamed {
+                renamed,
+                left_out: 0,
+            },
+        );
     }
     s.notice(Notice::Receiving {
         id,

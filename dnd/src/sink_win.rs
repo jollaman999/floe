@@ -219,7 +219,7 @@ mod imp {
 
     use super::{ARM_WAIT, GRIP, Hold, Served, Step, count_text, over, pill, served};
     use crate::Log;
-    use crate::sink::{DragSink, KEPT_AFTER_DROP, Kept, Landing, Lease};
+    use crate::sink::{DragSink, KEPT_AFTER_DROP, Kept, Landing, Lease, Taking};
     use crate::stream::{Feed, State};
 
     const IID_IDROPSOURCE: GUID = GUID::from_u128(0x00000121_0000_0000_c000_000000000046);
@@ -270,6 +270,9 @@ mod imp {
         current: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
         /// Where the thread of the drag begun last keeps its lease.
         kept: Option<Arc<Kept>>,
+        /// What the target under the cursor said last of the drag begun
+        /// last.
+        taking: Option<Arc<Taking>>,
         log: Log,
     }
 
@@ -278,6 +281,7 @@ mod imp {
             WinSink {
                 current: None,
                 kept: None,
+                taking: None,
                 log,
             }
         }
@@ -297,12 +301,14 @@ mod imp {
             let log = self.log;
             let kept = Arc::new(Kept::default());
             let done = kept.clone();
+            let taking = Arc::new(Taking::default());
+            let said = taking.clone();
             let thread = thread::Builder::new()
                 .name("drag-sink".into())
                 .spawn(move || {
                     // `DoDragDrop` calls the drop targets in it, and returns
                     // only once its last one was told the drag is over.
-                    drag_thread(offer, flag, tx, log, &done);
+                    drag_thread(offer, flag, said, tx, log, &done);
                     done.done();
                 })
                 .map_err(|e| format!("starting the drag thread: {e}"))?;
@@ -310,6 +316,7 @@ mod imp {
                 Ok(Ok(())) => {
                     self.current = Some((cancelled, thread));
                     self.kept = Some(kept);
+                    self.taking = Some(taking);
                     Ok(())
                 }
                 Ok(Err(e)) => {
@@ -380,6 +387,10 @@ mod imp {
         /// The press must land on the grip `begin` puts under the cursor.
         fn press_after_begin(&self) -> bool {
             true
+        }
+
+        fn taking(&self) -> Option<bool> {
+            self.taking.as_ref()?.get()
         }
 
         fn landing(&mut self, landing: Landing) {
@@ -551,6 +562,7 @@ mod imp {
     fn drag_thread(
         offer: Offer,
         cancelled: Arc<AtomicBool>,
+        taking: Arc<Taking>,
         ready: mpsc::SyncSender<Result<(), String>>,
         log: Log,
         landed: &Kept,
@@ -621,7 +633,7 @@ mod imp {
             let feed = contents.as_ref().map(|c| c.feed().clone());
             let data = Offered::new(formats, contents, "file drag", log);
             give_image(data.as_raw(), &picture, log);
-            let source = DropSource::create(cancelled);
+            let source = DropSource::create(cancelled, taking);
             let mut effect = 0u32;
             // SAFETY: both objects are live COM objects of this thread; OLE
             // takes its own references for the length of the call.
@@ -1011,16 +1023,19 @@ mod imp {
         vtbl: *const DropSourceVtbl,
         refs: AtomicU32,
         cancelled: Arc<AtomicBool>,
+        /// Told the effect the target under the cursor gives.
+        taking: Arc<Taking>,
         hold: RefCell<Hold>,
         started: Instant,
     }
 
     impl DropSource {
-        fn create(cancelled: Arc<AtomicBool>) -> *mut DropSource {
+        fn create(cancelled: Arc<AtomicBool>, taking: Arc<Taking>) -> *mut DropSource {
             Box::into_raw(Box::new(DropSource {
                 vtbl: &DROP_SOURCE_VTBL,
                 refs: AtomicU32::new(1),
                 cancelled,
+                taking,
                 hold: RefCell::new(Hold::default()),
                 started: Instant::now(),
             }))
@@ -1079,7 +1094,11 @@ mod imp {
             }
         }
 
-        unsafe extern "system" fn give_feedback(_this: *mut c_void, _effect: u32) -> HRESULT {
+        /// After every move over the targets: `effect` is none where
+        /// nothing takes the drop.
+        unsafe extern "system" fn give_feedback(this: *mut c_void, effect: u32) -> HRESULT {
+            // SAFETY: see `this`.
+            unsafe { Self::this(this) }.taking.set(Some(effect != 0));
             DRAGDROP_S_USEDEFAULTCURSORS
         }
     }

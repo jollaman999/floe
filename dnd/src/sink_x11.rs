@@ -49,7 +49,7 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 use crate::Log;
-use crate::sink::{DragSink, Kept, Landing, Lease};
+use crate::sink::{DragSink, Kept, Landing, Lease, Taking};
 use crate::stream::Feed;
 use crate::stream_linux::{CalledOff, Mount};
 
@@ -111,6 +111,8 @@ pub struct X11Sink {
     kept: Option<Arc<Kept>>,
     /// The mount of the drag begun last, while it may be called off.
     mount: Option<CalledOff>,
+    /// What the target under the pointer said last of the drag begun last.
+    taking: Option<Arc<Taking>>,
 }
 
 impl X11Sink {
@@ -122,6 +124,7 @@ impl X11Sink {
             grab: false,
             kept: None,
             mount: None,
+            taking: None,
         }
     }
 
@@ -197,16 +200,15 @@ impl X11Sink {
         let (log, grab) = (self.log, self.grab);
         let kept = Arc::new(Kept::default());
         let done = kept.clone();
+        let taking = Arc::new(Taking::default());
+        let said = taking.clone();
         thread::Builder::new()
             .name("drag-x11".into())
             .spawn(move || {
-                match Drag::open(paths, log, grab) {
+                match Drag::open(paths, log, grab, said, done.clone()) {
                     Ok(mut d) => {
                         d.ready = ready;
                         d.run(&ready_tx, &rx);
-                        if let Some(took) = d.took {
-                            done.landed(took);
-                        }
                     }
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
@@ -219,6 +221,7 @@ impl X11Sink {
             Ok(Ok(())) => {
                 self.cmds = Some(tx);
                 self.kept = Some(kept);
+                self.taking = Some(taking);
                 Ok(())
             }
             Ok(Err(e)) => Err(e),
@@ -286,6 +289,10 @@ impl DragSink for X11Sink {
 
     fn press_after_begin(&self) -> bool {
         true
+    }
+
+    fn taking(&self) -> Option<bool> {
+        self.taking.as_ref()?.get()
     }
 
     fn landing(&mut self, landing: Landing) {
@@ -414,10 +421,22 @@ struct Drag {
     /// How the drag ended, when that is known: the target took the drop,
     /// or nothing did.
     took: Option<bool>,
+    /// What the target under the pointer said last; see
+    /// [`DragSink::taking`].
+    taking: Arc<Taking>,
+    /// Told how the drag ended as soon as that is known, not once the
+    /// thread is done: a copy nothing is to read stops coming then.
+    kept: Arc<Kept>,
 }
 
 impl Drag {
-    fn open(paths: Vec<PathBuf>, log: Log, grab: bool) -> Result<Drag, String> {
+    fn open(
+        paths: Vec<PathBuf>,
+        log: Log,
+        grab: bool,
+        taking: Arc<Taking>,
+        kept: Arc<Kept>,
+    ) -> Result<Drag, String> {
         let (conn, screen) =
             RustConnection::connect(None).map_err(|e| format!("cannot open the X display: {e}"))?;
         let root = conn.setup().roots[screen].root;
@@ -440,6 +459,8 @@ impl Drag {
             release: None,
             ready: true,
             took: None,
+            taking,
+            kept,
         })
     }
 
@@ -603,7 +624,7 @@ impl Drag {
                     (self.log)(format_args!(
                         "drag: the button-down did not come; drag called off"
                     ));
-                    self.took = Some(false);
+                    self.took(false);
                     return;
                 }
                 Phase::Cancelled if waited >= RELEASE_WAIT => return,
@@ -673,6 +694,7 @@ impl Drag {
                     if e.type_ == self.atoms.status && Some(d[0]) == self.target.map(|t| t.window) {
                         self.accepted = d[1] & 1 != 0;
                         self.awaiting = None;
+                        self.taking.set(Some(self.accepted));
                         if let Some(time) = self.release.take() {
                             self.drop_or_leave(time, &mut since);
                         }
@@ -682,7 +704,7 @@ impl Drag {
                             "drag: dropped; the target {} it",
                             if accepted { "took" } else { "declined" }
                         ));
-                        self.took = Some(accepted);
+                        self.took(accepted);
                         return;
                     }
                 }
@@ -690,6 +712,15 @@ impl Drag {
                 XEvent::SelectionClear(_) if self.phase == Phase::Dropped => return,
                 _ => {}
             }
+        }
+    }
+
+    /// How the drag ended: the target took the drop, or nothing did. Told
+    /// once.
+    fn took(&mut self, took: bool) {
+        if self.took.is_none() {
+            self.took = Some(took);
+            self.kept.landed(took);
         }
     }
 
@@ -719,7 +750,7 @@ impl Drag {
 
     fn cancel(&mut self, since: &mut Instant) {
         if self.phase != Phase::Dropped {
-            self.took = Some(false);
+            self.took(false);
         }
         match self.phase {
             Phase::Armed => {
@@ -831,7 +862,12 @@ impl Drag {
                     [self.win, t.version << 24, self.atoms.uri_list, 0, 0],
                 );
                 self.target = Some(t);
+                // Until its status comes.
+                self.taking.set(None);
             }
+        }
+        if self.target.is_none() {
+            self.taking.set(Some(false));
         }
         if let Some(t) = self.target {
             let at = ((x as u16 as u32) << 16) | (y as u16 as u32);
@@ -863,7 +899,7 @@ impl Drag {
                 (self.log)(format_args!(
                     "drag: let go where nothing takes files; no drop"
                 ));
-                self.took = Some(false);
+                self.took(false);
                 self.leave();
                 self.phase = Phase::Cancelled;
             }

@@ -342,6 +342,10 @@ impl DragSink for Tracked {
         self.inner.files_in();
     }
 
+    fn taking(&self) -> Option<bool> {
+        self.inner.taking()
+    }
+
     fn landing(&mut self, landing: Landing) {
         self.inner.landing(landing);
     }
@@ -865,6 +869,10 @@ impl DragSink for Pressed {
 
     fn files_in(&mut self) {
         self.inner.files_in();
+    }
+
+    fn taking(&self) -> Option<bool> {
+        self.inner.taking()
     }
 
     fn landing(&mut self, landing: Landing) {
