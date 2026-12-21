@@ -13,7 +13,11 @@
 //!
 //! The strips show only while a button is down (looked at every
 //! [`POLL_MS`]): shown all the time, they would take clicks at the screen
-//! border, such as on a scroll bar or the taskbar.
+//! border, such as on a scroll bar or the taskbar. On a client a button the
+//! server holds near the border counts too ([`OnFiles::near`]), and while
+//! up the strips are put back on top at every poll.
+//!
+//! [`OnFiles::near`]: crate::source::OnFiles::near
 //!
 //! On a client ([`WinSource::holding`]) the button-up that ends a crossed
 //! drag is injected here after the crossing. There the strips stay up,
@@ -104,6 +108,36 @@ fn want_strips(down: bool, armed: &mut bool) -> bool {
     *armed
 }
 
+/// Where a held button is known from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Press {
+    Up,
+    /// Read here (`GetAsyncKeyState`) only.
+    Read,
+    /// Held by the server near the border only.
+    Server,
+    Both,
+}
+
+impl Press {
+    fn down(self) -> bool {
+        self != Press::Up
+    }
+}
+
+/// The button state the strips go by: `read` here, or on a client held by
+/// the server near the border both now (`near`) and at the poll before
+/// (`near_before`), so the press itself has landed before a strip comes up
+/// under it.
+fn press(read: bool, near: bool, near_before: bool) -> Press {
+    match (read, near && near_before) {
+        (false, false) => Press::Up,
+        (true, false) => Press::Read,
+        (false, true) => Press::Server,
+        (true, true) => Press::Both,
+    }
+}
+
 /// Holding strips ([`WinSource::holding`]): whether they should be up, and
 /// whether the crossing is over. Up while a button is down; after a
 /// crossing, also for [`HOLD_POLLS`] polls once no button is down. `up_polls`
@@ -140,7 +174,7 @@ mod imp {
     use std::thread::{self, JoinHandle};
 
     use windows_sys::Win32::Foundation::{
-        E_NOINTERFACE, E_POINTER, HWND, LPARAM, LRESULT, POINTL, RECT, S_OK, WPARAM,
+        E_NOINTERFACE, E_POINTER, HWND, LPARAM, LRESULT, POINT, POINTL, RECT, S_OK, WPARAM,
     };
     use windows_sys::Win32::Graphics::Gdi::{
         EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
@@ -160,16 +194,17 @@ mod imp {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GUITHREADINFO,
-        GetGUIThreadInfo, GetMessageW, GetSystemMetrics, HWND_TOPMOST, KillTimer, LWA_ALPHA,
-        MA_NOACTIVATE, MSG, PostMessageW, PostThreadMessageW, RegisterClassExW, SM_CXVIRTUALSCREEN,
-        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SWP_NOACTIVATE,
+        GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetSystemMetrics,
+        GetWindowThreadProcessId, HWND_TOPMOST, KillTimer, LWA_ALPHA, MA_NOACTIVATE, MSG,
+        PostMessageW, PostThreadMessageW, RegisterClassExW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
         SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, WM_APP,
         WM_KEYDOWN, WM_KEYUP, WM_MOUSEACTIVATE, WM_QUIT, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
     };
     use windows_sys::core::{BOOL, GUID, HRESULT};
 
-    use super::{POLL_MS, effect, hold_strips, strips, want_strips};
+    use super::{POLL_MS, Press, effect, hold_strips, press, strips, want_strips};
     use crate::source::{DragSource, Edge, OnFiles};
     use crate::{Log, Rect};
 
@@ -249,9 +284,10 @@ mod imp {
             let (tx, rx) = mpsc::sync_channel(1);
             let shared = self.shared.clone();
             let hold = self.hold;
+            let log = self.log;
             let thread = thread::Builder::new()
                 .name("drag-source".into())
-                .spawn(move || strip_thread(edges, hold, on_files, shared, tx))
+                .spawn(move || strip_thread(edges, hold, on_files, shared, log, tx))
                 .map_err(|e| format!("starting the drag thread: {e}"))?;
             match rx.recv() {
                 Ok(Ok(thread_id)) => {
@@ -360,6 +396,15 @@ mod imp {
         hold: bool,
         /// Polls since the buttons of a crossed drag went up (holding).
         up_polls: u32,
+        log: Log,
+        /// Where the strips are now, one per shown window.
+        rects: Vec<Rect>,
+        /// The button state of the last poll, and whether the server held
+        /// one near the border then.
+        press: Press,
+        near_before: bool,
+        /// A window over a strip was logged since the strips came up.
+        covered: bool,
     }
 
     impl Strips {
@@ -368,6 +413,13 @@ mod imp {
         fn show(&mut self) {
             let list = list_monitors();
             let rects = strips(&self.edges, virtual_screen(), &list);
+            if proto::status::verbose() {
+                (self.log)(format_args!(
+                    "file drag source: strips up at {rects:?} ({:?}), {}",
+                    self.press,
+                    front()
+                ));
+            }
             for (i, hwnd) in self.windows.iter().enumerate() {
                 // SAFETY: windows of this thread.
                 unsafe {
@@ -389,7 +441,9 @@ mod imp {
                     }
                 }
             }
+            self.rects = rects;
             self.shown = true;
+            self.covered = false;
         }
 
         fn hide(&mut self) {
@@ -397,14 +451,66 @@ mod imp {
                 // SAFETY: windows of this thread.
                 unsafe { ShowWindow(*hwnd, SW_HIDE) };
             }
+            if self.shown && proto::status::verbose() {
+                (self.log)(format_args!("file drag source: strips down"));
+            }
             self.shown = false;
         }
 
-        fn poll(&mut self, shared: &Shared) {
+        /// Puts the shown strips back on top: a window made topmost after
+        /// them would lie over them and take the drag.
+        fn keep_on_top(&mut self) {
+            for (hwnd, r) in self.windows.iter().zip(&self.rects) {
+                if !self.covered && proto::status::verbose() {
+                    let at = POINT {
+                        x: r.left + r.width() / 2,
+                        y: r.top + r.height() / 2,
+                    };
+                    // SAFETY: plain call.
+                    let over = unsafe { WindowFromPoint(at) };
+                    if over != *hwnd {
+                        self.covered = true;
+                        (self.log)(format_args!(
+                            "file drag source: the strip at {r:?} is not the window at its \
+                             middle, {}",
+                            describe(over)
+                        ));
+                    }
+                }
+                // SAFETY: a window of this thread.
+                unsafe {
+                    SetWindowPos(
+                        *hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    )
+                };
+            }
+        }
+
+        fn poll(&mut self, shared: &Shared, on_files: &OnFiles) {
             // SAFETY: plain calls. The high bit is "down now"; left and right
             // cover swapped buttons, since this reads the physical ones.
-            let down = unsafe { GetAsyncKeyState(VK_LBUTTON as i32) < 0 }
+            let read = unsafe { GetAsyncKeyState(VK_LBUTTON as i32) < 0 }
                 || unsafe { GetAsyncKeyState(VK_RBUTTON as i32) < 0 };
+            let near = self.hold && on_files.near();
+            let now = press(read, near, self.near_before);
+            self.near_before = near;
+            if now != self.press {
+                if proto::status::verbose() {
+                    (self.log)(format_args!(
+                        "file drag source: buttons {now:?} (read here {read}, held by the \
+                         server near the border {near}), {}",
+                        front()
+                    ));
+                }
+                self.press = now;
+            }
+            let down = now.down();
             let want = if self.hold {
                 let crossed = shared.crossed.load(Ordering::SeqCst);
                 let (want, over) = hold_strips(down, crossed, &mut self.up_polls);
@@ -422,8 +528,32 @@ mod imp {
                 self.show();
             } else if !want && self.shown {
                 self.hide();
+            } else if self.shown {
+                self.keep_on_top();
             }
         }
+    }
+
+    /// The window in front, for the log.
+    fn front() -> String {
+        // SAFETY: plain call.
+        format!("in front: {}", describe(unsafe { GetForegroundWindow() }))
+    }
+
+    /// The class and process of `hwnd`, for the log.
+    fn describe(hwnd: HWND) -> String {
+        if hwnd.is_null() {
+            return "no window".into();
+        }
+        let mut pid = 0u32;
+        let mut class = [0u16; 128];
+        // SAFETY: plain calls; the buffer is as long as said.
+        let len = unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32)
+        };
+        let class = String::from_utf16_lossy(&class[..len.max(0) as usize]);
+        format!("{class:?} of pid {pid}")
     }
 
     fn strip_thread(
@@ -431,6 +561,7 @@ mod imp {
         hold: bool,
         on_files: OnFiles,
         shared: Arc<Shared>,
+        log: Log,
         ready: mpsc::SyncSender<Result<u32, String>>,
     ) {
         // SAFETY: once on this thread, undone at the end of it.
@@ -452,7 +583,7 @@ mod imp {
         };
         // Fails harmlessly when a strip thread before this one registered it.
         unsafe { RegisterClassExW(&wc) };
-        let target = DropTarget::create(on_files, shared.clone());
+        let target = DropTarget::create(on_files, shared.clone(), log);
         let mut strips = Strips {
             windows: Vec::new(),
             shown: false,
@@ -460,6 +591,11 @@ mod imp {
             hold,
             up_polls: 0,
             edges,
+            log,
+            rects: Vec::new(),
+            press: Press::Up,
+            near_before: false,
+            covered: false,
         };
         let mut failure = None;
         for _ in 0..strips.edges.len() {
@@ -514,18 +650,21 @@ mod imp {
             None => {
                 // SAFETY: plain call.
                 let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
+                // SAFETY: this thread holds its reference on the target until
+                // the end of it.
+                let on_files = unsafe { &(*target).on_files };
                 // SAFETY: an ordinary message loop; dispatching also lets COM
                 // deliver the calls of other programs' drags to the target.
                 let mut msg: MSG = unsafe { zeroed() };
                 while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
                     if msg.hwnd.is_null() && msg.message == WM_TIMER && msg.wParam == timer {
-                        strips.poll(&shared);
+                        strips.poll(&shared, on_files);
                         continue;
                     }
                     if msg.hwnd.is_null() && msg.message == WM_CROSSED {
                         if strips.hold {
                             // Up (and refusing) while the button is down.
-                            strips.poll(&shared);
+                            strips.poll(&shared, on_files);
                         } else {
                             strips.armed = false;
                             strips.hide();
@@ -609,16 +748,18 @@ mod imp {
         shared: Arc<Shared>,
         /// The drag over a strip now carries files.
         files: Cell<bool>,
+        log: Log,
     }
 
     impl DropTarget {
-        fn create(on_files: OnFiles, shared: Arc<Shared>) -> *mut DropTarget {
+        fn create(on_files: OnFiles, shared: Arc<Shared>, log: Log) -> *mut DropTarget {
             Box::into_raw(Box::new(DropTarget {
                 vtbl: &DROP_TARGET_VTBL,
                 refs: AtomicU32::new(1),
                 on_files,
                 shared,
                 files: Cell::new(false),
+                log,
             }))
         }
 
@@ -682,6 +823,14 @@ mod imp {
             let files = !paths.is_empty();
             me.files.set(files);
             let crossed = me.shared.crossed.load(Ordering::SeqCst);
+            if proto::status::verbose() {
+                (me.log)(format_args!(
+                    "file drag source: a drag entered a strip with {} file(s), crossed {crossed}, \
+                     {}",
+                    paths.len(),
+                    front()
+                ));
+            }
             if files && !crossed {
                 let mut tid = 0u32;
                 // SAFETY: plain call; the caller is the drag's thread, in
@@ -976,6 +1125,25 @@ mod tests {
         assert!(!want_strips(false, &mut armed));
         assert!(armed);
         assert!(want_strips(true, &mut armed));
+    }
+
+    #[test]
+    fn a_button_the_server_holds_counts_from_the_second_poll() {
+        assert_eq!(press(false, false, false), Press::Up);
+        assert_eq!(press(true, false, false), Press::Read);
+        // Another program in front: Windows reads the button as up here.
+        assert_eq!(press(false, true, false), Press::Up, "not before it landed");
+        assert_eq!(press(false, true, true), Press::Server);
+        assert_eq!(press(true, true, true), Press::Both);
+        assert_eq!(press(false, false, true), Press::Up, "let go");
+        assert!(!Press::Up.down());
+        assert!(Press::Read.down() && Press::Server.down() && Press::Both.down());
+        // Held by the server only, the holding strips go up and stay up.
+        let mut up = 0;
+        assert_eq!(
+            hold_strips(press(false, true, true).down(), false, &mut up),
+            (true, false)
+        );
     }
 
     #[test]

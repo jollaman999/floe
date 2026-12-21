@@ -24,6 +24,16 @@
 //! started it: one ended without stopping its helper (killed, or crashed)
 //! is started again by the service manager, with a helper of its own, and
 //! two helpers would close each other's connections as well.
+//!
+//! The two sides look at what is in front and under the cursor each at
+//! its own moments: the helper every 100 ms while it waits for its turn,
+//! connecting at once, and the user's client every 200 ms. A raised window
+//! the cursor only passes over may be seen by the one and not the other,
+//! and the helper would take the turn while the user's client still holds
+//! it. Both sides take a change only once it held for [`STEADY`]
+//! ([`Steady`]).
+
+use std::time::{Duration, Instant};
 
 /// Which side asks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +64,64 @@ pub(crate) fn raised(level: Option<u32>) -> bool {
 /// else the integrity level of its process as [`raised`] takes it.
 pub(crate) fn dropped(front: Option<Option<u32>>, under: Option<Option<u32>>) -> bool {
     front.is_some_and(raised) || under.is_some_and(raised)
+}
+
+/// How long a window that drops the user's client's input must stay in
+/// front or under the cursor, or stay away, before a side takes the change.
+pub(crate) const STEADY: Duration = Duration::from_millis(500);
+
+/// [`dropped`] as both sides take it: a change counts once every look for
+/// [`STEADY`] saw it. A look after a pause longer than [`STEADY`] starts
+/// the count again, so a side that stopped looking (the service was not
+/// running) does not take a change it saw long before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Steady {
+    raised: bool,
+    /// When the looks started to see the other state.
+    changing: Option<Instant>,
+    /// The last look.
+    last: Option<Instant>,
+}
+
+impl Steady {
+    pub(crate) const fn new() -> Steady {
+        Steady {
+            raised: false,
+            changing: None,
+            last: None,
+        }
+    }
+
+    /// Takes a look at `now` that saw `raised`; returns the state taken.
+    pub(crate) fn step(&mut self, raised: bool, now: Instant) -> bool {
+        let paused = self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) > STEADY);
+        self.last = Some(now);
+        if raised == self.raised {
+            self.changing = None;
+            return self.raised;
+        }
+        let since = match self.changing {
+            Some(since) if !paused => since,
+            _ => *self.changing.insert(now),
+        };
+        if now.saturating_duration_since(since) >= STEADY {
+            self.raised = raised;
+            self.changing = None;
+        }
+        self.raised
+    }
+
+    /// The state taken.
+    pub(crate) fn raised(&self) -> bool {
+        self.raised
+    }
+
+    /// Whether the last look saw another state than the one taken.
+    pub(crate) fn changing(&self) -> bool {
+        self.changing.is_some()
+    }
 }
 
 /// Whether the helper's service, running or not (`running`) as process
@@ -211,6 +279,66 @@ mod tests {
         assert!(dropped(None, high));
         assert!(dropped(unknown, None));
         assert!(dropped(None, unknown));
+    }
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// What a side looking every `every` ms from `phase` ms takes at each
+    /// look, while `raised(t)` says what is there at `t` ms.
+    fn looks(every: u64, phase: u64, end: u64, raised: impl Fn(u64) -> bool) -> Vec<(u64, bool)> {
+        let start = Instant::now();
+        let mut steady = Steady::new();
+        (phase..end)
+            .step_by(every as usize)
+            .map(|t| (t, steady.step(raised(t), start + ms(t))))
+            .collect()
+    }
+
+    #[test]
+    fn a_raised_window_the_cursor_passes_over_moves_neither_side() {
+        // Raised from 1000 ms for 450 ms: the cursor passes over it.
+        let blip = |t: u64| (1000..1450).contains(&t);
+        for (every, phase) in [(100, 0), (100, 30), (200, 0), (200, 150), (40, 7)] {
+            let seen = looks(every, phase, 4000, blip);
+            assert!(
+                seen.iter().all(|(_, r)| !r),
+                "{every} ms from {phase}: {seen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_raised_window_that_stays_moves_both_sides_and_back() {
+        // Raised from 1000 ms to 3000 ms: an administrator's window.
+        let stays = |t: u64| (1000..3000).contains(&t);
+        for (every, phase) in [(100, 0), (100, 30), (200, 0), (200, 150)] {
+            let seen = looks(every, phase, 5000, stays);
+            let at = |t: u64| seen.iter().rev().find(|(s, _)| *s <= t).expect("a look").1;
+            assert!(!at(1400), "{every} from {phase}: not yet");
+            assert!(at(1500 + 2 * every), "{every} from {phase}: taken");
+            assert!(at(3400), "{every} from {phase}: still taken");
+            assert!(!at(3500 + 2 * every), "{every} from {phase}: let go");
+        }
+    }
+
+    #[test]
+    fn a_look_after_a_pause_counts_again() {
+        let start = Instant::now();
+        let mut s = Steady::new();
+        assert!(!s.step(true, start));
+        assert!(s.changing());
+        // Not looked at for a while (no service), then raised again.
+        assert!(!s.step(true, start + ms(2000)));
+        assert!(!s.step(true, start + ms(2400)));
+        assert!(s.step(true, start + ms(2500)));
+        assert!(!s.changing());
+        // Back and forth faster than STEADY: stays.
+        assert!(s.step(false, start + ms(2600)));
+        assert!(s.step(true, start + ms(2700)));
+        assert!(!s.changing());
+        assert!(s.step(false, start + ms(2800)));
     }
 
     #[test]

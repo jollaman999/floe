@@ -191,6 +191,65 @@ pub fn input_raised() -> bool {
     turn::dropped(front_level(), under_cursor_level())
 }
 
+/// [`input_raised`] as the turns take it (see `turn::Steady`), the same
+/// in both sides. Logs each change it takes, and with `FLOE_LOG=debug`
+/// each one it does not take yet, with the windows it saw.
+fn steady_raised() -> bool {
+    static STEADY: Mutex<turn::Steady> = Mutex::new(turn::Steady::new());
+    let raised = input_raised();
+    let mut steady = STEADY.lock().unwrap_or_else(|e| e.into_inner());
+    let (before, changing) = (steady.raised(), steady.changing());
+    let taken = steady.step(raised, Instant::now());
+    if taken != before {
+        eprintln!(
+            "{} client: a window above the user's integrity level {} the front or the cursor \
+             ({})",
+            crate::APP,
+            if taken { "came to" } else { "left" },
+            input_words()
+        );
+    } else if steady.changing() && !changing && proto::status::verbose() {
+        eprintln!(
+            "{} client: a window above the user's integrity level {} the front or the cursor, \
+             not taken until it holds for {} ms ({})",
+            crate::APP,
+            if raised { "came to" } else { "left" },
+            turn::STEADY.as_millis(),
+            input_words()
+        );
+    }
+    taken
+}
+
+/// The window in front and the one under the cursor, with their process
+/// and its integrity level, for the log.
+fn input_words() -> String {
+    fn words(window: HWND) -> String {
+        if window.is_null() {
+            return "none".into();
+        }
+        let mut pid = 0u32;
+        // SAFETY: a plain call.
+        unsafe { GetWindowThreadProcessId(window, &mut pid) };
+        match level_of(pid) {
+            Some(level) => format!("pid {pid} at {level:#x}"),
+            None => format!("pid {pid}, level not readable"),
+        }
+    }
+    let mut at = POINT { x: 0, y: 0 };
+    // SAFETY: plain calls; the point is written into a local.
+    let under = if unsafe { GetCursorPos(&mut at) } != 0 {
+        unsafe { WindowFromPoint(at) }
+    } else {
+        std::ptr::null_mut()
+    };
+    format!(
+        "in front: {}, under the cursor: {}",
+        words(unsafe { GetForegroundWindow() }),
+        words(under)
+    )
+}
+
 /// Whether this process is in the session at the console.
 pub(crate) fn on_console() -> bool {
     let mut mine = 0u32;
@@ -380,7 +439,7 @@ impl Turn for UserTurn {
         turn::mine(
             Who::User { service },
             input_desktop().as_deref(),
-            input_raised(),
+            steady_raised(),
             on_console(),
         )
     }
@@ -412,7 +471,7 @@ impl Turn for AgentTurn {
         turn::mine(
             Who::Agent { service },
             input_desktop().as_deref(),
-            input_raised(),
+            steady_raised(),
             on_console(),
         )
     }
@@ -485,7 +544,7 @@ impl Follow {
         if !self.name.eq_ignore_ascii_case(turn::USER_DESKTOP) {
             return true;
         }
-        let raised = input_raised();
+        let raised = steady_raised();
         if raised != self.raised {
             self.raised = raised;
             if raised {
