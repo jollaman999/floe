@@ -19,6 +19,13 @@
 //! copy tells it when the copy starts coming in (`Finished::Receiving`), and
 //! the drag waits up to [`ENTRIES_WAIT`] for it, holding its press back
 //! meanwhile. Without it by then, the drag begins as one whose drop waits.
+//!
+//! The copy of a drag is the core's to remove once the drag is over and the
+//! copy is in (see [`Copies`]): at once when the drag was called off, and
+//! when it dropped streamed, once the target is done reading it (what it
+//! reads through, a mount, placeholders or promised files, keeps the folder
+//! till then, see `clip::files::keep`). A copy dropped as paths stays for
+//! the next copy to remove: nothing tells when its target is done.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -43,6 +50,8 @@ pub const ENTRIES_WAIT: Duration = Duration::from_secs(1);
 const KEY_ESC: u32 = 1;
 /// Copies that ended before their `DragFiles` came, kept to match it.
 const EARLY_MAX: usize = 4;
+/// Copies of the drags that came last [`Copies`] keeps track of.
+const COPIES_MAX: usize = 8;
 /// How long a button-down right after an Enter waits for a `DragFiles`
 /// that may come after it (a server that sends the press first).
 pub const PRESS_WAIT: Duration = Duration::from_millis(50);
@@ -134,6 +143,94 @@ impl Drop for Lease {
         if let Some(f) = self.0.take() {
             f();
         }
+    }
+}
+
+/// Removes the folder `dir` of copy `id`; see [`Drag::removing`].
+pub type Remove = Arc<dyn Fn(u64, &Path) + Send + Sync>;
+
+/// Removes the copy folder `dir` on a thread of its own once nothing keeps
+/// it (`clip::files::remove_dir`); in place when no thread can be started.
+pub fn remove_later(dir: &Path) {
+    let theirs = dir.to_path_buf();
+    let spawned = thread::Builder::new()
+        .name("files-rm".into())
+        .spawn(move || clip::files::remove_dir(&theirs));
+    if spawned.is_err() {
+        clip::files::remove_dir(dir);
+    }
+}
+
+/// How the drag of a copy ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Over {
+    Dropped,
+    CalledOff,
+}
+
+/// What became of the copy of a drag.
+#[derive(Debug, Clone)]
+struct Leftover {
+    id: u64,
+    /// Where it comes in.
+    dir: PathBuf,
+    /// It came in whole.
+    is_in: bool,
+    /// Its drag began with `begin_streamed`: the target reads it through
+    /// what keeps its folder while it does.
+    streamed: bool,
+    over: Option<Over>,
+    /// Removed already.
+    removed: bool,
+}
+
+/// The copies of the drags that came last, newest last, each removed once
+/// its drag is over and it is in: when the drag was called off, or dropped
+/// streamed (see the module comment).
+struct Copies {
+    copies: VecDeque<Leftover>,
+    remove: Remove,
+}
+
+impl Copies {
+    /// The drag of copy `id`, coming into `dir`, came.
+    fn came(&mut self, id: u64, dir: &Path) {
+        self.copies.retain(|c| c.id != id);
+        if self.copies.len() == COPIES_MAX {
+            self.copies.pop_front();
+        }
+        self.copies.push_back(Leftover {
+            id,
+            dir: dir.to_path_buf(),
+            is_in: false,
+            streamed: false,
+            over: None,
+            removed: false,
+        });
+    }
+
+    /// Changes what is known of copy `id`, if its drag came, and removes it
+    /// when the time came.
+    fn with(&mut self, id: u64, f: impl FnOnce(&mut Leftover)) {
+        let Some(c) = self.copies.iter_mut().find(|c| c.id == id) else {
+            return;
+        };
+        f(c);
+        let gone = match c.over {
+            Some(Over::CalledOff) => true,
+            Some(Over::Dropped) => c.streamed,
+            None => false,
+        };
+        if c.is_in && gone && !c.removed {
+            c.removed = true;
+            (self.remove)(id, &c.dir);
+        }
+    }
+
+    fn over(&mut self, id: u64, over: Over) {
+        self.with(id, |c| {
+            c.over.get_or_insert(over);
+        });
     }
 }
 
@@ -335,6 +432,8 @@ pub struct Drag {
     /// Copies that ended before their `DragFiles` came, newest last: the
     /// file channel is a connection of its own.
     early: VecDeque<(u64, bool)>,
+    /// What became of the copies of the drags that came, to remove them.
+    copies: Arc<Mutex<Copies>>,
 }
 
 impl Drag {
@@ -355,7 +454,26 @@ impl Drag {
             after_enter: None,
             press: None,
             early: VecDeque::new(),
+            copies: Arc::new(Mutex::new(Copies {
+                copies: VecDeque::new(),
+                remove: Arc::new(|_, dir| remove_later(dir)),
+            })),
         }
+    }
+
+    /// Removes the copies of its drags with `remove` (see the module
+    /// comment) instead of [`remove_later`] alone.
+    pub fn removing(self, remove: Remove) -> Drag {
+        lock(&self.copies).remove = remove;
+        self
+    }
+
+    fn copy(&self, id: u64, f: impl FnOnce(&mut Leftover)) {
+        lock(&self.copies).with(id, f);
+    }
+
+    fn over(&self, id: u64, over: Over) {
+        lock(&self.copies).over(id, over);
     }
 
     #[cfg(test)]
@@ -402,6 +520,9 @@ impl Drag {
                 a.begun = true;
                 let id = a.id;
                 lock(&self.sink).keep(self.host.lease(id));
+                if feed.is_some() {
+                    lock(&self.copies).with(id, |c| c.streamed = true);
+                }
                 match feed {
                     Some(f) => {
                         let size = clip::files::notice::size_text(f.total());
@@ -420,6 +541,7 @@ impl Drag {
                 self.host
                     .log(format_args!("drag of copy {id:016x} refused: {e}"));
                 self.active = None;
+                self.over(id, Over::CalledOff);
                 (self.reply)(Msg::DragCancel { transfer_id: id });
             }
             _ => {}
@@ -496,6 +618,12 @@ impl Drag {
             self.call_off(Why::Here, "a new drag came");
         }
         self.after_enter = None;
+        if let Some(d) = dir {
+            let is_in = self.early.iter().any(|&(e, ok)| e == id && ok);
+            let mut c = lock(&self.copies);
+            c.came(id, d);
+            c.with(id, |c| c.is_in = is_in);
+        }
         let paths = match dir {
             Some(d) => paths_in(d, names).map(|p| (p, d)),
             None => Err("file copy is off".into()),
@@ -506,6 +634,7 @@ impl Drag {
                 self.host
                     .log(format_args!("drag of copy {id:016x} refused: {e}"));
                 self.let_press_go();
+                self.over(id, Over::CalledOff);
                 (self.reply)(Msg::DragCancel { transfer_id: id });
                 return;
             }
@@ -664,6 +793,11 @@ impl Drag {
             Finished::ReceiveFailed { id, .. } => (*id, false),
             _ => return false,
         };
+        // Before its drag may end in here (a drop that waited for it), as
+        // one whose copy is in.
+        if ok {
+            self.copy(id, |c| c.is_in = true);
+        }
         self.heard.retain(|(h, _)| *h != id);
         if let Some(i) = self.flowing.iter().position(|f| f.id() == id) {
             let feed = self.flowing.remove(i).expect("found above");
@@ -836,6 +970,7 @@ impl Drag {
             .log(format_args!("files of copy {:016x} in: dropping", a.id));
         self.button(button, false);
         lock(&self.sink).dropped();
+        self.over(a.id, Over::Dropped);
     }
 
     /// Drops the active drag, begun with `begin_streamed`, while its files
@@ -850,6 +985,7 @@ impl Drag {
         ));
         self.button(button, false);
         lock(&self.sink).dropped();
+        self.over(a.id, Over::Dropped);
         if let Some(f) = a.feed {
             self.flowing.push_back(f);
         }
@@ -890,6 +1026,7 @@ impl Drag {
         if let Some((button, _)) = a.held {
             self.button(button, false);
         }
+        self.over(a.id, Over::CalledOff);
         if why == Why::Here {
             (self.reply)(Msg::DragCancel { transfer_id: a.id });
         }
@@ -2134,5 +2271,128 @@ pub(crate) mod tests {
         assert_eq!(leases(44), 0);
         d.files(45, &names, None);
         assert_eq!(leases(45), 0);
+    }
+
+    /// A folder of its own under the temporary folder, removed with it.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Scratch {
+            let p = std::env::temp_dir().join(format!(
+                "floe-dnd-{name}-{}-{:?}",
+                std::process::id(),
+                thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Scratch(p)
+        }
+
+        /// The folder copy `id` comes into, with `a.txt` in it.
+        fn copy(&self, id: u64) -> PathBuf {
+            let dir = self.0.join(clip::files::dir_name(id));
+            std::fs::create_dir_all(dir.join("folder")).unwrap();
+            std::fs::write(dir.join("a.txt"), b"alpha").unwrap();
+            dir
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Whether `dir` is gone within a few seconds (it goes on a thread of
+    /// its own).
+    fn goes(dir: &Path) -> bool {
+        let until = Instant::now() + Duration::from_secs(5);
+        while dir.exists() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(10));
+        }
+        !dir.exists()
+    }
+
+    /// Whether `dir` is still there a little while later.
+    fn stays(dir: &Path) -> bool {
+        thread::sleep(Duration::from_millis(300));
+        dir.exists()
+    }
+
+    fn received_in(id: u64, dir: &Path) -> Finished {
+        Finished::Received {
+            id,
+            paths: vec![dir.join("a.txt"), dir.join("folder")],
+        }
+    }
+
+    #[test]
+    fn the_copy_of_a_drag_called_off_goes_once_it_is_in() {
+        let t = Scratch::new("leftover-off");
+        let dir = t.copy(42);
+        let mut r = rig();
+        let now = Instant::now();
+        r.drag.files(42, &names(), Some(&dir));
+        assert_eq!(r.drag.cmd(DOWN, now), None);
+        let esc = Cmd::Key {
+            code: KEY_ESC,
+            down: true,
+        };
+        assert_eq!(r.drag.cmd(esc, now), Some(esc));
+        assert_eq!(r.calls().last(), Some(&Call::Cancel));
+        assert!(dir.exists(), "still coming");
+        r.drag.finished(&received_in(42, &dir));
+        assert!(goes(&dir), "nothing drops it");
+
+        // Called off by the server once in: removed at once.
+        let dir = t.copy(43);
+        r.drag.files(43, &names(), Some(&dir));
+        assert_eq!(r.drag.cmd(DOWN, now), None);
+        assert!(r.drag.finished(&received_in(43, &dir)));
+        assert!(stays(&dir), "the drag goes on");
+        r.drag.server_cancel(43);
+        assert!(goes(&dir));
+
+        // In before its `DragFiles` came, then called off: at once.
+        let dir = t.copy(44);
+        assert!(!r.drag.finished(&received_in(44, &dir)));
+        r.drag.files(44, &names(), Some(&dir));
+        assert_eq!(r.drag.cmd(DOWN, now), None);
+        assert_eq!(r.drag.cmd(esc, now), Some(esc));
+        assert!(goes(&dir));
+    }
+
+    #[test]
+    fn the_copy_of_a_streamed_drop_goes_once_its_target_let_go_of_it() {
+        let t = Scratch::new("leftover-streamed");
+        let dir = t.copy(42);
+        let sink = streaming();
+        let feed = sink.feed.clone();
+        let mut r = rig_with(sink);
+        let now = Instant::now();
+        r.drag.files_at(42, &names(), Some(&dir), now);
+        assert_eq!(r.drag.cmd(DOWN, now), None);
+        r.drag.receiving(42, &entries(5), now);
+        assert_eq!(r.drag.cmd(UP, now), None);
+        assert_eq!(ids(&r), ["streamed", "dropped"]);
+        assert!(r.drag.finished(&received_in(42, &dir)));
+        // The target reads it through what keeps the feed (a mount).
+        assert!(stays(&dir), "kept while read");
+        lock(&feed).take();
+        assert!(goes(&dir), "removed once read");
+    }
+
+    #[test]
+    fn the_copy_of_a_drop_of_its_paths_stays_for_its_target() {
+        let t = Scratch::new("leftover-plain");
+        let dir = t.copy(42);
+        let mut r = rig();
+        let now = Instant::now();
+        r.drag.files(42, &names(), Some(&dir));
+        assert_eq!(r.drag.cmd(DOWN, now), None);
+        assert!(r.drag.finished(&received_in(42, &dir)));
+        assert_eq!(r.drag.cmd(UP, now), None);
+        assert_eq!(r.calls().last(), Some(&Call::Dropped));
+        assert!(stays(&dir), "its target reads the paths");
     }
 }

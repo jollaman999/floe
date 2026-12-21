@@ -22,12 +22,12 @@
 //! A drag called off here is told to the hub ([`CalledOff`]), which stops
 //! its copy where it comes from if it is still coming.
 //!
-//! The copy is the sink's to remove once its drag is over and it is in
-//! (see [`Copies`]): at once when the drag was called off, and when it
-//! dropped while it came, once the target is done reading it (the mount it
+//! The copy is the core's to remove once its drag is over and it is in
+//! (see `dnd::sink`): at once when the drag was called off, and when it
+//! dropped streamed, once the target is done reading it (the mount it
 //! reads through keeps the folder till then, see `clip::files::keep`). A
-//! copy dropped as files of their own, all in before the drag began, stays
-//! for the next copy to remove: nothing tells when its target is done.
+//! copy dropped as files of their own stays for the next copy to remove:
+//! nothing tells when its target is done.
 //!
 //! On macOS the sink is the clients' (`dnd::sink_mac`): the press lands on
 //! its panel under the cursor and starts an `NSDraggingSession` there. Its
@@ -58,7 +58,7 @@ use std::thread;
 
 use clip::files::{Finished, Reason, Watcher};
 use dnd::Log;
-use dnd::sink::{Drag, DragCtl, DragSink, Host, Input, SharedSink};
+use dnd::sink::{Drag, DragCtl, DragSink, Host, Input, Remove, SharedSink};
 use dnd::stream::Feed;
 use proto::Msg;
 
@@ -290,119 +290,11 @@ fn bit(button: u8) -> u32 {
     1u32.checked_shl(u32::from(button)).unwrap_or(0)
 }
 
-/// How the drag of a copy ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Over {
-    Dropped,
-    CalledOff,
-}
-
-/// What became of the copy of a drag that came over.
-#[derive(Debug, Clone, Copy)]
-struct Leftover {
-    id: u64,
-    /// It came in whole.
-    is_in: bool,
-    /// Its drag began with `begin_streamed`: the target reads it through a
-    /// mount, which keeps its folder while it does.
-    streamed: bool,
-    over: Option<Over>,
-    /// Removed already.
-    removed: bool,
-}
-
-/// The copies of the drags that came last, the one begun last at the back,
-/// each removed once its drag is over and it is in: when the drag was
-/// called off, or dropped streaming (see the module comment).
-struct Copies {
-    copies: VecDeque<Leftover>,
-    /// Removes the received copy of an id.
-    remove: Box<dyn Fn(u64) + Send>,
-}
-
-impl Copies {
-    fn new(remove: Box<dyn Fn(u64) + Send>) -> Copies {
-        Copies {
-            copies: VecDeque::new(),
-            remove,
-        }
-    }
-
-    fn of(&mut self, id: u64) -> &mut Leftover {
-        let i = match self.copies.iter().position(|c| c.id == id) {
-            Some(i) => i,
-            None => {
-                if self.copies.len() == CALLED_OFF_MAX {
-                    self.copies.pop_front();
-                }
-                self.copies.push_back(Leftover {
-                    id,
-                    is_in: false,
-                    streamed: false,
-                    over: None,
-                    removed: false,
-                });
-                self.copies.len() - 1
-            }
-        };
-        &mut self.copies[i]
-    }
-
-    /// The drag of copy `id` came: it is the one begun last.
-    fn came(&mut self, id: u64) {
-        let c = *self.of(id);
-        self.copies.retain(|o| o.id != id);
-        self.copies.push_back(c);
-    }
-
-    /// The drag begun last began (`streamed` said) or dropped.
-    fn last(&mut self, f: impl FnOnce(&mut Leftover)) {
-        if let Some(c) = self.copies.back_mut() {
-            f(c);
-            let id = c.id;
-            self.settle(id);
-        }
-    }
-
-    fn over(&mut self, id: u64, over: Over) {
-        let c = self.of(id);
-        c.over.get_or_insert(over);
-        self.settle(id);
-    }
-
-    fn is_in(&mut self, id: u64) {
-        self.of(id).is_in = true;
-        self.settle(id);
-    }
-
-    /// Removes copy `id` when the time came.
-    fn settle(&mut self, id: u64) {
-        let Some(c) = self.copies.iter_mut().find(|c| c.id == id) else {
-            return;
-        };
-        let gone = match c.over {
-            Some(Over::CalledOff) => true,
-            Some(Over::Dropped) => c.streamed,
-            None => false,
-        };
-        if c.is_in && gone && !c.removed {
-            c.removed = true;
-            (self.remove)(id);
-        }
-    }
-
-    /// Whether copy `id` came in whole.
-    fn came_in(&self, id: u64) -> bool {
-        self.copies.iter().any(|c| c.id == id && c.is_in)
-    }
-}
-
-/// A [`DragSink`] that says whether its drag goes on, and how it ended.
+/// A [`DragSink`] that says whether its drag goes on.
 struct Tracked {
     inner: Box<dyn DragSink>,
     dragging: Arc<AtomicBool>,
     sinking: Sinking,
-    copies: Arc<Mutex<Copies>>,
 }
 
 impl Tracked {
@@ -426,15 +318,10 @@ impl DragSink for Tracked {
     fn begin_streamed(&mut self, paths: Vec<PathBuf>, feed: Arc<Feed>) -> Result<(), String> {
         let r = self.inner.begin_streamed(paths, feed);
         self.set(r.is_ok());
-        if r.is_ok() {
-            lock(&self.copies).last(|c| c.streamed = true);
-        }
         r
     }
 
     fn cancel(&mut self) {
-        // The core says which copy it called off (`Msg::DragCancel`): this
-        // may be the drag before the one begun last.
         self.inner.cancel();
         self.set(false);
     }
@@ -442,9 +329,6 @@ impl DragSink for Tracked {
     fn dropped(&mut self) {
         self.inner.dropped();
         self.set(false);
-        lock(&self.copies).last(|c| {
-            c.over.get_or_insert(Over::Dropped);
-        });
     }
 
     fn press_after_begin(&self) -> bool {
@@ -476,10 +360,13 @@ struct Dropper<H> {
     /// Copies called off before their drag came, newest last: the hub's
     /// calls and the capture's are not in step.
     called_off: VecDeque<u64>,
-    /// What became of the copies of the drags that came, to remove them.
-    copies: Arc<Mutex<Copies>>,
+    /// The copies in whole of the drags that came last, newest last: one
+    /// called off before is not stopped where it comes from.
+    ins: Arc<Mutex<VecDeque<u64>>>,
     /// Where the core tells of a drag it called off.
     told: Arc<Mutex<Option<CalledOff>>>,
+    /// How the core removes the copies of its drags.
+    remove: Arc<Mutex<Remove>>,
 }
 
 impl<H: Host + Clone + 'static> Dropper<H> {
@@ -490,51 +377,47 @@ impl<H: Host + Clone + 'static> Dropper<H> {
         sinking: Sinking,
     ) -> Result<Self, String> {
         let dragging = Arc::new(AtomicBool::new(false));
-        let remove = {
-            let (root, host) = (root.clone(), Mutex::new(host.clone()));
-            Box::new(move |id: u64| {
-                let Some(root) = &root else {
-                    return;
-                };
+        let remove: Arc<Mutex<Remove>> = {
+            let host = Mutex::new(host.clone());
+            Arc::new(Mutex::new(Arc::new(move |id, dir| {
                 lock(&host).log(format_args!(
                     "file drag from a client: copy {id:016x} removed once nothing reads it"
                 ));
-                let dir = root.join(clip::files::dir_name(id));
-                let _ = thread::Builder::new()
-                    .name("files-rm".into())
-                    .spawn(move || clip::files::remove_dir(&dir));
-            })
+                dnd::sink::remove_later(dir);
+            })))
         };
-        let copies = Arc::new(Mutex::new(Copies::new(remove)));
         let tracked: Box<dyn DragSink> = Box::new(Tracked {
             inner: sink,
             dragging: dragging.clone(),
             sinking,
-            copies: copies.clone(),
         });
         let (log, told_to) = (host.clone(), Arc::new(Mutex::new(None::<CalledOff>)));
+        let ins = Arc::new(Mutex::new(VecDeque::new()));
         // The core tells the server of a drag it calls off: the hub stops
-        // the copy if it still comes, and the copy goes once it is in.
+        // the copy if it still comes (the core removes it once it is in).
         let reply = {
-            let (copies, told) = (copies.clone(), told_to.clone());
+            let (ins, told) = (ins.clone(), told_to.clone());
             Box::new(move |m: Msg| {
                 if let Msg::DragCancel { transfer_id } = m {
                     log.log(format_args!(
                         "file drag from a client: drop of copy {transfer_id:016x} called off here"
                     ));
-                    let still_coming = {
-                        let mut c = lock(&copies);
-                        c.over(transfer_id, Over::CalledOff);
-                        !c.came_in(transfer_id)
-                    };
+                    let still_coming = !lock(&ins).contains(&transfer_id);
                     if still_coming && let Some(f) = &*lock(&told) {
                         f(transfer_id);
                     }
                 }
             })
         };
+        let removing: Remove = {
+            let remove = remove.clone();
+            Arc::new(move |id, dir| {
+                let f = lock(&remove).clone();
+                f(id, dir);
+            })
+        };
         let sink: SharedSink = Arc::new(Mutex::new(tracked));
-        let ctl = DragCtl::start(Drag::new(sink.clone(), host.clone(), reply))
+        let ctl = DragCtl::start(Drag::new(sink.clone(), host.clone(), reply).removing(removing))
             .map_err(|e| format!("starting the drag timer: {e}"))?;
         let watcher = ctl.watcher();
         Ok(Dropper {
@@ -548,8 +431,9 @@ impl<H: Host + Clone + 'static> Dropper<H> {
             dragging,
             started: None,
             called_off: VecDeque::new(),
-            copies,
+            ins,
             told: told_to,
+            remove,
         })
     }
 
@@ -586,9 +470,6 @@ impl<H: Host + Clone + 'static> Dropper<H> {
             .as_ref()
             .map(|r| r.join(clip::files::dir_name(id)));
         self.started = Some(id);
-        // Before the core hears of it: a sink that streams may begin it
-        // right away.
-        lock(&self.copies).came(id);
         self.ctl.files(id, &names, dir.as_deref());
         match self.ctl.cmd(Input::Button { button, down: true }) {
             // The core put the press in itself.
@@ -610,11 +491,14 @@ impl<H: Host + Clone + 'static> Dropper<H> {
     }
 
     fn files(&mut self, id: u64, paths: Vec<PathBuf>) {
-        // Its drag may end in here (a drop that waited for it), as one
-        // whose copy is in.
-        lock(&self.copies).of(id).is_in = true;
+        {
+            let mut ins = lock(&self.ins);
+            if ins.len() == CALLED_OFF_MAX {
+                ins.pop_front();
+            }
+            ins.push_back(id);
+        }
         let taken = (self.watcher)(&Finished::Received { id, paths });
-        lock(&self.copies).is_in(id);
         if !taken {
             self.log(format_args!(
                 "file drag from a client: files of copy {id:016x} in before its drag, or without one"
@@ -1434,7 +1318,10 @@ mod tests {
     fn removals(d: &Dropper<FakeHost>) -> (Arc<Mutex<Vec<u64>>>, Arc<Mutex<Vec<u64>>>) {
         let (removed, told) = (Arc::default(), Arc::default());
         let r: Arc<Mutex<Vec<u64>>> = Arc::clone(&removed);
-        lock(&d.copies).remove = Box::new(move |id| lock(&r).push(id));
+        *lock(&d.remove) = Arc::new(move |id, dir| {
+            assert_eq!(dir, root().join(clip::files::dir_name(id)));
+            lock(&r).push(id);
+        });
         let t: Arc<Mutex<Vec<u64>>> = Arc::clone(&told);
         *lock(&d.told) = Some(Arc::new(move |id| lock(&t).push(id)));
         (removed, told)

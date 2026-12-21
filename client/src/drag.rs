@@ -4,10 +4,9 @@
 
 use std::fmt;
 use std::path::PathBuf;
-#[cfg(target_os = "linux")]
 use std::sync::Arc;
 
-use dnd::sink::{Command, DragSink, Host, Input, Lease};
+use dnd::sink::{Command, DragSink, Host, Input, Lease, Remove};
 
 use crate::drag_out::OwnDrags;
 use crate::inject::{Cmd, CmdSender};
@@ -65,6 +64,17 @@ pub(crate) fn open_sink(cmds: &CmdSender) -> Box<dyn DragSink> {
     {
         Box::new(NoSink)
     }
+}
+
+/// Removes the copies of the drags from the server once the drag core is
+/// done with them (see `dnd::sink`), and logs it.
+pub(crate) fn remover() -> Remove {
+    Arc::new(|id, dir| {
+        log(format!(
+            "copy {id:016x} of a drag from the server removed once nothing reads it"
+        ));
+        dnd::sink::remove_later(dir);
+    })
 }
 
 impl Command for Cmd {

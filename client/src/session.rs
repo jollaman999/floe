@@ -587,13 +587,16 @@ impl Connection {
                 cmds: inj.cmds.clone(),
                 own: drag_out.own_drags(),
             };
-            Arc::new(DragCtl::start(Drag::new(
-                sink.clone(),
-                host,
-                Box::new(move |m| {
-                    let _ = out.send(Out::Send(m));
-                }),
-            ))?)
+            Arc::new(DragCtl::start(
+                Drag::new(
+                    sink.clone(),
+                    host,
+                    Box::new(move |m| {
+                        let _ = out.send(Out::Send(m));
+                    }),
+                )
+                .removing(crate::drag::remover()),
+            )?)
         };
         if let Some(files) = inj.clip.as_ref().and_then(|l| l.files()) {
             files.watch(drag.watcher());
