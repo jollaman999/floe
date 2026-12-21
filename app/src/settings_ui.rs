@@ -5295,14 +5295,14 @@ impl eframe::App for InfoApp {
     }
 }
 
-/// Opens the info window, or brings the open one to the front.
-pub fn run_info() -> ExitCode {
+/// Opens the info window through `display` ([`choose_display`]), or brings
+/// the open one to the front.
+pub fn run_info(display: Display) -> ExitCode {
     let Some(single) = single_window(INFO_WINDOW) else {
         return ExitCode::SUCCESS;
     };
     #[cfg(target_os = "linux")]
     crate::install::ensure_window_icon();
-    let display = choose_display();
     let lang = crate::config::path()
         .and_then(|p| crate::config::load_keeping_secret(&p).ok())
         .and_then(|(c, _)| c.language)
@@ -5416,27 +5416,18 @@ fn started_note(lang: Lang, started: crate::install::Started) -> String {
     }
 }
 
-/// `WAYLAND_DISPLAY` as this process got it, when the settings window took
-/// it away to open through X11: what it starts needs the Wayland session.
-static HIDDEN_WAYLAND: std::sync::OnceLock<std::ffi::OsString> = std::sync::OnceLock::new();
-
-/// See [`HIDDEN_WAYLAND`].
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn hidden_wayland_display() -> Option<&'static std::ffi::OsString> {
-    HIDDEN_WAYLAND.get()
-}
-
-pub fn run(args: &[String]) -> ExitCode {
-    run_settings(args, false)
+/// The settings window, opened through `display` ([`choose_display`]).
+pub fn run(args: &[String], display: Display) -> ExitCode {
+    run_settings(args, display, false)
 }
 
 /// The settings window of the program run with no arguments, whose settings
 /// are not enough to run yet: it starts the server or client once they are.
-pub fn run_until_ready() -> ExitCode {
-    run_settings(&[], true)
+pub fn run_until_ready(display: Display) -> ExitCode {
+    run_settings(&[], display, true)
 }
 
-fn run_settings(args: &[String], start_when_ready: bool) -> ExitCode {
+fn run_settings(args: &[String], display: Display, start_when_ready: bool) -> ExitCode {
     let Some(single) = single_window(SETTINGS_WINDOW) else {
         eprintln!("floe settings: the settings window is open already");
         return ExitCode::SUCCESS;
@@ -5465,12 +5456,6 @@ fn run_settings(args: &[String], start_when_ready: bool) -> ExitCode {
         Some(p) => eprintln!("settings file: {}", p.display()),
         None => eprintln!("no settings folder: set HOME (APPDATA on Windows)"),
     }
-    let display = choose_display();
-    if display.via_x11
-        && let Some(w) = &display.wayland
-    {
-        let _ = HIDDEN_WAYLAND.set(w.clone());
-    }
     let mut app = SettingsApp::with_running(path, running);
     app.single = Some(single);
     app.start_when_ready = start_when_ready;
@@ -5491,63 +5476,160 @@ fn run_settings(args: &[String], start_when_ready: bool) -> ExitCode {
     closed(&display, drawn.get(), false, result)
 }
 
-/// Set for a window's process started again to open it through Wayland,
-/// for that process only: what opening it through X11 said, a line each.
-const X11_FAILED: &str = "FLOE_X11_FAILED";
+/// `WAYLAND_DISPLAY` as this process got it, when it was taken away to open
+/// the window through X11 ([`choose_display`]): what the window starts
+/// needs the Wayland session.
+static HIDDEN_WAYLAND: std::sync::OnceLock<std::ffi::OsString> = std::sync::OnceLock::new();
+
+/// See [`HIDDEN_WAYLAND`].
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn hidden_wayland_display() -> Option<&'static std::ffi::OsString> {
+    HIDDEN_WAYLAND.get()
+}
+
+/// What a window opens through on Linux, where X11 and Wayland both are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Backend {
+    X11,
+    Wayland,
+}
+
+impl Backend {
+    fn other(self) -> Self {
+        match self {
+            Backend::X11 => Backend::Wayland,
+            Backend::Wayland => Backend::X11,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Backend::X11 => "X11",
+            Backend::Wayland => "Wayland",
+        }
+    }
+}
+
+/// Set for a window's process started again to open it the other way, for
+/// that process only (`main` takes it out of the environment): the way
+/// that failed on the first line, then what it said, a line each.
+pub const WINDOW_FAILED: &str = "FLOE_WINDOW_FAILED";
+
+/// What [`WINDOW_FAILED`] said when this process started.
+static FAILED_BEFORE: std::sync::OnceLock<(Backend, String)> = std::sync::OnceLock::new();
+
+/// Keeps what [`WINDOW_FAILED`] said, `text`, for the window this process
+/// opens.
+pub fn window_failed_before(text: &std::ffi::OsStr) {
+    if let Some(failed) = window_failed(&text.to_string_lossy()) {
+        let _ = FAILED_BEFORE.set(failed);
+    }
+}
+
+/// [`WINDOW_FAILED`] for a window that failed through `way` with `errors`.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn window_failed_text(way: Backend, errors: &[String]) -> String {
+    std::iter::once(way.name())
+        .chain(errors.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The way and what it said, from [`window_failed_text`].
+fn window_failed(text: &str) -> Option<(Backend, String)> {
+    let (way, said) = text.split_once('\n').unwrap_or((text, ""));
+    let way = [Backend::X11, Backend::Wayland]
+        .into_iter()
+        .find(|b| b.name() == way)?;
+    Some((way, said.to_string()))
+}
 
 /// Where the window of this process opens.
-#[derive(Debug, Default)]
-struct Display {
-    /// `WAYLAND_DISPLAY` as this process got it.
-    wayland: Option<std::ffi::OsString>,
-    /// Whether it opens through X11, with `WAYLAND_DISPLAY` taken away.
-    via_x11: bool,
-    /// What [`X11_FAILED`] said: the window opens through Wayland.
-    x11_failed: Option<String>,
+#[derive(Debug, Default, PartialEq)]
+pub struct Display {
+    /// What it opens through; winit's own choice with `None`, where only
+    /// one of them is there.
+    through: Option<Backend>,
+    /// Whether the window opens the other way in a new process when this
+    /// way gives none ([`other_way`]): this is the first way tried.
+    other_next: bool,
+    /// What the way tried in the process before said, a line each.
+    failed_before: Option<String>,
 }
 
-/// Chooses where the window of this process opens: through X11 where
-/// [`prefer_x11`] says so, unless it failed there and this process was
-/// started again for Wayland.
-fn choose_display() -> Display {
-    let wayland = std::env::var_os("WAYLAND_DISPLAY");
-    let x11_failed = std::env::var_os(X11_FAILED).map(|s| s.to_string_lossy().into_owned());
-    if x11_failed.is_some() {
-        // SAFETY: no other thread exists yet in this process.
-        unsafe { std::env::remove_var(X11_FAILED) };
-    }
-    let x11 = std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty());
-    let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
-    let via_x11 = cfg!(target_os = "linux")
-        && x11_failed.is_none()
-        && wayland.is_some()
-        && prefer_x11(desktop.as_deref(), x11);
-    if via_x11 {
-        // SAFETY: no other thread exists yet in this process.
+/// Chooses where the window of this process opens ([`display_for`]), and
+/// takes `WAYLAND_DISPLAY` away where that is X11: winit opens through
+/// Wayland while it is set.
+///
+/// # Safety
+///
+/// No other thread may exist yet in this process: it changes the
+/// environment, which another thread may be reading.
+pub unsafe fn choose_display() -> Display {
+    let set = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+    let display = display_for(
+        cfg!(target_os = "linux"),
+        set("WAYLAND_DISPLAY"),
+        set("DISPLAY"),
+        std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
+        FAILED_BEFORE.get(),
+    );
+    if display.through == Some(Backend::X11)
+        && let Some(w) = std::env::var_os("WAYLAND_DISPLAY")
+    {
+        let _ = HIDDEN_WAYLAND.set(w);
+        // SAFETY: the caller makes sure no other thread exists yet.
         unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
     }
+    display
+}
+
+/// [`choose_display`] on Linux (`linux`) with a Wayland display (`wayland`)
+/// and an X display (`x11`) in `desktop`: through X11 where [`prefer_x11`]
+/// says so, else through Wayland; the other way where this process was
+/// started again after the one before `failed` that way.
+fn display_for(
+    linux: bool,
+    wayland: bool,
+    x11: bool,
+    desktop: Option<&str>,
+    failed: Option<&(Backend, String)>,
+) -> Display {
+    let failed_before = failed.map(|(_, said)| said.clone());
+    if !(linux && wayland && x11) {
+        return Display {
+            failed_before,
+            ..Default::default()
+        };
+    }
+    let (through, other_next) = match failed {
+        Some((way, _)) => (way.other(), false),
+        None if prefer_x11(desktop, x11) => (Backend::X11, true),
+        None => (Backend::Wayland, true),
+    };
     Display {
-        wayland,
-        via_x11,
-        x11_failed,
+        through: Some(through),
+        other_next,
+        failed_before,
     }
 }
 
-/// The Wayland display to open the window through in a new process, when
-/// it opened through X11 (`display`) and no window was `drawn`. winit makes
-/// one event loop a process, so that X11 failed to give one (Xwayland
-/// without its XAUTHORITY) leaves this process none to open Wayland with.
-fn through_wayland_next(display: &Display, drawn: bool) -> Option<&std::ffi::OsStr> {
-    if !display.via_x11 || drawn {
+/// The way to open the window through in a new process, when it opened the
+/// first way (`display`) and no window was `drawn`. winit makes one event
+/// loop a process, so that one way failed to give one (Xwayland without
+/// its XAUTHORITY, a Wayland display that is gone) leaves this process
+/// none to open the other way with.
+fn other_way(display: &Display, drawn: bool) -> Option<Backend> {
+    if !display.other_next || drawn {
         return None;
     }
-    display.wayland.as_deref()
+    display.through.map(Backend::other)
 }
 
 /// Puts a new run of this program in this process's place, with the same
-/// arguments, to open the window through `wayland`; told by [`X11_FAILED`]
-/// what X11 said, `errors`. Returns only when it could not start.
-fn open_through_wayland(wayland: &std::ffi::OsStr, errors: &[String]) -> std::io::Error {
+/// arguments, to open the window through `way`; told by [`WINDOW_FAILED`]
+/// what the other way said, `errors`. Returns only when it could not start.
+fn open_through(way: Backend, errors: &[String]) -> std::io::Error {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -5555,42 +5637,53 @@ fn open_through_wayland(wayland: &std::ffi::OsStr, errors: &[String]) -> std::io
             Ok(exe) => exe,
             Err(e) => return e,
         };
-        eprintln!("floe: cannot open the window through X11; opening it through Wayland");
-        std::process::Command::new(exe)
-            .args(std::env::args_os().skip(1))
-            .env("WAYLAND_DISPLAY", wayland)
-            .env(X11_FAILED, errors.join("\n"))
-            .exec()
+        let failed = way.other();
+        eprintln!(
+            "floe: cannot open the window through {}; opening it through {}",
+            failed.name(),
+            way.name()
+        );
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(std::env::args_os().skip(1))
+            .env(WINDOW_FAILED, window_failed_text(failed, errors));
+        if let Some(w) = HIDDEN_WAYLAND.get() {
+            cmd.env("WAYLAND_DISPLAY", w);
+        }
+        cmd.exec()
     }
     #[cfg(not(unix))]
     {
-        let _ = (wayland, errors);
+        let _ = (way, errors);
         std::io::ErrorKind::Unsupported.into()
     }
 }
 
 /// What a window that came to `result` ends this process with (the info
-/// window with `info`): it opens again through Wayland where X11 gave it
-/// nothing ([`through_wayland_next`]), and else is told when it did not
-/// open, with what X11 said before.
+/// window with `info`): it opens again the other way where the first gave
+/// it nothing ([`other_way`]), and else is told when it did not open, with
+/// what the way tried before said.
 fn closed(display: &Display, drawn: bool, info: bool, result: Result<(), Vec<String>>) -> ExitCode {
     let Err(mut errors) = result else {
         return ExitCode::SUCCESS;
     };
-    if let Some(wayland) = through_wayland_next(display, drawn) {
-        let e = open_through_wayland(wayland, &errors);
-        errors.push(format!("cannot open the window through Wayland: {e}"));
+    if let Some(way) = other_way(display, drawn) {
+        let e = open_through(way, &errors);
+        errors.push(format!(
+            "cannot open the window through {}: {e}",
+            way.name()
+        ));
     }
-    let errors = with_x11_failed(display.x11_failed.as_deref(), errors);
+    let errors = with_failed_before(display.failed_before.as_deref(), errors);
     let name = if info { "info" } else { "settings" };
     eprintln!("floe: cannot open the {name} window: {}", errors.join("; "));
     tell_not_opened(info, &errors);
     ExitCode::FAILURE
 }
 
-/// `errors` after what X11 said in the process before ([`X11_FAILED`]).
-fn with_x11_failed(x11_failed: Option<&str>, errors: Vec<String>) -> Vec<String> {
-    x11_failed
+/// `errors` after what the way tried in the process before said
+/// ([`WINDOW_FAILED`]).
+fn with_failed_before(failed_before: Option<&str>, errors: Vec<String>) -> Vec<String> {
+    failed_before
         .into_iter()
         .flat_map(str::lines)
         .map(String::from)
@@ -7125,37 +7218,94 @@ mod tests {
     }
 
     #[test]
-    fn a_window_x11_gave_nothing_opens_through_wayland_in_a_new_process() {
-        let x11 = Display {
-            wayland: Some("wayland-0".into()),
-            via_x11: true,
-            x11_failed: None,
+    fn a_window_opens_through_x11_on_gnome_and_through_wayland_elsewhere() {
+        use Backend::{Wayland, X11};
+        let both = |desktop| display_for(true, true, true, Some(desktop), None);
+        let first = |through| Display {
+            through: Some(through),
+            other_next: true,
+            failed_before: None,
         };
+        assert_eq!(both("ubuntu:GNOME"), first(X11));
+        assert_eq!(both("KDE"), first(Wayland));
+        // Only one of them there, or not Linux: winit's own choice, and
+        // nothing to open through after it.
         assert_eq!(
-            through_wayland_next(&x11, false),
-            Some(std::ffi::OsStr::new("wayland-0"))
+            display_for(true, true, false, Some("GNOME"), None),
+            Display::default()
         );
-        // A window was drawn through X11: it broke off later, not for want
-        // of X11.
-        assert_eq!(through_wayland_next(&x11, true), None);
-        // Through Wayland already, or started again for it: nothing else.
-        let wayland = Display {
-            wayland: Some("wayland-0".into()),
-            via_x11: false,
-            x11_failed: Some("no X".into()),
-        };
-        assert_eq!(through_wayland_next(&wayland, false), None);
-        assert_eq!(through_wayland_next(&Display::default(), false), None);
+        assert_eq!(
+            display_for(true, false, true, Some("KDE"), None),
+            Display::default()
+        );
+        assert_eq!(
+            display_for(false, true, true, Some("GNOME"), None),
+            Display::default()
+        );
     }
 
     #[test]
-    fn what_x11_said_comes_before_what_wayland_said() {
+    fn a_window_started_again_opens_the_other_way_only() {
+        use Backend::{Wayland, X11};
+        let after = |failed, desktop| {
+            display_for(
+                true,
+                true,
+                true,
+                Some(desktop),
+                Some(&(failed, "no X".to_string())),
+            )
+        };
+        let then = |through| Display {
+            through: Some(through),
+            other_next: false,
+            failed_before: Some("no X".into()),
+        };
+        assert_eq!(after(X11, "ubuntu:GNOME"), then(Wayland));
+        assert_eq!(after(Wayland, "KDE"), then(X11));
+        assert_eq!(after(X11, "KDE"), then(Wayland));
+    }
+
+    #[test]
+    fn a_window_one_way_gave_nothing_opens_the_other_way_in_a_new_process() {
+        use Backend::{Wayland, X11};
+        let x11 = display_for(true, true, true, Some("GNOME"), None);
+        assert_eq!(other_way(&x11, false), Some(Wayland));
+        // A window was drawn: it broke off later, not for want of X11.
+        assert_eq!(other_way(&x11, true), None);
+        let wayland = display_for(true, true, true, Some("KDE"), None);
+        assert_eq!(other_way(&wayland, false), Some(X11));
+        assert_eq!(other_way(&wayland, true), None);
+        // Started again for the other way: nothing after it.
+        let again = display_for(true, true, true, None, Some(&(X11, String::new())));
+        assert_eq!(other_way(&again, false), None);
+        assert_eq!(other_way(&Display::default(), false), None);
+    }
+
+    #[test]
+    fn a_new_process_is_told_which_way_failed_and_what_it_said() {
+        use Backend::{Wayland, X11};
+        let said = ["no X".to_string(), "no GLX".to_string()];
+        assert_eq!(
+            window_failed(&window_failed_text(X11, &said)),
+            Some((X11, "no X\nno GLX".to_string()))
+        );
+        assert_eq!(
+            window_failed(&window_failed_text(Wayland, &[])),
+            Some((Wayland, String::new()))
+        );
+        assert_eq!(window_failed("mir\nno X"), None);
+        assert_eq!(window_failed(""), None);
+    }
+
+    #[test]
+    fn what_the_first_way_said_comes_before_what_the_second_said() {
         let wayland = vec!["no EGL".to_string(), "no adapter".to_string()];
         assert_eq!(
-            with_x11_failed(Some("no X\nno GLX"), wayland.clone()),
+            with_failed_before(Some("no X\nno GLX"), wayland.clone()),
             ["no X", "no GLX", "no EGL", "no adapter"]
         );
-        assert_eq!(with_x11_failed(None, wayland.clone()), wayland);
+        assert_eq!(with_failed_before(None, wayland.clone()), wayland);
     }
 
     #[test]

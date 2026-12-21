@@ -90,6 +90,11 @@ fn main() -> ExitCode {
         // SAFETY: no other thread exists yet in this process.
         unsafe { std::env::remove_var(REOPEN) };
     }
+    if let Some(f) = std::env::var_os(settings_ui::WINDOW_FAILED) {
+        settings_ui::window_failed_before(&f);
+        // SAFETY: no other thread exists yet in this process.
+        unsafe { std::env::remove_var(settings_ui::WINDOW_FAILED) };
+    }
     #[cfg(windows)]
     attach_parent_console();
     #[cfg(windows)]
@@ -111,12 +116,16 @@ fn main() -> ExitCode {
         }
         Command::Start => start(),
         Command::Settings => {
+            // SAFETY: no other thread exists yet in this process.
+            let display = unsafe { settings_ui::choose_display() };
             logfile::follow_std(false);
-            settings_ui::run(rest)
+            settings_ui::run(rest, display)
         }
         Command::Info => {
+            // SAFETY: no other thread exists yet in this process.
+            let display = unsafe { settings_ui::choose_display() };
             logfile::follow_std(false);
-            settings_ui::run_info()
+            settings_ui::run_info(display)
         }
         Command::Install => install::install(rest),
         Command::Uninstall => install::uninstall(rest),
@@ -359,7 +368,9 @@ fn start() -> ExitCode {
         config::client_config(&[]).is_ok()
     };
     if !ready {
-        return settings_ui::run_until_ready();
+        // SAFETY: no other thread exists yet in this process.
+        let display = unsafe { settings_ui::choose_display() };
+        return settings_ui::run_until_ready(display);
     }
     let _ = TO_REOPEN.set(settings_ui::OpenWindows {
         settings: true,
