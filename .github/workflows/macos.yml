@@ -267,7 +267,8 @@ jobs:
           launchctl print "$job" | tee "$RUNNER_TEMP/job.txt"
           grep "state = running" "$RUNNER_TEMP/job.txt"
           pid=$(sed -n 's/^[[:space:]]*pid = //p' "$RUNNER_TEMP/job.txt" | head -n1)
-          ps -o command= -p "$pid" | grep -F "$app/Contents/MacOS/floe run"
+          # The process goes on with the arguments the 0.1 launch agent gave it.
+          ps -o command= -p "$pid" | grep -F "$app/Contents/MacOS/floe client"
           grep "notifications from Floe.app" "$log"
           "$app/Contents/MacOS/floe" uninstall
           test ! -e "$app"
