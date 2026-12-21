@@ -381,6 +381,10 @@ fn watch_loop(shared: &Shared, mut last: isize) {
 }
 
 impl Clipboard for MacClipboard {
+    fn sharing(&self) -> Option<crate::Sharing> {
+        Some(self.shared.gate.sharing())
+    }
+
     fn watch(&mut self, on_change: OnChange) {
         self.shared.gate.watch(on_change);
     }

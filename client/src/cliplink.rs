@@ -332,6 +332,9 @@ pub(crate) struct ClipLink {
     /// [`ClipLink::connect`] or [`ClipLink::disconnect`] on: until then
     /// nothing watches it.
     watching: Once,
+    /// What the clipboard takes the peer to hold, set again for each
+    /// connection: the peer may not hold what the one before did.
+    sharing: Option<clip::Sharing>,
 }
 
 /// "text/plain;charset=utf-8 5 B, image/png 300 B", for the log.
@@ -345,6 +348,7 @@ pub(crate) fn describe(formats: &[(String, Vec<u8>)]) -> String {
 
 impl ClipLink {
     pub fn start(clipboard: Box<dyn Clipboard + Send>) -> io::Result<ClipLink> {
+        let sharing = clipboard.sharing();
         let inner = Arc::new(Inner {
             clipboard: Mutex::new(clipboard),
             incoming: Mutex::new(Incoming::default()),
@@ -365,6 +369,7 @@ impl ClipLink {
             files: Arc::new(Mutex::new(None)),
             peer: Arc::default(),
             watching: Once::new(),
+            sharing,
         })
     }
 
@@ -459,7 +464,13 @@ impl ClipLink {
     /// Sends later local changes through `send`, replacing an earlier peer.
     /// `send` runs on a thread of the clipboard backend and must not block for
     /// long; a change too large for one message is logged and dropped.
+    /// Nothing is taken for what the new peer holds: copying what went to
+    /// the one before sends it again. What the clipboard holds now is not
+    /// sent: the server sends its own.
     pub fn connect(&self, mut send: impl FnMut(Msg) -> bool + Send + 'static) {
+        if let Some(s) = &self.sharing {
+            s.rejoined(None);
+        }
         let seq = self.seq.clone();
         let files = self.files.clone();
         // The offer the clipboard holds, sent on this connection.
@@ -786,6 +797,40 @@ pub(crate) mod tests {
         fn clear(&mut self, fp: u64) -> Result<bool, ClipError> {
             Ok(self.0.peer_clear(fp))
         }
+
+        fn sharing(&self) -> Option<clip::Sharing> {
+            Some(self.0.sharing())
+        }
+    }
+
+    #[test]
+    fn what_went_to_the_peer_goes_again_after_connecting_again() {
+        let gated = Gated::default();
+        let link = ClipLink::start(Box::new(gated.clone())).unwrap();
+        let (first, send) = collector();
+        link.connect(send);
+        assert_eq!(gated.change(text("a")), clip::Delivery::Sent);
+        assert_eq!(gated.change(text("a")), clip::Delivery::Echo);
+        link.disconnect();
+        // The server may have started again, or another copy taken its
+        // clipboard meanwhile.
+        let (second, send) = collector();
+        link.connect(send);
+        assert_eq!(gated.change(text("a")), clip::Delivery::Sent);
+        assert_eq!(
+            *lock(&first),
+            vec![Msg::ClipOffer {
+                seq: 0,
+                formats: text("a")
+            }]
+        );
+        assert_eq!(
+            *lock(&second),
+            vec![Msg::ClipOffer {
+                seq: 1,
+                formats: text("a")
+            }]
+        );
     }
 
     #[test]

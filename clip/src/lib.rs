@@ -51,7 +51,7 @@ pub mod wlr;
 #[cfg(target_os = "linux")]
 pub mod x11;
 
-pub use gate::{Delivery, Gate, files_not_shared, fingerprint, offer_len};
+pub use gate::{Delivery, Gate, Sharing, files_not_shared, fingerprint, offer_len};
 
 /// UTF-8 text with LF line ends.
 pub const MIME_TEXT: &str = "text/plain;charset=utf-8";
@@ -93,6 +93,13 @@ pub trait Clipboard {
     /// The clipboard as one that takes a received copy of files before it
     /// is in (see [`files::paste`]), when it can.
     fn paste(&self) -> Option<std::sync::Arc<dyn files::Paste>> {
+        None
+    }
+
+    /// What the clipboard takes both sides to hold, as a handle apart from
+    /// it, for when the peer is another one ([`Sharing::rejoined`]); `None`
+    /// when it keeps no such thing.
+    fn sharing(&self) -> Option<Sharing> {
         None
     }
 }

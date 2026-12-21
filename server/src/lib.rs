@@ -13,7 +13,10 @@
 //! is shared with every client: a change made by another program goes to all of
 //! them as `ClipOffer`, and a client's offer is put on the local clipboard and
 //! passed on to the other clients. One emptied where it was copied
-//! (`ClipClear`) is emptied where it was put and still is.
+//! (`ClipClear`) is emptied where it was put and still is. A client that
+//! connects is sent what went to the clients last, when the local clipboard
+//! still holds it (not files, nor a copy marked secret), and sends only what
+//! is copied there after.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::collections::HashMap;
@@ -1547,6 +1550,10 @@ struct Hub<F, C> {
     /// The client offer put on the local clipboard last (session, seq),
     /// for a `ClipClear` of it.
     clip_local: Option<(u64, u32)>,
+    /// Whose offer went to the clients last (a client's session, or `None`
+    /// for the server's own) and its `seq` there, for a `ClipClear` of it
+    /// to reach a client that got it as it connected.
+    clip_origin: Option<(Option<u64>, u32)>,
     /// The `seq` of the next clipboard change the clients hear of from
     /// here: the server's own, a copy of files sent to them, and a client's
     /// offer passed on to the others, numbered anew. Each client numbers
@@ -1627,6 +1634,7 @@ where
             capture: None,
             clip: None,
             clip_local: None,
+            clip_origin: None,
             clip_seq: Arc::default(),
             files_root: None,
             files: None,
@@ -1642,6 +1650,9 @@ where
     }
 
     fn run(mut self, rx: &mpsc::Receiver<Event>) {
+        // Open before any client: one connecting later is sent what was
+        // copied here before it came.
+        self.open_clip();
         while let Ok(event) = rx.recv() {
             match event {
                 Event::Quit => {
@@ -1661,6 +1672,7 @@ where
                 }
                 Event::ClipLocal(Msg::ClipOffer { seq, formats }) => {
                     self.clip_local = None;
+                    self.clip_origin = Some((None, seq));
                     for m in &mut self.members {
                         m.clip.put(&m.tx, seq, formats.clone());
                         m.clip_last = Some((None, seq, seq));
@@ -2270,6 +2282,7 @@ where
             edges: None,
         });
         self.settle();
+        self.clip_to_joined(j.id);
         let (early, rest) = std::mem::take(&mut self.early_files)
             .into_iter()
             .partition(|e| e.session == j.id);
@@ -2353,8 +2366,9 @@ where
             log!("local mode");
         }
         if self.members.is_empty() {
-            if let Some(link) = self.clip.take() {
-                link.disconnect();
+            // The clipboard stays watched, for the next client to get it.
+            if let Some(link) = &self.clip {
+                link.stop_files();
             }
             if let Some(f) = self.files.take() {
                 self.drag.set_starter(None);
@@ -2374,24 +2388,13 @@ where
                 );
                 f.pace(matches!(self.watch.get().cursor, layout::Cursor::Client(_)));
                 self.drag_files_through(&f);
+                if let Some(link) = &self.clip {
+                    link.use_files(f.clone());
+                }
                 self.files = Some(f);
             }
             if self.clip.is_none() {
-                match (self.open_clipboard)()
-                    .map_err(|e| e.to_string())
-                    .and_then(|cb| cliplink::ClipLink::start(cb).map_err(|e| e.to_string()))
-                    .map(|link| link.numbered(self.clip_seq.clone()))
-                {
-                    Ok(link) => {
-                        let tx = self.tx.clone();
-                        link.connect(move |m| tx.send(Event::ClipLocal(m)).is_ok());
-                        if let Some(f) = &self.files {
-                            link.use_files(f.clone());
-                        }
-                        self.clip = Some(Arc::new(link));
-                    }
-                    Err(e) => log!("clipboard not shared: {e}"),
-                }
+                self.open_clip();
             }
         }
         if self.members.is_empty() {
@@ -2516,6 +2519,48 @@ where
         })));
     }
 
+    /// Opens the local clipboard and shares it through the hub, from now
+    /// on; with no client its changes go nowhere but are kept for the next
+    /// one ([`cliplink::ClipLink::joined`]).
+    fn open_clip(&mut self) {
+        match (self.open_clipboard)()
+            .map_err(|e| e.to_string())
+            .and_then(|cb| cliplink::ClipLink::start(cb).map_err(|e| e.to_string()))
+            .map(|link| link.numbered(self.clip_seq.clone()))
+        {
+            Ok(link) => {
+                let tx = self.tx.clone();
+                link.connect(move |m| tx.send(Event::ClipLocal(m)).is_ok());
+                if let Some(f) = &self.files {
+                    link.use_files(f.clone());
+                }
+                self.clip = Some(Arc::new(link));
+            }
+            Err(e) => log!("clipboard not shared: {e}"),
+        }
+    }
+
+    /// Sends client `id`, which just connected, what the local clipboard
+    /// holds, when it is what went to the clients last: pasting there
+    /// right away pastes it. Its own clipboard is not taken: it sends only
+    /// what is copied there from now on.
+    fn clip_to_joined(&mut self, id: u64) {
+        let Some(formats) = self.clip.as_ref().and_then(|l| l.joined()) else {
+            return;
+        };
+        let Some(m) = self.members.iter_mut().find(|m| m.id == id) else {
+            return;
+        };
+        let out = self.clip_seq.fetch_add(1, Ordering::Relaxed);
+        log!(
+            "clipboard {out} to client {:?} as it connected: {}",
+            m.name,
+            cliplink::describe(&formats)
+        );
+        m.clip.put(&m.tx, out, formats);
+        m.clip_last = self.clip_origin.map(|(from, seq)| (from, seq, out));
+    }
+
     /// Puts a client's offer on the local clipboard and passes it on to the
     /// other clients, numbered anew (`clip_seq`). The copies of files
     /// passed on between the clients before it are called off. One older
@@ -2552,6 +2597,7 @@ where
             Some(link) => {
                 link.offer(seq, formats);
                 self.clip_local = Some((id, seq));
+                self.clip_origin = Some((Some(id), seq));
             }
             None => log!("ignoring ClipOffer: no clipboard"),
         }
@@ -2575,6 +2621,9 @@ where
     /// session, or `None` for the server's own) empty their clipboard if
     /// they still hold it; one yet to send drops it instead.
     fn clear_members(&mut self, from: Option<u64>, seq: u32) {
+        if self.clip_origin == Some((from, seq)) {
+            self.clip_origin = None;
+        }
         for m in &mut self.members {
             let Some((f, s, sent)) = m.clip_last else {
                 continue;
@@ -2994,11 +3043,11 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_goes_both_ways_and_closes_with_the_last_client() {
+    fn clipboard_goes_both_ways_and_stays_open_after_the_last_client() {
         use cliplink::tests::{Boxed, FakeClipboard, text};
         let fake = FakeClipboard::default();
         let f = fake.clone();
-        let (addr, _server) = start(single(), fake_capture(Arc::default()), move || {
+        let (addr, server) = start(single(), fake_capture(Arc::default()), move || {
             Ok(Box::new(Boxed(f.clone())) as Box<dyn Clipboard + Send>)
         });
         let mut client = connect(addr);
@@ -3020,8 +3069,63 @@ mod tests {
         );
 
         drop(client);
-        wait_for("the clipboard to close", || *fake.dropped.lock().unwrap());
+        wait_for("the client to go", || server.get().clients.is_empty());
+        thread::sleep(Duration::from_millis(100));
+        assert!(
+            !*fake.dropped.lock().unwrap(),
+            "watched for the next client"
+        );
         assert_eq!(fake.wait_sets(1).len(), 1);
+    }
+
+    #[test]
+    fn a_client_connecting_is_sent_what_was_copied_before_it_came() {
+        use cliplink::tests::{Gated, text};
+        let gated = Gated::default();
+        let g = gated.clone();
+        let (addr, watch) = start(single(), fake_capture(Arc::default()), move || {
+            Ok(Box::new(g.clone()) as Box<dyn Clipboard + Send>)
+        });
+        // Copied before any client came: watched from the start.
+        wait_for("the clipboard watched", || {
+            gated.change(text("early")) == clip::Delivery::Sent
+        });
+        let first_join = |want: Msg| {
+            let mut client = hello(addr, "", 100, 100);
+            let got = [next(&mut client), next(&mut client)];
+            assert!(got.contains(&Msg::Enter { x: 0, y: 7 }), "{got:?}");
+            assert!(got.contains(&want), "{got:?}");
+            client
+        };
+        let client = first_join(Msg::ClipOffer {
+            seq: 1,
+            formats: text("early"),
+        });
+        drop(client);
+        wait_for("the client to go", || watch.get().clients.is_empty());
+
+        // Copied with no client: the next one gets it.
+        assert_eq!(gated.change(text("between")), clip::Delivery::Sent);
+        let client = first_join(Msg::ClipOffer {
+            seq: 3,
+            formats: text("between"),
+        });
+        drop(client);
+        wait_for("the client to go", || watch.get().clients.is_empty());
+
+        // A copy marked secret is not sent, nor what went before it.
+        let read = gated.0.begin_read();
+        gated.0.secret(read, clip::mark::KDE_HINT, b"pw".to_vec());
+        let mut client = connect(addr);
+        // Copying what went before sends it: the client may not hold it.
+        assert_eq!(gated.change(text("between")), clip::Delivery::Sent);
+        assert_eq!(
+            next(&mut client),
+            Msg::ClipOffer {
+                seq: 4,
+                formats: text("between")
+            }
+        );
     }
 
     #[test]

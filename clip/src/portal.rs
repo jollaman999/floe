@@ -398,6 +398,10 @@ impl Drop for PortalClipboard {
 }
 
 impl Clipboard for PortalClipboard {
+    fn sharing(&self) -> Option<crate::Sharing> {
+        Some(self.shared.gate.sharing())
+    }
+
     fn watch(&mut self, on_change: OnChange) {
         self.shared.gate.watch(on_change);
     }

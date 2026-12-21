@@ -520,6 +520,10 @@ impl Drop for WlrClipboard {
 }
 
 impl Clipboard for WlrClipboard {
+    fn sharing(&self) -> Option<crate::Sharing> {
+        Some(self.gate.sharing())
+    }
+
     fn watch(&mut self, on_change: OnChange) {
         self.gate.watch(on_change);
     }

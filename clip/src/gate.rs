@@ -170,6 +170,40 @@ pub(crate) fn forget(fp: u64) {
     }
 }
 
+/// What a [`Gate`] takes both sides to hold, for the link to set again when
+/// the peer is another one ([`Gate::sharing`]); a handle apart from the
+/// clipboard, which a slow set holds.
+#[derive(Clone)]
+pub struct Sharing(Arc<Mutex<State>>);
+
+impl Sharing {
+    /// The peer is another one, or came again. When `sending` is the
+    /// fingerprint of what the clipboard holds (what this side sent or the
+    /// peer put last, nothing having changed it since), that goes to the new
+    /// peer and both sides are taken to hold it: true. Otherwise nothing is
+    /// taken for what the new peer holds, so copying anything sends it.
+    pub fn rejoined(&self, sending: Option<u64>) -> bool {
+        let mut s = lock(&self.0);
+        let held = match (s.held, sending) {
+            (Held::Sent(h), Some(fp)) if h == fp => Some((fp, false)),
+            (Held::Peer(h), Some(fp)) if h == fp => Some((fp, true)),
+            _ => None,
+        };
+        match held {
+            Some((fp, by_peer)) => {
+                s.shared = Some(fp);
+                s.shared_by_peer = by_peer;
+                true
+            }
+            None => {
+                s.shared = None;
+                s.shared_by_peer = false;
+                false
+            }
+        }
+    }
+}
+
 impl Default for Gate {
     fn default() -> Self {
         let state = Arc::new(Mutex::new(State::default()));
@@ -205,6 +239,11 @@ impl Gate {
 
     pub fn watch(&self, on_change: OnChange) {
         *lock(&self.on_change) = Some(on_change);
+    }
+
+    /// What this gate takes both sides to hold, as a handle of its own.
+    pub fn sharing(&self) -> Sharing {
+        Sharing(self.state.clone())
     }
 
     /// Records that `formats` from the peer are being put on the clipboard.
@@ -488,6 +527,40 @@ mod tests {
                 text("z"),
                 Vec::new()
             ]
+        );
+    }
+
+    #[test]
+    fn a_peer_come_again_holds_only_what_goes_to_it() {
+        let gate = Gate::new();
+        let got = counting(&gate);
+        let sharing = gate.sharing();
+        let copy = |t: &str| {
+            let g = gate.begin_read();
+            gate.deliver(g, text(t))
+        };
+        assert_eq!(copy("a"), Delivery::Sent);
+        assert!(!sharing.rejoined(None));
+        assert_eq!(copy("a"), Delivery::Sent, "sent again");
+        gate.peer_set(&text("p"));
+        assert!(!sharing.rejoined(None));
+        assert_eq!(copy("p"), Delivery::Sent);
+
+        // What the clipboard holds, sent to the new peer, stays shared.
+        assert!(sharing.rejoined(fingerprint(&text("p"))));
+        assert_eq!(copy("p"), Delivery::Echo);
+        gate.peer_set(&text("q"));
+        assert!(sharing.rejoined(fingerprint(&text("q"))));
+        assert_eq!(copy("q"), Delivery::Echo);
+        // Not what it held before.
+        assert!(!sharing.rejoined(fingerprint(&text("p"))));
+        assert_eq!(copy("q"), Delivery::Sent);
+        let g = gate.begin_read();
+        gate.secret(g, crate::mark::KDE_HINT, b"pw".to_vec());
+        assert!(!sharing.rejoined(fingerprint(&text("q"))));
+        assert_eq!(
+            *got.lock().unwrap(),
+            vec![text("a"), text("a"), text("p"), text("q")]
         );
     }
 

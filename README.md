@@ -112,8 +112,11 @@ loss and 2 ms jitter Floe is lowest at both rates, at the median and at the
 - Keyboard: physical keys are sent as they are, so each computer types with
   its own keyboard layout. The Korean Han/Yeong and Hanja keys are sent too.
 - Clipboard: text, HTML and images, both ways, from the moment the two
-  connect. What one client copies can be pasted on the server and on every
-  other client. A password copied from a password manager is not shared when
+  connect. A client that connects gets what was copied last on the server or
+  another client, if the server's clipboard still holds it, and can paste it
+  at once (not copied files, nor a password marked secret); its own clipboard
+  stays until something is copied there. What one client copies can be
+  pasted on the server and on every other client. A password copied from a password manager is not shared when
   the manager marks it secret (KeePassXC, the Bitwarden desktop app and the
   password managers built into Chrome and Firefox do). Chrome and Firefox mark
   what is copied in a private window the same way, so that is not shared

@@ -328,6 +328,11 @@ pub(crate) struct ClipLink {
     /// [`ClipLink::connect`] or [`ClipLink::disconnect`] on: until then
     /// nothing watches it.
     watching: Once,
+    /// What went to the clients last, the server's own or a client's put
+    /// here, for a client that connects later ([`ClipLink::joined`]).
+    now: Arc<Mutex<Option<Formats>>>,
+    /// What the clipboard takes the clients to hold.
+    sharing: Option<clip::Sharing>,
 }
 
 /// "text/plain;charset=utf-8 5 B, image/png 300 B", for the log.
@@ -341,6 +346,7 @@ pub(crate) fn describe(formats: &[(String, Vec<u8>)]) -> String {
 
 impl ClipLink {
     pub fn start(clipboard: Box<dyn Clipboard + Send>) -> io::Result<ClipLink> {
+        let sharing = clipboard.sharing();
         let inner = Arc::new(Inner {
             clipboard: Mutex::new(clipboard),
             incoming: Mutex::new(Incoming::default()),
@@ -361,6 +367,8 @@ impl ClipLink {
             files: Arc::new(Mutex::new(None)),
             peer: Arc::default(),
             watching: Once::new(),
+            now: Arc::default(),
+            sharing,
         })
     }
 
@@ -439,7 +447,7 @@ impl ClipLink {
     }
 
     /// Stops sharing files through the share given to `use_files`.
-    fn stop_files(&self) {
+    pub fn stop_files(&self) {
         if let Some(share) = lock(&self.files).take() {
             share.deliver_to(None);
             share.paste_to(None);
@@ -452,9 +460,11 @@ impl ClipLink {
     pub fn connect(&self, mut send: impl FnMut(Msg) -> bool + Send + 'static) {
         let seq = self.seq.clone();
         let files = self.files.clone();
+        let now = self.now.clone();
         // The offer the clipboard holds, sent through this `send`.
         let mut sent: Option<u32> = None;
         let before = lock(&self.peer).replace(Box::new(move |formats| {
+            *lock(&now) = None;
             if formats.is_empty() {
                 // What was reported last went off the clipboard.
                 let Some(seq) = sent.take() else {
@@ -499,10 +509,12 @@ impl ClipLink {
                 "clipboard {seq} to the peer: {}",
                 describe(&formats)
             ));
+            let kept = formats.clone();
             if !send(Msg::ClipOffer { seq, formats }) {
                 note("clipboard change not sent: the connection is gone");
                 return false;
             }
+            *lock(&now) = Some(kept);
             sent = Some(seq);
             true
         }));
@@ -542,9 +554,22 @@ impl ClipLink {
         ));
         let formats = files::without_files(formats);
         *lock(&self.last) = clip::fingerprint(&formats).map(|fp| (seq, fp));
+        *lock(&self.now) = (!formats.is_empty()).then(|| formats.clone());
         if !formats.is_empty() {
             self.inner.queue(formats);
         }
+    }
+
+    /// A client connected: what to send it of what the clipboard holds,
+    /// when that is what went to the clients last and nothing changed it
+    /// since. Not a copy of files, which would start copying them all, nor
+    /// one marked secret, which never went. Without it nothing is taken for
+    /// what the clients hold any more, so copying anything sends it.
+    pub fn joined(&self) -> Option<Formats> {
+        let now = lock(&self.now).clone();
+        let fp = now.as_deref().and_then(clip::fingerprint);
+        let sharing = self.sharing.as_ref()?;
+        if sharing.rejoined(fp) { now } else { None }
     }
 
     /// Empties the clipboard, soon, if it still holds the offer `seq` put
@@ -781,11 +806,11 @@ pub(crate) mod tests {
     /// A clipboard whose changes go through a [`clip::Gate`], as those of
     /// a backend do.
     #[derive(Clone, Default)]
-    struct Gated(Arc<clip::Gate>);
+    pub(crate) struct Gated(pub Arc<clip::Gate>);
 
     impl Gated {
         /// Another program changed the clipboard.
-        fn change(&self, formats: Formats) -> clip::Delivery {
+        pub fn change(&self, formats: Formats) -> clip::Delivery {
             let g = self.0.begin_read();
             self.0.deliver(g, formats)
         }
@@ -804,6 +829,67 @@ pub(crate) mod tests {
         fn clear(&mut self, fp: u64) -> Result<bool, ClipError> {
             Ok(self.0.peer_clear(fp))
         }
+
+        fn sharing(&self) -> Option<clip::Sharing> {
+            Some(self.0.sharing())
+        }
+    }
+
+    #[test]
+    fn a_client_connecting_is_given_what_went_to_the_clients_last() {
+        let gated = Gated::default();
+        let link = ClipLink::start(Box::new(gated.clone())).unwrap();
+        let (got, send) = collector();
+        link.connect(send);
+        assert_eq!(link.joined(), None, "nothing copied yet");
+        assert_eq!(gated.change(text("here")), clip::Delivery::Sent);
+        assert_eq!(link.joined(), Some(text("here")));
+        // Still taken for what the clients hold.
+        assert_eq!(gated.change(text("here")), clip::Delivery::Echo);
+
+        // What a client offered, once it is put.
+        link.offer(7, text("there"));
+        for _ in 0..500 {
+            if link.joined().is_some_and(|f| f == text("there")) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(link.joined(), Some(text("there")));
+        assert_eq!(gated.change(text("there")), clip::Delivery::Echo);
+
+        // Not a copy marked secret, which never went: and what went before
+        // is not taken for what a client that came since holds.
+        let g = gated.0.begin_read();
+        gated.0.secret(g, clip::mark::KDE_HINT, b"pw".to_vec());
+        assert_eq!(link.joined(), None);
+        assert_eq!(gated.change(text("there")), clip::Delivery::Sent);
+
+        // Nor files.
+        let files = vec![(
+            files::MIME_FILES.to_owned(),
+            b"file:///tmp/a.txt\r\n".to_vec(),
+        )];
+        gated.change(files);
+        assert_eq!(link.joined(), None);
+        assert_eq!(gated.change(text("here")), clip::Delivery::Sent);
+        assert_eq!(
+            *lock(&got),
+            vec![
+                Msg::ClipOffer {
+                    seq: 0,
+                    formats: text("here")
+                },
+                Msg::ClipOffer {
+                    seq: 1,
+                    formats: text("there")
+                },
+                Msg::ClipOffer {
+                    seq: 2,
+                    formats: text("here")
+                },
+            ]
+        );
     }
 
     #[test]
@@ -892,7 +978,7 @@ pub(crate) mod tests {
         link.offer(1, text("A"));
         started.recv_timeout(Duration::from_secs(5)).unwrap();
 
-        // The hub drops the link as the last client goes.
+        // The hub drops the link as it ends.
         let (done_tx, done) = mpsc::channel();
         let dropping = thread::spawn(move || {
             drop(link);

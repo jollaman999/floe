@@ -743,6 +743,10 @@ fn let_go_when_off() {
 }
 
 impl Clipboard for WinClipboard {
+    fn sharing(&self) -> Option<crate::Sharing> {
+        Some(self.shared.gate.sharing())
+    }
+
     fn watch(&mut self, on_change: OnChange) {
         self.shared.gate.watch(on_change);
     }
