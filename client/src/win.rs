@@ -13,17 +13,24 @@
 //! so. Without the input helper, which injects there instead, the
 //! user's client looks every `SCREEN_POLL` while the cursor is here and
 //! sets `Status::set_input_dropped`.
+//!
+//! The cursor stays where it crossed to another screen. The user's client
+//! hides it there under a [`Cover`] until it comes back or this computer's
+//! own mouse moves it.
 
+use std::mem::zeroed;
+use std::ptr::{null, null_mut};
 use std::sync::Arc;
-use std::sync::mpsc::{RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::POINT;
-use windows_sys::Win32::Foundation::{LPARAM, RECT};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, HDC, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint,
 };
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
     SetProcessDpiAwarenessContext,
@@ -32,8 +39,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     self as km, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, MOUSEINPUT, SendInput,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    XBUTTON1, XBUTTON2,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    GetSystemMetrics, HWND_TOPMOST, LWA_ALPHA, MA_NOACTIVATE, MSG, PostThreadMessageW,
+    RegisterClassExW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor, SetLayeredWindowAttributes, SetWindowPos,
+    ShowWindow, WM_APP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_QUIT, WM_RBUTTONDOWN,
+    WM_SETCURSOR, WM_XBUTTONDOWN, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, XBUTTON1, XBUTTON2,
 };
 use windows_sys::core::BOOL;
 
@@ -55,6 +67,9 @@ const DESKTOP_POLL: Duration = Duration::from_millis(200);
 /// What one input costs `SendInput` before it is measured here: about a
 /// third of a millisecond, as measured on Windows before.
 const INPUT_COST: InputCost = InputCost::new(Duration::from_micros(350));
+/// To the cover's thread: put the cover under the cursor (wparam 1) or take
+/// it down (0).
+const WM_COVER: u32 = WM_APP + 1;
 
 const _: () = {
     assert!(winmap::MOUSEEVENTF_MOVE == km::MOUSEEVENTF_MOVE);
@@ -122,6 +137,7 @@ pub(crate) fn start(
             cost: INPUT_COST,
             places: Vec::new(),
             records: Vec::new(),
+            cover: if agent { None } else { Cover::start() },
         },
         &rx,
     ));
@@ -289,6 +305,8 @@ struct Injector {
     /// Kept from path to path, so a path allocates only when it is longer.
     places: Vec<(i32, i32)>,
     records: Vec<INPUT>,
+    /// Hides the cursor while it is away (the user's client only).
+    cover: Option<Cover>,
 }
 
 /// The `inject` thread: runs until the connection side goes away; returns
@@ -401,6 +419,7 @@ impl Injector {
         self.coalesced += coalesce(batch, &self.state.state, self.cost.most()) as u64;
         let mut ops = Vec::new();
         let was = self.state.state.entered();
+        let was_away = self.state.state.away();
         for c in batch.iter() {
             if self.paused {
                 self.state.handle_paused(*c, &mut ops);
@@ -409,6 +428,11 @@ impl Injector {
             }
         }
         let st = &self.state.state;
+        if st.away() != was_away
+            && let Some(cover) = &self.cover
+        {
+            cover.put(st.away());
+        }
         if was && !st.entered() && st.ignored != self.ignored_logged {
             log(format!(
                 "ignored so far: {:?}, repeats passed on {}",
@@ -543,5 +567,142 @@ impl MoveNow for Injector {
         self.records = records;
         self.log_stats();
         true
+    }
+}
+
+/// Hides the cursor where it was left when it went over to another screen.
+///
+/// The cover is a window of one pixel under the cursor, above the others,
+/// almost transparent and with no cursor shape, so the cursor does not show
+/// there. It is the server's veil over one pixel only: the windows around it
+/// get this computer's own input as before, and the first move of its own
+/// mouse takes the cursor off the cover, where it shows at once. A press on
+/// the cover takes it down. Nothing of the system's is changed, so nothing
+/// stays hidden when Floe ends. The window lives on a thread of its own,
+/// which ends when this is dropped.
+struct Cover {
+    thread: u32,
+}
+
+impl Cover {
+    /// `None` (logged) when the window cannot be made.
+    fn start() -> Option<Cover> {
+        let (tx, rx) = mpsc::channel();
+        let spawned = thread::Builder::new()
+            .name("cover".into())
+            .spawn(move || cover_thread(&tx));
+        if let Err(e) = spawned {
+            log(format!("the cursor stays in sight when it leaves: {e}"));
+            return None;
+        }
+        rx.recv().ok().flatten().map(|thread| Cover { thread })
+    }
+
+    /// Puts the cover under the cursor (`on`) or takes it down.
+    fn put(&self, on: bool) {
+        unsafe { PostThreadMessageW(self.thread, WM_COVER, on as WPARAM, 0) };
+    }
+}
+
+impl Drop for Cover {
+    fn drop(&mut self) {
+        unsafe { PostThreadMessageW(self.thread, WM_QUIT, 0, 0) };
+    }
+}
+
+/// Makes the cover, sends this thread's id (`None` when there is no cover)
+/// and serves it until `WM_QUIT`.
+fn cover_thread(ready: &Sender<Option<u32>>) {
+    let class: Vec<u16> = "FloeCover".encode_utf16().chain(Some(0)).collect();
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(cover_proc),
+        lpszClassName: class.as_ptr(),
+        ..unsafe { zeroed() }
+    };
+    unsafe { RegisterClassExW(&wc) };
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class.as_ptr(),
+            class.as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null(),
+        )
+    };
+    if hwnd.is_null() {
+        log(format!(
+            "the cursor stays in sight when it leaves: no window to hide it under: {}",
+            std::io::Error::last_os_error()
+        ));
+        let _ = ready.send(None);
+        return;
+    }
+    // Alpha 1, not 0: a fully transparent window lets the mouse through.
+    unsafe { SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA) };
+    // The window made this thread's message queue: what is posted from now
+    // on waits there.
+    let _ = ready.send(Some(unsafe { GetCurrentThreadId() }));
+    let mut msg: MSG = unsafe { zeroed() };
+    while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
+        if msg.hwnd.is_null() && msg.message == WM_COVER {
+            if msg.wParam != 0 {
+                cover_cursor(hwnd);
+            } else {
+                unsafe { ShowWindow(hwnd, SW_HIDE) };
+            }
+            continue;
+        }
+        unsafe { DispatchMessageW(&msg) };
+    }
+    unsafe { DestroyWindow(hwnd) };
+}
+
+/// Puts the cover on the pixel under the cursor and blanks the cursor. It
+/// stays blank once the system asks the cover for its shape
+/// (`WM_SETCURSOR`), which it does for the window now under the cursor.
+fn cover_cursor(hwnd: HWND) {
+    let mut p = POINT { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut p) } == 0 {
+        return;
+    }
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            p.x,
+            p.y,
+            1,
+            1,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        SetCursor(null_mut());
+    }
+}
+
+unsafe extern "system" fn cover_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_SETCURSOR => {
+            unsafe { SetCursor(null_mut()) };
+            1
+        }
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+            unsafe { ShowWindow(hwnd, SW_HIDE) };
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }

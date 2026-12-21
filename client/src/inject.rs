@@ -534,6 +534,8 @@ pub struct State {
     /// sends a resting cursor's position again in case it was lost: when it
     /// was not, there is nothing to inject.
     at: Option<(i32, i32)>,
+    /// See [`State::away`].
+    away: bool,
     keys: BTreeSet<u32>,
     buttons: BTreeSet<u32>,
     pub ignored: Ignored,
@@ -545,6 +547,7 @@ impl State {
             screen,
             entered: false,
             at: None,
+            away: false,
             keys: BTreeSet::new(),
             buttons: BTreeSet::new(),
             ignored: Ignored::default(),
@@ -562,6 +565,14 @@ impl State {
 
     pub fn entered(&self) -> bool {
         self.entered
+    }
+
+    /// The cursor went over to another screen and stays where it crossed,
+    /// not in use here: from a `Leave` until the next `Enter` or
+    /// `Disconnected`. The injector hides it meanwhile, where it can.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn away(&self) -> bool {
+        self.away
     }
 
     /// Moves the cursor to (x, y), unless it is there already.
@@ -656,10 +667,12 @@ impl State {
         match cmd {
             Cmd::Enter { x, y } => {
                 self.entered = true;
+                self.away = false;
                 self.at = None;
                 self.move_to(x, y, out);
             }
             Cmd::Leave | Cmd::Disconnected => {
+                self.away = (self.entered || self.away) && cmd == Cmd::Leave;
                 self.entered = false;
                 self.at = None;
                 self.release_all(out);
@@ -1018,6 +1031,28 @@ mod tests {
         assert_eq!(st.motion(11, 21), None);
         st.forget_position();
         assert_eq!(st.motion(11, 21), Some((11, 21)));
+    }
+
+    #[test]
+    fn the_cursor_is_away_from_a_leave_until_the_next_enter_or_the_end() {
+        let mut st = State::new(one());
+        assert!(!st.away());
+        run(&mut st, &[Cmd::Leave]);
+        assert!(!st.away(), "a Leave while the cursor was not here");
+        run(&mut st, &[Cmd::Enter { x: 10, y: 20 }]);
+        assert!(!st.away());
+        run(&mut st, &[Cmd::Leave]);
+        assert!(st.away());
+        run(&mut st, &[Cmd::Leave]);
+        assert!(st.away(), "a second Leave keeps it away");
+        run(&mut st, &[Cmd::Enter { x: 1919, y: 20 }]);
+        assert!(!st.away());
+        run(&mut st, &[Cmd::Leave, Cmd::Enter { x: 0, y: 0 }]);
+        assert!(!st.away(), "back at once");
+        run(&mut st, &[Cmd::Leave, Cmd::Disconnected]);
+        assert!(!st.away(), "no server holds it any more");
+        run(&mut st, &[Cmd::Enter { x: 0, y: 0 }, Cmd::Disconnected]);
+        assert!(!st.away());
     }
 
     #[test]
