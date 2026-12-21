@@ -280,7 +280,11 @@ portal offers neither. On KDE Plasma, tick "without asking next time" in that
 dialog. A GNOME or KDE Plasma server then asks once more, to control the
 desktop: with that, files dragged from a client can be dropped on the server,
 and a KDE Plasma server presses Escape after a file drag to a client, so the
-drag ends on the server too. Without it, everything else works as before. On
+drag ends on the server too. Without it, everything else works as before.
+Without FUSE on such a server, a KDE program such as Dolphin does not take
+files dragged from a client that are still arriving when the drag reaches it,
+as a large folder may be: it waits a second at most for them. GNOME programs
+wait until they are in. On
 a GNOME server, the first click back on the server after a file drag to a
 client only ends that drag. In an X11 session nothing asks, as Floe uses the
 X server's XInput 2 and XTEST extensions. About Floe in the tray menu shows the version, the live state and

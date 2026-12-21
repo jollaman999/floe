@@ -22,11 +22,15 @@
 //! was on a client. So the window stays off screen and the drag grabs the
 //! pointer at once instead of waiting for a press on it. The press the core
 //! puts in after `begin` ([`XtestButtons`]) does not keep the button down
-//! past the real button-up (seen on Xorg 21.1), so the real button-up drops.
-//! For a copy that is not all in then, requests for its `text/uri-list` are
-//! answered once the core lets the drop go ([`DragSink::dropped`]), and
-//! refused when it calls the drag off; how long a target waits for that is
-//! its own (Qt gives up after a few seconds).
+//! past the real button-up (seen on Xorg 21.1), so the real button-up ends
+//! the drag. For a copy that is not all in then, the `XdndDrop` waits
+//! instead: it goes once the files are in ([`DragSink::files_in`], or the
+//! core letting the drop go, [`DragSink::dropped`]), and an `XdndLeave` goes
+//! when the core calls the drag off. The file list is handed out at once
+//! all the same: no target copies the files before the drop, and one that
+//! reads the list as the drag comes over (Qt) gives up on a list that does
+//! not come in a few seconds, and declines the drag then. A target waits
+//! for the drop as long as it takes.
 //!
 //! [`format_uri_list`] is shared with the Wayland sink.
 
@@ -90,7 +94,7 @@ pub fn format_uri_list(paths: &[PathBuf]) -> String {
 /// What `cancel` tells the drag thread.
 enum Cmd {
     Cancel,
-    /// The files are in: the file list may be handed out.
+    /// The files are in: a drop that waits goes.
     Ready,
 }
 
@@ -182,7 +186,8 @@ impl XtestButtons {
 }
 
 impl X11Sink {
-    /// Starts the drag thread; `ready`: the files can be read already.
+    /// Starts the drag thread; `ready`: the files can be read already, so
+    /// the drop goes at the button-up.
     fn start(&mut self, paths: Vec<PathBuf>, ready: bool) -> Result<(), String> {
         if paths.is_empty() {
             return Err("no files to drag".into());
@@ -356,10 +361,15 @@ enum Phase {
     Armed,
     /// The button is down: XDND toward the window under the pointer.
     Dragging,
+    /// Let go over a target that takes the drop before the files were
+    /// in: the `XdndDrop` waits for them (a server's drag).
+    Waiting(u32),
     /// Dropped: waiting for the target's `XdndFinished`.
     Dropped,
     /// Called off: waiting for the button-up, which must not drop.
     Cancelled,
+    /// Over.
+    Done,
 }
 
 struct Drag {
@@ -383,10 +393,8 @@ struct Drag {
     pending: Option<(i16, i16, u32)>,
     /// The button went up while a status was awaited: decide on it then.
     release: Option<u32>,
-    /// The files can be read: the file list is handed out.
+    /// The files can be read: a drop goes at the button-up.
     ready: bool,
-    /// Requests for the file list held back until `ready`.
-    asked: Vec<xproto::SelectionRequestEvent>,
 }
 
 impl Drag {
@@ -412,7 +420,6 @@ impl Drag {
             pending: None,
             release: None,
             ready: true,
-            asked: Vec::new(),
         })
     }
 
@@ -544,7 +551,6 @@ impl Drag {
         if ok {
             self.events(cmds);
         }
-        self.refuse_asked();
         let _ = self.conn.destroy_window(self.win);
         // Once the server answers, it has sent all this drag sent (its last
         // `XdndLeave`, say) to the windows it went to, and its selection is
@@ -559,21 +565,12 @@ impl Drag {
         let mut since = Instant::now();
         loop {
             match cmds.try_recv() {
-                Ok(Cmd::Cancel) => {
-                    if self.phase == Phase::Dropped {
-                        // Dropped before the files were in: none come.
-                        self.refuse_asked();
-                        (self.log)(format_args!(
-                            "drag: called off after the drop; the file list is refused"
-                        ));
-                        return;
-                    }
-                    self.cancel(&mut since)
-                }
+                Ok(Cmd::Cancel) => self.cancel(&mut since),
                 Ok(Cmd::Ready) => {
                     self.ready = true;
-                    for e in std::mem::take(&mut self.asked) {
-                        self.answer(&e);
+                    if let Phase::Waiting(time) = self.phase {
+                        (self.log)(format_args!("drag: the files are in; dropping"));
+                        self.drop_or_leave(time, &mut since);
                     }
                 }
                 Err(TryRecvError::Empty) => {}
@@ -589,6 +586,7 @@ impl Drag {
                     return;
                 }
                 Phase::Cancelled if waited >= RELEASE_WAIT => return,
+                Phase::Done => return,
                 Phase::Dropped if waited >= FINISH_WAIT => {
                     (self.log)(format_args!("drag: the drop target did not finish in time"));
                     return;
@@ -666,19 +664,7 @@ impl Drag {
                         return;
                     }
                 }
-                XEvent::SelectionRequest(e) => {
-                    if self.ready || e.target != self.atoms.uri_list {
-                        self.answer(&e);
-                    } else {
-                        if self.asked.is_empty() {
-                            (self.log)(format_args!(
-                                "drag: the target asks for the files before they are in; \
-                                 it gets them once they are"
-                            ));
-                        }
-                        self.asked.push(e);
-                    }
-                }
+                XEvent::SelectionRequest(e) => self.answer(&e),
                 XEvent::SelectionClear(_) if self.phase == Phase::Dropped => return,
                 _ => {}
             }
@@ -719,7 +705,15 @@ impl Drag {
                 self.leave();
                 self.phase = Phase::Cancelled;
             }
-            Phase::Dropped | Phase::Cancelled => {}
+            Phase::Waiting(_) => {
+                (self.log)(format_args!(
+                    "drag: called off before the files came; no drop"
+                ));
+                self.leave();
+                // Its button is up already.
+                self.phase = Phase::Done;
+            }
+            Phase::Dropped | Phase::Cancelled | Phase::Done => {}
         }
         *since = Instant::now();
     }
@@ -829,6 +823,12 @@ impl Drag {
     /// The button went up: drop when the target accepted, else leave.
     fn drop_or_leave(&mut self, time: u32, since: &mut Instant) {
         match self.target {
+            Some(_) if self.accepted && !self.ready => {
+                (self.log)(format_args!(
+                    "drag: let go before the files are in; the drop waits for them"
+                ));
+                self.phase = Phase::Waiting(time);
+            }
             Some(t) if self.accepted => {
                 self.message(t, self.atoms.drop, [self.win, 0, time, 0, 0]);
                 let _ = self.conn.flush();
@@ -843,13 +843,6 @@ impl Drag {
             }
         }
         *since = Instant::now();
-    }
-
-    /// Tells every request held back that there is no file list.
-    fn refuse_asked(&mut self) {
-        for e in std::mem::take(&mut self.asked) {
-            self.notify(&e, false);
-        }
     }
 
     /// Answers a request for the `XdndSelection`: the uri list, or which
