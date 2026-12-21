@@ -37,7 +37,9 @@ pub(crate) fn open_sink() -> Box<dyn DragSink> {
         if crate::x11::x11_session() {
             Box::new(dnd::sink_x11::X11Sink::new(|args| log(args.to_string())))
         } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            Box::new(crate::drag_wayland::WaylandSink::new())
+            Box::new(dnd::sink_wayland::WaylandSink::new(|args| {
+                log(args.to_string())
+            }))
         } else {
             Box::new(NoSink)
         }

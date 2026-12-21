@@ -22,8 +22,8 @@ use std::fs::File;
 use std::io::Write;
 use std::os::fd::AsFd;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
-use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -39,10 +39,11 @@ use wayland_client::{
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
-use dnd::sink::{DragSink, Lease};
-use dnd::sink_x11::format_uri_list;
-use dnd::stream::Feed;
-use dnd::stream_linux::Mount;
+use crate::Log;
+use crate::sink::{DragSink, Kept, Lease};
+use crate::sink_x11::format_uri_list;
+use crate::stream::Feed;
+use crate::stream_linux::Mount;
 
 const URI_LIST: &str = "text/uri-list";
 /// Longest wait for the surface to be under the cursor.
@@ -56,47 +57,14 @@ const POLL: Duration = Duration::from_millis(20);
 /// evdev codes of the left, right and middle buttons.
 const BUTTONS: [u32; 3] = [0x110, 0x111, 0x112];
 
-fn log(msg: impl AsRef<str>) {
-    eprintln!("{} client: {}", crate::APP, msg.as_ref());
-}
-
 /// What `cancel` tells the drag thread.
 enum Cmd {
     Cancel,
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Where a drag thread holds the lease of its drag: whether the thread is
-/// done, and the lease until it is.
-#[derive(Default)]
-struct Kept(Mutex<(bool, Option<Lease>)>);
-
-impl Kept {
-    fn keep(&self, lease: Lease) {
-        let mut k = lock(&self.0);
-        if k.0 {
-            drop(k);
-            drop(lease);
-        } else {
-            k.1 = Some(lease);
-        }
-    }
-
-    fn done(&self) {
-        let lease = {
-            let mut k = lock(&self.0);
-            k.0 = true;
-            k.1.take()
-        };
-        drop(lease);
-    }
-}
-
 /// The Wayland drag sink; see the module comment.
-pub(crate) struct WaylandSink {
+pub struct WaylandSink {
+    log: Log,
     cmds: Option<Sender<Cmd>>,
     /// Where the thread of the drag begun last keeps its lease.
     kept: Option<Arc<Kept>>,
@@ -105,11 +73,12 @@ pub(crate) struct WaylandSink {
 }
 
 impl WaylandSink {
-    pub fn new() -> WaylandSink {
+    pub fn new(log: Log) -> WaylandSink {
         WaylandSink {
+            log,
             cmds: None,
             kept: None,
-            streams: dnd::stream_linux::ready(|args| log(args.to_string())),
+            streams: crate::stream_linux::ready(log),
         }
     }
 }
@@ -120,6 +89,7 @@ impl DragSink for WaylandSink {
             return Err("no files to drag".into());
         }
         let list = format_uri_list(&paths);
+        let log = self.log;
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (tx, rx) = mpsc::channel();
         let kept = Arc::new(Kept::default());
@@ -127,7 +97,7 @@ impl DragSink for WaylandSink {
         thread::Builder::new()
             .name("drag-wayland".into())
             .spawn(move || {
-                match St::open(list) {
+                match St::open(list, log) {
                     Ok((conn, queue, st)) => run(conn, queue, st, &ready_tx, &rx),
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
@@ -167,7 +137,7 @@ impl DragSink for WaylandSink {
     fn begin_streamed(&mut self, paths: Vec<PathBuf>, feed: Arc<Feed>) -> Result<(), String> {
         let mount = Mount::new(&paths, feed)?;
         self.begin(mount.paths().to_vec())?;
-        mount.keep(|args| log(args.to_string()));
+        mount.keep(self.log);
         Ok(())
     }
 
@@ -197,6 +167,7 @@ enum Phase {
 }
 
 struct St {
+    log: Log,
     list: String,
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
@@ -218,13 +189,14 @@ struct St {
 }
 
 impl St {
-    fn open(list: String) -> Result<(Connection, EventQueue<St>, St), String> {
+    fn open(list: String, log: Log) -> Result<(Connection, EventQueue<St>, St), String> {
         let conn = Connection::connect_to_env()
             .map_err(|e| format!("cannot connect to the Wayland display: {e}"))?;
         let mut queue = conn.new_event_queue();
         let qh = queue.handle();
         conn.display().get_registry(&qh, ());
         let mut st = St {
+            log,
             list,
             compositor: None,
             shm: None,
@@ -364,18 +336,22 @@ fn run(
             break;
         }
         if armed_at.is_some_and(|t| t.elapsed() >= PRESS_WAIT) && st.phase == Phase::Armed {
-            log("drag: the button-down did not come; drag called off");
+            (st.log)(format_args!(
+                "drag: the button-down did not come; drag called off"
+            ));
             break;
         }
         if st.phase == Phase::Dragging && started.elapsed() >= DRAG_MAX {
-            log("drag: still going after 10 minutes; called off");
+            (st.log)(format_args!(
+                "drag: still going after 10 minutes; called off"
+            ));
             st.cancel();
         }
         if st.phase == Phase::Done {
             break;
         }
         if let Err(e) = queue.dispatch_pending(&mut st) {
-            log(format!("drag: Wayland: {e}"));
+            (st.log)(format_args!("drag: Wayland: {e}"));
             break;
         }
         if conn.flush().is_err() {
@@ -612,18 +588,21 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for St {
             wl_data_source::Event::DndDropPerformed => st.dropped = true,
             wl_data_source::Event::DndFinished => {
                 st.finished = true;
-                log("drag: dropped; the target took it");
+                (st.log)(format_args!("drag: dropped; the target took it"));
                 source.destroy();
                 st.source = None;
                 st.phase = Phase::Done;
             }
             wl_data_source::Event::Cancelled => {
                 if !st.finished {
-                    log(if st.dropped {
-                        "drag: the drop target declined it"
-                    } else {
-                        "drag: let go where nothing takes files; no drop"
-                    });
+                    (st.log)(format_args!(
+                        "{}",
+                        if st.dropped {
+                            "drag: the drop target declined it"
+                        } else {
+                            "drag: let go where nothing takes files; no drop"
+                        }
+                    ));
                 }
                 source.destroy();
                 st.source = None;

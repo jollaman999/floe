@@ -49,8 +49,6 @@ mod drag;
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 mod drag_out;
 #[cfg(target_os = "linux")]
-mod drag_wayland;
-#[cfg(target_os = "linux")]
 mod ei;
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 mod filelink;
