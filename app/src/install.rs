@@ -146,11 +146,13 @@ pub fn install(args: &[String]) -> ExitCode {
     // A helper on another build of this version or an older one would stay
     // behind the client just put in place.
     if !secure && role == "client" && code == ExitCode::SUCCESS && crate::service::behind_this() {
-        println!(
-            "floe: the lock screen helper runs another build of Floe; asking Windows for \
-             administrator approval to put this one in its place"
-        );
-        match crate::service::turn_on_after(SERVER_KEY_WAIT) {
+        let asking = || {
+            println!(
+                "floe: the lock screen helper runs another build of Floe; asking Windows for \
+                 administrator approval to put this one in its place"
+            )
+        };
+        match crate::service::turn_on_after(SERVER_KEY_WAIT, asking) {
             Ok(()) => println!("floe: the lock screen helper runs this build"),
             Err(e) => eprintln!("floe: the lock screen helper was not updated: {e}"),
         }
@@ -176,12 +178,14 @@ pub fn install(args: &[String]) -> ExitCode {
         }
     }
     if secure && code == ExitCode::SUCCESS {
-        println!(
-            "floe: asking Windows for administrator approval to let the server reach \
-             the UAC prompt, the lock and logon screens and windows run as administrator"
-        );
+        let asking = || {
+            println!(
+                "floe: asking Windows for administrator approval to let the server reach \
+                 the UAC prompt, the lock and logon screens and windows run as administrator"
+            )
+        };
         // The client just started may still be taking the server's key.
-        return match crate::service::turn_on_after(SERVER_KEY_WAIT) {
+        return match crate::service::turn_on_after(SERVER_KEY_WAIT, asking) {
             Ok(()) => {
                 println!("floe: the lock screen helper runs");
                 ExitCode::SUCCESS
@@ -199,8 +203,10 @@ const SERVER_KEY_WAIT: Duration = Duration::from_secs(15);
 /// After installing as `role`, the first time here when `first`: turns the
 /// lock screen helper on, as a client's settings want it unless they say
 /// `secure_desktop = off`, waiting up to `wait` for the server's key, and
-/// calling `asking` before the UAC prompt. `None` when it is not asked
-/// for (see [`crate::service::ask_on_first_install`]).
+/// calling `asking` right before the UAC prompt: not when the settings
+/// cannot give the helper a server and its key, as then there is none.
+/// `None` when it is not asked for (see
+/// [`crate::service::ask_on_first_install`]).
 pub fn helper_on_first_install(
     role: &str,
     first: bool,
@@ -217,8 +223,7 @@ pub fn helper_on_first_install(
     if !ask {
         return None;
     }
-    asking();
-    Some(crate::service::turn_on_after(wait))
+    Some(crate::service::turn_on_after(wait, asking))
 }
 
 /// A part of an installation: what was made, or could not be made or taken

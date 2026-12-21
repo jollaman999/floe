@@ -209,6 +209,28 @@ fn agent_text(user_conf: &Path) -> Result<String, Refusal> {
     )
 }
 
+/// Why the helper's settings cannot be made now, as the elevated process
+/// would say.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn refused(r: Refusal) -> Problem {
+    Problem::of_exit(r.code).unwrap_or(Problem::Failed(FAILED))
+}
+
+/// Turns the helper on for the user's settings `conf` with `elevate` (the
+/// UAC prompt), calling `asking` right before it. When the helper's
+/// settings cannot be made from them, why, without a prompt for nothing
+/// and without `asking`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn on_asking(
+    conf: &Path,
+    asking: impl FnOnce(),
+    elevate: impl FnOnce() -> Result<(), Problem>,
+) -> Result<(), Problem> {
+    agent_text(conf).map_err(refused)?;
+    asking();
+    elevate()
+}
+
 /// The SHA-256 of the helper's settings, noted beside the user's settings
 /// once given.
 fn sum(text: &str) -> String {
@@ -378,7 +400,7 @@ pub fn turn_on() -> Result<(), Problem> {
 }
 
 #[cfg(not(windows))]
-pub fn turn_on_after(_wait: std::time::Duration) -> Result<(), Problem> {
+pub fn turn_on_after(_wait: std::time::Duration, _asking: impl FnOnce()) -> Result<(), Problem> {
     turn_on()
 }
 
@@ -631,22 +653,20 @@ mod win {
         crate::config::path().ok_or(Problem::NoFolder)
     }
 
-    /// Why the helper's settings cannot be made now, as the elevated process
-    /// would say.
-    fn refused(r: Refusal) -> Problem {
-        Problem::of_exit(r.code).unwrap_or(Problem::Failed(FAILED))
-    }
-
     /// Turns the helper on, or installs it again: asks for administrator
     /// approval once. A prompt declined while the helper is off is noted
     /// beside the settings, for the settings window to tell.
     pub fn turn_on() -> Result<(), Problem> {
+        turn_on_asking(|| {})
+    }
+
+    /// [`turn_on`], calling `asking` right before the UAC prompt; not when
+    /// it is refused here already ([`on_asking`]).
+    fn turn_on_asking(asking: impl FnOnce()) -> Result<(), Problem> {
         let conf = user_conf()?;
-        // Refused here already, without a UAC prompt for nothing.
-        agent_text(&conf).map_err(refused)?;
         let from = conf.display().to_string();
         let declined = conf.with_file_name(DECLINED_FILE);
-        match elevated(&["install", "--from", &from]) {
+        match on_asking(&conf, asking, || elevated(&["install", "--from", &from])) {
             Err(Problem::Declined) if !registered() => {
                 let _ = fs::write(&declined, b"");
                 return Err(Problem::Declined);
@@ -659,14 +679,15 @@ mod win {
     }
 
     /// [`turn_on`] once the helper's settings can be made, waiting up to
-    /// `wait` for that (the server's key taken by a client just started).
-    pub fn turn_on_after(wait: Duration) -> Result<(), Problem> {
+    /// `wait` for that (the server's key taken by a client just started),
+    /// calling `asking` right before the UAC prompt, if there is one.
+    pub fn turn_on_after(wait: Duration, asking: impl FnOnce()) -> Result<(), Problem> {
         let conf = user_conf()?;
         let until = Instant::now() + wait;
         while agent_text(&conf).is_err_and(|r| r.code == NO_SERVER_KEY) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(500));
         }
-        turn_on()
+        turn_on_asking(asking)
     }
 
     /// Turns the helper off: the service, its program and its folder go.
@@ -1459,6 +1480,47 @@ mod tests {
         assert_eq!(
             agent_text_of(&cfg, &known, None).unwrap_err().code,
             NO_SETTINGS
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_uac_prompt_is_announced_only_when_it_comes() {
+        let dir = temp_dir("asking");
+        let conf = dir.join("floe.conf");
+        let key = proto::Identity::generate().unwrap().fingerprint();
+        let pinned = config::with_key(SECRET, &key);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let turn_on = |text: &str, answer: Result<(), Problem>| {
+            std::fs::write(&conf, text).unwrap();
+            asked.borrow_mut().clear();
+            let r = on_asking(
+                &conf,
+                || asked.borrow_mut().push("asking"),
+                || {
+                    asked.borrow_mut().push("prompt");
+                    answer
+                },
+            );
+            (r, asked.borrow().clone())
+        };
+        // No server or no pairing string: no prompt, and nothing said of one.
+        assert_eq!(turn_on("", Ok(())), (Err(Problem::NoSettings), vec![]));
+        assert_eq!(
+            turn_on(&format!("secret = {pinned}\n"), Ok(())),
+            (Err(Problem::NoSettings), vec![])
+        );
+        // The server's key not known yet: no prompt either.
+        assert_eq!(
+            turn_on(&format!("server = desk.lan\nsecret = {SECRET}\n"), Ok(())),
+            (Err(Problem::NoServerKey), vec![])
+        );
+        // Enough: said, then asked.
+        let enough = format!("server = desk.lan\nsecret = {pinned}\n");
+        assert_eq!(turn_on(&enough, Ok(())), (Ok(()), vec!["asking", "prompt"]));
+        assert_eq!(
+            turn_on(&enough, Err(Problem::Declined)),
+            (Err(Problem::Declined), vec!["asking", "prompt"])
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
