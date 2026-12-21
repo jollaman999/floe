@@ -932,12 +932,14 @@ pub fn run_install(role: &str) -> (Result<PathBuf, Error>, Option<Started>) {
 /// the program put in place is started in its stead.
 fn install_and_start(role: &str) -> (Result<PathBuf, Error>, Option<Started>) {
     if !installed() {
+        keep_role(role, false);
         return match do_install(role) {
             Ok(at) => (Ok(at), Some(start(role))),
             Err(e) => (Err(e), None),
         };
     }
     let stopped = stop_running(false);
+    keep_role(role, false);
     let installed = do_install(role);
     let started = match stopped {
         Err(e) => Some(Started::Failed(e)),
@@ -1276,16 +1278,231 @@ fn fail(msg: &str) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// The role the settings file is set up for: as `role` says, else a server
+/// where clients are placed and a client where a server is named; `None`
+/// when it says neither.
 fn role_from_file() -> Option<&'static str> {
     let (cfg, _) = config::load_keeping_secret(&config::path()?).ok()?;
-    if cfg.side.is_some() || !cfg.clients.is_empty() {
-        Some("server")
-    } else if cfg.server.is_some() {
-        Some("client")
-    } else {
-        None
+    role_in(&cfg)
+}
+
+fn role_in(cfg: &config::Config) -> Option<&'static str> {
+    match cfg.role.as_deref() {
+        Some("server") => Some("server"),
+        Some(_) => Some("client"),
+        None if cfg.side.is_some() || !cfg.clients.is_empty() => Some("server"),
+        None if cfg.server.is_some() => Some("client"),
+        None => None,
     }
 }
+
+/// The command the start at login runs: the server or client the settings
+/// file is set up for, without the settings window (main.rs).
+pub const LOGIN_COMMAND: &str = "run";
+
+/// Writes `role` in the settings file when it says another: installed as
+/// `role`, Floe starts as it there from then on, at login too, which runs
+/// the role the file says. With `only_unsaid`, only when the file says
+/// none.
+fn keep_role(role: &str, only_unsaid: bool) {
+    let Some(path) = config::path() else {
+        return;
+    };
+    let said = config::load_keeping_secret(&path)
+        .ok()
+        .and_then(|(c, _)| c.role);
+    if said.as_deref() == Some(role) || (only_unsaid && said.is_some()) {
+        return;
+    }
+    if let Err(e) = config::save_value(&path, "role", role) {
+        eprintln!("floe: {}: {e}", path.display());
+    }
+}
+
+/// The start command line `line` without the role a Floe before this one
+/// wrote at its end (`floe server`, `floe client`): what goes before it, or
+/// `None` when it ends with none.
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+fn without_role(line: &str) -> Option<&str> {
+    let line = line.trim_end();
+    ["server", "client"]
+        .iter()
+        .find_map(|r| line.strip_suffix(r)?.strip_suffix(' '))
+}
+
+/// The entries that start Floe (at login, from the app menu) a Floe before
+/// this one wrote with the role in them, written again without it, so that
+/// they start the role the settings file says: one set up as the server and
+/// changed to a client in the settings window started as the server again
+/// at the next login. Only by the program they start, the installed one or
+/// the package's: an older one would not know [`LOGIN_COMMAND`]. Entries
+/// without a role are left as they are, as the user may have changed them.
+/// A settings file that does not say its role yet is given `role`, the one
+/// this runs as, which the entries said: a server set up before the file
+/// said it would otherwise start as what its other keys suggest.
+pub fn refresh_entries(role: &str) {
+    if !matches!(compared(), Compared::Installed | Compared::Managed) {
+        return;
+    }
+    keep_role(role, true);
+    refresh_own_entries();
+}
+
+/// Says how writing `path` again without the role went.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+fn said_refreshed(path: &Path, r: std::io::Result<()>) {
+    match r {
+        Ok(()) => eprintln!(
+            "floe: {} starts the role the settings file says now",
+            path.display()
+        ),
+        Err(e) => eprintln!("floe: {}: {e}", path.display()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn refresh_own_entries() {
+    for (path, autostart) in [(paths::autostart(), true), (paths::menu(), false)] {
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Some(fixed) = role_free_entry(&text, autostart) {
+            said_refreshed(&path, fs::write(&path, fixed));
+        }
+    }
+}
+
+/// The desktop entry `text` without the role a Floe before this one wrote
+/// in it: the start at login (`autostart`) runs [`LOGIN_COMMAND`], the menu
+/// entry the program alone. `None` when it has none.
+#[cfg(any(target_os = "linux", test))]
+// Its tests run on Linux only.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn role_free_entry(text: &str, autostart: bool) -> Option<String> {
+    let mut changed = false;
+    let lines: Vec<String> = text
+        .lines()
+        .map(|l| {
+            if let Some(head) = l.strip_prefix("Exec=").and_then(without_role) {
+                changed = true;
+                return if autostart {
+                    format!("Exec={head} {LOGIN_COMMAND}")
+                } else {
+                    format!("Exec={head}")
+                };
+            }
+            if let Some(head) = l.strip_prefix("Comment=").and_then(|c| {
+                c.strip_suffix(" (server)")
+                    .or_else(|| c.strip_suffix(" (client)"))
+            }) {
+                changed = true;
+                return format!("Comment={head}");
+            }
+            l.to_string()
+        })
+        .collect();
+    changed.then(|| lines.join("\n") + "\n")
+}
+
+#[cfg(windows)]
+fn refresh_own_entries() {
+    let run = hidden("reg")
+        .args(["query", RUN_KEY, "/v", "Floe"])
+        .output();
+    if let Ok(o) = run
+        && o.status.success()
+        && run_value(&String::from_utf8_lossy(&o.stdout)).is_some_and(|v| without_role(v).is_some())
+    {
+        match set_autostart(true) {
+            Ok(()) => {
+                eprintln!("floe: the start at login runs the role the settings file says now")
+            }
+            Err(e) => eprintln!("floe: the start at login keeps its role: {e}"),
+        }
+    }
+    let at = paths::shortcut();
+    if at.exists() && shortcut_args(&at).is_some_and(|a| without_role(&a).is_some()) {
+        let root = std::env::var("SystemRoot").ok();
+        match save_shortcut(&shortcut(&program(), root.as_deref()), &at) {
+            Ok(()) => eprintln!(
+                "floe: {} starts the role the settings file says now",
+                at.display()
+            ),
+            Err(e) => eprintln!("floe: {}: {e}", at.display()),
+        }
+    }
+}
+
+/// The value of the Run key's entry in what `reg query` printed.
+#[cfg(any(windows, test))]
+fn run_value(out: &str) -> Option<&str> {
+    out.lines()
+        .find_map(|l| l.split_once("REG_SZ").map(|(_, v)| v.trim()))
+}
+
+/// What the shortcut file `at` runs its program with.
+#[cfg(windows)]
+fn shortcut_args(at: &Path) -> Option<String> {
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize, IPersistFile, STGM_READ,
+    };
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    use windows::core::{HSTRING, Interface};
+    // SAFETY: no reserved pointer, as in `save_shortcut`.
+    let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    // SAFETY: COM is set up; the path and the buffer live through the
+    // calls; the objects are let go of before COM is.
+    let read = || -> windows::core::Result<String> {
+        unsafe {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            link.cast::<IPersistFile>()?
+                .Load(&HSTRING::from(at.as_os_str()), STGM_READ)?;
+            let mut args = [0u16; 2048];
+            link.GetArguments(&mut args)?;
+            let n = args.iter().position(|&c| c == 0).unwrap_or(args.len());
+            Ok(String::from_utf16_lossy(&args[..n]))
+        }
+    };
+    let r = read();
+    if init.is_ok() {
+        // SAFETY: once for the CoInitializeEx that went through.
+        unsafe { CoUninitialize() };
+    }
+    r.ok()
+}
+
+#[cfg(target_os = "macos")]
+fn refresh_own_entries() {
+    let path = paths::agent();
+    let Ok(text) = fs::read_to_string(&path) else {
+        return;
+    };
+    if let Some(fixed) = role_free_agent(&text) {
+        said_refreshed(&path, fs::write(&path, fixed));
+    }
+}
+
+/// The launch agent `text` running [`LOGIN_COMMAND`] in place of the role a
+/// Floe before this one wrote in it; `None` when it has none.
+#[cfg(any(target_os = "macos", test))]
+fn role_free_agent(text: &str) -> Option<String> {
+    let mut changed = false;
+    let lines: Vec<String> = text
+        .lines()
+        .map(|l| match l.trim() {
+            t @ ("<string>server</string>" | "<string>client</string>") => {
+                changed = true;
+                l.replace(t, &format!("<string>{LOGIN_COMMAND}</string>"))
+            }
+            _ => l.to_string(),
+        })
+        .collect();
+    changed.then(|| lines.join("\n") + "\n")
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn refresh_own_entries() {}
 
 /// Copies this program to `to`, unless it already runs from there.
 #[cfg(not(target_os = "macos"))]
@@ -1397,11 +1614,16 @@ mod paths {
     }
 }
 
-/// A desktop entry that runs `floe ROLE`.
-#[cfg(target_os = "linux")]
-fn desktop_entry(bin: &Path, role: &str, autostart: bool) -> String {
+/// A desktop entry that runs `bin`, with `command` when there is one: the
+/// role comes from the settings file, so a role changed in the settings
+/// window holds at the next start.
+#[cfg(any(target_os = "linux", test))]
+// Its tests run on Linux only.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn desktop_entry(bin: &Path, command: Option<&str>, autostart: bool) -> String {
+    let command = command.map(|c| format!(" {c}")).unwrap_or_default();
     let mut s = format!(
-        "[Desktop Entry]\nType=Application\nName=Floe\nComment=Share one mouse and keyboard between computers ({role})\nExec=\"{}\" {role}\nIcon=floe\nTerminal=false\nCategories=Utility;\nStartupWMClass=floe\n",
+        "[Desktop Entry]\nType=Application\nName=Floe\nComment=Share one mouse and keyboard between computers\nExec=\"{}\"{command}\nIcon=floe\nTerminal=false\nCategories=Utility;\nStartupWMClass=floe\n",
         bin.display()
     );
     if autostart {
@@ -1416,9 +1638,9 @@ pub fn autostart_enabled() -> bool {
     paths::autostart().exists()
 }
 
-/// Makes Floe start at login as `role`, or not.
+/// Makes Floe start at login, as the role the settings file says, or not.
 #[cfg(target_os = "linux")]
-pub fn set_autostart(role: &str, on: bool) -> Result<(), Error> {
+pub fn set_autostart(on: bool) -> Result<(), Error> {
     let path = paths::autostart();
     if !on {
         return said(remove(&path)).map_err(|e| Error::Remove(Part::AutostartEntry, Box::new(e)));
@@ -1431,7 +1653,8 @@ pub fn set_autostart(role: &str, on: bool) -> Result<(), Error> {
     if let Some(d) = path.parent() {
         fs::create_dir_all(d).map_err(make(Part::AutostartFolder))?;
     }
-    fs::write(&path, desktop_entry(&bin, role, true)).map_err(make(Part::AutostartEntry))
+    fs::write(&path, desktop_entry(&bin, Some(LOGIN_COMMAND), true))
+        .map_err(make(Part::AutostartEntry))
 }
 
 /// Makes the desktop see an icon just written under an icon theme folder that
@@ -1474,7 +1697,7 @@ pub fn ensure_window_icon() {
         return;
     }
     let bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("floe"));
-    let entry = desktop_entry(&bin, "settings", false) + "NoDisplay=true\n";
+    let entry = desktop_entry(&bin, Some("settings"), false) + "NoDisplay=true\n";
     let _ = icon.parent().map(fs::create_dir_all);
     let _ = fs::write(&icon, include_bytes!("../../assets/floe-256.png"));
     refresh_icon_cache(&icon);
@@ -1483,12 +1706,12 @@ pub fn ensure_window_icon() {
 }
 
 #[cfg(target_os = "linux")]
-fn do_install(role: &str) -> Result<PathBuf, Error> {
+fn do_install(_role: &str) -> Result<PathBuf, Error> {
     let managed = managed();
     if let Some(m) = &managed
         && m.has_menu
     {
-        set_autostart(role, true)?;
+        set_autostart(true)?;
         return Ok(m.program.clone());
     }
     let bin = match managed {
@@ -1512,8 +1735,8 @@ fn do_install(role: &str) -> Result<PathBuf, Error> {
     if let Some(d) = menu.parent() {
         fs::create_dir_all(d).map_err(make(Part::MenuEntryFolder))?;
     }
-    fs::write(&menu, desktop_entry(&bin, role, false)).map_err(make(Part::MenuEntry))?;
-    set_autostart(role, true)?;
+    fs::write(&menu, desktop_entry(&bin, None, false)).map_err(make(Part::MenuEntry))?;
+    set_autostart(true)?;
     Ok(bin)
 }
 
@@ -1629,9 +1852,19 @@ pub(crate) fn user_program() -> Option<PathBuf> {
     }
 }
 
-/// Makes Floe start at login as `role`, or not.
+/// What the Run key starts at login: `bin` running [`LOGIN_COMMAND`],
+/// without a console window.
+#[cfg(any(windows, test))]
+fn autostart_line(bin: &Path) -> String {
+    format!(
+        "conhost.exe --headless \"{}\" {LOGIN_COMMAND}",
+        bin.display()
+    )
+}
+
+/// Makes Floe start at login, as the role the settings file says, or not.
 #[cfg(windows)]
-pub fn set_autostart(role: &str, on: bool) -> Result<(), Error> {
+pub fn set_autostart(on: bool) -> Result<(), Error> {
     let args: Vec<String> = if on {
         let bin = match managed() {
             Some(m) => m.program,
@@ -1639,7 +1872,7 @@ pub fn set_autostart(role: &str, on: bool) -> Result<(), Error> {
             None => std::env::current_exe().map_err(|e| Error::NoProgram(e.to_string()))?,
         };
         // Started without a console window at login.
-        let run = format!("conhost.exe --headless \"{}\" {role}", bin.display());
+        let run = autostart_line(&bin);
         [
             "add", RUN_KEY, "/v", "Floe", "/t", "REG_SZ", "/d", &run, "/f",
         ]
@@ -1675,7 +1908,7 @@ fn do_install(role: &str) -> Result<PathBuf, Error> {
             bin
         }
     };
-    set_autostart(role, true)?;
+    set_autostart(true)?;
     let icon = paths::icon();
     let wrote = icon
         .parent()
@@ -1685,7 +1918,7 @@ fn do_install(role: &str) -> Result<PathBuf, Error> {
         eprintln!("floe: no icon for the notifications: {e}");
     }
     let root = std::env::var("SystemRoot").ok();
-    if let Err(e) = save_shortcut(&shortcut(&bin, role, root.as_deref()), &paths::shortcut()) {
+    if let Err(e) = save_shortcut(&shortcut(&bin, root.as_deref()), &paths::shortcut()) {
         eprintln!("floe: no Start menu entry: {e}");
     }
     if role == "server" {
@@ -1702,7 +1935,7 @@ fn do_install(role: &str) -> Result<PathBuf, Error> {
     Ok(bin)
 }
 
-/// The Start menu entry: it runs `bin ROLE` through conhost, without a
+/// The Start menu entry: it runs `bin` through conhost, without a
 /// console window, shows the program's icon, and carries the app id of
 /// Floe's windows and toasts (notify.rs), so that the taskbar groups and
 /// pins them as one.
@@ -1715,15 +1948,17 @@ struct Shortcut {
     app_id: &'static str,
 }
 
-/// The Start menu entry for `bin` as `role`; `system_root` is `SystemRoot`.
+/// The Start menu entry for `bin`; `system_root` is `SystemRoot`. No role:
+/// started from it, Floe runs as the settings file says and opens the
+/// settings window, as the downloaded program does.
 #[cfg(any(windows, test))]
-fn shortcut(bin: &Path, role: &str, system_root: Option<&str>) -> Shortcut {
+fn shortcut(bin: &Path, system_root: Option<&str>) -> Shortcut {
     Shortcut {
         target: format!(
             r"{}\System32\conhost.exe",
             system_root.unwrap_or(r"C:\Windows")
         ),
-        args: format!("--headless \"{}\" {role}", bin.display()),
+        args: format!("--headless \"{}\"", bin.display()),
         icon: bin.display().to_string(),
         app_id: crate::notify::APP_USER_MODEL_ID,
     }
@@ -1852,7 +2087,7 @@ fn do_uninstall(purge: bool) -> Vec<(Part, Result<(), Error>)> {
     if let Err(e) = stop_running(true) {
         return vec![(Part::RunningFloe, Err(e))];
     }
-    let _ = set_autostart("", false);
+    let _ = set_autostart(false);
     let mut out = vec![(Part::StartMenuEntry, said(remove(&paths::shortcut())))];
     out.push((
         Part::CopyPlaceholders,
@@ -1895,12 +2130,13 @@ fn do_uninstall(purge: bool) -> Vec<(Part, Result<(), Error>)> {
 #[cfg(any(target_os = "macos", test))]
 const AGENT_LABEL: &str = "io.github.jollaman999.floe";
 
-/// The launch agent that runs `bin ROLE` at login, its output added to `log`.
+/// The launch agent that runs `bin run` at login, its output added to `log`:
+/// the role comes from the settings file.
 /// Its processes stay when the first one ends: a server or client that starts
 /// again (a role change, an update) does so as a new process and lets the old
 /// one end, which launchd would otherwise take with it.
 #[cfg(any(target_os = "macos", test))]
-fn launch_agent(bin: &Path, role: &str, log: &Path) -> String {
+fn launch_agent(bin: &Path, log: &Path) -> String {
     let x = |s: &str| {
         s.replace('&', "&amp;")
             .replace('<', "&lt;")
@@ -1918,7 +2154,7 @@ fn launch_agent(bin: &Path, role: &str, log: &Path) -> String {
 	<key>ProgramArguments</key>
 	<array>
 		<string>{bin}</string>
-		<string>{role}</string>
+		<string>{LOGIN_COMMAND}</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
@@ -1987,10 +2223,11 @@ pub fn autostart_enabled() -> bool {
     paths::agent().exists()
 }
 
-/// Makes Floe start at login as `role`, or not. Turned off, the launch agent
-/// is only taken away: Floe running now goes on until it quits.
+/// Makes Floe start at login, as the role the settings file says, or not.
+/// Turned off, the launch agent is only taken away: Floe running now goes
+/// on until it quits.
 #[cfg(target_os = "macos")]
-pub fn set_autostart(role: &str, on: bool) -> Result<(), Error> {
+pub fn set_autostart(on: bool) -> Result<(), Error> {
     let path = paths::agent();
     if !on {
         return said(remove(&path)).map_err(|e| Error::Remove(Part::LaunchAgent, Box::new(e)));
@@ -2008,14 +2245,15 @@ pub fn set_autostart(role: &str, on: bool) -> Result<(), Error> {
     if let Some(d) = log.parent() {
         let _ = fs::create_dir_all(d);
     }
-    fs::write(&path, launch_agent(&bin, role, &log)).map_err(make(Part::LaunchAgent))
+    fs::write(&path, launch_agent(&bin, &log)).map_err(make(Part::LaunchAgent))
 }
 
-/// Starts the installed program as `role` through launchd, as at login: no
-/// terminal holds it, and macOS asks for the permissions for Floe itself.
+/// Starts the installed program through launchd, as at login, as the role
+/// the settings file says ([`keep_role`] wrote it): no terminal holds it,
+/// and macOS asks for the permissions for Floe itself.
 #[cfg(target_os = "macos")]
-fn start_program(role: &str) -> Started {
-    if let Err(e) = set_autostart(role, true) {
+fn start_program(_role: &str) -> Started {
+    if let Err(e) = set_autostart(true) {
         return Started::Failed(e);
     }
     let domain = agent_domain();
@@ -2048,7 +2286,7 @@ fn start_program(role: &str) -> Started {
 /// started at login by the launch agent. The program Floe 0.1 installed
 /// alone goes; the launch agent that started it now starts the bundle.
 #[cfg(target_os = "macos")]
-fn do_install(role: &str) -> Result<PathBuf, Error> {
+fn do_install(_role: &str) -> Result<PathBuf, Error> {
     let at = match managed() {
         Some(m) => m.program,
         None => {
@@ -2059,7 +2297,7 @@ fn do_install(role: &str) -> Result<PathBuf, Error> {
             paths::app()
         }
     };
-    set_autostart(role, true)?;
+    set_autostart(true)?;
     if managed().is_none() {
         let old = paths::old_bin();
         remove(&old).map_err(|e| Error::At(old.clone(), e.to_string()))?;
@@ -2436,8 +2674,8 @@ pub fn move_old_install(role: Option<&str>) -> Result<Option<PathBuf>, Error> {
         }
     };
     put_bundle(&paths::app())?;
-    if let Some(role) = role {
-        set_autostart(role, true)?;
+    if role.is_some() {
+        set_autostart(true)?;
     }
     remove(&old).map_err(|e| Error::At(old.clone(), e.to_string()))?;
     Ok(Some(paths::bin()))
@@ -2449,7 +2687,7 @@ pub fn autostart_enabled() -> bool {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-pub fn set_autostart(_role: &str, _on: bool) -> Result<(), Error> {
+pub fn set_autostart(_on: bool) -> Result<(), Error> {
     Err(Error::Unsupported)
 }
 
@@ -2797,21 +3035,51 @@ mod shortcut_tests {
     use super::*;
 
     #[test]
-    fn the_start_menu_entry_runs_the_role_under_floes_app_id() {
+    fn the_start_menu_entry_runs_floe_without_a_role_under_floes_app_id() {
         let bin = Path::new(r"C:\Users\u\AppData\Local\floe\floe.exe");
         assert_eq!(
-            shortcut(bin, "client", Some(r"D:\Win")),
+            shortcut(bin, Some(r"D:\Win")),
             Shortcut {
                 target: r"D:\Win\System32\conhost.exe".into(),
-                args: r#"--headless "C:\Users\u\AppData\Local\floe\floe.exe" client"#.into(),
+                args: r#"--headless "C:\Users\u\AppData\Local\floe\floe.exe""#.into(),
                 icon: r"C:\Users\u\AppData\Local\floe\floe.exe".into(),
                 app_id: "Floe",
             }
         );
         assert_eq!(
-            shortcut(bin, "server", None).target,
+            shortcut(bin, None).target,
             r"C:\Windows\System32\conhost.exe"
         );
+    }
+
+    #[test]
+    fn the_start_at_login_runs_the_role_of_the_settings_file() {
+        let bin = Path::new(r"C:\Users\u\AppData\Local\floe\floe.exe");
+        assert_eq!(
+            autostart_line(bin),
+            r#"conhost.exe --headless "C:\Users\u\AppData\Local\floe\floe.exe" run"#
+        );
+        assert_eq!(without_role(&autostart_line(bin)), None);
+        assert_eq!(without_role(&shortcut(bin, None).args), None);
+    }
+
+    #[test]
+    fn entries_an_older_floe_wrote_with_the_role_are_told_apart() {
+        let old = r#"conhost.exe --headless "C:\Users\u\AppData\Local\floe\floe.exe" server"#;
+        assert_eq!(
+            without_role(old),
+            Some(r#"conhost.exe --headless "C:\Users\u\AppData\Local\floe\floe.exe""#)
+        );
+        assert!(without_role(r#"--headless "C:\floe.exe" client "#).is_some());
+        assert_eq!(without_role(r#"--headless "C:\floe.exe""#), None);
+        assert_eq!(without_role(r#""C:\observer""#), None);
+        assert_eq!(without_role("server"), None);
+        let printed = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n    Floe    REG_SZ    conhost.exe --headless \"C:\\f\\floe.exe\" client\r\n\r\n";
+        assert_eq!(
+            run_value(printed),
+            Some(r#"conhost.exe --headless "C:\f\floe.exe" client"#)
+        );
+        assert_eq!(run_value(""), None);
     }
 
     #[test]
@@ -2827,10 +3095,9 @@ mod agent_tests {
     use super::*;
 
     #[test]
-    fn the_launch_agent_runs_the_role_at_login() {
+    fn the_launch_agent_runs_the_role_of_the_settings_file_at_login() {
         let a = launch_agent(
             Path::new("/Users/u/.local/bin/floe"),
-            "server",
             Path::new("/Users/u/.local/state/floe/floe.log"),
         );
         assert!(
@@ -2839,7 +3106,7 @@ mod agent_tests {
         );
         assert!(
             a.contains(
-                "<array>\n\t\t<string>/Users/u/.local/bin/floe</string>\n\t\t<string>server</string>\n\t</array>"
+                "<array>\n\t\t<string>/Users/u/.local/bin/floe</string>\n\t\t<string>run</string>\n\t</array>"
             ),
             "{a}"
         );
@@ -2852,11 +3119,29 @@ mod agent_tests {
             a.contains("<key>StandardErrorPath</key>\n\t<string>/Users/u/.local/state/floe/floe.log</string>"),
             "{a}"
         );
-        let odd = launch_agent(Path::new("/Users/a&b/<x>/floe"), "client", Path::new("/l"));
+        let odd = launch_agent(Path::new("/Users/a&b/<x>/floe"), Path::new("/l"));
         assert!(
             odd.contains("<string>/Users/a&amp;b/&lt;x&gt;/floe</string>"),
             "{odd}"
         );
+    }
+
+    #[test]
+    fn a_launch_agent_an_older_floe_wrote_runs_the_role_of_the_settings_file() {
+        let new = launch_agent(
+            Path::new("/Applications/Floe.app/Contents/MacOS/floe"),
+            Path::new("/l"),
+        );
+        assert_eq!(role_free_agent(&new), None);
+        for role in ["server", "client"] {
+            let old = new.replace("<string>run</string>", &format!("<string>{role}</string>"));
+            assert_ne!(old, new);
+            assert_eq!(
+                role_free_agent(&old).as_deref(),
+                Some(new.as_str()),
+                "{role}"
+            );
+        }
     }
 
     #[test]
@@ -3253,13 +3538,70 @@ mod tests {
     }
 
     #[test]
-    fn desktop_entries_run_the_role() {
-        let e = desktop_entry(Path::new("/home/u/.local/bin/floe"), "client", true);
-        assert!(
-            e.contains("Exec=\"/home/u/.local/bin/floe\" client\n"),
-            "{e}"
+    fn desktop_entries_run_the_role_of_the_settings_file() {
+        let e = desktop_entry(
+            Path::new("/home/u/.local/bin/floe"),
+            Some(LOGIN_COMMAND),
+            true,
         );
+        assert!(e.contains("Exec=\"/home/u/.local/bin/floe\" run\n"), "{e}");
         assert!(e.contains("X-GNOME-Autostart-enabled=true"));
-        assert!(!desktop_entry(Path::new("/x"), "server", false).contains("Autostart"));
+        let menu = desktop_entry(Path::new("/x"), None, false);
+        assert!(menu.contains("Exec=\"/x\"\n"), "{menu}");
+        assert!(!menu.contains("Autostart"));
+    }
+
+    #[test]
+    fn desktop_entries_an_older_floe_wrote_lose_the_role() {
+        let bin = Path::new("/home/u/.local/bin/floe");
+        let old = |role: &str, autostart: bool| {
+            desktop_entry(bin, None, autostart)
+                .replace(
+                    "Exec=\"/home/u/.local/bin/floe\"\n",
+                    &format!("Exec=\"/home/u/.local/bin/floe\" {role}\n"),
+                )
+                .replace("computers\n", &format!("computers ({role})\n"))
+        };
+        for role in ["server", "client"] {
+            assert_eq!(
+                role_free_entry(&old(role, true), true).as_deref(),
+                Some(desktop_entry(bin, Some(LOGIN_COMMAND), true).as_str()),
+                "{role}"
+            );
+            assert_eq!(
+                role_free_entry(&old(role, false), false).as_deref(),
+                Some(desktop_entry(bin, None, false).as_str()),
+                "{role}"
+            );
+        }
+        assert_eq!(
+            role_free_entry(&desktop_entry(bin, Some(LOGIN_COMMAND), true), true),
+            None
+        );
+        assert_eq!(
+            role_free_entry(&desktop_entry(bin, None, false), false),
+            None
+        );
+        // Turned off in the desktop's startup settings: kept so.
+        let off = old("server", true).replace("enabled=true", "enabled=false");
+        assert!(
+            role_free_entry(&off, true)
+                .unwrap()
+                .contains("enabled=false")
+        );
+    }
+
+    #[test]
+    fn the_role_of_the_settings_file_is_its_role_key_first() {
+        let cfg = |text: &str| config::parse(text).unwrap();
+        let switched = cfg("role = client\nserver = desk.lan\nclient.lap.side = right\n");
+        assert_eq!(role_in(&switched), Some("client"));
+        assert_eq!(
+            role_in(&cfg("role = server\nserver = desk.lan\n")),
+            Some("server")
+        );
+        assert_eq!(role_in(&cfg("client.lap.side = right\n")), Some("server"));
+        assert_eq!(role_in(&cfg("server = desk.lan\n")), Some("client"));
+        assert_eq!(role_in(&cfg("")), None);
     }
 }

@@ -78,6 +78,18 @@ fn gap_text(gap: crate::service::Gap, version: Option<&str>, lang: Lang) -> (Str
     (why, button.text(lang))
 }
 
+/// Whether the Install card's Update shows, as its main button is `floe`
+/// ([`install_status`]), and whether the input helper's does, its gap being
+/// `helper`: while both are behind, the one of Floe alone, which puts the
+/// helper in place too.
+fn updates_shown(floe: Option<T>, helper: Option<crate::service::Gap>) -> (bool, bool) {
+    let floe = floe == Some(T::Update);
+    (
+        floe,
+        helper == Some(crate::service::Gap::OtherVersion) && !floe,
+    )
+}
+
 /// That `n` file copies in progress would be cut off, in `lang`.
 fn copies_cut_text(n: usize, lang: Lang) -> String {
     if n == 1 {
@@ -354,6 +366,10 @@ enum T {
     HelperOtherVersion,
     HelperUnknownVersion,
     HelperStillOn,
+    HelperWithFloe,
+    NewerAsk,
+    NewerAskUnknown,
+    RunOnce,
     HelperOn,
     CopiesCutOne,
     CopiesCutMany,
@@ -686,6 +702,19 @@ impl T {
                 "Turned off, but the helper is still installed.",
                 "꺼 두었지만 도우미가 아직 설치되어 있습니다.",
             ),
+            HelperWithFloe => (
+                "Updating Floe updates it too.",
+                "Floe 를 업데이트하면 함께 업데이트됩니다.",
+            ),
+            NewerAsk => (
+                "This Floe ({this}) is newer than the one installed ({installed}).",
+                "설치된 Floe {installed}보다 새 버전({this})입니다.",
+            ),
+            NewerAskUnknown => (
+                "This Floe ({this}) is newer than the one installed.",
+                "설치된 Floe 보다 새 버전({this})입니다.",
+            ),
+            RunOnce => ("Run this time", "이번만 실행"),
             HelperOn => ("On and running", "켜져 있고 실행 중"),
             CopiesCutOne => (
                 "A file copy in progress will be cut off.",
@@ -1736,6 +1765,38 @@ impl T {
                 "Désactivé, mais l'assistant est encore installé.",
                 "Desactivado, pero el asistente sigue instalado.",
             ],
+            HelperWithFloe => [
+                "Floe をアップデートすると一緒にアップデートされます。",
+                "更新 Floe 时会一并更新。",
+                "更新 Floe 時會一併更新。",
+                "Wird mit Floe aktualisiert.",
+                "Mis à jour avec Floe.",
+                "Se actualiza junto con Floe.",
+            ],
+            NewerAsk => [
+                "インストール済みの Floe {installed} より新しいバージョン（{this}）です。",
+                "这是比已安装的 Floe {installed} 更新的版本（{this}）。",
+                "這是比已安裝的 Floe {installed} 更新的版本（{this}）。",
+                "Dieses Floe ({this}) ist neuer als das installierte ({installed}).",
+                "Ce Floe ({this}) est plus récent que celui installé ({installed}).",
+                "Este Floe ({this}) es más reciente que el instalado ({installed}).",
+            ],
+            NewerAskUnknown => [
+                "インストール済みの Floe より新しいバージョン（{this}）です。",
+                "这是比已安装的 Floe 更新的版本（{this}）。",
+                "這是比已安裝的 Floe 更新的版本（{this}）。",
+                "Dieses Floe ({this}) ist neuer als das installierte.",
+                "Ce Floe ({this}) est plus récent que celui installé.",
+                "Este Floe ({this}) es más reciente que el instalado.",
+            ],
+            RunOnce => [
+                "今回だけ実行",
+                "仅本次运行",
+                "僅這次執行",
+                "Nur diesmal starten",
+                "Lancer cette fois seulement",
+                "Ejecutar solo esta vez",
+            ],
             HelperOn => [
                 "オンで実行中",
                 "已开启，正在运行",
@@ -1993,16 +2054,18 @@ impl T {
 }
 
 /// Which computer this is; it decides which settings the window shows. The
-/// file has no key for it: the command started (`floe server` or `floe client`)
-/// decides.
+/// file says it (`role`), and Floe started without a role runs as it says
+/// ([`role_of`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     Server,
     Client,
 }
 
-/// The role shown first: what the file is set up for, else the usual one for
-/// this system (the server on Windows, the client elsewhere).
+/// The role shown first: what the file is set up for (`role`, else a
+/// server where clients are placed and a client where a server is named),
+/// else the usual one for this system (the server on Windows, the client
+/// elsewhere).
 pub fn role_of(cfg: &Config, windows: bool) -> Role {
     if let Some(r) = cfg.role.as_deref() {
         return if r == "server" {
@@ -2011,7 +2074,7 @@ pub fn role_of(cfg: &Config, windows: bool) -> Role {
             Role::Client
         };
     }
-    if cfg.side.is_some() {
+    if cfg.side.is_some() || !cfg.clients.is_empty() {
         Role::Server
     } else if cfg.server.is_some() {
         Role::Client
@@ -5633,10 +5696,6 @@ impl SettingsApp {
                 );
             });
         });
-        let role = match self.form.role {
-            Role::Server => "server",
-            Role::Client => "client",
-        };
         if self
             .installed
             .as_ref()
@@ -5671,7 +5730,7 @@ impl SettingsApp {
                 let (text, tone) = status.running;
                 badge(ui, text, tone);
                 if toggle_chip(ui, &mut self.autostart, t(T::StartAtLogin)).changed()
-                    && let Err(e) = crate::install::set_autostart(role, self.autostart)
+                    && let Err(e) = crate::install::set_autostart(self.autostart)
                 {
                     self.autostart = !self.autostart;
                     let e = crate::error_text::install(&e, lang);
@@ -5720,8 +5779,9 @@ impl SettingsApp {
         });
         ui.add_space(CARD_GAP);
         if helper {
+            let floe_update = status.button == Some(T::Update);
             group(ui, t(T::Helper), |ui| {
-                self.draw_helper(ui);
+                self.draw_helper(ui, floe_update);
                 if let Some(n) = &self.install_note {
                     note(ui, n);
                 }
@@ -5858,8 +5918,10 @@ impl SettingsApp {
     /// The input helper's checkbox (service.rs), as the settings
     /// want it; under it why the helper is not so, with a button that
     /// mends it; and a button to give it the settings when they changed
-    /// since.
-    fn draw_helper(&mut self, ui: &mut egui::Ui) {
+    /// since. While the Install card offers to update Floe (`floe_update`),
+    /// a helper on another version has no Update of its own: Floe's puts
+    /// it in place too.
+    fn draw_helper(&mut self, ui: &mut egui::Ui, floe_update: bool) {
         let lang = self.lang;
         let t = |k: T| k.text(lang);
         if self
@@ -5883,10 +5945,12 @@ impl SettingsApp {
         // Not turned on by itself, a file without the key included: the
         // user presses the button, which asks for administrator approval.
         let gap = crate::service::gap(wanted, &state);
+        let with_floe = gap == Some(crate::service::Gap::OtherVersion)
+            && !updates_shown(floe_update.then_some(T::Update), gap).1;
         let (status, tone, action) = match gap {
             Some(g) => {
                 let (why, button) = gap_text(g, state.version.as_deref(), lang);
-                (Some(why), Tone::Warn, Some(button))
+                (Some(why), Tone::Warn, (!with_floe).then_some(button))
             }
             None if wanted && state.on => (
                 Some(t(T::HelperOn).to_string()),
@@ -5904,6 +5968,9 @@ impl SettingsApp {
             }
         });
         self::note(ui, t(note));
+        if with_floe {
+            self::note(ui, t(T::HelperWithFloe));
+        }
         if let Some(b) = action {
             button_row(ui, |ui| {
                 pressed = if gap == Some(crate::service::Gap::StillOn) {
@@ -7278,15 +7345,31 @@ enum UpdateState {
     Failed(crate::update::Error),
 }
 
-/// Installs release `r`, saying how it goes in `state`.
+/// Installs release `r`, and puts it in place of the input helper when that
+/// is on (what went wrong there in `helper_note`, in `lang`), saying how it
+/// goes in `state`.
 fn install_update(
     state: &std::sync::Arc<std::sync::Mutex<UpdateState>>,
     ctx: &egui::Context,
     r: crate::update::Release,
+    helper_note: &std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    lang: Lang,
 ) {
     *state.lock().unwrap_or_else(|e| e.into_inner()) = UpdateState::Installing;
-    run_update(state, ctx, move || match crate::update::install(&r) {
-        Ok(()) => UpdateState::Done,
+    let note = helper_note.clone();
+    run_update(state, ctx, move || match crate::update::install_held(&r) {
+        Ok(()) => {
+            // The input helper with it, as the update the notification
+            // offers does: one Update for both.
+            if crate::service::available() && crate::service::state().on {
+                let said = crate::service::update()
+                    .err()
+                    .map(|p| helper_problem(&p, lang));
+                *note.lock().unwrap_or_else(|e| e.into_inner()) = said;
+            }
+            crate::update::restart_running();
+            UpdateState::Done
+        }
         Err(e) => UpdateState::Failed(e),
     });
 }
@@ -7352,6 +7435,10 @@ impl eframe::App for InfoApp {
             .filter(|s| s.on);
         ctx.request_repaint_after(Duration::from_secs(1));
         let t = |k: T| k.text(self.lang);
+        let release_out = matches!(
+            *self.update.lock().unwrap_or_else(|e| e.into_inner()),
+            UpdateState::Available(_)
+        );
         // The release whose Install was pressed in this frame.
         let mut chosen: Option<crate::update::Release> = None;
         let line = |ui: &mut egui::Ui, key: &str, value: &str| {
@@ -7401,6 +7488,17 @@ impl eframe::App for InfoApp {
                                                 ui.add(
                                                     egui::Label::new(egui::RichText::new(n).weak())
                                                         .wrap(),
+                                                );
+                                            }
+                                            // A newer Floe to install below
+                                            // puts the helper in place too.
+                                            None if h.other_version && release_out => {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(t(T::HelperWithFloe))
+                                                            .weak(),
+                                                    )
+                                                    .wrap(),
                                                 );
                                             }
                                             None if h.other_version => {
@@ -7571,7 +7669,7 @@ impl eframe::App for InfoApp {
         // while it has copies going.
         if let Some(r) = chosen {
             match crate::live::copies_going() {
-                0 => install_update(&self.update, &ctx, r),
+                0 => install_update(&self.update, &ctx, r, &self.helper_note, self.lang),
                 n => self.asking_update = Some((r, n)),
             }
         }
@@ -7586,7 +7684,7 @@ impl eframe::App for InfoApp {
         {
             self.asking_update = None;
             if go {
-                install_update(&self.update, &ctx, r);
+                install_update(&self.update, &ctx, r, &self.helper_note, self.lang);
             }
         }
         // As tall as what it shows: no empty space below, and no taller
@@ -7675,6 +7773,164 @@ pub fn run_info(display: Display) -> ExitCode {
         opened
     });
     closed(&display, drawn.get(), true, r)
+}
+
+/// What to do with a newer Floe opened by hand than the one installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Newer {
+    /// Put it in place of the installed Floe and its input helper.
+    Update,
+    /// Run it from where it is, leaving the installed Floe as it is.
+    RunOnce,
+    /// Nothing.
+    Cancel,
+}
+
+impl Newer {
+    /// The exit code of the process that asked ([`run_ask_newer`]).
+    pub fn code(self) -> u8 {
+        match self {
+            Newer::Update => 0,
+            Newer::RunOnce => 3,
+            Newer::Cancel => 4,
+        }
+    }
+
+    /// What the asking process's exit `code` says; `None` (the window did
+    /// not open, the process did not start) as for Run this time, which
+    /// leaves the installed Floe as it is.
+    pub fn of_code(code: Option<i32>) -> Newer {
+        match code {
+            Some(0) => Newer::Update,
+            Some(4) => Newer::Cancel,
+            _ => Newer::RunOnce,
+        }
+    }
+}
+
+/// The question of [`run_ask_newer`] in `lang`: this Floe's version `own`
+/// against the installed one's, `installed` (unknown: `None`), each named
+/// with its build when the numbers are the same.
+fn newer_question(own: &str, installed: Option<&str>, lang: Lang) -> String {
+    let this = crate::install::updated_to(own, installed);
+    match installed {
+        Some(v) => T::NewerAsk
+            .text(lang)
+            .replace("{installed}", &crate::install::updated_to(v, Some(own)))
+            .replace("{this}", &this),
+        None => T::NewerAskUnknown.text(lang).replace("{this}", &this),
+    }
+}
+
+/// The window that asks what to do with a newer Floe opened by hand.
+struct AskNewerApp {
+    lang: Lang,
+    theme: Theme,
+    styled: bool,
+    installed: Option<String>,
+    answer: Option<Newer>,
+}
+
+impl Redrawn for AskNewerApp {
+    fn for_new_window(&mut self) {
+        self.styled = false;
+    }
+}
+
+impl eframe::App for AskNewerApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if !self.styled {
+            style(&ctx);
+            self.lang = crate::font::install_fonts(&ctx, self.lang).shown;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title("Floe".to_string()));
+            self.styled = true;
+        }
+        follow_theme(&ctx, self.theme);
+        let t = |k: T| k.text(self.lang);
+        let question = newer_question(
+            crate::install::OWN_VERSION,
+            self.installed.as_deref(),
+            self.lang,
+        );
+        let mut answer = None;
+        paint_back(ui);
+        clear_panel(ui.style()).show(ui, |ui| {
+            ui.add_space(8.0);
+            ui.add(egui::Label::new(egui::RichText::new(question).strong()).wrap());
+            ui.add_space(12.0);
+            // The main one last, as in the settings window.
+            button_row(ui, |ui| {
+                if primary_button(ui, t(T::Update)).clicked() {
+                    answer = Some(Newer::Update);
+                }
+                if ui.button(t(T::RunOnce)).clicked() {
+                    answer = Some(Newer::RunOnce);
+                }
+                if ui.button(t(T::Cancel)).on_hover_text("Esc").clicked() {
+                    answer = Some(Newer::Cancel);
+                }
+            });
+        });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            answer = Some(Newer::Cancel);
+        }
+        if let Some(a) = answer {
+            self.answer = Some(a);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+}
+
+/// Asks, in a small window opened through `display`, what to do with this
+/// Floe, newer than the one installed: update it ([`Newer::Update`]), run
+/// this one this time or nothing. The answer is the exit code
+/// ([`Newer::code`]); closed without one, Cancel.
+pub fn run_ask_newer(display: Display) -> ExitCode {
+    #[cfg(target_os = "linux")]
+    crate::install::ensure_window_icon();
+    let cfg = crate::config::path().and_then(|p| crate::config::load_keeping_secret(&p).ok());
+    let lang = cfg
+        .as_ref()
+        .and_then(|(c, _)| c.language.as_deref())
+        .and_then(Lang::from_code)
+        .unwrap_or_else(crate::i18n::detect);
+    let app = AskNewerApp {
+        lang,
+        theme: theme_in_file(),
+        styled: false,
+        installed: crate::install::installed_version(),
+        answer: None,
+    };
+    let kept = std::cell::RefCell::new(Some(app));
+    let place = std::cell::Cell::new(None);
+    let drawn = std::cell::Cell::new(false);
+    let r = open_until_closed(|renderer| {
+        let mut viewport = egui::ViewportBuilder::default()
+            .with_app_id(APP_ID)
+            .with_title("Floe")
+            .with_inner_size([440.0, 130.0])
+            .with_resizable(false);
+        if let Some(icon) = window_icon() {
+            viewport = viewport.with_icon(icon);
+        }
+        if let Some(at) = place.get() {
+            viewport = viewport.with_position(at);
+        }
+        let options = eframe::NativeOptions {
+            viewport,
+            renderer,
+            ..Default::default()
+        };
+        let opened = open_kept(&kept, &place, options);
+        drawn.set(drawn.get() || opened.created);
+        opened
+    });
+    if r.is_err() {
+        return closed(&display, drawn.get(), false, r);
+    }
+    let answer = kept.borrow().as_ref().and_then(|a| a.answer);
+    ExitCode::from(answer.unwrap_or(Newer::Cancel).code())
 }
 
 /// The theme the settings file says, or the system's.
@@ -8454,6 +8710,81 @@ mod tests {
     const SECRET: &str = "abcde-fghjk-mnpqr-stuvw-xyz23-45678";
 
     #[test]
+    fn one_update_button_shows_for_floe_and_its_helper_behind_together() {
+        use crate::service::Gap;
+        let own = "0.9.0 (abc1234)";
+        // The installed Floe another version than this one, or this one;
+        // the helper behind or not: the Update buttons that show.
+        let shown = |installed_other: bool, helper_behind: bool| {
+            let installed = if installed_other {
+                "0.8.0 (def5678)"
+            } else {
+                own
+            };
+            let status = install_status(
+                true,
+                Some(installed),
+                own,
+                Some("server"),
+                Role::Server,
+                Lang::En,
+            );
+            let gap = helper_behind.then_some(Gap::OtherVersion);
+            let (floe, helper) = updates_shown(status.button, gap);
+            usize::from(floe) + usize::from(helper)
+        };
+        assert_eq!(shown(true, true), 1);
+        assert_eq!(
+            updates_shown(Some(T::Update), Some(Gap::OtherVersion)),
+            (true, false),
+            "Floe's, which puts the helper in place too"
+        );
+        assert_eq!(shown(true, false), 1);
+        assert_eq!(shown(false, true), 1);
+        assert_eq!(
+            updates_shown(None, Some(Gap::OtherVersion)),
+            (false, true),
+            "the helper's alone"
+        );
+        assert_eq!(shown(false, false), 0);
+        // Other gaps keep their own buttons, which are not updates.
+        assert_eq!(
+            updates_shown(Some(T::Update), Some(Gap::Stopped)),
+            (true, false)
+        );
+    }
+
+    #[test]
+    fn the_answer_about_a_newer_floe_goes_back_as_an_exit_code() {
+        for a in [Newer::Update, Newer::RunOnce, Newer::Cancel] {
+            assert_eq!(Newer::of_code(Some(i32::from(a.code()))), a);
+        }
+        assert_eq!(Newer::of_code(None), Newer::RunOnce, "it did not start");
+        assert_eq!(Newer::of_code(Some(1)), Newer::RunOnce, "no window");
+    }
+
+    #[test]
+    fn the_question_about_a_newer_floe_names_both_versions() {
+        assert_eq!(
+            newer_question("0.2.0 (abc1234)", Some("0.1.9 (def5678)"), Lang::En),
+            "This Floe (0.2.0) is newer than the one installed (0.1.9)."
+        );
+        assert_eq!(
+            newer_question("0.2.0 (abc1234)", Some("0.2.0 (def5678)"), Lang::Ko),
+            "설치된 Floe 0.2.0 (def5678)보다 새 버전(0.2.0 (abc1234))입니다."
+        );
+        assert_eq!(
+            newer_question("0.2.0 (abc1234)", None, Lang::En),
+            "This Floe (0.2.0) is newer than the one installed."
+        );
+        for lang in Lang::ALL {
+            let q = newer_question("0.2.0 (abc1234)", Some("0.1.9 (def5678)"), lang);
+            assert!(q.contains("0.2.0") && q.contains("0.1.9"), "{lang:?}: {q}");
+            assert!(!q.contains('{'), "{lang:?}: {q}");
+        }
+    }
+
+    #[test]
     fn the_dropped_input_notice_names_the_helper_checkbox_as_it_reads() {
         for lang in Lang::ALL {
             let p = crate::notify::Planner::new(lang, crate::notify::PACE);
@@ -9118,6 +9449,9 @@ mod tests {
         assert_eq!(role_of(&side, false), Role::Server);
         let client = config::parse("server = example.invalid\n").unwrap();
         assert_eq!(role_of(&client, true), Role::Client);
+        // A server set up before the file said its role: clients placed.
+        let placed = config::parse("client.lap.side = right\n").unwrap();
+        assert_eq!(role_of(&placed, false), Role::Server);
         assert_eq!(role_of(&Config::default(), true), Role::Server);
         assert_eq!(role_of(&Config::default(), false), Role::Client);
     }

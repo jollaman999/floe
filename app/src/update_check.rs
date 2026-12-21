@@ -7,7 +7,8 @@
 //! running one again. A Floe a package manager keeps is not updated here:
 //! the notification names the command that does it. An input helper left
 //! on another version than this Floe is told once per version too, with a
-//! button that updates it.
+//! button that updates it, but not while a newer Floe is offered: its
+//! button puts the helper in place too.
 //!
 //! When it last looked and what it told are kept beside the settings file
 //! ([`FILE`]), so that starting again (after an update, or a saved setting)
@@ -109,9 +110,15 @@ fn note_for(version: &str, managed: Option<&'static str>) -> UpdateNote {
 
 /// The input helper's version to tell of, as `s` finds it: on, running, and
 /// behind this Floe ([`crate::service::behind_in`]), and not told already
-/// (`told`).
-fn helper_to_tell(s: &crate::service::State, told: Option<&str>) -> Option<String> {
-    if !s.running || !crate::service::behind_in(s) {
+/// (`told`). None while a newer Floe is offered with an Update button
+/// (`floe_offered`): that one puts the helper in place too, and two
+/// notifications would offer two updates for one.
+fn helper_to_tell(
+    s: &crate::service::State,
+    told: Option<&str>,
+    floe_offered: bool,
+) -> Option<String> {
+    if floe_offered || !s.running || !crate::service::behind_in(s) {
         return None;
     }
     let version = s.version.clone().unwrap_or_else(|| "?".to_string());
@@ -178,8 +185,13 @@ fn run() {
                 look(&mut seen, lang_of(&cfg));
                 seen.checked = Some(at);
             }
+            let floe_offered = lock(&FOUND).is_some() && crate::install::managed().is_none();
             if crate::service::available()
-                && let Some(v) = helper_to_tell(&crate::service::state(), seen.helper.as_deref())
+                && let Some(v) = helper_to_tell(
+                    &crate::service::state(),
+                    seen.helper.as_deref(),
+                    floe_offered,
+                )
             {
                 crate::notify::update(UpdateNote::HelperBehind);
                 seen.helper = Some(v);
@@ -397,28 +409,67 @@ mod tests {
             ..State::default()
         };
         assert_eq!(
-            helper_to_tell(&behind, None).as_deref(),
+            helper_to_tell(&behind, None, false).as_deref(),
             Some("0.0.1 (abc1234)")
         );
-        assert_eq!(helper_to_tell(&behind, Some("0.0.1 (abc1234)")), None);
         assert_eq!(
-            helper_to_tell(&behind, Some("0.0.0 (abc1234)")).as_deref(),
+            helper_to_tell(&behind, Some("0.0.1 (abc1234)"), false),
+            None
+        );
+        assert_eq!(
+            helper_to_tell(&behind, Some("0.0.0 (abc1234)"), false).as_deref(),
             Some("0.0.1 (abc1234)")
         );
         let stopped = State {
             running: false,
             ..behind.clone()
         };
-        assert_eq!(helper_to_tell(&stopped, None), None, "not running");
+        assert_eq!(helper_to_tell(&stopped, None, false), None, "not running");
         let newer = State {
             version: Some("999.0.0 (abc1234)".into()),
             ..behind.clone()
         };
-        assert_eq!(helper_to_tell(&newer, None), None, "newer than this one");
+        assert_eq!(
+            helper_to_tell(&newer, None, false),
+            None,
+            "newer than this one"
+        );
         let off = State {
             on: false,
             ..behind
         };
-        assert_eq!(helper_to_tell(&off, None), None, "not on");
+        assert_eq!(helper_to_tell(&off, None, false), None, "not on");
+    }
+
+    #[test]
+    fn one_notification_offers_to_update_floe_and_its_helper_behind_together() {
+        use crate::service::State;
+        let helper = |behind: bool| State {
+            on: true,
+            running: true,
+            version: Some(if behind {
+                "0.0.1 (abc1234)".into()
+            } else {
+                crate::install::OWN_VERSION.to_string()
+            }),
+            other_version: behind,
+            ..State::default()
+        };
+        // The notifications told, a newer Floe out (`out`) or not, the
+        // helper behind or not.
+        let notes = |out: bool, behind: bool| {
+            let mut n = Vec::new();
+            if out {
+                n.push(note_for("9.9.9", None));
+            }
+            if helper_to_tell(&helper(behind), None, out).is_some() {
+                n.push(UpdateNote::HelperBehind);
+            }
+            n
+        };
+        assert_eq!(notes(true, true), vec![note_for("9.9.9", None)]);
+        assert_eq!(notes(true, false), vec![note_for("9.9.9", None)]);
+        assert_eq!(notes(false, true), vec![UpdateNote::HelperBehind]);
+        assert_eq!(notes(false, false), vec![]);
     }
 }

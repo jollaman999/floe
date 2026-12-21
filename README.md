@@ -354,8 +354,10 @@ notification, with which side to update.
   **Update to Floe X.Y.Z** entry. Under **Install** in the settings window,
   **Check for updates automatically** turns this off or sets how often:
   every hour, 6 hours, 12 hours, day or week.
-- Opening a newer downloaded Floe than the one installed puts it in place
-  of the installed one and starts it from there.
+- Opening a newer downloaded Floe than the one installed asks first.
+  **Update** puts it in place of the installed one, and of the input helper
+  when it is on, and starts it from there; **Run this time** leaves the
+  installed one as it is.
 - On Windows, updating Floe also updates the input helper when it is on, in
   one UAC prompt. When the helper alone is left on another version, a
   notification offers to update it.

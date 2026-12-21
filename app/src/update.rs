@@ -349,18 +349,11 @@ fn trust(
     Ok(())
 }
 
-/// Downloads `rel`, checks it and puts it in place of this program; then
-/// asks a running server or client to start again with it. A failure goes
-/// to the log as well as back to the info window.
-pub fn install(rel: &Release) -> Result<(), Error> {
-    install_held(rel)?;
-    restart_running();
-    Ok(())
-}
-
-/// [`install`], but the running server or client is not asked to start
-/// again: [`restart_running`] does that once what goes with the update is
-/// done (the input helper put in place too).
+/// Downloads `rel`, checks it and puts it in place of this program. The
+/// running server or client is not asked to start again with it yet:
+/// [`restart_running`] does that once what goes with the update is done
+/// (the input helper put in place too). A failure goes to the log as well
+/// as back to the info window or the notification.
 pub fn install_held(rel: &Release) -> Result<(), Error> {
     let r = install_checked(rel);
     if let Err(e) = &r {

@@ -38,6 +38,9 @@ const USAGE: &str = "usage:
       with no arguments, run the server or client the settings are set up for,
       with its tray icon, and open the settings window; until the settings are
       enough to run, only the settings window, which then starts it
+  floe run
+      run the server or client the settings are set up for, with its tray
+      icon, without the settings window: what starts at login
   floe pair [--save]
       on the server: print a new pairing string, a secret and this server's key
       fingerprint; give it to each client. --save also writes it to the
@@ -116,6 +119,12 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Command::Start => start(),
+        Command::Run => run_set_up(),
+        Command::AskNewer => {
+            // SAFETY: no other thread exists yet in this process.
+            let display = unsafe { settings_ui::choose_display() };
+            settings_ui::run_ask_newer(display)
+        }
         Command::Settings => {
             // SAFETY: no other thread exists yet in this process.
             let display = unsafe { settings_ui::choose_display() };
@@ -190,6 +199,8 @@ enum Command {
     Help,
     /// No arguments: see [`start`].
     Start,
+    /// See [`run_set_up`].
+    Run,
     Settings,
     Info,
     Install,
@@ -203,6 +214,8 @@ enum Command {
     Agent,
     /// Not in the usage: see [`watch_access`].
     AccessCheck,
+    /// Not in the usage: see [`take_installed_place`].
+    AskNewer,
     Unknown,
 }
 
@@ -223,9 +236,15 @@ fn command(first: Option<&str>) -> Command {
         Some("service") => Command::Service,
         Some("agent") => Command::Agent,
         Some(ACCESS_CHECK) => Command::AccessCheck,
+        Some(ASK_NEWER) => Command::AskNewer,
+        Some(install::LOGIN_COMMAND) => Command::Run,
         Some(_) => Command::Unknown,
     }
 }
+
+/// The command a process of this program is started with to ask what to do
+/// with it, newer than the Floe installed ([`take_installed_place`]).
+const ASK_NEWER: &str = "ask-newer";
 
 /// The command a process of this program is started with to look whether
 /// the Accessibility permission is given; it ends with success when it is.
@@ -366,11 +385,8 @@ fn options<'a>(args: &'a [String], known: &[&str]) -> Result<Vec<(&'a str, &'a s
 /// the server or client once the settings are enough. Set up, a newer Floe
 /// than the one installed takes its place instead ([`take_installed_place`]).
 fn start() -> ExitCode {
-    let cfg = config::path()
-        .and_then(|p| config::load_keeping_secret(&p).ok())
-        .map(|(c, _)| c)
-        .unwrap_or_default();
-    let server = settings_ui::role_of(&cfg, cfg!(windows)) == settings_ui::Role::Server;
+    let role = set_up_role(&settings());
+    let server = role == "server";
     let ready = if server {
         config::server_config(&[]).is_ok()
     } else {
@@ -381,7 +397,6 @@ fn start() -> ExitCode {
         let display = unsafe { settings_ui::choose_display() };
         return settings_ui::run_until_ready(display);
     }
-    let role = if server { "server" } else { "client" };
     if let Some(code) = take_installed_place(role) {
         return code;
     }
@@ -396,18 +411,59 @@ fn start() -> ExitCode {
     }
 }
 
+/// The settings file as it is; the defaults when it cannot be read.
+fn settings() -> config::Config {
+    config::path()
+        .and_then(|p| config::load_keeping_secret(&p).ok())
+        .map(|(c, _)| c)
+        .unwrap_or_default()
+}
+
+/// The role, `server` or `client`, Floe runs as when started without one
+/// (with no arguments, at login, from the app menu): the one the settings
+/// `cfg` are set up for. The settings window saves it there, so a role
+/// changed there holds at the next start.
+fn set_up_role(cfg: &config::Config) -> &'static str {
+    match settings_ui::role_of(cfg, cfg!(windows)) {
+        settings_ui::Role::Server => "server",
+        settings_ui::Role::Client => "client",
+    }
+}
+
+/// `floe run`, what starts at login: the server or client the settings
+/// file is set up for ([`set_up_role`]), with its tray icon, without the
+/// settings window.
+fn run_set_up() -> ExitCode {
+    if set_up_role(&settings()) == "server" {
+        run_server(&[])
+    } else {
+        run_client(&[])
+    }
+}
+
 /// Started by hand, a newer Floe than the one installed, or another build
-/// of its version, puts itself in its place and starts it there as `role`
-/// instead of running from where it is, as Update in the settings window
-/// does: the running server or client quits for it, and the input helper,
-/// when it is on and behind, is put in place too (one administrator
-/// approval; declined, it stays behind and the settings window says so).
-/// A notification says it is done. `None` when it is not for this one or
-/// did not go, and it goes on as before: an older one, the same build, a
-/// Floe a package manager keeps or copies going (Update asks first then).
+/// of its version, first asks in a small window what to do ([`ask_newer`]).
+/// Update puts it in place of the installed one and starts it there as
+/// `role` instead of running from where it is, as Update in the settings
+/// window does: the running server or client quits for it, and the input
+/// helper, when it is on and behind, is put in place too (one
+/// administrator approval; declined, it stays behind and the settings
+/// window says so). A notification says it is done. Cancel ends here.
+/// `None` when it is not for this one, Run this time was chosen or the
+/// update did not go, and it goes on as before: an older one, the same
+/// build, a Floe a package manager keeps or copies going (Update asks
+/// first then).
 fn take_installed_place(role: &str) -> Option<ExitCode> {
     if install::compared() != install::Compared::Newer || live::copies_going() > 0 {
         return None;
+    }
+    match ask_newer() {
+        settings_ui::Newer::Update => {}
+        settings_ui::Newer::RunOnce => {
+            eprintln!("floe: newer than the Floe installed: running from here this time");
+            return None;
+        }
+        settings_ui::Newer::Cancel => return Some(ExitCode::SUCCESS),
     }
     let before = install::installed_version();
     eprintln!(
@@ -435,6 +491,30 @@ fn take_installed_place(role: &str) -> Option<ExitCode> {
     notify::apply_settings();
     notify::updated(install::updated_to(install::OWN_VERSION, before.as_deref()));
     Some(ExitCode::SUCCESS)
+}
+
+/// What to do with this Floe, newer than the one installed, as asked in a
+/// process of its own ([`ASK_NEWER`]): its window is the only one this
+/// process opens before the server or client runs.
+fn ask_newer() -> settings_ui::Newer {
+    let exe = match proto::exe::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            eprintln!("floe: cannot ask whether to update the installed Floe: {e}");
+            return settings_ui::Newer::RunOnce;
+        }
+    };
+    let asked = std::process::Command::new(exe)
+        .arg(ASK_NEWER)
+        .stdin(std::process::Stdio::null())
+        .status();
+    match asked {
+        Ok(s) => settings_ui::Newer::of_code(s.code()),
+        Err(e) => {
+            eprintln!("floe: cannot ask whether to update the installed Floe: {e}");
+            settings_ui::Newer::RunOnce
+        }
+    }
 }
 
 fn run_server(args: &[String]) -> ExitCode {
@@ -518,6 +598,7 @@ fn with_tray(
     };
     update::clean_old();
     install::note_installed_version();
+    install::refresh_entries(command);
     notify::start();
     update_check::start();
     if lock.as_ref().is_some_and(|l| l._file.is_some()) {
@@ -1149,6 +1230,20 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn started_without_a_role_floe_runs_the_one_the_settings_file_says() {
+        let cfg = |text: &str| config::parse(text).unwrap();
+        // Set up as a server, then changed to a client in the settings
+        // window: the clients placed stay in the file.
+        let switched = cfg("role = client\nserver = desk.lan\nclient.lap.side = right\n");
+        assert_eq!(set_up_role(&switched), "client");
+        let back = cfg("role = server\nserver = desk.lan\nclient.lap.side = right\n");
+        assert_eq!(set_up_role(&back), "server");
+        assert_eq!(command(Some(install::LOGIN_COMMAND)), Command::Run);
+        assert_eq!(command(Some(ASK_NEWER)), Command::AskNewer);
+        assert_eq!(command(None), Command::Start);
+    }
 
     #[test]
     fn a_panic_is_told_whole_with_its_thread_and_place() {
