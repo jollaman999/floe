@@ -265,7 +265,6 @@ enum T {
     InstalledUnknown,
     HintUnknown,
     Start,
-    More,
     VersionUnknown,
     ThemeSummary,
     ThemeLight,
@@ -510,7 +509,6 @@ impl T {
                 "{button}를 누르면 이 버전으로 맞춥니다.",
             ),
             Start => ("Start", "시작"),
-            More => ("More", "더 보기"),
             VersionUnknown => ("Version unknown", "버전 알 수 없음"),
             ThemeSummary => (
                 "Light or dark, here and in About Floe",
@@ -1184,7 +1182,6 @@ impl T {
                 "Pulse {button} para pasar a esta versión.",
             ],
             Start => ["起動", "启动", "啟動", "Starten", "Démarrer", "Iniciar"],
-            More => ["その他", "更多", "更多", "Mehr", "Plus", "Más"],
             VersionUnknown => [
                 "バージョン不明",
                 "版本未知",
@@ -2441,37 +2438,231 @@ const LABEL_WIDTH: f32 = 110.0;
 /// Width of every text field and list.
 const INPUT_WIDTH: f32 = 220.0;
 const COLUMN_GAP: f32 = 14.0;
+/// Room between the rows of a section.
+const ROW_GAP: f32 = 10.0;
 /// Size of the section titles, above the 14 of the rows.
 const TITLE_SIZE: f32 = 15.0;
 const CANVAS_HEIGHT: f32 = 170.0;
 /// Corner radius of the monitor and client boxes in the layout box.
 const BOX_ROUNDING: u8 = 6;
+/// Corner radius of what is a surface: a card, and the layout box.
+const SURFACE_ROUNDING: u8 = 22;
+/// Corner radius of a field typed in and of a list's items.
+const CONTROL_ROUNDING: u8 = 10;
+/// Corner radius of what is pressed (buttons, lists, chips): as round as
+/// they are high.
+const PILL: u8 = 14;
+/// Room inside a card, around what it holds.
+const CARD_MARGIN: egui::Margin = egui::Margin {
+    left: 16,
+    right: 16,
+    top: 13,
+    bottom: 14,
+};
+/// Room between two cards.
+const CARD_GAP: f32 = 12.0;
 
-/// Blue of the button of the main action, with white text on it.
-const PRIMARY_FILL: egui::Color32 = egui::Color32::from_rgb(26, 95, 180);
-/// The screen of a monitor of this computer in the layout box, from its top
-/// to its bottom: blue.
-const SERVER_SCREEN: (egui::Color32, egui::Color32) = (
-    egui::Color32::from_rgb(82, 146, 226),
-    egui::Color32::from_rgb(26, 64, 138),
-);
-/// The screen of a client: violet.
-const CLIENT_SCREEN: (egui::Color32, egui::Color32) = (
-    egui::Color32::from_rgb(156, 118, 230),
-    egui::Color32::from_rgb(76, 46, 148),
-);
-/// The lines under a screen's name, on its screen.
-const SCREEN_WEAK_TEXT: egui::Color32 = egui::Color32::from_rgb(214, 224, 242);
-/// Edge of the selected box and the edge it is attached to.
-const SELECTED: egui::Color32 = egui::Color32::from_rgb(245, 160, 0);
+/// The colours of the settings and info windows, named by what they are
+/// for: one set for the light theme and one for the dark, with the same
+/// names. The rules that draw the window name these and no colour of their
+/// own. egui blurs nothing behind a shape, so a card is glass by a
+/// see-through fill lighter at its top, a lit rim and the shade it casts.
+#[derive(Debug, Clone, Copy)]
+struct Look {
+    /// The window's background, from its top to its bottom.
+    page: (egui::Color32, egui::Color32),
+    /// A card, from its top to its bottom, its rim and its shade.
+    card: (egui::Color32, egui::Color32),
+    card_edge: egui::Color32,
+    card_cast: egui::Color32,
+    /// Text, from what is read first down to what is only glanced at.
+    text: egui::Color32,
+    text_muted: egui::Color32,
+    text_dim: egui::Color32,
+    text_on_accent: egui::Color32,
+    /// The line around a list's open menu and what parts two rows.
+    border: egui::Color32,
+    /// What frames a box that is not ticked.
+    border_strong: egui::Color32,
+    /// The inside of a field typed in.
+    sunken: egui::Color32,
+    /// The one colour the window carries: the focus, the pick in a list.
+    accent: egui::Color32,
+    /// Around the field that has the focus.
+    accent_ring: egui::Color32,
+    /// The main button, from its top to its bottom, hovered and pressed,
+    /// and the shade it casts.
+    accent_fill: (egui::Color32, egui::Color32),
+    accent_fill_hover: (egui::Color32, egui::Color32),
+    accent_fill_active: (egui::Color32, egui::Color32),
+    accent_cast: egui::Color32,
+    /// Every other button, list and chip: a tint of the accent.
+    control: egui::Color32,
+    control_hover: egui::Color32,
+    control_active: egui::Color32,
+    control_edge: egui::Color32,
+    /// A ticked box and a switch that is on.
+    control_tick: egui::Color32,
+    /// The track of a switch that is off.
+    track_off: egui::Color32,
+    /// The item of an open list under the pointer.
+    row_hover: egui::Color32,
+    /// An open list and a notice over the window, and their shade.
+    popup: egui::Color32,
+    popup_cast: egui::Color32,
+    /// As it should be, not as it should be, failed, and not done.
+    ok: Status,
+    warn: Status,
+    danger: Status,
+    off: Status,
+    /// The layout box the screens are placed in.
+    desk: (egui::Color32, egui::Color32),
+    /// The frame and stand of a screen.
+    bezel: egui::Color32,
+    bezel_edge: egui::Color32,
+    /// The screen of a monitor of this computer and of a client, from top to
+    /// bottom, and the lines under a screen's name.
+    server_screen: (egui::Color32, egui::Color32),
+    client_screen: (egui::Color32, egui::Color32),
+    screen_weak_text: egui::Color32,
+    /// Edge of the selected box and the edge it is attached to.
+    picked: egui::Color32,
+}
 
-/// Green that reads on the light and the dark theme, for what went well.
-fn ok_color(v: &egui::Visuals) -> egui::Color32 {
-    if v.dark_mode {
-        egui::Color32::from_rgb(90, 200, 120)
+/// The text, fill and edge of a status chip.
+#[derive(Debug, Clone, Copy)]
+struct Status {
+    text: egui::Color32,
+    fill: egui::Color32,
+    edge: egui::Color32,
+}
+
+fn look(dark: bool) -> Look {
+    use egui::Color32 as C;
+    let rgb = C::from_rgb;
+    let rgba = |r, g, b, a: f32| C::from_rgba_unmultiplied(r, g, b, (a * 255.0).round() as u8);
+    // The screens are lit whatever the theme: the same in both.
+    let server_screen = (rgb(104, 140, 240), rgb(52, 76, 190));
+    let client_screen = (rgb(150, 112, 240), rgb(92, 58, 206));
+    let picked = rgb(245, 158, 11);
+    if dark {
+        Look {
+            page: (rgb(25, 23, 34), rgb(16, 22, 32)),
+            card: (rgba(46, 50, 66, 0.78), rgba(34, 38, 51, 0.62)),
+            card_edge: rgba(255, 255, 255, 0.11),
+            card_cast: rgba(0, 0, 0, 0.45),
+            text: rgb(232, 234, 237),
+            text_muted: rgb(182, 188, 198),
+            text_dim: rgb(155, 161, 172),
+            text_on_accent: rgb(17, 21, 26),
+            border: rgb(52, 58, 67),
+            border_strong: rgb(70, 77, 88),
+            sunken: rgba(14, 16, 23, 0.55),
+            accent: rgb(182, 160, 251),
+            accent_ring: rgb(111, 82, 224),
+            accent_fill: (rgb(195, 173, 253), rgb(144, 119, 244)),
+            accent_fill_hover: (rgb(207, 189, 254), rgb(161, 137, 247)),
+            accent_fill_active: (rgb(219, 206, 254), rgb(178, 156, 249)),
+            accent_cast: rgba(144, 119, 244, 0.34),
+            control: rgba(182, 160, 251, 0.12),
+            control_hover: rgba(182, 160, 251, 0.2),
+            control_active: rgba(182, 160, 251, 0.3),
+            control_edge: rgba(182, 160, 251, 0.3),
+            control_tick: rgb(141, 114, 242),
+            track_off: rgb(70, 77, 88),
+            row_hover: rgba(182, 160, 251, 0.14),
+            popup: rgb(34, 38, 44),
+            popup_cast: rgba(0, 0, 0, 0.5),
+            ok: Status {
+                text: rgb(94, 234, 212),
+                fill: rgba(45, 212, 191, 0.14),
+                edge: rgba(45, 212, 191, 0.32),
+            },
+            warn: Status {
+                text: rgb(252, 210, 138),
+                fill: rgba(245, 158, 11, 0.11),
+                edge: rgba(245, 158, 11, 0.26),
+            },
+            danger: Status {
+                text: rgb(255, 154, 169),
+                fill: rgba(255, 95, 120, 0.15),
+                edge: rgba(255, 95, 120, 0.32),
+            },
+            off: Status {
+                text: rgb(182, 188, 198),
+                fill: rgba(255, 255, 255, 0.05),
+                edge: rgb(52, 58, 67),
+            },
+            desk: (rgba(10, 12, 18, 0.55), rgba(22, 25, 34, 0.55)),
+            bezel: rgb(12, 13, 17),
+            bezel_edge: rgb(74, 79, 90),
+            server_screen,
+            client_screen,
+            screen_weak_text: rgba(255, 255, 255, 0.8),
+            picked,
+        }
     } else {
-        egui::Color32::from_rgb(20, 130, 50)
+        Look {
+            page: (rgb(238, 240, 246), rgb(232, 232, 242)),
+            card: (rgba(255, 255, 255, 0.92), rgba(255, 255, 255, 0.66)),
+            card_edge: rgba(255, 255, 255, 0.9),
+            card_cast: rgba(86, 74, 130, 0.16),
+            text: rgb(28, 28, 28),
+            text_muted: rgb(74, 79, 87),
+            text_dim: rgb(100, 105, 113),
+            text_on_accent: C::WHITE,
+            border: rgb(220, 223, 228),
+            border_strong: rgb(198, 203, 210),
+            sunken: rgb(243, 244, 248),
+            accent: rgb(111, 82, 224),
+            accent_ring: rgb(205, 189, 251),
+            accent_fill: (rgb(128, 88, 230), rgb(97, 65, 214)),
+            accent_fill_hover: (rgb(116, 74, 224), rgb(85, 54, 201)),
+            accent_fill_active: (rgb(102, 60, 212), rgb(72, 43, 178)),
+            accent_cast: rgba(111, 82, 224, 0.32),
+            control: rgba(111, 82, 224, 0.09),
+            control_hover: rgba(111, 82, 224, 0.16),
+            control_active: rgba(111, 82, 224, 0.24),
+            control_edge: rgba(111, 82, 224, 0.26),
+            control_tick: rgb(97, 65, 214),
+            track_off: rgb(198, 203, 210),
+            row_hover: rgba(111, 82, 224, 0.11),
+            popup: C::WHITE,
+            popup_cast: rgba(28, 28, 28, 0.2),
+            ok: Status {
+                text: rgb(13, 111, 102),
+                fill: rgba(45, 212, 191, 0.16),
+                edge: rgba(45, 212, 191, 0.4),
+            },
+            warn: Status {
+                text: rgb(141, 90, 11),
+                fill: rgba(245, 158, 11, 0.12),
+                edge: rgba(245, 158, 11, 0.3),
+            },
+            danger: Status {
+                text: rgb(163, 43, 61),
+                fill: rgba(196, 59, 80, 0.1),
+                edge: rgba(196, 59, 80, 0.3),
+            },
+            off: Status {
+                text: rgb(74, 79, 87),
+                fill: rgb(240, 241, 243),
+                edge: rgb(220, 223, 228),
+            },
+            desk: (rgb(236, 238, 245), rgb(226, 229, 238)),
+            bezel: rgb(36, 38, 46),
+            bezel_edge: rgb(20, 21, 26),
+            server_screen,
+            client_screen,
+            screen_weak_text: rgba(255, 255, 255, 0.8),
+            picked,
+        }
     }
+}
+
+/// [`look`] for the theme `ui` is drawn in.
+fn look_of(ui: &egui::Ui) -> Look {
+    look(ui.visuals().dark_mode)
 }
 
 /// How a badge of the install section reads: as it should be, not done
@@ -2483,95 +2674,28 @@ enum Tone {
     Warn,
 }
 
-/// A small rounded badge: a dot and `text`, in the green of what went well,
-/// the weak text colour or the warning colour of `tone`.
+/// A small rounded badge: a dot and `text`, in the colours of `tone`.
 fn badge(ui: &mut egui::Ui, text: &str, tone: Tone) {
-    let v = ui.visuals();
-    let color = match tone {
-        Tone::Ok => ok_color(v),
-        Tone::Off => v.weak_text_color(),
-        Tone::Warn => v.warn_fg_color,
+    let k = look_of(ui);
+    let s = match tone {
+        Tone::Ok => k.ok,
+        Tone::Off => k.off,
+        Tone::Warn => k.warn,
     };
-    chip_frame(color).show(ui, |ui| {
+    chip_frame(s.fill, s.edge).show(ui, |ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
         ui.horizontal(|ui| {
             let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
             if tone == Tone::Off {
                 ui.painter()
-                    .circle_stroke(dot.center(), 3.0, egui::Stroke::new(1.2, color));
+                    .circle_stroke(dot.center(), 3.0, egui::Stroke::new(1.2, s.text));
             } else {
-                ui.painter().circle_filled(dot.center(), 3.5, color);
+                ui.painter().circle_filled(dot.center(), 3.5, s.text);
             }
-            ui.add(egui::Label::new(egui::RichText::new(text).color(color).small()).wrap());
+            let text = egui::RichText::new(text).color(s.text).small().strong();
+            ui.add(egui::Label::new(text).wrap());
         });
     });
-}
-
-/// The width a button labelled `text` takes in `ui`, with the space before it.
-fn button_width(ui: &egui::Ui, text: &str) -> f32 {
-    let font = egui::TextStyle::Button.resolve(ui.style());
-    let w = ui
-        .painter()
-        .layout_no_wrap(text.to_string(), font, egui::Color32::WHITE)
-        .size()
-        .x;
-    w + 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x
-}
-
-/// Corner radius of the cards the sections are drawn in.
-const CARD_ROUNDING: u8 = 10;
-
-/// The colours of the window's background, its cards and the screens of the
-/// layout, for the light or the dark theme. egui blurs nothing behind a
-/// shape, so a card looks like frosted glass by a see-through fill that
-/// fades from top to bottom and a lighter line along its top edge.
-struct Glass {
-    back_top: egui::Color32,
-    back_bottom: egui::Color32,
-    card_top: egui::Color32,
-    card_bottom: egui::Color32,
-    edge: egui::Color32,
-    shine: egui::Color32,
-    shadow: egui::Color32,
-    /// The layout box the screens are placed in.
-    desk_top: egui::Color32,
-    desk_bottom: egui::Color32,
-    /// The frame and stand of a screen.
-    bezel: egui::Color32,
-    bezel_edge: egui::Color32,
-}
-
-fn glass(dark: bool) -> Glass {
-    use egui::Color32 as C;
-    if dark {
-        Glass {
-            back_top: C::from_rgb(36, 41, 54),
-            back_bottom: C::from_rgb(20, 22, 29),
-            card_top: C::from_white_alpha(17),
-            card_bottom: C::from_white_alpha(6),
-            edge: C::from_white_alpha(26),
-            shine: C::from_white_alpha(48),
-            shadow: C::TRANSPARENT,
-            desk_top: C::from_rgb(15, 17, 23),
-            desk_bottom: C::from_rgb(27, 31, 41),
-            bezel: C::from_rgb(12, 13, 16),
-            bezel_edge: C::from_gray(78),
-        }
-    } else {
-        Glass {
-            back_top: C::from_rgb(234, 240, 249),
-            back_bottom: C::from_rgb(214, 222, 236),
-            card_top: C::from_white_alpha(238),
-            card_bottom: C::from_white_alpha(188),
-            edge: C::from_rgba_unmultiplied(110, 130, 165, 70),
-            shine: C::WHITE,
-            shadow: C::from_black_alpha(22),
-            desk_top: C::from_rgb(207, 216, 230),
-            desk_bottom: C::from_rgb(229, 235, 244),
-            bezel: C::from_rgb(40, 44, 52),
-            bezel_edge: C::from_gray(20),
-        }
-    }
 }
 
 /// `a` turned `t` (0 to 1) of the way to `b`.
@@ -2596,6 +2720,9 @@ fn gradient_rect(
     bottom: egui::Color32,
 ) -> egui::Shape {
     const STEPS: usize = 6;
+    if !rect.is_finite() || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return egui::Shape::Noop;
+    }
     let r = radius
         .min(rect.width() / 2.0)
         .min(rect.height() / 2.0)
@@ -2632,96 +2759,116 @@ fn gradient_rect(
     egui::Shape::mesh(mesh)
 }
 
-/// The window's background, from `glass`'s top colour to its bottom one.
+/// The window's background, from [`Look::page`]'s top colour to its bottom
+/// one.
 fn paint_back(ui: &egui::Ui) {
-    let g = glass(ui.visuals().dark_mode);
+    let k = look_of(ui);
     ui.painter()
-        .add(gradient_rect(ui.max_rect(), 0.0, g.back_top, g.back_bottom));
+        .add(gradient_rect(ui.max_rect(), 0.0, k.page.0, k.page.1));
 }
 
 /// A central panel drawn over [`paint_back`]: no fill of its own.
 fn clear_panel(style: &egui::Style) -> egui::CentralPanel {
-    egui::CentralPanel::default()
-        .frame(egui::Frame::central_panel(style).fill(egui::Color32::TRANSPARENT))
+    egui::CentralPanel::default().frame(
+        egui::Frame::central_panel(style)
+            .fill(egui::Color32::TRANSPARENT)
+            .inner_margin(egui::Margin::same(12)),
+    )
+}
+
+/// What `add` draws in a scrolled area, clear of the bar it scrolls with on
+/// the right and with room for the shade of the cards on every side.
+fn beside_bar(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .inner_margin(egui::Margin {
+            left: 4,
+            right: 14,
+            top: 4,
+            bottom: 4,
+        })
+        .show(ui, add);
 }
 
 /// A glass card as wide as `ui` holding what `add` draws.
 fn glass_card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    let g = glass(ui.visuals().dark_mode);
+    let k = look_of(ui);
     // The card goes under what it holds, which is drawn before its size is
     // known.
     let under = ui.painter().add(egui::Shape::Noop);
     let rect = egui::Frame::new()
-        .inner_margin(egui::Margin::symmetric(12, 9))
+        .inner_margin(CARD_MARGIN)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add(ui);
         })
         .response
         .rect;
-    let radius = f32::from(CARD_ROUNDING);
-    let mut card = Vec::new();
-    if g.shadow != egui::Color32::TRANSPARENT {
-        let shadow = egui::Shadow {
-            offset: [0, 2],
-            blur: 8,
-            spread: 0,
-            color: g.shadow,
-        };
-        card.push(shadow.as_shape(rect, CARD_ROUNDING).into());
-    }
-    card.push(gradient_rect(rect, radius, g.card_top, g.card_bottom));
-    card.push(egui::Shape::rect_stroke(
-        rect,
-        CARD_ROUNDING,
-        egui::Stroke::new(1.0, g.edge),
-        egui::StrokeKind::Inside,
-    ));
-    card.push(egui::Shape::line_segment(
-        [
-            egui::pos2(rect.left() + radius, rect.top() + 0.5),
-            egui::pos2(rect.right() - radius, rect.top() + 0.5),
-        ],
-        egui::Stroke::new(1.0, g.shine),
-    ));
+    let radius = f32::from(SURFACE_ROUNDING);
+    let shadow = egui::Shadow {
+        offset: [0, 6],
+        blur: 18,
+        spread: 0,
+        color: k.card_cast,
+    };
+    let card = vec![
+        shadow.as_shape(rect, SURFACE_ROUNDING).into(),
+        gradient_rect(rect, radius, k.card.0, k.card.1),
+        egui::Shape::rect_stroke(
+            rect,
+            SURFACE_ROUNDING,
+            egui::Stroke::new(1.0, k.card_edge),
+            egui::StrokeKind::Inside,
+        ),
+    ];
     ui.painter().set(under, egui::Shape::Vec(card));
 }
 
-/// The title of a section.
+/// The title of a section, at the top of its card.
 fn section_title(ui: &mut egui::Ui, title: &str) {
-    ui.add_space(8.0);
-    ui.label(egui::RichText::new(title).size(TITLE_SIZE).strong());
+    let text = egui::RichText::new(title)
+        .size(TITLE_SIZE)
+        .strong()
+        .color(look_of(ui).text);
+    ui.add(egui::Label::new(text).selectable(false));
+    ui.add_space(6.0);
 }
 
-/// The frame of a badge or switch chip, in `color`.
-fn chip_frame(color: egui::Color32) -> egui::Frame {
+/// A line that says what a section is for or what to know about it.
+fn note(ui: &mut egui::Ui, text: &str) {
+    ui.add(egui::Label::new(egui::RichText::new(text).weak().small()).wrap());
+}
+
+/// The frame of a badge or switch chip, filled with `fill` inside `edge`.
+fn chip_frame(fill: egui::Color32, edge: egui::Color32) -> egui::Frame {
     egui::Frame::new()
-        .fill(color.gamma_multiply(0.12))
-        .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.55)))
-        .corner_radius(10)
-        .inner_margin(egui::Margin::symmetric(8, 2))
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0, edge))
+        .corner_radius(PILL)
+        .inner_margin(egui::Margin::symmetric(9, 2))
 }
 
 /// A chip with `text` and a switch, which turns `on` over when it is
 /// clicked anywhere: a checkbox that sits in a row of badges.
 fn toggle_chip(ui: &mut egui::Ui, on: &mut bool, text: &str) -> egui::Response {
-    let v = ui.visuals().clone();
+    let k = look_of(ui);
     let id = ui.next_auto_id().with("toggle chip");
+    let hovered = ui.ctx().read_response(id).is_some_and(|r| r.hovered());
+    let fill = if hovered { k.control_hover } else { k.control };
     let shown = egui::Frame {
         inner_margin: egui::Margin {
-            left: 8,
+            left: 9,
             right: 4,
             top: 2,
             bottom: 2,
         },
-        ..chip_frame(v.weak_text_color())
+        ..chip_frame(fill, k.control_edge)
     }
     .show(ui, |ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.spacing_mut().item_spacing.x = 7.0;
         ui.horizontal(|ui| {
-            let label = egui::RichText::new(text).color(v.text_color()).small();
+            let label = egui::RichText::new(text).color(k.text).small();
             ui.add(egui::Label::new(label).selectable(false));
-            ui.allocate_exact_size(egui::vec2(26.0, 14.0), egui::Sense::hover())
+            ui.allocate_exact_size(egui::vec2(28.0, 16.0), egui::Sense::hover())
                 .0
         })
         .inner
@@ -2738,44 +2885,231 @@ fn toggle_chip(ui: &mut egui::Ui, on: &mut bool, text: &str) -> egui::Response {
     }
     let how_on = ui.ctx().animate_bool_responsive(id, *on);
     let track = shown.inner;
-    let off = if v.dark_mode {
-        egui::Color32::from_gray(85)
-    } else {
-        egui::Color32::from_gray(185)
-    };
-    let fill = mix(off, ok_color(&v), how_on);
     let knob_r = track.height() / 2.0 - 2.0;
     let x = egui::lerp(
         (track.left() + knob_r + 2.0)..=(track.right() - knob_r - 2.0),
         how_on,
     );
     let painter = ui.painter();
-    painter.rect_filled(track, track.height() / 2.0, fill);
-    painter.circle_filled(
-        egui::pos2(x, track.center().y),
-        knob_r,
-        egui::Color32::WHITE,
+    painter.rect_filled(
+        track,
+        track.height() / 2.0,
+        mix(k.track_off, k.control_tick, how_on),
     );
+    let knob = egui::pos2(x, track.center().y);
+    painter.circle_filled(
+        knob + egui::vec2(0.0, 0.5),
+        knob_r + 0.5,
+        egui::Color32::from_black_alpha(40),
+    );
+    painter.circle_filled(knob, knob_r, egui::Color32::WHITE);
     if r.has_focus() {
         painter.rect_stroke(
             track.expand(2.0),
             track.height() / 2.0 + 2.0,
-            v.selection.stroke,
+            egui::Stroke::new(2.0, k.accent_ring),
             egui::StrokeKind::Outside,
         );
     }
     r
 }
 
-/// The main button of a card: white on blue.
-fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    let text = egui::RichText::new(label).color(egui::Color32::WHITE);
-    ui.add(egui::Button::new(text).fill(PRIMARY_FILL))
+/// A box ticked or not by a click on it or on `text` beside it, which
+/// turns `on` over: filled with the accent and ticked in white while on.
+fn check_box(ui: &mut egui::Ui, on: &mut bool, text: &str) -> egui::Response {
+    const SIDE: f32 = 17.0;
+    const GAP: f32 = 8.0;
+    let k = look_of(ui);
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, k.text);
+    let size = egui::vec2(
+        SIDE + GAP + galley.size().x,
+        ui.spacing().interact_size.y.max(galley.size().y),
+    );
+    let (rect, mut r) = ui.allocate_exact_size(size, egui::Sense::click());
+    if r.clicked() {
+        *on = !*on;
+        r.mark_changed();
+    }
+    let enabled = ui.is_enabled();
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, *on, text));
+    let how_on = ui.ctx().animate_bool_responsive(r.id, *on);
+    let b = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + SIDE / 2.0, rect.center().y),
+        egui::vec2(SIDE, SIDE),
+    );
+    let edge = if how_on > 0.5 {
+        k.control_tick
+    } else if r.hovered() {
+        k.accent
+    } else {
+        k.border_strong
+    };
+    let painter = ui.painter();
+    painter.rect(
+        b,
+        5,
+        mix(k.sunken, k.control_tick, how_on),
+        egui::Stroke::new(1.0, edge),
+        egui::StrokeKind::Inside,
+    );
+    if how_on > 0.0 {
+        let tick = [
+            b.left_top() + egui::vec2(0.25, 0.52) * SIDE,
+            b.left_top() + egui::vec2(0.43, 0.7) * SIDE,
+            b.left_top() + egui::vec2(0.76, 0.32) * SIDE,
+        ];
+        let white = egui::Color32::WHITE.gamma_multiply(how_on);
+        painter.add(egui::Shape::line(
+            tick.to_vec(),
+            egui::Stroke::new(2.0, white),
+        ));
+    }
+    if r.has_focus() {
+        painter.rect_stroke(
+            b.expand(1.0),
+            6,
+            egui::Stroke::new(2.0, k.accent_ring),
+            egui::StrokeKind::Outside,
+        );
+    }
+    let at = egui::pos2(b.right() + GAP, rect.center().y - galley.size().y / 2.0);
+    painter.galley(at, galley, k.text);
+    r
 }
 
-/// What a card is about, at the start of its first row.
-fn caption(ui: &mut egui::Ui, text: &str) {
-    ui.add(egui::Label::new(egui::RichText::new(text).strong()).selectable(false));
+/// A list picked from, `id` among the others: a pill with a chevron, which
+/// opens on a card of its items.
+fn pick<'a>(id: &str) -> egui::ComboBox<'a> {
+    egui::ComboBox::from_id_salt(id)
+        .icon(|ui, rect, visuals, open| {
+            let k = look_of(ui);
+            let color = if open {
+                k.accent
+            } else {
+                visuals.fg_stroke.color
+            };
+            let c = rect.center();
+            let (w, h) = (4.0, 2.5);
+            let points = vec![
+                c + egui::vec2(-w, -h / 2.0),
+                c + egui::vec2(0.0, h),
+                c + egui::vec2(w, -h / 2.0),
+            ];
+            ui.painter()
+                .add(egui::Shape::line(points, egui::Stroke::new(1.6, color)));
+        })
+        .popup_style(
+            (|s: &mut egui::Style| {
+                let k = look(s.visuals.dark_mode);
+                s.spacing.button_padding = egui::vec2(10.0, 4.0);
+                s.spacing.item_spacing.y = 2.0;
+                let w = &mut s.visuals.widgets;
+                for v in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+                    v.corner_radius = egui::CornerRadius::same(CONTROL_ROUNDING - 2);
+                    v.bg_stroke = egui::Stroke::NONE;
+                }
+                w.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+                w.hovered.weak_bg_fill = k.row_hover;
+                w.active.weak_bg_fill = k.control_active;
+            })
+            .into(),
+        )
+}
+
+/// The main button of a card: a pill filled with the accent, which casts
+/// its colour on what is under it.
+fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let k = look_of(ui);
+    let under = ui.painter().add(egui::Shape::Noop);
+    let text = egui::RichText::new(label).color(k.text_on_accent).strong();
+    let r = ui.add(
+        egui::Button::new(text)
+            .fill(egui::Color32::TRANSPARENT)
+            .stroke(egui::Stroke::NONE),
+    );
+    let fill = if r.is_pointer_button_down_on() {
+        k.accent_fill_active
+    } else if r.hovered() {
+        k.accent_fill_hover
+    } else {
+        k.accent_fill
+    };
+    let shadow = egui::Shadow {
+        offset: [0, 4],
+        blur: 14,
+        spread: 0,
+        color: k.accent_cast,
+    };
+    let mut shapes = vec![
+        shadow.as_shape(r.rect, PILL).into(),
+        gradient_rect(r.rect, r.rect.height() / 2.0, fill.0, fill.1),
+    ];
+    if r.has_focus() {
+        shapes.push(egui::Shape::rect_stroke(
+            r.rect.expand(1.0),
+            PILL,
+            egui::Stroke::new(2.0, k.accent_ring),
+            egui::StrokeKind::Outside,
+        ));
+    }
+    ui.painter().set(under, egui::Shape::Vec(shapes));
+    r
+}
+
+/// A row of chips, which wraps onto more lines where it is too long, its
+/// lines apart so that no chip touches another.
+fn chip_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+        add(ui);
+    });
+    ui.add_space(2.0);
+}
+
+/// The buttons of a card, on a line of their own at its bottom, from the
+/// right: the first `add` draws is the rightmost.
+fn button_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    ui.add_space(4.0);
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
+        egui::Layout::right_to_left(egui::Align::Center),
+        add,
+    );
+}
+
+/// The button of what cannot be taken back with another click: its text and
+/// edge in the colour of what failed, filled with it under the pointer.
+fn danger_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let k = look_of(ui);
+    let hovered = ui
+        .ctx()
+        .read_response(ui.next_auto_id())
+        .is_some_and(|r| r.hovered());
+    let (text, fill) = if hovered {
+        (k.text_on_accent, k.danger.text)
+    } else {
+        (k.danger.text, k.danger.fill)
+    };
+    ui.add(
+        egui::Button::new(egui::RichText::new(label).color(text))
+            .fill(fill)
+            .stroke(egui::Stroke::new(1.0, k.danger.edge)),
+    )
+}
+
+/// `text` as the key of a row outside a grid, as wide as the grid's column
+/// of keys and as far from what follows.
+fn key_cell(ui: &mut egui::Ui, text: &str) {
+    let width = LABEL_WIDTH + COLUMN_GAP - ui.spacing().item_spacing.x;
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, ui.spacing().interact_size.y),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_width(width);
+            ui.label(egui::RichText::new(text).color(look_of(ui).text_muted));
+        },
+    );
 }
 
 /// What the install section shows: a badge of the installed Floe and one of
@@ -2860,31 +3194,71 @@ fn install_status(
     }
 }
 
-/// Spacing and text sizes of the window for both themes; on the light theme
-/// fields and buttons get an edge and weak text is darker so it reads.
+/// Spacing, text sizes and the colours of egui's own widgets for both
+/// themes, from [`look`]: buttons and lists are pills tinted with the
+/// accent, fields are sunken, and what is picked or has the focus is in the
+/// accent.
 fn style(ctx: &egui::Context) {
     ctx.all_styles_mut(|s| {
-        s.spacing.item_spacing = egui::vec2(8.0, 5.0);
-        s.spacing.button_padding = egui::vec2(10.0, 3.0);
-        s.spacing.interact_size.y = 22.0;
+        let k = look(s.visuals.dark_mode);
+        s.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        s.spacing.button_padding = egui::vec2(11.0, 4.0);
+        s.spacing.interact_size.y = 26.0;
+        s.spacing.menu_margin = egui::Margin::same(5);
         if let Some(f) = s.text_styles.get_mut(&egui::TextStyle::Small) {
             f.size = 12.0;
         }
-        if !s.visuals.dark_mode {
-            s.visuals.widgets.inactive.bg_stroke =
-                egui::Stroke::new(1.0, egui::Color32::from_gray(190));
-            s.visuals.weak_text_color = Some(egui::Color32::from_gray(110));
-        } else {
-            s.visuals.weak_text_color = Some(egui::Color32::from_gray(135));
+        let v = &mut s.visuals;
+        v.weak_text_color = Some(k.text_dim);
+        v.hyperlink_color = k.accent;
+        v.warn_fg_color = k.warn.text;
+        v.error_fg_color = k.danger.text;
+        v.text_edit_bg_color = Some(k.sunken);
+        v.extreme_bg_color = k.sunken;
+        v.faint_bg_color = k.control;
+        v.panel_fill = k.page.0;
+        v.window_fill = k.popup;
+        v.window_stroke = egui::Stroke::new(1.0, k.border);
+        v.window_corner_radius = egui::CornerRadius::same(CONTROL_ROUNDING + 4);
+        v.menu_corner_radius = egui::CornerRadius::same(CONTROL_ROUNDING + 4);
+        let cast = egui::Shadow {
+            offset: [0, 8],
+            blur: 24,
+            spread: 0,
+            color: k.popup_cast,
+        };
+        v.popup_shadow = cast;
+        v.window_shadow = cast;
+        v.selection.bg_fill = k.control_active;
+        v.selection.stroke = egui::Stroke::new(1.0, k.accent);
+        v.text_cursor.stroke = egui::Stroke::new(2.0, k.accent);
+        let w = &mut v.widgets;
+        w.noninteractive.fg_stroke = egui::Stroke::new(1.0, k.text);
+        w.noninteractive.bg_stroke = egui::Stroke::new(1.0, k.border);
+        for (state, fill, edge) in [
+            (&mut w.inactive, k.control, k.control_edge),
+            (&mut w.hovered, k.control_hover, k.control_edge),
+            (&mut w.active, k.control_active, k.accent),
+            (&mut w.open, k.control_active, k.accent),
+        ] {
+            state.weak_bg_fill = fill;
+            state.bg_fill = fill;
+            state.bg_stroke = egui::Stroke::new(1.0, edge);
+            state.fg_stroke = egui::Stroke::new(1.5, k.text);
+            state.corner_radius = egui::CornerRadius::same(PILL);
+            state.expansion = 0.0;
         }
     });
 }
 
-/// A title and below it a glass card as wide as `ui` holding what `add`
+/// A glass card as wide as `ui`, `title` at its top and under it what `add`
 /// draws.
 fn group(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
-    section_title(ui, title);
-    glass_card(ui, add);
+    glass_card(ui, |ui| {
+        section_title(ui, title);
+        add(ui);
+    });
+    ui.add_space(CARD_GAP);
 }
 
 /// Rows of key, widget and summary. `add` gets the width of the third column.
@@ -2893,7 +3267,7 @@ fn grid(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui, f32)) {
     egui::Grid::new(id)
         .num_columns(3)
         .min_col_width(LABEL_WIDTH)
-        .spacing([COLUMN_GAP, 14.0])
+        .spacing([COLUMN_GAP, ROW_GAP])
         .show(ui, |ui| add(ui, width));
 }
 
@@ -2983,7 +3357,7 @@ fn paint_monitor(
     painter: &egui::Painter,
     r: egui::Rect,
     tint: (egui::Color32, egui::Color32),
-    g: &Glass,
+    g: &Look,
 ) -> egui::Rect {
     let frame = (r.width().min(r.height()) * 0.07).clamp(2.5, 5.0);
     painter.rect(
@@ -3012,7 +3386,7 @@ fn paint_monitor(
 }
 
 /// The stand under a monitor drawn in `r`: a neck and a foot.
-fn monitor_stand(r: egui::Rect, g: &Glass) -> egui::Shape {
+fn monitor_stand(r: egui::Rect, g: &Look) -> egui::Shape {
     let neck = egui::Rect::from_min_size(
         egui::pos2(
             r.center().x - (r.width() * 0.08).clamp(4.0, 12.0) / 2.0,
@@ -3196,7 +3570,8 @@ fn row(
     error: Option<&str>,
     widget: impl FnOnce(&mut egui::Ui),
 ) {
-    ui.label(key_label(key, ROW_LANG.with(|l| l.get())));
+    let key = key_label(key, ROW_LANG.with(|l| l.get()));
+    ui.label(egui::RichText::new(key).color(look_of(ui).text_muted));
     as_tall_as_drawn(ui, INPUT_WIDTH, widget);
     ui.horizontal(|ui| {
         ui.set_width(width.max(60.0));
@@ -4002,12 +4377,13 @@ impl SettingsApp {
         );
         let canvas = resp.rect;
         let visuals = ui.visuals().clone();
-        let g = glass(visuals.dark_mode);
-        painter.add(gradient_rect(canvas, 8.0, g.desk_top, g.desk_bottom));
+        let g = look(visuals.dark_mode);
+        let radius = f32::from(CONTROL_ROUNDING + 4);
+        painter.add(gradient_rect(canvas, radius, g.desk.0, g.desk.1));
         painter.rect_stroke(
             canvas,
-            8,
-            visuals.widgets.noninteractive.bg_stroke,
+            CONTROL_ROUNDING + 4,
+            egui::Stroke::new(1.0, g.border),
             egui::StrokeKind::Inside,
         );
         let painter = painter.with_clip_rect(canvas);
@@ -4015,10 +4391,11 @@ impl SettingsApp {
         // place is known only further down.
         let stands_at = painter.add(egui::Shape::Noop);
         let mut stands = Vec::new();
-        let scale =
-            (canvas.width() / world.width() as f32).min(canvas.height() / world.height() as f32);
-        let origin =
-            canvas.center() - egui::vec2(world.width() as f32, world.height() as f32) * scale / 2.0;
+        // Monitors that say they have no size leave the world one: no
+        // scale of infinity.
+        let (world_w, world_h) = (world.width().max(1) as f32, world.height().max(1) as f32);
+        let scale = (canvas.width() / world_w).min(canvas.height() / world_h);
+        let origin = canvas.center() - egui::vec2(world_w, world_h) * scale / 2.0;
         let to_screen = |r: Rect| {
             egui::Rect::from_min_max(
                 origin
@@ -4050,7 +4427,7 @@ impl SettingsApp {
             let r = to_screen(m.rect).shrink(1.5);
             stands.push(monitor_stand(r, &g));
             painter.add(shadow.as_shape(r, BOX_ROUNDING));
-            let screen = paint_monitor(&painter, r, SERVER_SCREEN, &g);
+            let screen = paint_monitor(&painter, r, g.server_screen, &g);
             let mut lines = Vec::new();
             if many {
                 let n = T::Monitor.text(lang).replace("{n}", &i.to_string());
@@ -4070,7 +4447,7 @@ impl SettingsApp {
                 T::ThisComputer.text(lang),
                 &lines,
                 egui::Color32::WHITE,
-                SCREEN_WEAK_TEXT,
+                g.screen_weak_text,
             );
         }
 
@@ -4173,12 +4550,12 @@ impl SettingsApp {
                     Side::Bottom => (t.left_bottom(), t.right_bottom()),
                 };
                 let width = if preview.is_some() { 5.0 } else { 3.5 };
-                painter.line_segment([a, b], egui::Stroke::new(width, SELECTED));
+                painter.line_segment([a, b], egui::Stroke::new(width, g.picked));
             }
         }
-        if let Some(g) = preview.and_then(|_| dragged.and_then(|d| shown_rects[d])) {
-            let ghost = to_screen(g).shrink(1.5);
-            painter.rect_filled(ghost, BOX_ROUNDING, SELECTED.gamma_multiply(0.18));
+        if let Some(at) = preview.and_then(|_| dragged.and_then(|d| shown_rects[d])) {
+            let ghost = to_screen(at).shrink(1.5);
+            painter.rect_filled(ghost, BOX_ROUNDING, g.picked.gamma_multiply(0.18));
             let pts = [
                 ghost.left_top(),
                 ghost.right_top(),
@@ -4186,7 +4563,7 @@ impl SettingsApp {
                 ghost.left_bottom(),
                 ghost.left_top(),
             ];
-            let dash = egui::Stroke::new(1.5, SELECTED);
+            let dash = egui::Stroke::new(1.5, g.picked);
             painter.extend(egui::Shape::dashed_line(&pts, dash, 6.0, 4.0));
         }
         self.screen_boxes.clear();
@@ -4205,16 +4582,16 @@ impl SettingsApp {
                 painter.rect_stroke(
                     boxed.expand(2.0),
                     BOX_ROUNDING + 2,
-                    egui::Stroke::new(3.0, SELECTED.gamma_multiply(0.35)),
+                    egui::Stroke::new(3.0, g.picked.gamma_multiply(0.35)),
                     egui::StrokeKind::Outside,
                 );
             }
-            let screen = paint_monitor(&painter, boxed, CLIENT_SCREEN, &g);
+            let screen = paint_monitor(&painter, boxed, g.client_screen, &g);
             if selected {
                 painter.rect_stroke(
                     boxed,
                     BOX_ROUNDING,
-                    egui::Stroke::new(2.0, SELECTED),
+                    egui::Stroke::new(2.0, g.picked),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -4224,7 +4601,7 @@ impl SettingsApp {
                 &screens[i].name,
                 &[],
                 egui::Color32::WHITE,
-                SCREEN_WEAK_TEXT,
+                g.screen_weak_text,
             );
             self.screen_boxes.push((i, shown));
         }
@@ -4270,7 +4647,7 @@ impl SettingsApp {
                         Role::Server => t(T::RoleServer),
                         Role::Client => t(T::RoleClient),
                     };
-                    egui::ComboBox::from_id_salt("role")
+                    pick("role")
                         .width(INPUT_WIDTH)
                         .selected_text(name(form.role))
                         .show_ui(ui, |ui| {
@@ -4282,7 +4659,7 @@ impl SettingsApp {
                 row(ui, w, "language", t(T::LanguageSummary), None, |ui| {
                     let system = t(T::SystemLanguage);
                     let name = |l: Option<Lang>| l.map_or(system, Lang::native_name);
-                    egui::ComboBox::from_id_salt("language")
+                    pick("language")
                         .width(INPUT_WIDTH)
                         .selected_text(name(form.language))
                         .show_ui(ui, |ui| {
@@ -4293,7 +4670,7 @@ impl SettingsApp {
                         });
                 });
                 row(ui, w, "theme", t(T::ThemeSummary), None, |ui| {
-                    egui::ComboBox::from_id_salt("theme")
+                    pick("theme")
                         .width(INPUT_WIDTH)
                         .selected_text(form.theme.name(lang))
                         .show_ui(ui, |ui| {
@@ -4305,13 +4682,47 @@ impl SettingsApp {
             });
         });
 
+        group(ui, t(T::SectionConnection), |ui| {
+            let form = &mut self.form;
+            grid(ui, "connection", |ui, w| match form.role {
+                Role::Server => {
+                    let e = error_of("listen");
+                    row(ui, w, "listen", t(T::ListenSummary), e.as_deref(), |ui| {
+                        let edit = egui::TextEdit::singleline(&mut form.port)
+                            .hint_text(proto::DEFAULT_PORT.to_string())
+                            .desired_width(INPUT_WIDTH);
+                        typing |= text_menu(ui, edit, false, [t(T::Cut), t(T::Copy), t(T::Paste)])
+                            .has_focus();
+                    });
+                }
+                Role::Client => {
+                    let e = error_of("server");
+                    row(ui, w, "server", t(T::ServerSummary), e.as_deref(), |ui| {
+                        let edit = egui::TextEdit::singleline(&mut form.server)
+                            .hint_text("HOST[:PORT]")
+                            .desired_width(INPUT_WIDTH);
+                        typing |= text_menu(ui, edit, false, [t(T::Cut), t(T::Copy), t(T::Paste)])
+                            .has_focus();
+                    });
+                    let e = error_of("name");
+                    row(ui, w, "name", t(T::ClientNameSummary), e.as_deref(), |ui| {
+                        let edit = egui::TextEdit::singleline(&mut form.name)
+                            .hint_text(host_name())
+                            .desired_width(INPUT_WIDTH);
+                        typing |= text_menu(ui, edit, false, [t(T::Cut), t(T::Copy), t(T::Paste)])
+                            .has_focus();
+                    });
+                }
+            });
+            ui.add_space(4.0);
+            note(ui, t(T::ConnectionNote));
+        });
+
         group(ui, t(T::SectionPairing), |ui| {
-            ui.label(egui::RichText::new(t(T::SecretSummary)).weak().small());
+            note(ui, t(T::SecretSummary));
+            ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                ui.horizontal(|ui| {
-                    ui.set_width(LABEL_WIDTH);
-                    ui.label(key_label("secret", lang));
-                });
+                key_cell(ui, key_label("secret", lang));
                 let edit = egui::TextEdit::singleline(&mut self.form.secret)
                     .font(egui::TextStyle::Monospace)
                     .desired_width(300.0);
@@ -4380,17 +4791,18 @@ impl SettingsApp {
 
         if self.form.role == Role::Server {
             group(ui, t(T::SectionLayout), |ui| {
-                ui.label(egui::RichText::new(t(T::LayoutHelp)).weak().small());
+                note(ui, t(T::LayoutHelp));
+                ui.add_space(2.0);
                 self.draw_canvas(ui);
                 let mut note = t(T::ClientSizeNote).to_string();
                 if self.monitors_as_one {
                     note = format!("{note} {}", t(T::MonitorsAsOneNote));
                 }
-                ui.label(egui::RichText::new(note).weak().small());
+                self::note(ui, &note);
                 if let Some(e) = error_of("layout") {
                     ui.colored_label(ui.visuals().error_fg_color, e);
                 }
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 self.selected = self.selected.min(self.form.screens.len().saturating_sub(1));
                 let mons = self.rects();
                 let monitors = self.monitors.clone();
@@ -4467,7 +4879,7 @@ impl SettingsApp {
                                     ui,
                                     "selected",
                                     |ui| {
-                                        egui::ComboBox::from_id_salt("selected")
+                                        pick("selected")
                                             .width(0.0)
                                             .selected_text(name.as_str())
                                             .show_ui(ui, |_| {});
@@ -4512,7 +4924,7 @@ impl SettingsApp {
                                     }
                                     return;
                                 }
-                                egui::ComboBox::from_id_salt("selected")
+                                pick("selected")
                                     .width(combo_w)
                                     .truncate()
                                     .selected_text(name.as_str())
@@ -4547,7 +4959,7 @@ impl SettingsApp {
                     let to_server = form.screens[i].of == Of::Server;
                     let p = &mut form.screens[i].placement;
                     row(ui, w, "side", t(T::SideSummary), None, |ui| {
-                        egui::ComboBox::from_id_salt("side")
+                        pick("side")
                             .width(INPUT_WIDTH)
                             .selected_text(side_label(p.side, lang))
                             .show_ui(ui, |ui| {
@@ -4567,7 +4979,7 @@ impl SettingsApp {
                     let mut align = p.align;
                     let side = p.side;
                     row(ui, w, "align", t(T::AlignSummary), None, |ui| {
-                        egui::ComboBox::from_id_salt("align")
+                        pick("align")
                             .width(INPUT_WIDTH)
                             .selected_text(align_label(align, side, lang))
                             .show_ui(ui, |ui| {
@@ -4615,8 +5027,9 @@ impl SettingsApp {
                         };
                         row(ui, w, "server_monitor", t(T::MonitorSummary), None, |ui| {
                             let mut sel = p.server_monitor;
-                            egui::ComboBox::from_id_salt("server_monitor")
+                            pick("server_monitor")
                                 .width(INPUT_WIDTH)
+                                .truncate()
                                 .selected_text(name(sel))
                                 .show_ui(ui, |ui| {
                                     let mut items: Vec<Option<usize>> = vec![None];
@@ -4639,45 +5052,11 @@ impl SettingsApp {
             });
         }
 
-        group(ui, t(T::SectionConnection), |ui| {
-            let form = &mut self.form;
-            grid(ui, "connection", |ui, w| match form.role {
-                Role::Server => {
-                    let e = error_of("listen");
-                    row(ui, w, "listen", t(T::ListenSummary), e.as_deref(), |ui| {
-                        let edit = egui::TextEdit::singleline(&mut form.port)
-                            .hint_text(proto::DEFAULT_PORT.to_string())
-                            .desired_width(INPUT_WIDTH);
-                        typing |= text_menu(ui, edit, false, [t(T::Cut), t(T::Copy), t(T::Paste)])
-                            .has_focus();
-                    });
-                }
-                Role::Client => {
-                    let e = error_of("server");
-                    row(ui, w, "server", t(T::ServerSummary), e.as_deref(), |ui| {
-                        let edit = egui::TextEdit::singleline(&mut form.server)
-                            .hint_text("HOST[:PORT]")
-                            .desired_width(INPUT_WIDTH);
-                        typing |= text_menu(ui, edit, false, [t(T::Cut), t(T::Copy), t(T::Paste)])
-                            .has_focus();
-                    });
-                    let e = error_of("name");
-                    row(ui, w, "name", t(T::ClientNameSummary), e.as_deref(), |ui| {
-                        let edit = egui::TextEdit::singleline(&mut form.name)
-                            .hint_text(host_name())
-                            .desired_width(INPUT_WIDTH);
-                        typing |= text_menu(ui, edit, false, [t(T::Cut), t(T::Copy), t(T::Paste)])
-                            .has_focus();
-                    });
-                }
-            });
-        });
-        ui.label(egui::RichText::new(t(T::ConnectionNote)).weak().small());
         group(ui, t(T::SectionFiles), |ui| {
             let form = &mut self.form;
             grid(ui, "files", |ui, w| {
                 row(ui, w, "notify", t(T::NotifySummary), None, |ui| {
-                    ui.checkbox(&mut form.notify, t(T::NotifyOn));
+                    check_box(ui, &mut form.notify, t(T::NotifyOn));
                 });
                 let e = error_of("max_copy_size");
                 row(
@@ -4700,7 +5079,6 @@ impl SettingsApp {
             Role::Server => "server",
             Role::Client => "client",
         };
-        section_title(ui, t(T::SectionInstall));
         if self
             .installed
             .as_ref()
@@ -4728,53 +5106,21 @@ impl SettingsApp {
         let mut install = false;
         let mut uninstall = false;
         glass_card(ui, |ui| {
-            ui.horizontal(|ui| {
-                let more = "\u{2026}";
-                let mut buttons = status.button.map_or(0.0, |b| button_width(ui, t(b)));
-                if installed {
-                    buttons += button_width(ui, more);
+            section_title(ui, t(T::SectionInstall));
+            chip_row(ui, |ui| {
+                let (text, tone) = &status.installed;
+                badge(ui, text, *tone);
+                let (text, tone) = status.running;
+                badge(ui, text, tone);
+                if toggle_chip(ui, &mut self.autostart, t(T::StartAtLogin)).changed()
+                    && let Err(e) = crate::install::set_autostart(role, self.autostart)
+                {
+                    self.autostart = !self.autostart;
+                    let e = crate::error_text::install(&e, lang);
+                    self.install_note = Some(E::AutostartFailed.fill(lang, &e, ""));
                 }
-                let room = (ui.available_width() - buttons).max(120.0);
-                let row = egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(room, ui.spacing().interact_size.y),
-                    row,
-                    |ui| {
-                        caption(ui, "Floe");
-                        let (text, tone) = &status.installed;
-                        badge(ui, text, *tone);
-                        let (text, tone) = status.running;
-                        badge(ui, text, tone);
-                        if toggle_chip(ui, &mut self.autostart, t(T::StartAtLogin)).changed()
-                            && let Err(e) = crate::install::set_autostart(role, self.autostart)
-                        {
-                            self.autostart = !self.autostart;
-                            let e = crate::error_text::install(&e, lang);
-                            self.install_note = Some(E::AutostartFailed.fill(lang, &e, ""));
-                        }
-                    },
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // What is seldom pressed waits behind "…": installing
-                    // this version again, and uninstalling.
-                    if installed {
-                        ui.menu_button(more, |ui| {
-                            if status.button.is_none() && ui.button(t(T::InstallAgain)).clicked() {
-                                install = true;
-                            }
-                            if ui.button(t(T::Uninstall)).clicked() {
-                                uninstall = true;
-                            }
-                        })
-                        .response
-                        .on_hover_text(t(T::More));
-                    }
-                    if let Some(b) = status.button {
-                        install |= primary_button(ui, t(b)).clicked();
-                    }
-                });
             });
-            ui.horizontal(|ui| {
+            chip_row(ui, |ui| {
                 let form = &mut self.form;
                 toggle_chip(ui, &mut form.update_check, t(T::UpdateCheck));
                 ui.add_enabled_ui(form.update_check, |ui| {
@@ -4785,22 +5131,44 @@ impl SettingsApp {
                             || config::every_value(form.update_every),
                             |(_, k)| t(*k).to_string(),
                         );
-                    egui::ComboBox::from_id_salt("update_every")
-                        .selected_text(shown)
-                        .show_ui(ui, |ui| {
-                            for (h, k) in UPDATE_EVERY {
-                                ui.selectable_value(&mut form.update_every, h, t(k));
-                            }
-                        });
+                    pick("update_every").selected_text(shown).show_ui(ui, |ui| {
+                        for (h, k) in UPDATE_EVERY {
+                            ui.selectable_value(&mut form.update_every, h, t(k));
+                        }
+                    });
                 });
             });
             if let Some(h) = &status.hint {
-                ui.label(egui::RichText::new(h).weak().small());
+                note(ui, h);
             }
             if !helper && let Some(n) = &self.install_note {
-                ui.label(egui::RichText::new(n).weak().small());
+                note(ui, n);
+            }
+            // The buttons on a line of their own under the chips, the main
+            // one last; installing this version again and uninstalling
+            // only once it is installed.
+            if status.button.is_some() || installed {
+                button_row(ui, |ui| {
+                    if let Some(b) = status.button {
+                        install |= primary_button(ui, t(b)).clicked();
+                    } else if installed {
+                        install |= ui.button(t(T::InstallAgain)).clicked();
+                    }
+                    if installed {
+                        uninstall |= danger_button(ui, t(T::Uninstall)).clicked();
+                    }
+                });
             }
         });
+        ui.add_space(CARD_GAP);
+        if helper {
+            group(ui, t(T::Helper), |ui| {
+                self.draw_helper(ui);
+                if let Some(n) = &self.install_note {
+                    note(ui, n);
+                }
+            });
+        }
         // Installed already, the running one quits for the program put
         // in place, and so it does to uninstall: asked first while it
         // has copies going.
@@ -4815,15 +5183,6 @@ impl SettingsApp {
                 0 => self.uninstall_now(),
                 n => self.asking = Some((Ask::Uninstall, n)),
             }
-        }
-        if helper {
-            ui.add_space(6.0);
-            glass_card(ui, |ui| {
-                self.draw_helper(ui);
-                if let Some(n) = &self.install_note {
-                    ui.label(egui::RichText::new(n).weak().small());
-                }
-            });
         }
         self.esc_taken = typing;
     }
@@ -4959,23 +5318,22 @@ impl SettingsApp {
         };
         let mut pressed = false;
         let mut turned = false;
-        ui.horizontal(|ui| {
-            let button_w = action.map_or(0.0, |b| button_width(ui, b));
-            let room = (ui.available_width() - button_w).max(120.0);
-            let row = egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true);
-            ui.allocate_ui_with_layout(egui::vec2(room, ui.spacing().interact_size.y), row, |ui| {
-                caption(ui, t(T::Helper));
-                turned = toggle_chip(ui, &mut on, t(label)).changed();
-                if let Some(status) = &status {
-                    badge(ui, status, tone);
-                }
-            });
-            if let Some(b) = action {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    pressed = ui.button(b).clicked();
-                });
+        chip_row(ui, |ui| {
+            turned = toggle_chip(ui, &mut on, t(label)).changed();
+            if let Some(status) = &status {
+                badge(ui, status, tone);
             }
         });
+        self::note(ui, t(note));
+        if let Some(b) = action {
+            button_row(ui, |ui| {
+                pressed = if gap == Some(crate::service::Gap::StillOn) {
+                    danger_button(ui, b).clicked()
+                } else {
+                    primary_button(ui, b).clicked()
+                };
+            });
+        }
         if turned {
             if on {
                 self.helper_on(state.on);
@@ -4996,7 +5354,6 @@ impl SettingsApp {
                 }
             }
         }
-        ui.label(egui::RichText::new(t(note)).weak().small());
     }
 
     /// The buttons and what saving did.
@@ -5022,9 +5379,11 @@ impl SettingsApp {
             ui.add_space(4.0);
         }
         self.save_when_settled(ui.ctx());
-        if ui.button(t(T::Close)).on_hover_text("Esc").clicked() {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-        }
+        button_row(ui, |ui| {
+            if ui.button(t(T::Close)).on_hover_text("Esc").clicked() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        });
         ui.add_space(4.0);
         self.show_live(ui.ctx());
         ui.ctx().request_repaint_after(Duration::from_secs(1));
@@ -5070,7 +5429,7 @@ impl SettingsApp {
                 let color = if error {
                     ui.visuals().error_fg_color
                 } else {
-                    ok_color(ui.visuals())
+                    look_of(ui).ok.text
                 };
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.set_max_width((ctx.content_rect().width() - 60.0).clamp(120.0, 520.0));
@@ -5175,8 +5534,10 @@ pub fn layout(app: &mut SettingsApp, ui: &mut egui::Ui) {
         let out = egui::ScrollArea::both()
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                app.draw_form(ui);
-                app.draw_actions(ui);
+                beside_bar(ui, |ui| {
+                    app.draw_form(ui);
+                    app.draw_actions(ui);
+                });
             });
         app.content_h = out.content_size.y;
     });
@@ -5473,8 +5834,27 @@ fn text_menu(
     {
         ctx.stop_dragging();
     }
+    // A field is a rounded box and not a pill, ringed in the accent while it
+    // has the focus.
+    let pills = ui.style().clone();
+    let k = look_of(ui);
+    let w = &mut ui.style_mut().visuals.widgets;
+    for v in [&mut w.inactive, &mut w.hovered, &mut w.active] {
+        v.corner_radius = egui::CornerRadius::same(CONTROL_ROUNDING);
+    }
+    w.inactive.bg_stroke = egui::Stroke::new(1.0, k.border_strong);
+    w.hovered.bg_stroke = egui::Stroke::new(1.0, k.accent);
     let (out, text) = edit.password(password).show_returning_text(ui);
+    ui.set_style(pills);
     let mut r = out.response.response;
+    if r.has_focus() {
+        ui.painter().rect_stroke(
+            r.rect,
+            CONTROL_ROUNDING,
+            egui::Stroke::new(2.0, k.accent_ring),
+            egui::StrokeKind::Outside,
+        );
+    }
     let composing = ime_composing(&r);
     // The selection the menu acts on. A right press makes egui put the
     // cursor at the pointer, and a click on the menu takes the focus, which
@@ -6243,183 +6623,200 @@ impl eframe::App for InfoApp {
             let out = egui::ScrollArea::vertical()
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    header(ui, self.lang);
-                    group(ui, t(T::SectionProgram), |ui| {
-                        egui::Grid::new("program").num_columns(2).show(ui, |ui| {
-                            line(
-                                ui,
-                                t(T::Version),
-                                concat!(env!("CARGO_PKG_VERSION"), " (", env!("FLOE_COMMIT"), ")"),
-                            );
-                            if let Some(h) = &helper {
-                                // Its own version, and an update to this
-                                // one's when it differs.
-                                ui.label(egui::RichText::new(t(T::Helper)).weak());
-                                let value_w = ui.available_width();
-                                as_tall_as_drawn(ui, value_w, |ui| {
-                                    ui.label(h.version.as_deref().unwrap_or(t(T::VersionUnknown)));
-                                    let note = self
-                                        .helper_note
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .clone();
-                                    match note {
-                                        Some(n) => {
-                                            ui.add(
-                                                egui::Label::new(egui::RichText::new(n).weak())
-                                                    .wrap(),
-                                            );
-                                        }
-                                        None if h.other_version => {
-                                            if ui.button(t(T::Update)).clicked() {
-                                                *self
-                                                    .helper_note
-                                                    .lock()
-                                                    .unwrap_or_else(|e| e.into_inner()) =
-                                                    Some(t(T::Installing).to_string());
-                                                let (note, ctx, lang) = (
-                                                    self.helper_note.clone(),
-                                                    ctx.clone(),
-                                                    self.lang,
+                    beside_bar(ui, |ui| {
+                        header(ui, self.lang);
+                        group(ui, t(T::SectionProgram), |ui| {
+                            egui::Grid::new("program").num_columns(2).show(ui, |ui| {
+                                line(
+                                    ui,
+                                    t(T::Version),
+                                    concat!(
+                                        env!("CARGO_PKG_VERSION"),
+                                        " (",
+                                        env!("FLOE_COMMIT"),
+                                        ")"
+                                    ),
+                                );
+                                if let Some(h) = &helper {
+                                    // Its own version, and an update to this
+                                    // one's when it differs.
+                                    ui.label(egui::RichText::new(t(T::Helper)).weak());
+                                    let value_w = ui.available_width();
+                                    as_tall_as_drawn(ui, value_w, |ui| {
+                                        ui.label(
+                                            h.version.as_deref().unwrap_or(t(T::VersionUnknown)),
+                                        );
+                                        let note = self
+                                            .helper_note
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .clone();
+                                        match note {
+                                            Some(n) => {
+                                                ui.add(
+                                                    egui::Label::new(egui::RichText::new(n).weak())
+                                                        .wrap(),
                                                 );
-                                                std::thread::spawn(move || {
-                                                    let said = match crate::service::update() {
-                                                        Ok(()) => None,
-                                                        Err(p) => Some(helper_problem(&p, lang)),
-                                                    };
-                                                    *note
-                                                        .lock()
-                                                        .unwrap_or_else(|e| e.into_inner()) = said;
-                                                    ctx.request_repaint();
-                                                });
                                             }
+                                            None if h.other_version => {
+                                                if ui.button(t(T::Update)).clicked() {
+                                                    *self
+                                                        .helper_note
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner()) =
+                                                        Some(t(T::Installing).to_string());
+                                                    let (note, ctx, lang) = (
+                                                        self.helper_note.clone(),
+                                                        ctx.clone(),
+                                                        self.lang,
+                                                    );
+                                                    std::thread::spawn(move || {
+                                                        let said = match crate::service::update() {
+                                                            Ok(()) => None,
+                                                            Err(p) => {
+                                                                Some(helper_problem(&p, lang))
+                                                            }
+                                                        };
+                                                        *note
+                                                            .lock()
+                                                            .unwrap_or_else(|e| e.into_inner()) =
+                                                            said;
+                                                        ctx.request_repaint();
+                                                    });
+                                                }
+                                            }
+                                            None => {}
                                         }
-                                        None => {}
+                                    });
+                                    ui.end_row();
+                                }
+                                line(ui, t(T::License), "Apache-2.0");
+                                ui.label(egui::RichText::new(t(T::Update)).weak());
+                                let state = self
+                                    .update
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clone();
+                                let value_w = ui.available_width();
+                                as_tall_as_drawn(ui, value_w, |ui| match state {
+                                    UpdateState::Checking => {
+                                        ui.label(t(T::Checking));
+                                    }
+                                    UpdateState::UpToDate => {
+                                        ui.label(t(T::UpToDate));
+                                    }
+                                    UpdateState::Available(r) => {
+                                        ui.label(format!(
+                                            "{} \u{2192} {}",
+                                            env!("CARGO_PKG_VERSION"),
+                                            r.version
+                                        ));
+                                        if ui.button(t(T::InstallVersion)).clicked() {
+                                            chosen = Some(r);
+                                        }
+                                    }
+                                    UpdateState::Installing => {
+                                        ui.label(t(T::Installing));
+                                    }
+                                    UpdateState::Done => {
+                                        // macOS asks again for the permissions of a
+                                        // program it does not know as the one before.
+                                        let done = if cfg!(target_os = "macos") {
+                                            T::UpdatedMac
+                                        } else {
+                                            T::Updated
+                                        };
+                                        ui.add(egui::Label::new(t(done)).wrap());
+                                    }
+                                    UpdateState::CheckFailed(e) => {
+                                        let e = crate::error_text::update(&e, self.lang);
+                                        let e = E::CheckFailed.fill(self.lang, &e, "");
+                                        ui.add(
+                                            egui::Label::new(egui::RichText::new(e).weak()).wrap(),
+                                        );
+                                    }
+                                    UpdateState::Failed(e) => {
+                                        let e = crate::error_text::update(&e, self.lang);
+                                        let e = E::UpdateFailed.fill(self.lang, &e, "");
+                                        ui.add(
+                                            egui::Label::new(egui::RichText::new(e).weak()).wrap(),
+                                        );
                                     }
                                 });
                                 ui.end_row();
-                            }
-                            line(ui, t(T::License), "Apache-2.0");
-                            ui.label(egui::RichText::new(t(T::Update)).weak());
-                            let state = self
-                                .update
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .clone();
-                            let value_w = ui.available_width();
-                            as_tall_as_drawn(ui, value_w, |ui| match state {
-                                UpdateState::Checking => {
-                                    ui.label(t(T::Checking));
-                                }
-                                UpdateState::UpToDate => {
-                                    ui.label(t(T::UpToDate));
-                                }
-                                UpdateState::Available(r) => {
-                                    ui.label(format!(
-                                        "{} \u{2192} {}",
-                                        env!("CARGO_PKG_VERSION"),
-                                        r.version
-                                    ));
-                                    if ui.button(t(T::InstallVersion)).clicked() {
-                                        chosen = Some(r);
-                                    }
-                                }
-                                UpdateState::Installing => {
-                                    ui.label(t(T::Installing));
-                                }
-                                UpdateState::Done => {
-                                    // macOS asks again for the permissions of a
-                                    // program it does not know as the one before.
-                                    let done = if cfg!(target_os = "macos") {
-                                        T::UpdatedMac
-                                    } else {
-                                        T::Updated
-                                    };
-                                    ui.add(egui::Label::new(t(done)).wrap());
-                                }
-                                UpdateState::CheckFailed(e) => {
-                                    let e = crate::error_text::update(&e, self.lang);
-                                    let e = E::CheckFailed.fill(self.lang, &e, "");
-                                    ui.add(egui::Label::new(egui::RichText::new(e).weak()).wrap());
-                                }
-                                UpdateState::Failed(e) => {
-                                    let e = crate::error_text::update(&e, self.lang);
-                                    let e = E::UpdateFailed.fill(self.lang, &e, "");
-                                    ui.add(egui::Label::new(egui::RichText::new(e).weak()).wrap());
-                                }
+                                line(
+                                    ui,
+                                    key_label("log", self.lang),
+                                    &crate::live::log_path().display().to_string(),
+                                );
+                                ui.label(egui::RichText::new(t(T::Source)).weak());
+                                ui.hyperlink("https://github.com/jollaman999/floe");
+                                ui.end_row();
                             });
-                            ui.end_row();
-                            line(
-                                ui,
-                                key_label("log", self.lang),
-                                &crate::live::log_path().display().to_string(),
-                            );
-                            ui.label(egui::RichText::new(t(T::Source)).weak());
-                            ui.hyperlink("https://github.com/jollaman999/floe");
-                            ui.end_row();
                         });
-                    });
-                    group(ui, t(T::SectionRunning), |ui| {
-                        match self.live.as_ref().and_then(|(_, l)| l.as_ref()) {
-                            Some(crate::live::Running {
-                                role,
-                                status,
-                                peer,
-                                detail,
-                                ..
-                            }) => {
-                                egui::Grid::new("running").num_columns(2).show(ui, |ui| {
-                                    let role = if role == "server" {
-                                        t(T::RoleServer)
-                                    } else {
-                                        t(T::RoleClient)
-                                    };
-                                    line(ui, t(T::SectionRole), role);
-                                    line(ui, t(T::State), status);
-                                    if let Some(p) = peer {
-                                        line(ui, "", p);
-                                    }
-                                    if let Some(d) = detail {
-                                        line(ui, t(T::Details), d);
-                                    }
-                                    if let Some((k, v)) = crate::peer_version::peers_line(
-                                        &self.versions.peers,
-                                        self.lang,
-                                    ) {
-                                        line(ui, k, &v);
-                                    }
-                                    if let Some((k, v)) = crate::live::input_threads(self.lang) {
-                                        line(ui, k, &v);
-                                    }
-                                });
+                        group(ui, t(T::SectionRunning), |ui| {
+                            match self.live.as_ref().and_then(|(_, l)| l.as_ref()) {
+                                Some(crate::live::Running {
+                                    role,
+                                    status,
+                                    peer,
+                                    detail,
+                                    ..
+                                }) => {
+                                    egui::Grid::new("running").num_columns(2).show(ui, |ui| {
+                                        let role = if role == "server" {
+                                            t(T::RoleServer)
+                                        } else {
+                                            t(T::RoleClient)
+                                        };
+                                        line(ui, t(T::SectionRole), role);
+                                        line(ui, t(T::State), status);
+                                        if let Some(p) = peer {
+                                            line(ui, "", p);
+                                        }
+                                        if let Some(d) = detail {
+                                            line(ui, t(T::Details), d);
+                                        }
+                                        if let Some((k, v)) = crate::peer_version::peers_line(
+                                            &self.versions.peers,
+                                            self.lang,
+                                        ) {
+                                            line(ui, k, &v);
+                                        }
+                                        if let Some((k, v)) = crate::live::input_threads(self.lang)
+                                        {
+                                            line(ui, k, &v);
+                                        }
+                                    });
+                                }
+                                None => {
+                                    ui.label(egui::RichText::new(t(T::NotRunning)).weak());
+                                }
                             }
-                            None => {
-                                ui.label(egui::RichText::new(t(T::NotRunning)).weak());
+                            if let Some(m) = &self.versions.mismatch {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(crate::peer_version::mismatch_text(
+                                            m, self.lang,
+                                        ))
+                                        .color(ui.visuals().warn_fg_color),
+                                    )
+                                    .wrap(),
+                                );
+                                let state = self
+                                    .update
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clone();
+                                if m.newer()
+                                    && let UpdateState::Available(r) = state
+                                    && ui.button(t(T::InstallVersion)).clicked()
+                                {
+                                    chosen = Some(r);
+                                }
                             }
-                        }
-                        if let Some(m) = &self.versions.mismatch {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(crate::peer_version::mismatch_text(
-                                        m, self.lang,
-                                    ))
-                                    .color(ui.visuals().warn_fg_color),
-                                )
-                                .wrap(),
-                            );
-                            let state = self
-                                .update
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .clone();
-                            if m.newer()
-                                && let UpdateState::Available(r) = state
-                                && ui.button(t(T::InstallVersion)).clicked()
-                            {
-                                chosen = Some(r);
-                            }
-                        }
-                    });
+                        });
+                    })
                 });
             // Where the content ends, scrolled or not, and the space after
             // it, as where the next widget would go.

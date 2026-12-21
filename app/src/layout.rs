@@ -309,9 +309,11 @@ fn offset_for(t: Rect, size: (i32, i32), side: Side, align: Align, center: i64) 
     let (start, len) = t.span(side);
     let c = along_len(side, size);
     let b = base(align, start, len, c);
-    let a = (center - i64::from(c) / 2).clamp(i64::from(start - c + 1), i64::from(start + len - 1))
-        as i32;
-    tidy_offset(a - b, len).clamp(start - c + 1 - b, start + len - 1 - b)
+    // An edge of no length (a monitor that says it has no size) still takes
+    // the client at its start.
+    let (lo, hi) = (start - c + 1, (start + len - 1).max(start - c + 1));
+    let a = (center - i64::from(c) / 2).clamp(i64::from(lo), i64::from(hi)) as i32;
+    tidy_offset(a - b, len).clamp(lo - b, hi - b)
 }
 
 /// Where screen `moving` goes when its box is dropped at `dropped` (server
@@ -635,6 +637,32 @@ mod tests {
     fn moved(monitors: &[Rect], p: Placement, dx: i32, dy: i32) -> Rect {
         let r = client_rect(monitors, p);
         Rect::new(r.left + dx, r.top + dy, r.width(), r.height())
+    }
+
+    #[test]
+    fn a_monitor_of_no_size_still_takes_a_dropped_client() {
+        let monitors = [Rect::new(0, 0, 1920, 1080), Rect::new(1920, 0, 1920, 0)];
+        for align in [Align::Top, Align::Center, Align::Bottom] {
+            let screens = one(place(Side::Right, align, 0, Some(1)));
+            for dropped in [
+                Rect::new(3840, 0, 1920, 1080),
+                Rect::new(3840, -5000, 1920, 1080),
+                Rect::new(1920, 4000, 1920, 1080),
+            ] {
+                let (_, p) = snap(&monitors, &screens, 0, dropped, align);
+                let r = place_against(
+                    target(&monitors, p.server_monitor),
+                    client_size(&monitors, p.server_monitor),
+                    p,
+                );
+                assert!(
+                    r.width() > 0 && r.height() > 0,
+                    "{align:?} {dropped:?} {r:?}"
+                );
+            }
+            let off = offset_for(monitors[1], (1920, 1), Side::Right, align, 99_999);
+            assert_eq!(base(align, 0, 0, 1) + off, 0, "{align:?}");
+        }
     }
 
     #[test]
