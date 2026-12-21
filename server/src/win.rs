@@ -212,6 +212,9 @@ struct Ctx {
     sink: SinkSlot,
     /// Calls for the sink, handed on at [`WM_SINK`] in the order queued.
     sink_out: Vec<SinkCall>,
+    /// Where the mouse hook last saw the server's cursor while local, or
+    /// the cursor was put on leaving a client (see [`Ctx::check_unseen`]).
+    local_pt: Option<(i32, i32)>,
 }
 
 /// A call for the server sink, queued by the hooks.
@@ -329,6 +332,7 @@ impl Ctx {
                         to.0, to.1
                     ));
                     self.anchor.release();
+                    self.local_pt = Some(to);
                     warp = Some(to);
                 }
                 // From the message loop: the hook puts the cursor at the
@@ -415,6 +419,7 @@ impl Ctx {
                     }
                     return false;
                 }
+                self.local_pt = Some((info.pt.x, info.pt.y));
                 let hits = probe(&self.roots, info.pt, &mut self.monitors);
                 self.engine.on_local_move(&hits, out)
             }
@@ -526,6 +531,38 @@ impl Ctx {
         Some(at)
     }
 
+    /// Sets [`proto::status::Status::set_cross_unseen`]: the cursor is local
+    /// where a move would take it over to a client, yet the mouse hook did
+    /// not see it get there. Measured: while a window of a process above
+    /// this one's integrity level is in front, Windows calls neither the
+    /// hook nor Raw Input, wherever the cursor is, and `SetCursorPos` fails;
+    /// `GetCursorPos` still tells where it is. Logs each change.
+    fn check_unseen(&mut self) {
+        let at = cursor_pos();
+        let unseen = match at {
+            Some((x, y)) if !self.engine.is_remote() && self.local_pt.map(on_monitor) != at => {
+                let hits = probe(&self.roots, POINT { x, y }, &mut self.monitors);
+                self.engine.would_enter(&hits)
+            }
+            _ => false,
+        };
+        let status = self.motion.status();
+        if unseen == status.cross_unseen() {
+            return;
+        }
+        status.set_cross_unseen(unseen);
+        let (x, y) = at.unwrap_or_default();
+        self.log(if unseen {
+            format!(
+                "the cursor is at ({x}, {y}), a client's border, but the mouse hook did not see it \
+                 get there: Windows keeps the mouse from it while a window above this \
+                 process's integrity level is in front"
+            )
+        } else {
+            "the cursor left the client's border, or the mouse hook sees it again".into()
+        });
+    }
+
     /// At most one line per second, only while something happens and only when
     /// verbose logging is on.
     /// Whether the mouse hook stopped seeing moves while remote: none came in
@@ -573,6 +610,18 @@ impl Ctx {
     fn log(&self, line: String) {
         let _ = self.log.send(line);
     }
+}
+
+/// Where the server's cursor is, if Windows tells.
+fn cursor_pos() -> Option<(i32, i32)> {
+    let mut p = POINT { x: 0, y: 0 };
+    (unsafe { GetCursorPos(&mut p) } != 0).then_some((p.x, p.y))
+}
+
+/// Where Windows puts the cursor for a hooked move to `pt`: on the nearest
+/// monitor. The hook sees a move past the border before it is held there.
+fn on_monitor(pt: (i32, i32)) -> (i32, i32) {
+    monitor_at(pt).map_or(pt, |m| m.clamp(pt.0, pt.1))
 }
 
 /// Whether `pt` is far enough from the anchor `at` to put the cursor back.
@@ -985,6 +1034,7 @@ unsafe extern "system" fn wnd_proc(
                     rehook_mouse();
                 }
                 c.keep_anchor();
+                c.check_unseen();
                 c.log_stats();
                 c.engine.is_remote()
             });
@@ -1408,6 +1458,7 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
             log: log_tx.clone(),
             sink: p.sink,
             sink_out: Vec::new(),
+            local_pt: cursor_pos(),
         })
     });
     if let Err(e) = res.hook() {
@@ -1456,6 +1507,7 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
         let to = c.flush();
         // Nothing swallows the release of a sink drag's button any more.
         c.sink_out.push(SinkCall::Stop);
+        c.motion.status().set_cross_unseen(false);
         (was_remote, to)
     });
     // The loop is gone: the calls it was asked to hand on go now.

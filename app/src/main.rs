@@ -523,6 +523,10 @@ fn with_tray(
     // without the lock screen helper, under a window above the user's
     // integrity level), once per process.
     let mut told_dropped = false;
+    // Whether the cursor held at a client's border by a window above the
+    // user's integrity level in front was told (a Windows server), once per
+    // process.
+    let mut told_unseen = false;
     #[cfg(unix)]
     stop_signal::catch();
     let result = loop {
@@ -553,6 +557,10 @@ fn with_tray(
         if !told_dropped && status.input_dropped() {
             told_dropped = true;
             notify::input_dropped();
+        }
+        if !told_unseen && status.cross_unseen() && front_raised() {
+            told_unseen = true;
+            notify::cross_unseen();
         }
         let wait = if cfg!(target_os = "macos") { 1 } else { 100 };
         match done.recv_timeout(Duration::from_millis(wait)) {
@@ -881,6 +889,15 @@ fn keep_last_log(log: &std::path::Path, again: bool) {
 const LOCK_NAME: &str = "floe.lock";
 /// How long one started again waits for the one before to end.
 const LOCK_WAIT: Duration = Duration::from_secs(30);
+
+/// Whether the window in front is of a process above the user's integrity
+/// level (Windows; elsewhere there is none).
+fn front_raised() -> bool {
+    #[cfg(windows)]
+    return client::windesk::front_raised();
+    #[cfg(not(windows))]
+    false
+}
 
 /// The one-instance lock, held until dropped or the process ends.
 struct Lock {

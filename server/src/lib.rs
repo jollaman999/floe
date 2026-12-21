@@ -735,6 +735,12 @@ impl MotionOut {
         count_sent(&self.shared, &self.status, sent, false);
     }
 
+    /// The status this server keeps up to date.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn status(&self) -> &Status {
+        &self.status
+    }
+
     /// Motion datagrams sent so far, not counting re-sends.
     pub fn sent(&self) -> u64 {
         self.shared.sent.load(Ordering::Relaxed)

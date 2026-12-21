@@ -154,6 +154,8 @@ pub struct Status {
     permission: AtomicBool,
     /// See [`Status::set_input_dropped`].
     dropped: AtomicBool,
+    /// See [`Status::set_cross_unseen`].
+    unseen: AtomicBool,
 }
 
 /// How often [`Status::wait_for_permission`] looks for a quit request.
@@ -358,6 +360,20 @@ impl Status {
     /// See [`Status::set_input_dropped`].
     pub fn input_dropped(&self) -> bool {
         self.dropped.load(Ordering::Acquire)
+    }
+
+    /// Windows server: whether the cursor is held at a border where it
+    /// would go over to a client, because the server's mouse hook did not
+    /// see it get there. Windows keeps the input of a window above the
+    /// server's integrity level from the hook (UIPI) while that window is
+    /// in front.
+    pub fn set_cross_unseen(&self, on: bool) {
+        self.unseen.store(on, Ordering::Release);
+    }
+
+    /// See [`Status::set_cross_unseen`].
+    pub fn cross_unseen(&self) -> bool {
+        self.unseen.load(Ordering::Acquire)
     }
 }
 

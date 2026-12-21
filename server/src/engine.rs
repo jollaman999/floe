@@ -291,6 +291,28 @@ impl Engine {
         }
     }
 
+    /// Whether the local cursor, at a border with `hits` (see
+    /// [`layout::probe`]), is where a move would take it over to a
+    /// connected client. Buttons held are not looked at. Does not go over.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn would_enter(&mut self, hits: &[Entry]) -> bool {
+        if self.is_remote() {
+            return false;
+        }
+        let generation = self.live.generation();
+        if generation != self.seen.0 {
+            self.seen = (generation, self.live.read());
+        }
+        hits.iter().any(|hit| {
+            let Some(present) = self.seen.1.get(hit.slot).copied().flatten() else {
+                return false;
+            };
+            let pin = hit.border.monitor.clamp(hit.at.0, hit.at.1);
+            let layout = self.plan.placements()[hit.slot].layout();
+            edge::enter_point(layout, pin, hit.border, present.size).is_some()
+        })
+    }
+
     /// Reads which clients are connected if that changed, and comes back to the
     /// server if the client the cursor is on is gone. When the same client
     /// connected again in its place, the cursor stays and goes over to the
@@ -969,6 +991,35 @@ pub(crate) mod tests {
             }]
         );
         assert!(!e.is_remote());
+    }
+
+    #[test]
+    fn would_enter_only_where_a_connected_client_takes_the_cursor() {
+        let small = Size { w: 1280, h: 720 };
+        let layout = Layout {
+            side: Side::Right,
+            align: Align::Top,
+            offset: 300,
+        };
+        let mut e = single(layout, small);
+        assert!(!e.would_enter(&[]));
+        assert!(!e.would_enter(&hit(1919, 299)));
+        assert!(e.would_enter(&hit(1919, 400)));
+        assert!(!e.is_remote());
+        let mut out = Vec::new();
+        assert!(e.on_local_move(&hit(1919, 400), &mut out));
+        assert!(!e.would_enter(&hit(1919, 400)));
+    }
+
+    #[test]
+    fn would_enter_not_once_the_client_is_gone() {
+        let mut e = single(RIGHT, CLIENT);
+        let live = e.live.clone();
+        assert!(e.would_enter(&hit(1919, 540)));
+        live.set(0, None);
+        assert!(!e.would_enter(&hit(1919, 540)));
+        let mut out = Vec::new();
+        assert!(!e.on_local_move(&hit(1919, 540), &mut out));
     }
 
     #[test]

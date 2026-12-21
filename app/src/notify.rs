@@ -430,6 +430,20 @@ impl Planner {
         }
     }
 
+    /// A window above the user's integrity level in front keeps the mouse
+    /// from this Windows server, which holds the cursor at a client's
+    /// border.
+    pub fn cross_unseen(&self) -> Show {
+        Show::Note {
+            title: M::CrossUnseen.text(self.lang).to_owned(),
+            body: M::CrossUnseenBody.text(self.lang).to_owned(),
+            kind: Kind::Failed,
+            copy: None,
+            amount: String::new(),
+            group: None,
+        }
+    }
+
     /// The server or client waits for the Accessibility permission.
     pub fn permission(&self) -> Show {
         Show::Note {
@@ -789,6 +803,8 @@ enum M {
     OtherVersionBody,
     InputDropped,
     InputDroppedBody,
+    CrossUnseen,
+    CrossUnseenBody,
     Cancel,
 }
 
@@ -854,6 +870,26 @@ impl M {
                 "Windows lässt die Maus und Tastatur des Servers nicht in Fenster, die mit Administratorrechten laufen, etwa Installationsprogramme und die Windows-Sicherheitsabfrage. Um auch diese zu bedienen, schalten Sie in den Einstellungen von Floe \"Auch Sperrbildschirm und UAC-Abfragen bedienen\" ein.",
                 "Windows empêche la souris et le clavier du serveur d'agir dans les fenêtres lancées en administrateur, comme les programmes d'installation et l'invite Sécurité Windows. Pour les atteindre aussi, activez « Aussi sur l'écran de verrouillage et les invites UAC » dans les réglages de Floe.",
                 "Windows no deja que el ratón y el teclado del servidor lleguen a las ventanas que se ejecutan como administrador, como los instaladores y el aviso de Seguridad de Windows. Para llegar también a ellas, active \"También en la pantalla de bloqueo y los avisos de UAC\" en los ajustes de Floe.",
+            ],
+            M::CrossUnseen => [
+                "An administrator's window is in front: the cursor cannot go to the other computer",
+                "관리자 권한 창이 앞에 있어 커서를 다른 컴퓨터로 옮길 수 없습니다",
+                "管理者権限のウィンドウが前面にあるため、カーソルを別のコンピューターへ移せません",
+                "管理员权限的窗口在最前面，无法将光标移到另一台电脑",
+                "系統管理員權限的視窗在最前面，無法將游標移到另一台電腦",
+                "Ein Fenster mit Administratorrechten ist vorne: Der Mauszeiger kann nicht zum anderen Computer",
+                "Une fenêtre administrateur est au premier plan : le curseur ne peut pas passer à l'autre ordinateur",
+                "Hay una ventana de administrador al frente: el cursor no puede pasar al otro equipo",
+            ],
+            M::CrossUnseenBody => [
+                "While a window run as administrator, such as Task Manager, is in front, Windows keeps the mouse and keyboard from Floe. Click another window, then move the cursor to the other computer again.",
+                "작업 관리자처럼 관리자 권한으로 도는 창이 앞에 있는 동안 Windows는 Floe가 마우스와 키보드를 보지 못하게 합니다. 다른 창을 클릭한 뒤 커서를 다시 다른 컴퓨터로 옮기세요.",
+                "タスク マネージャーのように管理者権限で動くウィンドウが前面にある間、Windows は Floe にマウスとキーボードを見せません。ほかのウィンドウをクリックしてから、もう一度カーソルを別のコンピューターへ移してください。",
+                "当任务管理器等以管理员权限运行的窗口在最前面时，Windows 不让 Floe 读取鼠标和键盘。请先点击其他窗口，再把光标移到另一台电脑。",
+                "當工作管理員等以系統管理員權限執行的視窗在最前面時，Windows 不讓 Floe 讀取滑鼠和鍵盤。請先按一下其他視窗，再把游標移到另一台電腦。",
+                "Solange ein Fenster mit Administratorrechten wie der Task-Manager vorne ist, hält Windows Maus und Tastatur von Floe fern. Klicken Sie ein anderes Fenster an und bewegen Sie den Mauszeiger dann erneut zum anderen Computer.",
+                "Tant qu'une fenêtre lancée en administrateur, comme le Gestionnaire des tâches, est au premier plan, Windows empêche Floe de lire la souris et le clavier. Cliquez sur une autre fenêtre, puis amenez de nouveau le curseur vers l'autre ordinateur.",
+                "Mientras una ventana que se ejecuta como administrador, como el Administrador de tareas, está al frente, Windows no deja que Floe lea el ratón y el teclado. Haga clic en otra ventana y vuelva a llevar el cursor al otro equipo.",
             ],
             M::OtherVersion => [
                 "Another version of Floe is already running",
@@ -1318,6 +1354,7 @@ enum Msg {
     Version(proto::status::Mismatch),
     ServerChanged,
     InputDropped,
+    CrossUnseen,
     OtherVersion(Sender<()>),
     /// A note of its own (title, text), told on the sender once shown.
     #[cfg_attr(windows, allow(dead_code))]
@@ -1413,6 +1450,15 @@ pub fn input_dropped() {
     }
 }
 
+/// Says that a window above the user's integrity level in front keeps the
+/// mouse from this Windows server, so the cursor does not go over to the
+/// client at the border, whatever `notify` is: nothing else says why.
+pub fn cross_unseen() {
+    if let Some(tx) = lock(&TO_THREAD).as_ref() {
+        let _ = tx.send(Msg::CrossUnseen);
+    }
+}
+
 /// Longest wait in [`other_version_running`] for the notification to be
 /// shown.
 const SHOWN_WAIT: Duration = Duration::from_secs(5);
@@ -1498,6 +1544,7 @@ fn run(rx: Receiver<Msg>, mut backend: Box<dyn Backend>, cancel: impl Fn(u64)) {
             Some(Msg::InputDropped) => {
                 backend.show(&planner.input_dropped(), planner.cancel_text())
             }
+            Some(Msg::CrossUnseen) => backend.show(&planner.cross_unseen(), planner.cancel_text()),
             Some(Msg::OtherVersion(done)) => {
                 backend.show(&planner.other_version(), planner.cancel_text());
                 let _ = done.send(());
@@ -4357,6 +4404,8 @@ mod tests {
             M::OtherVersionBody,
             M::InputDropped,
             M::InputDroppedBody,
+            M::CrossUnseen,
+            M::CrossUnseenBody,
             M::Cancel,
         ];
         for m in all {
@@ -4391,6 +4440,24 @@ mod tests {
                 group: None,
             }
         );
+    }
+
+    #[test]
+    fn the_cross_unseen_notice_is_in_the_settings_language() {
+        let mut p = Planner::new(Lang::En, PACE);
+        p.set_lang(Lang::Ko);
+        let Show::Note {
+            title, body, kind, ..
+        } = p.cross_unseen()
+        else {
+            panic!("not a note");
+        };
+        assert_eq!(
+            title,
+            "관리자 권한 창이 앞에 있어 커서를 다른 컴퓨터로 옮길 수 없습니다"
+        );
+        assert!(body.starts_with("작업 관리자처럼"), "{body}");
+        assert_eq!(kind, Kind::Failed);
     }
 
     #[test]

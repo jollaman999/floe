@@ -120,7 +120,7 @@ fn level_of(pid: u32) -> Option<u32> {
 
 /// Whether the window in front on the calling thread's desktop drops the
 /// user's client's input (see `turn::raised`). No window in front: no.
-pub(crate) fn front_raised() -> bool {
+pub fn front_raised() -> bool {
     // SAFETY: plain calls; the window may go away, which only makes the
     // process id 0.
     let window = unsafe { GetForegroundWindow() };
