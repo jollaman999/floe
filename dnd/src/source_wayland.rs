@@ -107,6 +107,7 @@ use wayland_client::protocol::{
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, event_created_child};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
 use crate::source::{DragSource, Edge, OnFiles};
@@ -971,7 +972,9 @@ type Rect = (i32, i32, i32, i32);
 
 /// The outputs, in the order the source numbers them
 /// ([`Edge::server_monitor`]), where each lies in the compositor's layout:
-/// position, current mode, scale and transform of `wl_output`. None when
+/// the logical position and size of `zxdg_output_v1`, or else position,
+/// current mode, scale and transform of `wl_output` (whose scale is whole:
+/// a scale of 1.5 comes as 2). None when
 /// the display cannot be reached. Where the strips are on Xwayland (GNOME),
 /// Xwayland's monitors ([`crate::source_x11::monitors`]): GNOME gives a
 /// Wayland client the scale of an output only in whole numbers, and
@@ -991,12 +994,18 @@ pub fn monitors() -> Vec<Monitor> {
     conn.display().get_registry(&qh, ());
     let mut o = Outputs::default();
     // The outputs, then what they tell.
-    for _ in 0..2 {
-        if queue.roundtrip(&mut o).is_err() {
-            return Vec::new();
+    if queue.roundtrip(&mut o).is_err() {
+        return Vec::new();
+    }
+    if let Some(m) = &o.xdg {
+        for (i, wl) in o.wl.iter().enumerate() {
+            m.get_xdg_output(wl, &qh, i);
         }
     }
-    o.0.iter().filter_map(Output::rect).collect()
+    if queue.roundtrip(&mut o).is_err() {
+        return Vec::new();
+    }
+    o.outs.iter().filter_map(Output::rect).collect()
 }
 
 /// Whether the compositor has the layer shell; `None` when the display
@@ -1038,26 +1047,40 @@ struct Output {
     scale: i32,
     /// Turned a quarter or three quarters.
     turned: bool,
+    /// `zxdg_output_v1` position and size, in logical pixels.
+    logical_at: Option<(i32, i32)>,
+    logical_size: Option<(i32, i32)>,
 }
 
 impl Output {
     fn rect(&self) -> Option<Monitor> {
-        let (mut w, mut h) = self.mode?;
-        if self.turned {
-            (w, h) = (h, w);
-        }
-        let s = self.scale.max(1);
+        let (x, y) = self.logical_at.unwrap_or(self.at);
+        let (w, h) = match self.logical_size {
+            Some(size) => size,
+            None => {
+                let (mut w, mut h) = self.mode?;
+                if self.turned {
+                    (w, h) = (h, w);
+                }
+                let s = self.scale.max(1);
+                (w / s, h / s)
+            }
+        };
         Some(Monitor {
-            left: self.at.0,
-            top: self.at.1,
-            right: self.at.0 + w / s,
-            bottom: self.at.1 + h / s,
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
         })
     }
 }
 
 #[derive(Default)]
-struct Outputs(Vec<Output>);
+struct Outputs {
+    outs: Vec<Output>,
+    wl: Vec<wl_output::WlOutput>,
+    xdg: Option<zxdg_output_manager_v1::ZxdgOutputManagerV1>,
+}
 
 impl Dispatch<wl_registry::WlRegistry, ()> for Outputs {
     fn event(
@@ -1068,18 +1091,25 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Outputs {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        if let wl_registry::Event::Global {
+        let wl_registry::Event::Global {
             name,
             interface,
             version,
         } = ev
-            && interface == "wl_output"
-        {
-            let _: wl_output::WlOutput = reg.bind(name, version.min(2), qh, o.0.len());
-            o.0.push(Output {
-                scale: 1,
-                ..Output::default()
-            });
+        else {
+            return;
+        };
+        match interface.as_str() {
+            "wl_output" => {
+                let wl = reg.bind(name, version.min(2), qh, o.outs.len());
+                o.wl.push(wl);
+                o.outs.push(Output {
+                    scale: 1,
+                    ..Output::default()
+                });
+            }
+            "zxdg_output_manager_v1" => o.xdg = Some(reg.bind(name, version.min(2), qh, ())),
+            _ => {}
         }
     }
 }
@@ -1093,7 +1123,7 @@ impl Dispatch<wl_output::WlOutput, usize> for Outputs {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let Some(out) = o.0.get_mut(*i) else {
+        let Some(out) = o.outs.get_mut(*i) else {
             return;
         };
         match ev {
@@ -1121,6 +1151,40 @@ impl Dispatch<wl_output::WlOutput, usize> for Outputs {
             wl_output::Event::Scale { factor } => out.scale = factor,
             _ => {}
         }
+    }
+}
+
+impl Dispatch<zxdg_output_v1::ZxdgOutputV1, usize> for Outputs {
+    fn event(
+        o: &mut Self,
+        _: &zxdg_output_v1::ZxdgOutputV1,
+        ev: zxdg_output_v1::Event,
+        i: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(out) = o.outs.get_mut(*i) else {
+            return;
+        };
+        match ev {
+            zxdg_output_v1::Event::LogicalPosition { x, y } => out.logical_at = Some((x, y)),
+            zxdg_output_v1::Event::LogicalSize { width, height } => {
+                out.logical_size = Some((width, height))
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zxdg_output_manager_v1::ZxdgOutputManagerV1, ()> for Outputs {
+    fn event(
+        _: &mut Self,
+        _: &zxdg_output_manager_v1::ZxdgOutputManagerV1,
+        _: zxdg_output_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
     }
 }
 
@@ -1898,6 +1962,7 @@ mod tests {
             mode: Some((2560, 1440)),
             scale: 1,
             turned: false,
+            ..Output::default()
         };
         let r = |l, t, rt, b| Monitor {
             left: l,
@@ -1913,6 +1978,50 @@ mod tests {
         // Scale 0 (never sent as such) is taken as 1; no current mode: none.
         assert_eq!(Output { scale: 0, ..o }.rect(), o.rect());
         assert_eq!(Output { mode: None, ..o }.rect(), None);
+    }
+
+    #[test]
+    fn an_output_at_a_fractional_scale_lies_where_xdg_output_puts_it() {
+        let r = |l, t, rt, b| Monitor {
+            left: l,
+            top: t,
+            right: rt,
+            bottom: b,
+        };
+        // 2880 x 1620 at 1.5 beside a 1920 x 1080 at 1: KWin tells the
+        // first a scale of 2, so the mode alone makes it 1440 wide and
+        // leaves a gap before the second.
+        let left = Output {
+            at: (0, 0),
+            mode: Some((2880, 1620)),
+            scale: 2,
+            ..Output::default()
+        };
+        assert_eq!(left.rect(), Some(r(0, 0, 1440, 810)));
+        let left = Output {
+            logical_at: Some((0, 0)),
+            logical_size: Some((1920, 1080)),
+            ..left
+        };
+        assert_eq!(left.rect(), Some(r(0, 0, 1920, 1080)));
+        // The logical place wins over the output's own, the logical size
+        // is taken as it is even without a current mode.
+        let right = Output {
+            at: (1440, 0),
+            mode: None,
+            scale: 1,
+            logical_at: Some((1920, 0)),
+            logical_size: Some((1080, 1920)),
+            ..Output::default()
+        };
+        assert_eq!(right.rect(), Some(r(1920, 0, 3000, 1920)));
+        // A position alone keeps the size from the mode.
+        let moved = Output {
+            logical_at: Some((-1280, 0)),
+            logical_size: None,
+            ..left
+        };
+        assert_eq!(moved.rect(), Some(r(-1280, 0, 160, 810)));
     }
 
     #[test]

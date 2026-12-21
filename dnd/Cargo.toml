@@ -12,7 +12,7 @@ clip = { path = "../clip" }
 fuser = { version = "0.22", default-features = false }
 rustix = { version = "1", default-features = false, features = ["std", "event", "fs"] }
 wayland-client = "0.31.15"
-wayland-protocols = { version = "0.32.13", features = ["client"] }
+wayland-protocols = { version = "0.32.13", features = ["client", "unstable"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 x11rb = { version = "0.14", features = ["randr", "xfixes", "xinput", "xtest"] }
 

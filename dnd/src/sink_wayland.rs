@@ -91,6 +91,9 @@ const PRESS_WAIT: Duration = Duration::from_secs(5);
 const CLICK_AFTER: Duration = Duration::from_millis(500);
 /// Longest a drag may last before it is given up.
 const DRAG_MAX: Duration = Duration::from_secs(600);
+/// How long a target the drag just entered may take to say it takes the
+/// drop (see [`Said::taking`]).
+const ANSWER_WAIT: Duration = Duration::from_millis(100);
 /// Longest wait on the Wayland connection before commands are looked at.
 const POLL: Duration = Duration::from_millis(20);
 /// evdev codes of the left, right and middle buttons.
@@ -623,11 +626,16 @@ struct Said {
     accepts: Option<bool>,
     /// The compositor chose an action for the drop (`action`).
     acts: Option<bool>,
+    /// When the last `target` of none came.
+    left: Option<Instant>,
 }
 
 impl Said {
-    fn target(&mut self, mime: Option<&str>) {
+    fn target(&mut self, mime: Option<&str>, now: Instant) {
         self.accepts = Some(mime.is_some());
+        if mime.is_none() {
+            self.left = Some(now);
+        }
     }
 
     fn action(&mut self, action: DndAction) {
@@ -635,12 +643,19 @@ impl Said {
     }
 
     /// Mutter sends a `target` of none as the drag leaves a surface, so a
-    /// drag over the top bar or a bare desktop is told as not taken.
-    fn taking(&self) -> Option<bool> {
-        match self.accepts? {
-            true => Some(self.acts != Some(false)),
-            false => Some(false),
+    /// drag over the top bar or a bare desktop is told as not taken. It
+    /// sends one too as the drag enters a surface, before that surface's
+    /// client accepts: for [`ANSWER_WAIT`] after one, a drop not taken yet
+    /// is not known, as in the X11 sink until the new target's status.
+    fn taking(&self, now: Instant) -> Option<bool> {
+        let takes = match self.accepts? {
+            true => self.acts != Some(false),
+            false => false,
+        };
+        if !takes && self.left.is_some_and(|t| now < t + ANSWER_WAIT) {
+            return None;
         }
+        Some(takes)
     }
 }
 
@@ -667,6 +682,7 @@ fn run(
         if let Some(dropped) = st.over.take() {
             ended.tell(dropped);
         }
+        st.taking.set(st.said.taking(Instant::now()));
         if st.phase == Phase::Armed && armed_at.is_none() {
             armed_at = Some(Instant::now());
             told = true;
@@ -956,14 +972,14 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for St {
                 }
             }
             wl_data_source::Event::Target { mime_type } => {
-                st.said.target(mime_type.as_deref());
-                st.taking.set(st.said.taking());
+                st.said.target(mime_type.as_deref(), Instant::now());
+                st.taking.set(st.said.taking(Instant::now()));
             }
             wl_data_source::Event::Action {
                 dnd_action: WEnum::Value(action),
             } => {
                 st.said.action(action);
-                st.taking.set(st.said.taking());
+                st.taking.set(st.said.taking(Instant::now()));
             }
             wl_data_source::Event::DndDropPerformed => {
                 st.dropped = true;
@@ -1037,27 +1053,62 @@ mod tests {
 
     #[test]
     fn a_target_takes_the_drop_once_it_accepts_with_an_action() {
+        let t = Instant::now();
+        let later = t + ANSWER_WAIT;
         let mut s = Said::default();
-        assert_eq!(s.taking(), None, "nothing said yet");
+        assert_eq!(s.taking(t), None, "nothing said yet");
         // The drag left Floe's own surface: no target yet.
-        s.target(None);
-        assert_eq!(s.taking(), Some(false));
+        s.target(None, t);
+        assert_eq!(s.taking(later), Some(false));
         // A window that takes files.
         s.action(DndAction::Copy);
-        s.target(Some(URI_LIST));
-        assert_eq!(s.taking(), Some(true));
+        s.target(Some(URI_LIST), later);
+        assert_eq!(s.taking(later), Some(true));
         // It accepts, but no action was agreed: no drop.
         s.action(DndAction::empty());
-        assert_eq!(s.taking(), Some(false));
+        assert_eq!(s.taking(later), Some(false));
         s.action(DndAction::Move);
-        assert_eq!(s.taking(), Some(true));
+        assert_eq!(s.taking(later), Some(true));
         // The top bar or a bare desktop.
-        s.target(None);
-        assert_eq!(s.taking(), Some(false));
+        s.target(None, later);
+        assert_eq!(s.taking(later + ANSWER_WAIT), Some(false));
         // A compositor that tells no action (a version 1 source).
         let mut s = Said::default();
-        s.target(Some(URI_LIST));
-        assert_eq!(s.taking(), Some(true));
+        s.target(Some(URI_LIST), t);
+        assert_eq!(s.taking(t), Some(true));
+    }
+
+    #[test]
+    fn a_target_just_entered_is_waited_for() {
+        let t = Instant::now();
+        let soon = t + ANSWER_WAIT / 2;
+        let mut s = Said::default();
+        s.action(DndAction::Copy);
+        s.target(Some(URI_LIST), t);
+        // Mutter's none as the drag enters another window: not known
+        // until that window answers or the wait is over.
+        s.target(None, t);
+        assert_eq!(s.taking(t), None);
+        assert_eq!(s.taking(soon), None);
+        assert_eq!(s.taking(t + ANSWER_WAIT), Some(false));
+        // The new window accepts within the wait: taken at once.
+        s.target(Some(URI_LIST), soon);
+        assert_eq!(s.taking(soon), Some(true));
+        // It accepts with no action: not known within the wait, refused
+        // after it.
+        s.target(None, t);
+        s.action(DndAction::empty());
+        s.target(Some(URI_LIST), soon);
+        assert_eq!(s.taking(soon), None);
+        assert_eq!(s.taking(t + ANSWER_WAIT), Some(false));
+        // From a window that refused: the none of the next one waits too.
+        let mut s = Said::default();
+        s.target(None, t);
+        assert_eq!(s.taking(t + ANSWER_WAIT), Some(false));
+        let next = t + ANSWER_WAIT * 3;
+        s.target(None, next);
+        assert_eq!(s.taking(next + ANSWER_WAIT / 2), None);
+        assert_eq!(s.taking(next + ANSWER_WAIT), Some(false));
     }
 
     #[test]
