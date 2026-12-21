@@ -44,7 +44,7 @@ const MOTION_POLL_MOVING: Duration = Duration::from_millis(1);
 const MOVING_FOR: Duration = Duration::from_secs(1);
 const STATS_EVERY: Duration = Duration::from_secs(1);
 /// How often the main loop looks for a quit request.
-const QUIT_POLL: Duration = Duration::from_millis(100);
+const QUIT_POLL: Duration = Duration::from_millis(50);
 /// The server pings every second; when nothing at all comes from it for this
 /// long (a stopped or vanished server, a dead link), the connection ends and
 /// the client connects again.
@@ -52,7 +52,7 @@ const SERVER_SILENCE: Duration = Duration::from_secs(5);
 /// Longest a write to the server may block: longer, and it stopped reading.
 const WRITE_TIMEOUT: Duration = SERVER_SILENCE;
 /// How often a connected client asks whether it is still its turn ([`Turn`]).
-const TURN_POLL: Duration = Duration::from_millis(200);
+const TURN_POLL: Duration = Duration::from_millis(50);
 /// How long a connection stays up after its turn ended, for the side whose
 /// turn it is to connect in its place: the server then hands the cursor
 /// over instead of bringing it home. A side that stays connected off its

@@ -73,7 +73,7 @@ pub(crate) fn dropped(front: Option<Option<u32>>, under: Option<Option<u32>>) ->
 
 /// How long a window that drops the user's client's input must stay in
 /// front or under the cursor, or stay away, before a side takes the change.
-pub(crate) const STEADY: Duration = Duration::from_millis(500);
+pub(crate) const STEADY: Duration = Duration::from_millis(150);
 
 /// [`dropped`] as both sides take it: a change counts once every look for
 /// [`STEADY`] saw it. A look after a pause longer than [`STEADY`] starts
@@ -329,9 +329,10 @@ mod tests {
 
     #[test]
     fn a_raised_window_the_cursor_passes_over_moves_neither_side() {
-        // Raised from 1000 ms for 450 ms: the cursor passes over it.
-        let blip = |t: u64| (1000..1450).contains(&t);
-        for (every, phase) in [(100, 0), (100, 30), (200, 0), (200, 150), (40, 7)] {
+        let s = STEADY.as_millis() as u64;
+        // Raised from 1000 ms for less than STEADY: the cursor passes over it.
+        let blip = |t: u64| (1000..1000 + s * 9 / 10).contains(&t);
+        for (every, phase) in [(s / 3, 0), (s / 3, 13), (s / 6, 0), (s / 6, 7), (s / 4, 3)] {
             let seen = looks(every, phase, 4000, blip);
             assert!(
                 seen.iter().all(|(_, r)| !r),
@@ -344,13 +345,17 @@ mod tests {
     fn a_raised_window_that_stays_moves_both_sides_and_back() {
         // Raised from 1000 ms to 3000 ms: an administrator's window.
         let stays = |t: u64| (1000..3000).contains(&t);
-        for (every, phase) in [(100, 0), (100, 30), (200, 0), (200, 150)] {
+        let s = STEADY.as_millis() as u64;
+        for (every, phase) in [(s / 3, 0), (s / 3, 13), (s / 6, 0), (s / 6, 7)] {
             let seen = looks(every, phase, 5000, stays);
-            let at = |t: u64| seen.iter().rev().find(|(s, _)| *s <= t).expect("a look").1;
-            assert!(!at(1400), "{every} from {phase}: not yet");
-            assert!(at(1500 + 2 * every), "{every} from {phase}: taken");
-            assert!(at(3400), "{every} from {phase}: still taken");
-            assert!(!at(3500 + 2 * every), "{every} from {phase}: let go");
+            let at = |t: u64| seen.iter().rev().find(|(l, _)| *l <= t).expect("a look").1;
+            assert!(!at(1000 + s - every - 1), "{every} from {phase}: not yet");
+            assert!(at(1000 + s + 2 * every), "{every} from {phase}: taken");
+            assert!(
+                at(3000 + s - every - 1),
+                "{every} from {phase}: still taken"
+            );
+            assert!(!at(3000 + s + 2 * every), "{every} from {phase}: let go");
         }
     }
 
@@ -360,16 +365,17 @@ mod tests {
         let mut s = Steady::new();
         assert!(!s.step(true, start));
         assert!(s.changing());
+        let k = STEADY.as_millis() as u64;
         // Not looked at for a while (no service), then raised again.
         assert!(!s.step(true, start + ms(2000)));
-        assert!(!s.step(true, start + ms(2400)));
-        assert!(s.step(true, start + ms(2500)));
+        assert!(!s.step(true, start + ms(2000 + k * 4 / 5)));
+        assert!(s.step(true, start + ms(2000 + k)));
         assert!(!s.changing());
         // Back and forth faster than STEADY: stays.
-        assert!(s.step(false, start + ms(2600)));
-        assert!(s.step(true, start + ms(2700)));
+        assert!(s.step(false, start + ms(2000 + k + k / 5)));
+        assert!(s.step(true, start + ms(2000 + k + 2 * k / 5)));
         assert!(!s.changing());
-        assert!(s.step(false, start + ms(2800)));
+        assert!(s.step(false, start + ms(2000 + k + 3 * k / 5)));
     }
 
     #[test]
