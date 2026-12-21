@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/kvm.ko.gif" alt="Windows 컴퓨터의 마우스와 키보드 하나로 Ubuntu(GNOME) 컴퓨터와 그 옆에 이어 붙인 Kubuntu(KDE Plasma) 컴퓨터까지 씁니다. 설정 창에서 Kubuntu를 추가해 Ubuntu 옆에 끌어 놓고, 배치 프로필을 바꿨다가 되돌리고, 커서는 Windows에서 Ubuntu를 지나 Kubuntu로 넘어갑니다. 글은 Ubuntu에, 이미지는 Kubuntu에 붙여넣고, 파일은 Windows에서 끌어 Ubuntu를 지나 Kubuntu에 놓습니다" width="900" />
+  <img src="docs/kvm.ko-0.2.0.gif" alt="Windows 컴퓨터의 마우스와 키보드 하나로 Ubuntu(GNOME) 컴퓨터와 그 옆에 이어 붙인 Kubuntu(KDE Plasma) 컴퓨터까지 씁니다. 설정 창에서 Kubuntu를 추가해 Ubuntu 옆에 끌어 놓고, 배치 프로필을 바꿨다가 되돌리고, 커서는 Windows에서 Ubuntu를 지나 Kubuntu로 넘어갑니다. 글은 Ubuntu에, 이미지는 Kubuntu에 붙여넣고, 파일은 Windows에서 끌어 Ubuntu를 지나 Kubuntu에 놓습니다" width="900" />
 </p>
 
 **Floe는 마우스와 키보드 한 벌을 여러 컴퓨터에서 함께 쓰게 해 줍니다.**

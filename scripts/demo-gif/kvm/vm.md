@@ -58,8 +58,12 @@ x86_64-pc-windows-gnu -p server --example demo_input`, in `examples/`) and a Lin
 `floe`, put the repo's `scripts/demo-gif` on the PC that hosts the VM, and run there:
 
 ```sh
-KVM_SSH=local DEMO_LANG=ko FLOE_DEB=floe_0.2.0_amd64.deb ./record_kvm.sh floe.exe demo_input.exe floe-linux docs/kvm.ko.gif
+KVM_SSH=local DEMO_LANG=ko FLOE_DEB=floe_0.2.0_amd64.deb ./record_kvm.sh floe.exe demo_input.exe floe-linux docs/kvm.ko-X.Y.Z.gif
 ```
+
+The GIFs carry the version in their names (`docs/kvm-X.Y.Z.gif`, `kvm.ko-X.Y.Z.gif`
+and so on), so a README pointing at a new one is not shown an old copy GitHub
+or a browser still holds; record into a new name and point the READMEs at it.
 
 `FLOE_DEB` is the `.deb` of the same build (`packaging/linux/build.sh`): the
 Kubuntu image installs it with apt, so its dependencies are resolved as on a
