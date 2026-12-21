@@ -648,6 +648,17 @@ impl Tell {
     }
 }
 
+/// A drag refused before its press went in: that press and its button-up
+/// do not go in either, or they would click what is under the cursor (an
+/// icon of the dock the drag could not begin over, say).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refused {
+    /// Its press is still to come, until then.
+    Press(Instant),
+    /// Its press was held back: the button-up of that button.
+    Up(u8),
+}
+
 /// The drag state of one connection; see the module comment.
 pub struct Drag {
     sink: SharedSink,
@@ -677,6 +688,8 @@ pub struct Drag {
     /// Copies that ended before their `DragFiles` came, newest last: the
     /// file channel is a connection of its own.
     early: VecDeque<(u64, bool)>,
+    /// What a drag refused before its press went in holds back.
+    refused: Option<Refused>,
     /// What became of the copies of the drags that came, to remove them.
     copies: Arc<Mutex<Copies>>,
 }
@@ -699,6 +712,7 @@ impl Drag {
             after_enter: None,
             press: None,
             early: VecDeque::new(),
+            refused: None,
             copies: Arc::new(Mutex::new(Copies {
                 copies: VecDeque::new(),
                 remove: Arc::new(|_, dir| remove_later(dir)),
@@ -730,7 +744,10 @@ impl Drag {
     /// Whether commands have to come through [`Drag::cmd`]; otherwise only
     /// an Enter does.
     pub fn busy(&self) -> bool {
-        self.active.is_some() || self.press.is_some() || self.after_enter.is_some()
+        self.active.is_some()
+            || self.press.is_some()
+            || self.after_enter.is_some()
+            || self.refused.is_some()
     }
 
     fn button(&self, button: u8, down: bool) {
@@ -742,6 +759,15 @@ impl Drag {
         if let Some((button, _)) = self.press.take() {
             self.button(button, true);
         }
+    }
+
+    /// The drag was refused before `press` went in (`None`: before it
+    /// came): neither it nor its button-up goes in.
+    fn refuse_press(&mut self, press: Option<u8>, now: Instant) {
+        self.refused = Some(match press {
+            Some(button) => Refused::Up(button),
+            None => Refused::Press(now + PRESS_WAIT),
+        });
     }
 
     /// Starts the sink's drag of the active one, dropping at once when
@@ -805,16 +831,21 @@ impl Drag {
         let after = lock(&self.sink).press_after_begin();
         match (press, after) {
             (Some(button), true) => {
-                let _ = self.begin(paths, feed);
-                self.button(button, true);
-                self.pressed(button);
+                if self.begin(paths, feed).is_ok() {
+                    self.button(button, true);
+                    self.pressed(button);
+                } else {
+                    self.refuse_press(Some(button), Instant::now());
+                }
             }
             (Some(button), false) => {
                 self.button(button, true);
                 let _ = self.begin(paths, feed);
             }
             (None, true) => {
-                let _ = self.begin(paths, feed);
+                if self.begin(paths, feed).is_err() {
+                    self.refuse_press(None, Instant::now());
+                }
             }
             (None, false) => self.waiting = Some((paths, feed)),
         }
@@ -868,6 +899,7 @@ impl Drag {
             self.call_off(Why::Here, "a new drag came");
         }
         self.after_enter = None;
+        self.refused = None;
         if let Some(d) = dir {
             let is_in = self.early.iter().any(|&(e, ok)| e == id && ok);
             let mut c = lock(&self.copies);
@@ -883,7 +915,8 @@ impl Drag {
             Err(e) => {
                 self.host
                     .log(format_args!("drag of copy {id:016x} refused: {e}"));
-                self.let_press_go();
+                let press = self.press.take().map(|(b, _)| b);
+                self.refuse_press(press, now);
                 self.over(id, Over::CalledOff);
                 (self.reply)(Msg::DragCancel { transfer_id: id });
                 return;
@@ -961,7 +994,33 @@ impl Drag {
                 self.call_off(Why::Here, "the cursor entered again");
             }
             self.after_enter = Some(now + PRESS_WAIT);
+            self.refused = None;
             return Some(cmd);
+        }
+        if let Some(r) = self.refused {
+            match (r, input) {
+                (Refused::Press(until), _) if now >= until => self.refused = None,
+                (Refused::Press(_), Input::Button { button, down: true }) => {
+                    self.host
+                        .log(format_args!("the press of the refused drag does not go in"));
+                    self.refused = Some(Refused::Up(button));
+                    return None;
+                }
+                (
+                    Refused::Up(b),
+                    Input::Button {
+                        button,
+                        down: false,
+                    },
+                ) if button == b => {
+                    self.host
+                        .log(format_args!("nor does the button-up of the refused drag"));
+                    self.refused = None;
+                    return None;
+                }
+                (_, Input::Leave | Input::Disconnected) => self.refused = None,
+                _ => {}
+            }
         }
         let Some(mut a) = self.active.clone() else {
             if let (Input::Button { button, down: true }, Some(until)) = (input, after_enter) {
@@ -1203,6 +1262,7 @@ impl Drag {
     pub fn close(&mut self) {
         self.let_press_go();
         self.after_enter = None;
+        self.refused = None;
         if self.active.is_some() {
             self.call_off_as(
                 Why::Quiet,
@@ -1820,6 +1880,107 @@ pub(crate) mod tests {
         assert!(!r.drag.active(), "file copy off");
         assert!(r.calls().is_empty(), "the sink never saw them");
         assert_eq!(r.replies().len(), 5);
+    }
+
+    #[test]
+    fn a_drag_refused_before_its_press_went_in_clicks_nothing() {
+        // (press after begin, press held after Enter before DragFiles)
+        for (after, early) in [(true, false), (true, true), (false, true)] {
+            let mut r = rig_with(FakeSink {
+                refuse: true,
+                press_after: after,
+                ..FakeSink::default()
+            });
+            let now = Instant::now();
+            assert_eq!(r.drag.cmd(ENTER, now), Some(ENTER));
+            if early {
+                assert_eq!(r.drag.cmd(DOWN, now), None);
+            }
+            r.drag.files_at(42, &names(), Some(&dir()), now);
+            assert_eq!(r.calls().len(), 1, "begun at once");
+            if !after {
+                // Its press went in first: so does its button-up.
+                assert_eq!(r.injected(), [DOWN], "the press went in first");
+                assert_eq!(r.drag.cmd(UP, now), Some(UP), "its up goes in too");
+                continue;
+            }
+            assert!(!r.drag.active());
+            assert_eq!(r.replies(), [Msg::DragCancel { transfer_id: 42 }]);
+            if !early {
+                assert_eq!(r.drag.cmd(DOWN, now), None, "early {early}");
+            }
+            let motion = Cmd::Other;
+            assert_eq!(r.drag.cmd(motion, now), Some(motion));
+            assert_eq!(r.drag.cmd(UP, now), None, "early {early}");
+            assert!(r.injected().is_empty(), "early {early}");
+            assert!(!r.drag.busy());
+            // Back to passing everything on.
+            assert_eq!(r.drag.cmd(DOWN, now), Some(DOWN));
+            assert_eq!(r.drag.cmd(UP, now), Some(UP));
+        }
+    }
+
+    #[test]
+    fn a_bad_drag_clicks_nothing_either() {
+        for early in [false, true] {
+            let mut r = rig();
+            let now = Instant::now();
+            assert_eq!(r.drag.cmd(ENTER, now), Some(ENTER));
+            if early {
+                assert_eq!(r.drag.cmd(DOWN, now), None);
+            }
+            r.drag.files_at(42, &names(), None, now);
+            assert!(!r.drag.active());
+            if !early {
+                assert_eq!(r.drag.cmd(DOWN, now), None);
+            }
+            assert_eq!(r.drag.cmd(UP, now), None, "early {early}");
+            assert!(r.injected().is_empty(), "early {early}");
+        }
+    }
+
+    #[test]
+    fn what_a_refused_drag_holds_back_ends_with_the_cursor_or_in_time() {
+        let sink = || FakeSink {
+            refuse: true,
+            press_after: true,
+            ..FakeSink::default()
+        };
+        // Its press does not come in time: a later one is the user's.
+        let mut r = rig_with(sink());
+        let now = Instant::now();
+        r.drag.files_at(42, &names(), Some(&dir()), now);
+        let later = now + PRESS_WAIT + Duration::from_secs(5);
+        assert_eq!(r.drag.cmd(DOWN, later), Some(DOWN));
+        assert_eq!(r.drag.cmd(UP, later), Some(UP));
+        assert!(!r.drag.busy());
+        // The cursor leaves or enters before the button goes up.
+        for end in [Cmd::Leave, ENTER] {
+            let mut r = rig_with(sink());
+            r.drag.files_at(42, &names(), Some(&dir()), now);
+            assert_eq!(r.drag.cmd(DOWN, now), None);
+            assert_eq!(r.drag.cmd(end, now), Some(end));
+            r.drag.tick(now + PRESS_WAIT);
+            assert_eq!(r.drag.cmd(UP, now + PRESS_WAIT), Some(UP), "{end:?}");
+        }
+    }
+
+    #[test]
+    fn a_streamed_drag_refused_clicks_nothing() {
+        let mut r = rig_with(FakeSink {
+            refuse: true,
+            refuse_stream: true,
+            ..streaming()
+        });
+        let now = Instant::now();
+        r.drag.files_at(42, &names(), Some(&dir()), now);
+        assert_eq!(r.drag.cmd(DOWN, now), None);
+        assert_eq!(r.drag.cmd(UP, now), None);
+        r.drag.receiving(42, &entries(7), now);
+        assert_eq!(ids(&r), ["streamed", "begin"]);
+        assert!(!r.drag.active());
+        assert!(r.injected().is_empty());
+        assert!(!r.drag.busy());
     }
 
     #[test]
