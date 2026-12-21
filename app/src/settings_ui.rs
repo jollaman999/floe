@@ -2857,6 +2857,25 @@ impl SettingsApp {
         }
     }
 
+    /// Saves a change that waits to be saved when the window is closed
+    /// (Close, Esc, the window's own close button): closing right after
+    /// typing keeps what was typed. When it cannot be saved, the window
+    /// stays open to say why (the field's error, or the question about
+    /// copies in progress); closing again leaves without saving.
+    fn save_before_close(&mut self, ctx: &egui::Context) {
+        if !ctx.input(|i| i.viewport().close_requested()) || self.changed_at.take().is_none() {
+            return;
+        }
+        if self.outside || !self.can_save() {
+            return;
+        }
+        if self.save() {
+            self.start_when_ready();
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+    }
+
     /// Opened by running the program with no arguments: once the settings
     /// saved are enough to run the role shown and nothing runs here, that
     /// role starts, from this program, with its tray icon. Once.
@@ -4064,6 +4083,7 @@ pub fn layout(app: &mut SettingsApp, ui: &mut egui::Ui) {
     app.draw_asking(ui.ctx());
     app.fit_content(ui.ctx());
     app.esc_taken |= egui::Popup::is_any_open(ui.ctx());
+    app.save_before_close(ui.ctx());
 }
 
 impl eframe::App for SettingsApp {
