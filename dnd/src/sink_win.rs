@@ -40,9 +40,18 @@
 //! so Explorer ends the drag at the drop and copies in the background with
 //! its own progress window; the drag thread then serves the data object,
 //! if read, until it calls `EndOperation` (the streams are read on threads
-//! of the multithreaded apartment).
+//! of the multithreaded apartment) or lets go of it. Explorer on Windows 11
+//! did not call `EndOperation` but let go once its copy was over; while it
+//! asks whether to replace files of the same names, it holds the object
+//! and reads nothing, for as long as the question stays open. The thread
+//! lets go in any case [`KEPT_AFTER_DROP`] after the drop with the copy all
+//! in ([`served`]), so that the copy does not stay for good; a copy
+//! Explorer reads after that is not found. A drop nothing took has its
+//! placeholders removed at once ([`clip::files::cloud_win::unwanted`]).
 
 use std::time::Duration;
+
+use crate::sink::KEPT_AFTER_DROP;
 
 const MK_LBUTTON: u32 = 0x1;
 const MK_RBUTTON: u32 = 0x2;
@@ -133,6 +142,30 @@ impl Hold {
     }
 }
 
+/// Why the drag thread stops serving a data object its target reads in
+/// the background.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Served {
+    /// The target said it is done (`EndOperation`), or let go of it.
+    Ended,
+    /// The drop was over with the copy all in [`KEPT_AFTER_DROP`] ago.
+    Late,
+}
+
+/// Whether to stop serving the data object of a drop: the target ended
+/// its background read (`ended`) or holds the object no longer
+/// (`!shared`), or the drop was over with the copy all in `in_for` ago
+/// (`None` while it comes), [`KEPT_AFTER_DROP`] or longer.
+fn served(ended: bool, shared: bool, in_for: Option<Duration>) -> Option<Served> {
+    if ended || !shared {
+        Some(Served::Ended)
+    } else if in_for.is_some_and(|d| d >= KEPT_AFTER_DROP) {
+        Some(Served::Late)
+    } else {
+        None
+    }
+}
+
 #[cfg(windows)]
 pub use imp::WinSink;
 
@@ -184,10 +217,10 @@ mod imp {
     };
     use windows_sys::core::{BOOL, GUID, HRESULT};
 
-    use super::{ARM_WAIT, GRIP, Hold, Step, count_text, over, pill};
+    use super::{ARM_WAIT, GRIP, Hold, Served, Step, count_text, over, pill, served};
     use crate::Log;
-    use crate::sink::{DragSink, Kept, Landing, Lease};
-    use crate::stream::Feed;
+    use crate::sink::{DragSink, KEPT_AFTER_DROP, Kept, Landing, Lease};
+    use crate::stream::{Feed, State};
 
     const IID_IDROPSOURCE: GUID = GUID::from_u128(0x00000121_0000_0000_c000_000000000046);
     const CLSID_DRAGDROPHELPER: GUID = GUID::from_u128(0x4657278a_411b_11d2_839a_00c04fd918d0);
@@ -529,6 +562,7 @@ mod imp {
             return;
         }
         let picture = Picture::of(&offer);
+        let placed = matches!(offer, Offer::Placed { .. });
         let made = (|| -> Result<_, String> {
             let preferred = format(wide("Preferred DropEffect").as_ptr())?;
             let copy = (preferred, DROPEFFECT_COPY.to_le_bytes().to_vec());
@@ -584,7 +618,7 @@ mod imp {
         // Out of the way of the targets below; the press is ours already.
         unsafe { ShowWindow(grip, SW_HIDE) };
         if pressed {
-            let streamed = contents.as_ref().map(|c| c.feed().id());
+            let feed = contents.as_ref().map(|c| c.feed().clone());
             let data = Offered::new(formats, contents, "file drag", log);
             give_image(data.as_raw(), &picture, log);
             let source = DropSource::create(cancelled);
@@ -599,29 +633,36 @@ mod imp {
                     &mut effect,
                 )
             };
-            match hr {
+            let taken = match hr {
                 DRAGDROP_S_DROP if effect != 0 => {
                     log(format_args!("file drag: dropped {items} item(s)"));
                     landed.landed(true);
+                    true
                 }
                 DRAGDROP_S_DROP => {
                     log(format_args!("file drag: let go where nothing takes files"));
                     landed.landed(false);
+                    false
                 }
                 DRAGDROP_S_CANCEL => {
                     log(format_args!("file drag: cancelled"));
                     landed.landed(false);
+                    false
                 }
-                _ => log(format_args!("file drag: DoDragDrop failed: {hr:#010x}")),
+                _ => {
+                    log(format_args!("file drag: DoDragDrop failed: {hr:#010x}"));
+                    true
+                }
+            };
+            if let Some(feed) = &feed {
+                if placed && !taken {
+                    cloud_win::unwanted(feed.id());
+                }
+                if data.started() {
+                    serve_background(&data, feed, log);
+                }
             }
-            if let Some(id) = streamed
-                && data.started()
-            {
-                log(format_args!(
-                    "file drag: the target reads copy {id:016x} in the background"
-                ));
-                pump_until(|| data.ended() || !data.shared());
-            }
+            drop(feed);
             drop(data);
             // SAFETY: the reference `create` made.
             unsafe { DropSource::release(source as *mut c_void) };
@@ -637,6 +678,32 @@ mod imp {
         unsafe {
             DestroyWindow(grip);
             OleUninitialize();
+        }
+    }
+
+    /// Serves `data`, which its target reads in the background, until it
+    /// is done with it ([`served`]): `feed` is the copy it reads.
+    fn serve_background(data: &Offered, feed: &Feed, log: Log) {
+        let id = feed.id();
+        log(format_args!(
+            "file drag: the target reads copy {id:016x} in the background"
+        ));
+        let in_since = Cell::new(None);
+        let why = Cell::new(None);
+        pump_until(|| {
+            if in_since.get().is_none() && feed.state() != State::Coming {
+                in_since.set(Some(Instant::now()));
+            }
+            let in_for = in_since.get().map(|t: Instant| t.elapsed());
+            why.set(served(data.ended(), data.shared(), in_for));
+            why.get().is_some()
+        });
+        if why.get() == Some(Served::Late) {
+            log(format_args!(
+                "file drag: the target still holds copy {id:016x} {} min after the drop with all \
+                 of it in; letting go",
+                KEPT_AFTER_DROP.as_secs() / 60
+            ));
         }
     }
 
@@ -1058,6 +1125,23 @@ mod tests {
         assert_eq!(h.step(false, false, 0, NOW), Step::Continue);
         assert_eq!(h.step(false, false, MK_MBUTTON, NOW), Step::Continue);
         assert_eq!(h.step(false, false, 0, NOW), Step::Drop);
+    }
+
+    #[test]
+    fn a_background_read_is_served_until_done_or_an_hour_after_the_drop_with_the_copy_in() {
+        let hour = KEPT_AFTER_DROP;
+        let minute = Duration::from_secs(60);
+        assert_eq!(served(false, true, None), None, "still coming");
+        assert_eq!(served(false, true, Some(NOW)), None, "just in");
+        assert_eq!(served(false, true, Some(hour - minute)), None);
+        assert_eq!(served(true, true, None), Some(Served::Ended));
+        assert_eq!(served(false, false, None), Some(Served::Ended), "let go of");
+        assert_eq!(served(false, true, Some(hour)), Some(Served::Late));
+        assert_eq!(
+            served(true, true, Some(hour)),
+            Some(Served::Ended),
+            "the target's word first"
+        );
     }
 
     #[test]

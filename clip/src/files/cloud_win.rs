@@ -354,6 +354,9 @@ struct Placement {
     emptied: HashSet<usize>,
     /// Files opened that Windows asked no bytes of since.
     fresh: HashSet<usize>,
+    /// The drop of the offer that went last was taken by nothing, and
+    /// nothing opened it since: it goes without waiting for [`GRACE`].
+    unwanted: bool,
 }
 
 /// What to do about a copy nothing offers ([`Placements::sweep`]).
@@ -387,6 +390,7 @@ impl Placements {
         if let Some(p) = self.get(feed.id()) {
             p.owners += 1;
             p.last = now;
+            p.unwanted = false;
             return false;
         }
         self.list.push((
@@ -402,6 +406,7 @@ impl Placements {
                 served: HashSet::new(),
                 emptied: HashSet::new(),
                 fresh: HashSet::new(),
+                unwanted: false,
             },
         ));
         true
@@ -425,6 +430,24 @@ impl Placements {
         p.owners == 0
     }
 
+    /// The drop that offered copy `id` was taken by nothing: once nothing
+    /// offers it, it goes at once ([`Placements::wait`]).
+    pub fn unwanted(&mut self, id: u64) {
+        if let Some(p) = self.get(id) {
+            p.unwanted = true;
+        }
+    }
+
+    /// How long copy `id`, which nothing offers now, is let be before it
+    /// is first swept: [`GRACE`], for a program that took its paths and
+    /// opens them a little later; nothing when no drop of it was taken.
+    pub fn wait(&mut self, id: u64) -> Duration {
+        match self.get(id) {
+            Some(p) if p.unwanted => Duration::ZERO,
+            _ => GRACE,
+        }
+    }
+
     /// Placeholder `index` of copy `id` was opened.
     pub fn opened(&mut self, id: u64, index: usize, now: Instant) {
         if let Some(p) = self.get(id) {
@@ -434,6 +457,7 @@ impl Placements {
             p.open += 1;
             p.last = now;
             p.fresh.insert(index);
+            p.unwanted = false;
         }
     }
 
@@ -519,7 +543,7 @@ impl Placements {
         };
         if p.owners > 0 {
             Sweep::Done
-        } else if now.duration_since(p.last) < GRACE {
+        } else if !p.unwanted && now.duration_since(p.last) < GRACE {
             Sweep::Wait
         } else if p.open == 0 {
             Sweep::Remove
@@ -537,7 +561,7 @@ impl Placements {
     }
 }
 #[cfg(windows)]
-pub use imp::{Placed, clean_left, place, remove, remove_at, root, start_at};
+pub use imp::{Placed, clean_left, place, remove, remove_at, root, start_at, unwanted};
 
 #[cfg(windows)]
 mod imp {
@@ -866,9 +890,17 @@ mod imp {
         }
     }
 
+    /// The drop that offered copy `id` was taken by nothing: its
+    /// placeholders go as soon as nothing offers them
+    /// ([`Placements::unwanted`]).
+    pub fn unwanted(id: u64) {
+        lock(&PLACED).unwanted(id);
+    }
+
     /// Removes the placeholders of copy `id`, which nothing offers now,
-    /// once nothing happened to them for [`GRACE`] and none is open. Looks
-    /// again every [`GRACE`] until then, or until it is offered again.
+    /// once nothing happened to them for [`GRACE`] (at once when no drop
+    /// of it was taken) and none is open. Looks again every [`GRACE`]
+    /// until then, or until it is offered again.
     fn sweep_later(id: u64) {
         let _ = thread::Builder::new()
             .name("cloud-rm".into())
@@ -877,8 +909,10 @@ mod imp {
                     return;
                 };
                 let dir = copy_dir(&cloud.root, id);
+                let mut wait = lock(&PLACED).wait(id);
                 loop {
-                    thread::sleep(GRACE);
+                    thread::sleep(wait);
+                    wait = GRACE;
                     let reading = lock(&ACTIVE).reading(id);
                     let what = lock(&PLACED).sweep(id, Instant::now());
                     let go = match what {
@@ -1708,6 +1742,38 @@ mod tests {
         assert!(p.expire(2).is_none(), "offered");
         assert!(p.forget(2).is_some());
         assert!(p.forget(2).is_none());
+    }
+
+    #[test]
+    fn placeholders_of_a_drop_nothing_took_go_at_once() {
+        let t = TempDir::new("cloud-unwanted");
+        let mut p = Placements::default();
+        let f = feed(&t, 1);
+        let t0 = Instant::now();
+        p.own(&f, t0);
+        assert_eq!(p.wait(1), GRACE);
+        p.unwanted(1);
+        assert!(p.disown(1, t0));
+        assert_eq!(p.wait(1), Duration::ZERO);
+        assert_eq!(p.sweep(1, t0), Sweep::Remove, "no grace");
+
+        // Opened after all, or offered again: the grace again.
+        let g = feed(&t, 2);
+        p.own(&g, t0);
+        p.unwanted(2);
+        p.opened(2, 0, t0);
+        p.closed(2, t0);
+        assert!(p.disown(2, t0));
+        assert_eq!(p.wait(2), GRACE);
+        assert_eq!(p.sweep(2, t0), Sweep::Wait);
+        let h = feed(&t, 3);
+        p.own(&h, t0);
+        p.unwanted(3);
+        p.own(&h, t0);
+        assert!(!p.disown(3, t0));
+        assert!(p.disown(3, t0));
+        assert_eq!(p.sweep(3, t0), Sweep::Wait);
+        assert_eq!(p.wait(4), GRACE, "not here");
     }
 
     #[test]
