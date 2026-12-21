@@ -2833,9 +2833,9 @@ impl SettingsApp {
         ctx.request_repaint_after(Duration::from_secs(1));
     }
 
-    /// Saves a change on its own once nothing changed for `SETTLE` and no
-    /// text field has the keyboard: there is no Save button. A form that
-    /// would not save shows why at its field instead.
+    /// Saves a change on its own once nothing changed for a while (see
+    /// [`settled`]): there is no Save button. A form that would not save
+    /// shows why at its field instead.
     fn save_when_settled(&mut self, ctx: &egui::Context) {
         if self.form != self.last_form {
             self.last_form = self.form.clone();
@@ -2847,7 +2847,7 @@ impl SettingsApp {
         if self.outside {
             return;
         }
-        if self.esc_taken || at.elapsed() < SETTLE {
+        if !settled(at.elapsed(), self.esc_taken) {
             ctx.request_repaint_after(Duration::from_millis(200));
             return;
         }
@@ -4077,6 +4077,18 @@ pub const WINDOW_SIZE: [f32; 2] = [700.0, 900.0];
 pub const CLIENT_WINDOW_SIZE: [f32; 2] = [700.0, 520.0];
 /// How long a change rests before it is saved.
 const SETTLE: Duration = Duration::from_millis(1500);
+
+/// How long nothing changed before a change is saved while a text field
+/// has the keyboard or a list is open: longer than [`SETTLE`], so a pause
+/// in the middle of typing an address does not run the client with half
+/// of it.
+const SETTLE_TYPING: Duration = Duration::from_millis(2500);
+
+/// Whether a change made `elapsed` ago is saved now, `typing` telling
+/// whether a text field has the keyboard or a list is open.
+fn settled(elapsed: Duration, typing: bool) -> bool {
+    elapsed >= if typing { SETTLE_TYPING } else { SETTLE }
+}
 
 /// The tallest the settings window gets, as a share of its monitor's height
 /// in points (the resolution over the display scale): what does not fit
@@ -8481,5 +8493,17 @@ mod tests {
                 .status_line,
             "연결할 수 없음(거부됨)"
         );
+    }
+
+    #[test]
+    fn a_change_typed_in_a_field_is_saved_once_typing_stops() {
+        // Not while the field still takes keys, the keyboard kept or not.
+        assert!(!settled(Duration::from_millis(1000), true));
+        assert!(!settled(Duration::from_millis(1000), false));
+        // Saved with the field still having the keyboard: no Enter needed.
+        assert!(settled(SETTLE_TYPING, true));
+        // Sooner once the keyboard left the field.
+        assert!(settled(SETTLE, false));
+        assert!(!settled(SETTLE, true));
     }
 }
