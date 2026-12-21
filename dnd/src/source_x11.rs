@@ -72,8 +72,10 @@ const LIST_MAX: u32 = 1 << 20;
 /// The local paths of the `file:` URIs in a `text/uri-list` (RFC 2483):
 /// lines end in CRLF (a bare LF is taken too), `#` starts a comment line,
 /// the host is empty or `localhost`, `%XX` escapes are decoded. Other URIs
-/// and relative paths are left out.
+/// and relative paths are left out. One NUL byte at the end, as PCManFM
+/// adds, is not part of the list.
 pub fn parse_uri_list(data: &[u8]) -> Vec<PathBuf> {
+    let data = data.strip_suffix(&[0]).unwrap_or(data);
     data.split(|&b| b == b'\n')
         .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
         .filter(|l| !l.is_empty() && l[0] != b'#')
@@ -840,6 +842,19 @@ mod tests {
         assert!(parse_uri_list(b"").is_empty());
         assert!(parse_uri_list(b"file://").is_empty());
         assert!(parse_uri_list(b"file://localhost").is_empty());
+        // PCManFM ends its list with a NUL byte; a NUL anywhere else still
+        // leaves that line out.
+        assert_eq!(
+            parse_uri_list(b"file:///home/u/a.txt\r\nfile:///home/u/b%20c.txt\0"),
+            [
+                PathBuf::from("/home/u/a.txt"),
+                PathBuf::from("/home/u/b c.txt")
+            ]
+        );
+        assert_eq!(
+            parse_uri_list(b"file:///a\0\r\nfile:///b\r\n"),
+            [PathBuf::from("/b")]
+        );
     }
 
     #[test]
