@@ -111,6 +111,9 @@ pub enum UpdateNote {
     HelperBehind,
     /// Updating the input helper failed: why.
     HelperFailed(crate::service::Problem),
+    /// The input helper was updated, but Windows Firewall was not told to
+    /// let it take the mouse's movements.
+    HelperNoFirewall,
 }
 
 /// What the button of a notification about updates does.
@@ -581,6 +584,12 @@ impl Planner {
                 Offer::Helper,
                 false,
             ),
+            UpdateNote::HelperNoFirewall => (
+                t(M::HelperNoFirewall).to_owned(),
+                crate::settings_ui::helper_problem(&crate::service::Problem::NoFirewall, self.lang),
+                Offer::Helper,
+                false,
+            ),
         };
         Offered {
             title,
@@ -952,6 +961,7 @@ enum M {
     HelperBehind,
     HelperBehindBody,
     HelperFailed,
+    HelperNoFirewall,
     UpdateTo,
     Updated,
 }
@@ -1078,6 +1088,16 @@ impl M {
                 "Der Eingabehelfer wurde nicht aktualisiert",
                 "L'assistant de saisie n'a pas été mis à jour",
                 "El asistente de entrada no se actualizó",
+            ],
+            M::HelperNoFirewall => [
+                "The input helper was updated, but Windows Firewall does not let it through",
+                "입력 도우미를 업데이트했지만 Windows 방화벽에서 허용하지 못했습니다",
+                "入力ヘルパーをアップデートしましたが、Windows ファイアウォールで許可できませんでした",
+                "输入助手已更新，但未能在 Windows 防火墙中放行",
+                "輸入助手已更新，但未能在 Windows 防火牆中放行",
+                "Der Eingabehelfer wurde aktualisiert, aber die Windows-Firewall lässt ihn nicht durch",
+                "L'assistant de saisie a été mis à jour, mais le pare-feu Windows ne le laisse pas passer",
+                "El asistente de entrada se actualizó, pero el Firewall de Windows no lo deja pasar",
             ],
             M::NeedsAccess => [
                 "Floe is waiting for Accessibility",
@@ -4972,6 +4992,7 @@ mod tests {
             M::HelperBehind,
             M::HelperBehindBody,
             M::HelperFailed,
+            M::HelperNoFirewall,
             M::UpdateTo,
             M::Updated,
         ];
@@ -5509,6 +5530,18 @@ mod tests {
             about(UpdateNote::HelperFailed(crate::service::Problem::Declined)),
             Offer::Helper
         );
+        let unwalled = p.update_note(&UpdateNote::HelperNoFirewall);
+        assert_eq!(unwalled.about, Offer::Helper);
+        assert_eq!(
+            unwalled.title,
+            "The input helper was updated, but Windows Firewall does not let it through"
+        );
+        assert!(
+            unwalled.body.starts_with("The input helper runs"),
+            "{}",
+            unwalled.body
+        );
+        assert_eq!(unwalled.button, None);
         let behind = p.update_note(&UpdateNote::HelperBehind);
         assert_eq!(behind.button, Some("Update"));
         let updating = p.update_note(&UpdateNote::Updating("9.9.9".into()));

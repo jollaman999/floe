@@ -425,8 +425,10 @@ fn take_installed_place(role: &str) -> Option<ExitCode> {
     }
     if service::available() && service::behind_this() {
         eprintln!("floe: putting this program in place of the input helper");
-        if let Err(p) = service::update() {
-            eprintln!("floe: the input helper was not updated: {p}");
+        match service::update() {
+            Ok(()) => {}
+            Err(e @ service::Problem::NoFirewall) => eprintln!("floe: {e}"),
+            Err(p) => eprintln!("floe: the input helper was not updated: {p}"),
         }
     }
     notify::start();

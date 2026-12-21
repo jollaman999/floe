@@ -253,9 +253,8 @@ fn update_now() {
     }
     if crate::service::available() && crate::service::state().on {
         eprintln!("floe: updated; putting the new program in place of the input helper");
-        if let Err(p) = crate::service::update() {
-            eprintln!("floe: the input helper was not updated: {p}");
-            crate::notify::update(UpdateNote::HelperFailed(p));
+        if let Some(n) = helper_note(crate::service::update()) {
+            crate::notify::update(n);
         }
     }
     crate::update::restart_running();
@@ -263,15 +262,49 @@ fn update_now() {
 
 /// Puts this program in place of the input helper.
 fn update_helper() {
-    if let Err(p) = crate::service::update() {
-        eprintln!("floe: the input helper was not updated: {p}");
-        crate::notify::update(UpdateNote::HelperFailed(p));
+    if let Some(n) = helper_note(crate::service::update()) {
+        crate::notify::update(n);
+    }
+}
+
+/// The notification after the input helper was updated as `r` says, and
+/// the line in the log; none when it all went. Updated but for the
+/// firewall rules, it was updated all the same.
+fn helper_note(r: Result<(), crate::service::Problem>) -> Option<UpdateNote> {
+    match r {
+        Ok(()) => None,
+        Err(p @ crate::service::Problem::NoFirewall) => {
+            eprintln!("floe: {p}");
+            Some(UpdateNote::HelperNoFirewall)
+        }
+        Err(p) => {
+            eprintln!("floe: the input helper was not updated: {p}");
+            Some(UpdateNote::HelperFailed(p))
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_helper_updated_but_for_its_firewall_rules_is_not_told_as_not_updated() {
+        use crate::service::Problem;
+        assert_eq!(helper_note(Ok(())), None);
+        assert_eq!(
+            helper_note(Err(Problem::NoFirewall)),
+            Some(UpdateNote::HelperNoFirewall)
+        );
+        assert_eq!(
+            helper_note(Err(Problem::Declined)),
+            Some(UpdateNote::HelperFailed(Problem::Declined))
+        );
+        assert_eq!(
+            helper_note(Err(Problem::Failed(5))),
+            Some(UpdateNote::HelperFailed(Problem::Failed(5)))
+        );
+    }
 
     const H: u64 = 60 * 60;
 
