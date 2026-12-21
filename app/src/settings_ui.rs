@@ -29,6 +29,10 @@ pub const APP_ID: &str = "floe";
 /// to fade out.
 const SAVED_SHOWN: Duration = Duration::from_millis(2000);
 const SAVED_FADE: Duration = Duration::from_millis(400);
+/// How long the notice of what install, uninstall or the input helper did
+/// stays when it went, and when it failed: long enough to be read.
+const DONE_SHOWN: Duration = Duration::from_millis(2500);
+const FAILED_SHOWN: Duration = Duration::from_millis(6000);
 
 /// How often the settings and info windows look at the input helper.
 const HELPER_CHECK_EVERY: Duration = Duration::from_secs(2);
@@ -154,8 +158,39 @@ fn ask_cut(ctx: &egui::Context, lang: Lang, n: usize, question: T, yes: T) -> Op
 
 /// How strongly the "Saved" notice shows `elapsed` after the save, 1 down to 0.
 fn saved_opacity(elapsed: Duration) -> f32 {
-    let fading = elapsed.saturating_sub(SAVED_SHOWN);
+    fade(elapsed, SAVED_SHOWN)
+}
+
+/// How strongly a notice shown for `shown` and then fading out over
+/// [`SAVED_FADE`] shows `elapsed` after it came, 1 down to 0.
+fn fade(elapsed: Duration, shown: Duration) -> f32 {
+    let fading = elapsed.saturating_sub(shown);
     (1.0 - fading.as_secs_f32() / SAVED_FADE.as_secs_f32()).max(0.0)
+}
+
+/// What install, update, uninstall, starting Floe or the input helper did,
+/// shown for a moment over the window: whether it failed, and when.
+#[derive(Debug, Clone, PartialEq)]
+struct Toast {
+    text: String,
+    failed: bool,
+    at: Instant,
+}
+
+impl Toast {
+    /// How long it stays before it fades out.
+    fn shown_for(&self) -> Duration {
+        if self.failed {
+            FAILED_SHOWN
+        } else {
+            DONE_SHOWN
+        }
+    }
+
+    /// How strongly it shows now, 1 down to 0.
+    fn opacity(&self) -> f32 {
+        fade(self.at.elapsed(), self.shown_for())
+    }
 }
 
 pub use crate::i18n::Lang;
@@ -3070,6 +3105,61 @@ fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     r
 }
 
+/// A notice over the window no wider than `width`: `text` after a tick in
+/// a circle, or an exclamation mark where what it says `failed`, on a card
+/// over the window tinted with the colour of what went or failed.
+fn toast(ui: &mut egui::Ui, text: &str, failed: bool, width: f32) {
+    const MARK: f32 = 20.0;
+    let k = look_of(ui);
+    let s = if failed { k.danger } else { k.ok };
+    let under = ui.painter().add(egui::Shape::Noop);
+    let rect = egui::Frame::new()
+        .fill(s.fill)
+        .stroke(egui::Stroke::new(1.0, s.edge))
+        .corner_radius(PILL + 2)
+        .inner_margin(egui::Margin::symmetric(16, 11))
+        .show(ui, |ui| {
+            ui.set_max_width(width);
+            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(egui::vec2(MARK, MARK), egui::Sense::hover());
+                let p = ui.painter();
+                let c = r.center();
+                p.circle_filled(c, MARK / 2.0, s.text);
+                let ink = egui::Stroke::new(2.0, k.text_on_accent);
+                if failed {
+                    p.line_segment([c - egui::vec2(0.0, 5.0), c + egui::vec2(0.0, 1.5)], ink);
+                    p.circle_filled(c + egui::vec2(0.0, 5.0), 1.3, k.text_on_accent);
+                } else {
+                    let tick = vec![
+                        c + egui::vec2(-4.5, 0.3),
+                        c + egui::vec2(-1.3, 3.5),
+                        c + egui::vec2(4.8, -3.2),
+                    ];
+                    p.add(egui::Shape::line(tick, ink));
+                }
+                let text = egui::RichText::new(text)
+                    .size(TITLE_SIZE)
+                    .color(s.text)
+                    .strong();
+                ui.add(egui::Label::new(text).wrap());
+            });
+        })
+        .response
+        .rect;
+    let shadow = egui::Shadow {
+        offset: [0, 8],
+        blur: 24,
+        spread: 0,
+        color: k.popup_cast,
+    };
+    let card = vec![
+        shadow.as_shape(rect, PILL + 2).into(),
+        egui::Shape::rect_filled(rect, PILL + 2, k.popup),
+    ];
+    ui.painter().set(under, egui::Shape::Vec(card));
+}
+
 /// A row of chips, which wraps onto more lines where it is too long, its
 /// lines apart so that no chip touches another.
 fn chip_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
@@ -3659,6 +3749,19 @@ fn name_width(needed: f32, buttons: f32, gap: f32) -> f32 {
     }
 }
 
+/// Width of a field on a line `room` wide with `count` buttons `buttons`
+/// wide in all after it, `gap` apart: what they leave of the line, but no
+/// narrower than [`FIELD_LEAST`], the buttons then wrapping below.
+fn field_beside(room: f32, buttons: f32, count: u8, gap: f32) -> f32 {
+    (room - buttons - f32::from(count) * gap)
+        .floor()
+        .max(FIELD_LEAST)
+}
+
+/// The narrowest a field with buttons beside it is made: a pairing secret
+/// still shows a good part of itself.
+const FIELD_LEAST: f32 = 160.0;
+
 /// [`name_width`] for the field `field` draws as wide as its text, with
 /// `buttons` after it.
 fn name_field_width(
@@ -3766,8 +3869,10 @@ pub struct SettingsApp {
     /// When Floe was last looked at being installed, whether it is, and the
     /// version its version file says.
     installed: Option<(Instant, bool, Option<String>)>,
-    /// What Install, Uninstall or the checkboxes did last.
+    /// What Install, Uninstall or the checkboxes did last when it failed,
+    /// kept in its card; what they did, failed or not, over the window.
     install_note: Option<String>,
+    toast: Option<Toast>,
     /// The input helper as last looked at (Windows client).
     helper: Option<(Instant, crate::service::State)>,
     /// What waits for the user's word, as it would cut off this many file
@@ -3899,6 +4004,7 @@ impl SettingsApp {
             autostart: crate::install::autostart_enabled(),
             installed: None,
             install_note: None,
+            toast: None,
             helper: None,
             asking: None,
             cut_ok: false,
@@ -4232,7 +4338,9 @@ impl SettingsApp {
             return;
         }
         self.start_when_ready = false;
-        self.install_note = Some(started_note(self.lang, crate::install::start_here(role)));
+        let started = crate::install::start_here(role);
+        let failed = matches!(started, crate::install::Started::Failed(_));
+        self.report(started_note(self.lang, started), failed);
     }
 
     /// Sizes the window for the role on show: a client has no layout.
@@ -4750,17 +4858,35 @@ impl SettingsApp {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 key_cell(ui, key_label("secret", lang));
-                let edit = egui::TextEdit::singleline(&mut self.form.secret)
-                    .font(egui::TextStyle::Monospace)
-                    .desired_width(300.0);
-                let hidden = !self.show_secret;
-                typing |=
-                    text_menu(ui, edit, hidden, [t(T::Cut), t(T::Copy), t(T::Paste)]).has_focus();
+                // The field takes what the buttons after it leave of the
+                // line, so that they stay beside it and end where the other
+                // rows do.
                 let show = if self.show_secret {
                     t(T::Hide)
                 } else {
                     t(T::Show)
                 };
+                let copied = self
+                    .copied_at
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(2));
+                let copy_label = if copied { t(T::Copied) } else { t(T::Copy) };
+                let buttons = measured(ui, "secret.buttons", |ui| {
+                    for text in [show, t(T::New), copy_label] {
+                        let _ = ui.button(text);
+                    }
+                }) - 2.0 * ui.spacing().item_spacing.x;
+                let width = field_beside(
+                    ui.available_size_before_wrap().x,
+                    buttons,
+                    3,
+                    ui.spacing().item_spacing.x,
+                );
+                let edit = egui::TextEdit::singleline(&mut self.form.secret)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(width);
+                let hidden = !self.show_secret;
+                typing |=
+                    text_menu(ui, edit, hidden, [t(T::Cut), t(T::Copy), t(T::Paste)]).has_focus();
                 if ui.button(show).clicked() {
                     self.show_secret = !self.show_secret;
                 }
@@ -4784,10 +4910,7 @@ impl SettingsApp {
                 let has = !self.form.secret.trim().is_empty();
                 // The button says Copied for a moment: no text beside it to
                 // be cut off at the edge of the window.
-                let copied = self
-                    .copied_at
-                    .is_some_and(|at| at.elapsed() < Duration::from_secs(2));
-                let label = if copied { t(T::Copied) } else { t(T::Copy) };
+                let label = copy_label;
                 if ui.add_enabled(has, egui::Button::new(label)).clicked() {
                     let secret = self.form.secret.trim();
                     // A server gives out its key with the secret, whatever
@@ -5144,7 +5267,7 @@ impl SettingsApp {
                 {
                     self.autostart = !self.autostart;
                     let e = crate::error_text::install(&e, lang);
-                    self.install_note = Some(E::AutostartFailed.fill(lang, &e, ""));
+                    self.report(E::AutostartFailed.fill(lang, &e, ""), true);
                 }
             });
             chip_row(ui, |ui| {
@@ -5214,6 +5337,17 @@ impl SettingsApp {
         self.esc_taken = typing;
     }
 
+    /// Says what install, uninstall, starting Floe or the input helper did
+    /// (`text`) over the window, and in its card too while it `failed`.
+    fn report(&mut self, text: String, failed: bool) {
+        self.install_note = failed.then(|| text.clone());
+        self.toast = Some(Toast {
+            text,
+            failed,
+            at: Instant::now(),
+        });
+    }
+
     /// Installs as the role on the form; the first time, the input
     /// helper too, as the settings want it unless they say off.
     fn install_now(&mut self) {
@@ -5233,6 +5367,7 @@ impl SettingsApp {
         }
         let (r, started) = crate::install::run_install(role);
         let installed = r.is_ok();
+        let mut failed = !installed || matches!(started, Some(crate::install::Started::Failed(_)));
         let mut note = install_note(lang, r, started);
         if installed
             && let Some(Err(p)) =
@@ -5241,6 +5376,7 @@ impl SettingsApp {
         {
             // Declined, the line under the checkbox says so.
             note = format!("{note}\n{}", helper_problem(&p, lang));
+            failed = true;
         }
         // A helper on another build of this version or an older one would
         // stay behind the program just put in place: as `floe install` does,
@@ -5250,8 +5386,9 @@ impl SettingsApp {
             && let Err(p) = crate::service::turn_on()
         {
             note = format!("{note}\n{}", helper_problem(&p, lang));
+            failed = true;
         }
-        self.install_note = Some(note);
+        self.report(note, failed);
         self.autostart = crate::install::autostart_enabled();
         self.installed = None;
         self.helper = None;
@@ -5259,10 +5396,13 @@ impl SettingsApp {
 
     fn uninstall_now(&mut self) {
         let lang = self.lang;
-        self.install_note = Some(match crate::install::run_uninstall(false) {
-            Ok(()) => T::UninstallDone.text(lang).to_string(),
-            Err(e) => E::UninstallFailed.fill(lang, &crate::error_text::install(&e, lang), ""),
-        });
+        match crate::install::run_uninstall(false) {
+            Ok(()) => self.report(T::UninstallDone.text(lang).to_string(), false),
+            Err(e) => self.report(
+                E::UninstallFailed.fill(lang, &crate::error_text::install(&e, lang), ""),
+                true,
+            ),
+        }
         self.autostart = crate::install::autostart_enabled();
         self.installed = None;
         self.helper = None;
@@ -5277,12 +5417,12 @@ impl SettingsApp {
             self.changed_at = None;
             self.save();
         }
-        self.install_note = match crate::service::turn_on() {
-            Ok(()) => Some(T::InstallDone.text(self.lang).to_string()),
+        match crate::service::turn_on() {
+            Ok(()) => self.report(T::InstallDone.text(self.lang).to_string(), false),
             // Off and declined: the line under the checkbox says so.
-            Err(crate::service::Problem::Declined) if !was_on => None,
-            Err(p) => Some(helper_problem(&p, self.lang)),
-        };
+            Err(crate::service::Problem::Declined) if !was_on => self.install_note = None,
+            Err(p) => self.report(helper_problem(&p, self.lang), true),
+        }
         self.helper = None;
     }
 
@@ -5296,9 +5436,13 @@ impl SettingsApp {
                     self.changed_at = None;
                     self.save();
                 }
-                self.install_note = was_on.then(|| T::UninstallDone.text(self.lang).to_string());
+                if was_on {
+                    self.report(T::UninstallDone.text(self.lang).to_string(), false);
+                } else {
+                    self.install_note = None;
+                }
             }
-            Err(p) => self.install_note = Some(helper_problem(&p, self.lang)),
+            Err(p) => self.report(helper_problem(&p, self.lang), true),
         }
         self.helper = None;
     }
@@ -5373,10 +5517,10 @@ impl SettingsApp {
                 Some(crate::service::Gap::StillOn) => self.helper_off(true),
                 Some(_) => self.helper_on(state.on),
                 None => {
-                    self.install_note = Some(match crate::service::give_settings() {
-                        Ok(()) => t(T::Saved).to_string(),
-                        Err(p) => helper_problem(&p, lang),
-                    });
+                    match crate::service::give_settings() {
+                        Ok(()) => self.report(t(T::Saved).to_string(), false),
+                        Err(p) => self.report(helper_problem(&p, lang), true),
+                    }
                     self.helper = None;
                 }
             }
@@ -5432,38 +5576,60 @@ impl SettingsApp {
             .then(|| (T::Saved.text(self.lang).to_string(), false, shown))
     }
 
-    /// Shows [`Self::notice`] at the top of the window, over the form
+    /// [`Self::notice`] and the [`Toast`] of what install or the input
+    /// helper did, as they show now: each with whether it is an error, how
+    /// strongly it shows, and when it came and how long it stays where it
+    /// fades out. A save that failed comes first, then the newest first.
+    fn notices(&self) -> Vec<(String, bool, f32, Option<(Instant, Duration)>)> {
+        let mut shown = Vec::new();
+        if let Some((text, error, o)) = self.notice() {
+            let timed = self.saved_at.filter(|_| !error).map(|at| (at, SAVED_SHOWN));
+            shown.push((text, error, o, timed));
+        }
+        if let Some(t) = &self.toast
+            && t.opacity() > 0.0
+        {
+            let timed = Some((t.at, t.shown_for()));
+            shown.push((t.text.clone(), t.failed, t.opacity(), timed));
+        }
+        shown.sort_by(|a, b| {
+            let (a, b) = (a.3.map(|(at, _)| at), b.3.map(|(at, _)| at));
+            a.is_some().cmp(&b.is_some()).then(b.cmp(&a))
+        });
+        shown
+    }
+
+    /// Shows [`Self::notices`] at the top of the window, over the form
     /// wherever it is scrolled to.
     fn draw_notice(&self, ctx: &egui::Context) {
-        let Some((text, error, shown)) = self.notice() else {
+        let shown = self.notices();
+        if shown.is_empty() {
             return;
-        };
-        if !error && let Some(at) = self.saved_at {
-            let left = SAVED_SHOWN.saturating_sub(at.elapsed());
-            let next = if left.is_zero() {
-                Duration::from_millis(30)
-            } else {
-                left
-            };
+        }
+        let next = shown
+            .iter()
+            .filter_map(|(.., timed)| *timed)
+            .map(|(at, stay)| match stay.saturating_sub(at.elapsed()) {
+                left if left.is_zero() => Duration::from_millis(30),
+                left => left,
+            })
+            .min();
+        if let Some(next) = next {
             ctx.request_repaint_after(next);
         }
+        let width = (ctx.content_rect().width() - 60.0).clamp(120.0, 520.0);
         egui::Area::new(egui::Id::NULL.with("floe-save-notice"))
             .order(egui::Order::Foreground)
-            .anchor(egui::Align2::CENTER_TOP, [0.0, 10.0])
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 12.0])
             .interactable(false)
             .show(ctx, |ui| {
-                ui.multiply_opacity(shown);
-                let color = if error {
-                    ui.visuals().error_fg_color
-                } else {
-                    look_of(ui).ok.text
-                };
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.set_max_width((ctx.content_rect().width() - 60.0).clamp(120.0, 520.0));
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(text).color(color).strong()).wrap(),
-                    );
-                });
+                ui.spacing_mut().item_spacing.y = 8.0;
+                for (text, failed, o, _) in &shown {
+                    ui.scope(|ui| {
+                        ui.multiply_opacity(*o);
+                        toast(ui, text, *failed, width);
+                    });
+                }
             });
     }
 
@@ -8857,6 +9023,15 @@ mod tests {
     }
 
     #[test]
+    fn a_field_takes_what_its_buttons_leave_of_the_line_down_to_a_least() {
+        assert_eq!(field_beside(500.0, 180.0, 3, 8.0), 296.0);
+        assert_eq!(field_beside(500.5, 180.0, 3, 8.0), 296.0);
+        assert_eq!(field_beside(380.0, 180.0, 3, 8.0), 176.0);
+        assert_eq!(field_beside(360.0, 180.0, 3, 8.0), FIELD_LEAST);
+        assert_eq!(field_beside(100.0, 300.0, 3, 8.0), FIELD_LEAST);
+    }
+
+    #[test]
     fn a_name_field_takes_the_room_its_buttons_leave_or_the_whole_column() {
         assert_eq!(name_width(50.0, 100.0, 8.0), 112.0);
         assert_eq!(name_width(112.0, 100.0, 8.0), 112.0);
@@ -9716,6 +9891,47 @@ mod tests {
         assert!(app.save(), "{:?}", app.error());
         remove(&path, &dir);
         assert_eq!(app.notice(), Some(("Saved".to_string(), false, 1.0)));
+    }
+
+    #[test]
+    fn what_install_did_shows_over_the_window_and_in_its_card_only_when_it_failed() {
+        let (path, dir) = temp_conf("toast");
+        let (_ctx, mut app) = server_app(&path);
+        app.report("done".into(), false);
+        assert_eq!(app.install_note, None);
+        assert_eq!(app.notices().len(), 1);
+        let (text, failed, shown, _) = &app.notices()[0];
+        assert_eq!((text.as_str(), *failed, *shown), ("done", false, 1.0));
+        app.report("broke".into(), true);
+        assert_eq!(app.install_note.as_deref(), Some("broke"));
+        let ago = |d: Duration| Instant::now().checked_sub(d).unwrap();
+        // What failed stays well after what went is gone.
+        let mut t = app.toast.clone().unwrap();
+        assert!(t.failed);
+        t.at = ago(DONE_SHOWN + SAVED_FADE);
+        assert_eq!(t.opacity(), 1.0);
+        t.failed = false;
+        assert_eq!(t.opacity(), 0.0);
+        t.failed = true;
+        t.at = ago(FAILED_SHOWN + SAVED_FADE + Duration::from_millis(1));
+        assert_eq!(t.opacity(), 0.0);
+        // Saved after it: the newest on top.
+        app.toast = Some(Toast {
+            text: "broke".into(),
+            failed: true,
+            at: ago(Duration::from_millis(500)),
+        });
+        assert!(app.save(), "{:?}", app.error());
+        let said: Vec<_> = app.notices().into_iter().map(|n| n.0).collect();
+        assert_eq!(said, ["Saved", "broke"]);
+        app.saved_at = Some(ago(Duration::from_secs(1)));
+        let said: Vec<_> = app.notices().into_iter().map(|n| n.0).collect();
+        assert_eq!(said, ["broke", "Saved"]);
+        // Gone with time.
+        app.toast = None;
+        app.saved_at = Some(ago(SAVED_SHOWN + SAVED_FADE + Duration::from_millis(1)));
+        assert!(app.notices().is_empty());
+        remove(&path, &dir);
     }
 
     #[test]
