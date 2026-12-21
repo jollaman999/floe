@@ -84,13 +84,15 @@ Measured between two computers: a Windows 11 server and an Ubuntu 26.04 GNOME
 builds. Both screens were 3840x2160. Floe scales a move by the ratio of the
 client screen's size to the server screen's, so with equal sizes one pixel on
 the server is one pixel on the client. With a 1000 Hz mouse on a clean network
-the three medians are within 0.25 ms of each other, and the gap between Floe
-and Lan Mouse (0.36 and 0.41 ms) is within the clock-sync error. With a 125 Hz
-mouse Floe has the lowest median: 0.58 ms, against 0.73 ms for Lan Mouse and
-1.82 ms for Deskflow. While the cursor moves on a Floe client, the client
-wakes every millisecond, so the processor does not sink into a deep sleep in
-the 8 ms between moves. With 1% loss and 2 ms jitter Floe is lowest at both
-rates, at the median and at the 99th percentile.
+the three medians are within 0.3 ms of each other, and the gap between Floe
+and Lan Mouse (0.35 and 0.42 ms) is about the size of the clock-sync error.
+With a 125 Hz mouse Floe has the lowest median: 0.61 ms, against 0.72 ms for
+Lan Mouse and 1.81 ms for Deskflow. While the cursor moves on a Floe client,
+the client wakes every millisecond, so the processor does not sink into a deep
+sleep in the 8 ms between moves. On a clean network Floe also has the lowest
+99th percentile at both rates (1.20 ms at 1000 Hz, 1.42 ms at 125 Hz). With 1%
+loss and 2 ms jitter Floe is lowest at both rates, at the median and at the
+99th percentile.
 
 ## Features
 
