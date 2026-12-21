@@ -28,7 +28,9 @@
 //! reads through keeps the folder till then, see `clip::files::keep`). A
 //! copy dropped as files of their own goes at once when the sink tells
 //! that nothing took the drop; else it stays for the next copy to remove,
-//! or a while: nothing tells when its target is done.
+//! or a while: nothing tells when its target is done. A copy in before its
+//! drag came waits for it, and goes once none is to come: a newer drag
+//! came, it was called off, or more copies came in before theirs.
 //!
 //! On macOS the sink is the clients' (`dnd::sink_mac`): the press lands on
 //! its panel under the cursor and starts an `NSDraggingSession` there. Its
@@ -351,7 +353,9 @@ struct Dropper<H> {
     ctl: DragCtl,
     /// The sink the core drives.
     sink: SharedSink,
-    /// Copies in before their drag came, newest last.
+    /// Copies in before their drag came, newest last. One goes once no
+    /// drag is to come for it: a newer drag came, it was called off, or
+    /// more came in.
     in_early: VecDeque<u64>,
     watcher: Watcher,
     host: H,
@@ -452,7 +456,30 @@ impl<H: Host + Clone + 'static> Dropper<H> {
         self.host.log(args);
     }
 
+    /// Removes the received copy `id`, which no drop is to read.
+    fn remove_copy(&self, id: u64, why: &str) {
+        self.log(format_args!(
+            "file drag from a client: copy {id:016x} in, but {why}"
+        ));
+        if let Some(root) = &self.root {
+            let remove = lock(&self.remove).clone();
+            remove(id, &root.join(clip::files::dir_name(id)));
+        }
+    }
+
+    /// Takes copy `id` out of those in before their drag: true when it was.
+    fn take_early(&mut self, id: u64) -> bool {
+        let i = self.in_early.iter().position(|&c| c == id);
+        i.and_then(|i| self.in_early.remove(i)).is_some()
+    }
+
     fn start(&mut self, id: u64, names: Vec<String>, buttons: u32) {
+        // The drags come in order: none is to come for those before.
+        let before: Vec<u64> = self.in_early.iter().copied().filter(|&c| c != id).collect();
+        for c in before {
+            self.take_early(c);
+            self.remove_copy(c, "a newer drag came first");
+        }
         if let Some(i) = self.called_off.iter().position(|&c| c == id) {
             self.called_off.remove(i);
             self.log(format_args!(
@@ -487,11 +514,8 @@ impl<H: Host + Clone + 'static> Dropper<H> {
                 "file drag from a client: copy {id:016x} is not dragged here; button {button} stays up"
             )),
         }
-        if let Some(i) = self.in_early.iter().position(|&c| c == id) {
-            self.in_early.remove(i);
-            if self.dragging.load(Ordering::Acquire) {
-                lock(&self.sink).files_in();
-            }
+        if self.take_early(id) && self.dragging.load(Ordering::Acquire) {
+            lock(&self.sink).files_in();
         }
     }
 
@@ -504,17 +528,32 @@ impl<H: Host + Clone + 'static> Dropper<H> {
             ins.push_back(id);
         }
         let taken = (self.watcher)(&Finished::Received { id, paths });
-        if !taken {
-            self.log(format_args!(
-                "file drag from a client: files of copy {id:016x} in before its drag, or without one"
-            ));
-            if self.in_early.len() == CALLED_OFF_MAX {
-                self.in_early.pop_front();
+        if taken {
+            if self.started == Some(id) && self.dragging.load(Ordering::Acquire) {
+                lock(&self.sink).files_in();
             }
-            self.in_early.push_back(id);
-        } else if self.started == Some(id) && self.dragging.load(Ordering::Acquire) {
-            lock(&self.sink).files_in();
+            return;
         }
+        if self.started == Some(id) {
+            // Its drag is over: the core removes it.
+            self.log(format_args!(
+                "file drag from a client: files of copy {id:016x} in after its drag"
+            ));
+            return;
+        }
+        if self.called_off.contains(&id) {
+            self.remove_copy(id, "it was called off before its drag came");
+            return;
+        }
+        self.log(format_args!(
+            "file drag from a client: files of copy {id:016x} in before its drag"
+        ));
+        if self.in_early.len() == CALLED_OFF_MAX
+            && let Some(old) = self.in_early.pop_front()
+        {
+            self.remove_copy(old, "more copies came in before their drags");
+        }
+        self.in_early.push_back(id);
     }
 
     fn coming(&mut self, f: Finished) {
@@ -537,6 +576,15 @@ impl<H: Host + Clone + 'static> Dropper<H> {
         {
             return;
         }
+        if self.take_early(id) {
+            self.remove_copy(id, "it was called off before its drag came");
+        }
+        self.call_off_early(id);
+    }
+
+    /// Copy `id` is called off before its drag came: the drag is not
+    /// started, and its files, when they come, are removed.
+    fn call_off_early(&mut self, id: u64) {
         if self.called_off.len() == CALLED_OFF_MAX {
             self.called_off.pop_front();
         }
@@ -1395,6 +1443,48 @@ mod tests {
         r.d.escape();
         r.d.files(43, paths());
         assert_eq!(*lock(&removed), [43]);
+    }
+
+    /// The top-level items of copy `id` of [`names`], in.
+    fn paths_of(id: u64) -> Vec<PathBuf> {
+        let dir = root().join(clip::files::dir_name(id));
+        vec![dir.join("a.txt"), dir.join("folder")]
+    }
+
+    #[test]
+    fn a_copy_in_whose_drag_is_not_to_come_goes() {
+        let mut r = rig(true);
+        let (removed, told) = removals(&r.d);
+        // In before its drag: kept for it.
+        r.d.files(7, paths_of(7));
+        assert!(lock(&removed).is_empty());
+        // A newer drag came: none is to come for it.
+        r.start();
+        assert_eq!(*lock(&removed), [7]);
+        r.d.escape();
+        r.d.files(42, paths());
+        assert_eq!(*lock(&removed), [7, 42]);
+
+        // Called off before its drag came, in before or after that.
+        r.d.files(8, paths_of(8));
+        r.d.cancel(8);
+        assert_eq!(*lock(&removed), [7, 42, 8]);
+        r.d.cancel(9);
+        r.d.files(9, paths_of(9));
+        assert_eq!(*lock(&removed), [7, 42, 8, 9]);
+
+        // Its drag came without a button: one with a button may come for
+        // it still.
+        r.d.files(10, paths_of(10));
+        r.d.start(10, names(), 0);
+        assert_eq!(*lock(&removed), [7, 42, 8, 9]);
+
+        // More in than are kept: the oldest goes.
+        for id in 100..100 + CALLED_OFF_MAX as u64 {
+            r.d.files(id, paths_of(id));
+        }
+        assert_eq!(*lock(&removed), [7, 42, 8, 9, 10]);
+        assert_eq!(*lock(&told), [42], "called off while it came");
     }
 
     #[test]
