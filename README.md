@@ -165,7 +165,8 @@ loss and 2 ms jitter Floe is lowest at both rates, at the median and at the
   running Floe also looks for a newer one every 6 hours and tells of it in a
   notification with an Update button, which updates the Windows input helper
   too; "Check for updates automatically" in the settings window turns this
-  off or sets how often.
+  off or sets how often. Opening a newer downloaded Floe than the one
+  installed updates the installed one the same way.
 
 ## Quick start
 

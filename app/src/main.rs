@@ -363,7 +363,8 @@ fn options<'a>(args: &'a [String], known: &[&str]) -> Result<Vec<(&'a str, &'a s
 /// when the settings are enough to run the role they are set up for, that
 /// role runs with its tray icon and the settings window opens beside it.
 /// Else only the settings window opens, where Floe is set up, and it starts
-/// the server or client once the settings are enough.
+/// the server or client once the settings are enough. Set up, a newer Floe
+/// than the one installed takes its place instead ([`take_installed_place`]).
 fn start() -> ExitCode {
     let cfg = config::path()
         .and_then(|p| config::load_keeping_secret(&p).ok())
@@ -380,6 +381,10 @@ fn start() -> ExitCode {
         let display = unsafe { settings_ui::choose_display() };
         return settings_ui::run_until_ready(display);
     }
+    let role = if server { "server" } else { "client" };
+    if let Some(code) = take_installed_place(role) {
+        return code;
+    }
     let _ = TO_REOPEN.set(settings_ui::OpenWindows {
         settings: true,
         info: false,
@@ -389,6 +394,45 @@ fn start() -> ExitCode {
     } else {
         run_client(&[])
     }
+}
+
+/// Started by hand, a newer Floe than the one installed, or another build
+/// of its version, puts itself in its place and starts it there as `role`
+/// instead of running from where it is, as Update in the settings window
+/// does: the running server or client quits for it, and the input helper,
+/// when it is on and behind, is put in place too (one administrator
+/// approval; declined, it stays behind and the settings window says so).
+/// A notification says it is done. `None` when it is not for this one or
+/// did not go, and it goes on as before: an older one, the same build, a
+/// Floe a package manager keeps or copies going (Update asks first then).
+fn take_installed_place(role: &str) -> Option<ExitCode> {
+    if install::compared() != install::Compared::Newer || live::copies_going() > 0 {
+        return None;
+    }
+    let before = install::installed_version();
+    eprintln!(
+        "floe: newer than the Floe installed ({}): putting this one in its place",
+        before.as_deref().unwrap_or("?")
+    );
+    let (put, started) = install::take_place(role);
+    if let Err(e) = put {
+        eprintln!("floe: not put in place of the installed Floe: {e}");
+        return None;
+    }
+    if let Some(install::Started::Failed(e)) = &started {
+        eprintln!("floe: put in place, but cannot start it: {e}");
+        return None;
+    }
+    if service::available() && service::behind_this() {
+        eprintln!("floe: putting this program in place of the input helper");
+        if let Err(p) = service::update() {
+            eprintln!("floe: the input helper was not updated: {p}");
+        }
+    }
+    notify::start();
+    notify::apply_settings();
+    notify::updated(install::updated_to(install::OWN_VERSION, before.as_deref()));
+    Some(ExitCode::SUCCESS)
 }
 
 fn run_server(args: &[String]) -> ExitCode {

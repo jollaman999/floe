@@ -942,6 +942,145 @@ fn install_and_start(role: &str) -> (Result<PathBuf, Error>, Option<Started>) {
     (installed, started)
 }
 
+/// How this program stands to the Floe installed here, for one started by
+/// hand (a downloaded file opened).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compared {
+    /// A newer version, or another build of the installed version: it
+    /// takes the installed one's place ([`take_place`]).
+    Newer,
+    /// An older version than the installed one.
+    Older,
+    /// The very build installed.
+    Same,
+    /// Floe is not installed here.
+    NotInstalled,
+    /// A package manager keeps this Floe: it updates it.
+    Managed,
+    /// This is the installed program.
+    Installed,
+}
+
+/// How this program stands to the Floe installed here.
+pub fn compared() -> Compared {
+    let here = || {
+        let canon = |p: PathBuf| fs::canonicalize(p).ok();
+        let me = proto::exe::current_exe().ok().and_then(canon);
+        me.is_some() && me == canon(installed_program())
+    };
+    compare(
+        OWN_VERSION,
+        managed().is_some(),
+        installed(),
+        here(),
+        installed_version().as_deref(),
+    )
+}
+
+/// [`compared`] of this program's version `own` (`VERSION (COMMIT)`), with
+/// a package manager keeping it (`managed`), Floe `installed`, this program
+/// being the installed one (`here`), and the installed one's version file
+/// saying `version`. A Floe installed without the version file is from
+/// before every one that compares: older.
+fn compare(
+    own: &str,
+    managed: bool,
+    installed: bool,
+    here: bool,
+    version: Option<&str>,
+) -> Compared {
+    if managed {
+        return Compared::Managed;
+    }
+    if !installed {
+        return Compared::NotInstalled;
+    }
+    if here {
+        return Compared::Installed;
+    }
+    let Some(version) = version.map(str::trim) else {
+        return Compared::Newer;
+    };
+    if version == own.trim() {
+        return Compared::Same;
+    }
+    let key = |v: &str| crate::update::version_key(v.split_whitespace().next().unwrap_or(""));
+    if key(own) < key(version) {
+        Compared::Older
+    } else {
+        Compared::Newer
+    }
+}
+
+/// The version to name, updated from the installed `version` to `own`:
+/// with its commit when the version number is the same, as only the build
+/// differs then.
+pub fn updated_to(own: &str, version: Option<&str>) -> String {
+    let number = |v: &str| v.split_whitespace().next().unwrap_or("").to_string();
+    if version.map(number) == Some(number(own)) {
+        own.trim().to_string()
+    } else {
+        number(own)
+    }
+}
+
+/// Where the installed program is.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn installed_program() -> PathBuf {
+    paths::bin()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn installed_program() -> PathBuf {
+    PathBuf::new()
+}
+
+/// Puts this program in place of the installed Floe and starts it there in
+/// place of the running server or client, as install run again does, but
+/// leaves the start at login, the menu entry and the firewall rules as they
+/// are: for a newer Floe started by hand ([`Compared::Newer`]). When the
+/// running one does not quit, nothing is put in place.
+pub fn take_place(role: &str) -> (Result<PathBuf, Error>, Option<Started>) {
+    let stopped = match stop_running(false) {
+        Ok(s) => s,
+        Err(e) => return (Err(e), None),
+    };
+    let put = put_program();
+    // Started again even when putting it failed: it ran before.
+    let started = (stopped.current || stopped.older || put.is_ok())
+        .then(|| start_reopening(role, stopped.older));
+    (put, started)
+}
+
+/// Puts this program in place of the installed one, with its version file.
+#[cfg(any(target_os = "linux", windows))]
+fn put_program() -> Result<PathBuf, Error> {
+    let bin = paths::bin();
+    copy_self(&bin).map_err(make(Part::CopyProgram))?;
+    if let Err(e) = write_version() {
+        eprintln!("floe: cannot write {}: {e}", paths::version().display());
+    }
+    Ok(bin)
+}
+
+/// Puts this program's bundle in place of the installed one, with its
+/// version file; the program Floe 0.1 installed goes.
+#[cfg(target_os = "macos")]
+fn put_program() -> Result<PathBuf, Error> {
+    put_bundle(&paths::app())?;
+    if let Err(e) = write_version() {
+        eprintln!("floe: cannot write {}: {e}", paths::version().display());
+    }
+    let old = paths::old_bin();
+    remove(&old).map_err(|e| Error::At(old.clone(), e.to_string()))?;
+    Ok(paths::app())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn put_program() -> Result<PathBuf, Error> {
+    Err(Error::Unsupported)
+}
+
 /// Starts the program put in place as `role`, closing first the settings
 /// and info windows other processes have open: they run the program from
 /// before. The one started opens them again ([`REOPEN_MARK`]); when it
@@ -3000,6 +3139,51 @@ mod tests {
             paths::version().file_name().and_then(|n| n.to_str()),
             Some(VERSION_FILE)
         );
+    }
+
+    #[test]
+    fn a_floe_started_by_hand_takes_the_place_of_an_older_one_or_another_build() {
+        use Compared::*;
+        let own = "0.2.1 (abc1234)";
+        // (managed, installed, here, installed version) and what it is.
+        let cases: [(bool, bool, bool, Option<&str>, Compared); 12] = [
+            (false, true, false, Some("0.2.0 (def5678)"), Newer),
+            (false, true, false, Some("0.1.9 (abc1234)"), Newer),
+            (false, true, false, Some("0.2.1 (def5678)"), Newer),
+            (false, true, false, Some("0.2.1 (abc1234)\n"), Same),
+            (false, true, false, Some("0.2.2 (abc1234)"), Older),
+            (false, true, false, Some("0.10.0 (abc1234)"), Older),
+            (false, true, false, None, Newer),
+            (false, false, false, None, NotInstalled),
+            (false, false, false, Some("0.2.0 (def5678)"), NotInstalled),
+            (true, true, false, Some("0.2.0 (def5678)"), Managed),
+            (false, true, true, Some("0.2.0 (def5678)"), Installed),
+            (false, true, true, Some("0.2.2 (def5678)"), Installed),
+        ];
+        for (managed, installed, here, version, want) in cases {
+            assert_eq!(
+                compare(own, managed, installed, here, version),
+                want,
+                "{managed} {installed} {here} {version:?}"
+            );
+        }
+        // A release of the same version as a test build is another build.
+        assert_eq!(
+            compare("0.2.0 (wip)", false, true, false, Some("0.2.0 (abc1234)")),
+            Newer
+        );
+        assert_eq!(
+            compare(OWN_VERSION, false, true, false, Some(OWN_VERSION)),
+            Same
+        );
+    }
+
+    #[test]
+    fn the_update_names_the_commit_only_when_the_version_is_the_same() {
+        let own = "0.2.1 (abc1234)";
+        assert_eq!(updated_to(own, Some("0.2.0 (def5678)")), "0.2.1");
+        assert_eq!(updated_to(own, None), "0.2.1");
+        assert_eq!(updated_to(own, Some("0.2.1 (def5678)")), own);
     }
 
     #[test]

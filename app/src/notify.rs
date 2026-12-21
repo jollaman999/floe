@@ -103,6 +103,8 @@ pub enum UpdateNote {
     },
     /// Installing `.0` started.
     Updating(String),
+    /// The installed Floe was updated to `.0`, this one started by hand.
+    Updated(String),
     /// Installing failed: why.
     Failed(crate::update::Error),
     /// The input helper runs another version than this Floe.
@@ -555,6 +557,12 @@ impl Planner {
                 Offer::Update,
                 false,
             ),
+            UpdateNote::Updated(version) => (
+                fill(t(M::Updated), &[("{a}", version)]),
+                String::new(),
+                Offer::Update,
+                false,
+            ),
             UpdateNote::Failed(e) => (
                 t(M::UpdateFailed).to_owned(),
                 crate::error_text::update(e, self.lang),
@@ -945,6 +953,7 @@ enum M {
     HelperBehindBody,
     HelperFailed,
     UpdateTo,
+    Updated,
 }
 
 impl M {
@@ -989,6 +998,16 @@ impl M {
                 "Auf Floe {a} aktualisieren",
                 "Mettre à jour vers Floe {a}",
                 "Actualizar a Floe {a}",
+            ],
+            M::Updated => [
+                "Floe was updated to {a}",
+                "Floe를 {a} 버전으로 업데이트했습니다",
+                "Floe を {a} にアップデートしました",
+                "已将 Floe 更新到 {a}",
+                "已將 Floe 更新到 {a}",
+                "Floe wurde auf {a} aktualisiert",
+                "Floe a été mis à jour vers la {a}",
+                "Floe se actualizó a la {a}",
             ],
             M::UpdateButton => [
                 "Update",
@@ -1628,6 +1647,8 @@ enum Msg {
     OtherVersion(Sender<()>),
     /// A notification about updates.
     Update(UpdateNote),
+    /// A notification about updates, told on the sender once shown.
+    UpdateShown(UpdateNote, Sender<()>),
     /// A note of its own (title, text), told on the sender once shown.
     #[cfg_attr(windows, allow(dead_code))]
     Said(String, String, Sender<()>),
@@ -1749,6 +1770,22 @@ pub fn remote_session() {
 pub fn update(n: UpdateNote) {
     if let Some(tx) = lock(&TO_THREAD).as_ref() {
         let _ = tx.send(Msg::Update(n));
+    }
+}
+
+/// Says that the installed Floe was updated to `version` by this one,
+/// started by hand, whatever `notify` is, and waits a moment at most for it
+/// to be shown: the process ends next.
+pub fn updated(version: String) {
+    let (done, shown) = mpsc::channel();
+    let Some(tx) = lock(&TO_THREAD).clone() else {
+        return;
+    };
+    if tx
+        .send(Msg::UpdateShown(UpdateNote::Updated(version), done))
+        .is_ok()
+    {
+        let _ = shown.recv_timeout(SHOWN_WAIT);
     }
 }
 
@@ -1882,6 +1919,10 @@ fn run(rx: Receiver<Msg>, mut backend: Box<dyn Backend>, cancel: impl Fn(u64)) {
                 let _ = done.send(());
             }
             Some(Msg::Update(n)) => backend.offer(&planner.update_note(&n)),
+            Some(Msg::UpdateShown(n, done)) => {
+                backend.offer(&planner.update_note(&n));
+                let _ = done.send(());
+            }
             Some(Msg::Said(title, body, done)) => {
                 let s = Show::Note {
                     title,
@@ -4932,6 +4973,7 @@ mod tests {
             M::HelperBehindBody,
             M::HelperFailed,
             M::UpdateTo,
+            M::Updated,
         ];
         for m in all {
             let en = m.text(Lang::En);
@@ -5472,6 +5514,16 @@ mod tests {
         let updating = p.update_note(&UpdateNote::Updating("9.9.9".into()));
         assert_eq!(updating.title, "Updating Floe to 9.9.9");
         assert_eq!(updating.button, None);
+        let updated = p.update_note(&UpdateNote::Updated("9.9.9".into()));
+        assert_eq!(updated.title, "Floe was updated to 9.9.9");
+        assert_eq!(updated.about, Offer::Update);
+        assert_eq!(updated.button, None);
+        assert_eq!(
+            Planner::new(Lang::Ko, PACE)
+                .update_note(&UpdateNote::Updated("9.9.9".into()))
+                .title,
+            "Floe를 9.9.9 버전으로 업데이트했습니다"
+        );
         assert_eq!(
             update_entry("9.9.9", Lang::Ko),
             "Floe 9.9.9 버전으로 업데이트"
