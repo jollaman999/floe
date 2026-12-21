@@ -1,11 +1,15 @@
-//! Whether the server's session is locked, or not the one at the console:
-//! then the server's mouse and keyboard work no client.
+//! Whether the server's session is locked, not the one at the console, or
+//! used from another computer: then the server's mouse and keyboard work no
+//! client.
 //!
 //! The mouse and keyboard of a locked Windows server still reach the
 //! capture (measured: the lock screen, LockApp, is on the user's own
-//! desktop), so someone at the locked server could work a client. While
-//! [`LOCKED`] is set the engine brings the cursor back to the server at the
-//! next event and does not let it go over (`Engine::check_lock`).
+//! desktop), so someone at the locked server could work a client. Someone
+//! connected to the server by remote desktop (measured: RDP to a Windows
+//! server) moves the cursor over to a client as well, and would work it
+//! from afar. While [`LOCKED`] is set the engine brings the cursor back to
+//! the server at the next event and does not let it go over
+//! (`Engine::check_lock`).
 //!
 //! - Windows: the capture thread follows the session's notifications and
 //!   looks at its state each second (`win.rs`, [`windows_held`]).
@@ -15,30 +19,82 @@
 //! - macOS: `CGSSessionScreenIsLocked` and `kCGSSessionOnConsoleKey` of the
 //!   session's dictionary, likewise.
 //!
+//! Each also asks whether the session is remote ([`proto::remote`]).
+//!
 //! A client's own lock screen is the client's business: nothing here.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::time::Duration;
 
-/// Set while the server's session is locked or not at the console.
+/// Set while the server's session is locked, not at the console, or remote.
 pub(crate) static LOCKED: AtomicBool = AtomicBool::new(false);
+
+/// Why the cursor is held on the server, as [`Hold`].
+static HOLD: AtomicU8 = AtomicU8::new(Hold::Free as u8);
 
 /// How often Linux and macOS look at the session.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const LOOK_EVERY: Duration = Duration::from_millis(500);
 
-/// Sets [`LOCKED`]; logs and returns true when that changed it.
-pub(crate) fn set(locked: bool) -> bool {
-    if LOCKED.swap(locked, Ordering::Relaxed) == locked {
-        return false;
-    }
+/// Why the cursor stays on the server, if it does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Hold {
+    Free = 0,
+    /// Locked or not at the console.
+    Locked = 1,
+    /// Used from another computer.
+    Remote = 2,
+}
+
+/// What holds the cursor: a lock first, which says more, then a session
+/// known to be remote. Remote not known is taken as not remote.
+pub(crate) fn hold(locked: bool, remote: Option<bool>) -> Hold {
     if locked {
-        log!("the session is locked or not at the console: the cursor stays on the server");
+        Hold::Locked
+    } else if remote == Some(true) {
+        Hold::Remote
     } else {
-        log!("the session is unlocked and at the console: the cursor goes over again");
+        Hold::Free
     }
-    true
+}
+
+/// Whether the session was last seen locked or not at the console: kept
+/// when the lock cannot be read.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub(crate) fn was_locked() -> bool {
+    HOLD.load(Ordering::Relaxed) == Hold::Locked as u8
+}
+
+/// Whether the cursor is held because the session is remote.
+pub(crate) fn remote() -> bool {
+    HOLD.load(Ordering::Relaxed) == Hold::Remote as u8
+}
+
+/// Sets [`LOCKED`] for `hold`; logs when the reason changed, and returns
+/// true when [`LOCKED`] did.
+pub(crate) fn set(hold: Hold) -> bool {
+    let before = HOLD.swap(hold as u8, Ordering::Relaxed);
+    if before != hold as u8 {
+        match hold {
+            Hold::Locked => {
+                log!("the session is locked or not at the console: the cursor stays on the server")
+            }
+            Hold::Remote => log!(
+                "the session is a remote session (remote desktop, or a display forwarded \
+                 from another computer): the cursor stays on the server"
+            ),
+            Hold::Free if before == Hold::Remote as u8 => {
+                log!("the remote session ended: the cursor goes over again")
+            }
+            Hold::Free => {
+                log!("the session is unlocked and at the console: the cursor goes over again")
+            }
+        }
+    }
+    let held = hold != Hold::Free;
+    LOCKED.swap(held, Ordering::Relaxed) != held
 }
 
 /// Whether a Windows session with this `SessionState` (`WTS_CONNECTSTATE_CLASS`)
@@ -136,7 +192,7 @@ fn follow() {
             Ok((p, held)) => {
                 path = Some(p);
                 failing = false;
-                set(held);
+                set(hold(held, proto::remote::session()));
             }
             Err(e) => {
                 if !failing {
@@ -144,7 +200,7 @@ fn follow() {
                 }
                 failing = true;
                 path = None;
-                set(false);
+                set(hold(false, proto::remote::session()));
             }
         }
         std::thread::sleep(LOOK_EVERY);
@@ -154,9 +210,8 @@ fn follow() {
 #[cfg(target_os = "macos")]
 fn follow() {
     loop {
-        if let Some(held) = mac::held() {
-            set(held);
-        }
+        let locked = mac::held().unwrap_or_else(was_locked);
+        set(hold(locked, proto::remote::session()));
         std::thread::sleep(LOOK_EVERY);
     }
 }
@@ -237,5 +292,15 @@ mod tests {
         assert!(windows_held(DISCONNECTED, UNLOCK));
         assert!(windows_held(DISCONNECTED, LOCK));
         assert!(!windows_held(ACTIVE, UNKNOWN));
+    }
+
+    #[test]
+    fn a_remote_session_holds_the_cursor_and_a_lock_says_more() {
+        assert_eq!(hold(false, None), Hold::Free);
+        assert_eq!(hold(false, Some(false)), Hold::Free);
+        assert_eq!(hold(false, Some(true)), Hold::Remote);
+        assert_eq!(hold(true, Some(true)), Hold::Locked);
+        assert_eq!(hold(true, None), Hold::Locked);
+        assert_eq!(hold(true, Some(false)), Hold::Locked);
     }
 }

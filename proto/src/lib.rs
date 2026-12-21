@@ -57,6 +57,7 @@ pub mod mac_keys;
 mod motion;
 mod msg;
 pub mod prio;
+pub mod remote;
 pub mod sock;
 pub mod status;
 #[cfg(target_os = "linux")]

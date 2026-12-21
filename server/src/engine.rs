@@ -21,8 +21,8 @@ pub enum LeaveReason {
     Gone,
     /// The capture is stopping (quit, or the session ended).
     Stopped,
-    /// The server's session is locked or not at the console (see
-    /// `session_lock`).
+    /// The server's session is locked, not at the console, or used from
+    /// another computer (see `session_lock`).
     Locked,
 }
 

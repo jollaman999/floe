@@ -89,6 +89,11 @@ pub(crate) struct Mode<'a> {
     pub grace: Duration,
     /// Files dragged to and from the server; off for the input helper.
     pub drags: bool,
+    /// Whether this session is used from another computer now (see
+    /// `proto::remote`): then the client lets go of the server at once and
+    /// stays off it until that ends, so the server's input does not reach
+    /// a session someone else is looking at.
+    pub remote: &'a dyn Fn() -> bool,
 }
 
 /// What the main loop waits for.
@@ -142,10 +147,17 @@ pub(crate) fn serve(
     events_tx: &Sender<Event>,
     events: &Receiver<Event>,
 ) -> Result<(), ClientError> {
+    // Tests do not look at the session they run in.
+    let remote: &dyn Fn() -> bool = if cfg!(test) {
+        &|| false
+    } else {
+        &crate::remote_session
+    };
     let mode = Mode {
         turn: &Always,
         grace: TURN_GRACE,
         drags: true,
+        remote,
     };
     serve_with(cfg, screen, inj, status, events_tx, events, &mode)
 }
@@ -193,6 +205,28 @@ fn note_key(trust: &proto::Trust, secret: &str, key: proto::Fingerprint) {
     }
 }
 
+/// Whether this session is used from another computer now
+/// ([`Mode::remote`]); `status` shows it and the log says when it changes.
+fn away(mode: &Mode, status: &Status) -> bool {
+    let away = (mode.remote)();
+    if away != status.remote_session() {
+        status.set_remote_session(away);
+        log(if away {
+            "this session is a remote session (remote desktop, screen sharing, or a display \
+             forwarded from another computer): staying off the server until it ends"
+        } else {
+            "the remote session ended: connecting to the server again"
+        });
+    }
+    away
+}
+
+/// Whether this side is to be connected now: its turn, and the session
+/// not used from another computer.
+fn on_turn(mode: &Mode, status: &Status) -> bool {
+    !away(mode, status) && mode.turn.mine()
+}
+
 /// [`serve`], connected only on this side's turn (`mode`).
 pub(crate) fn serve_with(
     cfg: &ClientConfig,
@@ -234,7 +268,7 @@ fn serve_turns(
         // the turn comes, not after the reconnect delay.
         let mut waited = false;
         // Not this side's turn: no connection until it is.
-        let opened = mode.turn.mine().then(|| {
+        let opened = on_turn(mode, status).then(|| {
             id += 1;
             Connection::open(cfg, &screen, inj, &sink, events_tx, id, mode.drags)
         });
@@ -261,6 +295,10 @@ fn serve_turns(
                     }
                     Wait::Yielded => {
                         log("disconnected: its turn ended");
+                        waited = true;
+                    }
+                    Wait::Remote => {
+                        log("disconnected: the session is a remote session");
                         waited = true;
                     }
                     Wait::Exit(r) => return r,
@@ -292,7 +330,7 @@ fn serve_turns(
                     log("quit");
                     return Ok(());
                 }
-                Err(RecvTimeoutError::Timeout) if !mode.turn.mine() => waited = true,
+                Err(RecvTimeoutError::Timeout) if !on_turn(mode, status) => waited = true,
                 Err(RecvTimeoutError::Timeout) if waited || left.is_zero() => break,
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
@@ -341,6 +379,9 @@ enum Wait {
     ScreenChanged,
     /// It was let go of: its turn ended (see [`Turn`]).
     Yielded,
+    /// It was let go of: the session is used from another computer (see
+    /// [`Mode::remote`]).
+    Remote,
     Exit(Result<(), ClientError>),
 }
 
@@ -377,6 +418,10 @@ fn wait_conn(
                     continue;
                 }
                 turn_at = Instant::now();
+                if away(mode, status) {
+                    conn.shutdown();
+                    return Wait::Remote;
+                }
                 if mode.turn.mine() {
                     ended = None;
                     continue;
@@ -2120,6 +2165,7 @@ mod tests {
                     turn: &*turn,
                     grace,
                     drags: false,
+                    remote: &|| false,
                 };
                 serve_with(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx, &mode)
             })
@@ -2174,6 +2220,82 @@ mod tests {
         conn.send(&Msg::Ping { t_us: 9 }).unwrap();
         conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         assert_eq!(conn.recv().unwrap(), Msg::Pong { t_us: 9 });
+
+        ev_tx.send(Event::Stop).unwrap();
+        assert!(client.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn a_remote_session_lets_go_of_the_server_at_once_until_it_ends() {
+        let (listener, _udp) = loopback_ports();
+        let addr = listener.local_addr().unwrap();
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let cfg = ClientConfig {
+            server: addr,
+            secret: "pw".into(),
+            trust: pinned(),
+            name: "test-desk".into(),
+        };
+        let remote = Arc::new(AtomicBool::new(true));
+        let status = Arc::new(Status::new());
+        let grace = Duration::from_secs(3);
+        let client = {
+            let (ev_tx, remote, status) = (ev_tx.clone(), remote.clone(), status.clone());
+            thread::spawn(move || {
+                let inj = InjectorHandle {
+                    cmds: cmd_tx.into(),
+                    direct: None,
+                    clip: None,
+                };
+                let is_remote = || remote.load(Ordering::Acquire);
+                let mode = Mode {
+                    turn: &Always,
+                    grace,
+                    drags: false,
+                    remote: &is_remote,
+                };
+                serve_with(&cfg, screen(), &inj, &status, &ev_tx, &ev_rx, &mode)
+            })
+        };
+        // Remote from the start: it does not connect.
+        assert!(accept_within(&listener, Duration::from_millis(700)).is_none());
+        assert!(status.remote_session());
+        // The remote session ends: it connects at once.
+        remote.store(false, Ordering::Release);
+        let asked = Instant::now();
+        let mut conn = accept_within(&listener, RECONNECT_DELAY).expect("not connected");
+        assert!(asked.elapsed() < RECONNECT_DELAY, "{:?}", asked.elapsed());
+        assert!(!status.remote_session());
+
+        // Remote again: the connection goes within a few looks, not after
+        // the grace of a turn.
+        remote.store(true, Ordering::Release);
+        let became = Instant::now();
+        conn.set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let closed = loop {
+            match conn.recv() {
+                Ok(_) => {}
+                Err(ProtoError::Io(e))
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    assert!(became.elapsed() < Duration::from_secs(5), "still open");
+                }
+                Err(_) => break became.elapsed(),
+            }
+        };
+        assert!(
+            closed < TURN_POLL * 3,
+            "closed {closed:?} after it became remote"
+        );
+        assert!(closed < grace);
+        assert!(status.remote_session());
+        // And stays off while remote.
+        assert!(accept_within(&listener, Duration::from_millis(700)).is_none());
 
         ev_tx.send(Event::Stop).unwrap();
         assert!(client.join().unwrap().is_ok());

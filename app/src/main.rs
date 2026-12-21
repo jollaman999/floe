@@ -535,6 +535,9 @@ fn with_tray(
     // user's integrity level in front was told (a Windows server), once per
     // process.
     let mut told_unseen = false;
+    // Whether this computer's session was used from another computer at the
+    // last look: told each time it comes to be.
+    let mut remote = false;
     #[cfg(unix)]
     stop_signal::catch();
     let result = loop {
@@ -570,6 +573,11 @@ fn with_tray(
             told_unseen = true;
             notify::cross_unseen();
         }
+        let now_remote = status.remote_session();
+        if now_remote && !remote {
+            notify::remote_session();
+        }
+        remote = now_remote;
         let wait = if cfg!(target_os = "macos") { 1 } else { 100 };
         match done.recv_timeout(Duration::from_millis(wait)) {
             Ok(r) => break r,

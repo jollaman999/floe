@@ -156,6 +156,8 @@ pub struct Status {
     dropped: AtomicBool,
     /// See [`Status::set_cross_unseen`].
     unseen: AtomicBool,
+    /// See [`Status::set_remote_session`].
+    remote: AtomicBool,
 }
 
 /// How often [`Status::wait_for_permission`] looks for a quit request.
@@ -374,6 +376,18 @@ impl Status {
     /// See [`Status::set_cross_unseen`].
     pub fn cross_unseen(&self) -> bool {
         self.unseen.load(Ordering::Acquire)
+    }
+
+    /// Whether this computer's session is used from another computer (see
+    /// [`crate::remote`]), so the server keeps the cursor home or the
+    /// client stays off the server until that ends.
+    pub fn set_remote_session(&self, on: bool) {
+        self.remote.store(on, Ordering::Release);
+    }
+
+    /// See [`Status::set_remote_session`].
+    pub fn remote_session(&self) -> bool {
+        self.remote.load(Ordering::Acquire)
     }
 }
 

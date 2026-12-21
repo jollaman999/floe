@@ -18,9 +18,9 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::RemoteDesktop::{
-    NOTIFY_FOR_THIS_SESSION, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSFreeMemory,
-    WTSINFOEXW, WTSQuerySessionInformationW, WTSRegisterSessionNotification, WTSSessionInfoEx,
-    WTSUnRegisterSessionNotification,
+    NOTIFY_FOR_THIS_SESSION, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSClientProtocolType,
+    WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW, WTSRegisterSessionNotification,
+    WTSSessionInfoEx, WTSUnRegisterSessionNotification,
 };
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
@@ -44,9 +44,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, GetWindowThreadProcessId, HC_ACTION, HHOOK, HWND_MESSAGE, HWND_TOPMOST,
     IsWindow, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, LLKHF_UP, LWA_ALPHA, MA_NOACTIVATE,
     MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, PostMessageW, PostThreadMessageW, RegisterClassExW,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor, SetCursorPos, SetLayeredWindowAttributes, SetTimer,
-    SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, UnregisterClassW,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_REMOTESESSION, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor, SetCursorPos, SetLayeredWindowAttributes,
+    SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, UnregisterClassW,
     WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_INPUT, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WM_WTSSESSION_CHANGE,
@@ -1031,13 +1031,43 @@ fn session_held() -> Option<bool> {
     }
 }
 
-/// Looks at whether this session is locked or not the active one; once it
-/// is, brings the cursor back to the server.
-fn follow_session() {
-    let Some(held) = session_held() else {
-        return;
+/// Whether this session is used from another computer (see
+/// [`proto::remote`]): `SM_REMOTESESSION`, or a client protocol other than
+/// the console's.
+fn remote_session() -> bool {
+    // SAFETY: a plain call.
+    let metric = unsafe { GetSystemMetrics(SM_REMOTESESSION) };
+    let mut buf: *mut u16 = null_mut();
+    let mut len = 0u32;
+    // SAFETY: Windows allocates the buffer, read as the USHORT it holds when
+    // long enough, and freed here.
+    let protocol = unsafe {
+        if WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            WTS_CURRENT_SESSION,
+            WTSClientProtocolType,
+            &mut buf,
+            &mut len,
+        ) == 0
+            || buf.is_null()
+        {
+            None
+        } else {
+            let p = (len as usize >= size_of::<u16>()).then(|| *buf);
+            WTSFreeMemory(buf.cast());
+            p
+        }
     };
-    if session_lock::set(held) && held {
+    proto::remote::windows(metric, protocol)
+}
+
+/// Looks at whether this session is locked, not the active one, or used
+/// from another computer; once it is, brings the cursor back to the
+/// server. A lock Windows does not tell stays as it was.
+fn follow_session() {
+    let locked = session_held().unwrap_or_else(session_lock::was_locked);
+    let hold = session_lock::hold(locked, Some(remote_session()));
+    if session_lock::set(hold) && hold != session_lock::Hold::Free {
         warp(
             with_ctx(|c| {
                 c.engine.check_lock(&mut c.out);

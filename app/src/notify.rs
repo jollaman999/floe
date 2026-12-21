@@ -444,6 +444,19 @@ impl Planner {
         }
     }
 
+    /// This computer's session is used from another computer: the server
+    /// or client moves no input until that ends.
+    pub fn remote_session(&self) -> Show {
+        Show::Note {
+            title: M::RemoteSession.text(self.lang).to_owned(),
+            body: M::RemoteSessionBody.text(self.lang).to_owned(),
+            kind: Kind::Failed,
+            copy: None,
+            amount: String::new(),
+            group: None,
+        }
+    }
+
     /// The server or client waits for the Accessibility permission.
     pub fn permission(&self) -> Show {
         Show::Note {
@@ -805,6 +818,8 @@ enum M {
     InputDroppedBody,
     CrossUnseen,
     CrossUnseenBody,
+    RemoteSession,
+    RemoteSessionBody,
     Cancel,
 }
 
@@ -890,6 +905,26 @@ impl M {
                 "Solange ein Fenster mit Administratorrechten wie der Task-Manager vorne ist, hält Windows Maus und Tastatur von Floe fern. Klicken Sie ein anderes Fenster an und bewegen Sie den Mauszeiger dann erneut zum anderen Computer, oder schalten Sie in den Floe-Einstellungen „Auch wenn ein Fenster mit Administratorrechten im Vordergrund ist“ ein.",
                 "Tant qu'une fenêtre lancée en administrateur, comme le Gestionnaire des tâches, est au premier plan, Windows empêche Floe de lire la souris et le clavier. Cliquez sur une autre fenêtre, puis amenez de nouveau le curseur vers l'autre ordinateur, ou activez « Aussi quand une fenêtre lancée en administrateur est au premier plan » dans les réglages de Floe.",
                 "Mientras una ventana que se ejecuta como administrador, como el Administrador de tareas, está al frente, Windows no deja que Floe lea el ratón y el teclado. Haga clic en otra ventana y vuelva a llevar el cursor al otro equipo, o active \"También cuando hay una ventana ejecutada como administrador al frente\" en los ajustes de Floe.",
+            ],
+            M::RemoteSession => [
+                "Floe is paused while this computer is used remotely",
+                "원격으로 접속돼 있어 Floe를 잠시 멈췄습니다",
+                "リモート接続中のため Floe を一時停止しました",
+                "正在远程连接，Floe 已暂停",
+                "正在遠端連線，Floe 已暫停",
+                "Floe pausiert, solange dieser Computer aus der Ferne benutzt wird",
+                "Floe est en pause pendant que cet ordinateur est utilisé à distance",
+                "Floe está en pausa mientras este equipo se usa de forma remota",
+            ],
+            M::RemoteSessionBody => [
+                "While someone is connected to this computer by remote desktop or screen sharing, Floe does not pass the mouse and keyboard to or from other computers. It picks up again on its own once the remote connection ends.",
+                "원격 데스크톱이나 화면 공유로 이 컴퓨터에 접속해 있는 동안에는 Floe가 다른 컴퓨터와 마우스·키보드를 주고받지 않습니다. 원격 접속이 끝나면 저절로 다시 이어집니다.",
+                "リモート デスクトップや画面共有でこのコンピューターに接続している間、Floe はほかのコンピューターとマウスとキーボードをやり取りしません。リモート接続が終わると自動で再開します。",
+                "通过远程桌面或屏幕共享连接到这台电脑期间，Floe 不会在这台电脑和其他电脑之间传递鼠标和键盘。远程连接结束后会自动恢复。",
+                "透過遠端桌面或螢幕共用連線到這台電腦期間，Floe 不會在這台電腦與其他電腦之間傳遞滑鼠和鍵盤。遠端連線結束後會自動恢復。",
+                "Solange jemand per Remotedesktop oder Bildschirmfreigabe mit diesem Computer verbunden ist, gibt Floe Maus und Tastatur weder an andere Computer weiter noch nimmt es sie von dort an. Sobald die Fernverbindung endet, geht es von selbst weiter.",
+                "Tant que quelqu'un est connecté à cet ordinateur par bureau à distance ou partage d'écran, Floe ne transmet ni ne reçoit la souris et le clavier des autres ordinateurs. Il reprend tout seul dès que la connexion à distance se termine.",
+                "Mientras alguien esté conectado a este equipo por escritorio remoto o pantalla compartida, Floe no pasa el ratón y el teclado a otros equipos ni los recibe de ellos. Se reanuda solo cuando termina la conexión remota.",
             ],
             M::OtherVersion => [
                 "Another version of Floe is already running",
@@ -1355,6 +1390,7 @@ enum Msg {
     ServerChanged,
     InputDropped,
     CrossUnseen,
+    RemoteSession,
     OtherVersion(Sender<()>),
     /// A note of its own (title, text), told on the sender once shown.
     #[cfg_attr(windows, allow(dead_code))]
@@ -1459,6 +1495,15 @@ pub fn cross_unseen() {
     }
 }
 
+/// Says that this computer's session is used from another computer, so
+/// Floe moves no input to or from other computers until that ends,
+/// whatever `notify` is: nothing else says why.
+pub fn remote_session() {
+    if let Some(tx) = lock(&TO_THREAD).as_ref() {
+        let _ = tx.send(Msg::RemoteSession);
+    }
+}
+
 /// Longest wait in [`other_version_running`] for the notification to be
 /// shown.
 const SHOWN_WAIT: Duration = Duration::from_secs(5);
@@ -1545,6 +1590,9 @@ fn run(rx: Receiver<Msg>, mut backend: Box<dyn Backend>, cancel: impl Fn(u64)) {
                 backend.show(&planner.input_dropped(), planner.cancel_text())
             }
             Some(Msg::CrossUnseen) => backend.show(&planner.cross_unseen(), planner.cancel_text()),
+            Some(Msg::RemoteSession) => {
+                backend.show(&planner.remote_session(), planner.cancel_text())
+            }
             Some(Msg::OtherVersion(done)) => {
                 backend.show(&planner.other_version(), planner.cancel_text());
                 let _ = done.send(());
@@ -4406,6 +4454,8 @@ mod tests {
             M::InputDroppedBody,
             M::CrossUnseen,
             M::CrossUnseenBody,
+            M::RemoteSession,
+            M::RemoteSessionBody,
             M::Cancel,
         ];
         for m in all {
@@ -4458,6 +4508,29 @@ mod tests {
         );
         assert!(body.starts_with("작업 관리자처럼"), "{body}");
         assert_eq!(kind, Kind::Failed);
+    }
+
+    #[test]
+    fn the_remote_session_notice_is_in_the_settings_language() {
+        let mut p = Planner::new(Lang::En, PACE);
+        p.set_lang(Lang::Ko);
+        let Show::Note {
+            title, body, kind, ..
+        } = p.remote_session()
+        else {
+            panic!("not a note");
+        };
+        assert_eq!(title, "원격으로 접속돼 있어 Floe를 잠시 멈췄습니다");
+        assert!(body.starts_with("원격 데스크톱이나 화면 공유로"), "{body}");
+        assert_eq!(kind, Kind::Failed);
+        p.set_lang(Lang::De);
+        let Show::Note { title, .. } = p.remote_session() else {
+            panic!("not a note");
+        };
+        assert_eq!(
+            title,
+            "Floe pausiert, solange dieser Computer aus der Ferne benutzt wird"
+        );
     }
 
     #[test]

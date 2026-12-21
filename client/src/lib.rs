@@ -138,6 +138,17 @@ pub fn may_post_input() -> bool {
     mac::access_granted(false)
 }
 
+/// Whether this session is used from another computer (see
+/// `proto::remote`); not known is taken as not.
+pub(crate) fn remote_session() -> bool {
+    #[cfg(windows)]
+    return windesk::remote_session();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return proto::remote::session() == Some(true);
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    false
+}
+
 /// Runs the client: opens the injector, then connects to the server and
 /// reconnects 2 seconds after each disconnect. Blocks; returns only when the
 /// injector cannot go on (portal refused or closed, libei disconnected).
@@ -202,6 +213,7 @@ pub fn run_with(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientErro
             turn: &windesk::UserTurn::new(),
             grace: session::TURN_GRACE,
             drags: true,
+            remote: &remote_session,
         };
         let r = session::serve_with(&cfg, screen, &inj, &status, &events_tx, &events, &mode);
         drop(inj);
@@ -225,10 +237,13 @@ pub fn run_agent(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientErr
     let (events_tx, events) = std::sync::mpsc::channel();
     let (inj, injector) = win::start(events_tx.clone(), status.clone(), true)?;
     let screen = session::wait_screen(&events)?;
+    // The helper takes its turn only in the session at the console
+    // (`AgentTurn`), not in one used from another computer.
     let mode = session::Mode {
         turn: &windesk::AgentTurn::new(),
         grace: session::TURN_GRACE,
         drags: false,
+        remote: &|| false,
     };
     let r = session::serve_with(&cfg, screen, &inj, &status, &events_tx, &events, &mode);
     drop(inj);

@@ -354,6 +354,7 @@ where
         },
     );
     loop {
+        status.set_remote_session(session_lock::remote());
         if status.quit_requested() {
             log!("quit");
             let _ = net.hub.send(Event::Quit);

@@ -1,9 +1,9 @@
 //! Windows desktops for the turns of the user's client and the input
 //! helper (see `turn`): which desktop gets the input, whether the window in
 //! front there or the one under the cursor drops the user's client's input,
-//! whether this process is in the session at the console, whether the
-//! helper's service runs, and following the input desktop on the injecting
-//! thread (the helper).
+//! whether this process is in the session at the console or one used from
+//! another computer, whether the helper's service runs, and following the
+//! input desktop on the injecting thread (the helper).
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -14,7 +14,8 @@ use windows_sys::Win32::Security::{
     TOKEN_QUERY, TokenIntegrityLevel,
 };
 use windows_sys::Win32::System::RemoteDesktop::{
-    ProcessIdToSessionId, WTSGetActiveConsoleSessionId,
+    ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSClientProtocolType,
+    WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSQuerySessionInformationW,
 };
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_MANAGER_CONNECT,
@@ -29,7 +30,8 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, WindowFromPoint,
+    GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId,
+    SM_REMOTESESSION, WindowFromPoint,
 };
 
 use crate::session::Turn;
@@ -195,6 +197,36 @@ pub(crate) fn on_console() -> bool {
     // SAFETY: plain calls.
     let known = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut mine) } != 0;
     known && mine == unsafe { WTSGetActiveConsoleSessionId() }
+}
+
+/// Whether this session is used from another computer (see
+/// `proto::remote`): `SM_REMOTESESSION`, or a client protocol other than
+/// the console's.
+pub(crate) fn remote_session() -> bool {
+    // SAFETY: a plain call.
+    let metric = unsafe { GetSystemMetrics(SM_REMOTESESSION) };
+    let mut buf: *mut u16 = std::ptr::null_mut();
+    let mut len = 0u32;
+    // SAFETY: Windows allocates the buffer, read as the USHORT it holds when
+    // long enough, and freed here.
+    let protocol = unsafe {
+        if WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            WTS_CURRENT_SESSION,
+            WTSClientProtocolType,
+            &mut buf,
+            &mut len,
+        ) == 0
+            || buf.is_null()
+        {
+            None
+        } else {
+            let p = (len as usize >= size_of::<u16>()).then(|| *buf);
+            WTSFreeMemory(buf.cast());
+            p
+        }
+    };
+    proto::remote::windows(metric, protocol)
 }
 
 /// The state of the input helper's service (`SERVICE_RUNNING` and so on)
