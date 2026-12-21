@@ -11,8 +11,10 @@
 //! the server at the next event and does not let it go over
 //! (`Engine::check_lock`).
 //!
-//! - Windows: the capture thread follows the session's notifications and
-//!   looks at its state each second (`win.rs`, [`windows_held`]).
+//! - Windows: the capture thread follows the session's notifications, and
+//!   a thread of its own looks at its state each second and tells the
+//!   capture thread only when the cursor has to come back (`win.rs`,
+//!   [`windows_held`], [`bring_back`]).
 //! - Linux: logind's `LockedHint` and `Active` of the server's session,
 //!   which GNOME and KDE set while their lock screen is up, looked at every
 //!   [`LOOK_EVERY`].
@@ -95,6 +97,14 @@ pub(crate) fn set(hold: Hold) -> bool {
     }
     let held = hold != Hold::Free;
     LOCKED.swap(held, Ordering::Relaxed) != held
+}
+
+/// Whether the cursor has to be brought back now that [`set`] took `hold`
+/// and said `changed`: only when [`LOCKED`] just turned on. A session that
+/// stays held, or turns free, needs nothing done at once.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn bring_back(changed: bool, hold: Hold) -> bool {
+    changed && hold != Hold::Free
 }
 
 /// Whether a Windows session with this `SessionState` (`WTS_CONNECTSTATE_CLASS`)
@@ -302,5 +312,15 @@ mod tests {
         assert_eq!(hold(true, Some(true)), Hold::Locked);
         assert_eq!(hold(true, None), Hold::Locked);
         assert_eq!(hold(true, Some(false)), Hold::Locked);
+    }
+
+    #[test]
+    fn the_cursor_is_brought_back_only_when_the_hold_just_came_on() {
+        assert!(bring_back(true, Hold::Locked));
+        assert!(bring_back(true, Hold::Remote));
+        assert!(!bring_back(true, Hold::Free));
+        assert!(!bring_back(false, Hold::Locked));
+        assert!(!bring_back(false, Hold::Remote));
+        assert!(!bring_back(false, Hold::Free));
     }
 }

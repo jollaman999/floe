@@ -86,6 +86,11 @@ const WM_DRAG_UP: u32 = WM_APP + 5;
 /// Asks the capture thread to hand the server sink its queued calls, after
 /// the hook that queued them put the cursor where they belong.
 const WM_SINK: u32 = WM_APP + 6;
+/// Posted by the session thread (see [`watch_session`]): the session just
+/// came to hold the cursor on the server, bring it back.
+const WM_SESSION: u32 = WM_APP + 7;
+/// How often the session thread looks at the session.
+const SESSION_EVERY: Duration = Duration::from_secs(1);
 /// The `SendInput` up of each button: button, flags, `mouseData`.
 const BUTTON_UPS: [(u8, u32, u32); 5] = [
     (BUTTON_LEFT, MOUSEEVENTF_LEFTUP, 0),
@@ -1062,19 +1067,46 @@ fn remote_session() -> bool {
 }
 
 /// Looks at whether this session is locked, not the active one, or used
-/// from another computer; once it is, brings the cursor back to the
+/// from another computer, and sets [`session_lock`] for it. Returns true
+/// once it just came to be, when the cursor has to be brought back to the
 /// server. A lock Windows does not tell stays as it was.
-fn follow_session() {
+fn look_at_session() -> bool {
     let locked = session_held().unwrap_or_else(session_lock::was_locked);
     let hold = session_lock::hold(locked, Some(remote_session()));
-    if session_lock::set(hold) && hold != session_lock::Hold::Free {
-        warp(
-            with_ctx(|c| {
-                c.engine.check_lock(&mut c.out);
-                c.flush()
-            })
-            .flatten(),
-        );
+    session_lock::bring_back(session_lock::set(hold), hold)
+}
+
+/// [`look_at_session`], then brings the cursor back when it says so. On
+/// the capture thread.
+fn follow_session() {
+    if look_at_session() {
+        bring_back_cursor();
+    }
+}
+
+/// Brings the cursor back to the server while the session holds it. On the
+/// capture thread.
+fn bring_back_cursor() {
+    warp(
+        with_ctx(|c| {
+            c.engine.check_lock(&mut c.out);
+            c.flush()
+        })
+        .flatten(),
+    );
+}
+
+/// Looks at the session every [`SESSION_EVERY`] until `stop` is dropped, and
+/// posts [`WM_SESSION`] to the capture thread `capture` when the cursor has
+/// to come back. Not on the capture thread: it runs the mouse hook, and
+/// every mouse move of the desktop would wait for the Terminal Services
+/// calls.
+fn watch_session(capture: u32, stop: mpsc::Receiver<()>) {
+    while let Err(mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(SESSION_EVERY) {
+        if look_at_session() {
+            // SAFETY: plain call; the thread may have ended, then it fails.
+            unsafe { PostThreadMessageW(capture, WM_SESSION, 0, 0) };
+        }
     }
 }
 
@@ -1372,7 +1404,6 @@ unsafe extern "system" fn wnd_proc(
             return 0;
         }
         WM_TIMER if wparam == STATS_TIMER => {
-            follow_session();
             let remote = with_ctx(|c| {
                 if c.mouse_hook_lost() {
                     rehook_mouse();
@@ -1872,6 +1903,14 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
     let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
     let _ = log_tx.send("input capture started".into());
     follow_session();
+    let (session_stop, session_rx) = mpsc::channel::<()>();
+    let capture_id = unsafe { GetCurrentThreadId() };
+    let session = thread::Builder::new()
+        .name("capture-session".into())
+        .spawn(move || watch_session(capture_id, session_rx));
+    if let Err(e) = &session {
+        let _ = log_tx.send(format!("cannot follow the session's lock each second: {e}"));
+    }
 
     let mut msg: MSG = unsafe { zeroed() };
     loop {
@@ -1891,6 +1930,10 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
             hand_on_sink_calls();
             continue;
         }
+        if msg.hwnd.is_null() && msg.message == WM_SESSION {
+            bring_back_cursor();
+            continue;
+        }
         if msg.hwnd.is_null() && msg.message == WM_VEIL {
             let remote = with_ctx(|c| c.engine.is_remote()) == Some(true);
             if msg.wParam == 1 && remote {
@@ -1903,6 +1946,10 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
         unsafe { DispatchMessageW(&msg) };
     }
 
+    drop(session_stop);
+    if let Ok(t) = session {
+        let _ = t.join();
+    }
     let_go_of_helper();
     drop(res);
     let released = with_ctx(|c| {
