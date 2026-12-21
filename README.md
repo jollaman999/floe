@@ -352,8 +352,8 @@ the name of the one in use (`default` when not given), and
 
 ## Known limits
 
-- A program that hooks every mouse move of the whole system, such as
-  Volumouse, slows the cursor on both sides. On a Windows client, a stroke
+- A program that hooks every mouse move of the whole system slows the
+  cursor on both sides. On a Windows client, a stroke
   drawn with a button held can lag and cut corners. Closing it fixes that.
 - A server on GNOME up to 50 or KDE Plasma before 6.7 has no clipboard: it
   cannot share its own, and what a client copies cannot be pasted on it. It
