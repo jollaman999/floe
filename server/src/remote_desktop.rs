@@ -17,9 +17,9 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -56,6 +56,8 @@ enum Req {
 static WORKER: OnceLock<Sender<Req>> = OnceLock::new();
 /// What the session can put in so far (see [`Grant`]).
 static GRANTED: AtomicU8 = AtomicU8::new(OPENING);
+/// Told when [`GRANTED`] changes (see [`on_answer`]).
+static ANSWERED: Mutex<Option<Box<dyn Fn() + Send>>> = Mutex::new(None);
 
 const OPENING: u8 = 0;
 const OFF: u8 = 1;
@@ -77,6 +79,20 @@ pub(crate) enum Grant {
 /// desktop's dialog. Returns at once.
 pub(crate) fn open() {
     WORKER.get_or_init(spawn);
+}
+
+/// Calls `f` whenever what the session can put in changes: the dialog was
+/// answered, or the session failed. In place of what was given before.
+pub(crate) fn on_answer(f: Box<dyn Fn() + Send>) {
+    *ANSWERED.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+}
+
+/// Sets [`GRANTED`] and tells [`on_answer`]'s.
+fn set_granted(g: u8) {
+    GRANTED.store(g, Ordering::Release);
+    if let Some(f) = &*ANSWERED.lock().unwrap_or_else(|e| e.into_inner()) {
+        f();
+    }
 }
 
 /// Whether Escape can be put in.
@@ -154,7 +170,7 @@ fn spawn() -> Sender<Req> {
         .spawn(move || work(&rx))
     {
         log!("no remote desktop session: {e}");
-        GRANTED.store(OFF, Ordering::Release);
+        set_granted(OFF);
     }
     tx
 }
@@ -163,7 +179,7 @@ fn work(asked: &Receiver<Req>) {
     let (session, devices) = match Session::open(portal::state_file(TOKEN_FILE).as_deref()) {
         Ok(s) => s,
         Err(e) => {
-            GRANTED.store(OFF, Ordering::Release);
+            set_granted(OFF);
             log!(
                 "no remote desktop session ({e}): a drag of files from a client is not dropped \
                  here, and a drag that crossed to a client is not ended with Escape here"
@@ -172,7 +188,7 @@ fn work(asked: &Receiver<Req>) {
         }
     };
     let g = granted(devices);
-    GRANTED.store(g, Ordering::Release);
+    set_granted(g);
     log!(
         "remote desktop session open (keyboard {}, pointer {})",
         g & KEYBOARD != 0,
@@ -194,7 +210,7 @@ fn work(asked: &Receiver<Req>) {
             Req::Button { code, down } => session.button(code, down),
         };
         if let Err(e) = sent {
-            GRANTED.store(OFF, Ordering::Release);
+            set_granted(OFF);
             log!("remote desktop session: {e}: nothing more is put in through it");
             return;
         }

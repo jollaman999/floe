@@ -4112,6 +4112,8 @@ mod tests {
     struct FakeSink {
         sunk: Mutex<mpsc::Sender<(u64, Option<Vec<(String, Vec<u8>)>>)>>,
         coming: Mutex<mpsc::Sender<clip::files::Finished>>,
+        /// What `drops` says.
+        drops: Arc<AtomicBool>,
     }
 
     impl SinkFiles for FakeSink {
@@ -4139,6 +4141,10 @@ mod tests {
         fn start(&self, _id: u64, _names: Vec<String>, _buttons: u32) {}
 
         fn up(&self, _button: u8) {}
+
+        fn drops(&self) -> bool {
+            self.drops.load(Ordering::Acquire)
+        }
     }
 
     type Sunk = mpsc::Receiver<(u64, Option<Vec<(String, Vec<u8>)>>)>;
@@ -4151,15 +4157,26 @@ mod tests {
 
     /// [`with_sink`], with how the copies come out of the second receiver.
     fn with_sink_told(two: &Two) -> (Sunk, mpsc::Receiver<clip::files::Finished>) {
+        let (sunk, coming, _) = with_sink_dropping(two);
+        (sunk, coming)
+    }
+
+    /// [`with_sink_told`], whose `drops` says what the flag says (true at
+    /// first).
+    fn with_sink_dropping(
+        two: &Two,
+    ) -> (Sunk, mpsc::Receiver<clip::files::Finished>, Arc<AtomicBool>) {
         let (tx, rx) = mpsc::channel();
         let (coming_tx, coming) = mpsc::channel();
+        let drops = Arc::new(AtomicBool::new(true));
         two.script
             .send(Input::Sink(Arc::new(FakeSink {
                 sunk: Mutex::new(tx),
                 coming: Mutex::new(coming_tx),
+                drops: drops.clone(),
             })))
             .unwrap();
-        (rx, coming)
+        (rx, coming, drops)
     }
 
     #[test]
