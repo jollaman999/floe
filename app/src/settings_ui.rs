@@ -67,6 +67,70 @@ fn gap_text(gap: crate::service::Gap, version: Option<&str>, lang: Lang) -> (Str
     (why, button.text(lang))
 }
 
+/// That `n` file copies in progress would be cut off, in `lang`.
+fn copies_cut_text(n: usize, lang: Lang) -> String {
+    if n == 1 {
+        T::CopiesCutOne.text(lang).to_string()
+    } else {
+        T::CopiesCutMany.text(lang).replace("{n}", &n.to_string())
+    }
+}
+
+/// The file copies going (`going`) that saving the form's `role` would
+/// cut off: those of a server or client running here as the other role
+/// (`running`), which starts again as this one. `None` when none would be.
+fn copies_cut(running: Option<&str>, role: Role, going: usize) -> Option<usize> {
+    let role = match role {
+        Role::Server => "server",
+        Role::Client => "client",
+    };
+    (going > 0 && running.is_some_and(|r| r != role)).then_some(going)
+}
+
+/// What would cut off the file copies going, asked first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    /// Saving another role: the running one starts again as that.
+    Role,
+    /// Install again: the running one quits for the program put in place.
+    InstallAgain,
+    /// Uninstall: the running one quits.
+    Uninstall,
+}
+
+/// Over the window: that `n` file copies in progress would be cut off,
+/// then `question`. `Some(true)` once `yes` is pressed, `Some(false)` for
+/// Cancel, `None` until one is.
+fn ask_cut(ctx: &egui::Context, lang: Lang, n: usize, question: T, yes: T) -> Option<bool> {
+    let mut answer = None;
+    egui::Area::new(egui::Id::NULL.with("floe-copies-cut"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_TOP, [0.0, 10.0])
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_max_width((ctx.content_rect().width() - 60.0).clamp(120.0, 520.0));
+                let text = format!("{}\n{}", copies_cut_text(n, lang), question.text(lang));
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(text)
+                            .color(ui.visuals().warn_fg_color)
+                            .strong(),
+                    )
+                    .wrap(),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button(yes.text(lang)).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button(T::Cancel.text(lang)).clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+        });
+    answer
+}
+
 /// How strongly the "Saved" notice shows `elapsed` after the save, 1 down to 0.
 fn saved_opacity(elapsed: Duration) -> f32 {
     let fading = elapsed.saturating_sub(SAVED_SHOWN);
@@ -191,6 +255,13 @@ enum T {
     HelperStopped,
     HelperOtherVersion,
     HelperStillOn,
+    CopiesCutOne,
+    CopiesCutMany,
+    AskRole,
+    AskInstallAgain,
+    AskUninstall,
+    AskUpdate,
+    Change,
     CannotConnect,
     WhyRefused,
     WhyTimedOut,
@@ -451,6 +522,19 @@ impl T {
                 "Turned off, but the helper is still installed.",
                 "꺼 두었지만 도우미가 아직 설치되어 있습니다.",
             ),
+            CopiesCutOne => (
+                "A file copy in progress will be cut off.",
+                "진행 중인 복사 1개가 끊깁니다.",
+            ),
+            CopiesCutMany => (
+                "{n} file copies in progress will be cut off.",
+                "진행 중인 복사 {n}개가 끊깁니다.",
+            ),
+            AskRole => ("Change the role?", "역할을 바꿀까요?"),
+            AskInstallAgain => ("Install again?", "다시 설치할까요?"),
+            AskUninstall => ("Uninstall?", "삭제할까요?"),
+            AskUpdate => ("Install the update?", "업데이트를 설치할까요?"),
+            Change => ("Change", "바꾸기"),
             CannotConnect => ("Cannot connect ({why})", "연결할 수 없음({why})"),
             WhyRefused => ("refused", "거부됨"),
             WhyTimedOut => ("no answer", "응답 없음"),
@@ -1278,6 +1362,55 @@ impl T {
                 "Désactivé, mais l'assistant est encore installé.",
                 "Desactivado, pero el asistente sigue instalado.",
             ],
+            CopiesCutOne => [
+                "進行中のファイルのコピー 1 件が中断されます。",
+                "正在进行的 1 个文件复制将被中断。",
+                "正在進行的 1 個檔案複製將被中斷。",
+                "Eine laufende Dateikopie wird abgebrochen.",
+                "Une copie de fichiers en cours sera interrompue.",
+                "Se cortará una copia de archivos en curso.",
+            ],
+            CopiesCutMany => [
+                "進行中のファイルのコピー {n} 件が中断されます。",
+                "正在进行的 {n} 个文件复制将被中断。",
+                "正在進行的 {n} 個檔案複製將被中斷。",
+                "{n} laufende Dateikopien werden abgebrochen.",
+                "{n} copies de fichiers en cours seront interrompues.",
+                "Se cortarán {n} copias de archivos en curso.",
+            ],
+            AskRole => [
+                "役割を変更しますか？",
+                "要更改角色吗？",
+                "要變更角色嗎？",
+                "Rolle wechseln?",
+                "Changer de rôle ?",
+                "¿Cambiar el rol?",
+            ],
+            AskInstallAgain => [
+                "再インストールしますか？",
+                "要重新安装吗？",
+                "要重新安裝嗎？",
+                "Erneut installieren?",
+                "Réinstaller ?",
+                "¿Reinstalar?",
+            ],
+            AskUninstall => [
+                "アンインストールしますか？",
+                "要卸载吗？",
+                "要解除安裝嗎？",
+                "Deinstallieren?",
+                "Désinstaller ?",
+                "¿Desinstalar?",
+            ],
+            AskUpdate => [
+                "アップデートをインストールしますか？",
+                "要安装更新吗？",
+                "要安裝更新嗎？",
+                "Update installieren?",
+                "Installer la mise à jour ?",
+                "¿Instalar la actualización?",
+            ],
+            Change => ["変更する", "更改", "變更", "Wechseln", "Changer", "Cambiar"],
             CannotConnect => [
                 "接続できません（{why}）",
                 "无法连接（{why}）",
@@ -2245,6 +2378,11 @@ pub struct SettingsApp {
     install_note: Option<String>,
     /// The lock screen helper as last looked at (Windows client).
     helper: Option<(Instant, crate::service::State)>,
+    /// What waits for the user's word, as it would cut off this many file
+    /// copies in progress.
+    asking: Option<(Ask, usize)>,
+    /// Set while saving what the user said may cut off the copies.
+    cut_ok: bool,
     /// Held while the window is open: another `floe settings` connects to
     /// bring this one to the front instead of opening a second window.
     single: Option<Single>,
@@ -2368,6 +2506,8 @@ impl SettingsApp {
             autostart: crate::install::autostart_enabled(),
             install_note: None,
             helper: None,
+            asking: None,
+            cut_ok: false,
             show_secret: false,
             selected: 0,
             drag: None,
@@ -2435,6 +2575,18 @@ impl SettingsApp {
         // [`Self::look_at_file`].
         self.look_at_file();
         if self.outside {
+            return false;
+        }
+        // Another role starts the running one again: asked first while it
+        // has copies going.
+        if !self.cut_ok
+            && let Some(n) = copies_cut(
+                crate::live::running_role().as_deref(),
+                self.form.role,
+                crate::live::copies_going(),
+            )
+        {
+            self.asking = Some((Ask::Role, n));
             return false;
         }
         let Some(path) = &self.path else {
@@ -3510,11 +3662,20 @@ impl SettingsApp {
                 } else {
                     T::Install
                 };
+                // Installed already, the running one quits for the program
+                // put in place, and so it does to uninstall: asked first
+                // while it has copies going.
                 if ui.button(t(label)).clicked() {
-                    self.install_now();
+                    match crate::live::copies_going() {
+                        n if installed && n > 0 => self.asking = Some((Ask::InstallAgain, n)),
+                        _ => self.install_now(),
+                    }
                 }
                 if installed && ui.button(t(T::Uninstall)).clicked() {
-                    self.uninstall_now();
+                    match crate::live::copies_going() {
+                        0 => self.uninstall_now(),
+                        n => self.asking = Some((Ask::Uninstall, n)),
+                    }
                 }
             });
             if crate::service::available() && self.form.role == Role::Client {
@@ -3536,10 +3697,13 @@ impl SettingsApp {
             Role::Client => "client",
         };
         let first = !crate::install::installed();
-        // The port and role on the form are what install uses.
+        // The port and role on the form are what install uses. Installed
+        // already, the running one quits all the same, as was asked.
         if self.can_save() {
             self.changed_at = None;
+            self.cut_ok = !first;
             self.save();
+            self.cut_ok = false;
         }
         let (r, started) = crate::install::run_install(role);
         let installed = r.is_ok();
@@ -3779,6 +3943,39 @@ impl SettingsApp {
             self.keep_mine();
         }
     }
+
+    /// Asks before what would cut off the file copies going
+    /// ([`Self::asking`]), and does it or not as answered.
+    fn draw_asking(&mut self, ctx: &egui::Context) {
+        let Some((ask, n)) = self.asking else {
+            return;
+        };
+        let (question, yes) = match ask {
+            Ask::Role => (T::AskRole, T::Change),
+            Ask::InstallAgain => (T::AskInstallAgain, T::InstallAgain),
+            Ask::Uninstall => (T::AskUninstall, T::Uninstall),
+        };
+        let Some(go) = ask_cut(ctx, self.lang, n, question, yes) else {
+            return;
+        };
+        self.asking = None;
+        match (ask, go) {
+            (Ask::Role, true) => {
+                self.cut_ok = true;
+                let saved = self.save();
+                self.cut_ok = false;
+                if saved {
+                    self.changed_at = None;
+                    self.start_when_ready();
+                }
+            }
+            // Back to the role that runs: nothing is left to save.
+            (Ask::Role, false) => self.form.role = self.loaded.role,
+            (Ask::InstallAgain, true) => self.install_now(),
+            (Ask::Uninstall, true) => self.uninstall_now(),
+            (_, false) => {}
+        }
+    }
 }
 
 /// Lays out the whole window in `ui`.
@@ -3807,6 +4004,7 @@ pub fn layout(app: &mut SettingsApp, ui: &mut egui::Ui) {
     });
     app.draw_notice(ui.ctx());
     app.draw_outside(ui.ctx());
+    app.draw_asking(ui.ctx());
     app.fit_content(ui.ctx());
     app.esc_taken |= egui::Popup::is_any_open(ui.ctx());
 }
@@ -4699,6 +4897,9 @@ struct InfoApp {
     /// The lock screen helper as last looked at, and what updating it said.
     helper: Option<(Instant, crate::service::State)>,
     helper_note: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// The release to install once the user says the file copies going,
+    /// this many, may be cut off: the running one starts again.
+    asking_update: Option<(crate::update::Release, usize)>,
 }
 
 /// What the info window knows of updates.
@@ -4785,6 +4986,8 @@ impl eframe::App for InfoApp {
             .filter(|s| s.on);
         ctx.request_repaint_after(Duration::from_secs(1));
         let t = |k: T| k.text(self.lang);
+        // The release whose Install was pressed in this frame.
+        let mut chosen: Option<crate::update::Release> = None;
         let line = |ui: &mut egui::Ui, key: &str, value: &str| {
             ui.label(egui::RichText::new(key).weak());
             let value_w = ui.available_width();
@@ -4876,14 +5079,7 @@ impl eframe::App for InfoApp {
                                         r.version
                                     ));
                                     if ui.button(t(T::InstallVersion)).clicked() {
-                                        *self.update.lock().unwrap_or_else(|e| e.into_inner()) =
-                                            UpdateState::Installing;
-                                        run_update(&self.update, &ctx, move || {
-                                            match crate::update::install(&r) {
-                                                Ok(()) => UpdateState::Done,
-                                                Err(e) => UpdateState::Failed(e),
-                                            }
-                                        });
+                                        chosen = Some(r);
                                     }
                                 }
                                 UpdateState::Installing => {
@@ -4978,7 +5174,7 @@ impl eframe::App for InfoApp {
                                 && let UpdateState::Available(r) = state
                                 && ui.button(t(T::InstallVersion)).clicked()
                             {
-                                install_update(&self.update, &ctx, r);
+                                chosen = Some(r);
                             }
                         }
                     });
@@ -4987,6 +5183,22 @@ impl eframe::App for InfoApp {
             // it, as where the next widget would go.
             out.inner_rect.top() + out.content_size.y + ui.spacing().item_spacing.y
         });
+        // The running one starts again on the new program: asked first
+        // while it has copies going.
+        if let Some(r) = chosen {
+            match crate::live::copies_going() {
+                0 => install_update(&self.update, &ctx, r),
+                n => self.asking_update = Some((r, n)),
+            }
+        }
+        if let Some((r, n)) = self.asking_update.clone()
+            && let Some(go) = ask_cut(&ctx, self.lang, n, T::AskUpdate, T::InstallVersion)
+        {
+            self.asking_update = None;
+            if go {
+                install_update(&self.update, &ctx, r);
+            }
+        }
         // As tall as what it shows: no empty space below, and no taller
         // than the settings window gets on this monitor.
         // Checked against the window's real height, again after a while: a
@@ -5060,6 +5272,7 @@ pub fn run_info() -> ExitCode {
         update: Default::default(),
         helper: None,
         helper_note: Default::default(),
+        asking_update: None,
     };
     let r = eframe::run_native(
         TITLE,
@@ -5342,6 +5555,55 @@ mod tests {
             "도우미가 다른 버전입니다: ?"
         );
         assert_eq!(gap_text(Gap::StillOn, None, Lang::En).1, "Uninstall");
+    }
+
+    #[test]
+    fn copies_going_are_asked_about_only_when_another_role_would_cut_them() {
+        assert_eq!(copies_cut(Some("server"), Role::Client, 3), Some(3));
+        assert_eq!(copies_cut(Some("client"), Role::Server, 1), Some(1));
+        assert_eq!(
+            copies_cut(Some("client"), Role::Client, 3),
+            None,
+            "same role"
+        );
+        assert_eq!(
+            copies_cut(Some("server"), Role::Client, 0),
+            None,
+            "none going"
+        );
+        assert_eq!(copies_cut(None, Role::Client, 3), None, "none runs");
+        assert_eq!(
+            copies_cut_text(1, Lang::En),
+            "A file copy in progress will be cut off."
+        );
+        assert_eq!(
+            copies_cut_text(3, Lang::En),
+            "3 file copies in progress will be cut off."
+        );
+        assert_eq!(
+            copies_cut_text(3, Lang::Ko),
+            "진행 중인 복사 3개가 끊깁니다."
+        );
+        assert_eq!(
+            copies_cut_text(1, Lang::Ko),
+            "진행 중인 복사 1개가 끊깁니다."
+        );
+        for lang in Lang::ALL {
+            let many = copies_cut_text(12, lang);
+            assert!(
+                many.contains("12") && !many.contains('{'),
+                "{lang:?}: {many}"
+            );
+            for q in [
+                T::AskRole,
+                T::AskInstallAgain,
+                T::AskUninstall,
+                T::AskUpdate,
+            ] {
+                assert!(q.text(lang).ends_with(['?', '？']), "{lang:?} {q:?}");
+            }
+            assert!(!T::Change.text(lang).is_empty());
+        }
     }
 
     #[test]

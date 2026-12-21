@@ -1318,6 +1318,22 @@ impl Drop for Files {
     }
 }
 
+/// The copies of every [`Files`] of this process still going: queued or
+/// being sent, and being received (also those offered that wait for their
+/// turn on the sender). What quitting now would cut off.
+pub fn copies_going() -> usize {
+    let all: Vec<Arc<Shared>> = lock(&ALL).iter().filter_map(Weak::upgrade).collect();
+    all.iter().map(|s| going_in(s)).sum()
+}
+
+fn going_in(s: &Shared) -> usize {
+    let sending = {
+        let out = lock(&s.out);
+        out.queue.len() + out.active.len()
+    };
+    sending + lock(&s.incoming).copies.len()
+}
+
 /// [`Files::quit`] of every [`Files`] of this process: for the program
 /// ending by the user's word, before it goes. Every one, also those of
 /// another server or client in the same process (tests).
@@ -2700,6 +2716,37 @@ pub(crate) mod tests {
             a.route(vec![(crate::MIME_TEXT.to_owned(), b"t".to_vec())]),
             Some((2, vec![(crate::MIME_TEXT.to_owned(), b"t".to_vec())]))
         );
+    }
+
+    #[test]
+    fn the_copies_going_are_those_queued_sent_and_coming_in() {
+        let t = TempDir::new("going");
+        let f = Files::new(t.path().join("in"), Box::new(|_| {}));
+        assert_eq!(going_in(&f.shared), 0);
+        lock(&f.shared.out).queue.push_back(Queued {
+            id: 1,
+            paths: Vec::new(),
+            drag: false,
+            seq: 0,
+            feed: None,
+        });
+        lock(&f.shared.out).active.push(Active {
+            id: 2,
+            drag: true,
+            stop: None,
+        });
+        lock(&f.shared.incoming)
+            .copies
+            .push(Taking::starting(3, 0, 0, &[("a.txt".into(), 1)]));
+        assert_eq!(going_in(&f.shared), 3);
+        assert!(
+            copies_going() >= 3,
+            "this one is among those of the process"
+        );
+        lock(&f.shared.out).queue.clear();
+        lock(&f.shared.out).active.clear();
+        lock(&f.shared.incoming).copies.clear();
+        assert_eq!(going_in(&f.shared), 0);
     }
 
     #[test]

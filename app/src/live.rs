@@ -1,6 +1,6 @@
 //! What a running server or client is doing, for the settings window: its
-//! link state, the priority its input threads got and the other side's Floe
-//! version, written to a small file every second. The file holds no words
+//! link state, the priority its input threads got, the other side's Floe
+//! version and the file copies going, written to a small file every second. The file holds no words
 //! of a language: the window reading it says the state in its own.
 
 use std::fs::{self, File};
@@ -219,7 +219,9 @@ fn publish_to(path: PathBuf, role: tray::Role, status: Arc<Status>) -> Publisher
             while !stop.load(Ordering::Acquire) {
                 let snap = status.snapshot();
                 let prio = proto::prio::encode(&proto::prio::threads());
-                let _ = write_private(&path, status_text(role, &snap, &prio).as_bytes());
+                let copies = clip::files::copies_going();
+                let text = status_text(role, &snap, &prio, copies);
+                let _ = write_private(&path, text.as_bytes());
                 let mut waited = Duration::ZERO;
                 while waited < EVERY && !stop.load(Ordering::Acquire) {
                     thread::sleep(STOP_POLL);
@@ -243,14 +245,15 @@ pub fn clear() {
 
 /// The whole status file for `role` in state `s`, with the input threads'
 /// priority line `prio`: the role (`server` or `client`), the link
-/// ([`link_line`]), the other end, the priority, then [`versions_lines`].
-fn status_text(role: tray::Role, s: &Snapshot, prio: &str) -> String {
+/// ([`link_line`]), the other end, the priority, then [`versions_lines`],
+/// then the number of file copies going (`copies`).
+fn status_text(role: tray::Role, s: &Snapshot, prio: &str, copies: usize) -> String {
     let role = match role {
         tray::Role::Server => "server",
         tray::Role::Client => "client",
     };
     format!(
-        "{role}\n{}\n{}\n{prio}\n{}\n",
+        "{role}\n{}\n{}\n{prio}\n{}\n{copies}\n",
         link_line(s),
         field(&s.peer),
         versions_lines(s)
@@ -429,6 +432,21 @@ pub fn running_role() -> Option<String> {
     Some(read_raw()?.lines().next()?.to_string())
 }
 
+/// The file copies the running one has going, which quitting or starting
+/// it again would cut off; 0 when none runs.
+pub fn copies_going() -> usize {
+    read_raw().map_or(0, |t| copies_of(&t))
+}
+
+/// The copies going of the whole status file `text`; 0 for one written by
+/// a Floe from before they were written.
+fn copies_of(text: &str) -> usize {
+    text.lines()
+        .nth(6)
+        .and_then(|l| l.trim().parse().ok())
+        .unwrap_or(0)
+}
+
 /// The info window's line on the input threads' priority: its label and
 /// value in `lang`, if a server or client runs and raised any. Threads
 /// with the same outcome share a line.
@@ -580,7 +598,7 @@ mod tests {
         }
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.starts_with("server\n"), "{text:?}");
-        assert_eq!(text.lines().count(), 6, "{text:?}");
+        assert_eq!(text.lines().count(), 7, "{text:?}");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -622,10 +640,28 @@ mod tests {
     }
 
     #[test]
+    fn the_copies_going_are_read_back_and_none_from_an_older_file() {
+        let s = Status::new();
+        s.set_connected("desk (10.0.0.2)");
+        let text = status_text(tray::Role::Client, &s.snapshot(), "", 3);
+        assert_eq!(copies_of(text.trim()), 3);
+        assert_eq!(versions_of(text.trim()), versions_of(&text));
+        assert_eq!(
+            running_of(text.trim(), Lang::En).map(|r| r.role),
+            Some("client".into())
+        );
+        let none = status_text(tray::Role::Server, &Status::new().snapshot(), "", 0);
+        assert_eq!(copies_of(none.trim()), 0);
+        // A Floe from before wrote six lines, read trimmed.
+        let older: Vec<&str> = text.lines().take(6).collect();
+        assert_eq!(copies_of(older.join("\n").trim()), 0);
+    }
+
+    #[test]
     fn the_window_says_the_state_in_its_own_language() {
         let s = Status::new();
         s.set_connected("desk (10.0.0.2)");
-        let text = status_text(tray::Role::Server, &s.snapshot(), "");
+        let text = status_text(tray::Role::Server, &s.snapshot(), "", 0);
         let run = |lang| running_of(text.trim(), lang).unwrap();
         assert_eq!(
             run(Lang::En),
@@ -653,7 +689,7 @@ mod tests {
         ] {
             snap.state = state;
             snap.rate = rate;
-            let text = status_text(tray::Role::Client, &snap, "");
+            let text = status_text(tray::Role::Client, &snap, "", 0);
             assert_eq!(snapshot_of(text.trim()), Some(snap.clone()), "{text:?}");
         }
 
@@ -662,7 +698,7 @@ mod tests {
         snap.peer = "10.0.0.1:24900".into();
         for (rate, shown) in [(Rate::Live(1000), "1000 Hz"), (Rate::Last(125), "125 Hz")] {
             snap.rate = rate;
-            let r = running_of(&status_text(tray::Role::Client, &snap, ""), Lang::En).unwrap();
+            let r = running_of(&status_text(tray::Role::Client, &snap, "", 0), Lang::En).unwrap();
             assert!(r.status.contains(shown), "{r:?}");
             assert_eq!(r.title, "Connected \u{b7} Server: 10.0.0.1:24900", "{r:?}");
         }
@@ -670,18 +706,18 @@ mod tests {
         snap.error = "Cannot connect to h:1:\tno".into();
         snap.failure = Failure::ServerChanged;
         snap.rate = Rate::Unknown;
-        let back = snapshot_of(status_text(tray::Role::Client, &snap, "").trim()).unwrap();
+        let back = snapshot_of(status_text(tray::Role::Client, &snap, "", 0).trim()).unwrap();
         assert_eq!(back.error, "Cannot connect to h:1: no");
         assert_eq!(back.failure, Failure::ServerChanged);
         assert_eq!(
-            running_of(&status_text(tray::Role::Client, &snap, ""), Lang::En)
+            running_of(&status_text(tray::Role::Client, &snap, "", 0), Lang::En)
                 .unwrap()
                 .status,
             "The server's identity changed: pair again"
         );
 
         // Nothing after the state: its empty fields went with the trim.
-        let waiting = status_text(tray::Role::Server, &Status::new().snapshot(), "");
+        let waiting = status_text(tray::Role::Server, &Status::new().snapshot(), "", 0);
         assert_eq!(
             running_of(waiting.trim(), Lang::De).unwrap().status,
             "Warte auf den Client"
@@ -707,11 +743,11 @@ mod tests {
             "Cannot connect to 10.0.0.1:24900: i/o error: Connection refused (os error 111)";
         for (f, _) in FAILURES {
             s.set_failed(f, error);
-            let text = status_text(tray::Role::Client, &s.snapshot(), "");
+            let text = status_text(tray::Role::Client, &s.snapshot(), "", 0);
             assert_eq!(snapshot_of(text.trim()).unwrap().failure, f);
         }
         s.set_failed(Failure::Refused, error);
-        let text = status_text(tray::Role::Client, &s.snapshot(), "");
+        let text = status_text(tray::Role::Client, &s.snapshot(), "", 0);
         let ko = running_of(text.trim(), Lang::Ko).unwrap();
         assert_eq!(
             ko.status,
@@ -739,7 +775,7 @@ mod tests {
         // Another failure: the error is the state, said once, its first
         // words in the window's language.
         s.set_error(error);
-        let text = status_text(tray::Role::Client, &s.snapshot(), "");
+        let text = status_text(tray::Role::Client, &s.snapshot(), "", 0);
         let other = running_of(text.trim(), Lang::Ko).unwrap();
         assert_eq!(
             (other.status.as_str(), other.detail),
@@ -752,7 +788,7 @@ mod tests {
         assert_eq!((en.status.as_str(), en.detail), (error, None));
         // An error of another form stays as it is.
         s.set_error("bind 0.0.0.0:24900: in use");
-        let text = status_text(tray::Role::Server, &s.snapshot(), "");
+        let text = status_text(tray::Role::Server, &s.snapshot(), "", 0);
         assert_eq!(
             running_of(text.trim(), Lang::Ko).unwrap().status,
             "bind 0.0.0.0:24900: in use"
@@ -774,7 +810,7 @@ mod tests {
             },
         );
         assert!(!waited);
-        let text = status_text(tray::Role::Server, &s.snapshot(), "");
+        let text = status_text(tray::Role::Server, &s.snapshot(), "", 0);
         let ko = running_of(text.trim(), Lang::Ko).unwrap();
         assert!(
             ko.status.starts_with("손쉬운 사용 권한을 기다리는 중"),
@@ -786,7 +822,7 @@ mod tests {
         let c = Status::new();
         c.set_connecting("10.0.0.1:24900");
         c.set_error("Cannot connect to 10.0.0.1:24900: i/o error: Host is down (os error 64)");
-        let text = status_text(tray::Role::Client, &c.snapshot(), "");
+        let text = status_text(tray::Role::Client, &c.snapshot(), "", 0);
         assert_eq!(
             running_of(text.trim(), Lang::Ja).unwrap().status,
             "10.0.0.1:24900 に接続できません: i/o error: Host is down (os error 64)"
@@ -802,7 +838,7 @@ mod tests {
             "Cannot connect to 10.0.0.1:24900: i/o error: Connection reset by peer (os error 104)";
         let text = |f| {
             s.set_failed(f, error);
-            status_text(tray::Role::Client, &s.snapshot(), "")
+            status_text(tray::Role::Client, &s.snapshot(), "", 0)
         };
         let closed = text(Failure::Closed);
         let run = |lang| running_of(closed.trim(), lang).unwrap();
@@ -850,7 +886,7 @@ mod tests {
         // A server's state is as it was.
         let server = Status::new();
         server.set_connected("desk (10.0.0.2)");
-        let text = status_text(tray::Role::Server, &server.snapshot(), "");
+        let text = status_text(tray::Role::Server, &server.snapshot(), "", 0);
         assert_eq!(
             running_of(text.trim(), Lang::Ko).unwrap().title,
             "연결됨 \u{b7} 클라이언트: desk (10.0.0.2)"
