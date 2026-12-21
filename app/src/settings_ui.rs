@@ -10476,7 +10476,10 @@ mod tests {
         assert!(app.save(), "{:?}", app.error());
         let said: Vec<_> = app.notices().into_iter().map(|n| n.0).collect();
         assert_eq!(said, ["Saved", "broke"]);
+        // Both times are set anew here: save() may take long under load,
+        // and "500 ms ago" from before it is then older than a second ago.
         app.saved_at = Some(ago(Duration::from_secs(1)));
+        app.toast.as_mut().unwrap().at = ago(Duration::from_millis(500));
         let said: Vec<_> = app.notices().into_iter().map(|n| n.0).collect();
         assert_eq!(said, ["broke", "Saved"]);
         // Gone with time.
