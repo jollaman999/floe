@@ -81,6 +81,7 @@ const SECRET_GROUP_LEN: usize = 5;
 const QUIT_WAIT: Duration = Duration::from_secs(3);
 
 fn main() -> ExitCode {
+    log_panics_whole();
     // Remembered before an update can replace the program's file.
     let _ = proto::exe::current_exe();
     // For this process only: the windows it opens do not get it.
@@ -593,7 +594,86 @@ fn with_tray(
     // nothing does from now on.
     clip::files::remove_kept_asked();
     let _ = std::io::Write::flush(&mut std::io::stderr());
+    let _written = panics_written(&PANIC_WRITE, PANIC_WRITE_WAIT);
     std::process::exit(if code == ExitCode::SUCCESS { 0 } else { 1 })
+}
+
+/// Held while a panic message is written, and by the process as it ends
+/// ([`panics_written`]): a thread that panics just as the process ends
+/// writes its whole message first.
+static PANIC_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Longest the end of the process waits for a panic message being written.
+const PANIC_WRITE_WAIT: Duration = Duration::from_secs(2);
+
+/// Writes the message of every panic to the standard error (the log file)
+/// in one piece, under [`PANIC_WRITE`]. Rust's own writes a long message in
+/// parts, and the process ending in between left only `thread '` of one.
+fn log_panics_whole() {
+    std::panic::set_hook(Box::new(|info| {
+        let backtrace = std::backtrace::Backtrace::capture();
+        let backtrace = (backtrace.status() == std::backtrace::BacktraceStatus::Captured)
+            .then(|| backtrace.to_string());
+        let text = panic_text(
+            thread::current().name(),
+            info.location(),
+            panic_message(info.payload()),
+            backtrace.as_deref(),
+        );
+        let _writing = PANIC_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = std::io::Write::write_all(&mut std::io::stderr().lock(), text.as_bytes());
+    }));
+}
+
+/// What a panic carries, as text.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s
+    } else {
+        "Box<dyn Any>"
+    }
+}
+
+/// The whole message of a panic of the thread `name` at `location`, as
+/// Rust's own says it, with `backtrace` when one was taken.
+fn panic_text(
+    name: Option<&str>,
+    location: Option<&std::panic::Location<'_>>,
+    msg: &str,
+    backtrace: Option<&str>,
+) -> String {
+    let name = name.unwrap_or("<unnamed>");
+    let mut text = match location {
+        Some(l) => format!("\nthread '{name}' panicked at {l}:\n{msg}\n"),
+        None => format!("\nthread '{name}' panicked:\n{msg}\n"),
+    };
+    if let Some(b) = backtrace {
+        text.push_str("stack backtrace:\n");
+        text.push_str(b);
+        if !b.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    text
+}
+
+/// Waits up to `wait` for a panic message being written under `lock` to be
+/// all out, then holds `lock`: a panic after that writes nothing, as the
+/// process is ending. `None` when the wait ran out.
+fn panics_written(
+    lock: &'static std::sync::Mutex<()>,
+    wait: Duration,
+) -> Option<std::sync::MutexGuard<'static, ()>> {
+    let until = Instant::now() + wait;
+    loop {
+        match lock.try_lock() {
+            Ok(g) => return Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) if Instant::now() >= until => return None,
+            Err(std::sync::TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(5)),
+        }
+    }
 }
 
 /// A stop signal (`SIGTERM` at logout, from systemd or `kill`; `SIGINT`
@@ -921,6 +1001,69 @@ fn start_again(command: &str, reopen: settings_ui::OpenWindows) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panic_is_told_whole_with_its_thread_and_place() {
+        let at = std::panic::Location::caller();
+        let long = "x".repeat(4000);
+        let text = panic_text(Some("server-sink"), Some(at), &long, None);
+        assert_eq!(
+            text,
+            format!(
+                "\nthread 'server-sink' panicked at {}:{}:{}:\n{long}\n",
+                at.file(),
+                at.line(),
+                at.column()
+            )
+        );
+        assert_eq!(
+            panic_text(None, None, "boom", Some("   0: main")),
+            "\nthread '<unnamed>' panicked:\nboom\nstack backtrace:\n   0: main\n"
+        );
+        let s: Box<dyn std::any::Any + Send> = Box::new("static");
+        assert_eq!(panic_message(&*s), "static");
+        let s: Box<dyn std::any::Any + Send> = Box::new(String::from("owned"));
+        assert_eq!(panic_message(&*s), "owned");
+        let s: Box<dyn std::any::Any + Send> = Box::new(7u8);
+        assert_eq!(panic_message(&*s), "Box<dyn Any>");
+    }
+
+    #[test]
+    fn the_process_ends_once_a_panic_message_being_written_is_out() {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let (held, released) = mpsc::channel();
+        let writer = thread::spawn(move || {
+            let _writing = LOCK.lock().unwrap();
+            held.send(()).unwrap();
+            thread::sleep(Duration::from_millis(300));
+        });
+        released.recv().unwrap();
+        let start = Instant::now();
+        let ending = panics_written(&LOCK, Duration::from_secs(30));
+        assert!(ending.is_some());
+        assert!(
+            start.elapsed() >= Duration::from_millis(250),
+            "{:?}",
+            start.elapsed()
+        );
+        writer.join().unwrap();
+
+        // A write that never ends holds the end up only as long as given.
+        drop(ending);
+        let (held, released) = mpsc::channel();
+        let (stop, stopped) = mpsc::channel::<()>();
+        let writer = thread::spawn(move || {
+            let _writing = LOCK.lock().unwrap();
+            held.send(()).unwrap();
+            let _ = stopped.recv();
+        });
+        released.recv().unwrap();
+        let start = Instant::now();
+        assert!(panics_written(&LOCK, Duration::from_millis(100)).is_none());
+        assert!(start.elapsed() < Duration::from_secs(10));
+        drop(stop);
+        writer.join().unwrap();
+    }
 
     #[test]
     fn a_new_start_keeps_the_log_before_and_a_restart_writes_after_it() {
