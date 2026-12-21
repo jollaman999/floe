@@ -314,9 +314,9 @@ from the tray menu. What you save applies at once to the running server or
 client. The server and the client both use TCP and UDP on the port: allow
 incoming traffic on the server, and outgoing traffic on the client.
 
-Where OpenGL 2.0 is missing, as over Remote Desktop or in a virtual machine
-without a graphics driver, the windows are drawn with wgpu instead (Direct3D 12
-or Vulkan, else a software renderer such as WARP). On Windows, a window left
+On Windows, where OpenGL 2.0 is missing, as over Remote Desktop or in a
+virtual machine without a graphics driver, the windows are drawn with wgpu and
+Direct3D 12 instead (its WARP software renderer where no driver is). A window left
 open while the session moves between the console and a remote desktop opens
 again by itself, where it was and with what was typed in it. If no way of
 drawing works, Floe says why in a message box (a notification on Linux and

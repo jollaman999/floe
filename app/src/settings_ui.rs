@@ -5021,6 +5021,16 @@ fn set_inner_size(ctx: &egui::Context, size: egui::Vec2) {
 /// [`next_renderer`] for when wgpu draws instead.
 const RENDERER: eframe::Renderer = eframe::Renderer::Glow;
 
+/// What draws a window that OpenGL could not: wgpu (Direct3D 12, else its
+/// software adapter WARP) on Windows, where OpenGL 2.0 is missing over
+/// Remote Desktop and in a virtual machine without a graphics driver.
+/// Nothing on Linux and macOS, whose OpenGL has a software renderer of its
+/// own (Mesa's llvmpipe, Apple's).
+#[cfg(windows)]
+const NOT_GL: Option<eframe::Renderer> = Some(eframe::Renderer::Wgpu);
+#[cfg(not(windows))]
+const NOT_GL: Option<eframe::Renderer> = None;
+
 /// The info window: the program and what the running server or client does,
 /// read once a second.
 struct InfoApp {
@@ -5798,23 +5808,22 @@ const OPEN_FAILURES: usize = 3;
 /// What to draw a window with next, after it was drawn with `drawn` and
 /// came to `opened`, the `failures`-th error in a row; `None` when it stays
 /// closed. OpenGL where it works: wgpu on Windows flashed the window white.
-/// wgpu (Direct3D 12 or Vulkan, else a software adapter such as WARP) where
-/// OpenGL 2.0 is missing: Remote Desktop, a virtual machine without a
-/// graphics driver.
+/// [`NOT_GL`] where OpenGL 2.0 is missing.
 fn next_renderer(
     opened: &Opened,
     drawn: eframe::Renderer,
     failures: usize,
 ) -> Option<eframe::Renderer> {
-    use eframe::Renderer::{Glow, Wgpu};
+    use eframe::Renderer::Glow;
     match &opened.result {
         Ok(()) if opened.again => Some(Glow),
         Ok(()) => None,
         Err(_) if failures >= OPEN_FAILURES || opened.no_loop => None,
-        Err(_) if drawn == Glow => Some(Wgpu),
-        // wgpu did not start either: there is nothing else to draw with.
+        Err(_) if drawn == Glow && NOT_GL.is_some() => NOT_GL,
+        // The window did not start with wgpu either, or OpenGL has nothing
+        // after it: there is nothing else to draw with.
         Err(_) if !opened.created => None,
-        // Drawing with wgpu broke off: OpenGL may work again.
+        // Drawing broke off after the window came: OpenGL may work again.
         Err(_) => Some(Glow),
     }
 }
@@ -6032,9 +6041,10 @@ fn not_opened_text(
         E::NoSettingsWindow
     };
     let mut parts = Vec::new();
-    if errors
-        .iter()
-        .any(|e| e.to_ascii_lowercase().contains("opengl 2.0"))
+    if NOT_GL.is_some()
+        && errors
+            .iter()
+            .any(|e| e.to_ascii_lowercase().contains("opengl 2.0"))
     {
         parts.push(E::NoOpenGl.text(lang).to_string());
     }
@@ -7392,6 +7402,40 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
+    fn a_window_is_drawn_with_opengl_alone_on_linux_and_macos() {
+        use eframe::Renderer::Glow;
+        const NO_GL: &str = "egui_glow: OpenGL: egui_glow requires opengl 2.0+. ";
+        assert_eq!(
+            opened_in_turn(vec![(Ok(()), true, false)]),
+            (vec![Glow], Ok(()))
+        );
+        // No OpenGL 2.0: nothing else to draw with, the error to be told.
+        assert_eq!(
+            opened_in_turn(vec![(Err(NO_GL), false, false)]),
+            (vec![Glow], Err(vec![NO_GL.into()]))
+        );
+        assert_eq!(
+            opened_in_turn(vec![(Ok(()), true, true), (Err(NO_GL), false, false)]),
+            (vec![Glow, Glow], Err(vec![NO_GL.into()]))
+        );
+        // Drawing broke off after the window came: OpenGL again, and not
+        // forever.
+        assert_eq!(
+            opened_in_turn(vec![
+                (Err("context lost"), true, false),
+                (Ok(()), true, false),
+            ]),
+            (vec![Glow, Glow], Ok(()))
+        );
+        assert_eq!(
+            opened_in_turn(vec![(Err("context lost"), true, false); 3]),
+            (vec![Glow; 3], Err(vec!["context lost".into(); 3]))
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn a_window_falls_back_to_wgpu_only_where_opengl_fails() {
         use eframe::Renderer::{Glow, Wgpu};
         const NO_GL: &str = "egui_glow: OpenGL: egui_glow requires opengl 2.0+. ";
@@ -7504,14 +7548,23 @@ mod tests {
         for lang in Lang::ALL {
             let (title, body) = not_opened_text(lang, false, &gl, Some(file));
             assert_eq!(title, E::NoSettingsWindow.text(lang));
-            assert!(body.contains(E::NoOpenGl.text(lang)), "{lang:?}: {body}");
+            // That no other way drew it either, where there is one.
+            assert_eq!(
+                body.contains(E::NoOpenGl.text(lang)),
+                NOT_GL.is_some(),
+                "{lang:?}: {body}"
+            );
             assert!(body.contains("/cfg/floe/floe.conf"), "{lang:?}: {body}");
             assert!(body.contains("floe pair --save"), "{lang:?}: {body}");
             assert!(body.ends_with(&gl[0]), "{lang:?}: {body}");
             // The info window: why, without how to set Floe up.
             let (title, body) = not_opened_text(lang, true, &gl, Some(file));
             assert_eq!(title, E::NoInfoWindow.text(lang));
-            assert!(body.contains(E::NoOpenGl.text(lang)), "{lang:?}: {body}");
+            assert_eq!(
+                body.contains(E::NoOpenGl.text(lang)),
+                NOT_GL.is_some(),
+                "{lang:?}: {body}"
+            );
             assert!(!body.contains("floe pair"), "{lang:?}: {body}");
         }
         // Another failure: what was said, without the words on OpenGL.

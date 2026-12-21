@@ -24,7 +24,10 @@
 //! copy is in (see [`Copies`]): at once when the drag was called off, and
 //! when it dropped streamed, once the target is done reading it (what it
 //! reads through, a mount, placeholders or promised files, keeps the folder
-//! till then, see `clip::files::keep`). A copy dropped as paths goes at
+//! till then, see `clip::files::keep`), or on Windows [`KEPT_AFTER_DROP`]
+//! after the drop with the copy all in at the latest, as Explorer may hold
+//! it for as long as it asks whether to replace files (see `sink_win`).
+//! A copy dropped as paths goes at
 //! once when the sink tells that nothing took the drop
 //! ([`DragSink::landing`]); else nothing tells when its target is done
 //! with the paths, and it stays for the next copy to remove, or for

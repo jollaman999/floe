@@ -23,13 +23,19 @@ ring.workspace = true
 server = { path = "../server" }
 clip = { path = "../clip" }
 client = { path = "../client" }
-eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "wgpu", "x11"] }
+eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tray = { path = "../tray" }
 
 [target.'cfg(windows)'.dependencies]
+# The settings and info windows drawn with wgpu where OpenGL 2.0 is missing
+# (Remote Desktop, a virtual machine without a graphics driver): Direct3D 12
+# alone, which has WARP where no GPU driver is. wgpu's other backends and
+# shader languages are left out of the program.
+eframe = { version = "0.38", default-features = false, features = ["wgpu_no_default_features"] }
+wgpu = { version = "30", default-features = false, features = ["dx12"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Globalization",
