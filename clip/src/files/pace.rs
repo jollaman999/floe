@@ -23,6 +23,18 @@
 //! buffer filled while unpaced; as they go slower than it drains, that
 //! holds up one window at most. A source slower than the pace (a disk)
 //! falls short too, but holds nothing up.
+//!
+//! A receiver that is slow for a while (a disk catching up) holds sending
+//! up as a slow link does, and the speed found then is its speed. So once
+//! the pieces have kept up with the pace for a while, the speed is tried
+//! [`UP`] times higher; kept up with for [`PROVE`] more windows, it stays
+//! and goes up again. A window short of the pace before that takes it back
+//! to the speed before (or to that window's, when it was held up and
+//! slower). On a link that carries no more, a try fills its queue for about
+//! a window, so tries are seldom: after [`CALM`] windows kept up with when
+//! the channel was once seen to carry [`BELOW`] times the speed or more
+//! (the receiver was faster before), after [`CALM_SLOW`] otherwise; twice as
+//! many after each try that failed, up to [`CALM_MAX`].
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -38,6 +50,22 @@ pub const SHARE: f64 = 0.75;
 pub const BURST: f64 = 128.0 * 1024.0;
 /// A paced window whose speed is under this share of the pace fell short.
 const SHORT: f64 = 0.9;
+/// Paced windows kept up with in a row before the speed is tried higher,
+/// when the channel was seen to carry [`BELOW`] times the speed or more.
+pub const CALM: usize = 25;
+/// Paced windows kept up with in a row before the speed is tried higher
+/// otherwise.
+pub const CALM_SLOW: usize = 150;
+/// The most paced windows kept up with in a row before a try, after tries
+/// that failed.
+pub const CALM_MAX: usize = 1500;
+/// How many times the speed the channel was seen to carry is for the speed
+/// to be tried soon.
+pub const BELOW: f64 = 4.0;
+/// How many times higher a try takes the speed.
+pub const UP: f64 = 2.0;
+/// Windows kept up with after a try that keep the speed tried.
+pub const PROVE: usize = 2;
 
 pub struct Pacer {
     /// Bytes a second the channel carries, when found.
@@ -53,6 +81,17 @@ pub struct Pacer {
     recent: VecDeque<f64>,
     /// The speed of the paced window before, when it was held up.
     paced_full: Option<f64>,
+    /// The highest speed of a window, the first not counted.
+    peak: f64,
+    /// Windows ended.
+    windows: u64,
+    /// Paced windows in a row that kept up with the pace.
+    calm: usize,
+    /// Tries that failed since the speed was found.
+    failed: u32,
+    /// While the speed is tried higher: the speed before, and the windows
+    /// kept up with since.
+    trying: Option<(f64, usize)>,
     /// Bytes that may go now, negative when ahead of the pace.
     credit: f64,
     at: Instant,
@@ -70,6 +109,11 @@ impl Pacer {
             run: 0,
             recent: VecDeque::with_capacity(SETTLE),
             paced_full: None,
+            peak: 0.0,
+            windows: 0,
+            calm: 0,
+            failed: 0,
+            trying: None,
             credit: 0.0,
             at,
             paced: false,
@@ -126,6 +170,10 @@ impl Pacer {
             return;
         }
         let speed = self.bytes as f64 / dt.as_secs_f64();
+        self.windows += 1;
+        if self.windows > 1 {
+            self.peak = self.peak.max(speed);
+        }
         let full = self.blocked.as_secs_f64() >= dt.as_secs_f64() / 2.0 && speed > 0.0;
         let short = self.rate().is_none_or(|r| speed < r * SHORT);
         match (full, self.paced_in_window) {
@@ -140,11 +188,48 @@ impl Pacer {
                 }
                 if self.recent.len() == SETTLE {
                     self.speed = self.recent.iter().copied().reduce(f64::min);
+                    self.calm = 0;
+                    self.failed = 0;
+                    self.trying = None;
                 }
             }
-            (true, true) if short => {
+            (_, true) if !short => {
                 self.run = 0;
                 self.recent.clear();
+                self.paced_full = None;
+                self.calm += 1;
+                let tried = match &mut self.trying {
+                    Some((_, kept)) => {
+                        *kept += 1;
+                        *kept >= PROVE
+                    }
+                    None => self.speed.is_some_and(|now| {
+                        let calm = if now * BELOW <= self.peak {
+                            CALM
+                        } else {
+                            CALM_SLOW
+                        };
+                        self.calm >= (calm << self.failed.min(10)).min(CALM_MAX)
+                    }),
+                };
+                if tried && let Some(now) = self.speed {
+                    self.trying = Some((now, 0));
+                    self.speed = Some(now * UP);
+                }
+            }
+            (full, true) if self.trying.is_some() => {
+                self.run = 0;
+                self.recent.clear();
+                self.paced_full = None;
+                self.calm = 0;
+                let before = self.trying.take().map_or(speed, |(before, _)| before);
+                self.speed = Some(if full { before.min(speed) } else { before });
+                self.failed += 1;
+            }
+            (true, true) => {
+                self.run = 0;
+                self.recent.clear();
+                self.calm = 0;
                 if let (Some(before), Some(now)) = (self.paced_full, self.speed) {
                     self.speed = Some(now.min(before.max(speed)));
                 }
@@ -154,6 +239,10 @@ impl Pacer {
                 self.run = 0;
                 self.recent.clear();
                 self.paced_full = None;
+                self.calm = 0;
+                if let Some((before, _)) = self.trying.take() {
+                    self.speed = Some(before);
+                }
             }
         }
         self.since = at;
@@ -279,6 +368,126 @@ mod tests {
             p.sent(64 * 1024, Duration::from_micros(10), now);
         }
         assert!((p.speed().unwrap() - 100.0 * MB).abs() < MB);
+    }
+
+    #[test]
+    fn a_receiver_slow_at_first_does_not_hold_the_pace_down() {
+        // The cursor is on the client from the start: the speed is found
+        // while the receiver takes only 1 MB/s for its first 2 s, then it
+        // takes 100 MB/s.
+        let t = Instant::now();
+        let mut p = Pacer::new(t);
+        let (_, t1) = run(&mut p, t, 2.0, MB, true);
+        let s = p.speed().unwrap();
+        assert!(s < 1.1 * MB, "{s}");
+        let (_, t2) = run(&mut p, t1, 40.0, 100.0 * MB, true);
+        let (sent, t3) = run(&mut p, t2, 5.0, 100.0 * MB, true);
+        let speed = sent as f64 / t3.duration_since(t2).as_secs_f64();
+        assert!(speed > 60.0 * MB, "{speed}");
+    }
+
+    #[test]
+    fn a_receiver_that_stalls_after_a_fast_start_gets_the_pace_back_soon() {
+        // 100 MB/s at first, then the receiver takes 1 MB/s for 2 s while
+        // the speed is found.
+        let t = Instant::now();
+        let mut p = Pacer::new(t);
+        let (_, t1) = run(&mut p, t, 0.6, 100.0 * MB, true);
+        let (_, t2) = run(&mut p, t1, 2.0, MB, true);
+        let s = p.speed().unwrap();
+        assert!(s < 1.1 * MB, "{s}");
+        let (_, t3) = run(&mut p, t2, 10.0, 100.0 * MB, true);
+        let (sent, t4) = run(&mut p, t3, 2.0, 100.0 * MB, true);
+        let speed = sent as f64 / t4.duration_since(t3).as_secs_f64();
+        assert!(speed > 60.0 * MB, "{speed}");
+    }
+
+    #[test]
+    fn the_pace_seldom_goes_past_a_steady_link() {
+        let link = 100.0 * MB;
+        let t = Instant::now();
+        let mut p = Pacer::new(t);
+        let (_, mut now) = run(&mut p, t, 2.0, link, false);
+        let end = now + Duration::from_secs(120);
+        let (mut over, mut all) = (Duration::ZERO, Duration::ZERO);
+        while now < end {
+            let (_, next) = run(&mut p, now, WINDOW.as_secs_f64(), link, true);
+            if p.rate().unwrap() > link {
+                over += next - now;
+            }
+            all += next - now;
+            now = next;
+        }
+        assert!(
+            over.as_secs_f64() < 0.02 * all.as_secs_f64(),
+            "{over:?} of {all:?}"
+        );
+        let s = p.speed().unwrap();
+        assert!(s <= link * 1.01 && s > 0.5 * link, "{s}");
+    }
+
+    #[test]
+    fn a_try_past_the_link_that_a_buffer_takes_at_first_waits_longer_each_time() {
+        // Writes go into a 4 MB socket buffer the 100 MB/s link drains and
+        // wait only once it is full: a try past the link falls short before
+        // it holds anything up.
+        let (link, room) = (100.0 * MB, 4.0 * MB);
+        let piece = 64 * 1024u64;
+        let t = Instant::now();
+        let mut p = Pacer::new(t);
+        let (_, mut now) = run(&mut p, t, 2.0, link, false);
+        let (mut queued, mut at) = (0.0f64, now);
+        let end = now + Duration::from_secs(120);
+        let (start, mut over) = (now, Duration::ZERO);
+        while now < end {
+            let (before, past) = (now, p.rate().is_some_and(|r| r > link));
+            if let Some(w) = p.wait(true, now) {
+                now += w;
+            } else {
+                queued = (queued - now.duration_since(at).as_secs_f64() * link).max(0.0);
+                queued += piece as f64;
+                at = now;
+                let took = Duration::from_secs_f64((queued - room).max(0.0) / link);
+                now += took + Duration::from_micros(20);
+                p.sent(piece, took, now);
+            }
+            if past {
+                over += now - before;
+            }
+        }
+        let all = now - start;
+        assert!(
+            over.as_secs_f64() < 0.03 * all.as_secs_f64(),
+            "{over:?} of {all:?}"
+        );
+        let s = p.speed().unwrap();
+        assert!(s <= link * 1.05 && s > 0.5 * link, "{s}");
+    }
+
+    #[test]
+    fn a_try_past_what_the_source_gives_waits_longer_each_time() {
+        // Found at 100 MB/s; then the source gives 120 MB/s at most and the
+        // link takes it all at once: a try to 150 falls short, holding
+        // nothing up.
+        let t = Instant::now();
+        let mut p = Pacer::new(t);
+        let (_, mut now) = run(&mut p, t, 2.0, 100.0 * MB, false);
+        let end = now + Duration::from_secs(120);
+        let mut tries = 0;
+        while now < end {
+            let before = p.speed();
+            if let Some(w) = p.wait(true, now) {
+                now += w;
+            } else {
+                now += Duration::from_secs_f64(64.0 * 1024.0 / (120.0 * MB));
+                p.sent(64 * 1024, Duration::from_micros(10), now);
+            }
+            if p.speed() > before {
+                tries += 1;
+            }
+        }
+        assert!((1..=5).contains(&tries), "{tries}");
+        assert_eq!(p.speed(), Some(100.0 * MB));
     }
 
     #[test]
