@@ -2932,7 +2932,7 @@ mod tests {
             },
             U::Managed {
                 by: crate::install::SYSTEM_PACKAGES,
-                update: "sudo apt upgrade floe, or sudo dnf upgrade floe",
+                update: "sudo apt install ./floe_X.Y.Z_amd64.deb, or sudo dnf install ./floe-X.Y.Z-1.x86_64.rpm",
             },
             U::NoSum("floe-linux-x86_64".into()),
             U::SumDiffers {

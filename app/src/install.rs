@@ -67,7 +67,7 @@ fn managed_at(exe: &Path) -> Option<Managed> {
     if path.starts_with("/usr/") {
         return Some(Managed {
             by: SYSTEM_PACKAGES,
-            update: "sudo apt upgrade floe, or sudo dnf upgrade floe",
+            update: "sudo apt install ./floe_X.Y.Z_amd64.deb, or sudo dnf install ./floe-X.Y.Z-1.x86_64.rpm",
             program: exe.to_path_buf(),
             has_menu: true,
         });
