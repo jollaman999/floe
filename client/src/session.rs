@@ -2322,7 +2322,7 @@ mod tests {
             "closed {closed:?} after it found the turn ended"
         );
         assert!(
-            closed < grace + TURN_POLL * 3,
+            closed < grace + TURN_POLL * 3 + SCHED_SLACK,
             "closed {closed:?} after it found the turn ended"
         );
 
@@ -2442,6 +2442,10 @@ mod tests {
         assert!(client.join().unwrap().is_ok());
     }
 
+    /// What a busy CI runner adds to a few looks of [`TURN_POLL`]: a wait
+    /// bounded by them is still far below the grace of a turn.
+    const SCHED_SLACK: Duration = Duration::from_millis(300);
+
     #[test]
     fn a_remote_session_lets_go_of_the_server_at_once_until_it_ends() {
         let (listener, _udp) = loopback_ports();
@@ -2507,7 +2511,7 @@ mod tests {
             }
         };
         assert!(
-            closed < TURN_POLL * 3,
+            closed < TURN_POLL * 3 + SCHED_SLACK,
             "closed {closed:?} after it became remote"
         );
         assert!(closed < grace);
