@@ -54,7 +54,8 @@ pub(crate) fn windows_held(state: i32, flags: i32) -> bool {
 }
 
 /// Starts following the session where a thread does it (Linux, macOS),
-/// once per process.
+/// once per process. Tests do not start it.
+#[cfg_attr(test, allow(dead_code))]
 pub(crate) fn watch() {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
