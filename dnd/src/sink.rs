@@ -97,6 +97,12 @@ pub trait DragSink: Send {
         false
     }
 
+    /// The button-down of the drag begun last went in after `begin`
+    /// (`press_after_begin`): `button`. Does nothing by default.
+    fn pressed(&mut self, button: u8) {
+        let _ = button;
+    }
+
     /// The files of the drag begun last are all in and checked, while its
     /// button may still be down: a sink that holds back what a target
     /// asks for until the drop may hand it out now. Does nothing by
@@ -247,6 +253,8 @@ struct Active {
     held: Option<(u8, Instant)>,
     /// The copy of a drag begun with `begin_streamed`: it drops at once.
     feed: Option<Arc<Feed>>,
+    /// Its button-down went in after `begin` (see [`DragSink::pressed`]).
+    pressed: bool,
     /// The core's lease on the copy, let go of with the drag.
     _lease: Arc<Lease>,
 }
@@ -427,6 +435,7 @@ impl Drag {
             (Some(button), true) => {
                 let _ = self.begin(paths, feed);
                 self.button(button, true);
+                self.pressed(button);
             }
             (Some(button), false) => {
                 self.button(button, true);
@@ -436,6 +445,18 @@ impl Drag {
                 let _ = self.begin(paths, feed);
             }
             (None, false) => self.waiting = Some((paths, feed)),
+        }
+    }
+
+    /// Tells the sink of the active drag, begun, which button went down
+    /// for it after `begin`; once.
+    fn pressed(&mut self, button: u8) {
+        let Some(a) = self.active.as_mut().filter(|a| a.begun && !a.pressed) else {
+            return;
+        };
+        a.pressed = true;
+        if lock(&self.sink).press_after_begin() {
+            lock(&self.sink).pressed(button);
         }
     }
 
@@ -495,6 +516,7 @@ impl Drag {
             done: false,
             held: None,
             feed: None,
+            pressed: false,
             _lease: lease,
         });
         let press = self.press.take().map(|(b, _)| b);
@@ -601,6 +623,10 @@ impl Drag {
                 a.held = Some((button, now + HOLD_TIMEOUT));
                 self.active = Some(a);
                 None
+            }
+            Input::Button { button, down: true } if !a.pressed => {
+                self.pressed(button);
+                Some(cmd)
             }
             Input::Key {
                 code: KEY_ESC,
@@ -1029,6 +1055,8 @@ pub(crate) mod tests {
         pub feed: Arc<Mutex<Option<Arc<Feed>>>>,
         /// The leases kept, as by the thread of a drag that runs on.
         pub kept: Arc<Mutex<Vec<Lease>>>,
+        /// The buttons `pressed` told.
+        pub pressed: Arc<Mutex<Vec<u8>>>,
     }
 
     impl DragSink for FakeSink {
@@ -1067,6 +1095,10 @@ pub(crate) mod tests {
 
         fn keep(&mut self, lease: Lease) {
             lock(&self.kept).push(lease);
+        }
+
+        fn pressed(&mut self, button: u8) {
+            lock(&self.pressed).push(button);
         }
     }
 
@@ -1364,6 +1396,43 @@ pub(crate) mod tests {
         assert_eq!(r.drag.cmd(UP, now), None);
         assert!(r.drag.finished(&received(42)));
         assert_eq!(r.injected(), [UP]);
+    }
+
+    #[test]
+    fn a_sink_that_wants_the_press_on_its_window_hears_which_button_went_in() {
+        let right = Cmd::Button {
+            button: BUTTON_RIGHT,
+            down: true,
+        };
+        // Held after the Enter until DragFiles, or coming after it.
+        for early in [true, false] {
+            let sink = FakeSink {
+                press_after: true,
+                ..FakeSink::default()
+            };
+            let pressed = sink.pressed.clone();
+            let mut r = rig_with(sink);
+            let now = Instant::now();
+            assert_eq!(r.drag.cmd(ENTER, now), Some(ENTER));
+            if early {
+                assert_eq!(r.drag.cmd(right, now), None);
+            }
+            r.drag.files(42, &names(), Some(&dir()));
+            if !early {
+                assert_eq!(r.drag.cmd(right, now), Some(right));
+            }
+            assert_eq!(*lock(&pressed), [BUTTON_RIGHT], "early {early}");
+            // Once.
+            assert_eq!(r.drag.cmd(DOWN, now), Some(DOWN));
+            assert_eq!(*lock(&pressed), [BUTTON_RIGHT]);
+        }
+        // A sink that takes the press before `begin` is not told.
+        let sink = FakeSink::default();
+        let pressed = sink.pressed.clone();
+        let mut r = rig_with(sink);
+        r.begin();
+        assert_eq!(r.drag.cmd(DOWN, Instant::now()), Some(DOWN));
+        assert!(lock(&pressed).is_empty());
     }
 
     #[test]

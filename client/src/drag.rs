@@ -4,6 +4,8 @@
 
 use std::fmt;
 use std::path::PathBuf;
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
 
 use dnd::sink::{Command, DragSink, Host, Input, Lease};
 
@@ -26,8 +28,11 @@ impl DragSink for NoSink {
     fn cancel(&mut self) {}
 }
 
-/// The drag sink of this system, opened once per [`crate::session::serve`].
-pub(crate) fn open_sink() -> Box<dyn DragSink> {
+/// The drag sink of this system, opened once per [`crate::session::serve`];
+/// `cmds` puts in what the sink asks for itself.
+pub(crate) fn open_sink(cmds: &CmdSender) -> Box<dyn DragSink> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = cmds;
     #[cfg(windows)]
     {
         Box::new(dnd::WinSink::new(|args| log(args.to_string())))
@@ -37,9 +42,15 @@ pub(crate) fn open_sink() -> Box<dyn DragSink> {
         if crate::x11::x11_session() {
             Box::new(dnd::sink_x11::X11Sink::new(|args| log(args.to_string())))
         } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            Box::new(dnd::sink_wayland::WaylandSink::new(|args| {
-                log(args.to_string())
-            }))
+            let cmds = cmds.clone();
+            Box::new(dnd::sink_wayland::WaylandSink::repressing(
+                |args| log(args.to_string()),
+                Arc::new(move |button| {
+                    for down in [false, true] {
+                        Host::button(&cmds, button, down);
+                    }
+                }),
+            ))
         } else {
             Box::new(NoSink)
         }

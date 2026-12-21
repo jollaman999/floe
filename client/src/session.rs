@@ -220,7 +220,7 @@ fn serve_turns(
     log(format!("screen {screen}"));
     let server = cfg.server.to_string();
     let sink: SharedSink = Arc::new(Mutex::new(if mode.drags {
-        drag::open_sink()
+        drag::open_sink(&inj.cmds)
     } else {
         Box::new(drag::NoSink)
     }));

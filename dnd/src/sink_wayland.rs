@@ -18,6 +18,11 @@
 //! ([`DragSink::keep`]) is let go of once the drag thread is done, when
 //! other programs have seen the last of the drag.
 //!
+//! On a client ([`WaylandSink::repressing`]) a press that does not reach
+//! the surface in [`CLICK_AFTER`] goes in again, up and down: the press
+//! that came first closed a menu open there (KWin gives such a press to the
+//! menu's grab, which takes it).
+//!
 //! On a server ([`WaylandSink::held`]) the drag's button is down already
 //! when the drag begins: the input capture swallowed its press while the
 //! cursor was on a client, and the compositor gets the real button-up. The
@@ -77,7 +82,8 @@ const READY_WAIT: Duration = Duration::from_secs(1);
 /// Longest wait for the button-down after `begin`.
 const PRESS_WAIT: Duration = Duration::from_secs(5);
 /// How long the press put in after `begin` may take to reach the surface
-/// before the sink asks for a click instead (see the module comment).
+/// before the sink asks for a click instead, or for the press again (see
+/// the module comment).
 const CLICK_AFTER: Duration = Duration::from_millis(500);
 /// Longest a drag may last before it is given up.
 const DRAG_MAX: Duration = Duration::from_secs(600);
@@ -88,6 +94,10 @@ const BUTTONS: [u32; 3] = [0x110, 0x111, 0x112];
 
 /// See [`Held::ended`].
 pub type Ended = Arc<dyn Fn(bool) + Send + Sync>;
+
+/// Puts button `n` (`proto::BUTTON_*`) in up, then down again (see
+/// [`WaylandSink::repressing`]).
+pub type Repress = Arc<dyn Fn(u8) + Send + Sync>;
 
 /// What the sink of a server needs of it (see the module comment). Both are
 /// called from the drag thread.
@@ -108,6 +118,8 @@ enum Cmd {
     Cancel,
     /// The files are in: the file list may be handed out.
     Ready,
+    /// The drag's button-down went in (see [`DragSink::pressed`]).
+    Pressed(u8),
 }
 
 /// The Wayland drag sink; see the module comment.
@@ -120,6 +132,10 @@ pub struct WaylandSink {
     streams: bool,
     /// Set on a server: the drag begins with its button down already.
     held: Option<Held>,
+    /// Set on a client: see [`WaylandSink::repressing`].
+    repress: Option<Repress>,
+    /// The mount of the drag begun last, while it may be called off.
+    mount: Option<CalledOff>,
 }
 
 impl WaylandSink {
@@ -130,6 +146,18 @@ impl WaylandSink {
             kept: None,
             streams: crate::stream_linux::ready(log),
             held: None,
+            repress: None,
+            mount: None,
+        }
+    }
+
+    /// A sink on a client, whose drag's press goes in again through
+    /// `repress` when it does not reach the drag surface (see the module
+    /// comment).
+    pub fn repressing(log: Log, repress: Repress) -> WaylandSink {
+        WaylandSink {
+            repress: Some(repress),
+            ..WaylandSink::new(log)
         }
     }
 
@@ -148,7 +176,7 @@ impl WaylandSink {
             return Err("no files to drag".into());
         }
         let list = format_uri_list(&paths);
-        let (log, held) = (self.log, self.held.clone());
+        let (log, held, repress) = (self.log, self.held.clone(), self.repress.clone());
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (tx, rx) = mpsc::channel();
         let kept = Arc::new(Kept::default());
@@ -164,6 +192,7 @@ impl WaylandSink {
                 match St::open(list, log, click) {
                     Ok((conn, queue, mut st)) => {
                         st.asks = Asks::new(ready);
+                        st.repress = repress;
                         // A drag that never began is not told: `begin`
                         // failed, and the core may try again.
                         if run(conn, queue, st, &ready_tx, &rx, &mut told) {
@@ -304,6 +333,13 @@ struct St {
     click: Option<Arc<dyn Fn() + Send + Sync>>,
     /// The click was asked for: its button-up starts the drag.
     clicked: bool,
+    /// On a client: puts the press in again (see [`Repress`]).
+    repress: Option<Repress>,
+    /// The drag's button-down went in then, as the core told.
+    pressed: Option<(u8, Instant)>,
+    /// The core let go of the drag (dropped it, or began another): its
+    /// button is not to go in again.
+    let_go: bool,
     /// Requests for the list.
     asks: Asks<OwnedFd>,
     /// The button went up or the drag ended on the compositor's side.
@@ -343,6 +379,9 @@ impl St {
             held,
             click,
             clicked: false,
+            repress: None,
+            pressed: None,
+            let_go: false,
             asks: Asks::new(true),
             over: None,
         };
@@ -548,7 +587,9 @@ fn run(
         match cmds.try_recv() {
             Ok(Cmd::Cancel) => st.cancel(),
             Ok(Cmd::Ready) => st.ready(),
-            Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => {}
+            Ok(Cmd::Pressed(button)) => st.pressed = Some((button, Instant::now())),
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => st.let_go = true,
         }
         if let Some(dropped) = st.over.take() {
             ended.tell(dropped);
@@ -574,6 +615,18 @@ fn run(
             ));
             st.clicked = true;
             click();
+        }
+        if st.phase == Phase::Armed
+            && !st.let_go
+            && let Some((button, at)) = st.pressed
+            && at.elapsed() >= CLICK_AFTER
+            && let Some(repress) = st.repress.take()
+        {
+            (st.log)(format_args!(
+                "drag: the press did not reach the drag surface (a menu open there?); \
+                 it goes in again"
+            ));
+            repress(button);
         }
         if armed_at.is_some_and(|t| t.elapsed() >= PRESS_WAIT) && st.phase == Phase::Armed {
             (st.log)(format_args!(
