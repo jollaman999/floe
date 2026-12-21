@@ -628,6 +628,7 @@ impl Ctx {
                     if let Some(since) = self.hold_pending {
                         if since.elapsed() < BLANK_WAIT {
                             // Not on the anchor yet: the veil puts it there.
+                            self.last_pt = Some(on_monitor(pt));
                             return false;
                         }
                         // No `WM_SETCURSOR` came (another window holds the
