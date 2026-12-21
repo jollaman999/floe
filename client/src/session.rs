@@ -383,9 +383,10 @@ fn wait_conn(
                 }
                 let since = *ended.get_or_insert_with(|| {
                     log(format!(
-                        "the turn ended (another desktop gets the input, or a window above \
-                         the user's integrity level came to or left the front): waiting up \
-                         to {} s for the side whose turn it is to connect in place of this one",
+                        "the turn ended (another desktop gets the input, a window above the \
+                         user's integrity level came to or left the front or the cursor, or \
+                         the input helper's service started or stopped): waiting up to {} s \
+                         for the side whose turn it is to connect in place of this one",
                         mode.grace.as_secs_f32()
                     ));
                     Instant::now()

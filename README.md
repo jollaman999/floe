@@ -256,9 +256,7 @@ loss and 2 ms jitter Floe is lowest at both rates, at the median and at the
    On a Windows client, the first install also asks once through UAC for the
    input helper, a Floe service that lets the server's mouse and
    keyboard reach the lock screen, UAC prompts and windows run as
-   administrator. A window run as administrator that sits behind an ordinary
-   window takes input only once you bring it to the front (with Alt+Tab or the
-   taskbar) and then click it. If you decline, Floe runs without it, and the
+   administrator. If you decline, Floe runs without it, and the
    settings window says why under **Also on the lock screen and UAC prompts**, with a
    button to install it later. Untick that box (or put
    `secure_desktop = off` in the settings file) to go without it.

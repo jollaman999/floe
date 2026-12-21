@@ -226,7 +226,7 @@ pub fn run_agent(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientErr
     let (inj, injector) = win::start(events_tx.clone(), status.clone(), true)?;
     let screen = session::wait_screen(&events)?;
     let mode = session::Mode {
-        turn: &windesk::AgentTurn,
+        turn: &windesk::AgentTurn::new(),
         grace: session::TURN_GRACE,
         drags: false,
     };

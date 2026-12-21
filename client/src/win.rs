@@ -365,14 +365,15 @@ fn run(
 /// (`entered`) is dropped, see the module documentation. Looked at without
 /// the injector's lock; logs each change.
 fn check_dropped(status: &Status, entered: bool) {
-    let dropped = entered && crate::windesk::front_raised() && !crate::windesk::service_running();
+    let dropped = entered && crate::windesk::input_raised() && !crate::windesk::service_running();
     if dropped == status.input_dropped() {
         return;
     }
     if dropped {
         log(
-            "a window above the user's integrity level is in front: Windows drops the input \
-             injected here (the input helper, which could inject there, is off)",
+            "a window above the user's integrity level is in front or under the cursor: Windows \
+             drops the input injected here (the input helper, which could inject there, is \
+             off)",
         );
     } else {
         log("the input injected here is no longer dropped (the window or the cursor left)");

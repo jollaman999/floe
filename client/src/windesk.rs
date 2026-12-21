@@ -1,13 +1,14 @@
 //! Windows desktops for the turns of the user's client and the input
 //! helper (see `turn`): which desktop gets the input, whether the window in
-//! front there drops the user's client's input, whether this process is in
-//! the session at the console, whether the helper's service runs, and
-//! following the input desktop on the injecting thread (the helper).
+//! front there or the one under the cursor drops the user's client's input,
+//! whether this process is in the session at the console, whether the
+//! helper's service runs, and following the input desktop on the injecting
+//! thread (the helper).
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE, HWND, POINT};
 use windows_sys::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
     TOKEN_QUERY, TokenIntegrityLevel,
@@ -16,8 +17,9 @@ use windows_sys::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTSGetActiveConsoleSessionId,
 };
 use windows_sys::Win32::System::Services::{
-    CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
-    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS,
+    CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_MANAGER_CONNECT,
+    SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING,
+    SERVICE_STATUS_PROCESS, SERVICE_STOP_PENDING, SERVICE_STOPPED,
 };
 use windows_sys::Win32::System::StationsAndDesktops::{
     CloseDesktop, DESKTOP_READOBJECTS, GetUserObjectInformationW, HDESK, OpenInputDesktop,
@@ -26,7 +28,9 @@ use windows_sys::Win32::System::StationsAndDesktops::{
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, WindowFromPoint,
+};
 
 use crate::session::Turn;
 use crate::turn::{self, Who};
@@ -79,9 +83,33 @@ pub fn input_desktop() -> Option<String> {
     name
 }
 
+/// How long the integrity level of a process is taken as read: the input
+/// thread asks for the window in front and the one under the cursor with
+/// every batch of moves, and a process keeps its level.
+const LEVEL_KEPT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The integrity level of the process `pid`; `None` when this process may
-/// not read it.
+/// not read it. Read again once `LEVEL_KEPT` passed.
 fn level_of(pid: u32) -> Option<u32> {
+    use std::sync::Mutex;
+    use std::time::Instant;
+    static SEEN: Mutex<Vec<(u32, Option<u32>, Instant)>> = Mutex::new(Vec::new());
+    let now = Instant::now();
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    seen.retain(|(_, _, at)| now.duration_since(*at) < LEVEL_KEPT);
+    if let Some((_, level, _)) = seen.iter().find(|(p, _, _)| *p == pid) {
+        return *level;
+    }
+    let level = read_level_of(pid);
+    if seen.len() >= 16 {
+        seen.remove(0);
+    }
+    seen.push((pid, level, now));
+    level
+}
+
+/// [`level_of`], read from the process token.
+fn read_level_of(pid: u32) -> Option<u32> {
     // SAFETY: the handles are closed before returning; the label is read
     // from the buffer it was written into, whose alignment fits it, and its
     // SID points into that buffer.
@@ -118,18 +146,47 @@ fn level_of(pid: u32) -> Option<u32> {
     }
 }
 
+/// The integrity level of the process of `window` as `turn::dropped`
+/// takes it: `None` for no window.
+fn window_level(window: HWND) -> Option<Option<u32>> {
+    if window.is_null() {
+        return None;
+    }
+    let mut pid = 0u32;
+    // SAFETY: a plain call; the window may go away, which only makes the
+    // process id 0.
+    unsafe { GetWindowThreadProcessId(window, &mut pid) };
+    (pid != 0).then(|| level_of(pid))
+}
+
+/// The window in front on the calling thread's desktop.
+fn front_level() -> Option<Option<u32>> {
+    // SAFETY: a plain call.
+    window_level(unsafe { GetForegroundWindow() })
+}
+
+/// The window under the cursor on the calling thread's desktop.
+fn under_cursor_level() -> Option<Option<u32>> {
+    let mut at = POINT { x: 0, y: 0 };
+    // SAFETY: the point is written into a local.
+    if unsafe { GetCursorPos(&mut at) } == 0 {
+        return None;
+    }
+    // SAFETY: a plain call.
+    window_level(unsafe { WindowFromPoint(at) })
+}
+
 /// Whether the window in front on the calling thread's desktop drops the
 /// user's client's input (see `turn::raised`). No window in front: no.
 pub fn front_raised() -> bool {
-    // SAFETY: plain calls; the window may go away, which only makes the
-    // process id 0.
-    let window = unsafe { GetForegroundWindow() };
-    if window.is_null() {
-        return false;
-    }
-    let mut pid = 0u32;
-    unsafe { GetWindowThreadProcessId(window, &mut pid) };
-    pid != 0 && turn::raised(level_of(pid))
+    front_level().is_some_and(turn::raised)
+}
+
+/// Whether the window in front on the calling thread's desktop, or the one
+/// under the cursor, drops the user's client's input (see `turn::dropped`):
+/// keys go to the one, clicks and the wheel to the other.
+pub fn input_raised() -> bool {
+    turn::dropped(front_level(), under_cursor_level())
 }
 
 /// Whether this process is in the session at the console.
@@ -140,82 +197,190 @@ pub(crate) fn on_console() -> bool {
     known && mine == unsafe { WTSGetActiveConsoleSessionId() }
 }
 
-/// Whether the input helper's service runs. Any user may ask.
-pub fn service_running() -> bool {
+/// The state of the input helper's service (`SERVICE_RUNNING` and so on)
+/// and the id of its process (0 while none runs), or why it cannot be
+/// read. Any user may ask.
+fn service_state() -> Result<(u32, u32), String> {
     let name = wide(SERVICE);
     // SAFETY: the handles are closed before returning; the status is
-    // written into a local.
+    // written into a local as long as said.
     unsafe {
         let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
         if scm.is_null() {
-            return false;
+            return Err(format!(
+                "the service manager: {}",
+                std::io::Error::last_os_error()
+            ));
         }
         let svc = OpenServiceW(scm, name.as_ptr(), SERVICE_QUERY_STATUS);
-        let running = !svc.is_null() && {
-            let mut st: SERVICE_STATUS = std::mem::zeroed();
-            let ok = QueryServiceStatus(svc, &mut st) != 0;
+        let state = if svc.is_null() {
+            Err(std::io::Error::last_os_error().to_string())
+        } else {
+            let mut st: SERVICE_STATUS_PROCESS = std::mem::zeroed();
+            let mut needed = 0u32;
+            let ok = QueryServiceStatusEx(
+                svc,
+                SC_STATUS_PROCESS_INFO,
+                (&raw mut st).cast(),
+                std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
+                &mut needed,
+            ) != 0;
+            let state = if ok {
+                Ok((st.dwCurrentState, st.dwProcessId))
+            } else {
+                Err(std::io::Error::last_os_error().to_string())
+            };
             CloseServiceHandle(svc);
-            ok && st.dwCurrentState == SERVICE_RUNNING
+            state
         };
         CloseServiceHandle(scm);
-        running
+        state
     }
+}
+
+/// Whether the input helper's service runs. Any user may ask.
+pub fn service_running() -> bool {
+    service_state().is_ok_and(|(state, _)| state == SERVICE_RUNNING)
+}
+
+/// What `state` (see [`service_state`]) is, in words.
+fn service_words(state: &Result<(u32, u32), String>) -> String {
+    match state {
+        Ok((SERVICE_RUNNING, pid)) => format!("runs (process {pid})"),
+        Ok((SERVICE_STOPPED, _)) => "is stopped".into(),
+        Ok((SERVICE_START_PENDING, _)) => "is starting".into(),
+        Ok((SERVICE_STOP_PENDING, _)) => "is stopping".into(),
+        Ok((s, _)) => format!("is in state {s}"),
+        Err(e) => format!("cannot be read ({e})"),
+    }
+}
+
+/// Whether the input helper's service runs, as this side last looked:
+/// both sides look the same way, so that they take turns only while it
+/// runs (see `turn`). The helper looks for its own service: the process
+/// it first saw running (see `turn::own_service`). Logs each change.
+struct ServiceSeen {
+    /// When the service was looked at, and what it was then.
+    seen: Mutex<Option<(Instant, Result<(u32, u32), String>)>>,
+    /// For the helper: whether the service it looks for is its own, and
+    /// the id of that one's process once seen.
+    own: Option<Mutex<Option<u32>>>,
+}
+
+impl ServiceSeen {
+    fn new(own: bool) -> ServiceSeen {
+        ServiceSeen {
+            seen: Mutex::new(None),
+            own: own.then(|| Mutex::new(None)),
+        }
+    }
+
+    fn running(&self) -> bool {
+        let mut s = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let state = match &*s {
+            Some((at, state)) if at.elapsed() < SERVICE_CHECK_EVERY => state.clone(),
+            _ => {
+                let state = service_state();
+                if s.as_ref().is_none_or(|(_, was)| *was != state) {
+                    eprintln!(
+                        "{} client: the input helper's service {}",
+                        crate::APP,
+                        service_words(&state)
+                    );
+                }
+                *s = Some((Instant::now(), state.clone()));
+                state
+            }
+        };
+        let (running, pid) = match state {
+            Ok((state, pid)) => (state == SERVICE_RUNNING, pid),
+            Err(_) => (false, 0),
+        };
+        let Some(own) = &self.own else {
+            return running;
+        };
+        let mut own = own.lock().unwrap_or_else(|e| e.into_inner());
+        let mine = turn::own_service(running, pid, &mut own);
+        if running && !mine {
+            log_other_service(own.unwrap_or_default(), pid);
+        }
+        mine
+    }
+}
+
+/// Says once per process id that another service process than the one
+/// that started this helper runs.
+fn log_other_service(own: u32, other: u32) {
+    static TOLD: Mutex<u32> = Mutex::new(0);
+    let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    if *told == other {
+        return;
+    }
+    *told = other;
+    eprintln!(
+        "{} client: the input helper's service runs as another process ({other}) than the \
+         one that started this helper ({own}): leaving the turns to the helper it started",
+        crate::APP
+    );
 }
 
 /// The user's client's turn: always without the service, else while the
 /// user's desktop gets the input in this session and no window in front
-/// there drops this client's input.
+/// there or under the cursor drops this client's input.
 pub(crate) struct UserTurn {
-    /// When the service was looked at, and whether it ran.
-    service: Mutex<Option<(Instant, bool)>>,
+    service: ServiceSeen,
 }
 
 impl UserTurn {
     pub(crate) fn new() -> UserTurn {
         UserTurn {
-            service: Mutex::new(None),
-        }
-    }
-
-    fn service(&self) -> bool {
-        let mut s = self.service.lock().unwrap_or_else(|e| e.into_inner());
-        match *s {
-            Some((at, on)) if at.elapsed() < SERVICE_CHECK_EVERY => on,
-            _ => {
-                let on = service_running();
-                *s = Some((Instant::now(), on));
-                on
-            }
+            service: ServiceSeen::new(false),
         }
     }
 }
 
 impl Turn for UserTurn {
     fn mine(&self) -> bool {
-        let service = self.service();
+        let service = self.service.running();
         if !service {
             return true;
         }
         turn::mine(
             Who::User { service },
             input_desktop().as_deref(),
-            front_raised(),
+            input_raised(),
             on_console(),
         )
     }
 }
 
-/// The input helper's turn: while another desktop than the user's, or
-/// a window in front on the user's that drops the user's client's input,
-/// gets the input in the session at the console.
-pub(crate) struct AgentTurn;
+/// The input helper's turn: while the service that started it runs and
+/// another desktop
+/// than the user's, or a window in front on the user's or under the cursor
+/// there that drops the user's client's input, gets the input in the
+/// session at the console.
+pub(crate) struct AgentTurn {
+    service: ServiceSeen,
+}
+
+impl AgentTurn {
+    pub(crate) fn new() -> AgentTurn {
+        AgentTurn {
+            service: ServiceSeen::new(true),
+        }
+    }
+}
 
 impl Turn for AgentTurn {
     fn mine(&self) -> bool {
+        let service = self.service.running();
+        if !service {
+            return false;
+        }
         turn::mine(
-            Who::Agent,
+            Who::Agent { service },
             input_desktop().as_deref(),
-            front_raised(),
+            input_raised(),
             on_console(),
         )
     }
@@ -227,8 +392,8 @@ impl Turn for AgentTurn {
 pub(crate) struct Follow {
     desk: HDESK,
     name: String,
-    /// On the user's desktop: whether the window in front was last seen
-    /// dropping the user's client's input.
+    /// On the user's desktop: whether the window in front or under the
+    /// cursor was last seen dropping the user's client's input.
     raised: bool,
 }
 
@@ -247,9 +412,9 @@ impl Follow {
 
     /// Moves the calling thread to the input desktop if that changed; true
     /// while that is another desktop than the user's, or the user's with a
-    /// window in front that drops the user's client's input: where the
-    /// helper injects. Logs each move, each failure to move, and each such
-    /// window coming to and leaving the front.
+    /// window in front or under the cursor that drops the user's client's
+    /// input: where the helper injects. Logs each move, each failure to
+    /// move, and each such window coming and going.
     pub(crate) fn step(&mut self) -> bool {
         let Some(desk) = open_input(GENERIC_ALL) else {
             return false;
@@ -288,20 +453,20 @@ impl Follow {
         if !self.name.eq_ignore_ascii_case(turn::USER_DESKTOP) {
             return true;
         }
-        let raised = front_raised();
+        let raised = input_raised();
         if raised != self.raised {
             self.raised = raised;
             if raised {
                 eprintln!(
-                    "{} client: a window above the user's integrity level is in front: \
-                     injecting on the desktop {:?}",
+                    "{} client: a window above the user's integrity level is in front or under \
+                     the cursor: injecting on the desktop {:?}",
                     crate::APP,
                     self.name
                 );
             } else {
                 eprintln!(
-                    "{} client: no window above the user's integrity level is in front any \
-                     more: leaving the desktop {:?} to the user's client",
+                    "{} client: no window above the user's integrity level is in front or under \
+                     the cursor any more: leaving the desktop {:?} to the user's client",
                     crate::APP,
                     self.name
                 );
