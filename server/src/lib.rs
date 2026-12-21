@@ -605,9 +605,10 @@ const RESEND_AFTER: [Duration; 3] = [
 ///
 /// A capture that reads its input in a loop of its own (X11, wlroots, the
 /// portal) calls [`MotionOut::set_direct`] instead: then `send` keeps the
-/// newest position and [`MotionOut::flush`], called once the input read so
-/// far is handled, sends it on the calling thread, as soon as the move is
-/// read and without waking another thread for every move.
+/// positions, the newest [`QUEUE_MAX`], and [`MotionOut::flush`], called
+/// once the input read so far is handled, sends them in order on the
+/// calling thread, as soon as the moves are read and without waking another
+/// thread for every move.
 ///
 /// Either way, when positions stop, the thread sends the last one again at
 /// [`RESEND_AFTER`], unless a session is selected first; after that it waits
@@ -619,8 +620,9 @@ pub(crate) struct MotionOut {
     current: Option<u64>,
     /// Sends from the calling thread (see [`MotionOut::set_direct`]).
     direct: bool,
-    /// The newest position for [`MotionOut::flush`] (session, position).
-    held: Option<(u64, (i32, i32))>,
+    /// Positions for [`MotionOut::flush`] (session, position), oldest
+    /// first, at most [`QUEUE_MAX`].
+    held: VecDeque<(u64, (i32, i32))>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -639,7 +641,8 @@ struct Queued {
 
 /// Most positions waiting for the sending thread. It sends one in a few
 /// microseconds; this many wait only once it was kept from running for
-/// tens of milliseconds, and then the oldest go first.
+/// tens of milliseconds, and then the oldest go first. Also the most a
+/// direct sender keeps until its flush.
 const QUEUE_MAX: usize = 64;
 
 #[derive(Default)]
@@ -699,13 +702,13 @@ impl MotionOut {
             status,
             current: None,
             direct: false,
-            held: None,
+            held: VecDeque::new(),
             thread: Some(thread),
         })
     }
 
-    /// From now on [`MotionOut::send`] only keeps the newest position, and
-    /// [`MotionOut::flush`] sends it on the calling thread. For a capture
+    /// From now on [`MotionOut::send`] only keeps the position, and
+    /// [`MotionOut::flush`] sends what it kept on the calling thread. For a capture
     /// that reads its input in a loop of its own and calls `flush` each time
     /// it has handled what it read; not for a hook that must not wait on the
     /// socket.
@@ -718,7 +721,7 @@ impl MotionOut {
 
     /// Later motion goes to the client of session `id`.
     pub fn select(&mut self, id: u64) {
-        // A position kept for the session selected so far goes to it first.
+        // Positions kept for the session selected so far go to it first.
         self.flush();
         self.current = Some(id);
         lock(&self.shared.pending).selection += 1;
@@ -732,7 +735,11 @@ impl MotionOut {
             return;
         };
         if self.direct {
-            self.held = Some((id, (x, y)));
+            if self.held.len() == QUEUE_MAX {
+                self.held.pop_front();
+                self.shared.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            self.held.push_back((id, (x, y)));
             return;
         }
         let mut p = lock(&self.shared.pending);
@@ -753,30 +760,35 @@ impl MotionOut {
         self.shared.ready.notify_one();
     }
 
-    /// Sends the position [`MotionOut::send`] kept, if any, on this thread
-    /// (after [`MotionOut::set_direct`]; else there is none).
+    /// Sends the positions [`MotionOut::send`] kept, if any, in order on
+    /// this thread (after [`MotionOut::set_direct`]; else there are none).
     pub fn flush(&mut self) {
-        let Some((id, at)) = self.held.take() else {
+        if self.held.is_empty() {
             return;
-        };
+        }
         // Sent with `pending` held, as the thread's re-sends are: a re-send
         // of an older position cannot go out in between and be taken for the
         // newest one.
         let mut p = lock(&self.shared.pending);
-        let q = Queued {
-            id,
-            at,
-            selection: p.selection,
-        };
-        let sent = send_queued(&self.targets, &q);
-        if sent.is_some() {
+        let mut last = None;
+        for (id, at) in self.held.drain(..) {
+            let q = Queued {
+                id,
+                at,
+                selection: p.selection,
+            };
+            let sent = send_queued(&self.targets, &q);
+            if sent.is_some() {
+                last = Some(q);
+            }
+            count_sent(&self.shared, &self.status, sent, false);
+        }
+        if let Some(q) = last {
             p.last = Some((q, Instant::now(), 0));
             if p.idle {
                 self.shared.ready.notify_one();
             }
         }
-        drop(p);
-        count_sent(&self.shared, &self.status, sent, false);
     }
 
     /// The status this server keeps up to date.
@@ -1097,19 +1109,42 @@ mod motion_tests {
     }
 
     #[test]
-    fn direct_sends_only_the_newest_position_at_the_flush() {
+    fn direct_sends_every_position_kept_at_the_flush_in_order() {
         let sock = client_socket(Duration::from_millis(300));
         let (mut out, client) = motion_out(sock.local_addr().unwrap());
         let mut rx = client.motion_receiver(sock);
         out.set_direct();
-        out.send(1, 7);
-        out.send(2, 7);
+        for x in 1..=5 {
+            out.send(x, 7);
+        }
         assert!(rx.recv().is_err(), "nothing goes out before the flush");
         out.flush();
         let got = arrivals(&mut rx, &out, 0);
-        assert_eq!(got.len(), 1 + RESEND_AFTER.len(), "{got:?}");
-        assert!(got.iter().all(|m| (m.x, m.y) == (2, 7)), "{got:?}");
-        assert_eq!(out.sent(), 1);
+        // A client puts in every position of a stroke drawn with a button
+        // held: one dropped in the batch would be a straight line.
+        assert_eq!(xs(&got), [1, 2, 3, 4, 5], "{got:?}");
+        assert_eq!(got.len(), 5 + RESEND_AFTER.len(), "{got:?}");
+        assert!(got[4..].iter().all(|m| (m.x, m.y) == (5, 7)), "{got:?}");
+        assert_eq!(out.sent(), 5);
+        assert_eq!(out.dropped(), 0);
+        assert_eq!(out.send_errors(), 0);
+    }
+
+    #[test]
+    fn direct_a_batch_past_the_cap_sends_its_newest_positions() {
+        let sock = client_socket(Duration::from_millis(300));
+        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let mut rx = client.motion_receiver(sock);
+        out.set_direct();
+        let n = QUEUE_MAX as i32 + 10;
+        for x in 0..n {
+            out.send(x, 7);
+        }
+        out.flush();
+        let got = arrivals(&mut rx, &out, 0);
+        assert_eq!(xs(&got), (10..n).collect::<Vec<_>>(), "{got:?}");
+        assert_eq!(out.sent(), QUEUE_MAX as u64);
+        assert_eq!(out.dropped(), 10);
         assert_eq!(out.send_errors(), 0);
     }
 
