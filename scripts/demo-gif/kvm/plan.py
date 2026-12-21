@@ -1,23 +1,27 @@
 # The hero scene's input, as one timed event list that the Windows VM's agent
-# plays (play.ps1) at the server's mouse and keyboard: the cursor flicks
-# around the Windows desktop, a line is typed and copied in Notepad, the
-# cursor crosses the right edge into the Ubuntu screen (the client), pastes
-# there, types, and flicks back to Windows.
+# plays (demo_input) at the server's mouse and keyboard: the settings window
+# chains a Kubuntu screen to the right of the Ubuntu one, the cursor runs
+# from Windows across both client screens and back, a line typed and copied
+# in Notepad is pasted on Ubuntu, an image copied in Paint is pasted on
+# Kubuntu, and files are dragged from Windows across Ubuntu and dropped on
+# Kubuntu.
 #
-# Both screens are 1280x800 and sit side by side in one coordinate system:
-# Windows is x 0..1279 and Ubuntu is x 1280..2559. Moves are relative, one
-# per millisecond like a 1000 Hz mouse, so the server sees what a real
+# The three screens are 1280x800 and sit side by side in one coordinate system:
+# Windows is x 0..1279, the Ubuntu screen (a client) x 1280..2559 and the
+# Kubuntu screen (a client next to that one) x 2560..3839. Moves are relative,
+# one per millisecond like a 1000 Hz mouse, so the server sees what a real
 # mouse would send; the cursor's path is a minimum jerk stroke with a little
 # overshoot, a correction and some tremor per move.
 import math, random, sys
 
 W = 1280                                         # one screen's width
-OFF = 160                                        # how far the Ubuntu screen sits below the Windows one (--align top --offset)
+SCREENS = 3                                      # Windows, then Ubuntu and Kubuntu to its right
 rng = random.Random(11)
 
 # Events: (ms, kind, a, b). kind 0 relative move (a, b), 1 key (vk, down),
-# 2 left button (down, 0), 3 set the cursor to (a, b).
-VK = {c: ord(c.upper()) for c in "abcdefghijklmnopqrstuvwxyz"}
+# 2 left button (down, 0), 3 set the cursor to (a, b), 4 show the settings
+# window at (a, b), 5 park it.
+VK = {c: ord(c.upper()) for c in "abcdefghijklmnopqrstuvwxyz0123456789"}
 VK.update({" ": 0x20, "\n": 0x0D})
 SHIFT, CTRL = 0x10, 0x11
 
@@ -30,6 +34,7 @@ class Plan:
         self.fx, self.fy = float(start[0]), float(start[1])
         self.ev.append((0, 3, start[0], start[1]))
         self.marks = {}
+        self.back = None                          # when the cursor last came back onto Windows
 
     def mark(self, name):
         self.marks[name] = self.t
@@ -39,33 +44,24 @@ class Plan:
 
     def _step(self, nx, ny):
         """One millisecond: moves the cursor to (nx, ny) with the integer delta."""
-        self.fx, self.fy = nx, ny
-        # the screens' bounds: the edge between them only has a neighbour where
-        # they overlap, and the cursor stays on the screen it is on
-        rx, ry = round(nx), round(ny)
-        if self.x < W:                            # on the Windows screen
-            if rx >= W and not (OFF <= ry < 800):
-                nx = W - 1
-            nx = max(nx, 0)
-            ny = min(max(ny, 0), 799)
-        else:                                     # on the Ubuntu screen
-            if rx < W and not (0 <= ry < 800):
-                nx = W
-            nx = min(nx, W + 1279)
-            ny = min(max(ny, OFF), OFF + 799)
-        self.fx, self.fy = nx, ny
-        # the edge only has a neighbour where the screens overlap: elsewhere the
-        # cursor stops at it
-        if self.x < W <= round(nx) and not (OFF <= round(ny) < 800):
-            nx = W - 1
-        if self.x >= W > round(nx) and not (0 <= round(ny) < 800):
-            nx = W
+        nx = min(max(nx, 0), SCREENS * W - 1)
+        ny = min(max(ny, 0), 799)
         self.fx, self.fy = nx, ny
         dx, dy = round(nx) - self.x, round(ny) - self.y
-        if self.x < W <= self.x + dx:
+        # the first crossing onto each client screen
+        a, b = self.x // W, (self.x + dx) // W
+        if a == 0 and b >= 1:
             self.marks.setdefault("cross", self.t)
-        if self.x >= W > self.x + dx and "cross" in self.marks:
-            self.marks.setdefault("back", self.t)
+        if a <= 1 and b == 2:
+            self.marks.setdefault("cross2", self.t)
+        if a >= 1 and b == 0:
+            self.back = self.t
+        # Where the cursor comes back from a client screen drifts from this
+        # plan by up to a few hundred pixels: once it is on Windows again and
+        # still moving fast, it is set where the plan has it.
+        if self.back is not None and self.t - self.back >= 60 and self.x < W:
+            self.ev.append((round(self.t), 3, self.x, self.y))
+            self.back = None
         if dx or dy:
             self.ev.append((round(self.t), 0, dx, dy))
             self.x += dx
@@ -131,28 +127,29 @@ class Plan:
 
 # Where the windows are (see guest.py prep and scene_kvm.py). Windows: Notepad on
 # top, Paint under it and File Explorer at the bottom, each with a bit of its
-# title bar showing to click. Ubuntu (x + 1280 in the one coordinate system):
-# the text editor at the bottom of the stack, then Writer, then Files on top.
+# title bar showing to click. The Ubuntu screen (x + 1280 in the one
+# coordinate system) has the text editor; the Kubuntu one (x + 2560) has
+# Writer and Dolphin side by side.
 NOTEPAD_TEXT_AT = (260, 230)
 PAINT_TITLE = (700, 165)
-EXPLORER_TITLE = (1000, 277)
-EXPLORER_BLANK = (1050, 560)
-EDITOR_TITLE = (W + 500, 70 + OFF)
-WRITER_TITLE = (W + 870, 165 + OFF)
-FILES_BLANK = (W + 1130, 500 + OFF)
-DRAG_SLIVER = (1210, 600)                          # a bit of the second Explorer window that the others leave showing
-DRAG_FILE = (853, 625)                             # memo.txt in it
+EDITOR_TITLE = (W + 500, 70)
+WRITER_TITLE = (2 * W + 340, 136)
+FILES_BLANK = (2 * W + 1130, 500)
+COPY_HERE = (2 * W + 1200, 518)                    # the first item of Dolphin's drop menu, which opens at the drop
+DRAG_SLIVER = (1210, 600)                          # a bit of the File Explorer window that the others leave showing
+DRAG_FILE = (966, 640)                             # photo.png in it
 
 # The settings window is shown at SET_AT; the points below are offsets from
 # its top left corner, measured on the VM (the layout preview does not move
 # with the language, only its text does).
-SET_AT = (290, 20)
+SET_AT = (290, 16)
 SET = {
-    "this": (281, 380), "client": (417, 380),     # the boxes before any change
-    "left": (140, 380),                           # where the client goes first: left of this computer
-    "top": (417, 314),                            # then above it
-    "name": (224, 507), "add": (325, 507),        # the field to add a screen, and its button
-    "align": (253, 629), "align_top": (160, 686),  # the alignment list and its second item
+    "thumb": (684, 150), "scroll": 160,           # the scroll bar's thumb, and how far it is dragged down
+    "name": (241, 360), "add": (355, 360),        # after the scroll: the field to add a screen, and its button
+    "new": (212, 230),                            # where the added screen shows up: left of this computer
+    "chained": (615, 233),                        # where it goes: right of the Ubuntu screen
+    "profile": (420, 98),                         # the profile list (guest.py prep: two profiles, the first in use)
+    "first": (375, 130), "second": (379, 158),    # its items
 }
 
 
@@ -169,66 +166,60 @@ def drag(p, x0, y0, x1, y1, ms=420):
 
 
 def settings_scene(p):
-    """Opens the settings window and moves the Ubuntu screen around the
-    Windows one: left, above, a second screen added and set beside it, back to
-    the right, and finally set off downwards (the layout the rest of the film
-    runs with)."""
+    """Opens the settings window, scrolls to the screen layout, adds a second
+    client screen (Kubuntu) and drags it to the right of Ubuntu (the layout the
+    rest of the film runs with), then shows another profile's layout and
+    comes back."""
     ox, oy = SET_AT
     at = lambda xy: (ox + xy[0], oy + xy[1])
     p.mark("set_start")
+    p.key(SHIFT)                                  # input from the player first, so Windows lets it bring the window up
     p.ev.append((round(p.t), 4, ox, oy))
-    p.rest(0.7)
-    drag(p, *at(SET["client"]), *at(SET["left"]))                 # Ubuntu left of Windows
-    p.rest(0.5)
-    drag(p, *at((281, 380)), *at(SET["top"]))                     # and above it
-    p.rest(0.5)
+    p.rest(1.3)
+    tx, ty = at(SET["thumb"])
+    drag(p, tx, ty, tx, ty + SET["scroll"], ms=600)               # down to the screen layout
+    p.rest(0.6)
     p.mark("set_mid")
-    p.move(*at(SET["name"]), overshoot=False)                     # a second screen
+    p.move(*at(SET["name"]), overshoot=False)                     # a second client screen
     p.click()
-    p.type("tablet", pace=60)
+    p.type("kubuntu", pace=60)
     p.move(*at(SET["add"]), overshoot=False)
     p.click()
-    p.rest(0.5)
-    drag(p, *at((394, 409)), *at((400, 350)))                     # next to Ubuntu
-    p.rest(0.5)
-    drag(p, *at((304, 352)), *at((396, 409)))                     # Ubuntu back to the right
-    p.rest(0.5)
-    p.move(*at(SET["align"]), overshoot=False)                    # aligned at the top...
-    p.click()
-    p.rest(0.4)
-    p.move(*at(SET["align_top"]), overshoot=False)
-    p.click()
-    p.rest(0.4)
-    drag(p, *at((349, 380)), *at((349, 397)), ms=450)              # ...and set 160 px down
-    p.rest(0.9)
+    p.rest(0.7)
+    drag(p, *at(SET["new"]), *at(SET["chained"]), ms=900)         # right of the first one
+    p.rest(1.0)
+    for item, mark, picked, hold in (("second", "set_prof", "set_pick", 2.8), ("first", "set_back", None, 2.5)):
+        p.mark(mark)                                              # another profile, and back
+        p.move(*at(SET["profile"]), overshoot=False)
+        p.click()
+        p.rest(1.5)                                               # the list open, to read
+        p.move(*at(SET[item]), overshoot=False)
+        p.click()
+        if picked:
+            p.mark(picked)
+        p.rest(hold)                                              # the screens in that profile's places
     p.ev.append((round(p.t), 5, 0, 0))
     p.t += 30
     p.mark("set_end")
 
 
-def offset_scene(p):
-    """The Ubuntu screen sits OFF pixels lower: the cursor stops at the part of
-    the Windows edge with no neighbour, and crosses where the screens overlap,
-    arriving at the matching height."""
+def chain_scene(p):
+    """The cursor runs from Windows onto the Ubuntu screen, on to the
+    second, and back the same way."""
     p.rest(0.3)
-    p.mark("off_start")
-    p.move(1000, 400)
-    p.move(1100, 90)
-    p.move(W + 60, 90)                            # above the Ubuntu screen: stops at the edge
-    p.rest(0.6)
-    p.move(1050, 300)
-    p.move(W + 260, 300)                          # near the top of the shared edge
-    p.rest(0.45)
-    p.move(W + 110, 300)
-    p.move(950, 330)                              # back
+    p.mark("chain_start")
+    p.move(900, 320)
+    p.move(W + 640, 360)                          # the Ubuntu screen
+    p.rest(0.35)
+    p.move(2 * W + 640, 400)                      # the second
+    p.rest(0.3)
+    p.move(2 * W + 950, 260)
+    p.rest(0.3)
+    p.move(W + 600, 440)                          # and back
     p.rest(0.2)
-    p.move(1050, 690)
-    p.move(W + 260, 690)                          # near the bottom of it
-    p.rest(0.45)
-    p.move(W + 110, 690)
-    p.move(940, 600)
+    p.move(700, 420)
     p.rest(0.3)
-    p.mark("off_end")
+    p.mark("chain_end")
 
 
 def build(notepad_text, ubuntu_text):
@@ -238,9 +229,7 @@ def build(notepad_text, ubuntu_text):
     p.mark("start")
     if SET:
         settings_scene(p)
-        offset_scene(p)
-    p.move(900, 250)                              # a wander across the desktop
-    p.rest(0.25)
+    chain_scene(p)
     p.move(NOTEPAD_TEXT_AT[0] + 40, NOTEPAD_TEXT_AT[1] + 60)
     p.move(*NOTEPAD_TEXT_AT)                      # onto Notepad's text area
     p.rest(0.15)
@@ -268,7 +257,7 @@ def build(notepad_text, ubuntu_text):
     p.mark("leave")
     p.move(W + 150, 600)
     p.move(980, 520)                              # back on Windows
-    # the image: Paint
+    # the image: Paint to Writer on the Kubuntu screen
     p.move(*PAINT_TITLE)
     p.rest(0.1)
     p.click()
@@ -279,7 +268,8 @@ def build(notepad_text, ubuntu_text):
     p.mark("img_copied")
     p.rest(0.6)
     p.move(1150, 380)
-    p.move(*WRITER_TITLE)                         # across, onto Writer
+    p.move(W + 640, 330)                          # across the Ubuntu screen
+    p.move(*WRITER_TITLE)                         # onto Writer on the second
     p.rest(0.2)
     p.click()
     p.rest(0.4)
@@ -287,33 +277,11 @@ def build(notepad_text, ubuntu_text):
     p.key(VK["v"], ctrl=True)
     p.rest(1.3)
     p.mark("img_leave")
-    p.move(W + 150, 520)
+    p.move(2 * W + 150, 520)
+    p.move(W + 640, 520)
     p.move(1000, 560)                             # back on Windows
-    # the files: File Explorer
-    p.move(*EXPLORER_TITLE)
-    p.rest(0.1)
-    p.click()
-    p.rest(0.4)
-    p.move(*EXPLORER_BLANK)
-    p.click()
-    p.rest(0.2)
-    p.key(VK["a"], ctrl=True)
-    p.rest(0.25)
-    p.key(VK["c"], ctrl=True)
-    p.mark("files_copied")
-    p.rest(1.4)                                   # the files cross the file channel first
-    p.move(1150, 450)
-    p.move(*FILES_BLANK)                          # across, into Files
-    p.rest(0.3)
-    p.click()
-    p.rest(0.6)
-    p.mark("files_paste")
-    p.key(VK["v"], ctrl=True)
-    p.rest(1.6)
-    p.mark("files_leave")
-    p.move(W + 200, 560)
-    p.move(980, 560)                              # back on Windows
-    # drag and drop: both files of the second Explorer window, dragged across
+    # drag and drop: both files of the Explorer window, dragged across the
+    # Ubuntu screen and dropped in Dolphin on the Kubuntu one
     p.move(*DRAG_SLIVER)
     p.click()
     p.rest(0.3)
@@ -321,20 +289,24 @@ def build(notepad_text, ubuntu_text):
     p.click()
     p.rest(0.15)
     p.key(VK["a"], ctrl=True)
-    p.rest(0.25)
+    p.rest(0.6)                                   # well past the double click time from the click above
     p.mark("drag_press")
     p.ev.append((round(p.t), 2, 1, 0))            # the button stays down all the way over
     p.t += 150
-    p._stroke(FILES_BLANK, 1700, 0.0, 0.2)
+    p._stroke(FILES_BLANK, 2800, 0.0, 0.2)
     p.rest(0.5)
     p.ev.append((round(p.t), 2, 0, 0))            # let go: the drop
     p.t += 40
     p.mark("drag_drop")
-    p.rest(2.0)                                   # the files arrive
+    p.rest(0.7)                                   # Dolphin asks what to do with them
+    p.move(*COPY_HERE, overshoot=False)
+    p.click()
+    p.rest(1.6)                                   # the files arrive
     p.mark("drag_leave")
-    p.move(W + 200, 560)
+    p.move(2 * W + 200, 560)
+    p.move(W + 640, 560)
     p.move(900, 560)                              # back on Windows
-    p.rest(0.6)
+    p.rest(0.8)
     p.mark("end")
     return p
 

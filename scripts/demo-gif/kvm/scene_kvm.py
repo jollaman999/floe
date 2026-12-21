@@ -1,12 +1,14 @@
-# Inside the Ubuntu container: the client side of the hero scene. It accepts
-# GNOME's permission dialog for the Floe client, puts a text editor in place,
+# Inside the Ubuntu container: the first client side of the hero scene, the
+# screen right of Windows. It accepts GNOME's permission dialog for the Floe
+# client, puts the text editor in place,
 # starts recording and says READY (the file OUT/ready); the host then plays
 # the input on the Windows server (kvm/plan.py). Everything that happens
 # here after that is the Floe client obeying that server; this script only
-# watches the client's log for the cursor entering and leaving (six times:
-# the offset check twice, text, an image, files, a file drag).
+# watches the client's log for the cursor entering, and stops when the host
+# says the play is over (the file OUT/done).
+# The screen right of it is a Kubuntu container (kde/scene.py).
 # Writes OUT/take.mkv and OUT/marks.txt ("NAME SECONDS", seconds from the
-# first recorded frame): dialog, ready, enter, leave, end.
+# first recorded frame): dialog, ready, enter, end.
 # usage: scene_kvm.py OUT
 import json, os, subprocess, sys, time
 
@@ -18,7 +20,7 @@ OUT = sys.argv[1]
 CLIENT_LOG = "/tmp/client.err"
 DIALOG = "xdg-desktop-portal-gnome"
 EDITOR = "org.gnome.TextEditor"
-EDITOR_AT = (250, 70)
+EDITOR_AT = (110, 50)                              # clear of the dock
 
 marks = []
 t_rec = None
@@ -104,31 +106,30 @@ if not wait_count("connected to", 1, 40):
 time.sleep(1.0)
 mark("connected")
 
-# Three windows, bottom to top: the text editor, Writer and Files. Each
-# shows a bit of its title bar, which the Windows side clicks to bring it up.
-WRITER = "libreoffice-writer"
-FILES = "org.gnome.Nautilus"
-EDITOR_AT, WRITER_AT, FILES_AT = (110, 50), (300, 150), (370, 230)   # the editor clear of the dock
+# The text editor, clear of the dock.
 os.makedirs(os.path.expanduser("~/Documents"), exist_ok=True)
+# no pointer acceleration, as on the Windows side: the server's moves land 1:1
+subprocess.run(["gsettings", "set", "org.gnome.desktop.peripherals.mouse", "accel-profile", "flat"], check=False)
 # a bigger editor font, so the typed and pasted lines read in the small picture
 subprocess.run(["gsettings", "set", "org.gnome.TextEditor", "custom-font", "Ubuntu Mono 28"], check=False)
 subprocess.Popen(["gnome-text-editor", "--standalone", "--new-window"],
                  stdout=open("/tmp/editor.log", "w"), stderr=subprocess.STDOUT)
-e = wait_window(EDITOR)
+wait_window(EDITOR)
 time.sleep(1.0)
-d("movewin", window(EDITOR)["title"], *EDITOR_AT)
-subprocess.Popen(["libreoffice", "--writer", "--norestore", "--nologo"],
-                 stdout=open("/tmp/writer.log", "w"), stderr=subprocess.STDOUT)
-o = wait_window(WRITER, timeout=90)
-time.sleep(3.0)
-d("movewin", window(WRITER)["title"], *WRITER_AT)
-subprocess.Popen(["nautilus", "--new-window", os.path.expanduser("~/Documents")],
-                 stdout=open("/tmp/nautilus.log", "w"), stderr=subprocess.STDOUT)
-n = wait_window(FILES)
-time.sleep(2.0)
-d("movewin", window(FILES)["title"], *FILES_AT)
+# The title can still change as the window opens (in some languages it does),
+# and the move goes by title: tried until the window is there.
+for _ in range(20):
+    d("movewin", window(EDITOR)["title"], *EDITOR_AT)
+    time.sleep(0.5)
+    w = window(EDITOR)
+    if abs(w["x"] - EDITOR_AT[0]) < 40 and abs(w["y"] - EDITOR_AT[1]) < 40:
+        break
+else:
+    sys.exit(f"scene: the editor stays at {w['x']},{w['y']}")
+shown = (("editor", EDITOR),)
 time.sleep(1.0)
-for name, w in (("editor", window(EDITOR)), ("writer", window(WRITER)), ("files", window(FILES))):
+for name, cls in shown:
+    w = window(cls)
     print(name, w["x"], w["y"], w["w"], w["h"], flush=True)
 mark("editor")
 # The pointer waits out of the way; the host's input moves it from here.
@@ -137,16 +138,18 @@ time.sleep(0.5)
 open(f"{OUT}/ready", "w").write("ready\n")
 mark("ready")
 
-if not wait_count("enter at", 1, 90):
+if not wait_count("enter at", 1, 120):
     mark("fail")
     stop()
     sys.exit("scene: the cursor never entered")
 mark("enter")
-if not wait_count("floe client: leave", 6, 150):
-    mark("fail")
-    stop()
-    sys.exit("scene: the cursor did not come back six times")
-mark("leave")
-time.sleep(3.0)
+end = time.time() + 180
+while not os.path.exists(f"{OUT}/done"):
+    if time.time() > end:
+        mark("fail")
+        stop()
+        sys.exit("scene: the host never said the play was over")
+    time.sleep(0.1)
+time.sleep(1.0)
 mark("end")
 stop()

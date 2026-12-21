@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/kvm.ja.gif" alt="Windows コンピューターのマウスとキーボードで Ubuntu コンピューターも操作します。設定ウィンドウで画面を配置し、ずれた端を越え、テキスト・画像・ファイルをコピーして貼り付け、ドラッグして渡します" width="900" />
+  <img src="docs/kvm.ja.gif" alt="Windows コンピューターのマウスとキーボードで、Ubuntu (GNOME) コンピューターと、その隣につないだ Kubuntu (KDE Plasma) コンピューターも操作します。設定ウィンドウで Kubuntu を追加して Ubuntu の隣へドラッグし、配置のプロファイルを切り替えて戻し、カーソルは Windows から Ubuntu を通って Kubuntu へ移ります。テキストは Ubuntu に、画像は Kubuntu に貼り付け、ファイルは Windows からドラッグして Ubuntu を越え、Kubuntu に置きます" width="900" />
 </p>
 
 **Floe は、1 組のマウスとキーボードを複数のコンピューターで共有します。**

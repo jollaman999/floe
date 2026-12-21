@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/kvm.gif" alt="One mouse and keyboard on a Windows computer carry on across an Ubuntu computer: the screens are laid out in the settings window, the cursor crosses an offset edge, and text, an image and files are copied, pasted and dragged across" width="900" />
+  <img src="docs/kvm.gif" alt="One mouse and keyboard on a Windows computer carry on across an Ubuntu (GNOME) computer and a Kubuntu (KDE Plasma) computer chained after it: Kubuntu is added in the settings window and dragged next to Ubuntu, a layout profile is picked and put back, the cursor runs from Windows through Ubuntu to Kubuntu, a line of text is pasted on Ubuntu and an image on Kubuntu, and files are dragged from Windows across Ubuntu onto Kubuntu" width="900" />
 </p>
 
 **Floe shares one mouse and keyboard between multiple computers.** The

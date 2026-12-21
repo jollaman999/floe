@@ -1,7 +1,6 @@
 # The guest's agent: runs every PowerShell script the host queues (kvm/srv.py
-# serves the queue over HTTP). Started once in the guest's session by typing
-#   powershell -w hidden -ep bypass -c iex(irm http://host.lan:8077/a)
-# into the Run box (kvm/vm.md).
+# serves the queue over HTTP). Saved as C:\floe\agent.ps1 in the guest and
+# started once in its desktop session by C:\floe\agent.cmd (kvm/vm.md).
 $base = 'http://host.lan:8077'
 while ($true) {
     try {
