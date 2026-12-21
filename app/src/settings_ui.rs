@@ -76,15 +76,29 @@ fn copies_cut_text(n: usize, lang: Lang) -> String {
     }
 }
 
-/// The file copies going (`going`) that saving the form's `role` would
-/// cut off: those of a server or client running here as the other role
-/// (`running`), which starts again as this one. `None` when none would be.
-fn copies_cut(running: Option<&str>, role: Role, going: usize) -> Option<usize> {
+/// The file copies going (`going`) that saving the form would cut off,
+/// with what to ask: those of a server or client running here (`running`)
+/// as the other `role`, which starts again as this one ([`Ask::Role`]), or
+/// as this one when the form changes settings it reads only as it starts
+/// (`reruns`), so it runs again ([`Ask::Apply`]). `None` when none would be.
+fn copies_cut(
+    running: Option<&str>,
+    role: Role,
+    reruns: bool,
+    going: usize,
+) -> Option<(Ask, usize)> {
     let role = match role {
         Role::Server => "server",
         Role::Client => "client",
     };
-    (going > 0 && running.is_some_and(|r| r != role)).then_some(going)
+    let running = running.filter(|_| going > 0)?;
+    if running != role {
+        Some((Ask::Role, going))
+    } else if reruns {
+        Some((Ask::Apply, going))
+    } else {
+        None
+    }
 }
 
 /// What would cut off the file copies going, asked first.
@@ -92,6 +106,9 @@ fn copies_cut(running: Option<&str>, role: Role, going: usize) -> Option<usize> 
 enum Ask {
     /// Saving another role: the running one starts again as that.
     Role,
+    /// Saving settings the running one reads only as it starts: it runs
+    /// again.
+    Apply,
     /// Install again: the running one quits for the program put in place.
     InstallAgain,
     /// Uninstall: the running one quits.
@@ -261,6 +278,8 @@ enum T {
     AskInstallAgain,
     AskUninstall,
     AskUpdate,
+    AskApply,
+    ApplyNow,
     Change,
     CannotConnect,
     WhyRefused,
@@ -534,6 +553,8 @@ impl T {
             AskInstallAgain => ("Install again?", "다시 설치할까요?"),
             AskUninstall => ("Uninstall?", "삭제할까요?"),
             AskUpdate => ("Install the update?", "업데이트를 설치할까요?"),
+            AskApply => ("Apply the settings now?", "설정을 지금 적용할까요?"),
+            ApplyNow => ("Apply", "적용"),
             Change => ("Change", "바꾸기"),
             CannotConnect => ("Cannot connect ({why})", "연결할 수 없음({why})"),
             WhyRefused => ("refused", "거부됨"),
@@ -1410,6 +1431,15 @@ impl T {
                 "Installer la mise à jour ?",
                 "¿Instalar la actualización?",
             ],
+            AskApply => [
+                "設定を今すぐ適用しますか？",
+                "要立即应用设置吗？",
+                "要立即套用設定嗎？",
+                "Einstellungen jetzt übernehmen?",
+                "Appliquer les réglages maintenant ?",
+                "¿Aplicar los ajustes ahora?",
+            ],
+            ApplyNow => ["適用", "应用", "套用", "Übernehmen", "Appliquer", "Aplicar"],
             Change => ["変更する", "更改", "變更", "Wechseln", "Changer", "Cambiar"],
             CannotConnect => [
                 "接続できません（{why}）",
@@ -1849,12 +1879,7 @@ fn read_text(path: &Path) -> Result<String, FormError> {
 pub fn save(path: &Path, form: &Form) -> Result<(), FormError> {
     let changes = form.changes()?;
     let old = read_text(path)?;
-    let base = if form.role == Role::Server {
-        drop_client_keys(&old)
-    } else {
-        old
-    };
-    let new = apply(&base, &changes);
+    let new = saved_text(&old, form, &changes);
     let parsed = config::parse(&new).map_err(|e| config::Error::File(path.into(), Box::new(e)))?;
     // The server's own check of the layout and of the key the pairing
     // string names: one it refuses would stop the running server as it
@@ -1875,6 +1900,34 @@ pub fn save(path: &Path, form: &Form) -> Result<(), FormError> {
     }
     std::fs::write(path, new).map_err(at)?;
     Ok(())
+}
+
+/// The settings file text `old` as saving `form`, which makes `changes`,
+/// writes it: the layout keys of a server anew.
+fn saved_text(old: &str, form: &Form, changes: &[(String, Option<String>)]) -> String {
+    let base = if form.role == Role::Server {
+        drop_client_keys(old)
+    } else {
+        old.to_string()
+    };
+    apply(&base, changes)
+}
+
+/// Whether saving `form` over the settings file at `path` runs the server
+/// or client running with it again (see [`Config::reruns`]); not when the
+/// save would fail.
+fn save_reruns(path: &Path, form: &Form) -> bool {
+    let (Ok(changes), Ok(old)) = (form.changes(), read_text(path)) else {
+        return false;
+    };
+    match (
+        config::parse(&old),
+        config::parse(&saved_text(&old, form, &changes)),
+    ) {
+        (Ok(before), Ok(after)) => before.reruns(&after),
+        (Err(_), Ok(_)) => true,
+        (_, Err(_)) => false,
+    }
 }
 
 /// A server monitor: where it is and whether it is the primary one.
@@ -2577,16 +2630,19 @@ impl SettingsApp {
         if self.outside {
             return false;
         }
-        // Another role starts the running one again: asked first while it
-        // has copies going.
+        // Another role, or settings read only as it starts, run the running
+        // one again: asked first while it has copies going.
         if !self.cut_ok
-            && let Some(n) = copies_cut(
+            && let Some(ask) = copies_cut(
                 crate::live::running_role().as_deref(),
                 self.form.role,
+                self.path
+                    .as_deref()
+                    .is_some_and(|p| save_reruns(p, &self.form)),
                 crate::live::copies_going(),
             )
         {
-            self.asking = Some((Ask::Role, n));
+            self.asking = Some(ask);
             return false;
         }
         let Some(path) = &self.path else {
@@ -3952,6 +4008,7 @@ impl SettingsApp {
         };
         let (question, yes) = match ask {
             Ask::Role => (T::AskRole, T::Change),
+            Ask::Apply => (T::AskApply, T::ApplyNow),
             Ask::InstallAgain => (T::AskInstallAgain, T::InstallAgain),
             Ask::Uninstall => (T::AskUninstall, T::Uninstall),
         };
@@ -3960,7 +4017,7 @@ impl SettingsApp {
         };
         self.asking = None;
         match (ask, go) {
-            (Ask::Role, true) => {
+            (Ask::Role | Ask::Apply, true) => {
                 self.cut_ok = true;
                 let saved = self.save();
                 self.cut_ok = false;
@@ -5558,20 +5615,31 @@ mod tests {
     }
 
     #[test]
-    fn copies_going_are_asked_about_only_when_another_role_would_cut_them() {
-        assert_eq!(copies_cut(Some("server"), Role::Client, 3), Some(3));
-        assert_eq!(copies_cut(Some("client"), Role::Server, 1), Some(1));
+    fn copies_going_are_asked_about_only_when_the_save_would_cut_them() {
         assert_eq!(
-            copies_cut(Some("client"), Role::Client, 3),
-            None,
-            "same role"
+            copies_cut(Some("server"), Role::Client, false, 3),
+            Some((Ask::Role, 3))
         );
         assert_eq!(
-            copies_cut(Some("server"), Role::Client, 0),
+            copies_cut(Some("client"), Role::Server, true, 1),
+            Some((Ask::Role, 1))
+        );
+        assert_eq!(
+            copies_cut(Some("client"), Role::Client, false, 3),
+            None,
+            "same role, taken as it runs"
+        );
+        assert_eq!(
+            copies_cut(Some("client"), Role::Client, true, 2),
+            Some((Ask::Apply, 2)),
+            "same role, run again"
+        );
+        assert_eq!(
+            copies_cut(Some("server"), Role::Client, true, 0),
             None,
             "none going"
         );
-        assert_eq!(copies_cut(None, Role::Client, 3), None, "none runs");
+        assert_eq!(copies_cut(None, Role::Client, true, 3), None, "none runs");
         assert_eq!(
             copies_cut_text(1, Lang::En),
             "A file copy in progress will be cut off."
@@ -5599,10 +5667,12 @@ mod tests {
                 T::AskInstallAgain,
                 T::AskUninstall,
                 T::AskUpdate,
+                T::AskApply,
             ] {
                 assert!(q.text(lang).ends_with(['?', '？']), "{lang:?} {q:?}");
             }
             assert!(!T::Change.text(lang).is_empty());
+            assert!(!T::ApplyNow.text(lang).is_empty());
         }
     }
 
@@ -5976,6 +6046,51 @@ mod tests {
         assert_eq!(cfg.side, Some(Side::Left));
         assert_eq!(cfg.align, Some(Align::Center));
         assert_eq!(cfg.listen, Some("0.0.0.0:25000".parse().unwrap()));
+    }
+
+    #[test]
+    fn only_saving_what_is_read_as_it_starts_runs_it_again() {
+        let (path, dir) = temp_conf("reruns");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = format!("role = client\nserver = example.invalid\nsecret = {SECRET}\n");
+        std::fs::write(&path, &file).unwrap();
+        let mut app = SettingsApp::new(Some(path.clone()));
+        let mut reruns = Vec::new();
+        reruns.push(save_reruns(&path, app.form()));
+        app.form_mut().notify = false;
+        reruns.push(save_reruns(&path, app.form()));
+        app.form_mut().language = Some(Lang::Ko);
+        reruns.push(save_reruns(&path, app.form()));
+        app.form_mut().max_copy = "2G".into();
+        reruns.push(save_reruns(&path, app.form()));
+        assert!(app.save(), "{:?}", app.error());
+        reruns.push(save_reruns(&path, app.form()));
+        app.form_mut().server = "other.invalid".into();
+        reruns.push(save_reruns(&path, app.form()));
+        app.form_mut().server = "example.invalid".into();
+        app.form_mut().name = "desk".into();
+        reruns.push(save_reruns(&path, app.form()));
+        // One that would not save: nothing runs again.
+        app.form_mut().max_copy = "lots".into();
+        reruns.push(save_reruns(&path, app.form()));
+        remove(&path, &dir);
+        assert_eq!(
+            reruns,
+            [false, false, false, false, false, true, true, false]
+        );
+        // A server's file written by hand: the window writes the defaults
+        // out, which change nothing the server runs with.
+        let (path, dir) = temp_conf("reruns-server");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = format!("role = server\nsecret = {SECRET}\nclient.desk.side = right\n");
+        std::fs::write(&path, &file).unwrap();
+        let mut app = SettingsApp::new(Some(path.clone()));
+        app.form_mut().language = Some(Lang::De);
+        let language = save_reruns(&path, app.form());
+        app.form_mut().port = "25000".into();
+        let port = save_reruns(&path, app.form());
+        remove(&path, &dir);
+        assert_eq!((language, port), (false, true));
     }
 
     #[test]

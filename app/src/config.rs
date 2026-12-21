@@ -510,6 +510,47 @@ impl Config {
             },
         }
     }
+
+    /// Whether a server or client running with these settings has to run
+    /// again to take `after`, which cuts off the file copies going. Not for
+    /// the language, the notifications and the largest copy received, which
+    /// it takes as it goes (`notify::apply_settings`), nor for the lock
+    /// screen helper, which the settings window turns on or off: the rest
+    /// is read only as it starts ([`ReadAtStart`]).
+    pub fn reruns(&self, after: &Config) -> bool {
+        ReadAtStart::of(self) != ReadAtStart::of(after)
+    }
+}
+
+/// What a server or client takes of the settings only as it starts, with
+/// the defaults it takes for those not given: the same for settings that
+/// are written another way (as the settings window writes them out) but
+/// mean the same. Not the role: another one starts the other program.
+#[derive(PartialEq)]
+struct ReadAtStart<'a> {
+    secret: Option<&'a str>,
+    listen: SocketAddr,
+    /// The screen layout, or why the server refuses it.
+    layout: Result<Vec<Placement>, Error>,
+    server: Option<&'a str>,
+    name: Option<&'a str>,
+}
+
+impl ReadAtStart<'_> {
+    fn of(c: &Config) -> ReadAtStart<'_> {
+        ReadAtStart {
+            secret: c.secret.as_deref(),
+            listen: c.listen.unwrap_or_else(default_listen),
+            layout: placements(c, None),
+            server: c.server.as_deref(),
+            name: c.name.as_deref(),
+        }
+    }
+}
+
+/// The address a server listens on when none is set.
+fn default_listen() -> SocketAddr {
+    SocketAddr::from(([0, 0, 0, 0], proto::DEFAULT_PORT))
 }
 
 fn parse_side(v: &str) -> Result<Side, Error> {
@@ -707,8 +748,9 @@ pub fn server_settings(
     let c = cli.over(file);
     let pairing = c
         .secret
+        .as_deref()
         .ok_or_else(|| Error::NoSecret(path.map(Path::to_path_buf)))?;
-    let (secret, key) = split_pairing(&pairing);
+    let (secret, key) = split_pairing(pairing);
     if let Ok(Some(key)) = key
         && key != identity.fingerprint()
     {
@@ -718,6 +760,18 @@ pub fn server_settings(
         });
     }
     let secret = secret.to_string();
+    let clients = placements(&c, path)?;
+    Ok(server::ServerConfig {
+        listen: c.listen.unwrap_or_else(default_listen),
+        secret,
+        identity,
+        clients,
+    })
+}
+
+/// The client screens `c` (read from `path`) places, checked as the server
+/// takes them.
+fn placements(c: &Config, path: Option<&Path>) -> Result<Vec<Placement>, Error> {
     let mut clients = Vec::new();
     if let Some(side) = c.side {
         clients.push(Placement {
@@ -752,14 +806,7 @@ pub fn server_settings(
         return Err(Error::OffsetNeedsAlign);
     }
     server::layout::Plan::new(clients.clone()).map_err(Error::Layout)?;
-    Ok(server::ServerConfig {
-        listen: c
-            .listen
-            .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], proto::DEFAULT_PORT))),
-        secret,
-        identity,
-        clients,
-    })
+    Ok(clients)
 }
 
 /// Client settings from `cli` over `file` (read from `path`); `hostname` is the
@@ -1586,5 +1633,52 @@ mod tests {
         );
         let file = parse("secure_desktop = off\n").unwrap();
         assert_eq!(Config::default().over(file).secure_desktop, Some(false));
+    }
+
+    #[test]
+    fn only_what_is_read_as_it_starts_runs_it_again() {
+        let text =
+            format!("role = server\nsecret = {SECRET}\nlanguage = en\nclient.desk.side = right\n");
+        let base = parse(&text).unwrap();
+        let with = |key: &str, value: &str| parse(&set_value(&text, key, value)).unwrap();
+        assert!(!base.reruns(&base), "no change");
+        assert!(!base.reruns(&parse(&format!("# saved\n{text}")).unwrap()));
+        let no_role = parse(&text.replace("role = server\n", "")).unwrap();
+        assert!(!no_role.reruns(&base), "the role written out");
+        // Taken as it goes: the copies going go on.
+        for (key, value) in [
+            ("language", "ko"),
+            ("language", "system"),
+            ("notify", "off"),
+            ("max_copy_size", "1G"),
+            ("secure_desktop", "off"),
+            // Written out as the settings window does, meaning the same.
+            ("listen", "0.0.0.0:24900"),
+            ("client.desk.align", "proportional"),
+            ("client.desk.of", "server"),
+            ("client.desk.offset", "0"),
+            // Another role starts the other program instead (`main`).
+            ("role", "client"),
+        ] {
+            assert!(!base.reruns(&with(key, value)), "{key}");
+        }
+        // Read only as it starts.
+        for (key, value) in [
+            ("secret", OTHER),
+            ("listen", "0.0.0.0:25000"),
+            ("client.desk.side", "left"),
+            ("client.desk.align", "center"),
+            ("client.laptop.side", "left"),
+            ("side", "left"),
+            ("server", "example.invalid"),
+            ("name", "desk"),
+            ("client.desk.of", "laptop"),
+        ] {
+            assert!(base.reruns(&with(key, value)), "{key}");
+        }
+        // A layout refused as it was and as it is: running again tells nothing new.
+        let refused = parse("align = center\n").unwrap();
+        assert!(!refused.reruns(&parse("align = center\nnotify = off\n").unwrap()));
+        assert!(refused.reruns(&parse("side = left\nalign = center\n").unwrap()));
     }
 }

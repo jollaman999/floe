@@ -893,7 +893,8 @@ fn take_lock(wait: Duration) -> Option<Lock> {
 /// How often the settings file is looked at for a change.
 const SETTINGS_CHECK_EVERY: Duration = Duration::from_secs(1);
 
-/// When the settings file changes, asks the running server or client to stop
+/// When the settings file changes, takes in place what it takes as it goes
+/// ([`Change::Apply`]); else asks the running server or client to stop
 /// with `reload` set, so it runs again with them in this process; with
 /// `restart` instead when an update put a new program in place
 /// ([`update::RESTART_MARK`] beside the settings file); with `exit` and
@@ -911,8 +912,11 @@ fn watch_settings(
     };
     let mark = path.with_file_name(update::RESTART_MARK);
     let quit_mark = path.with_file_name(install::QUIT_MARK);
+    let file = path.clone();
+    let read = move || config::load_keeping_secret(&file).ok().map(|(c, _)| c);
     let stamp = move || std::fs::metadata(&path).and_then(|m| m.modified()).ok();
     let mut last = stamp();
+    let mut settings = read();
     let _ = thread::Builder::new()
         .name("settings".into())
         .spawn(move || {
@@ -937,26 +941,63 @@ fn watch_settings(
                     status.request_quit();
                     return;
                 }
-                // The other role chosen in the settings: start again as that.
-                let role = config::path()
-                    .and_then(|p| config::load(&p).ok())
-                    .and_then(|c| c.role);
+                let now_settings = read();
                 let mut cmd = command.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(r) = role
-                    && r != *cmd
-                {
-                    eprintln!("floe: the role changed to {r}, starting again");
-                    *cmd = r;
-                    restart.store(true, Ordering::Release);
-                    status.request_quit();
-                    return;
+                let change = change_of(settings.as_ref(), now_settings.as_ref(), &cmd);
+                settings = now_settings;
+                match change {
+                    Change::Role(r) => {
+                        eprintln!("floe: the role changed to {r}, starting again");
+                        *cmd = r;
+                        restart.store(true, Ordering::Release);
+                        status.request_quit();
+                        return;
+                    }
+                    Change::Apply => {
+                        drop(cmd);
+                        eprintln!("floe: the settings changed, applying them as it runs");
+                        notify::apply_settings();
+                    }
+                    Change::Rerun => {
+                        drop(cmd);
+                        SETTINGS_RELOADED.store(true, Ordering::Release);
+                        reload.store(true, Ordering::Release);
+                        status.request_quit();
+                    }
                 }
-                drop(cmd);
-                SETTINGS_RELOADED.store(true, Ordering::Release);
-                reload.store(true, Ordering::Release);
-                status.request_quit();
             }
         });
+}
+
+/// What a change of the settings file asks of the server or client running.
+#[derive(Debug, PartialEq)]
+enum Change {
+    /// The other role chosen: start again as that.
+    Role(String),
+    /// Settings it reads only as it starts: run again, which cuts off the
+    /// file copies going (the settings window asks first).
+    Rerun,
+    /// Only settings it takes as it goes ([`notify::apply_settings`]): the
+    /// connection and the copies going go on.
+    Apply,
+}
+
+/// The [`Change`] from the settings `before` to `after` (`None` for a file
+/// that does not read) for the server or client running as `command`.
+fn change_of(
+    before: Option<&config::Config>,
+    after: Option<&config::Config>,
+    command: &str,
+) -> Change {
+    if let Some(r) = after.and_then(|c| c.role.as_deref())
+        && r != command
+    {
+        return Change::Role(r.to_string());
+    }
+    match (before, after) {
+        (Some(b), Some(a)) if !b.reruns(a) => Change::Apply,
+        _ => Change::Rerun,
+    }
 }
 
 /// Starts this program again as `floe COMMAND`: every setting is in the file
@@ -1063,6 +1104,33 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(10));
         drop(stop);
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn settings_taken_as_it_goes_do_not_run_it_again() {
+        let secret = new_secret().unwrap();
+        let text = format!("role = client\nsecret = {secret}\nserver = example.invalid\n");
+        let read = |t: &str| config::parse(t).ok();
+        let before = read(&text);
+        let with = |key: &str, value: &str| read(&config::set_value(&text, key, value));
+        let change =
+            |after: Option<config::Config>| change_of(before.as_ref(), after.as_ref(), "client");
+        assert_eq!(change(with("language", "ko")), Change::Apply);
+        assert_eq!(change(with("notify", "off")), Change::Apply);
+        assert_eq!(change(with("max_copy_size", "2G")), Change::Apply);
+        assert_eq!(change(with("secure_desktop", "off")), Change::Apply);
+        assert_eq!(change(with("server", "other.invalid")), Change::Rerun);
+        assert_eq!(change(with("name", "desk")), Change::Rerun);
+        assert_eq!(
+            change(with("role", "server")),
+            Change::Role("server".into())
+        );
+        // A file that does not read: run again, which says what is wrong.
+        assert_eq!(change(read("colour = blue\n")), Change::Rerun);
+        assert_eq!(
+            change_of(None, with("language", "ko").as_ref(), "client"),
+            Change::Rerun
+        );
     }
 
     #[test]
