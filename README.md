@@ -413,8 +413,6 @@ key, a key given twice or a bad value.
 | `name` | on a client, the name the server places this screen by: the host name by default |
 | `side`, `align`, `offset`, `server_monitor` | on a server, where a client of any name sits: `left`, `right`, `top` or `bottom`; `proportional` (default), `top`, `center` or `bottom`; pixels along that side; the number of the server's monitor |
 | `client.NAME.side`, `.of`, `.align`, `.offset`, `.server_monitor` | on a server, where the client called NAME sits: as above, and `of` is `server` (default) or another client's NAME |
-| `profile` | on a server, the name of the profile in use, whose layout the keys above hold: `default` when not given |
-| `profile.NAME.KEY` | on a server, the layout of another profile, as the keys above after `profile.NAME.`, such as `profile.Home.side` or `profile.Home.client.laptop.side`. The server reads only the layout in use. An older Floe stops at these keys as unknown ones |
 | `language` | `en`, `ko`, `ja`, `zh-CN`, `zh-TW`, `de`, `fr`, `es`, or `system` (default) |
 | `theme` | `system` (default), `light` or `dark` |
 | `notify` | `on` (default) or `off`: notifications about file copies |
@@ -422,6 +420,16 @@ key, a key given twice or a bad value.
 | `secure_desktop` | `on` (default) or `off`: the Windows input helper |
 | `update_check` | `on` (default) or `off`: looking for a new release |
 | `update_check_every` | how often it looks: `6h` (default), or hours, days or weeks, such as `1h`, `1d` or `1w` |
+
+Profiles of the screen layout are kept apart, in `profiles.conf` in the same
+folder, in the same `key = value` lines: `profile` is the name of the profile
+in use, whose layout the keys above hold (`default` when not given), and
+`profile.NAME.KEY` is a layout key of another profile, as the keys above after
+`profile.NAME.`, such as `profile.Home.side` or
+`profile.Home.client.laptop.side`. Only the settings window reads that file.
+The server takes the layout in use from `floe.conf`, which so holds no profile
+key an older Floe would stop at. Profile keys a development build of Floe wrote
+into `floe.conf` are moved to `profiles.conf` the first time it is read.
 
 ## How it works
 

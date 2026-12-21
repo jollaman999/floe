@@ -39,14 +39,18 @@
 //! A client whose name is not placed takes the place `side` gives, if any.
 //!
 //! The keys above are the layout in use. Other layouts are kept as
-//! profiles, file only, and the server reads none of them:
+//! profiles in [`PROFILES_FILE`] beside the settings file, which only the
+//! settings window reads, in the same `key = value` lines:
 //!
 //! - `profile`: the name of the profile in use, `default` when not given
 //! - `profile.NAME.KEY`: a layout key of profile NAME, such as
 //!   `profile.NAME.side` or `profile.NAME.client.LAPTOP.side`
 //!
 //! The settings window takes a profile in use by writing its keys as the
-//! layout keys, and keeps the one it leaves under `profile.NAME.`.
+//! layout keys, and keeps the one it leaves under `profile.NAME.`. So the
+//! settings file stays one a Floe 0.1 reads. A settings file with profile
+//! keys, as a development build wrote them, is still read, and its profile
+//! lines are moved to [`PROFILES_FILE`] as it is ([`load`]).
 //! An unknown key, a key given twice or a bad value stops the program with
 //! the line number.
 
@@ -66,6 +70,10 @@ pub const KEY_FILE: &str = "server.key";
 /// Where a client notes the servers it took on first use, beside the
 /// settings file.
 pub const KNOWN_FILE: &str = "known_servers";
+/// Where the settings window keeps the profiles of screen layouts, beside
+/// the settings file: the name of the one in use and the layouts of the
+/// others.
+pub const PROFILES_FILE: &str = "profiles.conf";
 
 /// Why a value, a setting or the settings file is refused. Said in English
 /// by [`std::fmt::Display`], as the command line shows it; the settings
@@ -848,10 +856,167 @@ pub fn load_keeping_secret(path: &Path) -> Result<(Config, Option<Error>), Error
 
 fn load_with(path: &Path, strict: bool) -> Result<(Config, Option<Error>), Error> {
     match fs::read_to_string(path) {
-        Ok(text) => parse_with(&text, strict).map_err(|e| Error::File(path.into(), Box::new(e))),
+        Ok(text) => {
+            let read =
+                parse_with(&text, strict).map_err(|e| Error::File(path.into(), Box::new(e)))?;
+            if read.0.profile.is_some() || !read.0.profiles.is_empty() {
+                move_profiles(path, &text);
+            }
+            Ok(read)
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok((Config::default(), None)),
         Err(e) => Err(Error::Read(path.into(), e.to_string())),
     }
+}
+
+/// The profiles file beside the settings file at `path`.
+pub fn profiles_path(path: &Path) -> PathBuf {
+    path.with_file_name(PROFILES_FILE)
+}
+
+/// Whether `key` is `profile` or one of the `profile.NAME.*` keys.
+fn is_profile_line_key(key: &str) -> bool {
+    key == "profile" || key.starts_with("profile.")
+}
+
+/// Reads profiles file text: the `profile` and `profile.NAME.*` keys, kept
+/// in [`Config::profile`] and [`Config::profiles`]; any other key is an
+/// error, as one the settings file does not know is.
+pub fn parse_profiles(text: &str) -> Result<Config, Error> {
+    for (i, line) in text.lines().enumerate() {
+        if let Some(key) = line_key(line)
+            && !is_profile_line_key(key)
+        {
+            return Err(Error::Line(i + 1, Box::new(Error::UnknownKey(key.into()))));
+        }
+    }
+    parse(text)
+}
+
+/// The profiles in the profiles file beside the settings file at `path`
+/// ([`parse_profiles`]); none when there is no such file.
+pub fn load_profiles(path: &Path) -> Result<Config, Error> {
+    let at = profiles_path(path);
+    match fs::read_to_string(&at) {
+        Ok(text) => parse_profiles(&text).map_err(|e| Error::File(at, Box::new(e))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Config::default()),
+        Err(e) => Err(Error::Read(at, e.to_string())),
+    }
+}
+
+/// `text` without its `profile` and `profile.NAME.*` lines; other lines
+/// are kept as they are.
+pub fn drop_profile_keys(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        if !line_key(line).is_some_and(is_profile_line_key) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// The first lines of a profiles file the settings window makes.
+pub const PROFILES_HEAD: &str = "# Screen layout profiles of Floe's settings window. The layout in use is\n\
+                                 # the one in floe.conf; `profile` names it.\n";
+
+/// The profiles file text `old` (empty when there is none) with the
+/// profile lines of settings file text `settings` moved into it: its
+/// `profile`, and each of its profiles in place of one of the same name.
+fn moved_profiles(old: &str, settings: &str) -> String {
+    let mut out = if old.is_empty() {
+        PROFILES_HEAD.to_string()
+    } else {
+        old.to_string()
+    };
+    let name_of = |key: &str| {
+        key.strip_prefix("profile.")
+            .and_then(|rest| rest.split_once('.'))
+            .map(|(name, _)| composed(name))
+    };
+    let mut moved: Vec<(String, String)> = Vec::new();
+    for line in settings.lines() {
+        let Some(key) = line_key(line) else {
+            continue;
+        };
+        let value = line.split('#').next().unwrap_or("");
+        let value = value.split_once('=').map_or("", |(_, v)| v).trim();
+        if key == "profile" {
+            out = set_value(&out, key, value);
+        } else if is_profile_line_key(key) {
+            moved.push((key.to_string(), value.to_string()));
+        }
+    }
+    let names: Vec<String> = moved.iter().filter_map(|(k, _)| name_of(k)).collect();
+    let mut kept = String::new();
+    for line in out.lines() {
+        if !line_key(line).is_some_and(|k| name_of(k).is_some_and(|n| names.contains(&n))) {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    for (k, v) in moved {
+        kept.push_str(&format!("{k} = {v}\n"));
+    }
+    kept
+}
+
+/// Moves the `profile` and `profile.NAME.*` lines of the settings file at
+/// `path`, whose text is `text`, to the profiles file beside it, so a
+/// Floe 0.1 can read the settings file again. The profiles file is written
+/// first, then the settings file without those lines: cut off between the
+/// two, the lines are in both and are moved again the next time. Not done,
+/// both files stay as they were and why is said on stderr.
+fn move_profiles(path: &Path, text: &str) {
+    let to = profiles_path(path);
+    let done = (|| -> Result<(), String> {
+        let old = match fs::read_to_string(&to) {
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(format!("{}: {e}", to.display())),
+        };
+        let profiles = moved_profiles(&old, text);
+        parse_profiles(&profiles).map_err(|e| format!("{}: {e}", to.display()))?;
+        let settings = drop_profile_keys(text);
+        parse(&settings).map_err(|e| format!("{}: {e}", path.display()))?;
+        write_file(&to, &profiles).map_err(|e| format!("{}: {e}", to.display()))?;
+        write_file(path, &settings).map_err(|e| format!("{}: {e}", path.display()))
+    })();
+    match done {
+        Ok(()) => eprintln!(
+            "floe: moved the screen layout profiles of {} to {}",
+            path.display(),
+            to.display()
+        ),
+        Err(e) => eprintln!("floe: the profiles stay in the settings file: {e}"),
+    }
+}
+
+/// Writes `text` as the file at `path` whole or not at all: into a file
+/// beside it first (readable by its owner only on Unix), which then takes
+/// its place. Makes the folder when missing.
+pub fn write_file(path: &Path, text: &str) -> io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(dir)?;
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.new", std::process::id()));
+    let new = dir.join(name);
+    let mut open = fs::OpenOptions::new();
+    open.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600);
+    }
+    let written = open
+        .open(&new)
+        .and_then(|mut f| io::Write::write_all(&mut f, text.as_bytes()).and_then(|()| f.sync_all()))
+        .and_then(|()| fs::rename(&new, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&new);
+    }
+    written
 }
 
 /// `text` with `key = value` in place of the first `key` line, later `key`
@@ -1536,6 +1701,112 @@ mod tests {
         let back = parse(&set_value(text, "secret", SECRET)).unwrap();
         assert_eq!(back.secret.as_deref(), Some(SECRET));
         assert_eq!(back.side, Some(Side::Right));
+    }
+
+    #[test]
+    fn profile_lines_move_to_the_profiles_file_as_the_settings_are_read() {
+        let dir = std::env::temp_dir().join(format!("floe-profiles-test-{}", std::process::id()));
+        let path = dir.join("floe").join("floe.conf");
+        let to = profiles_path(&path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let dev = "side = left\nprofile = Home\n# kept\nprofile.Office.side = top\n\
+                   profile.Office.client.tab.side = right\n";
+        fs::write(&path, dev).unwrap();
+        let cfg = load(&path).unwrap();
+        let settings = fs::read_to_string(&path).unwrap();
+        let profiles = fs::read_to_string(&to).unwrap();
+        // Read once more: nothing left to move.
+        let again = load(&path).unwrap();
+        let moved = load_profiles(&path).unwrap();
+        // A profiles file that cannot be read: both files stay.
+        fs::remove_file(&to).unwrap();
+        fs::create_dir(&to).unwrap();
+        fs::write(&path, dev).unwrap();
+        let kept = load(&path).unwrap();
+        let unmoved = fs::read_to_string(&path).unwrap();
+        fs::remove_dir(&to).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(dir.join("floe")).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        assert_eq!(cfg.side, Some(Side::Left));
+        assert_eq!(cfg.profile.as_deref(), Some("Home"));
+        assert_eq!(settings, "side = left\n# kept\n");
+        assert!(profiles.starts_with(PROFILES_HEAD), "{profiles}");
+        assert_eq!(
+            parse_profiles(&profiles).unwrap(),
+            parse("profile = Home\nprofile.Office.side = top\nprofile.Office.client.tab.side = right\n")
+                .unwrap()
+        );
+        assert_eq!(again.side, Some(Side::Left));
+        assert_eq!(again.profile, None);
+        assert!(again.profiles.is_empty());
+        assert_eq!(moved.profile.as_deref(), Some("Home"));
+        assert_eq!(moved.profiles[0].name, "Office");
+        assert_eq!(moved.profiles[0].layout.clients[0].side, Some(Side::Right));
+        assert_eq!(kept.profile.as_deref(), Some("Home"));
+        assert_eq!(unmoved, dev);
+    }
+
+    #[test]
+    fn moved_profile_lines_take_the_place_of_those_of_the_same_name() {
+        let old = "# mine\nprofile = Home\nprofile.Office.side = top\nprofile.Office.client.a.side = left\n\
+                   profile.Car.side = bottom\n";
+        let settings = "secret = x\nprofile = Desk\nprofile.Office.side = right # new\n";
+        let text = moved_profiles(old, settings);
+        assert_eq!(
+            text,
+            "# mine\nprofile = Desk\nprofile.Car.side = bottom\nprofile.Office.side = right\n"
+        );
+        // Lines already moved, as a move cut off leaves them: the same file.
+        assert_eq!(moved_profiles(&text, settings), text);
+        assert_eq!(
+            moved_profiles("", "profile.x.side = top\n"),
+            format!("{PROFILES_HEAD}profile.x.side = top\n")
+        );
+    }
+
+    #[test]
+    fn the_profiles_file_holds_only_profile_keys() {
+        assert_eq!(
+            parse_profiles("# c\nprofile = a\nprofile.b.side = left\n")
+                .unwrap()
+                .profiles[0]
+                .name,
+            "b"
+        );
+        assert_eq!(
+            parse_profiles("profile = a\nside = left\n"),
+            Err(Error::Line(2, Box::new(Error::UnknownKey("side".into()))))
+        );
+        assert_eq!(parse_profiles(""), Ok(Config::default()));
+        assert_eq!(
+            drop_profile_keys(
+                "side = left\nprofile = a\n# c\nprofile.b.side = top\nprofiles = 1\n"
+            ),
+            "side = left\n# c\nprofiles = 1\n"
+        );
+    }
+
+    #[test]
+    fn write_file_puts_the_whole_text_in_place() {
+        let dir = std::env::temp_dir().join(format!("floe-write-test-{}", std::process::id()));
+        let path = dir.join("floe").join("profiles.conf");
+        write_file(&path, "a = 1\n").unwrap();
+        write_file(&path, "b = 2\n").unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777
+        };
+        let left = fs::read_dir(path.parent().unwrap()).unwrap().count();
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(dir.join("floe")).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        assert_eq!(text, "b = 2\n");
+        assert_eq!(left, 1);
+        #[cfg(unix)]
+        assert_eq!(mode, 0o600);
     }
 
     #[test]

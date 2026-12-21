@@ -6,8 +6,9 @@
 //! screens, or one next to another client, are kept by name in
 //! `client.NAME.side`, `.of`, `.align`, `.offset` and `.server_monitor`.
 //!
-//! Those keys hold the layout of the profile in use, named by `profile`.
-//! Each other profile keeps the same keys after `profile.NAME.`.
+//! Those keys hold the layout of the profile in use. The profiles file
+//! names it with `profile`, and each other profile keeps the same keys
+//! there after `profile.NAME.`.
 
 use server::Align;
 
@@ -79,17 +80,16 @@ pub fn profiles_from(cfg: &Config) -> (String, Vec<(String, Vec<Screen>)>) {
     (active, others)
 }
 
-/// Whether `key` is one of the `profile.NAME.*` keys, which
-/// [`profile_changes`] writes anew.
+/// Whether `key` is `profile` or one of the `profile.NAME.*` keys, which
+/// [`profile_changes`] writes anew and the settings file does not keep.
 pub fn is_profile_key(key: &str) -> bool {
-    key.starts_with("profile.")
+    key == "profile" || key.starts_with("profile.")
 }
 
-/// The keys to write (`Some`) or take out of the file (`None`) for the
-/// profile in use named `active` and the other profiles `others`. Nothing
-/// is written of profiles while the only one is the default, so a file
-/// without profiles stays as it was. Old `profile.NAME.*` keys are not
-/// listed: see [`is_profile_key`].
+/// The keys to write (`Some`) or take out of the profiles file (`None`) for
+/// the profile in use named `active` and the other profiles `others`.
+/// Nothing is written of profiles while the only one is the default. Old
+/// `profile.NAME.*` keys are not listed: see [`is_profile_key`].
 pub fn profile_changes(
     active: &str,
     others: &[(String, Vec<Screen>)],

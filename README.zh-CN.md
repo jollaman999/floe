@@ -332,8 +332,6 @@ Windows 上是 `%APPDATA%\floe\floe.conf`，其他系统上是 `~/.config/floe/f
 | `name` | 服务端摆放这台客户端屏幕时使用的名称，默认为主机名 |
 | `side`、`align`、`offset`、`server_monitor` | 服务端上不论名称、放置客户端的位置，依次为：`left`、`right`、`top`、`bottom` 之一；`proportional`（默认）、`top`、`center`、`bottom` 之一；沿该边平移的像素数；服务端显示器的编号 |
 | `client.NAME.side`、`.of`、`.align`、`.offset`、`.server_monitor` | 服务端上名为 NAME 的客户端的位置：取值同上，`of` 为 `server`（默认）或另一台客户端的 NAME |
-| `profile` | 服务端上正在用的方案的名称，上面那些键就是它的布局；不写时为 `default` |
-| `profile.NAME.KEY` | 服务端上其他方案的布局：在上面的键前加 `profile.NAME.`，如 `profile.Home.side`、`profile.Home.client.laptop.side`。服务端只读正在用的布局。旧版 Floe 会把这些键当作未知的键而停止 |
 | `language` | `en`、`ko`、`ja`、`zh-CN`、`zh-TW`、`de`、`fr`、`es` 或 `system`（默认） |
 | `theme` | `system`（默认）、`light` 或 `dark` |
 | `notify` | `on`（默认）或 `off`：文件复制的通知 |
@@ -341,6 +339,13 @@ Windows 上是 `%APPDATA%\floe\floe.conf`，其他系统上是 `~/.config/floe/f
 | `secure_desktop` | `on`（默认）或 `off`：Windows 输入助手 |
 | `update_check` | `on`（默认）或 `off`：自动检查新版本 |
 | `update_check_every` | 检查间隔：`6h`（默认），或 `1h`、`1d`、`1w` 这样以小时、天、周为单位的值 |
+
+布局方案另外存放在同一文件夹的 `profiles.conf` 里，格式同样是 `key = value`：
+`profile` 是正在用的方案的名称（上面那些布局键就是它的布局；不写时为 `default`），
+`profile.NAME.KEY` 是其他方案的布局，在上面的键前加 `profile.NAME.`，如
+`profile.Home.side`、`profile.Home.client.laptop.side`。只有设置窗口读这个文件：
+服务端从 `floe.conf` 读正在用的布局，所以 `floe.conf` 里不会有旧版 Floe 不认识的
+方案键。开发版写进 `floe.conf` 的方案键，会在第一次读取时移到 `profiles.conf`。
 
 ## 工作原理
 

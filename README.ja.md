@@ -413,8 +413,6 @@ Windows で OpenGL 2.0 がない環境(リモートデスクトップや、グ�
 | `name` | サーバーがこのクライアントの画面を配置するときに使う名前。既定はホスト名 |
 | `side`、`align`、`offset`、`server_monitor` | サーバーで、名前にかかわらずクライアントを置く位置。順に `left`、`right`、`top`、`bottom` のいずれか / `proportional`(既定)、`top`、`center`、`bottom` のいずれか / その辺に沿ってずらすピクセル数 / サーバーのモニター番号 |
 | `client.NAME.side`、`.of`、`.align`、`.offset`、`.server_monitor` | サーバーで、名前が NAME のクライアントを置く位置。値は上と同じで、`of` は `server`(既定)かほかのクライアントの NAME |
-| `profile` | サーバーで使用中のプロファイルの名前。上のキーがこのプロファイルの配置です。ない場合は `default` |
-| `profile.NAME.KEY` | サーバーで、ほかのプロファイルの配置。上のキーの前に `profile.NAME.` を付けます(例: `profile.Home.side`、`profile.Home.client.laptop.side`)。サーバーが読むのは使用中の配置だけです。以前の版の Floe は、これを不明なキーとして止まります |
 | `language` | `en`、`ko`、`ja`、`zh-CN`、`zh-TW`、`de`、`fr`、`es`、または `system`(既定) |
 | `theme` | `system`(既定)、`light`、`dark` |
 | `notify` | `on`(既定)または `off`。ファイルのコピーの通知 |
@@ -422,6 +420,15 @@ Windows で OpenGL 2.0 がない環境(リモートデスクトップや、グ�
 | `secure_desktop` | `on`(既定)または `off`。Windows の入力ヘルパー |
 | `update_check` | `on`(既定)または `off`。新しいリリースの自動確認 |
 | `update_check_every` | 確認の間隔。`6h`(既定)、または `1h`、`1d`、`1w` のような時間・日・週の単位 |
+
+画面の配置のプロファイルは、同じフォルダーの `profiles.conf` に、同じ `key = value`
+の形で別に保存します。`profile` は使用中のプロファイルの名前で(上の配置のキーが
+このプロファイルの配置です。ない場合は `default`)、`profile.NAME.KEY` はほかの
+プロファイルの配置です。上のキーの前に `profile.NAME.` を付けます(例: `profile.Home.side`、
+`profile.Home.client.laptop.side`)。このファイルを読むのは設定ウィンドウだけです。
+サーバーは使用中の配置を `floe.conf` から読むので、`floe.conf` には以前の版の Floe が
+知らないプロファイルのキーは入りません。開発版が `floe.conf` に書いたプロファイルの
+キーは、最初に読んだときに `profiles.conf` へ移します。
 
 ## 仕組み
 

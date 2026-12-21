@@ -387,8 +387,6 @@ Linux 데스크톱에서는 먼저 고른 쪽에 필요한 라이브러리가 �
 | `name` | 서버가 이 클라이언트 화면을 배치할 때 쓰는 이름. 기본값은 호스트 이름 |
 | `side`, `align`, `offset`, `server_monitor` | 서버에서 이름과 상관없이 클라이언트를 둘 자리. 차례로 `left`, `right`, `top`, `bottom` 중 하나 / `proportional`(기본값), `top`, `center`, `bottom` 중 하나 / 그 변을 따라 옮길 픽셀 수 / 서버 모니터 번호 |
 | `client.NAME.side`, `.of`, `.align`, `.offset`, `.server_monitor` | 서버에서 이름이 NAME인 클라이언트를 둘 자리. 값은 위와 같고, `of`는 `server`(기본값)나 다른 클라이언트의 NAME |
-| `profile` | 서버에서 쓰고 있는 프로필의 이름. 위의 키가 이 프로필의 배치입니다. 없으면 `default` |
-| `profile.NAME.KEY` | 서버에서 다른 프로필의 배치. 위의 키 앞에 `profile.NAME.`을 붙여 씁니다(예: `profile.집.side`, `profile.집.client.laptop.side`). 서버는 쓰고 있는 배치만 읽습니다. 이전 판 Floe는 이 키를 모르는 키로 보고 멈춥니다 |
 | `language` | `en`, `ko`, `ja`, `zh-CN`, `zh-TW`, `de`, `fr`, `es` 또는 `system`(기본값) |
 | `theme` | `system`(기본값), `light`, `dark` |
 | `notify` | `on`(기본값) 또는 `off`. 파일 복사 알림 |
@@ -396,6 +394,14 @@ Linux 데스크톱에서는 먼저 고른 쪽에 필요한 라이브러리가 �
 | `secure_desktop` | `on`(기본값) 또는 `off`. Windows 입력 도우미 |
 | `update_check` | `on`(기본값) 또는 `off`. 새 릴리스 자동 확인 |
 | `update_check_every` | 확인 주기. `6h`(기본값), 또는 `1h`, `1d`, `1w`처럼 시간·일·주 단위 |
+
+화면 배치 프로필은 같은 폴더의 `profiles.conf`에 따로, 같은 `key = value` 형식으로
+저장합니다. `profile`은 쓰고 있는 프로필의 이름이고(위의 배치 키가 이 프로필의
+배치입니다. 없으면 `default`), `profile.NAME.KEY`는 다른 프로필의 배치로 위의 키 앞에
+`profile.NAME.`을 붙여 씁니다(예: `profile.집.side`, `profile.집.client.laptop.side`).
+이 파일은 설정 창만 읽습니다. 서버는 쓰고 있는 배치를 `floe.conf`에서 읽으므로
+`floe.conf`에는 이전 판 Floe가 모르는 프로필 키가 들어가지 않습니다. 개발 판이
+`floe.conf`에 써 둔 프로필 키는 처음 읽을 때 `profiles.conf`로 옮깁니다.
 
 ## 동작 방식
 

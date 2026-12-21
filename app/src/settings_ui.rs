@@ -2217,7 +2217,6 @@ impl Form {
                     Some(SocketAddr::new(self.listen_ip, port).to_string()),
                 ));
                 out.extend(layout_conf::changes(&self.screens).ok_or(FormError::NoScreen)?);
-                out.extend(layout_conf::profile_changes(&self.profile, &self.profiles));
             }
             Role::Client => {
                 let server = self.server.trim();
@@ -2426,7 +2425,7 @@ pub fn drop_key(text: &str, key: &str) -> String {
     out
 }
 
-/// `text` without the `client.NAME.*` and `profile.NAME.*` lines of a
+/// `text` without the `client.NAME.*`, `profile` and `profile.NAME.*` lines of a
 /// layout saved before.
 fn drop_client_keys(text: &str) -> String {
     let mut out = String::new();
@@ -2540,9 +2539,38 @@ fn read_text(path: &Path) -> Result<String, FormError> {
     }
 }
 
+/// The settings file's text and, after it, the profiles file's beside it,
+/// to tell a change made outside this window to either.
+fn read_files(path: &Path) -> Result<String, FormError> {
+    let profiles = read_text(&config::profiles_path(path))?;
+    Ok(format!("{}\0{profiles}", read_text(path)?))
+}
+
+/// The profiles file text `old` (empty when there is none) as saving the
+/// server form `form` writes it: its profile keys anew, other lines kept.
+/// `None` while there is no file and nothing to write in one, so a server
+/// with only the default profile makes none.
+fn saved_profiles(old: &str, form: &Form) -> Option<String> {
+    let changes = layout_conf::profile_changes(&form.profile, &form.profiles);
+    if old.is_empty() && changes.iter().all(|(_, v)| v.is_none()) {
+        return None;
+    }
+    let base = if old.is_empty() {
+        config::PROFILES_HEAD.to_string()
+    } else {
+        config::drop_profile_keys(old)
+    };
+    Some(apply(&base, &changes))
+}
+
 /// Writes the form into the settings file at `path`, keeping its other lines
-/// and comments; the layout keys of a server are written anew. Nothing is
-/// written when the file would not read back.
+/// and comments; the layout keys of a server are written anew, and its
+/// profiles into the profiles file beside it. Nothing is written when a
+/// file would not read back.
+///
+/// The profiles file goes first. Its writing fails, nothing has changed.
+/// The settings file's fails after it, the profiles file is put back as it
+/// was: the layout in use stays the one the profiles file names.
 pub fn save(path: &Path, form: &Form) -> Result<(), FormError> {
     let changes = form.changes()?;
     let old = read_text(path)?;
@@ -2560,13 +2588,39 @@ pub fn save(path: &Path, form: &Form) -> Result<(), FormError> {
             Err(e) => return Err(FormError::Layout(e)),
         }
     }
-    let at = |e: std::io::Error| FormError::from(config::Error::Write(path.into(), e.to_string()));
-    // Makes the file, readable by its owner only, and its folder when missing.
-    if let Some((key, Some(v))) = changes.iter().find(|(_, v)| v.is_some()) {
-        config::save_value(path, key, v).map_err(at)?;
+    let profiles = if form.role == Role::Server {
+        let at = config::profiles_path(path);
+        let old = read_text(&at)?;
+        match saved_profiles(&old, form) {
+            Some(text) if text != old => {
+                config::parse_profiles(&text)
+                    .map_err(|e| config::Error::File(at.clone(), Box::new(e)))?;
+                Some((at, old, text))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some((at, _, text)) = &profiles {
+        config::write_file(at, text)
+            .map_err(|e| FormError::from(config::Error::Write(at.clone(), e.to_string())))?;
     }
-    std::fs::write(path, new).map_err(at)?;
-    Ok(())
+    let at = |e: std::io::Error| FormError::from(config::Error::Write(path.into(), e.to_string()));
+    let written = (|| {
+        // Makes the file, readable by its owner only, and its folder when missing.
+        if let Some((key, Some(v))) = changes.iter().find(|(_, v)| v.is_some()) {
+            config::save_value(path, key, v).map_err(at)?;
+        }
+        std::fs::write(path, &new).map_err(at)
+    })();
+    if written.is_err()
+        && let Some((at, old, _)) = &profiles
+        && let Err(e) = config::write_file(at, old)
+    {
+        eprintln!("floe: {} not put back: {e}", at.display());
+    }
+    written
 }
 
 /// The settings file text `old` as saving `form`, which makes `changes`,
@@ -4139,8 +4193,9 @@ pub struct SettingsApp {
     /// The role and command-line options of a running server or client,
     /// shown over the file.
     running: Option<(Role, Config)>,
-    /// The settings file's text as this window last read or wrote it (empty
-    /// when there was none); `None` when it could not be read.
+    /// The text of the settings file and the profiles file ([`read_files`])
+    /// as this window last read or wrote them (empty when there was none);
+    /// `None` when they could not be read.
     seen: Option<String>,
     /// When the file was last looked at for a change made outside.
     looked_at: Option<Instant>,
@@ -4248,6 +4303,11 @@ fn read_form(
         },
         None => (Config::default(), Some(FormError::NoFolder)),
     };
+    let (cfg, error) = match path.map(config::load_profiles) {
+        Some(Ok(p)) => (with_profiles(cfg, p), error),
+        Some(Err(e)) => (cfg, error.or(Some(e.into()))),
+        None => (cfg, error),
+    };
     let file_cfg = cfg.clone();
     let (cfg, role) = match running {
         Some((role, mut cli)) => {
@@ -4276,6 +4336,19 @@ fn read_form(
     (form, loaded, error)
 }
 
+/// `cfg` with the profiles `profiles` read from the profiles file: the
+/// name of the one in use and the others. A profile the settings file still
+/// has, its lines not yet moved, wins over one of the same name.
+fn with_profiles(mut cfg: Config, profiles: Config) -> Config {
+    cfg.profile = cfg.profile.or(profiles.profile);
+    for p in profiles.profiles {
+        if !cfg.profiles.iter().any(|q| q.name == p.name) {
+            cfg.profiles.push(p);
+        }
+    }
+    cfg
+}
+
 /// How often the settings window looks at its file for a change made
 /// outside it.
 const FILE_LOOK_EVERY: Duration = Duration::from_secs(1);
@@ -4289,7 +4362,7 @@ impl SettingsApp {
     /// Like [`SettingsApp::new`], with the role and the command-line options of
     /// a running server or client over the file, so the window shows what runs.
     pub fn with_running(path: Option<PathBuf>, running: Option<(Role, Config)>) -> Self {
-        let seen = path.as_deref().and_then(|p| read_text(p).ok());
+        let seen = path.as_deref().and_then(|p| read_files(p).ok());
         let (form, loaded, error) = read_form(path.as_deref(), running.clone());
         let last_form = form.clone();
         SettingsApp {
@@ -4425,7 +4498,7 @@ impl SettingsApp {
         };
         match saved {
             Ok(()) => {
-                self.seen = read_text(path).ok();
+                self.seen = read_files(path).ok();
                 self.loaded = self.form.clone();
                 self.unedited = self.form.clone();
                 self.error = None;
@@ -4441,8 +4514,9 @@ impl SettingsApp {
         }
     }
 
-    /// Reads the settings file again when it changed outside this window
-    /// (another settings window, `floe pair`, an editor): the form takes it
+    /// Reads the settings file again when it or the profiles file changed
+    /// outside this window (another settings window, `floe pair`, an editor,
+    /// the profile lines of the settings file moved): the form takes it
     /// when nothing in the form waits to be saved. Else nothing is saved
     /// over the file until the user says which to keep ([`Self::outside`]):
     /// saving the form would put back what the file had before.
@@ -4453,7 +4527,7 @@ impl SettingsApp {
         let Some(path) = &self.path else {
             return;
         };
-        let Ok(text) = read_text(path) else {
+        let Ok(text) = read_files(path) else {
             return;
         };
         if self.seen.as_ref() == Some(&text) {
@@ -4484,7 +4558,7 @@ impl SettingsApp {
         let Some(path) = self.path.clone() else {
             return;
         };
-        self.seen = read_text(&path).ok();
+        self.seen = read_files(&path).ok();
         let (form, loaded, error) = read_form(Some(&path), self.running.clone());
         self.unedited = form.clone();
         self.last_form = form.clone();
@@ -4503,7 +4577,7 @@ impl SettingsApp {
     /// Saves the form over the file changed outside this window
     /// ([`Self::outside`]).
     fn keep_mine(&mut self) {
-        self.seen = self.path.as_deref().and_then(|p| read_text(p).ok());
+        self.seen = self.path.as_deref().and_then(|p| read_files(p).ok());
         self.outside = false;
         if self.save() {
             self.changed_at = None;
@@ -8863,17 +8937,19 @@ mod tests {
     #[test]
     fn a_profile_used_is_what_the_server_reads() {
         let (path, dir) = temp_conf("profiles");
+        let profiles = path.with_file_name(config::PROFILES_FILE);
         let _ = std::fs::create_dir_all(path.parent().unwrap());
+        let read = |p: &Path| std::fs::read_to_string(p).unwrap();
         // A file from before profiles: its layout is the default profile.
         std::fs::write(&path, format!("secret = {SECRET}\nside = left\n# kept\n")).unwrap();
         let cfg = config::load(&path).unwrap();
         let mut f = Form::from_config(&cfg, Role::Server);
         assert_eq!(f.profile, config::DEFAULT_PROFILE);
         assert!(f.profiles.is_empty());
-        // Saved as it is, no profile key is written.
+        // Saved as it is, no profile key and no profiles file is written.
         save(&path, &f).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(!text.contains("profile"), "{text}");
+        assert!(!read(&path).contains("profile"), "{}", read(&path));
+        assert!(!profiles.exists());
         let server_side = |path: &Path| {
             let c = config::load(path).unwrap();
             let id = config::server_identity(Some(path)).unwrap();
@@ -8881,36 +8957,107 @@ mod tests {
             s.clients.iter().map(|p| p.side).collect::<Vec<_>>()
         };
         assert_eq!(server_side(&path), [Side::Left]);
+        let settings_alone = |path: &Path| {
+            let text = read(path);
+            assert!(!text.contains("profile"), "{text}");
+            config::parse(&text).unwrap()
+        };
+        // Added: the new one is in use, the left one is kept beside.
         f.add_profile("Office".into());
         f.screens[0].placement.side = Side::Right;
         save(&path, &f).unwrap();
         assert_eq!(server_side(&path), [Side::Right]);
-        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(settings_alone(&path).side, Some(Side::Right));
+        assert!(read(&path).contains("# kept\n"));
+        let text = read(&profiles);
+        assert!(text.starts_with('#'), "{text}");
         assert!(text.contains("profile = Office\n"), "{text}");
         assert!(text.contains("profile.default.side = left\n"), "{text}");
-        assert!(text.contains("# kept\n"), "{text}");
+        assert!(!text.contains("profile.Office."), "{text}");
         // Read back, the form is the one saved.
-        let back = Form::from_config(&config::load(&path).unwrap(), Role::Server);
-        assert_eq!(back.profile, f.profile);
-        assert_eq!(back.profiles, f.profiles);
-        assert_eq!(back.screens, f.screens);
-        // Using the other profile changes what the server reads.
+        let app = SettingsApp::new(Some(path.clone()));
+        assert_eq!(app.form.profile, f.profile);
+        assert_eq!(app.form.profiles, f.profiles);
+        assert_eq!(app.form.screens, f.screens);
+        // Using the other profile changes what the server reads, and the
+        // profiles file keeps the one left.
         f.use_profile(config::DEFAULT_PROFILE);
         save(&path, &f).unwrap();
         assert_eq!(server_side(&path), [Side::Left]);
-        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(settings_alone(&path).side, Some(Side::Left));
+        let text = read(&profiles);
+        assert!(text.contains("profile = default\n"), "{text}");
         assert!(text.contains("profile.Office.side = right\n"), "{text}");
         assert!(!text.contains("profile.default."), "{text}");
-        // Down to the default alone, the file has no profile keys again.
+        // Renamed: only the profiles file changes.
+        let before = read(&path);
+        f.rename_profile("Home".into());
+        save(&path, &f).unwrap();
+        assert_eq!(read(&path), before);
+        let text = read(&profiles);
+        assert!(text.contains("profile = Home\n"), "{text}");
+        assert!(text.contains("profile.Office.side = right\n"), "{text}");
+        let back = Form::from_config(
+            &with_profiles(
+                config::load(&path).unwrap(),
+                config::load_profiles(&path).unwrap(),
+            ),
+            Role::Server,
+        );
+        assert_eq!(
+            (back.profile, back.profiles),
+            (f.profile.clone(), f.profiles.clone())
+        );
+        // Removed down to one: the profiles file names it and holds no other.
         f.remove_profile();
         assert_eq!(f.profile, "Office");
-        f.use_profile(config::DEFAULT_PROFILE);
-        assert_eq!(f.profile, "Office", "no other profile is left");
+        save(&path, &f).unwrap();
+        assert_eq!(server_side(&path), [Side::Right]);
+        let text = read(&profiles);
+        assert!(text.contains("profile = Office\n"), "{text}");
+        assert!(!text.contains("profile."), "{text}");
         f.rename_profile(config::DEFAULT_PROFILE.into());
         save(&path, &f).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(!text.contains("profile"), "{text}");
+        let text = read(&profiles);
+        assert_eq!(text, config::PROFILES_HEAD);
+        assert_eq!(config::load_profiles(&path).unwrap(), Config::default());
         assert_eq!(server_side(&path), [Side::Right]);
+        remove(&path, &dir);
+    }
+
+    #[test]
+    fn profile_lines_of_the_settings_file_are_moved_as_it_is_read() {
+        let (path, dir) = temp_conf("profiles-moved");
+        let profiles = path.with_file_name(config::PROFILES_FILE);
+        let _ = std::fs::create_dir_all(path.parent().unwrap());
+        // As a development build wrote it.
+        std::fs::write(
+            &path,
+            format!(
+                "secret = {SECRET}\nside = left\nprofile = Home\n# kept\n\
+                 profile.Office.side = top\nprofile.Office.client.tab.side = right\n"
+            ),
+        )
+        .unwrap();
+        let app = SettingsApp::new(Some(path.clone()));
+        assert_eq!(app.form.profile, "Home");
+        assert_eq!(app.form.profile_names(), ["Home", "Office"]);
+        let office = &app.form.profiles[0].1;
+        assert_eq!(office[0].placement.side, Side::Top);
+        assert_eq!(office[1].name, "tab");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, format!("secret = {SECRET}\nside = left\n# kept\n"));
+        let text = std::fs::read_to_string(&profiles).unwrap();
+        assert!(text.contains("profile = Home\n"), "{text}");
+        assert!(
+            text.contains("profile.Office.client.tab.side = right\n"),
+            "{text}"
+        );
+        // The move is taken in, not held as a change made outside.
+        let mut app = app;
+        app.look_at_file();
+        assert!(!app.outside);
+        assert_eq!(app.form.profile, "Home");
         remove(&path, &dir);
     }
 
@@ -8922,6 +9069,7 @@ mod tests {
     fn remove(path: &Path, dir: &Path) {
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(path.with_file_name(config::KEY_FILE));
+        let _ = std::fs::remove_file(path.with_file_name(config::PROFILES_FILE));
         let _ = std::fs::remove_dir(dir.join("floe"));
         let _ = std::fs::remove_dir(dir);
     }
@@ -9005,6 +9153,45 @@ mod tests {
     }
 
     #[test]
+    fn defaults_write_only_keys_a_floe_0_1_reads() {
+        let old = [
+            "secret",
+            "listen",
+            "side",
+            "align",
+            "offset",
+            "server_monitor",
+            "server",
+            "name",
+            "role",
+            "language",
+            "notify",
+            "max_copy_size",
+        ];
+        let old_key = |k: &str| {
+            old.contains(&k)
+                || k.strip_prefix("client.")
+                    .and_then(|r| r.rsplit_once('.'))
+                    .is_some_and(|(_, p)| {
+                        ["side", "of", "align", "offset", "server_monitor"].contains(&p)
+                    })
+        };
+        let mut server = Form::from_config(&Config::default(), Role::Server);
+        server.secret = SECRET.into();
+        server.add_profile("Office".into());
+        let mut client = Form::from_config(&Config::default(), Role::Client);
+        client.secret = SECRET.into();
+        client.server = "desk.lan".into();
+        for f in [server, client] {
+            let text = apply("", &f.changes().unwrap());
+            assert!(text.contains("role = "), "{text}");
+            for k in text.lines().filter_map(line_key) {
+                assert!(old_key(k), "{k} in {text}");
+            }
+        }
+    }
+
+    #[test]
     fn server_changes() {
         let f = server_form();
         let c = f.changes().unwrap();
@@ -9015,7 +9202,6 @@ mod tests {
             ("align", Some("center".into())),
             ("offset", Some("-40".into())),
             ("server_monitor", Some("1".into())),
-            ("profile", None),
         ];
         assert_eq!(owned(&c), want);
         // Proportional writes offset 0, which the server requires.
