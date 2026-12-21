@@ -313,7 +313,11 @@ pub struct Drag {
     /// What copies coming in hold, newest last, until a drag takes one or
     /// it ends: that may come before `DragFiles`.
     heard: VecDeque<(u64, Arc<[Entry]>)>,
-    /// Copies dropped before they were in, still coming.
+    /// Copies dropped before they were in, still coming. Each stays until
+    /// its copy ends (the file copy tells every copy coming in how it
+    /// ended) or the connection does: as many as come in at once, which the
+    /// file copy bounds. The sender sends a few at once and the others when
+    /// a slot is free; their drops wait meanwhile.
     flowing: VecDeque<Arc<Feed>>,
     /// Until when a button-down counts as following an Enter right away.
     after_enter: Option<Instant>,
@@ -806,11 +810,6 @@ impl Drag {
         self.button(button, false);
         lock(&self.sink).dropped();
         if let Some(f) = a.feed {
-            if self.flowing.len() == EARLY_MAX
-                && let Some(old) = self.flowing.pop_front()
-            {
-                old.fail("too many drops of copies still coming");
-            }
             self.flowing.push_back(f);
         }
     }
@@ -1651,6 +1650,44 @@ pub(crate) mod tests {
             crate::stream::State::Failed("the file channel closed".into())
         );
         assert!(!r.drag.finished(&received(42)), "forgotten");
+    }
+
+    #[test]
+    fn copies_dropped_one_after_another_all_go_on_coming() {
+        let sink = streaming();
+        let feed = sink.feed.clone();
+        let mut r = rig_with(sink);
+        let now = Instant::now();
+        let mut feeds = Vec::new();
+        for id in 1..=12u64 {
+            let dir = PathBuf::from("/in").join(format!("{id:016x}"));
+            r.drag.receiving(id, &entries(7), now);
+            r.drag.files_at(id, &names(), Some(&dir), now);
+            assert_eq!(r.drag.cmd(DOWN, now), Some(DOWN));
+            assert_eq!(r.drag.cmd(UP, now), None, "copy {id}");
+            assert_eq!(r.injected(), [UP], "copy {id} dropped at once");
+            feeds.push(lock(&feed).clone().unwrap());
+        }
+        for (i, f) in feeds.iter().enumerate() {
+            assert_eq!(f.state(), crate::stream::State::Coming, "copy {}", i + 1);
+        }
+        // Each hears its own end, the first ones too.
+        assert!(r.drag.finished(&received(1)));
+        assert!(r.drag.finished(&Finished::ReceiveFailed {
+            id: 2,
+            why: "the file channel closed".into()
+        }));
+        assert_eq!(feeds[0].state(), crate::stream::State::Done);
+        assert_eq!(
+            feeds[1].state(),
+            crate::stream::State::Failed("the file channel closed".into())
+        );
+        for (i, f) in feeds.iter().enumerate().skip(2) {
+            assert_eq!(f.state(), crate::stream::State::Coming, "copy {}", i + 1);
+            assert!(r.drag.finished(&received(i as u64 + 1)));
+            assert_eq!(f.state(), crate::stream::State::Done, "copy {}", i + 1);
+        }
+        assert!(r.replies().is_empty());
     }
 
     #[test]
