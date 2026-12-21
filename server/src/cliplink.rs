@@ -457,20 +457,23 @@ impl ClipLink {
         let before = lock(&self.peer).replace(Box::new(move |formats| {
             if formats.is_empty() {
                 // What was reported last went off the clipboard.
-                if let Some(seq) = sent.take() {
-                    note(&format!(
-                        "clipboard {seq} emptied here: emptying it on the clients"
-                    ));
-                    send(Msg::ClipClear { seq });
-                }
-                return;
+                let Some(seq) = sent.take() else {
+                    return false;
+                };
+                note(&format!(
+                    "clipboard {seq} emptied here: emptying it on the clients"
+                ));
+                return send(Msg::ClipClear { seq });
             }
             sent = None;
             let shared = lock(&files).clone();
             let mut change = None;
             if let Some(f) = &shared {
                 match files::files_of(&formats) {
-                    Some(paths) => return f.send_to_all(paths),
+                    Some(paths) => {
+                        f.send_to_all(paths);
+                        return true;
+                    }
                     // Newer than copies on their way.
                     None => {
                         let n = seq.fetch_add(1, Ordering::Relaxed);
@@ -481,7 +484,7 @@ impl ClipLink {
             }
             let formats = files::without_files(formats);
             if formats.is_empty() {
-                return;
+                return false;
             }
             let len = clip::offer_len(&formats);
             if len > proto::MAX_FRAME_LEN {
@@ -489,18 +492,19 @@ impl ClipLink {
                     "clipboard change of {len} bytes exceeds {}; not sent",
                     proto::MAX_FRAME_LEN
                 ));
-                return;
+                return false;
             }
             let seq = change.unwrap_or_else(|| seq.fetch_add(1, Ordering::Relaxed));
             note(&format!(
                 "clipboard {seq} to the peer: {}",
                 describe(&formats)
             ));
-            if send(Msg::ClipOffer { seq, formats }) {
-                sent = Some(seq);
-            } else {
+            if !send(Msg::ClipOffer { seq, formats }) {
                 note("clipboard change not sent: the connection is gone");
+                return false;
             }
+            sent = Some(seq);
+            true
         }));
         drop(before);
         self.watch();
@@ -513,8 +517,9 @@ impl ClipLink {
             let mut release = self.inner.releaser();
             lock(&self.inner.clipboard).watch(Box::new(move |formats| {
                 release();
-                if let Some(send) = lock(&peer).as_mut() {
-                    send(formats);
+                match lock(&peer).as_mut() {
+                    Some(send) => send(formats),
+                    None => false,
                 }
             }));
         });
@@ -771,6 +776,68 @@ pub(crate) mod tests {
             }]
         );
         assert_eq!(fake.wait_sets(1), vec![text("A")]);
+    }
+
+    /// A clipboard whose changes go through a [`clip::Gate`], as those of
+    /// a backend do.
+    #[derive(Clone, Default)]
+    struct Gated(Arc<clip::Gate>);
+
+    impl Gated {
+        /// Another program changed the clipboard.
+        fn change(&self, formats: Formats) -> clip::Delivery {
+            let g = self.0.begin_read();
+            self.0.deliver(g, formats)
+        }
+    }
+
+    impl Clipboard for Gated {
+        fn watch(&mut self, on_change: OnChange) {
+            self.0.watch(on_change);
+        }
+
+        fn set(&mut self, formats: Formats) -> Result<(), ClipError> {
+            self.0.peer_set(&formats);
+            Ok(())
+        }
+
+        fn clear(&mut self, fp: u64) -> Result<bool, ClipError> {
+            Ok(self.0.peer_clear(fp))
+        }
+    }
+
+    #[test]
+    fn a_change_that_did_not_go_goes_when_copied_again() {
+        let gated = Gated::default();
+        let link = ClipLink::start(Box::new(gated.clone())).unwrap();
+        link.connect(|_| true);
+        link.disconnect();
+        // Copied while not connected.
+        assert_eq!(gated.change(text("x")), clip::Delivery::Unsent);
+        let (first, send) = collector();
+        link.connect(send);
+        gated.change(text("x"));
+        // Copied while the hub was going: the send failed.
+        link.connect(|_| false);
+        assert_eq!(gated.change(text("y")), clip::Delivery::Unsent);
+        let (second, send) = collector();
+        link.connect(send);
+        assert_eq!(gated.change(text("y")), clip::Delivery::Sent);
+
+        assert_eq!(
+            *lock(&first),
+            vec![Msg::ClipOffer {
+                seq: 0,
+                formats: text("x")
+            }]
+        );
+        assert_eq!(
+            *lock(&second),
+            vec![Msg::ClipOffer {
+                seq: 2,
+                formats: text("y")
+            }]
+        );
     }
 
     #[test]

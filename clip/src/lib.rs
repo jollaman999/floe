@@ -15,9 +15,10 @@
 //! Loops are cut in two places. A backend ignores changes it made itself, and a
 //! change whose [`fingerprint`] equals what the peer last sent or what was last
 //! reported is not reported: the other side holds it already. A clipboard manager
-//! that copies what was just set would otherwise send it back. Copied files
-//! whose copy did not get to the peer are not held there: copied again, they
-//! are reported again ([`files_not_shared`]).
+//! that copies what was just set would otherwise send it back. A change
+//! reported but not sent ([`OnChange`] says so) and copied files whose copy
+//! did not get to the peer are not held there: copied again, they are
+//! reported again ([`files_not_shared`]).
 //!
 //! A copy the copying program marked secret (a password manager's, see
 //! [`mark`]) is not reported. When what this side reported goes off the
@@ -64,7 +65,11 @@ pub type Formats = Vec<(String, Vec<u8>)>;
 
 /// Called with each change another program made to the desktop clipboard;
 /// an empty list when what was reported last went off it, leaving it empty.
-pub type OnChange = Box<dyn FnMut(Formats) + Send>;
+/// Returns whether the change went to the peer: one that did not (nothing
+/// connected, or the connection went) is not taken for what the peer
+/// holds, so copied again it is reported again. Of an empty list the
+/// answer is not looked at.
+pub type OnChange = Box<dyn FnMut(Formats) -> bool + Send>;
 
 /// The desktop clipboard of one side.
 pub trait Clipboard {

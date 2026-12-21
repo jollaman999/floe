@@ -29,16 +29,19 @@ fn main() {
         None | Some("--secs") => {
             let secs: u64 = args.get(1).map_or(30, |n| n.parse().expect("--secs N"));
             eprintln!("win_files: watching for {secs} s");
-            cb.watch(Box::new(|formats| match files::files_of(&formats) {
-                Some(paths) => {
-                    for p in paths {
-                        eprintln!("win_files: copied {}", p.display());
+            cb.watch(Box::new(|formats| {
+                match files::files_of(&formats) {
+                    Some(paths) => {
+                        for p in paths {
+                            eprintln!("win_files: copied {}", p.display());
+                        }
+                    }
+                    None => {
+                        let mimes: Vec<&str> = formats.iter().map(|(m, _)| m.as_str()).collect();
+                        eprintln!("win_files: change without files: {mimes:?}");
                     }
                 }
-                None => {
-                    let mimes: Vec<&str> = formats.iter().map(|(m, _)| m.as_str()).collect();
-                    eprintln!("win_files: change without files: {mimes:?}");
-                }
+                true
             }));
             std::thread::sleep(Duration::from_secs(secs));
         }

@@ -3179,6 +3179,7 @@ pub(crate) mod tests {
         let routed = a.clone();
         gate.watch(Box::new(move |f| {
             routed.route(f);
+            true
         }));
         let copied = vec![(MIME_FILES.to_owned(), uri_list(&[src.join("big.bin")]))];
         let copy = || {

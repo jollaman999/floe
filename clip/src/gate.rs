@@ -82,6 +82,9 @@ pub enum Delivery {
     Empty,
     /// Nobody watches yet.
     NoWatcher,
+    /// The watcher did not send it: nothing was connected, or the
+    /// connection went. Copied again, it is reported again.
+    Unsent,
     /// The copying program marked it secret (see [`crate::mark`]), or it
     /// is the text of the last copy that was.
     Secret,
@@ -255,7 +258,9 @@ impl Gate {
     /// `generation`, unless it is an echo, stale, empty or too large.
     /// Formats that carry nothing (see [`blank`]) are taken as
     /// [`Gate::emptied`]; none at all is a change to something this side
-    /// cannot share, or could not read, and is not.
+    /// cannot share, or could not read, and is not. One the watcher did
+    /// not send ([`Delivery::Unsent`]) is not taken for what the peer
+    /// holds.
     pub fn deliver(&self, generation: u64, formats: Formats) -> Delivery {
         if blank(&formats) {
             return self.emptied(generation);
@@ -288,7 +293,9 @@ impl Gate {
             self.other(generation);
             return Delivery::NoWatcher;
         };
-        {
+        // Taken for sent before the call: a copy of files that cannot go
+        // is forgotten during it (`files_not_shared`).
+        let before = {
             let mut s = lock(&self.state);
             if s.generation != generation {
                 return Delivery::Stale;
@@ -303,12 +310,24 @@ impl Gate {
                 };
                 return Delivery::Echo;
             }
+            let before = (s.shared, s.shared_by_peer);
             s.shared = Some(fp);
             s.shared_by_peer = false;
             s.held = Held::Sent(fp);
+            before
+        };
+        if cb(formats) {
+            return Delivery::Sent;
         }
-        cb(formats);
-        Delivery::Sent
+        let mut s = lock(&self.state);
+        // A set of the peer's made during the call stays as it put it.
+        if s.generation == generation {
+            s.held = Held::Other;
+            if s.shared == Some(fp) && !s.shared_by_peer {
+                (s.shared, s.shared_by_peer) = before;
+            }
+        }
+        Delivery::Unsent
     }
 
     /// The clipboard, read since `generation`, holds nothing at all. When
@@ -378,7 +397,10 @@ mod tests {
     fn counting(gate: &Gate) -> Arc<Mutex<Vec<Formats>>> {
         let got = Arc::new(Mutex::new(Vec::new()));
         let g = got.clone();
-        gate.watch(Box::new(move |f| g.lock().unwrap().push(f)));
+        gate.watch(Box::new(move |f| {
+            g.lock().unwrap().push(f);
+            true
+        }));
         got
     }
 
@@ -411,6 +433,62 @@ mod tests {
         }
         let sent: Vec<Formats> = got.lock().unwrap().clone();
         assert_eq!(sent, vec![text("B"), text("A")]);
+    }
+
+    #[test]
+    fn a_change_the_watcher_did_not_send_is_not_taken_for_the_peers() {
+        let gate = Gate::new();
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (g, c) = (got.clone(), connected.clone());
+        gate.watch(Box::new(move |f| {
+            g.lock().unwrap().push(f);
+            c.load(std::sync::atomic::Ordering::Relaxed)
+        }));
+        let set = |on: bool| connected.store(on, std::sync::atomic::Ordering::Relaxed);
+        let copy = |t: &str| {
+            let g = gate.begin_read();
+            gate.deliver(g, text(t))
+        };
+        assert_eq!(copy("x"), Delivery::Unsent);
+        assert_eq!(copy("x"), Delivery::Unsent, "reported again");
+        // Not the peer's: its emptying is not told.
+        let g = gate.begin_read();
+        assert_eq!(gate.emptied(g), Delivery::Empty);
+        set(true);
+        assert_eq!(copy("x"), Delivery::Sent);
+        assert_eq!(copy("x"), Delivery::Echo);
+
+        // What the peer put stays what it holds.
+        gate.peer_set(&text("p"));
+        set(false);
+        assert_eq!(copy("y"), Delivery::Unsent);
+        set(true);
+        assert_eq!(copy("p"), Delivery::Echo);
+        assert_eq!(copy("y"), Delivery::Sent);
+        // What was sent before, too.
+        set(false);
+        assert_eq!(copy("z"), Delivery::Unsent);
+        assert_eq!(copy("y"), Delivery::Echo);
+        let g = gate.begin_read();
+        assert_eq!(gate.emptied(g), Delivery::Cleared);
+
+        // The text of a copy marked secret stays kept back.
+        let g = gate.begin_read();
+        gate.secret(g, crate::mark::KDE_HINT, b"pw".to_vec());
+        assert_eq!(copy("pw"), Delivery::Secret);
+        assert_eq!(
+            *got.lock().unwrap(),
+            vec![
+                text("x"),
+                text("x"),
+                text("x"),
+                text("y"),
+                text("y"),
+                text("z"),
+                Vec::new()
+            ]
+        );
     }
 
     #[test]

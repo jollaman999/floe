@@ -717,7 +717,10 @@ mod tests {
         };
         let seen: Arc<Mutex<Vec<Formats>>> = Arc::default();
         let s = seen.clone();
-        watcher.watch(Box::new(move |f| s.lock().unwrap().push(f)));
+        watcher.watch(Box::new(move |f| {
+            s.lock().unwrap().push(f);
+            true
+        }));
         let mut clip = WlrClipboard::new().unwrap();
         let first = text("first");
         let second = text("second");
@@ -774,7 +777,10 @@ mod tests {
         };
         let seen: Arc<Mutex<Vec<Formats>>> = Arc::default();
         let s = seen.clone();
-        watcher.watch(Box::new(move |f| s.lock().unwrap().push(f)));
+        watcher.watch(Box::new(move |f| {
+            s.lock().unwrap().push(f);
+            true
+        }));
         let mut clip = WlrClipboard::new().unwrap();
         let paths = vec![std::path::PathBuf::from("/tmp/floe-wlr-hint/a.bin")];
         let listed = vec![(MIME_FILES.to_owned(), files::uri_list(&paths))];

@@ -32,6 +32,7 @@ fn main() {
                 eprintln!("win_clip: change {mime} {} bytes", data.len());
             }
         }
+        true
     }));
     if let Some(t) = set {
         match cb.set(vec![(MIME_TEXT.to_owned(), t.into_bytes())]) {

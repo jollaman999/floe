@@ -458,7 +458,10 @@ mod tests {
         let got: Arc<Mutex<Vec<Formats>>> = Arc::default();
         let mut cb = MacClipboard::new().unwrap();
         let g = got.clone();
-        cb.watch(Box::new(move |f| g.lock().unwrap().push(f)));
+        cb.watch(Box::new(move |f| {
+            g.lock().unwrap().push(f);
+            true
+        }));
         let wait = |n: usize| {
             for _ in 0..40 {
                 if got.lock().unwrap().len() >= n {
@@ -506,7 +509,10 @@ mod tests {
         let got: Arc<Mutex<Vec<Formats>>> = Arc::default();
         let mut cb = MacClipboard::new().unwrap();
         let g = got.clone();
-        cb.watch(Box::new(move |f| g.lock().unwrap().push(f)));
+        cb.watch(Box::new(move |f| {
+            g.lock().unwrap().push(f);
+            true
+        }));
         let text = |t: &str| vec![(MIME_TEXT.to_owned(), t.as_bytes().to_vec())];
         let first = text("first");
         cb.set(first.clone()).unwrap();
