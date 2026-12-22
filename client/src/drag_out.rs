@@ -173,19 +173,65 @@ fn path_key(path: &Path) -> String {
 }
 
 /// Whether the cursor at `at` on a screen of `size` is within `NEAR` of its
-/// `side` border; true when either is not known.
-fn near(side: Side, at: Option<(i32, i32)>, size: Option<(u32, u32)>) -> bool {
+/// `side` border: of the `side` border of one of `borders` (monitors as
+/// `Hello` listed them), on that monitor, or of the whole screen when
+/// `borders` is empty; true when `at` or `size` is not known.
+fn near(
+    side: Side,
+    at: Option<(i32, i32)>,
+    size: Option<(u32, u32)>,
+    borders: &[proto::Monitor],
+) -> bool {
     let (Some((x, y)), Some((w, h))) = (at, size) else {
         return true;
     };
-    let (w, h) = (i64::from(w), i64::from(h));
     let (x, y, near) = (i64::from(x), i64::from(y), i64::from(NEAR));
-    match side {
-        Side::Left => x < near,
-        Side::Right => x >= w - near,
-        Side::Top => y < near,
-        Side::Bottom => y >= h - near,
+    if borders.is_empty() {
+        let (w, h) = (i64::from(w), i64::from(h));
+        return match side {
+            Side::Left => x < near,
+            Side::Right => x >= w - near,
+            Side::Top => y < near,
+            Side::Bottom => y >= h - near,
+        };
     }
+    borders.iter().any(|m| {
+        let (left, top) = (i64::from(m.x), i64::from(m.y));
+        let (right, bottom) = (left + i64::from(m.w), top + i64::from(m.h));
+        let rows = (top..bottom).contains(&y);
+        let columns = (left..right).contains(&x);
+        match side {
+            Side::Left => rows && (left..left + near).contains(&x),
+            Side::Right => rows && (right - near..right).contains(&x),
+            Side::Top => columns && (top..top + near).contains(&y),
+            Side::Bottom => columns && (bottom - near..bottom).contains(&y),
+        }
+    })
+}
+
+/// By side number, the monitors of `hello` (as `Hello` listed them) whose
+/// border on that side is one of `exits`, for [`near`]; none for a side
+/// with an exit of the whole desktop or of a monitor `hello` does not
+/// list, which is near by the whole screen's side.
+fn borders(exits: &[DragExit], hello: &[proto::Monitor]) -> [Vec<proto::Monitor>; 4] {
+    let mut out: [Vec<proto::Monitor>; 4] = Default::default();
+    let mut whole = [false; 4];
+    for exit in exits {
+        let n = usize::from(exit.side);
+        if n >= out.len() {
+            continue;
+        }
+        match hello.get(usize::from(exit.monitor)) {
+            Some(m) if exit.monitor != DragExit::DESKTOP => out[n].push(*m),
+            _ => whole[n] = true,
+        }
+    }
+    for (b, whole) in out.iter_mut().zip(whole) {
+        if whole {
+            b.clear();
+        }
+    }
+    out
 }
 
 /// `(x, y)` in one word, for [`Shared::at`].
@@ -353,6 +399,9 @@ struct Seen {
     buttons: u32,
     /// The size of this screen, as the server's positions see it.
     size: Option<(u32, u32)>,
+    /// By side number, the monitors whose border there leads on (see
+    /// [`borders`]).
+    borders: [Vec<proto::Monitor>; 4],
 }
 
 impl Seen {
@@ -426,7 +475,8 @@ impl CursorState for Watch {
         // The sink's drag holds the button: its press must land on the
         // sink's window, not on a strip, and its drag is no drag out.
         let sinking = seen.own.iter().any(|o| o.leases > 0);
-        seen.buttons != 0 && !sinking && near(self.side, at, seen.size)
+        let borders = &seen.borders[usize::from(number(self.side))];
+        seen.buttons != 0 && !sinking && near(self.side, at, seen.size, borders)
     }
 }
 
@@ -696,6 +746,7 @@ impl DragOut {
 
     /// Watches the borders of `exits`, in place of the ones before.
     fn watch(&mut self, exits: &[DragExit]) {
+        lock(&self.shared.seen).borders = borders(exits, &self.hello);
         let source = (self.system.monitors)();
         if !exits.is_empty() && !source.is_empty() && numbering(&self.hello, &source).is_none() {
             log(format!(
@@ -1407,24 +1458,99 @@ mod tests {
     fn near_is_within_near_of_that_border() {
         let size = Some((1920, 1080));
         let at = |x, y| Some((x, y));
-        assert!(near(Side::Left, at(0, 500), size));
-        assert!(near(Side::Left, at(NEAR - 1, 500), size));
-        assert!(!near(Side::Left, at(NEAR, 500), size));
-        assert!(near(Side::Right, at(1919, 0), size));
-        assert!(near(Side::Right, at(1920 - NEAR, 0), size));
-        assert!(!near(Side::Right, at(1920 - NEAR - 1, 0), size));
-        assert!(near(Side::Top, at(900, NEAR - 1), size));
-        assert!(!near(Side::Top, at(900, NEAR), size));
-        assert!(near(Side::Bottom, at(5, 1080 - NEAR), size));
-        assert!(!near(Side::Bottom, at(5, 1080 - NEAR - 1), size));
+        assert!(near(Side::Left, at(0, 500), size, &[]));
+        assert!(near(Side::Left, at(NEAR - 1, 500), size, &[]));
+        assert!(!near(Side::Left, at(NEAR, 500), size, &[]));
+        assert!(near(Side::Right, at(1919, 0), size, &[]));
+        assert!(near(Side::Right, at(1920 - NEAR, 0), size, &[]));
+        assert!(!near(Side::Right, at(1920 - NEAR - 1, 0), size, &[]));
+        assert!(near(Side::Top, at(900, NEAR - 1), size, &[]));
+        assert!(!near(Side::Top, at(900, NEAR), size, &[]));
+        assert!(near(Side::Bottom, at(5, 1080 - NEAR), size, &[]));
+        assert!(!near(Side::Bottom, at(5, 1080 - NEAR - 1), size, &[]));
         // Not known: near.
-        assert!(near(Side::Left, None, size));
-        assert!(near(Side::Left, at(1000, 500), None));
+        assert!(near(Side::Left, None, size, &[]));
+        assert!(near(Side::Left, at(1000, 500), None, &[]));
         // Positions off the screen, as a negative one, pack and unpack.
         for (x, y) in [(0, 0), (-5, 7), (i32::MAX, i32::MIN), (1919, -1)] {
             assert_eq!(unpack(pack(x, y)), Some((x, y)));
         }
         assert_eq!(unpack(NOWHERE), None);
+    }
+
+    #[test]
+    fn near_a_monitor_border_is_on_that_monitor_within_near_of_it() {
+        // A second monitor, then the laptop lower right of it: the borders
+        // where they meet lead on.
+        let desk = [hello(0, 0, 2560, 1440), hello(2560, 458, 1512, 982)];
+        let size = Some((4072, 1440));
+        let at = |x, y| Some((x, y));
+        let right = &desk[..1];
+        assert!(near(Side::Right, at(2559, 700), size, right));
+        assert!(near(Side::Right, at(2560 - NEAR, 0), size, right));
+        assert!(!near(Side::Right, at(2560 - NEAR - 1, 700), size, right));
+        assert!(!near(Side::Right, at(2560, 700), size, right), "the laptop");
+        assert!(
+            !near(Side::Right, at(4071, 700), size, right),
+            "the right of the screen"
+        );
+        let left = &desk[1..];
+        assert!(near(Side::Left, at(2560, 900), size, left));
+        assert!(near(Side::Left, at(2560 + NEAR - 1, 458), size, left));
+        assert!(!near(Side::Left, at(2560 + NEAR, 900), size, left));
+        assert!(!near(Side::Left, at(2560, 457), size, left), "above it");
+        assert!(!near(Side::Left, at(0, 900), size, left));
+        // The laptop's top, lower than the screen's.
+        assert!(near(Side::Top, at(3000, 458), size, left));
+        assert!(!near(Side::Top, at(3000, 458 + NEAR), size, left));
+        assert!(!near(Side::Top, at(100, 0), size, left));
+        assert!(near(Side::Bottom, at(100, 1439), size, &desk));
+        assert!(near(Side::Bottom, at(3000, 1439), size, &desk));
+        assert!(near(Side::Left, None, size, left));
+
+        let (l, r, t) = (0, 1, 2);
+        let b = borders(&[exit(0, r), exit(1, l), exit(0, t), exit(1, t)], &desk);
+        assert_eq!(
+            b,
+            [
+                desk[1..].to_vec(),
+                desk[..1].to_vec(),
+                desk.to_vec(),
+                vec![]
+            ]
+        );
+        // The whole desktop, or a monitor not listed: the whole side.
+        let b = borders(&[exit(1, l), exit(DragExit::DESKTOP, l), exit(2, r)], &desk);
+        assert_eq!(b, [vec![], vec![], vec![], vec![]]);
+        let b = borders(&[exit(0, r), exit(0, 4)], &[]);
+        assert_eq!(b, [vec![], vec![], vec![], vec![]]);
+    }
+
+    #[test]
+    fn a_held_button_near_a_border_between_monitors_says_a_drag_may_come_there() {
+        let desk = vec![hello(0, 0, 2560, 1440), hello(2560, 458, 1512, 982)];
+        let source = vec![rect(0, 0, 1512, 982), rect(-2560, -458, 2560, 1440)];
+        let mut r = rig_with(true, source, desk.clone());
+        r.out.set_screen(4072, 1440, desk);
+        let (left, right) = (0, 1);
+        r.msg(Msg::DragExits {
+            exits: vec![exit(1, left), exit(0, right)],
+        });
+        let on = |n: usize| lock(&r.made).on_files[n].clone().expect("started");
+        let (to_left, to_right) = (on(0), on(1));
+        let pointer = r.out.pointer();
+        r.msg(Msg::Enter { x: 2559, y: 700 });
+        r.msg(Msg::Button {
+            button: 1,
+            down: true,
+        });
+        assert!(to_right.near() && !to_left.near());
+        pointer.moved(2560, 900);
+        assert!(to_left.near() && !to_right.near());
+        pointer.moved(4071, 900);
+        assert!(!to_left.near() && !to_right.near());
+        pointer.moved(10, 900);
+        assert!(!to_left.near() && !to_right.near());
     }
 
     #[test]

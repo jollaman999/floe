@@ -3762,6 +3762,89 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_file_drag_leaves_a_split_client_at_each_border_it_is_told_of_and_no_other() {
+        let sides = [Side::Left, Side::Right, Side::Top, Side::Bottom];
+        // Clients next to the mac, connected: above it; left and right of it.
+        for children in [
+            vec![named("top", Some("mac"), Side::Top)],
+            vec![
+                named("east", Some("mac"), Side::Right),
+                named("west", Some("mac"), Side::Left),
+            ],
+        ] {
+            let mut placements = vec![named("mac", None, Side::Left)];
+            placements.extend(children);
+            let n = placements.len();
+            let monitors = desk_monitors();
+            let fresh = || {
+                let (e, s) = split(placements.clone(), DESK, monitors);
+                for i in 1..n {
+                    s.live.set(
+                        i,
+                        Some(Present {
+                            id: 1 + i as u64,
+                            size: FHD,
+                            scale_pct: 100,
+                            monitors: Monitors::default(),
+                        }),
+                    );
+                }
+                let r = RemoteDrag::new();
+                (e.with_remote_drag(r.clone()), s, r)
+            };
+            let (_, s, _) = fresh();
+            let exits = crate::drag::drag_exits(&s.plan, &s.live.read(), 0, true);
+            assert!(!exits.is_empty());
+            for (i, m) in monitors.list().iter().enumerate() {
+                for side in sides {
+                    let (mut e, _s, r) = fresh();
+                    let mut out = Vec::new();
+                    // The big monitor is left of the server, the laptop right.
+                    let from = if i == 0 { Side::Left } else { Side::Right };
+                    assert!(e.on_local_move(&border(from, 540), &mut out));
+                    let (mid_x, mid_y) = (m.x + m.w as i32 / 2, m.y + m.h as i32 / 2);
+                    let to = match side {
+                        Side::Left => (m.x, mid_y),
+                        Side::Right => (m.x + m.w as i32 - 1, mid_y),
+                        Side::Top => (mid_x, m.y),
+                        Side::Bottom => (mid_x, m.y + m.h as i32 - 1),
+                    };
+                    let v = e.virtual_cursor().unwrap();
+                    e.on_raw_motion(to.0 - v.0, to.1 - v.1, &mut out);
+                    assert_eq!(e.virtual_cursor(), Some(to), "monitor {i} {side}");
+                    assert!(e.on_button(BUTTON_LEFT, true, &mut out));
+                    r.set_on(Some(1));
+                    let n = crate::drag::side_number(side);
+                    assert!(r.set_over(1, n, vec!["a.txt".into()]));
+                    let (dx, dy) = match side {
+                        Side::Left => (-5, 0),
+                        Side::Right => (5, 0),
+                        Side::Top => (0, -5),
+                        Side::Bottom => (0, 5),
+                    };
+                    out.clear();
+                    e.on_raw_motion(dx, dy, &mut out);
+                    let left = out
+                        .iter()
+                        .any(|o| matches!(o, Out::Send(Msg::DragSend { .. })));
+                    let told = exits.contains(&proto::DragExit {
+                        monitor: i as u16,
+                        side: n,
+                    });
+                    assert_eq!(left, told, "monitor {i} {side}: {out:?}");
+                    // Back at the cut: on the server border on that side.
+                    let back = match (i, side) {
+                        (0, Side::Right) => Some((2, 540)),
+                        (1, Side::Left) => Some((1917, 540)),
+                        _ => None,
+                    };
+                    assert_eq!(edge_left(&out), back, "monitor {i} {side}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_split_client_that_comes_back_whole_leaves_where_it_was_entered() {
         let (mut e, s) = split(vec![named("mac", None, Side::Left)], DESK, desk_monitors());
         let mut out = Vec::new();

@@ -7006,6 +7006,108 @@ mod tests {
     }
 
     #[test]
+    fn a_file_drag_leaves_a_split_client_at_the_cut_for_the_server() {
+        let (script, inputs) = mpsc::channel();
+        let cfg = config(vec![Placement {
+            name: Some("mac".into()),
+            split: Some(1),
+            ..Placement::unnamed(Side::Left)
+        }]);
+        let (addr, watch) = start(cfg, scripted(Arc::default(), inputs), no_clipboard);
+        // A second monitor, then the laptop: the second monitor left of
+        // the server, the laptop right of it.
+        let stream = TcpStream::connect(addr).unwrap();
+        let mut mac = Conn::client(stream, SECRET, None).unwrap();
+        mac.send(&Msg::Hello {
+            version: PROTOCOL_VERSION,
+            screen_w: 4072,
+            screen_h: 1440,
+            name: "mac".into(),
+            scale_pct: 100,
+            monitors: vec![
+                proto::Monitor {
+                    x: 0,
+                    y: 0,
+                    w: 2560,
+                    h: 1440,
+                },
+                proto::Monitor {
+                    x: 2560,
+                    y: 458,
+                    w: 1512,
+                    h: 982,
+                },
+            ],
+            app: String::new(),
+            helper: false,
+        })
+        .unwrap();
+        assert!(matches!(mac.recv().unwrap(), Msg::Welcome { .. }));
+        let (mac, mac_say) = answering(mac);
+        wait_for("the mac", || watch.get().clients.len() == 1);
+
+        // Its monitors' borders at the cut, once the server takes drops;
+        // not its outer ones, which lead nowhere.
+        let (tx, _sunk) = mpsc::channel();
+        let (coming_tx, _coming) = mpsc::channel();
+        script
+            .send(Input::Sink(Arc::new(FakeSink {
+                sunk: Mutex::new(tx),
+                coming: Mutex::new(coming_tx),
+                drops: Arc::new(AtomicBool::new(true)),
+            })))
+            .unwrap();
+        script.send(Input::Hub(Event::SinkDrops)).unwrap();
+        let (left, right) = (0, 1);
+        let at_the_cut = Msg::DragExits {
+            exits: vec![
+                proto::DragExit {
+                    monitor: 1,
+                    side: left,
+                },
+                proto::DragExit {
+                    monitor: 0,
+                    side: right,
+                },
+            ],
+        };
+        wait_got(&mac, 5, |m| (m == at_the_cut).then_some(()));
+
+        // In from the server's right border onto the laptop, a button down,
+        // and a drag reported at the laptop's left border: the cursor goes
+        // back to the server with it.
+        script.send(Input::Local(1919, 300)).unwrap();
+        let (_, x) = wait_got(&mac, 5, |m| match m {
+            Msg::Enter { x, .. } => Some(x),
+            _ => None,
+        });
+        assert_eq!(x, 2560, "the laptop's left end");
+        script.send(Input::Button(BUTTON_LEFT, true)).unwrap();
+        let down = Msg::Button {
+            button: BUTTON_LEFT,
+            down: true,
+        };
+        wait_got(&mac, 5, |m| (m == down).then_some(()));
+        lock(&mac_say)
+            .send(&Msg::DragOver {
+                side: left,
+                names: vec!["dragged.txt".into()],
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            script.send(Input::Raw(-100, 0)).unwrap();
+            match mac.recv_timeout(Duration::from_millis(100)) {
+                Ok((_, Ok(Msg::DragSend { .. }))) => break,
+                Ok((_, Ok(_))) => {}
+                Ok((_, Err(e))) => panic!("the connection ended: {e}"),
+                Err(_) => assert!(Instant::now() < deadline, "no DragSend in 5 s"),
+            }
+        }
+        wait_got(&mac, 5, |m| (m == Msg::Leave).then_some(()));
+    }
+
+    #[test]
     fn a_drop_called_off_on_the_server_stops_the_copy_on_a() {
         let two = two_clients("relay-sink-off", false, false);
         let _sunk = with_sink(&two);

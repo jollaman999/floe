@@ -23,7 +23,7 @@ use dnd::source::{CursorState, DragSource, Edge, OnFiles, names_of};
 use proto::{DragExit, Msg};
 
 use crate::Side;
-use crate::layout::{Plan, Present};
+use crate::layout::{self, Piece, Plan, Present};
 
 /// Starts sending `paths` to the client; returns the transfer id, `None`
 /// when they cannot be sent (no file channel).
@@ -300,10 +300,17 @@ pub(crate) fn drag_sides(
     let back_to_client = plan
         .parent(slot)
         .is_some_and(|i| live.get(i).copied().flatten().is_some());
-    let mut sides = 0;
+    let mut sides = child_sides(plan, live, slot);
     if back_to_client || to_server {
         sides |= 1 << side_number(p.side.opposite());
     }
+    sides
+}
+
+/// The sides of the screen of the client in `slot` with a connected client
+/// next to them, as bits (bit [`side_number`] set).
+fn child_sides(plan: &Plan, live: &[Option<Present>], slot: usize) -> u8 {
+    let mut sides = 0;
     for (i, c) in plan.placements().iter().enumerate() {
         if plan.parent(i) == Some(slot) && live.get(i).copied().flatten().is_some() {
             sides |= 1 << side_number(c.side);
@@ -314,17 +321,63 @@ pub(crate) fn drag_sides(
 
 /// The borders of the screen of the client in `slot` that a drag of files
 /// may leave by, as `Msg::DragExits` has them: [`outer_exits`] of its
-/// monitors on the [`drag_sides`].
+/// monitors on the [`drag_sides`]. A client cut in two (see
+/// [`layout::cut`]) leads to the server only at the cut: there, the
+/// [`layout::split_exits`] when `to_server`, and elsewhere the outer
+/// borders of each piece on the sides with a client next to them, which
+/// the cursor goes on to from that piece.
 pub(crate) fn drag_exits(
     plan: &Plan,
     live: &[Option<Present>],
     slot: usize,
     to_server: bool,
 ) -> Vec<DragExit> {
-    let sides = drag_sides(plan, live, slot, to_server);
-    match live.get(slot).copied().flatten() {
-        Some(p) => outer_exits(sides, p.monitors.list()),
-        None => outer_exits(sides, &[]),
+    let Some(here) = live.get(slot).copied().flatten() else {
+        return outer_exits(drag_sides(plan, live, slot, to_server), &[]);
+    };
+    let monitors = here.monitors.list();
+    let cut = plan
+        .placements()
+        .get(slot)
+        .and_then(|p| Some((p.side, p.split?)))
+        .and_then(|(side, n)| Some((side, n, layout::cut(side, n, monitors)?)));
+    let Some((side, n, pieces)) = cut else {
+        return outer_exits(drag_sides(plan, live, slot, to_server), monitors);
+    };
+    let mut out: Vec<DragExit> = outer_exits(child_sides(plan, live, slot), monitors)
+        .into_iter()
+        .filter(|e| {
+            let m = &monitors[usize::from(e.monitor)];
+            side_of(e.side) != Some(door_of(&pieces, m))
+        })
+        .collect();
+    if to_server {
+        out.extend(
+            layout::split_exits(side, n, monitors)
+                .into_iter()
+                .map(|(i, s)| DragExit {
+                    monitor: i as u16,
+                    side: side_number(s),
+                }),
+        );
+    }
+    out.sort_unstable_by_key(|e| (e.side, e.monitor));
+    out
+}
+
+/// The side to the server of the piece of `pieces` that monitor `m` is in.
+fn door_of(pieces: &[Piece; 2], m: &proto::Monitor) -> Side {
+    let a = pieces[0].area;
+    let (left, top) = (i64::from(m.x), i64::from(m.y));
+    let (right, bottom) = (left + i64::from(m.w), top + i64::from(m.h));
+    let inside = left >= i64::from(a.left)
+        && top >= i64::from(a.top)
+        && right <= i64::from(a.right)
+        && bottom <= i64::from(a.bottom);
+    if inside {
+        pieces[0].door
+    } else {
+        pieces[1].door
     }
 }
 
@@ -845,6 +898,106 @@ mod tests {
         assert!(
             drag_exits(&plan, &live, 2, true).is_empty(),
             "no such placement"
+        );
+    }
+
+    #[test]
+    fn a_client_cut_in_two_is_left_at_the_cut_and_for_its_clients() {
+        use crate::edge::{Align, Size};
+        use crate::layout::{Monitors, Placement};
+        let at = |name: &str, of: Option<&str>, side: Side| Placement {
+            name: Some(name.into()),
+            of: of.map(String::from),
+            side,
+            align: Align::Proportional,
+            offset: 0,
+            server_monitor: None,
+            split: None,
+        };
+        let mac = Placement {
+            split: Some(1),
+            ..at("mac", None, Side::Left)
+        };
+        let present = |id, monitors: &[proto::Monitor]| {
+            Some(Present {
+                id,
+                size: Size { w: 4072, h: 1440 },
+                scale_pct: 100,
+                monitors: Monitors::new(monitors),
+            })
+        };
+        // A second monitor, then the laptop: the second monitor left of
+        // the server, the laptop right of it.
+        let desk = [mon(0, 0, 2560, 1440), mon(2560, 458, 1512, 982)];
+        let (left, right, top) = (0, 1, 2);
+
+        // A pc above it: its outer left and right borders lead nowhere.
+        let plan = Plan::new(vec![mac.clone(), at("pc", Some("mac"), Side::Top)]).unwrap();
+        let alone = [present(1, &desk), None];
+        assert_eq!(
+            pairs(&drag_exits(&plan, &alone, 0, true)),
+            [(1, left), (0, right)]
+        );
+        assert!(drag_exits(&plan, &alone, 0, false).is_empty());
+        let both = [present(1, &desk), present(2, &[])];
+        assert_eq!(
+            pairs(&drag_exits(&plan, &both, 0, true)),
+            [(1, left), (0, right), (0, top), (1, top)]
+        );
+        assert_eq!(
+            pairs(&drag_exits(&plan, &both, 0, false)),
+            [(0, top), (1, top)]
+        );
+
+        // A pc on each outer side: there the border is its way.
+        let plan = Plan::new(vec![
+            mac.clone(),
+            at("east", Some("mac"), Side::Right),
+            at("west", Some("mac"), Side::Left),
+        ])
+        .unwrap();
+        let all = [present(1, &desk), present(2, &[]), present(3, &[])];
+        assert_eq!(
+            pairs(&drag_exits(&plan, &all, 0, true)),
+            [(0, left), (1, left), (0, right), (1, right)]
+        );
+        assert_eq!(
+            pairs(&drag_exits(&plan, &all, 0, false)),
+            [(0, left), (1, right)]
+        );
+        // Apart, the second monitor's right border is not against the
+        // laptop: still the cut, not the way to the pc on the right.
+        let apart = [mon(0, 0, 1920, 1080), mon(2000, 0, 1920, 1080)];
+        let east = [present(1, &apart), present(2, &[]), None];
+        assert_eq!(pairs(&drag_exits(&plan, &east, 0, false)), [(1, right)]);
+        assert_eq!(
+            pairs(&drag_exits(&plan, &east, 0, true)),
+            [(1, left), (0, right), (1, right)]
+        );
+
+        // The laptop alone cannot be cut: whole on its side, as without
+        // split.
+        let laptop = [mon(0, 0, 1512, 982)];
+        for live in [
+            [present(1, &laptop), present(2, &[]), None],
+            [present(1, &laptop), None, None],
+        ] {
+            for to_server in [true, false] {
+                let sides = drag_sides(&plan, &live, 0, to_server);
+                assert_eq!(
+                    drag_exits(&plan, &live, 0, to_server),
+                    outer_exits(sides, &laptop)
+                );
+            }
+        }
+        assert_eq!(
+            pairs(&drag_exits(
+                &plan,
+                &[present(1, &laptop), None, None],
+                0,
+                true
+            )),
+            [(0, right)]
         );
     }
 
