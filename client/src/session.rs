@@ -1898,7 +1898,12 @@ mod tests {
 
         let asked = Instant::now();
         status.request_quit();
+        // As the server does, close the connection once the client has
+        // closed its side: on Windows the client's read waits for that, a
+        // shutdown of its own does not end it.
+        let server_side = thread::spawn(move || while conn.recv().is_ok() {});
         let (r, ended) = client.join().unwrap();
+        let _ = server_side.join();
         assert!(r.is_ok(), "{r:?}");
         // The motion thread notices the stop within one MOTION_POLL.
         let took = ended - asked;
@@ -2396,6 +2401,8 @@ mod tests {
             closed < grace + TAKING_TURNS_POLL * 3 + SCHED_SLACK,
             "closed {closed:?} after it found the turn ended"
         );
+        // The server closes its side too, as the real one does.
+        drop(conn);
 
         // A turn that ends and comes back within the grace keeps it.
         turn.0.store(true, Ordering::Release);
