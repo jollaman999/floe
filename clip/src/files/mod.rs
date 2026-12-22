@@ -103,7 +103,8 @@ pub use transfer::{
 };
 
 use notice::{
-    WHY_CALLED_OFF, WHY_CHANNEL_FAILED, WHY_CLOSED, WHY_PEER_CALLED_OFF, WHY_QUIT, WHY_REFUSED,
+    WHY_CALLED_OFF, WHY_CHANNEL_FAILED, WHY_CLOSED, WHY_DAMAGED, WHY_PEER_CALLED_OFF, WHY_QUIT,
+    WHY_REFUSED,
 };
 use paste::{Landed, Pasting};
 use proto::sock::PrivateClone;
@@ -1535,12 +1536,20 @@ fn discard(inc: Incoming) {
 
 fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
     let mut joiner = transfer::Joiner::default();
+    // A frame that failed authentication: the copies coming in are told
+    // as damaged on the way, not as a lost connection.
+    let mut damaged = false;
     loop {
         let msg = match reader.recv() {
             Ok(m) => m,
             Err(e) => {
+                damaged = matches!(e, proto::ProtoError::Decrypt);
                 if !stop.load(Ordering::Acquire) {
-                    note(&format!("file channel closed: {e}"));
+                    if damaged {
+                        note(&format!("file channel closed: {e}: {WHY_DAMAGED}"));
+                    } else {
+                        note(&format!("file channel closed: {e}"));
+                    }
                 }
                 break;
             }
@@ -1621,6 +1630,8 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
     let left = std::mem::take(&mut lock(&s.incoming).copies);
     let why = if s.quitting.load(Ordering::Acquire) {
         Reason::Quit
+    } else if damaged {
+        Reason::Damaged
     } else {
         Reason::ConnectionLost
     };
@@ -4391,6 +4402,86 @@ pub(crate) mod tests {
             );
             drop(f);
         }
+    }
+
+    #[test]
+    fn a_copy_changed_on_the_way_is_told_as_damaged() {
+        use std::io::{Read, Write};
+        let t = TempDir::new("damaged");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("one.bin"), vec![7u8; 4 << 20]).unwrap();
+        // The server end, and in front of it a link that changes one byte
+        // of what the client sends past its first megabyte.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let front = TcpListener::bind("127.0.0.1:0").unwrap();
+        let front_addr = front.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut near, _) = front.accept().unwrap();
+            let mut far = TcpStream::connect(addr).unwrap();
+            let (mut near2, mut far2) = (near.try_clone().unwrap(), far.try_clone().unwrap());
+            thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = far2.read(&mut buf) {
+                    if n == 0 || near2.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+                let _ = near2.shutdown(std::net::Shutdown::Both);
+            });
+            let mut buf = [0u8; 4096];
+            let mut passed = 0usize;
+            let mut changed = false;
+            while let Ok(n) = near.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if !changed && passed + n > 1 << 20 {
+                    buf[n / 2] ^= 0x01;
+                    changed = true;
+                }
+                passed += n;
+                if far.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+            let _ = far.shutdown(std::net::Shutdown::Both);
+        });
+        let server = thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            s.set_read_timeout(None).unwrap();
+            let socket = s.try_clone().unwrap();
+            let conn = Conn::server_for(
+                s,
+                "pw",
+                &proto::Identity::generate().unwrap(),
+                Channel::Files,
+            )
+            .unwrap();
+            (conn, socket)
+        });
+        let s = TcpStream::connect(front_addr).unwrap();
+        let socket = s.try_clone().unwrap();
+        let client = Conn::client_for(s, "pw", None, Channel::Files).unwrap();
+        let (server_conn, server_socket) = server.join().unwrap();
+        let a = Files::new(t.path().join("a-in"), Box::new(|_| {}));
+        let b = Files::new(t.path().join("b-in"), Box::new(|_| {}));
+        a.attach(client, socket).unwrap();
+        b.attach(server_conn, server_socket).unwrap();
+        let says = b.notices();
+        a.send(vec![src.join("one.bin")]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let why = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match says.recv_timeout(left) {
+                Ok(Notice::NotReceived { why, .. }) => break why,
+                Ok(_) => {}
+                Err(e) => panic!("no notice of the copy: {e}"),
+            }
+        };
+        assert_eq!(why, Reason::Damaged);
+        assert!(!b.attached());
     }
 
     #[test]

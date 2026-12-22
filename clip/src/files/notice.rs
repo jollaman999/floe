@@ -47,6 +47,10 @@ pub enum Reason {
     Checksum,
     /// The file channel closed or failed.
     ConnectionLost,
+    /// A frame of the file channel failed authentication: the bytes were
+    /// changed on the way (a faulty network driver or device), and the
+    /// channel closed.
+    Damaged,
     /// This program was ended by the user's word while the copy went.
     Quit,
     /// A drop waiting for its files heard nothing of them for `secs`.
@@ -280,6 +284,8 @@ pub(crate) fn fault_of(e: &std::io::Error) -> Option<Fault> {
 /// Text the copy code passes in [`super::Finished`] and the log, read back
 /// by [`Reason::of`].
 pub(crate) const WHY_CLOSED: &str = "the file channel closed";
+pub(crate) const WHY_DAMAGED: &str =
+    "data arrived damaged on the way (the network between the two computers changed bytes)";
 pub(crate) const WHY_QUIT: &str = "Floe was quit here";
 pub(crate) const WHY_CHANNEL_FAILED: &str = "file channel failed";
 pub(crate) const WHY_CALLED_OFF: &str = "called off";
@@ -293,6 +299,7 @@ impl Reason {
     pub fn of(why: &str) -> Reason {
         match why {
             WHY_CLOSED => Reason::ConnectionLost,
+            WHY_DAMAGED => Reason::Damaged,
             WHY_QUIT => Reason::Quit,
             WHY_CALLED_OFF | WHY_PEER_CALLED_OFF | WHY_REPLACED => Reason::CalledOff,
             WHY_SHA => Reason::Checksum,
@@ -328,6 +335,7 @@ impl fmt::Display for Reason {
             Reason::NoClipboard => f.write_str("no clipboard here to put them on"),
             Reason::Checksum => f.write_str(WHY_SHA),
             Reason::ConnectionLost => f.write_str(WHY_CLOSED),
+            Reason::Damaged => f.write_str(WHY_DAMAGED),
             Reason::Quit => f.write_str(WHY_QUIT),
             Reason::Timeout { secs } => write!(f, "no part of the files came for {secs} s"),
             Reason::CalledOff => f.write_str(WHY_CALLED_OFF),
