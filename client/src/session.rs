@@ -763,6 +763,7 @@ impl Connection {
             IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
         };
         let udp = UdpSocket::bind(SocketAddr::new(local, 0))?;
+        proto::sock::expedite(&udp);
         let receiver = conn.motion_receiver(udp.try_clone_private()?);
         let sender = conn.motion_sender(udp, cfg.server);
         let (reader, writer) = conn.split();

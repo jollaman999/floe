@@ -1,5 +1,6 @@
-//! Copies of sockets that the programs started later do not inherit, and
-//! datagrams sent from a local address of the sender's choosing.
+//! Copies of sockets that the programs started later do not inherit,
+//! datagrams sent from a local address of the sender's choosing, and the
+//! DSCP mark of the motion sockets.
 //!
 //! On Windows `try_clone` makes the copy from the socket's protocol info, and
 //! that copy is inheritable although std makes the socket itself not so. A
@@ -293,6 +294,105 @@ fn send_from_os(_: &UdpSocket, _: &[u8], _: IpAddr, _: SocketAddr) -> io::Result
     Err(io::ErrorKind::Unsupported.into())
 }
 
+/// The traffic class byte of DSCP 46, Expedited Forwarding: the code point
+/// for small packets that must not wait, which routers that honour it send
+/// ahead of bulk traffic and Wi-Fi (WMM) puts in a higher access category.
+pub const TOS_EXPEDITED: u8 = 46 << 2;
+
+/// Marks the datagrams `socket` sends with [`TOS_EXPEDITED`]. An IPv6
+/// socket gets the IPv6 traffic class and, for the IPv4 peers it reaches
+/// as mapped addresses, the IPv4 TOS too where the system takes it there.
+///
+/// Windows takes IP_TOS but is documented to leave it off what it sends; a
+/// policy-based QoS rule for the program marks the datagrams instead. qWAVE
+/// marks only per destination, and not with EF without administrator rights.
+pub fn set_expedited(socket: &UdpSocket) -> io::Result<()> {
+    if socket.local_addr()?.is_ipv6() {
+        set_tos_os(socket, Level::V6, TOS_EXPEDITED)?;
+        let _ = set_tos_os(socket, Level::V4, TOS_EXPEDITED);
+        Ok(())
+    } else {
+        set_tos_os(socket, Level::V4, TOS_EXPEDITED)
+    }
+}
+
+/// [`set_expedited`], with a failure logged once for the process: an
+/// unmarked socket still carries the motion.
+pub fn expedite(socket: &UdpSocket) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if let Err(e) = set_expedited(socket)
+        && !LOGGED.swap(true, Ordering::Relaxed)
+    {
+        eprintln!("floe: motion socket: DSCP 46 not set: {e}");
+    }
+}
+
+/// Which header's traffic class an option sets.
+#[derive(Clone, Copy)]
+enum Level {
+    /// IP_TOS.
+    V4,
+    /// IPV6_TCLASS.
+    V6,
+}
+
+#[cfg(unix)]
+fn set_tos_os(socket: &UdpSocket, level: Level, tos: u8) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let (level, name) = match level {
+        Level::V4 => (libc::IPPROTO_IP, libc::IP_TOS),
+        Level::V6 => (libc::IPPROTO_IPV6, libc::IPV6_TCLASS),
+    };
+    let v = libc::c_int::from(tos);
+    // SAFETY: `v` is an int that outlives the call, as both options take.
+    let r = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            level,
+            name,
+            (&raw const v).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn set_tos_os(socket: &UdpSocket, level: Level, tos: u8) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        IP_TOS, IPPROTO_IP, IPPROTO_IPV6, IPV6_TCLASS, WSAGetLastError, setsockopt,
+    };
+    let (level, name) = match level {
+        Level::V4 => (IPPROTO_IP, IP_TOS),
+        Level::V6 => (IPPROTO_IPV6, IPV6_TCLASS),
+    };
+    let v = i32::from(tos);
+    // SAFETY: `v` is a DWORD-sized value that outlives the call.
+    let r = unsafe {
+        setsockopt(
+            socket.as_raw_socket() as usize,
+            level,
+            name,
+            (&raw const v).cast(),
+            size_of::<i32>() as i32,
+        )
+    };
+    if r != 0 {
+        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn set_tos_os(_: &UdpSocket, _: Level, _: u8) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 #[cfg(windows)]
 fn not_inherited(socket: u64) -> io::Result<()> {
     use windows_sys::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
@@ -396,6 +496,98 @@ mod tests {
             send_from(&tx, b"motion", v6, to).unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
+    }
+
+    /// The int option `name` at `level` on `socket`.
+    #[cfg(target_os = "linux")]
+    fn int_option(socket: &UdpSocket, level: i32, name: i32) -> i32 {
+        use std::os::fd::AsRawFd;
+        let mut v: libc::c_int = -1;
+        let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+        let r = unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                level,
+                name,
+                (&raw mut v).cast(),
+                &mut len,
+            )
+        };
+        assert_eq!(r, 0, "{}", io::Error::last_os_error());
+        v
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_expedited_socket_is_marked_ef() {
+        assert_eq!(TOS_EXPEDITED, 0xb8);
+        let u = UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert_eq!(int_option(&u, libc::IPPROTO_IP, libc::IP_TOS), 0);
+        set_expedited(&u).unwrap();
+        assert_eq!(int_option(&u, libc::IPPROTO_IP, libc::IP_TOS), 0xb8);
+        let copy = u.try_clone_private().unwrap();
+        assert_eq!(int_option(&copy, libc::IPPROTO_IP, libc::IP_TOS), 0xb8);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_expedited_ipv6_socket_is_marked_ef_for_both_families() {
+        let Ok(u) = UdpSocket::bind("[::]:0") else {
+            return;
+        };
+        set_expedited(&u).unwrap();
+        assert_eq!(int_option(&u, libc::IPPROTO_IPV6, libc::IPV6_TCLASS), 0xb8);
+        assert_eq!(int_option(&u, libc::IPPROTO_IP, libc::IP_TOS), 0xb8);
+    }
+
+    /// `send_from` sets only the source address, so the socket's TOS still
+    /// goes out with the datagram.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_datagram_from_an_expedited_socket_arrives_marked_ef() {
+        use std::os::fd::AsRawFd;
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let on: libc::c_int = 1;
+        let r = unsafe {
+            libc::setsockopt(
+                rx.as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_RECVTOS,
+                (&raw const on).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(r, 0);
+        let tx = UdpSocket::bind("0.0.0.0:0").unwrap();
+        set_expedited(&tx).unwrap();
+        send_from(
+            &tx,
+            b"motion",
+            [127, 0, 0, 1].into(),
+            rx.local_addr().unwrap(),
+        )
+        .unwrap();
+
+        let mut buf = [0u8; 8];
+        let mut iov = libc::iovec {
+            iov_base: buf.as_mut_ptr().cast(),
+            iov_len: buf.len(),
+        };
+        let mut control: Control = [0; 8];
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &raw mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = size_of::<Control>() as _;
+        let n = unsafe { libc::recvmsg(rx.as_raw_fd(), &mut msg, 0) };
+        assert_eq!(n, 6, "{}", io::Error::last_os_error());
+        let cm = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+        assert!(!cm.is_null());
+        let (level, kind, tos) =
+            unsafe { ((*cm).cmsg_level, (*cm).cmsg_type, *libc::CMSG_DATA(cm)) };
+        assert_eq!((level, kind, tos), (libc::IPPROTO_IP, libc::IP_TOS, 0xb8));
     }
 
     #[cfg(windows)]

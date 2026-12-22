@@ -282,6 +282,7 @@ pub(crate) fn held_ports(addr: SocketAddr) -> io::Result<(TcpListener, UdpSocket
 
 /// Binds TCP and UDP on `addr`, trying again for [`BIND_WAIT`] while either
 /// is in use: the server before this one lets go of both only as it ends.
+/// The UDP socket, which carries the motion, is marked DSCP 46.
 pub(crate) fn bind_ports(addr: SocketAddr) -> io::Result<(TcpListener, UdpSocket)> {
     let until = Instant::now() + BIND_WAIT;
     loop {
@@ -291,6 +292,10 @@ pub(crate) fn bind_ports(addr: SocketAddr) -> io::Result<(TcpListener, UdpSocket
         match r {
             Err(e) if e.kind() == io::ErrorKind::AddrInUse && Instant::now() < until => {
                 thread::sleep(Duration::from_millis(200));
+            }
+            Ok((l, u)) => {
+                proto::sock::expedite(&u);
+                return Ok((l, u));
             }
             r => return r,
         }
