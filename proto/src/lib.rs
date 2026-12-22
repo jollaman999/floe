@@ -69,7 +69,8 @@ pub use conn::{Channel, Conn, ConnReader, ConnWriter, LastHeard};
 pub use error::ProtoError;
 pub use identity::{FINGERPRINT_TEXT_LEN, Fingerprint, Identity, ServerKey, Trust};
 pub use motion::{
-    MOTION_PACKET_LEN, Motion, MotionDrop, MotionFilter, MotionKey, MotionReceiver, MotionSender,
+    Frac, KEEPALIVE_FRACTIONS, MOTION_FINE_PACKET_LEN, MOTION_PACKET_LEN, MOTION_PACKET_MAX,
+    Motion, MotionDrop, MotionFilter, MotionKey, MotionReceiver, MotionSender, SUBPIXELS,
 };
 pub use msg::{
     BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, MAX_MONITORS, Monitor,

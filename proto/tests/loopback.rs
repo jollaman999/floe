@@ -4,8 +4,8 @@ use std::thread;
 use std::time::Duration;
 
 use proto::{
-    Channel, Conn, MOTION_PACKET_LEN, Motion, MotionDrop, MotionFilter, Msg, PROTOCOL_VERSION,
-    ProtoError,
+    Channel, Conn, KEEPALIVE_FRACTIONS, MOTION_PACKET_LEN, Motion, MotionDrop, MotionFilter, Msg,
+    PROTOCOL_VERSION, ProtoError,
 };
 
 fn connect(
@@ -339,6 +339,66 @@ fn motion_sender_to_receiver() {
     assert_eq!((m.x, m.y), (99, 99));
     assert_eq!(receiver.dropped_stale(), 5);
     assert_eq!(receiver.dropped_bad(), 5);
+}
+
+/// What a server or client of 0.2.2 or older does with a motion datagram:
+/// reads it into `MOTION_PACKET_LEN + 1` bytes and opens what came.
+fn open_as_0_2_2(sock: &UdpSocket, filter: &mut MotionFilter) -> Result<Motion, MotionDrop> {
+    let mut buf = [0u8; MOTION_PACKET_LEN + 1];
+    let (n, _) = sock.recv_from(&mut buf).unwrap();
+    if n != MOTION_PACKET_LEN {
+        return Err(MotionDrop::Malformed);
+    }
+    filter.open(&buf[..n])
+}
+
+fn udp() -> UdpSocket {
+    let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    s
+}
+
+#[test]
+fn old_and_new_ends_of_the_motion_channel_get_along() {
+    let (client, server) = connect("pw", "pw");
+    let (client, server) = (client.unwrap(), server.unwrap());
+    let (server_sock, old_client, new_client) = (udp(), udp(), udp());
+    let server_addr = server_sock.local_addr().unwrap();
+
+    // A new client asks for fractions in its keepalive; a server of 0.2.2
+    // only needs it to open, to learn where the client is.
+    let mut keepalive = client.motion_sender(new_client.try_clone().unwrap(), server_addr);
+    keepalive.send(KEEPALIVE_FRACTIONS, 0).unwrap();
+    let mut punched = MotionFilter::new(server.udp_rx_key());
+    let m = open_as_0_2_2(&server_sock, &mut punched).unwrap();
+    assert_eq!((m.x, m.y), (KEEPALIVE_FRACTIONS, 0));
+
+    // That server sends whole positions, which the new client takes.
+    let new_at = new_client.local_addr().unwrap();
+    let mut to_new = server.motion_sender(server_sock.try_clone().unwrap(), new_at);
+    let mut receiver = client.motion_receiver(new_client);
+    to_new.send(5, 6).unwrap();
+    let (m, _) = receiver.recv().unwrap();
+    assert_eq!((m.x, m.y, m.frac), (5, 6, (0, 0)));
+
+    // New to new: the fractions come through.
+    to_new.send_fine(7, 8, (1, 255)).unwrap();
+    let (m, _) = receiver.recv().unwrap();
+    assert_eq!((m.x, m.y, m.frac), (7, 8, (1, 255)));
+
+    // A client of 0.2.2 cannot read a fine datagram, so a new server sends
+    // it only whole ones; those it reads.
+    let old_at = old_client.local_addr().unwrap();
+    let mut to_old = server.motion_sender(server_sock, old_at);
+    let mut old = MotionFilter::new(client.udp_rx_key());
+    to_old.send_fine(9, 10, (1, 1)).unwrap();
+    assert_eq!(
+        open_as_0_2_2(&old_client, &mut old),
+        Err(MotionDrop::Malformed)
+    );
+    to_old.send(11, 12).unwrap();
+    let m = open_as_0_2_2(&old_client, &mut old).unwrap();
+    assert_eq!((m.x, m.y, m.frac), (11, 12, (0, 0)));
 }
 
 fn connect_channel(
