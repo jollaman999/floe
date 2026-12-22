@@ -86,6 +86,7 @@ const _: () = {
     assert!(winmap::MOUSEEVENTF_XUP == km::MOUSEEVENTF_XUP);
     assert!(winmap::MOUSEEVENTF_WHEEL == km::MOUSEEVENTF_WHEEL);
     assert!(winmap::MOUSEEVENTF_HWHEEL == km::MOUSEEVENTF_HWHEEL);
+    assert!(winmap::MOUSEEVENTF_MOVE_NOCOALESCE == km::MOUSEEVENTF_MOVE_NOCOALESCE);
     assert!(winmap::MOUSEEVENTF_VIRTUALDESK == km::MOUSEEVENTF_VIRTUALDESK);
     assert!(winmap::MOUSEEVENTF_ABSOLUTE == km::MOUSEEVENTF_ABSOLUTE);
     assert!(winmap::XBUTTON1 == XBUTTON1 as u32);
@@ -667,7 +668,8 @@ impl MoveNow for Injector {
 
     /// One `SendInput` of an absolute move for each place [`State::path`]
     /// keeps: the newest is at most [`crate::inject::SHAPE_BUDGET`] later
-    /// than alone.
+    /// than alone. None of them is merged with the others in the window's
+    /// mouse messages ([`winmap::uncoalesced`]).
     fn path_now(&mut self, points: &[(i32, i32)]) -> bool {
         let mut places = std::mem::take(&mut self.places);
         let mut records = std::mem::take(&mut self.records);
@@ -686,7 +688,7 @@ impl MoveNow for Injector {
                 y: y as f32,
             };
             if winmap::inputs_of(&op, &self.layout.desk, &mut self.inputs) {
-                records.push(to_win(&self.inputs[0]));
+                records.push(to_win(&winmap::uncoalesced(self.inputs[0])));
                 self.moves += 1;
                 self.status.count_motion();
             }

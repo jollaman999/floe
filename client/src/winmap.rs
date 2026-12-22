@@ -18,6 +18,7 @@ pub const MOUSEEVENTF_XDOWN: u32 = 0x0080;
 pub const MOUSEEVENTF_XUP: u32 = 0x0100;
 pub const MOUSEEVENTF_WHEEL: u32 = 0x0800;
 pub const MOUSEEVENTF_HWHEEL: u32 = 0x1000;
+pub const MOUSEEVENTF_MOVE_NOCOALESCE: u32 = 0x2000;
 pub const MOUSEEVENTF_VIRTUALDESK: u32 = 0x4000;
 pub const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
 pub const XBUTTON1: u32 = 0x0001;
@@ -183,6 +184,27 @@ pub fn inputs_of(op: &Op, desk: &Rect, out: &mut Vec<Input>) -> bool {
         }
     }
     true
+}
+
+/// `input` as a move of a stroke drawn with a button held: Windows then
+/// does not merge it with the moves before it into one mouse message to the
+/// window under the cursor, so a paint program gets every position. Other
+/// records are returned as they are.
+pub fn uncoalesced(input: Input) -> Input {
+    match input {
+        Input::Mouse {
+            dx,
+            dy,
+            data,
+            flags,
+        } if flags & MOUSEEVENTF_MOVE != 0 => Input::Mouse {
+            dx,
+            dy,
+            data,
+            flags: flags | MOUSEEVENTF_MOVE_NOCOALESCE,
+        },
+        other => other,
+    }
 }
 
 /// [`State`] plus key repeat: Windows does not repeat an injected key that is
@@ -406,6 +428,40 @@ mod tests {
         let mut out = Vec::new();
         assert!(inputs_of(&op, &desk(), &mut out), "{op:?}");
         out
+    }
+
+    #[test]
+    fn a_stroke_move_is_not_merged_and_nothing_else_changes() {
+        let [moved] = inputs(Op::MoveTo { x: 0.0, y: 1079.0 })[..] else {
+            panic!("one record");
+        };
+        assert_eq!(
+            uncoalesced(moved),
+            Input::Mouse {
+                dx: 32768,
+                dy: 65476,
+                data: 0,
+                flags: MOUSEEVENTF_MOVE
+                    | MOUSEEVENTF_ABSOLUTE
+                    | MOUSEEVENTF_VIRTUALDESK
+                    | MOUSEEVENTF_MOVE_NOCOALESCE
+            }
+        );
+        for op in [
+            Op::Button {
+                code: BTN_LEFT,
+                down: true,
+            },
+            Op::Scroll { dx: 0, dy: 120 },
+            Op::Key {
+                code: 30,
+                down: true,
+            },
+        ] {
+            for input in inputs(op) {
+                assert_eq!(uncoalesced(input), input, "{op:?}");
+            }
+        }
     }
 
     #[test]
