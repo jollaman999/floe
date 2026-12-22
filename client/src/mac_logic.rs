@@ -1,8 +1,9 @@
 //! The parts of the macOS injector that need no macOS calls, so their tests
-//! run on every platform: modifier flags, mouse buttons, double clicks and
-//! wheel lines.
+//! run on every platform: modifier flags, Control and Command swapped,
+//! mouse buttons, double clicks and wheel lines.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use proto::WHEEL_DELTA;
@@ -65,6 +66,62 @@ impl Modifiers {
             .iter()
             .filter_map(|c| modifier_flags(*c))
             .fold(0, |a, f| a | f)
+    }
+}
+
+const KEY_LEFTCTRL: u32 = 29;
+const KEY_RIGHTCTRL: u32 = 97;
+const KEY_LEFTMETA: u32 = 125;
+const KEY_RIGHTMETA: u32 = 126;
+
+/// Whether Control and Command are swapped (`swap_control_command`), read
+/// at each key so a change of the settings takes the next key.
+static SWAP_CONTROL_COMMAND: AtomicBool = AtomicBool::new(false);
+
+pub fn set_swap_control_command(on: bool) {
+    SWAP_CONTROL_COMMAND.store(on, Ordering::Relaxed);
+}
+
+pub fn swap_control_command() -> bool {
+    SWAP_CONTROL_COMMAND.load(Ordering::Relaxed)
+}
+
+/// The evdev key posted for `code`: with `swap`, Control and Command trade
+/// places, left for left and right for right, so the Ctrl key of a Windows
+/// or Linux keyboard does what Command does on a Mac (Ctrl+V pastes).
+pub fn swapped_key(code: u32, swap: bool) -> u32 {
+    if !swap {
+        return code;
+    }
+    match code {
+        KEY_LEFTCTRL => KEY_LEFTMETA,
+        KEY_LEFTMETA => KEY_LEFTCTRL,
+        KEY_RIGHTCTRL => KEY_RIGHTMETA,
+        KEY_RIGHTMETA => KEY_RIGHTCTRL,
+        other => other,
+    }
+}
+
+/// The key each held key went down as, so it goes up as that key even when
+/// the swap was turned on or off while it was held.
+#[derive(Debug, Default)]
+pub struct KeySwap {
+    posted: BTreeMap<u32, u32>,
+}
+
+impl KeySwap {
+    /// The evdev key to post for a press or release of `code`.
+    pub fn key(&mut self, code: u32, down: bool, swap: bool) -> u32 {
+        if down {
+            *self
+                .posted
+                .entry(code)
+                .or_insert_with(|| swapped_key(code, swap))
+        } else {
+            self.posted
+                .remove(&code)
+                .unwrap_or_else(|| swapped_key(code, swap))
+        }
     }
 }
 
@@ -184,6 +241,63 @@ mod tests {
             m.update(30, true); // A is no modifier
             assert_eq!(m.flags(), want, "evdev {code}");
         }
+    }
+
+    #[test]
+    fn control_and_command_trade_places_only_when_swapped() {
+        for (code, want) in [(29, 125), (125, 29), (97, 126), (126, 97)] {
+            assert_eq!(swapped_key(code, true), want, "evdev {code}");
+            assert_eq!(swapped_key(code, false), code, "evdev {code}");
+        }
+        // Shift, Option, A, V and Enter stay as they are.
+        for code in [42, 54, 56, 100, 30, 47, 28] {
+            assert_eq!(swapped_key(code, true), code, "evdev {code}");
+            assert_eq!(swapped_key(code, false), code, "evdev {code}");
+        }
+    }
+
+    #[test]
+    fn ctrl_v_swapped_is_posted_with_the_command_flag() {
+        const V: u32 = 47;
+        for (swap, ctrl, flags) in [
+            (true, 125, FLAG_COMMAND | FLAG_LEFT_COMMAND),
+            (false, 29, FLAG_CONTROL | FLAG_LEFT_CONTROL),
+        ] {
+            let mut keys = KeySwap::default();
+            let mut m = Modifiers::default();
+            let mut post = |code, down| {
+                let k = keys.key(code, down, swap);
+                m.update(k, down);
+                (k, m.flags())
+            };
+            assert_eq!(post(29, true), (ctrl, flags), "swap {swap}");
+            assert_eq!(post(V, true), (V, flags), "swap {swap}");
+            assert_eq!(post(V, false), (V, flags), "swap {swap}");
+            assert_eq!(post(29, false), (ctrl, 0), "swap {swap}");
+        }
+        // Right Ctrl too.
+        let mut keys = KeySwap::default();
+        let mut m = Modifiers::default();
+        m.update(keys.key(97, true, true), true);
+        assert_eq!(m.flags(), FLAG_COMMAND | FLAG_RIGHT_COMMAND);
+    }
+
+    #[test]
+    fn a_held_key_goes_up_as_the_key_it_went_down_as() {
+        let mut keys = KeySwap::default();
+        let mut m = Modifiers::default();
+        m.update(keys.key(29, true, false), true);
+        assert_eq!(m.flags(), FLAG_CONTROL | FLAG_LEFT_CONTROL);
+        // Turned on while Ctrl is held: Control still goes up.
+        let up = keys.key(29, false, true);
+        assert_eq!(up, 29);
+        m.update(up, false);
+        assert_eq!(m.flags(), 0);
+        // The next press takes the swap.
+        assert_eq!(keys.key(29, true, true), 125);
+        assert_eq!(keys.key(29, false, false), 125);
+        // A release with no press before it is swapped as asked.
+        assert_eq!(keys.key(126, false, true), 97);
     }
 
     #[test]

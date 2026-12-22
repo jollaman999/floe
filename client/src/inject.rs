@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvError, RecvTimeoutError, SendError, Sender, TryIter};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -28,6 +28,38 @@ pub fn evdev_button(button: u8) -> Option<u32> {
         BUTTON_FORWARD => Some(BTN_EXTRA),
         _ => None,
     }
+}
+
+/// Whether the wheel turns the other way (`reverse_wheel`), read at each
+/// wheel message so a change of the settings takes the next one.
+static REVERSE_WHEEL: AtomicBool = AtomicBool::new(false);
+
+pub fn set_reverse_wheel(on: bool) {
+    REVERSE_WHEEL.store(on, Ordering::Relaxed);
+}
+
+pub fn reverse_wheel() -> bool {
+    REVERSE_WHEEL.load(Ordering::Relaxed)
+}
+
+/// The scroll for a wheel message `(dx, dy)` (positive dy = up, as the
+/// server sends it), none when it moves neither way; with `reverse` both
+/// axes go the other way.
+pub fn scroll_of(dx: i32, dy: i32, reverse: bool) -> Option<Op> {
+    if dx == 0 && dy == 0 {
+        return None;
+    }
+    Some(if reverse {
+        Op::Scroll {
+            dx: dx.saturating_neg(),
+            dy,
+        }
+    } else {
+        Op::Scroll {
+            dx,
+            dy: dy.saturating_neg(),
+        }
+    })
 }
 
 /// A rectangle in compositor logical pixels.
@@ -984,14 +1016,7 @@ impl State {
                     out.push(Op::Button { code, down });
                 }
             }
-            Cmd::Wheel { dx, dy } => {
-                if dx != 0 || dy != 0 {
-                    out.push(Op::Scroll {
-                        dx,
-                        dy: dy.saturating_neg(),
-                    });
-                }
-            }
+            Cmd::Wheel { dx, dy } => out.extend(scroll_of(dx, dy, reverse_wheel())),
         }
     }
 }
@@ -1964,5 +1989,23 @@ mod tests {
                 dy: -2 * WHEEL_DELTA
             })
         );
+    }
+
+    #[test]
+    fn the_wheel_turns_the_other_way_only_when_reversed() {
+        let w = WHEEL_DELTA;
+        for (dx, dy, plain, reversed) in [
+            (0, w, (0, -w), (0, w)),
+            (0, -2 * w, (0, 2 * w), (0, -2 * w)),
+            (w, 0, (w, 0), (-w, 0)),
+            (-30, 60, (-30, -60), (30, 60)),
+            (0, i32::MIN, (0, i32::MAX), (0, i32::MIN)),
+        ] {
+            let op = |(dx, dy)| Some(Op::Scroll { dx, dy });
+            assert_eq!(scroll_of(dx, dy, false), op(plain), "{dx} {dy}");
+            assert_eq!(scroll_of(dx, dy, true), op(reversed), "{dx} {dy}");
+        }
+        assert_eq!(scroll_of(0, 0, false), None);
+        assert_eq!(scroll_of(0, 0, true), None);
     }
 }

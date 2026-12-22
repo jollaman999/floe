@@ -1407,6 +1407,8 @@ mod tests {
         assert_eq!(change(with("notify", "off")), Change::Apply);
         assert_eq!(change(with("max_copy_size", "2G")), Change::Apply);
         assert_eq!(change(with("secure_desktop", "off")), Change::Apply);
+        assert_eq!(change(with("swap_control_command", "on")), Change::Apply);
+        assert_eq!(change(with("reverse_wheel", "on")), Change::Apply);
         assert_eq!(change(with("server", "other.invalid")), Change::Rerun);
         assert_eq!(change(with("name", "desk")), Change::Rerun);
         assert_eq!(

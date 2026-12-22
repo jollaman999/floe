@@ -131,6 +131,19 @@ impl From<proto::ProtoError> for ClientError {
     }
 }
 
+/// Whether the client turns the wheel the other way, up and down and left
+/// and right, from the next wheel move on.
+pub fn set_reverse_wheel(on: bool) {
+    inject::set_reverse_wheel(on);
+}
+
+/// Whether a macOS client posts the server's Control keys as Command and
+/// its Command (Windows) keys as Control, from the next key on. Other
+/// clients post every key as it is.
+pub fn set_swap_control_command(on: bool) {
+    mac_logic::set_swap_control_command(on);
+}
+
 /// Whether this process may post input now (macOS: the Accessibility
 /// permission), without asking for it.
 #[cfg(target_os = "macos")]

@@ -302,6 +302,8 @@ Deskflow 的商业构建。
 | `secure_desktop` | `on`（默认）或 `off`：Windows 输入助手 |
 | `update_check` | `on`（默认）或 `off`：自动检查新版本 |
 | `update_check_every` | 检查间隔：`6h`（默认），或 `1h`、`1d`、`1w` 这样以小时、天、周为单位的值 |
+| `swap_control_command` | macOS 客户端上为 `on` 或 `off`（默认）：服务端的 Ctrl 键作为 Command、Windows 键作为 Control，Ctrl+C 和 Ctrl+V 即可复制和粘贴 |
+| `reverse_wheel` | 客户端上为 `on` 或 `off`（默认）：滚轮的上下和左右方向都反过来 |
 
 布局方案存放在同一文件夹的 `profiles.conf` 里。`profile` 是正在用的方案名称（不写时为
 `default`），`profile.NAME.KEY` 是其他方案的布局键，如 `profile.Home.side`、

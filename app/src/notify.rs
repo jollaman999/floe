@@ -1726,14 +1726,18 @@ pub fn start() {
     *slot = Some(tx);
 }
 
-/// Reads the settings file again: `notify`, the language, and
-/// `max_copy_size` for copies received from now on.
+/// Reads the settings file again: `notify`, the language,
+/// `max_copy_size` for copies received from now on, and
+/// `swap_control_command` and `reverse_wheel` for the keys and wheel moves
+/// a client posts from now on.
 pub fn apply_settings() {
     let cfg = crate::config::path()
         .and_then(|p| crate::config::load_keeping_secret(&p).ok())
         .map(|(c, _)| c)
         .unwrap_or_default();
     clip::files::space::set_max_copy(cfg.max_copy_size);
+    client::set_swap_control_command(cfg.swap_control_command.unwrap_or(false));
+    client::set_reverse_wheel(cfg.reverse_wheel.unwrap_or(false));
     let lang = cfg
         .language
         .as_deref()

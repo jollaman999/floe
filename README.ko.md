@@ -339,6 +339,8 @@ Linux의 GNOME·KDE Plasma(Wayland)에서는 데스크톱이 서버에는 입력
 | `secure_desktop` | `on`(기본값) 또는 `off`. Windows 입력 도우미 |
 | `update_check` | `on`(기본값) 또는 `off`. 새 릴리스 자동 확인 |
 | `update_check_every` | 확인 주기. `6h`(기본값), 또는 `1h`, `1d`, `1w`처럼 시간·일·주 단위 |
+| `swap_control_command` | macOS 클라이언트에서 `on` 또는 `off`(기본값). 서버의 Ctrl 키를 Command 로, Windows 키를 Control 로 넣어 Ctrl+C, Ctrl+V 로 복사·붙여넣기 |
+| `reverse_wheel` | 클라이언트에서 `on` 또는 `off`(기본값). 휠 방향을 위아래·좌우 모두 반대로 |
 
 배치 프로필은 같은 폴더의 `profiles.conf`에 들어 있습니다. `profile`은 쓰고 있는
 프로필의 이름이고(없으면 `default`), `profile.NAME.KEY`는 다른 프로필의 배치

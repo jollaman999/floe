@@ -24,7 +24,7 @@ use crate::inject::{
     Cmd, CmdReceiver, Ignored, InputCost, MoveNow, Op, Rect, Screen, Shared, State, cmd_channel,
     coalesce,
 };
-use crate::mac_logic::{Clicks, Modifiers, WheelLines, mac_button};
+use crate::mac_logic::{Clicks, KeySwap, Modifiers, WheelLines, mac_button, swap_control_command};
 use crate::session::{Event, InjectorHandle};
 
 type CFTypeRef = *const c_void;
@@ -303,6 +303,8 @@ struct Injector {
     /// Buttons held down (evdev codes), for drag events.
     buttons: BTreeSet<u32>,
     modifiers: Modifiers,
+    /// Control and Command swapped when the settings say so.
+    keys: KeySwap,
     clicks: Clicks,
     wheel: WheelLines,
     /// evdev key codes already logged as having no macOS key.
@@ -349,6 +351,7 @@ impl Injector {
             pos,
             buttons: BTreeSet::new(),
             modifiers: Modifiers::default(),
+            keys: KeySwap::default(),
             clicks: Clicks::default(),
             wheel: WheelLines::default(),
             unmapped: BTreeSet::new(),
@@ -452,6 +455,7 @@ impl Injector {
                     CGEventCreateScrollWheelEvent2(self.source, SCROLL_LINE, 2, v, h, 0)
                 }
                 Op::Key { code, down } => {
+                    let code = self.keys.key(code, down, swap_control_command());
                     let Some(key) = evdev_to_mac(code) else {
                         if self.unmapped.insert(code) {
                             log(format!("no macOS key for evdev key {code}, dropping it"));

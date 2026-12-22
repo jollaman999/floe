@@ -359,6 +359,8 @@ key given twice or a bad value.
 | `secure_desktop` | `on` (default) or `off`: the Windows input helper |
 | `update_check` | `on` (default) or `off`: looking for a new release |
 | `update_check_every` | how often it looks: `6h` (default), or hours, days or weeks, such as `1h`, `1d` or `1w` |
+| `swap_control_command` | on a macOS client, `on` or `off` (default): the server's Ctrl keys act as Command and its Windows keys as Control, so Ctrl+C and Ctrl+V copy and paste |
+| `reverse_wheel` | on a client, `on` or `off` (default): the wheel scrolls the other way, up and down and left and right |
 
 Layout profiles are kept in `profiles.conf` in the same folder. `profile` is
 the name of the one in use (`default` when not given), and

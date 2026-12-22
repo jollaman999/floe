@@ -345,6 +345,12 @@ enum T {
     NotifyOn,
     NotifySummary,
     MaxCopySummary,
+    SectionKeyboard,
+    SwapControlCommand,
+    SwapControlCommandSummary,
+    SectionMouse,
+    ReverseWheel,
+    ReverseWheelSummary,
     ServerChanged,
     Tagline,
     FailRefused,
@@ -614,6 +620,18 @@ impl T {
             MaxCopySummary => (
                 "Largest copy taken from the other computer, such as 64G. Empty: as much as the disk has room for, keeping 1 GiB or 5 % free.",
                 "상대 컴퓨터에서 받을 가장 큰 복사 크기, 예: 64G. 비우면 디스크 여유만큼 받고 1 GiB 또는 5 %는 남겨 둡니다.",
+            ),
+            SectionKeyboard => ("Keyboard", "키보드"),
+            SwapControlCommand => ("Swap Control and Command", "Control 과 Command 바꾸기"),
+            SwapControlCommandSummary => (
+                "The server's Ctrl keys act as Command here and its Windows keys as Control, so Ctrl+C and Ctrl+V copy and paste.",
+                "서버의 Ctrl 키가 여기서 Command 로, Windows 키가 Control 로 동작해 Ctrl+C, Ctrl+V 로 복사하고 붙여 넣습니다.",
+            ),
+            SectionMouse => ("Mouse", "마우스"),
+            ReverseWheel => ("Turn the wheel the other way", "마우스 휠 방향 반대로"),
+            ReverseWheelSummary => (
+                "The server's wheel scrolls the other way here, up and down and left and right.",
+                "서버의 휠이 여기서 위아래, 좌우 모두 반대 방향으로 스크롤됩니다.",
             ),
             ServerChanged => (
                 "The server's identity changed: pair again",
@@ -1569,6 +1587,47 @@ impl T {
                 "Plus grosse copie acceptée de l'autre ordinateur, par exemple 64G. Vide : autant que le disque peut contenir, en gardant 1 Gio ou 5 % libres.",
                 "Copia más grande que se acepta del otro equipo, por ejemplo 64G. Vacío: tanto como quepa en el disco, dejando libres 1 GiB o un 5 %.",
             ],
+            SectionKeyboard => [
+                "キーボード",
+                "键盘",
+                "鍵盤",
+                "Tastatur",
+                "Clavier",
+                "Teclado",
+            ],
+            SwapControlCommand => [
+                "Control と Command を入れ替える",
+                "交换 Control 和 Command",
+                "交換 Control 和 Command",
+                "Control und Command tauschen",
+                "Inverser Contrôle et Commande",
+                "Intercambiar Control y Comando",
+            ],
+            SwapControlCommandSummary => [
+                "サーバーの Ctrl キーがここでは Command、Windows キーが Control として働き、Ctrl+C と Ctrl+V でコピーと貼り付けができます。",
+                "服务器的 Ctrl 键在这里作为 Command，Windows 键作为 Control，因此 Ctrl+C 和 Ctrl+V 可以复制和粘贴。",
+                "伺服器的 Ctrl 鍵在這裡作為 Command，Windows 鍵作為 Control，因此 Ctrl+C 和 Ctrl+V 可以複製和貼上。",
+                "Die Strg-Tasten des Servers wirken hier als Command und seine Windows-Tasten als Control, sodass Strg+C und Strg+V kopieren und einfügen.",
+                "Les touches Ctrl du serveur agissent ici comme Commande et ses touches Windows comme Contrôle : Ctrl+C et Ctrl+V copient et collent.",
+                "Las teclas Ctrl del servidor actúan aquí como Comando y sus teclas Windows como Control, así que Ctrl+C y Ctrl+V copian y pegan.",
+            ],
+            SectionMouse => ["マウス", "鼠标", "滑鼠", "Maus", "Souris", "Ratón"],
+            ReverseWheel => [
+                "ホイールの向きを逆にする",
+                "反转滚轮方向",
+                "反轉滾輪方向",
+                "Mausrad umkehren",
+                "Inverser la molette",
+                "Invertir la rueda",
+            ],
+            ReverseWheelSummary => [
+                "サーバーのホイールが、ここでは上下も左右も逆向きにスクロールします。",
+                "服务器的滚轮在这里上下和左右都反向滚动。",
+                "伺服器的滾輪在這裡上下和左右都反向捲動。",
+                "Das Mausrad des Servers scrollt hier in die andere Richtung, auf und ab wie nach links und rechts.",
+                "La molette du serveur fait défiler ici dans l'autre sens, verticalement comme horizontalement.",
+                "La rueda del servidor desplaza aquí en el sentido contrario, tanto vertical como horizontalmente.",
+            ],
             ServerChanged => [
                 "サーバーの身元が変わりました(ペアリングし直してください)",
                 "服务器的身份已更改(需要重新配对)",
@@ -2171,6 +2230,20 @@ pub struct Form {
     pub update_check: bool,
     /// How often, in hours (`update_check_every`).
     pub update_every: u32,
+    /// A macOS client swaps Control and Command (`swap_control_command`).
+    pub swap_control_command: bool,
+    /// A client turns the wheel the other way (`reverse_wheel`).
+    pub reverse_wheel: bool,
+}
+
+/// Whether the window offers to swap Control and Command: only a macOS
+/// client posts keys that way.
+fn form_shows_swap_control_command(role: Role) -> bool {
+    shows_swap_control_command(role, cfg!(target_os = "macos"))
+}
+
+fn shows_swap_control_command(role: Role, mac: bool) -> bool {
+    mac && role == Role::Client
 }
 
 /// The choices of how often to look for updates: hours and their text.
@@ -2223,6 +2296,8 @@ impl Form {
             secure_desktop: crate::service::wanted_in(cfg),
             update_check: cfg.update_check.unwrap_or(true),
             update_every: cfg.update_check_every.unwrap_or(config::UPDATE_EVERY_HOURS),
+            swap_control_command: cfg.swap_control_command.unwrap_or(false),
+            reverse_wheel: cfg.reverse_wheel.unwrap_or(false),
         }
     }
 
@@ -2302,6 +2377,15 @@ impl Form {
                 out.push((
                     "secure_desktop".to_string(),
                     (!self.secure_desktop).then(|| "off".to_string()),
+                ));
+                // Off, the default, is left out of the file.
+                out.push((
+                    "swap_control_command".to_string(),
+                    self.swap_control_command.then(|| "on".to_string()),
+                ));
+                out.push((
+                    "reverse_wheel".to_string(),
+                    self.reverse_wheel.then(|| "on".to_string()),
                 ));
                 out.push(("server".to_string(), Some(server.to_string())));
                 if let Some(e) = self.name_error() {
@@ -4099,6 +4183,26 @@ fn key_label(key: &str, lang: Lang) -> &str {
             "Notifications",
             "Notificaciones",
         ],
+        "swap_control_command" => [
+            "modifiers",
+            "보조키",
+            "修飾キー",
+            "修饰键",
+            "修飾鍵",
+            "Sondertasten",
+            "Modificateurs",
+            "Modificadores",
+        ],
+        "reverse_wheel" => [
+            "wheel",
+            "휠",
+            "ホイール",
+            "滚轮",
+            "滾輪",
+            "Mausrad",
+            "Molette",
+            "Rueda",
+        ],
         "max_copy_size" => [
             "max_copy_size",
             "최대 복사 크기",
@@ -5685,6 +5789,42 @@ impl SettingsApp {
                             }
                         });
                     }
+                });
+            });
+        }
+
+        if form_shows_swap_control_command(self.form.role) {
+            group(ui, t(T::SectionKeyboard), |ui| {
+                let form = &mut self.form;
+                grid(ui, "keyboard", |ui, w| {
+                    row(
+                        ui,
+                        w,
+                        "swap_control_command",
+                        t(T::SwapControlCommandSummary),
+                        None,
+                        |ui| {
+                            check_box(ui, &mut form.swap_control_command, t(T::SwapControlCommand));
+                        },
+                    );
+                });
+            });
+        }
+
+        if self.form.role == Role::Client {
+            group(ui, t(T::SectionMouse), |ui| {
+                let form = &mut self.form;
+                grid(ui, "mouse", |ui, w| {
+                    row(
+                        ui,
+                        w,
+                        "reverse_wheel",
+                        t(T::ReverseWheelSummary),
+                        None,
+                        |ui| {
+                            check_box(ui, &mut form.reverse_wheel, t(T::ReverseWheel));
+                        },
+                    );
                 });
             });
         }
@@ -8924,6 +9064,8 @@ mod tests {
             secure_desktop: true,
             update_check: true,
             update_every: 6,
+            swap_control_command: false,
+            reverse_wheel: false,
         }
     }
 
@@ -9233,6 +9375,58 @@ mod tests {
                 info: true
             }
         );
+    }
+
+    #[test]
+    fn swap_control_command_is_offered_to_a_mac_client_and_written_when_on() {
+        assert!(shows_swap_control_command(Role::Client, true));
+        assert!(!shows_swap_control_command(Role::Server, true));
+        assert!(!shows_swap_control_command(Role::Client, false));
+        assert!(!shows_swap_control_command(Role::Server, false));
+        let key = |c: &[(String, Option<String>)], k: &str| {
+            c.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+        };
+        let mut f = Form::from_config(&Config::default(), Role::Client);
+        assert!(!f.swap_control_command, "off by default");
+        f.secret = SECRET.into();
+        f.server = "desk.lan".into();
+        let c = f.changes().unwrap();
+        assert_eq!(
+            key(&c, "swap_control_command"),
+            Some(None),
+            "off is left out"
+        );
+        f.swap_control_command = true;
+        let c = f.changes().unwrap();
+        assert_eq!(key(&c, "swap_control_command"), Some(Some("on".into())));
+        let text = apply("", &c);
+        let back = Form::from_config(&config::parse(&text).unwrap(), Role::Client);
+        assert!(back.swap_control_command, "{text}");
+        // A server leaves the key as the file has it.
+        let c = server_form().changes().unwrap();
+        assert_eq!(key(&c, "swap_control_command"), None);
+    }
+
+    #[test]
+    fn reverse_wheel_is_written_for_a_client_when_on() {
+        let key = |c: &[(String, Option<String>)], k: &str| {
+            c.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+        };
+        let mut f = Form::from_config(&Config::default(), Role::Client);
+        assert!(!f.reverse_wheel, "off by default");
+        f.secret = SECRET.into();
+        f.server = "desk.lan".into();
+        let c = f.changes().unwrap();
+        assert_eq!(key(&c, "reverse_wheel"), Some(None), "off is left out");
+        f.reverse_wheel = true;
+        let c = f.changes().unwrap();
+        assert_eq!(key(&c, "reverse_wheel"), Some(Some("on".into())));
+        let text = apply("", &c);
+        let back = Form::from_config(&config::parse(&text).unwrap(), Role::Client);
+        assert!(back.reverse_wheel, "{text}");
+        // A server leaves the key as the file has it.
+        let c = server_form().changes().unwrap();
+        assert_eq!(key(&c, "reverse_wheel"), None);
     }
 
     #[test]
@@ -9700,6 +9894,8 @@ mod tests {
             vec![
                 ("secret", Some(SECRET.to_string())),
                 ("secure_desktop", None),
+                ("swap_control_command", None),
+                ("reverse_wheel", None),
                 ("server", Some("example.invalid:25000".to_string())),
                 ("name", None),
             ]

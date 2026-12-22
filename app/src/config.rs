@@ -27,6 +27,11 @@
 //!   `update_check`)
 //! - `update_check_every`: how often it looks, as `1h`, `6h` (default),
 //!   `1d` or `1w` (hours, days, weeks)
+//! - `swap_control_command`: `on` or `off` (default), a macOS client posts
+//!   the server's Ctrl keys as Command and its Windows (Command) keys as
+//!   Control, so Ctrl+C and Ctrl+V copy and paste there
+//! - `reverse_wheel`: `on` or `off` (default), a client turns the wheel
+//!   the other way, up and down and left and right
 //!
 //! `side`, `align`, `offset` and `server_monitor` place one client next to the
 //! server whatever its name. More clients are placed by name, file only:
@@ -275,6 +280,10 @@ pub struct Config {
     pub update_check: Option<bool>,
     /// How often, in hours; `None` = [`UPDATE_EVERY_HOURS`].
     pub update_check_every: Option<u32>,
+    /// A macOS client swaps Control and Command; `None` = off.
+    pub swap_control_command: Option<bool>,
+    /// A client turns the wheel the other way; `None` = off.
+    pub reverse_wheel: Option<bool>,
     /// `client.NAME.*` keys, in the order each name first appears.
     pub clients: Vec<ClientKeys>,
     /// The name of the profile in use; `None` = [`DEFAULT_PROFILE`].
@@ -576,6 +585,30 @@ impl Config {
                 self.update_check_every =
                     Some(parse_every(value).map_err(|e| Error::Key(key.into(), Box::new(e)))?)
             }
+            "swap_control_command" => {
+                self.swap_control_command = Some(match value {
+                    "on" => true,
+                    "off" => false,
+                    _ => {
+                        return Err(Error::Key(
+                            key.into(),
+                            Box::new(Error::NotOnOff(value.to_string())),
+                        ));
+                    }
+                })
+            }
+            "reverse_wheel" => {
+                self.reverse_wheel = Some(match value {
+                    "on" => true,
+                    "off" => false,
+                    _ => {
+                        return Err(Error::Key(
+                            key.into(),
+                            Box::new(Error::NotOnOff(value.to_string())),
+                        ));
+                    }
+                })
+            }
             "client_monitor" => return Err(Error::ClientMonitor),
             "profile" => {
                 let name = composed(value);
@@ -688,6 +721,8 @@ impl Config {
             secure_desktop: self.secure_desktop.or(under.secure_desktop),
             update_check: self.update_check.or(under.update_check),
             update_check_every: self.update_check_every.or(under.update_check_every),
+            swap_control_command: self.swap_control_command.or(under.swap_control_command),
+            reverse_wheel: self.reverse_wheel.or(under.reverse_wheel),
             clients: if self.clients.is_empty() {
                 under.clients
             } else {
@@ -704,8 +739,9 @@ impl Config {
 
     /// Whether a server or client running with these settings has to run
     /// again to take `after`, which cuts off the file copies going. Not for
-    /// the language, the notifications and the largest copy received, which
-    /// it takes as it goes (`notify::apply_settings`), nor for the theme,
+    /// the language, the notifications, the largest copy received,
+    /// Control and Command swapped and the wheel turned the other way,
+    /// which it takes as it goes (`notify::apply_settings`), nor for the theme,
     /// which only the windows read, nor for the input helper, which the
     /// settings window turns on or off: the rest
     /// is read only as it starts ([`ReadAtStart`]).
@@ -1397,6 +1433,8 @@ mod tests {
                 secure_desktop: None,
                 update_check: None,
                 update_check_every: None,
+                swap_control_command: None,
+                reverse_wheel: None,
                 clients: Vec::new(),
                 profile: None,
                 profiles: Vec::new(),
@@ -2254,6 +2292,63 @@ mod tests {
     }
 
     #[test]
+    fn swap_control_command_is_on_or_off_and_off_when_left_out() {
+        assert_eq!(parse("").unwrap().swap_control_command, None);
+        assert_eq!(
+            parse("swap_control_command = on\n")
+                .unwrap()
+                .swap_control_command,
+            Some(true)
+        );
+        assert_eq!(
+            parse("swap_control_command = off\n")
+                .unwrap()
+                .swap_control_command,
+            Some(false)
+        );
+        assert_eq!(
+            parse("swap_control_command = yes\n").unwrap_err(),
+            Error::Line(
+                1,
+                Box::new(Error::Key(
+                    "swap_control_command".into(),
+                    Box::new(Error::NotOnOff("yes".into()))
+                ))
+            )
+        );
+        let file = parse("swap_control_command = on\n").unwrap();
+        assert_eq!(
+            Config::default().over(file).swap_control_command,
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn reverse_wheel_is_on_or_off_and_off_when_left_out() {
+        assert_eq!(parse("").unwrap().reverse_wheel, None);
+        assert_eq!(
+            parse("reverse_wheel = on\n").unwrap().reverse_wheel,
+            Some(true)
+        );
+        assert_eq!(
+            parse("reverse_wheel = off\n").unwrap().reverse_wheel,
+            Some(false)
+        );
+        assert_eq!(
+            parse("reverse_wheel = yes\n").unwrap_err(),
+            Error::Line(
+                1,
+                Box::new(Error::Key(
+                    "reverse_wheel".into(),
+                    Box::new(Error::NotOnOff("yes".into()))
+                ))
+            )
+        );
+        let file = parse("reverse_wheel = on\n").unwrap();
+        assert_eq!(Config::default().over(file).reverse_wheel, Some(true));
+    }
+
+    #[test]
     fn notify_and_max_copy_size_are_read() {
         let cfg = parse("notify = off\nmax_copy_size = 64G\n").unwrap();
         assert_eq!(
@@ -2350,6 +2445,8 @@ mod tests {
             ("secure_desktop", "off"),
             ("update_check", "off"),
             ("update_check_every", "1d"),
+            ("swap_control_command", "on"),
+            ("reverse_wheel", "on"),
             // Written out as the settings window does, meaning the same.
             ("listen", "0.0.0.0:24900"),
             ("client.desk.align", "proportional"),

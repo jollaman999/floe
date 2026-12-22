@@ -358,6 +358,8 @@ X11 セッションでは何も尋ねられません。
 | `secure_desktop` | `on`(既定)または `off`。Windows の入力ヘルパー |
 | `update_check` | `on`(既定)または `off`。新しいリリースの自動確認 |
 | `update_check_every` | 確認の間隔。`6h`(既定)、または `1h`、`1d`、`1w` のような時間・日・週の単位 |
+| `swap_control_command` | macOS のクライアントで `on` または `off`(既定)。サーバーの Ctrl キーを Command、Windows キーを Control として送り、Ctrl+C と Ctrl+V でコピーと貼り付け |
+| `reverse_wheel` | クライアントで `on` または `off`(既定)。ホイールの向きを上下も左右も逆に |
 
 配置のプロファイルは、同じフォルダーの `profiles.conf` に入っています。`profile` は
 使用中のプロファイルの名前(ない場合は `default`)、`profile.NAME.KEY` はほかの
