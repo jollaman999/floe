@@ -30,7 +30,7 @@
 //! session, [`wlr::WlrClipboard`] on wlroots desktops
 //! (Sway, Hyprland: the data-control protocol), [`windows::WinClipboard`] on Windows,
 //! [`mac::MacClipboard`] on macOS (text, HTML and PNG, an image there as TIFF
-//! only read as PNG; files the peer copied are put, not read).
+//! only read as PNG, and copied files).
 
 use std::fmt;
 
@@ -118,6 +118,10 @@ pub enum ClipError {
     Os(String),
     /// A portal call failed (Linux).
     Portal(String),
+    /// The clipboard took what was put and dropped it again (macOS: file
+    /// URLs it cannot hand on to other programs, as those of files on a
+    /// network volume).
+    Refused(String),
 }
 
 impl fmt::Display for ClipError {
@@ -129,6 +133,7 @@ impl fmt::Display for ClipError {
             Self::Image(e) => write!(f, "image: {e}"),
             Self::Os(e) => write!(f, "system: {e}"),
             Self::Portal(e) => write!(f, "portal: {e}"),
+            Self::Refused(e) => write!(f, "refused: {e}"),
         }
     }
 }

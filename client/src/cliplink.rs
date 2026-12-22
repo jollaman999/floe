@@ -11,9 +11,11 @@
 //! `ClipOffer`, and files the peer copied are put on the clipboard when they
 //! have all come in. On Linux with FUSE, and on macOS, they go there as they
 //! start coming in instead, mounted ([`MountPaste`]), so a paste copies them
-//! as they come. On Linux a paste or a drop cancelled in the file manager
-//! calls the copy off ([`dnd::stream_linux::stop_copies_with`]); macOS does
-//! not tell (see `dnd::stream_nfs`).
+//! as they come, unless the clipboard drops the mounted paths (macOS does,
+//! for files on a network volume). On Linux a paste or a drop cancelled in
+//! the file manager calls the copy off
+//! ([`dnd::stream_linux::stop_copies_with`]); macOS does not tell (see
+//! `dnd::stream_nfs`).
 
 use std::collections::VecDeque;
 use std::io;
@@ -39,6 +41,8 @@ use dnd::stream_nfs::Mount;
 use std::path::Path;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::sync::Weak;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::sync::atomic::AtomicBool;
 
 fn note(msg: &str) {
     eprintln!("{} client: {msg}", crate::APP);
@@ -98,6 +102,9 @@ struct Inner {
     /// The mount whose paths the clipboard holds, if any.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     held: Arc<Mutex<Holding<Mount>>>,
+    /// The clipboard dropped the paths of a mount ([`MountPaste`]).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    mounts_refused: AtomicBool,
 }
 
 impl Inner {
@@ -166,6 +173,10 @@ impl Inner {
 /// changed it since ([`Clipboard::clear`]): pasted once the mount is gone,
 /// they would be files that are not there. What another program put on the
 /// clipboard since stays.
+///
+/// A clipboard that drops the paths of a mount ([`clip::ClipError::Refused`]:
+/// macOS takes no file on a network volume for other programs to paste) is
+/// not given another: from then on copies go there once they are in.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct MountPaste {
     inner: Weak<Inner>,
@@ -243,6 +254,12 @@ impl Inner {
         if !answer.wanted() {
             return;
         }
+        if self.mounts_refused.load(Ordering::Acquire) {
+            answer.give(Err(
+                "the clipboard refused the files of a copy coming in before".into(),
+            ));
+            return;
+        }
         let id = feed.id();
         let tops: Vec<PathBuf> = feed
             .entries()
@@ -259,6 +276,10 @@ impl Inner {
         };
         let r = lock(&self.clipboard).set(listed(&mount));
         if let Err(e) = r {
+            if matches!(e, clip::ClipError::Refused(_)) {
+                self.mounts_refused.store(true, Ordering::Release);
+                (self.releaser())();
+            }
             // Dropping the mount unmounts it.
             answer.give(Err(e.to_string()));
             return;
@@ -355,6 +376,8 @@ impl ClipLink {
             wake: Condvar::new(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             held: Arc::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            mounts_refused: AtomicBool::new(false),
         });
         {
             let inner = inner.clone();
@@ -649,6 +672,9 @@ pub(crate) mod tests {
         pub dropped: Arc<Mutex<bool>>,
         /// What the clipboard holds.
         pub now: Arc<Mutex<Formats>>,
+        /// When set, each `set` empties it and fails as macOS's drops file
+        /// URLs.
+        pub refuse: Arc<Mutex<bool>>,
     }
 
     impl FakeClipboard {
@@ -690,6 +716,10 @@ pub(crate) mod tests {
             if let Some((started, go)) = lock(&self.0.hold).as_ref() {
                 started.send(()).unwrap();
                 go.recv().unwrap();
+            }
+            if *lock(&self.0.refuse) {
+                lock(&self.0.now).clear();
+                return Err(ClipError::Refused("dropped".into()));
             }
             *lock(&self.0.now) = formats.clone();
             lock(&self.0.sets).push(formats);
@@ -1244,6 +1274,31 @@ pub(crate) mod tests {
             h.put(3, 'c');
             assert_eq!(h.changed(), Some('c'));
             assert_eq!(h.changed(), None);
+        }
+
+        #[test]
+        fn once_the_clipboard_refused_a_mount_copies_are_not_mounted() {
+            if !can_mount() {
+                return;
+            }
+            let t = TempDir::new("refused");
+            let root = t.0.join("stream");
+            let fake = FakeClipboard::default();
+            *lock(&fake.refuse) = true;
+            let link = ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap();
+            let paste = link.mount_paste_in(root.clone());
+
+            let first = paste.offer(copy(&t, 43, 10)).wait(Duration::from_secs(5));
+            assert!(
+                matches!(&first, Err(e) if e.starts_with("refused")),
+                "{first:?}"
+            );
+            assert!(until(|| !mounted(&root.join("000000000000002b"))));
+            *lock(&fake.refuse) = false;
+            let second = paste.offer(copy(&t, 44, 10)).wait(Duration::from_secs(5));
+            assert!(second.is_err(), "{second:?}");
+            assert!(!root.join("000000000000002c").exists(), "not mounted");
+            assert!(lock(&fake.sets).is_empty());
         }
 
         #[test]

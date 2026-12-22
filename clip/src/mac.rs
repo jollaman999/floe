@@ -4,15 +4,18 @@
 //! Read and written: plain text (`public.utf8-plain-text`), HTML
 //! (`public.html`) and PNG (`public.png`). An image on the pasteboard as TIFF
 //! only (`public.tiff`, as Safari copies one) is read as PNG, unless file
-//! URLs are there too (Finder puts the files' icons as TIFF). Files the peer
-//! copied are put as file URLs, for Finder to paste; files copied here are
-//! not read. The pasteboard has no change
+//! URLs are there too (Finder puts the files' icons as TIFF). Files copied
+//! here (file URLs, as Finder copies them) are read as [`MIME_FILES`]; files
+//! the peer copied are put as file URLs, for Finder to paste. File URLs the
+//! pasteboard takes and drops again, as it does those of files on a network
+//! volume, are told as [`ClipError::Refused`] (see [`files_kept`]). The
+//! pasteboard has no change
 //! notification; a thread compares its change count four times a second.
 //! Changes this side made are not reported. A change leaving no type is a
 //! pasteboard emptied ([`Gate::emptied`]); one with a type of
 //! [`mark::mac`] is not read ([`Gate::secret`]).
 
-use std::ffi::{CStr, CString, c_char, c_void};
+use std::ffi::{CStr, CString, OsStr, c_char, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -44,9 +47,31 @@ unsafe extern "C" {
     static NSPasteboardTypeHTML: Id;
     static NSPasteboardTypePNG: Id;
     static NSPasteboardTypeTIFF: Id;
+    static NSPasteboardURLReadingFileURLsOnlyKey: Id;
+}
+
+// The Pasteboard Manager's view of a pasteboard: unlike `NSPasteboard`,
+// which answers from what this process wrote, it asks the pasteboard
+// server, so it sees what the server kept.
+#[cfg_attr(
+    target_os = "macos",
+    link(name = "ApplicationServices", kind = "framework")
+)]
+unsafe extern "C" {
+    fn PasteboardCreate(name: Id, out: *mut *mut c_void) -> i32;
+    fn PasteboardSynchronize(pasteboard: *mut c_void) -> u32;
+    fn PasteboardGetItemCount(pasteboard: *mut c_void, count: *mut usize) -> i32;
+}
+
+#[cfg_attr(target_os = "macos", link(name = "CoreFoundation", kind = "framework"))]
+unsafe extern "C" {
+    fn CFRelease(cf: *const c_void);
 }
 
 const POLL: Duration = Duration::from_millis(250);
+/// How long after putting file URLs the pasteboard is looked at once more,
+/// for an entry it drops a little later.
+const FILES_RECHECK: Duration = Duration::from_millis(50);
 
 const TYPE_TIFF: &str = "public.tiff";
 const TYPE_FILE_URL: &str = "public.file-url";
@@ -212,6 +237,54 @@ unsafe fn tiff_png(pb: Id) -> Result<Option<Vec<u8>>, ClipError> {
     }
 }
 
+/// The paths of the file URLs on the pasteboard, those of file references
+/// (`file:///.file/id=...`) resolved; `None` without any, or when one is
+/// not of a file there.
+///
+/// # Safety
+/// Calls into the Objective-C runtime; keep a [`Pool`] alive around it.
+unsafe fn file_paths(pb: Id) -> Option<Vec<PathBuf>> {
+    unsafe {
+        let [url, array, dict, number] =
+            [c"NSURL", c"NSArray", c"NSDictionary", c"NSNumber"].map(|c| objc_getClass(c.as_ptr()));
+        if [url, array, dict, number].iter().any(|c| c.is_null()) {
+            return None;
+        }
+        let classes = msg!(Id; array, c"arrayWithObject:", url => Id);
+        let yes = msg!(Id; number, c"numberWithBool:", 1 => u8);
+        let options = msg!(Id; dict, c"dictionaryWithObject:forKey:",
+            yes => Id, NSPasteboardURLReadingFileURLsOnlyKey => Id);
+        if classes.is_null() || options.is_null() {
+            return None;
+        }
+        let list = msg!(Id; pb, c"readObjectsForClasses:options:", classes => Id, options => Id);
+        if list.is_null() {
+            return None;
+        }
+        let n = msg!(usize; list, c"count");
+        let mut paths = Vec::with_capacity(n);
+        for i in 0..n {
+            let u = msg!(Id; list, c"objectAtIndex:", i => usize);
+            let file = if u.is_null() {
+                u
+            } else {
+                msg!(Id; u, c"filePathURL")
+            };
+            if file.is_null() {
+                return None;
+            }
+            let p = msg!(*const c_char; file, c"fileSystemRepresentation");
+            if p.is_null() {
+                return None;
+            }
+            paths.push(PathBuf::from(OsStr::from_bytes(
+                CStr::from_ptr(p).to_bytes(),
+            )));
+        }
+        (!paths.is_empty()).then_some(paths)
+    }
+}
+
 /// What the pasteboard holds in the three types, and its change count. An
 /// image only there as TIFF is read as PNG (see [`takes_tiff`]); the PNG,
 /// not the TIFF, is held to the size limit.
@@ -229,6 +302,14 @@ fn read() -> Result<(Read, isize), ClipError> {
             return Ok((Read::Empty, count));
         }
         let secret = mark::mac(&names);
+        if secret.is_none() && names.iter().any(|n| n == TYPE_FILE_URL) {
+            match file_paths(pb) {
+                Some(paths) => formats.push((MIME_FILES.to_owned(), files::uri_list(&paths))),
+                None => eprintln!(
+                    "clip: pasteboard file URLs not all of local files; not sent as files"
+                ),
+            }
+        }
         for (mime, ty) in types() {
             if secret.is_some() && mime != MIME_TEXT {
                 continue;
@@ -327,6 +408,56 @@ fn write(items: &Formats) -> Result<isize, ClipError> {
         }
         Ok(count)
     }
+}
+
+/// How many items the pasteboard server holds, `None` when it cannot be
+/// asked.
+fn items_kept() -> Option<usize> {
+    let _pool = Pool::new();
+    // SAFETY: a Pasteboard Manager reference made, used and released here;
+    // the name, an NSString, stands for the CFString it is bridged to.
+    unsafe {
+        let string = objc_getClass(c"NSString".as_ptr());
+        if string.is_null() {
+            return None;
+        }
+        let name = msg!(Id; string, c"stringWithUTF8String:",
+            c"com.apple.pasteboard.clipboard".as_ptr() => *const c_char);
+        if name.is_null() {
+            return None;
+        }
+        let mut pb = std::ptr::null_mut();
+        if PasteboardCreate(name, &mut pb) != 0 || pb.is_null() {
+            return None;
+        }
+        PasteboardSynchronize(pb);
+        let mut n = 0;
+        let r = PasteboardGetItemCount(pb, &mut n);
+        CFRelease(pb);
+        (r == 0).then_some(n)
+    }
+}
+
+/// Whether the pasteboard kept the `n` file URLs just put, by what the
+/// server holds (see [`items_kept`]), at once and [`FILES_RECHECK`] later.
+/// It takes them all and drops them again when it cannot let other programs
+/// read them (a file on a network volume, as copies mounted while they come
+/// in are, or in a folder this program may not open): `writeObjects:` says
+/// yes, and `NSPasteboard` goes on answering from this process.
+fn files_kept(n: usize) -> Result<(), ClipError> {
+    for wait in [Duration::ZERO, FILES_RECHECK] {
+        thread::sleep(wait);
+        match items_kept() {
+            Some(kept) if kept != n => {
+                return Err(ClipError::Refused(format!(
+                    "the pasteboard dropped the files it took ({kept} of {n} items kept)"
+                )));
+            }
+            Some(_) => {}
+            None => return Ok(()),
+        }
+    }
+    Ok(())
 }
 
 /// Empties the pasteboard, puts `paths` as file URLs and returns the
@@ -486,7 +617,10 @@ impl Clipboard for MacClipboard {
             None => write(&items)?,
         };
         self.shared.own.store(count, Ordering::Release);
-        Ok(())
+        match &paths {
+            Some(p) => files_kept(p.len()),
+            None => Ok(()),
+        }
     }
 
     fn clear(&mut self, fp: u64) -> Result<bool, ClipError> {
@@ -652,7 +786,7 @@ mod tests {
 
     /// An image only on the pasteboard as TIFF is reported as PNG; one
     /// beside a PNG is read from the PNG, and one beside file URLs (their
-    /// icons) is not read. Ignored: it takes the pasteboard of whoever runs
+    /// icons) is not read, the files are. Ignored: it takes the pasteboard of whoever runs
     /// it. CI runs it.
     #[test]
     #[ignore]
@@ -697,8 +831,119 @@ mod tests {
             ("public.utf8-plain-text", b"a.png"),
             (TYPE_TIFF, &tiff),
         ]);
-        let text = vec![(MIME_TEXT.to_owned(), b"a.png".to_vec())];
-        assert!(matches!(read().unwrap().0, Read::Formats(f) if f == text));
+        let listed = vec![
+            (
+                MIME_FILES.to_owned(),
+                files::uri_list(&[PathBuf::from("/tmp/a.png")]),
+            ),
+            (MIME_TEXT.to_owned(), b"a.png".to_vec()),
+        ];
+        assert!(matches!(read().unwrap().0, Read::Formats(f) if f == listed));
+    }
+
+    /// Puts `paths` as Finder copies files: file reference URLs
+    /// (`file:///.file/id=...`) and their names as text.
+    fn put_as_finder(paths: &[PathBuf]) {
+        let _pool = Pool::new();
+        // SAFETY: NSString, NSURL, NSMutableArray and NSPasteboard methods;
+        // the objects are autoreleased into the pool.
+        unsafe {
+            let pb = pasteboard().unwrap();
+            let [string, url, array] =
+                [c"NSString", c"NSURL", c"NSMutableArray"].map(|c| objc_getClass(c.as_ptr()));
+            let list = msg!(Id; array, c"array");
+            for p in paths {
+                let name = CString::new(p.as_os_str().as_bytes()).unwrap();
+                let path =
+                    msg!(Id; string, c"stringWithUTF8String:", name.as_ptr() => *const c_char);
+                let u = msg!(Id; url, c"fileURLWithPath:", path => Id);
+                let r = msg!(Id; u, c"fileReferenceURL");
+                assert!(!r.is_null(), "no file reference for {}", p.display());
+                msg!((); list, c"addObject:", r => Id);
+            }
+            msg!(isize; pb, c"clearContents");
+            assert_ne!(msg!(u8; pb, c"writeObjects:", list => Id), 0);
+            let names: Vec<_> = paths
+                .iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .collect();
+            let text = CString::new(names.join("\n")).unwrap();
+            let t = msg!(Id; string, c"stringWithUTF8String:", text.as_ptr() => *const c_char);
+            assert_ne!(
+                msg!(u8; pb, c"setString:forType:", t => Id, NSPasteboardTypeString => Id),
+                0
+            );
+        }
+    }
+
+    /// Files copied in Finder are reported as a file list of their paths,
+    /// beside their names; the peer's files this side put are not.
+    /// Ignored: it takes the pasteboard of whoever runs it. CI runs it.
+    #[test]
+    #[ignore]
+    fn files_copied_here_are_read_as_a_file_list() {
+        let dir = std::env::temp_dir().join(format!("floe-mac-copied-{}", std::process::id()));
+        fs::create_dir_all(dir.join("folder")).unwrap();
+        let dir = fs::canonicalize(&dir).unwrap();
+        let (a, b) = (dir.join("a b.txt"), dir.join("folder"));
+        fs::write(&a, b"x").unwrap();
+
+        let got: Arc<Mutex<Vec<Formats>>> = Arc::default();
+        let mut cb = MacClipboard::new().unwrap();
+        let g = got.clone();
+        cb.watch(Box::new(move |f| {
+            g.lock().unwrap().push(f);
+            true
+        }));
+        put_as_finder(&[a.clone(), b.clone()]);
+        for _ in 0..40 {
+            if !got.lock().unwrap().is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        let first = got.lock().unwrap().clone();
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(files::files_of(&first[0]), Some(vec![a.clone(), b.clone()]));
+        assert_eq!(first[0][0].0, MIME_FILES);
+        assert!(
+            first[0]
+                .iter()
+                .any(|(m, t)| m == MIME_TEXT && t == b"a b.txt\nfolder"),
+            "{first:?}"
+        );
+
+        cb.set(vec![(MIME_FILES.to_owned(), files::uri_list(&[b.clone()]))])
+            .unwrap();
+        thread::sleep(POLL * 4);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(got.lock().unwrap().len(), 1, "its own not reported");
+    }
+
+    /// The pasteboard server is asked what it kept: the file URLs put are
+    /// one item each, and fewer than were put are told as refused.
+    /// Ignored: it takes the pasteboard of whoever runs it. CI runs it.
+    #[test]
+    #[ignore]
+    fn file_urls_the_pasteboard_did_not_keep_are_refused() {
+        let dir = std::env::temp_dir().join(format!("floe-mac-kept-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        fs::write(&a, b"a").unwrap();
+        fs::write(&b, b"b").unwrap();
+
+        write_files(&[a.clone(), b.clone()]).unwrap();
+        assert_eq!(items_kept(), Some(2));
+        assert_eq!(files_kept(2), Ok(()));
+        assert!(
+            matches!(files_kept(3), Err(ClipError::Refused(e)) if e.contains("2 of 3")),
+            "{:?}",
+            files_kept(3)
+        );
+        clear_if(change_count().unwrap()).unwrap().unwrap();
+        assert_eq!(items_kept(), Some(0));
+        assert!(matches!(files_kept(1), Err(ClipError::Refused(_))));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Ignored: it takes the pasteboard of whoever runs it. CI runs it.
