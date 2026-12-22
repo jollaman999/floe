@@ -36,7 +36,7 @@ use crate::edge::Rect;
 use crate::engine::{Engine, Out};
 use crate::layout::{self, Root};
 use crate::mac_logic::{
-    KEY_CAPS_LOCK, SinkCall, button_number, button_of, desktop, engine_key, modifier_down,
+    Accum, KEY_CAPS_LOCK, SinkCall, button_number, button_of, desktop, engine_key, modifier_down,
     monitor_at, source_size, wheel_of,
 };
 use crate::pointer;
@@ -335,6 +335,8 @@ struct Ctx {
     events: mpsc::Sender<Event>,
     out: Vec<Out>,
     monitors: Vec<Rect>,
+    /// The fractions of the mouse deltas not sent yet, while remote.
+    moves: Accum,
     stats: Stats,
     /// Drops here the files of a drag from a client, if this server can.
     sink: SinkSlot,
@@ -355,7 +357,13 @@ impl Ctx {
             MOUSE_MOVED | LEFT_MOUSE_DRAGGED | RIGHT_MOUSE_DRAGGED | OTHER_MOUSE_DRAGGED => {
                 if self.engine.is_remote() {
                     self.stats.moves += 1;
-                    let (dx, dy) = (int(MOUSE_DELTA_X) as i32, int(MOUSE_DELTA_Y) as i32);
+                    let (dx, dy) = unsafe {
+                        (
+                            CGEventGetDoubleValueField(event, MOUSE_DELTA_X),
+                            CGEventGetDoubleValueField(event, MOUSE_DELTA_Y),
+                        )
+                    };
+                    let (dx, dy) = self.moves.take(dx, dy);
                     if dx != 0 || dy != 0 {
                         self.engine.on_raw_motion(dx, dy, out);
                     }
@@ -445,6 +453,7 @@ impl Ctx {
                     if let Some((w, h)) = source_size(&self.monitors, server) {
                         self.engine.set_source_size(w, h);
                     }
+                    self.moves = Accum::default();
                     log!(
                         "enter: server ({}, {}) -> client ({}, {}), cursor held at ({}, {})",
                         server.0,
@@ -698,6 +707,7 @@ fn capture_thread(
             events: p.events,
             out: Vec::new(),
             monitors,
+            moves: Accum::default(),
             stats: Stats::default(),
             sink: p.sink,
             sink_out: Vec::new(),

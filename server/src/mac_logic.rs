@@ -194,6 +194,25 @@ pub fn wheel_of(axis1: f64, axis2: f64) -> (i32, i32) {
     (units(-axis2), units(axis1))
 }
 
+/// Turns the fractional mouse deltas of the events (kCGMouseEventDeltaX and
+/// Y read as doubles) into whole pixels, keeping the remainder.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Accum {
+    x: f64,
+    y: f64,
+}
+
+impl Accum {
+    pub fn take(&mut self, dx: f64, dy: f64) -> (i32, i32) {
+        self.x += dx;
+        self.y += dy;
+        let (ix, iy) = (self.x.trunc(), self.y.trunc());
+        self.x -= ix;
+        self.y -= iy;
+        (ix as i32, iy as i32)
+    }
+}
+
 /// The bounding box of `monitors`.
 pub fn desktop(monitors: &[Rect]) -> Option<Rect> {
     let first = *monitors.first()?;
@@ -354,6 +373,25 @@ mod tests {
         assert_eq!(wheel_of(-2.0, 0.0), (0, -2 * WHEEL_DELTA));
         assert_eq!(wheel_of(0.0, 1.0), (-WHEEL_DELTA, 0));
         assert_eq!(wheel_of(0.25, -0.5), (60, 30));
+    }
+
+    #[test]
+    fn fractional_deltas_add_up_to_whole_pixels() {
+        let mut a = Accum::default();
+        assert_eq!(a.take(0.75, -0.75), (0, 0));
+        assert_eq!(a.take(0.75, -0.75), (1, -1));
+        assert_eq!(a.take(2.0, 0.0), (2, 0));
+        // The remainder of 0.5 is still there.
+        assert_eq!(a.take(0.25, 0.0), (0, 0));
+        assert_eq!(a.take(0.25, 0.0), (1, 0));
+        // A change of direction takes the remainder back first.
+        let mut a = Accum::default();
+        assert_eq!(a.take(1.5, 0.0), (1, 0));
+        assert_eq!(a.take(-1.0, 0.0), (0, 0));
+        assert_eq!(a.take(-0.75, 0.0), (-1, 0));
+        // Whole deltas go through as they are.
+        let mut a = Accum::default();
+        assert_eq!(a.take(3.0, -7.0), (3, -7));
     }
 
     const MAIN: Rect = Rect {
