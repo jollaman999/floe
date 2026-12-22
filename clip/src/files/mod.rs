@@ -1590,7 +1590,7 @@ fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
                 index,
                 offset,
                 data,
-            } => piece(s, transfer_id, index, offset, &data),
+            } => piece(s, transfer_id, index, offset, &data, stop),
             Msg::FileDone {
                 transfer_id,
                 sha256,
@@ -1862,8 +1862,16 @@ fn replace_older(s: &Shared, id: u64, serial: u64) {
     }
 }
 
-/// A piece of copy `id`, written if the copy is coming in.
-fn piece(s: &Shared, id: u64, index: u32, offset: u64, data: &[u8]) {
+/// Whether a piece that could not open its file for too many open files,
+/// tried since `since`, is tried again: until [`STALL`], and not once the
+/// channel closes (`stop`).
+fn waits_for_room(since: Instant, stop: &AtomicBool) -> bool {
+    since.elapsed() < STALL && !stop.load(Ordering::Acquire)
+}
+
+/// A piece of copy `id`, written if the copy is coming in. Waiting for
+/// room to open a file, it gives up once the channel closes (`stop`).
+fn piece(s: &Shared, id: u64, index: u32, offset: u64, data: &[u8], stop: &AtomicBool) {
     let (mut inc, serial, check, others) = {
         let mut st = lock(&s.incoming);
         let others = st.others_left(id);
@@ -1887,7 +1895,7 @@ fn piece(s: &Shared, id: u64, index: u32, offset: u64, data: &[u8]) {
             "copy {id:016x} waits: too many files open to make its next one"
         ));
     }
-    while written.is_err() && inc.busy() && since.elapsed() < STALL {
+    while written.is_err() && inc.busy() && waits_for_room(since, stop) {
         // The other copies close theirs (they open them again with their
         // next piece), else something else of the program holds them.
         lock(&s.incoming)
@@ -1900,6 +1908,17 @@ fn piece(s: &Shared, id: u64, index: u32, offset: u64, data: &[u8]) {
             thread::sleep(transfer::WAIT);
             written = inc.push(index, offset, data);
         }
+    }
+    if written.is_err() && inc.busy() && stop.load(Ordering::Acquire) {
+        let mut st = lock(&s.incoming);
+        match st.position(id, serial) {
+            Some(i) => st.copies[i].inc = Some(inc),
+            None => {
+                drop(st);
+                inc.abort();
+            }
+        }
+        return;
     }
     let mut written = written.map_err(Reason::from);
     if written.is_ok() && check {
@@ -2365,7 +2384,7 @@ fn send_all(
             }
         }
         for q in w.start {
-            if let Some(g) = start(s, q) {
+            if let Some(g) = start(s, q, stop) {
                 going.push(g);
             }
         }
@@ -2544,8 +2563,9 @@ fn give_slots(going: &mut [Going], slots: usize) {
 }
 
 /// Lists copy `q` to start sending it; `None`, said so, when there is
-/// nothing to send in it.
-fn start(s: &Shared, q: Queued) -> Option<Going> {
+/// nothing to send in it, or the channel closes (`stop`) while it is
+/// listed.
+fn start(s: &Shared, q: Queued, stop: &AtomicBool) -> Option<Going> {
     if let Some(feed) = q.feed {
         let total = feed.total();
         note(&format!(
@@ -2557,7 +2577,7 @@ fn start(s: &Shared, q: Queued) -> Option<Going> {
         ));
         return Some(going(Outgoing::fed(q.id, q.seq, feed), total));
     }
-    let listed = match list::list(&q.paths) {
+    let listed = match list::list_until(&q.paths, stop) {
         Ok(l) if l.entries.is_empty() => {
             note("nothing to send in the copied files");
             Err(Reason::NothingToSend)
@@ -2573,6 +2593,15 @@ fn start(s: &Shared, q: Queued) -> Option<Going> {
                 );
             }
             Ok(l.entries)
+        }
+        Err(e) if list::is_stopped(&e) => {
+            let (why, reason) = if s.quitting.load(Ordering::Acquire) {
+                (WHY_QUIT, Reason::Quit)
+            } else {
+                (WHY_CLOSED, Reason::ConnectionLost)
+            };
+            note(&format!("copy {:016x} not sent: {why}", q.id));
+            Err(reason)
         }
         Err(e) => {
             note(&format!("copied files not sent: {e}"));
@@ -2741,6 +2770,18 @@ pub(crate) mod tests {
         a.attach(client, socket).unwrap();
         b.attach(server, server_socket).unwrap();
         (a, a_rx, b, b_rx)
+    }
+
+    #[test]
+    fn a_piece_waiting_for_room_to_open_its_file_gives_up_as_the_channel_closes() {
+        let open = AtomicBool::new(false);
+        let now = Instant::now();
+        assert!(waits_for_room(now, &open));
+        if let Some(long_ago) = now.checked_sub(STALL) {
+            assert!(!waits_for_room(long_ago, &open), "stalled");
+        }
+        let closing = AtomicBool::new(true);
+        assert!(!waits_for_room(now, &closing));
     }
 
     #[test]

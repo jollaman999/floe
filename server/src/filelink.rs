@@ -847,9 +847,12 @@ impl FileShare {
                 .or_insert_with(|| {
                     let f = Files::with_changes(
                         self.root.clone(),
-                        Box::new(move |formats| match lock(&deliver).clone() {
-                            Some(d) => d(formats),
-                            None => log!("received files not put anywhere: no clipboard"),
+                        Box::new(move |formats| {
+                            let d = lock(&deliver).clone();
+                            match d {
+                                Some(d) => d(formats),
+                                None => log!("received files not put anywhere: no clipboard"),
+                            }
                         }),
                         self.changes.clone(),
                     );
@@ -869,7 +872,7 @@ impl FileShare {
     }
 
     /// Closes the file channel of the client of `session`, calling off its
-    /// copies.
+    /// copies, without waiting for it to close ([`close_aside`]).
     pub(crate) fn forget(&self, session: u64) {
         let gone = {
             let mut p = lock(&self.peers);
@@ -877,8 +880,7 @@ impl FileShare {
             p.takes_copies(lock(&self.deliver).is_some());
             gone
         };
-        // Dropped outside the lock: closing waits for the channel's threads.
-        drop(gone);
+        close_aside(gone.into_iter().collect());
     }
 
     /// Closes every file channel as the program ends: the copies on their
@@ -895,6 +897,12 @@ impl FileShare {
         drop(all);
     }
 
+    /// [`FileShare::close_all`] without waiting for the channels to close
+    /// ([`close_aside`]).
+    pub(crate) fn close_all_aside(&self) {
+        close_aside(lock(&self.peers).files.drain().map(|(_, f)| f).collect());
+    }
+
     /// The file copy with the client of `session`, if it has a channel.
     pub(crate) fn of(&self, session: u64) -> Option<Arc<Files>> {
         lock(&self.peers).files.get(&session).cloned()
@@ -904,9 +912,11 @@ impl FileShare {
         lock(&self.peers).files.values().cloned().collect()
     }
 
-    /// Whether any client has a file channel.
+    /// Whether any client has a file channel. Takes no reference to a
+    /// file copy: one taken here may be the last, and closing it would
+    /// wait for its channel's threads (the caller may be a hook).
     pub(crate) fn any_attached(&self) -> bool {
-        self.all().iter().any(|f| f.attached())
+        lock(&self.peers).files.values().any(|f| f.attached())
     }
 
     /// Sends files copied here to every client.
@@ -979,6 +989,22 @@ impl FileShare {
 impl Drop for FileShare {
     fn drop(&mut self) {
         self.close_all();
+    }
+}
+
+/// Closes the file channels of `files` on a thread of their own, as the
+/// last references to them go: closing one waits for its threads, which
+/// may be listing a large folder or waiting on the clipboard, and the
+/// hub, which lets go of them, is not to wait.
+fn close_aside(files: Vec<Arc<Files>>) {
+    if files.is_empty() {
+        return;
+    }
+    let spawned = thread::Builder::new()
+        .name("files-close".into())
+        .spawn(move || drop(files));
+    if let Err(e) = spawned {
+        log!("no thread to close file channels on: {e}; closed as they were let go of");
     }
 }
 
@@ -1783,6 +1809,58 @@ mod tests {
         assert!(lock(&share.relays).copies.is_empty());
         drop(a_end);
         share.close_all();
+    }
+
+    /// The hub forgets a client that went while its file channel's reader
+    /// waits on the clipboard (a slow set): closing the channel waits for
+    /// that reader, and the hub does not.
+    #[test]
+    fn forgetting_a_client_does_not_wait_for_its_file_channel_to_close() {
+        let scratch = Scratch::new("forget");
+        let share = FileShare::new(scratch.0.join("in"));
+        let (putting, put) = mpsc::channel();
+        let (go, gone) = mpsc::channel::<()>();
+        let (putting, gone) = (Mutex::new(putting), Mutex::new(gone));
+        share.deliver_to(Some(Arc::new(move |_| {
+            let _ = lock(&putting).send(());
+            let _ = lock(&gone).recv_timeout(WAIT);
+        })));
+        let (a, _) = client(&share, 1, scratch.0.join("a"), Duration::ZERO);
+        a.send(vec![scratch.file("a.txt", 10, 1)]).unwrap();
+        put.recv_timeout(WAIT).unwrap();
+
+        let (done_tx, done) = mpsc::channel();
+        let share = &share;
+        let waited = thread::scope(|s| {
+            s.spawn(move || {
+                share.forget(1);
+                let _ = done_tx.send(());
+            });
+            let r = done.recv_timeout(Duration::from_secs(2));
+            let _ = go.send(());
+            r
+        });
+        assert!(waited.is_ok(), "forget waited for the channel to close");
+        assert!(share.of(1).is_none());
+        assert!(!share.any_attached());
+    }
+
+    #[test]
+    fn whether_any_client_has_a_file_channel() {
+        let scratch = Scratch::new("any-attached");
+        let share = FileShare::new(scratch.0.join("in"));
+        assert!(!share.any_attached());
+        let (_a, _) = client(&share, 1, scratch.0.join("a"), Duration::ZERO);
+        assert!(share.any_attached());
+        let held = share.of(1).unwrap();
+        assert_eq!(Arc::strong_count(&held), 2);
+        assert!(share.any_attached());
+        assert_eq!(Arc::strong_count(&held), 2, "any_attached kept a reference");
+        held.detach();
+        assert!(!share.any_attached(), "its channel closed");
+        drop(held);
+        share.forget(1);
+        assert!(!share.any_attached());
     }
 
     /// Runs out of file descriptors while a client connects, then checks that

@@ -333,6 +333,10 @@ pub(crate) struct ClipLink {
     now: Arc<Mutex<Option<Formats>>>,
     /// What the clipboard takes the clients to hold.
     sharing: Option<clip::Sharing>,
+    /// The clipboard as one that takes a copy before it is in
+    /// ([`Clipboard::paste`]), as it said when the link started: the
+    /// hub does not wait for a slow set to ask it again.
+    paste: Option<Arc<dyn Paste>>,
 }
 
 /// "text/plain;charset=utf-8 5 B, image/png 300 B", for the log.
@@ -347,6 +351,7 @@ pub(crate) fn describe(formats: &[(String, Vec<u8>)]) -> String {
 impl ClipLink {
     pub fn start(clipboard: Box<dyn Clipboard + Send>) -> io::Result<ClipLink> {
         let sharing = clipboard.sharing();
+        let paste = clipboard.paste();
         let inner = Arc::new(Inner {
             clipboard: Mutex::new(clipboard),
             incoming: Mutex::new(Incoming::default()),
@@ -369,6 +374,7 @@ impl ClipLink {
             watching: Once::new(),
             now: Arc::default(),
             sharing,
+            paste,
         })
     }
 
@@ -384,10 +390,8 @@ impl ClipLink {
     /// Shares copied files through `share` too, and puts the copies it
     /// receives on the clipboard, until this link is dropped.
     pub fn use_files(&self, share: Arc<FileShare>) {
-        self.share_files(share, |link| {
-            let paste = lock(&link.inner.clipboard).paste();
-            paste.or_else(|| link.mount_paste())
-        });
+        let paste = self.paste.clone();
+        self.share_files(share, |link| paste.or_else(|| link.mount_paste()));
     }
 
     /// [`ClipLink::use_files`], copies going on what `paste` gives as they
@@ -801,6 +805,38 @@ pub(crate) mod tests {
             }]
         );
         assert_eq!(fake.wait_sets(1), vec![text("A")]);
+    }
+
+    #[test]
+    fn using_files_does_not_wait_for_a_slow_set() {
+        let fake = FakeClipboard::default();
+        let link = ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap();
+        let (started_tx, started) = mpsc::channel();
+        let (go, go_rx) = mpsc::channel();
+        *lock(&fake.hold) = Some((started_tx, go_rx));
+        link.offer(1, text("A"));
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // The hub hands the link a file share as the first client joins.
+        let share = Arc::new(FileShare::new(std::env::temp_dir().join(format!(
+            "floe-cliplink-test-use-files-{}-{:x}",
+            std::process::id(),
+            files::copy_id()
+        ))));
+        let (done_tx, done) = mpsc::channel();
+        let (link_ref, share_ref) = (&link, &share);
+        let waited = thread::scope(|s| {
+            s.spawn(move || {
+                link_ref.use_files(share_ref.clone());
+                done_tx.send(()).unwrap();
+            });
+            let r = done.recv_timeout(Duration::from_secs(2));
+            go.send(()).unwrap();
+            r
+        });
+        assert!(waited.is_ok(), "use_files waited for the set");
+        assert_eq!(fake.wait_sets(1), vec![text("A")]);
+        link.stop_files();
     }
 
     /// A clipboard whose changes go through a [`clip::Gate`], as those of

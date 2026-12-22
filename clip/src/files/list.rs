@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use unicode_normalization::UnicodeNormalization;
 
@@ -517,8 +518,18 @@ pub struct Listed {
 /// [`MAX_ENTRIES`] (with a [`TooMany`] inside the error) or [`OFFER_MAX`]
 /// (with a [`TooLarge`]).
 pub fn list(paths: &[PathBuf]) -> io::Result<Listed> {
-    let mut l = Lister::default();
+    list_until(paths, &AtomicBool::new(false))
+}
+
+/// [`list`], given up on once `stop` is set (with a [`Stopped`] inside the
+/// error): a large folder takes long to list.
+pub fn list_until(paths: &[PathBuf], stop: &AtomicBool) -> io::Result<Listed> {
+    let mut l = Lister {
+        stop: Some(stop),
+        ..Lister::default()
+    };
     for (p, name) in paths.iter().zip(top_names(paths)) {
+        l.go_on()?;
         let Some(name) = name else {
             if file_name(p).is_some() {
                 l.left_out(p, "has a name no copy can carry");
@@ -551,7 +562,8 @@ pub fn expand(paths: &[PathBuf]) -> io::Result<Vec<Entry>> {
 }
 
 #[derive(Default)]
-struct Lister {
+struct Lister<'a> {
+    stop: Option<&'a AtomicBool>,
     out: Vec<Entry>,
     total: u64,
     /// Bytes the entries take in the offer.
@@ -581,6 +593,23 @@ pub fn is_too_many(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|i| i.is::<TooMany>())
 }
 
+/// The error inside what [`list_until`] returns once told to stop.
+#[derive(Debug)]
+pub struct Stopped;
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "listing stopped")
+    }
+}
+
+impl std::error::Error for Stopped {}
+
+/// Whether `e`, from [`list_until`], is for being told to stop.
+pub fn is_stopped(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|i| i.is::<Stopped>())
+}
+
 /// The error inside what [`expand`] returns past [`OFFER_MAX`].
 #[derive(Debug)]
 pub struct TooLarge;
@@ -598,7 +627,15 @@ pub fn is_too_large(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|i| i.is::<TooLarge>())
 }
 
-impl Lister {
+impl Lister<'_> {
+    /// Fails once told to stop.
+    fn go_on(&self) -> io::Result<()> {
+        if self.stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, Stopped));
+        }
+        Ok(())
+    }
+
     fn skipped(&self, p: &Path, why: &str) {
         eprintln!("clip: files: {} {why}; left out", p.display());
     }
@@ -654,6 +691,7 @@ impl Lister {
         })?;
         let mut children: Vec<(String, PathBuf)> = Vec::new();
         for e in fs::read_dir(p)? {
+            self.go_on()?;
             let e = e?;
             let child = e.path();
             match file_name(&child) {
@@ -665,6 +703,7 @@ impl Lister {
         let raw: Vec<Option<String>> = children.iter().map(|(n, _)| Some(n.clone())).collect();
         let given = give_names(&raw, &mut Names::new(Rules::WIRE));
         for ((_, child), part) in children.into_iter().zip(given) {
+            self.go_on()?;
             let Some(part) = part else {
                 self.left_out(&child, "has a name no copy can carry");
                 continue;
@@ -1108,6 +1147,32 @@ mod tests {
             paths
         );
         assert_eq!(parse_uri_list(b"file:///tmp/a\0b"), None);
+    }
+
+    #[test]
+    fn listing_stops_when_told_to() {
+        let t = super::super::tests::TempDir::new("list-stop");
+        let root = t.path();
+        fs::create_dir_all(root.join("d/sub")).unwrap();
+        for i in 0..10 {
+            fs::write(root.join(format!("d/sub/{i}.txt")), b"x").unwrap();
+        }
+        let go = AtomicBool::new(false);
+        let got = list_until(&[root.join("d")], &go).unwrap();
+        assert_eq!(got.entries.len(), 12);
+
+        let stop = AtomicBool::new(true);
+        let e = list_until(&[root.join("d")], &stop).unwrap_err();
+        assert!(is_stopped(&e), "{e}");
+        assert!(!is_too_many(&e) && !is_too_large(&e));
+        // Inside a folder, not only between the paths given.
+        let mut l = Lister {
+            stop: Some(&stop),
+            ..Lister::default()
+        };
+        let e = l.dir(&root.join("d"), "d".into(), 0).unwrap_err();
+        assert!(is_stopped(&e), "{e}");
+        assert_eq!(l.out.len(), 1, "only the folder itself");
     }
 
     #[test]

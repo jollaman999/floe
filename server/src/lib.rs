@@ -486,6 +486,8 @@ pub(crate) struct Joined {
     app: String,
     /// The connection is the client's input helper's (`Msg::Hello`).
     helper: bool,
+    /// Where it comes from.
+    ip: IpAddr,
     size: edge::Size,
     scale_pct: u16,
     monitors: layout::Monitors,
@@ -1440,7 +1442,6 @@ pub(crate) fn session(
     net: &Net,
     ticket: filelink::Ticket,
 ) -> Result<(), ServerError> {
-    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let hub = &net.hub;
     let control = stream.try_clone_private()?;
     // The handshake reads from `stream`, and Hello comes through the reader
@@ -1449,7 +1450,7 @@ pub(crate) fn session(
     stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     let mut conn = Conn::server(stream, &net.secret, &net.identity)?;
     conn.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let id = clip::files::copy_id();
     let Greeting {
         size: client_size,
         name,
@@ -1495,6 +1496,7 @@ pub(crate) fn session(
         name: name.clone(),
         app,
         helper,
+        ip: client_ip.to_canonical(),
         size: client_size,
         scale_pct,
         monitors,
@@ -1668,6 +1670,9 @@ struct Member {
     /// connections of the client, next to its user's Floe's (see
     /// [`turn_holder`]). Neither the clipboard nor files go to it.
     helper: bool,
+    /// Where it comes from: a helper's connection, and a file channel,
+    /// come from where the client's user's Floe does.
+    ip: IpAddr,
     size: edge::Size,
     /// What its placement holds while this connection has the client's
     /// input.
@@ -2700,9 +2705,20 @@ where
     }
 
     /// A file channel for `session`: its client's from now on, or kept until
-    /// the session joins.
+    /// the session joins. Closed when it comes from elsewhere than the
+    /// session.
     fn files_from(&mut self, session: u64, conn: Conn, socket: TcpStream) {
-        if self.members.iter().any(|m| m.id == session) {
+        if let Some(m) = self.members.iter().find(|m| m.id == session) {
+            let from = socket.peer_addr().map(|a| a.ip().to_canonical());
+            if from.as_ref().ok() != Some(&m.ip) {
+                log!(
+                    "file channel of session {session} closed: it came from {}, client {:?} from {}",
+                    from.map_or_else(|e| e.to_string(), |ip| ip.to_string()),
+                    m.name,
+                    m.ip
+                );
+                return;
+            }
             match &self.files {
                 Some(f) => f.attach(session, conn, socket),
                 None => log!("file channel of session {session} closed: file copy is off"),
@@ -2726,19 +2742,43 @@ where
     }
 
     fn join(&mut self, j: Joined) {
+        if j.helper
+            && let Some(user) = self
+                .members
+                .iter()
+                .find(|m| !m.helper && m.name.eq_ignore_ascii_case(&j.name))
+            && user.ip != j.ip
+        {
+            log!(
+                "client {:?}: closed an input helper's connection from {}: its user's Floe is connected from {}",
+                j.name,
+                j.ip,
+                user.ip
+            );
+            return;
+        }
         let plan = self.shared.plan.clone();
         let slot = plan.slot_for(&j.name);
         // The older connection of this very client, of the same kind (its
-        // user's Floe, or its input helper), and any other client in the
-        // same place, are closed. A connection of the other kind stays:
-        // the client's two connections take turns with its input.
+        // user's Floe, or its input helper), its input helper's from
+        // elsewhere than its user's Floe, and any other client in the same
+        // place, are closed. A connection of the other kind stays: the
+        // client's two connections take turns with its input.
         while let Some(i) = self.members.iter().position(|m| {
             let same = m.name.eq_ignore_ascii_case(&j.name);
-            (same && m.helper == j.helper) || (!same && slot.is_some() && m.slot == slot)
+            let stray = !j.helper && m.helper && m.ip != j.ip;
+            (same && (m.helper == j.helper || stray)) || (!same && slot.is_some() && m.slot == slot)
         }) {
             let old = &self.members[i];
             let again = old.name.eq_ignore_ascii_case(&j.name);
-            if again {
+            if again && old.helper != j.helper {
+                log!(
+                    "client {:?}: closing its input helper's connection from {}: its user's Floe connected from {}",
+                    j.name,
+                    old.ip,
+                    j.ip
+                );
+            } else if again {
                 log!(
                     "client {:?} connected again: closing its older {}connection",
                     j.name,
@@ -2785,6 +2825,7 @@ where
             name: j.name,
             app: j.app,
             helper: j.helper,
+            ip: j.ip,
             size: j.size,
             present: layout::Present {
                 id: j.id,
@@ -3032,7 +3073,7 @@ where
             if let Some(f) = self.files.take() {
                 self.drag.set_starter(None);
                 f.watch(None);
-                f.close_all();
+                f.close_all_aside();
             }
             self.early_files.clear();
             self.dragged = None;
@@ -4561,6 +4602,149 @@ mod tests {
         assert_eq!(answered(&mut user), Msg::Leave);
         wait_for("the cursor home", || watch.get().cursor == Cursor::Server);
         quiet(&mut helper, 100);
+    }
+
+    /// The server of [`placed_a`], on both loopback addresses: one
+    /// client connection from 127.0.0.1 and another from ::1 come from
+    /// two addresses. `None` where there is no IPv6 loopback.
+    #[cfg(target_os = "linux")]
+    fn placed_a_on_both(
+        files_root: Option<std::path::PathBuf>,
+    ) -> Option<(mpsc::Sender<Input>, SocketAddr, SocketAddr, Running)> {
+        if TcpListener::bind("[::1]:0").is_err() {
+            eprintln!("no IPv6 loopback here: not looked at");
+            return None;
+        }
+        let (script, inputs) = mpsc::channel();
+        let cfg = config(vec![Placement {
+            name: Some("a".into()),
+            ..Placement::unnamed(Side::Right)
+        }]);
+        let (addr, server) = start_on(
+            ports_on("[::]:0"),
+            files_root,
+            cfg,
+            scripted(Arc::default(), inputs),
+            no_clipboard,
+        );
+        let v4 = SocketAddr::from(([127, 0, 0, 1], addr.port()));
+        let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, addr.port()));
+        Some((script, v4, v6, server))
+    }
+
+    /// Whether the server closes `c` within 5 seconds, pings answered.
+    #[cfg(target_os = "linux")]
+    fn closed_soon(c: &mut Conn) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        c.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        while Instant::now() < deadline {
+            match c.recv() {
+                Ok(Msg::Ping { t_us }) => {
+                    let _ = c.send(&Msg::Pong { t_us });
+                }
+                Ok(_) => {}
+                Err(ProtoError::Io(e))
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => return true,
+            }
+        }
+        false
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_input_helper_from_elsewhere_than_its_users_floe_is_closed_and_gets_no_input() {
+        let Some((script, v4, v6, watch)) = placed_a_on_both(None) else {
+            return;
+        };
+        let mut user = hello(v4, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        // Another client with the pairing secret says hello as a's input
+        // helper, from elsewhere, and says it has the turn: closed.
+        let mut stray = hello_as(v6, "a", 1920, 1200, true).0;
+        let _ = stray.send(&Msg::Turn { mine: true });
+        assert!(closed_soon(&mut stray), "the stray helper stays connected");
+        script.send(Input::Local(1919, 300)).unwrap();
+        assert_eq!(answered(&mut user), Msg::Enter { x: 0, y: 300 });
+        script.send(Input::Key(0x41, 0x1E, true)).unwrap();
+        assert_eq!(
+            answered(&mut user),
+            Msg::Key {
+                code: 30,
+                down: true
+            }
+        );
+
+        // Its own helper, from where its user's Floe is, takes the turn.
+        let mut helper = hello_as(v4, "a", 1920, 1080, true).0;
+        thread::sleep(Duration::from_millis(200));
+        turn(&mut helper, true);
+        script.send(Input::Raw(1, 0)).unwrap();
+        assert_eq!(
+            answered(&mut user),
+            Msg::Key {
+                code: 30,
+                down: false
+            }
+        );
+        assert_eq!(answered(&mut user), Msg::Turn { mine: false });
+        assert!(matches!(answered(&mut helper), Msg::Enter { .. }));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lone_input_helper_is_closed_when_its_users_floe_connects_from_elsewhere() {
+        let Some((script, v4, v6, watch)) = placed_a_on_both(None) else {
+            return;
+        };
+        let mut stray = hello_as(v6, "a", 1920, 1200, true).0;
+        wait_for("the helper", || watch.get().clients.len() == 1);
+        let _ = stray.send(&Msg::Turn { mine: true });
+        thread::sleep(Duration::from_millis(200));
+        let mut user = hello(v4, "a", 1920, 1080);
+        assert!(closed_soon(&mut stray), "the stray helper stays connected");
+        // The stray is closed before the user's Floe takes its place.
+        wait_for("the user's Floe in its place", || {
+            let c = watch.get().clients;
+            c.len() == 1 && c[0].h == 1080
+        });
+        script.send(Input::Local(1919, 300)).unwrap();
+        assert_eq!(answered(&mut user), Msg::Enter { x: 0, y: 300 });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_channel_from_elsewhere_than_its_session_is_closed() {
+        let t = Scratch::new("files-elsewhere");
+        let Some((_script, v4, v6, watch)) = placed_a_on_both(Some(t.0.join("server"))) else {
+            return;
+        };
+        let (_a, a_id) = hello_session(v4, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let _stray = file_channel(v6, a_id, &t.0.join("stray"));
+        thread::sleep(Duration::from_millis(300));
+        assert!(
+            !lock(&FILES_TAKEN).contains(&a_id),
+            "a file channel from elsewhere was taken as a's"
+        );
+        let _own = file_channel(v4, a_id, &t.0.join("a"));
+        wait_for("a's file channel", || lock(&FILES_TAKEN).contains(&a_id));
+    }
+
+    #[test]
+    fn session_ids_are_not_counted_up() {
+        let (_script, addr, watch) = placed_a();
+        let (_a, a) = hello_session(addr, "a", 100, 100);
+        let (_b, b) = hello_session(addr, "b", 100, 100);
+        wait_for("two clients", || watch.get().clients.len() == 2);
+        assert_ne!(a, b);
+        // A count stays small; two of 64 random bits both under 2^32 once
+        // in 2^64.
+        let small = u64::from(u32::MAX);
+        assert!(a > small || b > small, "{a} then {b}");
     }
 
     #[test]
