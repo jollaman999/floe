@@ -342,10 +342,19 @@ fn motion_sender_to_receiver() {
 }
 
 /// What a server or client of 0.2.2 or older does with a motion datagram:
-/// reads it into `MOTION_PACKET_LEN + 1` bytes and opens what came.
+/// reads it into `MOTION_PACKET_LEN + 1` bytes and opens what came. A longer
+/// datagram is cut short there, or on Windows not read at all
+/// (WSAEMSGSIZE); either way it is not taken.
 fn open_as_0_2_2(sock: &UdpSocket, filter: &mut MotionFilter) -> Result<Motion, MotionDrop> {
+    const WSAEMSGSIZE: i32 = 10040;
     let mut buf = [0u8; MOTION_PACKET_LEN + 1];
-    let (n, _) = sock.recv_from(&mut buf).unwrap();
+    let (n, _) = match sock.recv_from(&mut buf) {
+        Ok(got) => got,
+        Err(e) if cfg!(windows) && e.raw_os_error() == Some(WSAEMSGSIZE) => {
+            return Err(MotionDrop::Malformed);
+        }
+        Err(e) => panic!("receiving a motion datagram: {e}"),
+    };
     if n != MOTION_PACKET_LEN {
         return Err(MotionDrop::Malformed);
     }
