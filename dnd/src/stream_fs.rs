@@ -11,8 +11,8 @@
 //! ([`Stream::opened`], [`Stream::released`]).
 //!
 //! A read whose program is gone stops waiting ([`gone`]): the kernel reads
-//! ahead for a program, and a read of the end of a file waits for the whole
-//! copy. Until it ends, the kernel holds the pages it reads into, and with
+//! ahead for a program, and a read of a file still coming waits for its
+//! bytes. Until it ends, the kernel holds the pages it reads into, and with
 //! them every open of the file (which drops the pages it has of the file)
 //! and the close of the descriptor the program had.
 

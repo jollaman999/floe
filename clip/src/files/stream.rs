@@ -6,11 +6,14 @@
 //! each file from its start to its end (see [`super`]), so what is on
 //! disk of a file is the part that is in. A [`Reader`] reads that and, when
 //! it runs out before the file's size, waits for more until the copy is in,
-//! fails, or nothing of it came for [`super::STALL`]. It holds
-//! back the last [`TAIL`] bytes of every file until the whole copy is in and
-//! its SHA-256 matches (the file copy checks one SHA-256 for the whole copy,
-//! not one per file), and fails there when it does not: a target that read
-//! a file to its end read a checked file. The folder
+//! fails, or nothing of it came for [`super::STALL`]. A file ends for its
+//! reader as soon as all of it is in, not when the whole copy is: a target
+//! copying file after file (Explorer, a file manager) would otherwise get
+//! no file to its end before all of the copy came, and gave up on a large
+//! one (Windows fails a placeholder read after a minute). Every frame of
+//! the copy is authenticated as it comes, so a byte that is in is the
+//! byte sent; the SHA-256 of the whole copy, checked at its end, fails the
+//! files not read to their end yet when it does not match. The folder
 //! stays while a [`Feed`] of it lives ([`super::keep`]), so the target
 //! can read to the end after the drag ended. A target that stops reading
 //! before the end (its copy cancelled) says so with [`Feed::give_up`], and
@@ -18,8 +21,8 @@
 //!
 //! A copy can also be sent on to another peer as it comes in (the server
 //! passing a client's copy to the others): its readers ([`Feed::forward`])
-//! hold nothing back, as the receiver holds back the end itself and its
-//! copy ends only once this one is checked.
+//! do not count as a target reading the copy, and the copy sent on ends
+//! only once this one is checked.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -32,9 +35,6 @@ use super::{Entry, Keep, STALL};
 
 /// How often a [`Reader`] waiting for bytes looks at its file again.
 const POLL: Duration = Duration::from_millis(50);
-/// The end of every file a [`Reader`] gives out only once the copy is in
-/// and checked.
-pub const TAIL: u64 = 64 << 10;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -177,28 +177,25 @@ impl Feed {
     /// A reader of file entry `index` from its start. A target taking one
     /// begins reading the copy ([`Feed::reading`]).
     pub fn reader(self: &Arc<Self>, index: usize) -> io::Result<Reader> {
-        let r = self.reader_of(index, TAIL)?;
+        let r = self.reader_of(index)?;
         self.read_begins();
         Ok(r)
     }
 
-    /// A reader of file entry `index` from its start that gives out every
-    /// byte as soon as it is in, the end of the file too: for sending the
-    /// copy on as it comes ([`super::Outgoing::fed`]), whose receiver holds
-    /// the end back itself until its copy is checked, and that ends only
-    /// once this one is. Not a target reading the copy.
+    /// A reader of file entry `index` from its start for sending the copy
+    /// on as it comes ([`super::Outgoing::fed`]), which ends only once this
+    /// one is checked. Not a target reading the copy.
     pub fn forward(self: &Arc<Self>, index: usize) -> io::Result<Reader> {
-        self.reader_of(index, 0)
+        self.reader_of(index)
     }
 
-    /// A reader of file entry `index` holding back its last `tail` bytes.
-    fn reader_of(self: &Arc<Self>, index: usize, tail: u64) -> io::Result<Reader> {
+    /// A reader of file entry `index` from its start.
+    fn reader_of(self: &Arc<Self>, index: usize) -> io::Result<Reader> {
         match self.entries.get(index) {
             Some(e) if !e.dir => Ok(Reader {
                 feed: self.clone(),
                 path: self.path(e),
                 size: e.size,
-                tail,
                 pos: 0,
                 file: None,
             }),
@@ -206,6 +203,14 @@ impl Feed {
                 io::ErrorKind::InvalidInput,
                 format!("entry {index} of copy {:016x} is not a file", self.id),
             )),
+        }
+    }
+
+    /// Whether all of file entry `index` is in (on disk to its size).
+    pub fn file_in(&self, index: usize) -> bool {
+        match self.entries.get(index) {
+            Some(e) if !e.dir => std::fs::metadata(self.path(e)).is_ok_and(|m| m.len() >= e.size),
+            _ => false,
         }
     }
 
@@ -303,9 +308,6 @@ pub struct Reader {
     feed: Arc<Feed>,
     path: PathBuf,
     size: u64,
-    /// The end held back until the copy is in and checked: [`TAIL`], or
-    /// nothing for [`Feed::forward`].
-    tail: u64,
     pos: u64,
     file: Option<File>,
 }
@@ -342,11 +344,11 @@ impl Reader {
 
 impl Reader {
     /// [`Read::read`] without waiting: `None` when the next bytes are not
-    /// in yet (or not to be given out yet, as the last [`TAIL`] of the
-    /// file), to be asked again a little later. Errors as `read` does, also
-    /// when nothing of the copy came for too long.
+    /// in yet, to be asked again a little later. The end of a file goes as
+    /// soon as all of it was read. Errors as `read` does, also when nothing
+    /// of the copy came for too long.
     pub fn read_now(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
-        if buf.is_empty() {
+        if buf.is_empty() || self.pos >= self.size {
             return Ok(Some(0));
         }
         // Looked at before reading: a copy in before the read below has
@@ -356,15 +358,7 @@ impl Reader {
             return Err(io::Error::other(why));
         }
         let done = state == State::Done;
-        if self.pos >= self.size {
-            return self.not_yet(done, Some(0));
-        }
-        let open = if done {
-            self.size
-        } else {
-            self.size.saturating_sub(self.tail)
-        };
-        let want = open.saturating_sub(self.pos).min(buf.len() as u64) as usize;
+        let want = (self.size - self.pos).min(buf.len() as u64) as usize;
         let n = if want > 0 {
             self.read_some(&mut buf[..want])?
         } else {
@@ -385,15 +379,6 @@ impl Reader {
                 ),
             ));
         }
-        self.not_yet(false, None)
-    }
-
-    /// `end` once the copy is `done`; else nothing yet, unless the copy
-    /// stalled.
-    fn not_yet(&self, done: bool, end: Option<usize>) -> io::Result<Option<usize>> {
-        if done {
-            return Ok(end);
-        }
         self.feed.stalled(&lock(&self.feed.inner))?;
         Ok(None)
     }
@@ -402,9 +387,9 @@ impl Reader {
 impl Reader {
     /// [`Read::read`] that waits only while `wanted()` says the bytes are
     /// still wanted: once it says they are not (the program that asked for
-    /// them is gone), an error. A read of the end of a file waits for the
-    /// whole copy, and one nobody waits for any more is not to hold up the
-    /// file meanwhile.
+    /// them is gone), an error. A read waits for bytes of the file still
+    /// coming, and one nobody waits for any more is not to hold up the file
+    /// meanwhile.
     pub fn read_while(&mut self, buf: &mut [u8], wanted: impl Fn() -> bool) -> io::Result<usize> {
         loop {
             if let Some(n) = self.read_now(buf)? {
@@ -423,9 +408,8 @@ impl Reader {
 }
 
 impl Read for Reader {
-    /// Blocks until at least one byte is in. The last [`TAIL`] bytes, and
-    /// the end of the file (all of an empty one), wait for the copy to be
-    /// in and checked.
+    /// Blocks until at least one byte is in; the end of the file once all
+    /// of it was read.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.read_while(buf, || true)
     }
@@ -611,86 +595,53 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_end_of_a_file_waits_for_the_copy_to_be_checked() {
-        for ok in [true, false] {
-            let t = TempDir::new("stream-tail");
-            let dir = t.0.join("000000000000002a");
-            fs::create_dir_all(&dir).unwrap();
-            let body = data(TAIL as usize * 3);
-            // Every byte is on disk; only the check is still to come.
-            fs::write(dir.join("a.bin"), &body).unwrap();
-            fs::write(dir.join("small"), b"tiny").unwrap();
-            let entries = vec![file("a.bin", body.len() as u64), file("small", 4)];
-            let feed = Feed::new(42, dir, Arc::from(entries));
-            let mut r = feed.reader(0).unwrap();
-            let mut got = vec![0u8; body.len()];
-            let mut n = 0;
-            while n < got.len() - TAIL as usize {
-                n += r.read(&mut got[n..]).unwrap();
-            }
-            assert_eq!(n, body.len() - TAIL as usize, "all but the tail");
-            let checking = {
-                let feed = feed.clone();
-                thread::spawn(move || {
-                    thread::sleep(Duration::from_millis(150));
-                    if ok {
-                        feed.done();
-                    } else {
-                        feed.fail("SHA-256 does not match");
-                    }
-                })
-            };
-            let started = Instant::now();
-            let last = r.read(&mut got[n..]);
-            assert!(started.elapsed() >= Duration::from_millis(100), "waited");
-            checking.join().unwrap();
-            let mut small = Vec::new();
-            let small_read = feed.reader(1).unwrap().read_to_end(&mut small);
-            if ok {
-                let mut rest = Vec::new();
-                n += last.unwrap();
-                r.read_to_end(&mut rest).unwrap();
-                got.truncate(n);
-                got.extend(rest);
-                assert!(got == body, "read whole");
-                assert_eq!(small, b"tiny");
-            } else {
-                assert_eq!(last.unwrap_err().to_string(), "SHA-256 does not match");
-                assert!(small_read.is_err(), "a file all tail gives out nothing");
-                assert!(small.is_empty());
-            }
-        }
+    fn a_file_ends_as_soon_as_all_of_it_is_in_not_when_the_copy_is() {
+        let t = TempDir::new("stream-end");
+        let dir = t.0.join("000000000000002a");
+        fs::create_dir_all(&dir).unwrap();
+        let body = data(300_000);
+        // Every byte of the first file is on disk; the second is half in,
+        // and the check of the copy is still to come.
+        fs::write(dir.join("a.bin"), &body).unwrap();
+        fs::write(dir.join("b.bin"), &body[..1000]).unwrap();
+        let entries = vec![
+            file("a.bin", body.len() as u64),
+            file("b.bin", body.len() as u64),
+        ];
+        let feed = Feed::new(42, dir, Arc::from(entries));
+        let started = Instant::now();
+        let mut got = Vec::new();
+        feed.reader(0).unwrap().read_to_end(&mut got).unwrap();
+        assert!(got == body, "read whole");
+        assert!(started.elapsed() < Duration::from_secs(1), "did not wait");
+        assert_eq!(feed.state(), State::Coming);
+        // The copy failing then (its SHA-256 does not match) fails the
+        // file not in yet.
+        let mut b = feed.reader(1).unwrap();
+        let mut buf = vec![0u8; body.len()];
+        assert_eq!(b.read(&mut buf).unwrap(), 1000);
+        let failing = {
+            let feed = feed.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(150));
+                feed.fail("SHA-256 does not match");
+            })
+        };
+        let e = b.read(&mut buf).unwrap_err();
+        failing.join().unwrap();
+        assert_eq!(e.to_string(), "SHA-256 does not match");
     }
 
     #[test]
-    fn an_empty_file_ends_only_once_the_copy_is_checked() {
-        for ok in [true, false] {
-            let t = TempDir::new("stream-empty");
-            let dir = t.0.join("000000000000002a");
-            fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join("empty"), b"").unwrap();
-            let feed = Feed::new(42, dir, Arc::from(vec![file("empty", 0)]));
-            let checking = {
-                let feed = feed.clone();
-                thread::spawn(move || {
-                    thread::sleep(Duration::from_millis(150));
-                    if ok {
-                        feed.done();
-                    } else {
-                        feed.fail("SHA-256 does not match");
-                    }
-                })
-            };
-            let started = Instant::now();
-            let got = feed.reader(0).unwrap().read(&mut [0u8; 8]);
-            assert!(started.elapsed() >= Duration::from_millis(100), "waited");
-            checking.join().unwrap();
-            if ok {
-                assert_eq!(got.unwrap(), 0, "the end, once checked");
-            } else {
-                assert_eq!(got.unwrap_err().to_string(), "SHA-256 does not match");
-            }
-        }
+    fn an_empty_file_ends_at_once() {
+        let t = TempDir::new("stream-empty");
+        let dir = t.0.join("000000000000002a");
+        fs::create_dir_all(&dir).unwrap();
+        let feed = Feed::new(42, dir, Arc::from(vec![file("empty", 0)]));
+        let started = Instant::now();
+        assert_eq!(feed.reader(0).unwrap().read(&mut [0u8; 8]).unwrap(), 0);
+        assert!(started.elapsed() < Duration::from_secs(1), "did not wait");
+        assert_eq!(feed.state(), State::Coming);
     }
 
     #[test]
@@ -698,14 +649,18 @@ pub(crate) mod tests {
         let t = TempDir::new("stream-unwanted");
         let dir = t.0.join("000000000000002a");
         fs::create_dir_all(&dir).unwrap();
-        let body = data(TAIL as usize * 2);
-        fs::write(dir.join("a.bin"), &body).unwrap();
-        let feed = Feed::new(42, dir, Arc::from(vec![file("a.bin", body.len() as u64)]));
+        let body = data(200_000);
+        fs::write(dir.join("a.bin"), &body[..1000]).unwrap();
+        let feed = Feed::new(
+            42,
+            dir.clone(),
+            Arc::from(vec![file("a.bin", body.len() as u64)]),
+        );
         let mut r = feed.reader(0).unwrap();
         let mut buf = vec![0u8; body.len()];
         // What is in is read whether wanted or not.
-        assert_eq!(r.read_while(&mut buf, || false).unwrap(), TAIL as usize);
-        // The tail waits for the check while wanted, and not once it is not.
+        assert_eq!(r.read_while(&mut buf, || false).unwrap(), 1000);
+        // The rest waits for its bytes while wanted, and not once it is not.
         let wanted = AtomicU64::new(3);
         let started = Instant::now();
         let e = r
@@ -715,8 +670,8 @@ pub(crate) mod tests {
         assert_eq!(wanted.load(Ordering::Relaxed), 0, "asked once per look");
         assert!(e.to_string().contains("nobody waits"), "{e}");
         assert_eq!(feed.state(), State::Coming, "the copy goes on");
-        feed.done();
-        assert_eq!(r.read(&mut buf).unwrap(), TAIL as usize, "read again");
+        fs::write(dir.join("a.bin"), &body).unwrap();
+        assert_eq!(r.read(&mut buf).unwrap(), body.len() - 1000, "read again");
     }
 
     #[test]

@@ -11,18 +11,18 @@
 //! as they come (CopyFile2 asks for 1 MiB at a time) and stops between
 //! them when its copy is cancelled). A thread of its own reads them from
 //! the copy's [`Feed`] as they come and hands them over in whole pages
-//! ([`serve`]), the end of the file as it is. The end of every file waits
-//! for the SHA-256 of the whole copy as a [`super::stream::Reader`] does;
-//! when that does not match, or the copy fails, Windows is told the read
-//! failed, and the copy reading the placeholder stops with an error. A
-//! filled placeholder holds its bytes as well, until its folder goes.
+//! ([`serve`]), the end of the file as it is, as soon as the file is all
+//! in (see [`super::stream`]); when the copy fails before, Windows is told
+//! the read failed, and the copy reading the placeholder stops with an
+//! error. A filled placeholder holds its bytes as well, until its folder
+//! goes.
 //!
 //! A virus scanner may look into a file as it is opened: Windows asks for
 //! all of it, and the open waits. Windows lets such an open go after 30 s,
 //! and the copy engine then failed (0x8007017B) on the file; with the full
 //! policy its open waited for the whole copy instead, and a cancelled copy
 //! went on to the end. Such a read, all of a large file asked for first
-//! thing after it opened ([`open_read`]), is served once the copy is in and
+//! thing after it opened ([`open_read`]), is served once the file is in and
 //! failed when it is not in after [`OPEN_WAIT`]: the open goes on and the
 //! program reads in parts. A program reading all of a large file in one
 //! piece first thing after opening it, before it is in, fails so too.
@@ -69,7 +69,7 @@ pub(crate) const CONFIRM: Duration = Duration::from_secs(2);
 pub(crate) const HELD: Duration = Duration::from_secs(2);
 
 /// How long a read of all of a file asked for as it is opened
-/// ([`open_read`]) may wait for the copy to be in before it fails, short
+/// ([`open_read`]) may wait for the file to be in before it fails, short
 /// of the 30 s after which Windows lets such an open go and the copy
 /// engine Explorer pastes with fails on the file.
 pub(crate) const OPEN_WAIT: Duration = Duration::from_secs(20);
@@ -253,7 +253,7 @@ pub(crate) fn open_read(offset: u64, len: u64, size: u64, fresh: bool) -> bool {
 /// How [`wait_in`] ended.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Waited {
-    /// The copy is in and checked: every read of it is served at once.
+    /// The file is in: every read of it is served at once.
     In,
     /// The copy is not coming: why.
     Failed(String),
@@ -263,14 +263,15 @@ pub(crate) enum Waited {
     Stopped,
 }
 
-/// Waits up to `wait` for the copy of `feed` to be in, looking every
-/// [`OPEN_POLL`].
-pub(crate) fn wait_in(feed: &Feed, wait: Duration, stop: &AtomicBool) -> Waited {
+/// Waits up to `wait` for file entry `index` of the copy of `feed` to be
+/// in, looking every [`OPEN_POLL`].
+pub(crate) fn wait_in(feed: &Feed, index: usize, wait: Duration, stop: &AtomicBool) -> Waited {
     let started = Instant::now();
     loop {
         match feed.state() {
             State::Done => return Waited::In,
             State::Failed(why) => return Waited::Failed(why),
+            State::Coming if feed.file_in(index) => return Waited::In,
             State::Coming => {}
         }
         if stop.load(Ordering::SeqCst) {
@@ -1191,8 +1192,8 @@ mod imp {
 
     /// Tells Windows every [`ALIVE`] how far the read `ask` got (`sent`
     /// bytes handed over), until `done`: it calls a read off after 60 s
-    /// with nothing handed over, as the end of a file waiting for the whole
-    /// copy may be.
+    /// with nothing handed over, as a read of a file still coming slowly
+    /// may be.
     fn keep_alive(ask: &Ask, sent: &AtomicU64, done: &AtomicBool) {
         loop {
             let since = Instant::now();
@@ -1241,14 +1242,14 @@ mod imp {
             ));
         }
         if open_read(ask.offset, ask.len, ask.size, fresh) {
-            match wait_in(&feed, OPEN_WAIT, &serving.0) {
+            match wait_in(&feed, index, OPEN_WAIT, &serving.0) {
                 Waited::In => {}
                 Waited::Failed(why) => return fail(start, &why),
                 Waited::Late => {
                     return fail(
                         start,
                         &format!(
-                            "asked for whole as copy {:016x} was opened, not in after {} s",
+                            "asked for whole as a file of copy {:016x} was opened, not in after {} s",
                             feed.id(),
                             OPEN_WAIT.as_secs()
                         ),
@@ -1412,7 +1413,6 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::files::stream::TAIL;
     use crate::files::stream::tests::{TempDir, file, folder};
     use std::fs::{self, OpenOptions};
     use std::io::Write;
@@ -1539,12 +1539,12 @@ mod tests {
     }
 
     #[test]
-    fn the_end_of_a_file_goes_only_once_the_copy_is_checked() {
+    fn a_file_goes_to_its_end_as_it_comes_and_fails_when_the_copy_does() {
         for ok in [true, false] {
-            let t = TempDir::new("cloud-tail");
+            let t = TempDir::new("cloud-end");
             let dir = t.0.join("000000000000002a");
             fs::create_dir_all(&dir).unwrap();
-            let body = data(TAIL as usize * 3 + 100);
+            let body = data(300_100);
             let feed = Feed::new(
                 42,
                 dir.clone(),
@@ -1558,44 +1558,37 @@ mod tests {
                         .create_new(true)
                         .open(&path)
                         .unwrap();
-                    for piece in body.chunks(30_000) {
+                    let pieces: Vec<&[u8]> = body.chunks(30_000).collect();
+                    // Failing, the copy ends before its last piece.
+                    let upto = if ok { pieces.len() } else { pieces.len() - 1 };
+                    for piece in &pieces[..upto] {
                         f.write_all(piece).unwrap();
                         feed.progress();
                         thread::sleep(Duration::from_millis(20));
                     }
-                    // Every byte is on disk; the check is still to come.
-                    thread::sleep(Duration::from_millis(200));
-                    if ok {
-                        feed.done();
-                    } else {
-                        feed.fail("SHA-256 does not match");
+                    if !ok {
+                        feed.fail("the connection ended");
                     }
                 })
             };
             let mut r = feed.reader(0).unwrap();
             let size = body.len() as u64;
             let (start, end) = span(0, size, size);
-            let mut sent = Vec::new();
-            let started = Instant::now();
+            let mut got = Vec::new();
             let served = serve(&mut r, start, end, &AtomicBool::new(false), &mut |at, b| {
-                let all_but_tail = at + b.len() as u64 <= size - TAIL;
-                sent.push((at, b.len(), all_but_tail || feed.state() != State::Coming));
+                assert_eq!(at, got.len() as u64);
+                got.extend_from_slice(b);
                 Ok(())
             });
             writer.join().unwrap();
-            assert!(started.elapsed() >= Duration::from_millis(200), "waited");
-            assert!(
-                sent.iter().all(|s| s.2),
-                "nothing of the tail before the check: {sent:?}"
-            );
             if ok {
                 served.unwrap();
-                let total: usize = sent.iter().map(|s| s.1).sum();
-                assert_eq!(total as u64, size);
+                assert!(got == body, "all of it");
+                assert_eq!(feed.state(), State::Coming, "before the copy is checked");
             } else {
                 let (at, why) = served.unwrap_err();
-                assert_eq!(why, Stop::Failed("SHA-256 does not match".into()));
-                assert!(at <= size - TAIL, "the tail never went: {at}");
+                assert_eq!(why, Stop::Failed("the connection ended".into()));
+                assert!(at < size, "the end never went: {at}");
                 assert_eq!(at % PAGE, 0);
             }
         }
@@ -1971,12 +1964,15 @@ mod tests {
     }
 
     #[test]
-    fn an_open_read_waits_for_the_copy_until_it_is_in_fails_or_is_late() {
+    fn an_open_read_waits_for_the_file_until_it_is_in_fails_or_is_late() {
         let t = TempDir::new("cloud-wait-in");
         let stop = AtomicBool::new(false);
         let f = feed(&t, 1);
         let started = Instant::now();
-        assert_eq!(wait_in(&f, Duration::from_millis(200), &stop), Waited::Late);
+        assert_eq!(
+            wait_in(&f, 0, Duration::from_millis(200), &stop),
+            Waited::Late
+        );
         assert!(started.elapsed() >= Duration::from_millis(200));
 
         let g = feed(&t, 2);
@@ -1987,19 +1983,29 @@ mod tests {
                 g.done();
             })
         };
-        assert_eq!(wait_in(&g, Duration::from_secs(30), &stop), Waited::In);
+        assert_eq!(wait_in(&g, 0, Duration::from_secs(30), &stop), Waited::In);
         done.join().unwrap();
 
         let h = feed(&t, 3);
         h.fail("SHA-256 does not match");
         assert_eq!(
-            wait_in(&h, Duration::from_secs(30), &stop),
+            wait_in(&h, 0, Duration::from_secs(30), &stop),
             Waited::Failed("SHA-256 does not match".into())
         );
 
+        // The file all on disk, the copy still coming: in.
+        let k = feed(&t, 4);
+        fs::create_dir_all(k.dir()).unwrap();
+        fs::write(k.dir().join("a.bin"), b"abcd").unwrap();
+        assert_eq!(wait_in(&k, 0, Duration::from_secs(30), &stop), Waited::In);
+        assert_eq!(k.state(), State::Coming);
+
         stop.store(true, Ordering::SeqCst);
         let started = Instant::now();
-        assert_eq!(wait_in(&f, Duration::from_secs(30), &stop), Waited::Stopped);
+        assert_eq!(
+            wait_in(&f, 0, Duration::from_secs(30), &stop),
+            Waited::Stopped
+        );
         assert!(started.elapsed() < Duration::from_secs(5), "at once");
     }
 }

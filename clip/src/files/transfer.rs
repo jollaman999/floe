@@ -173,10 +173,8 @@ impl Outgoing {
     /// through `feed`, sent on as it comes:
     /// each file is read as far as it is in ([`Feed::forward`]), and a step
     /// finding nothing more in yet is [`Step::Behind`]. `FileDone` goes
-    /// only once the copy coming in is whole and its SHA-256 checked, so
-    /// the receiver, which holds back the end of every file until its copy
-    /// is checked ([`super::stream::TAIL`]), gives no end out before; a copy
-    /// coming in that fails calls this one off.
+    /// only once the copy coming in is whole and its SHA-256 checked; a
+    /// copy coming in that fails calls this one off.
     pub fn fed(id: u64, seq: u32, feed: Arc<Feed>) -> Outgoing {
         let mut me = Outgoing::new(id, false, seq, feed.entries().to_vec());
         me.feed = Some(feed);

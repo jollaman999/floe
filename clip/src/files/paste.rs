@@ -2,8 +2,8 @@
 //! files before they are in ([`Paste`]: Windows, as virtual files), a copy
 //! that is not a drag's goes on the clipboard as soon as it starts coming
 //! in, and a paste reads its files while they come through a [`Feed`], the
-//! file manager showing how far its own copy got. The end of every file
-//! waits for the SHA-256 of the whole copy (see [`super::stream`]).
+//! file manager showing how far its own copy got. Each file ends as soon
+//! as all of it is in (see [`super::stream`]).
 //!
 //! A copy found to be a drag's only after it went on the clipboard is taken
 //! off again, as is one that failed, each only if the clipboard still holds

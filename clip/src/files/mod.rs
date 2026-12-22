@@ -4749,7 +4749,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_copy_goes_on_the_clipboard_as_it_starts_and_is_read_whole_once_checked() {
+    fn a_copy_goes_on_the_clipboard_as_it_starts_and_is_read_as_it_comes() {
         let t = TempDir::new("paste-now");
         let mut p = pasting(&t);
         let body: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
@@ -4770,6 +4770,10 @@ pub(crate) mod tests {
         p.part(1, 100_000, &body[100_000..]);
         p.sender.send(&done(1, &body)).unwrap();
         assert!(reader.join().unwrap().unwrap() == body, "read whole");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while feed.state() == stream::State::Coming && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(feed.state(), stream::State::Done);
         assert!(matches!(
             next_notice(&p.says),
@@ -4788,16 +4792,17 @@ pub(crate) mod tests {
         );
         assert!(lock(&p.paste.withdrawn).is_empty(), "it stays");
 
-        // One whose SHA-256 does not match: its readers fail, and it goes off.
+        // One that fails before its file is in: its reader fails after what
+        // came, and it goes off.
         p.offer(2, 10);
-        p.sender.send(&chunk(2, 0, 0, &[7u8; 10])).unwrap();
+        p.sender.send(&chunk(2, 0, 0, &[7u8; 6])).unwrap();
         p.wait_coming(2);
         let feed = p.feed(2);
         let mut r = feed.reader(0).unwrap();
         p.sender.send(&done(2, b"something else")).unwrap();
         let mut got = Vec::new();
         assert!(std::io::Read::read_to_end(&mut r, &mut got).is_err());
-        assert!(got.is_empty(), "nothing of an unchecked end");
+        assert!(got.len() <= 6, "nothing past what came");
         assert!(matches!(feed.state(), stream::State::Failed(_)));
         assert!(matches!(
             next_notice(&p.says),

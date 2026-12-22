@@ -1334,7 +1334,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        fn a_copy_that_does_not_check_out_fails_the_paste_and_goes_off() {
+        fn a_copy_that_fails_before_its_file_is_in_fails_the_paste_and_goes_off() {
             if !can_mount() {
                 return;
             }
@@ -1342,8 +1342,8 @@ pub(crate) mod tests {
             let root = t.0.join("stream");
             let body = data(1024 * 1024, 5);
             let feed = copy(&t, 43, body.len() as u64);
-            // Every byte is in; the check fails.
-            fs::write(feed.dir().join("a.bin"), &body).unwrap();
+            // Half of the file is in when the copy fails.
+            fs::write(feed.dir().join("a.bin"), &body[..body.len() / 2]).unwrap();
             let fake = FakeClipboard::default();
             let link = ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap();
             let paste = link.mount_paste_in(root.clone());

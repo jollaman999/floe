@@ -940,7 +940,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_read_to_its_end_counts_once_the_copy_is_checked() {
+    fn a_file_read_to_its_end_counts_before_the_copy_is_checked() {
         let t = TempDir::new("feed-stream-end");
         let feed = copy(&t, vec![file("a.bin", 300_000), file("b.bin", 10)]);
         let body = data(300_000, 0);
@@ -949,22 +949,12 @@ mod tests {
         s.opened(0);
         let mut got = vec![0u8; body.len()];
         let mut at = 0;
-        // All but the end comes out before the check.
-        while at < body.len() - crate::stream::TAIL as usize {
-            at += s.read_at(0, at as u64, &mut got[at..]).unwrap();
-        }
-        assert!(!lock(&s.seen).ended[0]);
-        let checking = {
-            let feed = feed.clone();
-            thread::spawn(move || {
-                thread::sleep(Duration::from_millis(100));
-                feed.done();
-            })
-        };
+        // All of the file comes out as soon as it is in, before the check.
         while at < body.len() {
+            assert!(!lock(&s.seen).ended[0]);
             at += s.read_at(0, at as u64, &mut got[at..]).unwrap();
         }
-        checking.join().unwrap();
+        assert_eq!(feed.state(), crate::stream::State::Coming);
         assert!(got == body, "same bytes");
         assert_eq!(s.read_at(0, at as u64, &mut got[..1]).unwrap(), 0, "end");
         assert_eq!(lock(&s.seen).ended, vec![true, false]);
@@ -1357,8 +1347,6 @@ mod tests {
         thread::sleep(Duration::from_millis(100));
         assert_eq!(cp.try_wait().unwrap(), None, "cp waits for the files");
         written.recv().unwrap();
-        thread::sleep(Duration::from_millis(200));
-        assert_eq!(cp.try_wait().unwrap(), None, "cp waits for the check");
         assert!(cp.wait().unwrap().success());
         writer.join().unwrap();
         assert!(fs::read(out.join("d/big.bin")).unwrap() == big, "big");
@@ -1482,9 +1470,9 @@ mod tests {
         ));
         cp.kill().unwrap();
         cp.wait().unwrap();
-        // The kernel read the end of the file ahead for cp, which waits for
-        // the whole copy: it ends with cp, not when the copy stalls, and
-        // holds the look up no longer.
+        // The kernel read ahead for cp bytes of the file still coming: the
+        // read ends with cp, not when the copy stalls, and holds the look up
+        // no longer.
         let looked = Instant::now();
         look(&m.paths()[0], 100);
         assert!(
@@ -1568,9 +1556,9 @@ mod tests {
             stopped.recv_timeout(Duration::from_millis(1500)).is_err(),
             "read on in the other mount"
         );
-        assert_eq!(cp_paste.try_wait().unwrap(), None, "cp waits for the rest");
-        go.send(()).unwrap();
+        // The file all in, the copy not checked yet: cp ends.
         assert!(cp_paste.wait().unwrap().success());
+        go.send(()).unwrap();
         writer.join().unwrap();
         assert!(fs::read(&whole).unwrap() == data(SIZE, 7));
         assert!(
@@ -1581,15 +1569,15 @@ mod tests {
     }
 
     #[test]
-    fn cp_fails_when_the_copy_does_not_check_out_and_an_open_file_keeps_the_mount() {
+    fn cp_fails_when_the_copy_fails_before_the_file_is_in_and_an_open_file_keeps_the_mount() {
         if !can_mount() {
             return;
         }
         let t = TempDir::new("mount-bad");
         let body = data(1024 * 1024, 5);
         let feed = copy(&t, vec![file("a.bin", body.len() as u64)]);
-        // Every byte is in; the check fails.
-        fs::write(feed.dir().join("a.bin"), &body).unwrap();
+        // Half of the file is in when the copy fails.
+        fs::write(feed.dir().join("a.bin"), &body[..body.len() / 2]).unwrap();
         let root = t.0.join("stream");
         let out = t.0.join("out");
         fs::create_dir_all(&out).unwrap();

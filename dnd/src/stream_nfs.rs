@@ -13,8 +13,8 @@
 //! that read (RFC 1813); those that write fail with `NFS3ERR_ROFS`.
 //!
 //! Every entry has its full size from the start. A read gives what came of
-//! the file through [`Feed::reader`], so the last [`TAIL`] bytes wait for
-//! the SHA-256 of the copy. A read of bytes not in yet is held for
+//! the file through [`Feed::reader`], to its end as soon as all of the
+//! file is in. A read of bytes not in yet is held for
 //! [`HOLD`]; when they are still not in, the answer is `NFS3ERR_JUKEBOX`
 //! and the client asks again a few seconds later. The mount is soft, so a
 //! read held past its time-out would fail instead. A copy that fails, or
@@ -62,7 +62,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use clip::files::Entry;
 
 use crate::Log;
-use crate::stream::{Feed, State, TAIL};
+use crate::stream::{Feed, State};
 
 /// How long nothing is read before a mount whose files were all read goes.
 pub const QUIET: Duration = Duration::from_secs(2);
@@ -584,23 +584,22 @@ enum Plan {
     Fail,
 }
 
-/// The last [`TAIL`] bytes, and the end of the file, wait for the copy to
-/// be in and checked, as [`crate::stream::Reader`] does.
+/// What is in goes, the end of the file as soon as all of it is in, as
+/// [`crate::stream::Reader`] gives it.
 fn plan_read(offset: u64, count: u32, size: u64, have: &Have) -> Plan {
-    let done = matches!(have, Have::Done);
     let open = match have {
         Have::Failed(_) => return Plan::Fail,
         Have::Done => size,
-        Have::Coming { upto } => (*upto).min(size.saturating_sub(TAIL)),
+        Have::Coming { upto } => (*upto).min(size),
     };
     if offset < open {
         let len = (open - offset).min(u64::from(count)) as u32;
         return Plan::Give {
             len,
-            eof: done && offset + u64::from(len) >= size,
+            eof: offset + u64::from(len) >= size,
         };
     }
-    if done {
+    if offset >= size || matches!(have, Have::Done) {
         return Plan::Give { len: 0, eof: true };
     }
     Plan::Hold
@@ -2405,8 +2404,8 @@ mod tests {
     }
 
     #[test]
-    fn a_read_gives_what_came_holds_the_tail_until_checked_and_fails_with_the_copy() {
-        const S: u64 = 3 * TAIL;
+    fn a_read_gives_what_came_to_the_end_of_the_file_and_fails_with_the_copy() {
+        const S: u64 = 3 * 64 * 1024;
         let coming = |upto| Have::Coming { upto };
         let cases = [
             // (offset, count, have, plan)
@@ -2439,18 +2438,16 @@ mod tests {
                     eof: false,
                 },
             ),
-            // All in, the tail held for the check.
+            // All of the file in, the copy not checked yet: its end goes.
+            (S - 10, 100, coming(S), Plan::Give { len: 10, eof: true }),
+            (S, 100, coming(S), Plan::Give { len: 0, eof: true }),
             (
-                S - TAIL - 10,
+                S - 10,
                 100,
-                coming(S),
-                Plan::Give {
-                    len: 10,
-                    eof: false,
-                },
+                coming(S - 5),
+                Plan::Give { len: 5, eof: false },
             ),
-            (S - TAIL, 100, coming(S), Plan::Hold),
-            (S, 100, coming(S), Plan::Hold),
+            (S - 5, 100, coming(S - 5), Plan::Hold),
             (S - 10, 100, Have::Done, Plan::Give { len: 10, eof: true }),
             (
                 S - 100,
@@ -2477,9 +2474,15 @@ mod tests {
         for (i, (offset, count, have, want)) in cases.into_iter().enumerate() {
             assert_eq!(plan_read(offset, count, S, &have), want, "case {i}");
         }
-        // A file smaller than the tail: all of it waits, the end too.
-        assert_eq!(plan_read(0, 100, 10, &coming(10)), Plan::Hold);
-        assert_eq!(plan_read(0, 100, 0, &coming(0)), Plan::Hold);
+        // A small file all in, and an empty one: to the end at once.
+        assert_eq!(
+            plan_read(0, 100, 10, &coming(10)),
+            Plan::Give { len: 10, eof: true }
+        );
+        assert_eq!(
+            plan_read(0, 100, 0, &coming(0)),
+            Plan::Give { len: 0, eof: true }
+        );
         assert_eq!(
             plan_read(0, 100, 0, &Have::Done),
             Plan::Give { len: 0, eof: true }
@@ -2488,8 +2491,8 @@ mod tests {
 
     #[test]
     fn lookup_getattr_access_and_reads_of_a_tree() {
-        let a = data(TAIL as usize + 1000, 1);
-        let b = data(TAIL as usize + 500, 2);
+        let a = data(65_536 + 1000, 1);
+        let b = data(65_536 + 500, 2);
         let entries = [
             file("a.bin", a.len() as u64),
             folder("d"),
@@ -2545,16 +2548,10 @@ mod tests {
         );
         assert_eq!(read(&s, &fa, 600, 100), None, "not in yet");
         s.answered();
-        assert_eq!(
-            read(&s, &fb, 0, 100_000),
-            Some((NFS3_OK, b[..500].to_vec(), false))
-        );
-        assert_eq!(read(&s, &fb, 500, 100), None);
-        s.answered();
-        src.set(2, Have::Done);
-        let (st, got, eof) = read(&s, &fb, 500, 100_000).unwrap();
-        assert_eq!((st, got.len(), eof), (NFS3_OK, TAIL as usize, true));
-        assert!(got == b[500..], "the tail");
+        // All of a file in, the copy not checked yet: to its end.
+        let (st, got, eof) = read(&s, &fb, 0, 100_000).unwrap();
+        assert_eq!((st, eof), (NFS3_OK, true));
+        assert!(got == b, "the whole file");
         assert_eq!(lock(&s.seen).ended, vec![false, true, true]);
         assert_eq!(lock(&s.seen).reading, 0);
         src.set(0, Have::Failed("SHA-256 does not match".into()));
@@ -2755,29 +2752,20 @@ mod tests {
         assert_eq!((st, eof), (NFS3_OK, false));
         assert!(!got.is_empty() && got == body[..got.len()]);
 
-        // Every byte on disk: all but the tail goes, the tail once checked.
+        // Every byte on disk: all of it goes, its end too, before the check.
         fs::write(feed.dir().join("a.bin"), &body).unwrap();
         let mut all = got;
-        while all.len() < body.len() - TAIL as usize {
-            let (st, got, _) = read_at(&mut c, 4, all.len() as u64);
+        let mut eof = false;
+        while !eof {
+            let (st, got, end) = read_at(&mut c, 4, all.len() as u64);
             assert_eq!(st, NFS3_OK);
             all.extend(got);
+            eof = end;
         }
-        assert_eq!(all.len(), body.len() - TAIL as usize);
-        assert_eq!(read_at(&mut c, 5, all.len() as u64).0, NFS3ERR_JUKEBOX);
-        fs::write(feed.dir().join("b.bin"), b"0123456789").unwrap();
-        let checking = {
-            let (feed, s) = (feed.clone(), s.clone());
-            thread::spawn(move || {
-                assert!(soon(|| s.held.load(Ordering::SeqCst) == 1), "held");
-                feed.done();
-            })
-        };
-        let (st, got, eof) = read_at(&mut c, 6, all.len() as u64);
-        checking.join().unwrap();
-        assert_eq!((st, eof), (NFS3_OK, true));
-        all.extend(got);
         assert!(all == body, "same bytes");
+        assert_eq!(feed.state(), State::Coming);
+        fs::write(feed.dir().join("b.bin"), b"0123456789").unwrap();
+        feed.done();
         assert!(!source.wait(), "in, checked");
         assert_eq!(lock(&s.seen).ended, vec![true, false]);
         assert_eq!(lock(&s.seen).reading, 0);
@@ -3216,8 +3204,6 @@ map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)";
             thread::sleep(Duration::from_millis(300));
             assert_eq!(cp.try_wait().unwrap(), None, "cp waits for the files");
             written.recv().unwrap();
-            thread::sleep(Duration::from_millis(500));
-            assert_eq!(cp.try_wait().unwrap(), None, "cp waits for the check");
             assert!(cp.wait().unwrap().success());
             writer.join().unwrap();
             assert!(fs::read(out.join("d/big.bin")).unwrap() == big, "big");
@@ -3267,11 +3253,12 @@ map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)";
         }
 
         #[test]
-        fn cp_fails_when_the_copy_does_not_check_out() {
+        fn cp_fails_when_the_copy_fails_before_the_file_is_in() {
             let t = TempDir::new("mount-bad");
             let body = data(1024 * 1024, 5);
+            let half = body.len() / 2;
             let feed = copy(&t, vec![file("a.bin", body.len() as u64)]);
-            fs::write(feed.dir().join("a.bin"), &body).unwrap();
+            fs::write(feed.dir().join("a.bin"), &body[..half]).unwrap();
             let root = t.0.join("stream");
             let m = Mount::at(&root, &[feed.dir().join("a.bin")], feed.clone()).unwrap();
             let path = m.paths()[0].clone();
@@ -3292,7 +3279,7 @@ map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)";
             failing.join().unwrap();
             assert!(!cp.status.success(), "cp went through");
             let out = fs::metadata(t.0.join("out.bin")).map_or(0, |m| m.len());
-            assert!(out <= body.len() as u64 - TAIL, "{out} bytes out");
+            assert!(out <= half as u64, "{out} bytes out");
             drop(m);
             assert!(!mounted(&dir));
             assert!(!dir.exists());
