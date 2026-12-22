@@ -1764,6 +1764,16 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// `s`, a path from the root, made absolute on this system: on Windows
+    /// a path without a drive is not.
+    fn abs(s: &str) -> String {
+        if cfg!(windows) && s.starts_with('/') {
+            format!("C:{s}")
+        } else {
+            s.to_string()
+        }
+    }
+
     #[test]
     fn path_per_system() {
         let env = |pairs: &'static [(&'static str, &'static str)]| {
@@ -1771,25 +1781,25 @@ mod tests {
                 pairs
                     .iter()
                     .find(|(n, _)| *n == k)
-                    .map(|(_, v)| OsString::from(v))
+                    .map(|(_, v)| OsString::from(abs(v)))
             }
         };
         assert_eq!(
             path_from(false, env(&[("HOME", "/h"), ("XDG_CONFIG_HOME", "/x")])),
-            Some(PathBuf::from("/x/floe/floe.conf"))
+            Some(PathBuf::from(abs("/x/floe/floe.conf")))
         );
         assert_eq!(
             path_from(false, env(&[("HOME", "/h"), ("XDG_CONFIG_HOME", "")])),
-            Some(PathBuf::from("/h/.config/floe/floe.conf"))
+            Some(PathBuf::from(abs("/h/.config/floe/floe.conf")))
         );
         assert_eq!(
             path_from(false, env(&[("HOME", "/h"), ("XDG_CONFIG_HOME", "rel")])),
-            Some(PathBuf::from("/h/.config/floe/floe.conf"))
+            Some(PathBuf::from(abs("/h/.config/floe/floe.conf")))
         );
         assert_eq!(path_from(false, env(&[])), None);
         assert_eq!(
             path_from(true, env(&[("APPDATA", "/a"), ("HOME", "/h")])),
-            Some(PathBuf::from("/a").join("floe").join("floe.conf"))
+            Some(PathBuf::from(abs("/a")).join("floe").join("floe.conf"))
         );
         assert_eq!(path_from(true, env(&[("HOME", "/h")])), None);
     }

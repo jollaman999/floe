@@ -895,7 +895,14 @@ mod tests {
 
     #[test]
     fn the_own_folder_is_never_the_shared_temporary_one() {
-        let p = |s: &str| Some(PathBuf::from(s));
+        // A path from the root is absolute only with a drive on Windows.
+        let p = |s: &str| {
+            Some(PathBuf::from(if cfg!(windows) && s.starts_with('/') {
+                format!("C:{s}")
+            } else {
+                s.to_string()
+            }))
+        };
         let run = p("/run/user/1000");
         assert_eq!(dir_of(run.clone(), None, p("/home/u"), false), run);
         assert_eq!(
