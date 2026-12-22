@@ -31,12 +31,12 @@
 //! two helpers would close each other's connections.
 //!
 //! The two sides look at what is in front and under the cursor each at
-//! its own moments: the helper every 100 ms while it waits for its turn,
-//! connecting at once, and the user's client every 200 ms. A raised window
-//! the cursor only passes over may be seen by the one and not the other,
-//! and the helper would take the turn while the user's client still holds
-//! it. Both sides take a change only once it held for [`STEADY`]
-//! ([`Steady`]).
+//! its own moments, every few tens of milliseconds (`session`'s polls
+//! where turns are taken), the helper also as its injecting thread follows
+//! the input desktop. A raised window the cursor only passes over may be
+//! seen by the one and not the other, and the helper would take the turn
+//! while the user's client still holds it. Both sides take a change only
+//! once it held for [`STEADY`] ([`Steady`]).
 
 use std::time::{Duration, Instant};
 
@@ -75,8 +75,15 @@ pub(crate) fn dropped(front: Option<Option<u32>>, under: Option<Option<u32>>) ->
 /// front or under the cursor, or stay away, before a side takes the change.
 pub(crate) const STEADY: Duration = Duration::from_millis(60);
 
+/// The longest gap between two looks that still counts the time between
+/// them towards [`STEADY`]. Apart from it: the looks come every 25 ms,
+/// which Windows' timer makes about 31 ms, and later on a busy computer;
+/// with a gap of [`STEADY`] itself, a few late looks in a row started the
+/// count again and again, and a change waited for a quiet moment.
+pub(crate) const LOOK_GAP: Duration = Duration::from_millis(150);
+
 /// [`dropped`] as both sides take it: a change counts once every look for
-/// [`STEADY`] saw it. A look after a pause longer than [`STEADY`] starts
+/// [`STEADY`] saw it. A look after a pause longer than [`LOOK_GAP`] starts
 /// the count again, so a side that stopped looking (the service was not
 /// running) does not take a change it saw long before.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,7 +108,7 @@ impl Steady {
     pub(crate) fn step(&mut self, raised: bool, now: Instant) -> bool {
         let paused = self
             .last
-            .is_some_and(|last| now.saturating_duration_since(last) > STEADY);
+            .is_some_and(|last| now.saturating_duration_since(last) > LOOK_GAP);
         self.last = Some(now);
         if raised == self.raised {
             self.changing = None;
@@ -376,6 +383,28 @@ mod tests {
         assert!(s.step(true, start + ms(2000 + k + 2 * k / 5)));
         assert!(!s.changing());
         assert!(s.step(false, start + ms(2000 + k + 3 * k / 5)));
+    }
+
+    #[test]
+    fn looks_late_on_a_busy_computer_still_take_a_change() {
+        let k = STEADY.as_millis() as u64;
+        let gap = LOOK_GAP.as_millis() as u64;
+        // Looks 25 ms apart become 31 ms with Windows' timer, and further
+        // apart on a busy computer: each gap here is longer than STEADY.
+        for every in [k + 10, k * 2, gap] {
+            let start = Instant::now();
+            let mut s = Steady::new();
+            assert!(!s.step(true, start), "{every}: not at once");
+            assert!(s.step(true, start + ms(every)), "{every}: taken");
+            assert!(s.step(false, start + ms(2 * every)), "{every}: not yet");
+            assert!(!s.step(false, start + ms(3 * every)), "{every}: let go");
+        }
+        // A gap past LOOK_GAP still starts the count again.
+        let start = Instant::now();
+        let mut s = Steady::new();
+        assert!(!s.step(true, start));
+        assert!(!s.step(true, start + ms(gap + 1)));
+        assert!(s.step(true, start + ms(gap + 1 + k)));
     }
 
     #[test]

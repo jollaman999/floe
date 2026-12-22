@@ -196,6 +196,33 @@ pub enum Cmd {
     },
     /// The connection to the server ended.
     Disconnected,
+    /// This side's turn changed (see `session::Turn`), ahead of the input
+    /// the server sends after it: the input helper's injecting thread looks
+    /// where the input goes at once (see [`apply_turns`]). Nothing to
+    /// inject.
+    Turn,
+}
+
+/// Applies `batch` in order with `apply`, and at each [`Cmd::Turn`] in it
+/// calls `turned` between the commands before it and those after it. The
+/// turns themselves are not applied.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn apply_turns(
+    batch: &mut Vec<Cmd>,
+    mut apply: impl FnMut(&mut Vec<Cmd>),
+    mut turned: impl FnMut(),
+) {
+    while let Some(at) = batch.iter().position(|c| *c == Cmd::Turn) {
+        let mut before: Vec<Cmd> = batch.drain(..=at).collect();
+        before.pop();
+        if !before.is_empty() {
+            apply(&mut before);
+        }
+        turned();
+    }
+    if !batch.is_empty() {
+        apply(batch);
+    }
 }
 
 /// One evdev-level operation for the injector backend.
@@ -728,7 +755,7 @@ impl Tally {
         match cmd {
             Cmd::Motion { .. } => self.moves_in += 1,
             Cmd::Key { .. } | Cmd::Button { .. } | Cmd::Wheel { .. } => self.presses_in += 1,
-            Cmd::Enter { .. } | Cmd::Leave | Cmd::Disconnected => return,
+            Cmd::Enter { .. } | Cmd::Leave | Cmd::Disconnected | Cmd::Turn => return,
         }
         if paused {
             self.off_turn += 1;
@@ -940,6 +967,7 @@ impl State {
                 self.at = None;
                 self.release_all(out);
             }
+            Cmd::Turn => {}
             _ if !self.entered => self.ignored.outside += 1,
             Cmd::Motion { x, y } => self.move_to(x, y, out),
             Cmd::Key { code, down } => {
@@ -1033,6 +1061,67 @@ mod tests {
             state.handle(*c, &mut out);
         }
         out
+    }
+
+    #[test]
+    fn a_change_of_turn_comes_between_the_input_before_and_after_it() {
+        let key = |code| Cmd::Key { code, down: true };
+        let mut batch = vec![
+            key(1),
+            key(2),
+            Cmd::Turn,
+            key(3),
+            Cmd::Turn,
+            Cmd::Turn,
+            key(4),
+        ];
+        let mut seen = Vec::new();
+        let turned = std::cell::Cell::new(0);
+        apply_turns(
+            &mut batch,
+            |cmds| seen.push((turned.get(), cmds.clone())),
+            || turned.set(turned.get() + 1),
+        );
+        assert_eq!(
+            seen,
+            [
+                (0, vec![key(1), key(2)]),
+                (1, vec![key(3)]),
+                (3, vec![key(4)]),
+            ]
+        );
+        assert_eq!(turned.get(), 3);
+
+        // Without a turn, the batch goes as it is; a turn alone applies
+        // nothing.
+        for (mut batch, applied, turns) in [
+            (vec![key(5)], vec![(0, vec![key(5)])], 0),
+            (vec![Cmd::Turn], vec![], 1),
+            (vec![], vec![], 0),
+        ] {
+            let mut seen = Vec::new();
+            let turned = std::cell::Cell::new(0);
+            apply_turns(
+                &mut batch,
+                |cmds| seen.push((turned.get(), cmds.clone())),
+                || turned.set(turned.get() + 1),
+            );
+            assert_eq!(seen, applied);
+            assert_eq!(turned.get(), turns);
+        }
+    }
+
+    #[test]
+    fn a_change_of_turn_injects_nothing_and_counts_as_no_input() {
+        let mut st = State::new(one());
+        assert_eq!(run(&mut st, &[Cmd::Turn]), []);
+        assert_eq!(st.ignored, Ignored::default(), "not input outside");
+        run(&mut st, &[Cmd::Enter { x: 5, y: 5 }]);
+        assert_eq!(run(&mut st, &[Cmd::Turn]), []);
+        assert!(st.entered(), "still here");
+        let mut t = Tally::default();
+        t.received(&Cmd::Turn, true);
+        assert!(t.quiet());
     }
 
     #[test]

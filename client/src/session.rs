@@ -44,7 +44,7 @@ const MOTION_POLL_MOVING: Duration = Duration::from_millis(1);
 const MOVING_FOR: Duration = Duration::from_secs(1);
 const STATS_EVERY: Duration = Duration::from_secs(1);
 /// How often the main loop looks for a quit request.
-const QUIT_POLL: Duration = Duration::from_millis(25);
+const QUIT_POLL: Duration = Duration::from_millis(100);
 /// The server pings every second; when nothing at all comes from it for this
 /// long (a stopped or vanished server, a dead link), the connection ends and
 /// the client connects again.
@@ -52,7 +52,12 @@ const SERVER_SILENCE: Duration = Duration::from_secs(5);
 /// Longest a write to the server may block: longer, and it stopped reading.
 const WRITE_TIMEOUT: Duration = SERVER_SILENCE;
 /// How often a connected client asks whether it is still its turn ([`Turn`]).
-const TURN_POLL: Duration = Duration::from_millis(25);
+const TURN_POLL: Duration = Duration::from_millis(200);
+/// [`QUIT_POLL`] and [`TURN_POLL`] where the turn changes
+/// ([`Turn::changes`]): a Windows client's Floe and its input helper hand
+/// the turn to each other within a few of these. Elsewhere waking this
+/// often would only keep the processor from resting.
+const TAKING_TURNS_POLL: Duration = Duration::from_millis(25);
 /// How long a connection stays up after its turn ended, for the side whose
 /// turn it is to connect in its place: the server then hands the cursor
 /// over instead of bringing it home. A side that stays connected off its
@@ -81,6 +86,12 @@ pub(crate) trait Turn: Send + Sync {
     fn stays(&self) -> bool {
         false
     }
+
+    /// Whether the turn may change: then the client asks for it, and looks
+    /// for a quit request, every [`TAKING_TURNS_POLL`].
+    fn changes(&self) -> bool {
+        true
+    }
 }
 
 /// Always this side's turn: a client alone on its desktop.
@@ -90,6 +101,21 @@ pub(crate) struct Always;
 impl Turn for Always {
     fn mine(&self) -> bool {
         true
+    }
+
+    fn changes(&self) -> bool {
+        false
+    }
+}
+
+/// How often the main loop looks for a quit request, and how often a
+/// connected client asks whether it is still its turn: see
+/// [`TAKING_TURNS_POLL`].
+fn polls(mode: &Mode) -> (Duration, Duration) {
+    if mode.turn.changes() {
+        (TAKING_TURNS_POLL, TAKING_TURNS_POLL)
+    } else {
+        (QUIT_POLL, TURN_POLL)
     }
 }
 
@@ -274,6 +300,7 @@ fn serve_turns(
         Box::new(drag::NoSink)
     }));
     let mut id = 0;
+    let (quit_poll, _) = polls(mode);
     loop {
         if status.quit_requested() {
             log("quit");
@@ -336,9 +363,9 @@ fn serve_turns(
         loop {
             let left = until.saturating_duration_since(Instant::now());
             let wait = if waited {
-                QUIT_POLL
+                quit_poll
             } else {
-                left.min(QUIT_POLL)
+                left.min(quit_poll)
             };
             match events.recv_timeout(wait) {
                 Err(RecvTimeoutError::Timeout) if status.quit_requested() => {
@@ -415,6 +442,7 @@ fn wait_conn(
     // Floe has it and the helper does not.
     let mut said = !mode.helper;
     tell_turn(conn, mode, &mut said);
+    let (quit_poll, turn_poll) = polls(mode);
     let mut settle = Settle::new(screen.clone());
     loop {
         if settle.due(Instant::now()) {
@@ -425,7 +453,7 @@ fn wait_conn(
             conn.shutdown();
             return Wait::ScreenChanged;
         }
-        let event = match events.recv_timeout(QUIT_POLL) {
+        let event = match events.recv_timeout(quit_poll) {
             Ok(e) => Ok(e),
             Err(RecvTimeoutError::Timeout) if status.quit_requested() => {
                 log("quit, releasing what is held down");
@@ -433,7 +461,7 @@ fn wait_conn(
                 return Wait::Exit(Ok(()));
             }
             Err(RecvTimeoutError::Timeout) => {
-                if turn_at.elapsed() < TURN_POLL {
+                if turn_at.elapsed() < turn_poll {
                     continue;
                 }
                 turn_at = Instant::now();
@@ -500,11 +528,14 @@ fn wait_conn(
 }
 
 /// Tells the server whether this connection has the turn now, if that is
-/// not what it was told last (`said`); returns whether it has.
+/// not what it was told last (`said`); returns whether it has. The
+/// injector hears of a change first ([`Cmd::Turn`]), ahead of the input
+/// the server sends after it.
 fn tell_turn(conn: &Connection, mode: &Mode, said: &mut bool) -> bool {
     let mine = mode.turn.mine();
     if mine != *said {
         *said = mine;
+        let _ = conn.cmds.send(Cmd::Turn);
         log(if mine {
             "the turn is this side's: the server sends the input here"
         } else if mode.turn.stays() {
@@ -557,6 +588,8 @@ struct Connection {
     drag: Option<Arc<DragCtl>>,
     /// To the writer.
     out: Sender<Out>,
+    /// To the injector.
+    cmds: CmdSender,
     stop: Arc<AtomicBool>,
     control: Option<JoinHandle<String>>,
     writer: Option<JoinHandle<()>>,
@@ -763,6 +796,7 @@ impl Connection {
             clip: inj.clip.clone(),
             drag: Some(drag),
             out,
+            cmds: inj.cmds.clone(),
             stop,
             control: Some(control),
             writer: Some(writer),
@@ -783,6 +817,7 @@ impl Connection {
     /// channel ended.
     fn close(mut self) -> String {
         self.stop.store(true, Ordering::Relaxed);
+        let _ = self.out.send(Out::Stop);
         self.shutdown();
         if let Some(link) = self.clip.take() {
             link.disconnect();
@@ -1003,23 +1038,27 @@ enum Out {
     Clip,
     /// The server read this many more bytes of clipboard parts.
     Acked(u32),
+    /// The connection closes: the writer ends.
+    Stop,
 }
 
 /// The newest clipboard offer (seq, formats) not yet taken by the writer.
 type ClipSlot = Mutex<Option<(u32, Formats)>>;
 
 /// Writes what `out` brings, and the clipboard in parts between it, until the
-/// connection ends. A failed write shuts the connection down, which ends the
-/// control loop too.
+/// connection ends ([`Out::Stop`]). A failed write shuts the connection
+/// down, which ends the control loop too. Waits for `out` without a
+/// timeout, unless clipboard parts are ready to go.
 fn writer_loop(mut writer: ConnWriter, out: &Receiver<Out>, slot: &ClipSlot, stop: &AtomicBool) {
     let mut clip = ClipSender::new();
     while !stop.load(Ordering::Relaxed) {
-        let wait = if clip.ready() {
-            Duration::ZERO
+        let got = if clip.ready() {
+            out.recv_timeout(Duration::ZERO)
         } else {
-            QUIT_POLL
+            out.recv().map_err(|_| RecvTimeoutError::Disconnected)
         };
-        let msg = match out.recv_timeout(wait) {
+        let msg = match got {
+            Ok(Out::Stop) => return,
             Ok(Out::Send(m)) => Some(m),
             Ok(Out::Clip) => {
                 let offer = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -1119,6 +1158,17 @@ fn first_motion_note(from: SocketAddr, server: SocketAddr) -> String {
     }
 }
 
+/// Whether `e`, from a read of the motion socket, says only that no motion
+/// came: the wait ran out, or (Windows) a keepalive was refused with an
+/// ICMP message, which the next read reports as `WSAECONNRESET`, while the
+/// server was away or starting again. The server takes it the same way.
+fn nothing_came(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::ConnectionReset
+    )
+}
+
 fn motion_loop(
     mut rx: MotionReceiver,
     mut keepalive: MotionSender,
@@ -1191,11 +1241,7 @@ fn motion_loop(
                     return;
                 }
             }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) => {}
+            Err(e) if nothing_came(&e) => {}
             Err(e) => {
                 log(format!("motion socket: {e}"));
                 thread::sleep(Duration::from_millis(100));
@@ -1365,6 +1411,24 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn a_refused_keepalive_is_no_motion_and_not_a_failure() {
+        use io::ErrorKind::*;
+        // WSAECONNRESET after an ICMP refusal, as Windows reports it.
+        #[cfg(windows)]
+        {
+            let reset = io::Error::from_raw_os_error(10054);
+            assert_eq!(reset.kind(), ConnectionReset);
+            assert!(nothing_came(&reset));
+        }
+        for kind in [WouldBlock, TimedOut, ConnectionReset] {
+            assert!(nothing_came(&kind.into()), "{kind:?}");
+        }
+        for kind in [ConnectionRefused, PermissionDenied, Other] {
+            assert!(!nothing_came(&kind.into()), "{kind:?}");
+        }
+    }
     use crate::inject::Rect;
 
     #[test]
@@ -1379,6 +1443,7 @@ mod tests {
     }
     use proto::{BUTTON_LEFT, MotionDrop, MotionFilter};
     use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
 
     /// A motion receiver on loopback, the key its server side seals with, and
@@ -2322,7 +2387,7 @@ mod tests {
             "closed {closed:?} after it found the turn ended"
         );
         assert!(
-            closed < grace + TURN_POLL * 3 + SCHED_SLACK,
+            closed < grace + TAKING_TURNS_POLL * 3 + SCHED_SLACK,
             "closed {closed:?} after it found the turn ended"
         );
 
@@ -2337,7 +2402,7 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         turn.0.store(true, Ordering::Release);
-        thread::sleep(grace + TURN_POLL * 2);
+        thread::sleep(grace + TAKING_TURNS_POLL * 2);
         conn.send(&Msg::Ping { t_us: 9 }).unwrap();
         conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         // It said the turn went and came back.
@@ -2417,13 +2482,18 @@ mod tests {
         })
         .unwrap();
         // A helper is taken to be off its turn: it says so only once it
-        // has the turn, and when the turn ends.
+        // has the turn, and when the turn ends. The injector hears of each
+        // change before the server does, so before the input that follows.
+        let wait = Duration::from_secs(5);
+        assert!(cmd_rx.try_recv().is_err(), "no change yet");
         turn.0.store(true, Ordering::Release);
         assert_eq!(conn.recv().unwrap(), Msg::Turn { mine: true });
+        assert_eq!(cmd_rx.try_recv(), Ok(Cmd::Turn));
         turn.0.store(false, Ordering::Release);
         assert_eq!(conn.recv().unwrap(), Msg::Turn { mine: false });
+        assert_eq!(cmd_rx.try_recv(), Ok(Cmd::Turn));
         // The connection stays well past the grace of one that lets go.
-        thread::sleep(grace + TURN_POLL * 3);
+        thread::sleep(grace + TAKING_TURNS_POLL * 3);
         conn.send(&Msg::Ping { t_us: 5 }).unwrap();
         assert_eq!(conn.recv().unwrap(), Msg::Pong { t_us: 5 });
 
@@ -2431,7 +2501,6 @@ mod tests {
         // what was held here is let go of.
         conn.send(&Msg::Enter { x: 1, y: 1 }).unwrap();
         conn.send(&Msg::Turn { mine: false }).unwrap();
-        let wait = Duration::from_secs(5);
         assert_eq!(
             cmd_rx.recv_timeout(wait).unwrap(),
             Cmd::Enter { x: 1, y: 1 }
@@ -2442,9 +2511,81 @@ mod tests {
         assert!(client.join().unwrap().is_ok());
     }
 
-    /// What a busy CI runner adds to a few looks of [`TURN_POLL`]: a wait
-    /// bounded by them is still far below the grace of a turn.
+    /// What a busy CI runner adds to a few looks of [`TURN_POLL`] or
+    /// [`TAKING_TURNS_POLL`]: a wait bounded by them is still far below the
+    /// grace of a turn.
     const SCHED_SLACK: Duration = Duration::from_millis(300);
+
+    /// A turn that is always this side's, counting how often it is asked.
+    struct Counted {
+        changes: bool,
+        asked: AtomicUsize,
+    }
+
+    impl Turn for Counted {
+        fn mine(&self) -> bool {
+            self.asked.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+
+        fn changes(&self) -> bool {
+            self.changes
+        }
+    }
+
+    #[test]
+    fn only_a_client_whose_turn_changes_asks_for_it_often() {
+        const OVER: Duration = Duration::from_millis(1500);
+        assert!(!Always.changes(), "a client alone on its desktop");
+        for changes in [false, true] {
+            let (listener, _udp) = loopback_ports();
+            let addr = listener.local_addr().unwrap();
+            let (cmd_tx, _cmd_rx) = mpsc::channel();
+            let (ev_tx, ev_rx) = mpsc::channel();
+            let cfg = ClientConfig {
+                server: addr,
+                secret: "pw".into(),
+                trust: pinned(),
+                name: "test-desk".into(),
+            };
+            let turn = Arc::new(Counted {
+                changes,
+                asked: AtomicUsize::new(0),
+            });
+            let client = {
+                let (ev_tx, turn) = (ev_tx.clone(), turn.clone());
+                thread::spawn(move || {
+                    let inj = InjectorHandle {
+                        cmds: cmd_tx.into(),
+                        direct: None,
+                        clip: None,
+                    };
+                    let mode = Mode {
+                        turn: &*turn,
+                        grace: TURN_GRACE,
+                        drags: false,
+                        helper: false,
+                        remote: &|| false,
+                    };
+                    serve_with(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx, &mode)
+                })
+            };
+            let conn = accept(&listener);
+            let from = turn.asked.load(Ordering::Relaxed);
+            thread::sleep(OVER);
+            let asked = turn.asked.load(Ordering::Relaxed) - from;
+            let most = (OVER.as_millis() / TURN_POLL.as_millis()) as usize + 2;
+            let fewest = (OVER.as_millis() / (TAKING_TURNS_POLL * 4).as_millis()) as usize;
+            if changes {
+                assert!(asked >= fewest, "asked {asked} times in {OVER:?}");
+            } else {
+                assert!(asked <= most, "asked {asked} times in {OVER:?}");
+            }
+            ev_tx.send(Event::Stop).unwrap();
+            assert!(client.join().unwrap().is_ok());
+            drop(conn);
+        }
+    }
 
     #[test]
     fn a_remote_session_lets_go_of_the_server_at_once_until_it_ends() {

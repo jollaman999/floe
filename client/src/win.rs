@@ -55,7 +55,7 @@ use crate::ClientError;
 use crate::cliplink::ClipLink;
 use crate::inject::{
     Cmd, CmdReceiver, Ignored, InputCost, MoveNow, Op, Picked, Rect, Screen, Shared, State, Tally,
-    cmd_channel, coalesce,
+    apply_turns, cmd_channel, coalesce,
 };
 use crate::session::{Event, InjectorHandle};
 use crate::winmap::{self, Input, Repeating};
@@ -339,7 +339,8 @@ struct Injector {
 
 /// The `inject` thread: runs until the connection side goes away; returns
 /// why. With `follow` (the input helper), the thread goes where the
-/// input goes, every [`DESKTOP_POLL`].
+/// input goes, every [`DESKTOP_POLL`] and at once when the turn changed
+/// ([`Cmd::Turn`]), before the input that came after the change.
 fn run(
     shared: &Shared<Injector>,
     rx: &CmdReceiver,
@@ -360,23 +361,7 @@ fn run(
         if let Some(f) = &mut follow
             && desk_at.is_none_or(|at| at.elapsed() >= DESKTOP_POLL)
         {
-            let injects = f.step();
-            let mut inj = shared.lock();
-            if inj.paused == injects {
-                log(if injects {
-                    format!(
-                        "the helper's turn: injecting on the desktop {:?}",
-                        f.desktop()
-                    )
-                } else {
-                    format!(
-                        "not the helper's turn any more: not injecting on the desktop {:?}",
-                        f.desktop()
-                    )
-                });
-            }
-            inj.paused = !injects;
-            drop(inj);
+            follow_input(shared, f);
             desk_at = Some(Instant::now());
         }
         if follow.is_some() && tally_at.elapsed() >= TALLY_EVERY {
@@ -416,15 +401,45 @@ fn run(
             }
             screen_at = Instant::now();
         }
-        let mut inj = shared.lock();
         if !batch.is_empty() {
             let received = batch.len();
-            inj.apply(&mut batch);
+            apply_turns(
+                &mut batch,
+                |cmds| shared.lock().apply(cmds),
+                || {
+                    if let Some(f) = &mut follow {
+                        follow_input(shared, f);
+                        desk_at = Some(Instant::now());
+                    }
+                },
+            );
             rx.applied(received);
             batch.clear();
         }
-        inj.log_stats();
+        shared.lock().log_stats();
     }
+}
+
+/// The input helper: moves the injecting thread (the caller) where the
+/// input goes, and injects there only on the helper's turn (see
+/// `windesk::Follow::step`). Logs each change of turn.
+fn follow_input(shared: &Shared<Injector>, f: &mut crate::windesk::Follow) {
+    let injects = f.step();
+    let mut inj = shared.lock();
+    if inj.paused == injects {
+        log(if injects {
+            format!(
+                "the helper's turn: injecting on the desktop {:?}",
+                f.desktop()
+            )
+        } else {
+            format!(
+                "not the helper's turn any more: not injecting on the desktop {:?}",
+                f.desktop()
+            )
+        });
+    }
+    inj.paused = !injects;
 }
 
 /// The input helper: what it did with the input since it last said so, if
