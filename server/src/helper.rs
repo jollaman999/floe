@@ -33,14 +33,19 @@ const WM_APP: u32 = 0x8000;
 /// its process is in the session at the console and runs the helper's own
 /// program ([`same_program`]).
 pub const HELLO: u32 = WM_APP + 0x40;
-/// Server to helper (posted): wparam the server's window, lparam 1 to hand
-/// it the input, 0 to stop.
+/// Server to helper (posted): wparam the server's token ([`RAISED`]),
+/// lparam 1 to hand it the input, 0 to stop.
 pub const RELAY: u32 = WM_APP + 0x41;
-/// Server to helper (posted): wparam the server's window, lparam the place
-/// ([`pack_xy`]) to put the cursor.
+/// Server to helper (posted): wparam the server's token ([`RAISED`]),
+/// lparam the place ([`pack_xy`]) to put the cursor. Followed only while
+/// a window above the user's integrity level is in front ([`warps`]).
 pub const WARP: u32 = WM_APP + 0x42;
 /// Helper to server (posted): wparam 1 while a window above the user's
-/// integrity level is in front of the user's desktop, else 0.
+/// integrity level is in front of the user's desktop, else 0; lparam the
+/// server's token, a random number the helper gave the window it took as
+/// the server's, which [`RELAY`] and [`WARP`] carry ([`from_server`]).
+/// Another program of the user can post them with the server's window
+/// as well, but not with its token.
 pub const RAISED: u32 = WM_APP + 0x43;
 /// Helper to server (sent): a hooked mouse event, wparam [`pack_mouse`],
 /// lparam its place ([`pack_xy`]); the result is an [`Answer`].
@@ -221,6 +226,63 @@ impl Passed {
     }
 }
 
+/// Whether a [`RELAY`] or [`WARP`] carrying `said` comes from the server
+/// the helper took, whose token is `token` (0 while there is none).
+pub fn from_server(token: usize, said: usize) -> bool {
+    token != 0 && said == token
+}
+
+/// Whether the helper puts the cursor where a [`WARP`] carrying `said`
+/// asks: from its server ([`from_server`]), while a window above the
+/// user's integrity level is in front (`raised`), where the server's own
+/// `SetCursorPos` fails.
+pub fn warps(token: usize, said: usize, raised: bool) -> bool {
+    from_server(token, said) && raised
+}
+
+/// Most windows and processes [`Refused`] keeps.
+const REFUSED_KEPT: usize = 64;
+
+/// The windows whose hello the helper refused, and the processes whose
+/// refusal it told the log of, each up to [`REFUSED_KEPT`], the oldest
+/// forgotten first.
+#[derive(Debug, Default)]
+pub struct Refused {
+    windows: VecDeque<usize>,
+    told: VecDeque<u32>,
+}
+
+impl Refused {
+    /// Whether the hello of `window` was refused before: dropped, not
+    /// looked at again.
+    pub fn knows(&self, window: usize) -> bool {
+        self.windows.contains(&window)
+    }
+
+    /// Notes the hello of `window`, of process `pid`, refused. Returns
+    /// whether to tell the log: once for each process.
+    pub fn note(&mut self, window: usize, pid: u32) -> bool {
+        keep(&mut self.windows, window);
+        if self.told.contains(&pid) {
+            return false;
+        }
+        keep(&mut self.told, pid);
+        true
+    }
+}
+
+/// Adds `v` to `kept` unless it is there, forgetting the oldest past
+/// [`REFUSED_KEPT`].
+fn keep<T: PartialEq>(kept: &mut VecDeque<T>, v: T) {
+    if kept.contains(&v) {
+        return;
+    }
+    if kept.len() >= REFUSED_KEPT {
+        kept.pop_front();
+    }
+    kept.push_back(v);
+}
+
 /// Whether the programs at `a` and `b` are the same, byte for byte.
 pub fn same_program(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<bool> {
     use std::io::Read;
@@ -351,6 +413,37 @@ mod tests {
         assert!(!ours(0));
         assert!(ours(INJECTED));
         assert!(ours(INJECTED_SINK));
+    }
+
+    #[test]
+    fn only_the_servers_token_is_followed_and_a_warp_only_while_raised() {
+        assert!(from_server(0x1234, 0x1234));
+        assert!(!from_server(0x1234, 0x1235), "another token");
+        assert!(!from_server(0, 0), "no server yet");
+        assert!(warps(0x1234, 0x1234, true));
+        assert!(!warps(0x1234, 0x1234, false), "nothing raised in front");
+        assert!(!warps(0x1234, 0x99, true));
+    }
+
+    #[test]
+    fn a_refused_hello_is_told_once_for_each_process() {
+        let mut r = Refused::default();
+        assert!(!r.knows(10));
+        assert!(r.note(10, 7));
+        assert!(r.knows(10));
+        // Another window of the same process: not told again.
+        assert!(!r.note(11, 7));
+        assert!(r.knows(11));
+        assert!(r.note(12, 8));
+        // Kept to a bound: the oldest windows and processes go first.
+        for w in 0..REFUSED_KEPT {
+            r.note(1000 + w, 1000 + w as u32);
+        }
+        assert_eq!(r.windows.len(), REFUSED_KEPT);
+        assert_eq!(r.told.len(), REFUSED_KEPT);
+        assert!(!r.knows(10));
+        assert!(r.knows(1000 + REFUSED_KEPT - 1));
+        assert!(r.note(10, 7), "forgotten, told again");
     }
 
     #[test]

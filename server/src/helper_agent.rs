@@ -10,10 +10,13 @@
 //! Any program of the user can post to the window. A window says hello as
 //! the server only when its process runs in the session at the console and
 //! its program is this helper's, byte for byte (see [`trusted`]); the
-//! others' messages are dropped. That keeps out a program that posts from a
-//! window of its own. It does not keep out one that starts Floe and puts
-//! its code into it: a program of the user can do that, and no check of
-//! the helper's tells it apart.
+//! others' hellos are dropped, each process told of in the log once
+//! ([`helper::Refused`]). The window taken is given a random token
+//! (`helper::RAISED`), and only what carries it is followed: a program
+//! that posts with the server's window named is not. That keeps out a
+//! program that posts from a window of its own. It does not keep out one
+//! that starts Floe and puts its code into it: a program of the user can
+//! do that, and no check of the helper's tells it apart.
 
 use std::cell::RefCell;
 use std::ffi::{OsString, c_void};
@@ -38,7 +41,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_TIMER, WNDCLASSEXW,
 };
 
-use crate::helper::{self, Answer};
+use crate::helper::{self, Answer, Refused};
 
 /// How often the window in front and the server's window are looked at.
 const LOOK_EVERY_MS: u32 = 200;
@@ -60,8 +63,11 @@ struct State {
     raised_now: Box<dyn Fn() -> bool>,
     /// The server's window, once it said hello.
     server: HWND,
-    /// The last window whose hello was refused (see [`trusted`]).
-    refused: HWND,
+    /// The token given to `server` (see `helper::RAISED`); 0 while there
+    /// is none.
+    token: usize,
+    /// The windows whose hello was refused (see [`trusted`]).
+    refused: Refused,
     /// The server asks for the input.
     wants: bool,
     /// As last told the server.
@@ -110,11 +116,11 @@ fn owner_of(w: HWND) -> String {
     }
 }
 
-/// Whether the window `w` may say hello as the server: its process runs
-/// in the session at the console and its program is this helper's, byte
-/// for byte (another build or version is not). Why not, if not.
-fn trusted(w: HWND) -> Result<(), String> {
-    let (pid, path) = image_of(w);
+/// Whether the window of process `pid`, running the program at `path`,
+/// may say hello as the server: its process runs in the session at the
+/// console and its program is this helper's, byte for byte (another build
+/// or version is not). Why not, if not.
+fn trusted(pid: u32, path: Option<PathBuf>) -> Result<(), String> {
     let mut session = u32::MAX;
     // SAFETY: plain calls; the session is written into a local.
     let console = unsafe { WTSGetActiveConsoleSessionId() };
@@ -195,6 +201,7 @@ fn look(s: &mut State) {
     if !s.server.is_null() && unsafe { IsWindow(s.server) } == 0 {
         say("the server's window is gone");
         s.server = null_mut();
+        s.token = 0;
         s.wants = false;
     }
     let raised = (s.raised_now)();
@@ -202,10 +209,28 @@ fn look(s: &mut State) {
         s.raised = raised;
         if !s.server.is_null() {
             // SAFETY: a plain call; the window may be gone, which fails it.
-            unsafe { PostMessageW(s.server, helper::RAISED, raised as WPARAM, 0) };
+            unsafe {
+                PostMessageW(
+                    s.server,
+                    helper::RAISED,
+                    raised as WPARAM,
+                    s.token as LPARAM,
+                )
+            };
         }
     }
     apply(s);
+}
+
+/// A random token for the server's window (see `helper::RAISED`), never
+/// 0.
+fn new_token() -> usize {
+    loop {
+        let t = clip::files::copy_id() as usize;
+        if t != 0 {
+            return t;
+        }
+    }
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -218,13 +243,20 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         helper::HELLO => {
             with_state(|s| {
-                if from.is_null() || unsafe { IsWindow(from) } == 0 || from == s.refused {
+                if from.is_null()
+                    || unsafe { IsWindow(from) } == 0
+                    || s.refused.knows(from as usize)
+                {
                     return;
                 }
                 if from != s.server {
-                    if let Err(why) = trusted(from) {
-                        say(&format!("refused the hello of window {from:?}: {why}"));
-                        s.refused = from;
+                    let (pid, path) = image_of(from);
+                    if let Err(why) = trusted(pid, path) {
+                        if s.refused.note(from as usize, pid) {
+                            say(&format!(
+                                "refused the hello of window {from:?}: {why} (not told again for process {pid})"
+                            ));
+                        }
                         return;
                     }
                     say(&format!(
@@ -232,17 +264,20 @@ unsafe extern "system" fn wnd_proc(
                         owner_of(from)
                     ));
                     s.server = from;
+                    s.token = new_token();
                     s.wants = false;
                 }
                 // SAFETY: a plain call.
-                unsafe { PostMessageW(from, helper::RAISED, s.raised as WPARAM, 0) };
+                unsafe {
+                    PostMessageW(from, helper::RAISED, s.raised as WPARAM, s.token as LPARAM)
+                };
                 apply(s);
             });
             0
         }
         helper::RELAY => {
             with_state(|s| {
-                if from == s.server && !from.is_null() {
+                if !s.server.is_null() && helper::from_server(s.token, wparam) {
                     s.wants = lparam != 0;
                     apply(s);
                 }
@@ -250,7 +285,9 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         helper::WARP => {
-            let ours = with_state(|s| from == s.server && !from.is_null()) == Some(true);
+            let ours = with_state(|s| {
+                !s.server.is_null() && helper::warps(s.token, wparam, s.raised || (s.raised_now)())
+            }) == Some(true);
             if ours {
                 let (x, y) = helper::unpack_xy(lparam);
                 // SAFETY: a plain call.
@@ -424,7 +461,8 @@ pub fn run(raised_now: impl Fn() -> bool + 'static) -> Result<(), String> {
             window,
             raised_now: Box::new(raised_now),
             server: null_mut(),
-            refused: null_mut(),
+            token: 0,
+            refused: Refused::default(),
             wants: false,
             raised: false,
             mouse: null_mut(),

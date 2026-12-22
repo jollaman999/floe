@@ -518,6 +518,30 @@ fn on_state(running: bool, version: Option<String>, stale: bool, want: &str) -> 
     }
 }
 
+/// Most `agent.log` grows to: past it, the processes writing to it stop,
+/// until the service starts again and keeps it as `agent.log.old`.
+const LOG_MAX: u64 = 20 * 1024 * 1024;
+/// How often a process writing to `agent.log` looks at its size.
+const LOG_LOOK: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Looks at the size of the log at `log` every `every`, on a thread of
+/// its own, and calls `full` once it is past `max`.
+fn bound_log(
+    log: PathBuf,
+    max: u64,
+    every: std::time::Duration,
+    full: impl FnOnce() + Send + 'static,
+) {
+    let _ = std::thread::Builder::new()
+        .name("log-bound".into())
+        .spawn(move || {
+            while !std::fs::metadata(&log).is_ok_and(|m| m.len() > max) {
+                std::thread::sleep(every);
+            }
+            full();
+        });
+}
+
 /// Whether the helper's `log`, past its first `from` bytes, says the helper
 /// started as this program. A log shorter than `from` was started anew
 /// (kept as `agent.log.old`), and is read from its start.
@@ -729,7 +753,8 @@ mod win {
     const ELEVATED_WAIT: Duration = Duration::from_secs(300);
     /// How long the helper is given to start as the program put in place.
     const AGENT_WAIT: Duration = Duration::from_secs(20);
-    /// A log past this size is kept as `agent.log.old` when the service starts.
+    /// A log past this size is kept as `agent.log.old` when the service
+    /// starts: below [`LOG_MAX`], so that a helper started then says so.
     const LOG_LIMIT: u64 = 10 * 1024 * 1024;
 
     fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
@@ -1053,6 +1078,18 @@ mod win {
             SetStdHandle(STD_ERROR_HANDLE, h);
             SetStdHandle(STD_OUTPUT_HANDLE, h);
         }
+        bound_log(log, LOG_MAX, LOG_LOOK, || {
+            eprintln!(
+                "floe: {AGENT_LOG} is past {} MiB: nothing more is written to it until the service starts again",
+                LOG_MAX >> 20
+            );
+            // SAFETY: plain calls. Without a handle, the standard output
+            // and error take what is written and drop it.
+            unsafe {
+                SetStdHandle(STD_ERROR_HANDLE, std::ptr::null_mut());
+                SetStdHandle(STD_OUTPUT_HANDLE, std::ptr::null_mut());
+            }
+        });
     }
 
     fn log(msg: impl AsRef<str>) {
@@ -1777,6 +1814,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn the_log_is_told_full_once_past_its_bound_and_not_before() {
+        use std::io::Write;
+        let d = temp_dir("bound-log");
+        let log = d.join(AGENT_LOG);
+        std::fs::write(&log, [b'x'; 100]).unwrap();
+        let (tx, full) = std::sync::mpsc::channel();
+        let every = std::time::Duration::from_millis(10);
+        bound_log(log.clone(), 150, every, move || tx.send(()).unwrap());
+        assert!(
+            full.recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "full at 100 of 150 bytes"
+        );
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        f.write_all(&[b'x'; 50]).unwrap();
+        assert!(
+            full.recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "full at 150 of 150 bytes"
+        );
+        f.write_all(b"x").unwrap();
+        full.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("not told full past 150 bytes");
+        drop(f);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

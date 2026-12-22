@@ -204,6 +204,9 @@ struct Link {
     agent: HWND,
     /// It answered [`helper::HELLO`].
     answered: bool,
+    /// The token it gave with its answer, which [`helper::RELAY`] and
+    /// [`helper::WARP`] carry.
+    token: usize,
     /// It last said a window above this process's integrity level is in
     /// front.
     raised: bool,
@@ -225,6 +228,7 @@ impl Link {
         Link {
             agent: null_mut(),
             answered: false,
+            token: 0,
             raised: false,
             relay: false,
             polling: false,
@@ -288,7 +292,7 @@ fn follow_helper(remote: bool) {
         if relay != l.relay {
             l.relay = relay;
             if !l.agent.is_null() {
-                unsafe { PostMessageW(l.agent, helper::RELAY, window as WPARAM, relay as LPARAM) };
+                unsafe { PostMessageW(l.agent, helper::RELAY, l.token, relay as LPARAM) };
             }
             lines.push(if relay {
                 "a window above this process's integrity level is in front: the input helper hands on the input while the cursor is on the client".to_string()
@@ -318,7 +322,7 @@ fn let_go_of_helper() {
     LINK.with(|l| {
         let mut l = l.borrow_mut();
         if l.relay && !l.agent.is_null() {
-            unsafe { PostMessageW(l.agent, helper::RELAY, window as WPARAM, 0) };
+            unsafe { PostMessageW(l.agent, helper::RELAY, l.token, 0) };
         }
         if l.polling && !window.is_null() {
             unsafe { KillTimer(window, POLL_TIMER) };
@@ -346,18 +350,10 @@ fn put_cursor(x: i32, y: i32) {
     if !through_helper && unsafe { SetCursorPos(x, y) } != 0 {
         return;
     }
-    let window = WINDOW.with(|w| w.get());
     LINK.with(|l| {
         let l = l.borrow();
         if l.linked() {
-            unsafe {
-                PostMessageW(
-                    l.agent,
-                    helper::WARP,
-                    window as WPARAM,
-                    helper::pack_xy(x, y),
-                )
-            };
+            unsafe { PostMessageW(l.agent, helper::WARP, l.token, helper::pack_xy(x, y)) };
         }
     });
 }
@@ -1436,6 +1432,7 @@ unsafe extern "system" fn wnd_proc(
             let was = LINK.with(|l| {
                 let mut l = l.borrow_mut();
                 l.answered = true;
+                l.token = lparam as usize;
                 std::mem::replace(&mut l.raised, raised)
             });
             if was != raised {
