@@ -37,7 +37,7 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -470,6 +470,16 @@ impl Stream for FeedStream {
     }
 
     fn read_at(&self, index: usize, offset: u64, buf: &mut [u8]) -> Result<usize, StreamError> {
+        self.read_at_while(index, offset, buf, &|| true)
+    }
+
+    fn read_at_while(
+        &self,
+        index: usize,
+        offset: u64,
+        buf: &mut [u8],
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<usize, StreamError> {
         let size = self
             .entries
             .get(index)
@@ -477,7 +487,9 @@ impl Stream for FeedStream {
             .ok_or_else(|| StreamError(format!("no entry {index}")))?;
         let mut r = self.reader(index)?;
         lock(&self.seen).reading += 1;
-        let got = r.seek(SeekFrom::Start(offset)).and_then(|_| r.read(buf));
+        let got = r
+            .seek(SeekFrom::Start(offset))
+            .and_then(|_| r.read_while(buf, wanted));
         let mut seen = lock(&self.seen);
         seen.reading -= 1;
         seen.last = Instant::now();
@@ -775,7 +787,7 @@ mod tests {
     use super::*;
     use std::fmt;
     use std::fs::OpenOptions;
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc;
@@ -1470,11 +1482,20 @@ mod tests {
         ));
         cp.kill().unwrap();
         cp.wait().unwrap();
+        // The kernel read the end of the file ahead for cp, which waits for
+        // the whole copy: it ends with cp, not when the copy stalls, and
+        // holds the look up no longer.
+        let looked = Instant::now();
         look(&m.paths()[0], 100);
+        assert!(
+            looked.elapsed() < Duration::from_secs(5),
+            "looked in {:?}",
+            looked.elapsed()
+        );
         assert_eq!(stopped.recv_timeout(wait), Ok(42));
         feed.fail("called off");
-        writer.join().unwrap();
         drop(go);
+        writer.join().unwrap();
         let dir = m.paths()[0].parent().unwrap().to_owned();
         let keeper = m.spawn(SHORT, quiet).unwrap();
         assert!(until(|| keeper.is_finished()), "unmounted");

@@ -9,6 +9,12 @@
 //! listing nor the reads of another. The stream hears of every open and
 //! close of a file, and of how far the reads through it went
 //! ([`Stream::opened`], [`Stream::released`]).
+//!
+//! A read whose program is gone stops waiting ([`gone`]): the kernel reads
+//! ahead for a program, and a read of the end of a file waits for the whole
+//! copy. Until it ends, the kernel holds the pages it reads into, and with
+//! them every open of the file (which drops the pages it has of the file)
+//! and the close of the descriptor the program had.
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -66,6 +72,19 @@ pub trait Stream: Send + Sync {
     /// come (the copy failed or was called off, or did not check out); it
     /// is to end a read that waits, too.
     fn read_at(&self, index: usize, offset: u64, buf: &mut [u8]) -> Result<usize, StreamError>;
+
+    /// [`Stream::read_at`] that waits only while `wanted()`: once it says
+    /// the bytes are not wanted any more, an error.
+    fn read_at_while(
+        &self,
+        index: usize,
+        offset: u64,
+        buf: &mut [u8],
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<usize, StreamError> {
+        let _ = wanted;
+        self.read_at(index, offset, buf)
+    }
 
     /// The file `entries()[index]` was opened.
     fn opened(&self, index: usize) {
@@ -184,14 +203,16 @@ impl Tree {
 }
 
 /// Reads `len` bytes of entry `index` (of `size` bytes) at `offset`, fewer
-/// only at the end of the file, waiting for them. A stream that ends before
-/// `size` is an error: the kernel would fill the rest with zeroes.
+/// only at the end of the file, waiting for them while `wanted()`. A stream
+/// that ends before `size` is an error: the kernel would fill the rest with
+/// zeroes.
 fn fill(
     stream: &dyn Stream,
     index: usize,
     size: u64,
     offset: u64,
     len: u32,
+    wanted: &dyn Fn() -> bool,
 ) -> Result<Vec<u8>, StreamError> {
     if offset >= size {
         return Ok(Vec::new());
@@ -200,7 +221,7 @@ fn fill(
     let mut buf = vec![0; want];
     let mut got = 0;
     while got < want {
-        let n = stream.read_at(index, offset + got as u64, &mut buf[got..])?;
+        let n = stream.read_at_while(index, offset + got as u64, &mut buf[got..], wanted)?;
         if n == 0 {
             return Err(StreamError(format!(
                 "entry {index} ended at {} of {size} bytes",
@@ -218,7 +239,28 @@ struct Job {
     size: u64,
     offset: u64,
     len: u32,
+    /// The process the read is for, as the kernel said (0: not said).
+    pid: u32,
     reply: ReplyData,
+}
+
+/// Whether the process `pid` a read is for is gone: ended, or ending (a
+/// zombie, whose descriptors are closed). Not known (0, or `/proc` not
+/// readable for another reason): not gone.
+fn gone(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    const ESRCH: i32 = 3;
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        // The state follows the name, which is in parentheses and may hold
+        // any character.
+        Ok(stat) => stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.trim_start().chars().next())
+            .is_some_and(|state| matches!(state, 'Z' | 'X')),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(ESRCH),
+    }
 }
 
 /// An open file: the thread that serves its reads, and how far into the
@@ -275,7 +317,8 @@ impl Fs {
             .name("stream-fs-read".into())
             .spawn(move || {
                 for job in rx {
-                    match fill(&*stream, job.index, job.size, job.offset, job.len) {
+                    let wanted = || !gone(job.pid);
+                    match fill(&*stream, job.index, job.size, job.offset, job.len, &wanted) {
                         Ok(data) => {
                             reach.fetch_max(job.offset + data.len() as u64, Ordering::Relaxed);
                             job.reply.data(&data);
@@ -347,7 +390,7 @@ impl Filesystem for Fs {
 
     fn read(
         &self,
-        _req: &Request,
+        req: &Request,
         ino: INodeNo,
         fh: FileHandle,
         offset: u64,
@@ -367,6 +410,7 @@ impl Filesystem for Fs {
             size: len,
             offset,
             len: size,
+            pid: req.pid(),
             reply,
         };
         if let Err(mpsc::SendError(job)) = tx.send(job) {
@@ -645,27 +689,49 @@ mod tests {
         let stream = FakeStream::new(vec![entry("a", 1000, false)]);
         stream.set(0, 1000);
         assert_eq!(
-            fill(&*stream, 0, 1000, 990, 64).unwrap(),
+            fill(&*stream, 0, 1000, 990, 64, &|| true).unwrap(),
             content(0, 1000)[990..]
         );
-        assert!(fill(&*stream, 0, 1000, 1000, 64).unwrap().is_empty());
+        assert!(
+            fill(&*stream, 0, 1000, 1000, 64, &|| true)
+                .unwrap()
+                .is_empty()
+        );
 
         let stream = FakeStream::new(vec![entry("a", 1000, false)]);
         let feeder = stream.feed(0, None);
-        let data = fill(&*stream, 0, 1000, 0, 1000).unwrap();
+        let data = fill(&*stream, 0, 1000, 0, 1000, &|| true).unwrap();
         assert_eq!(data, content(0, 1000));
         assert_eq!(stream.come(0), 1000);
         feeder.join().unwrap();
 
         let stream = FakeStream::new(vec![entry("a", 1000, false)]);
         let feeder = stream.feed(0, Some(5));
-        assert!(fill(&*stream, 0, 1000, 0, 1000).is_err());
+        assert!(fill(&*stream, 0, 1000, 0, 1000, &|| true).is_err());
         feeder.join().unwrap();
 
         // Says 1000 bytes, has 10.
         let stream = FakeStream::new(vec![entry("a", 10, false)]);
         stream.set(0, 10);
-        assert!(fill(&*stream, 0, 1000, 0, 100).is_err());
+        assert!(fill(&*stream, 0, 1000, 0, 100, &|| true).is_err());
+    }
+
+    #[test]
+    fn a_process_is_gone_once_it_ended_and_not_while_it_runs() {
+        assert!(!gone(0), "not said");
+        assert!(!gone(std::process::id()), "this one");
+        let mut sleeper = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = sleeper.id();
+        assert!(!gone(pid), "running");
+        sleeper.kill().unwrap();
+        // Ended, not yet waited for: a zombie.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !gone(pid) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(gone(pid), "a zombie");
+        sleeper.wait().unwrap();
+        assert!(gone(pid), "waited for");
     }
 
     /// A folder of its own for one test, under the system's temporary folder.

@@ -399,17 +399,35 @@ impl Reader {
     }
 }
 
+impl Reader {
+    /// [`Read::read`] that waits only while `wanted()` says the bytes are
+    /// still wanted: once it says they are not (the program that asked for
+    /// them is gone), an error. A read of the end of a file waits for the
+    /// whole copy, and one nobody waits for any more is not to hold up the
+    /// file meanwhile.
+    pub fn read_while(&mut self, buf: &mut [u8], wanted: impl Fn() -> bool) -> io::Result<usize> {
+        loop {
+            if let Some(n) = self.read_now(buf)? {
+                return Ok(n);
+            }
+            if !wanted() {
+                return Err(io::Error::other(format!(
+                    "nobody waits for {} at {} any more",
+                    self.path.display(),
+                    self.pos
+                )));
+            }
+            self.feed.wait_more()?;
+        }
+    }
+}
+
 impl Read for Reader {
     /// Blocks until at least one byte is in. The last [`TAIL`] bytes, and
     /// the end of the file (all of an empty one), wait for the copy to be
     /// in and checked.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        loop {
-            if let Some(n) = self.read_now(buf)? {
-                return Ok(n);
-            }
-            self.feed.wait_more()?;
-        }
+        self.read_while(buf, || true)
     }
 }
 
@@ -673,6 +691,32 @@ pub(crate) mod tests {
                 assert_eq!(got.unwrap_err().to_string(), "SHA-256 does not match");
             }
         }
+    }
+
+    #[test]
+    fn a_read_nobody_waits_for_any_more_ends_at_once() {
+        let t = TempDir::new("stream-unwanted");
+        let dir = t.0.join("000000000000002a");
+        fs::create_dir_all(&dir).unwrap();
+        let body = data(TAIL as usize * 2);
+        fs::write(dir.join("a.bin"), &body).unwrap();
+        let feed = Feed::new(42, dir, Arc::from(vec![file("a.bin", body.len() as u64)]));
+        let mut r = feed.reader(0).unwrap();
+        let mut buf = vec![0u8; body.len()];
+        // What is in is read whether wanted or not.
+        assert_eq!(r.read_while(&mut buf, || false).unwrap(), TAIL as usize);
+        // The tail waits for the check while wanted, and not once it is not.
+        let wanted = AtomicU64::new(3);
+        let started = Instant::now();
+        let e = r
+            .read_while(&mut buf, || wanted.fetch_sub(1, Ordering::Relaxed) > 1)
+            .unwrap_err();
+        assert!(started.elapsed() < POLL * 20, "{:?}", started.elapsed());
+        assert_eq!(wanted.load(Ordering::Relaxed), 0, "asked once per look");
+        assert!(e.to_string().contains("nobody waits"), "{e}");
+        assert_eq!(feed.state(), State::Coming, "the copy goes on");
+        feed.done();
+        assert_eq!(r.read(&mut buf).unwrap(), TAIL as usize, "read again");
     }
 
     #[test]
