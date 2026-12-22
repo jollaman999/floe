@@ -465,6 +465,9 @@ fn wait_conn(
                     continue;
                 }
                 turn_at = Instant::now();
+                if let Some(again) = &conn.files_again {
+                    again.look();
+                }
                 if away(mode, status) {
                     conn.shutdown();
                     return Wait::Remote;
@@ -594,6 +597,89 @@ struct Connection {
     control: Option<JoinHandle<String>>,
     writer: Option<JoinHandle<()>>,
     motion: Option<JoinHandle<()>>,
+    /// What opens the file channel again when it closes while this
+    /// connection stays; `None` when file copy is off.
+    files_again: Option<FilesAgain>,
+}
+
+/// The first wait before a file channel that closed is opened again.
+const FILES_AGAIN_FIRST: Duration = Duration::from_secs(2);
+/// The longest wait between two tries to open it again.
+const FILES_AGAIN_MOST: Duration = Duration::from_secs(60);
+
+/// Opens the file channel of a connection again when it closed while the
+/// control channel stays: a server that dropped it (one end of a copy it
+/// gave up on, say) would otherwise leave every later drag without its
+/// files. The tries are 2 s apart, then twice as far each time, at most
+/// a minute, and each runs on a thread of its own.
+struct FilesAgain {
+    cfg: ClientConfig,
+    key: proto::Fingerprint,
+    session: u64,
+    link: Arc<ClipLink>,
+    busy: Arc<AtomicBool>,
+    next: std::sync::Mutex<Backoff>,
+}
+
+/// When to try again: after `wait` from `since`, doubling at each try.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Backoff {
+    since: Instant,
+    wait: Duration,
+}
+
+impl Backoff {
+    fn new(now: Instant) -> Backoff {
+        Backoff {
+            since: now,
+            wait: FILES_AGAIN_FIRST,
+        }
+    }
+
+    /// Whether a try is due at `now` for a channel `open` or not: an open
+    /// one starts the waits over; a due try pushes the next one twice as
+    /// far.
+    fn due(&mut self, now: Instant, open: bool) -> bool {
+        if open {
+            *self = Backoff::new(now);
+            return false;
+        }
+        if now.saturating_duration_since(self.since) < self.wait {
+            return false;
+        }
+        self.since = now;
+        self.wait = (self.wait * 2).min(FILES_AGAIN_MOST);
+        true
+    }
+}
+
+impl FilesAgain {
+    fn look(&self) {
+        let Some(files) = self.link.files() else {
+            return;
+        };
+        let open = files.attached();
+        let due = self
+            .next
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .due(Instant::now(), open);
+        if !due || self.busy.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        log("the file channel closed while the connection stays: opening it again");
+        let (cfg, key, session) = (self.cfg.clone(), self.key, self.session);
+        let (link, busy) = (self.link.clone(), self.busy.clone());
+        let spawned = thread::Builder::new()
+            .name("files-again".into())
+            .spawn(move || {
+                crate::filelink::open(&cfg, key, &link, session);
+                busy.store(false, Ordering::Release);
+            });
+        if spawned.is_err() {
+            self.busy.store(false, Ordering::Release);
+        }
+    }
 }
 
 impl Connection {
@@ -741,6 +827,7 @@ impl Connection {
                 .name("writer".into())
                 .spawn(move || writer_loop(writer, &out_rx, &slot, &stop))?
         };
+        let mut files_again = None;
         if let Some(link) = &inj.clip {
             let out = out_tx.clone();
             // Only hands the offer over: the clipboard backend calls this
@@ -765,6 +852,14 @@ impl Connection {
             });
             if link.files_enabled() {
                 crate::filelink::open(cfg, server_key, link, session_id);
+                files_again = Some(FilesAgain {
+                    cfg: cfg.clone(),
+                    key: server_key,
+                    session: session_id,
+                    link: link.clone(),
+                    busy: Arc::new(AtomicBool::new(false)),
+                    next: std::sync::Mutex::new(Backoff::new(Instant::now())),
+                });
             }
         }
         let out = out_tx.clone();
@@ -801,6 +896,7 @@ impl Connection {
             control: Some(control),
             writer: Some(writer),
             motion: Some(motion),
+            files_again,
         })
     }
 
@@ -2522,6 +2618,33 @@ mod tests {
 
         ev_tx.send(Event::Stop).unwrap();
         assert!(client.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn a_closed_file_channel_is_tried_again_ever_further_apart_until_it_opens() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut b = Backoff::new(t0);
+        // Open: nothing to do, and the waits start over.
+        assert!(!b.due(at(5_000), true));
+        // It closes: the first try 2 s after it was last seen open.
+        assert!(!b.due(at(6_000), false));
+        assert!(b.due(at(7_000), false));
+        // Then 4 s, 8 s, ... apart.
+        assert!(!b.due(at(10_900), false));
+        assert!(b.due(at(11_000), false));
+        assert!(!b.due(at(18_900), false));
+        assert!(b.due(at(19_000), false));
+        // Never more than a minute apart.
+        let mut now = 19_000;
+        for _ in 0..10 {
+            now += FILES_AGAIN_MOST.as_millis() as u64;
+            assert!(b.due(at(now), false));
+        }
+        assert_eq!(b.wait, FILES_AGAIN_MOST);
+        // Open again: the next close is tried 2 s after.
+        assert!(!b.due(at(now + 1), true));
+        assert!(b.due(at(now + 1 + 2_000), false));
     }
 
     /// What a busy CI runner adds to a few looks of [`TURN_POLL`] or
