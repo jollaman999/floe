@@ -49,6 +49,11 @@ jobs:
           rustup default stable
           rustc -vV
           cargo --version
+      - name: CJK fonts
+        # The settings window's font test looks for a Korean, Japanese and
+        # Chinese font on the system, as a desktop has.
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-noto-cjk
       - name: Test
         run: cargo test --workspace
       - name: The program says its version

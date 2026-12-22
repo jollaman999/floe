@@ -3655,7 +3655,13 @@ mod tests {
             let listener = TcpListener::bind(at).unwrap();
             match UdpSocket::bind(listener.local_addr().unwrap()) {
                 Ok(udp) => return (listener, udp),
-                Err(e) if e.kind() == io::ErrorKind::AddrInUse => {}
+                // Windows also refuses a port in a range it keeps for
+                // itself (Hyper-V, WinNAT) with an access error.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+                    ) => {}
                 Err(e) => panic!("binding udp: {e}"),
             }
         }
