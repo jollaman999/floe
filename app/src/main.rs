@@ -100,6 +100,8 @@ fn main() -> ExitCode {
         // SAFETY: no other thread exists yet in this process.
         unsafe { std::env::remove_var(settings_ui::WINDOW_FAILED) };
     }
+    #[cfg(target_os = "linux")]
+    x_authority();
     #[cfg(windows)]
     attach_parent_console();
     #[cfg(windows)]
@@ -930,6 +932,51 @@ mod stop_signal {
 /// waits before it tries again, unless the settings change first.
 const RUN_RETRY: Duration = Duration::from_secs(5);
 
+/// Points `XAUTHORITY` at the desktop's X authority file when the process
+/// was started with an X display but without it (from a terminal over SSH,
+/// by `systemd-run`, by a tool): its windows and the drop targets on
+/// Xwayland then reach the X server as when it is started from the
+/// desktop, instead of a bare Wayland window frame and no file drags.
+#[cfg(target_os = "linux")]
+fn x_authority() {
+    if std::env::var_os("DISPLAY").is_none() || std::env::var_os("XAUTHORITY").is_some() {
+        return;
+    }
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from);
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    if let Some(found) = find_x_authority(runtime.as_deref(), home.as_deref()) {
+        eprintln!("floe: no XAUTHORITY: using {}", found.display());
+        // SAFETY: no other thread exists yet in this process.
+        unsafe { std::env::set_var("XAUTHORITY", &found) };
+    }
+}
+
+/// The X authority file to use: the newest of GNOME's (mutter's Xwayland)
+/// and KDE's in the runtime folder, else `~/.Xauthority`.
+#[cfg(any(target_os = "linux", test))]
+fn find_x_authority(
+    runtime: Option<&std::path::Path>,
+    home: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    let newest = runtime
+        .and_then(|r| std::fs::read_dir(r).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(".mutter-Xwaylandauth.") || name.starts_with("xauth_")
+        })
+        .filter_map(|e| {
+            let meta = e.metadata().ok()?;
+            meta.is_file().then(|| (meta.modified().ok(), e.path()))
+        })
+        .max_by_key(|(at, _)| *at)
+        .map(|(_, path)| path);
+    newest.or_else(|| home.map(|h| h.join(".Xauthority")).filter(|p| p.is_file()))
+}
+
 /// Runs the server or client, again each time the settings changed
 /// (`reload`), until it returns for good: Quit in the tray (`exit`) ends it
 /// even when the settings changed too. One that fails to start does not end
@@ -1420,6 +1467,37 @@ mod tests {
         assert!(opts(true, "server").is_empty());
         assert!(opts(false, "client").is_empty());
         assert!(options_for(None, false, "server").is_empty());
+    }
+
+    #[test]
+    fn the_newest_x_authority_of_the_desktop_is_found() {
+        let dir = std::env::temp_dir().join(format!("floe-xauth-{}", std::process::id()));
+        let (run, home) = (dir.join("run"), dir.join("home"));
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        // Nothing: none.
+        assert_eq!(find_x_authority(Some(&run), Some(&home)), None);
+        // Only ~/.Xauthority.
+        std::fs::write(home.join(".Xauthority"), b"x").unwrap();
+        assert_eq!(
+            find_x_authority(Some(&run), Some(&home)),
+            Some(home.join(".Xauthority"))
+        );
+        // GNOME's: the newest of two, before ~/.Xauthority.
+        let now = std::time::SystemTime::now();
+        for (name, ago) in [
+            (".mutter-Xwaylandauth.OLD", 3600),
+            (".mutter-Xwaylandauth.NEW", 10),
+        ] {
+            let f = std::fs::File::create(run.join(name)).unwrap();
+            f.set_modified(now - Duration::from_secs(ago)).unwrap();
+        }
+        std::fs::write(run.join("something-else"), b"x").unwrap();
+        assert_eq!(
+            find_x_authority(Some(&run), Some(&home)),
+            Some(run.join(".mutter-Xwaylandauth.NEW"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
