@@ -1,5 +1,5 @@
 //! The macOS injector: Quartz events posted at the HID level, on a thread of
-//! its own.
+//! its own, and for motion on the motion thread (see `DirectMotion`).
 //!
 //! The screen is every active display together, in global display points
 //! (origin at the top left of the main display); it is looked at again once a
@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::ptr::null;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -20,7 +20,10 @@ use proto::status::Status;
 
 use crate::ClientError;
 use crate::cliplink::ClipLink;
-use crate::inject::{Cmd, Ignored, InputCost, Op, Rect, Screen, State, coalesce};
+use crate::inject::{
+    Cmd, CmdReceiver, Ignored, InputCost, MoveNow, Op, Rect, Screen, Shared, State, cmd_channel,
+    coalesce,
+};
 use crate::mac_logic::{Clicks, Modifiers, WheelLines, mac_button};
 use crate::session::{Event, InjectorHandle};
 
@@ -223,26 +226,57 @@ pub(crate) fn start(
     log(format!("screen area {screen}"));
     let _ = events.send(Event::Screen(screen.clone()));
     let clip = join_clipboard();
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = cmd_channel();
+    let shared = Arc::new(Shared::new(Injector::new(screen, events, status), &rx));
+    let direct = shared.clone();
     let thread = thread::Builder::new()
         .name("inject".into())
         .spawn(move || {
             proto::prio::raise_current_thread("inject");
-            let mut inj = Injector::new(screen, events, status);
-            let why = inj.run(&rx);
+            let why = run(&shared, &rx);
+            let mut inj = shared.lock();
             inj.release();
             let _ = inj.events.send(Event::InjectorFailed(why));
         })?;
-    // The event source is made on the inject thread and stays there, so
-    // motion is handed over to it rather than injected on the motion thread.
     Ok((
         InjectorHandle {
-            cmds: tx.into(),
+            cmds: tx,
             clip,
-            direct: None,
+            direct: Some(direct),
         },
         thread,
     ))
+}
+
+/// The `inject` thread: runs until every command sender is gone; returns why.
+fn run(shared: &Shared<Injector>, rx: &CmdReceiver) -> String {
+    let mut batch = Vec::new();
+    let mut screen_at = Instant::now();
+    loop {
+        match rx.recv_timeout(POLL) {
+            Ok(c) => {
+                batch.push(c);
+                batch.extend(rx.try_iter());
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return "stopped".into(),
+        }
+        if screen_at.elapsed() >= SCREEN_EVERY {
+            screen_at = Instant::now();
+            // Read without the lock, so the motion thread does not wait.
+            if let Some(screen) = screen() {
+                shared.lock().update_screen(screen);
+            }
+        }
+        let mut inj = shared.lock();
+        if !batch.is_empty() {
+            let received = batch.len();
+            inj.apply(&mut batch);
+            rx.applied(received);
+            batch.clear();
+        }
+        inj.log_stats();
+    }
 }
 
 /// The pasteboard, shared with the server; `None` (logged) when it cannot be.
@@ -276,11 +310,17 @@ struct Injector {
     moves: u64,
     coalesced: u64,
     stats_at: Instant,
-    screen_at: Instant,
     ignored_logged: Ignored,
     /// What posting a move takes here, averaged as it goes.
     cost: InputCost,
+    /// Kept from stroke to stroke, so a motion allocates nothing.
+    places: Vec<(i32, i32)>,
 }
+
+// SAFETY: the event source is a Core Foundation object, not bound to the
+// thread that made it, and the injector is used by one thread at a time,
+// under the lock of its `Shared`.
+unsafe impl Send for Injector {}
 
 impl Injector {
     fn new(screen: Screen, events: Sender<Event>, status: Arc<Status>) -> Injector {
@@ -315,40 +355,13 @@ impl Injector {
             moves: 0,
             coalesced: 0,
             stats_at: Instant::now(),
-            screen_at: Instant::now(),
             ignored_logged: Ignored::default(),
             cost: MOVE_COST,
+            places: Vec::new(),
         }
     }
 
-    /// Runs until every command sender is gone; returns why.
-    fn run(&mut self, rx: &Receiver<Cmd>) -> String {
-        let mut batch = Vec::new();
-        loop {
-            match rx.recv_timeout(POLL) {
-                Ok(c) => {
-                    batch.push(c);
-                    batch.extend(rx.try_iter());
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return "stopped".into(),
-            }
-            if self.screen_at.elapsed() >= SCREEN_EVERY {
-                self.screen_at = Instant::now();
-                self.update_screen();
-            }
-            if !batch.is_empty() {
-                self.apply(&mut batch);
-                batch.clear();
-            }
-            self.log_stats();
-        }
-    }
-
-    fn update_screen(&mut self) {
-        let Some(screen) = screen() else {
-            return;
-        };
+    fn update_screen(&mut self, screen: Screen) {
         if *self.state.screen() == screen {
             return;
         }
@@ -477,6 +490,37 @@ impl Injector {
         self.moves = 0;
         self.coalesced = 0;
         self.stats_at = Instant::now();
+    }
+}
+
+impl MoveNow for Injector {
+    /// One posted move, as `apply` does for a lone motion, with no
+    /// allocation; a drag while a button is held, as there.
+    fn move_now(&mut self, x: i32, y: i32) -> bool {
+        let Some((x, y)) = self.state.motion(x, y) else {
+            return true;
+        };
+        self.post(Op::MoveTo {
+            x: x as f32,
+            y: y as f32,
+        });
+        self.log_stats();
+        true
+    }
+
+    /// One posted move for each place [`State::path`] keeps, in order.
+    fn path_now(&mut self, points: &[(i32, i32)]) -> bool {
+        let mut places = std::mem::take(&mut self.places);
+        self.state.path(points, self.cost.keep(), &mut places);
+        for &(x, y) in &places {
+            self.post(Op::MoveTo {
+                x: x as f32,
+                y: y as f32,
+            });
+        }
+        self.places = places;
+        self.log_stats();
+        true
     }
 }
 
