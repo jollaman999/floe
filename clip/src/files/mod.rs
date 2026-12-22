@@ -622,16 +622,27 @@ impl In {
 struct Chan {
     socket: TcpStream,
     stop: Arc<AtomicBool>,
-    threads: Vec<JoinHandle<()>>,
+    /// The read thread; it hands its reader back as it ends, so the socket
+    /// handle a read is blocked in stays open until the join.
+    reader: JoinHandle<ConnReader>,
+    writer: JoinHandle<()>,
+    /// The handle the read thread reads from (see [`ConnReader::raw_socket`]).
+    #[cfg(windows)]
+    reading: std::os::windows::io::RawSocket,
 }
 
 impl Chan {
     fn close(self) {
         self.stop.store(true, Ordering::Release);
         let _ = self.socket.shutdown(Shutdown::Both);
-        for t in self.threads {
-            let _ = t.join();
-        }
+        // On Windows a shutdown from another handle does not end a read
+        // blocked in the socket: with a peer that went silent (a network
+        // gone) the join would wait for TCP to give up, hours. Its read is
+        // called off on its own handle, open until the join.
+        #[cfg(windows)]
+        cancel_reads(self.reading);
+        let _ = self.reader.join();
+        let _ = self.writer.join();
     }
 }
 
@@ -1052,7 +1063,9 @@ impl Files {
         // Before the threads start: a channel failing at once marks itself
         // gone after this.
         lock(&self.shared.out).open = true;
-        let (reader, writer) = conn.split();
+        let (mut reader, writer) = conn.split();
+        #[cfg(windows)]
+        let reading = reader.raw_socket();
         let stop = Arc::new(AtomicBool::new(false));
         let closer = socket.try_clone_private()?;
         let r = {
@@ -1060,11 +1073,12 @@ impl Files {
             thread::Builder::new()
                 .name("files-in".into())
                 .spawn(move || {
-                    read_loop(&s, reader, &stop);
+                    read_loop(&s, &mut reader, &stop);
                     // A frame that does not open (another key, changed on
                     // the way) or the peer leaving ends the channel both
                     // ways, so the peer hears of it and the writer stops.
                     let _ = closer.shutdown(Shutdown::Both);
+                    reader
                 })?
         };
         let w = {
@@ -1076,7 +1090,10 @@ impl Files {
         *lock(&self.shared.chan) = Some(Chan {
             socket,
             stop,
-            threads: vec![r, w],
+            reader: r,
+            writer: w,
+            #[cfg(windows)]
+            reading,
         });
         Ok(())
     }
@@ -1534,7 +1551,17 @@ fn discard(inc: Incoming) {
     }
 }
 
-fn read_loop(s: &Shared, mut reader: ConnReader, stop: &AtomicBool) {
+/// Calls off what is pending on the socket handle `socket` (Windows): a
+/// read blocked in it ends with an error.
+#[cfg(windows)]
+fn cancel_reads(socket: std::os::windows::io::RawSocket) {
+    use windows_sys::Win32::System::IO::CancelIoEx;
+    // SAFETY: the handle is the read thread's, open until it is joined
+    // after this call; no OVERLAPPED is named, so all of its I/O goes.
+    unsafe { CancelIoEx(socket as _, std::ptr::null()) };
+}
+
+fn read_loop(s: &Shared, reader: &mut ConnReader, stop: &AtomicBool) {
     let mut joiner = transfer::Joiner::default();
     // A frame that failed authentication: the copies coming in are told
     // as damaged on the way, not as a lost connection.
@@ -2984,6 +3011,25 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn detaching_from_a_peer_gone_silent_returns_at_once() {
+        let t = TempDir::new("silent-peer");
+        let f = Files::new(t.path().join("in"), Box::new(|_| {}));
+        // The far end stays open and says nothing, as a peer behind a
+        // network that went away: no FIN ever comes.
+        let ((conn, socket), _far) = channel();
+        f.attach(conn, socket).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        f.detach();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "detach took {:?}",
+            started.elapsed()
+        );
+        assert!(!f.attached());
     }
 
     #[test]

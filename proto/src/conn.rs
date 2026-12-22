@@ -557,6 +557,15 @@ impl ConnReader {
         Ok(())
     }
 
+    /// The socket this half reads from (Windows): a read blocked in it is
+    /// cancelled through this very handle (`CancelIoEx`), as a shutdown
+    /// from another handle does not end it there.
+    #[cfg(windows)]
+    pub fn raw_socket(&self) -> std::os::windows::io::RawSocket {
+        use std::os::windows::io::AsRawSocket;
+        self.stream.get_ref().stream.as_raw_socket()
+    }
+
     /// When this half last read bytes from the peer.
     pub fn last_heard(&self) -> LastHeard {
         self.stream.get_ref().last.clone()
