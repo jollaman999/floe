@@ -400,6 +400,48 @@ fn path_from(windows: bool, var: impl Fn(&str) -> Option<OsString>) -> Option<Pa
 /// key (five groups more). Nothing else is taken: the handshake (a PAKE)
 /// gives no offline guess, but a secret a person made up could still be
 /// tried online, one connection per guess.
+/// Whether `s` reads as a whole server address: an IPv4 address with its
+/// four parts, an IPv6 one (in brackets when a port follows), or a host
+/// name, each with an optional `:PORT` (1-65535). A half typed one
+/// (`10.10.`, `10.0.0`, `host.`, `host:`) is not: saved, it would leave a
+/// client with nothing to reach.
+pub fn server_address_ok(s: &str) -> bool {
+    let s = s.trim();
+    if s.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    if let Ok(a) = s.parse::<std::net::SocketAddr>() {
+        return a.port() != 0;
+    }
+    let host = match s.rsplit_once(':') {
+        Some((h, p)) => match p.parse::<u16>() {
+            Ok(n) if n != 0 => h,
+            _ => return false,
+        },
+        None => s,
+    };
+    host_name_ok(host)
+}
+
+/// A host name: dot separated labels of letters, digits, `-` and `_`, none
+/// empty or longer than 63, none starting or ending with `-`; not all
+/// numbers (that would be a part of an IPv4 address).
+fn host_name_ok(h: &str) -> bool {
+    if h.is_empty() || h.len() > 253 {
+        return false;
+    }
+    let labels: Vec<&str> = h.split('.').collect();
+    let well_formed = labels.iter().all(|l| {
+        !l.is_empty()
+            && l.len() <= 63
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.chars()
+                .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+    });
+    well_formed && !labels.iter().all(|l| l.chars().all(|c| c.is_ascii_digit()))
+}
+
 pub fn check_secret(s: &str) -> Result<(), Error> {
     let (secret, key) = split_pairing(s);
     if key.is_err() {
@@ -1245,6 +1287,46 @@ pub fn hostname() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_whole_server_address_is_taken() {
+        for good in [
+            "10.0.0.101",
+            "10.0.0.101:24900",
+            "my-pc",
+            "my-pc.local",
+            "my_pc:1",
+            "nas.example.com:65535",
+            "::1",
+            "fe80::1",
+            "[::1]:24900",
+            "\u{c9d1}-pc",
+        ] {
+            assert!(server_address_ok(good), "{good:?}");
+        }
+        for bad in [
+            "",
+            "10.",
+            "10.10.",
+            "10.0.0",
+            "10.0.0.",
+            "10.0.0.101:",
+            "10.0.0.101:0",
+            "10.0.0.101:65536",
+            "10.0.0.101:x",
+            "host.",
+            ".host",
+            "-host",
+            "host-",
+            "a..b",
+            "a b",
+            "[::1]:0",
+            "[::1",
+            "host:24900:1",
+        ] {
+            assert!(!server_address_ok(bad), "{bad:?}");
+        }
+    }
+
     use super::*;
 
     const SECRET: &str = "abcde-fghjk-mnpqr-stuvw-xyz23-45678";

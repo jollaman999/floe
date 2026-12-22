@@ -2293,6 +2293,11 @@ impl Form {
                 if server.is_empty() {
                     return Err(FormError::ServerRequired);
                 }
+                // Half typed or mistyped: kept out of the file, which a
+                // running client reads at once.
+                if !config::server_address_ok(server) {
+                    return Err(FormError::BadServer(server.to_string()));
+                }
                 // On, the default, is left out of the file.
                 out.push((
                     "secure_desktop".to_string(),
@@ -2539,6 +2544,8 @@ pub enum FormError {
     Layout(config::Error),
     /// A client without the server's address.
     ServerRequired,
+    /// The server address is not a whole one (see `config::server_address_ok`).
+    BadServer(String),
     /// A port that is not 1-65535.
     NotAPort(String),
     /// A server without a client screen.
@@ -2568,6 +2575,7 @@ impl FormError {
             FormError::Config(e) => crate::error_text::config(e, lang),
             FormError::Layout(e) => E::Layout.fill(lang, &crate::error_text::config(e, lang), ""),
             FormError::ServerRequired => E::ServerRequired.text(lang).to_string(),
+            FormError::BadServer(s) => E::BadServer.fill(lang, s, ""),
             FormError::NotAPort(p) => E::NotAPort.fill(lang, &format!("{p:?}"), ""),
             FormError::NoScreen => E::NoScreen.text(lang).to_string(),
             FormError::NoFolder => E::NoFolder.text(lang).to_string(),
@@ -2589,7 +2597,7 @@ impl FormError {
             FormError::Config(C::OtherKey { .. }) => Some("secret"),
             FormError::Config(_) | FormError::NoFolder | FormError::NoRandom => None,
             FormError::Layout(_) | FormError::NoScreen => Some("layout"),
-            FormError::ServerRequired => Some("server"),
+            FormError::ServerRequired | FormError::BadServer(_) => Some("server"),
             FormError::NotAPort(_) => Some("listen"),
             FormError::BadName(_) | FormError::LongName(_) => Some("name"),
         }
@@ -10067,6 +10075,7 @@ mod tests {
                 Some("desk".into()),
             ))),
             FormError::ServerRequired,
+            FormError::BadServer("10.10.".into()),
             FormError::NotAPort("x".into()),
             FormError::NoScreen,
             FormError::NoFolder,
@@ -10079,6 +10088,7 @@ mod tests {
                 FormError::Config(_)
                 | FormError::Layout(_)
                 | FormError::ServerRequired
+                | FormError::BadServer(_)
                 | FormError::NotAPort(_)
                 | FormError::NoScreen
                 | FormError::NoFolder
@@ -10101,6 +10111,7 @@ mod tests {
                 Some("max_copy_size"),
                 None,
                 Some("layout"),
+                Some("server"),
                 Some("server"),
                 Some("listen"),
                 Some("layout"),

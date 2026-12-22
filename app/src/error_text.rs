@@ -68,6 +68,7 @@ pub enum E {
     PlanNoWayBack,
     Unnamed,
     ServerRequired,
+    BadServer,
     NotAPort,
     NoScreen,
     Layout,
@@ -207,7 +208,7 @@ pub enum E {
 
 impl E {
     #[cfg(test)]
-    const ALL: [E; 183] = [
+    const ALL: [E; 184] = [
         E::WeakSecret,
         E::NotASize,
         E::ZeroSize,
@@ -256,6 +257,7 @@ impl E {
         E::PlanNoWayBack,
         E::Unnamed,
         E::ServerRequired,
+        E::BadServer,
         E::NotAPort,
         E::NoScreen,
         E::Layout,
@@ -917,6 +919,16 @@ impl E {
                 "Server angeben: HOST oder HOST:PORT des Servers",
                 "indiquez le serveur : son HOST ou HOST:PORT",
                 "indique el servidor: su HOST o HOST:PORT",
+            ],
+            E::BadServer => [
+                "{a} is not a whole server address: an IP address with all its parts, or a host name, and :PORT (1-65535) if any; not saved",
+                "완전한 서버 주소가 아니라 저장하지 않았습니다: {a} (IP 주소 전체 또는 호스트 이름, 포트를 붙이면 :1-65535)",
+                "完全なサーバーアドレスではないため保存していません: {a}(IP アドレス全体またはホスト名、ポートを付けるなら :1-65535)",
+                "{a} 不是完整的服务器地址,未保存(完整的 IP 地址或主机名,带端口时为 :1-65535)",
+                "{a} 不是完整的伺服器位址,未儲存(完整的 IP 位址或主機名稱,帶連接埠時為 :1-65535)",
+                "{a} ist keine vollständige Serveradresse und wurde nicht gespeichert (ganze IP-Adresse oder Hostname, Port ggf. :1-65535)",
+                "{a} n'est pas une adresse de serveur complète : non enregistrée (adresse IP entière ou nom d'hôte, port éventuel :1-65535)",
+                "{a} no es una dirección de servidor completa: no se guardó (dirección IP entera o nombre de host, puerto si lo hay :1-65535)",
             ],
             E::NotAPort => [
                 "listen: {a} is not a port (1-65535)",
