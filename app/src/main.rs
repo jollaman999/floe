@@ -925,9 +925,16 @@ mod stop_signal {
     }
 }
 
+/// How long a server or client that could not start (a server address that
+/// does not resolve, half typed or before the network is up; a port taken)
+/// waits before it tries again, unless the settings change first.
+const RUN_RETRY: Duration = Duration::from_secs(5);
+
 /// Runs the server or client, again each time the settings changed
 /// (`reload`), until it returns for good: Quit in the tray (`exit`) ends it
-/// even when the settings changed too.
+/// even when the settings changed too. One that fails to start does not end
+/// the process: its error shows, and it runs again after [`RUN_RETRY`] or
+/// as soon as the settings change.
 fn run_until_done(
     run: &impl Fn(Arc<Status>, bool) -> Result<(), String>,
     status: &Arc<Status>,
@@ -946,6 +953,28 @@ fn run_until_done(
                 eprintln!("floe: the settings changed, applying them");
                 continue;
             }
+        }
+        if let Err(e) = &r
+            && !exit.load(Ordering::Acquire)
+            && !status.quit_requested()
+        {
+            eprintln!(
+                "floe: {e}; trying again in {} s, or when the settings change",
+                RUN_RETRY.as_secs()
+            );
+            status.set_error(e);
+            let until = Instant::now() + RUN_RETRY;
+            while Instant::now() < until && !reload.load(Ordering::Acquire) {
+                if exit.load(Ordering::Acquire) || status.quit_requested() {
+                    return r;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            if reload.swap(false, Ordering::AcqRel) {
+                status.reset_quit();
+                eprintln!("floe: the settings changed, applying them");
+            }
+            continue;
         }
         return r;
     }
@@ -1394,6 +1423,78 @@ mod tests {
     }
 
     #[test]
+    fn a_run_that_cannot_start_waits_for_new_settings_instead_of_ending() {
+        let status = Arc::new(Status::new());
+        let (reload, exit) = (AtomicBool::new(false), AtomicBool::new(false));
+        let runs = std::cell::Cell::new(0);
+        let started = Instant::now();
+        // A half typed server address: the first run fails, and the
+        // settings change while it waits; the second one runs.
+        let r = run_until_done(
+            &|_: Arc<Status>, first| {
+                runs.set(runs.get() + 1);
+                if first {
+                    reload.store(true, Ordering::Release);
+                    return Err("server 10.10.: no address".into());
+                }
+                Ok(())
+            },
+            &status,
+            &reload,
+            &exit,
+        );
+        assert_eq!((r, runs.get()), (Ok(()), 2));
+        assert!(started.elapsed() < RUN_RETRY, "{:?}", started.elapsed());
+
+        // The settings change only once it waits: it runs again at once.
+        let status = Arc::new(Status::new());
+        let reload = Arc::new(AtomicBool::new(false));
+        let exit = AtomicBool::new(false);
+        runs.set(0);
+        let started = Instant::now();
+        let r = run_until_done(
+            &|_: Arc<Status>, first| {
+                runs.set(runs.get() + 1);
+                if first {
+                    let reload = reload.clone();
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(300));
+                        reload.store(true, Ordering::Release);
+                    });
+                    return Err("no address".into());
+                }
+                Ok(())
+            },
+            &status,
+            &reload,
+            &exit,
+        );
+        assert_eq!((r, runs.get()), (Ok(()), 2));
+        assert!(started.elapsed() < RUN_RETRY, "{:?}", started.elapsed());
+
+        // Quit while it waits ends it with its error.
+        let status = Arc::new(Status::new());
+        let (reload, exit) = (AtomicBool::new(false), AtomicBool::new(false));
+        runs.set(0);
+        let r = run_until_done(
+            &|s: Arc<Status>, _| {
+                runs.set(runs.get() + 1);
+                let s = s.clone();
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(200));
+                    s.request_quit();
+                });
+                Err("no address".into())
+            },
+            &status,
+            &reload,
+            &exit,
+        );
+        assert_eq!((r, runs.get()), (Err("no address".into()), 1));
+        assert_eq!(status.snapshot().error, "no address");
+    }
+
+    #[test]
     fn quit_while_new_settings_are_applied_still_ends() {
         let status = Arc::new(Status::new());
         let (reload, exit) = (AtomicBool::new(false), AtomicBool::new(false));
@@ -1430,6 +1531,8 @@ mod tests {
                     return Ok(());
                 }
                 assert!(!s.quit_requested());
+                // It fails and Quit is clicked: it ends with the error.
+                s.request_quit();
                 Err("second run".into())
             },
             &status,
