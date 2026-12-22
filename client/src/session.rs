@@ -1485,19 +1485,18 @@ fn put_in(
 /// the next wait in [`motion_loop`]: one `recvfrom` per waiting datagram and
 /// one that finds none, where switching the socket to non-blocking and back
 /// cost two more system calls per motion.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn drain_newest(
     rx: &mut MotionReceiver,
     first: (i32, i32),
     path: &mut Vec<(i32, i32)>,
 ) -> ((i32, i32), u64) {
-    use rustix::net::{RecvFlags, recv};
     path.clear();
     path.push(first);
     let mut latest = first;
     let mut superseded = 0;
     let mut buf = [0u8; proto::MOTION_PACKET_LEN + 1];
-    while let Ok((n, _)) = recv(rx.socket(), &mut buf[..], RecvFlags::DONTWAIT) {
+    while let Some(n) = recv_waiting(rx.socket(), &mut buf) {
         if let Some(m) = rx.accept(&buf[..n]) {
             latest = (m.x, m.y);
             path.push(latest);
@@ -1505,6 +1504,38 @@ fn drain_newest(
         }
     }
     (latest, superseded)
+}
+
+/// Reads a datagram already waiting into `buf` with `MSG_DONTWAIT`; its
+/// length, or `None` when none waits or the read failed.
+#[cfg(target_os = "linux")]
+fn recv_waiting(socket: &UdpSocket, buf: &mut [u8]) -> Option<usize> {
+    use rustix::net::{RecvFlags, recv};
+    recv(socket, buf, RecvFlags::DONTWAIT).ok().map(|(n, _)| n)
+}
+
+/// Reads a datagram already waiting into `buf` with `MSG_DONTWAIT`; its
+/// length, or `None` when none waits or the read failed.
+#[cfg(target_os = "macos")]
+fn recv_waiting(socket: &UdpSocket, buf: &mut [u8]) -> Option<usize> {
+    use std::ffi::{c_int, c_void};
+    use std::os::fd::AsRawFd;
+    /// `MSG_DONTWAIT` of `<sys/socket.h>`.
+    const MSG_DONTWAIT: c_int = 0x80;
+    unsafe extern "C" {
+        fn recv(socket: c_int, buffer: *mut c_void, length: usize, flags: c_int) -> isize;
+    }
+    // SAFETY: an open socket, and a buffer of `buf.len()` bytes that lives
+    // through the call.
+    let n = unsafe {
+        recv(
+            socket.as_raw_fd(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            MSG_DONTWAIT,
+        )
+    };
+    usize::try_from(n).ok()
 }
 
 /// Reads whatever accepted datagrams are already waiting and returns the newest
@@ -1557,7 +1588,7 @@ fn drain_newest(
 /// Reads whatever accepted datagrams are already waiting and returns the newest
 /// position with how many were passed over; `path` gets every position, the
 /// first and the newest included.
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn drain_newest(
     rx: &mut MotionReceiver,
     first: (i32, i32),
