@@ -161,9 +161,13 @@ mod tests {
     #[test]
     fn names_follow_the_file_copy() {
         assert_eq!(
-            names_of(&paths(&["a.txt", "Dir", "A.TXT", "b", "c:d"])),
-            ["a.txt", "Dir", "A (2).TXT", "b", "c_d"]
+            names_of(&paths(&["a.txt", "Dir", "A.TXT", "b"])),
+            ["a.txt", "Dir", "A (2).TXT", "b"]
         );
+        // A name with a colon, which only a system other than Windows has
+        // (there `c:` starts a path on drive C).
+        #[cfg(not(windows))]
+        assert_eq!(names_of(&paths(&["c:d"])), ["c_d"]);
         assert!(names_of(&[PathBuf::from("/")]).is_empty());
     }
 }
