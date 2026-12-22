@@ -2093,7 +2093,7 @@ fn done(s: &Shared, id: u64, sha256: [u8; 32]) {
     }
     if taken {
         note(&format!(
-            "copy {id:016x} received, SHA-256 matches: {} item(s) dropped",
+            "copy {id:016x} received, SHA-256 matches: {} item(s) taken by the file drag",
             paths.len()
         ));
     } else if landed == Landed::Replaced {
