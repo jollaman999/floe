@@ -27,8 +27,8 @@ use reis::event::{DeviceCapability, EiEvent, EiEventConverter};
 use crate::ClientError;
 use crate::cliplink::ClipLink;
 use crate::inject::{
-    Cmd, CmdReceiver, Ignored, InputCost, MoveNow, Op, Rect, Screen, Shared, State, cmd_channel,
-    coalesce,
+    Cmd, CmdReceiver, Ignored, InputCost, MoveNow, Op, Pos, Rect, Screen, Shared, State,
+    cmd_channel, coalesce,
 };
 use crate::portal;
 use crate::session::{Event, InjectorHandle};
@@ -331,7 +331,7 @@ struct Injector {
     /// Kept from batch to batch, so a batch allocates nothing.
     ops: Vec<Op>,
     touched: Vec<usize>,
-    places: Vec<(i32, i32)>,
+    places: Vec<Pos>,
 }
 
 /// The `libei` thread: reads the libei socket and watches the portal session.
@@ -636,8 +636,11 @@ fn end_frame(conn: &reis::event::Connection, core: &Core, touched: &mut Vec<usiz
 }
 
 impl MoveNow for Injector {
+    /// libei takes absolute positions as floats.
+    const FRACTIONS: bool = true;
+
     /// `apply` for a lone motion, with no allocation.
-    fn move_now(&mut self, x: i32, y: i32) -> bool {
+    fn move_now(&mut self, p: Pos) -> bool {
         let core = self.core.clone();
         let mut core = lock(&core);
         let core = &mut *core;
@@ -645,15 +648,12 @@ impl MoveNow for Injector {
             // No screen yet: the injector thread drops it.
             return false;
         };
-        let Some((x, y)) = state.motion(x, y) else {
+        let Some(p) = state.motion(p) else {
             return true;
         };
         self.start_window();
         self.ops.clear();
-        self.ops.push(Op::MoveTo {
-            x: x as f32,
-            y: y as f32,
-        });
+        self.ops.push(p.move_to());
         self.send_ops(core);
         self.log_stats();
         true
@@ -661,7 +661,7 @@ impl MoveNow for Injector {
 
     /// A move in a frame of its own for each place [`State::path`] keeps,
     /// and one flush.
-    fn path_now(&mut self, points: &[(i32, i32)]) -> bool {
+    fn path_now(&mut self, points: &[Pos]) -> bool {
         let core = self.core.clone();
         let mut core = lock(&core);
         let core = &mut *core;
@@ -674,10 +674,7 @@ impl MoveNow for Injector {
         if !places.is_empty() {
             self.start_window();
             self.ops.clear();
-            self.ops.extend(places.iter().map(|&(x, y)| Op::MoveTo {
-                x: x as f32,
-                y: y as f32,
-            }));
+            self.ops.extend(places.iter().map(|p| p.move_to()));
             self.send_ops(core);
             self.log_stats();
         }

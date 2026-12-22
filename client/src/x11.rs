@@ -31,7 +31,7 @@ use x11rb::utils::RawFdContainer;
 use crate::ClientError;
 use crate::inject::{
     BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE, Cmd, CmdReceiver, Ignored, InputCost,
-    MoveNow, Op, Rect, Screen, Shared, State, cmd_channel, coalesce,
+    MoveNow, Op, Pos, Rect, Screen, Shared, State, cmd_channel, coalesce,
 };
 use crate::session::{Event, InjectorHandle};
 
@@ -387,7 +387,7 @@ struct Injector {
     /// Key codes and buttons already logged as having no X mapping.
     unmapped: Vec<String>,
     /// Kept from path to path, so a path allocates nothing.
-    places: Vec<(i32, i32)>,
+    places: Vec<Pos>,
 }
 
 /// The `inject` thread: applies the commands, follows the monitors and
@@ -575,8 +575,8 @@ impl MoveNow for Injector {
     /// One `FakeInput` and a flush (one write to the X server, no round
     /// trip), as `apply` does for a lone motion. The errors the X server
     /// sends back are left for the injector thread to read.
-    fn move_now(&mut self, x: i32, y: i32) -> bool {
-        let Some((x, y)) = self.state.motion(x, y) else {
+    fn move_now(&mut self, p: Pos) -> bool {
+        let Some(Pos { x, y, .. }) = self.state.motion(p) else {
             return true;
         };
         self.count_move();
@@ -589,11 +589,11 @@ impl MoveNow for Injector {
 
     /// A `FakeInput` for each place [`State::path`] keeps and one flush:
     /// the X server moves through them in order.
-    fn path_now(&mut self, points: &[(i32, i32)]) -> bool {
+    fn path_now(&mut self, points: &[Pos]) -> bool {
         let mut places = std::mem::take(&mut self.places);
         self.state.path(points, MOVE_COST.keep(), &mut places);
         let mut sent = Ok(());
-        for &(x, y) in &places {
+        for &Pos { x, y, .. } in &places {
             self.count_move();
             sent = sent.and_then(|()| self.fake(Fake::move_to(x as f32, y as f32)));
         }

@@ -27,6 +27,7 @@ use std::sync::mpsc::{RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use proto::SUBPIXELS;
 use proto::status::Status;
 use wayland_client::backend::WaylandError;
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
@@ -43,8 +44,8 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 use crate::ClientError;
 use crate::cliplink::ClipLink;
 use crate::inject::{
-    Cmd, CmdReceiver, Ignored, InputCost, MoveNow, Op, Rect, Screen, Shared, State, cmd_channel,
-    coalesce,
+    Cmd, CmdReceiver, Ignored, InputCost, MoveNow, Op, Pos, Rect, Screen, Shared, State,
+    cmd_channel, coalesce,
 };
 use crate::portal;
 use crate::session::{Event, InjectorHandle};
@@ -594,16 +595,20 @@ impl Wheel {
 }
 
 /// `motion_absolute` arguments for a point in compositor coordinates: the
-/// position in the layout's bounding box and its extent.
+/// position in the layout's bounding box and its extent, both in
+/// 1/[`SUBPIXELS`] of a pixel, so the point keeps its fractions.
 fn absolute(bounds: Rect, x: f32, y: f32) -> (u32, u32, u32, u32) {
+    let one = i64::from(SUBPIXELS);
+    let extent = |len: u32| (i64::from(len.max(1)) * one).min(i64::from(u32::MAX));
     let along = |v: f32, origin: i32, len: u32| {
-        (v.round() as i64 - i64::from(origin)).clamp(0, i64::from(len.max(1)) - 1) as u32
+        let at = (f64::from(v) * one as f64).round() as i64 - i64::from(origin) * one;
+        at.clamp(0, extent(len) - 1) as u32
     };
     (
         along(x, bounds.x, bounds.w),
         along(y, bounds.y, bounds.h),
-        bounds.w.max(1),
-        bounds.h.max(1),
+        extent(bounds.w) as u32,
+        extent(bounds.h) as u32,
     )
 }
 
@@ -909,7 +914,7 @@ struct Injector {
     stats_at: Instant,
     ignored_logged: Ignored,
     /// Kept from path to path, so a path allocates nothing.
-    places: Vec<(i32, i32)>,
+    places: Vec<Pos>,
 }
 
 /// The `inject` thread: runs until the connection side goes away or the
@@ -1104,16 +1109,20 @@ impl Injector {
 }
 
 impl MoveNow for Injector {
+    /// A virtual pointer position is a fraction of an extent.
+    const FRACTIONS: bool = true;
+
     /// A virtual pointer move, its frame and a flush (one write to the
     /// compositor), as `apply` does for a lone motion. The compositor's
     /// events are left for the injector thread to read.
-    fn move_now(&mut self, x: i32, y: i32) -> bool {
-        let Some((x, y)) = self.state.motion(x, y) else {
+    fn move_now(&mut self, p: Pos) -> bool {
+        let Some(p) = self.state.motion(p) else {
             return true;
         };
         self.moves += 1;
         self.status.count_motion();
-        let (x, y, w, h) = absolute(self.state.screen().bounds(), x as f32, y as f32);
+        let (x, y) = p.xy();
+        let (x, y, w, h) = absolute(self.state.screen().bounds(), x, y);
         self.pointer.motion_absolute(now_ms(), x, y, w, h);
         self.pointer.frame();
         let flushed = self.queue.flush().is_ok();
@@ -1123,15 +1132,16 @@ impl MoveNow for Injector {
 
     /// A move and its frame for each place [`State::path`] keeps, and one
     /// flush: the compositor moves through them in order.
-    fn path_now(&mut self, points: &[(i32, i32)]) -> bool {
+    fn path_now(&mut self, points: &[Pos]) -> bool {
         let mut places = std::mem::take(&mut self.places);
         self.state.path(points, MOVE_COST.keep(), &mut places);
         let bounds = self.state.screen().bounds();
         let t = now_ms();
-        for &(x, y) in &places {
+        for p in &places {
             self.moves += 1;
             self.status.count_motion();
-            let (x, y, w, h) = absolute(bounds, x as f32, y as f32);
+            let (x, y) = p.xy();
+            let (x, y, w, h) = absolute(bounds, x, y);
             self.pointer.motion_absolute(t, x, y, w, h);
             self.pointer.frame();
         }
@@ -1283,9 +1293,12 @@ xkb_symbols \"pc_de_inet(evdev)\" {
             w: 3200,
             h: 1080,
         };
-        assert_eq!(absolute(b, -1280.0, 0.0), (0, 0, 3200, 1080));
-        assert_eq!(absolute(b, 1919.6, 1079.0), (3199, 1079, 3200, 1080));
-        assert_eq!(absolute(b, 5000.0, -5.0), (3199, 0, 3200, 1080));
+        // In 256ths of a pixel, for the fractions.
+        let (w, h) = (3200 * 256, 1080 * 256);
+        assert_eq!(absolute(b, -1280.0, 0.0), (0, 0, w, h));
+        assert_eq!(absolute(b, 0.5, 0.25), (1280 * 256 + 128, 64, w, h));
+        assert_eq!(absolute(b, 1919.6, 1079.0), (819_098, 1079 * 256, w, h));
+        assert_eq!(absolute(b, 5000.0, -5.0), (w - 1, 0, w, h));
     }
 
     #[test]

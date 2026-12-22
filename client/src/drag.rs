@@ -130,7 +130,7 @@ mod tests {
     fn commands_map_to_what_the_drag_core_looks_at_and_back() {
         let cases = [
             (Cmd::Enter { x: 0, y: 9 }, Input::Enter),
-            (Cmd::Motion { x: 3, y: 4 }, Input::Other),
+            (Cmd::Motion(crate::inject::Pos::new(3, 4)), Input::Other),
             (Cmd::Leave, Input::Leave),
             (
                 Cmd::Key {

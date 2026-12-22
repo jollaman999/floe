@@ -660,7 +660,7 @@ mod tests {
         ops.clear();
         // The turn ended with the left button and Shift held.
         for c in [
-            Cmd::Motion { x: 5, y: 5 },
+            Cmd::Motion(crate::inject::Pos::new(5, 5)),
             key(30, true),
             key(42, true),
             Cmd::Wheel { dx: 0, dy: 120 },

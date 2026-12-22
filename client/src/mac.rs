@@ -21,8 +21,8 @@ use proto::status::Status;
 use crate::ClientError;
 use crate::cliplink::ClipLink;
 use crate::inject::{
-    Cmd, CmdReceiver, Ignored, InputCost, MoveNow, Op, Rect, Screen, Shared, State, cmd_channel,
-    coalesce,
+    Cmd, CmdReceiver, Ignored, InputCost, MoveNow, Op, Pos, Rect, Screen, Shared, State,
+    cmd_channel, coalesce,
 };
 use crate::mac_logic::{Clicks, KeySwap, Modifiers, WheelLines, mac_button, swap_control_command};
 use crate::session::{Event, InjectorHandle};
@@ -316,7 +316,7 @@ struct Injector {
     /// What posting a move takes here, averaged as it goes.
     cost: InputCost,
     /// Kept from stroke to stroke, so a motion allocates nothing.
-    places: Vec<(i32, i32)>,
+    places: Vec<Pos>,
 }
 
 // SAFETY: the event source is a Core Foundation object, not bound to the
@@ -408,15 +408,17 @@ impl Injector {
                     let (ty, number) = held.map_or((MOUSE_MOVED, 0), |b| (b.dragged, b.number));
                     let e = CGEventCreateMouseEvent(self.source, ty, to, number);
                     if !e.is_null() {
+                        // Between whole points, so the deltas of moves by
+                        // fractions add up to how far the cursor went.
                         CGEventSetIntegerValueField(
                             e,
                             MOUSE_DELTA_X,
-                            (to.x - self.pos.x).round() as i64,
+                            (to.x.round() - self.pos.x.round()) as i64,
                         );
                         CGEventSetIntegerValueField(
                             e,
                             MOUSE_DELTA_Y,
-                            (to.y - self.pos.y).round() as i64,
+                            (to.y.round() - self.pos.y.round()) as i64,
                         );
                         if held.is_some() {
                             CGEventSetIntegerValueField(e, MOUSE_BUTTON_NUMBER, number.into());
@@ -498,29 +500,26 @@ impl Injector {
 }
 
 impl MoveNow for Injector {
+    /// Quartz takes positions in points as doubles.
+    const FRACTIONS: bool = true;
+
     /// One posted move, as `apply` does for a lone motion, with no
     /// allocation; a drag while a button is held, as there.
-    fn move_now(&mut self, x: i32, y: i32) -> bool {
-        let Some((x, y)) = self.state.motion(x, y) else {
+    fn move_now(&mut self, p: Pos) -> bool {
+        let Some(p) = self.state.motion(p) else {
             return true;
         };
-        self.post(Op::MoveTo {
-            x: x as f32,
-            y: y as f32,
-        });
+        self.post(p.move_to());
         self.log_stats();
         true
     }
 
     /// One posted move for each place [`State::path`] keeps, in order.
-    fn path_now(&mut self, points: &[(i32, i32)]) -> bool {
+    fn path_now(&mut self, points: &[Pos]) -> bool {
         let mut places = std::mem::take(&mut self.places);
         self.state.path(points, self.cost.keep(), &mut places);
-        for &(x, y) in &places {
-            self.post(Op::MoveTo {
-                x: x as f32,
-                y: y as f32,
-            });
+        for p in &places {
+            self.post(p.move_to());
         }
         self.places = places;
         self.log_stats();

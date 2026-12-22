@@ -9,7 +9,9 @@ use std::sync::mpsc::{self, Receiver, RecvError, RecvTimeoutError, SendError, Se
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use proto::{BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT};
+use proto::{
+    BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, Frac, SUBPIXELS,
+};
 
 /// evdev button codes (linux/input-event-codes.h).
 pub const BTN_LEFT: u32 = 0x110;
@@ -166,6 +168,30 @@ impl Screen {
         self.scale_pct
     }
 
+    /// [`Screen::map`] for a position with fractions: those of an axis the
+    /// point was moved along to reach a region are dropped.
+    pub fn place(&self, p: Pos) -> Pos {
+        let (x, y) = self.map(p.x, p.y);
+        if p.frac == (0, 0) {
+            return Pos::new(x, y);
+        }
+        let kept = |at: i32, origin: i32, v: i32, f: u8| {
+            if i64::from(at) == i64::from(origin) + i64::from(v) {
+                f
+            } else {
+                0
+            }
+        };
+        Pos {
+            x,
+            y,
+            frac: (
+                kept(x, self.bounds.x, p.x, p.frac.0),
+                kept(y, self.bounds.y, p.y, p.frac.1),
+            ),
+        }
+    }
+
     /// Maps server coordinates (origin at the top left of the bounding box)
     /// to compositor coordinates, moved onto the nearest region when the point
     /// falls outside every region.
@@ -202,6 +228,62 @@ impl fmt::Display for Screen {
     }
 }
 
+/// A position from the server, or where the cursor goes for one: whole
+/// pixels, and how far past them in 1/[`SUBPIXELS`] of a pixel. A server
+/// sends fractions only to a client whose injector takes them (see
+/// [`MoveNow::FRACTIONS`]); elsewhere they are 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Pos {
+    pub x: i32,
+    pub y: i32,
+    pub frac: Frac,
+}
+
+impl Pos {
+    /// The whole pixel (x, y).
+    pub const fn new(x: i32, y: i32) -> Pos {
+        Pos { x, y, frac: (0, 0) }
+    }
+
+    pub fn whole(self) -> (i32, i32) {
+        (self.x, self.y)
+    }
+
+    /// Where it is, fractions and all.
+    pub fn xy(self) -> (f32, f32) {
+        let at = |v: i32, f: u8| v as f32 + f32::from(f) / SUBPIXELS as f32;
+        (at(self.x, self.frac.0), at(self.y, self.frac.1))
+    }
+
+    /// The move of the cursor to here.
+    pub fn move_to(self) -> Op {
+        let (x, y) = self.xy();
+        Op::MoveTo { x, y }
+    }
+}
+
+impl From<(i32, i32)> for Pos {
+    fn from((x, y): (i32, i32)) -> Pos {
+        Pos::new(x, y)
+    }
+}
+
+impl From<Pos> for (i32, i32) {
+    fn from(p: Pos) -> (i32, i32) {
+        p.whole()
+    }
+}
+
+impl From<proto::Motion> for Pos {
+    fn from(m: proto::Motion) -> Pos {
+        Pos {
+            x: m.x,
+            y: m.y,
+            frac: m.frac,
+        }
+    }
+}
+
 /// Input from the server, as the injector receives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cmd {
@@ -209,10 +291,7 @@ pub enum Cmd {
         x: i32,
         y: i32,
     },
-    Motion {
-        x: i32,
-        y: i32,
-    },
+    Motion(Pos),
     Leave,
     Key {
         code: u32,
@@ -406,40 +485,53 @@ pub fn cmd_channel() -> (CmdSender, CmdReceiver) {
 /// motion thread injects through this instead, unless commands sent before
 /// the motion still wait in the queue.
 pub trait DirectMotion: Send + Sync {
-    /// Moves the cursor to the server position (x, y) now. False when it
+    /// Moves the cursor to the server position `p` now. False when it
     /// did not: commands sent earlier are not applied yet, or the injector
     /// failed. The caller then sends it as [`Cmd::Motion`], behind them.
-    fn motion(&self, x: i32, y: i32) -> bool;
+    fn motion(&self, p: Pos) -> bool;
 
     /// Like [`DirectMotion::motion`] for server positions that came at once,
     /// oldest first, while a button is held: by default the newest alone,
     /// where the injector moves through them (see [`MoveNow::path_now`]).
-    fn path(&self, points: &[(i32, i32)]) -> bool {
-        points.last().is_none_or(|&(x, y)| self.motion(x, y))
+    fn path(&self, points: &[Pos]) -> bool {
+        points.last().is_none_or(|&p| self.motion(p))
+    }
+
+    /// Whether the injector puts the cursor at fractions of a pixel (see
+    /// [`MoveNow::FRACTIONS`]).
+    fn fractions(&self) -> bool {
+        false
     }
 }
 
 /// What an injector does with a motion injected on the motion thread.
 pub trait MoveNow: Send {
-    /// Like applying `Cmd::Motion { x, y }` alone, without allocating;
-    /// false when the injector cannot inject any more.
-    fn move_now(&mut self, x: i32, y: i32) -> bool;
+    /// The injector puts the cursor at fractions of a pixel, so the server
+    /// is told to send them (see [`proto::KEEPALIVE_FRACTIONS`]). One that
+    /// takes whole pixels only gets no more positions than it did before.
+    const FRACTIONS: bool = false;
+
+    /// Like applying `Cmd::Motion(p)` alone, without allocating; false when
+    /// the injector cannot inject any more.
+    fn move_now(&mut self, p: Pos) -> bool;
 
     /// Server positions that came at once, oldest first, moved through now
     /// in one go, as many as [`State::path`] keeps; by default the newest
     /// alone.
-    fn path_now(&mut self, points: &[(i32, i32)]) -> bool {
-        points.last().is_none_or(|&(x, y)| self.move_now(x, y))
+    fn path_now(&mut self, points: &[Pos]) -> bool {
+        points.last().is_none_or(|&p| self.move_now(p))
     }
 }
 
 /// An injector that is not there yet queues every motion.
 impl<T: MoveNow> MoveNow for Option<T> {
-    fn move_now(&mut self, x: i32, y: i32) -> bool {
-        self.as_mut().is_some_and(|t| t.move_now(x, y))
+    const FRACTIONS: bool = T::FRACTIONS;
+
+    fn move_now(&mut self, p: Pos) -> bool {
+        self.as_mut().is_some_and(|t| t.move_now(p))
     }
 
-    fn path_now(&mut self, points: &[(i32, i32)]) -> bool {
+    fn path_now(&mut self, points: &[Pos]) -> bool {
         self.as_mut().is_some_and(|t| t.path_now(points))
     }
 }
@@ -464,17 +556,21 @@ impl<T> Shared<T> {
 }
 
 impl<T: MoveNow> DirectMotion for Shared<T> {
-    fn motion(&self, x: i32, y: i32) -> bool {
+    fn motion(&self, p: Pos) -> bool {
         let mut inner = self.lock();
         // Checked under the lock the injector thread applies commands and
         // marks them applied under: a command sent before this motion is
         // either applied already or still counted.
-        self.backlog.load(Ordering::Acquire) == 0 && inner.move_now(x, y)
+        self.backlog.load(Ordering::Acquire) == 0 && inner.move_now(p)
     }
 
-    fn path(&self, points: &[(i32, i32)]) -> bool {
+    fn path(&self, points: &[Pos]) -> bool {
         let mut inner = self.lock();
         self.backlog.load(Ordering::Acquire) == 0 && inner.path_now(points)
+    }
+
+    fn fractions(&self) -> bool {
+        T::FRACTIONS
     }
 }
 
@@ -627,9 +723,9 @@ pub enum Picked {
 /// spread, and past `keep.all` only as many as its shape takes, each one
 /// more holding the newest up. Up to `keep.all` go in all the same, those
 /// past what the shape takes evenly spread.
-pub fn pick(
+pub fn pick<P: Copy + Into<(i32, i32)>>(
     from: Option<(i32, i32)>,
-    points: &[(i32, i32)],
+    points: &[P],
     keep: Keep,
     out: &mut Vec<usize>,
 ) -> Picked {
@@ -644,18 +740,18 @@ pub fn pick(
         out.push(0);
     }
     out.push(n - 1);
-    let start = from.unwrap_or(points[0]);
+    let start = from.unwrap_or(points[0].into());
     loop {
         let mut farthest = (0.0, 0);
         let mut seg = 0;
         let mut a = start;
         for (i, &p) in points.iter().enumerate() {
             if i == out[seg] {
-                a = p;
+                a = p.into();
                 seg += 1;
                 continue;
             }
-            let d = off_segment(p, a, points[out[seg]]);
+            let d = off_segment(p.into(), a, points[out[seg]].into());
             if d > farthest.0 {
                 farthest = (d, i);
             }
@@ -706,7 +802,7 @@ fn off_segment(p: (i32, i32), a: (i32, i32), b: (i32, i32)) -> f64 {
 pub fn coalesce(cmds: &mut Vec<Cmd>, state: &State, keep: Keep) -> usize {
     let before = cmds.len();
     let mut held = state.held();
-    let mut at = state.at;
+    let mut at = state.at.map(Pos::whole);
     let mut places = Vec::new();
     let mut picked = Vec::new();
     let mut kept = 0;
@@ -718,7 +814,7 @@ pub fn coalesce(cmds: &mut Vec<Cmd>, state: &State, keep: Keep) -> usize {
             .count();
         if run > 0 {
             let place = |c: &Cmd| match *c {
-                Cmd::Motion { x, y } => state.screen.map(x, y),
+                Cmd::Motion(p) => state.screen.map(p.x, p.y),
                 _ => unreachable!("a run of motions"),
             };
             picked.clear();
@@ -837,8 +933,9 @@ pub struct State {
     entered: bool,
     /// Where the last `MoveTo` put the cursor since the Enter. The server
     /// sends a resting cursor's position again in case it was lost: when it
-    /// was not, there is nothing to inject.
-    at: Option<(i32, i32)>,
+    /// was not, there is nothing to inject. A position in the same pixel
+    /// with other fractions is injected.
+    at: Option<Pos>,
     /// See [`State::away`].
     away: bool,
     keys: BTreeSet<u32>,
@@ -883,25 +980,22 @@ impl State {
         self.away
     }
 
-    /// Moves the cursor to (x, y), unless it is there already.
-    fn move_to(&mut self, x: i32, y: i32, out: &mut Vec<Op>) {
-        if let Some((x, y)) = self.place(x, y) {
-            out.push(Op::MoveTo {
-                x: x as f32,
-                y: y as f32,
-            });
+    /// Moves the cursor to `p`, unless it is there already.
+    fn move_to(&mut self, p: Pos, out: &mut Vec<Op>) {
+        if let Some(p) = self.place(p) {
+            out.push(p.move_to());
         }
     }
 
-    /// Where the cursor goes for the server position (x, y), in compositor
+    /// Where the cursor goes for the server position `p`, in compositor
     /// pixels, or `None` when it is there already.
-    fn place(&mut self, x: i32, y: i32) -> Option<(i32, i32)> {
-        let (x, y) = self.screen.map(x, y);
-        if self.at == Some((x, y)) {
+    fn place(&mut self, p: Pos) -> Option<Pos> {
+        let p = self.screen.place(p);
+        if self.at == Some(p) {
             return None;
         }
-        self.at = Some((x, y));
-        Some((x, y))
+        self.at = Some(p);
+        Some(p)
     }
 
     /// Forgets where the cursor was put: an injection that failed (another
@@ -914,31 +1008,31 @@ impl State {
 
     /// [`Cmd::Motion`] on its own: where to move the cursor, `None` when
     /// nothing is to be injected (outside the screen or already there).
-    pub fn motion(&mut self, x: i32, y: i32) -> Option<(i32, i32)> {
+    pub fn motion(&mut self, p: Pos) -> Option<Pos> {
         if !self.entered {
             self.ignored.outside += 1;
             return None;
         }
-        self.place(x, y)
+        self.place(p)
     }
 
     /// Server positions that came at once, oldest first: where to move the
     /// cursor through, into `out`. The newest alone, as [`State::motion`],
     /// unless a button is held: then those [`pick`] keeps, the newest last.
     /// Places the cursor is at already are left out.
-    pub fn path(&mut self, points: &[(i32, i32)], keep: Keep, out: &mut Vec<(i32, i32)>) -> Picked {
+    pub fn path(&mut self, points: &[Pos], keep: Keep, out: &mut Vec<Pos>) -> Picked {
         out.clear();
         if !self.entered {
             self.ignored.outside += 1;
             return Picked::Newest;
         }
         if self.held() == 0 {
-            out.extend(points.last().and_then(|&(x, y)| self.place(x, y)));
+            out.extend(points.last().and_then(|&p| self.place(p)));
             return Picked::Newest;
         }
-        out.extend(points.iter().map(|&(x, y)| self.screen.map(x, y)));
+        out.extend(points.iter().map(|&p| self.screen.place(p)));
         let mut picked = std::mem::take(&mut self.picked);
-        let how = pick(self.at, out, keep, &mut picked);
+        let how = pick(self.at.map(Pos::whole), out, keep, &mut picked);
         let mut kept = 0;
         for &i in &picked {
             let p = out[i];
@@ -991,7 +1085,7 @@ impl State {
                 self.entered = true;
                 self.away = false;
                 self.at = None;
-                self.move_to(x, y, out);
+                self.move_to(Pos::new(x, y), out);
             }
             Cmd::Leave | Cmd::Disconnected => {
                 self.away = (self.entered || self.away) && cmd == Cmd::Leave;
@@ -1001,7 +1095,7 @@ impl State {
             }
             Cmd::Turn => {}
             _ if !self.entered => self.ignored.outside += 1,
-            Cmd::Motion { x, y } => self.move_to(x, y, out),
+            Cmd::Motion(p) => self.move_to(p, out),
             Cmd::Key { code, down } => {
                 if Self::press(&mut self.keys, &mut self.ignored, code, down) {
                     out.push(Op::Key { code, down });
@@ -1042,8 +1136,8 @@ mod tests {
             t.received(&c, true);
         }
         assert!(t.quiet(), "crossings are not input: {t:?}");
-        t.received(&Cmd::Motion { x: 1, y: 2 }, false);
-        t.received(&Cmd::Motion { x: 3, y: 4 }, true);
+        t.received(&Cmd::Motion(Pos::new(1, 2)), false);
+        t.received(&Cmd::Motion(Pos::new(3, 4)), true);
         t.received(
             &Cmd::Key {
                 code: 30,
@@ -1189,8 +1283,8 @@ mod tests {
     struct Moves(Vec<(i32, i32)>);
 
     impl MoveNow for Moves {
-        fn move_now(&mut self, x: i32, y: i32) -> bool {
-            self.0.push((x, y));
+        fn move_now(&mut self, p: Pos) -> bool {
+            self.0.push(p.whole());
             true
         }
     }
@@ -1199,68 +1293,125 @@ mod tests {
     fn a_motion_goes_in_directly_only_while_nothing_sent_before_it_waits() {
         let (tx, rx) = cmd_channel();
         let shared = Shared::new(Moves(Vec::new()), &rx);
-        assert!(shared.motion(1, 1));
+        assert!(shared.motion(Pos::new(1, 1)));
         tx.send(Cmd::Leave).unwrap();
         tx.clone().send(Cmd::Disconnected).unwrap();
-        assert!(!shared.motion(2, 2), "goes in behind the Leave");
+        assert!(!shared.motion(Pos::new(2, 2)), "goes in behind the Leave");
         let got: Vec<Cmd> = rx.try_iter().collect();
         assert_eq!(got, [Cmd::Leave, Cmd::Disconnected]);
-        assert!(!shared.motion(3, 3), "received but not applied yet");
+        assert!(
+            !shared.motion(Pos::new(3, 3)),
+            "received but not applied yet"
+        );
         {
             let _applying = shared.lock();
             rx.applied(got.len());
         }
-        assert!(shared.motion(4, 4));
+        assert!(shared.motion(Pos::new(4, 4)));
         assert_eq!(shared.lock().0, [(1, 1), (4, 4)]);
         // A command that cannot be sent is not counted.
         drop(rx);
         assert!(tx.send(Cmd::Leave).is_err());
-        assert!(shared.motion(5, 5));
+        assert!(shared.motion(Pos::new(5, 5)));
+    }
+
+    #[test]
+    fn a_position_keeps_its_fractions_unless_moved_onto_a_region() {
+        let s = Screen::new(vec![rect(-1280, 200, 1280, 1024), rect(0, 0, 1920, 1080)]).unwrap();
+        let f = |x, y, frac| Pos { x, y, frac };
+        assert_eq!(s.place(f(1300, 10, (128, 64))), f(20, 10, (128, 64)));
+        // Moved down onto the left monitor's top edge: across kept.
+        assert_eq!(s.place(f(100, 50, (128, 64))), f(-1180, 200, (128, 0)));
+        assert_eq!(one().place(f(1920, 1080, (1, 1))), f(1919, 1079, (0, 0)));
+        assert_eq!(s.place(Pos::new(1300, 10)), Pos::new(20, 10));
+    }
+
+    #[test]
+    fn another_fraction_of_the_same_pixel_goes_in() {
+        let f = |x, y, frac| Pos { x, y, frac };
+        let mut st = State::new(one());
+        run(&mut st, &[Cmd::Enter { x: 0, y: 0 }]);
+        assert_eq!(st.motion(f(10, 10, (128, 0))), Some(f(10, 10, (128, 0))));
+        assert_eq!(st.motion(f(10, 10, (128, 0))), None, "a re-send");
+        assert_eq!(st.motion(f(10, 10, (192, 0))), Some(f(10, 10, (192, 0))));
+        assert_eq!(st.motion(Pos::new(10, 10)), Some(Pos::new(10, 10)));
+        let mut out = Vec::new();
+        st.handle(Cmd::Motion(f(11, 12, (64, 128))), &mut out);
+        assert_eq!(out, [Op::MoveTo { x: 11.25, y: 12.5 }]);
+        // Whole positions go to whole pixels, as before.
+        assert_eq!(Pos::new(-3, 7).move_to(), Op::MoveTo { x: -3.0, y: 7.0 });
+        // With a button held the fractions stay through the picking.
+        run(
+            &mut st,
+            &[Cmd::Button {
+                button: BUTTON_LEFT,
+                down: true,
+            }],
+        );
+        let stroke = [f(20, 0, (1, 0)), f(20, 0, (2, 0)), f(21, 0, (0, 0))];
+        let mut places = Vec::new();
+        assert_eq!(st.path(&stroke, keep(10, 10), &mut places), Picked::Whole);
+        assert_eq!(places, stroke);
+    }
+
+    #[test]
+    fn only_an_injector_that_takes_fractions_asks_for_them() {
+        struct Fine;
+        impl MoveNow for Fine {
+            const FRACTIONS: bool = true;
+            fn move_now(&mut self, _: Pos) -> bool {
+                true
+            }
+        }
+        let (_tx, rx) = cmd_channel();
+        assert!(!Shared::new(Moves(Vec::new()), &rx).fractions());
+        assert!(Shared::new(Fine, &rx).fractions());
+        assert!(Shared::new(None::<Fine>, &rx).fractions());
     }
 
     #[test]
     fn an_injector_not_there_yet_queues_motion() {
         let mut none: Option<Moves> = None;
-        assert!(!none.move_now(1, 1));
+        assert!(!none.move_now(Pos::new(1, 1)));
         let mut some = Some(Moves(Vec::new()));
-        assert!(some.move_now(1, 1));
+        assert!(some.move_now(Pos::new(1, 1)));
     }
 
     #[test]
     fn a_lone_motion_is_mapped_deduped_and_only_inside() {
         let s = Screen::new(vec![rect(-1280, 200, 1280, 1024), rect(0, 0, 1920, 1080)]).unwrap();
         let mut st = State::new(s);
-        assert_eq!(st.motion(1300, 10), None);
+        assert_eq!(st.motion(Pos::new(1300, 10)), None);
         assert_eq!(st.ignored.outside, 1);
         let mut out = Vec::new();
         st.handle(Cmd::Enter { x: 0, y: 200 }, &mut out);
-        assert_eq!(st.motion(1300, 10), Some((20, 10)));
+        assert_eq!(st.motion(Pos::new(1300, 10)), Some(Pos::new(20, 10)));
         // The same place again (a re-send): nothing to inject.
-        assert_eq!(st.motion(1300, 10), None);
+        assert_eq!(st.motion(Pos::new(1300, 10)), None);
         // Clamped onto the nearest region, as `handle` does.
-        assert_eq!(st.motion(100, 50), Some((-1180, 200)));
+        assert_eq!(st.motion(Pos::new(100, 50)), Some(Pos::new(-1180, 200)));
         let mut via_handle = Vec::new();
-        st.handle(Cmd::Motion { x: 1300, y: 10 }, &mut via_handle);
+        st.handle(Cmd::Motion(Pos::new(1300, 10)), &mut via_handle);
         assert_eq!(via_handle, [Op::MoveTo { x: 20.0, y: 10.0 }]);
         st.handle(Cmd::Leave, &mut out);
-        assert_eq!(st.motion(1301, 10), None);
+        assert_eq!(st.motion(Pos::new(1301, 10)), None);
         assert_eq!(st.ignored.outside, 2);
     }
 
     #[test]
     fn coalesce_keeps_last_of_each_motion_run_and_order() {
         let mut cmds = vec![
-            Cmd::Motion { x: 1, y: 1 },
-            Cmd::Motion { x: 2, y: 2 },
+            Cmd::Motion(Pos::new(1, 1)),
+            Cmd::Motion(Pos::new(2, 2)),
             Cmd::Button {
                 button: 1,
                 down: true,
             },
-            Cmd::Motion { x: 3, y: 3 },
-            Cmd::Motion { x: 4, y: 4 },
-            Cmd::Motion { x: 5, y: 5 },
+            Cmd::Motion(Pos::new(3, 3)),
+            Cmd::Motion(Pos::new(4, 4)),
+            Cmd::Motion(Pos::new(5, 5)),
             Cmd::Leave,
-            Cmd::Motion { x: 6, y: 6 },
+            Cmd::Motion(Pos::new(6, 6)),
         ];
         let mut held = cmds.clone();
         let no_button = State::new(one());
@@ -1268,14 +1419,14 @@ mod tests {
         assert_eq!(
             cmds,
             vec![
-                Cmd::Motion { x: 2, y: 2 },
+                Cmd::Motion(Pos::new(2, 2)),
                 Cmd::Button {
                     button: 1,
                     down: true
                 },
-                Cmd::Motion { x: 5, y: 5 },
+                Cmd::Motion(Pos::new(5, 5)),
                 Cmd::Leave,
-                Cmd::Motion { x: 6, y: 6 },
+                Cmd::Motion(Pos::new(6, 6)),
             ]
         );
         let mut none = vec![Cmd::Leave];
@@ -1287,23 +1438,23 @@ mod tests {
         assert_eq!(
             held,
             vec![
-                Cmd::Motion { x: 2, y: 2 },
+                Cmd::Motion(Pos::new(2, 2)),
                 Cmd::Button {
                     button: 1,
                     down: true
                 },
-                Cmd::Motion { x: 3, y: 3 },
-                Cmd::Motion { x: 4, y: 4 },
-                Cmd::Motion { x: 5, y: 5 },
+                Cmd::Motion(Pos::new(3, 3)),
+                Cmd::Motion(Pos::new(4, 4)),
+                Cmd::Motion(Pos::new(5, 5)),
                 Cmd::Leave,
-                Cmd::Motion { x: 6, y: 6 },
+                Cmd::Motion(Pos::new(6, 6)),
             ]
         );
     }
 
     #[test]
     fn a_held_button_keeps_queued_motion_runs_until_it_is_let_go() {
-        let m = |x| Cmd::Motion { x, y: 0 };
+        let m = |x| Cmd::Motion(Pos::new(x, 0));
         let button = |button, down| Cmd::Button { button, down };
         let mut st = State::new(one());
         run(&mut st, &[Cmd::Enter { x: 0, y: 0 }, button(1, true)]);
@@ -1347,10 +1498,7 @@ mod tests {
         assert_eq!(long, vec![m(2), m(5), m(8), m(12)]);
         assert_eq!(coalesce(&mut straight, &st, keep(1, 4)), 12);
         assert_eq!(straight, vec![m(12)]);
-        let corner = |i: i32| Cmd::Motion {
-            x: i.min(6),
-            y: (i - 6).max(0),
-        };
+        let corner = |i: i32| Cmd::Motion(Pos::new(i.min(6), (i - 6).max(0)));
         let mut turn: Vec<Cmd> = (1..13).map(corner).collect();
         assert_eq!(coalesce(&mut turn, &st, keep(1, 4)), 10);
         assert_eq!(turn, vec![corner(6), corner(12)]);
@@ -1547,7 +1695,7 @@ mod tests {
     /// newest of what came waited at most to go in, in µs (while more came
     /// after it); and how many went in.
     fn draw_circle(
-        rule: &mut dyn FnMut(&mut State, &[(i32, i32)], &mut Vec<(i32, i32)>),
+        rule: &mut dyn FnMut(&mut State, &[Pos], &mut Vec<Pos>),
         alone: f64,
         each: f64,
         (stall_every, stall): (usize, f64),
@@ -1555,7 +1703,7 @@ mod tests {
         let (cx, cy, r, rate, n) = (500.0, 500.0, 100.0, 4500.0, 4500);
         let at = |j: usize| {
             let a = std::f64::consts::TAU * 4.0 * j as f64 / rate;
-            (
+            Pos::new(
                 (cx + r * a.cos()).round() as i32,
                 (cy + r * a.sin()).round() as i32,
             )
@@ -1591,7 +1739,7 @@ mod tests {
             if next < n {
                 waited = waited.max(t - came(last));
             }
-            drawn.extend_from_slice(&places);
+            drawn.extend(places.iter().map(|p| p.whole()));
         }
         let mut off = 0.0f64;
         for w in drawn.windows(2) {
@@ -1611,7 +1759,7 @@ mod tests {
         // The rule before: as many as fit in STROKE_BUDGET, evenly spread.
         let before = |each: f64| {
             let most = 1 + (STROKE_BUDGET.as_nanos() as f64 / 1000.0 / each) as usize;
-            move |_: &mut State, points: &[(i32, i32)], out: &mut Vec<(i32, i32)>| {
+            move |_: &mut State, points: &[Pos], out: &mut Vec<Pos>| {
                 out.clear();
                 let k = most.clamp(1, points.len());
                 out.extend((1..=k).map(|j| points[j * points.len() / k - 1]));
@@ -1619,7 +1767,7 @@ mod tests {
         };
         let now = |each: u64| {
             let keep = InputCost::new(us(each)).keep();
-            move |st: &mut State, points: &[(i32, i32)], out: &mut Vec<(i32, i32)>| {
+            move |st: &mut State, points: &[Pos], out: &mut Vec<Pos>| {
                 st.path(points, keep, out);
             }
         };
@@ -1653,7 +1801,7 @@ mod tests {
         }
         // Cheap inputs: every position goes in, as before.
         let mut all = 0;
-        let mut every = |st: &mut State, points: &[(i32, i32)], out: &mut Vec<(i32, i32)>| {
+        let mut every = |st: &mut State, points: &[Pos], out: &mut Vec<Pos>| {
             all += points.len();
             st.path(points, InputCost::new(us(20)).keep(), out);
         };
@@ -1668,15 +1816,16 @@ mod tests {
 
     #[test]
     fn a_path_is_the_newest_alone_unless_a_button_is_held() {
+        let ps = |p: &[(i32, i32)]| p.iter().map(|&p| Pos::from(p)).collect::<Vec<_>>();
         let mut st = State::new(one());
-        let mut out = vec![(9, 9)];
-        let burst = [(1, 1), (2, 2), (2, 2), (4, 4), (5, 5)];
+        let mut out = ps(&[(9, 9)]);
+        let burst = ps(&[(1, 1), (2, 2), (2, 2), (4, 4), (5, 5)]);
         assert_eq!(st.path(&burst, keep(10, 10), &mut out), Picked::Newest);
         assert!(out.is_empty());
         assert_eq!(st.ignored.outside, 1);
         run(&mut st, &[Cmd::Enter { x: 0, y: 0 }]);
         assert_eq!(st.path(&burst, keep(10, 10), &mut out), Picked::Newest);
-        assert_eq!(out, [(5, 5)]);
+        assert_eq!(out, ps(&[(5, 5)]));
         // Held: each, in order, a position the cursor is at already left out.
         run(
             &mut st,
@@ -1685,16 +1834,16 @@ mod tests {
                 down: true,
             }],
         );
-        let more = [(6, 6), (7, 7), (7, 7), (9, 9), (10, 10)];
+        let more = ps(&[(6, 6), (7, 7), (7, 7), (9, 9), (10, 10)]);
         assert_eq!(st.path(&more, keep(10, 10), &mut out), Picked::Whole);
-        assert_eq!(out, [(6, 6), (7, 7), (9, 9), (10, 10)]);
+        assert_eq!(out, ps(&[(6, 6), (7, 7), (9, 9), (10, 10)]));
         // More than fit: where it turns from the cursor, the newest last.
-        let long: Vec<(i32, i32)> = (11..24).map(|i| (i, 0)).collect();
+        let long: Vec<Pos> = (11..24).map(|i| Pos::new(i, 0)).collect();
         assert_eq!(
             st.path(&long, keep(1, 4), &mut out),
             Picked::Shape { short: false }
         );
-        assert_eq!(out, [(11, 0), (23, 0)]);
+        assert_eq!(out, ps(&[(11, 0), (23, 0)]));
         // Let go: the newest alone again.
         run(
             &mut st,
@@ -1703,8 +1852,8 @@ mod tests {
                 down: false,
             }],
         );
-        st.path(&[(30, 0), (31, 0)], keep(10, 10), &mut out);
-        assert_eq!(out, [(31, 0)]);
+        st.path(&ps(&[(30, 0), (31, 0)]), keep(10, 10), &mut out);
+        assert_eq!(out, ps(&[(31, 0)]));
     }
 
     #[test]
@@ -1742,10 +1891,10 @@ mod tests {
     fn a_position_is_injected_again_once_forgotten() {
         let mut st = State::new(one());
         run(&mut st, &[Cmd::Enter { x: 10, y: 20 }]);
-        assert_eq!(st.motion(11, 21), Some((11, 21)));
-        assert_eq!(st.motion(11, 21), None);
+        assert_eq!(st.motion(Pos::new(11, 21)), Some(Pos::new(11, 21)));
+        assert_eq!(st.motion(Pos::new(11, 21)), None);
         st.forget_position();
-        assert_eq!(st.motion(11, 21), Some((11, 21)));
+        assert_eq!(st.motion(Pos::new(11, 21)), Some(Pos::new(11, 21)));
     }
 
     #[test]
@@ -1776,7 +1925,7 @@ mod tests {
         let out = run(
             &mut st,
             &[
-                Cmd::Motion { x: 5, y: 5 },
+                Cmd::Motion(Pos::new(5, 5)),
                 Cmd::Key {
                     code: 30,
                     down: true,
@@ -1790,9 +1939,9 @@ mod tests {
             &mut st,
             &[
                 Cmd::Enter { x: 10, y: 20 },
-                Cmd::Motion { x: 11, y: 21 },
+                Cmd::Motion(Pos::new(11, 21)),
                 Cmd::Leave,
-                Cmd::Motion { x: 12, y: 22 },
+                Cmd::Motion(Pos::new(12, 22)),
             ],
         );
         assert_eq!(
@@ -1813,15 +1962,15 @@ mod tests {
             &mut st,
             &[
                 Cmd::Enter { x: 10, y: 20 },
-                Cmd::Motion { x: 10, y: 20 },
-                Cmd::Motion { x: 11, y: 21 },
-                Cmd::Motion { x: 11, y: 21 },
+                Cmd::Motion(Pos::new(10, 20)),
+                Cmd::Motion(Pos::new(11, 21)),
+                Cmd::Motion(Pos::new(11, 21)),
                 // Both land on the right edge.
-                Cmd::Motion { x: 1919, y: 21 },
-                Cmd::Motion { x: 1930, y: 21 },
+                Cmd::Motion(Pos::new(1919, 21)),
+                Cmd::Motion(Pos::new(1930, 21)),
                 Cmd::Leave,
                 Cmd::Enter { x: 1919, y: 21 },
-                Cmd::Motion { x: 1919, y: 21 },
+                Cmd::Motion(Pos::new(1919, 21)),
             ],
         );
         assert_eq!(
@@ -1836,7 +1985,7 @@ mod tests {
         );
         // A new screen layout may have moved the cursor: the next position
         // goes in even when it is the same.
-        let back = [Cmd::Motion { x: 11, y: 21 }];
+        let back = [Cmd::Motion(Pos::new(11, 21))];
         assert_eq!(run(&mut st, &back), vec![Op::MoveTo { x: 11.0, y: 21.0 }]);
         st.set_screen(one());
         assert_eq!(run(&mut st, &back), vec![Op::MoveTo { x: 11.0, y: 21.0 }]);

@@ -54,8 +54,8 @@ use proto::status::Status;
 use crate::ClientError;
 use crate::cliplink::ClipLink;
 use crate::inject::{
-    Cmd, CmdReceiver, Ignored, InputCost, MoveNow, Op, Picked, Rect, Screen, Shared, State, Tally,
-    apply_turns, cmd_channel, coalesce,
+    Cmd, CmdReceiver, Ignored, InputCost, MoveNow, Op, Picked, Pos, Rect, Screen, Shared, State,
+    Tally, apply_turns, cmd_channel, coalesce,
 };
 use crate::session::{Event, InjectorHandle};
 use crate::winmap::{self, Input, Repeating};
@@ -328,7 +328,7 @@ struct Injector {
     /// What one input takes `SendInput` here, averaged as it goes.
     cost: InputCost,
     /// Kept from path to path, so a path allocates only when it is longer.
-    places: Vec<(i32, i32)>,
+    places: Vec<Pos>,
     records: Vec<INPUT>,
     /// Hides the cursor while it is away (the user's client only).
     cover: Option<Cover>,
@@ -647,8 +647,8 @@ impl MoveNow for Injector {
     /// One `SendInput` of one absolute move, as `apply` does for a lone
     /// motion, with no allocation. A failed `SendInput` (another desktop is
     /// active) is logged and not retried, as in `apply`.
-    fn move_now(&mut self, x: i32, y: i32) -> bool {
-        let Some((x, y)) = self.state.state.motion(x, y) else {
+    fn move_now(&mut self, p: Pos) -> bool {
+        let Some(Pos { x, y, .. }) = self.state.state.motion(p) else {
             return true;
         };
         self.moves += 1;
@@ -670,7 +670,7 @@ impl MoveNow for Injector {
     /// keeps: the newest is at most [`crate::inject::SHAPE_BUDGET`] later
     /// than alone. None of them is merged with the others in the window's
     /// mouse messages ([`winmap::uncoalesced`]).
-    fn path_now(&mut self, points: &[(i32, i32)]) -> bool {
+    fn path_now(&mut self, points: &[Pos]) -> bool {
         let mut places = std::mem::take(&mut self.places);
         let mut records = std::mem::take(&mut self.records);
         let picked = self.state.state.path(points, self.cost.keep(), &mut places);
@@ -681,7 +681,7 @@ impl MoveNow for Injector {
             self.stroke_short += u64::from(short);
         }
         records.clear();
-        for &(x, y) in &places {
+        for &Pos { x, y, .. } in &places {
             self.inputs.clear();
             let op = Op::MoveTo {
                 x: x as f32,

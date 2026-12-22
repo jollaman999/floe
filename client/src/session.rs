@@ -22,7 +22,7 @@ use proto::{
 use crate::cliplink::ClipLink;
 use crate::drag::{self, DragHost};
 use crate::drag_out::{self, DragOut, Pointer};
-use crate::inject::{Cmd, CmdSender, DirectMotion, Screen};
+use crate::inject::{Cmd, CmdSender, DirectMotion, Pos, Screen};
 use crate::{ClientConfig, ClientError};
 use proto::sock::PrivateClone;
 
@@ -1246,7 +1246,7 @@ impl MotionStats {
 
 /// How many of `path` (oldest first) are at the position of the one before
 /// them, `before` being the last of the previous read.
-fn repeats(before: Option<(i32, i32)>, path: &[(i32, i32)]) -> u64 {
+fn repeats<P: Copy + PartialEq>(before: Option<P>, path: &[P]) -> u64 {
     let mut prev = before;
     path.iter().filter(|&&p| prev.replace(p) == Some(p)).count() as u64
 }
@@ -1365,6 +1365,16 @@ fn nothing_came(e: &io::Error) -> bool {
     )
 }
 
+/// The `x` of the keepalives: they ask for positions with fractions where
+/// the injector puts them in.
+fn keepalive_x(direct: Option<&dyn DirectMotion>) -> i32 {
+    if direct.is_some_and(|d| d.fractions()) {
+        proto::KEEPALIVE_FRACTIONS
+    } else {
+        0
+    }
+}
+
 fn motion_loop(
     mut rx: MotionReceiver,
     mut keepalive: MotionSender,
@@ -1380,6 +1390,7 @@ fn motion_loop(
         return;
     }
     let mut next_keepalive = Instant::now();
+    let keepalive_x = keepalive_x(direct.as_deref());
     let mut stats = MotionStats::default();
     let mut interval_start = Instant::now();
     let (mut stale_seen, mut bad_seen) = (0, 0);
@@ -1402,7 +1413,7 @@ fn motion_loop(
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
         if now >= next_keepalive {
-            if let Err(e) = keepalive.send(0, 0) {
+            if let Err(e) = keepalive.send(keepalive_x, 0) {
                 log(format!("motion keepalive: {e}"));
             }
             next_keepalive = now + KEEPALIVE_EVERY;
@@ -1434,12 +1445,12 @@ fn motion_loop(
                     log(first_motion_note(from, server));
                 }
                 last_motion = Some(Instant::now());
-                let (latest, superseded) = drain_newest(&mut rx, (m.x, m.y), &mut path);
+                let (latest, superseded) = drain_newest(&mut rx, m.into(), &mut path);
                 stats.accepted += 1 + superseded;
                 stats.superseded += superseded;
                 stats.repeated += repeats(last_pos, &path);
                 last_pos = Some(latest);
-                let (x, y) = latest;
+                let (x, y) = latest.whole();
                 pointer.moved(x, y);
                 if !put_in(&path, cmds.button_held(), direct.as_deref(), &cmds) {
                     return;
@@ -1478,22 +1489,14 @@ fn motion_loop(
 /// so a stroke in a paint program keeps its shape. Injected right here when
 /// nothing sent before waits for the injector thread; queued behind it
 /// otherwise. False when the injector is gone.
-fn put_in(
-    path: &[(i32, i32)],
-    held: bool,
-    direct: Option<&dyn DirectMotion>,
-    cmds: &CmdSender,
-) -> bool {
-    let Some(&(x, y)) = path.last() else {
+fn put_in(path: &[Pos], held: bool, direct: Option<&dyn DirectMotion>, cmds: &CmdSender) -> bool {
+    let Some(&p) = path.last() else {
         return true;
     };
     if !held || path.len() == 1 {
-        return direct.is_some_and(|d| d.motion(x, y)) || cmds.send(Cmd::Motion { x, y }).is_ok();
+        return direct.is_some_and(|d| d.motion(p)) || cmds.send(Cmd::Motion(p)).is_ok();
     }
-    direct.is_some_and(|d| d.path(path))
-        || path
-            .iter()
-            .all(|&(x, y)| cmds.send(Cmd::Motion { x, y }).is_ok())
+    direct.is_some_and(|d| d.path(path)) || path.iter().all(|&p| cmds.send(Cmd::Motion(p)).is_ok())
 }
 
 /// Reads whatever accepted datagrams are already waiting and returns the newest
@@ -1505,19 +1508,15 @@ fn put_in(
 /// one that finds none, where switching the socket to non-blocking and back
 /// cost two more system calls per motion.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn drain_newest(
-    rx: &mut MotionReceiver,
-    first: (i32, i32),
-    path: &mut Vec<(i32, i32)>,
-) -> ((i32, i32), u64) {
+fn drain_newest(rx: &mut MotionReceiver, first: Pos, path: &mut Vec<Pos>) -> (Pos, u64) {
     path.clear();
     path.push(first);
     let mut latest = first;
     let mut superseded = 0;
-    let mut buf = [0u8; proto::MOTION_PACKET_LEN + 1];
+    let mut buf = [0u8; proto::MOTION_PACKET_MAX + 1];
     while let Some(n) = recv_waiting(rx.socket(), &mut buf) {
         if let Some(m) = rx.accept(&buf[..n]) {
-            latest = (m.x, m.y);
+            latest = m.into();
             path.push(latest);
             superseded += 1;
         }
@@ -1565,18 +1564,14 @@ fn recv_waiting(socket: &UdpSocket, buf: &mut [u8]) -> Option<usize> {
 /// (`FIONREAD`) and reading only then costs one system call per motion,
 /// where switching the socket to non-blocking and back cost three.
 #[cfg(windows)]
-fn drain_newest(
-    rx: &mut MotionReceiver,
-    first: (i32, i32),
-    path: &mut Vec<(i32, i32)>,
-) -> ((i32, i32), u64) {
+fn drain_newest(rx: &mut MotionReceiver, first: Pos, path: &mut Vec<Pos>) -> (Pos, u64) {
     use std::os::windows::io::AsRawSocket;
     use windows_sys::Win32::Networking::WinSock::{FIONREAD, SOCKET, ioctlsocket};
     path.clear();
     path.push(first);
     let mut latest = first;
     let mut superseded = 0;
-    let mut buf = [0u8; proto::MOTION_PACKET_LEN + 1];
+    let mut buf = [0u8; proto::MOTION_PACKET_MAX + 1];
     loop {
         let mut waiting = 0u32;
         // SAFETY: a valid socket handle and a pointer to a live u32.
@@ -1596,7 +1591,7 @@ fn drain_newest(
             break;
         };
         if let Some(m) = rx.accept(&buf[..n]) {
-            latest = (m.x, m.y);
+            latest = m.into();
             path.push(latest);
             superseded += 1;
         }
@@ -1608,11 +1603,7 @@ fn drain_newest(
 /// position with how many were passed over; `path` gets every position, the
 /// first and the newest included.
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn drain_newest(
-    rx: &mut MotionReceiver,
-    first: (i32, i32),
-    path: &mut Vec<(i32, i32)>,
-) -> ((i32, i32), u64) {
+fn drain_newest(rx: &mut MotionReceiver, first: Pos, path: &mut Vec<Pos>) -> (Pos, u64) {
     path.clear();
     path.push(first);
     let mut latest = first;
@@ -1621,7 +1612,7 @@ fn drain_newest(
         return (latest, 0);
     }
     while let Ok((m, _)) = rx.recv() {
-        latest = (m.x, m.y);
+        latest = m.into();
         path.push(latest);
         superseded += 1;
     }
@@ -1716,17 +1707,57 @@ mod tests {
         path: &mut Vec<(i32, i32)>,
         done: impl Fn(&MotionReceiver, (i32, i32)) -> bool,
     ) -> ((i32, i32), u64) {
+        let (latest, superseded, fine) = drain_fine_until(rx, first.into(), done);
+        path.clear();
+        path.extend(fine.iter().map(|p| p.whole()));
+        (latest.whole(), superseded)
+    }
+
+    /// [`drain_until`] with the fractions.
+    fn drain_fine_until(
+        rx: &mut MotionReceiver,
+        first: Pos,
+        done: impl Fn(&MotionReceiver, (i32, i32)) -> bool,
+    ) -> (Pos, u64, Vec<Pos>) {
         let deadline = Instant::now() + Duration::from_secs(1);
-        let (mut latest, mut superseded) = drain_newest(rx, first, path);
+        let mut path = Vec::new();
+        let (mut latest, mut superseded) = drain_newest(rx, first, &mut path);
         let mut more = Vec::new();
-        while !done(rx, latest) && Instant::now() < deadline {
+        while !done(rx, latest.whole()) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(1));
             let (l, s) = drain_newest(rx, latest, &mut more);
             path.extend_from_slice(&more[1..]);
             latest = l;
             superseded += s;
         }
-        (latest, superseded)
+        (latest, superseded, path)
+    }
+
+    #[test]
+    fn drain_takes_both_kinds_of_datagram_with_their_fractions() {
+        let (mut rx, key, tx, to) = motion_pair();
+        for p in [
+            &key.seal_fine(0, 0, 10, 1, (128, 0))[..],
+            &key.seal(1, 0, 11, 1),
+            &key.seal_fine(2, 0, 11, 1, (3, 250)),
+        ] {
+            tx.send_to(p, to).unwrap();
+        }
+        let (first, _) = rx.recv().unwrap();
+        let all_in = |_: &MotionReceiver, at: (i32, i32)| at == (11, 1);
+        let (latest, superseded, path) = drain_fine_until(&mut rx, first.into(), all_in);
+        let fine = |x, y, frac| Pos { x, y, frac };
+        assert_eq!(superseded, 2);
+        assert_eq!(latest, fine(11, 1, (3, 250)));
+        assert_eq!(
+            path,
+            [
+                fine(10, 1, (128, 0)),
+                Pos::new(11, 1),
+                fine(11, 1, (3, 250))
+            ]
+        );
+        assert_eq!(repeats(None, &path), 0, "another fraction is no repeat");
     }
 
     #[test]
@@ -1759,8 +1790,12 @@ mod tests {
 
         // Nothing waiting: the drain returns at once with the position given.
         let t = Instant::now();
-        assert_eq!(drain_newest(&mut rx, (14, 1), &mut path), ((14, 1), 0));
-        assert_eq!(path, [(14, 1)]);
+        let mut fine = Vec::new();
+        assert_eq!(
+            drain_newest(&mut rx, Pos::new(14, 1), &mut fine),
+            (Pos::new(14, 1), 0)
+        );
+        assert_eq!(fine, [Pos::new(14, 1)]);
         assert!(
             t.elapsed() < Duration::from_millis(100),
             "{:?}",
@@ -1832,7 +1867,7 @@ mod tests {
         assert_eq!(repeats(Some((5, 5)), &[(6, 5)]), 0);
         assert_eq!(repeats(Some((1, 1)), &[(2, 2), (2, 2), (3, 3), (3, 3)]), 2);
         assert_eq!(repeats(Some((2, 2)), &[(2, 2), (3, 3), (2, 2)]), 1);
-        assert_eq!(repeats(None, &[]), 0);
+        assert_eq!(repeats::<Pos>(None, &[]), 0);
     }
 
     #[test]
@@ -2354,7 +2389,7 @@ mod tests {
         let motions: Vec<(i32, i32)> = got
             .iter()
             .filter_map(|c| match c {
-                Cmd::Motion { x, y } => Some((*x, *y)),
+                Cmd::Motion(p) => Some(p.whole()),
                 _ => None,
             })
             .collect();
@@ -2437,56 +2472,71 @@ mod tests {
     struct Log(Vec<Cmd>);
 
     impl crate::inject::MoveNow for Log {
-        fn move_now(&mut self, x: i32, y: i32) -> bool {
-            self.0.push(Cmd::Motion { x, y });
+        fn move_now(&mut self, p: Pos) -> bool {
+            self.0.push(Cmd::Motion(p));
             true
         }
 
-        fn path_now(&mut self, points: &[(i32, i32)]) -> bool {
-            self.0
-                .extend(points.iter().map(|&(x, y)| Cmd::Motion { x, y }));
+        fn path_now(&mut self, points: &[Pos]) -> bool {
+            self.0.extend(points.iter().map(|&p| Cmd::Motion(p)));
             true
         }
     }
 
     #[test]
+    fn the_keepalives_ask_for_fractions_only_where_they_go_in() {
+        use crate::inject::{MoveNow, Shared, cmd_channel};
+        struct Fine;
+        impl MoveNow for Fine {
+            const FRACTIONS: bool = true;
+            fn move_now(&mut self, _: Pos) -> bool {
+                true
+            }
+        }
+        let (_tx, rx) = cmd_channel();
+        assert_eq!(keepalive_x(None), 0);
+        assert_eq!(keepalive_x(Some(&Shared::new(Log(Vec::new()), &rx))), 0);
+        let fine = Shared::new(Fine, &rx);
+        assert_eq!(keepalive_x(Some(&fine)), proto::KEEPALIVE_FRACTIONS);
+    }
+
+    #[test]
     fn positions_that_came_at_once_all_go_in_only_while_a_button_is_held() {
         use crate::inject::{Shared, cmd_channel};
-        let motions = |p: &[(i32, i32)]| -> Vec<Cmd> {
-            p.iter().map(|&(x, y)| Cmd::Motion { x, y }).collect()
-        };
-        let burst = [(1, 1), (2, 2), (3, 3), (4, 4)];
+        let motions = |p: &[Pos]| -> Vec<Cmd> { p.iter().map(|&p| Cmd::Motion(p)).collect() };
+        let ps = |p: &[(i32, i32)]| -> Vec<Pos> { p.iter().map(|&p| Pos::from(p)).collect() };
+        let burst = ps(&[(1, 1), (2, 2), (3, 3), (4, 4)]);
         let (tx, rx) = cmd_channel();
         let shared = Shared::new(Log(Vec::new()), &rx);
         let direct: Option<&dyn DirectMotion> = Some(&shared);
 
         // No button: the newest alone, as before.
         assert!(put_in(&burst, false, direct, &tx));
-        assert_eq!(shared.lock().0, motions(&[(4, 4)]));
+        assert_eq!(shared.lock().0, motions(&ps(&[(4, 4)])));
         // A button held: every position, oldest first.
         shared.lock().0.clear();
         assert!(put_in(&burst, true, direct, &tx));
         assert_eq!(shared.lock().0, motions(&burst));
         // One position alone goes in as a motion.
         shared.lock().0.clear();
-        assert!(put_in(&[(5, 5)], true, direct, &tx));
-        assert_eq!(shared.lock().0, motions(&[(5, 5)]));
+        assert!(put_in(&ps(&[(5, 5)]), true, direct, &tx));
+        assert_eq!(shared.lock().0, motions(&ps(&[(5, 5)])));
         assert!(rx.try_iter().next().is_none());
 
         // Queued behind a command not applied yet: the same, in the queue.
         tx.send(Cmd::Leave).unwrap();
         assert!(put_in(&burst, false, direct, &tx));
         assert!(put_in(&burst, true, direct, &tx));
-        let mut want = vec![Cmd::Leave, Cmd::Motion { x: 4, y: 4 }];
+        let mut want = vec![Cmd::Leave, Cmd::Motion(Pos::new(4, 4))];
         want.extend(motions(&burst));
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), want);
-        assert_eq!(shared.lock().0, motions(&[(5, 5)]));
+        assert_eq!(shared.lock().0, motions(&ps(&[(5, 5)])));
 
         // No injector on the motion thread (macOS): the queue too.
         let (tx, rx) = cmd_channel();
         assert!(put_in(&burst, false, None, &tx));
         assert!(put_in(&burst, true, None, &tx));
-        let mut want = vec![Cmd::Motion { x: 4, y: 4 }];
+        let mut want = vec![Cmd::Motion(Pos::new(4, 4))];
         want.extend(motions(&burst));
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), want);
         drop(rx);
@@ -2555,7 +2605,7 @@ mod tests {
         let motions: Vec<(i32, i32)> = got
             .iter()
             .filter_map(|c| match c {
-                Cmd::Motion { x, y } => Some((*x, *y)),
+                Cmd::Motion(p) => Some(p.whole()),
                 _ => None,
             })
             .collect();
