@@ -913,7 +913,11 @@ impl Connection {
 
     fn shutdown(&self) {
         if let Err(e) = self.stream.shutdown(Shutdown::Both) {
-            log(format!("shutting the connection to the server down: {e}"));
+            // A connection the server closed, or one shut down before, is
+            // not connected any more; that is said only in the debug log.
+            if e.kind() != io::ErrorKind::NotConnected || proto::status::verbose() {
+                log(format!("shutting the connection to the server down: {e}"));
+            }
         }
     }
 
