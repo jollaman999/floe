@@ -2,9 +2,11 @@
 //! Objective-C runtime.
 //!
 //! Read and written: plain text (`public.utf8-plain-text`), HTML
-//! (`public.html`) and PNG (`public.png`). Files the peer copied are put as
-//! file URLs, for Finder to paste; files copied here are not read, nor an
-//! image only on the pasteboard as TIFF. The pasteboard has no change
+//! (`public.html`) and PNG (`public.png`). An image on the pasteboard as TIFF
+//! only (`public.tiff`, as Safari copies one) is read as PNG, unless file
+//! URLs are there too (Finder puts the files' icons as TIFF). Files the peer
+//! copied are put as file URLs, for Finder to paste; files copied here are
+//! not read. The pasteboard has no change
 //! notification; a thread compares its change count four times a second.
 //! Changes this side made are not reported. A change leaving no type is a
 //! pasteboard emptied ([`Gate::emptied`]); one with a type of
@@ -20,7 +22,9 @@ use std::time::Duration;
 
 use crate::convert::{normalize_html, normalize_text};
 use crate::files::{self, MIME_FILES};
-use crate::{ClipError, Clipboard, Formats, Gate, MIME_HTML, MIME_PNG, MIME_TEXT, OnChange, mark};
+use crate::{
+    ClipError, Clipboard, Formats, Gate, MIME_HTML, MIME_PNG, MIME_TEXT, OnChange, bitmap, mark,
+};
 
 type Id = *mut c_void;
 type Sel = *mut c_void;
@@ -39,9 +43,15 @@ unsafe extern "C" {
     static NSPasteboardTypeString: Id;
     static NSPasteboardTypeHTML: Id;
     static NSPasteboardTypePNG: Id;
+    static NSPasteboardTypeTIFF: Id;
 }
 
 const POLL: Duration = Duration::from_millis(250);
+
+const TYPE_TIFF: &str = "public.tiff";
+const TYPE_FILE_URL: &str = "public.file-url";
+/// `NSBitmapImageFileTypePNG`.
+const BITMAP_FILE_TYPE_PNG: usize = 4;
 
 /// `objc_msgSend` with the signature of the method called. The runtime
 /// entry point has none of its own and must be called through the right one.
@@ -147,7 +157,64 @@ unsafe fn type_names(pb: Id) -> Vec<String> {
     }
 }
 
-/// What the pasteboard holds in the three types, and its change count.
+/// Whether the image is read from the TIFF: there is one, no PNG was read,
+/// and no file URLs are there, whose icons the TIFF would be.
+fn takes_tiff(names: &[String], formats: &Formats) -> bool {
+    names.iter().any(|n| n == TYPE_TIFF)
+        && !names.iter().any(|n| n == TYPE_FILE_URL)
+        && !formats.iter().any(|(m, _)| m == MIME_PNG)
+}
+
+/// The first image of the pasteboard's TIFF as PNG, `None` without a TIFF.
+/// One over [`bitmap::MAX_IMAGE_PIXELS`] is refused before it is encoded.
+///
+/// # Safety
+/// Calls into the Objective-C runtime; keep a [`Pool`] alive around it.
+unsafe fn tiff_png(pb: Id) -> Result<Option<Vec<u8>>, ClipError> {
+    unsafe {
+        let tiff = msg!(Id; pb, c"dataForType:", NSPasteboardTypeTIFF => Id);
+        if tiff.is_null() {
+            return Ok(None);
+        }
+        let [rep_class, dict_class] =
+            [c"NSBitmapImageRep", c"NSDictionary"].map(|c| objc_getClass(c.as_ptr()));
+        if rep_class.is_null() || dict_class.is_null() {
+            return Err(ClipError::Os(
+                "no NSBitmapImageRep or NSDictionary class".into(),
+            ));
+        }
+        let rep = msg!(Id; rep_class, c"imageRepWithData:", tiff => Id);
+        if rep.is_null() {
+            return Err(ClipError::Image("the TIFF cannot be read".into()));
+        }
+        let width = msg!(isize; rep, c"pixelsWide");
+        let height = msg!(isize; rep, c"pixelsHigh");
+        if width <= 0
+            || height <= 0
+            || (width as u64).saturating_mul(height as u64) > bitmap::MAX_IMAGE_PIXELS
+        {
+            return Err(ClipError::Image(format!(
+                "{width}x{height} is empty or too large"
+            )));
+        }
+        let properties = msg!(Id; dict_class, c"dictionary");
+        let png = msg!(Id; rep, c"representationUsingType:properties:",
+            BITMAP_FILE_TYPE_PNG => usize, properties => Id);
+        if png.is_null() {
+            return Err(ClipError::Image("the TIFF cannot be made a PNG".into()));
+        }
+        let len = msg!(usize; png, c"length");
+        let bytes = msg!(*const u8; png, c"bytes");
+        if bytes.is_null() || len == 0 {
+            return Ok(None);
+        }
+        Ok(Some(std::slice::from_raw_parts(bytes, len).to_vec()))
+    }
+}
+
+/// What the pasteboard holds in the three types, and its change count. An
+/// image only there as TIFF is read as PNG (see [`takes_tiff`]); the PNG,
+/// not the TIFF, is held to the size limit.
 fn read() -> Result<(Read, isize), ClipError> {
     let max = proto::MAX_FRAME_LEN;
     let _pool = Pool::new();
@@ -195,6 +262,19 @@ fn read() -> Result<(Read, isize), ClipError> {
         if let Some(m) = secret {
             let text = formats.pop().map(|(_, t)| t).unwrap_or_default();
             return Ok((Read::Secret(m, text), count));
+        }
+        if takes_tiff(&names, &formats) {
+            match tiff_png(pb) {
+                Ok(Some(png)) if png.len() > max => {
+                    return Err(ClipError::TooLarge {
+                        len: png.len(),
+                        max,
+                    });
+                }
+                Ok(Some(png)) => formats.push((MIME_PNG.to_owned(), png)),
+                Ok(None) => {}
+                Err(e) => eprintln!("clip: pasteboard TIFF: {e}"),
+            }
         }
         Ok((Read::Formats(formats), count))
     }
@@ -531,6 +611,94 @@ mod tests {
         put_raw(&[("public.utf8-plain-text", b"theirs")]);
         assert_eq!(cb.clear(crate::fingerprint(&mine).unwrap()), Ok(false));
         assert!(matches!(read().unwrap().0, Read::Formats(f) if f == text("theirs")));
+    }
+
+    #[test]
+    fn the_tiff_is_taken_without_a_png_or_file_urls() {
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let png = vec![(MIME_PNG.to_owned(), b"png".to_vec())];
+        let text = vec![(MIME_TEXT.to_owned(), b"text".to_vec())];
+        assert!(takes_tiff(&names(&[TYPE_TIFF]), &Formats::new()));
+        assert!(takes_tiff(
+            &names(&["public.utf8-plain-text", TYPE_TIFF]),
+            &text
+        ));
+        assert!(!takes_tiff(&names(&[TYPE_TIFF, "public.png"]), &png));
+        assert!(!takes_tiff(
+            &names(&[TYPE_FILE_URL, TYPE_TIFF]),
+            &Formats::new()
+        ));
+        assert!(!takes_tiff(&names(&["public.png"]), &Formats::new()));
+    }
+
+    /// `png` as a TIFF file, made by sips as another program would.
+    fn tiff_of(png: &[u8], dir: &std::path::Path) -> Vec<u8> {
+        let (a, b) = (dir.join("a.png"), dir.join("a.tiff"));
+        fs::write(&a, png).unwrap();
+        let out = Command::new("sips")
+            .args(["-s", "format", "tiff"])
+            .arg(&a)
+            .arg("--out")
+            .arg(&b)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        fs::read(&b).unwrap()
+    }
+
+    /// An image only on the pasteboard as TIFF is reported as PNG; one
+    /// beside a PNG is read from the PNG, and one beside file URLs (their
+    /// icons) is not read. Ignored: it takes the pasteboard of whoever runs
+    /// it. CI runs it.
+    #[test]
+    #[ignore]
+    fn an_image_only_there_as_tiff_is_read_as_png() {
+        let dir = std::env::temp_dir().join(format!("floe-mac-tiff-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let png = crate::bitmap::tests::sample_png(6, 4, 255);
+        let tiff = tiff_of(&png, &dir);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(tiff.starts_with(b"MM\0*") || tiff.starts_with(b"II*\0"));
+
+        let got: Arc<Mutex<Vec<Formats>>> = Arc::default();
+        let mut cb = MacClipboard::new().unwrap();
+        let g = got.clone();
+        cb.watch(Box::new(move |f| {
+            g.lock().unwrap().push(f);
+            true
+        }));
+        put_raw(&[(TYPE_TIFF, &tiff)]);
+        for _ in 0..40 {
+            if !got.lock().unwrap().is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        let got = got.lock().unwrap().clone();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].len(), 1);
+        assert_eq!(got[0][0].0, MIME_PNG);
+        assert_eq!(
+            crate::bitmap::png_pixels(&got[0][0].1).unwrap(),
+            crate::bitmap::png_pixels(&png).unwrap()
+        );
+
+        let other = crate::bitmap::tests::sample_png(3, 2, 255);
+        put_raw(&[("public.png", &other), (TYPE_TIFF, &tiff)]);
+        let png_only = vec![(MIME_PNG.to_owned(), other)];
+        assert!(matches!(read().unwrap().0, Read::Formats(f) if f == png_only));
+
+        put_raw(&[
+            (TYPE_FILE_URL, b"file:///tmp/a.png"),
+            ("public.utf8-plain-text", b"a.png"),
+            (TYPE_TIFF, &tiff),
+        ]);
+        let text = vec![(MIME_TEXT.to_owned(), b"a.png".to_vec())];
+        assert!(matches!(read().unwrap().0, Read::Formats(f) if f == text));
     }
 
     /// Ignored: it takes the pasteboard of whoever runs it. CI runs it.
