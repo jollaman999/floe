@@ -1187,10 +1187,17 @@ fn writer_loop(mut writer: ConnWriter, out: &Receiver<Out>, slot: &ClipSlot, sto
 pub(crate) struct MotionStats {
     /// Accepted datagrams.
     pub accepted: u64,
+    /// Accepted but at the position of the one before: the server sends a
+    /// resting cursor's last position again. Not counted in the rate.
+    pub repeated: u64,
     /// Accepted but replaced by a newer one already waiting in the socket.
     pub superseded: u64,
     pub stale: u64,
     pub bad: u64,
+    /// Times the motion thread woke from a [`MOTION_POLL_MOVING`] wait.
+    pub brief_wakes: u64,
+    /// Time spent in those waits and what followed them.
+    pub brief: Duration,
 }
 
 impl MotionStats {
@@ -1199,12 +1206,85 @@ impl MotionStats {
         if *self == MotionStats::default() {
             return None;
         }
-        let rate = (self.accepted as f64 / secs.max(1e-3)).round() as u64;
-        Some(format!(
-            "motion {rate}/s (superseded {}, dropped stale {}, bad {})",
-            self.superseded, self.stale, self.bad
-        ))
+        let moves = self.accepted.saturating_sub(self.repeated);
+        let rate = (moves as f64 / secs.max(1e-3)).round() as u64;
+        let mut line = format!(
+            "motion {rate}/s (repeated {}, superseded {}, dropped stale {}, bad {})",
+            self.repeated, self.superseded, self.stale, self.bad
+        );
+        if self.brief_wakes > 0 {
+            let wakes = self.brief_wakes as f64 / self.brief.as_secs_f64().max(1e-3);
+            line.push_str(&format!(
+                ", woke {}/s waiting {} ms",
+                wakes.round() as u64,
+                MOTION_POLL_MOVING.as_millis()
+            ));
+        }
+        Some(line)
     }
+}
+
+/// How many of `path` (oldest first) are at the position of the one before
+/// them, `before` being the last of the previous read.
+fn repeats(before: Option<(i32, i32)>, path: &[(i32, i32)]) -> u64 {
+    let mut prev = before;
+    path.iter().filter(|&&p| prev.replace(p) == Some(p)).count() as u64
+}
+
+/// Holds the system timer at 1 ms through `set` while the pointer moves
+/// here, so the motion socket's 1 ms receive timeout is not rounded up to
+/// the default tick (15.6 ms on Windows). A hold is let go once: when the
+/// pointer rests, or when this is dropped as the motion thread ends.
+#[cfg(any(windows, test))]
+struct FineTimer<F: FnMut(bool) -> bool> {
+    /// Asks for (true) or lets go of (false) the 1 ms timer; true when done.
+    set: F,
+    held: bool,
+}
+
+#[cfg(any(windows, test))]
+impl<F: FnMut(bool) -> bool> FineTimer<F> {
+    fn new(set: F) -> Self {
+        FineTimer { set, held: false }
+    }
+
+    fn hold(&mut self, on: bool) {
+        if on != self.held {
+            let done = (self.set)(on);
+            self.held = on && done;
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+impl<F: FnMut(bool) -> bool> Drop for FineTimer<F> {
+    fn drop(&mut self) {
+        self.hold(false);
+    }
+}
+
+/// `timeBeginPeriod(1)` or `timeEndPeriod(1)`; false (logged) when refused.
+#[cfg(windows)]
+fn timer_period(fine: bool) -> bool {
+    use windows_sys::Win32::Media::{TIMERR_NOERROR, timeBeginPeriod, timeEndPeriod};
+    // SAFETY: plain calls with a number; every begin is matched by one end
+    // (see `FineTimer`).
+    let r = unsafe {
+        if fine {
+            timeBeginPeriod(1)
+        } else {
+            timeEndPeriod(1)
+        }
+    };
+    if r != TIMERR_NOERROR {
+        let call = if fine {
+            "timeBeginPeriod"
+        } else {
+            "timeEndPeriod"
+        };
+        log(format!("motion: {call}(1) failed ({r})"));
+    }
+    r == TIMERR_NOERROR
 }
 
 /// How long the motion thread waits for the next datagram: briefly while the
@@ -1293,8 +1373,12 @@ fn motion_loop(
     let mut first = true;
     // The positions of a read, kept from read to read.
     let mut path = Vec::new();
+    // The newest position put in, to tell the server's repeats apart.
+    let mut last_pos = None;
     #[cfg(not(target_os = "linux"))]
     let mut wait = MOTION_POLL;
+    #[cfg(windows)]
+    let mut fine = FineTimer::new(timer_period);
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
         if now >= next_keepalive {
@@ -1311,6 +1395,8 @@ fn motion_loop(
         };
         #[cfg(not(target_os = "linux"))]
         if want != wait {
+            #[cfg(windows)]
+            fine.hold(want == MOTION_POLL_MOVING);
             if let Err(e) = rx.socket().set_read_timeout(Some(want)) {
                 log(format!("motion socket: {e}"));
             }
@@ -1331,6 +1417,8 @@ fn motion_loop(
                 let (latest, superseded) = drain_newest(&mut rx, (m.x, m.y), &mut path);
                 stats.accepted += 1 + superseded;
                 stats.superseded += superseded;
+                stats.repeated += repeats(last_pos, &path);
+                last_pos = Some(latest);
                 let (x, y) = latest;
                 pointer.moved(x, y);
                 if !put_in(&path, cmds.button_held(), direct.as_deref(), &cmds) {
@@ -1342,6 +1430,10 @@ fn motion_loop(
                 log(format!("motion socket: {e}"));
                 thread::sleep(Duration::from_millis(100));
             }
+        }
+        if want == MOTION_POLL_MOVING {
+            stats.brief_wakes += 1;
+            stats.brief += now.elapsed();
         }
         let elapsed = interval_start.elapsed();
         if elapsed >= STATS_EVERY {
@@ -1658,15 +1750,67 @@ mod tests {
     fn stats_line_only_with_activity() {
         assert_eq!(MotionStats::default().line(1.0), None);
         let s = MotionStats {
-            accepted: 500,
+            accepted: 503,
+            repeated: 3,
             superseded: 3,
             stale: 2,
             bad: 1,
+            ..MotionStats::default()
         };
         assert_eq!(
             s.line(0.5).unwrap(),
-            "motion 1000/s (superseded 3, dropped stale 2, bad 1)"
+            "motion 1000/s (repeated 3, superseded 3, dropped stale 2, bad 1)"
         );
+        let waking = MotionStats {
+            accepted: 3,
+            repeated: 3,
+            brief_wakes: 640,
+            brief: Duration::from_millis(10_000),
+            ..MotionStats::default()
+        };
+        assert_eq!(
+            waking.line(1.0).unwrap(),
+            "motion 0/s (repeated 3, superseded 0, dropped stale 0, bad 0), woke 64/s waiting 1 ms"
+        );
+    }
+
+    #[test]
+    fn a_position_sent_again_counts_as_repeated_not_as_a_move() {
+        assert_eq!(repeats(None, &[(5, 5)]), 0);
+        assert_eq!(repeats(Some((5, 5)), &[(5, 5)]), 1);
+        assert_eq!(repeats(Some((5, 5)), &[(6, 5)]), 0);
+        assert_eq!(repeats(Some((1, 1)), &[(2, 2), (2, 2), (3, 3), (3, 3)]), 2);
+        assert_eq!(repeats(Some((2, 2)), &[(2, 2), (3, 3), (2, 2)]), 1);
+        assert_eq!(repeats(None, &[]), 0);
+    }
+
+    #[test]
+    fn the_fine_timer_is_let_go_once_for_each_hold() {
+        use std::cell::RefCell;
+        let calls = RefCell::new(Vec::new());
+        {
+            let mut t = FineTimer::new(|on| {
+                calls.borrow_mut().push(on);
+                true
+            });
+            t.hold(false);
+            t.hold(true);
+            t.hold(true);
+            t.hold(false);
+            t.hold(false);
+            t.hold(true);
+        }
+        assert_eq!(*calls.borrow(), [true, false, true, false]);
+
+        let calls = RefCell::new(Vec::new());
+        {
+            let mut t = FineTimer::new(|on| {
+                calls.borrow_mut().push(on);
+                !on
+            });
+            t.hold(true);
+        }
+        assert_eq!(*calls.borrow(), [true], "a refused hold is not let go");
     }
 
     #[test]
