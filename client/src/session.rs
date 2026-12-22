@@ -1337,8 +1337,26 @@ fn ready_within(rx: &MotionReceiver, wait: Duration) -> bool {
     matches!(poll(&mut fds, Some(&timeout)), Ok(n) if n > 0)
 }
 
+/// Windows waits in `WSAPoll`: a `recv` with a 1 ms receive timeout at times
+/// came back only after about 12 ms (16 ms at the default timer), leaving the
+/// datagrams that arrived meanwhile in the socket that long.
+#[cfg(windows)]
+fn ready_within(rx: &MotionReceiver, wait: Duration) -> bool {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{POLLRDNORM, WSAPOLLFD, WSAPoll};
+    let mut fd = WSAPOLLFD {
+        fd: rx.socket().as_raw_socket() as usize,
+        events: POLLRDNORM,
+        revents: 0,
+    };
+    let ms = i32::try_from(wait.as_millis()).unwrap_or(i32::MAX);
+    // SAFETY: one entry, alive for the call.
+    let n = unsafe { WSAPoll(&mut fd, 1, ms) };
+    n > 0 && fd.revents & POLLRDNORM != 0
+}
+
 /// Elsewhere the socket's receive timeout does the waiting.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 fn ready_within(_: &MotionReceiver, _: Duration) -> bool {
     true
 }
@@ -1432,6 +1450,9 @@ fn motion_loop(
         if want != wait {
             #[cfg(windows)]
             fine.hold(want == MOTION_POLL_MOVING);
+            // On Windows `ready_within` waits while the pointer moves; the
+            // receive timeout stays at the idle wait.
+            #[cfg(not(windows))]
             if let Err(e) = rx.socket().set_read_timeout(Some(want)) {
                 log(format!("motion socket: {e}"));
             }
