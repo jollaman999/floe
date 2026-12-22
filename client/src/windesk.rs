@@ -213,8 +213,14 @@ fn steady_raised() -> bool {
     let (before, changing) = (steady.raised(), steady.changing());
     // While a mouse button is held (a drag, a stroke) the turn stays: the
     // side taking it over would start with the button let go of, and the
-    // drag would drop. The change is taken once the buttons are up.
-    if button_held() {
+    // drag would drop. The change is taken once the buttons are up. Not
+    // with a window above the user's level in front: the user's Floe then
+    // reads no button held (the state of a higher process is hidden from
+    // it) while the helper reads it held, so each would wait for the other
+    // and the input would go nowhere; and the user's Floe could not put the
+    // release in anyway. Both sides see that window in front alike, and the
+    // helper takes the turn, button and all.
+    if button_held() && !front_raised() {
         return before;
     }
     let taken = steady.step(raised, Instant::now());
