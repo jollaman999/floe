@@ -586,6 +586,11 @@ pub(crate) trait Capture {
 pub(crate) struct MotionTarget {
     sender: MotionSender,
     peer: Arc<PeerSlot>,
+    /// The socket `sender` sends on, to see whether a send would wait.
+    socket: UdpSocket,
+    /// Takes the socket for one whose send buffer is full, for tests.
+    #[cfg(test)]
+    full: bool,
 }
 
 type Motions = Arc<Mutex<HashMap<u64, MotionTarget>>>;
@@ -603,12 +608,15 @@ const RESEND_AFTER: [Duration; 3] = [
 
 /// Motion sender for the capture, with a thread of its own.
 ///
-/// By default [`MotionOut::send`] only hands the position, with the session
-/// [`MotionOut::select`] chose, to that thread, which sends it, so the
-/// low-level hook that calls it never waits on the socket. When positions
-/// come faster than they go out, they wait in order, up to [`QUEUE_MAX`]:
-/// a client puts in every position of a stroke drawn with a button held,
-/// and one dropped there is a straight line.
+/// By default [`MotionOut::send`], called from a low-level hook or event
+/// tap, sends the position, to the session [`MotionOut::select`] chose, on
+/// the calling thread when that cannot wait: no older position waits for the
+/// thread or is being sent by it, no other thread holds the sessions or the
+/// peer address, and the socket has room for the datagram. Else it hands
+/// the position to the thread, which sends it, so the hook never waits on
+/// the socket. When positions come faster than they go out, they wait in
+/// order, up to [`QUEUE_MAX`]: a client puts in every position of a stroke
+/// drawn with a button held, and one dropped there is a straight line.
 ///
 /// A capture that reads its input in a loop of its own (X11, wlroots, the
 /// portal) calls [`MotionOut::set_direct`] instead: then `send` keeps the
@@ -666,6 +674,9 @@ struct Pending {
     /// Positions are sent by the capture's thread (see
     /// [`MotionOut::set_direct`]).
     direct: bool,
+    /// The thread sends a position with `pending` let go: one sent by
+    /// [`MotionOut::send`] meanwhile would go out before it.
+    sending: bool,
     /// The thread waits without a timeout, so a position sent directly has
     /// to wake it for the re-sends. While it waits for a re-send it is not
     /// woken: it looks at `last` again when it wakes.
@@ -689,6 +700,9 @@ struct MotionShared {
     /// Times the thread woke from waiting, for tests.
     #[cfg(test)]
     wakes: AtomicU64,
+    /// Positions [`MotionOut::send`] sent on the calling thread, for tests.
+    #[cfg(test)]
+    sent_now: AtomicU64,
 }
 
 impl MotionOut {
@@ -734,8 +748,8 @@ impl MotionOut {
         lock(&self.shared.pending).selection += 1;
     }
 
-    /// Queues (x, y) for the selected client after the positions not sent
-    /// yet.
+    /// Sends (x, y) to the selected client now if that cannot wait, else
+    /// queues it after the positions not sent yet.
     pub fn send(&mut self, x: i32, y: i32) {
         let Some(id) = self.current else {
             self.shared.errors.fetch_add(1, Ordering::Relaxed);
@@ -755,6 +769,24 @@ impl MotionOut {
             at: (x, y),
             selection: p.selection,
         };
+        // With `pending` held the thread starts no send of its own: the
+        // re-sends of an older position follow this one.
+        if p.queue.is_empty()
+            && !p.sending
+            && let Some(sent) = send_now(&self.targets, &q)
+        {
+            if sent.is_some() {
+                p.last = Some((q, Instant::now(), 0));
+                if p.idle {
+                    self.shared.ready.notify_one();
+                }
+            }
+            drop(p);
+            #[cfg(test)]
+            self.shared.sent_now.fetch_add(1, Ordering::Relaxed);
+            count_sent(&self.shared, &self.status, sent, false);
+            return;
+        }
         if !p.queue.is_empty() {
             self.shared.behind.fetch_add(1, Ordering::Relaxed);
         }
@@ -846,6 +878,99 @@ fn send_queued(targets: &Motions, q: &Queued) -> Option<bool> {
     })
 }
 
+/// Sends `q` to its session as [`send_queued`] does, but only when nothing
+/// on the way can wait: `None` when another thread holds the sessions or the
+/// peer address, or the socket's send buffer has no room.
+fn send_now(targets: &Motions, q: &Queued) -> Option<Option<bool>> {
+    let mut targets = try_lock(targets)?;
+    let Some(t) = targets.get_mut(&q.id) else {
+        return Some(None);
+    };
+    if t.peer.changed.load(Ordering::Acquire) {
+        let addr = try_lock(&t.peer.addr)?;
+        t.peer.changed.store(false, Ordering::Release);
+        t.sender.set_peer(*addr);
+    }
+    #[cfg(test)]
+    if t.full {
+        return None;
+    }
+    if !writable(&t.socket) {
+        return None;
+    }
+    // A failure to send from the client's address is logged by the next
+    // send of the thread, not here in the hook.
+    Some(Some(t.sender.send(q.at.0, q.at.1).is_ok()))
+}
+
+/// Whether `socket` has room for a datagram now, so sending one does not
+/// wait.
+#[cfg(target_os = "linux")]
+fn writable(socket: &UdpSocket) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec};
+    let mut fds = [PollFd::new(socket, PollFlags::OUT)];
+    let t = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    matches!(rustix::event::poll(&mut fds, Some(&t)), Ok(n) if n > 0)
+        && fds[0].revents().contains(PollFlags::OUT)
+}
+
+/// Whether `socket` has room for a datagram now, so sending one does not
+/// wait.
+#[cfg(windows)]
+fn writable(socket: &UdpSocket) -> bool {
+    use std::os::windows::io::AsRawSocket;
+    /// `WSAPOLLFD`.
+    #[repr(C)]
+    struct PollFd {
+        fd: usize,
+        events: i16,
+        revents: i16,
+    }
+    const POLLWRNORM: i16 = 0x0010;
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn WSAPoll(fds: *mut PollFd, n: u32, timeout: i32) -> i32;
+    }
+    let mut fd = PollFd {
+        fd: socket.as_raw_socket() as usize,
+        events: POLLWRNORM,
+        revents: 0,
+    };
+    // SAFETY: one entry, alive for the call; a timeout of 0 returns at once.
+    let n = unsafe { WSAPoll(&mut fd, 1, 0) };
+    n > 0 && fd.revents & POLLWRNORM != 0
+}
+
+/// Whether `socket` has room for a datagram now, so sending one does not
+/// wait.
+#[cfg(target_os = "macos")]
+fn writable(socket: &UdpSocket) -> bool {
+    use std::ffi::{c_int, c_short, c_uint};
+    use std::os::fd::AsRawFd;
+    /// `struct pollfd`.
+    #[repr(C)]
+    struct PollFd {
+        fd: c_int,
+        events: c_short,
+        revents: c_short,
+    }
+    const POLLOUT: c_short = 0x0004;
+    unsafe extern "C" {
+        fn poll(fds: *mut PollFd, n: c_uint, timeout: c_int) -> c_int;
+    }
+    let mut fd = PollFd {
+        fd: socket.as_raw_fd(),
+        events: POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: one entry, alive for the call; a timeout of 0 returns at once.
+    let n = unsafe { poll(&mut fd, 1, 0) };
+    n > 0 && fd.revents & POLLOUT != 0
+}
+
 /// Counts a send, or a re-send when `again`.
 fn count_sent(shared: &MotionShared, status: &Status, sent: Option<bool>, again: bool) {
     match (sent, again) {
@@ -908,9 +1033,11 @@ fn motion_loop(shared: &MotionShared, targets: &Motions, status: &Status) {
         let sent = if again && p.direct {
             send_queued(targets, &q)
         } else {
+            p.sending = true;
             drop(p);
             let sent = send_queued(targets, &q);
             p = lock(&shared.pending);
+            p.sending = false;
             sent
         };
         if !again {
@@ -959,11 +1086,13 @@ mod motion_tests {
         let client = client.join().unwrap();
         let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
         let target = MotionTarget {
+            socket: udp.try_clone().unwrap(),
             sender: server.motion_sender(udp, to),
             peer: Arc::new(PeerSlot {
                 changed: AtomicBool::new(false),
                 addr: Mutex::new(to),
             }),
+            full: false,
         };
         let targets = Motions::default();
         lock(&targets).insert(1, target);
@@ -1293,10 +1422,95 @@ mod motion_tests {
         assert!((10..=11).contains(&out.dropped()), "{}", out.dropped());
         assert_eq!(out.send_errors(), 0);
     }
+
+    fn sent_now(out: &MotionOut) -> u64 {
+        out.shared.sent_now.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn a_free_socket_is_writable() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert!(writable(&sock));
+    }
+
+    #[test]
+    fn a_move_goes_out_on_the_calling_thread_when_nothing_can_wait() {
+        let sock = client_socket(Duration::from_millis(300));
+        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let mut rx = client.motion_receiver(sock);
+        out.send(3, 7);
+        assert_eq!(sent_now(&out), 1);
+        assert_eq!(out.sent(), 1);
+        assert!(lock(&out.shared.pending).queue.is_empty());
+        let got = arrivals(&mut rx, &out, 0);
+        // The thread still sends its re-sends.
+        assert_eq!(got.len(), 1 + RESEND_AFTER.len(), "{got:?}");
+        assert!(got.iter().all(|m| (m.x, m.y) == (3, 7)), "{got:?}");
+        assert_eq!(out.send_errors(), 0);
+    }
+
+    #[test]
+    fn a_move_goes_to_the_thread_when_the_socket_is_full() {
+        let sock = client_socket(Duration::from_millis(300));
+        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let mut rx = client.motion_receiver(sock);
+        lock(&out.targets).get_mut(&1).unwrap().full = true;
+        out.send(4, 7);
+        assert_eq!(sent_now(&out), 0);
+        let got = arrivals(&mut rx, &out, 0);
+        assert_eq!(xs(&got), [4], "{got:?}");
+        assert_eq!(out.sent(), 1);
+
+        // Once there is room again it goes out on the calling thread.
+        lock(&out.targets).get_mut(&1).unwrap().full = false;
+        out.send(5, 7);
+        assert_eq!(sent_now(&out), 1);
+    }
+
+    #[test]
+    fn a_move_goes_to_the_thread_while_another_holds_the_sessions() {
+        let sock = client_socket(Duration::from_millis(300));
+        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let mut rx = client.motion_receiver(sock);
+        let targets = out.targets.clone();
+        let held = lock(&targets);
+        let start = Instant::now();
+        out.send(1, 7);
+        out.send(2, 7);
+        assert!(start.elapsed() < Duration::from_millis(50));
+        assert_eq!(sent_now(&out), 0);
+        drop(held);
+        let got = arrivals(&mut rx, &out, 0);
+        assert_eq!(xs(&got), [1, 2], "{got:?}");
+        assert_eq!(out.sent(), 2);
+    }
+
+    #[test]
+    fn a_move_waits_behind_the_one_the_thread_is_sending() {
+        let sock = client_socket(Duration::from_millis(300));
+        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let mut rx = client.motion_receiver(sock);
+        // As the thread marks it while it sends with `pending` let go.
+        lock(&out.shared.pending).sending = true;
+        out.send(8, 7);
+        assert_eq!(sent_now(&out), 0);
+        lock(&out.shared.pending).sending = false;
+        let got = arrivals(&mut rx, &out, 0);
+        assert_eq!(xs(&got), [8], "{got:?}");
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// [`lock`] when no other thread holds `m`, else `None`.
+fn try_lock<T>(m: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
 }
 
 /// What a client's `Hello` said.
@@ -1475,6 +1689,9 @@ pub(crate) fn session(
     let motion = MotionTarget {
         sender,
         peer: peer.clone(),
+        socket: net.udp.try_clone_private()?,
+        #[cfg(test)]
+        full: false,
     };
     let punchers = net.punchers.clone();
     lock(&punchers).insert(
