@@ -168,6 +168,7 @@ Deskflow 的商业构建。
      操作锁屏、UAC 窗口和以管理员身份运行的窗口。拒绝也能正常使用，之后可以在设置窗口
      中安装。
    - macOS：在系统设置 > 隐私与安全性 > 辅助功能中允许 Floe；服务端还要允许输入监控。
+   - 开启了防火墙的 macOS 服务端：询问一次管理员密码，以放行 Floe。
 
    在终端中，`floe install server` 或 `floe install client` 的作用相同（把 `floe` 换成
    下载的文件名）。
@@ -208,8 +209,12 @@ Deskflow 的商业构建。
    - 获得允许之前 Floe 会等待；允许后自动重新启动，菜单栏里出现 Floe 图标。
    - Floe.app 还会询问一次能否显示通知。允许后，正在接收的复制内容的通知上会有取消
      按钮。用 Homebrew 安装的 Floe 不是应用包，没有这个按钮。
+   - 服务端的防火墙：Floe 会加入系统设置 > 网络 > 防火墙 > 选项中的允许列表。如果那里
+     开启了**阻止所有传入连接**，Floe 不会询问，客户端也无法连接，请关闭它。拒绝后不会
+     每次登录都询问；按**重新安装**可再问一次。
    - 卸载：`~/Applications/Floe.app/Contents/MacOS/floe uninstall`；用 Homebrew
-     安装的，先运行 `floe uninstall`，再运行 `brew uninstall floe`。
+     安装的，先运行 `floe uninstall`，再运行 `brew uninstall floe`。防火墙允许列表中的
+     Floe 会保留，请在那里删除。
 
    **终端**
 

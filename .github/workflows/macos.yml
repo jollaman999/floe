@@ -287,6 +287,54 @@ jobs:
           kill $pid
           cat "$log"
           if grep "notifications from Floe.app" "$log"; then exit 1; fi
+      - name: macOS firewall
+        # A server asks once for an administrator password to put Floe's
+        # program in the firewall's list of allowed apps. No one types it
+        # here: the AppleScript Floe would run is run with sudo instead,
+        # without its password prompt, and the list is read back. With all
+        # incoming connections blocked, install as a server does not ask and
+        # says why. Bounded: a prompt shown by mistake would wait forever.
+        timeout-minutes: 10
+        run: |
+          set -x
+          fw=/usr/libexec/ApplicationFirewall/socketfilterfw
+          app="$HOME/Applications/Floe.app"
+          floe="$app/Contents/MacOS/floe"
+          "$RUNNER_TEMP/dl/Floe.app/Contents/MacOS/floe" install client
+          $fw --getglobalstate
+          $fw --getblockall
+          sudo $fw --setglobalstate on
+          $fw --getglobalstate
+          $fw --listapps || true
+          "$floe" macos-firewall state | tee "$RUNNER_TEMP/fw.txt"
+          grep -x "not allowed" "$RUNNER_TEMP/fw.txt"
+          "$floe" macos-firewall script | tee "$RUNNER_TEMP/fw.sh"
+          grep -F -e "'$fw' --add '$floe' && '$fw' --unblockapp '$floe'" "$RUNNER_TEMP/fw.sh"
+          "$floe" macos-firewall applescript | tee "$RUNNER_TEMP/fw.applescript"
+          grep -q ' with administrator privileges$' "$RUNNER_TEMP/fw.applescript"
+          script=$(sed 's/ with administrator privileges$//' "$RUNNER_TEMP/fw.applescript")
+          case "$script" in *"administrator privileges"*) exit 1 ;; esac
+          sudo /usr/bin/osascript -e "$script"
+          $fw --listapps | tee "$RUNNER_TEMP/apps.txt"
+          grep -A1 -F "$app" "$RUNNER_TEMP/apps.txt" | grep -i allow
+          "$floe" macos-firewall state | tee "$RUNNER_TEMP/fw.txt"
+          grep -x "allowed" "$RUNNER_TEMP/fw.txt"
+          # All incoming connections blocked: no app is let in, so install
+          # does not ask, and says why.
+          sudo $fw --setblockall on
+          $fw --getblockall
+          "$floe" macos-firewall state | tee "$RUNNER_TEMP/fw.txt"
+          grep -x "blocks all" "$RUNNER_TEMP/fw.txt"
+          "$floe" install server 2>&1 | tee "$RUNNER_TEMP/install.txt"
+          grep "the macOS firewall blocks all incoming connections" "$RUNNER_TEMP/install.txt"
+          if grep "asking macOS for an administrator password" "$RUNNER_TEMP/install.txt"; then exit 1; fi
+          sudo $fw --setblockall off
+          # Uninstall leaves Floe in the list, and says so.
+          "$floe" uninstall 2>&1 | tee "$RUNNER_TEMP/uninstall.txt"
+          grep "stays in the macOS firewall's list of apps" "$RUNNER_TEMP/uninstall.txt"
+          test ! -e "$app"
+          sudo $fw --remove "$floe" || true
+          sudo $fw --setglobalstate off
       - name: Floe log
         if: always()
         run: cat "$HOME/.local/state/floe/floe.log" || true

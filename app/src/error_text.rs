@@ -79,6 +79,7 @@ pub enum E {
     HelperNotStarted,
     HelperNoFolder,
     HelperFirewall,
+    MacFirewallBlocksAll,
     InstallFailed,
     UninstallFailed,
     AutostartFailed,
@@ -123,6 +124,7 @@ pub enum E {
     InstUnsupported,
     InstRegFailed,
     InstFirewall,
+    InstMacFirewall,
     InstTool,
     InstAt,
     InstNotZip,
@@ -205,7 +207,7 @@ pub enum E {
 
 impl E {
     #[cfg(test)]
-    const ALL: [E; 181] = [
+    const ALL: [E; 183] = [
         E::WeakSecret,
         E::NotASize,
         E::ZeroSize,
@@ -265,6 +267,7 @@ impl E {
         E::HelperNotStarted,
         E::HelperNoFolder,
         E::HelperFirewall,
+        E::MacFirewallBlocksAll,
         E::InstallFailed,
         E::UninstallFailed,
         E::AutostartFailed,
@@ -309,6 +312,7 @@ impl E {
         E::InstUnsupported,
         E::InstRegFailed,
         E::InstFirewall,
+        E::InstMacFirewall,
         E::InstTool,
         E::InstAt,
         E::InstNotZip,
@@ -1024,6 +1028,16 @@ impl E {
                 "L'assistant de saisie fonctionne, mais le pare-feu Windows n'a pas été autorisé à lui laisser passer les mouvements de la souris (UDP) : le curseur risque de ne pas bouger ici ; désactivez puis réactivez l'assistant pour réessayer",
                 "El asistente de entrada funciona, pero no se pudo permitir en el Firewall de Windows que reciba los movimientos del ratón (UDP), así que el cursor puede no moverse aquí: desactive y vuelva a activar el asistente para intentarlo de nuevo",
             ],
+            E::MacFirewallBlocksAll => [
+                "The macOS firewall blocks all incoming connections, so clients cannot connect: turn off \"Block all incoming connections\" in System Settings > Network > Firewall > Options",
+                "macOS 방화벽이 들어오는 연결을 모두 막고 있어 클라이언트가 연결할 수 없습니다. 시스템 설정 > 네트워크 > 방화벽 > 옵션에서 \"들어오는 연결 모두 차단\"을 끄세요",
+                "macOS のファイアウォールが外部からの接続をすべてブロックしているため、クライアントは接続できません。システム設定 > ネットワーク > ファイアウォール > オプションで「外部からの接続をすべてブロック」をオフにしてください",
+                "macOS 防火墙阻止了所有传入连接，客户端无法连接：请在“系统设置 > 网络 > 防火墙 > 选项”中关闭“阻止所有传入连接”",
+                "macOS 防火牆阻擋了所有傳入連線，用戶端無法連線：請在「系統設定 > 網路 > 防火牆 > 選項」中關閉「阻擋所有傳入連線」",
+                "Die macOS-Firewall blockiert alle eingehenden Verbindungen, daher können sich Clients nicht verbinden: unter Systemeinstellungen > Netzwerk > Firewall > Optionen \"Alle eingehenden Verbindungen blockieren\" ausschalten",
+                "Le coupe-feu de macOS bloque toutes les connexions entrantes, les clients ne peuvent donc pas se connecter : désactivez « Bloquer toutes les connexions entrantes » dans Réglages Système > Réseau > Coupe-feu > Options",
+                "El firewall de macOS bloquea todas las conexiones entrantes, así que los clientes no pueden conectarse: desactive \"Bloquear todas las conexiones entrantes\" en Ajustes del Sistema > Red > Firewall > Opciones",
+            ],
             E::InstallFailed => [
                 "Not installed: {a}",
                 "설치하지 못함: {a}",
@@ -1471,6 +1485,16 @@ impl E {
                 "installiert in {a}, aber die Firewall wurde nicht freigegeben (UAC abgebrochen?): Clients können sich erst danach verbinden; erneut installieren, um noch einmal zu fragen",
                 "installé dans {a}, mais le pare-feu n'a pas été autorisé (UAC annulé ?) : les clients ne peuvent pas se connecter avant ; réinstallez pour redemander",
                 "instalado en {a}, pero no se permitió el cortafuegos (¿se canceló UAC?): los clientes no pueden conectarse hasta entonces; instale de nuevo para volver a preguntar",
+            ],
+            E::InstMacFirewall => [
+                "installed at {a}, but the macOS firewall was not told to let Floe in (administrator password not given?): clients cannot connect until it is; install again to ask once more",
+                "{a} 에 설치했지만 macOS 방화벽에 Floe 를 허용하지 못했습니다(관리자 암호를 입력하지 않았나요?). 허용할 때까지 클라이언트가 연결할 수 없습니다. 다시 설치하면 한 번 더 묻습니다",
+                "{a} にインストールしましたが、macOS のファイアウォールで Floe を許可できませんでした(管理者パスワードを入力しませんでしたか?)。許可されるまでクライアントは接続できません。もう一度インストールすると再度確認します",
+                "已安装到 {a}，但未能让 macOS 防火墙放行 Floe(没有输入管理员密码？)：放行前客户端无法连接；再次安装可重新询问",
+                "已安裝到 {a}，但未能讓 macOS 防火牆放行 Floe(沒有輸入管理員密碼？)：放行前用戶端無法連線；再次安裝可重新詢問",
+                "installiert in {a}, aber die macOS-Firewall wurde nicht angewiesen, Floe durchzulassen (Administratorpasswort nicht eingegeben?): Clients können sich erst danach verbinden; erneut installieren, um noch einmal zu fragen",
+                "installé dans {a}, mais le coupe-feu de macOS n'a pas été autorisé à laisser passer Floe (mot de passe administrateur non saisi ?) : les clients ne peuvent pas se connecter avant ; réinstallez pour redemander",
+                "instalado en {a}, pero no se pudo permitir Floe en el firewall de macOS (¿no se escribió la contraseña de administrador?): los clientes no pueden conectarse hasta entonces; instale de nuevo para volver a preguntar",
             ],
             E::InstTool => [
                 "{a}: {b}",
@@ -2466,6 +2490,7 @@ pub fn install(e: &InstallError, lang: Lang) -> String {
         I::Unsupported => text(E::InstUnsupported),
         I::RegFailed => text(E::InstRegFailed),
         I::Firewall(at) => one(E::InstFirewall, &path(at)),
+        I::MacFirewall(at) => one(E::InstMacFirewall, &path(at)),
         I::Helper(p) => crate::settings_ui::helper_problem(p, lang),
         I::Tool(tool, why) => E::InstTool.fill(lang, tool, why),
         I::At(p, why) => E::InstAt.fill(lang, &path(p), why),
@@ -2844,6 +2869,7 @@ mod tests {
             I::Unsupported,
             I::RegFailed,
             I::Firewall(path()),
+            I::MacFirewall(PathBuf::from("/Users/u/Applications/Floe.app")),
             I::Remove(
                 Part::Helper,
                 Box::new(I::Helper(crate::service::Problem::Declined)),
@@ -2880,6 +2906,7 @@ mod tests {
                 | I::Unsupported
                 | I::RegFailed
                 | I::Firewall(_)
+                | I::MacFirewall(_)
                 | I::Helper(_)
                 | I::Tool(..)
                 | I::At(..)
@@ -3256,6 +3283,13 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_settings_window_says_what_the_log_says_of_a_firewall_blocking_all() {
+        let log = crate::install::MAC_BLOCKS_ALL;
+        let en = E::MacFirewallBlocksAll.text(Lang::En);
+        assert_eq!(en, format!("The{}", log.strip_prefix("the").unwrap()));
     }
 
     #[test]

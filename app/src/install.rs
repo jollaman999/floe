@@ -1,7 +1,9 @@
 //! `floe install` and `floe uninstall`: the program in a fixed place, started
 //! at login as the server or the client (a launch agent on macOS), an entry in
 //! the app menu (Linux and Windows), and on a Windows server the firewall
-//! rules (asked for once through UAC).
+//! rules (asked for once through UAC), on a macOS server Floe in the
+//! application firewall's list of allowed apps (asked for once with an
+//! administrator password).
 //!
 //! On macOS the fixed place is the app bundle `~/Applications/Floe.app`:
 //! notifications with buttons are only for a program in a bundle. Installed
@@ -352,6 +354,9 @@ pub enum Error {
     RegFailed,
     /// Installed at `.0`, but the firewall was not allowed.
     Firewall(PathBuf),
+    /// Installed at `.0`, but the macOS firewall was not told to let Floe
+    /// in.
+    MacFirewall(PathBuf),
     /// The input helper refused.
     Helper(crate::service::Problem),
     /// The tool `.0` (with its first argument) failed: what it said.
@@ -420,6 +425,13 @@ impl std::fmt::Display for Error {
                 f,
                 "installed at {}, but the firewall was not allowed (UAC cancelled?): \
                  clients cannot connect until it is; install again to ask once more",
+                at.display()
+            ),
+            Error::MacFirewall(at) => write!(
+                f,
+                "installed at {}, but the macOS firewall was not told to let Floe in \
+                 (administrator password not given?): clients cannot connect until it is; \
+                 install again to ask once more",
                 at.display()
             ),
             Error::Helper(p) => write!(f, "{p}"),
@@ -1963,10 +1975,10 @@ fn do_install(role: &str) -> Result<PathBuf, Error> {
     Ok(bin)
 }
 
-/// Beside the settings: the port a server started as the installed Floe
-/// last asked Windows to let in on ([`allow_server`]), while that was not
-/// done since.
-#[cfg(windows)]
+/// Beside the settings: what a server started as the installed Floe last
+/// asked the firewall to let in ([`allow_server`]), while that was not done
+/// since: the port on Windows, the program on macOS.
+#[cfg(any(windows, target_os = "macos"))]
 fn firewall_asked() -> Option<PathBuf> {
     Some(config::path()?.with_file_name("firewall.asked"))
 }
@@ -2026,8 +2038,352 @@ pub fn allow_server(role: &str) {
     }
 }
 
-#[cfg(not(windows))]
+/// As on Windows, for the macOS application firewall: a server started as
+/// the installed Floe, while the firewall is on and does not let Floe's
+/// program in, asks for an administrator password to put it in the
+/// firewall's list of allowed apps, on a thread of its own, once for that
+/// program: declined, it is not asked again at each login, until a client
+/// starts here or the program moves (a Homebrew upgrade); Install again
+/// asks once more. While the firewall blocks all incoming connections no
+/// app is let in: it does not ask, and says why in the log.
+#[cfg(target_os = "macos")]
+pub fn allow_server(role: &str) {
+    let Some(asked) = firewall_asked() else {
+        return;
+    };
+    if role != "server" {
+        let _ = fs::remove_file(&asked);
+        return;
+    }
+    let Some(program) = firewall_program() else {
+        return;
+    };
+    let key = program.display().to_string();
+    let said = fs::read_to_string(&asked).ok();
+    if !asks_again(role, compared(), said.as_deref(), &key) {
+        return;
+    }
+    let asking = move || {
+        let note = || {
+            // Noted before the prompt: a server started again meanwhile
+            // does not ask too.
+            let _ = fs::write(&asked, &key);
+            eprintln!("floe: {MAC_ASKING}");
+        };
+        match mac_let_in(&program, note) {
+            LetIn::Open => {}
+            LetIn::Allowed => {
+                let _ = fs::remove_file(&asked);
+                eprintln!("floe: the macOS firewall lets Floe in");
+            }
+            LetIn::BlocksAll => eprintln!("floe: {MAC_BLOCKS_ALL}"),
+            LetIn::Unknown(e) => {
+                eprintln!("floe: cannot tell whether the macOS firewall lets Floe in: {e}")
+            }
+            LetIn::Failed(e) => eprintln!(
+                "floe: the macOS firewall was not told to let Floe in ({e}): clients cannot \
+                 connect until it is; Install again in the settings window asks once more"
+            ),
+        }
+    };
+    if let Err(e) = std::thread::Builder::new()
+        .name("firewall".into())
+        .spawn(asking)
+    {
+        eprintln!("floe: cannot ask to let the server through the macOS firewall: {e}");
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn allow_server(_role: &str) {}
+
+/// The macOS application firewall's tool. Reading its state needs no
+/// administrator; changing its list does.
+#[cfg(any(target_os = "macos", test))]
+const SOCKETFILTERFW: &str = "/usr/libexec/ApplicationFirewall/socketfilterfw";
+
+/// What a server says, in the log or on the command line, right before it
+/// asks for the administrator password.
+#[cfg(target_os = "macos")]
+const MAC_ASKING: &str = "asking macOS for an administrator password to let the server \
+     through the firewall (Floe's program in its list of allowed apps)";
+
+/// Why a server is not let through the macOS firewall while it blocks all
+/// incoming connections, as the log says it. The settings window says it
+/// in its language ([`crate::error_text::E::MacFirewallBlocksAll`]).
+#[cfg(any(target_os = "macos", test))]
+pub const MAC_BLOCKS_ALL: &str = "the macOS firewall blocks all incoming connections, so \
+     clients cannot connect: turn off \"Block all incoming connections\" in System Settings > \
+     Network > Firewall > Options";
+
+/// How the macOS application firewall stands to Floe's program.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MacWall {
+    /// The firewall is off: it lets every app in.
+    Off,
+    /// It blocks all incoming connections: no app in its list is let in.
+    BlocksAll,
+    /// It lets the program in.
+    Allowed,
+    /// It does not: the program is not in its list, or blocked there.
+    NotAllowed,
+    /// Its state could not be told: what `socketfilterfw` said.
+    Unknown(String),
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl MacWall {
+    /// As `floe macos-firewall state` prints it.
+    fn word(&self) -> String {
+        match self {
+            MacWall::Off => "off".into(),
+            MacWall::BlocksAll => "blocks all".into(),
+            MacWall::Allowed => "allowed".into(),
+            MacWall::NotAllowed => "not allowed".into(),
+            MacWall::Unknown(e) => format!("unknown: {e}"),
+        }
+    }
+}
+
+/// How the macOS firewall stands to `program`, from what `socketfilterfw`
+/// says to `--getglobalstate` (`global`), `--getblockall` (`block_all`) and
+/// `--listapps` (`apps`). The older global state 2 is the firewall on for
+/// essential services only: all incoming connections blocked.
+#[cfg(any(target_os = "macos", test))]
+fn mac_wall(global: &str, block_all: &str, apps: &str, program: &Path) -> MacWall {
+    let lower = global.to_ascii_lowercase();
+    let state = lower
+        .split_once("state = ")
+        .and_then(|(_, rest)| rest.chars().next())
+        .and_then(|c| c.to_digit(10));
+    let on = match state {
+        Some(0) => false,
+        Some(2) => return MacWall::BlocksAll,
+        Some(_) => true,
+        None if lower.contains("disabled") => false,
+        None if lower.contains("enabled") => true,
+        None => return MacWall::Unknown(global.trim().to_string()),
+    };
+    if !on {
+        return MacWall::Off;
+    }
+    if says_enabled(block_all) {
+        return MacWall::BlocksAll;
+    }
+    match mac_listed(apps, program) {
+        Some(true) => MacWall::Allowed,
+        _ => MacWall::NotAllowed,
+    }
+}
+
+/// Whether `--getblockall` says all incoming connections are blocked:
+/// "Block all ENABLED!" on older macOS, "... set to enabled." on newer.
+#[cfg(any(target_os = "macos", test))]
+fn says_enabled(said: &str) -> bool {
+    let lower = said.to_ascii_lowercase();
+    lower.contains("enabled") && !lower.contains("disabled")
+}
+
+/// Whether `--listapps` lists `program`, or the app bundle it is in, and
+/// lets it in: `None` when not listed. Each app is a line `N : PATH`, and
+/// the line after it says `( Allow incoming connections )` or
+/// `( Block incoming connections )`.
+#[cfg(any(target_os = "macos", test))]
+fn mac_listed(apps: &str, program: &Path) -> Option<bool> {
+    let bundle = bundle_of(program);
+    let mut lines = apps.lines();
+    while let Some(line) = lines.next() {
+        let Some((n, path)) = line.split_once(':') else {
+            continue;
+        };
+        let n = n.trim();
+        if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let path = Path::new(path.trim());
+        if path != program && Some(path) != bundle.as_deref() {
+            continue;
+        }
+        let says = lines
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        return Some(says.contains("allow") && !says.contains("block"));
+    }
+    None
+}
+
+/// `s` as one word of `sh`: in single quotes, each of its own written as
+/// `'\''`.
+#[cfg(any(target_os = "macos", test))]
+fn sh_quoted(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// `s` as an AppleScript string literal.
+#[cfg(any(target_os = "macos", test))]
+fn applescript_quoted(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// The shell command that puts `program` in the firewall's list through
+/// `tool` (`socketfilterfw`) and lets it in there.
+#[cfg(any(target_os = "macos", test))]
+fn mac_allow_script(tool: &str, program: &Path) -> String {
+    let tool = sh_quoted(tool);
+    let program = sh_quoted(&program.to_string_lossy());
+    format!("{tool} --add {program} && {tool} --unblockapp {program}")
+}
+
+/// The AppleScript that runs `script` as root once an administrator's
+/// password is given: macOS's own password prompt.
+#[cfg(any(target_os = "macos", test))]
+fn admin_applescript(script: &str) -> String {
+    format!(
+        "do shell script {} with administrator privileges",
+        applescript_quoted(script)
+    )
+}
+
+/// What letting Floe through the macOS firewall came to.
+#[cfg(target_os = "macos")]
+enum LetIn {
+    /// Nothing to do: the firewall is off or lets Floe in already.
+    Open,
+    /// Let in now, the administrator password given.
+    Allowed,
+    /// All incoming connections are blocked: not asked.
+    BlocksAll,
+    /// Its state could not be told: not asked.
+    Unknown(String),
+    /// Asked, and not let in: what was said.
+    Failed(String),
+}
+
+/// Runs `socketfilterfw` with `arg`: what it said, or what went wrong.
+#[cfg(target_os = "macos")]
+fn socketfilterfw(arg: &str) -> Result<String, String> {
+    let out = Command::new(SOCKETFILTERFW)
+        .arg(arg)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("{SOCKETFILTERFW}: {e}"))?;
+    let mut said = String::from_utf8_lossy(&out.stdout).into_owned();
+    said.push_str(&String::from_utf8_lossy(&out.stderr));
+    if out.status.success() {
+        Ok(said)
+    } else {
+        Err(format!("{SOCKETFILTERFW} {arg}: {}", said.trim()))
+    }
+}
+
+/// How the macOS firewall stands to `program` now. Without administrator:
+/// read only.
+#[cfg(target_os = "macos")]
+fn mac_wall_now(program: &Path) -> MacWall {
+    let global = match socketfilterfw("--getglobalstate") {
+        Ok(s) => s,
+        Err(e) => return MacWall::Unknown(e),
+    };
+    // Each read only when it may change the answer.
+    match mac_wall(&global, "", "", program) {
+        MacWall::NotAllowed => {}
+        other => return other,
+    }
+    let block_all = socketfilterfw("--getblockall").unwrap_or_default();
+    if says_enabled(&block_all) {
+        return MacWall::BlocksAll;
+    }
+    let apps = socketfilterfw("--listapps").unwrap_or_default();
+    mac_wall(&global, &block_all, &apps, program)
+}
+
+/// Whether the macOS firewall blocks all incoming connections now, for
+/// the settings window of a server.
+pub fn mac_firewall_blocks_all() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(global) = socketfilterfw("--getglobalstate") else {
+            return false;
+        };
+        let block_all = socketfilterfw("--getblockall").unwrap_or_default();
+        mac_wall(&global, &block_all, "", Path::new("")) == MacWall::BlocksAll
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Lets `program` through the macOS firewall, when it is on and does not
+/// yet: macOS asks for an administrator password once, `asking` called
+/// right before. Not asked while all incoming connections are blocked,
+/// as no app is let in then.
+#[cfg(target_os = "macos")]
+fn mac_let_in(program: &Path, asking: impl FnOnce()) -> LetIn {
+    match mac_wall_now(program) {
+        MacWall::Off | MacWall::Allowed => return LetIn::Open,
+        MacWall::BlocksAll => return LetIn::BlocksAll,
+        MacWall::Unknown(e) => return LetIn::Unknown(e),
+        MacWall::NotAllowed => {}
+    }
+    asking();
+    let script = admin_applescript(&mac_allow_script(SOCKETFILTERFW, program));
+    let out = match Command::new("/usr/bin/osascript")
+        .args(["-e", &script])
+        .stdin(std::process::Stdio::null())
+        .output()
+    {
+        Ok(out) => out,
+        Err(e) => return LetIn::Failed(format!("osascript: {e}")),
+    };
+    if !out.status.success() {
+        return LetIn::Failed(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    match mac_wall_now(program) {
+        MacWall::Allowed | MacWall::Off => LetIn::Allowed,
+        other => LetIn::Failed(format!("the firewall says {}", other.word())),
+    }
+}
+
+/// The program the macOS firewall is told to let in: the one that starts
+/// at login, the package's when Homebrew keeps Floe, as the file it is
+/// (Homebrew's is a link into its Cellar).
+#[cfg(target_os = "macos")]
+fn firewall_program() -> Option<PathBuf> {
+    let program = managed().map_or_else(paths::bin, |m| m.program);
+    fs::canonicalize(program).ok()
+}
+
+/// `floe macos-firewall state|script|applescript`, not in the usage: how
+/// the macOS firewall stands to the installed Floe as a server reads it,
+/// the shell command that lets it in, or the AppleScript that runs that
+/// command after macOS's administrator password prompt. For the macOS
+/// checks, which cannot type a password.
+pub fn mac_firewall_command(args: &[String]) -> ExitCode {
+    #[cfg(target_os = "macos")]
+    {
+        let Some(program) = firewall_program() else {
+            return fail("macos-firewall: Floe is not installed");
+        };
+        match args.first().map(String::as_str) {
+            Some("state") => println!("{}", mac_wall_now(&program).word()),
+            Some("script") => println!("{}", mac_allow_script(SOCKETFILTERFW, &program)),
+            Some("applescript") => println!(
+                "{}",
+                admin_applescript(&mac_allow_script(SOCKETFILTERFW, &program))
+            ),
+            _ => return fail("macos-firewall: say state, script or applescript"),
+        }
+        ExitCode::SUCCESS
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = args;
+        fail("macos-firewall: for macOS")
+    }
+}
 
 /// The Start menu entry: it runs `bin` through conhost, without a
 /// console window, shows the program's icon, and carries the app id of
@@ -2219,9 +2575,18 @@ fn do_uninstall(purge: bool) -> Vec<(Part, Result<(), Error>)> {
 /// `port`, the asking noted for the port `asked` says.
 #[cfg(any(windows, test))]
 fn asks_server_rules(role: &str, compared: Compared, asked: Option<&str>, port: u16) -> bool {
+    asks_again(role, compared, asked, &port.to_string())
+}
+
+/// Whether a server or client starting as `role`, this program being as
+/// `compared` to the installed one, asks the firewall to let the server
+/// in, for what `key` names (the port, the program), the asking noted for
+/// what `asked` says.
+#[cfg(any(windows, target_os = "macos", test))]
+fn asks_again(role: &str, compared: Compared, asked: Option<&str>, key: &str) -> bool {
     role == "server"
         && matches!(compared, Compared::Installed | Compared::Managed)
-        && asked.map(str::trim) != Some(port.to_string().as_str())
+        && asked.map(str::trim) != Some(key)
 }
 
 /// The PowerShell that ends 1 unless the server's rules are there for
@@ -2436,7 +2801,7 @@ fn start_program(_role: &str) -> Started {
 /// started at login by the launch agent. The program Floe 0.1 installed
 /// alone goes; the launch agent that started it now starts the bundle.
 #[cfg(target_os = "macos")]
-fn do_install(_role: &str) -> Result<PathBuf, Error> {
+fn do_install(role: &str) -> Result<PathBuf, Error> {
     let at = match managed() {
         Some(m) => m.program,
         None => {
@@ -2452,6 +2817,26 @@ fn do_install(_role: &str) -> Result<PathBuf, Error> {
         let old = paths::old_bin();
         remove(&old).map_err(|e| Error::At(old.clone(), e.to_string()))?;
     }
+    if role == "server"
+        && let Some(program) = firewall_program()
+    {
+        let asking = || println!("floe: {MAC_ASKING}");
+        match mac_let_in(&program, asking) {
+            LetIn::Open => {}
+            LetIn::Allowed => println!("floe: the macOS firewall lets Floe in"),
+            LetIn::BlocksAll => eprintln!("floe: {MAC_BLOCKS_ALL}"),
+            LetIn::Unknown(e) => {
+                eprintln!("floe: cannot tell whether the macOS firewall lets Floe in: {e}")
+            }
+            LetIn::Failed(e) => {
+                eprintln!("floe: the macOS firewall was not told to let Floe in: {e}");
+                return Err(Error::MacFirewall(at));
+            }
+        }
+        if let Some(asked) = firewall_asked() {
+            let _ = fs::remove_file(asked);
+        }
+    }
     Ok(at)
 }
 
@@ -2461,6 +2846,18 @@ fn do_uninstall(purge: bool) -> Vec<(Part, Result<(), Error>)> {
     // would end it at once.
     let _ = stop_running(true);
     let _ = launchctl(&["bootout", &format!("{}/{AGENT_LABEL}", agent_domain())]);
+    // Taking it out of the firewall's list would ask for an administrator
+    // password once more: it stays, and the log says how to take it out.
+    if let Some(program) = firewall_program()
+        && socketfilterfw("--listapps").is_ok_and(|apps| mac_listed(&apps, &program).is_some())
+    {
+        eprintln!(
+            "floe: {} stays in the macOS firewall's list of apps; to take it out: \
+             sudo {SOCKETFILTERFW} --remove {}",
+            program.display(),
+            sh_quoted(&program.to_string_lossy())
+        );
+    }
     let mut out = vec![(Part::LaunchAgent, said(remove(&paths::agent())))];
     // A package's program goes with the package.
     if managed().is_none() {
@@ -3337,6 +3734,200 @@ mod firewall_tests {
         }
         assert_eq!(r.matches("O''Neil").count(), 2, "{r}");
         assert!(!r.contains("O'N"), "{r}");
+    }
+}
+
+#[cfg(test)]
+mod mac_firewall_tests {
+    use super::*;
+
+    const PROGRAM: &str = "/Users/u/Applications/Floe.app/Contents/MacOS/floe";
+    const ON: &str = "Firewall is enabled. (State = 1)\n";
+    const OFF: &str = "Firewall is disabled. (State = 0)\n";
+    const BLOCK_ALL_OFF: &str = "Firewall has block all state set to disabled.\n";
+
+    /// `--listapps` with `path` as its second app, let in or not.
+    fn apps(path: &str, allow: bool) -> String {
+        let says = if allow { "Allow" } else { "Block" };
+        format!(
+            "ALF: total number of apps = 2 \n\n1 :  /Applications/Other.app \n \t ( Block incoming connections ) \n\n\
+             2 :  {path} \n \t ( {says} incoming connections ) \n"
+        )
+    }
+
+    #[test]
+    fn the_firewall_lets_floe_in_only_when_on_and_listed_as_allowed() {
+        let p = Path::new(PROGRAM);
+        for (global, block_all, apps, wall) in [
+            (OFF, BLOCK_ALL_OFF, String::new(), MacWall::Off),
+            (ON, BLOCK_ALL_OFF, String::new(), MacWall::NotAllowed),
+            (ON, BLOCK_ALL_OFF, apps(PROGRAM, true), MacWall::Allowed),
+            (ON, BLOCK_ALL_OFF, apps(PROGRAM, false), MacWall::NotAllowed),
+            (
+                ON,
+                BLOCK_ALL_OFF,
+                apps("/Users/u/Applications/Floe.app", true),
+                MacWall::Allowed,
+            ),
+            (
+                ON,
+                BLOCK_ALL_OFF,
+                apps("/Users/u/Applications/Floe.app/Contents/MacOS/floe2", true),
+                MacWall::NotAllowed,
+            ),
+            (
+                ON,
+                "Firewall has block all state set to enabled.\n",
+                apps(PROGRAM, true),
+                MacWall::BlocksAll,
+            ),
+            (
+                ON,
+                "Block all ENABLED! \n",
+                String::new(),
+                MacWall::BlocksAll,
+            ),
+            (
+                ON,
+                "Block all DISABLED! \n",
+                apps(PROGRAM, true),
+                MacWall::Allowed,
+            ),
+            (
+                "Firewall is set to block all non-essential incoming connections. (State = 2)\n",
+                "",
+                String::new(),
+                MacWall::BlocksAll,
+            ),
+            (OFF, "Block all ENABLED! \n", String::new(), MacWall::Off),
+            (
+                "Firewall is enabled.\n",
+                "",
+                apps(PROGRAM, true),
+                MacWall::Allowed,
+            ),
+            ("Firewall is disabled.\n", "", String::new(), MacWall::Off),
+            (
+                "socketfilterfw: no such option\n",
+                "",
+                String::new(),
+                MacWall::Unknown("socketfilterfw: no such option".into()),
+            ),
+        ] {
+            assert_eq!(
+                mac_wall(global, block_all, &apps, p),
+                wall,
+                "{global:?} {block_all:?} {apps:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_listed_floe_is_told_apart_from_one_not_listed() {
+        let p = Path::new(PROGRAM);
+        assert_eq!(mac_listed(&apps(PROGRAM, true), p), Some(true));
+        assert_eq!(mac_listed(&apps(PROGRAM, false), p), Some(false));
+        assert_eq!(mac_listed(&apps("/Applications/Floe.app", true), p), None);
+        assert_eq!(mac_listed("", p), None);
+        // Its path inside another app's line is not it.
+        let inside = format!("1 :  /x{PROGRAM} \n ( Allow incoming connections ) \n");
+        assert_eq!(mac_listed(&inside, p), None);
+    }
+
+    #[test]
+    fn the_state_is_printed_as_the_macos_checks_read_it() {
+        assert_eq!(MacWall::Off.word(), "off");
+        assert_eq!(MacWall::BlocksAll.word(), "blocks all");
+        assert_eq!(MacWall::Allowed.word(), "allowed");
+        assert_eq!(MacWall::NotAllowed.word(), "not allowed");
+        assert_eq!(MacWall::Unknown("x".into()).word(), "unknown: x");
+    }
+
+    /// What AppleScript reads from the string literal `s`, and what
+    /// follows it.
+    fn applescript_unquoted(s: &str) -> (String, &str) {
+        let mut out = String::new();
+        let mut chars = s
+            .strip_prefix('"')
+            .expect("a string literal")
+            .char_indices();
+        while let Some((i, c)) = chars.next() {
+            match c {
+                '\\' => out.push(chars.next().expect("an escaped character").1),
+                '"' => return (out, &s[i + 2..]),
+                c => out.push(c),
+            }
+        }
+        panic!("no closing quote in {s}");
+    }
+
+    /// Runs `script` in `sh`: what it printed, and whether it ended well.
+    #[cfg(unix)]
+    fn sh(script: &str) -> (String, bool) {
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", script])
+            .output()
+            .unwrap();
+        (String::from_utf8(out.stdout).unwrap(), out.status.success())
+    }
+
+    #[test]
+    fn the_password_prompt_runs_the_tool_on_the_program_as_written() {
+        let program = "/Users/o'neil \"x\"/a\\b $HOME `id`/Floe.app/Contents/MacOS/floe";
+        let script = mac_allow_script(SOCKETFILTERFW, Path::new(program));
+        assert_eq!(
+            script,
+            format!(
+                "'{SOCKETFILTERFW}' --add '/Users/o'\\''neil \"x\"/a\\b $HOME `id`/Floe.app/Contents/MacOS/floe' \
+                 && '{SOCKETFILTERFW}' --unblockapp '/Users/o'\\''neil \"x\"/a\\b $HOME `id`/Floe.app/Contents/MacOS/floe'"
+            )
+        );
+        let apple = admin_applescript(&script);
+        let (read, rest) = applescript_unquoted(apple.strip_prefix("do shell script ").unwrap());
+        assert_eq!(read, script);
+        assert_eq!(rest.trim_start(), "with administrator privileges");
+        // What sh runs: the tool, then the same tool once the first went
+        // well, each given the program's path whole.
+        #[cfg(unix)]
+        {
+            let (said, ok) = sh(&mac_allow_script("/bin/echo", Path::new(program)));
+            assert!(ok);
+            assert_eq!(said, format!("--add {program}\n--unblockapp {program}\n"));
+            let (said, ok) = sh(&mac_allow_script("/bin/false", Path::new(program)));
+            assert!(!ok);
+            assert_eq!(said, "");
+        }
+    }
+
+    #[test]
+    fn a_server_started_as_the_installed_floe_asks_once_per_program() {
+        use Compared::*;
+        for (role, compared, asked, asks) in [
+            ("server", Installed, None, true),
+            ("server", Managed, None, true),
+            ("server", Installed, Some(PROGRAM), false),
+            (
+                "server",
+                Installed,
+                Some("/opt/homebrew/Cellar/floe/0.2.0/bin/floe\n"),
+                true,
+            ),
+            ("client", Installed, None, false),
+            ("server", Newer, None, false),
+            ("server", NotInstalled, None, false),
+        ] {
+            assert_eq!(
+                asks_again(role, compared, asked, PROGRAM),
+                asks,
+                "{role} {compared:?} {asked:?}"
+            );
+        }
+        assert!(!asks_again(
+            "server",
+            Installed,
+            Some(&format!("{PROGRAM}\n")),
+            PROGRAM
+        ));
     }
 }
 

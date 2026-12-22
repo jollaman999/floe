@@ -189,6 +189,7 @@ Windows 11 서버에서 2.5Gbit 유선 LAN의 Ubuntu 26.04 GNOME(Wayland) 클라
      닿게 합니다. 거절해도 Floe는 동작하고, 나중에 설정 창에서 설치할 수 있습니다.
    - macOS: 시스템 설정 > 개인정보 보호 및 보안 > 손쉬운 사용에서 Floe를
      허용합니다. 서버라면 입력 모니터링도 허용합니다.
+   - 방화벽이 켜진 macOS 서버: Floe를 허용하도록 관리자 암호를 한 번 묻습니다.
 
    터미널에서는 `floe install server`나 `floe install client`로 같은 일을 합니다
    (`floe` 자리에는 내려받은 파일 이름을 씁니다).
@@ -236,8 +237,13 @@ Windows 11 서버에서 2.5Gbit 유선 LAN의 Ubuntu 26.04 GNOME(Wayland) 클라
    - Floe.app은 알림 허용도 한 번 묻습니다. 허용하면 받는 중인 복사의 알림에 취소
      버튼이 붙습니다. Homebrew로 설치한 Floe는 앱 번들이 아니어서 이 버튼이
      없습니다.
+   - 서버의 방화벽: 시스템 설정 > 네트워크 > 방화벽 > 옵션의 허용 목록에 Floe를
+     넣습니다. 거기서 **들어오는 연결 모두 차단**이 켜져 있으면 묻지 않고, 클라이언트가
+     연결할 수 없습니다. 끄세요. 거절하면 로그인할 때마다 묻지는 않습니다. 다시
+     물으려면 **다시 설치**를 누르세요.
    - 제거: `~/Applications/Floe.app/Contents/MacOS/floe uninstall`. Homebrew로
-     설치했다면 `floe uninstall` 뒤에 `brew uninstall floe`.
+     설치했다면 `floe uninstall` 뒤에 `brew uninstall floe`. 방화벽 허용 목록의
+     Floe는 남으니 거기서 지우세요.
 
    **터미널**
 

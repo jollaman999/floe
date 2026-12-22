@@ -57,7 +57,8 @@ const USAGE: &str = "usage:
       client screens are next to this one
   floe install [server|client [--secure-desktop]]
       copy floe to a fixed place, start it at login and right away, add it to
-      the app menu (and on a Windows server allow it through the firewall);
+      the app menu (and on a Windows or macOS server allow it through the
+      firewall);
       --secure-desktop: on a Windows client, also let the server's mouse and
       keyboard reach the UAC prompt, the lock and logon screens and windows
       run as administrator, even one someone opened as administrator in a
@@ -144,6 +145,7 @@ fn main() -> ExitCode {
         Command::Client => run_client(rest),
         Command::Service => service::command(rest),
         Command::Agent => service::agent(),
+        Command::MacFirewall => install::mac_firewall_command(rest),
         Command::AccessCheck => {
             if access_given() {
                 ExitCode::SUCCESS
@@ -216,6 +218,8 @@ enum Command {
     AccessCheck,
     /// Not in the usage: see [`take_installed_place`].
     AskNewer,
+    /// Not in the usage: see [`install::mac_firewall_command`].
+    MacFirewall,
     Unknown,
 }
 
@@ -237,6 +241,7 @@ fn command(first: Option<&str>) -> Command {
         Some("agent") => Command::Agent,
         Some(ACCESS_CHECK) => Command::AccessCheck,
         Some(ASK_NEWER) => Command::AskNewer,
+        Some(MAC_FIREWALL) => Command::MacFirewall,
         Some(install::LOGIN_COMMAND) => Command::Run,
         Some(_) => Command::Unknown,
     }
@@ -245,6 +250,10 @@ fn command(first: Option<&str>) -> Command {
 /// The command a process of this program is started with to ask what to do
 /// with it, newer than the Floe installed ([`take_installed_place`]).
 const ASK_NEWER: &str = "ask-newer";
+
+/// The command the macOS checks look at the firewall with
+/// ([`install::mac_firewall_command`]).
+const MAC_FIREWALL: &str = "macos-firewall";
 
 /// The command a process of this program is started with to look whether
 /// the Accessibility permission is given; it ends with success when it is.
@@ -1447,6 +1456,8 @@ mod tests {
         assert_eq!(command(Some("service")), Command::Service);
         assert_eq!(command(Some("agent")), Command::Agent);
         assert!(!USAGE.contains("floe agent"));
+        assert_eq!(command(Some("macos-firewall")), Command::MacFirewall);
+        assert!(!USAGE.contains("macos-firewall"));
         assert_eq!(command(Some("bogus")), Command::Unknown);
         assert_eq!(command(Some("")), Command::Unknown);
         assert!(USAGE.contains("with no arguments, run the server or client"));

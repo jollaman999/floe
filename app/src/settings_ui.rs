@@ -40,6 +40,10 @@ const FAILED_SHOWN: Duration = Duration::from_millis(6000);
 /// How often the settings and info windows look at the input helper.
 const HELPER_CHECK_EVERY: Duration = Duration::from_secs(2);
 
+/// How often the settings window of a server looks whether the macOS
+/// firewall blocks all incoming connections: it runs a program each time.
+const FIREWALL_CHECK_EVERY: Duration = Duration::from_secs(10);
+
 /// Why the input helper was not turned on or off, given the settings
 /// or updated, in `lang`. What Windows itself said stays as it said it.
 pub(crate) fn helper_problem(p: &crate::service::Problem, lang: Lang) -> String {
@@ -4315,6 +4319,9 @@ pub struct SettingsApp {
     toast: Option<Toast>,
     /// The input helper as last looked at (Windows client).
     helper: Option<(Instant, crate::service::State)>,
+    /// When the macOS firewall was last looked at for a server, and whether
+    /// it blocks all incoming connections then.
+    walled: Option<(Instant, bool)>,
     /// What waits for the user's word, as it would cut off this many file
     /// copies in progress.
     asking: Option<(Ask, usize)>,
@@ -4469,6 +4476,7 @@ impl SettingsApp {
             install_note: None,
             toast: None,
             helper: None,
+            walled: None,
             asking: None,
             cut_ok: false,
             show_secret: false,
@@ -5720,6 +5728,16 @@ impl SettingsApp {
             lang,
         );
         let helper = crate::service::available();
+        let walled = self.form.role == Role::Server && {
+            if self
+                .walled
+                .as_ref()
+                .is_none_or(|(at, _)| at.elapsed() >= FIREWALL_CHECK_EVERY)
+            {
+                self.walled = Some((Instant::now(), crate::install::mac_firewall_blocks_all()));
+            }
+            self.walled.is_some_and(|(_, w)| w)
+        };
         let mut install = false;
         let mut uninstall = false;
         glass_card(ui, |ui| {
@@ -5757,6 +5775,9 @@ impl SettingsApp {
             });
             if let Some(h) = &status.hint {
                 note(ui, h);
+            }
+            if walled {
+                note(ui, E::MacFirewallBlocksAll.text(lang));
             }
             if !helper && let Some(n) = &self.install_note {
                 note(ui, n);

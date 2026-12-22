@@ -195,6 +195,8 @@ is lowest at both the median and the 99th percentile.
      it later from the settings window.
    - macOS: allow Floe under System Settings > Privacy & Security >
      Accessibility, and on a server under Input Monitoring too.
+   - macOS server with the firewall on: macOS asks once for an administrator
+     password to let Floe in.
 
    From a terminal, `floe install server` or `floe install client` does the
    same (use the downloaded file's name for `floe`).
@@ -246,8 +248,14 @@ is lowest at both the median and the 99th percentile.
    - Floe.app also asks once to show notifications. Allowed, the notification
      for an incoming copy gets a Cancel button. Floe installed with Homebrew
      is not an app bundle and shows no such button.
+   - Server, firewall: Floe is added to the allowed apps under System
+     Settings > Network > Firewall > Options. If **Block all incoming
+     connections** is on there, Floe does not ask and clients cannot connect:
+     turn it off. Declined, it does not ask at every login; press **Install
+     again** to be asked once more.
    - To uninstall: `~/Applications/Floe.app/Contents/MacOS/floe uninstall`.
-     With Homebrew, `floe uninstall` and then `brew uninstall floe`.
+     With Homebrew, `floe uninstall` and then `brew uninstall floe`. Floe
+     stays in the firewall's allowed apps: remove it there.
 
    **Terminal**
 
