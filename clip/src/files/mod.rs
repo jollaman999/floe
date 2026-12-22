@@ -4113,7 +4113,27 @@ pub(crate) mod tests {
     fn changed_ago(ago: Duration, paths: &[PathBuf]) {
         let t = SystemTime::now() - ago;
         for p in paths {
-            fs::File::open(p).unwrap().set_modified(t).unwrap();
+            open_to_touch(p).unwrap().set_modified(t).unwrap();
+        }
+    }
+
+    /// `p`, a file or a folder, opened so its times can be set: on Windows
+    /// that takes the right to write its attributes, and a folder opens
+    /// only with backup semantics.
+    fn open_to_touch(p: &Path) -> std::io::Result<fs::File> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(p)
+        }
+        #[cfg(not(windows))]
+        {
+            fs::File::open(p)
         }
     }
 
