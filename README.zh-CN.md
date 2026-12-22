@@ -91,14 +91,18 @@ Deskflow 的商业构建。
    |---|---|
    | Windows 10 和 11（x86_64） | `floe-windows-x86_64.exe` |
    | Linux x86_64（glibc 2.31 或更高版本） | `floe-linux-x86_64` |
+   | Windows 11 on Arm（ARM64） | `floe-windows-aarch64.exe` |
+   | Linux ARM64（glibc 2.31 或更高版本） | `floe-linux-aarch64` |
    | Apple 芯片的 macOS | `floe-macos-aarch64.app.zip`（Floe.app） |
    | Intel 的 macOS | `floe-macos-x86_64.app.zip`（Floe.app） |
    | Ubuntu、Debian（x86_64） | `floe_X.Y.Z_amd64.deb` |
    | RHEL 9+、Rocky Linux 9+、Fedora、openSUSE（x86_64） | `floe-X.Y.Z-1.x86_64.rpm` |
+   | Ubuntu、Debian（ARM64） | `floe_X.Y.Z_arm64.deb` |
+   | RHEL 9+、Rocky Linux 9+、Fedora、openSUSE（ARM64） | `floe-X.Y.Z-1.aarch64.rpm` |
 
    每台电脑请使用相同版本。发布页的 `SHA256SUMS` 列出了校验和。
 
-   在 Linux 最小化安装的桌面上，如果 `floe-linux-x86_64` 的窗口打不开，请安装 X11、
+   在 Linux 最小化安装的桌面上，如果 `floe-linux-x86_64`（或 `floe-linux-aarch64`）的窗口打不开，请安装 X11、
    Wayland 库，例如 Ubuntu 上 `sudo apt install libxkbcommon-x11-0`。`.deb` 和 `.rpm`
    会一并安装。
 
@@ -106,11 +110,14 @@ Deskflow 的商业构建。
 
    | 系统 | 命令 |
    |---|---|
-   | macOS、Linux x86_64（[Homebrew](https://brew.sh)） | `brew install jollaman999/floe/floe` |
+   | macOS、Linux x86_64 和 ARM64（[Homebrew](https://brew.sh)） | `brew install jollaman999/floe/floe` |
    | Windows（[Scoop](https://scoop.sh)） | `scoop bucket add floe https://github.com/jollaman999/scoop-floe`，然后 `scoop install floe` |
    | Ubuntu、Debian（上面的 `.deb`） | `sudo apt install ./floe_X.Y.Z_amd64.deb` |
    | RHEL 9+、Rocky Linux 9+、Fedora（上面的 `.rpm`） | `sudo dnf install ./floe-X.Y.Z-1.x86_64.rpm` |
    | openSUSE（上面的 `.rpm`） | `sudo zypper install --allow-unsigned-rpm ./floe-X.Y.Z-1.x86_64.rpm` |
+   | ARM64 的 Ubuntu、Debian | `sudo apt install ./floe_X.Y.Z_arm64.deb` |
+   | ARM64 的 RHEL 9+、Rocky Linux 9+、Fedora | `sudo dnf install ./floe-X.Y.Z-1.aarch64.rpm` |
+   | ARM64 的 openSUSE | `sudo zypper install --allow-unsigned-rpm ./floe-X.Y.Z-1.aarch64.rpm` |
 
 2. 运行：
 

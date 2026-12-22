@@ -2949,7 +2949,11 @@ mod tests {
             },
             U::Managed {
                 by: crate::install::SYSTEM_PACKAGES,
-                update: "sudo apt install ./floe_X.Y.Z_amd64.deb, or sudo dnf install ./floe-X.Y.Z-1.x86_64.rpm",
+                update: crate::install::system_packages_update("x86_64"),
+            },
+            U::Managed {
+                by: crate::install::SYSTEM_PACKAGES,
+                update: crate::install::system_packages_update("aarch64"),
             },
             U::NoSum("floe-linux-x86_64".into()),
             U::SumDiffers {

@@ -8,5 +8,8 @@ Installers:
 - Architecture: x64
   InstallerUrl: https://github.com/jollaman999/floe/releases/download/v0.2.0/floe-windows-x86_64.exe
   InstallerSha256: C80CDC1F5B015692CECDE97B54F3B72E94657A896DC3C2F3AED44F54293424AF
+- Architecture: arm64
+  InstallerUrl: https://github.com/jollaman999/floe/releases/download/v0.2.0/floe-windows-aarch64.exe
+  InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
 ManifestType: installer
 ManifestVersion: 1.6.0

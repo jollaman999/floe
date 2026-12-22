@@ -2,8 +2,10 @@
 
 Manifests for installing Floe from a package manager. They describe the release
 assets of https://github.com/jollaman999/floe/releases (`floe-windows-x86_64.exe`,
-`floe-linux-x86_64`, `floe-macos-aarch64`, `floe-macos-x86_64`, `SHA256SUMS`).
-The release also carries a `.deb` and an `.rpm` (see Linux packages below).
+`floe-windows-aarch64.exe`, `floe-linux-x86_64`, `floe-linux-aarch64`,
+`floe-macos-aarch64`, `floe-macos-x86_64`, `SHA256SUMS`). The release also
+carries a `.deb` and an `.rpm` for each Linux architecture (see Linux packages
+below).
 Nothing here is submitted automatically: each target below is a separate,
 manual step done by a maintainer.
 
@@ -12,7 +14,7 @@ manual step done by a maintainer.
 | `winget/` | Windows Package Manager | pull request to `microsoft/winget-pkgs` |
 | `scoop/floe.json` | Scoop | a Scoop bucket repository |
 | `aur/floe-kvm-bin/` | Arch User Repository | `ssh://aur@aur.archlinux.org/floe-kvm-bin.git` |
-| `homebrew/floe.rb` | Homebrew (macOS, Linux x86_64) | a tap repository, `homebrew-floe` |
+| `homebrew/floe.rb` | Homebrew (macOS, Linux x86_64 and ARM64) | a tap repository, `homebrew-floe` |
 | `linux/build.sh` | apt, dnf, zypper | the `.deb` and `.rpm` on the release itself |
 
 The release binaries are single executables, not installers. Windows and Linux
@@ -33,15 +35,16 @@ reviewer to merge it.
 
 ## Linux packages
 
-`make release` runs `packaging/linux/build.sh X.Y.Z dist/floe-linux-x86_64 dist`
-after building the Linux program. It wraps that program, unchanged, into
-`floe_X.Y.Z_amd64.deb` and `floe-X.Y.Z-1.x86_64.rpm`, with `/usr/bin/floe`, a
-menu entry and the icons, and the release attaches both and lists them in
-`SHA256SUMS`. It needs `dpkg-deb` and `rpmbuild` on the machine that runs
+`make release` runs `packaging/linux/build.sh X.Y.Z dist/floe-linux-ARCH dist ARCH`
+after building the Linux programs, once for x86_64 and once for aarch64. It
+wraps each program, unchanged, into `floe_X.Y.Z_amd64.deb` and
+`floe-X.Y.Z-1.x86_64.rpm`, or `floe_X.Y.Z_arm64.deb` and
+`floe-X.Y.Z-1.aarch64.rpm`, with `/usr/bin/floe`, a menu entry and the icons,
+and the release attaches all four and lists them in `SHA256SUMS`. It needs `dpkg-deb` and `rpmbuild` on the machine that runs
 `make release` (`release-check` stops early without them). Users install with
 `sudo apt install ./floe_X.Y.Z_amd64.deb` or `sudo dnf install ./floe-X.Y.Z-1.x86_64.rpm`
 (openSUSE: `sudo zypper install --allow-unsigned-rpm ./floe-X.Y.Z-1.x86_64.rpm`,
-as the package is not signed) and update by installing the next release's
+as the package is not signed), on ARM64 the `arm64` and `aarch64` ones, and update by installing the next release's
 package the same way. There is no apt or dnf repository.
 
 Besides glibc, both packages depend on the libraries Floe opens as it runs
@@ -62,7 +65,9 @@ git diff -- packaging
 
 `bump.sh` downloads `SHA256SUMS` from the release and `LICENSE` from the tag,
 then rewrites the versions, URLs and hashes in all four manifests. It does not
-commit or submit anything. It stops if a file is missing from `SHA256SUMS`.
+commit or submit anything. It stops if a file is missing from `SHA256SUMS`,
+but for the macOS programs, without which the Homebrew formula is left as it
+is, and the ARM64 programs, without which the ARM64 parts are left as they are.
 The AUR `pkgrel` is reset to 1. Run it again, then redo the submission step of
 each target below with the new files. If the release adds or renames an asset,
 edit the manifests by hand first.
@@ -71,7 +76,7 @@ edit the manifests by hand first.
 
 The three files in `winget/` are a manifest set (schema 1.6.0): version,
 installer and default locale. The installer is `portable` (a bare `.exe`), with
-the command alias `floe`.
+the command alias `floe`, one installer for x64 and one for arm64.
 
 1. Fork `microsoft/winget-pkgs`.
 2. Copy the three files to
@@ -84,13 +89,13 @@ the command alias `floe`.
    `wingetcreate update jollaman999.Floe --version X.Y.Z --urls <exe url> --submit`
    (this makes its own manifests; keep `winget/` in step by running `bump.sh`).
 
-The hash in `InstallerSha256` is the one from `SHA256SUMS`, written in upper
+Each hash in `InstallerSha256` is the one from `SHA256SUMS`, written in upper
 case as winget does.
 
 ## Scoop
 
 `scoop/floe.json` has `checkver: github` and an `autoupdate` block that reads the
-hash from the release's `SHA256SUMS`. The exe is stored as `floe.exe` through the
+hashes from the release's `SHA256SUMS`, for `64bit` and `arm64`. The exe is stored as `floe.exe` through the
 `#/floe.exe` URL suffix.
 
 1. The bucket is `jollaman999/scoop-floe`: copy the file to `bucket/floe.json`
@@ -104,7 +109,7 @@ Test before pushing: `scoop install ./floe.json` on Windows.
 
 ## AUR
 
-`floe-kvm-bin` installs the prebuilt Linux binary to `/usr/bin/floe` and the license
+`floe-kvm-bin` installs the prebuilt Linux binary (x86_64 or aarch64) to `/usr/bin/floe` and the license
 to `/usr/share/licenses/floe-kvm-bin/`. It depends on `glibc` and `gcc-libs`, and
 on the libraries the windows open as they run (`libx11`, `libxcursor`, `libxi`,
 `libxkbcommon`, `libxkbcommon-x11`, `wayland`, `libglvnd`, as for the `.deb`
@@ -135,8 +140,8 @@ the `PKGBUILD` without a new version, raise `pkgrel` by hand in both files.
 
 ## Homebrew
 
-`homebrew/floe.rb` is a formula that downloads the matching macOS binary
-(`on_arm`, `on_intel`) or the Linux x86_64 one and installs it as `floe`. The
+`homebrew/floe.rb` is a formula that downloads the matching macOS or Linux
+binary (`on_arm`, `on_intel`) and installs it as `floe`. The
 test runs `floe --version`.
 
 1. The tap is `jollaman999/homebrew-floe`: copy the file to `Formula/floe.rb`

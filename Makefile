@@ -3,17 +3,21 @@
 #               signature (the `dev` feature, see app/src/update.rs)
 # make update   update the dependencies within Cargo.toml's versions
 # make test     run the tests
+# make binaries build the Linux and Windows programs of a release, x86_64
+#               and ARM64, into dist/ as make release does, and nothing more
 # make static   build a fully static Linux program (dist/floe-linux-x86_64-static,
 #               musl, in Docker). It runs on any Linux, but its settings
 #               window cannot open: the window needs the system's X11,
 #               Wayland and OpenGL libraries, which a static program cannot load.
 # make release  publish the release of the version in Cargo.toml, once its
-#               tag is on HEAD and pushed: builds floe-linux-x86_64 (glibc
-#               2.31 and newer, RHEL 9 included) in a Debian 11 container and
-#               floe-windows-x86_64.exe (only Windows' own DLLs, the C runtime
-#               linked in) in a Debian 12 one (Docker), both into dist/,
-#               signs the Windows one with Floe's own certificate
-#               (Authenticode, osslsigncode in Docker), wraps the Linux
+#               tag is on HEAD and pushed: builds floe-linux-x86_64 and
+#               floe-linux-aarch64 (glibc 2.31 and newer, RHEL 9 included) in
+#               a Debian 11 container and floe-windows-x86_64.exe and
+#               floe-windows-aarch64.exe (only Windows' own DLLs: the C
+#               runtime linked in, or Windows' own UCRT on ARM64) in a
+#               Debian 12 one (Docker), all into dist/ (make binaries),
+#               signs the Windows ones with Floe's own certificate
+#               (Authenticode, osslsigncode in Docker), wraps each Linux
 #               program into a .deb and an .rpm (packaging/linux/build.sh,
 #               needs dpkg-deb and rpmbuild),
 #               takes the macOS programs and Floe.app bundles CI built for
@@ -29,7 +33,7 @@ LINUX_IMAGE := floe-release-linux:$(shell sha256sum scripts/release/linux/Docker
 SIGN_IMAGE := floe-release-sign:$(shell sha256sum scripts/release/sign/Dockerfile | cut -c1-12)
 DIST := dist
 
-.PHONY: all build update test static release release-check sign sign-macos sign-windows clean image packages
+.PHONY: all build update test static binaries release release-check sign sign-macos sign-windows clean image packages
 
 all: build
 
@@ -44,18 +48,25 @@ test:
 
 # Runs a shell command in the release container, the sources read-only.
 # FLOE_PACKAGE_METADATA puts the .note.package into the Linux programs
-# released (app/build.rs); the linkers of both containers take it.
+# released (app/build.rs); the linkers of both containers take it, but for
+# the ARM64 Linux program, which goes without. The ARM64 Windows program is
+# linked by llvm-mingw's clang and lld; it takes the C runtime from Windows'
+# own UCRT, so it needs no crt-static, and build.rs runs llvm-mingw's
+# windres for it.
 IN_DOCKER = docker run --rm -u $$(id -u):$$(id -g) -e HOME=/tmp \
 	-e CARGO_HOME=/out/cargo -e CARGO_TARGET_DIR=/out -e FLOE_COMMIT=$(COMMIT) \
 	-e FLOE_PACKAGE_METADATA=1 \
 	-e CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static" \
 	-e CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS="-C target-feature=+crt-static" \
+	-e CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_LINKER=aarch64-w64-mingw32-clang \
 	-v "$(CURDIR)":/src:ro -v "$(CURDIR)/target/release-docker":/out -w /src $(IMAGE)
 # The same in the Linux release container, with its own target directory, as
-# its glibc is older than the other container's.
+# its glibc is older than the other container's. The ARM64 program is linked
+# by Debian 11's cross compiler, against its arm64 glibc 2.31.
 IN_LINUX_DOCKER = docker run --rm -u $$(id -u):$$(id -g) -e HOME=/tmp \
 	-e CARGO_HOME=/out/cargo -e CARGO_TARGET_DIR=/out -e FLOE_COMMIT=$(COMMIT) \
 	-e FLOE_PACKAGE_METADATA=1 \
+	-e CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
 	-v "$(CURDIR)":/src:ro -v "$(CURDIR)/target/release-docker-linux":/out -w /src $(LINUX_IMAGE)
 
 image:
@@ -80,12 +91,16 @@ REPO := jollaman999/floe
 GH_USER ?= jollaman999
 VERSION := $(shell sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$$/\1/p' Cargo.toml)
 TAG := v$(VERSION)
-# The Linux packages packaging/linux/build.sh makes from floe-linux-x86_64.
-LINUX_PACKAGES := floe_$(VERSION)_amd64.deb floe-$(VERSION)-1.x86_64.rpm
+# The Linux packages packaging/linux/build.sh makes from floe-linux-x86_64
+# and floe-linux-aarch64.
+LINUX_PACKAGES := floe_$(VERSION)_amd64.deb floe-$(VERSION)-1.x86_64.rpm \
+	floe_$(VERSION)_arm64.deb floe-$(VERSION)-1.aarch64.rpm
+# The Linux and Windows programs, built here.
+BINARIES := floe-linux-x86_64 floe-linux-aarch64 floe-windows-x86_64.exe floe-windows-aarch64.exe
 # The macOS programs alone stay for the updates of Floe 0.1, which take
 # them; newer ones on macOS update to the zipped Floe.app.
 MACOS_APPS := floe-macos-aarch64.app.zip floe-macos-x86_64.app.zip
-RELEASE_FILES := floe-linux-x86_64 floe-windows-x86_64.exe floe-macos-aarch64 floe-macos-x86_64 $(MACOS_APPS) $(LINUX_PACKAGES)
+RELEASE_FILES := $(BINARIES) floe-macos-aarch64 floe-macos-x86_64 $(MACOS_APPS) $(LINUX_PACKAGES)
 SIGN = FLOE_COMMIT=$(COMMIT) cargo run -q --release -p floe --example releasesign --
 
 # The macOS programs are signed with Floe's own certificate, self-signed
@@ -209,7 +224,7 @@ sign-macos: $(RCODESIGN)
 		rm -rf "$$work" "$$tgz"; \
 	done
 
-# The Windows program is signed (Authenticode) with the same certificate and
+# The Windows programs are signed (Authenticode) with the same certificate and
 # key as the macOS ones. Windows shows the signature, its signer Floe, and
 # checks that the program is unchanged, but does not trust the self-signed
 # certificate unless it is added to the computer's trusted roots. The
@@ -218,17 +233,17 @@ sign-macos: $(RCODESIGN)
 WINDOWS_SIGNING_KEY ?= $(MACOS_SIGNING_KEY)
 WINDOWS_SIGNING_CERT ?= $(MACOS_SIGNING_CERT)
 WINDOWS_TIMESTAMP_URL ?= http://timestamp.digicert.com
-WINDOWS_PROGRAM := $(DIST)/floe-windows-x86_64.exe
+WINDOWS_PROGRAMS := $(DIST)/floe-windows-x86_64.exe $(DIST)/floe-windows-aarch64.exe
 
-# sign-windows signs $(WINDOWS_PROGRAM) in place with SHA-256, in the
+# sign-windows signs each of $(WINDOWS_PROGRAMS) in place with SHA-256, in the
 # osslsigncode container (scripts/release/sign), the certificate and key
 # mounted read-only, and checks the signature. Without the certificate or
-# key the program stays unsigned, with a warning, so others can still build.
+# key the programs stay unsigned, with a warning, so others can still build.
 # A timestamp server that does not answer leaves the signature without a
 # timestamp, with a warning. A program left half signed is taken away.
 sign-windows:
 	@if [ ! -f "$(WINDOWS_SIGNING_KEY)" ] || [ ! -f "$(WINDOWS_SIGNING_CERT)" ]; then \
-		echo "warning: no $(WINDOWS_SIGNING_KEY) or $(WINDOWS_SIGNING_CERT): $(WINDOWS_PROGRAM) is not signed" >&2; \
+		echo "warning: no $(WINDOWS_SIGNING_KEY) or $(WINDOWS_SIGNING_CERT): $(WINDOWS_PROGRAMS) are not signed" >&2; \
 		exit 0; \
 	fi; \
 	docker image inspect $(SIGN_IMAGE) >/dev/null 2>&1 || docker build -t $(SIGN_IMAGE) scripts/release/sign || exit 1; \
@@ -238,38 +253,51 @@ sign-windows:
 			-v "$(abspath $(WINDOWS_SIGNING_KEY))":/sign/key.pem:ro \
 			-v "$(abspath $(DIST))":/dist -w /dist $(SIGN_IMAGE) "$$@"; \
 	}; \
-	f=$(notdir $(WINDOWS_PROGRAM)); \
-	rm -f "$(WINDOWS_PROGRAM).signed"; \
 	sign() { \
 		in_sign_docker osslsigncode sign -certs /sign/cert.pem -key /sign/key.pem -h sha256 \
 			-n Floe -i https://github.com/$(REPO) "$$@" -in "$$f" -out "$$f.signed"; \
 	}; \
-	if ! sign -ts $(WINDOWS_TIMESTAMP_URL); then \
-		rm -f "$(WINDOWS_PROGRAM).signed"; \
-		sign || { rm -f "$(WINDOWS_PROGRAM)" "$(WINDOWS_PROGRAM).signed"; echo "$(WINDOWS_PROGRAM) not signed" >&2; exit 1; }; \
-		echo "warning: timestamping at $(WINDOWS_TIMESTAMP_URL) failed: $(WINDOWS_PROGRAM) is signed without a timestamp" >&2; \
-	fi; \
-	mv "$(WINDOWS_PROGRAM).signed" "$(WINDOWS_PROGRAM)" \
-		&& in_sign_docker osslsigncode verify -CAfile /sign/cert.pem \
-			-TSA-CAfile /etc/ssl/certs/ca-certificates.crt -in "$$f" \
-		|| { rm -f "$(WINDOWS_PROGRAM)"; echo "$(WINDOWS_PROGRAM) not signed" >&2; exit 1; }
+	for p in $(WINDOWS_PROGRAMS); do \
+		f=$$(basename "$$p"); \
+		rm -f "$$p.signed"; \
+		if ! sign -ts $(WINDOWS_TIMESTAMP_URL); then \
+			rm -f "$$p.signed"; \
+			sign || { rm -f "$$p" "$$p.signed"; echo "$$p not signed" >&2; exit 1; }; \
+			echo "warning: timestamping at $(WINDOWS_TIMESTAMP_URL) failed: $$p is signed without a timestamp" >&2; \
+		fi; \
+		mv "$$p.signed" "$$p" \
+			&& in_sign_docker osslsigncode verify -CAfile /sign/cert.pem \
+				-TSA-CAfile /etc/ssl/certs/ca-certificates.crt -in "$$f" \
+			|| { rm -f "$$p"; echo "$$p not signed" >&2; exit 1; }; \
+	done
 
-# release builds the Linux and Windows programs, signs the Windows one
-# (sign-windows), makes the .deb and .rpm of the
+# binaries builds the Linux and Windows programs, x86_64 and ARM64, into
+# $(DIST), and nothing else: no signing, no packages, no release.
+binaries: image
+	rm -f $(addprefix $(DIST)/,$(BINARIES))
+	$(IN_LINUX_DOCKER) cargo build --release -p floe
+	$(IN_LINUX_DOCKER) cargo build --release -p floe --target aarch64-unknown-linux-gnu
+	$(IN_DOCKER) cargo build --release -p floe --target x86_64-pc-windows-gnu
+	$(IN_DOCKER) cargo build --release -p floe --target aarch64-pc-windows-gnullvm
+	cp target/release-docker-linux/release/floe $(DIST)/floe-linux-x86_64
+	cp target/release-docker-linux/aarch64-unknown-linux-gnu/release/floe $(DIST)/floe-linux-aarch64
+	cp target/release-docker/x86_64-pc-windows-gnu/release/floe.exe $(DIST)/floe-windows-x86_64.exe
+	cp target/release-docker/aarch64-pc-windows-gnullvm/release/floe.exe $(DIST)/floe-windows-aarch64.exe
+
+# release builds the Linux and Windows programs (binaries), signs the Windows
+# ones (sign-windows), makes the .deb and .rpm of each
 # Linux one while CI builds the macOS ones for the tag, waits for that run and
 # takes its two programs and two bundles, signs those (sign-macos), writes
-# SHA256SUMS for all eight files with the
+# SHA256SUMS for all twelve files with the
 # version line "# floe vX.Y.Z" first (a comment, so sha256sum -c and shasum -c
 # read the file as before), signs it, and creates the release with everything
 # at once. Nothing goes up unsigned.
-release: release-check image
+release: release-check
 	rm -f $(addprefix $(DIST)/,$(RELEASE_FILES) SHA256SUMS SHA256SUMS.sig floe-macos-aarch64.app.tar.gz floe-macos-x86_64.app.tar.gz)
-	$(IN_LINUX_DOCKER) cargo build --release -p floe
-	$(IN_DOCKER) cargo build --release -p floe --target x86_64-pc-windows-gnu
-	cp target/release-docker-linux/release/floe $(DIST)/floe-linux-x86_64
-	cp target/release-docker/x86_64-pc-windows-gnu/release/floe.exe $(DIST)/floe-windows-x86_64.exe
+	$(MAKE) --no-print-directory binaries
 	$(MAKE) --no-print-directory sign-windows
-	packaging/linux/build.sh $(VERSION) $(DIST)/floe-linux-x86_64 $(DIST)
+	packaging/linux/build.sh $(VERSION) $(DIST)/floe-linux-x86_64 $(DIST) x86_64
+	packaging/linux/build.sh $(VERSION) $(DIST)/floe-linux-aarch64 $(DIST) aarch64
 	@export GH_TOKEN=$$(gh auth token -u $(GH_USER)) || exit 1; \
 	sha=$$(git rev-parse HEAD); run=; tries=0; \
 	while :; do \

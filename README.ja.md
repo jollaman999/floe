@@ -105,15 +105,19 @@ Windows 11 のサーバーから、2.5 Gbit の有線 LAN にある Ubuntu 26.04
    |---|---|
    | Windows 10 と 11 (x86_64) | `floe-windows-x86_64.exe` |
    | Linux x86_64 (glibc 2.31 以降) | `floe-linux-x86_64` |
+   | Windows 11 on Arm (ARM64) | `floe-windows-aarch64.exe` |
+   | Linux ARM64 (glibc 2.31 以降) | `floe-linux-aarch64` |
    | Apple シリコンの macOS | `floe-macos-aarch64.app.zip`(Floe.app) |
    | Intel の macOS | `floe-macos-x86_64.app.zip`(Floe.app) |
    | Ubuntu、Debian (x86_64) | `floe_X.Y.Z_amd64.deb` |
    | RHEL 9 以降、Rocky Linux 9 以降、Fedora、openSUSE (x86_64) | `floe-X.Y.Z-1.x86_64.rpm` |
+   | Ubuntu、Debian (ARM64) | `floe_X.Y.Z_arm64.deb` |
+   | RHEL 9 以降、Rocky Linux 9 以降、Fedora、openSUSE (ARM64) | `floe-X.Y.Z-1.aarch64.rpm` |
 
    すべてのコンピューターで同じバージョンを使ってください。リリースの
    `SHA256SUMS` にチェックサムがあります。
 
-   Linux の最小構成のデスクトップで `floe-linux-x86_64` のウィンドウが開かない
+   Linux の最小構成のデスクトップで `floe-linux-x86_64` (または `floe-linux-aarch64`) のウィンドウが開かない
    ときは、X11・Wayland のライブラリを入れてください。例: Ubuntu では
    `sudo apt install libxkbcommon-x11-0`。`.deb` と `.rpm` は一緒に入れます。
 
@@ -122,11 +126,14 @@ Windows 11 のサーバーから、2.5 Gbit の有線 LAN にある Ubuntu 26.04
 
    | システム | コマンド |
    |---|---|
-   | macOS、Linux x86_64 ([Homebrew](https://brew.sh)) | `brew install jollaman999/floe/floe` |
+   | macOS、Linux x86_64 と ARM64 ([Homebrew](https://brew.sh)) | `brew install jollaman999/floe/floe` |
    | Windows ([Scoop](https://scoop.sh)) | `scoop bucket add floe https://github.com/jollaman999/scoop-floe` のあと `scoop install floe` |
    | Ubuntu、Debian (上の `.deb`) | `sudo apt install ./floe_X.Y.Z_amd64.deb` |
    | RHEL 9 以降、Rocky Linux 9 以降、Fedora (上の `.rpm`) | `sudo dnf install ./floe-X.Y.Z-1.x86_64.rpm` |
    | openSUSE (上の `.rpm`) | `sudo zypper install --allow-unsigned-rpm ./floe-X.Y.Z-1.x86_64.rpm` |
+   | ARM64 の Ubuntu、Debian | `sudo apt install ./floe_X.Y.Z_arm64.deb` |
+   | ARM64 の RHEL 9 以降、Rocky Linux 9 以降、Fedora | `sudo dnf install ./floe-X.Y.Z-1.aarch64.rpm` |
+   | ARM64 の openSUSE | `sudo zypper install --allow-unsigned-rpm ./floe-X.Y.Z-1.aarch64.rpm` |
 
 2. 実行します。
 

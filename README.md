@@ -103,16 +103,20 @@ is lowest at both the median and the 99th percentile.
    |---|---|
    | Windows 10 and 11 (x86_64) | `floe-windows-x86_64.exe` |
    | Linux x86_64 (glibc 2.31 or newer) | `floe-linux-x86_64` |
+   | Windows 11 on Arm (ARM64) | `floe-windows-aarch64.exe` |
+   | Linux ARM64 (glibc 2.31 or newer) | `floe-linux-aarch64` |
    | macOS on Apple silicon | `floe-macos-aarch64.app.zip` (Floe.app) |
    | macOS on Intel | `floe-macos-x86_64.app.zip` (Floe.app) |
    | Ubuntu, Debian (x86_64) | `floe_X.Y.Z_amd64.deb` |
    | RHEL 9+, Rocky Linux 9+, Fedora, openSUSE (x86_64) | `floe-X.Y.Z-1.x86_64.rpm` |
+   | Ubuntu, Debian (ARM64) | `floe_X.Y.Z_arm64.deb` |
+   | RHEL 9+, Rocky Linux 9+, Fedora, openSUSE (ARM64) | `floe-X.Y.Z-1.aarch64.rpm` |
 
    Use the same Floe version on every computer. `SHA256SUMS` in the release
    lists the checksums.
 
-   On Linux, if a window does not open with `floe-linux-x86_64` on a minimal
-   desktop, install the X11 and Wayland libraries, for example
+   On Linux, if a window does not open with `floe-linux-x86_64` (or
+   `floe-linux-aarch64`) on a minimal desktop, install the X11 and Wayland libraries, for example
    `sudo apt install libxkbcommon-x11-0` on Ubuntu. The `.deb` and `.rpm`
    bring them along.
 
@@ -121,11 +125,14 @@ is lowest at both the median and the 99th percentile.
 
    | System | Command |
    |---|---|
-   | macOS, Linux x86_64 ([Homebrew](https://brew.sh)) | `brew install jollaman999/floe/floe` |
+   | macOS, Linux x86_64 and ARM64 ([Homebrew](https://brew.sh)) | `brew install jollaman999/floe/floe` |
    | Windows ([Scoop](https://scoop.sh)) | `scoop bucket add floe https://github.com/jollaman999/scoop-floe`, then `scoop install floe` |
    | Ubuntu, Debian (the `.deb` above) | `sudo apt install ./floe_X.Y.Z_amd64.deb` |
    | RHEL 9+, Rocky Linux 9+, Fedora (the `.rpm` above) | `sudo dnf install ./floe-X.Y.Z-1.x86_64.rpm` |
    | openSUSE (the `.rpm` above) | `sudo zypper install --allow-unsigned-rpm ./floe-X.Y.Z-1.x86_64.rpm` |
+   | Ubuntu, Debian on ARM64 | `sudo apt install ./floe_X.Y.Z_arm64.deb` |
+   | RHEL 9+, Rocky Linux 9+, Fedora on ARM64 | `sudo dnf install ./floe-X.Y.Z-1.aarch64.rpm` |
+   | openSUSE on ARM64 | `sudo zypper install --allow-unsigned-rpm ./floe-X.Y.Z-1.aarch64.rpm` |
 
 2. Run it:
 

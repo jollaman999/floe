@@ -66,7 +66,9 @@ fn asset_name() -> Option<&'static str> {
 fn asset_for(os: &str, arch: &str, bundle: bool) -> Option<&'static str> {
     match (os, arch, bundle) {
         ("windows", "x86_64", _) => Some("floe-windows-x86_64.exe"),
+        ("windows", "aarch64", _) => Some("floe-windows-aarch64.exe"),
         ("linux", "x86_64", _) => Some("floe-linux-x86_64"),
+        ("linux", "aarch64", _) => Some("floe-linux-aarch64"),
         ("macos", "aarch64", false) => Some("floe-macos-aarch64"),
         ("macos", "x86_64", false) => Some("floe-macos-x86_64"),
         ("macos", "aarch64", true) => Some("floe-macos-aarch64.app.zip"),
@@ -619,7 +621,16 @@ mod tests {
             asset_for("windows", "x86_64", false),
             Some("floe-windows-x86_64.exe")
         );
-        assert_eq!(asset_for("linux", "aarch64", false), None);
+        assert_eq!(
+            asset_for("linux", "aarch64", false),
+            Some("floe-linux-aarch64")
+        );
+        assert_eq!(
+            asset_for("windows", "aarch64", false),
+            Some("floe-windows-aarch64.exe")
+        );
+        assert_eq!(asset_for("linux", "riscv64", false), None);
+        assert_eq!(asset_for("windows", "x86", false), None);
         // The zipped bundle and the program alone have lines of their own.
         let sums = "ab12  floe-macos-aarch64\ncd34  floe-macos-aarch64.app.zip\n";
         assert_eq!(sum_for(sums, "floe-macos-aarch64"), Some("ab12"));

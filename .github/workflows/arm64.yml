@@ -1,0 +1,61 @@
+name: ARM64
+
+on:
+  push:
+    branches: [main, "wip/**"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    # The release cross-builds floe-linux-aarch64 and floe-windows-aarch64.exe
+    # (make binaries) on a computer that cannot run them; here the tests and
+    # the program run on ARM64 itself.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTFLAGS: -D warnings
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        # rustup when the runner has none. On Windows the default target,
+        # aarch64-pc-windows-msvc, is built with the runner's Visual Studio:
+        # the release's aarch64-pc-windows-gnullvm needs llvm-mingw, which
+        # only the release container has, and both run the same code.
+        run: |
+          if ! command -v rustup >/dev/null; then
+            case "$RUNNER_OS" in
+              Windows)
+                curl -fsSL -o "$RUNNER_TEMP/rustup-init.exe" \
+                  https://static.rust-lang.org/rustup/dist/aarch64-pc-windows-msvc/rustup-init.exe
+                "$RUNNER_TEMP/rustup-init.exe" -y --profile minimal --default-toolchain none
+                ;;
+              *)
+                curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+                ;;
+            esac
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc -vV
+          cargo --version
+      - name: Test
+        run: cargo test --workspace
+      - name: The program says its version
+        run: |
+          set -x
+          cargo build -p floe
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          target/debug/floe --version | tee "$RUNNER_TEMP/version.txt"
+          grep -F "$version" "$RUNNER_TEMP/version.txt"
+          file target/debug/floe* || true

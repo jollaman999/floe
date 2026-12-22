@@ -1,15 +1,24 @@
 #!/usr/bin/env bash
-# Usage: packaging/linux/build.sh VERSION BINARY OUTDIR
-# Wraps the Linux release binary into floe_VERSION_amd64.deb and
-# floe-VERSION-1.x86_64.rpm in OUTDIR: the program as /usr/bin/floe, a menu
-# entry, the icons and the AppStream entry. The binary goes in unchanged.
-# Needs dpkg-deb and rpmbuild. make release runs it.
+# Usage: packaging/linux/build.sh VERSION BINARY OUTDIR [x86_64|aarch64]
+# Wraps the Linux release binary of the architecture (x86_64 when not given)
+# into floe_VERSION_amd64.deb and floe-VERSION-1.x86_64.rpm, or for aarch64
+# floe_VERSION_arm64.deb and floe-VERSION-1.aarch64.rpm, in OUTDIR: the
+# program as /usr/bin/floe, a menu entry, the icons and the AppStream entry.
+# The binary goes in unchanged. Needs dpkg-deb and rpmbuild. make release
+# runs it for each architecture.
 set -euo pipefail
 
 ver="${1:?usage: build.sh VERSION BINARY OUTDIR}"
 ver="${ver#v}"
 bin="${2:?usage: build.sh VERSION BINARY OUTDIR}"
 out="${3:?usage: build.sh VERSION BINARY OUTDIR}"
+arch="${4:-x86_64}"
+# The architecture as Debian names it; RPM names it as Linux does.
+case "$arch" in
+    x86_64) debarch=amd64 ;;
+    aarch64) debarch=arm64 ;;
+    *) echo "bad architecture: $arch (x86_64 or aarch64)" >&2; exit 1 ;;
+esac
 [[ "$ver" =~ ^[0-9]+(\.[0-9]+)*$ ]] || { echo "bad version: $ver" >&2; exit 1; }
 for t in dpkg-deb rpmbuild; do
     command -v "$t" >/dev/null || { echo "$t is needed to build the Linux packages" >&2; exit 1; }
@@ -70,7 +79,7 @@ size="$(du -sk --exclude=DEBIAN "$deb" | cut -f1)"
 cat > "$deb/DEBIAN/control" <<EOF
 Package: floe
 Version: $ver
-Architecture: amd64
+Architecture: $debarch
 Maintainer: jollaman999 <7971489+jollaman999@users.noreply.github.com>
 Installed-Size: $size
 Depends: libc6 (>= 2.31), libgcc-s1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-egl1, libgl1, libegl1
@@ -81,7 +90,7 @@ Description: $summary
 $(printf '%s\n' "$description" | sed 's/^/ /')
 EOF
 mkdir -p "$out"
-dpkg-deb --root-owner-group -Zxz --build "$deb" "$out/floe_${ver}_amd64.deb" >/dev/null
+dpkg-deb --root-owner-group -Zxz --build "$deb" "$out/floe_${ver}_${debarch}.deb" >/dev/null
 
 # RHEL, Rocky Linux, Fedora, openSUSE and other RPM systems
 cat > "$tmp/floe.spec" <<EOF
@@ -91,7 +100,6 @@ Release: 1
 Summary: $summary
 License: Apache-2.0
 URL: https://github.com/jollaman999/floe
-BuildArch: x86_64
 Requires: glibc >= 2.31
 Requires: libX11.so.6()(64bit), libX11-xcb.so.1()(64bit), libXcursor.so.1()(64bit), libXi.so.6()(64bit)
 Requires: libxkbcommon.so.0()(64bit), libxkbcommon-x11.so.0()(64bit)
@@ -116,7 +124,9 @@ install -Dm644 "$root/LICENSE" %{buildroot}/usr/share/licenses/floe/LICENSE
 %dir /usr/share/licenses/floe
 %license /usr/share/licenses/floe/LICENSE
 EOF
-rpmbuild -bb --quiet --define "_topdir $tmp/rpm" "$tmp/floe.spec" >/dev/null
-cp "$tmp/rpm/RPMS/x86_64/floe-$ver-1.x86_64.rpm" "$out/"
-echo "$out/floe_${ver}_amd64.deb"
-echo "$out/floe-$ver-1.x86_64.rpm"
+# The architecture is given as the target: rpmbuild refuses a BuildArch this
+# computer cannot build for, as an ARM64 package on x86_64.
+rpmbuild -bb --quiet --target "$arch" --define "_topdir $tmp/rpm" "$tmp/floe.spec" >/dev/null
+cp "$tmp/rpm/RPMS/$arch/floe-$ver-1.$arch.rpm" "$out/"
+echo "$out/floe_${ver}_${debarch}.deb"
+echo "$out/floe-$ver-1.$arch.rpm"

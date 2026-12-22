@@ -4,7 +4,7 @@ _name=floe
 pkgver=0.2.0
 pkgrel=1
 pkgdesc='Low-latency, pixel-precise KVM built for high polling rate mice.'
-arch=('x86_64')
+arch=('x86_64' 'aarch64')
 url='https://github.com/jollaman999/floe'
 license=('Apache-2.0')
 depends=('glibc' 'gcc-libs' 'libx11' 'libxcursor' 'libxi' 'libxkbcommon' 'libxkbcommon-x11'
@@ -16,8 +16,12 @@ source_x86_64=("${pkgname}-${pkgver}-linux-x86_64::${url}/releases/download/v${p
                "LICENSE-${pkgver}::https://raw.githubusercontent.com/jollaman999/floe/v${pkgver}/LICENSE")
 sha256sums_x86_64=('405a7aeef5b59be16d8eb11bba36b5d62a17c7c232d39e35a03b0a21efcd2065'
                    'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30')
+source_aarch64=("${pkgname}-${pkgver}-linux-aarch64::${url}/releases/download/v${pkgver}/floe-linux-aarch64"
+                "LICENSE-${pkgver}::https://raw.githubusercontent.com/jollaman999/floe/v${pkgver}/LICENSE")
+sha256sums_aarch64=('0000000000000000000000000000000000000000000000000000000000000000'
+                    'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30')
 
 package() {
-    install -Dm755 "${srcdir}/${pkgname}-${pkgver}-linux-x86_64" "${pkgdir}/usr/bin/${_name}"
+    install -Dm755 "${srcdir}/${pkgname}-${pkgver}-linux-${CARCH}" "${pkgdir}/usr/bin/${_name}"
     install -Dm644 "${srcdir}/LICENSE-${pkgver}" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
 }

@@ -101,14 +101,18 @@ Windows 11 서버에서 2.5Gbit 유선 LAN의 Ubuntu 26.04 GNOME(Wayland) 클라
    |---|---|
    | Windows 10, 11 (x86_64) | `floe-windows-x86_64.exe` |
    | Linux x86_64 (glibc 2.31 이상) | `floe-linux-x86_64` |
+   | Windows 11 on Arm (ARM64) | `floe-windows-aarch64.exe` |
+   | Linux ARM64 (glibc 2.31 이상) | `floe-linux-aarch64` |
    | Apple 실리콘 Mac | `floe-macos-aarch64.app.zip` (Floe.app) |
    | Intel Mac | `floe-macos-x86_64.app.zip` (Floe.app) |
    | Ubuntu, Debian (x86_64) | `floe_X.Y.Z_amd64.deb` |
    | RHEL 9+, Rocky Linux 9+, Fedora, openSUSE (x86_64) | `floe-X.Y.Z-1.x86_64.rpm` |
+   | Ubuntu, Debian (ARM64) | `floe_X.Y.Z_arm64.deb` |
+   | RHEL 9+, Rocky Linux 9+, Fedora, openSUSE (ARM64) | `floe-X.Y.Z-1.aarch64.rpm` |
 
    모든 컴퓨터에서 같은 버전을 쓰세요. 릴리스의 `SHA256SUMS`에 체크섬이 있습니다.
 
-   Linux 최소 설치 데스크톱에서 `floe-linux-x86_64`의 창이 열리지 않으면 X11·Wayland
+   Linux 최소 설치 데스크톱에서 `floe-linux-x86_64`(또는 `floe-linux-aarch64`)의 창이 열리지 않으면 X11·Wayland
    라이브러리를 설치하세요. 예: Ubuntu에서 `sudo apt install libxkbcommon-x11-0`.
    `.deb`와 `.rpm`은 함께 설치합니다.
 
@@ -116,11 +120,14 @@ Windows 11 서버에서 2.5Gbit 유선 LAN의 Ubuntu 26.04 GNOME(Wayland) 클라
 
    | 시스템 | 명령 |
    |---|---|
-   | macOS, Linux x86_64 ([Homebrew](https://brew.sh)) | `brew install jollaman999/floe/floe` |
+   | macOS, Linux x86_64·ARM64 ([Homebrew](https://brew.sh)) | `brew install jollaman999/floe/floe` |
    | Windows ([Scoop](https://scoop.sh)) | `scoop bucket add floe https://github.com/jollaman999/scoop-floe` 다음 `scoop install floe` |
    | Ubuntu, Debian (위의 `.deb`) | `sudo apt install ./floe_X.Y.Z_amd64.deb` |
    | RHEL 9+, Rocky Linux 9+, Fedora (위의 `.rpm`) | `sudo dnf install ./floe-X.Y.Z-1.x86_64.rpm` |
    | openSUSE (위의 `.rpm`) | `sudo zypper install --allow-unsigned-rpm ./floe-X.Y.Z-1.x86_64.rpm` |
+   | ARM64 Ubuntu, Debian | `sudo apt install ./floe_X.Y.Z_arm64.deb` |
+   | ARM64 RHEL 9+, Rocky Linux 9+, Fedora | `sudo dnf install ./floe-X.Y.Z-1.aarch64.rpm` |
+   | ARM64 openSUSE | `sudo zypper install --allow-unsigned-rpm ./floe-X.Y.Z-1.aarch64.rpm` |
 
 2. 실행합니다.
 

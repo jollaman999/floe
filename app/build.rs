@@ -39,15 +39,20 @@ fn main() {
     let env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("set by cargo"));
     println!("cargo:rerun-if-env-changed=FLOE_PACKAGE_METADATA");
+    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     if os == "linux" {
-        if std::env::var("FLOE_PACKAGE_METADATA").is_ok_and(|v| v == "1") {
+        // The ARM64 release program is linked by the cross GNU ld of Debian 11
+        // (2.35, scripts/release/linux/Dockerfile), which refuses the option;
+        // the x86_64 one is linked by rust-lld, Rust's default there. Stable
+        // Rust does not let ARM64 link with rust-lld, so it goes without.
+        if arch != "aarch64" && std::env::var("FLOE_PACKAGE_METADATA").is_ok_and(|v| v == "1") {
             linux_note(&info);
         }
     } else if os == "macos" {
         macos_plist(&out, &info);
         macos_icon(&out);
     } else if os == "windows" && env == "gnu" {
-        windows_resources(&out, &info);
+        windows_resources(&out, &info, &arch);
     }
 }
 
@@ -90,7 +95,7 @@ impl Info {
 
 /// Builds the icon and the version information into an object windres
 /// makes, linked into floe.exe.
-fn windows_resources(out: &Path, info: &Info) {
+fn windows_resources(out: &Path, info: &Info, arch: &str) {
     let ico = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("set by cargo"))
         .join("../assets/floe.ico");
     let rc = out.join("floe.rc");
@@ -100,8 +105,7 @@ fn windows_resources(out: &Path, info: &Info) {
     if std::fs::write(&rc, script).is_err() {
         return;
     }
-    let windres =
-        std::env::var("WINDRES").unwrap_or_else(|_| "x86_64-w64-mingw32-windres".to_string());
+    let windres = std::env::var("WINDRES").unwrap_or_else(|_| default_windres(arch).to_string());
     let made = Command::new(windres)
         .arg(&rc)
         .arg("-O")
@@ -112,6 +116,15 @@ fn windows_resources(out: &Path, info: &Info) {
         .is_ok_and(|s| s.success());
     if made {
         println!("cargo:rustc-link-arg-bins={}", obj.display());
+    }
+}
+
+/// The windres of the MinGW toolchain for `arch`: MinGW's for x86_64,
+/// llvm-mingw's for ARM64 (scripts/release/Dockerfile).
+fn default_windres(arch: &str) -> &'static str {
+    match arch {
+        "aarch64" => "aarch64-w64-mingw32-windres",
+        _ => "x86_64-w64-mingw32-windres",
     }
 }
 
@@ -349,6 +362,12 @@ mod tests {
         assert_eq!(rc_string("plain"), "\"plain\"");
         assert_eq!(rc_string("a \"b\""), "\"a \"\"b\"\"\"");
         assert_eq!(rc_string("C:\\x\\y"), "\"C:\\\\x\\\\y\"");
+    }
+
+    #[test]
+    fn windres_is_the_one_of_the_target() {
+        assert_eq!(default_windres("x86_64"), "x86_64-w64-mingw32-windres");
+        assert_eq!(default_windres("aarch64"), "aarch64-w64-mingw32-windres");
     }
 
     #[test]

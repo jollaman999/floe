@@ -43,6 +43,19 @@ pub struct Managed {
 /// How [`Managed::by`] names the package manager of a .deb or .rpm.
 pub const SYSTEM_PACKAGES: &str = "the system package manager";
 
+/// How a .deb or .rpm of Floe is updated on `arch`: by installing the next
+/// release's package of that architecture.
+pub fn system_packages_update(arch: &str) -> &'static str {
+    match arch {
+        "aarch64" => {
+            "sudo apt install ./floe_X.Y.Z_arm64.deb, or sudo dnf install ./floe-X.Y.Z-1.aarch64.rpm"
+        }
+        _ => {
+            "sudo apt install ./floe_X.Y.Z_amd64.deb, or sudo dnf install ./floe-X.Y.Z-1.x86_64.rpm"
+        }
+    }
+}
+
 /// The package manager this running Floe came from, if any.
 pub fn managed() -> Option<Managed> {
     managed_at(&proto::exe::current_exe().ok()?)
@@ -67,7 +80,7 @@ fn managed_at(exe: &Path) -> Option<Managed> {
     if path.starts_with("/usr/") {
         return Some(Managed {
             by: SYSTEM_PACKAGES,
-            update: "sudo apt install ./floe_X.Y.Z_amd64.deb, or sudo dnf install ./floe-X.Y.Z-1.x86_64.rpm",
+            update: system_packages_update(std::env::consts::ARCH),
             program: exe.to_path_buf(),
             has_menu: true,
         });
@@ -3806,6 +3819,15 @@ mod tests {
         let m = |p: &str| managed_at(Path::new(p));
         let deb = m("/usr/bin/floe").unwrap();
         assert!(deb.has_menu);
+        assert_eq!(deb.update, system_packages_update(std::env::consts::ARCH));
+        assert_eq!(
+            system_packages_update("x86_64"),
+            "sudo apt install ./floe_X.Y.Z_amd64.deb, or sudo dnf install ./floe-X.Y.Z-1.x86_64.rpm"
+        );
+        assert_eq!(
+            system_packages_update("aarch64"),
+            "sudo apt install ./floe_X.Y.Z_arm64.deb, or sudo dnf install ./floe-X.Y.Z-1.aarch64.rpm"
+        );
         assert_eq!(deb.program, Path::new("/usr/bin/floe"));
         let brew = m("/home/linuxbrew/.linuxbrew/Cellar/floe/0.1.2/bin/floe").unwrap();
         assert_eq!(brew.by, "Homebrew");
@@ -3827,8 +3849,10 @@ mod tests {
         for own in [
             "/home/u/.local/bin/floe",
             "/home/u/Downloads/floe-linux-x86_64",
+            "/home/u/Downloads/floe-linux-aarch64",
             r"C:\Users\u\AppData\Local\floe\floe.exe",
             r"C:\Users\u\Downloads\floe-windows-x86_64.exe",
+            r"C:\Users\u\Downloads\floe-windows-aarch64.exe",
         ] {
             assert_eq!(m(own), None, "{own}");
         }
