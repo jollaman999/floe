@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use proto::{BUTTON_FORWARD, BUTTON_LEFT, Msg};
+use proto::{BUTTON_FORWARD, BUTTON_LEFT, Frac, Msg, SUBPIXELS};
 
 use crate::drag::{DragState, RemoteDrag};
 use crate::edge::{self, Border, Size, Step};
@@ -31,8 +31,9 @@ pub enum LeaveReason {
 pub enum Out {
     /// Send on the control channel.
     Send(Msg),
-    /// Send on the motion channel (client pixels).
-    Motion(i32, i32),
+    /// Send on the motion channel (client pixels, and how far past them in
+    /// 1/[`SUBPIXELS`] of a pixel).
+    Motion(i32, i32, Frac),
     /// Later `Send`, `Motion`, `Entered` and `Left` go to the client of this
     /// session.
     Target(u64),
@@ -67,8 +68,10 @@ struct Remote {
     slot: usize,
     id: u64,
     size: Size,
-    /// Virtual cursor on that client.
+    /// Virtual cursor on that client, and how far past it in 1/[`SUBPIXELS`]
+    /// of a pixel.
     v: (i32, i32),
+    frac: Frac,
     /// Where the local cursor is pinned, and the border it entered through.
     pin: (i32, i32),
     border: Border,
@@ -152,8 +155,9 @@ pub struct Engine {
     orphan_keys: Vec<u32>,
     orphan_buttons: u32,
     /// Display scale in percent and size in pixels where the moves come from
-    /// (the server monitor the cursor left), and the part of a pixel not
-    /// moved yet after scaling, in parts of the source size or scale.
+    /// (the server monitor the cursor left), and the part of a
+    /// 1/[`SUBPIXELS`] of a pixel not moved yet after scaling, in parts of the
+    /// source size or scale.
     source_scale_pct: u16,
     source_size: Option<(u32, u32)>,
     remainder: (i64, i64),
@@ -180,6 +184,18 @@ fn scale(d: i32, (num, den): (u32, u32), rem: &mut i64) -> i32 {
     let den = i128::from(den);
     *rem = (x % den) as i64;
     (x / den).clamp(i32::MIN.into(), i32::MAX.into()) as i32
+}
+
+/// The cursor at `v` and `frac` past it moved (dx, dy) in 1/[`SUBPIXELS`] of
+/// a pixel: where it is now in whole pixels, and how far past them.
+fn fine_step(v: (i32, i32), frac: Frac, dx: i32, dy: i32) -> ((i64, i64), Frac) {
+    let one = i64::from(SUBPIXELS);
+    let to = |v: i32, f: u8, d: i32| i64::from(v) * one + i64::from(f) + i64::from(d);
+    let (x, y) = (to(v.0, frac.0, dx), to(v.1, frac.1, dy));
+    (
+        (x.div_euclid(one), y.div_euclid(one)),
+        (x.rem_euclid(one) as u8, y.rem_euclid(one) as u8),
+    )
 }
 
 impl Engine {
@@ -252,7 +268,9 @@ impl Engine {
         self.remainder = (0, 0);
     }
 
-    /// (dx, dy) in the current client's pixels, the cursor at `v` there.
+    /// (dx, dy) in the current client's pixels, the cursor at `v` there. The
+    /// moves are in any unit, 1/[`SUBPIXELS`] of a pixel from
+    /// [`Engine::on_fine_motion`].
     fn scaled(&mut self, slot: usize, v: (i32, i32), dx: i32, dy: i32) -> (i32, i32) {
         let Some(client) = self.seen.1.get(slot).copied().flatten() else {
             return (dx, dy);
@@ -386,6 +404,7 @@ impl Engine {
         r.id = to.id;
         r.size = to.size;
         r.v = v;
+        r.frac = (0, 0);
         if r.slot == r.root {
             r.root_size = to.size;
             r.root_v = v;
@@ -441,6 +460,7 @@ impl Engine {
                 id: present.id,
                 size: present.size,
                 v,
+                frac: (0, 0),
                 pin,
                 border: hit.border,
                 root: hit.slot,
@@ -605,6 +625,17 @@ impl Engine {
     /// on. A drag from the source here goes on to the next client the same
     /// way, its local drag living on; back on the server it is over there.
     pub fn on_raw_motion(&mut self, dx: i32, dy: i32, out: &mut Vec<Out>) {
+        self.on_fine_motion(
+            dx.saturating_mul(SUBPIXELS),
+            dy.saturating_mul(SUBPIXELS),
+            out,
+        );
+    }
+
+    /// [`Engine::on_raw_motion`] for a move in 1/[`SUBPIXELS`] of a pixel.
+    /// The cursor on the client goes to fractions of a pixel too: where it
+    /// stops at a border or goes over to another screen, at the whole pixel.
+    pub fn on_fine_motion(&mut self, dx: i32, dy: i32, out: &mut Vec<Out>) {
         self.check_live(out);
         self.carry_late_drag(out);
         let Mode::Remote(mut r) = self.mode else {
@@ -614,10 +645,23 @@ impl Engine {
         if dx == 0 && dy == 0 {
             return;
         }
+        let (whole, frac) = fine_step(r.v, r.frac, dx, dy);
+        // How far past `at` the cursor is: none on an axis it stopped on.
+        let keep = |at: i32, whole: i64, f: u8| if i64::from(at) == whole { f } else { 0 };
+        let past = |at: (i32, i32)| (keep(at.0, whole.0, frac.0), keep(at.1, whole.1, frac.1));
+        let by = |whole: i64, v: i32| {
+            (whole - i64::from(v)).clamp(i32::MIN.into(), i32::MAX.into()) as i32
+        };
+        let (dx, dy) = (by(whole.0, r.v.0), by(whole.1, r.v.1));
         let (side, at) = match edge::step(r.size, r.v, dx, dy) {
-            Step::Same => return,
+            Step::Same => {
+                if frac != r.frac {
+                    self.moved(r, r.v, frac, out);
+                }
+                return;
+            }
             Step::Move(x, y) => {
-                self.moved(r, (x, y), out);
+                self.moved(r, (x, y), frac, out);
                 return;
             }
             Step::Cross(side, at) => (side, at),
@@ -625,8 +669,8 @@ impl Engine {
         let hop = layout::hop(&self.plan, &self.seen.1, r.slot, side, at);
         let next = match hop {
             Hop::Stay => {
-                if at != r.v {
-                    self.moved(r, at, out);
+                if at != r.v || past(at) != r.frac {
+                    self.moved(r, at, past(at), out);
                 }
                 return;
             }
@@ -640,8 +684,8 @@ impl Engine {
             match self.remote.cross(r.id, side) {
                 Some(names) => Some((clip::files::copy_id(), names)),
                 None => {
-                    if at != r.v {
-                        self.moved(r, at, out);
+                    if at != r.v || past(at) != r.frac {
+                        self.moved(r, at, past(at), out);
                     }
                     return;
                 }
@@ -706,6 +750,7 @@ impl Engine {
                 r.id = next.id;
                 r.size = next.size;
                 r.v = v;
+                r.frac = (0, 0);
                 if slot == r.root {
                     r.root_v = v;
                 }
@@ -737,13 +782,14 @@ impl Engine {
         }
     }
 
-    fn moved(&mut self, mut r: Remote, to: (i32, i32), out: &mut Vec<Out>) {
+    fn moved(&mut self, mut r: Remote, to: (i32, i32), frac: Frac, out: &mut Vec<Out>) {
         r.v = to;
+        r.frac = frac;
         if r.slot == r.root {
             r.root_v = to;
         }
         self.mode = Mode::Remote(r);
-        out.push(Out::Motion(to.0, to.1));
+        out.push(Out::Motion(to.0, to.1, frac));
     }
 
     /// Key event from the low-level hook. Returns true to swallow it.
@@ -1102,7 +1148,10 @@ pub(crate) mod tests {
         e.on_raw_motion(10, -20, &mut out);
         e.on_raw_motion(0, 0, &mut out);
         e.on_raw_motion(-10, 0, &mut out);
-        assert_eq!(out, [Out::Motion(10, 700), Out::Motion(0, 700)]);
+        assert_eq!(
+            out,
+            [Out::Motion(10, 700, (0, 0)), Out::Motion(0, 700, (0, 0))]
+        );
         out.clear();
         e.on_raw_motion(-1, 0, &mut out);
         assert_eq!(
@@ -1222,7 +1271,7 @@ pub(crate) mod tests {
         assert_eq!(
             out,
             [
-                Out::Motion(50, 600),
+                Out::Motion(50, 600, (0, 0)),
                 Out::Left {
                     reason: LeaveReason::Edge,
                     warp: (1917, 900)
@@ -1397,6 +1446,128 @@ pub(crate) mod tests {
         );
     }
 
+    /// Where the cursor is on the client in 1/[`SUBPIXELS`] of a pixel.
+    fn fine_at(e: &Engine) -> (i64, i64) {
+        match e.mode {
+            Mode::Remote(r) => (
+                i64::from(r.v.0) * 256 + i64::from(r.frac.0),
+                i64::from(r.v.1) * 256 + i64::from(r.frac.1),
+            ),
+            Mode::Local => panic!("not remote"),
+        }
+    }
+
+    #[test]
+    fn fine_moves_scaled_lose_nothing_both_ways() {
+        // Half, double and one and a half: (client scale, server scale).
+        for (client, source) in [(100, 200), (200, 100), (150, 100)] {
+            let mut e = scaling(CLIENT, client);
+            let mut out = Vec::new();
+            assert!(e.on_local_move(&hit(1919, 540), &mut out));
+            e.set_source_scale_pct(source);
+            let f = (i64::from(client), i64::from(source));
+            let start = fine_at(&e);
+            // Off the left border, where the cursor would go back.
+            e.on_fine_motion(256 * 200, 0, &mut out);
+            let start = (start.0 + 256 * 200 * f.0 / f.1, start.1);
+            assert_eq!(fine_at(&e), start, "{f:?}");
+            // About a tenth of a pixel at a time, every 1/256 of it kept.
+            let (mut sent, step) = (0i64, (25, -25));
+            for _ in 0..1000 {
+                e.on_fine_motion(step.0, step.1, &mut out);
+                sent += 25;
+                let at = fine_at(&e);
+                let went = sent * f.0 / f.1;
+                assert_eq!(at, (start.0 + went, start.1 - went), "{f:?} after {sent}");
+            }
+            for _ in 0..1000 {
+                e.on_fine_motion(-step.0, -step.1, &mut out);
+            }
+            assert_eq!(fine_at(&e), start, "{f:?} back");
+            // What went out is where the cursor is, fractions and all.
+            out.clear();
+            e.on_fine_motion(3, 0, &mut out);
+            let (x, y) = fine_at(&e);
+            let whole = |v: i64| (v.div_euclid(256) as i32, v.rem_euclid(256) as u8);
+            let ((wx, fx), (wy, fy)) = (whole(x), whole(y));
+            assert_eq!(out, [Out::Motion(wx, wy, (fx, fy))], "{f:?}");
+        }
+    }
+
+    #[test]
+    fn a_fraction_alone_moves_the_cursor_and_none_is_kept_at_a_border() {
+        let (mut e, mut out) = entered();
+        out.clear();
+        e.on_fine_motion(256 * 10 + 128, 0, &mut out);
+        e.on_fine_motion(64, 0, &mut out);
+        assert_eq!(
+            out,
+            [
+                Out::Motion(10, 720, (128, 0)),
+                Out::Motion(10, 720, (192, 0))
+            ]
+        );
+        out.clear();
+        // Past the top, with nothing above: on the border, no fraction down.
+        e.on_fine_motion(0, -256 * 720 - 100, &mut out);
+        assert_eq!(out, [Out::Motion(10, 0, (192, 0))]);
+        out.clear();
+        e.on_fine_motion(0, -50, &mut out);
+        assert!(out.is_empty(), "{out:?}");
+        // Back down by a fraction: it moves from the border.
+        e.on_fine_motion(0, 50, &mut out);
+        assert_eq!(out, [Out::Motion(10, 0, (192, 50))]);
+        out.clear();
+        // Pushed past the border with fractions on both axes: the one it
+        // stops on loses it.
+        e.on_fine_motion(10, -256, &mut out);
+        assert_eq!(out, [Out::Motion(10, 0, (202, 0))]);
+    }
+
+    #[test]
+    fn going_over_to_another_client_drops_the_fraction() {
+        let (mut e, _s) = row();
+        let mut out = Vec::new();
+        assert!(e.on_local_move(&hit(1919, 300), &mut out));
+        e.on_fine_motion(256 * 1919 + 200, 100, &mut out);
+        out.clear();
+        e.on_fine_motion(56, 0, &mut out);
+        assert_eq!(
+            out,
+            [
+                Out::Send(Msg::Leave),
+                Out::Target(20),
+                Out::Send(Msg::Enter { x: 0, y: 300 }),
+            ]
+        );
+        assert_eq!(fine_at(&e), (0, 300 * 256));
+        out.clear();
+        e.on_fine_motion(1, 0, &mut out);
+        assert_eq!(out, [Out::Motion(0, 300, (1, 0))]);
+    }
+
+    #[test]
+    fn whole_moves_keep_whole_positions() {
+        let (mut e, mut out) = entered();
+        out.clear();
+        e.set_source_scale_pct(150);
+        for _ in 0..3 {
+            e.on_raw_motion(3, -3, &mut out);
+        }
+        // At the same scale every move is a whole pixel, as before.
+        e.set_source_scale_pct(100);
+        e.on_raw_motion(1, 1, &mut out);
+        assert_eq!(
+            out,
+            [
+                Out::Motion(2, 718, (0, 0)),
+                Out::Motion(4, 716, (0, 0)),
+                Out::Motion(6, 714, (0, 0)),
+                Out::Motion(7, 715, (0, 0)),
+            ]
+        );
+    }
+
     #[test]
     fn release_leaves_only_when_remote() {
         let (mut e, mut out) = entered();
@@ -1462,7 +1633,7 @@ pub(crate) mod tests {
         assert!(e.on_button(BUTTON_RIGHT, true, &mut out));
         out.clear();
         e.on_raw_motion(-5, 3, &mut out);
-        assert_eq!(out, [Out::Motion(0, 723)], "stays on the border");
+        assert_eq!(out, [Out::Motion(0, 723, (0, 0))], "stays on the border");
         assert!(e.is_remote());
         // A drag over another side, or from another client, does not count.
         assert!(r.set_over(1, 1, vec!["a.txt".into()]));
@@ -2909,7 +3080,7 @@ pub(crate) mod tests {
                     client: (0, 300),
                     server: (1919, 300)
                 },
-                Out::Motion(1919, 300),
+                Out::Motion(1919, 300, (0, 0)),
             ]
         );
         out.clear();
@@ -2928,7 +3099,7 @@ pub(crate) mod tests {
         assert_eq!(
             out,
             [
-                Out::Motion(5, 310),
+                Out::Motion(5, 310, (0, 0)),
                 Out::Send(Msg::Leave),
                 Out::Target(10),
                 Out::Send(Msg::Enter { x: 1919, y: 310 }),
@@ -2940,7 +3111,7 @@ pub(crate) mod tests {
         assert_eq!(
             out,
             [
-                Out::Motion(0, 310),
+                Out::Motion(0, 310, (0, 0)),
                 Out::Left {
                     reason: LeaveReason::Edge,
                     warp: (1917, 310)
@@ -2959,7 +3130,7 @@ pub(crate) mod tests {
         // B is 720 rows high: A row 900 has nothing on its right.
         e.on_raw_motion(5000, 0, &mut out);
         e.on_raw_motion(1, 0, &mut out);
-        assert_eq!(out, [Out::Motion(1919, 900)]);
+        assert_eq!(out, [Out::Motion(1919, 900, (0, 0))]);
         assert_eq!(e.virtual_cursor(), Some((1919, 900)));
     }
 
@@ -3117,7 +3288,7 @@ pub(crate) mod tests {
                 Out::Send(Msg::Turn { mine: false }),
                 Out::Target(21),
                 Out::Send(Msg::Enter { x: 63, y: 300 }),
-                Out::Motion(62, 300),
+                Out::Motion(62, 300, (0, 0)),
             ]
         );
         assert!(e.is_remote());
@@ -3135,7 +3306,7 @@ pub(crate) mod tests {
                 Out::Send(Msg::Turn { mine: false }),
                 Out::Target(23),
                 Out::Send(Msg::Enter { x: 62, y: 300 }),
-                Out::Motion(61, 300),
+                Out::Motion(61, 300, (0, 0)),
             ]
         );
         // Another session that did not take over from B's brings it home.

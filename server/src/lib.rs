@@ -33,8 +33,8 @@ use std::time::{Duration, Instant};
 use clip::{ClipError, Clipboard, Formats};
 use proto::status::Status;
 use proto::{
-    ClipJoiner, ClipSender, Conn, ConnWriter, Identity, LastHeard, MOTION_PACKET_LEN, MotionFilter,
-    MotionSender, Msg, PROTOCOL_VERSION, ProtoError,
+    ClipJoiner, ClipSender, Conn, ConnWriter, Frac, Identity, KEEPALIVE_FRACTIONS, LastHeard,
+    MOTION_PACKET_LEN, MotionFilter, MotionSender, Msg, PROTOCOL_VERSION, ProtoError,
 };
 
 use crate::layout::Plan;
@@ -591,11 +591,26 @@ pub(crate) trait Capture {
 pub(crate) struct MotionTarget {
     sender: MotionSender,
     peer: Arc<PeerSlot>,
+    /// The client takes positions with fractions, as its keepalives say
+    /// (see [`punch_loop`]).
+    fine: Arc<AtomicBool>,
     /// The socket `sender` sends on, to see whether a send would wait.
     socket: UdpSocket,
     /// Takes the socket for one whose send buffer is full, for tests.
     #[cfg(test)]
     full: bool,
+}
+
+impl MotionTarget {
+    /// Sends the position of `q`, with its fractions to a client that takes
+    /// them.
+    fn send(&mut self, q: &Queued) -> io::Result<u32> {
+        if self.fine.load(Ordering::Relaxed) {
+            self.sender.send_fine(q.at.0, q.at.1, q.frac)
+        } else {
+            self.sender.send(q.at.0, q.at.1)
+        }
+    }
 }
 
 type Motions = Arc<Mutex<HashMap<u64, MotionTarget>>>;
@@ -633,6 +648,10 @@ const RESEND_AFTER: [Duration; 3] = [
 /// Either way, when positions stop, the thread sends the last one again at
 /// [`RESEND_AFTER`], unless a session is selected first; after that it waits
 /// without a timeout.
+///
+/// A position goes with its fractions of a pixel to a client that takes
+/// them. To one that does not, a position in the pixel of the one before,
+/// only its fractions changed, does not go at all.
 pub(crate) struct MotionOut {
     shared: Arc<MotionShared>,
     targets: Motions,
@@ -640,9 +659,14 @@ pub(crate) struct MotionOut {
     current: Option<u64>,
     /// Sends from the calling thread (see [`MotionOut::set_direct`]).
     direct: bool,
-    /// Positions for [`MotionOut::flush`] (session, position), oldest
-    /// first, at most [`QUEUE_MAX`].
-    held: VecDeque<(u64, (i32, i32))>,
+    /// Positions for [`MotionOut::flush`] (session, position, fractions),
+    /// oldest first, at most [`QUEUE_MAX`].
+    held: VecDeque<(u64, (i32, i32), Frac)>,
+    /// The last position taken for the selected session.
+    last: Option<((i32, i32), Frac)>,
+    /// Whether the selected session's client takes fractions, once looked
+    /// up (see [`MotionOut::takes_fractions`]).
+    fine: Option<Option<Arc<AtomicBool>>>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -656,6 +680,7 @@ struct PeerSlot {
 struct Queued {
     id: u64,
     at: (i32, i32),
+    frac: Frac,
     selection: u64,
 }
 
@@ -729,6 +754,8 @@ impl MotionOut {
             current: None,
             direct: false,
             held: VecDeque::new(),
+            last: None,
+            fine: None,
             thread: Some(thread),
         })
     }
@@ -750,28 +777,51 @@ impl MotionOut {
         // Positions kept for the session selected so far go to it first.
         self.flush();
         self.current = Some(id);
+        self.last = None;
+        self.fine = None;
         lock(&self.shared.pending).selection += 1;
     }
 
-    /// Sends (x, y) to the selected client now if that cannot wait, else
-    /// queues it after the positions not sent yet.
-    pub fn send(&mut self, x: i32, y: i32) {
+    /// Whether the client of the selected session `id` takes positions with
+    /// fractions. Its session is looked up once a selection, when no other
+    /// thread holds the sessions: until then, not.
+    fn takes_fractions(&mut self, id: u64) -> bool {
+        if self.fine.is_none() {
+            let Some(targets) = try_lock(&self.targets) else {
+                return false;
+            };
+            self.fine = Some(targets.get(&id).map(|t| t.fine.clone()));
+        }
+        matches!(&self.fine, Some(Some(f)) if f.load(Ordering::Relaxed))
+    }
+
+    /// Sends (x, y) and `frac` past it to the selected client now if that
+    /// cannot wait, else queues it after the positions not sent yet.
+    pub fn send(&mut self, x: i32, y: i32, frac: Frac) {
         let Some(id) = self.current else {
             self.shared.errors.fetch_add(1, Ordering::Relaxed);
             return;
         };
+        if let Some((at, was)) = self.last.replace(((x, y), frac))
+            && at == (x, y)
+            && was != frac
+            && !self.takes_fractions(id)
+        {
+            return;
+        }
         if self.direct {
             if self.held.len() == QUEUE_MAX {
                 self.held.pop_front();
                 self.shared.dropped.fetch_add(1, Ordering::Relaxed);
             }
-            self.held.push_back((id, (x, y)));
+            self.held.push_back((id, (x, y), frac));
             return;
         }
         let mut p = lock(&self.shared.pending);
         let q = Queued {
             id,
             at: (x, y),
+            frac,
             selection: p.selection,
         };
         // With `pending` held the thread starts no send of its own: the
@@ -815,10 +865,11 @@ impl MotionOut {
         // newest one.
         let mut p = lock(&self.shared.pending);
         let mut last = None;
-        for (id, at) in self.held.drain(..) {
+        for (id, at, frac) in self.held.drain(..) {
             let q = Queued {
                 id,
                 at,
+                frac,
                 selection: p.selection,
             };
             let sent = send_queued(&self.targets, &q);
@@ -875,7 +926,7 @@ fn send_queued(targets: &Motions, q: &Queued) -> Option<bool> {
             let addr = *lock(&t.peer.addr);
             t.sender.set_peer(addr);
         }
-        let sent = t.sender.send(q.at.0, q.at.1).is_ok();
+        let sent = t.send(q).is_ok();
         if let Some((ip, e)) = t.sender.take_source_failure() {
             log!("motion could not go out from {ip}, so it goes from where routing picks: {e}");
         }
@@ -905,7 +956,7 @@ fn send_now(targets: &Motions, q: &Queued) -> Option<Option<bool>> {
     }
     // A failure to send from the client's address is logged by the next
     // send of the thread, not here in the hook.
-    Some(Some(t.sender.send(q.at.0, q.at.1).is_ok()))
+    Some(Some(t.send(q).is_ok()))
 }
 
 /// Whether `socket` has room for a datagram now, so sending one does not
@@ -1097,6 +1148,7 @@ mod motion_tests {
                 changed: AtomicBool::new(false),
                 addr: Mutex::new(to),
             }),
+            fine: Arc::default(),
             full: false,
         };
         let targets = Motions::default();
@@ -1116,7 +1168,7 @@ mod motion_tests {
     /// Moves along x from 0 to 49, one step a millisecond, like a mouse.
     fn stroke(out: &mut MotionOut) {
         for x in 0..50 {
-            out.send(x, 7);
+            out.send(x, 7, (0, 0));
             thread::sleep(Duration::from_millis(1));
         }
     }
@@ -1152,6 +1204,90 @@ mod motion_tests {
         got
     }
 
+    /// The datagrams that come to `sock` until none comes for its read
+    /// timeout, as they came.
+    fn datagrams(sock: &UdpSocket) -> Vec<Vec<u8>> {
+        let mut buf = [0u8; 64];
+        let mut got = Vec::new();
+        while let Ok(n) = sock.recv(&mut buf) {
+            got.push(buf[..n].to_vec());
+        }
+        got
+    }
+
+    #[test]
+    fn a_client_that_takes_no_fractions_gets_whole_positions_only() {
+        let sock = client_socket(Duration::from_millis(300));
+        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        out.send(3, 7, (0, 0));
+        out.send(3, 7, (128, 0));
+        out.send(3, 7, (192, 64));
+        out.send(4, 7, (32, 0));
+        out.send(4, 7, (32, 0));
+        // Fractions alone changed: not sent at all.
+        assert_eq!(out.sent(), 3);
+        let got = datagrams(&sock);
+        // As a receiver of 0.2.2 or older reads them.
+        let mut filter = MotionFilter::new(client.udp_rx_key());
+        let mut whole = Vec::new();
+        for d in &got {
+            assert_eq!(d.len(), MOTION_PACKET_LEN);
+            let m = filter
+                .open(&d[..d.len().min(MOTION_PACKET_LEN + 1)])
+                .unwrap();
+            assert_eq!(m.frac, (0, 0));
+            whole.push((m.x, m.y));
+        }
+        whole.dedup();
+        assert_eq!(whole, [(3, 7), (4, 7)]);
+        assert_eq!(out.send_errors(), 0);
+    }
+
+    #[test]
+    fn a_client_that_takes_fractions_gets_every_position_with_them() {
+        let sock = client_socket(Duration::from_millis(300));
+        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        lock(&out.targets)
+            .get(&1)
+            .unwrap()
+            .fine
+            .store(true, Ordering::Relaxed);
+        out.send(3, 7, (0, 0));
+        out.send(3, 7, (128, 0));
+        out.send(4, 7, (32, 5));
+        assert_eq!(out.sent(), 3);
+        let mut filter = MotionFilter::new(client.udp_rx_key());
+        let mut got = Vec::new();
+        for d in datagrams(&sock) {
+            assert_eq!(d.len(), proto::MOTION_FINE_PACKET_LEN);
+            let m = filter.open(&d).unwrap();
+            got.push((m.x, m.y, m.frac));
+        }
+        got.dedup();
+        assert_eq!(got, [(3, 7, (0, 0)), (3, 7, (128, 0)), (4, 7, (32, 5))]);
+    }
+
+    #[test]
+    fn whether_a_client_takes_fractions_is_looked_up_again_on_a_new_selection() {
+        let sock = client_socket(Duration::from_millis(300));
+        let (mut out, _client) = motion_out(sock.local_addr().unwrap());
+        out.send(3, 7, (0, 0));
+        out.send(3, 7, (1, 0));
+        assert_eq!(out.sent(), 1);
+        // Its keepalive said so after the lookup: the flag is shared.
+        lock(&out.targets)
+            .get(&1)
+            .unwrap()
+            .fine
+            .store(true, Ordering::Relaxed);
+        out.send(3, 7, (2, 0));
+        assert_eq!(out.sent(), 2);
+        out.select(1);
+        out.send(3, 7, (3, 0));
+        out.send(3, 7, (4, 0));
+        assert_eq!(out.sent(), 4);
+    }
+
     #[test]
     fn a_resting_cursor_goes_out_again_three_times_then_nothing() {
         let sock = client_socket(Duration::from_millis(300));
@@ -1183,7 +1319,7 @@ mod motion_tests {
         assert_eq!(out.shared.resent.load(Ordering::Relaxed), resent);
 
         // The next stroke goes out as before.
-        out.send(60, 7);
+        out.send(60, 7, (0, 0));
         let (m, _) = rx.recv().unwrap();
         assert_eq!((m.x, m.y), (60, 7));
     }
@@ -1193,7 +1329,7 @@ mod motion_tests {
         let sock = client_socket(Duration::from_millis(300));
         let (mut out, client) = motion_out(sock.local_addr().unwrap());
         let mut rx = client.motion_receiver(sock);
-        out.send(5, 7);
+        out.send(5, 7, (0, 0));
         // As an Enter does: no position from before it follows.
         out.select(1);
         let got = arrivals(&mut rx, &out, 0);
@@ -1243,7 +1379,7 @@ mod motion_tests {
     /// move, as after each batch of input read.
     fn direct_stroke(out: &mut MotionOut) {
         for x in 0..50 {
-            out.send(x, 7);
+            out.send(x, 7, (0, 0));
             out.flush();
             thread::sleep(Duration::from_millis(1));
         }
@@ -1256,7 +1392,7 @@ mod motion_tests {
         let mut rx = client.motion_receiver(sock);
         out.set_direct();
         for x in 1..=5 {
-            out.send(x, 7);
+            out.send(x, 7, (0, 0));
         }
         assert!(rx.recv().is_err(), "nothing goes out before the flush");
         out.flush();
@@ -1279,7 +1415,7 @@ mod motion_tests {
         out.set_direct();
         let n = QUEUE_MAX as i32 + 10;
         for x in 0..n {
-            out.send(x, 7);
+            out.send(x, 7, (0, 0));
         }
         out.flush();
         let got = arrivals(&mut rx, &out, 0);
@@ -1317,7 +1453,7 @@ mod motion_tests {
 
         // The next move goes out and wakes it for its re-sends.
         let before = got.len() as u64;
-        out.send(60, 7);
+        out.send(60, 7, (0, 0));
         out.flush();
         let got = arrivals(&mut rx, &out, before);
         assert_eq!(got.len(), 1 + RESEND_AFTER.len(), "{got:?}");
@@ -1330,7 +1466,7 @@ mod motion_tests {
         let (mut out, client) = motion_out(sock.local_addr().unwrap());
         let mut rx = client.motion_receiver(sock);
         out.set_direct();
-        out.send(5, 7);
+        out.send(5, 7, (0, 0));
         out.select(1);
         let got = arrivals(&mut rx, &out, 0);
         assert_eq!(got.iter().map(|m| (m.x, m.y)).collect::<Vec<_>>(), [(5, 7)]);
@@ -1343,7 +1479,7 @@ mod motion_tests {
         let (mut out, client) = motion_out(sock.local_addr().unwrap());
         let mut rx = client.motion_receiver(sock);
         out.set_direct();
-        out.send(9, 7);
+        out.send(9, 7, (0, 0));
         drop(out);
         let (m, _) = rx.recv().unwrap();
         assert_eq!((m.x, m.y), (9, 7));
@@ -1385,7 +1521,7 @@ mod motion_tests {
                 10 => held = None,
                 _ => {}
             }
-            out.send(x, 7);
+            out.send(x, 7, (0, 0));
             let due = start + Duration::from_micros(500 * (x as u64 + 1));
             thread::sleep(due.saturating_duration_since(Instant::now()));
         }
@@ -1410,10 +1546,10 @@ mod motion_tests {
         let targets = out.targets.clone();
         let held = lock(&targets);
         // The thread may have taken the first one before it waits.
-        out.send(-1, 7);
+        out.send(-1, 7, (0, 0));
         thread::sleep(Duration::from_millis(20));
         for x in 0..n {
-            out.send(x, 7);
+            out.send(x, 7, (0, 0));
         }
         drop(held);
         let got = xs(&arrivals(&mut rx, &out, 0));
@@ -1439,7 +1575,7 @@ mod motion_tests {
         let sock = client_socket(Duration::from_millis(300));
         let (mut out, client) = motion_out(sock.local_addr().unwrap());
         let mut rx = client.motion_receiver(sock);
-        out.send(3, 7);
+        out.send(3, 7, (0, 0));
         assert_eq!(sent_now(&out), 1);
         assert_eq!(out.sent(), 1);
         assert!(lock(&out.shared.pending).queue.is_empty());
@@ -1456,7 +1592,7 @@ mod motion_tests {
         let (mut out, client) = motion_out(sock.local_addr().unwrap());
         let mut rx = client.motion_receiver(sock);
         lock(&out.targets).get_mut(&1).unwrap().full = true;
-        out.send(4, 7);
+        out.send(4, 7, (0, 0));
         assert_eq!(sent_now(&out), 0);
         let got = arrivals(&mut rx, &out, 0);
         assert_eq!(xs(&got), [4], "{got:?}");
@@ -1464,7 +1600,7 @@ mod motion_tests {
 
         // Once there is room again it goes out on the calling thread.
         lock(&out.targets).get_mut(&1).unwrap().full = false;
-        out.send(5, 7);
+        out.send(5, 7, (0, 0));
         assert_eq!(sent_now(&out), 1);
     }
 
@@ -1476,8 +1612,8 @@ mod motion_tests {
         let targets = out.targets.clone();
         let held = lock(&targets);
         let start = Instant::now();
-        out.send(1, 7);
-        out.send(2, 7);
+        out.send(1, 7, (0, 0));
+        out.send(2, 7, (0, 0));
         assert!(start.elapsed() < Duration::from_millis(50));
         assert_eq!(sent_now(&out), 0);
         drop(held);
@@ -1493,7 +1629,7 @@ mod motion_tests {
         let mut rx = client.motion_receiver(sock);
         // As the thread marks it while it sends with `pending` let go.
         lock(&out.shared.pending).sending = true;
-        out.send(8, 7);
+        out.send(8, 7, (0, 0));
         assert_eq!(sent_now(&out), 0);
         lock(&out.shared.pending).sending = false;
         let got = arrivals(&mut rx, &out, 0);
@@ -1587,11 +1723,13 @@ fn greet(conn: &mut Conn, id: u64) -> Result<Greeting, ServerError> {
     })
 }
 
-/// What [`punch_loop`] needs to learn one client's motion address.
+/// What [`punch_loop`] needs to learn one client's motion address, and
+/// whether it takes positions with fractions.
 struct Puncher {
     ip: IpAddr,
     filter: MotionFilter,
     peer: Arc<PeerSlot>,
+    fine: Arc<AtomicBool>,
 }
 
 type Punchers = Arc<Mutex<HashMap<u64, Puncher>>>;
@@ -1599,7 +1737,8 @@ type Punchers = Arc<Mutex<HashMap<u64, Puncher>>>;
 /// Learns each client's motion address from authentic datagrams it sends to the
 /// server port, for clients whose UDP port differs from the server port. One
 /// thread reads them for every session, trying the keys of the sessions from
-/// the sender's address.
+/// the sender's address. A client that takes positions with fractions says
+/// so in these keepalives ([`KEEPALIVE_FRACTIONS`]).
 fn punch_loop(socket: UdpSocket, punchers: Punchers, stop: Arc<AtomicBool>) {
     let mut buf = [0u8; MOTION_PACKET_LEN + 1];
     loop {
@@ -1625,13 +1764,17 @@ fn punch_loop(socket: UdpSocket, punchers: Punchers, stop: Arc<AtomicBool>) {
             }
         };
         let mut punchers = lock(&punchers);
-        let Some(p) = punchers
+        let Some((p, m)) = punchers
             .values_mut()
             .filter(|p| p.ip == src.ip())
-            .find_map(|p| p.filter.open(&buf[..n]).is_ok().then_some(p))
+            .find_map(|p| p.filter.open(&buf[..n]).ok().map(|m| (p, m)))
         else {
             continue;
         };
+        let fine = m.x & KEEPALIVE_FRACTIONS != 0;
+        if p.fine.swap(fine, Ordering::Relaxed) != fine {
+            log!("motion to {src} goes with fractions of a pixel: {fine}");
+        }
         let mut addr = p.peer.addr.lock().unwrap_or_else(|e| e.into_inner());
         if *addr != src {
             *addr = src;
@@ -1687,9 +1830,11 @@ pub(crate) fn session(
     });
     let mut sender = conn.motion_sender(net.udp.try_clone_private()?, default_peer);
     sender.set_source(control.local_addr()?.ip());
+    let fine = Arc::new(AtomicBool::new(false));
     let motion = MotionTarget {
         sender,
         peer: peer.clone(),
+        fine: fine.clone(),
         socket: net.udp.try_clone_private()?,
         #[cfg(test)]
         full: false,
@@ -1701,6 +1846,7 @@ pub(crate) fn session(
             ip: client_ip,
             filter: MotionFilter::new(conn.udp_rx_key()),
             peer,
+            fine,
         },
     );
 
@@ -3701,8 +3847,8 @@ mod tests {
         for o in out.drain(..) {
             let _ = match o {
                 Out::Send(m) => events.send(Event::Send(m)),
-                Out::Motion(x, y) => {
-                    motion.send(x, y);
+                Out::Motion(x, y, frac) => {
+                    motion.send(x, y, frac);
                     Ok(())
                 }
                 Out::Target(id) => {
@@ -4027,13 +4173,76 @@ mod tests {
 
     /// Makes the server send this client's motion to a socket of its own.
     fn punch(client: &Conn, server: SocketAddr) -> MotionReceiver {
+        client.motion_receiver(punch_with(client, server, 0))
+    }
+
+    /// [`punch`] with keepalives whose `x` is `x`, returning the socket.
+    fn punch_with(client: &Conn, server: SocketAddr, x: i32) -> UdpSocket {
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut sender = client.motion_sender(sock.try_clone().unwrap(), server);
         for _ in 0..3 {
-            sender.send(0, 0).unwrap();
+            sender.send(x, 0).unwrap();
         }
-        client.motion_receiver(sock)
+        sock
+    }
+
+    /// Enters the client on the right of the server at server row 76, then
+    /// moves the cursor right by 3/8 of a pixel every 2 ms until stopped.
+    fn fine_capture() -> Factory {
+        fake(Arc::default(), |p, stop| {
+            let (mut e, mut motion, mut out) = (p.engine, p.motion, Vec::new());
+            apply(&mut e, Input::Local(1919, 76), &mut out);
+            deliver(&mut out, &mut motion, &p.events);
+            while !stop.load(Ordering::Acquire) {
+                e.on_fine_motion(96, 0, &mut out);
+                deliver(&mut out, &mut motion, &p.events);
+                thread::sleep(Duration::from_millis(2));
+            }
+        })
+    }
+
+    /// What reaches a client whose keepalives carry `x` from a server whose
+    /// capture moves by fractions of a pixel: the datagrams' lengths, and
+    /// the positions in them as a receiver of their length reads them.
+    fn fine_arrivals(x: i32) -> (Vec<usize>, Vec<(i32, i32, proto::Frac)>) {
+        let (addr, _server) = start(single(), fine_capture(), no_clipboard);
+        let mut client = hello(addr, "test", 2560, 1440);
+        assert_eq!(next(&mut client), Msg::Enter { x: 0, y: 101 });
+        let sock = punch_with(&client, addr, x);
+        let mut filter = MotionFilter::new(client.udp_rx_key());
+        let (mut lens, mut got) = (Vec::new(), Vec::new());
+        let mut buf = [0u8; 64];
+        while got.len() < 40 {
+            let n = sock.recv(&mut buf).expect("no motion reached the client");
+            lens.push(n);
+            let m = filter.open(&buf[..n]).unwrap();
+            got.push((m.x, m.y, m.frac));
+        }
+        (lens, got)
+    }
+
+    #[test]
+    fn a_client_whose_keepalives_ask_for_fractions_gets_them() {
+        let (lens, got) = fine_arrivals(KEEPALIVE_FRACTIONS);
+        assert!(
+            lens.iter().all(|&n| n == proto::MOTION_FINE_PACKET_LEN),
+            "{lens:?}"
+        );
+        assert!(got.iter().any(|&(_, _, f)| f.0 != 0), "{got:?}");
+        assert!(
+            got.windows(2).all(|w| (w[0].0, w[0].2) <= (w[1].0, w[1].2)),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn a_client_of_0_2_2_or_older_gets_whole_positions_it_reads() {
+        // Its keepalives are (0, 0), and it reads `MOTION_PACKET_LEN + 1`.
+        let (lens, got) = fine_arrivals(0);
+        assert!(lens.iter().all(|&n| n == MOTION_PACKET_LEN), "{lens:?}");
+        assert!(got.iter().all(|&(_, _, f)| f == (0, 0)), "{got:?}");
+        assert!(got.windows(2).all(|w| w[0].0 <= w[1].0), "{got:?}");
     }
 
     #[test]

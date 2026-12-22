@@ -365,7 +365,7 @@ impl Ctx {
                     };
                     let (dx, dy) = self.moves.take(dx, dy);
                     if dx != 0 || dy != 0 {
-                        self.engine.on_raw_motion(dx, dy, out);
+                        self.engine.on_fine_motion(dx, dy, out);
                     }
                     return true;
                 }
@@ -439,7 +439,7 @@ impl Ctx {
                 Out::Send(msg) => {
                     let _ = self.events.send(Event::Send(msg));
                 }
-                Out::Motion(x, y) => self.motion.send(x, y),
+                Out::Motion(x, y, frac) => self.motion.send(x, y, frac),
                 Out::Target(id) => {
                     let _ = self.events.send(Event::Target(id));
                     self.motion.select(id);

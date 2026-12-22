@@ -36,7 +36,9 @@ use clip::portal::{PortalClipboard, Refresh};
 use clip::{ClipError, Clipboard};
 use proto::status::Status;
 use proto::wake::Wake;
-use proto::{BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, Msg};
+use proto::{
+    BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, Msg, SUBPIXELS,
+};
 use reis::PendingRequestResult;
 use reis::ei;
 use reis::event::{DeviceCapability, EiEvent, EiEventConverter};
@@ -670,7 +672,7 @@ impl Capturer {
                 Out::Send(msg) => {
                     let _ = a.events.send(Event::Send(msg));
                 }
-                Out::Motion(x, y) => a.motion.send(x, y),
+                Out::Motion(x, y, frac) => a.motion.send(x, y, frac),
                 Out::Target(id) => {
                     let _ = a.events.send(Event::Target(id));
                     a.motion.select(id);
@@ -838,10 +840,10 @@ impl Capturer {
             }
             EiEvent::PointerMotion(m) => {
                 if let Some(a) = &mut self.active {
-                    let (dx, dy) = a.moves.take(m.dx, m.dy, 1.0);
+                    let (dx, dy) = a.moves.take(m.dx, m.dy, 1.0 / SUBPIXELS as f32);
                     if dx != 0 || dy != 0 {
                         self.stats.moves += 1;
-                        a.engine.on_raw_motion(dx, dy, &mut self.out);
+                        a.engine.on_fine_motion(dx, dy, &mut self.out);
                     }
                 }
             }

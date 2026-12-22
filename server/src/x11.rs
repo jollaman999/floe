@@ -41,7 +41,9 @@ use std::time::{Duration, Instant};
 
 use clip::{ClipError, Clipboard};
 use proto::status::Status;
-use proto::{BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, Msg};
+use proto::{
+    BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, Msg, SUBPIXELS,
+};
 use rustix::event::{PollFd, PollFlags, Timespec};
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::Event as XEvent;
@@ -490,7 +492,8 @@ fn raw_xy(mask: &[u32], values: &[xinput::Fp3232]) -> (f64, f64) {
     (x, y)
 }
 
-/// Turns fractional motion into whole pixels, keeping the remainder.
+/// Turns fractional motion into 1/[`SUBPIXELS`] of a pixel, keeping the
+/// remainder.
 #[derive(Debug, Default, Clone, Copy)]
 struct Accum {
     x: f64,
@@ -499,8 +502,8 @@ struct Accum {
 
 impl Accum {
     fn take(&mut self, dx: f64, dy: f64) -> (i32, i32) {
-        self.x += dx;
-        self.y += dy;
+        self.x += dx * f64::from(SUBPIXELS);
+        self.y += dy * f64::from(SUBPIXELS);
         let (ix, iy) = (self.x.trunc(), self.y.trunc());
         self.x -= ix;
         self.y -= iy;
@@ -712,7 +715,7 @@ impl Ctx {
                     let (dx, dy) = raw_xy(&e.valuator_mask, &e.axisvalues_raw);
                     let (dx, dy) = self.moves.take(dx, dy);
                     if dx != 0 || dy != 0 {
-                        self.engine.on_raw_motion(dx, dy, out);
+                        self.engine.on_fine_motion(dx, dy, out);
                     }
                     if let Some(u) = self.ungrabbed {
                         self.x.warp(u.edge);
@@ -942,7 +945,7 @@ impl Ctx {
                     carrying |= matches!(msg, Msg::DragFiles { .. });
                     let _ = self.events.send(Event::Send(msg));
                 }
-                Out::Motion(x, y) => self.motion.send(x, y),
+                Out::Motion(x, y, frac) => self.motion.send(x, y, frac),
                 Out::Target(id) => {
                     let _ = self.events.send(Event::Target(id));
                     self.motion.select(id);
@@ -1204,11 +1207,12 @@ mod tests {
     }
 
     #[test]
-    fn fractions_add_up_to_whole_pixels() {
+    fn fractions_add_up_to_256ths_of_a_pixel() {
         let mut a = Accum::default();
-        assert_eq!(a.take(0.6, -0.6), (0, 0));
-        assert_eq!(a.take(0.6, -0.6), (1, -1));
-        assert_eq!(a.take(2.0, 0.0), (2, 0));
+        assert_eq!(a.take(0.5, -0.25), (128, -64));
+        assert_eq!(a.take(0.001, 0.0), (0, 0));
+        assert_eq!(a.take(0.003, 0.0), (1, 0));
+        assert_eq!(a.take(2.0, 0.0), (512, 0));
     }
 
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {

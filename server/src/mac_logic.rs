@@ -3,7 +3,9 @@
 //! flags, buttons, wheel, screen geometry and the calls for the server sink.
 
 use proto::mac_keys;
-use proto::{BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, WHEEL_DELTA};
+use proto::{
+    BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, SUBPIXELS, WHEEL_DELTA,
+};
 
 use crate::edge::Rect;
 use crate::engine::Out;
@@ -195,7 +197,7 @@ pub fn wheel_of(axis1: f64, axis2: f64) -> (i32, i32) {
 }
 
 /// Turns the fractional mouse deltas of the events (kCGMouseEventDeltaX and
-/// Y read as doubles) into whole pixels, keeping the remainder.
+/// Y read as doubles) into 1/[`SUBPIXELS`] of a pixel, keeping the remainder.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Accum {
     x: f64,
@@ -204,8 +206,8 @@ pub struct Accum {
 
 impl Accum {
     pub fn take(&mut self, dx: f64, dy: f64) -> (i32, i32) {
-        self.x += dx;
-        self.y += dy;
+        self.x += dx * f64::from(SUBPIXELS);
+        self.y += dy * f64::from(SUBPIXELS);
         let (ix, iy) = (self.x.trunc(), self.y.trunc());
         self.x -= ix;
         self.y -= iy;
@@ -376,22 +378,24 @@ mod tests {
     }
 
     #[test]
-    fn fractional_deltas_add_up_to_whole_pixels() {
+    fn fractional_deltas_add_up_to_256ths_of_a_pixel() {
+        // A 256th of a pixel.
+        let p = 1.0 / 256.0;
         let mut a = Accum::default();
-        assert_eq!(a.take(0.75, -0.75), (0, 0));
-        assert_eq!(a.take(0.75, -0.75), (1, -1));
-        assert_eq!(a.take(2.0, 0.0), (2, 0));
+        assert_eq!(a.take(0.75 * p, -0.75 * p), (0, 0));
+        assert_eq!(a.take(0.75 * p, -0.75 * p), (1, -1));
+        assert_eq!(a.take(0.75, -0.5), (192, -128));
         // The remainder of 0.5 is still there.
-        assert_eq!(a.take(0.25, 0.0), (0, 0));
-        assert_eq!(a.take(0.25, 0.0), (1, 0));
+        assert_eq!(a.take(0.25 * p, 0.0), (0, 0));
+        assert_eq!(a.take(0.25 * p, 0.0), (1, 0));
         // A change of direction takes the remainder back first.
         let mut a = Accum::default();
-        assert_eq!(a.take(1.5, 0.0), (1, 0));
-        assert_eq!(a.take(-1.0, 0.0), (0, 0));
-        assert_eq!(a.take(-0.75, 0.0), (-1, 0));
+        assert_eq!(a.take(1.5 * p, 0.0), (1, 0));
+        assert_eq!(a.take(-p, 0.0), (0, 0));
+        assert_eq!(a.take(-0.75 * p, 0.0), (-1, 0));
         // Whole deltas go through as they are.
         let mut a = Accum::default();
-        assert_eq!(a.take(3.0, -7.0), (3, -7));
+        assert_eq!(a.take(3.0, -7.0), (768, -1792));
     }
 
     const MAIN: Rect = Rect {
@@ -515,7 +519,7 @@ mod tests {
         assert_eq!(SinkCall::of(&entered), Some(SinkCall::Leave));
         for other in [
             Out::Send(Msg::Leave),
-            Out::Motion(1, 2),
+            Out::Motion(1, 2, (0, 0)),
             Out::Target(3),
             Out::Left {
                 reason: LeaveReason::Edge,
