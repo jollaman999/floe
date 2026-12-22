@@ -7851,6 +7851,9 @@ fn newer_question(own: &str, installed: Option<&str>, lang: Lang) -> String {
     }
 }
 
+/// How wide the window of [`run_ask_newer`] is.
+const ASK_NEWER_WIDTH: f32 = 440.0;
+
 /// The window that asks what to do with a newer Floe opened by hand.
 struct AskNewerApp {
     lang: Lang,
@@ -7858,33 +7861,46 @@ struct AskNewerApp {
     styled: bool,
     installed: Option<String>,
     answer: Option<Newer>,
+    /// The inner size last asked for: as tall as what it shows.
+    sized: Option<egui::Vec2>,
 }
 
 impl Redrawn for AskNewerApp {
     fn for_new_window(&mut self) {
         self.styled = false;
+        self.sized = None;
     }
 }
 
 impl eframe::App for AskNewerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        if !self.styled {
-            style(&ctx);
-            self.lang = crate::font::install_fonts(&ctx, self.lang).shown;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title("Floe".to_string()));
-            self.styled = true;
-        }
-        follow_theme(&ctx, self.theme);
-        let t = |k: T| k.text(self.lang);
-        let question = newer_question(
-            crate::install::OWN_VERSION,
-            self.installed.as_deref(),
-            self.lang,
-        );
-        let mut answer = None;
-        paint_back(ui);
-        clear_panel(ui.style()).show(ui, |ui| {
+        ask_newer_ui(self, ui);
+    }
+}
+
+/// What [`AskNewerApp`] draws, and the size it asks for.
+fn ask_newer_ui(me: &mut AskNewerApp, ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
+    if !me.styled {
+        style(&ctx);
+        me.lang = crate::font::install_fonts(&ctx, me.lang).shown;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title("Floe".to_string()));
+        me.styled = true;
+    }
+    follow_theme(&ctx, me.theme);
+    let t = |k: T| k.text(me.lang);
+    let question = newer_question(
+        crate::install::OWN_VERSION,
+        me.installed.as_deref(),
+        me.lang,
+    );
+    let mut answer = None;
+    let mut shown = 0.0;
+    paint_back(ui);
+    clear_panel(ui.style()).show(ui, |ui| {
+        // What it shows, measured on its own: the panel itself takes all of
+        // the window.
+        let what = ui.vertical(|ui| {
             ui.add_space(8.0);
             ui.add(egui::Label::new(egui::RichText::new(question).strong()).wrap());
             ui.add_space(12.0);
@@ -7901,13 +7917,21 @@ impl eframe::App for AskNewerApp {
                 }
             });
         });
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            answer = Some(Newer::Cancel);
-        }
-        if let Some(a) = answer {
-            self.answer = Some(a);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
+        shown = what.response.rect.height();
+    });
+    // As tall as the question and the buttons, with the panel's margin
+    // below as above: a fixed height left room under the buttons.
+    let size = egui::vec2(ASK_NEWER_WIDTH, (shown + 2.0 * 12.0).ceil());
+    if me.sized != Some(size) {
+        me.sized = Some(size);
+        set_inner_size(&ctx, size);
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        answer = Some(Newer::Cancel);
+    }
+    if let Some(a) = answer {
+        me.answer = Some(a);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 }
 
@@ -7930,6 +7954,7 @@ pub fn run_ask_newer(display: Display) -> ExitCode {
         styled: false,
         installed: crate::install::installed_version(),
         answer: None,
+        sized: None,
     };
     let kept = std::cell::RefCell::new(Some(app));
     let place = std::cell::Cell::new(None);
@@ -7938,7 +7963,7 @@ pub fn run_ask_newer(display: Display) -> ExitCode {
         let mut viewport = egui::ViewportBuilder::default()
             .with_app_id(APP_ID)
             .with_title("Floe")
-            .with_inner_size([440.0, 130.0])
+            .with_inner_size([ASK_NEWER_WIDTH, 100.0])
             .with_resizable(false);
         if let Some(icon) = window_icon() {
             viewport = viewport.with_icon(icon);
@@ -8790,6 +8815,53 @@ mod tests {
         }
         assert_eq!(Newer::of_code(None), Newer::RunOnce, "it did not start");
         assert_eq!(Newer::of_code(Some(1)), Newer::RunOnce, "no window");
+    }
+
+    #[test]
+    fn the_window_about_a_newer_floe_is_as_tall_as_what_it_shows() {
+        let ctx = egui::Context::default();
+        let mut app = AskNewerApp {
+            lang: Lang::Ko,
+            theme: Theme::System,
+            styled: false,
+            installed: None,
+            answer: None,
+            sized: None,
+        };
+        let mut asked = Vec::new();
+        let mut last_frame = Vec::new();
+        for frame in 0..4 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(ASK_NEWER_WIDTH, 130.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| ask_newer_ui(&mut app, ui));
+            out.textures_delta.clear();
+            for c in out
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|v| v.commands.clone())
+                .unwrap_or_default()
+            {
+                if let egui::ViewportCommand::InnerSize(s) = c {
+                    asked.push(s);
+                    if frame == 3 {
+                        last_frame.push(s);
+                    }
+                }
+            }
+        }
+        // The fonts change on the first frame; then it stays as it is.
+        assert!(!asked.is_empty() && last_frame.is_empty(), "{asked:?}");
+        let h = asked[asked.len() - 1].y;
+        assert_eq!(asked[asked.len() - 1].x, ASK_NEWER_WIDTH);
+        // The question, the buttons and the margins: well short of the
+        // 130 it was, under which room was left.
+        assert!((60.0..120.0).contains(&h), "{h}");
+        assert_eq!(app.answer, None);
     }
 
     #[test]
