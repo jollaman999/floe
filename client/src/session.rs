@@ -3189,7 +3189,11 @@ mod tests {
         let _server_side = silent.join();
         let (failed, took) = r.expect("the handshake is still waiting");
         assert!(failed);
-        assert!(took >= HANDSHAKE_TIMEOUT, "{took:?}");
+        // A read timeout may end a little early on Windows.
+        assert!(
+            took >= HANDSHAKE_TIMEOUT - Duration::from_millis(100),
+            "{took:?}"
+        );
     }
 
     /// Runs `serve` with `cfg` on a thread of its own until a quit.

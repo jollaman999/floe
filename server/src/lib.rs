@@ -4127,7 +4127,8 @@ mod tests {
         // Not before the timeout; the upper bound only says it did not wait
         // for ever, with room for a loaded machine.
         assert!(
-            took >= HANDSHAKE_TIMEOUT && took < HANDSHAKE_TIMEOUT * 3,
+            // A read timeout may end a little early on Windows.
+            took >= HANDSHAKE_TIMEOUT - Duration::from_millis(100) && took < HANDSHAKE_TIMEOUT * 3,
             "{took:?}"
         );
         drop(idle);
@@ -4228,8 +4229,11 @@ mod tests {
     fn a_client_that_stops_after_the_magic_is_closed_by_the_read_timeout() {
         let (addr, _server) = start(single(), fake_capture(Arc::default()), no_clipboard);
         let took = hangup_after(addr, 0, Duration::from_secs(20));
+        // A socket's read timeout may end a little early on Windows (its
+        // timer ticks): a tenth of a second is left for that.
+        let at_least = HANDSHAKE_TIMEOUT - Duration::from_millis(100);
         assert!(
-            took.is_some_and(|t| t >= HANDSHAKE_TIMEOUT && t < HANDSHAKE_TIMEOUT * 3 / 2),
+            took.is_some_and(|t| t >= at_least && t < HANDSHAKE_TIMEOUT * 3 / 2),
             "{took:?}"
         );
     }
