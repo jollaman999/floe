@@ -584,6 +584,10 @@ impl Settle {
 struct Connection {
     /// The control socket, to shut down without waiting for the writer.
     stream: TcpStream,
+    /// The handle the control thread reads from (see
+    /// [`ConnReader::raw_socket`]).
+    #[cfg(windows)]
+    reading: std::os::windows::io::RawSocket,
     /// The server's Floe version, as its Welcome said.
     server_app: String,
     clip: Option<Arc<ClipLink>>,
@@ -594,7 +598,9 @@ struct Connection {
     /// To the injector.
     cmds: CmdSender,
     stop: Arc<AtomicBool>,
-    control: Option<JoinHandle<String>>,
+    /// The control thread; it hands its reader back as it ends, so the socket
+    /// handle a read is blocked in stays open until the join.
+    control: Option<JoinHandle<(String, ConnReader)>>,
     writer: Option<JoinHandle<()>>,
     motion: Option<JoinHandle<()>>,
     /// What opens the file channel again when it closes while this
@@ -694,13 +700,12 @@ impl Connection {
     ) -> Result<Connection, ClientError> {
         let drags = mode.drags;
         let stream = TcpStream::connect_timeout(&cfg.server, CONNECT_TIMEOUT)?;
-        let control_stream = stream.try_clone_private()?;
-        let timeouts = stream.try_clone_private()?;
-        // The handshake reads from `stream`, and Welcome comes through the
-        // reader `conn` keeps: each gets the timeout on its own handle, as on
-        // Windows every handle of a socket keeps a timeout of its own.
+        // The handshake reads from and writes to `stream`, which `conn` then
+        // writes through, and Welcome comes through the reader `conn` keeps:
+        // each gets the timeout on its own handle, as on Windows every handle
+        // of a socket keeps a timeout of its own.
         stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-        timeouts.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+        stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
         noted(&cfg.trust);
         let expect = cfg.trust.expected(&cfg.secret)?;
         let mut conn = Conn::client(stream, &cfg.secret, expect.as_ref())?;
@@ -752,7 +757,8 @@ impl Connection {
             }
         };
         conn.set_read_timeout(None)?;
-        timeouts.set_write_timeout(None)?;
+        conn.set_write_timeout(None)?;
+        let control_stream = conn.try_clone_socket()?;
         log(format!(
             "connected to {} (session {session_id:016x}, Floe {server_app}), sent screen {}x{}",
             cfg.server, b.w, b.h
@@ -766,8 +772,10 @@ impl Connection {
         proto::sock::expedite(&udp);
         let receiver = conn.motion_receiver(udp.try_clone_private()?);
         let sender = conn.motion_sender(udp, cfg.server);
-        let (reader, writer) = conn.split();
+        let (mut reader, writer) = conn.split();
         reader.set_read_timeout(Some(SERVER_SILENCE))?;
+        #[cfg(windows)]
+        let reading = reader.raw_socket();
         writer.set_write_timeout(Some(WRITE_TIMEOUT))?;
         let stop = Arc::new(AtomicBool::new(false));
         let (out_tx, out_rx) = mpsc::channel();
@@ -871,7 +879,7 @@ impl Connection {
                 .name("control".into())
                 .spawn(move || {
                     let reason = control_loop(
-                        reader,
+                        &mut reader,
                         &out_tx,
                         &cmds,
                         clip.as_deref(),
@@ -883,11 +891,13 @@ impl Connection {
                         id,
                         reason: reason.clone(),
                     });
-                    reason
+                    (reason, reader)
                 })?
         };
         Ok(Connection {
             stream: control_stream,
+            #[cfg(windows)]
+            reading,
             server_app,
             clip: inj.clip.clone(),
             drag: Some(drag),
@@ -902,7 +912,9 @@ impl Connection {
     }
 
     fn shutdown(&self) {
-        let _ = self.stream.shutdown(Shutdown::Both);
+        if let Err(e) = self.stream.shutdown(Shutdown::Both) {
+            log(format!("shutting the connection to the server down: {e}"));
+        }
     }
 
     /// Sends `m` to the server after what is queued.
@@ -923,11 +935,18 @@ impl Connection {
             }
             link.detach_files();
         }
+        // On Windows a shutdown from another handle does not end a read
+        // blocked in the socket: the join would wait for the server's
+        // silence to run out. The read is called off on its own handle,
+        // open until the join.
+        #[cfg(windows)]
+        proto::sock::cancel_reads(self.reading);
         let reason = self
             .control
             .take()
             .map(|h| {
                 h.join()
+                    .map(|(reason, _reader)| reason)
                     .unwrap_or_else(|_| "control thread panicked".into())
             })
             .unwrap_or_default();
@@ -993,7 +1012,7 @@ pub(crate) fn command_of(m: &Msg) -> Option<Cmd> {
 
 /// Reads control messages until the channel ends; returns why.
 fn control_loop(
-    mut reader: ConnReader,
+    reader: &mut ConnReader,
     out: &Sender<Out>,
     cmds: &CmdSender,
     clip: Option<&ClipLink>,
@@ -3370,6 +3389,62 @@ mod tests {
             took >= HANDSHAKE_TIMEOUT - Duration::from_millis(100),
             "{took:?}"
         );
+    }
+
+    #[test]
+    fn closing_a_connection_lets_go_of_a_silent_server_at_once() {
+        let (listener, _udp) = loopback_ports();
+        let addr = listener.local_addr().unwrap();
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        let (ev_tx, _ev_rx) = mpsc::channel();
+        let cfg = ClientConfig {
+            server: addr,
+            secret: "pw".into(),
+            trust: pinned(),
+            name: "test-desk".into(),
+        };
+        let inj = InjectorHandle {
+            cmds: cmd_tx.into(),
+            direct: None,
+            clip: None,
+        };
+        let mode = Mode {
+            turn: &Always,
+            grace: TURN_GRACE,
+            drags: false,
+            helper: false,
+            remote: &|| false,
+        };
+        let server = thread::spawn(move || accept(&listener));
+        let conn = Connection::open(&cfg, &screen(), &inj, &no_sink(), &ev_tx, 1, &mode).unwrap();
+        // The server stays open and says nothing: the client's read waits
+        // in the socket, and only the client ends it.
+        let mut server = server.join().unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        conn.close();
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(2), "close took {took:?}");
+        // The server hears the end at once too.
+        server
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let heard = Instant::now();
+        loop {
+            match server.recv() {
+                Ok(_) => {}
+                Err(ProtoError::Io(e))
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    panic!("the server still hears the client");
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(heard.elapsed() < Duration::from_secs(2));
     }
 
     /// Runs `serve` with `cfg` on a thread of its own until a quit.

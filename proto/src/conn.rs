@@ -501,6 +501,15 @@ impl Conn {
         Ok(self.writer.stream.peer_addr()?)
     }
 
+    /// Another handle of the socket this connection goes through, to shut it
+    /// down from elsewhere. It is copied from the handle the handshake went
+    /// through: on Windows a copy made right after `connect` now and then
+    /// comes out not connected (`WSAENOTCONN` on every call), and a shutdown
+    /// through it never reaches the peer.
+    pub fn try_clone_socket(&self) -> io::Result<TcpStream> {
+        self.writer.stream.try_clone_private()
+    }
+
     /// Sets the read timeout of the socket handle messages are read from. On
     /// Windows each handle of a socket keeps its own, so setting it on another
     /// clone does not reach this one.

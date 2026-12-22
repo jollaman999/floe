@@ -393,6 +393,18 @@ fn set_tos_os(_: &UdpSocket, _: Level, _: u8) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
+/// Calls off what is pending on the socket handle `socket` (Windows): a read
+/// blocked in it ends with an error, as a shutdown from another handle of the
+/// socket does not end it there. The handle must stay open until the thread
+/// reading from it is done, or the call may reach a handle opened since.
+#[cfg(windows)]
+pub fn cancel_reads(socket: std::os::windows::io::RawSocket) {
+    use windows_sys::Win32::System::IO::CancelIoEx;
+    // SAFETY: no OVERLAPPED is named, so all of the handle's I/O goes; the
+    // caller keeps the handle open as said above.
+    unsafe { CancelIoEx(socket as _, std::ptr::null()) };
+}
+
 #[cfg(windows)]
 fn not_inherited(socket: u64) -> io::Result<()> {
     use windows_sys::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
