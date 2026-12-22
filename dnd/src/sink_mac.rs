@@ -1,15 +1,26 @@
 //! macOS drag sink: starts a native drag of the received files at the
 //! cursor, so the program under it gets them when the button goes up.
 //!
-//! `begin` puts a small borderless, non-activating panel under the cursor
-//! and returns; the core then injects the drag's button-down
+//! `begin` puts a borderless, non-activating, almost transparent panel over
+//! the display the cursor is on and returns once the window server finds it
+//! under the cursor; the core then injects the drag's button-down
 //! ([`DragSink::press_after_begin`]), which lands on the panel, and its view
 //! starts an `NSDraggingSession` from that mouse-down, with one file URL
 //! dragging item for each path (the drag image is the file's icon). The
-//! injected moves carry the drag; the injected button-up drops it where the
-//! cursor is. `cancel` ends the drag without a drop: the source allows no
-//! operation any more, the panel moves under the cursor (no program gets the
-//! button-up there) and an Escape ends the session.
+//! panel then shrinks to a small square at the cursor and lets the pointer
+//! through. The injected moves carry the drag; the injected button-up drops
+//! it where the cursor is. `cancel` ends the drag without a drop: the source
+//! allows no operation any more, the panel moves under the cursor (no
+//! program gets the button-up there) and an Escape ends the session.
+//!
+//! A panel just ordered in is not there for the pointer until the main
+//! thread is back in its event loop and the window server has taken it in
+//! (tens of ms on macOS 26): a press posted before that goes to the window
+//! below, so `begin` waits for it. The panel covers the display, not only
+//! the cursor, as the cursor goes on moving meanwhile, and as the move that
+//! brought the cursor onto this screen may not be in yet when `begin` runs:
+//! the cursor is then still where it was before. While `begin` waits, the
+//! panel goes over the display the cursor is on by then.
 //!
 //! A copy still coming in (`begin_streamed`) is dragged as file promises
 //! (`NSFilePromiseProvider`), one per file, so the drop goes at once: the
@@ -28,8 +39,8 @@
 
 use clip::files::Entry;
 
-/// The size of the window the drag starts from, in points: the press lands
-/// on it.
+/// The size of the window the drag starts from once the drag runs, and
+/// before when the display the cursor is on is not known, in points.
 const START_WINDOW: f64 = 32.0;
 /// The size of the window put under the cursor on cancel, in points.
 const COVER_WINDOW: f64 = 64.0;
@@ -57,6 +68,43 @@ fn around((x, y): (f64, f64), size: f64) -> CocoaRect {
         y: y - size / 2.0,
         w: size,
         h: size,
+    }
+}
+
+/// A rectangle in Quartz coordinates: origin at the top left of the main
+/// display, y downward.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct QuartzRect {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+/// Quartz point `(x, y)` in Cocoa coordinates and back, the main display
+/// being `main_h` points high.
+fn flip_point((x, y): (f64, f64), main_h: f64) -> (f64, f64) {
+    (x, main_h - y)
+}
+
+/// Quartz rectangle `r` in Cocoa coordinates, the main display being
+/// `main_h` points high.
+fn cocoa_rect(r: QuartzRect, main_h: f64) -> CocoaRect {
+    CocoaRect {
+        x: r.x,
+        y: main_h - r.y - r.h,
+        w: r.w,
+        h: r.h,
+    }
+}
+
+/// Where the window the drag starts from goes, in Cocoa coordinates: over
+/// all of `display` (Quartz), the display the cursor is on, else a small
+/// square centred on the cursor `at` (Cocoa).
+fn start_area(display: Option<QuartzRect>, at: (f64, f64), main_h: f64) -> CocoaRect {
+    match display {
+        Some(d) if d.w > 0.0 && d.h > 0.0 => cocoa_rect(d, main_h),
+        _ => around(at, START_WINDOW),
     }
 }
 
@@ -161,11 +209,11 @@ mod imp {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, MutexGuard, mpsc};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::{
-        COVER_WINDOW, CocoaRect, Fill, ICON, Promise, START_WINDOW, around, fill_asked,
-        fill_cancelled, fill_ended, operations, promises,
+        COVER_WINDOW, CocoaRect, Fill, ICON, Promise, QuartzRect, START_WINDOW, around, fill_asked,
+        fill_cancelled, fill_ended, flip_point, operations, promises, start_area,
     };
     use crate::Log;
     use crate::sink::{DragSink, Landing};
@@ -249,6 +297,14 @@ mod imp {
     unsafe extern "C" {
         fn CGEventCreateKeyboardEvent(source: *mut c_void, key: u16, down: bool) -> *mut c_void;
         fn CGEventPost(tap: u32, event: *mut c_void);
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayBounds(display: u32) -> NSRect;
+        fn CGGetDisplaysWithPoint(
+            point: NSPoint,
+            max: u32,
+            displays: *mut u32,
+            count: *mut u32,
+        ) -> i32;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -354,11 +410,19 @@ mod imp {
     const UNKNOWN_NAME: &str = "file";
     /// How long `begin` waits for the main thread to start the drag.
     const BEGIN_WAIT: Duration = Duration::from_secs(1);
+    /// Longest `begin` waits for the window server to find the drag's window
+    /// under the cursor, before it lets the press go anyway; within
+    /// [`BEGIN_WAIT`].
+    const SHOW_WAIT: Duration = Duration::from_millis(300);
+    /// How often it looks meanwhile.
+    const SHOW_POLL: Duration = Duration::from_millis(2);
+    /// How long the window the drag starts from waits for the press after
+    /// `begin`: over the whole display, it takes every click there until then.
+    const PRESS_WAIT: Duration = Duration::from_secs(2);
     /// How long `cancel` waits for the main thread to refuse the drop.
     const CANCEL_WAIT: Duration = Duration::from_millis(500);
     /// How long after a drop or cancel the window goes even when the session
-    /// did not say it ended, and how long it waits for the press after
-    /// `begin`.
+    /// did not say it ended.
     const CLEANUP_AFTER: Duration = Duration::from_secs(5);
 
     /// BOOL in a method type encoding.
@@ -393,6 +457,8 @@ mod imp {
     struct Current {
         window: Id,
         view: Id,
+        /// Where `window` is put while it waits for the press.
+        area: CocoaRect,
         /// What to drag, until the press starts the session.
         waiting: Option<Items>,
         cancelled: bool,
@@ -1018,6 +1084,64 @@ mod imp {
         (p.x, p.y)
     }
 
+    /// The height of the main display in points: Cocoa's y goes up from its
+    /// bottom.
+    ///
+    /// # Safety
+    /// Calls into Quartz.
+    unsafe fn main_height() -> f64 {
+        unsafe { CGDisplayBounds(CGMainDisplayID()).size.height }
+    }
+
+    /// The display at Quartz point `p`, in Quartz coordinates.
+    ///
+    /// # Safety
+    /// Calls into Quartz.
+    unsafe fn display_at(p: NSPoint) -> Option<QuartzRect> {
+        let mut display = 0u32;
+        let mut count = 0u32;
+        // SAFETY: room for the one display asked for.
+        if unsafe { CGGetDisplaysWithPoint(p, 1, &mut display, &mut count) } != 0 || count == 0 {
+            return None;
+        }
+        let b = unsafe { CGDisplayBounds(display) };
+        Some(QuartzRect {
+            x: b.origin.x,
+            y: b.origin.y,
+            w: b.size.width,
+            h: b.size.height,
+        })
+    }
+
+    /// Where the window the drag starts from goes: over the display the
+    /// cursor is on.
+    ///
+    /// # Safety
+    /// Calls into Quartz and AppKit.
+    unsafe fn start_frame() -> CocoaRect {
+        unsafe {
+            let main_h = main_height();
+            let at = cursor();
+            let (x, y) = flip_point(at, main_h);
+            start_area(display_at(NSPoint { x, y }), at, main_h)
+        }
+    }
+
+    /// True when the window server finds `window` under the cursor, so a
+    /// press there goes to it.
+    ///
+    /// # Safety
+    /// Main thread only; `window` made by `start`.
+    unsafe fn under_cursor(window: Id) -> bool {
+        unsafe {
+            let (x, y) = cursor();
+            let at = msg!(isize; class(c"NSWindow"),
+                c"windowNumberAtPoint:belowWindowWithWindowNumber:",
+                NSPoint { x, y } => NSPoint, 0isize => isize);
+            at == msg!(isize; window, c"windowNumber")
+        }
+    }
+
     /// Takes a drag window away.
     ///
     /// # Safety
@@ -1044,12 +1168,13 @@ mod imp {
         }
     }
 
-    /// Puts the panel the drag starts from under the cursor; the press on
-    /// it starts the drag of `items`.
+    /// Puts the panel the drag starts from over the display the cursor is
+    /// on; the press on it starts the drag of `items`. Returns the drag's
+    /// generation.
     ///
     /// # Safety
     /// Main thread only.
-    unsafe fn start(items: Items) -> Result<(), String> {
+    unsafe fn start(items: Items) -> Result<u64, String> {
         let _pool = Pool::new();
         unsafe {
             app();
@@ -1058,7 +1183,8 @@ mod imp {
             if view_cls.is_null() {
                 return Err("cannot make the drag view class".into());
             }
-            let frame: NSRect = around(cursor(), START_WINDOW).into();
+            let area = start_frame();
+            let frame: NSRect = area.into();
             let window = msg!(Id; class(c"NSPanel"), c"alloc");
             let window = msg!(Id; window, c"initWithContentRect:styleMask:backing:defer:",
                 frame => NSRect, BORDERLESS | NONACTIVATING => usize, BUFFERED => usize,
@@ -1102,6 +1228,7 @@ mod imp {
                 *c.borrow_mut() = Some(Current {
                     window,
                     view,
+                    area,
                     waiting: Some(items),
                     cancelled: false,
                     generation,
@@ -1110,14 +1237,78 @@ mod imp {
                 })
             });
             drop_unpressed_later(generation);
-            Ok(())
+            Ok(generation)
         }
+    }
+
+    /// Tells `begin` through `tx` that drag `generation` can have its press
+    /// once the window server finds its window under the cursor, or once
+    /// [`SHOW_WAIT`] passed `since` the window was put there. Looks again on
+    /// the main thread's event loop meanwhile: the window is not there for the
+    /// pointer before. Ends the drag when `begin` gave up waiting.
+    fn tell_when_shown(generation: u64, since: Instant, tx: mpsc::Sender<Result<(), String>>) {
+        let window = CURRENT.with(|c| {
+            c.borrow()
+                .as_ref()
+                .filter(|c| c.generation == generation)
+                .map(|c| (c.window, c.area))
+        });
+        let Some((window, area)) = window else {
+            let _ = tx.send(Err("the drag ended before its window was there".into()));
+            return;
+        };
+        // SAFETY: on the main thread; the window of the current drag.
+        let shown = unsafe { under_cursor(window) };
+        if !shown && since.elapsed() < SHOW_WAIT {
+            // SAFETY: as above.
+            unsafe { follow_cursor(window, area, generation) };
+            on_main_after(SHOW_POLL, move || tell_when_shown(generation, since, tx));
+            return;
+        }
+        if !shown {
+            log(format!(
+                "file drag: its window is not under the cursor after {} ms; pressing anyway",
+                SHOW_WAIT.as_millis()
+            ));
+        }
+        if tx.send(Ok(())).is_err() {
+            // SAFETY: on the main thread.
+            unsafe {
+                cancel_current();
+                end_current();
+            }
+        }
+    }
+
+    /// Puts `window` of drag `generation`, now over `area`, over the display
+    /// the cursor is on, when that is another: the cursor may not have been
+    /// on it yet when the window was put up.
+    ///
+    /// # Safety
+    /// Main thread only; `window` made by `start`.
+    unsafe fn follow_cursor(window: Id, area: CocoaRect, generation: u64) {
+        let _pool = Pool::new();
+        let now = unsafe { start_frame() };
+        if now == area {
+            return;
+        }
+        let frame: NSRect = now.into();
+        unsafe { msg!((); window, c"setFrame:display:", frame => NSRect, 1u8 => u8) };
+        CURRENT.with(|c| {
+            if let Some(c) = c
+                .borrow_mut()
+                .as_mut()
+                .filter(|c| c.generation == generation)
+            {
+                c.area = now;
+            }
+        });
     }
 
     /// Takes the panel of drag `generation` away later when no press came
     /// on it by then.
     fn drop_unpressed_later(generation: u64) {
-        on_main_after(CLEANUP_AFTER, move || {
+        on_main_after(PRESS_WAIT, move || {
             let unpressed = CURRENT.with(|c| {
                 c.borrow()
                     .as_ref()
@@ -1262,6 +1453,8 @@ mod imp {
             msg!((); session, c"setAnimatesToStartingPositionsOnCancelOrFail:", 0u8 => u8);
             // The drop goes to the window under the cursor, not this one.
             msg!((); window, c"setIgnoresMouseEvents:", 1u8 => u8);
+            let small: NSRect = around(cursor(), START_WINDOW).into();
+            msg!((); window, c"setFrame:display:", small => NSRect, 0u8 => u8);
             if promised {
                 log(format!(
                     "file drag started with {count} promised file(s); they are written where they land as they come"
@@ -1370,15 +1563,11 @@ mod imp {
                         return;
                     }
                     // SAFETY: on the main thread.
-                    let r = unsafe { start(items) };
-                    if r.is_ok() && tx.send(Ok(())).is_err() {
-                        // SAFETY: as above.
-                        unsafe {
-                            cancel_current();
-                            end_current();
+                    match unsafe { start(items) } {
+                        Ok(generation) => tell_when_shown(generation, Instant::now(), tx),
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
                         }
-                    } else if let Err(e) = r {
-                        let _ = tx.send(Err(e));
                     }
                 });
             }
@@ -1626,6 +1815,80 @@ mod tests {
                 h: 64.0
             }
         );
+    }
+
+    #[test]
+    fn quartz_places_turn_into_cocoa_ones() {
+        assert_eq!(flip_point((100.0, 50.0), 1080.0), (100.0, 1030.0));
+        assert_eq!(flip_point((0.0, 1080.0), 1080.0), (0.0, 0.0));
+        // And back.
+        assert_eq!(flip_point((100.0, 1030.0), 1080.0), (100.0, 50.0));
+        let main = QuartzRect {
+            x: 0.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1080.0,
+        };
+        assert_eq!(
+            cocoa_rect(main, 1080.0),
+            CocoaRect {
+                x: 0.0,
+                y: 0.0,
+                w: 1920.0,
+                h: 1080.0
+            }
+        );
+        // Right of the main display, tops lined up, and lower.
+        let right = QuartzRect {
+            x: 1920.0,
+            y: 0.0,
+            w: 1280.0,
+            h: 1024.0,
+        };
+        assert_eq!(
+            cocoa_rect(right, 1080.0),
+            CocoaRect {
+                x: 1920.0,
+                y: 56.0,
+                w: 1280.0,
+                h: 1024.0
+            }
+        );
+        // Above it.
+        let above = QuartzRect {
+            x: 0.0,
+            y: -900.0,
+            w: 1440.0,
+            h: 900.0,
+        };
+        assert_eq!(cocoa_rect(above, 1080.0).y, 1080.0);
+    }
+
+    #[test]
+    fn the_drag_starts_over_the_whole_display_of_the_cursor() {
+        let right = QuartzRect {
+            x: 1920.0,
+            y: 0.0,
+            w: 1280.0,
+            h: 1024.0,
+        };
+        assert_eq!(
+            start_area(Some(right), (2000.0, 500.0), 1080.0),
+            CocoaRect {
+                x: 1920.0,
+                y: 56.0,
+                w: 1280.0,
+                h: 1024.0
+            }
+        );
+        // No display known, or an empty one: a square at the cursor.
+        let empty = QuartzRect { w: 0.0, ..right };
+        for display in [None, Some(empty)] {
+            assert_eq!(
+                start_area(display, (100.0, 50.0), 1080.0),
+                around((100.0, 50.0), START_WINDOW)
+            );
+        }
     }
 
     #[test]
