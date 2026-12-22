@@ -295,7 +295,7 @@ Deskflow 的商业构建。
 | `listen` | 服务端接受连接的地址和端口，默认为 `0.0.0.0:24900` |
 | `server` | 客户端要连接的服务端：`HOST` 或 `HOST:PORT` |
 | `name` | 服务端摆放这台客户端屏幕时使用的名称，默认为主机名 |
-| `side`、`align`、`offset`、`server_monitor` | 服务端上不论名称、放置客户端的位置，依次为：`left`、`right`、`top`、`bottom` 之一；`proportional`（默认）、`top`、`center`、`bottom` 之一；沿该边平移的像素数；服务端显示器的编号 |
+| `side`、`align`、`offset`、`server_monitor` | 服务端上不论名称、放置客户端的位置，依次为：`left`、`right`、`top`、`bottom` 之一；`proportional`（默认）、`top`、`center`、`bottom` 之一；沿该边平移的像素数；服务端显示器的编号，第一台为 0（设置窗口中显示为显示器 1） |
 | `client.NAME.side`、`.of`、`.align`、`.offset`、`.server_monitor` | 服务端上名为 NAME 的客户端的位置：取值同上，`of` 为 `server`（默认）或另一台客户端的 NAME |
 | `split`、`client.NAME.split` | 服务端上把服务端放在客户端的显示器之间：在不穿过任何显示器的分界线中，从左边（`top`、`bottom` 时从上边）数第 N 处（1 到 15）分成两部分，服务端两侧各放一部分。无法在该处分开时（只剩一台显示器）整个屏幕放在 `side` 一侧。`of` 为另一台客户端时不能使用 |
 | `language` | `en`、`ko`、`ja`、`zh-CN`、`zh-TW`、`de`、`fr`、`es` 或 `system`（默认） |

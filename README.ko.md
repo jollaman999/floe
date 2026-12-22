@@ -333,7 +333,7 @@ Linux의 GNOME·KDE Plasma(Wayland)에서는 데스크톱이 서버에는 입력
 | `listen` | 서버에서 연결을 받을 주소와 포트. 기본값 `0.0.0.0:24900` |
 | `server` | 클라이언트가 접속할 서버. `HOST` 또는 `HOST:PORT` |
 | `name` | 서버가 이 클라이언트 화면을 배치할 때 쓰는 이름. 기본값은 호스트 이름 |
-| `side`, `align`, `offset`, `server_monitor` | 서버에서 이름과 상관없이 클라이언트를 둘 자리. 차례로 `left`, `right`, `top`, `bottom` 중 하나 / `proportional`(기본값), `top`, `center`, `bottom` 중 하나 / 그 변을 따라 옮길 픽셀 수 / 서버 모니터 번호 |
+| `side`, `align`, `offset`, `server_monitor` | 서버에서 이름과 상관없이 클라이언트를 둘 자리. 차례로 `left`, `right`, `top`, `bottom` 중 하나 / `proportional`(기본값), `top`, `center`, `bottom` 중 하나 / 그 변을 따라 옮길 픽셀 수 / 서버 모니터 번호. 첫 모니터가 0 (설정 창에는 모니터 1 로 보임) |
 | `client.NAME.side`, `.of`, `.align`, `.offset`, `.server_monitor` | 서버에서 이름이 NAME인 클라이언트를 둘 자리. 값은 위와 같고, `of`는 `server`(기본값)나 다른 클라이언트의 NAME |
 | `split`, `client.NAME.split` | 서버에서 클라이언트 모니터 사이에 서버를 둔다. 모니터를 가로지르지 않는 선 가운데 왼쪽(`top`·`bottom`이면 위쪽)부터 N번째(1~15)에서 둘로 나눠 서버 양쪽에 하나씩 붙인다. 그 자리에서 나눌 수 없으면(모니터가 하나만 남은 때) 화면 전체를 `side` 쪽에 붙인다. `of`가 다른 클라이언트면 쓸 수 없다 |
 | `language` | `en`, `ko`, `ja`, `zh-CN`, `zh-TW`, `de`, `fr`, `es` 또는 `system`(기본값) |

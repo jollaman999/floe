@@ -354,7 +354,7 @@ key given twice or a bad value.
 | `listen` | on a server, the address and port it takes connections on: `0.0.0.0:24900` by default |
 | `server` | on a client, its server: `HOST` or `HOST:PORT` |
 | `name` | on a client, the name the server places this screen by: the host name by default |
-| `side`, `align`, `offset`, `server_monitor` | on a server, where a client of any name sits: `left`, `right`, `top` or `bottom`; `proportional` (default), `top`, `center` or `bottom`; pixels along that side; the number of the server's monitor |
+| `side`, `align`, `offset`, `server_monitor` | on a server, where a client of any name sits: `left`, `right`, `top` or `bottom`; `proportional` (default), `top`, `center` or `bottom`; pixels along that side; the number of the server's monitor, 0 for the first (the settings window shows it as Monitor 1) |
 | `client.NAME.side`, `.of`, `.align`, `.offset`, `.server_monitor` | on a server, where the client called NAME sits: as above, and `of` is `server` (default) or another client's NAME |
 | `split`, `client.NAME.split` | on a server, puts the server between the client's monitors: they are cut in two at the Nth place (1 to 15) from the left, or from the top for `top` and `bottom`, where no monitor is crossed, and one part sits on each side of the server. With monitors that cannot be cut there (one monitor left) the whole screen sits on `side`. Not with `of` set to another client |
 | `language` | `en`, `ko`, `ja`, `zh-CN`, `zh-TW`, `de`, `fr`, `es`, or `system` (default) |

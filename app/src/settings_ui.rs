@@ -4022,7 +4022,7 @@ fn fitting_text(
 /// The name of monitor `n` of a client's list and its size, as the
 /// server's monitors are named: "Monitor n (w \u{d7} h)".
 fn client_monitor_name(n: usize, m: &proto::Monitor, lang: Lang) -> String {
-    let name = T::Monitor.text(lang).replace("{n}", &n.to_string());
+    let name = T::Monitor.text(lang).replace("{n}", &(n + 1).to_string());
     format!("{name} ({} \u{d7} {})", m.w, m.h)
 }
 
@@ -4036,7 +4036,7 @@ fn monitor_label(
     h: f32,
     lang: Lang,
 ) -> (String, Vec<String>) {
-    let number = T::Monitor.text(lang).replace("{n}", &n.to_string());
+    let number = T::Monitor.text(lang).replace("{n}", &(n + 1).to_string());
     let size = format!("{} \u{d7} {}", m.w, m.h);
     if h >= MONITOR_LABEL_H {
         (name.to_string(), vec![number, size])
@@ -5344,7 +5344,7 @@ impl SettingsApp {
             let screen = paint_monitor(&painter, r, g.server_screen, &g);
             let mut lines = Vec::new();
             if many {
-                let n = T::Monitor.text(lang).replace("{n}", &i.to_string());
+                let n = T::Monitor.text(lang).replace("{n}", &(i + 1).to_string());
                 lines.push(if m.primary {
                     format!("{n} \u{b7} {}", T::Primary.text(lang))
                 } else {
@@ -6041,7 +6041,7 @@ impl SettingsApp {
                         let name = |n: Option<usize>| match n {
                             None => t(T::WholeDesktop).to_string(),
                             Some(i) => {
-                                let mut s = T::Monitor.text(lang).replace("{n}", &i.to_string());
+                                let mut s = T::Monitor.text(lang).replace("{n}", &(i + 1).to_string());
                                 match monitors.get(i) {
                                     Some(m) if m.primary => {
                                         s = format!("{s} ({})", t(T::Primary));
@@ -11703,8 +11703,8 @@ mod tests {
             })
         };
         assert_eq!(labels.len(), 2, "{labels:?}");
-        assert!(said(&["Monitor 0", "2560 \u{d7} 1440"]), "{labels:?}");
-        assert!(said(&["Monitor 1", "1512 \u{d7} 982"]), "{labels:?}");
+        assert!(said(&["Monitor 1", "2560 \u{d7} 1440"]), "{labels:?}");
+        assert!(said(&["Monitor 2", "1512 \u{d7} 982"]), "{labels:?}");
         // The menu names the one place to cut by its monitors.
         let screens = app.form().screens.clone();
         let mons: Vec<Rect> = two_monitors().iter().map(|m| m.rect).collect();
@@ -11714,14 +11714,14 @@ mod tests {
                 (None, "Do not split".to_string()),
                 (
                     Some(1),
-                    "Between Monitor 0 (2560 \u{d7} 1440) | Monitor 1 (1512 \u{d7} 982)"
+                    "Between Monitor 1 (2560 \u{d7} 1440) | Monitor 2 (1512 \u{d7} 982)"
                         .to_string()
                 ),
             ]
         );
         assert_eq!(
             split_choices(&mons, &screens, 0, &desk_shapes(), Lang::Ko)[1].1,
-            "모니터 0 (2560 \u{d7} 1440) | 모니터 1 (1512 \u{d7} 982) 사이"
+            "모니터 1 (2560 \u{d7} 1440) | 모니터 2 (1512 \u{d7} 982) 사이"
         );
         let items = right_click_screen(&ctx, &mut app, 0);
         assert_eq!(items.len(), 2, "{items:?}");
@@ -11739,10 +11739,10 @@ mod tests {
         let labels = app.screen_labels(0);
         assert_eq!(labels.len(), 2, "{labels:?}");
         assert!(
-            labels[0].0.contains("Monitor 0") || labels[0].1.contains(&"Monitor 0".to_string())
+            labels[0].0.contains("Monitor 1") || labels[0].1.contains(&"Monitor 1".to_string())
         );
         assert!(
-            labels[1].0.contains("Monitor 1") || labels[1].1.contains(&"Monitor 1".to_string())
+            labels[1].0.contains("Monitor 2") || labels[1].1.contains(&"Monitor 2".to_string())
         );
         remove(&path, &dir);
     }
@@ -11759,17 +11759,17 @@ mod tests {
             monitor_label("mac", 0, &m, MONITOR_LABEL_H, Lang::En),
             (
                 "mac".to_string(),
-                vec!["Monitor 0".to_string(), "2560 \u{d7} 1440".to_string()]
+                vec!["Monitor 1".to_string(), "2560 \u{d7} 1440".to_string()]
             )
         );
         assert_eq!(
             monitor_label("mac", 1, &m, MONITOR_LABEL_H - 1.0, Lang::Ko),
-            ("모니터 1".to_string(), vec!["2560 \u{d7} 1440".to_string()])
+            ("모니터 2".to_string(), vec!["2560 \u{d7} 1440".to_string()])
         );
         for lang in Lang::ALL {
             let (t, l) = monitor_label("mac", 3, &m, MONITOR_LABEL_H, lang);
             assert_eq!(t, "mac");
-            assert!(l[0].contains('3'), "{lang:?}: {l:?}");
+            assert!(l[0].contains('4'), "{lang:?}: {l:?}");
         }
     }
 

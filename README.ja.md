@@ -352,7 +352,7 @@ X11 セッションでは何も尋ねられません。
 | `listen` | サーバーで接続を受けるアドレスとポート。既定は `0.0.0.0:24900` |
 | `server` | クライアントが接続するサーバー。`HOST` または `HOST:PORT` |
 | `name` | サーバーがこのクライアントの画面を配置するときに使う名前。既定はホスト名 |
-| `side`、`align`、`offset`、`server_monitor` | サーバーで、名前にかかわらずクライアントを置く位置。順に `left`、`right`、`top`、`bottom` のいずれか / `proportional`(既定)、`top`、`center`、`bottom` のいずれか / その辺に沿ってずらすピクセル数 / サーバーのモニター番号 |
+| `side`、`align`、`offset`、`server_monitor` | サーバーで、名前にかかわらずクライアントを置く位置。順に `left`、`right`、`top`、`bottom` のいずれか / `proportional`(既定)、`top`、`center`、`bottom` のいずれか / その辺に沿ってずらすピクセル数 / サーバーのモニター番号。最初のモニターが 0(設定ウィンドウではモニター 1 と表示) |
 | `client.NAME.side`、`.of`、`.align`、`.offset`、`.server_monitor` | サーバーで、名前が NAME のクライアントを置く位置。値は上と同じで、`of` は `server`(既定)かほかのクライアントの NAME |
 | `split`、`client.NAME.split` | サーバーで、クライアントのモニターの間にサーバーを置く。モニターをまたがない線のうち左(`top`・`bottom` なら上)から N 番目(1~15)で二つに分け、サーバーの両側に一つずつ置く。そこで分けられないとき(モニターが一つだけのとき)は画面全体を `side` 側に置く。`of` がほかのクライアントのときは使えない |
 | `language` | `en`、`ko`、`ja`、`zh-CN`、`zh-TW`、`de`、`fr`、`es`、または `system`(既定) |
