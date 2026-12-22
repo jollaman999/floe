@@ -1370,30 +1370,26 @@ mod motion_tests {
             }
             got
         });
-        // Keeps the sending thread from sending 3 ms out of every 10, as a
-        // thread that does not get its turn at once.
-        let stop = Arc::new(AtomicBool::new(false));
-        let staller = {
-            let (targets, stop) = (out.targets.clone(), stop.clone());
-            thread::spawn(move || {
-                while !stop.load(Ordering::Acquire) {
-                    let held = lock(&targets);
-                    thread::sleep(Duration::from_millis(3));
-                    drop(held);
-                    thread::sleep(Duration::from_millis(7));
-                }
-            })
-        };
+        // Keeps the sessions from the sender for 6 positions out of every
+        // 20, as a thread that does not get its turn at once. Held here
+        // rather than by a thread of its own, so a busy machine cannot skip
+        // the stalls.
+        let targets = out.targets.clone();
+        let mut held = None;
         // 2000 positions a second, as a fast mouse moved quickly.
         let n = 400;
         let start = Instant::now();
         for x in 0..n {
+            match x % 20 {
+                4 => held = Some(lock(&targets)),
+                10 => held = None,
+                _ => {}
+            }
             out.send(x, 7);
             let due = start + Duration::from_micros(500 * (x as u64 + 1));
             thread::sleep(due.saturating_duration_since(Instant::now()));
         }
-        stop.store(true, Ordering::Release);
-        staller.join().unwrap();
+        drop(held);
         // The reader stops once nothing came for its read timeout, after
         // the re-sends of the last position.
         let got = xs(&reader.join().unwrap());
