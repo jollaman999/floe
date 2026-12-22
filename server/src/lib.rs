@@ -2057,8 +2057,8 @@ struct Member {
     /// the `seq` it went to this client as.
     clip_last: Option<(Option<u64>, u32, u32)>,
     socket: TcpStream,
-    /// The `DragEdges` sides it was sent last.
-    edges: Option<u8>,
+    /// The `DragExits` it was sent last.
+    edges: Option<Vec<proto::DragExit>>,
 }
 
 /// A file drag carried off a client, to the server or to another client.
@@ -3485,7 +3485,7 @@ where
         self.send_edges();
     }
 
-    /// Tells each placed client which sides of its screen lead to another
+    /// Tells each placed client which borders of its screen lead to another
     /// screen, when that changed: a drag of files there may go over. A
     /// client that is not placed is told nothing: the cursor never leaves it.
     fn send_edges(&mut self) {
@@ -3497,10 +3497,10 @@ where
             let Some(slot) = m.slot else {
                 continue;
             };
-            let sides = drag::drag_edges(&self.shared.plan, &live, slot, to_server);
-            if m.edges != Some(sides) {
-                m.edges = Some(sides);
-                let _ = m.tx.send(Event::Send(Msg::DragEdges { sides }));
+            let exits = drag::drag_exits(&self.shared.plan, &live, slot, to_server);
+            if m.edges.as_ref() != Some(&exits) {
+                m.edges = Some(exits.clone());
+                let _ = m.tx.send(Event::Send(Msg::DragExits { exits }));
             }
         }
     }
@@ -3783,7 +3783,7 @@ fn msg_name(m: &Msg) -> &'static str {
         Msg::Bye => "Bye",
         Msg::DragFiles { .. } => "DragFiles",
         Msg::DragCancel { .. } => "DragCancel",
-        Msg::DragEdges { .. } => "DragEdges",
+        Msg::DragExits { .. } => "DragExits",
         Msg::DragOver { .. } => "DragOver",
         Msg::DragSend { .. } => "DragSend",
         Msg::ClipClear { .. } => "ClipClear",
@@ -4142,12 +4142,12 @@ mod tests {
         }
     }
 
-    /// The next message other than a ping or `DragEdges`, within 5 seconds.
+    /// The next message other than a ping or `DragExits`, within 5 seconds.
     fn next(c: &mut Conn) -> Msg {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             match c.recv().unwrap() {
-                Msg::Ping { .. } | Msg::DragEdges { .. } => {}
+                Msg::Ping { .. } | Msg::DragExits { .. } => {}
                 m => return m,
             }
         }
@@ -4879,20 +4879,20 @@ mod tests {
     }
 
     /// The next message on `c` other than a ping, which is answered, or
-    /// `DragEdges`, within 5 seconds.
+    /// `DragExits`, within 5 seconds.
     fn answered(c: &mut Conn) -> Msg {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             match c.recv().unwrap() {
                 Msg::Ping { t_us } => c.send(&Msg::Pong { t_us }).unwrap(),
-                Msg::DragEdges { .. } => {}
+                Msg::DragExits { .. } => {}
                 m => return m,
             }
         }
         panic!("only pings for 5 seconds");
     }
 
-    /// Nothing but pings, which are answered, and `DragEdges` comes on `c`
+    /// Nothing but pings, which are answered, and `DragExits` comes on `c`
     /// for `ms` milliseconds.
     fn quiet(c: &mut Conn, ms: u64) {
         let until = Instant::now() + Duration::from_millis(ms);
@@ -4900,7 +4900,7 @@ mod tests {
         while Instant::now() < until {
             match c.recv() {
                 Ok(Msg::Ping { t_us }) => c.send(&Msg::Pong { t_us }).unwrap(),
-                Ok(Msg::DragEdges { .. }) => {}
+                Ok(Msg::DragExits { .. }) => {}
                 Ok(m) => panic!("unexpected {m:?}"),
                 Err(ProtoError::Io(e))
                     if matches!(
@@ -5972,10 +5972,10 @@ mod tests {
         }
     }
 
-    /// The next message `got` got other than `DragEdges`, within 5 seconds.
+    /// The next message `got` got other than `DragExits`, within 5 seconds.
     fn next_got(got: &Got) -> Msg {
         wait_got(got, 5, |m| {
-            (!matches!(m, Msg::DragEdges { .. })).then_some(m)
+            (!matches!(m, Msg::DragExits { .. })).then_some(m)
         })
         .1
     }
@@ -6969,22 +6969,37 @@ mod tests {
     #[test]
     fn each_client_is_told_which_sides_lead_to_another_screen() {
         let two = two_clients("drag-edges", false, true);
-        let (left, right) = (1, 2);
-        let edges = |want: u8| move |m: Msg| (m == Msg::DragEdges { sides: want }).then_some(());
+        let (left, right) = (0, 1);
+        // The clients list no monitors: the borders are the whole desktop's.
+        let edges = |sides: &[u8]| {
+            let exits: Vec<proto::DragExit> = sides
+                .iter()
+                .map(|&side| proto::DragExit {
+                    monitor: proto::DragExit::DESKTOP,
+                    side,
+                })
+                .collect();
+            move |m: Msg| {
+                (m == Msg::DragExits {
+                    exits: exits.clone(),
+                })
+                .then_some(())
+            }
+        };
         // A test server has no sink: the way back to it is not a way for
         // a drag.
-        wait_got(&two.a, 5, edges(right));
-        wait_got(&two.b, 5, edges(left));
+        wait_got(&two.a, 5, edges(&[right]));
+        wait_got(&two.b, 5, edges(&[left]));
         // A sink whose permission is still asked for: the way back counts.
         let (_sunk, _coming, drops) = with_sink_dropping(&two);
         two.script.send(Input::Hub(Event::SinkDrops)).unwrap();
-        wait_got(&two.a, 5, edges(left | right));
+        wait_got(&two.a, 5, edges(&[left, right]));
         // Refused once the client is on: told again.
         drops.store(false, Ordering::Release);
         two.script.send(Input::Hub(Event::SinkDrops)).unwrap();
-        wait_got(&two.a, 5, edges(right));
+        wait_got(&two.a, 5, edges(&[right]));
         lock(&two.b_say).shutdown().unwrap();
-        wait_got(&two.a, 5, edges(0));
+        wait_got(&two.a, 5, edges(&[]));
     }
 
     #[test]

@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use dnd::source::{CursorState, DragSource, Edge, OnFiles, names_of};
-use proto::Msg;
+use proto::{DragExit, Msg};
 
 use crate::Side;
 use crate::layout::{Plan, Present};
@@ -260,7 +260,7 @@ impl CursorState for DragState {
     }
 }
 
-/// The side a side number of `Msg::DragOver` and `Msg::DragEdges` stands
+/// The side a side number of `Msg::DragOver` and `Msg::DragExits` stands
 /// for (0 left, 1 right, 2 top, 3 bottom); `None` for any other number.
 pub(crate) fn side_of(n: u8) -> Option<Side> {
     match n {
@@ -272,7 +272,7 @@ pub(crate) fn side_of(n: u8) -> Option<Side> {
     }
 }
 
-/// The side number of `side` in `Msg::DragOver` and `Msg::DragEdges`.
+/// The side number of `side` in `Msg::DragOver` and `Msg::DragExits`.
 pub(crate) fn side_number(side: Side) -> u8 {
     match side {
         Side::Left => 0,
@@ -283,12 +283,12 @@ pub(crate) fn side_number(side: Side) -> u8 {
 }
 
 /// The sides of the screen of the client in `slot` that a drag of files
-/// may leave by, as `Msg::DragEdges` has them (bit [`side_number`] set):
-/// the side back to the screen it is placed next to and each side with a
-/// connected client next to it. The way back leads to the server when it
-/// is placed next to the server or to a client that is not connected; it
-/// counts only when `to_server`: the server can take the drop.
-pub(crate) fn drag_edges(
+/// may leave by, as bits (bit [`side_number`] set): the side back to the
+/// screen it is placed next to and each side with a connected client next
+/// to it. The way back leads to the server when it is placed next to the
+/// server or to a client that is not connected; it counts only when
+/// `to_server`: the server can take the drop.
+pub(crate) fn drag_sides(
     plan: &Plan,
     live: &[Option<Present>],
     slot: usize,
@@ -310,6 +310,75 @@ pub(crate) fn drag_edges(
         }
     }
     sides
+}
+
+/// The borders of the screen of the client in `slot` that a drag of files
+/// may leave by, as `Msg::DragExits` has them: [`outer_exits`] of its
+/// monitors on the [`drag_sides`].
+pub(crate) fn drag_exits(
+    plan: &Plan,
+    live: &[Option<Present>],
+    slot: usize,
+    to_server: bool,
+) -> Vec<DragExit> {
+    let sides = drag_sides(plan, live, slot, to_server);
+    match live.get(slot).copied().flatten() {
+        Some(p) => outer_exits(sides, p.monitors.list()),
+        None => outer_exits(sides, &[]),
+    }
+}
+
+/// Whether `n` lies against `m` on `side` of `m`, sharing part of that
+/// border.
+fn against(side: Side, m: &proto::Monitor, n: &proto::Monitor) -> bool {
+    let (ml, mt) = (i64::from(m.x), i64::from(m.y));
+    let (mr, mb) = (ml + i64::from(m.w), mt + i64::from(m.h));
+    let (nl, nt) = (i64::from(n.x), i64::from(n.y));
+    let (nr, nb) = (nl + i64::from(n.w), nt + i64::from(n.h));
+    let rows = nt < mb && mt < nb;
+    let columns = nl < mr && ml < nr;
+    match side {
+        Side::Left => nr == ml && rows,
+        Side::Right => nl == mr && rows,
+        Side::Top => nb == mt && columns,
+        Side::Bottom => nt == mb && columns,
+    }
+}
+
+/// The borders on `sides` (bits [`side_number`]) of a client desktop of
+/// `monitors` (numbered as its `Hello` lists them): on each side, every
+/// monitor with no other monitor against it there, where the cursor stops
+/// when pushed past that side; the side of the whole desktop when the
+/// monitors are not known. Sides in order, then monitors.
+pub(crate) fn outer_exits(sides: u8, monitors: &[proto::Monitor]) -> Vec<DragExit> {
+    let mut out = Vec::new();
+    for n in 0..4 {
+        let Some(side) = side_of(n) else {
+            continue;
+        };
+        if sides & (1 << n) == 0 {
+            continue;
+        }
+        if monitors.is_empty() {
+            out.push(DragExit {
+                monitor: DragExit::DESKTOP,
+                side: n,
+            });
+            continue;
+        }
+        for (i, m) in monitors.iter().enumerate().take(proto::MAX_MONITORS) {
+            if m.w == 0 || m.h == 0 {
+                continue;
+            }
+            if !monitors.iter().any(|o| against(side, m, o)) {
+                out.push(DragExit {
+                    monitor: i as u16,
+                    side: n,
+                });
+            }
+        }
+    }
+    out
 }
 
 #[derive(Default)]
@@ -624,7 +693,7 @@ mod tests {
     }
 
     #[test]
-    fn drag_edges_are_the_sides_that_lead_to_another_screen() {
+    fn drag_sides_are_the_sides_that_lead_to_another_screen() {
         use crate::edge::{Align, Size};
         use crate::layout::{Monitors, Placement};
         let at = |name: &str, of: Option<&str>, side: Side| Placement {
@@ -653,28 +722,128 @@ mod tests {
         };
         let (left, right, top, bottom) = (1, 2, 4, 8);
         let all = [present(1), present(2), present(3), present(4)];
-        assert_eq!(drag_edges(&plan, &all, 0, true), left | right | top);
-        assert_eq!(drag_edges(&plan, &all, 1, true), left | bottom);
-        assert_eq!(drag_edges(&plan, &all, 2, true), bottom);
-        assert_eq!(drag_edges(&plan, &all, 3, true), top);
-        assert_eq!(drag_edges(&plan, &all, 4, true), 0, "no such placement");
+        assert_eq!(drag_sides(&plan, &all, 0, true), left | right | top);
+        assert_eq!(drag_sides(&plan, &all, 1, true), left | bottom);
+        assert_eq!(drag_sides(&plan, &all, 2, true), bottom);
+        assert_eq!(drag_sides(&plan, &all, 3, true), top);
+        assert_eq!(drag_sides(&plan, &all, 4, true), 0, "no such placement");
 
         // Screens that are not connected lead nowhere; the way back leads
         // to the server when the screen there is gone.
         let some = [present(1), present(2), None, None];
-        assert_eq!(drag_edges(&plan, &some, 0, true), left | right);
-        assert_eq!(drag_edges(&plan, &some, 1, true), left);
+        assert_eq!(drag_sides(&plan, &some, 0, true), left | right);
+        assert_eq!(drag_sides(&plan, &some, 1, true), left);
         let none = [None, None, None, None];
-        assert_eq!(drag_edges(&plan, &none, 0, true), left);
-        assert_eq!(drag_edges(&plan, &none, 3, true), top);
+        assert_eq!(drag_sides(&plan, &none, 0, true), left);
+        assert_eq!(drag_sides(&plan, &none, 3, true), top);
 
         // A server that takes no drop: the way back to it is closed, the
         // way back to a connected client is not.
-        assert_eq!(drag_edges(&plan, &all, 0, false), right | top);
-        assert_eq!(drag_edges(&plan, &all, 1, false), left | bottom);
-        assert_eq!(drag_edges(&plan, &all, 3, false), top);
-        assert_eq!(drag_edges(&plan, &some, 0, false), right);
-        assert_eq!(drag_edges(&plan, &none, 3, false), 0, "b is gone");
+        assert_eq!(drag_sides(&plan, &all, 0, false), right | top);
+        assert_eq!(drag_sides(&plan, &all, 1, false), left | bottom);
+        assert_eq!(drag_sides(&plan, &all, 3, false), top);
+        assert_eq!(drag_sides(&plan, &some, 0, false), right);
+        assert_eq!(drag_sides(&plan, &none, 3, false), 0, "b is gone");
+    }
+
+    fn mon(x: i32, y: i32, w: u32, h: u32) -> proto::Monitor {
+        proto::Monitor { x, y, w, h }
+    }
+
+    /// `(monitor, side)` of each exit.
+    fn pairs(exits: &[DragExit]) -> Vec<(u16, u8)> {
+        exits.iter().map(|e| (e.monitor, e.side)).collect()
+    }
+
+    #[test]
+    fn each_side_exits_by_the_monitors_with_nothing_against_them_there() {
+        let (left, right, top, bottom) = (0, 1, 2, 3);
+        let one = [mon(0, 0, 1920, 1080)];
+        assert_eq!(
+            pairs(&outer_exits(0b1111, &one)),
+            [(0, left), (0, right), (0, top), (0, bottom)]
+        );
+        // A taller monitor to the right, reaching higher and lower.
+        let two = [mon(1920, 0, 2560, 1440), mon(0, 180, 1920, 1080)];
+        assert_eq!(
+            pairs(&outer_exits(0b1111, &two)),
+            [
+                (1, left),
+                (0, right),
+                (0, top),
+                (1, top),
+                (0, bottom),
+                (1, bottom)
+            ]
+        );
+        // Stacked: the lower one is against the upper one on its top.
+        let stacked = [mon(0, 0, 1920, 1080), mon(0, 1080, 1920, 1080)];
+        assert_eq!(
+            pairs(&outer_exits(0b1100, &stacked)),
+            [(0, top), (1, bottom)]
+        );
+        // A second monitor left of a laptop, the laptop lower: the border
+        // between them is no exit.
+        let desk = [mon(0, 0, 2560, 1440), mon(2560, 458, 1512, 982)];
+        assert_eq!(pairs(&outer_exits(0b0011, &desk)), [(0, left), (1, right)]);
+        // Only touching at a corner is not against.
+        let corner = [mon(0, 0, 100, 100), mon(100, 100, 100, 100)];
+        assert_eq!(
+            pairs(&outer_exits(0b0011, &corner)),
+            [(0, left), (1, left), (0, right), (1, right)]
+        );
+        assert_eq!(
+            pairs(&outer_exits(0b0010, &[])),
+            [(DragExit::DESKTOP, right)]
+        );
+        assert!(outer_exits(0, &one).is_empty());
+    }
+
+    #[test]
+    fn drag_exits_are_the_outer_borders_of_the_monitors_on_the_open_sides() {
+        use crate::edge::{Align, Size};
+        use crate::layout::{Monitors, Placement};
+        let at = |name: &str, of: Option<&str>, side: Side| Placement {
+            name: Some(name.into()),
+            of: of.map(String::from),
+            side,
+            align: Align::Proportional,
+            offset: 0,
+            server_monitor: None,
+        };
+        // server | a | b
+        let plan = Plan::new(vec![
+            at("a", None, Side::Right),
+            at("b", Some("a"), Side::Right),
+        ])
+        .unwrap();
+        let present = |id, monitors: &[proto::Monitor]| {
+            Some(Present {
+                id,
+                size: Size { w: 4072, h: 1440 },
+                scale_pct: 100,
+                monitors: Monitors::new(monitors),
+            })
+        };
+        let desk = [mon(0, 0, 2560, 1440), mon(2560, 458, 1512, 982)];
+        let (left, right) = (0, 1);
+        let live = [present(1, &desk), present(2, &[])];
+        assert_eq!(
+            pairs(&drag_exits(&plan, &live, 0, true)),
+            [(0, left), (1, right)]
+        );
+        assert_eq!(pairs(&drag_exits(&plan, &live, 0, false)), [(1, right)]);
+        assert_eq!(
+            pairs(&drag_exits(&plan, &live, 1, false)),
+            [(DragExit::DESKTOP, left)],
+            "its monitors are not known"
+        );
+        let gone = [present(1, &desk), None];
+        assert_eq!(pairs(&drag_exits(&plan, &gone, 0, false)), []);
+        assert!(
+            drag_exits(&plan, &live, 2, true).is_empty(),
+            "no such placement"
+        );
     }
 
     #[test]

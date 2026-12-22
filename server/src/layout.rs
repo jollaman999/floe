@@ -361,6 +361,11 @@ impl Monitors {
         usize::from(self.n)
     }
 
+    /// The monitors with an area, in the order `Hello` listed them.
+    pub fn list(&self) -> &[proto::Monitor] {
+        &self.list[..self.len()]
+    }
+
     /// The monitor (x, y) is on.
     pub fn at(&self, (x, y): (i32, i32)) -> Option<proto::Monitor> {
         self.list[..self.len()].iter().copied().find(|m| {

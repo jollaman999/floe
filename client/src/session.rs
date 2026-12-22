@@ -798,7 +798,7 @@ impl Connection {
                 }),
             )
         };
-        drag_out.set_screen(b.w, b.h);
+        drag_out.set_screen(b.w, b.h, screen.monitors());
         let drag = {
             let out = out_tx.clone();
             let host = DragHost {
@@ -984,7 +984,7 @@ fn kind(m: &Msg) -> &'static str {
         Msg::Bye => "Bye",
         Msg::DragFiles { .. } => "DragFiles",
         Msg::DragCancel { .. } => "DragCancel",
-        Msg::DragEdges { .. } => "DragEdges",
+        Msg::DragExits { .. } => "DragExits",
         Msg::DragOver { .. } => "DragOver",
         Msg::DragSend { .. } => "DragSend",
         Msg::ClipClear { .. } => "ClipClear",
@@ -2441,7 +2441,13 @@ mod tests {
             })
         };
         let mut conn = accept(&listener);
-        conn.send(&Msg::DragEdges { sides: 0b0001 }).unwrap();
+        conn.send(&Msg::DragExits {
+            exits: vec![proto::DragExit {
+                monitor: 0,
+                side: 0,
+            }],
+        })
+        .unwrap();
         // No drag is over a border here (and no source on this system):
         // the crossing is called off, before the button-up goes in.
         conn.send(&Msg::DragSend { transfer_id: 5 }).unwrap();

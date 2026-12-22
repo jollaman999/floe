@@ -1,14 +1,15 @@
 //! Files dragged from this screen onto another one.
 //!
-//! The server sends `Msg::DragEdges` with the sides of this screen that lead
-//! to another screen. A [`DragSource`] (one per side, so its reports tell the
-//! side) watches the border there while a button is down. When a drag of
-//! files from another program reaches it, `Msg::DragOver` tells the server
-//! the side and the names; an empty list when the drag leaves. When the
-//! cursor crosses, the server sends `Msg::DragSend`: the files go out on the
-//! file channel as that copy, and the drag here is called off, since its
-//! button-up (sent next by the server) must not drop it on any window here:
-//! the strips stay up and refuse it until the buttons are up. A
+//! The server sends `Msg::DragExits` with the borders of this screen's
+//! monitors that lead to another screen. A [`DragSource`] (one per side, so
+//! its reports tell the side) watches the borders on its side while a
+//! button is down. When a drag of files from another program reaches it,
+//! `Msg::DragOver` tells the server the side and the names; an empty list
+//! when the drag leaves. When the cursor crosses, the server sends
+//! `Msg::DragSend`: the files go out on the file channel as that copy, and
+//! the drag here is called off, since its button-up (sent next by the
+//! server) must not drop it on any window here: the strips stay up and
+//! refuse it until the buttons are up. A
 //! `Msg::DragCancel` for that copy stops sending it. What the user is told
 //! of the copy going out waits for `Msg::DragLanded`: it goes once the drop
 //! over there was taken, and never when it was not (see
@@ -36,11 +37,11 @@ use std::time::{Duration, Instant};
 use dnd::sink::Lease;
 use dnd::source::{CursorState, DragSource, Edge, OnFiles, names_of};
 use dnd::{Rect, Side};
-use proto::Msg;
+use proto::{DragExit, Msg};
 
 use crate::cliplink::ClipLink;
 
-/// The sides in `DragEdges` bit order (and `DragOver` numbers).
+/// The sides in `DragExits` and `DragOver` number order.
 const SIDES: [Side; 4] = [Side::Left, Side::Right, Side::Top, Side::Bottom];
 /// How long after a drag was seen at a border a crossing with none over it
 /// still ends that drag here.
@@ -61,7 +62,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The number of `side` in `DragEdges` and `DragOver`.
+/// The number of `side` in `DragExits` and `DragOver`.
 fn number(side: Side) -> u8 {
     match side {
         Side::Left => 0,
@@ -83,30 +84,66 @@ fn against(side: Side, m: &Rect, n: &Rect) -> bool {
     }
 }
 
-/// The edges to watch for the sides in `sides` (`DragEdges` bits) on a
-/// desktop of `monitors`, numbered as the source numbers them: on each side,
-/// every monitor with no other monitor against it there, where the cursor
-/// stops when pushed past that side; the whole desktop when the monitors are
-/// not known.
-fn edges(sides: u8, monitors: &[Rect]) -> Vec<Edge> {
-    let mut out = Vec::new();
-    for (bit, side) in SIDES.into_iter().enumerate() {
-        if sides & (1 << bit) == 0 {
-            continue;
+/// The number the source gives (its place in `source`) each monitor of
+/// `hello`, the list `Hello` sent: both lists hold the same monitors, which
+/// `Hello` lists by their top, left, width and height, those without an
+/// area and the same one twice left out. `None` when the two do not have as
+/// many.
+fn numbering(hello: &[proto::Monitor], source: &[Rect]) -> Option<Vec<usize>> {
+    let mut ranked: Vec<(i32, i32, i32, i32, usize)> = source
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.width() > 0 && m.height() > 0)
+        .map(|(i, m)| (m.top, m.left, m.width(), m.height(), i))
+        .collect();
+    ranked.sort_unstable();
+    ranked.dedup_by_key(|r| (r.0, r.1, r.2, r.3));
+    ranked.truncate(proto::MAX_MONITORS);
+    (!hello.is_empty() && ranked.len() == hello.len())
+        .then(|| ranked.into_iter().map(|r| r.4).collect())
+}
+
+/// The edges to watch for `exits` on a desktop of `source` (the monitors as
+/// the source numbers them), whose `Hello` listed `hello`: each exit's
+/// monitor border, the whole desktop's side for an exit of
+/// [`DragExit::DESKTOP`]. When `hello` cannot be matched to `source`, on
+/// each side of an exit every monitor with no other monitor against it
+/// there, where the cursor stops when pushed past that side; the whole
+/// desktop when the monitors are not known.
+fn edges(exits: &[DragExit], hello: &[proto::Monitor], source: &[Rect]) -> Vec<Edge> {
+    let mut out: Vec<Edge> = Vec::new();
+    let mut add = |e: Edge| {
+        if !out.contains(&e) {
+            out.push(e);
         }
-        if monitors.is_empty() {
-            out.push(Edge {
+    };
+    let numbers = numbering(hello, source);
+    for exit in exits {
+        let Some(&side) = SIDES.get(usize::from(exit.side)) else {
+            continue;
+        };
+        if exit.monitor == DragExit::DESKTOP || source.is_empty() {
+            add(Edge {
                 side,
                 server_monitor: None,
             });
             continue;
         }
-        for (i, m) in monitors.iter().enumerate() {
+        if let Some(numbers) = &numbers {
+            if let Some(&i) = numbers.get(usize::from(exit.monitor)) {
+                add(Edge {
+                    side,
+                    server_monitor: Some(i),
+                });
+            }
+            continue;
+        }
+        for (i, m) in source.iter().enumerate() {
             if m.width() <= 0 || m.height() <= 0 {
                 continue;
             }
-            if !monitors.iter().any(|n| against(side, m, n)) {
-                out.push(Edge {
+            if !source.iter().any(|n| against(side, m, n)) {
+                add(Edge {
                     side,
                     server_monitor: Some(i),
                 });
@@ -536,6 +573,8 @@ pub(crate) struct DragOut {
     sources: Vec<(Side, Box<dyn DragSource>)>,
     /// The edges they watch.
     edges: Vec<Edge>,
+    /// The monitors `Hello` listed, which `DragExits` numbers.
+    hello: Vec<proto::Monitor>,
     /// The side whose drag crossed, until the source is told it is over.
     crossed: Option<Side>,
     /// The copy the last crossed drag is being sent as.
@@ -565,6 +604,7 @@ impl DragOut {
             }),
             sources: Vec::new(),
             edges: Vec::new(),
+            hello: Vec::new(),
             crossed: None,
             sending: None,
             no_source: false,
@@ -576,17 +616,19 @@ impl DragOut {
         Pointer(self.shared.clone())
     }
 
-    /// This screen is `w` x `h`, as the server's positions see it.
-    pub fn set_screen(&mut self, w: u32, h: u32) {
+    /// This screen is `w` x `h` with `monitors`, as `Hello` told the
+    /// server and its positions and `DragExits` see it.
+    pub fn set_screen(&mut self, w: u32, h: u32, monitors: Vec<proto::Monitor>) {
         lock(&self.shared.seen).size = Some((w, h));
+        self.hello = monitors;
     }
 
     /// A control message from the server, in order: true when it was for
     /// the drags out only. `files` sends the files of a drag that crossed.
     pub fn msg(&mut self, msg: &Msg, files: &dyn Outbox) -> bool {
         match msg {
-            Msg::DragEdges { sides } => {
-                self.watch(*sides);
+            Msg::DragExits { exits } => {
+                self.watch(exits);
                 true
             }
             Msg::DragSend { transfer_id } => {
@@ -652,9 +694,18 @@ impl DragOut {
         }
     }
 
-    /// Watches the borders on `sides`, in place of the ones before.
-    fn watch(&mut self, sides: u8) {
-        let edges = edges(sides, &(self.system.monitors)());
+    /// Watches the borders of `exits`, in place of the ones before.
+    fn watch(&mut self, exits: &[DragExit]) {
+        let source = (self.system.monitors)();
+        if !exits.is_empty() && !source.is_empty() && numbering(&self.hello, &source).is_none() {
+            log(format!(
+                "file drag out: the {} monitor(s) told to the server are not the {} the drag \
+                 source sees; watching the outer borders on the sides that lead on",
+                self.hello.len(),
+                source.len()
+            ));
+        }
+        let edges = edges(exits, &self.hello, &source);
         if edges == self.edges {
             return;
         }
@@ -822,19 +873,106 @@ mod tests {
         }
     }
 
+    /// `DragExits` with the sides in `sides` (bits in `SIDES` order) of
+    /// monitor 0.
+    fn exits(sides: u8) -> Msg {
+        Msg::DragExits {
+            exits: (0..4)
+                .filter(|n| sides & (1 << n) != 0)
+                .map(|side| DragExit { monitor: 0, side })
+                .collect(),
+        }
+    }
+
+    fn exit(monitor: u16, side: u8) -> DragExit {
+        DragExit { monitor, side }
+    }
+
+    fn hello(x: i32, y: i32, w: u32, h: u32) -> proto::Monitor {
+        proto::Monitor { x, y, w, h }
+    }
+
+    fn rect(left: i32, top: i32, w: i32, h: i32) -> Rect {
+        Rect {
+            left,
+            top,
+            right: left + w,
+            bottom: top + h,
+        }
+    }
+
     #[test]
-    fn each_side_gets_the_monitors_with_nothing_against_them_there() {
+    fn the_monitors_hello_listed_are_found_among_the_sources() {
+        // The source counts from the laptop, a second monitor to its left
+        // and higher; `Hello` lists from the top left of the box.
+        let source = [rect(0, 0, 1512, 982), rect(-2560, -458, 2560, 1440)];
+        let listed = [hello(0, 0, 2560, 1440), hello(2560, 458, 1512, 982)];
+        assert_eq!(numbering(&listed, &source), Some(vec![1, 0]));
+        // A mirror (the same one twice) and one without an area are left
+        // out, as `Hello` leaves them out.
+        let mirrored = [
+            rect(0, 0, 1512, 982),
+            rect(0, 0, 0, 0),
+            rect(-2560, -458, 2560, 1440),
+            rect(0, 0, 1512, 982),
+        ];
+        assert_eq!(numbering(&listed, &mirrored), Some(vec![2, 0]));
+        assert_eq!(numbering(&listed[..1], &source), None, "one is missing");
+        assert_eq!(numbering(&[], &source), None);
+        assert_eq!(numbering(&listed, &[]), None);
+    }
+
+    #[test]
+    fn each_exit_is_the_border_of_its_monitor_even_between_two() {
+        let source = [rect(0, 0, 1512, 982), rect(-2560, -458, 2560, 1440)];
+        let listed = [hello(0, 0, 2560, 1440), hello(2560, 458, 1512, 982)];
+        // The second monitor's right border and the laptop's left one meet:
+        // exits all the same.
+        let (left, right) = (0, 1);
         assert_eq!(
-            edges(0b1111, &[MON]),
+            edges(
+                &[exit(0, left), exit(0, right), exit(1, left), exit(1, right)],
+                &listed,
+                &source
+            ),
             vec![
+                edge(Side::Left, Some(1)),
+                edge(Side::Right, Some(1)),
                 edge(Side::Left, Some(0)),
                 edge(Side::Right, Some(0)),
-                edge(Side::Top, Some(0)),
-                edge(Side::Bottom, Some(0)),
             ]
         );
+        // The same one twice, a monitor past the list, a side past the
+        // bottom: once, and not at all.
         assert_eq!(
-            edges(0b1111, &[RIGHT_MON, MON]),
+            edges(
+                &[exit(1, right), exit(1, right), exit(2, left), exit(0, 4)],
+                &listed,
+                &source
+            ),
+            vec![edge(Side::Right, Some(0))]
+        );
+        // The whole desktop's side.
+        assert_eq!(
+            edges(&[exit(DragExit::DESKTOP, 3)], &listed, &source),
+            vec![edge(Side::Bottom, None)]
+        );
+        // The source sees no monitors: the whole desktop's side.
+        assert_eq!(
+            edges(&[exit(0, right)], &listed, &[]),
+            vec![edge(Side::Right, None)]
+        );
+        assert!(edges(&[], &listed, &source).is_empty());
+    }
+
+    #[test]
+    fn exits_on_monitors_not_matched_are_the_outer_borders_of_their_sides() {
+        // `Hello` listed one monitor where the source sees two: on each side
+        // of an exit, the monitors with nothing against them there.
+        let one = [hello(0, 0, 1920, 1080)];
+        let all = [exit(0, 0), exit(0, 1), exit(0, 2), exit(0, 3)];
+        assert_eq!(
+            edges(&all, &one, &[RIGHT_MON, MON]),
             vec![
                 edge(Side::Left, Some(1)),
                 edge(Side::Right, Some(0)),
@@ -851,11 +989,9 @@ mod tests {
             ..MON
         };
         assert_eq!(
-            edges(0b1100, &[MON, below]),
+            edges(&[exit(0, 2), exit(0, 3)], &[], &[MON, below]),
             vec![edge(Side::Top, Some(0)), edge(Side::Bottom, Some(1))]
         );
-        assert_eq!(edges(0b0010, &[]), vec![edge(Side::Right, None)]);
-        assert!(edges(0, &[MON]).is_empty());
     }
 
     #[derive(Debug, Clone, PartialEq)]
@@ -943,7 +1079,9 @@ mod tests {
         files: FakeFiles,
     }
 
-    fn rig_with(has_source: bool, monitors: Vec<Rect>) -> Rig {
+    /// A drag out whose `Hello` listed `hellos`, on a system with a source
+    /// when `has_source`, whose monitors are `monitors`.
+    fn rig_with(has_source: bool, monitors: Vec<Rect>, hellos: Vec<proto::Monitor>) -> Rig {
         let made: Arc<Mutex<Made>> = Arc::default();
         let to_server: Arc<Mutex<Vec<Msg>>> = Arc::default();
         let system = System {
@@ -965,10 +1103,11 @@ mod tests {
             monitors: Box::new(move || monitors.clone()),
             sink_dirs: Box::new(|id| vec![PathBuf::from(format!("/stream/{id:016x}"))]),
         };
-        let out = {
+        let mut out = {
             let to_server = to_server.clone();
             DragOut::new(system, Box::new(move |m| lock(&to_server).push(m)))
         };
+        out.hello = hellos;
         Rig {
             out,
             made,
@@ -978,7 +1117,7 @@ mod tests {
     }
 
     fn rig() -> Rig {
-        rig_with(true, vec![MON])
+        rig_with(true, vec![MON], vec![hello(0, 0, 1920, 1080)])
     }
 
     impl Rig {
@@ -1044,9 +1183,9 @@ mod tests {
     }
 
     #[test]
-    fn drag_edges_start_a_source_for_each_side_and_again_only_on_a_change() {
+    fn drag_exits_start_a_source_for_each_side_and_again_only_on_a_change() {
         let mut r = rig();
-        assert!(r.msg(Msg::DragEdges { sides: 0b0101 }));
+        assert!(r.msg(exits(0b0101)));
         assert_eq!(r.sources(), 2);
         assert_eq!(
             r.calls(0),
@@ -1057,10 +1196,10 @@ mod tests {
             vec![Call::Start(vec![edge(Side::Top, Some(0))])]
         );
 
-        assert!(r.msg(Msg::DragEdges { sides: 0b0101 }));
+        assert!(r.msg(exits(0b0101)));
         assert_eq!(r.sources(), 2, "the same sides: kept");
 
-        assert!(r.msg(Msg::DragEdges { sides: 0b0010 }));
+        assert!(r.msg(exits(0b0010)));
         assert_eq!(r.calls(0).last(), Some(&Call::Stop));
         assert_eq!(r.calls(1).last(), Some(&Call::Stop));
         assert_eq!(
@@ -1068,7 +1207,7 @@ mod tests {
             vec![Call::Start(vec![edge(Side::Right, Some(0))])]
         );
 
-        assert!(r.msg(Msg::DragEdges { sides: 0 }));
+        assert!(r.msg(exits(0)));
         assert_eq!(r.calls(2).last(), Some(&Call::Stop));
         assert_eq!(r.sources(), 3);
         assert!(r.to_server().is_empty());
@@ -1079,7 +1218,7 @@ mod tests {
     #[test]
     fn a_drag_over_a_border_goes_to_the_server_with_its_side() {
         let mut r = rig();
-        r.msg(Msg::DragEdges { sides: 0b1010 });
+        r.msg(exits(0b1010));
         r.report(0, &["/home/u/a.txt", "/home/u/Dir", "/tmp/A.TXT"]);
         assert_eq!(r.to_server(), vec![over(1, &["a.txt", "Dir", "A (2).TXT"])]);
 
@@ -1094,14 +1233,14 @@ mod tests {
         r.report(1, &["/x/b"]);
         assert_eq!(r.to_server(), vec![over(3, &["b"])]);
         // The borders change under the drag: it is gone with them.
-        r.msg(Msg::DragEdges { sides: 0b0001 });
+        r.msg(exits(0b0001));
         assert_eq!(r.to_server(), vec![over(3, &[])]);
     }
 
     #[test]
     fn drag_send_sends_the_files_as_that_copy_and_ends_the_drag_here() {
         let mut r = rig();
-        r.msg(Msg::DragEdges { sides: 0b0011 });
+        r.msg(exits(0b0011));
         r.report(1, &["/d/a", "/d/b"]);
         r.to_server();
         assert!(r.msg(Msg::DragSend { transfer_id: 7 }));
@@ -1131,7 +1270,7 @@ mod tests {
     fn files_that_cannot_go_call_the_copy_off_and_still_end_the_drag() {
         let mut r = rig();
         r.files.refuse = true;
-        r.msg(Msg::DragEdges { sides: 0b0001 });
+        r.msg(exits(0b0001));
         r.report(0, &["/d/a"]);
         r.to_server();
         r.msg(Msg::DragSend { transfer_id: 9 });
@@ -1142,7 +1281,7 @@ mod tests {
     #[test]
     fn the_drag_the_sink_started_is_not_reported() {
         let mut r = rig();
-        r.msg(Msg::DragEdges { sides: 0b0001 });
+        r.msg(exits(0b0001));
         let names = vec!["a".to_string()];
         assert!(
             !r.msg(Msg::DragFiles {
@@ -1171,7 +1310,7 @@ mod tests {
     #[test]
     fn a_crossing_just_after_the_drag_left_still_ends_it_here() {
         let mut r = rig();
-        r.msg(Msg::DragEdges { sides: 0b0011 });
+        r.msg(exits(0b0011));
         r.report(1, &["/d/a"]);
         r.report(1, &[]);
         r.to_server();
@@ -1187,7 +1326,7 @@ mod tests {
     #[test]
     fn a_call_off_from_the_server_stops_sending_that_copy_only() {
         let mut r = rig();
-        r.msg(Msg::DragEdges { sides: 0b0001 });
+        r.msg(exits(0b0001));
         r.report(0, &["/d/a"]);
         r.msg(Msg::DragSend { transfer_id: 7 });
         assert!(
@@ -1256,7 +1395,7 @@ mod tests {
     #[test]
     fn the_sources_learn_when_the_cursor_leaves_this_screen() {
         let mut r = rig();
-        r.msg(Msg::DragEdges { sides: 0b0001 });
+        r.msg(exits(0b0001));
         assert_eq!(r.away(), (true, 0), "not entered yet");
         r.msg(Msg::Enter { x: 5, y: 5 });
         assert_eq!(r.away(), (false, 0));
@@ -1291,8 +1430,8 @@ mod tests {
     #[test]
     fn a_held_button_near_a_border_says_a_drag_may_come_there() {
         let mut r = rig();
-        r.out.set_screen(1920, 1080);
-        r.msg(Msg::DragEdges { sides: 0b0011 });
+        r.out.set_screen(1920, 1080, vec![hello(0, 0, 1920, 1080)]);
+        r.msg(exits(0b0011));
         let on = |n: usize| lock(&r.made).on_files[n].clone().expect("started");
         let (left, right) = (on(0), on(1));
         let pointer = r.out.pointer();
@@ -1355,8 +1494,8 @@ mod tests {
 
     #[test]
     fn without_a_source_drags_out_are_off_and_a_crossing_is_called_off() {
-        let mut r = rig_with(false, Vec::new());
-        assert!(r.msg(Msg::DragEdges { sides: 0b1111 }));
+        let mut r = rig_with(false, Vec::new(), Vec::new());
+        assert!(r.msg(exits(0b1111)));
         assert_eq!(r.sources(), 0);
         assert!(r.msg(Msg::DragSend { transfer_id: 3 }));
         assert_eq!(r.to_server(), vec![Msg::DragCancel { transfer_id: 3 }]);
@@ -1366,7 +1505,7 @@ mod tests {
     #[test]
     fn dropping_it_stops_the_sources() {
         let mut r = rig();
-        r.msg(Msg::DragEdges { sides: 0b0001 });
+        r.msg(exits(0b0001));
         let made = r.made.clone();
         drop(r.out);
         assert_eq!(lock(&made).calls[0].last(), Some(&Call::Stop));
@@ -1376,7 +1515,7 @@ mod tests {
     fn quick_drags_of_the_sink_a_source_sees_late_are_never_reported() {
         let mut r = rig();
         lock(&r.made).catches_up = true;
-        r.msg(Msg::DragEdges { sides: 0b0001 });
+        r.msg(exits(0b0001));
         let own = r.out.own_drags();
         let ids = [0x11, 0x12, 0x13, 0x14, 0x15];
         let mut dirs = Vec::new();
@@ -1409,7 +1548,7 @@ mod tests {
     fn a_source_that_saw_the_sink_s_drag_has_to_see_it_go() {
         let mut r = rig();
         lock(&r.made).catches_up = true;
-        r.msg(Msg::DragEdges { sides: 0b0011 });
+        r.msg(exits(0b0011));
         let own = r.out.own_drags();
         let dir = r.drag_files(0x21, &["a"]);
         let lease = own.lease(0x21);
@@ -1429,7 +1568,7 @@ mod tests {
     #[test]
     fn a_source_that_reports_only_while_the_drag_runs_lets_go_with_the_leases() {
         let mut r = rig();
-        r.msg(Msg::DragEdges { sides: 0b0001 });
+        r.msg(exits(0b0001));
         let own = r.out.own_drags();
         r.drag_files(0x31, &["a"]);
         let lease = own.lease(0x31);
@@ -1442,7 +1581,7 @@ mod tests {
     fn the_user_s_drag_is_reported_while_the_sink_s_go_on_and_after() {
         let mut r = rig();
         lock(&r.made).catches_up = true;
-        r.msg(Msg::DragEdges { sides: 0b0001 });
+        r.msg(exits(0b0001));
         let own = r.out.own_drags();
         let dir = r.drag_files(0x41, &["a"]);
         let lease = own.lease(0x41);
@@ -1480,7 +1619,7 @@ mod tests {
         let mut r = rig();
         r.files.root = Some(t.0.clone());
         lock(&r.made).catches_up = true;
-        r.msg(Msg::DragEdges { sides: 0b0001 });
+        r.msg(exits(0b0001));
         let own = r.out.own_drags();
         let mut names: Vec<String> = (0..3).map(|i| format!("Folder {i}")).collect();
         names.extend((0..50).map(|i| format!("file {i}.txt")));
@@ -1544,7 +1683,7 @@ mod tests {
 
         let mut r = rig();
         lock(&r.made).catches_up = true;
-        r.msg(Msg::DragEdges { sides: 0b0001 });
+        r.msg(exits(0b0001));
         let sink = LongSink::default();
         let (tx, _injected) = std::sync::mpsc::channel::<Cmd>();
         let host = DragHost {

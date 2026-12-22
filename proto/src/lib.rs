@@ -73,20 +73,25 @@ pub use motion::{
     Motion, MotionDrop, MotionFilter, MotionKey, MotionReceiver, MotionSender, SUBPIXELS,
 };
 pub use msg::{
-    BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, MAX_MONITORS, Monitor,
-    Msg, WHEEL_DELTA,
+    BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, DragExit,
+    MAX_DRAG_EXITS, MAX_MONITORS, Monitor, Msg, WHEEL_DELTA,
 };
 
 /// Protocol version sent in the handshake and in `Hello` / `Welcome`. When it
 /// goes up, add the release that speaks it to [`RELEASES`].
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const PROTOCOL_VERSION: u16 = 8;
 
 /// The Floe releases that speak each protocol version, oldest first, so a
 /// peer refused for another version can be named by the release to install.
 /// Versions without a row were never released. Add a row with every new
 /// [`PROTOCOL_VERSION`].
-pub const RELEASES: &[(u16, &str)] =
-    &[(2, "0.1.0"), (3, "0.1.1"), (5, "0.1.2/0.1.3"), (7, "0.2.x")];
+pub const RELEASES: &[(u16, &str)] = &[
+    (2, "0.1.0"),
+    (3, "0.1.1"),
+    (5, "0.1.2/0.1.3"),
+    (7, "0.2.x"),
+    (8, "0.3.x"),
+];
 
 /// The releases that speak protocol `version`, if any was released.
 pub fn release_of(version: u16) -> Option<&'static str> {
@@ -123,6 +128,7 @@ mod tests {
         assert!(RELEASES.windows(2).all(|w| w[0].0 < w[1].0));
         assert_eq!(release_of(5), Some("0.1.2/0.1.3"));
         assert_eq!(release_of(6), None);
-        assert_eq!(release_of(PROTOCOL_VERSION), Some("0.2.x"));
+        assert_eq!(release_of(7), Some("0.2.x"));
+        assert_eq!(release_of(PROTOCOL_VERSION), Some("0.3.x"));
     }
 }

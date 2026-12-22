@@ -13,9 +13,10 @@ pub enum ProtoError {
     UnknownTag(u8),
     BadBool(u8),
     BadUtf8,
-    /// A drag side outside left, right, top and bottom, or a set of sides
-    /// with other bits set.
+    /// A drag side outside left, right, top and bottom.
     BadSide(u8),
+    /// A monitor number past the most a client lists.
+    BadMonitor(u16),
     /// A length field or an encoded message is larger than allowed.
     TooLarge {
         len: usize,
@@ -56,6 +57,7 @@ impl fmt::Display for ProtoError {
             Self::BadBool(b) => write!(f, "invalid bool byte {b}"),
             Self::BadUtf8 => f.write_str("invalid utf-8 string"),
             Self::BadSide(s) => write!(f, "invalid drag side {s}"),
+            Self::BadMonitor(m) => write!(f, "invalid monitor {m}"),
             Self::TooLarge { len, max } => write!(f, "length {len} exceeds limit {max}"),
             Self::BadMagic => f.write_str("peer is not a Floe endpoint"),
             Self::VersionMismatch { ours, theirs } => {

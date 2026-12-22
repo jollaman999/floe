@@ -24,6 +24,28 @@ pub struct Monitor {
     pub h: u32,
 }
 
+/// Most borders in `Msg::DragExits`: each side of each monitor.
+pub const MAX_DRAG_EXITS: usize = MAX_MONITORS * 4;
+
+/// A border of a client screen that leads to another screen, in
+/// `Msg::DragExits`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DragExit {
+    /// The monitor whose border it is, numbered as the client's `Hello`
+    /// lists those with an area; [`DragExit::DESKTOP`] for the border of
+    /// the box around all of them.
+    pub monitor: u16,
+    /// The side of that monitor: 0 left, 1 right, 2 top, 3 bottom, as in
+    /// `Msg::DragOver`.
+    pub side: u8,
+}
+
+impl DragExit {
+    /// [`DragExit::monitor`] for the border of the whole desktop, when the
+    /// client's monitors are not known.
+    pub const DESKTOP: u16 = u16::MAX;
+}
+
 /// Control channel message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Msg {
@@ -171,11 +193,12 @@ pub enum Msg {
     DragCancel {
         transfer_id: u64,
     },
-    /// Server -> client: which sides of the client screen lead to another
-    /// screen, as bits: 0 left, 1 right, 2 top, 3 bottom. Sent again when
-    /// the layout or the connected clients change.
-    DragEdges {
-        sides: u8,
+    /// Server -> client: the borders of the client screen that lead to
+    /// another screen, at most [`MAX_DRAG_EXITS`]; a drag of files over one
+    /// of them may go over. Sent again when the layout or the connected
+    /// clients change.
+    DragExits {
+        exits: Vec<DragExit>,
     },
     /// Client -> server: a file drag is over the strip on `side` (0 left,
     /// 1 right, 2 top, 3 bottom). `names` are the top-level names of the
@@ -249,7 +272,7 @@ const TAG_CLIP_PART: u8 = 16;
 const TAG_CLIP_ACK: u8 = 17;
 const TAG_DRAG_FILES: u8 = 18;
 const TAG_DRAG_CANCEL: u8 = 19;
-const TAG_DRAG_EDGES: u8 = 20;
+const TAG_DRAG_EXITS: u8 = 20;
 const TAG_DRAG_OVER: u8 = 21;
 const TAG_DRAG_SEND: u8 = 22;
 const TAG_FILE_OFFER_MORE: u8 = 23;
@@ -258,9 +281,8 @@ const TAG_FILE_CLIP_CHANGE: u8 = 25;
 const TAG_DRAG_LANDED: u8 = 26;
 const TAG_TURN: u8 = 27;
 
-/// Sides in `DragOver` are 0..=3; `DragEdges` has one bit for each.
+/// Sides in `DragOver` and `DragExits` are 0..=3.
 const SIDES: u8 = 4;
-const ALL_SIDES: u8 = (1 << SIDES) - 1;
 
 fn check_part(len: usize) -> Result<(), ProtoError> {
     if len > CLIP_PART_MAX {
@@ -279,9 +301,20 @@ fn check_side(side: u8) -> Result<(), ProtoError> {
     Ok(())
 }
 
-fn check_sides(sides: u8) -> Result<(), ProtoError> {
-    if sides & !ALL_SIDES != 0 {
-        return Err(ProtoError::BadSide(sides));
+fn check_exit(exit: &DragExit) -> Result<(), ProtoError> {
+    check_side(exit.side)?;
+    if usize::from(exit.monitor) >= MAX_MONITORS && exit.monitor != DragExit::DESKTOP {
+        return Err(ProtoError::BadMonitor(exit.monitor));
+    }
+    Ok(())
+}
+
+fn check_exits(len: usize) -> Result<(), ProtoError> {
+    if len > MAX_DRAG_EXITS {
+        return Err(ProtoError::TooLarge {
+            len,
+            max: MAX_DRAG_EXITS,
+        });
     }
     Ok(())
 }
@@ -498,10 +531,15 @@ impl Msg {
                 e.u64(*transfer_id);
                 e
             }
-            Msg::DragEdges { sides } => {
-                check_sides(*sides)?;
-                let mut e = Enc::new(TAG_DRAG_EDGES);
-                e.u8(*sides);
+            Msg::DragExits { exits } => {
+                check_exits(exits.len())?;
+                let mut e = Enc::new(TAG_DRAG_EXITS);
+                e.count(exits.len())?;
+                for exit in exits {
+                    check_exit(exit)?;
+                    e.u16(exit.monitor);
+                    e.u8(exit.side);
+                }
                 e
             }
             Msg::DragOver { side, names } => {
@@ -697,10 +735,19 @@ impl Msg {
             TAG_DRAG_CANCEL => Msg::DragCancel {
                 transfer_id: d.u64()?,
             },
-            TAG_DRAG_EDGES => {
-                let sides = d.u8()?;
-                check_sides(sides)?;
-                Msg::DragEdges { sides }
+            TAG_DRAG_EXITS => {
+                let n = d.count()?;
+                check_exits(n)?;
+                let mut exits = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let exit = DragExit {
+                        monitor: d.u16()?,
+                        side: d.u8()?,
+                    };
+                    check_exit(&exit)?;
+                    exits.push(exit);
+                }
+                Msg::DragExits { exits }
             }
             TAG_DRAG_OVER => {
                 let side = d.u8()?;
@@ -759,7 +806,7 @@ mod tests {
                 helper: false,
             },
             Msg::Hello {
-                version: 7,
+                version: crate::PROTOCOL_VERSION,
                 screen_w: 1,
                 screen_h: 1,
                 name: String::new(),
@@ -845,8 +892,23 @@ mod tests {
                 names: Vec::new(),
             },
             Msg::DragCancel { transfer_id: 7 },
-            Msg::DragEdges { sides: 0 },
-            Msg::DragEdges { sides: 0b1111 },
+            Msg::DragExits { exits: Vec::new() },
+            Msg::DragExits {
+                exits: vec![
+                    DragExit {
+                        monitor: 0,
+                        side: 1,
+                    },
+                    DragExit {
+                        monitor: 15,
+                        side: 0,
+                    },
+                    DragExit {
+                        monitor: DragExit::DESKTOP,
+                        side: 3,
+                    },
+                ],
+            },
             Msg::DragOver {
                 side: 3,
                 names: vec!["a.txt".into(), "\u{d3f4}\u{b354}/".into(), String::new()],
@@ -976,8 +1038,21 @@ mod tests {
         );
         let buf = Msg::DragCancel { transfer_id: 2 }.encode().unwrap();
         assert_eq!(buf, [TAG_DRAG_CANCEL, 0, 0, 0, 0, 0, 0, 0, 2]);
-        let buf = Msg::DragEdges { sides: 0b1010 }.encode().unwrap();
-        assert_eq!(buf, [TAG_DRAG_EDGES, 0b1010]);
+        let buf = Msg::DragExits {
+            exits: vec![
+                DragExit {
+                    monitor: 2,
+                    side: 1,
+                },
+                DragExit {
+                    monitor: DragExit::DESKTOP,
+                    side: 3,
+                },
+            ],
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(buf, [TAG_DRAG_EXITS, 0, 0, 0, 2, 0, 2, 1, 0xFF, 0xFF, 3]);
         let buf = Msg::DragOver {
             side: 2,
             names: vec!["ab".into()],
@@ -1007,7 +1082,7 @@ mod tests {
         assert!(Msg::decode(&[TAG_TURN]).is_err());
         assert!(Msg::decode(&[TAG_TURN, 1, 0]).is_err());
         let hello = |helper| Msg::Hello {
-            version: 7,
+            version: crate::PROTOCOL_VERSION,
             screen_w: 1,
             screen_h: 1,
             name: String::new(),
@@ -1108,22 +1183,72 @@ mod tests {
         }
     }
 
+    /// `DragExits` with the one exit `(monitor, side)`, encoded by hand.
+    fn one_exit(monitor: u16, side: u8) -> Vec<u8> {
+        let [hi, lo] = monitor.to_be_bytes();
+        vec![TAG_DRAG_EXITS, 0, 0, 0, 1, hi, lo, side]
+    }
+
     #[test]
-    fn sides_past_the_bottom_bit_are_rejected() {
-        for sides in 0..=0b1111 {
-            let m = Msg::DragEdges { sides };
-            assert_eq!(Msg::decode(&m.encode().unwrap()).unwrap(), m);
+    fn an_exit_past_the_bottom_side_or_the_last_monitor_is_rejected() {
+        let exits = |monitor, side| Msg::DragExits {
+            exits: vec![DragExit { monitor, side }],
+        };
+        for side in 0..4 {
+            for monitor in [0, 15, DragExit::DESKTOP] {
+                let m = exits(monitor, side);
+                assert_eq!(Msg::decode(&m.encode().unwrap()).unwrap(), m);
+            }
         }
-        for sides in [0b1_0000, 0b1_1111, 0x80, u8::MAX] {
+        for side in [4, 0x80, u8::MAX] {
             assert!(matches!(
-                Msg::DragEdges { sides }.encode(),
-                Err(ProtoError::BadSide(s)) if s == sides
+                exits(0, side).encode(),
+                Err(ProtoError::BadSide(s)) if s == side
             ));
             assert!(matches!(
-                Msg::decode(&[TAG_DRAG_EDGES, sides]),
-                Err(ProtoError::BadSide(s)) if s == sides
+                Msg::decode(&one_exit(0, side)),
+                Err(ProtoError::BadSide(s)) if s == side
             ));
         }
+        for monitor in [16, 0x100, DragExit::DESKTOP - 1] {
+            assert!(matches!(
+                exits(monitor, 0).encode(),
+                Err(ProtoError::BadMonitor(m)) if m == monitor
+            ));
+            assert!(matches!(
+                Msg::decode(&one_exit(monitor, 0)),
+                Err(ProtoError::BadMonitor(m)) if m == monitor
+            ));
+        }
+        assert!(Msg::decode(&one_exit(0, 0)[..7]).is_err(), "cut short");
+    }
+
+    #[test]
+    fn exits_past_four_a_monitor_are_rejected() {
+        let all: Vec<DragExit> = (0..MAX_MONITORS as u16)
+            .flat_map(|monitor| (0..4).map(move |side| DragExit { monitor, side }))
+            .collect();
+        assert_eq!(all.len(), MAX_DRAG_EXITS);
+        let m = Msg::DragExits { exits: all.clone() };
+        let buf = m.encode().unwrap();
+        assert_eq!(Msg::decode(&buf).unwrap(), m);
+
+        let mut over = all;
+        over.push(DragExit {
+            monitor: DragExit::DESKTOP,
+            side: 0,
+        });
+        assert!(matches!(
+            Msg::DragExits { exits: over }.encode(),
+            Err(ProtoError::TooLarge { len: 65, max: 64 })
+        ));
+        // The count is checked before any exit is read.
+        let mut buf = vec![TAG_DRAG_EXITS];
+        buf.extend_from_slice(&(MAX_DRAG_EXITS as u32 + 1).to_be_bytes());
+        assert!(matches!(
+            Msg::decode(&buf),
+            Err(ProtoError::TooLarge { len: 65, max: 64 })
+        ));
     }
 
     #[test]
