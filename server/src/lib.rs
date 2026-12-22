@@ -3184,6 +3184,9 @@ where
         if let Ok(a) = socket.peer_addr() {
             self.status.clear_mismatch(&a.ip().to_string());
         }
+        if !j.monitors.list().is_empty() {
+            self.status.set_screen(&j.name, j.monitors.list());
+        }
         self.members.push(Member {
             id: j.id,
             name: j.name,

@@ -220,7 +220,8 @@ fn publish_to(path: PathBuf, role: tray::Role, status: Arc<Status>) -> Publisher
                 let snap = status.snapshot();
                 let prio = proto::prio::encode(&proto::prio::threads());
                 let copies = clip::files::copies_going();
-                let text = status_text(role, &snap, &prio, copies);
+                let text =
+                    status_text(role, &snap, &prio, copies) + &screens_line(&status.screens());
                 let _ = write_private(&path, text.as_bytes());
                 let mut waited = Duration::ZERO;
                 while waited < EVERY && !stop.load(Ordering::Acquire) {
@@ -234,6 +235,59 @@ fn publish_to(path: PathBuf, role: tray::Role, status: Arc<Status>) -> Publisher
         stop,
         done: started.is_ok().then_some(done),
     }
+}
+
+/// The line of the status file after the copies going: each client's
+/// monitors as the server last saw them, `name<TAB>monitors` pairs, the
+/// monitors as `x,y,w,h` with a space between. A Floe from before reads
+/// no further than the copies.
+fn screens_line(screens: &[(String, Vec<proto::Monitor>)]) -> String {
+    let pairs: Vec<String> = screens
+        .iter()
+        .map(|(name, list)| {
+            let list: Vec<String> = list
+                .iter()
+                .map(|m| format!("{},{},{},{}", m.x, m.y, m.w, m.h))
+                .collect();
+            format!("{}\t{}", field(name).replace('\t', " "), list.join(" "))
+        })
+        .collect();
+    format!("{}\n", pairs.join("\t"))
+}
+
+/// The clients' monitors of the whole status file `text`, as
+/// [`screens_line`] wrote them; none from a file without them. A monitor
+/// that does not read is left out.
+fn screens_of(text: &str) -> Vec<(String, Vec<proto::Monitor>)> {
+    let Some(line) = text.lines().nth(7) else {
+        return Vec::new();
+    };
+    let fields: Vec<&str> = line.split('\t').collect();
+    fields
+        .chunks_exact(2)
+        .map(|p| {
+            let list = p[1]
+                .split(' ')
+                .filter_map(|m| {
+                    let mut n = m.split(',');
+                    let mon = proto::Monitor {
+                        x: n.next()?.parse().ok()?,
+                        y: n.next()?.parse().ok()?,
+                        w: n.next()?.parse().ok()?,
+                        h: n.next()?.parse().ok()?,
+                    };
+                    n.next().is_none().then_some(mon)
+                })
+                .collect();
+            (p[0].to_string(), list)
+        })
+        .collect()
+}
+
+/// Each client's monitors as the running server last saw them, by name;
+/// none when no server runs here.
+pub fn client_screens() -> Vec<(String, Vec<proto::Monitor>)> {
+    read_raw().map(|t| screens_of(&t)).unwrap_or_default()
 }
 
 /// Removes the status file, as the process ends.
@@ -599,7 +653,7 @@ mod tests {
         }
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.starts_with("server\n"), "{text:?}");
-        assert_eq!(text.lines().count(), 7, "{text:?}");
+        assert_eq!(text.lines().count(), 8, "{text:?}");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -656,6 +710,34 @@ mod tests {
         // A Floe from before wrote six lines, read trimmed.
         let older: Vec<&str> = text.lines().take(6).collect();
         assert_eq!(copies_of(older.join("\n").trim()), 0);
+    }
+
+    #[test]
+    fn the_clients_monitors_are_read_back_and_none_from_an_older_file() {
+        let s = Status::new();
+        let m = |x, y, w, h| proto::Monitor { x, y, w, h };
+        s.set_screen("mac", &[m(0, 0, 2560, 1440), m(2560, 458, 1512, 982)]);
+        s.set_screen("pc", &[m(-1920, 0, 1920, 1080)]);
+        let text = status_text(tray::Role::Server, &Status::new().snapshot(), "", 2)
+            + &screens_line(&s.screens());
+        assert_eq!(screens_of(text.trim()), s.screens());
+        // The lines before read as they did.
+        assert_eq!(copies_of(text.trim()), 2);
+        assert_eq!(
+            running_of(text.trim(), Lang::En).map(|r| r.role),
+            Some("server".into())
+        );
+        // None kept: the copies are the last line, read trimmed.
+        let none =
+            status_text(tray::Role::Server, &Status::new().snapshot(), "", 0) + &screens_line(&[]);
+        assert!(screens_of(none.trim()).is_empty());
+        assert_eq!(copies_of(none.trim()), 0);
+        // A Floe from before wrote seven lines.
+        let older: Vec<&str> = text.lines().take(7).collect();
+        assert!(screens_of(older.join("\n").trim()).is_empty());
+        // A monitor that does not read is left out, the others kept.
+        let bad = text.replace("2560,458,1512,982", "2560,458,x,982");
+        assert_eq!(screens_of(&bad)[0].1, [m(0, 0, 2560, 1440)]);
     }
 
     #[test]

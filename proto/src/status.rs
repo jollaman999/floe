@@ -158,6 +158,8 @@ pub struct Status {
     unseen: AtomicBool,
     /// See [`Status::set_remote_session`].
     remote: AtomicBool,
+    /// See [`Status::set_screen`].
+    screens: Mutex<Vec<(String, Vec<crate::Monitor>)>>,
 }
 
 /// How often [`Status::wait_for_permission`] looks for a quit request.
@@ -276,6 +278,23 @@ impl Status {
     /// ([`Failure::ServerChanged`]).
     pub fn server_changed(&self) -> bool {
         lock(&self.link).failure == Failure::ServerChanged
+    }
+
+    /// Server: the client `name` lists `monitors` (its `Hello`). Kept in
+    /// place of what a client of that name (ASCII case aside) listed
+    /// before, also after it goes, while this status lives: the settings
+    /// window draws its screen by them.
+    pub fn set_screen(&self, name: &str, monitors: &[crate::Monitor]) {
+        let mut s = lock(&self.screens);
+        match s.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
+            Some(e) => *e = (name.to_string(), monitors.to_vec()),
+            None => s.push((name.to_string(), monitors.to_vec())),
+        }
+    }
+
+    /// Each client's monitors by name, as [`Status::set_screen`] kept them.
+    pub fn screens(&self) -> Vec<(String, Vec<crate::Monitor>)> {
+        lock(&self.screens).clone()
     }
 
     /// One motion sent (server) or injected (client) now.
@@ -701,5 +720,27 @@ mod tests {
         assert_eq!(s.snapshot().peer_apps.len(), 1);
         s.set_connecting("server:24900");
         assert!(s.snapshot().peer_apps.is_empty());
+    }
+
+    #[test]
+    fn client_monitors_are_kept_by_name_after_the_client_goes() {
+        let s = Status::new();
+        let m = |x, w| crate::Monitor {
+            x,
+            y: 0,
+            w,
+            h: 1080,
+        };
+        s.set_screen("mac", &[m(0, 2560), m(2560, 1512)]);
+        s.set_screen("pc", &[m(0, 1920)]);
+        s.set_waiting();
+        s.set_screen("MAC", &[m(0, 1512)]);
+        assert_eq!(
+            s.screens(),
+            [
+                ("MAC".to_string(), vec![m(0, 1512)]),
+                ("pc".to_string(), vec![m(0, 1920)]),
+            ]
+        );
     }
 }
