@@ -502,6 +502,7 @@ fn outcome_text(o: &PrioOutcome, lang: Lang) -> String {
             Via::Setpriority => format!("nice {nice}"),
         },
         PrioOutcome::Highest => format!("{highest} (THREAD_PRIORITY_HIGHEST)"),
+        PrioOutcome::TimeCritical => "THREAD_PRIORITY_TIME_CRITICAL".to_string(),
         PrioOutcome::UserInteractive => "QoS user-interactive".to_string(),
         PrioOutcome::Normal { reason } if reason.is_empty() => normal.to_string(),
         PrioOutcome::Normal { reason } => format!("{normal} ({reason})"),
@@ -983,6 +984,10 @@ mod tests {
             refused: "x".into(),
         };
         assert_eq!(outcome_text(&nice, Lang::En), "nice -15 (rtkit)");
+        assert_eq!(
+            outcome_text(&PrioOutcome::TimeCritical, Lang::Ko),
+            "THREAD_PRIORITY_TIME_CRITICAL"
+        );
     }
 
     #[test]

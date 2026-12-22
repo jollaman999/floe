@@ -30,8 +30,12 @@
 //! alone for [`RETRY_AFTER`]. A system bus without rtkit on it is not asked
 //! again.
 //!
-//! On Windows the thread gets THREAD_PRIORITY_HIGHEST, on macOS the
-//! user-interactive QoS class. Either ends with the thread.
+//! On Windows the threads in [`TIME_CRITICAL`] get
+//! THREAD_PRIORITY_TIME_CRITICAL and the others THREAD_PRIORITY_HIGHEST; on
+//! macOS a thread gets the user-interactive QoS class. Either ends with the
+//! thread. Each thread in [`TIME_CRITICAL`] blocks between events (in
+//! GetMessage, on a condition variable, in a socket read), so it takes the
+//! processor only for the moment it handles one.
 
 use std::cell::Cell;
 use std::fmt;
@@ -64,6 +68,20 @@ pub const WINDOW: Duration = Duration::from_secs(20);
 #[cfg(any(target_os = "linux", test))]
 pub const MAX_PER_WINDOW: usize = 10;
 
+/// The threads that get THREAD_PRIORITY_TIME_CRITICAL on Windows: the
+/// server's hook thread, which every mouse move of the desktop waits for,
+/// and the threads that send and take the motion. The client's injector
+/// stays at THREAD_PRIORITY_HIGHEST: it also follows the input desktop and
+/// rereads the monitors on a timer.
+#[cfg(any(windows, test))]
+pub const TIME_CRITICAL: [&str; 3] = ["capture", "motion out", "motion in"];
+
+/// Whether the thread `name` gets THREAD_PRIORITY_TIME_CRITICAL on Windows.
+#[cfg(any(windows, test))]
+fn is_time_critical(name: &str) -> bool {
+    TIME_CRITICAL.contains(&name)
+}
+
 /// How a nice value was set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Via {
@@ -87,6 +105,8 @@ pub enum PrioOutcome {
     },
     /// THREAD_PRIORITY_HIGHEST (Windows).
     Highest,
+    /// THREAD_PRIORITY_TIME_CRITICAL (Windows).
+    TimeCritical,
     /// QOS_CLASS_USER_INTERACTIVE (macOS).
     UserInteractive,
     /// Left as it was.
@@ -105,6 +125,7 @@ impl fmt::Display for PrioOutcome {
                 write!(f, "nice {nice} ({via}; realtime: {refused})")
             }
             Self::Highest => write!(f, "THREAD_PRIORITY_HIGHEST"),
+            Self::TimeCritical => write!(f, "THREAD_PRIORITY_TIME_CRITICAL"),
             Self::UserInteractive => write!(f, "QoS user-interactive"),
             Self::Normal { reason } => write!(f, "normal ({reason})"),
         }
@@ -158,7 +179,7 @@ pub fn raise_current_thread(name: &'static str) -> PrioOutcome {
     if let Some((_, o)) = earlier {
         return o;
     }
-    let (tid, outcome) = raise();
+    let (tid, outcome) = raise(name);
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     lock(&THREADS).push(Entry {
         id,
@@ -215,6 +236,7 @@ pub fn encode(threads: &[(&str, PrioOutcome)]) -> String {
                     format!("nice|{nice}|{via}|{}", clean(refused))
                 }
                 PrioOutcome::Highest => "highest".into(),
+                PrioOutcome::TimeCritical => "timecritical".into(),
                 PrioOutcome::UserInteractive => "qos".into(),
                 PrioOutcome::Normal { reason } => format!("normal|{}", clean(reason)),
             };
@@ -245,6 +267,7 @@ pub fn decode(line: &str) -> Vec<(String, PrioOutcome)> {
                     refused: p.next().unwrap_or("").to_string(),
                 },
                 "highest" => PrioOutcome::Highest,
+                "timecritical" => PrioOutcome::TimeCritical,
                 "qos" => PrioOutcome::UserInteractive,
                 "normal" => PrioOutcome::Normal {
                     reason: p.next().unwrap_or("").to_string(),
@@ -256,12 +279,14 @@ pub fn decode(line: &str) -> Vec<(String, PrioOutcome)> {
         .collect()
 }
 
-/// Raises the calling thread; its id (Linux) and what came of it.
-fn raise() -> (u64, PrioOutcome) {
+/// Raises the calling thread, named `name`; its id (Linux) and what came
+/// of it.
+#[cfg_attr(not(windows), allow(unused_variables))]
+fn raise(name: &str) -> (u64, PrioOutcome) {
     #[cfg(target_os = "linux")]
     return linux::raise();
     #[cfg(windows)]
-    return (0, windows::raise());
+    return (0, windows::raise(is_time_critical(name)));
     #[cfg(target_os = "macos")]
     return (0, macos::raise());
     #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
@@ -733,19 +758,26 @@ mod windows {
     use std::io;
 
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_TIME_CRITICAL,
     };
 
     use super::PrioOutcome;
 
-    pub(super) fn raise() -> PrioOutcome {
+    /// THREAD_PRIORITY_TIME_CRITICAL when `critical`, else
+    /// THREAD_PRIORITY_HIGHEST.
+    pub(super) fn raise(critical: bool) -> PrioOutcome {
+        let (priority, outcome) = if critical {
+            (THREAD_PRIORITY_TIME_CRITICAL, PrioOutcome::TimeCritical)
+        } else {
+            (THREAD_PRIORITY_HIGHEST, PrioOutcome::Highest)
+        };
         // SAFETY: GetCurrentThread is a pseudo handle for this thread.
-        if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) } == 0 {
+        if unsafe { SetThreadPriority(GetCurrentThread(), priority) } == 0 {
             return PrioOutcome::Normal {
                 reason: format!("SetThreadPriority: {}", io::Error::last_os_error()),
             };
         }
-        PrioOutcome::Highest
+        outcome
     }
 }
 
@@ -1023,6 +1055,16 @@ mod tests {
     }
 
     #[test]
+    fn only_the_hook_and_motion_threads_are_time_critical() {
+        for name in ["capture", "motion out", "motion in"] {
+            assert!(is_time_critical(name), "{name}");
+        }
+        for name in ["inject", "libei", "motion", "prio-test", ""] {
+            assert!(!is_time_critical(name), "{name}");
+        }
+    }
+
+    #[test]
     fn encode_and_decode_agree() {
         let threads = [
             ("capture", PrioOutcome::Realtime { priority: 10 }),
@@ -1044,6 +1086,7 @@ mod tests {
             ),
             ("motion out", PrioOutcome::Highest),
             ("libei", PrioOutcome::UserInteractive),
+            ("motion in", PrioOutcome::TimeCritical),
             (
                 "x",
                 PrioOutcome::Normal {
@@ -1070,8 +1113,9 @@ mod tests {
         assert_eq!(back[2].1, threads[2].1);
         assert_eq!(back[3].1, PrioOutcome::Highest);
         assert_eq!(back[4].1, PrioOutcome::UserInteractive);
+        assert_eq!(back[5].1, PrioOutcome::TimeCritical);
         assert_eq!(
-            back[5].1,
+            back[6].1,
             PrioOutcome::Normal {
                 reason: "two lines".into()
             }
