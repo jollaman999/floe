@@ -6,12 +6,15 @@
 //! second and a change is reported as [`Event::Screen`]. Posting events needs
 //! the Accessibility permission (Privacy & Security), given to the program or
 //! to the terminal it runs in.
+//!
+//! The Korean Han/Yeong and Hanja keys are not posted as keys, which the
+//! Korean input method does not take (see [`korean_key`]).
 
 use std::collections::BTreeSet;
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void};
 use std::ptr::null;
-use std::sync::Arc;
 use std::sync::mpsc::{RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -24,7 +27,10 @@ use crate::inject::{
     Cmd, CmdReceiver, Ignored, InputCost, MoveNow, Op, Pos, Rect, Screen, Shared, State,
     cmd_channel, coalesce,
 };
-use crate::mac_logic::{Clicks, KeySwap, Modifiers, WheelLines, mac_button, swap_control_command};
+use crate::mac_logic::{
+    Clicks, HanYeong, HanYeongToggle, KeySwap, KoreanKey, MAC_KANA, Modifiers, Source, WheelLines,
+    hanja_keys, mac_button, swap_control_command,
+};
 use crate::session::{Event, InjectorHandle};
 
 type CFTypeRef = *const c_void;
@@ -102,6 +108,11 @@ unsafe extern "C" {
         value_callbacks: *const Opaque,
     ) -> CFTypeRef;
     fn CFRelease(cf: CFTypeRef);
+    fn CFArrayGetCount(array: CFTypeRef) -> isize;
+    fn CFArrayGetValueAtIndex(array: CFTypeRef, index: isize) -> CFTypeRef;
+    fn CFStringGetCString(s: CFStringRef, buf: *mut c_char, size: isize, encoding: u32) -> u8;
+    fn CFBooleanGetValue(b: CFTypeRef) -> u8;
+    fn CFEqual(a: CFTypeRef, b: CFTypeRef) -> u8;
 }
 
 #[cfg_attr(
@@ -111,6 +122,33 @@ unsafe extern "C" {
 unsafe extern "C" {
     static kAXTrustedCheckOptionPrompt: CFStringRef;
     fn AXIsProcessTrustedWithOptions(options: CFTypeRef) -> u8;
+}
+
+// Text Input Sources (HIToolbox). Called from another thread they wait for
+// the main thread (macOS 15), so they are made there.
+#[cfg_attr(target_os = "macos", link(name = "Carbon", kind = "framework"))]
+unsafe extern "C" {
+    static kTISPropertyInputSourceCategory: CFStringRef;
+    static kTISPropertyInputSourceID: CFStringRef;
+    static kTISPropertyInputSourceIsASCIICapable: CFStringRef;
+    static kTISPropertyInputSourceIsSelectCapable: CFStringRef;
+    static kTISPropertyInputSourceLanguages: CFStringRef;
+    static kTISCategoryKeyboardInputSource: CFStringRef;
+    fn TISCopyCurrentKeyboardInputSource() -> CFTypeRef;
+    fn TISCopyCurrentASCIICapableKeyboardLayoutInputSource() -> CFTypeRef;
+    fn TISCreateInputSourceList(properties: CFTypeRef, include_all_installed: u8) -> CFTypeRef;
+    fn TISGetInputSourceProperty(source: CFTypeRef, key: CFStringRef) -> CFTypeRef;
+    fn TISSelectInputSource(source: CFTypeRef) -> i32;
+}
+
+// libdispatch, in libSystem.
+unsafe extern "C" {
+    static _dispatch_main_q: Opaque;
+    fn dispatch_async_f(
+        queue: *const Opaque,
+        context: *mut c_void,
+        work: unsafe extern "C" fn(*mut c_void),
+    );
 }
 
 /// kCGEventSourceStateHIDSystemState.
@@ -293,6 +331,176 @@ fn join_clipboard() -> Option<Arc<ClipLink>> {
     }
 }
 
+type Job = Box<dyn FnOnce() + Send>;
+
+unsafe extern "C" fn run_job(ctx: *mut c_void) {
+    // SAFETY: made by `Box::into_raw` in `on_main`, run once.
+    let job = unsafe { Box::from_raw(ctx as *mut Job) };
+    job();
+}
+
+/// Runs `f` on the main thread, through the main dispatch queue, which runs
+/// while the main thread runs its AppKit event loop; not waited for.
+fn on_main(f: impl FnOnce() + Send + 'static) {
+    let job: Box<Job> = Box::new(Box::new(f));
+    // SAFETY: the main queue; the context is taken back by `run_job`.
+    unsafe {
+        dispatch_async_f(
+            &raw const _dispatch_main_q,
+            Box::into_raw(job).cast(),
+            run_job,
+        )
+    };
+}
+
+/// The Korean input source left with Han/Yeong, kept for the next press.
+static HAN_YEONG: Mutex<HanYeongToggle> = Mutex::new(HanYeongToggle::new());
+
+/// A Korean key pressed on the server, on the main thread. Han/Yeong
+/// selects a Korean input source, or the ASCII capable layout used last
+/// when one is selected: the input method takes no posted key for it. With
+/// no Korean input source on it posts the JIS Kana key, as a Mac keyboard's
+/// LANG1 key is. Hanja posts Option-Return in a Korean input source, else
+/// the JIS Eisu key.
+fn korean_key(key: KoreanKey) {
+    // SAFETY: Text Input Source calls on the main thread; every object
+    // copied or created here is released here.
+    unsafe {
+        let current = TISCopyCurrentKeyboardInputSource();
+        if current.is_null() {
+            log("no current input source for a Korean key");
+            return;
+        }
+        let now = input_source(current);
+        CFRelease(current);
+        let Some(now) = now else {
+            return;
+        };
+        match key {
+            KoreanKey::Hanja => post_keys(hanja_keys(now.korean)),
+            KoreanKey::HanYeong => {
+                let list = TISCreateInputSourceList(null(), 0);
+                if list.is_null() {
+                    log("no input sources for Han/Yeong");
+                    return;
+                }
+                let sources: Vec<(CFTypeRef, Source)> = (0..CFArrayGetCount(list))
+                    .map(|i| CFArrayGetValueAtIndex(list, i))
+                    .filter(|s| selectable_keyboard(*s))
+                    .filter_map(|s| input_source(s).map(|i| (s, i)))
+                    .collect();
+                let infos: Vec<Source> = sources.iter().map(|(_, i)| i.clone()).collect();
+                let action = HAN_YEONG
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .press(&now, &infos);
+                match action {
+                    HanYeong::Korean(id) => {
+                        if let Some((s, _)) = sources.iter().find(|(_, i)| i.id == id) {
+                            select(*s, &id);
+                        }
+                    }
+                    HanYeong::Latin => {
+                        let latin = TISCopyCurrentASCIICapableKeyboardLayoutInputSource();
+                        if !latin.is_null() {
+                            select(latin, "the ASCII capable layout");
+                            CFRelease(latin);
+                        }
+                    }
+                    HanYeong::Kana => post_keys(&[(MAC_KANA, true, 0), (MAC_KANA, false, 0)]),
+                }
+                CFRelease(list);
+            }
+        }
+    }
+}
+
+/// # Safety
+/// Main thread; `source` an input source.
+unsafe fn select(source: CFTypeRef, what: &str) {
+    // SAFETY: as the caller says.
+    let err = unsafe { TISSelectInputSource(source) };
+    if err != 0 {
+        log(format!("cannot select {what} (error {err})"));
+    }
+}
+
+/// Whether `source` is a keyboard input source that can be selected.
+///
+/// # Safety
+/// Main thread; `source` an input source.
+unsafe fn selectable_keyboard(source: CFTypeRef) -> bool {
+    // SAFETY: as the caller says; the properties are owned by the source.
+    unsafe {
+        let category = TISGetInputSourceProperty(source, kTISPropertyInputSourceCategory);
+        let selectable = TISGetInputSourceProperty(source, kTISPropertyInputSourceIsSelectCapable);
+        !category.is_null()
+            && CFEqual(category, kTISCategoryKeyboardInputSource) != 0
+            && !selectable.is_null()
+            && CFBooleanGetValue(selectable) != 0
+    }
+}
+
+/// `source` as the Korean keys look at it; `None` without an ID.
+///
+/// # Safety
+/// Main thread; `source` an input source.
+unsafe fn input_source(source: CFTypeRef) -> Option<Source> {
+    // SAFETY: as the caller says; the properties are owned by the source.
+    unsafe {
+        let id = cf_string(TISGetInputSourceProperty(source, kTISPropertyInputSourceID))?;
+        let ascii = TISGetInputSourceProperty(source, kTISPropertyInputSourceIsASCIICapable);
+        let ascii = !ascii.is_null() && CFBooleanGetValue(ascii) != 0;
+        let languages = TISGetInputSourceProperty(source, kTISPropertyInputSourceLanguages);
+        let first = if !languages.is_null() && CFArrayGetCount(languages) > 0 {
+            cf_string(CFArrayGetValueAtIndex(languages, 0))
+        } else {
+            None
+        };
+        Some(Source::new(&id, first.as_deref(), ascii))
+    }
+}
+
+/// # Safety
+/// `s` null or a CFString.
+unsafe fn cf_string(s: CFStringRef) -> Option<String> {
+    const UTF8: u32 = 0x0800_0100;
+    if s.is_null() {
+        return None;
+    }
+    let mut buf = [0 as c_char; 256];
+    // SAFETY: as the caller says; the buffer's size is passed.
+    if unsafe { CFStringGetCString(s, buf.as_mut_ptr(), buf.len() as isize, UTF8) } == 0 {
+        return None;
+    }
+    // SAFETY: filled with a NUL ended string above.
+    let c = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) };
+    Some(c.to_string_lossy().into_owned())
+}
+
+/// Posts `(macOS key, down, flags)` in order, from a source of its own.
+fn post_keys(keys: &[(u16, bool, u64)]) {
+    // SAFETY: each event is created, posted and released here.
+    unsafe {
+        let source = CGEventSourceCreate(HID_SYSTEM_STATE);
+        if !source.is_null() {
+            CGEventSourceSetLocalEventsSuppressionInterval(source, 0.0);
+        }
+        for &(key, down, flags) in keys {
+            let e = CGEventCreateKeyboardEvent(source, key, down);
+            if e.is_null() {
+                continue;
+            }
+            CGEventSetFlags(e, flags);
+            CGEventPost(HID_EVENT_TAP, e);
+            CFRelease(e);
+        }
+        if !source.is_null() {
+            CFRelease(source);
+        }
+    }
+}
+
 struct Injector {
     source: CGEventSourceRef,
     state: State,
@@ -458,6 +666,12 @@ impl Injector {
                 }
                 Op::Key { code, down } => {
                     let code = self.keys.key(code, down, swap_control_command());
+                    if let Some(k) = KoreanKey::of(code) {
+                        if down {
+                            on_main(move || korean_key(k));
+                        }
+                        return;
+                    }
                     let Some(key) = evdev_to_mac(code) else {
                         if self.unmapped.insert(code) {
                             log(format!("no macOS key for evdev key {code}, dropping it"));

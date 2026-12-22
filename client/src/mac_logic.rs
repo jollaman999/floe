@@ -1,6 +1,6 @@
 //! The parts of the macOS injector that need no macOS calls, so their tests
 //! run on every platform: modifier flags, Control and Command swapped,
-//! mouse buttons, double clicks and wheel lines.
+//! mouse buttons, double clicks, wheel lines and the Korean keys.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -213,9 +213,192 @@ impl WheelLines {
     }
 }
 
+/// The Korean keys of a PC keyboard, as evdev KEY_HANGEUL and KEY_HANJA.
+/// macOS takes neither from a posted key: its Korean input method switches
+/// with the input menu, Control-Space or Caps Lock when set up so, and
+/// shows Hanja with Option-Return.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KoreanKey {
+    HanYeong,
+    Hanja,
+}
+
+impl KoreanKey {
+    pub fn of(code: u32) -> Option<KoreanKey> {
+        match code {
+            122 => Some(KoreanKey::HanYeong),
+            123 => Some(KoreanKey::Hanja),
+            _ => None,
+        }
+    }
+}
+
+/// A keyboard input source, as the Korean keys look at it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Source {
+    /// kTISPropertyInputSourceID.
+    pub id: String,
+    /// Its first language is Korean and it is not ASCII capable: it types
+    /// Hangul (2-Set Korean, not the U.S. layout).
+    pub korean: bool,
+}
+
+impl Source {
+    pub fn new(id: &str, first_language: Option<&str>, ascii_capable: bool) -> Source {
+        Source {
+            id: id.to_string(),
+            korean: !ascii_capable && first_language == Some("ko"),
+        }
+    }
+}
+
+/// What the Han/Yeong key does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HanYeong {
+    /// Select this Korean input source.
+    Korean(String),
+    /// Select the ASCII capable keyboard layout used last (ABC, U.S.).
+    Latin,
+    /// No Korean input source is on: post the JIS Kana key, which a Mac
+    /// keyboard's LANG1 key also is, for a Japanese input method.
+    Kana,
+}
+
+/// Remembers the Korean input source left with Han/Yeong, so the next
+/// press goes back to it when several are on.
+#[derive(Debug, Default)]
+pub struct HanYeongToggle {
+    last: Option<String>,
+}
+
+impl HanYeongToggle {
+    pub const fn new() -> HanYeongToggle {
+        HanYeongToggle { last: None }
+    }
+
+    /// From the current input source and the ones that can be selected.
+    pub fn press(&mut self, current: &Source, selectable: &[Source]) -> HanYeong {
+        if current.korean {
+            self.last = Some(current.id.clone());
+            return HanYeong::Latin;
+        }
+        let mut korean = selectable.iter().filter(|s| s.korean);
+        let Some(first) = korean.clone().next() else {
+            return HanYeong::Kana;
+        };
+        let back = self
+            .last
+            .as_deref()
+            .and_then(|l| korean.find(|s| s.id == l));
+        HanYeong::Korean(back.unwrap_or(first).id.clone())
+    }
+}
+
+// macOS virtual key codes posted for the Korean keys.
+pub const MAC_KANA: u16 = 0x68;
+pub const MAC_EISU: u16 = 0x66;
+const MAC_OPTION: u16 = 0x3A;
+const MAC_RETURN: u16 = 0x24;
+
+/// The keys posted for Hanja, `(macOS key, down, flags)`: Option-Return,
+/// which shows the Hanja of the syllables before the cursor, in a Korean
+/// input source; elsewhere the JIS Eisu key, which a Mac keyboard's LANG2
+/// key also is.
+pub fn hanja_keys(korean: bool) -> &'static [(u16, bool, u64)] {
+    const OPTION: u64 = FLAG_OPTION | FLAG_LEFT_OPTION;
+    if korean {
+        &[
+            (MAC_OPTION, true, OPTION),
+            (MAC_RETURN, true, OPTION),
+            (MAC_RETURN, false, OPTION),
+            (MAC_OPTION, false, 0),
+        ]
+    } else {
+        &[(MAC_EISU, true, 0), (MAC_EISU, false, 0)]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn source(id: &str, lang: &str, ascii: bool) -> Source {
+        Source::new(id, Some(lang), ascii)
+    }
+
+    #[test]
+    fn only_the_korean_keys_are_korean_keys() {
+        assert_eq!(KoreanKey::of(122), Some(KoreanKey::HanYeong));
+        assert_eq!(KoreanKey::of(123), Some(KoreanKey::Hanja));
+        for code in [0, 30, 58, 92, 93, 94, 121, 124] {
+            assert_eq!(KoreanKey::of(code), None, "evdev {code}");
+        }
+    }
+
+    #[test]
+    fn a_source_types_hangul_when_korean_and_not_ascii() {
+        assert!(source("com.apple.inputmethod.Korean.2SetKorean", "ko", false).korean);
+        assert!(!source("com.apple.keylayout.US", "en", true).korean);
+        // A Korean method's roman mode is ASCII capable.
+        assert!(!source("org.youknowone.inputmethod.Gureum.system", "ko", true).korean);
+        assert!(!source("com.apple.inputmethod.Kotoeri.Japanese", "ja", false).korean);
+        assert!(!Source::new("x", None, false).korean);
+    }
+
+    #[test]
+    fn han_yeong_goes_between_korean_and_the_latin_layout() {
+        let us = source("com.apple.keylayout.US", "en", true);
+        let ko = source("com.apple.inputmethod.Korean.2SetKorean", "ko", false);
+        let all = [us.clone(), ko.clone()];
+        let mut t = HanYeongToggle::default();
+        assert_eq!(t.press(&us, &all), HanYeong::Korean(ko.id.clone()));
+        assert_eq!(t.press(&ko, &all), HanYeong::Latin);
+        assert_eq!(t.press(&us, &all), HanYeong::Korean(ko.id.clone()));
+    }
+
+    #[test]
+    fn han_yeong_goes_back_to_the_korean_source_it_left() {
+        let abc = source("com.apple.keylayout.ABC", "en", true);
+        let two = source("com.apple.inputmethod.Korean.2SetKorean", "ko", false);
+        let three = source("com.apple.inputmethod.Korean.3SetKorean", "ko", false);
+        let all = [abc.clone(), two.clone(), three.clone()];
+        let mut t = HanYeongToggle::default();
+        // None left yet: the first one on.
+        assert_eq!(t.press(&abc, &all), HanYeong::Korean(two.id.clone()));
+        // Left 3-Set (chosen in the menu): back to 3-Set.
+        assert_eq!(t.press(&three, &all), HanYeong::Latin);
+        assert_eq!(t.press(&abc, &all), HanYeong::Korean(three.id.clone()));
+        // 3-Set turned off since: the first one on.
+        let fewer = [abc.clone(), two.clone()];
+        assert_eq!(t.press(&abc, &fewer), HanYeong::Korean(two.id.clone()));
+    }
+
+    #[test]
+    fn han_yeong_without_a_korean_source_is_the_kana_key() {
+        let us = source("com.apple.keylayout.US", "en", true);
+        let ja = source("com.apple.inputmethod.Kotoeri.Japanese", "ja", false);
+        let mut t = HanYeongToggle::default();
+        assert_eq!(t.press(&us, &[us.clone(), ja.clone()]), HanYeong::Kana);
+        assert_eq!(t.press(&ja, &[us.clone(), ja.clone()]), HanYeong::Kana);
+    }
+
+    #[test]
+    fn hanja_is_option_return_in_korean_and_eisu_elsewhere() {
+        let option = FLAG_OPTION | FLAG_LEFT_OPTION;
+        assert_eq!(
+            hanja_keys(true),
+            [
+                (0x3A, true, option),
+                (0x24, true, option),
+                (0x24, false, option),
+                (0x3A, false, 0),
+            ]
+        );
+        assert_eq!(
+            hanja_keys(false),
+            [(MAC_EISU, true, 0), (MAC_EISU, false, 0)]
+        );
+    }
 
     #[test]
     fn left_and_right_modifiers_set_their_own_flags() {

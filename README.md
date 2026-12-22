@@ -77,7 +77,10 @@ is lowest at both the median and the 99th percentile.
   size or half off to the side. The cursor crosses where the edges line up.
 - Several clients at once, each beside the server or beside another client.
 - Physical keys are sent as they are, so each computer types with its own
-  keyboard layout. The Korean Han/Yeong and Hanja keys work too.
+  keyboard layout. The Korean Han/Yeong and Hanja keys work too; on a Mac
+  client, Han/Yeong switches between a Korean input source (add one under
+  System Settings > Keyboard > Input Sources) and the Latin one, and Hanja
+  shows the Hanja choices as Option-Return does.
 - Clipboard: text, HTML and images, both ways. A password that a password
   manager marks secret (KeePassXC, Bitwarden desktop, the Chrome and Firefox
   password managers) is not sent, nor a copy made in a Chrome or Firefox
