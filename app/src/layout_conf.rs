@@ -2,9 +2,10 @@
 //! that knows how client screens are read from and written to floe.conf.
 //!
 //! One client screen next to the server is kept in the single-client keys
-//! (`side`, `align`, `offset`, `server_monitor`), which any client takes. More
-//! screens, or one next to another client, are kept by name in
-//! `client.NAME.side`, `.of`, `.align`, `.offset` and `.server_monitor`.
+//! (`side`, `align`, `offset`, `server_monitor`, `split`), which any client
+//! takes. More screens, or one next to another client, are kept by name in
+//! `client.NAME.side`, `.of`, `.align`, `.offset`, `.server_monitor` and
+//! `.split`.
 //!
 //! Those keys hold the layout of the profile in use. The profiles file
 //! names it with `profile`, and each other profile keeps the same keys
@@ -19,10 +20,10 @@ use crate::layout::{Of, Placement, Screen};
 pub const DEFAULT_NAME: &str = "client";
 
 /// Keys of one screen, after `client.NAME.`.
-const CLIENT_KEYS: [&str; 5] = ["side", "of", "align", "offset", "server_monitor"];
+const CLIENT_KEYS: [&str; 6] = ["side", "of", "align", "offset", "server_monitor", "split"];
 
 /// The single-client keys.
-const SINGLE_KEYS: [&str; 4] = ["side", "align", "offset", "server_monitor"];
+const SINGLE_KEYS: [&str; 5] = ["side", "align", "offset", "server_monitor", "split"];
 
 /// The client screens the settings in `cfg` describe.
 pub fn screens_from(cfg: &Config) -> Vec<Screen> {
@@ -37,6 +38,7 @@ pub fn screens_from(cfg: &Config) -> Vec<Screen> {
                 align: cfg.align.unwrap_or(d.align),
                 offset: cfg.offset.unwrap_or(d.offset),
                 server_monitor: cfg.server_monitor,
+                split: cfg.split,
             },
         });
     }
@@ -57,6 +59,7 @@ pub fn screens_from(cfg: &Config) -> Vec<Screen> {
                 align: c.align.unwrap_or(d.align),
                 offset: c.offset.unwrap_or(d.offset),
                 server_monitor: c.server_monitor,
+                split: c.split,
             },
         });
     }
@@ -137,6 +140,7 @@ pub fn changes(screens: &[Screen]) -> Option<Vec<(String, Option<String>)>> {
                     "server_monitor".into(),
                     p.server_monitor.map(|n| n.to_string()),
                 ),
+                ("split".into(), p.split.map(|n| n.to_string())),
             ])
         }
         _ => {
@@ -150,6 +154,9 @@ pub fn changes(screens: &[Screen]) -> Option<Vec<(String, Option<String>)>> {
                     Of::Server => {
                         if let Some(n) = p.server_monitor {
                             out.push((key("server_monitor"), Some(n.to_string())));
+                        }
+                        if let Some(n) = p.split {
+                            out.push((key("split"), Some(n.to_string())));
                         }
                     }
                     Of::Client(name) => out.push((key("of"), Some(name.clone()))),
@@ -200,6 +207,7 @@ mod tests {
                     align: Align::Bottom,
                     offset: 30,
                     server_monitor: Some(1),
+                    split: None,
                 }
             )]
         );
@@ -229,6 +237,7 @@ mod tests {
             align: Align::Center,
             offset: -40,
             server_monitor: Some(0),
+            split: None,
         };
         assert_eq!(
             changes(&[screen(DEFAULT_NAME, Of::Server, p)]).unwrap(),
@@ -237,8 +246,69 @@ mod tests {
                 ("align", Some("center")),
                 ("offset", Some("-40")),
                 ("server_monitor", Some("0")),
+                ("split", None),
             ])
         );
+    }
+
+    /// The settings file lines `changes` writes for `screens`.
+    fn written(screens: &[Screen]) -> String {
+        let mut text = String::new();
+        for (k, v) in changes(screens).unwrap() {
+            if let Some(v) = v {
+                text.push_str(&format!("{k} = {v}\n"));
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn a_split_screen_is_written_and_read_back() {
+        let one = [screen(
+            DEFAULT_NAME,
+            Of::Server,
+            Placement {
+                side: Side::Left,
+                split: Some(1),
+                ..Placement::default()
+            },
+        )];
+        let text = written(&one);
+        assert!(text.contains("split = 1\n"), "{text}");
+        assert_eq!(screens_from(&config::parse(&text).unwrap()), one);
+        let named = [
+            screen(
+                "mac",
+                Of::Server,
+                Placement {
+                    side: Side::Right,
+                    split: Some(2),
+                    ..Placement::default()
+                },
+            ),
+            screen("pc", Of::Client("mac".into()), Placement::default()),
+        ];
+        let text = written(&named);
+        assert!(text.contains("client.mac.split = 2\n"), "{text}");
+        assert!(!text.contains("client.pc.split"), "{text}");
+        assert_eq!(screens_from(&config::parse(&text).unwrap()), named);
+        assert!(is_client_key("client.mac.split"));
+        // Unsplit again: the key goes.
+        let whole = [screen(DEFAULT_NAME, Of::Server, Placement::default())];
+        assert!(changes(&whole).unwrap().contains(&("split".into(), None)));
+        assert!(!written(&whole).contains("split"));
+        // As a profile's key too.
+        let c = profile_changes(DEFAULT_PROFILE, &[("Desk".into(), one.to_vec())]);
+        assert!(
+            c.contains(&("profile.Desk.split".into(), Some("1".into()))),
+            "{c:?}"
+        );
+        let mut text = String::from("side = right\n");
+        for (k, v) in c.into_iter().filter_map(|(k, v)| Some((k, v?))) {
+            text.push_str(&format!("{k} = {v}\n"));
+        }
+        let cfg = config::parse(&text).unwrap();
+        assert_eq!(profiles_from(&cfg).1, [("Desk".to_string(), one.to_vec())]);
     }
 
     #[test]
@@ -299,6 +369,7 @@ mod tests {
                 align: Align::Center,
                 offset: 12,
                 server_monitor: Some(1),
+                split: None,
             },
         )];
         let office = vec![

@@ -56,6 +56,7 @@ pub enum E {
     NoSecret,
     NoSide,
     NeedsSide,
+    BadSplit,
     NoClientSide,
     OffsetNeedsAlign,
     PlanEmpty,
@@ -64,6 +65,7 @@ pub enum E {
     PlanUnnamedOf,
     PlanClient,
     PlanMonitorOf,
+    PlanSplitOf,
     PlanNotPlaced,
     PlanNoWayBack,
     Unnamed,
@@ -208,7 +210,7 @@ pub enum E {
 
 impl E {
     #[cfg(test)]
-    const ALL: [E; 184] = [
+    const ALL: [E; 186] = [
         E::WeakSecret,
         E::NotASize,
         E::ZeroSize,
@@ -245,6 +247,7 @@ impl E {
         E::NoSecret,
         E::NoSide,
         E::NeedsSide,
+        E::BadSplit,
         E::NoClientSide,
         E::OffsetNeedsAlign,
         E::PlanEmpty,
@@ -253,6 +256,7 @@ impl E {
         E::PlanUnnamedOf,
         E::PlanClient,
         E::PlanMonitorOf,
+        E::PlanSplitOf,
         E::PlanNotPlaced,
         E::PlanNoWayBack,
         E::Unnamed,
@@ -791,14 +795,24 @@ impl E {
                 "falta --side{a}",
             ],
             E::NeedsSide => [
-                "align, offset and server_monitor need --side{a}",
-                "align, offset, server_monitor 를 쓰려면 --side 값이 필요합니다{a}",
-                "align、offset、server_monitor には --side が必要です{a}",
-                "align、offset 和 server_monitor 需要 --side{a}",
-                "align、offset 和 server_monitor 需要 --side{a}",
-                "align, offset und server_monitor brauchen --side{a}",
-                "align, offset et server_monitor nécessitent --side{a}",
-                "align, offset y server_monitor necesitan --side{a}",
+                "align, offset, server_monitor and split need --side{a}",
+                "align, offset, server_monitor, split 를 쓰려면 --side 값이 필요합니다{a}",
+                "align、offset、server_monitor、split には --side が必要です{a}",
+                "align、offset、server_monitor 和 split 需要 --side{a}",
+                "align、offset、server_monitor 和 split 需要 --side{a}",
+                "align, offset, server_monitor und split brauchen --side{a}",
+                "align, offset, server_monitor et split nécessitent --side{a}",
+                "align, offset, server_monitor y split necesitan --side{a}",
+            ],
+            E::BadSplit => [
+                "split {a} is not a number from 1 to {b}",
+                "split 값 {a} 는 1부터 {b} 사이의 숫자가 아닙니다",
+                "split の {a} は 1 から {b} までの数ではありません",
+                "split 的值 {a} 不是 1 到 {b} 之间的数字",
+                "split 的值 {a} 不是 1 到 {b} 之間的數字",
+                "split {a} ist keine Zahl von 1 bis {b}",
+                "split {a} n'est pas un nombre de 1 à {b}",
+                "split {a} no es un número del 1 al {b}",
             ],
             E::NoClientSide => [
                 "client.{a}.side is required",
@@ -869,6 +883,16 @@ impl E {
                 "Client {a}: {b}",
                 "client {a} : {b}",
                 "cliente {a}: {b}",
+            ],
+            E::PlanSplitOf => [
+                "split is only for a client next to the server",
+                "split 는 서버 바로 옆 클라이언트에만 쓸 수 있습니다",
+                "split はサーバーの隣のクライアントにだけ使えます",
+                "split 只用于紧挨服务器的客户端",
+                "split 只用於緊鄰伺服器的用戶端",
+                "split gilt nur für einen Client neben dem Server",
+                "split ne vaut que pour un client à côté du serveur",
+                "split solo sirve para un cliente junto al servidor",
             ],
             E::PlanMonitorOf => [
                 "server_monitor is only for a client next to the server",
@@ -2425,6 +2449,9 @@ pub fn config(e: &Error, lang: Lang) -> String {
         Error::NoSecret(p) => one(E::NoSecret, &or_in("secret", p, lang)),
         Error::NoSide(p) => one(E::NoSide, &or_in("side", p, lang)),
         Error::NeedsSide(p) => one(E::NeedsSide, &or_in("side", p, lang)),
+        Error::BadSplit(v) => {
+            E::BadSplit.fill(lang, &quoted(v), &crate::config::SPLIT_MAX.to_string())
+        }
         Error::NoClientSide(n) => one(E::NoClientSide, n),
         Error::OffsetNeedsAlign => E::OffsetNeedsAlign.text(lang).to_string(),
         Error::Layout(e) => plan(e, lang),
@@ -2443,6 +2470,7 @@ pub fn plan(e: &PlanError, lang: Lang) -> String {
         PlanError::UnnamedOf => E::PlanUnnamedOf.text(lang).to_string(),
         PlanError::OffsetProportional(n) => client(n, E::OffsetNeedsAlign),
         PlanError::MonitorOf(n) => client(n, E::PlanMonitorOf),
+        PlanError::SplitOf(n) => client(n, E::PlanSplitOf),
         PlanError::NotPlaced { client, of } => {
             E::PlanNotPlaced.fill(lang, &name(client), &quoted(of))
         }
@@ -2726,6 +2754,7 @@ mod tests {
             Error::NoSecret(Some(path())),
             Error::NoSide(None),
             Error::NeedsSide(Some(path())),
+            Error::BadSplit("0".into()),
             Error::NoClientSide("desk".into()),
             Error::OffsetNeedsAlign,
             Error::Layout(PlanError::Empty),
@@ -2767,6 +2796,7 @@ mod tests {
                 | Error::NoSecret(_)
                 | Error::NoSide(_)
                 | Error::NeedsSide(_)
+                | Error::BadSplit(_)
                 | Error::NoClientSide(_)
                 | Error::OffsetNeedsAlign
                 | Error::Layout(_) => {}
@@ -2786,6 +2816,7 @@ mod tests {
             PlanError::UnnamedOf,
             PlanError::OffsetProportional(Some("desk".into())),
             PlanError::MonitorOf(None),
+            PlanError::SplitOf(Some("desk".into())),
             PlanError::NotPlaced {
                 client: Some("desk".into()),
                 of: "laptop".into(),
@@ -2801,6 +2832,7 @@ mod tests {
                 | PlanError::UnnamedOf
                 | PlanError::OffsetProportional(_)
                 | PlanError::MonitorOf(_)
+                | PlanError::SplitOf(_)
                 | PlanError::NotPlaced { .. }
                 | PlanError::NoWayBack(_) => {}
             }

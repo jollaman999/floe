@@ -7,10 +7,11 @@ use std::time::{Duration, Instant};
 
 use proto::{BUTTON_FORWARD, BUTTON_LEFT, Frac, Msg, SUBPIXELS};
 
+use crate::Side;
 use crate::drag::{DragState, RemoteDrag};
 use crate::edge::{self, Border, Size, Step};
 use crate::keymap;
-use crate::layout::{self, Entry, Hop, Live, Plan, Present, Root};
+use crate::layout::{self, Entry, Hop, Live, Piece, Plan, Present, Root};
 use crate::session_lock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +81,13 @@ struct Remote {
     root: usize,
     root_size: Size,
     root_v: (i32, i32),
+    /// The side of the server that client is on where it was entered.
+    root_side: Side,
+    /// On a client cut in two (see [`layout::cut`]): the piece the cursor
+    /// is on, which it moves within, and the last one it was on of the
+    /// client next to the server.
+    piece: Option<Piece>,
+    root_piece: Option<Piece>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +117,8 @@ pub struct Engine {
     live: Arc<Live>,
     /// `live` as last read, and its generation then.
     seen: (u64, Vec<Option<Present>>),
+    /// Where each client of `seen` is cut in two, by placement.
+    cuts: Vec<Option<[Piece; 2]>>,
     mode: Mode,
     held_keys: Vec<Held>,
     /// Bit `n` set: button `n` was pressed while remote.
@@ -198,6 +208,70 @@ fn fine_step(v: (i32, i32), frac: Frac, dx: i32, dy: i32) -> ((i64, i64), Frac) 
     )
 }
 
+/// Where the client in each placement of `plan` is cut in two (see
+/// [`layout::cut`]): `None` where it is not split, not connected, or its
+/// monitors in `live` cannot be cut there.
+fn cuts_of(plan: &Plan, live: &[Option<Present>]) -> Vec<Option<[Piece; 2]>> {
+    plan.placements()
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let c = live.get(i).copied().flatten()?;
+            layout::cut(p.side, p.split?, c.monitors.list())
+        })
+        .collect()
+}
+
+/// Logs, for each split client connected in `now` and not in `before`,
+/// where it is cut, or that it is not.
+fn log_cuts(
+    plan: &Plan,
+    before: &[Option<Present>],
+    now: &[Option<Present>],
+    cuts: &[Option<[Piece; 2]>],
+) {
+    for (i, p) in plan.placements().iter().enumerate() {
+        let (Some(n), Some(c)) = (p.split, now.get(i).copied().flatten()) else {
+            continue;
+        };
+        if before
+            .get(i)
+            .copied()
+            .flatten()
+            .is_some_and(|b| b.id == c.id)
+        {
+            continue;
+        }
+        let name = p.label();
+        match cuts.get(i).copied().flatten() {
+            Some([a, b]) => {
+                let (l, r) = match p.side {
+                    Side::Left | Side::Right => (Side::Left, Side::Right),
+                    Side::Top | Side::Bottom => (Side::Top, Side::Bottom),
+                };
+                log!(
+                    "client {name}: split at {n}: ({}, {})-({}, {}) on the {l} of the server, \
+                     ({}, {})-({}, {}) on the {r}",
+                    a.area.left,
+                    a.area.top,
+                    a.area.right,
+                    a.area.bottom,
+                    b.area.left,
+                    b.area.top,
+                    b.area.right,
+                    b.area.bottom
+                );
+            }
+            None => log!(
+                "client {name}: its {} monitors cannot be split at {n}: the whole screen is on \
+                 the {} of the server",
+                c.monitors.len(),
+                p.side
+            ),
+        }
+    }
+}
+
 impl Engine {
     /// Starts following whether the server's session is locked, where a
     /// thread does that (see `session_lock`).
@@ -205,10 +279,13 @@ impl Engine {
         #[cfg(not(test))]
         session_lock::watch();
         let seen = (shared.live.generation(), shared.live.read());
+        let cuts = cuts_of(&shared.plan, &seen.1);
+        log_cuts(&shared.plan, &[], &seen.1, &cuts);
         Self {
             plan: shared.plan,
             live: shared.live,
             seen,
+            cuts,
             mode: Mode::Local,
             held_keys: Vec::new(),
             held_buttons: 0,
@@ -348,16 +425,57 @@ impl Engine {
         }
         let generation = self.live.generation();
         if generation != self.seen.0 {
-            self.seen = (generation, self.live.read());
+            self.take_live(generation);
         }
-        hits.iter().any(|hit| {
-            let Some(present) = self.seen.1.get(hit.slot).copied().flatten() else {
-                return false;
-            };
-            let pin = hit.border.monitor.clamp(hit.at.0, hit.at.1);
-            let layout = self.plan.placements()[hit.slot].layout();
-            edge::enter_point(layout, pin, hit.border, present.size).is_some()
-        })
+        hits.iter().any(|hit| self.entry_point(hit).is_some())
+    }
+
+    /// Takes `live` as it is now, at `generation`.
+    fn take_live(&mut self, generation: u64) {
+        let now = self.live.read();
+        let cuts = cuts_of(&self.plan, &now);
+        log_cuts(&self.plan, &self.seen.1, &now, &cuts);
+        self.seen = (generation, now);
+        self.cuts = cuts;
+    }
+
+    /// Where the local cursor at the border of `hit` enters its client, if
+    /// it is connected and lies against it there: the client position, the
+    /// pinned server position, the client's size, and on a client cut in two
+    /// the piece it enters. A client that is split but cannot be cut lies
+    /// whole on its `side` only.
+    fn entry_point(&self, hit: &Entry) -> Option<((i32, i32), (i32, i32), Present, Option<Piece>)> {
+        let present = self.seen.1.get(hit.slot).copied().flatten()?;
+        let p = &self.plan.placements()[hit.slot];
+        let pin = hit.border.monitor.clamp(hit.at.0, hit.at.1);
+        let layout = edge::Layout {
+            side: hit.side,
+            ..p.layout()
+        };
+        match self.cuts.get(hit.slot).copied().flatten() {
+            Some(pieces) => {
+                let piece = layout::piece_on(&pieces, hit.side);
+                let v = edge::enter_point(layout, pin, hit.border, piece.size())?;
+                Some((piece.to_client(v), pin, present, Some(piece)))
+            }
+            None if hit.side != p.side => None,
+            None => {
+                let v = edge::enter_point(layout, pin, hit.border, present.size)?;
+                Some((v, pin, present, None))
+            }
+        }
+    }
+
+    /// The piece of the client in `slot` that the client position `v` is
+    /// on, when that client is cut in two, and `v` moved into it.
+    fn piece_at(&self, slot: usize, v: (i32, i32)) -> (Option<Piece>, (i32, i32)) {
+        match self.cuts.get(slot).copied().flatten() {
+            Some(pieces) => {
+                let (piece, v) = layout::piece_at(&pieces, v);
+                (Some(piece), v)
+            }
+            None => (None, v),
+        }
     }
 
     /// Reads which clients are connected if that changed, and comes back to the
@@ -371,7 +489,7 @@ impl Engine {
         if generation == self.seen.0 {
             return;
         }
-        self.seen = (generation, self.live.read());
+        self.take_live(generation);
         if let Mode::Remote(r) = self.mode {
             match self.seen.1.get(r.slot).copied().flatten() {
                 Some(p) if p.id == r.id => {}
@@ -398,6 +516,7 @@ impl Engine {
             r.v.0.clamp(0, (to.size.w - 1).max(0)),
             r.v.1.clamp(0, (to.size.h - 1).max(0)),
         );
+        let (piece, v) = self.piece_at(r.slot, v);
         out.push(Out::Target(to.id));
         out.push(Out::Send(Msg::Enter { x: v.0, y: v.1 }));
         self.remote.set_on(Some(to.id));
@@ -405,9 +524,11 @@ impl Engine {
         r.size = to.size;
         r.v = v;
         r.frac = (0, 0);
+        r.piece = piece;
         if r.slot == r.root {
             r.root_size = to.size;
             r.root_v = v;
+            r.root_piece = piece;
         }
         self.mode = Mode::Remote(r);
     }
@@ -438,12 +559,7 @@ impl Engine {
             return false;
         }
         for hit in hits {
-            let Some(present) = self.seen.1.get(hit.slot).copied().flatten() else {
-                continue;
-            };
-            let pin = hit.border.monitor.clamp(hit.at.0, hit.at.1);
-            let layout = self.plan.placements()[hit.slot].layout();
-            let Some(v) = edge::enter_point(layout, pin, hit.border, present.size) else {
+            let Some((v, pin, present, piece)) = self.entry_point(hit) else {
                 continue;
             };
             let dragged = if file_drag {
@@ -466,6 +582,9 @@ impl Engine {
                 root: hit.slot,
                 root_size: present.size,
                 root_v: v,
+                root_side: hit.side,
+                piece,
+                root_piece: piece,
             });
             out.push(Out::Target(present.id));
             out.push(Out::Entered {
@@ -653,7 +772,18 @@ impl Engine {
             (whole - i64::from(v)).clamp(i32::MIN.into(), i32::MAX.into()) as i32
         };
         let (dx, dy) = (by(whole.0, r.v.0), by(whole.1, r.v.1));
-        let (side, at) = match edge::step(r.size, r.v, dx, dy) {
+        let step = match r.piece {
+            None => edge::step(r.size, r.v, dx, dy),
+            Some(piece) => match edge::step(piece.size(), piece.to_piece(r.v), dx, dy) {
+                Step::Same => Step::Same,
+                Step::Move(x, y) => {
+                    let (x, y) = piece.to_client((x, y));
+                    Step::Move(x, y)
+                }
+                Step::Cross(side, at) => Step::Cross(side, piece.to_client(at)),
+            },
+        };
+        let (side, at) = match step {
             Step::Same => {
                 if frac != r.frac {
                     self.moved(r, r.v, frac, out);
@@ -666,7 +796,10 @@ impl Engine {
             }
             Step::Cross(side, at) => (side, at),
         };
-        let hop = layout::hop(&self.plan, &self.seen.1, r.slot, side, at);
+        let hop = match r.piece {
+            Some(piece) if side == piece.door => Hop::Server,
+            piece => layout::hop(&self.plan, &self.seen.1, r.slot, side, at, piece.is_some()),
+        };
         let next = match hop {
             Hop::Stay => {
                 if at != r.v || past(at) != r.frac {
@@ -707,6 +840,7 @@ impl Engine {
                 r.v = at;
                 if r.slot == r.root {
                     r.root_v = at;
+                    r.root_piece = r.piece;
                 }
                 self.mode = Mode::Remote(r);
                 let Some((id, names)) = dragged.clone().or(handed) else {
@@ -729,6 +863,7 @@ impl Engine {
                 let Some(next) = next else {
                     return;
                 };
+                let (piece, v) = self.piece_at(slot, v);
                 let carried = self.held_buttons;
                 if let Some((id, _)) = &dragged {
                     out.push(Out::Send(Msg::DragSend { transfer_id: *id }));
@@ -751,8 +886,10 @@ impl Engine {
                 r.size = next.size;
                 r.v = v;
                 r.frac = (0, 0);
+                r.piece = piece;
                 if slot == r.root {
                     r.root_v = v;
+                    r.root_piece = piece;
                 }
                 self.mode = Mode::Remote(r);
                 if let Some((id, names)) = own {
@@ -1038,11 +1175,42 @@ impl Engine {
         if let Some(d) = &self.drag {
             d.set_away(false);
         }
-        let layout = self.plan.placements()[r.root].layout();
         out.push(Out::Left {
             reason,
-            warp: edge::return_point(layout, r.pin, r.border, r.root_size, r.root_v),
+            warp: self.return_point(&r),
         });
+    }
+
+    /// Where the local cursor goes back to from `r`: next to where it is on
+    /// the client next to the server it entered. On a client cut in two,
+    /// by the piece it was on there: when that is the piece of the other
+    /// side of the server, on the server border on that side, the whole
+    /// desktop's or the monitor it entered by.
+    fn return_point(&self, r: &Remote) -> (i32, i32) {
+        let p = &self.plan.placements()[r.root];
+        let side = r
+            .root_piece
+            .map_or(r.root_side, |piece| piece.door.opposite());
+        let layout = edge::Layout { side, ..p.layout() };
+        let (size, v) = match r.root_piece {
+            Some(piece) => (piece.size(), piece.to_piece(r.root_v)),
+            None => (r.root_size, r.root_v),
+        };
+        if side == r.root_side {
+            return edge::return_point(layout, r.pin, r.border, size, v);
+        }
+        let d = r.border.desk;
+        let pin = match side {
+            Side::Left => (d.left, r.pin.1),
+            Side::Right => (d.right - 1, r.pin.1),
+            Side::Top => (r.pin.0, d.top),
+            Side::Bottom => (r.pin.0, d.bottom - 1),
+        };
+        let border = Border {
+            monitor: d,
+            desk: d,
+        };
+        edge::return_point(layout, pin, border, size, v)
     }
 }
 
@@ -1105,6 +1273,7 @@ pub(crate) mod tests {
     fn hit(x: i32, y: i32) -> [Entry; 1] {
         [Entry {
             slot: 0,
+            side: Side::Right,
             at: (x, y),
             border: ON_MON,
         }]
@@ -1839,6 +2008,7 @@ pub(crate) mod tests {
         let mut e = Engine::new(s).with_remote_drag(r.clone());
         let at = |slot: usize, x: i32| Entry {
             slot,
+            side: [Side::Left, Side::Right][slot],
             at: (x, 540),
             border: ON_MON,
         };
@@ -3362,6 +3532,7 @@ pub(crate) mod tests {
         let hits = |y| {
             [0, 1].map(|slot| Entry {
                 slot,
+                side: Side::Right,
                 at: (1919, y),
                 border: ON_MON,
             })
@@ -3386,5 +3557,242 @@ pub(crate) mod tests {
         out.clear();
         assert!(!e.on_local_move(&hits(100), &mut out));
         assert!(out.is_empty());
+    }
+
+    /// A 2560x1440 monitor with a 1512x982 one right of it, bottoms lined
+    /// up, as a macOS client lists them in its 4072x1440 screen.
+    fn desk_monitors() -> Monitors {
+        Monitors::new(&[
+            proto::Monitor {
+                x: 0,
+                y: 0,
+                w: 2560,
+                h: 1440,
+            },
+            proto::Monitor {
+                x: 2560,
+                y: 458,
+                w: 1512,
+                h: 982,
+            },
+        ])
+    }
+
+    const DESK: Size = Size { w: 4072, h: 1440 };
+
+    /// `placements` with the first one, "mac", split at the first place,
+    /// connected as session 1 with `monitors` in a `size` screen.
+    fn split(mut placements: Vec<Placement>, size: Size, monitors: Monitors) -> (Engine, Shared) {
+        placements[0].split = Some(1);
+        let s = shared(placements);
+        s.live.set(
+            0,
+            Some(Present {
+                id: 1,
+                size,
+                scale_pct: 100,
+                monitors,
+            }),
+        );
+        (Engine::new(s.clone()), s)
+    }
+
+    fn border(side: Side, y: i32) -> [Entry; 1] {
+        let x = match side {
+            Side::Left => 0,
+            _ => 1919,
+        };
+        [Entry {
+            slot: 0,
+            side,
+            at: (x, y),
+            border: ON_MON,
+        }]
+    }
+
+    fn edge_left(out: &[Out]) -> Option<(i32, i32)> {
+        out.iter().find_map(|o| match o {
+            Out::Left {
+                reason: LeaveReason::Edge,
+                warp,
+            } => Some(*warp),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_split_client_is_entered_on_the_piece_on_each_side_of_the_server() {
+        let (mut e, _s) = split(vec![named("mac", None, Side::Left)], DESK, desk_monitors());
+        let mut out = Vec::new();
+        // The left border: the right end of the big monitor, not of the
+        // laptop beyond it.
+        assert!(e.would_enter(&border(Side::Left, 540)));
+        assert!(e.on_local_move(&border(Side::Left, 540), &mut out));
+        assert_eq!(
+            out,
+            [
+                Out::Target(1),
+                Out::Entered {
+                    client: (2559, 720),
+                    server: (0, 540)
+                }
+            ]
+        );
+        // Right from there is the server again, not the laptop.
+        out.clear();
+        e.on_raw_motion(5, 0, &mut out);
+        assert!(!e.is_remote());
+        assert_eq!(edge_left(&out), Some((2, 540)));
+
+        // The right border: the left end of the laptop.
+        out.clear();
+        assert!(e.on_local_move(&border(Side::Right, 540), &mut out));
+        assert_eq!(
+            out,
+            [
+                Out::Target(1),
+                Out::Entered {
+                    client: (2560, 949),
+                    server: (1919, 540)
+                }
+            ]
+        );
+        // Its outer right border leads nowhere; within it the cursor moves.
+        out.clear();
+        e.on_raw_motion(3000, 0, &mut out);
+        assert!(e.is_remote());
+        assert_eq!(e.virtual_cursor(), Some((4071, 949)));
+        // Up it stops at the laptop's top, not the big monitor's.
+        e.on_raw_motion(0, -2000, &mut out);
+        assert_eq!(e.virtual_cursor(), Some((4071, 458)));
+        assert!(e.is_remote());
+        // Left across the laptop: back to the server's right border.
+        out.clear();
+        e.on_raw_motion(-1512, 491, &mut out);
+        assert!(!e.is_remote(), "{out:?}");
+        assert_eq!(edge_left(&out), Some((1917, 540)));
+    }
+
+    #[test]
+    fn on_the_big_monitor_the_cursor_goes_left_and_stays() {
+        let (mut e, _s) = split(vec![named("mac", None, Side::Left)], DESK, desk_monitors());
+        let mut out = Vec::new();
+        assert!(e.on_local_move(&border(Side::Left, 540), &mut out));
+        out.clear();
+        e.on_raw_motion(-2000, 0, &mut out);
+        assert_eq!(out, [Out::Motion(559, 720, (0, 0))]);
+        out.clear();
+        e.on_raw_motion(-5000, 0, &mut out);
+        assert!(e.is_remote());
+        assert_eq!(e.virtual_cursor(), Some((0, 720)));
+        assert!(edge_left(&out).is_none());
+    }
+
+    #[test]
+    fn a_split_client_that_cannot_be_cut_lies_whole_on_its_side() {
+        // The laptop alone.
+        let laptop = Size { w: 1512, h: 982 };
+        let one = Monitors::new(&[proto::Monitor {
+            x: 0,
+            y: 0,
+            w: 1512,
+            h: 982,
+        }]);
+        for monitors in [one, Monitors::default()] {
+            let (mut e, _s) = split(vec![named("mac", None, Side::Left)], laptop, monitors);
+            assert!(!e.would_enter(&border(Side::Right, 540)));
+            let mut out = Vec::new();
+            assert!(!e.on_local_move(&border(Side::Right, 540), &mut out));
+            assert!(out.is_empty());
+            assert!(e.on_local_move(&border(Side::Left, 540), &mut out));
+            assert_eq!(
+                out[1],
+                Out::Entered {
+                    client: (1511, 491),
+                    server: (0, 540)
+                }
+            );
+            // Its right border is the way back, as without split.
+            out.clear();
+            e.on_raw_motion(5, 0, &mut out);
+            assert!(!e.is_remote());
+            assert_eq!(edge_left(&out), Some((2, 540)));
+        }
+    }
+
+    #[test]
+    fn a_split_client_back_from_above_leaves_by_the_piece_it_is_on() {
+        // A 1920x1080 client "top" above the mac.
+        let (mut e, s) = split(
+            vec![
+                named("mac", None, Side::Left),
+                named("top", Some("mac"), Side::Top),
+            ],
+            DESK,
+            desk_monitors(),
+        );
+        s.live.set(
+            1,
+            Some(Present {
+                id: 2,
+                size: FHD,
+                scale_pct: 100,
+                monitors: Monitors::default(),
+            }),
+        );
+        let mut out = Vec::new();
+        assert!(e.on_local_move(&border(Side::Left, 540), &mut out));
+        // Up from the big monitor onto "top", along it, and down onto the
+        // laptop.
+        e.on_raw_motion(0, -721, &mut out);
+        assert_eq!(e.virtual_cursor(), Some((1206, 1079)));
+        e.on_raw_motion(494, 0, &mut out);
+        out.clear();
+        e.on_raw_motion(0, 1, &mut out);
+        assert!(
+            out.contains(&Out::Send(Msg::Enter { x: 3606, y: 458 })),
+            "{out:?}"
+        );
+        // Out by the laptop's left: the server's right border, though it was
+        // entered on the left.
+        out.clear();
+        e.on_raw_motion(-1047, 0, &mut out);
+        assert!(!e.is_remote(), "{out:?}");
+        assert_eq!(edge_left(&out), Some((1917, 0)));
+    }
+
+    #[test]
+    fn a_split_client_that_comes_back_whole_leaves_where_it_was_entered() {
+        let (mut e, s) = split(vec![named("mac", None, Side::Left)], DESK, desk_monitors());
+        let mut out = Vec::new();
+        assert!(e.on_local_move(&border(Side::Right, 540), &mut out));
+        // The big monitor is unplugged: the laptop alone connects again.
+        let laptop = Size { w: 1512, h: 982 };
+        let one = Monitors::new(&[proto::Monitor {
+            x: 0,
+            y: 0,
+            w: 1512,
+            h: 982,
+        }]);
+        s.live.hand_over(
+            0,
+            1,
+            Present {
+                id: 3,
+                size: laptop,
+                scale_pct: 100,
+                monitors: one,
+            },
+        );
+        out.clear();
+        e.on_raw_motion(0, 0, &mut out);
+        assert_eq!(out[2], Out::Send(Msg::Enter { x: 1511, y: 949 }), "{out:?}");
+        assert!(e.is_remote());
+        // Whole now, the way back is its right border, to the server border
+        // it was entered on.
+        out.clear();
+        e.on_raw_motion(1, 0, &mut out);
+        assert!(!e.is_remote(), "{out:?}");
+        assert_eq!(edge_left(&out).map(|w| w.0), Some(1917));
     }
 }

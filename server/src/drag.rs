@@ -703,6 +703,7 @@ mod tests {
             align: Align::Proportional,
             offset: 0,
             server_monitor: None,
+            split: None,
         };
         // c above a | server | a | b, d below b.
         let plan = Plan::new(vec![
@@ -810,6 +811,7 @@ mod tests {
             align: Align::Proportional,
             offset: 0,
             server_monitor: None,
+            split: None,
         };
         // server | a | b
         let plan = Plan::new(vec![

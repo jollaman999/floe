@@ -328,7 +328,11 @@ is also in the tray menu. Saved changes apply at once.
   the port: allow incoming traffic on the server, and outgoing traffic on the
   client.
 - **Screen layout** on a server: each of the server's monitors, with the
-  clients dragged around them or beside each other.
+  clients dragged around them or beside each other. A client that has
+  connected once while the server runs is drawn as its monitors are, each
+  with its number and size. Right-click a client next to the server (or use
+  **split** below the layout) to put the server between its monitors: one
+  part on each side of the server.
 - Layout profiles: the list at the top right of the screen layout card
   switches profiles, and the server takes the one picked at once. **Add**
   makes one from the layout shown, the pencil renames the one in use, and
@@ -352,6 +356,7 @@ key given twice or a bad value.
 | `name` | on a client, the name the server places this screen by: the host name by default |
 | `side`, `align`, `offset`, `server_monitor` | on a server, where a client of any name sits: `left`, `right`, `top` or `bottom`; `proportional` (default), `top`, `center` or `bottom`; pixels along that side; the number of the server's monitor |
 | `client.NAME.side`, `.of`, `.align`, `.offset`, `.server_monitor` | on a server, where the client called NAME sits: as above, and `of` is `server` (default) or another client's NAME |
+| `split`, `client.NAME.split` | on a server, puts the server between the client's monitors: they are cut in two at the Nth place (1 to 15) from the left, or from the top for `top` and `bottom`, where no monitor is crossed, and one part sits on each side of the server. With monitors that cannot be cut there (one monitor left) the whole screen sits on `side`. Not with `of` set to another client |
 | `language` | `en`, `ko`, `ja`, `zh-CN`, `zh-TW`, `de`, `fr`, `es`, or `system` (default) |
 | `theme` | `system` (default), `light` or `dark` |
 | `notify` | `on` (default) or `off`: notifications about file copies |

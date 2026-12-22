@@ -8,7 +8,15 @@
 //! does with them: `side` is the edge of that thing the client is behind,
 //! `server_monitor` the server monitor whose edge it is (none = the edge of the
 //! whole desktop; only for the server), and `offset` moves the client along
-//! that edge from where `align` puts it, positive = down / right.
+//! that edge from where `align` puts it, positive = down / right. `split`
+//! puts the server between the client's monitors (see
+//! `server::layout::Placement::split`): the client is drawn as two parts,
+//! one on each side.
+//!
+//! A client's real size is known only from its monitors as the running
+//! server last saw them ([`Shapes`]); a client without them is drawn the
+//! size of the server monitor it is next to, a split one as that cut in
+//! half.
 
 use clip::files::list::composed;
 use server::{Align, Side};
@@ -77,6 +85,9 @@ pub struct Placement {
     pub align: Align,
     pub offset: i32,
     pub server_monitor: Option<usize>,
+    /// The place the client's monitors are cut at, from 1; only next to
+    /// the server.
+    pub split: Option<u8>,
 }
 
 impl Default for Placement {
@@ -86,6 +97,7 @@ impl Default for Placement {
             align: Align::Proportional,
             offset: 0,
             server_monitor: None,
+            split: None,
         }
     }
 }
@@ -136,6 +148,144 @@ pub fn client_size(monitors: &[Rect], server_monitor: Option<usize>) -> (i32, i3
         .copied()
         .unwrap_or(FALLBACK_MONITOR);
     (m.width().max(1), m.height().max(1))
+}
+
+/// Each client's monitors as the running server last saw them, by name, in
+/// the client's pixels.
+pub type Shapes = [(String, Vec<proto::Monitor>)];
+
+/// The monitors with an area that the client of screen `i` listed: the
+/// client of its name, or for the only screen, kept in the single-client
+/// keys that any client takes, the only client known.
+pub fn shape_of<'a>(
+    screens: &[Screen],
+    i: usize,
+    shapes: &'a Shapes,
+) -> Option<&'a [proto::Monitor]> {
+    let s = screens.get(i)?;
+    let list = match shapes.iter().find(|(n, _)| same_name(n, &s.name)) {
+        Some((_, list)) => list,
+        None if screens.len() == 1
+            && s.of == Of::Server
+            && s.name == crate::layout_conf::DEFAULT_NAME
+            && shapes.len() == 1 =>
+        {
+            &shapes[0].1
+        }
+        None => return None,
+    };
+    let any = list.iter().any(|m| m.w > 0 && m.h > 0);
+    any.then_some(list.as_slice())
+}
+
+/// The box around `monitors` (those with an area), in the client's pixels.
+pub fn bounds(monitors: &[proto::Monitor]) -> Option<Rect> {
+    monitors
+        .iter()
+        .filter(|m| m.w > 0 && m.h > 0)
+        .map(|m| {
+            let w = i32::try_from(m.w).unwrap_or(i32::MAX);
+            let h = i32::try_from(m.h).unwrap_or(i32::MAX);
+            Rect {
+                left: m.x,
+                top: m.y,
+                right: m.x.saturating_add(w),
+                bottom: m.y.saturating_add(h),
+            }
+        })
+        .reduce(Rect::union)
+}
+
+/// The size a part of a client `(w, h)` in its own pixels is drawn with
+/// against an edge on `side` that is `len` long: as it is for the 1:1
+/// alignments, scaled to the length of the edge for proportional.
+fn shaped_size(side: Side, align: Align, len: i32, (w, h): (i32, i32)) -> (i32, i32) {
+    let (w, h) = (w.max(1), h.max(1));
+    if align != Align::Proportional {
+        return (w, h);
+    }
+    let scaled = |a: i32, b: i32| (i64::from(a) * i64::from(len) / i64::from(b)).max(1) as i32;
+    match side {
+        Side::Left | Side::Right => (scaled(w, h), len),
+        Side::Top | Side::Bottom => (len, scaled(h, w)),
+    }
+}
+
+/// One box a client screen is drawn as: the whole screen, or a part of a
+/// split one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Part {
+    /// Where it is drawn, in server pixels.
+    pub rect: Rect,
+    /// The side of what it hangs off it is on.
+    pub side: Side,
+    /// What of the client's screen it shows, in the client's pixels; `None`
+    /// when the client's monitors are not known.
+    pub area: Option<Rect>,
+}
+
+/// The sides of the server the two parts of a client on `side` split are on:
+/// before the cut, after it.
+pub fn split_sides(side: Side) -> [Side; 2] {
+    match side {
+        Side::Left | Side::Right => [Side::Left, Side::Right],
+        Side::Top | Side::Bottom => [Side::Top, Side::Bottom],
+    }
+}
+
+/// The parts of a screen placed by `p` against `t`, drawn `fallback` big
+/// when its monitors `shape` are not known; split only when `to_server`.
+/// One that cannot be cut where `split` says is drawn whole on its side, as
+/// the server takes it; one without known monitors is cut in half.
+fn parts_against(
+    t: Rect,
+    fallback: (i32, i32),
+    p: Placement,
+    shape: Option<&[proto::Monitor]>,
+    to_server: bool,
+) -> Vec<Part> {
+    let bb = shape.and_then(bounds);
+    let one = |side: Side, size: (i32, i32), area: Option<Rect>| {
+        let size = match area {
+            Some(a) => shaped_size(side, p.align, t.span(side).1, (a.width(), a.height())),
+            None => size,
+        };
+        Part {
+            rect: place_against(t, size, Placement { side, ..p }),
+            side,
+            area,
+        }
+    };
+    if let (Some(n), true) = (p.split, to_server) {
+        let sides = split_sides(p.side);
+        match shape {
+            Some(list) => {
+                if let Some(pieces) = server::layout::cut(p.side, n, list) {
+                    return (0..2)
+                        .map(|k| {
+                            let a = pieces[k].area;
+                            let area = Rect {
+                                left: a.left,
+                                top: a.top,
+                                right: a.right,
+                                bottom: a.bottom,
+                            };
+                            one(sides[k], fallback, Some(area))
+                        })
+                        .collect();
+                }
+            }
+            None => {
+                let (w, h) = fallback;
+                let half = match p.side {
+                    Side::Left | Side::Right => ((w / 2).max(1), h),
+                    Side::Top | Side::Bottom => (w, (h / 2).max(1)),
+                };
+                return sides.iter().map(|&side| one(side, half, None)).collect();
+            }
+        }
+    }
+    vec![one(p.side, fallback, bb)]
 }
 
 /// Length of a `(w, h)` client along an edge on `side`.
@@ -225,9 +375,30 @@ fn anchor(
 }
 
 /// The box of every screen, `None` for one that hangs off a screen that does
-/// not exist or, through others, off itself.
-pub fn screen_rects(monitors: &[Rect], screens: &[Screen]) -> Vec<Option<Rect>> {
+/// not exist or, through others, off itself. A split screen's box is its
+/// part on its `side`, which the screens next to it hang off.
+pub fn screen_rects(monitors: &[Rect], screens: &[Screen], shapes: &Shapes) -> Vec<Option<Rect>> {
+    screen_parts(monitors, screens, shapes)
+        .iter()
+        .zip(screens)
+        .map(|(parts, s)| main_part(parts, s.placement.side).map(|p| p.rect))
+        .collect()
+}
+
+/// The part of `parts` on `side`, else the first.
+fn main_part(parts: &[Part], side: Side) -> Option<Part> {
+    parts
+        .iter()
+        .find(|p| p.side == side)
+        .or(parts.first())
+        .copied()
+}
+
+/// The parts every screen is drawn as (see [`Part`]), none for one that
+/// hangs off a screen that does not exist or, through others, off itself.
+pub fn screen_parts(monitors: &[Rect], screens: &[Screen], shapes: &Shapes) -> Vec<Vec<Part>> {
     let mut rects: Vec<Option<Rect>> = vec![None; screens.len()];
+    let mut parts: Vec<Vec<Part>> = vec![Vec::new(); screens.len()];
     for _ in 0..screens.len() {
         let mut changed = false;
         for i in 0..screens.len() {
@@ -235,7 +406,10 @@ pub fn screen_rects(monitors: &[Rect], screens: &[Screen]) -> Vec<Option<Rect>> 
                 continue;
             }
             if let Some((t, size)) = anchor(monitors, screens, &rects, i) {
-                rects[i] = Some(place_against(t, size, screens[i].placement));
+                let s = &screens[i];
+                let shape = shape_of(screens, i, shapes);
+                parts[i] = parts_against(t, size, s.placement, shape, s.of == Of::Server);
+                rects[i] = main_part(&parts[i], s.placement.side).map(|p| p.rect);
                 changed = true;
             }
         }
@@ -243,7 +417,34 @@ pub fn screen_rects(monitors: &[Rect], screens: &[Screen]) -> Vec<Option<Rect>> 
             break;
         }
     }
-    rects
+    parts
+}
+
+/// The places the client of screen `i` can be cut at for its `side`, from
+/// 1, as the monitors on each side of each: the monitors before the cut
+/// that reach it and those after it that do (numbers in the client's list).
+/// `None` when its monitors are not known.
+pub fn cut_places(
+    screens: &[Screen],
+    i: usize,
+    shapes: &Shapes,
+) -> Option<Vec<(Vec<usize>, Vec<usize>)>> {
+    let shape = shape_of(screens, i, shapes)?;
+    let side = screens[i].placement.side;
+    let mut out = Vec::new();
+    for n in 1..=crate::config::SPLIT_MAX {
+        let exits = server::layout::split_exits(side, n, shape);
+        if exits.is_empty() {
+            break;
+        }
+        let [before, _] = split_sides(side);
+        let (a, b): (Vec<_>, Vec<_>) = exits.iter().partition(|(_, s)| *s == before.opposite());
+        out.push((
+            a.into_iter().map(|(k, _)| k).collect(),
+            b.into_iter().map(|(k, _)| k).collect(),
+        ));
+    }
+    Some(out)
 }
 
 /// True when screen `i` is `k` or hangs off `k`, directly or through others:
@@ -317,7 +518,8 @@ fn offset_for(t: Rect, size: (i32, i32), side: Side, align: Align, center: i64) 
 }
 
 /// Where screen `moving` goes when its box is dropped at `dropped` (server
-/// pixels), keeping `align`: the closest edge it may be attached to. The edges
+/// pixels), keeping `align` and, next to the server, `split`: the closest
+/// edge it may be attached to. The edges
 /// are the open sides of every server monitor (the whole desktop's with one
 /// monitor) and the sides of every other client screen that does not hang off
 /// `moving`. A place where the box would cover a monitor or another box is only
@@ -328,8 +530,11 @@ pub fn snap(
     moving: usize,
     dropped: Rect,
     align: Align,
+    shapes: &Shapes,
 ) -> (Of, Placement) {
-    let rects = screen_rects(monitors, screens);
+    let rects = screen_rects(monitors, screens, shapes);
+    let shape = shape_of(screens, moving, shapes).and_then(bounds);
+    let split = screens.get(moving).and_then(|s| s.placement.split);
     let mut anchors: Vec<(Of, Option<usize>, Rect, (i32, i32))> = Vec::new();
     if monitors.len() > 1 {
         for i in 0..monitors.len() {
@@ -381,11 +586,19 @@ pub fn snap(
                 Side::Left | Side::Right => cy,
                 Side::Top | Side::Bottom => cx,
             };
+            let size = &match shape {
+                Some(a) => shaped_size(side, align, t.span(side).1, (a.width(), a.height())),
+                None => *size,
+            };
             let p = Placement {
                 side,
                 align,
                 offset: offset_for(*t, *size, side, align, center),
                 server_monitor: *server_monitor,
+                split: match of {
+                    Of::Server => split,
+                    Of::Client(_) => None,
+                },
             };
             let placed = place_against(*t, *size, p);
             let (px, py) = placed.center();
@@ -403,16 +616,26 @@ pub fn snap(
 /// Screen `i`'s placement with `align` changed, keeping its box where it is
 /// drawn when the new alignment can (offset recomputed); proportional has no
 /// offset.
-pub fn with_align(monitors: &[Rect], screens: &[Screen], i: usize, align: Align) -> Placement {
+pub fn with_align(
+    monitors: &[Rect],
+    screens: &[Screen],
+    i: usize,
+    align: Align,
+    shapes: &Shapes,
+) -> Placement {
     let p = screens[i].placement;
     let mut out = Placement { align, ..p };
     if align == Align::Proportional || p.align == Align::Proportional {
         out.offset = 0;
         return out;
     }
-    let rects = screen_rects(monitors, screens);
+    let rects = screen_rects(monitors, screens, shapes);
     let Some((t, size)) = anchor(monitors, screens, &rects, i) else {
         return out;
+    };
+    let size = match shape_of(screens, i, shapes).and_then(bounds) {
+        Some(a) => (a.width(), a.height()),
+        None => size,
     };
     let (start, len) = t.span(p.side);
     let c = along_len(p.side, size);
@@ -529,7 +752,7 @@ pub fn rename(screens: &mut [Screen], i: usize, name: &str) -> Result<(), NameEr
 /// server (right, left, top, bottom; the first monitor's sides first), else to
 /// the right of the last screen.
 pub fn add(monitors: &[Rect], screens: &mut Vec<Screen>, name: String) {
-    let rects: Vec<Rect> = screen_rects(monitors, screens)
+    let rects: Vec<Rect> = screen_rects(monitors, screens, &[])
         .into_iter()
         .flatten()
         .collect();
@@ -602,6 +825,7 @@ mod tests {
             align,
             offset,
             server_monitor,
+            split: None,
         }
     }
 
@@ -620,13 +844,13 @@ mod tests {
 
     /// `snap` for the only screen, which stays attached to the server.
     fn snap1(monitors: &[Rect], dropped: Rect, align: Align) -> Placement {
-        let (of, p) = snap(monitors, &one(Placement::default()), 0, dropped, align);
+        let (of, p) = snap(monitors, &one(Placement::default()), 0, dropped, align, &[]);
         assert_eq!(of, Of::Server);
         p
     }
 
     fn with_align1(monitors: &[Rect], p: Placement, align: Align) -> Placement {
-        with_align(monitors, &one(p), 0, align)
+        with_align(monitors, &one(p), 0, align, &[])
     }
 
     fn of(name: &str) -> Of {
@@ -649,7 +873,7 @@ mod tests {
                 Rect::new(3840, -5000, 1920, 1080),
                 Rect::new(1920, 4000, 1920, 1080),
             ] {
-                let (_, p) = snap(&monitors, &screens, 0, dropped, align);
+                let (_, p) = snap(&monitors, &screens, 0, dropped, align, &[]);
                 let r = place_against(
                     target(&monitors, p.server_monitor),
                     client_size(&monitors, p.server_monitor),
@@ -923,7 +1147,7 @@ mod tests {
             screen("x", of("y"), r),
             screen("y", of("x"), r),
         ];
-        let rects = screen_rects(&ONE, &screens);
+        let rects = screen_rects(&ONE, &screens, &[]);
         assert_eq!(rects[1], Some(Rect::new(1920, 0, 1920, 1080)));
         assert_eq!(rects[0], Some(Rect::new(2020, 1080, 1920, 1080)));
         // Proportional against b's right edge spans it.
@@ -946,13 +1170,13 @@ mod tests {
         // b dropped right of a, 200 lower: attached to a's right edge.
         let dropped = Rect::new(3840, 200, 1920, 1080);
         assert_eq!(
-            snap(&ONE, &screens, 1, dropped, Align::Top),
+            snap(&ONE, &screens, 1, dropped, Align::Top, &[]),
             (of("a"), place(Side::Right, Align::Top, 200, None))
         );
         // Dropped on top of a (where it would cover a): a's side is taken
         // instead of the server's right edge.
         let on_a = Rect::new(1960, 30, 1920, 1080);
-        let (o, p) = snap(&ONE, &screens, 1, on_a, Align::Top);
+        let (o, p) = snap(&ONE, &screens, 1, on_a, Align::Top, &[]);
         assert_eq!(o, of("a"), "{p:?}");
         // a cannot be attached to b while b hangs off a.
         let chain = vec![
@@ -965,6 +1189,7 @@ mod tests {
             0,
             Rect::new(3840 + 1920, 0, 1920, 1080),
             Align::Top,
+            &[],
         );
         assert_eq!(o, Of::Server);
     }
@@ -1085,7 +1310,7 @@ mod tests {
             of("laptop"),
             place(Side::Bottom, Align::Top, 0, None),
         ));
-        assert!(screen_rects(&ONE, &s)[1].is_some());
+        assert!(screen_rects(&ONE, &s, &[])[1].is_some());
         // Letters outside ASCII keep their case apart, as on the server.
         s.push(screen(
             "é",
@@ -1132,5 +1357,166 @@ mod tests {
         assert_eq!(target(&ONE, Some(3)), ONE[0]);
         assert_eq!(client_size(&[], None), (1920, 1080));
         assert_eq!(desk(&TWO), Rect::new(0, 0, 4480, 1440));
+    }
+
+    fn mon(x: i32, y: i32, w: u32, h: u32) -> proto::Monitor {
+        proto::Monitor { x, y, w, h }
+    }
+
+    /// The client "mac" with a 2560x1440 monitor and a 1512x982 one right of
+    /// it, bottoms lined up.
+    fn mac() -> Vec<(String, Vec<proto::Monitor>)> {
+        vec![(
+            "Mac".into(),
+            vec![mon(0, 0, 2560, 1440), mon(2560, 458, 1512, 982)],
+        )]
+    }
+
+    fn split_at(side: Side, n: u8) -> Placement {
+        Placement {
+            side,
+            split: Some(n),
+            ..Placement::default()
+        }
+    }
+
+    #[test]
+    fn a_split_client_without_known_monitors_is_drawn_in_halves() {
+        let s = vec![screen("mac", Of::Server, split_at(Side::Left, 1))];
+        let parts = screen_parts(&ONE, &s, &[]);
+        assert_eq!(
+            parts[0],
+            [
+                Part {
+                    rect: Rect::new(-960, 0, 960, 1080),
+                    side: Side::Left,
+                    area: None
+                },
+                Part {
+                    rect: Rect::new(1920, 0, 960, 1080),
+                    side: Side::Right,
+                    area: None
+                },
+            ]
+        );
+        // Its box is the part on its side, which others hang off.
+        assert_eq!(screen_rects(&ONE, &s, &[]), [Some(parts[0][0].rect)]);
+        let s = vec![screen("mac", Of::Server, split_at(Side::Bottom, 1))];
+        let parts = screen_parts(&ONE, &s, &[]);
+        assert_eq!(parts[0][0].rect, Rect::new(0, -540, 1920, 540));
+        assert_eq!(parts[0][1].rect, Rect::new(0, 1080, 1920, 540));
+    }
+
+    #[test]
+    fn a_client_with_known_monitors_is_drawn_as_they_are() {
+        // Whole: as wide for its height as the client.
+        let s = vec![screen(
+            "mac",
+            Of::Server,
+            place(Side::Left, Align::Proportional, 0, None),
+        )];
+        let parts = screen_parts(&ONE, &s, &mac());
+        assert_eq!(
+            parts[0],
+            [Part {
+                rect: Rect::new(-3054, 0, 3054, 1080),
+                side: Side::Left,
+                area: Some(Rect::new(0, 0, 4072, 1440)),
+            }]
+        );
+        // 1:1: its own size.
+        let s = vec![screen(
+            "mac",
+            Of::Server,
+            place(Side::Left, Align::Top, 0, None),
+        )];
+        assert_eq!(
+            screen_rects(&ONE, &s, &mac()),
+            [Some(Rect::new(-4072, 0, 4072, 1440))]
+        );
+        // Split: each monitor on its side, each as wide for its height as
+        // it is.
+        let s = vec![screen("mac", Of::Server, split_at(Side::Left, 1))];
+        let parts = screen_parts(&ONE, &s, &mac());
+        assert_eq!(
+            parts[0],
+            [
+                Part {
+                    rect: Rect::new(-1920, 0, 1920, 1080),
+                    side: Side::Left,
+                    area: Some(Rect::new(0, 0, 2560, 1440)),
+                },
+                Part {
+                    rect: Rect::new(1920, 0, 1662, 1080),
+                    side: Side::Right,
+                    area: Some(Rect::new(2560, 458, 1512, 982)),
+                },
+            ]
+        );
+        assert_eq!(cut_places(&s, 0, &mac()), Some(vec![(vec![0], vec![1])]));
+        // No second place: whole on its side, as the server puts it.
+        let s = vec![screen("mac", Of::Server, split_at(Side::Left, 2))];
+        let parts = screen_parts(&ONE, &s, &mac());
+        assert_eq!(parts[0].len(), 1);
+        assert_eq!(parts[0][0].side, Side::Left);
+        // Not next to the server: not split.
+        let s = vec![
+            screen("pc", Of::Server, Placement::default()),
+            screen("mac", of("pc"), split_at(Side::Right, 1)),
+        ];
+        assert_eq!(screen_parts(&ONE, &s, &mac())[1].len(), 1);
+        assert_eq!(cut_places(&s, 0, &mac()), None);
+    }
+
+    #[test]
+    fn the_only_screen_takes_the_only_clients_monitors() {
+        let only = vec![screen(
+            crate::layout_conf::DEFAULT_NAME,
+            Of::Server,
+            Placement::default(),
+        )];
+        assert!(shape_of(&only, 0, &mac()).is_some());
+        let mut two = mac();
+        two.push(("pc".into(), vec![mon(0, 0, 1920, 1080)]));
+        assert!(shape_of(&only, 0, &two).is_none());
+        let named = vec![screen("MAC", Of::Server, Placement::default())];
+        assert_eq!(shape_of(&named, 0, &two).map(<[_]>::len), Some(2));
+        let other = vec![screen("tv", Of::Server, Placement::default())];
+        assert!(shape_of(&other, 0, &two).is_none());
+        // Monitors without an area are as none.
+        let empty = vec![("tv".to_string(), vec![mon(0, 0, 0, 0)])];
+        assert!(shape_of(&other, 0, &empty).is_none());
+    }
+
+    #[test]
+    fn a_dragged_split_screen_stays_split_next_to_the_server_only() {
+        let s = vec![
+            screen(
+                "a",
+                Of::Server,
+                place(Side::Right, Align::Proportional, 0, None),
+            ),
+            screen("mac", Of::Server, split_at(Side::Left, 1)),
+        ];
+        // Dropped under the server: still split.
+        let (o, p) = snap(
+            &ONE,
+            &s,
+            1,
+            Rect::new(0, 1200, 1920, 1080),
+            Align::Proportional,
+            &[],
+        );
+        assert_eq!((o, p.side, p.split), (Of::Server, Side::Bottom, Some(1)));
+        // Dropped right of "a": next to it, not split.
+        let (o, p) = snap(
+            &ONE,
+            &s,
+            1,
+            Rect::new(3840 + 200, 0, 1920, 1080),
+            Align::Proportional,
+            &[],
+        );
+        assert_eq!((o, p.split), (of("a"), None));
     }
 }

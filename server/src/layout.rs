@@ -33,6 +33,13 @@ pub struct Placement {
     pub offset: i32,
     /// Server monitor whose side it is attached to; only next to the server.
     pub server_monitor: Option<usize>,
+    /// Puts the server between the client's monitors: they are cut in two at
+    /// the `n`th place (from 1) where a line crosses no monitor, across for
+    /// `side` left or right, down for top or bottom, and the part before the
+    /// cut goes on the server's left (top) side, the rest on its right
+    /// (bottom) side. `side` is where the whole screen goes when the monitors
+    /// cannot be cut there (see [`cut`]). Only next to the server.
+    pub split: Option<u8>,
 }
 
 impl Placement {
@@ -45,6 +52,7 @@ impl Placement {
             align: Align::Proportional,
             offset: 0,
             server_monitor: None,
+            split: None,
         }
     }
 
@@ -62,8 +70,9 @@ impl Placement {
     }
 
     /// The settings file lines (key, value) that give this placement: the
-    /// single-client keys `side`, `align`, `offset`, `server_monitor` for the
-    /// unnamed client, `client.NAME.of`, `client.NAME.side`, ... for the others.
+    /// single-client keys `side`, `align`, `offset`, `server_monitor`, `split`
+    /// for the unnamed client, `client.NAME.of`, `client.NAME.side`, ... for
+    /// the others.
     /// Defaults (next to the server, proportional, offset 0) are left out.
     pub fn config_lines(&self) -> Vec<(String, String)> {
         let key = |k: &str| match &self.name {
@@ -83,6 +92,9 @@ impl Placement {
         }
         if let Some(n) = self.server_monitor {
             lines.push((key("server_monitor"), n.to_string()));
+        }
+        if let Some(n) = self.split {
+            lines.push((key("split"), n.to_string()));
         }
         lines
     }
@@ -123,6 +135,8 @@ pub enum PlanError {
     OffsetProportional(Option<String>),
     /// The client is next to another client and names a server monitor.
     MonitorOf(Option<String>),
+    /// The client is next to another client and is split.
+    SplitOf(Option<String>),
     /// The client is next to `of`, which is not placed.
     NotPlaced { client: Option<String>, of: String },
     /// The screens the client is next to lead around, not to the server.
@@ -146,6 +160,11 @@ impl fmt::Display for PlanError {
             Self::MonitorOf(n) => write!(
                 f,
                 "client {}: server_monitor is only for a client next to the server",
+                label(n)
+            ),
+            Self::SplitOf(n) => write!(
+                f,
+                "client {}: split is only for a client next to the server",
                 label(n)
             ),
             Self::NotPlaced { client, of } => write!(
@@ -194,6 +213,10 @@ impl Plan {
             }
             if p.of.is_some() && p.server_monitor.is_some() {
                 return Err(PlanError::MonitorOf(label()));
+            }
+            let of_client = p.of.as_deref().is_some_and(|of| !same_name(of, "server"));
+            if of_client && p.split.is_some() {
+                return Err(PlanError::SplitOf(label()));
             }
         }
         let mut parent = Vec::with_capacity(placements.len());
@@ -262,16 +285,24 @@ impl Plan {
         self.parent[slot]
     }
 
-    /// Clients next to the server, in the order they are placed.
+    /// Clients next to the server, in the order they are placed. A split
+    /// client is next to two sides: its `side`, then the opposite one.
     pub fn roots(&self) -> Vec<Root> {
-        (0..self.len())
-            .filter(|&i| self.parent[i].is_none())
-            .map(|i| Root {
-                slot: i,
-                side: self.placements[i].side,
-                server_monitor: self.placements[i].server_monitor,
-            })
-            .collect()
+        let mut out = Vec::new();
+        for (i, p) in self.placements.iter().enumerate() {
+            if self.parent[i].is_some() {
+                continue;
+            }
+            let sides = [Some(p.side), p.split.map(|_| p.side.opposite())];
+            for side in sides.into_iter().flatten() {
+                out.push(Root {
+                    slot: i,
+                    side,
+                    server_monitor: p.server_monitor,
+                });
+            }
+        }
+        out
     }
 
     /// Clients on `side` of the client in `slot`, in the order they are placed.
@@ -285,6 +316,8 @@ impl Plan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Entry {
     pub slot: usize,
+    /// The side of the server the client is on there.
+    pub side: Side,
     /// The cursor position, moved onto the border.
     pub at: (i32, i32),
     pub border: Border,
@@ -317,6 +350,7 @@ pub fn probe(
         if let Some(border) = border {
             hits.push(Entry {
                 slot: root.slot,
+                side: root.side,
                 at: (x, y),
                 border,
             });
@@ -368,12 +402,188 @@ impl Monitors {
 
     /// The monitor (x, y) is on.
     pub fn at(&self, (x, y): (i32, i32)) -> Option<proto::Monitor> {
-        self.list[..self.len()].iter().copied().find(|m| {
+        self.list().iter().copied().find(|m| {
             let (x, y) = (i64::from(x), i64::from(y));
             let (mx, my) = (i64::from(m.x), i64::from(m.y));
             x >= mx && y >= my && x < mx + i64::from(m.w) && y < my + i64::from(m.h)
         })
     }
+}
+
+/// One of the two parts of a client screen cut by [`Placement::split`]: the
+/// box around its monitors, in the client's pixels, and its side that leads
+/// to the server (the cut).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Piece {
+    pub area: Rect,
+    pub door: Side,
+}
+
+impl Piece {
+    pub fn size(&self) -> Size {
+        Size {
+            w: self.area.width(),
+            h: self.area.height(),
+        }
+    }
+
+    /// `v` (client pixels) as a position within the piece.
+    pub fn to_piece(&self, v: (i32, i32)) -> (i32, i32) {
+        (v.0 - self.area.left, v.1 - self.area.top)
+    }
+
+    /// A position within the piece as client pixels.
+    pub fn to_client(&self, v: (i32, i32)) -> (i32, i32) {
+        (v.0 + self.area.left, v.1 + self.area.top)
+    }
+}
+
+/// Where `m` starts and ends across (left or right `side`) or down.
+fn span_of(side: Side, m: &proto::Monitor) -> (i64, i64) {
+    let (start, len) = match side {
+        Side::Left | Side::Right => (m.x, m.w),
+        Side::Top | Side::Bottom => (m.y, m.h),
+    };
+    (i64::from(start), i64::from(start) + i64::from(len))
+}
+
+fn clamp_i32(v: i64) -> i32 {
+    v.clamp(i32::MIN.into(), i32::MAX.into()) as i32
+}
+
+/// The box around the monitors of `monitors` numbered in `which`.
+fn bounds(monitors: &[proto::Monitor], which: &[(i64, i64, usize)]) -> Rect {
+    let mut r: Option<(i64, i64, i64, i64)> = None;
+    for &(_, _, i) in which {
+        let m = &monitors[i];
+        let (l, t) = (i64::from(m.x), i64::from(m.y));
+        let (rt, b) = (l + i64::from(m.w), t + i64::from(m.h));
+        r = Some(match r {
+            None => (l, t, rt, b),
+            Some((a, c, d, e)) => (a.min(l), c.min(t), d.max(rt), e.max(b)),
+        });
+    }
+    let (left, top, right, bottom) = r.unwrap_or_default();
+    Rect {
+        left: clamp_i32(left),
+        top: clamp_i32(top),
+        right: clamp_i32(right),
+        bottom: clamp_i32(bottom),
+    }
+}
+
+/// The monitors with an area, as (start, end, index in `monitors`) across
+/// for `side` left or right, down for top or bottom, sorted; at most
+/// [`proto::MAX_MONITORS`] of them.
+fn spans(
+    side: Side,
+    monitors: &[proto::Monitor],
+) -> ([(i64, i64, usize); proto::MAX_MONITORS], usize) {
+    let mut out = [(0, 0, 0); proto::MAX_MONITORS];
+    let mut n = 0;
+    for (i, m) in monitors.iter().enumerate() {
+        if m.w == 0 || m.h == 0 {
+            continue;
+        }
+        if n == out.len() {
+            break;
+        }
+        let (start, end) = span_of(side, m);
+        out[n] = (start, end, i);
+        n += 1;
+    }
+    out[..n].sort_unstable();
+    (out, n)
+}
+
+/// Where `n` (see [`Placement::split`]) cuts the client's `monitors` for a
+/// client on `side`: the part before the cut and the part after it. `None`
+/// where there are fewer than `n` places to cut (one monitor, monitors
+/// above each other for left or right), which leaves the screen whole.
+pub fn cut(side: Side, n: u8, monitors: &[proto::Monitor]) -> Option<[Piece; 2]> {
+    let (all, len) = spans(side, monitors);
+    let all = &all[..len];
+    let mut reach = all.first()?.1;
+    let mut cuts = 0;
+    for k in 1..all.len() {
+        if all[k].0 >= reach {
+            cuts += 1;
+            if cuts == n {
+                let (before, after) = match side {
+                    Side::Left | Side::Right => (Side::Right, Side::Left),
+                    Side::Top | Side::Bottom => (Side::Bottom, Side::Top),
+                };
+                return Some([
+                    Piece {
+                        area: bounds(monitors, &all[..k]),
+                        door: before,
+                    },
+                    Piece {
+                        area: bounds(monitors, &all[k..]),
+                        door: after,
+                    },
+                ]);
+            }
+        }
+        reach = reach.max(all[k].1);
+    }
+    None
+}
+
+/// The piece of `pieces` for the client on `side` of the server: the one
+/// before the cut on the left or top, the other on the right or bottom.
+pub fn piece_on(pieces: &[Piece; 2], side: Side) -> Piece {
+    match side {
+        Side::Left | Side::Top => pieces[0],
+        Side::Right | Side::Bottom => pieces[1],
+    }
+}
+
+/// The piece of `pieces` the client position `v` belongs to, and `v` moved
+/// into it: by the side of the cut it is on.
+pub fn piece_at(pieces: &[Piece; 2], v: (i32, i32)) -> (Piece, (i32, i32)) {
+    let [a, b] = pieces;
+    let (at, end, start) = match a.door {
+        Side::Right | Side::Left => (v.0, a.area.right, b.area.left),
+        Side::Bottom | Side::Top => (v.1, a.area.bottom, b.area.top),
+    };
+    let mid = (i64::from(end) + i64::from(start)).div_euclid(2);
+    let p = if i64::from(at) < mid { *a } else { *b };
+    (p, p.area.clamp(v.0, v.1))
+}
+
+/// The monitors of a client on `side` split at `n` (see
+/// [`Placement::split`]) whose side leads to the server, as (index in
+/// `monitors`, that side): those of each piece that reach the cut. Empty
+/// where `n` does not cut the monitors.
+pub fn split_exits(side: Side, n: u8, monitors: &[proto::Monitor]) -> Vec<(usize, Side)> {
+    let Some(pieces) = cut(side, n, monitors) else {
+        return Vec::new();
+    };
+    let (all, len) = spans(side, monitors);
+    let after_start = match pieces[1].door {
+        Side::Left => pieces[1].area.left,
+        _ => pieces[1].area.top,
+    };
+    let mut out = Vec::new();
+    for &(start, end, i) in &all[..len] {
+        let (piece, at) = if start < i64::from(after_start) {
+            (pieces[0], end)
+        } else {
+            (pieces[1], start)
+        };
+        let door = match piece.door {
+            Side::Left => piece.area.left,
+            Side::Right => piece.area.right,
+            Side::Top => piece.area.top,
+            Side::Bottom => piece.area.bottom,
+        };
+        if at == i64::from(door) {
+            out.push((i, piece.door));
+        }
+    }
+    out.sort_unstable_by_key(|&(i, _)| i);
+    out
 }
 
 /// Which placements have a connected client, shared between the session
@@ -460,8 +670,17 @@ pub enum Hop {
 /// Where the cursor at `at` on the `side` border of the client in `from` goes.
 /// A client on that side that lies against `at` wins over the screen `from` is
 /// next to. A client next to a screen that is not connected goes back to the
-/// server that way.
-pub fn hop(plan: &Plan, live: &[Option<Present>], from: usize, side: Side, at: (i32, i32)) -> Hop {
+/// server that way. A client that is `cut` (see [`cut`]) leads to the server
+/// only through the cut, which the caller sees to: its outer borders lead
+/// only to the clients next to them.
+pub fn hop(
+    plan: &Plan,
+    live: &[Option<Present>],
+    from: usize,
+    side: Side,
+    at: (i32, i32),
+    cut: bool,
+) -> Hop {
     let Some(here) = live.get(from).copied().flatten() else {
         return Hop::Server;
     };
@@ -475,7 +694,7 @@ pub fn hop(plan: &Plan, live: &[Option<Present>], from: usize, side: Side, at: (
         }
     }
     let p = &plan.placements[from];
-    if p.side.opposite() != side {
+    if cut || p.side.opposite() != side {
         return Hop::Stay;
     }
     let Some(up) = plan.parent[from] else {
@@ -549,6 +768,7 @@ mod tests {
             align: Align::Proportional,
             offset: 0,
             server_monitor: None,
+            split: None,
         }
     }
 
@@ -693,7 +913,7 @@ mod tests {
         let (plan, live) = row();
         // A's right border, row 500: B starts 100 down, so B row 400.
         assert_eq!(
-            hop(&plan, &live, 0, Side::Right, (1919, 500)),
+            hop(&plan, &live, 0, Side::Right, (1919, 500), false),
             Hop::Client {
                 slot: 1,
                 v: (0, 400)
@@ -701,37 +921,49 @@ mod tests {
         );
         // B's left border, row 400: back to A row 500 on A's right border.
         assert_eq!(
-            hop(&plan, &live, 1, Side::Left, (0, 400)),
+            hop(&plan, &live, 1, Side::Left, (0, 400), false),
             Hop::Client {
                 slot: 0,
                 v: (1919, 500)
             }
         );
         // A's left border: the server.
-        assert_eq!(hop(&plan, &live, 0, Side::Left, (0, 10)), Hop::Server);
+        assert_eq!(
+            hop(&plan, &live, 0, Side::Left, (0, 10), false),
+            Hop::Server
+        );
         // Nothing above, below or right of B, nothing above A.
-        assert_eq!(hop(&plan, &live, 1, Side::Right, (1279, 0)), Hop::Stay);
-        assert_eq!(hop(&plan, &live, 1, Side::Top, (5, 0)), Hop::Stay);
-        assert_eq!(hop(&plan, &live, 0, Side::Top, (5, 0)), Hop::Stay);
+        assert_eq!(
+            hop(&plan, &live, 1, Side::Right, (1279, 0), false),
+            Hop::Stay
+        );
+        assert_eq!(hop(&plan, &live, 1, Side::Top, (5, 0), false), Hop::Stay);
+        assert_eq!(hop(&plan, &live, 0, Side::Top, (5, 0), false), Hop::Stay);
     }
 
     #[test]
     fn rows_without_a_screen_next_to_them_do_not_cross() {
         let (plan, live) = row();
         // A rows 0..100 and 820.. have no B next to them.
-        assert_eq!(hop(&plan, &live, 0, Side::Right, (1919, 99)), Hop::Stay);
         assert_eq!(
-            hop(&plan, &live, 0, Side::Right, (1919, 100)),
+            hop(&plan, &live, 0, Side::Right, (1919, 99), false),
+            Hop::Stay
+        );
+        assert_eq!(
+            hop(&plan, &live, 0, Side::Right, (1919, 100), false),
             Hop::Client { slot: 1, v: (0, 0) }
         );
         assert_eq!(
-            hop(&plan, &live, 0, Side::Right, (1919, 819)),
+            hop(&plan, &live, 0, Side::Right, (1919, 819), false),
             Hop::Client {
                 slot: 1,
                 v: (0, 719)
             }
         );
-        assert_eq!(hop(&plan, &live, 0, Side::Right, (1919, 820)), Hop::Stay);
+        assert_eq!(
+            hop(&plan, &live, 0, Side::Right, (1919, 820), false),
+            Hop::Stay
+        );
     }
 
     #[test]
@@ -744,32 +976,44 @@ mod tests {
         .unwrap();
         let live = vec![present(1, FHD), present(2, SMALL)];
         assert_eq!(
-            hop(&plan, &live, 0, Side::Bottom, (960, 1079)),
+            hop(&plan, &live, 0, Side::Bottom, (960, 1079), false),
             Hop::Client {
                 slot: 1,
                 v: (640, 0)
             }
         );
         assert_eq!(
-            hop(&plan, &live, 1, Side::Top, (640, 0)),
+            hop(&plan, &live, 1, Side::Top, (640, 0), false),
             Hop::Client {
                 slot: 0,
                 v: (960, 1079)
             }
         );
-        assert_eq!(hop(&plan, &live, 0, Side::Top, (960, 0)), Hop::Server);
-        assert_eq!(hop(&plan, &live, 1, Side::Bottom, (5, 719)), Hop::Stay);
+        assert_eq!(
+            hop(&plan, &live, 0, Side::Top, (960, 0), false),
+            Hop::Server
+        );
+        assert_eq!(
+            hop(&plan, &live, 1, Side::Bottom, (5, 719), false),
+            Hop::Stay
+        );
     }
 
     #[test]
     fn missing_screens_are_passed_over() {
         let (plan, mut live) = row();
         live[1] = None;
-        assert_eq!(hop(&plan, &live, 0, Side::Right, (1919, 500)), Hop::Stay);
+        assert_eq!(
+            hop(&plan, &live, 0, Side::Right, (1919, 500), false),
+            Hop::Stay
+        );
         let (plan, mut live) = row();
         live[0] = None;
         // B's way back leads through A, which is gone: home to the server.
-        assert_eq!(hop(&plan, &live, 1, Side::Left, (0, 10)), Hop::Server);
+        assert_eq!(
+            hop(&plan, &live, 1, Side::Left, (0, 10), false),
+            Hop::Server
+        );
     }
 
     #[test]
@@ -799,6 +1043,7 @@ mod tests {
             hits,
             [Entry {
                 slot: 0,
+                side: Side::Right,
                 at: (1919, 40),
                 border: Border {
                     monitor: mon,
@@ -824,5 +1069,235 @@ mod tests {
         assert_eq!(live.read(), vec![None, present(7, FHD)]);
         live.set(5, None);
         assert_eq!(live.read().len(), 2);
+    }
+
+    fn mon(x: i32, y: i32, w: u32, h: u32) -> proto::Monitor {
+        proto::Monitor { x, y, w, h }
+    }
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    /// A 2560x1440 monitor with a 1512x982 one right of it, bottoms lined up.
+    fn desk() -> [proto::Monitor; 2] {
+        [mon(0, 0, 2560, 1440), mon(2560, 458, 1512, 982)]
+    }
+
+    #[test]
+    fn monitors_side_by_side_are_cut_between_them() {
+        let want = [
+            Piece {
+                area: rect(0, 0, 2560, 1440),
+                door: Side::Right,
+            },
+            Piece {
+                area: rect(2560, 458, 4072, 1440),
+                door: Side::Left,
+            },
+        ];
+        assert_eq!(cut(Side::Left, 1, &desk()), Some(want));
+        assert_eq!(cut(Side::Right, 1, &desk()), Some(want));
+        // In any order, and no second place.
+        let [a, b] = desk();
+        assert_eq!(cut(Side::Right, 1, &[b, a]), Some(want));
+        assert_eq!(cut(Side::Right, 2, &desk()), None);
+        assert_eq!(cut(Side::Right, 0, &desk()), None);
+        // For top or bottom they would be cut down: they are side by side.
+        assert_eq!(cut(Side::Top, 1, &desk()), None);
+        // One monitor, none, or one overlapping both.
+        assert_eq!(cut(Side::Right, 1, &desk()[..1]), None);
+        assert_eq!(cut(Side::Right, 1, &[]), None);
+        let across = mon(1000, 1440, 3000, 100);
+        assert_eq!(cut(Side::Right, 1, &[a, b, across]), None);
+        // Monitors without an area do not count.
+        assert_eq!(cut(Side::Right, 1, &[a, mon(5000, 0, 0, 0), b]), Some(want));
+    }
+
+    #[test]
+    fn monitors_are_cut_at_the_place_asked_for() {
+        // Two stacked on the left, a gap, then two in a row.
+        let list = [
+            mon(0, 0, 1920, 1080),
+            mon(0, 1080, 1280, 1024),
+            mon(2000, 0, 1920, 1080),
+            mon(3920, 0, 1920, 1080),
+        ];
+        assert_eq!(
+            cut(Side::Left, 1, &list),
+            Some([
+                Piece {
+                    area: rect(0, 0, 1920, 2104),
+                    door: Side::Right
+                },
+                Piece {
+                    area: rect(2000, 0, 5840, 1080),
+                    door: Side::Left
+                },
+            ])
+        );
+        assert_eq!(
+            cut(Side::Left, 2, &list),
+            Some([
+                Piece {
+                    area: rect(0, 0, 3920, 2104),
+                    door: Side::Right
+                },
+                Piece {
+                    area: rect(3920, 0, 5840, 1080),
+                    door: Side::Left
+                },
+            ])
+        );
+        assert_eq!(cut(Side::Left, 3, &list), None);
+        // Top or bottom: cut down, between the rows.
+        assert_eq!(
+            cut(Side::Bottom, 1, &list),
+            Some([
+                Piece {
+                    area: rect(0, 0, 5840, 1080),
+                    door: Side::Bottom
+                },
+                Piece {
+                    area: rect(0, 1080, 1280, 2104),
+                    door: Side::Top
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn the_exits_are_the_monitor_sides_at_the_cut() {
+        assert_eq!(
+            split_exits(Side::Left, 1, &desk()),
+            [(0, Side::Right), (1, Side::Left)]
+        );
+        let list = [
+            mon(0, 0, 1920, 1080),
+            mon(0, 1080, 1280, 1024),
+            mon(2000, 0, 1920, 1080),
+            mon(3920, 0, 1920, 1080),
+        ];
+        // The narrow monitor under the first does not reach the cut.
+        assert_eq!(
+            split_exits(Side::Right, 1, &list),
+            [(0, Side::Right), (2, Side::Left)]
+        );
+        assert_eq!(
+            split_exits(Side::Right, 2, &list),
+            [(2, Side::Right), (3, Side::Left)]
+        );
+        assert_eq!(
+            split_exits(Side::Top, 1, &list),
+            [
+                (0, Side::Bottom),
+                (1, Side::Top),
+                (2, Side::Bottom),
+                (3, Side::Bottom)
+            ]
+        );
+        assert!(split_exits(Side::Right, 1, &desk()[..1]).is_empty());
+        assert!(split_exits(Side::Right, 3, &list).is_empty());
+    }
+
+    #[test]
+    fn the_piece_of_a_position_is_by_the_side_of_the_cut() {
+        let pieces = cut(Side::Left, 1, &desk()).unwrap();
+        assert_eq!(piece_on(&pieces, Side::Left), pieces[0]);
+        assert_eq!(piece_on(&pieces, Side::Right), pieces[1]);
+        assert_eq!(piece_at(&pieces, (2559, 10)), (pieces[0], (2559, 10)));
+        // Above the laptop: moved down onto it.
+        assert_eq!(piece_at(&pieces, (3000, 10)), (pieces[1], (3000, 458)));
+    }
+
+    #[test]
+    fn a_split_client_is_next_to_both_sides_of_the_server() {
+        let plan = Plan::new(vec![
+            Placement {
+                split: Some(1),
+                ..at("mac", Some("server"), Side::Left)
+            },
+            at("pc", Some("mac"), Side::Top),
+        ])
+        .unwrap();
+        assert_eq!(
+            plan.roots(),
+            [
+                Root {
+                    slot: 0,
+                    side: Side::Left,
+                    server_monitor: None
+                },
+                Root {
+                    slot: 0,
+                    side: Side::Right,
+                    server_monitor: None
+                }
+            ]
+        );
+        assert_eq!(
+            plan.placements()[0].config_lines(),
+            [
+                ("client.mac.of".to_string(), "server".to_string()),
+                ("client.mac.side".to_string(), "left".to_string()),
+                ("client.mac.split".to_string(), "1".to_string()),
+            ]
+        );
+        assert_eq!(
+            Placement {
+                split: Some(2),
+                ..Placement::unnamed(Side::Top)
+            }
+            .config_lines(),
+            [
+                ("side".to_string(), "top".to_string()),
+                ("split".to_string(), "2".to_string()),
+            ]
+        );
+        assert_eq!(
+            Plan::new(vec![
+                at("mac", None, Side::Left),
+                Placement {
+                    split: Some(1),
+                    ..at("pc", Some("mac"), Side::Top)
+                },
+            ])
+            .map_err(|e| e.to_string()),
+            Err("client pc: split is only for a client next to the server".into())
+        );
+        // Without split, one way in, as before.
+        let plan = Plan::new(vec![at("mac", None, Side::Left)]).unwrap();
+        assert_eq!(plan.roots().len(), 1);
+    }
+
+    #[test]
+    fn the_outer_borders_of_a_cut_client_lead_only_to_its_clients() {
+        let plan = Plan::new(vec![
+            Placement {
+                split: Some(1),
+                ..at("mac", None, Side::Left)
+            },
+            at("pc", Some("mac"), Side::Top),
+        ])
+        .unwrap();
+        let live = vec![present(1, Size { w: 4072, h: 1440 }), present(2, FHD)];
+        // Its right border is the way back when whole, nowhere when cut.
+        assert_eq!(
+            hop(&plan, &live, 0, Side::Right, (4071, 900), false),
+            Hop::Server
+        );
+        assert_eq!(
+            hop(&plan, &live, 0, Side::Right, (4071, 900), true),
+            Hop::Stay
+        );
+        assert!(matches!(
+            hop(&plan, &live, 0, Side::Top, (100, 0), true),
+            Hop::Client { slot: 1, .. }
+        ));
     }
 }

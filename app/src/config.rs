@@ -11,6 +11,10 @@
 //! - `align` (`--align`): proportional (default), top, center, bottom
 //! - `offset` (`--offset`): pixels the client screen is moved along the side
 //! - `server_monitor` (`--server-monitor`): server monitor number to attach to
+//! - `split` (`--split`): puts the server between the client's monitors,
+//!   cut in two at the Nth place from the left (top) where no monitor is
+//!   crossed: one part on each side of the server, the whole screen on
+//!   `side` when they cannot be cut there (see `server::layout::Placement`)
 //! - `server` (`--server`): the client's server, HOST[:PORT]
 //! - `name` (`--name`): the client's name, sent to the server
 //! - `notify`: `on` (default) or `off`, desktop notifications about file
@@ -33,13 +37,15 @@
 //! - `reverse_wheel`: `on` or `off` (default), a client turns the wheel
 //!   the other way, up and down and left and right
 //!
-//! `side`, `align`, `offset` and `server_monitor` place one client next to the
-//! server whatever its name. More clients are placed by name, file only:
+//! `side`, `align`, `offset`, `server_monitor` and `split` place one client
+//! next to the server whatever its name. More clients are placed by name,
+//! file only:
 //!
 //! - `client.NAME.side`: left, right, top or bottom of the screen it is next to
 //! - `client.NAME.of`: that screen, `server` (default) or another client's NAME
 //! - `client.NAME.align`, `client.NAME.offset`: as `align` and `offset`
 //! - `client.NAME.server_monitor`: as `server_monitor`, next to the server only
+//! - `client.NAME.split`: as `split`, next to the server only
 //!
 //! A client whose name is not placed takes the place `side` gives, if any.
 //!
@@ -161,8 +167,10 @@ pub enum Error {
     /// No client screen is placed; the settings file at the path could
     /// place one.
     NoSide(Option<PathBuf>),
-    /// `align`, `offset` or `server_monitor` without `side`.
+    /// `align`, `offset`, `server_monitor` or `split` without `side`.
     NeedsSide(Option<PathBuf>),
+    /// A split other than 1 to [`SPLIT_MAX`].
+    BadSplit(String),
     /// `client.NAME.*` keys without `client.NAME.side`.
     NoClientSide(String),
     /// An offset with proportional align.
@@ -235,9 +243,10 @@ impl std::fmt::Display for Error {
             Error::NoSide(p) => write!(f, "--side is required{}", or_in("side", p.as_deref())),
             Error::NeedsSide(p) => write!(
                 f,
-                "align, offset and server_monitor need --side{}",
+                "align, offset, server_monitor and split need --side{}",
                 or_in("side", p.as_deref())
             ),
+            Error::BadSplit(v) => write!(f, "split {v:?} is not a number from 1 to {SPLIT_MAX}"),
             Error::NoClientSide(n) => write!(f, "client.{n}.side is required"),
             Error::OffsetNeedsAlign => f.write_str("offset needs align = top, center or bottom"),
             Error::Layout(e) => write!(f, "{e}"),
@@ -261,6 +270,7 @@ pub struct Config {
     pub align: Option<Align>,
     pub offset: Option<i32>,
     pub server_monitor: Option<usize>,
+    pub split: Option<u8>,
     pub server: Option<String>,
     pub name: Option<String>,
     /// Language of the settings window: a `Lang` code; none for the system's.
@@ -312,7 +322,11 @@ pub struct ClientKeys {
     pub align: Option<Align>,
     pub offset: Option<i32>,
     pub server_monitor: Option<usize>,
+    pub split: Option<u8>,
 }
+
+/// The largest `split`: one place fewer than the monitors a client lists.
+pub const SPLIT_MAX: u8 = proto::MAX_MONITORS as u8 - 1;
 
 /// The most characters of a client name the settings window takes new: as
 /// many as error texts and notifications show of a name the peer chose. A
@@ -526,6 +540,7 @@ impl Config {
             "align" => self.align = Some(parse_align(value)?),
             "offset" => self.offset = Some(parse_number(value)?),
             "server_monitor" => self.server_monitor = Some(parse_number(value)?),
+            "split" => self.split = Some(parse_split(value)?),
             "server" => {
                 if value.chars().any(char::is_whitespace) {
                     return Err(Error::NotHostPort(value.to_string()));
@@ -639,7 +654,7 @@ impl Config {
     fn set_profile(&mut self, name: &str, key: &str, value: &str) -> Result<(), Error> {
         let name = composed(name);
         check_profile_name(&name)?;
-        let layout_key = ["side", "align", "offset", "server_monitor"].contains(&key)
+        let layout_key = ["side", "align", "offset", "server_monitor", "split"].contains(&key)
             || key.starts_with("client.");
         if !layout_key {
             return Err(Error::UnknownKey(format!("profile.{name}.{key}")));
@@ -686,6 +701,7 @@ impl Config {
             "align" => c.align = Some(parse_align(value)?),
             "offset" => c.offset = Some(parse_number(value)?),
             "server_monitor" => c.server_monitor = Some(parse_number(value)?),
+            "split" => c.split = Some(parse_split(value)?),
             _ => return Err(Error::UnknownKey(format!("client.{name}.{prop}"))),
         }
         Ok(())
@@ -711,6 +727,7 @@ impl Config {
             align: self.align.or(under.align),
             offset: self.offset.or(under.offset),
             server_monitor: self.server_monitor.or(under.server_monitor),
+            split: self.split.or(under.split),
             server: self.server.or(under.server),
             name: self.name.or(under.name),
             language: self.language.or(under.language),
@@ -787,6 +804,13 @@ fn parse_side(v: &str) -> Result<Side, Error> {
 
 fn parse_align(v: &str) -> Result<Align, Error> {
     v.parse().map_err(|_| Error::BadAlign(v.to_string()))
+}
+
+fn parse_split(v: &str) -> Result<u8, Error> {
+    v.parse::<u8>()
+        .ok()
+        .filter(|n| (1..=SPLIT_MAX).contains(n))
+        .ok_or_else(|| Error::BadSplit(v.to_string()))
 }
 
 fn parse_number<T: std::str::FromStr>(v: &str) -> Result<T, Error>
@@ -1205,8 +1229,13 @@ fn placements(c: &Config, path: Option<&Path>) -> Result<Vec<Placement>, Error> 
             align: c.align.unwrap_or(Align::Proportional),
             offset: c.offset.unwrap_or(0),
             server_monitor: c.server_monitor,
+            split: c.split,
         });
-    } else if c.align.is_some() || c.offset.is_some() || c.server_monitor.is_some() {
+    } else if c.align.is_some()
+        || c.offset.is_some()
+        || c.server_monitor.is_some()
+        || c.split.is_some()
+    {
         return Err(Error::NeedsSide(path.map(Path::to_path_buf)));
     }
     for k in &c.clients {
@@ -1218,6 +1247,7 @@ fn placements(c: &Config, path: Option<&Path>) -> Result<Vec<Placement>, Error> 
             align: k.align.unwrap_or(Align::Proportional),
             offset: k.offset.unwrap_or(0),
             server_monitor: k.server_monitor,
+            split: k.split,
         });
     }
     if clients.is_empty() {
@@ -1426,6 +1456,7 @@ mod tests {
                 align: Some(Align::Center),
                 offset: Some(-40),
                 server_monitor: Some(1),
+                split: None,
                 server: Some("example.invalid:25000".into()),
                 name: Some("desk".into()),
                 notify: None,
@@ -2025,6 +2056,7 @@ mod tests {
             align: Align::Proportional,
             offset: 0,
             server_monitor: None,
+            split: None,
         };
         assert_eq!(
             s.clients,
@@ -2068,6 +2100,57 @@ mod tests {
         let s = server_settings(opts(&[("--side", "right")]), file, None, id()).unwrap();
         assert_eq!(s.clients[0].side, Side::Right);
         assert_eq!(s.clients[1].side, Side::Left);
+    }
+
+    #[test]
+    fn split_puts_the_server_between_a_clients_monitors() {
+        let settings = |text: &str| {
+            server_settings(
+                Config::default(),
+                parse(&format!("secret = {SECRET}\n{text}"))?,
+                None,
+                id(),
+            )
+            .map(|s| s.clients)
+        };
+        let c = settings("side = right\nsplit = 1\n").unwrap();
+        assert_eq!(
+            c,
+            [Placement {
+                split: Some(1),
+                ..Placement::unnamed(Side::Right)
+            }]
+        );
+        let c = settings("client.mac.side = left\nclient.mac.split = 15\nclient.pc.side = top\nclient.pc.of = mac\n")
+            .unwrap();
+        assert_eq!((c[0].split, c[1].split), (Some(15), None));
+        // Without it, as before.
+        let c = settings("side = right\n").unwrap();
+        assert_eq!(c, [Placement::unnamed(Side::Right)]);
+        for (text, want) in [
+            (
+                "side = right\nsplit = 0\n",
+                "line 3: split \"0\" is not a number from 1 to 15",
+            ),
+            ("side = right\nsplit = 16\n", "line 3: split \"16\""),
+            ("side = right\nsplit = -1\n", "line 3: split \"-1\""),
+            ("client.a.split = x\n", "line 2: split \"x\""),
+            (
+                "split = 1\n",
+                "align, offset, server_monitor and split need --side",
+            ),
+            (
+                "client.a.side = left\nclient.b.side = top\nclient.b.of = a\nclient.b.split = 1\n",
+                "client b: split is only for a client next to the server",
+            ),
+        ] {
+            let e = settings(text).unwrap_err().to_string();
+            assert!(e.starts_with(want), "{text:?}: {e}");
+        }
+        // Next to the server by name is next to the server.
+        assert!(
+            settings("client.a.side = left\nclient.a.of = server\nclient.a.split = 1\n").is_ok()
+        );
     }
 
     #[test]
@@ -2134,7 +2217,7 @@ mod tests {
             settings("align = top\nclient.a.side = left\n")
                 .unwrap_err()
                 .to_string(),
-            "align, offset and server_monitor need --side"
+            "align, offset, server_monitor and split need --side"
         );
         assert_eq!(
             settings("client.a.side = left\nclient.a.offset = 3\n")
@@ -2228,6 +2311,7 @@ mod tests {
                 align: Align::Proportional,
                 offset: 0,
                 server_monitor: None,
+                split: Some(2),
             },
             Placement {
                 name: Some("b-2".into()),
@@ -2236,6 +2320,7 @@ mod tests {
                 align: Align::Center,
                 offset: 12,
                 server_monitor: None,
+                split: None,
             },
         ];
         let mut text = format!("secret = {SECRET}\n");

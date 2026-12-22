@@ -274,6 +274,11 @@ enum T {
     MonitorSummary,
     WholeDesktop,
     NotHere,
+    SplitMenu,
+    SplitSummary,
+    SplitNone,
+    SplitAt,
+    SplitBetween,
     SectionConnection,
     ListenSummary,
     ServerSummary,
@@ -494,6 +499,14 @@ impl T {
             ),
             WholeDesktop => ("Whole desktop", "데스크톱 전체"),
             NotHere => ("not on this computer", "이 컴퓨터에 없음"),
+            SplitMenu => ("Split around this computer", "서버 양쪽으로 나누기"),
+            SplitSummary => (
+                "The client's monitors cut in two: one part on each side of this computer's screen",
+                "클라이언트 모니터를 둘로 나눠 이 컴퓨터 화면 양쪽에 붙입니다",
+            ),
+            SplitNone => ("Do not split", "나누지 않음"),
+            SplitAt => ("At place {n}", "{n}번째 자리에서"),
+            SplitBetween => ("Between {a} | {b}", "{a} | {b} 사이"),
             SectionConnection => ("Connection", "연결"),
             ListenSummary => (
                 "Port the server takes connections on (TCP and UDP)",
@@ -1071,6 +1084,46 @@ impl T {
                 "nicht an diesem Computer",
                 "absent de cet ordinateur",
                 "no está en este equipo",
+            ],
+            SplitMenu => [
+                "サーバーの両側に分ける",
+                "分到服务器两侧",
+                "分到伺服器兩側",
+                "Um diesen Computer aufteilen",
+                "Répartir autour de cet ordinateur",
+                "Dividir a ambos lados de este equipo",
+            ],
+            SplitSummary => [
+                "クライアントのモニターを二つに分け、このコンピューターの画面の両側に置きます",
+                "把客户端的显示器分成两部分，分别放在本机屏幕两侧",
+                "把用戶端的顯示器分成兩部分，分別放在本機螢幕兩側",
+                "Die Monitore des Clients in zwei Teile geteilt: je ein Teil auf jeder Seite des Bildschirms dieses Computers",
+                "Les écrans du client coupés en deux : une partie de chaque côté de l'écran de cet ordinateur",
+                "Los monitores del cliente partidos en dos: una parte a cada lado de la pantalla de este equipo",
+            ],
+            SplitNone => [
+                "分けない",
+                "不分开",
+                "不分開",
+                "Nicht teilen",
+                "Ne pas répartir",
+                "No dividir",
+            ],
+            SplitAt => [
+                "{n} 番目の位置で",
+                "在第 {n} 处",
+                "在第 {n} 處",
+                "An Stelle {n}",
+                "À la place {n}",
+                "En el lugar {n}",
+            ],
+            SplitBetween => [
+                "{a} | {b} の間",
+                "{a} | {b} 之间",
+                "{a} | {b} 之間",
+                "Zwischen {a} | {b}",
+                "Entre {a} | {b}",
+                "Entre {a} | {b}",
             ],
             SectionConnection => [
                 "接続",
@@ -3966,6 +4019,86 @@ fn fitting_text(
     (lines.join("\n"), f)
 }
 
+/// The name of monitor `n` of a client's list and its size, as the
+/// server's monitors are named: "Monitor n (w \u{d7} h)".
+fn client_monitor_name(n: usize, m: &proto::Monitor, lang: Lang) -> String {
+    let name = T::Monitor.text(lang).replace("{n}", &n.to_string());
+    format!("{name} ({} \u{d7} {})", m.w, m.h)
+}
+
+/// What monitor `n` of the client `name` is labelled with in a box `h`
+/// points high: the client's name, then the monitor's number and size;
+/// without the name where the three lines do not fit.
+fn monitor_label(
+    name: &str,
+    n: usize,
+    m: &proto::Monitor,
+    h: f32,
+    lang: Lang,
+) -> (String, Vec<String>) {
+    let number = T::Monitor.text(lang).replace("{n}", &n.to_string());
+    let size = format!("{} \u{d7} {}", m.w, m.h);
+    if h >= MONITOR_LABEL_H {
+        (name.to_string(), vec![number, size])
+    } else {
+        (number, vec![size])
+    }
+}
+
+/// The height a client monitor's box needs for its three lines.
+const MONITOR_LABEL_H: f32 = 48.0;
+
+/// Where screen `i` can be split (see `layout::Placement::split`), each
+/// with its label: not at all, then each place its client's monitors can
+/// be cut at, by the monitors on each side of it; without them known, the
+/// first three places by number. None of them where the server monitor
+/// it is next to has another monitor on either side of the cut (`monitors`
+/// in server pixels). The place it is split at now is among them.
+fn split_choices(
+    monitors: &[Rect],
+    screens: &[Screen],
+    i: usize,
+    shapes: &layout::Shapes,
+    lang: Lang,
+) -> Vec<(Option<u8>, String)> {
+    let mut out = vec![(None, T::SplitNone.text(lang).to_string())];
+    let at = |n: u8| T::SplitAt.text(lang).replace("{n}", &n.to_string());
+    let open = screens
+        .get(i)
+        .is_some_and(|s| match s.placement.server_monitor {
+            Some(n) if n < monitors.len() => layout::split_sides(s.placement.side)
+                .iter()
+                .all(|&side| layout::open_side(monitors, n, side)),
+            _ => true,
+        });
+    match layout::cut_places(screens, i, shapes) {
+        _ if !open => {}
+        Some(places) => {
+            let shape = layout::shape_of(screens, i, shapes).unwrap_or_default();
+            let names = |list: &[usize]| {
+                list.iter()
+                    .filter_map(|&k| Some(client_monitor_name(k, shape.get(k)?, lang)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            for (n, (a, b)) in (1..).zip(&places) {
+                let label = T::SplitBetween
+                    .text(lang)
+                    .replace("{a}", &names(a))
+                    .replace("{b}", &names(b));
+                out.push((Some(n), label));
+            }
+        }
+        None => out.extend((1..=3).map(|n| (Some(n), at(n)))),
+    }
+    if let Some(n) = screens.get(i).and_then(|s| s.placement.split)
+        && !out.iter().any(|(v, _)| *v == Some(n))
+    {
+        out.push((Some(n), at(n)));
+    }
+    out
+}
+
 /// `title` in `color` over `lines` in `weak`, each line centred in `r`
 /// and made smaller or cut short by [`fitting_text`] to fit its width; the
 /// last of `lines` are left out while they do not fit under the others.
@@ -4162,6 +4295,16 @@ fn key_label(key: &str, lang: Lang) -> &str {
             "Server",
             "Serveur",
             "Servidor",
+        ],
+        "split" => [
+            "split",
+            "나누기",
+            "分割",
+            "分开",
+            "分開",
+            "Teilen",
+            "Répartir",
+            "Dividir",
         ],
         "server_monitor" => [
             "monitor",
@@ -4445,12 +4588,22 @@ pub struct SettingsApp {
     show_secret: bool,
     /// The screen whose settings the rows below the layout box show.
     selected: usize,
-    /// The screen being dragged and its box, in window points.
-    drag: Option<(usize, egui::Rect)>,
+    /// The screen being dragged, which of its parts (see `layout::Part`),
+    /// and that box, in window points.
+    drag: Option<(usize, usize, egui::Rect)>,
     /// Where in the dragged box the pointer took hold of it.
     grab: egui::Vec2,
-    /// Where each screen's box was drawn in the last frame, in window points.
+    /// Where each screen's box was drawn in the last frame, in window points:
+    /// each part of a split one.
     screen_boxes: Vec<(usize, egui::Rect)>,
+    /// What each screen's boxes said in the last frame: the title and
+    /// lines of each.
+    #[cfg_attr(not(test), allow(dead_code))]
+    screen_labels: Vec<(usize, String, Vec<String>)>,
+    /// Each client's monitors as the running server last saw them, read
+    /// with `live` unless given (tests).
+    client_shapes: Vec<(String, Vec<proto::Monitor>)>,
+    shapes_given: bool,
     /// The name typed for a new screen, and why it was refused.
     new_name: String,
     name_error: Option<layout::NameError>,
@@ -4596,6 +4749,9 @@ impl SettingsApp {
             drag: None,
             grab: egui::Vec2::ZERO,
             screen_boxes: Vec::new(),
+            screen_labels: Vec::new(),
+            client_shapes: Vec::new(),
+            shapes_given: false,
             new_name: String::new(),
             name_error: None,
             renaming: None,
@@ -4653,6 +4809,34 @@ impl SettingsApp {
             .iter()
             .find(|(k, _)| *k == i)
             .map(|(_, r)| *r)
+    }
+
+    #[cfg(test)]
+    /// Where each part of screen `i` was drawn in the last frame.
+    pub fn screen_parts_drawn(&self, i: usize) -> Vec<egui::Rect> {
+        self.screen_boxes
+            .iter()
+            .filter(|(k, _)| *k == i)
+            .map(|(_, r)| *r)
+            .collect()
+    }
+
+    #[cfg(test)]
+    /// What the boxes of screen `i` said in the last frame.
+    pub fn screen_labels(&self, i: usize) -> Vec<(String, Vec<String>)> {
+        self.screen_labels
+            .iter()
+            .filter(|(k, _, _)| *k == i)
+            .map(|(_, t, l)| (t.clone(), l.clone()))
+            .collect()
+    }
+
+    #[cfg(test)]
+    /// Draws the clients with `shapes` as their monitors, not those of the
+    /// status file.
+    pub fn give_client_shapes(&mut self, shapes: Vec<(String, Vec<proto::Monitor>)>) {
+        self.client_shapes = shapes;
+        self.shapes_given = true;
     }
 
     pub fn can_save(&self) -> bool {
@@ -4851,6 +5035,9 @@ impl SettingsApp {
                 .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(1))
         {
             self.versions = crate::live::versions();
+            if !self.shapes_given {
+                self.client_shapes = crate::live::client_screens();
+            }
             let running = crate::live::read_running(self.lang);
             self.running_now = running.as_ref().map(|r| r.role.clone());
             // State and the other end only: the rate changes every second, and
@@ -5081,14 +5268,16 @@ impl SettingsApp {
         let lang = self.lang;
         let mons = self.rects();
         let screens = self.form.screens.clone();
-        let rects = layout::screen_rects(&mons, &screens);
+        let shapes = self.client_shapes.clone();
+        let parts = layout::screen_parts(&mons, &screens, &shapes);
+        let rects = layout::screen_rects(&mons, &screens, &shapes);
         let (cw, ch) = mons
             .iter()
             .fold((0, 0), |(w, h), m| (w.max(m.width()), h.max(m.height())));
-        let used = rects
+        let used = parts
             .iter()
             .flatten()
-            .copied()
+            .map(|p| p.rect)
             .fold(layout::desk(&mons), Rect::union);
         let world = Rect {
             left: used.left - cw / 2,
@@ -5177,57 +5366,76 @@ impl SettingsApp {
         }
 
         // Hit areas first, so a drag that started last frame keeps its box.
-        let mut boxes: Vec<(usize, egui::Rect)> = Vec::new();
-        for (i, r) in rects.iter().enumerate() {
-            let Some(r) = r else { continue };
-            let placed = to_screen(*r);
-            let hit = match self.drag {
-                Some((d, at)) if d == i => at,
-                _ => placed,
-            };
-            let resp = ui.interact(
-                hit,
-                ui.make_persistent_id(("screen", i)),
-                egui::Sense::click_and_drag(),
-            );
-            if resp.clicked() || resp.drag_started() {
-                self.selected = i;
-            }
-            if resp.drag_started() {
-                self.drag = Some((i, placed));
-                let origin = ui.input(|inp| inp.pointer.press_origin());
-                self.grab = origin.map_or(placed.size() / 2.0, |o| o - placed.min);
-            }
-            if let Some((d, at)) = self.drag.as_mut()
-                && *d == i
-            {
-                // The box follows the pointer from where it was taken hold of,
-                // also over the distance moved before egui calls it a drag.
-                match ui.input(|inp| inp.pointer.latest_pos()) {
-                    Some(pos) => *at = egui::Rect::from_min_size(pos - self.grab, at.size()),
-                    None => *at = at.translate(resp.drag_delta()),
+        let mut boxes: Vec<(usize, usize, egui::Rect)> = Vec::new();
+        for (i, screen_parts) in parts.iter().enumerate() {
+            for (k, part) in screen_parts.iter().enumerate() {
+                let placed = to_screen(part.rect);
+                let hit = match self.drag {
+                    Some((d, dk, at)) if d == i && dk == k => at,
+                    _ => placed,
+                };
+                let resp = ui.interact(
+                    hit,
+                    ui.make_persistent_id(("screen", i, k)),
+                    egui::Sense::click_and_drag(),
+                );
+                if resp.clicked() || resp.drag_started() || resp.secondary_clicked() {
+                    self.selected = i;
                 }
-                if resp.drag_stopped() || !resp.dragged() {
-                    let (of, p) = layout::snap(
-                        &mons,
-                        &screens,
-                        i,
-                        from_screen(*at),
-                        screens[i].placement.align,
-                    );
-                    self.form.screens[i].of = of;
-                    self.form.screens[i].placement = p;
-                    self.drag = None;
+                if resp.drag_started() {
+                    self.drag = Some((i, k, placed));
+                    let origin = ui.input(|inp| inp.pointer.press_origin());
+                    self.grab = origin.map_or(placed.size() / 2.0, |o| o - placed.min);
                 }
+                if let Some((d, dk, at)) = self.drag.as_mut()
+                    && *d == i
+                    && *dk == k
+                {
+                    // The box follows the pointer from where it was taken hold
+                    // of, also over the distance moved before egui calls it a
+                    // drag.
+                    match ui.input(|inp| inp.pointer.latest_pos()) {
+                        Some(pos) => *at = egui::Rect::from_min_size(pos - self.grab, at.size()),
+                        None => *at = at.translate(resp.drag_delta()),
+                    }
+                    if resp.drag_stopped() || !resp.dragged() {
+                        let (of, p) = layout::snap(
+                            &mons,
+                            &screens,
+                            i,
+                            from_screen(*at),
+                            screens[i].placement.align,
+                            &shapes,
+                        );
+                        self.form.screens[i].of = of;
+                        self.form.screens[i].placement = p;
+                        self.drag = None;
+                    }
+                }
+                if resp.hovered() || matches!(self.drag, Some((d, _, _)) if d == i) {
+                    ui.ctx().set_cursor_icon(if self.drag.is_some() {
+                        egui::CursorIcon::Grabbing
+                    } else {
+                        egui::CursorIcon::Grab
+                    });
+                }
+                if screens[i].of == Of::Server {
+                    let choices = split_choices(&mons, &screens, i, &shapes, lang);
+                    let now = screens[i].placement.split;
+                    resp.context_menu(|ui| {
+                        ui.label(egui::RichText::new(T::SplitMenu.text(lang)).strong());
+                        for (v, label) in &choices {
+                            if ui.selectable_label(now == *v, label.as_str()).clicked() {
+                                if let Some(s) = self.form.screens.get_mut(i) {
+                                    s.placement.split = *v;
+                                }
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+                boxes.push((i, k, placed));
             }
-            if resp.hovered() || matches!(self.drag, Some((d, _)) if d == i) {
-                ui.ctx().set_cursor_icon(if self.drag.is_some() {
-                    egui::CursorIcon::Grabbing
-                } else {
-                    egui::CursorIcon::Grab
-                });
-            }
-            boxes.push((i, placed));
         }
 
         // Where the dragged screen would go, and its box with the screens that
@@ -5235,10 +5443,10 @@ impl SettingsApp {
         let mut moved = egui::Vec2::ZERO;
         let mut dragged = None;
         let mut preview = None;
-        if let Some((d, at)) = self.drag
-            && let Some(r) = rects.get(d).copied().flatten()
+        if let Some((d, dk, at)) = self.drag
+            && let Some(r) = parts.get(d).and_then(|p| p.get(dk))
         {
-            moved = at.min - to_screen(r).min;
+            moved = at.min - to_screen(r.rect).min;
             dragged = Some(d);
             let (of, p) = layout::snap(
                 &mons,
@@ -5246,6 +5454,7 @@ impl SettingsApp {
                 d,
                 from_screen(at),
                 screens[d].placement.align,
+                &shapes,
             );
             let mut snapped = screens.clone();
             snapped[d].of = of;
@@ -5254,10 +5463,18 @@ impl SettingsApp {
         }
 
         // The edge the selected screen is attached to, or while one is
-        // dragged, the edge it would be attached to.
-        let (shown_screens, shown_rects, shown_i) = match &preview {
-            Some(p) => (p, layout::screen_rects(&mons, p), dragged.unwrap_or(0)),
-            None => (&screens, rects.clone(), self.selected),
+        // dragged, the edge it would be attached to; each edge of a split one.
+        let (shown_screens, shown_parts, shown_i) = match &preview {
+            Some(p) => (
+                p,
+                layout::screen_parts(&mons, p, &shapes),
+                dragged.unwrap_or(0),
+            ),
+            None => (&screens, parts.clone(), self.selected),
+        };
+        let shown_rects = match &preview {
+            Some(p) => layout::screen_rects(&mons, p, &shapes),
+            None => rects.clone(),
         };
         if let Some(s) = shown_screens.get(shown_i) {
             let anchor = match &s.of {
@@ -5268,17 +5485,28 @@ impl SettingsApp {
             };
             if let Some(t) = anchor.map(to_screen) {
                 let t = t.shrink(1.5);
-                let (a, b) = match s.placement.side {
-                    Side::Left => (t.left_top(), t.left_bottom()),
-                    Side::Right => (t.right_top(), t.right_bottom()),
-                    Side::Top => (t.left_top(), t.right_top()),
-                    Side::Bottom => (t.left_bottom(), t.right_bottom()),
-                };
                 let width = if preview.is_some() { 5.0 } else { 3.5 };
-                painter.line_segment([a, b], egui::Stroke::new(width, g.picked));
+                for part in shown_parts.get(shown_i).into_iter().flatten() {
+                    let (a, b) = match part.side {
+                        Side::Left => (t.left_top(), t.left_bottom()),
+                        Side::Right => (t.right_top(), t.right_bottom()),
+                        Side::Top => (t.left_top(), t.right_top()),
+                        Side::Bottom => (t.left_bottom(), t.right_bottom()),
+                    };
+                    painter.line_segment([a, b], egui::Stroke::new(width, g.picked));
+                }
             }
         }
-        if let Some(at) = preview.and_then(|_| dragged.and_then(|d| shown_rects[d])) {
+        let ghosts: Vec<Rect> = match (&preview, dragged) {
+            (Some(_), Some(d)) => shown_parts
+                .get(d)
+                .into_iter()
+                .flatten()
+                .map(|p| p.rect)
+                .collect(),
+            _ => Vec::new(),
+        };
+        for at in ghosts {
             let ghost = to_screen(at).shrink(1.5);
             painter.rect_filled(ghost, BOX_ROUNDING, g.picked.gamma_multiply(0.18));
             let pts = [
@@ -5292,7 +5520,8 @@ impl SettingsApp {
             painter.extend(egui::Shape::dashed_line(&pts, dash, 6.0, 4.0));
         }
         self.screen_boxes.clear();
-        for (i, placed) in boxes {
+        self.screen_labels.clear();
+        for (i, k, placed) in boxes {
             let follows = dragged.is_some_and(|d| layout::hangs_off(&screens, i, d));
             let shown = if follows {
                 placed.translate(moved)
@@ -5320,14 +5549,71 @@ impl SettingsApp {
                     egui::StrokeKind::Inside,
                 );
             }
-            box_label(
-                &painter,
-                screen,
-                &screens[i].name,
-                &[],
-                egui::Color32::WHITE,
-                g.screen_weak_text,
-            );
+            let name = &screens[i].name;
+            let part = parts[i][k];
+            match (part.area, layout::shape_of(&screens, i, &shapes)) {
+                (Some(area), Some(shape)) => {
+                    // Each of the client's monitors in this part, where it
+                    // lies in it, with its number and size.
+                    let (sx, sy) = (
+                        screen.width() / area.width().max(1) as f32,
+                        screen.height() / area.height().max(1) as f32,
+                    );
+                    for (n, m) in shape.iter().enumerate() {
+                        let Some(r) = layout::bounds(std::slice::from_ref(m)) else {
+                            continue;
+                        };
+                        let inside = r.left >= area.left
+                            && r.top >= area.top
+                            && r.right <= area.right
+                            && r.bottom <= area.bottom;
+                        if !inside {
+                            continue;
+                        }
+                        let mon = egui::Rect::from_min_max(
+                            screen.min
+                                + egui::vec2(
+                                    (r.left - area.left) as f32 * sx,
+                                    (r.top - area.top) as f32 * sy,
+                                ),
+                            screen.min
+                                + egui::vec2(
+                                    (r.right - area.left) as f32 * sx,
+                                    (r.bottom - area.top) as f32 * sy,
+                                ),
+                        );
+                        if shape.len() > 1 {
+                            painter.rect_stroke(
+                                mon.shrink(1.0),
+                                2,
+                                egui::Stroke::new(1.0, g.bezel_edge),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        let (title, lines) = monitor_label(name, n, m, mon.height(), lang);
+                        box_label(
+                            &painter,
+                            mon,
+                            &title,
+                            &lines,
+                            egui::Color32::WHITE,
+                            g.screen_weak_text,
+                        );
+                        self.screen_labels.push((i, title, lines));
+                    }
+                }
+                _ => {
+                    box_label(
+                        &painter,
+                        screen,
+                        name,
+                        &[],
+                        egui::Color32::WHITE,
+                        g.screen_weak_text,
+                    );
+                    self.screen_labels.push((i, name.clone(), Vec::new()));
+                }
+            }
             self.screen_boxes.push((i, shown));
         }
         painter.set(stands_at, egui::Shape::Vec(stands));
@@ -5549,6 +5835,7 @@ impl SettingsApp {
                 let monitors = self.monitors.clone();
                 let as_one = self.monitors_as_one;
                 let screens_now = self.form.screens.clone();
+                let shapes = self.client_shapes.clone();
                 let selected = &mut self.selected;
                 let new_name = &mut self.new_name;
                 let name_error = &mut self.name_error;
@@ -5735,7 +6022,7 @@ impl SettingsApp {
                             });
                     });
                     if align != p.align {
-                        *p = layout::with_align(&mons, &screens_now, i, align);
+                        *p = layout::with_align(&mons, &screens_now, i, align, &shapes);
                     }
                     let proportional = p.align == Align::Proportional;
                     let summary = if proportional {
@@ -5787,6 +6074,24 @@ impl SettingsApp {
                             if sel != p.server_monitor {
                                 *p = layout::on_monitor(&mons, *p, sel);
                             }
+                        });
+                    }
+                    if to_server {
+                        let choices = split_choices(&mons, &screens_now, i, &shapes, lang);
+                        row(ui, w, "split", t(T::SplitSummary), None, |ui| {
+                            let shown = choices
+                                .iter()
+                                .find(|(v, _)| *v == p.split)
+                                .map_or("", |(_, l)| l.as_str());
+                            pick("split")
+                                .width(INPUT_WIDTH)
+                                .truncate()
+                                .selected_text(shown)
+                                .show_ui(ui, |ui| {
+                                    for (v, label) in &choices {
+                                        ui.selectable_value(&mut p.split, *v, label.as_str());
+                                    }
+                                });
                         });
                     }
                 });
@@ -9055,6 +9360,7 @@ mod tests {
                     align: Align::Center,
                     offset: -40,
                     server_monitor: Some(1),
+                    split: None,
                 },
             }],
             profile: config::DEFAULT_PROFILE.into(),
@@ -9842,6 +10148,7 @@ mod tests {
             ("align", Some("center".into())),
             ("offset", Some("-40".into())),
             ("server_monitor", Some("1".into())),
+            ("split", None),
         ];
         assert_eq!(owned(&c), want);
         // Proportional writes offset 0, which the server requires.
@@ -10813,6 +11120,7 @@ mod tests {
             align: Align::Top,
             offset: 0,
             server_monitor: Some(1),
+            split: None,
         };
         let ctx = egui::Context::default();
         frame(&ctx, &mut app, vec![]);
@@ -11252,6 +11560,257 @@ mod tests {
         assert_eq!(cfg.align, Some(Align::Top));
         assert_eq!(cfg.offset, Some(p.offset));
         assert_eq!(cfg.secret.as_deref(), Some(SECRET));
+    }
+
+    /// A 2560x1440 monitor with a 1512x982 one right of it, bottoms lined
+    /// up, as a macOS client lists them: the client of the single-client
+    /// keys.
+    fn desk_shapes() -> Vec<(String, Vec<proto::Monitor>)> {
+        vec![(
+            layout_conf::DEFAULT_NAME.into(),
+            vec![
+                proto::Monitor {
+                    x: 0,
+                    y: 0,
+                    w: 2560,
+                    h: 1440,
+                },
+                proto::Monitor {
+                    x: 2560,
+                    y: 458,
+                    w: 1512,
+                    h: 982,
+                },
+            ],
+        )]
+    }
+
+    /// [`server_app`] with its client left of the whole desktop, drawn with
+    /// `shapes`.
+    fn left_app(
+        path: &Path,
+        shapes: Vec<(String, Vec<proto::Monitor>)>,
+    ) -> (egui::Context, SettingsApp) {
+        let (ctx, mut app) = server_app(path);
+        app.give_client_shapes(shapes);
+        app.form_mut().screens[0].placement = Placement {
+            side: Side::Left,
+            ..Placement::default()
+        };
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![]);
+        (ctx, app)
+    }
+
+    /// Right-clicks screen `i`'s first box: the entries of the menu that
+    /// opens under its heading, top first.
+    fn right_click_screen(ctx: &egui::Context, app: &mut SettingsApp, i: usize) -> Vec<egui::Rect> {
+        let at = app.screen_box(i).expect("box drawn").center();
+        frame(ctx, app, vec![egui::Event::PointerMoved(at)]);
+        let before = ctx.interactive_rects_last_pass();
+        let right = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(ctx, app, vec![right(true)]);
+        frame(ctx, app, vec![right(false)]);
+        frame(ctx, app, vec![]);
+        frame(ctx, app, vec![]);
+        let mut items: Vec<egui::Rect> = ctx
+            .interactive_rects_last_pass()
+            .into_iter()
+            .filter(|r| !before.contains(r) && r.height() < 40.0)
+            .collect();
+        items.sort_by(|a, b| a.top().total_cmp(&b.top()));
+        // The entries are lined up under the menu's heading, a line of text
+        // lower than they are; what else turned up (the saved notice) is
+        // elsewhere.
+        let Some(last) = items.last().copied() else {
+            return items;
+        };
+        items.retain(|r| r.left() == last.left() && r.height() > last.height() * 0.75);
+        items
+    }
+
+    /// Clicks `at` with the left button.
+    fn click(ctx: &egui::Context, app: &mut SettingsApp, at: egui::Pos2) {
+        frame(ctx, app, vec![egui::Event::PointerMoved(at)]);
+        frame(ctx, app, vec![button(at, true)]);
+        frame(ctx, app, vec![button(at, false)]);
+        frame(ctx, app, vec![]);
+        frame(ctx, app, vec![]);
+    }
+
+    #[test]
+    fn the_menu_of_a_client_without_known_monitors_splits_it_in_half() {
+        let (path, dir) = temp_conf("split-half");
+        let (ctx, mut app) = left_app(&path, Vec::new());
+        let whole = app.screen_parts_drawn(0);
+        assert_eq!(whole.len(), 1);
+        assert_eq!(
+            app.screen_labels(0),
+            [(layout_conf::DEFAULT_NAME.to_string(), Vec::new())]
+        );
+        // Do not split, at place 1, 2, 3.
+        let items = right_click_screen(&ctx, &mut app, 0);
+        assert_eq!(items.len(), 4, "{items:?}");
+        click(&ctx, &mut app, items[1].center());
+        assert_eq!(app.form().screens[0].placement.split, Some(1));
+        let parts = app.screen_parts_drawn(0);
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        // Halves of the whole box, one on each side of this computer.
+        for p in &parts {
+            assert!(
+                (p.width() * 2.0 - whole[0].width()).abs() < 3.0,
+                "{p:?} {whole:?}"
+            );
+        }
+        assert!(parts[0].right() <= whole[0].right() + 1.0, "{parts:?}");
+        assert!(parts[1].left() > whole[0].right() + 50.0, "{parts:?}");
+        // Saved as the single-client key.
+        assert!(app.save(), "{:?}", app.error());
+        let cfg = config::load(&path).unwrap();
+        assert_eq!((cfg.side, cfg.split), (Some(Side::Left), Some(1)));
+        // And back to whole from the menu.
+        let items = right_click_screen(&ctx, &mut app, 0);
+        click(&ctx, &mut app, items[0].center());
+        assert_eq!(app.form().screens[0].placement.split, None);
+        assert_eq!(app.screen_parts_drawn(0).len(), 1);
+        assert!(app.save(), "{:?}", app.error());
+        assert_eq!(config::load(&path).unwrap().split, None);
+        remove(&path, &dir);
+    }
+
+    #[test]
+    fn a_client_with_known_monitors_is_drawn_and_split_by_them() {
+        let (path, dir) = temp_conf("split-known");
+        let (ctx, mut app) = left_app(&path, desk_shapes());
+        // Whole: one box as wide for its height as the client's screen, with
+        // each monitor named in it.
+        let whole = app.screen_parts_drawn(0);
+        assert_eq!(whole.len(), 1);
+        let ratio = whole[0].width() / whole[0].height();
+        assert!((ratio / (4072.0 / 1440.0) - 1.0).abs() < 0.05, "{whole:?}");
+        let labels = app.screen_labels(0);
+        let said = |want: &[&str]| {
+            labels.iter().any(|(t, l)| {
+                let all: Vec<&str> = std::iter::once(t.as_str())
+                    .chain(l.iter().map(String::as_str))
+                    .collect();
+                want.iter().all(|w| all.contains(w))
+            })
+        };
+        assert_eq!(labels.len(), 2, "{labels:?}");
+        assert!(said(&["Monitor 0", "2560 \u{d7} 1440"]), "{labels:?}");
+        assert!(said(&["Monitor 1", "1512 \u{d7} 982"]), "{labels:?}");
+        // The menu names the one place to cut by its monitors.
+        let screens = app.form().screens.clone();
+        let mons: Vec<Rect> = two_monitors().iter().map(|m| m.rect).collect();
+        assert_eq!(
+            split_choices(&mons, &screens, 0, &desk_shapes(), Lang::En),
+            [
+                (None, "Do not split".to_string()),
+                (
+                    Some(1),
+                    "Between Monitor 0 (2560 \u{d7} 1440) | Monitor 1 (1512 \u{d7} 982)"
+                        .to_string()
+                ),
+            ]
+        );
+        assert_eq!(
+            split_choices(&mons, &screens, 0, &desk_shapes(), Lang::Ko)[1].1,
+            "모니터 0 (2560 \u{d7} 1440) | 모니터 1 (1512 \u{d7} 982) 사이"
+        );
+        let items = right_click_screen(&ctx, &mut app, 0);
+        assert_eq!(items.len(), 2, "{items:?}");
+        click(&ctx, &mut app, items[1].center());
+        assert_eq!(app.form().screens[0].placement.split, Some(1));
+        // The big monitor left of this computer, the laptop right of it,
+        // each drawn as its own shape and still named.
+        let parts = app.screen_parts_drawn(0);
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        let r0 = parts[0].width() / parts[0].height();
+        let r1 = parts[1].width() / parts[1].height();
+        assert!((r0 / (2560.0 / 1440.0) - 1.0).abs() < 0.05, "{parts:?}");
+        assert!((r1 / (1512.0 / 982.0) - 1.0).abs() < 0.05, "{parts:?}");
+        assert!(parts[1].left() > parts[0].right() + 50.0, "{parts:?}");
+        let labels = app.screen_labels(0);
+        assert_eq!(labels.len(), 2, "{labels:?}");
+        assert!(
+            labels[0].0.contains("Monitor 0") || labels[0].1.contains(&"Monitor 0".to_string())
+        );
+        assert!(
+            labels[1].0.contains("Monitor 1") || labels[1].1.contains(&"Monitor 1".to_string())
+        );
+        remove(&path, &dir);
+    }
+
+    #[test]
+    fn a_monitor_label_keeps_its_number_and_size_where_the_name_does_not_fit() {
+        let m = proto::Monitor {
+            x: 0,
+            y: 0,
+            w: 2560,
+            h: 1440,
+        };
+        assert_eq!(
+            monitor_label("mac", 0, &m, MONITOR_LABEL_H, Lang::En),
+            (
+                "mac".to_string(),
+                vec!["Monitor 0".to_string(), "2560 \u{d7} 1440".to_string()]
+            )
+        );
+        assert_eq!(
+            monitor_label("mac", 1, &m, MONITOR_LABEL_H - 1.0, Lang::Ko),
+            ("모니터 1".to_string(), vec!["2560 \u{d7} 1440".to_string()])
+        );
+        for lang in Lang::ALL {
+            let (t, l) = monitor_label("mac", 3, &m, MONITOR_LABEL_H, lang);
+            assert_eq!(t, "mac");
+            assert!(l[0].contains('3'), "{lang:?}: {l:?}");
+        }
+    }
+
+    #[test]
+    fn a_split_is_not_offered_where_a_server_monitor_lies_on_either_side() {
+        let p = |side, server_monitor| Placement {
+            side,
+            server_monitor,
+            ..Placement::default()
+        };
+        let mons: Vec<Rect> = two_monitors().iter().map(|m| m.rect).collect();
+        let one = |pl| {
+            vec![Screen {
+                name: "mac".into(),
+                of: Of::Server,
+                placement: pl,
+            }]
+        };
+        // Monitor 1 has monitor 0 on its left; top and bottom are open.
+        assert_eq!(
+            split_choices(&mons, &one(p(Side::Right, Some(1))), 0, &[], Lang::En).len(),
+            1
+        );
+        assert_eq!(
+            split_choices(&mons, &one(p(Side::Top, Some(1))), 0, &[], Lang::En).len(),
+            4
+        );
+        assert_eq!(
+            split_choices(&mons, &one(p(Side::Right, None)), 0, &[], Lang::En).len(),
+            4
+        );
+        // One split where it cannot be shows still, by its number.
+        let mut split = p(Side::Right, Some(1));
+        split.split = Some(5);
+        assert_eq!(
+            split_choices(&mons, &one(split), 0, &[], Lang::En),
+            [
+                (None, "Do not split".to_string()),
+                (Some(5), "At place 5".to_string())
+            ]
+        );
     }
 
     #[test]
