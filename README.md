@@ -45,6 +45,35 @@ not work with Synergy, Deskflow or Input Leap.
 
 ## How it differs
 
+| | Floe | Deskflow | Input Leap | Lan Mouse | Mouse Without Borders | Synergy |
+|---|---|---|---|---|---|---|
+| Windows | Yes | Yes | Yes | Yes | Yes | Yes |
+| macOS | Yes | Yes | Yes | Yes | No | Yes |
+| Linux on X11 | Yes | Yes | Yes | Receiving side only | No | Yes |
+| Linux on Wayland | GNOME 46+, KDE Plasma 6.1+, wlroots | GNOME 46+, KDE Plasma 6.1+ | Yes | GNOME 45+, KDE Plasma 6.1+, wlroots | No | GNOME 46+, KDE Plasma 6.1+ |
+| Cursor latency, 1000 Hz median: clean / 1% loss | 0.37 / 2.08 ms | 0.61 / 3.32 ms | Not measured | 0.42 / 6.07 ms | Not measured | Not measured |
+| Clipboard | Text, images | Text, images | Text, images | No | Text, images | Text, images |
+| Files | Copy and paste, or drag across the edge | No | Drag, on Windows and macOS | No | One file: copy (up to 100 MB) or drag | Synergy 4 Plus and Max |
+| Encryption | Always on; pairing secret (CPace) | TLS, on by default | TLS, on by default | DTLS, always on | AES-GCM, shared security key | TLS in Synergy 3 Plus and Max |
+| License, price | Apache-2.0, free | GPL-2.0, free | GPL-2.0, free | GPL-3.0, free | MIT, free (part of PowerToys) | Paid: Synergy 3 from $49, once |
+
+- Checked in December 2026 against Floe 0.3.0, Deskflow 1.27.0, Input Leap
+  3.0.3, Lan Mouse 0.11.0, PowerToys 0.103 and the Synergy website, from each
+  project's README, documentation and source. The Synergy column is Synergy 3
+  unless another version is named. Input Leap's repository is archived, and
+  Synergy 4 is in early access.
+- Latency is measured as in the chart below; the second number is with 1%
+  loss and 2 ms jitter. Input Leap, Mouse Without Borders and Synergy were not
+  measured.
+- Clipboard on Wayland: Floe needs KDE Plasma 6.6 on a client and 6.7 on a
+  server, and a GNOME server up to 50 has none. Deskflow needs GNOME 50+ or
+  KDE Plasma 6.7.1+, Input Leap has none, and Synergy 3 has it from 3.7.1.
+- Left out, as they were not checked for every tool: whether each move of a
+  1000 Hz mouse is sent on its own, and putting a client's monitors on both
+  sides of the server. Floe does both.
+
+Against Deskflow and Lan Mouse in more detail:
+
 | | Deskflow (and Synergy, built on it) | Lan Mouse | Floe |
 |---|---|---|---|
 | Cursor moves | TCP: one late packet holds up every move behind it | UDP (DTLS), each move as a step; a lost step is lost | UDP, each move as the new position; a late or lost packet holds nothing up |
@@ -487,3 +516,7 @@ A `make` build skips the signature check on updates. Set `FLOE_LATEST` to a
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
+
+---
+
+<p align="center">If Floe is useful to you, please star it on GitHub. It helps others find Floe.</p>

@@ -45,6 +45,33 @@
 
 ## 무엇이 다른가
 
+| | Floe | Deskflow | Input Leap | Lan Mouse | Mouse Without Borders | Synergy |
+|---|---|---|---|---|---|---|
+| Windows | 지원 | 지원 | 지원 | 지원 | 지원 | 지원 |
+| macOS | 지원 | 지원 | 지원 | 지원 | 미지원 | 지원 |
+| X11의 Linux | 지원 | 지원 | 지원 | 받는 쪽만 | 미지원 | 지원 |
+| Wayland의 Linux | GNOME 46+, KDE Plasma 6.1+, wlroots | GNOME 46+, KDE Plasma 6.1+ | 지원 | GNOME 45+, KDE Plasma 6.1+, wlroots | 미지원 | GNOME 46+, KDE Plasma 6.1+ |
+| 커서 지연, 1000Hz 중앙값: 깨끗한 네트워크 / 손실 1% | 0.37 / 2.08ms | 0.61 / 3.32ms | 측정 안 함 | 0.42 / 6.07ms | 측정 안 함 | 측정 안 함 |
+| 클립보드 | 텍스트, 이미지 | 텍스트, 이미지 | 텍스트, 이미지 | 없음 | 텍스트, 이미지 | 텍스트, 이미지 |
+| 파일 | 복사해 붙여넣기, 가장자리 너머로 끌어 놓기 | 없음 | 끌어 놓기(Windows, macOS) | 없음 | 파일 하나: 복사(100MB까지)나 끌어 놓기 | Synergy 4 Plus, Max |
+| 암호화 | 항상 켜짐. 페어링 시크릿(CPace) | TLS, 기본으로 켜짐 | TLS, 기본으로 켜짐 | DTLS, 항상 켜짐 | AES-GCM, 공유 보안 키 | Synergy 3 Plus, Max에서 TLS |
+| 라이선스, 가격 | Apache-2.0, 무료 | GPL-2.0, 무료 | GPL-2.0, 무료 | GPL-3.0, 무료 | MIT, 무료(PowerToys에 포함) | 유료: Synergy 3 $49부터, 한 번 결제 |
+
+- 2026년 12월에 Floe 0.3.0, Deskflow 1.27.0, Input Leap 3.0.3, Lan Mouse 0.11.0,
+  PowerToys 0.103과 Synergy 웹사이트를 각 프로젝트의 README, 문서, 소스로
+  확인했습니다. Synergy 열은 다른 버전을 적지 않았으면 Synergy 3입니다. Input
+  Leap 저장소는 보관(archived) 상태이고, Synergy 4는 얼리 액세스입니다.
+- 지연은 아래 그래프와 같은 측정이고, 뒤의 수는 손실 1%·흔들림 2ms입니다. Input
+  Leap, Mouse Without Borders, Synergy는 재지 않았습니다.
+- Wayland의 클립보드: Floe는 클라이언트가 KDE Plasma 6.6, 서버가 6.7부터이고,
+  GNOME 50까지의 서버에는 없습니다. Deskflow는 GNOME 50 이상이나 KDE Plasma
+  6.7.1 이상이 필요하고, Input Leap에는 없고, Synergy 3은 3.7.1부터 됩니다.
+- 모든 도구에서 확인하지 못해 표에서 뺀 것: 1000Hz 마우스의 움직임을 하나씩 따로
+  보내는지, 클라이언트의 모니터를 서버 양쪽에 나눠 둘 수 있는지. Floe는 둘 다
+  합니다.
+
+Deskflow, Lan Mouse와 더 자세히 비교하면 이렇습니다.
+
 | | Deskflow(와 그 기반의 Synergy) | Lan Mouse | Floe |
 |---|---|---|---|
 | 커서 이동 | TCP. 패킷 하나가 늦으면 뒤의 이동이 모두 기다림 | UDP(DTLS), 이동마다 움직인 만큼(step). 잃은 step은 사라짐 | UDP, 이동마다 새 위치. 늦거나 잃은 패킷이 뒤를 막지 않음 |
@@ -448,3 +475,7 @@ latest release API 형식의 `file://` JSON(내려받기 URL도 `file://`)을 �
 ## 라이선스
 
 Apache License 2.0. [LICENSE](LICENSE)를 보세요.
+
+---
+
+<p align="center">Floe가 도움이 됐다면 GitHub에서 스타를 눌러 주세요. 다른 사람이 Floe를 찾는 데 도움이 됩니다.</p>

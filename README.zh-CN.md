@@ -42,6 +42,32 @@ Input Leap 混用。
 
 ## 有何不同
 
+| | Floe | Deskflow | Input Leap | Lan Mouse | Mouse Without Borders | Synergy |
+|---|---|---|---|---|---|---|
+| Windows | 支持 | 支持 | 支持 | 支持 | 支持 | 支持 |
+| macOS | 支持 | 支持 | 支持 | 支持 | 不支持 | 支持 |
+| X11 上的 Linux | 支持 | 支持 | 支持 | 仅接收端 | 不支持 | 支持 |
+| Wayland 上的 Linux | GNOME 46+、KDE Plasma 6.1+、wlroots | GNOME 46+、KDE Plasma 6.1+ | 支持 | GNOME 45+、KDE Plasma 6.1+、wlroots | 不支持 | GNOME 46+、KDE Plasma 6.1+ |
+| 光标延迟，1000 Hz 中位数：干净网络 / 1% 丢包 | 0.37 / 2.08 ms | 0.61 / 3.32 ms | 未测量 | 0.42 / 6.07 ms | 未测量 | 未测量 |
+| 剪贴板 | 文本、图片 | 文本、图片 | 文本、图片 | 无 | 文本、图片 | 文本、图片 |
+| 文件 | 复制粘贴，或拖过屏幕边缘 | 无 | 拖放（Windows、macOS） | 无 | 仅单个文件：复制（最大 100 MB）或拖放 | Synergy 4 Plus、Max |
+| 加密 | 始终开启；配对密钥（CPace） | TLS，默认开启 | TLS，默认开启 | DTLS，始终开启 | AES-GCM，共享安全密钥 | Synergy 3 Plus、Max 提供 TLS |
+| 许可证、价格 | Apache-2.0，免费 | GPL-2.0，免费 | GPL-2.0，免费 | GPL-3.0，免费 | MIT，免费（PowerToys 的一部分） | 付费：Synergy 3 起价 $49，一次性购买 |
+
+- 2026 年 12 月对照 Floe 0.3.0、Deskflow 1.27.0、Input Leap 3.0.3、Lan Mouse
+  0.11.0、PowerToys 0.103 和 Synergy 官网，根据各项目的 README、文档和源代码核实。
+  Synergy 一列除非注明其他版本，均指 Synergy 3。Input Leap 的仓库已归档，
+  Synergy 4 处于抢先体验阶段。
+- 延迟与下方图表是同一次测量，第二个数是 1% 丢包加 2 ms 抖动时的结果。Input Leap、
+  Mouse Without Borders 和 Synergy 未测量。
+- Wayland 上的剪贴板：Floe 要求客户端为 KDE Plasma 6.6 及以上、服务端为 6.7 及以上，
+  GNOME 50 及以下的服务端没有剪贴板。Deskflow 需要 GNOME 50+ 或 KDE Plasma 6.7.1+，
+  Input Leap 不支持，Synergy 3 从 3.7.1 开始支持。
+- 因未能在所有工具上核实而未列入表格的项：1000 Hz 鼠标的每次移动是否单独发送，
+  以及能否把客户端的显示器分放在服务端两侧。Floe 两者都支持。
+
+与 Deskflow 和 Lan Mouse 更详细的对比：
+
 | | Deskflow（及基于它的 Synergy） | Lan Mouse | Floe |
 |---|---|---|---|
 | 光标移动 | TCP；一个包迟到，后面的移动都要等 | UDP（DTLS），每次发送位移（step）；丢包的位移就此丢失 | UDP，每次发送新位置；迟到或丢失的包不拖住后面 |
@@ -400,3 +426,7 @@ Debian 12 容器中构建，Linux 程序在 Debian 11 容器中构建，macOS �
 ## 许可证
 
 Apache License 2.0。见 [LICENSE](LICENSE)。
+
+---
+
+<p align="center">如果 Floe 对你有帮助，请在 GitHub 上给它点个 Star。这能帮助更多人发现 Floe。</p>

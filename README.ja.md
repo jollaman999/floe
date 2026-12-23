@@ -47,6 +47,35 @@
 
 ## 何が違うか
 
+| | Floe | Deskflow | Input Leap | Lan Mouse | Mouse Without Borders | Synergy |
+|---|---|---|---|---|---|---|
+| Windows | 対応 | 対応 | 対応 | 対応 | 対応 | 対応 |
+| macOS | 対応 | 対応 | 対応 | 対応 | 非対応 | 対応 |
+| X11 上の Linux | 対応 | 対応 | 対応 | 受信側のみ | 非対応 | 対応 |
+| Wayland 上の Linux | GNOME 46+、KDE Plasma 6.1+、wlroots | GNOME 46+、KDE Plasma 6.1+ | 対応 | GNOME 45+、KDE Plasma 6.1+、wlroots | 非対応 | GNOME 46+、KDE Plasma 6.1+ |
+| カーソルの遅延、1000 Hz の中央値: きれいなネットワーク / 損失 1% | 0.37 / 2.08 ms | 0.61 / 3.32 ms | 未測定 | 0.42 / 6.07 ms | 未測定 | 未測定 |
+| クリップボード | テキスト、画像 | テキスト、画像 | テキスト、画像 | なし | テキスト、画像 | テキスト、画像 |
+| ファイル | コピー＆ペースト、端をまたいだドラッグ | なし | ドラッグ(Windows、macOS) | なし | 1 ファイルのみ: コピー(100 MB まで)かドラッグ | Synergy 4 Plus、Max |
+| 暗号化 | 常に有効。ペアリングの秘密(CPace) | TLS、デフォルトで有効 | TLS、デフォルトで有効 | DTLS、常に有効 | AES-GCM、共有のセキュリティキー | Synergy 3 Plus、Max で TLS |
+| ライセンス、価格 | Apache-2.0、無料 | GPL-2.0、無料 | GPL-2.0、無料 | GPL-3.0、無料 | MIT、無料(PowerToys に含まれる) | 有料: Synergy 3 は $49 から、買い切り |
+
+- 2026 年 12 月に、Floe 0.3.0、Deskflow 1.27.0、Input Leap 3.0.3、Lan Mouse
+  0.11.0、PowerToys 0.103 と Synergy のウェブサイトを、各プロジェクトの README、
+  ドキュメント、ソースで確認しました。Synergy の列は、別のバージョンを書いて
+  いなければ Synergy 3 です。Input Leap のリポジトリはアーカイブ済みで、
+  Synergy 4 はアーリーアクセスです。
+- 遅延は下のグラフと同じ測定で、後ろの数は損失 1%・揺らぎ 2 ms のときです。
+  Input Leap、Mouse Without Borders、Synergy は測っていません。
+- Wayland でのクリップボード: Floe はクライアントが KDE Plasma 6.6、サーバーが
+  6.7 から使え、GNOME 50 までのサーバーにはありません。Deskflow は GNOME 50
+  以降か KDE Plasma 6.7.1 以降が必要で、Input Leap にはなく、Synergy 3 は
+  3.7.1 から使えます。
+- すべてのツールで確認できなかったため表から外したもの: 1000 Hz のマウスの
+  動きを 1 つずつ送るか、クライアントのモニターをサーバーの両側に分けて置けるか。
+  Floe はどちらもできます。
+
+Deskflow、Lan Mouse とさらに詳しく比べると次のとおりです。
+
 | | Deskflow(とそれを土台にした Synergy) | Lan Mouse | Floe |
 |---|---|---|---|
 | カーソルの移動 | TCP。パケットが 1 つ遅れると後ろの移動がすべて待たされる | UDP(DTLS)、移動ごとに差分(step)。失われた差分はそのまま失われる | UDP、移動ごとに新しい位置。遅れたり失われたりしたパケットが後ろを止めない |
@@ -476,3 +505,7 @@ GitHub の latest release API と同じ形式の `file://` の JSON(ダウンロ
 ## ライセンス
 
 Apache License 2.0。[LICENSE](LICENSE) を参照してください。
+
+---
+
+<p align="center">Floe が役に立ったら、GitHub でスターを付けてください。ほかの人が Floe を見つけやすくなります。</p>
