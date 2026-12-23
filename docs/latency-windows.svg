@@ -1,9 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="931" height="574" viewBox="0 0 931 574" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="Cursor latency of Floe, Deskflow and Lan Mouse from a Windows server">
-<rect x="0.5" y="0.5" width="930" height="573" rx="10" fill="#ffffff" stroke="#d0d7de"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="943" height="574" viewBox="0 0 943 574" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-label="Cursor latency of Floe, Deskflow and Lan Mouse from a Windows server">
+<rect x="0.5" y="0.5" width="942" height="573" rx="10" fill="#ffffff" stroke="#d0d7de"/>
 <text x="24" y="40" font-size="20" font-weight="600" fill="#191919">Cursor latency from a Windows server, mouse move to client cursor (lower is better)</text>
 <text x="24" y="62" font-size="13" fill="#666666">Per-event time from injecting a motion on the server to the client cursor reaching it, in milliseconds</text>
 <rect x="24" y="80" width="12" height="12" rx="2" fill="#257de0"/>
-<text x="42" y="90" font-size="13" fill="#191919">Floe 0.2.0</text>
+<text x="42" y="90" font-size="13" fill="#191919">Floe 0.3.0</text>
 <rect x="133.59546875" y="80" width="12" height="12" rx="2" fill="#f47230"/>
 <text x="151.59546875" y="90" font-size="13" fill="#191919">Deskflow 1.27.0</text>
 <rect x="281.33515625" y="80" width="12" height="12" rx="2" fill="#00b894"/>
@@ -23,91 +23,93 @@
 <line x1="157.99625000000003" y1="160" x2="157.99625000000003" y2="250" stroke="#bdbdbd" stroke-width="1"/>
 <text x="377.99625000000003" y="281" font-size="11" text-anchor="end" fill="#666666">milliseconds</text>
 <text x="143.99625000000003" y="182.5" font-size="13" text-anchor="end" fill="#191919">Clean network</text>
-<path d="M157.99625000000003 160 h5.6 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-5.6 z" fill="#257de0"><title>Floe, Clean network, Median: 0.35 ms</title></path>
-<text x="172.6" y="169.5" font-size="11" fill="#191919">0.35</text>
-<path d="M157.99625000000003 173 h12.9 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-12.9 z" fill="#f47230"><title>Deskflow, Clean network, Median: 0.61 ms</title></path>
-<text x="179.9" y="182.5" font-size="11" fill="#191919">0.61</text>
-<path d="M157.99625000000003 186 h7.4 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-7.4 z" fill="#00b894"><title>Lan Mouse, Clean network, Median: 0.42 ms</title></path>
-<text x="174.4" y="195.5" font-size="11" fill="#191919">0.42</text>
+<path d="M157.99625000000003 160 h6.1 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-6.1 z" fill="#257de0"><title>Floe, Clean network, Median: 0.37 ms</title></path>
+<text x="173.1" y="169.5" font-size="11" fill="#191919">0.37</text>
+<path d="M157.99625000000003 173 h12.8 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-12.8 z" fill="#f47230"><title>Deskflow, Clean network, Median: 0.61 ms</title></path>
+<text x="179.7" y="182.5" font-size="11" fill="#191919">0.61</text>
+<path d="M157.99625000000003 186 h7.6 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-7.6 z" fill="#00b894"><title>Lan Mouse, Clean network, Median: 0.42 ms</title></path>
+<text x="174.6" y="195.5" font-size="11" fill="#191919">0.42</text>
 <text x="143.99625000000003" y="235.5" font-size="13" text-anchor="end" fill="#191919">1% loss, 2 ms jitter</text>
-<path d="M157.99625000000003 213 h53.0 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-53.0 z" fill="#257de0"><title>Floe, 1% loss, 2 ms jitter, Median: 2.07 ms</title></path>
-<text x="220.0" y="222.5" font-size="11" fill="#191919">2.07</text>
-<path d="M157.99625000000003 226 h86.6 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-86.6 z" fill="#f47230"><title>Deskflow, 1% loss, 2 ms jitter, Median: 3.29 ms</title></path>
-<text x="253.6" y="235.5" font-size="11" fill="#191919">3.29</text>
-<path d="M157.99625000000003 239 h162.7 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-162.7 z" fill="#00b894"><title>Lan Mouse, 1% loss, 2 ms jitter, Median: 6.06 ms</title></path>
-<text x="329.7" y="248.5" font-size="11" fill="#191919">6.06  (99.0% arrived)</text>
-<text x="551.7071875" y="150" font-size="13" font-weight="600" fill="#666666">99th percentile</text>
-<line x1="551.7" y1="160" x2="551.7" y2="250" stroke="#ececec" stroke-width="1"/>
-<text x="551.7" y="266" font-size="11" text-anchor="middle" fill="#666666">0</text>
-<line x1="625.0" y1="160" x2="625.0" y2="250" stroke="#ececec" stroke-width="1"/>
-<text x="625.0" y="266" font-size="11" text-anchor="middle" fill="#666666">5</text>
-<line x1="698.4" y1="160" x2="698.4" y2="250" stroke="#ececec" stroke-width="1"/>
-<text x="698.4" y="266" font-size="11" text-anchor="middle" fill="#666666">10</text>
-<line x1="771.7" y1="160" x2="771.7" y2="250" stroke="#ececec" stroke-width="1"/>
-<text x="771.7" y="266" font-size="11" text-anchor="middle" fill="#666666">15</text>
-<line x1="551.7071875" y1="160" x2="551.7071875" y2="250" stroke="#bdbdbd" stroke-width="1"/>
-<text x="771.7071875" y="281" font-size="11" text-anchor="end" fill="#666666">milliseconds</text>
-<path d="M551.7071875 160 h13.6 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-13.6 z" fill="#257de0"><title>Floe, Clean network, 99th percentile: 1.20 ms</title></path>
-<text x="574.3" y="169.5" font-size="11" fill="#191919">1.20</text>
-<path d="M551.7071875 173 h24.1 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-24.1 z" fill="#f47230"><title>Deskflow, Clean network, 99th percentile: 1.91 ms</title></path>
-<text x="584.8" y="182.5" font-size="11" fill="#191919">1.91</text>
-<path d="M551.7071875 186 h15.2 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-15.2 z" fill="#00b894"><title>Lan Mouse, Clean network, 99th percentile: 1.31 ms</title></path>
-<text x="575.9" y="195.5" font-size="11" fill="#191919">1.31</text>
-<path d="M551.7071875 213 h60.3 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-60.3 z" fill="#257de0"><title>Floe, 1% loss, 2 ms jitter, 99th percentile: 4.39 ms</title></path>
-<text x="621.0" y="222.5" font-size="11" fill="#191919">4.39</text>
-<path d="M551.7071875 226 h170.5 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-170.5 z" fill="#f47230"><title>Deskflow, 1% loss, 2 ms jitter, 99th percentile: 11.90 ms</title></path>
-<text x="731.2" y="235.5" font-size="11" fill="#191919">11.90</text>
-<path d="M551.7071875 239 h209.4 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-209.4 z" fill="#00b894"><title>Lan Mouse, 1% loss, 2 ms jitter, 99th percentile: 14.55 ms</title></path>
-<text x="770.1" y="248.5" font-size="11" fill="#191919">14.55  (99.0% arrived)</text>
+<path d="M157.99625000000003 213 h53.2 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-53.2 z" fill="#257de0"><title>Floe, 1% loss, 2 ms jitter, Median: 2.08 ms</title></path>
+<text x="220.2" y="222.5" font-size="11" fill="#191919">2.08</text>
+<path d="M157.99625000000003 226 h87.2 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-87.2 z" fill="#f47230"><title>Deskflow, 1% loss, 2 ms jitter, Median: 3.32 ms</title></path>
+<text x="254.2" y="235.5" font-size="11" fill="#191919">3.32  (99.99% arrived)</text>
+<path d="M157.99625000000003 239 h162.9 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-162.9 z" fill="#00b894"><title>Lan Mouse, 1% loss, 2 ms jitter, Median: 6.07 ms</title></path>
+<text x="329.9" y="248.5" font-size="11" fill="#191919">6.07  (99.0% arrived)</text>
+<text x="558.43609375" y="150" font-size="13" font-weight="600" fill="#666666">99th percentile</text>
+<line x1="558.4" y1="160" x2="558.4" y2="250" stroke="#ececec" stroke-width="1"/>
+<text x="558.4" y="266" font-size="11" text-anchor="middle" fill="#666666">0</text>
+<line x1="631.8" y1="160" x2="631.8" y2="250" stroke="#ececec" stroke-width="1"/>
+<text x="631.8" y="266" font-size="11" text-anchor="middle" fill="#666666">5</text>
+<line x1="705.1" y1="160" x2="705.1" y2="250" stroke="#ececec" stroke-width="1"/>
+<text x="705.1" y="266" font-size="11" text-anchor="middle" fill="#666666">10</text>
+<line x1="778.4" y1="160" x2="778.4" y2="250" stroke="#ececec" stroke-width="1"/>
+<text x="778.4" y="266" font-size="11" text-anchor="middle" fill="#666666">15</text>
+<line x1="558.43609375" y1="160" x2="558.43609375" y2="250" stroke="#bdbdbd" stroke-width="1"/>
+<text x="778.43609375" y="281" font-size="11" text-anchor="end" fill="#666666">milliseconds</text>
+<path d="M558.43609375 160 h13.2 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-13.2 z" fill="#257de0"><title>Floe, Clean network, 99th percentile: 1.17 ms</title></path>
+<text x="580.6" y="169.5" font-size="11" fill="#191919">1.17</text>
+<path d="M558.43609375 173 h22.0 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-22.0 z" fill="#f47230"><title>Deskflow, Clean network, 99th percentile: 1.77 ms</title></path>
+<text x="589.4" y="182.5" font-size="11" fill="#191919">1.77</text>
+<path d="M558.43609375 186 h16.0 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-16.0 z" fill="#00b894"><title>Lan Mouse, Clean network, 99th percentile: 1.36 ms</title></path>
+<text x="583.4" y="195.5" font-size="11" fill="#191919">1.36</text>
+<path d="M558.43609375 213 h60.2 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-60.2 z" fill="#257de0"><title>Floe, 1% loss, 2 ms jitter, 99th percentile: 4.38 ms</title></path>
+<text x="627.7" y="222.5" font-size="11" fill="#191919">4.38</text>
+<path d="M558.43609375 226 h173.1 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-173.1 z" fill="#f47230"><title>Deskflow, 1% loss, 2 ms jitter, 99th percentile: 12.07 ms</title></path>
+<text x="740.5" y="235.5" font-size="11" fill="#191919">12.07  (99.99% arrived)</text>
+<path d="M558.43609375 239 h212.2 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-212.2 z" fill="#00b894"><title>Lan Mouse, 1% loss, 2 ms jitter, 99th percentile: 14.74 ms</title></path>
+<text x="779.6" y="248.5" font-size="11" fill="#191919">14.74  (99.0% arrived)</text>
 <text x="24" y="312" font-size="15" font-weight="600" fill="#191919">125 Hz mouse (8 px per move)</text>
 <text x="157.99625000000003" y="332" font-size="13" font-weight="600" fill="#666666">Median</text>
 <line x1="158.0" y1="342" x2="158.0" y2="432" stroke="#ececec" stroke-width="1"/>
 <text x="158.0" y="448" font-size="11" text-anchor="middle" fill="#666666">0</text>
-<line x1="231.3" y1="342" x2="231.3" y2="432" stroke="#ececec" stroke-width="1"/>
-<text x="231.3" y="448" font-size="11" text-anchor="middle" fill="#666666">2</text>
-<line x1="304.7" y1="342" x2="304.7" y2="432" stroke="#ececec" stroke-width="1"/>
-<text x="304.7" y="448" font-size="11" text-anchor="middle" fill="#666666">4</text>
+<line x1="213.0" y1="342" x2="213.0" y2="432" stroke="#ececec" stroke-width="1"/>
+<text x="213.0" y="448" font-size="11" text-anchor="middle" fill="#666666">1</text>
+<line x1="268.0" y1="342" x2="268.0" y2="432" stroke="#ececec" stroke-width="1"/>
+<text x="268.0" y="448" font-size="11" text-anchor="middle" fill="#666666">2</text>
+<line x1="323.0" y1="342" x2="323.0" y2="432" stroke="#ececec" stroke-width="1"/>
+<text x="323.0" y="448" font-size="11" text-anchor="middle" fill="#666666">3</text>
 <line x1="378.0" y1="342" x2="378.0" y2="432" stroke="#ececec" stroke-width="1"/>
-<text x="378.0" y="448" font-size="11" text-anchor="middle" fill="#666666">6</text>
+<text x="378.0" y="448" font-size="11" text-anchor="middle" fill="#666666">4</text>
 <line x1="157.99625000000003" y1="342" x2="157.99625000000003" y2="432" stroke="#bdbdbd" stroke-width="1"/>
 <text x="377.99625000000003" y="463" font-size="11" text-anchor="end" fill="#666666">milliseconds</text>
 <text x="143.99625000000003" y="364.5" font-size="13" text-anchor="end" fill="#191919">Clean network</text>
-<path d="M157.99625000000003 342 h18.2 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-18.2 z" fill="#257de0"><title>Floe, Clean network, Median: 0.61 ms</title></path>
-<text x="185.2" y="351.5" font-size="11" fill="#191919">0.61</text>
-<path d="M157.99625000000003 355 h62.2 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-62.2 z" fill="#f47230"><title>Deskflow, Clean network, Median: 1.81 ms</title></path>
-<text x="229.2" y="364.5" font-size="11" fill="#191919">1.81</text>
-<path d="M157.99625000000003 368 h22.4 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-22.4 z" fill="#00b894"><title>Lan Mouse, Clean network, Median: 0.72 ms</title></path>
-<text x="189.4" y="377.5" font-size="11" fill="#191919">0.72</text>
+<path d="M157.99625000000003 342 h28.2 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-28.2 z" fill="#257de0"><title>Floe, Clean network, Median: 0.58 ms</title></path>
+<text x="195.2" y="351.5" font-size="11" fill="#191919">0.58</text>
+<path d="M157.99625000000003 355 h90.7 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-90.7 z" fill="#f47230"><title>Deskflow, Clean network, Median: 1.72 ms</title></path>
+<text x="257.7" y="364.5" font-size="11" fill="#191919">1.72</text>
+<path d="M157.99625000000003 368 h34.7 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-34.7 z" fill="#00b894"><title>Lan Mouse, Clean network, Median: 0.70 ms</title></path>
+<text x="201.7" y="377.5" font-size="11" fill="#191919">0.70</text>
 <text x="143.99625000000003" y="417.5" font-size="13" text-anchor="end" fill="#191919">1% loss, 2 ms jitter</text>
-<path d="M157.99625000000003 395 h95.3 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-95.3 z" fill="#257de0"><title>Floe, 1% loss, 2 ms jitter, Median: 2.71 ms</title></path>
-<text x="262.3" y="404.5" font-size="11" fill="#191919">2.71</text>
-<path d="M157.99625000000003 408 h134.1 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-134.1 z" fill="#f47230"><title>Deskflow, 1% loss, 2 ms jitter, Median: 3.77 ms</title></path>
-<text x="301.1" y="417.5" font-size="11" fill="#191919">3.77</text>
-<path d="M157.99625000000003 421 h143.6 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-143.6 z" fill="#00b894"><title>Lan Mouse, 1% loss, 2 ms jitter, Median: 4.03 ms</title></path>
-<text x="310.6" y="430.5" font-size="11" fill="#191919">4.03  (98.9% arrived)</text>
-<text x="551.7071875" y="332" font-size="13" font-weight="600" fill="#666666">99th percentile</text>
-<line x1="551.7" y1="342" x2="551.7" y2="432" stroke="#ececec" stroke-width="1"/>
-<text x="551.7" y="448" font-size="11" text-anchor="middle" fill="#666666">0</text>
-<line x1="625.0" y1="342" x2="625.0" y2="432" stroke="#ececec" stroke-width="1"/>
-<text x="625.0" y="448" font-size="11" text-anchor="middle" fill="#666666">10</text>
-<line x1="698.4" y1="342" x2="698.4" y2="432" stroke="#ececec" stroke-width="1"/>
-<text x="698.4" y="448" font-size="11" text-anchor="middle" fill="#666666">20</text>
-<line x1="771.7" y1="342" x2="771.7" y2="432" stroke="#ececec" stroke-width="1"/>
-<text x="771.7" y="448" font-size="11" text-anchor="middle" fill="#666666">30</text>
-<line x1="551.7071875" y1="342" x2="551.7071875" y2="432" stroke="#bdbdbd" stroke-width="1"/>
-<text x="771.7071875" y="463" font-size="11" text-anchor="end" fill="#666666">milliseconds</text>
-<path d="M551.7071875 342 h6.4 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-6.4 z" fill="#257de0"><title>Floe, Clean network, 99th percentile: 1.42 ms</title></path>
-<text x="567.1" y="351.5" font-size="11" fill="#191919">1.42</text>
-<path d="M551.7071875 355 h18.1 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-18.1 z" fill="#f47230"><title>Deskflow, Clean network, 99th percentile: 3.02 ms</title></path>
-<text x="578.8" y="364.5" font-size="11" fill="#191919">3.02</text>
-<path d="M551.7071875 368 h8.3 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-8.3 z" fill="#00b894"><title>Lan Mouse, Clean network, 99th percentile: 1.68 ms</title></path>
-<text x="569.0" y="377.5" font-size="11" fill="#191919">1.68</text>
-<path d="M551.7071875 395 h59.8 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-59.8 z" fill="#257de0"><title>Floe, 1% loss, 2 ms jitter, 99th percentile: 8.70 ms</title></path>
-<text x="620.5" y="404.5" font-size="11" fill="#191919">8.70</text>
-<path d="M551.7071875 408 h95.8 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-95.8 z" fill="#f47230"><title>Deskflow, 1% loss, 2 ms jitter, 99th percentile: 13.61 ms</title></path>
-<text x="656.5" y="417.5" font-size="11" fill="#191919">13.61</text>
-<path d="M551.7071875 421 h185.9 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-185.9 z" fill="#00b894"><title>Lan Mouse, 1% loss, 2 ms jitter, 99th percentile: 25.90 ms</title></path>
-<text x="746.6" y="430.5" font-size="11" fill="#191919">25.90  (98.9% arrived)</text>
+<path d="M157.99625000000003 395 h147.3 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-147.3 z" fill="#257de0"><title>Floe, 1% loss, 2 ms jitter, Median: 2.75 ms</title></path>
+<text x="314.3" y="404.5" font-size="11" fill="#191919">2.75</text>
+<path d="M157.99625000000003 408 h206.2 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-206.2 z" fill="#f47230"><title>Deskflow, 1% loss, 2 ms jitter, Median: 3.82 ms</title></path>
+<text x="373.2" y="417.5" font-size="11" fill="#191919">3.82</text>
+<path d="M157.99625000000003 421 h208.3 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-208.3 z" fill="#00b894"><title>Lan Mouse, 1% loss, 2 ms jitter, Median: 3.86 ms</title></path>
+<text x="375.3" y="430.5" font-size="11" fill="#191919">3.86  (99.0% arrived)</text>
+<text x="558.43609375" y="332" font-size="13" font-weight="600" fill="#666666">99th percentile</text>
+<line x1="558.4" y1="342" x2="558.4" y2="432" stroke="#ececec" stroke-width="1"/>
+<text x="558.4" y="448" font-size="11" text-anchor="middle" fill="#666666">0</text>
+<line x1="631.8" y1="342" x2="631.8" y2="432" stroke="#ececec" stroke-width="1"/>
+<text x="631.8" y="448" font-size="11" text-anchor="middle" fill="#666666">10</text>
+<line x1="705.1" y1="342" x2="705.1" y2="432" stroke="#ececec" stroke-width="1"/>
+<text x="705.1" y="448" font-size="11" text-anchor="middle" fill="#666666">20</text>
+<line x1="778.4" y1="342" x2="778.4" y2="432" stroke="#ececec" stroke-width="1"/>
+<text x="778.4" y="448" font-size="11" text-anchor="middle" fill="#666666">30</text>
+<line x1="558.43609375" y1="342" x2="558.43609375" y2="432" stroke="#bdbdbd" stroke-width="1"/>
+<text x="778.43609375" y="463" font-size="11" text-anchor="end" fill="#666666">milliseconds</text>
+<path d="M558.43609375 342 h5.7 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-5.7 z" fill="#257de0"><title>Floe, Clean network, 99th percentile: 1.32 ms</title></path>
+<text x="573.1" y="351.5" font-size="11" fill="#191919">1.32</text>
+<path d="M558.43609375 355 h16.9 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-16.9 z" fill="#f47230"><title>Deskflow, Clean network, 99th percentile: 2.84 ms</title></path>
+<text x="584.3" y="364.5" font-size="11" fill="#191919">2.84</text>
+<path d="M558.43609375 368 h9.3 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-9.3 z" fill="#00b894"><title>Lan Mouse, Clean network, 99th percentile: 1.82 ms</title></path>
+<text x="576.8" y="377.5" font-size="11" fill="#191919">1.82</text>
+<path d="M558.43609375 395 h59.9 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-59.9 z" fill="#257de0"><title>Floe, 1% loss, 2 ms jitter, 99th percentile: 8.72 ms</title></path>
+<text x="627.4" y="404.5" font-size="11" fill="#191919">8.72</text>
+<path d="M558.43609375 408 h86.7 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-86.7 z" fill="#f47230"><title>Deskflow, 1% loss, 2 ms jitter, 99th percentile: 12.37 ms</title></path>
+<text x="654.2" y="417.5" font-size="11" fill="#191919">12.37</text>
+<path d="M558.43609375 421 h200.7 a4 4 0 0 1 4 4 v3 a4 4 0 0 1 -4 4 h-200.7 z" fill="#00b894"><title>Lan Mouse, 1% loss, 2 ms jitter, 99th percentile: 27.91 ms</title></path>
+<text x="768.1" y="430.5" font-size="11" fill="#191919">27.91  (99.0% arrived)</text>
 <text x="24" y="484" font-size="11.5" fill="#666666">Server: Intel Core i9-9900K, Windows 11 Pro 26H2 (build 26300.10251), each tool's Windows build; screen 3840x2160.</text>
 <text x="24" y="504" font-size="11.5" fill="#666666">Client: Intel N100, Ubuntu 26.04.1 LTS, GNOME Shell 50.1 (Wayland), each tool's Linux build, input through the desktop portal (libei); screen 3840x2160.</text>
 <text x="24" y="524" font-size="11.5" fill="#666666">Network: the same 2.5 Gbit wired LAN; clean, or with 1% loss and 0 to 4 ms of delay (2 ms jitter) added on the client's link in both directions.</text>
