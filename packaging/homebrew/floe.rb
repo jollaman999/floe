@@ -5,23 +5,23 @@ class Floe < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/jollaman999/floe/releases/download/v0.3.0/floe-macos-aarch64"
-      sha256 "32118ddb6b206d1e22f07ba46ba13cc02693cb774202a8c9be6e1362c4f2dcb6"
+      url "https://github.com/jollaman999/floe/releases/download/v0.3.1/floe-macos-aarch64"
+      sha256 "f90df0154d19d1f3226ec695e22e68ca428db28bf085f36a6fb74bc7470b4aed"
     end
     on_intel do
-      url "https://github.com/jollaman999/floe/releases/download/v0.3.0/floe-macos-x86_64"
-      sha256 "c7426d2a57146010fd66975754a1481059d5f1745562ae780fc84cc3585923f5"
+      url "https://github.com/jollaman999/floe/releases/download/v0.3.1/floe-macos-x86_64"
+      sha256 "11e6a1995776b7fd63cedb2d6103c7456c437ea0667f46c5e9bb5f67c965c1a3"
     end
   end
 
   on_linux do
     on_intel do
-      url "https://github.com/jollaman999/floe/releases/download/v0.3.0/floe-linux-x86_64"
-      sha256 "cc10e5194c7c648877801e55ddb4db540d3e5ad765d41ce1a3dcd53feaae3f9f"
+      url "https://github.com/jollaman999/floe/releases/download/v0.3.1/floe-linux-x86_64"
+      sha256 "cc3edbd937d6dc7872037389da1dd22f2cc38f1e70714bff2c852ce21cf73578"
     end
     on_arm do
-      url "https://github.com/jollaman999/floe/releases/download/v0.3.0/floe-linux-aarch64"
-      sha256 "e9844418de56a40facf759cc40602ffcdd63ec424a20841a7094e03f9ad731b6"
+      url "https://github.com/jollaman999/floe/releases/download/v0.3.1/floe-linux-aarch64"
+      sha256 "7467c129958670396e813891de4605e720326889ebebe486cbf7bf7a11841ee9"
     end
   end
 
