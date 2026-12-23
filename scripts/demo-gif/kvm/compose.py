@@ -28,20 +28,36 @@ LANG = os.environ.get("DEMO_LANG", "en")
 FPS = int(os.environ.get("GIF_FPS", "25"))
 COLORS = int(os.environ.get("GIF_COLORS", "128"))
 
-SW, SH = 360, 203                                 # a 1920x1080 screen (all four are)
+# Everything is drawn on a big canvas, K times the film's size: the film
+# shows it whole once there are four monitors, and in the first stage, with
+# three, a 1:1 part of it round them (a camera that pulls back as the fourth
+# one comes), so that the monitors fill the film's width in both.
+CW, CH = 1552, 540                                # the film
+K = 4 / 3
+BW, BH = round(CW * K), round(CH * K)             # the big canvas
+SW, SH = 491, 276                                 # a 1920x1080 screen (all four are), on it
 MH = SH
-BEZEL = 8
+BEZEL = 7
 MON = (SW + 2 * BEZEL, SH + 2 * BEZEL)
 MAC_MON = (SW + 2 * BEZEL, MH + 2 * BEZEL)
-GAP = 12
+GAP = 8
 STEP = MON[0] + GAP                               # from one place to the next
-SLOT = [6 + i * STEP for i in range(4)]
-CW = SLOT[3] + MON[0] + 6
-MON_Y = 44
+MARGIN = (BW - 4 * MON[0] - 3 * GAP) // 2
+SLOT = [MARGIN + i * STEP for i in range(4)]
+LABEL = 36                                        # the monitors' labels, at most
+LABEL_H = 48
+KB = 0.85                                         # the keyboard and mouse, against their first size
+KB_Y = 72                                         # and how far under the monitors they are
+CONTENT = LABEL_H + MON[1] + KB_Y + round(72 * KB)    # labels down to the mouse
+CAP_BAND = 68                                     # the captions' rows at the film's foot
+# with four monitors the content sits in the middle of the rows above the
+# captions; with three, the camera's top edge is just above the labels
+Y0 = round(((CH - CAP_BAND) * K - CONTENT) / 2)
+MON_Y = Y0 + LABEL_H
 BASE = MON_Y + MON[1]                             # where every monitor stands
-CH = 520
+CAM_X, CAM_Y = (BW - CW) // 2, Y0 - 4             # the camera's corner in the first stage, 1:1
 # Where each monitor's bezel is, in three stages: three monitors in the
-# middle of the picture (A), four once Ubuntu has its second monitor (B),
+# middle of the canvas (A), four once Ubuntu has its second monitor (B),
 # and Ubuntu's first one left of Windows once split (C).
 HALF = STEP // 2
 A = {"win": SLOT[0] + HALF, "u1": SLOT[1] + HALF, "mac": SLOT[2] + HALF}
@@ -49,18 +65,19 @@ B = {"win": SLOT[0], "u1": SLOT[1], "u2": SLOT[2], "mac": SLOT[3]}
 C = {"win": SLOT[1], "u1": SLOT[0], "u2": SLOT[2], "mac": SLOT[3]}
 MOVE = 0.8                                        # how long a move takes
 SPLIT_DELAY = 0.3                                 # after split_on, when the move starts
-# While a settings window is up, a larger view of it over monitors that are
-# not Windows: the window's place on the Windows screen (plan.SET_AT; its
-# top 546 rows, down to the layout's side row once scrolled), the view's
-# scale, and where it sits: over Ubuntu and the Mac in the first stage, and
-# at the right end (clear of Windows in every stage) later; it steps away
-# while Ubuntu's second monitor shows up.
-ZOOM_SRC = (288, 14, 704, 546)
-ZOOM = 0.8
-ZW, ZH = round(ZOOM_SRC[2] * ZOOM), round(ZOOM_SRC[3] * ZOOM)
-ZOOM_Y = 8
-ZOOM_X = ((A["u1"] + A["mac"] + MON[0] - ZW) // 2 - 3, CW - ZW - 6 - 3)
+# While a settings window is up, a larger view of it at the film's right end
+# (clear of Windows in every stage), as tall as the rows above the captions:
+# the part of the window on the Windows screen (plan.SET_AT, scrolled) from
+# the layout's heading down to the field to add a screen, and the view's
+# scale; it steps away while Ubuntu's second monitor shows up.
+ZOOM_SRC = (288, 188, 704, 318)
+ZH = CH - CAP_BAND - 12
+ZOOM = ZH / ZOOM_SRC[3]
+ZW = round(ZOOM_SRC[2] * ZOOM)
+ZOOM_Y = 4
+ZOOM_X = CW - ZW - 6 - 3
 ZOOM_AWAY = 1.6                                   # seconds the view is away for the new monitor
+CAP_FS = 40                                       # the captions, at most (one line each)
 FAST_MOVE = float(os.environ.get("GIF_MOVE", "1.8"))
 FAST_WAIT = float(os.environ.get("GIF_WAIT", "3"))
 READ = 2.0                                        # seconds at the recording's pace after a caption comes
@@ -150,7 +167,7 @@ BLUE = (0, 120, 212)
 
 
 def canvas(fill=None):
-    return Image.new("RGBA", (CW, CH), fill or (0, 0, 0, 0))
+    return Image.new("RGBA", (BW, BH), fill or (0, 0, 0, 0))
 
 
 def font(size):
@@ -158,61 +175,70 @@ def font(size):
     return ImageFont.truetype(path_, size, index=idx)
 
 
+def fit(g, text, size, width):
+    """The largest font up to size that puts text within width."""
+    while size > 12 and g.textlength(text, font=font(size)) > width:
+        size -= 1
+    return font(size)
+
+
 def monitor(g, x, label, size=MON):
     """A bezel at x with its stand, standing on BASE, and its label above."""
     top = BASE - size[1]
-    w = g.textlength(label, font=font(17))
-    g.text((x + size[0] / 2 - w / 2, top - 30), label, fill=(40, 44, 52), font=font(17))
-    g.rounded_rectangle((x, top, x + size[0], BASE), 13, fill=(38, 40, 46))
-    g.rounded_rectangle((x + 4, top + 4, x + size[0] - 4, BASE - 4), 10, outline=(70, 73, 82), width=1)
+    f = fit(g, label, LABEL, size[0] - 8)
+    w = g.textlength(label, font=f)
+    g.text((x + size[0] / 2 - w / 2, top - LABEL_H + 2), label, fill=(40, 44, 52), font=f)
+    g.rounded_rectangle((x, top, x + size[0], BASE), 15, fill=(38, 40, 46))
+    g.rounded_rectangle((x + 4, top + 4, x + size[0] - 4, BASE - 4), 11, outline=(70, 73, 82), width=1)
     cx = x + size[0] // 2
-    g.polygon([(cx - 18, BASE), (cx + 18, BASE), (cx + 28, BASE + 18), (cx - 28, BASE + 18)], fill=(120, 124, 134))
-    g.rounded_rectangle((cx - 56, BASE + 16, cx + 56, BASE + 24), 4, fill=(96, 100, 110))
+    g.polygon([(cx - 24, BASE), (cx + 24, BASE), (cx + 37, BASE + 22), (cx - 37, BASE + 22)], fill=(120, 124, 134))
+    g.rounded_rectangle((cx - 75, BASE + 20, cx + 75, BASE + 30), 5, fill=(96, 100, 110))
 
 
 def desk(g, x):
     """The keyboard and mouse under the monitor at x, with their cables up to its stand."""
+    k = KB
     cx = x + MON[0] // 2
-    ky = BASE + 64
-    kx = cx - 170
-    g.rounded_rectangle((kx, ky, kx + 250, ky + 64), 10, fill=(214, 217, 224), outline=(150, 154, 164), width=2)
+    ky = BASE + KB_Y
+    kx = cx - 170 * k
+    g.rounded_rectangle((kx, ky, kx + 250 * k, ky + 64 * k), 9, fill=(214, 217, 224), outline=(150, 154, 164), width=2)
     for r in range(3):
         for c in range(12):
-            g.rounded_rectangle((kx + 10 + c * 19.5, ky + 8 + r * 13, kx + 10 + c * 19.5 + 15, ky + 8 + r * 13 + 9), 2,
-                                fill=(246, 247, 249))
-    g.rounded_rectangle((kx + 52, ky + 48, kx + 198, ky + 57), 2, fill=(246, 247, 249))
-    mx = kx + 280
-    g.rounded_rectangle((mx, ky - 4, mx + 42, ky + 68), 21, fill=(214, 217, 224), outline=(150, 154, 164), width=2)
-    g.line((mx + 21, ky - 3, mx + 21, ky + 26), fill=(150, 154, 164), width=2)
-    g.line((mx + 2, ky + 26, mx + 40, ky + 26), fill=(150, 154, 164), width=2)
-    g.rounded_rectangle((mx + 17, ky + 7, mx + 25, ky + 20), 4, fill=BLUE)
-    g.line((kx + 125, ky, kx + 125, BASE + 24), fill=(120, 124, 134), width=3)
-    g.line((mx + 21, ky - 4, mx + 21, ky - 14), fill=(120, 124, 134), width=3)
-    g.line((mx + 21, ky - 14, kx + 125, ky - 14), fill=(120, 124, 134), width=3)
+            x0, y0 = kx + (10 + c * 19.5) * k, ky + (8 + r * 13) * k
+            g.rounded_rectangle((x0, y0, x0 + 15 * k, y0 + 9 * k), 2, fill=(246, 247, 249))
+    g.rounded_rectangle((kx + 52 * k, ky + 48 * k, kx + 198 * k, ky + 57 * k), 2, fill=(246, 247, 249))
+    mx = kx + 280 * k
+    g.rounded_rectangle((mx, ky - 4 * k, mx + 42 * k, ky + 68 * k), 18, fill=(214, 217, 224), outline=(150, 154, 164), width=2)
+    g.line((mx + 21 * k, ky - 3 * k, mx + 21 * k, ky + 26 * k), fill=(150, 154, 164), width=2)
+    g.line((mx + 2 * k, ky + 26 * k, mx + 40 * k, ky + 26 * k), fill=(150, 154, 164), width=2)
+    g.rounded_rectangle((mx + 17 * k, ky + 7 * k, mx + 25 * k, ky + 20 * k), 4, fill=BLUE)
+    g.line((kx + 125 * k, ky, kx + 125 * k, BASE + 30), fill=(120, 124, 134), width=3)
+    g.line((mx + 21 * k, ky - 4 * k, mx + 21 * k, ky - 14), fill=(120, 124, 134), width=3)
+    g.line((mx + 21 * k, ky - 14, kx + 125 * k, ky - 14), fill=(120, 124, 134), width=3)
 
 
 def link(where, path):
     """The Floe link for one stage: a line from the Windows monitor to each client monitor."""
     im = canvas()
     g = ImageDraw.Draw(im)
-    y0 = BASE + 24
-    y1 = y0 + 12
-    win = where["win"] + MON[0] // 2 + 60
+    y0 = BASE + 30
+    y1 = y0 + 16
+    win = where["win"] + MON[0] // 2 + 80
     xs = sorted([win] + [x + MON[0] // 2 for k, x in where.items() if k != "win"])
-    for x in range(xs[0], xs[-1], 14):
-        g.line((x, y1, min(x + 7, xs[-1]), y1), fill=BLUE, width=3)
+    for x in range(xs[0], xs[-1], 18):
+        g.line((x, y1, min(x + 9, xs[-1]), y1), fill=BLUE, width=4)
     for x in xs:
-        g.line((x, y0, x, y1), fill=BLUE, width=3)
-        g.ellipse((x - 5, y0 - 5, x + 5, y0 + 5), fill=BLUE)
+        g.line((x, y0, x, y1), fill=BLUE, width=4)
+        g.ellipse((x - 6, y0 - 6, x + 6, y0 + 6), fill=BLUE)
     # the label on the line next to the Windows monitor, on the side with more room
     i = xs.index(win)
     nb = xs[i + 1] if i + 1 < len(xs) else xs[i - 1]
-    lf = ImageFont.truetype("/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf", 18)
+    lf = ImageFont.truetype("/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf", 28)
     t = "Floe"
     w = g.textlength(t, font=lf)
     xm = (win + nb) // 2
-    g.rounded_rectangle((xm - w / 2 - 12, y1 - 16, xm + w / 2 + 12, y1 + 16), 14, fill=BG, outline=BLUE, width=2)
-    g.text((xm - w / 2, y1 - 12), t, fill=BLUE, font=lf)
+    g.rounded_rectangle((xm - w / 2 - 15, y1 - 21, xm + w / 2 + 15, y1 + 21), 18, fill=BG, outline=BLUE, width=3)
+    g.text((xm - w / 2, y1 - 17), t, fill=BLUE, font=lf)
     im.save(path)
 
 
@@ -223,10 +249,10 @@ def layer(name, draw):
 
 
 def pictures():
-    """The still layers. A moving monitor is drawn where it stands in the
-    first stage (A) and moved from there; Ubuntu's first monitor twice, with
-    the label it has before and after the second one comes; the second one
-    where it stays (B)."""
+    """The still layers, on the big canvas. A moving monitor is drawn where
+    it stands in the first stage (A) and moved from there; Ubuntu's first
+    monitor twice, with the label it has before and after the second one
+    comes; the second one where it stays (B)."""
     canvas(BG + (255,)).convert("RGB").save(os.path.join(d, "bg.png"))
     layer("winmon.png", lambda g: (monitor(g, A["win"], TEXT["win"]), desk(g, A["win"])))
     layer("u1mon0.png", lambda g: monitor(g, A["u1"], TEXT["ubu"][0]))
@@ -235,6 +261,12 @@ def pictures():
     layer("macmon.png", lambda g: monitor(g, A["mac"], TEXT["mac"], MAC_MON))
     for n, where in enumerate((A, B, C)):
         link(where, os.path.join(d, f"link{n}.png"))
+
+
+def cap_font(text):
+    """The caption's size: CAP_FS, or less to keep it on one line."""
+    g = ImageDraw.Draw(Image.new("RGB", (8, 8)))
+    return fit(g, text, CAP_FS, CW - 80).size
 
 
 def ts(t):
@@ -328,7 +360,7 @@ def main():
            (m["notepad"], m["typ"]), (m["typ"], m["img"]), (m["img"], m["drop"]), (m["drop"], m["one_end"]),
            (m["split_start"], m["mon_seen"]), (m["mon_seen"], m["trip_end"]), (m["trip_end"], m["split_end"]),
            (m["sp_txt"], m["sp_typ"]), (m["sp_typ"], m["sp_img"]), (m["sp_img"], m["sp_drop"]), (m["sp_drop"], m["end"])]
-    fs = 26 if LANG == "en" else 25
+    fs = CAP_FS
     tm_ms = (lms[0]["mon"] - shift[0] - go) * 1000      # the second monitor comes, on the play's clock
     runs = pace(pm, [pm[c] for c in ("set_start", "set_mid", "set_prof", "notepad", "typ", "img", "drop", "split_start",
                                      "mon_seen", "trip_end", "sp_txt", "sp_typ", "sp_img", "sp_drop")],
@@ -343,9 +375,9 @@ def main():
                 "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, "
                 "Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
                 f"Style: Cap,{TEXT['ass']},{fs},&H00FFFFFF,&H00FFFFFF,&H30302420,&H00000000,0,0,0,0,100,100,0,0,3,"
-                "9,0,2,20,20,14,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+                "9,0,2,20,20,6,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
         for (a0, b0), text in zip(cap, TEXT["c"]):
-            f.write(f"Dialogue: 0,{ts(a0 + go - ws)},{ts(b0 + go - ws)},Cap,,0,0,0,,{text}\n")
+            f.write(f"Dialogue: 0,{ts(a0 + go - ws)},{ts(b0 + go - ws)},Cap,,0,0,0,,{{\\fs{cap_font(text)}}}{text}\n")
     # times in the film
     film = lambda t: t + go - ws
     # Ubuntu's second monitor: its take starts at "mon" of the first one's clock
@@ -378,6 +410,11 @@ def main():
     dx = {k: f"({B[k] - A[k]}*{e1}+{C[k] - B[k]}*{e2})" for k in ("win", "u1", "mac")}
     y = BASE - MON[1] + BEZEL
     ym = BASE - MAC_MON[1] + BEZEL
+    # the camera: 1:1 round the first stage's three monitors, pulling back to
+    # the whole canvas as the fourth one comes (as the monitors move, eased)
+    pull = ease(tm).replace("(t-", "(it-")
+    camera = (f"zoompan=z='{K}-{K - 1}*{pull}':x='{CAM_X}*(1-{pull})':y='{CAM_Y}*(1-{pull})'"
+              f":d=1:s={CW}x{CH}:fps={FPS}")
     # the settings window: laid out, shown for the second monitor (away while
     # it comes in, and gone with the window), shown again for the split
     zones = [(film(m["set_start"]) + 0.15, film(m["set_end"]) - 0.1),
@@ -399,12 +436,12 @@ def main():
         f"[a7][1:v]overlay=x='{A['win'] + BEZEL}+{dx['win']}':y={y}[b1];"
         f"[b1][2:v]overlay=x='{A['u1'] + BEZEL}+{dx['u1']}':y={y}[b2];"
         f"[b2][3:v]overlay={B['u2'] + BEZEL}:{y}:enable='gte(t,{tm + 0.5:.3f})'[b3];"
-        f"[b3][4:v]overlay=x='{A['mac'] + BEZEL}+{dx['mac']}':y={ym}[b4];"
+        f"[b3][4:v]overlay=x='{A['mac'] + BEZEL}+{dx['mac']}':y={ym},{camera}[b4];"
         f"[13:v]split=4[z0][z1][z2][z3];"
-        f"[b4][z0]overlay={ZOOM_X[0]}:{ZOOM_Y - 3}:enable='between(t,{zones[0][0]:.2f},{zones[0][1]:.2f})'[b5];"
-        f"[b5][z1]overlay={ZOOM_X[1]}:{ZOOM_Y - 3}:enable='between(t,{zones[1][0]:.2f},{zones[1][1]:.2f})'[b6];"
-        f"[b6][z2]overlay={ZOOM_X[1]}:{ZOOM_Y - 3}:enable='between(t,{zones[2][0]:.2f},{zones[2][1]:.2f})'[b7];"
-        f"[b7][z3]overlay={ZOOM_X[1]}:{ZOOM_Y - 3}:enable='between(t,{zones[3][0]:.2f},{zones[3][1]:.2f})',"
+        f"[b4][z0]overlay={ZOOM_X}:{ZOOM_Y}:enable='between(t,{zones[0][0]:.2f},{zones[0][1]:.2f})'[b5];"
+        f"[b5][z1]overlay={ZOOM_X}:{ZOOM_Y}:enable='between(t,{zones[1][0]:.2f},{zones[1][1]:.2f})'[b6];"
+        f"[b6][z2]overlay={ZOOM_X}:{ZOOM_Y}:enable='between(t,{zones[2][0]:.2f},{zones[2][1]:.2f})'[b7];"
+        f"[b7][z3]overlay={ZOOM_X}:{ZOOM_Y}:enable='between(t,{zones[3][0]:.2f},{zones[3][1]:.2f})',"
         f"ass={ass},setpts='({warp})/TB',fps={FPS},split[x][y];[x]palettegen=max_colors={COLORS}:stats_mode=diff[p];[y][p]paletteuse=dither=none:diff_mode=rectangle"
     )
     # the stills: one frame each, held by -loop with the clips' rate

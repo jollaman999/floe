@@ -124,7 +124,10 @@ How it works:
   crosses onto it, puts the screens in monitor bezels (three, then four
   when Ubuntu's second monitor comes, then Ubuntu's first one left of Windows
   for the split) with a keyboard and mouse drawing, the labels and
-  the captions (`KVM_LATENCY` trims the alignment). It plays the cursor's
+  the captions (`KVM_LATENCY` trims the alignment). The monitors fill the
+  film's width: it is drawn on a canvas 4/3 as large, shown 1:1 round the
+  three monitors first and whole (the camera pulling back) once the fourth
+  comes; the settings window's layout part is shown 1.3 times its size. It plays the cursor's
   moves 1.8 times and the waits 3 times as fast (`GIF_MOVE`, `GIF_WAIT`),
   from the play's events in `arm.ps1`; a caption's first 2 seconds and what
   a click or key does stay at the recording's pace.
