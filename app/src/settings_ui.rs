@@ -340,6 +340,10 @@ enum T {
     RunningAs,
     NotStarted,
     InstalledVersion,
+    InstalledDeb,
+    InstalledRpm,
+    InstalledSystem,
+    InstalledWith,
     OtherInstalled,
     NewerInstalled,
     NotInstalled,
@@ -619,6 +623,22 @@ impl T {
             ),
             NotStarted => ("Not started: {e}", "시작하지 못함: {e}"),
             InstalledVersion => ("Installed {version}", "설치됨 {version}"),
+            InstalledDeb => (
+                "Installed from the .deb package {version}",
+                "deb 패키지로 설치됨 {version}",
+            ),
+            InstalledRpm => (
+                "Installed from the .rpm package {version}",
+                "rpm 패키지로 설치됨 {version}",
+            ),
+            InstalledSystem => (
+                "Installed by the system package manager {version}",
+                "시스템 패키지 관리자로 설치됨 {version}",
+            ),
+            InstalledWith => (
+                "Installed with {by} {version}",
+                "{by}(으)로 설치됨 {version}",
+            ),
             OtherInstalled => (
                 "The installed Floe is another version: {version}",
                 "설치된 Floe 가 다른 버전입니다: {version}",
@@ -1394,6 +1414,38 @@ impl T {
                 "Installiert: {version}",
                 "Installé : {version}",
                 "Instalado: {version}",
+            ],
+            InstalledDeb => [
+                "deb パッケージでインストール済み {version}",
+                "已通过 deb 软件包安装 {version}",
+                "已透過 deb 套件安裝 {version}",
+                "Als .deb-Paket installiert: {version}",
+                "Installé par le paquet .deb : {version}",
+                "Instalado con el paquete .deb: {version}",
+            ],
+            InstalledRpm => [
+                "rpm パッケージでインストール済み {version}",
+                "已通过 rpm 软件包安装 {version}",
+                "已透過 rpm 套件安裝 {version}",
+                "Als .rpm-Paket installiert: {version}",
+                "Installé par le paquet .rpm : {version}",
+                "Instalado con el paquete .rpm: {version}",
+            ],
+            InstalledSystem => [
+                "システムのパッケージマネージャーでインストール済み {version}",
+                "已通过系统包管理器安装 {version}",
+                "已透過系統套件管理員安裝 {version}",
+                "Über die Paketverwaltung des Systems installiert: {version}",
+                "Installé par le gestionnaire de paquets du système : {version}",
+                "Instalado con el gestor de paquetes del sistema: {version}",
+            ],
+            InstalledWith => [
+                "{by} でインストール済み {version}",
+                "已通过 {by} 安装 {version}",
+                "已透過 {by} 安裝 {version}",
+                "Mit {by} installiert: {version}",
+                "Installé avec {by} : {version}",
+                "Instalado con {by}: {version}",
             ],
             OtherInstalled => [
                 "インストール済みの Floe は別のバージョンです: {version}",
@@ -3941,27 +3993,87 @@ fn install_status(
             Some(t(T::HintUnknown).replace("{button}", t(T::Update))),
         ),
     };
+    InstallStatus {
+        installed,
+        running: running_badge(running, role, lang),
+        button,
+        hint,
+        again: !matches!(compared, Compared::NotInstalled | Compared::Older),
+    }
+}
+
+/// The badge of what runs here (`running`, `server` or `client`) beside
+/// the role on the form (`role`).
+fn running_badge(running: Option<&str>, role: Role, lang: Lang) -> (&'static str, Tone) {
     let form = match role {
         Role::Server => "server",
         Role::Client => "client",
     };
-    let running_badge = match running {
+    match running {
         Some(r) => {
             let text = if r == "server" {
-                t(T::RunningServer)
+                T::RunningServer.text(lang)
             } else {
-                t(T::RunningClient)
+                T::RunningClient.text(lang)
             };
             (text, if r == form { Tone::Ok } else { Tone::Warn })
         }
-        None => (t(T::NotRunningHere), Tone::Off),
+        None => (T::NotRunningHere.text(lang), Tone::Off),
+    }
+}
+
+/// The package manager that keeps this Floe, as the Install card names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeptBy {
+    /// A .deb (dpkg has its program).
+    Deb,
+    /// An .rpm (rpm has its program).
+    Rpm,
+    /// A program in /usr no package tool here names.
+    System,
+    /// Homebrew, Scoop, winget or the AUR, by name.
+    With(&'static str),
+}
+
+/// Which package manager keeps this running Floe, if any.
+fn kept_by() -> Option<KeptBy> {
+    use crate::install::Owner;
+    let m = crate::install::managed()?;
+    if m.update.is_some() {
+        return Some(KeptBy::With(m.by));
+    }
+    Some(match crate::install::package_owner() {
+        Some(Owner::Dpkg(_)) => KeptBy::Deb,
+        Some(Owner::Rpm(_)) => KeptBy::Rpm,
+        Some(Owner::Pacman(_)) => KeptBy::With("AUR"),
+        None => KeptBy::System,
+    })
+}
+
+/// [`InstallStatus`] of a Floe that the package manager `kept` put in
+/// place: installed by it whether or not it starts at login (its switch
+/// does that), with this program's version (`own`). Nothing to install;
+/// Start while nothing runs here (`running`).
+fn kept_status(
+    kept: KeptBy,
+    own: &str,
+    running: Option<&str>,
+    role: Role,
+    lang: Lang,
+) -> InstallStatus {
+    let version = own.split(" (").next().unwrap_or(own);
+    let text = match kept {
+        KeptBy::Deb => T::InstalledDeb.text(lang).to_string(),
+        KeptBy::Rpm => T::InstalledRpm.text(lang).to_string(),
+        KeptBy::System => T::InstalledSystem.text(lang).to_string(),
+        KeptBy::With(by) => T::InstalledWith.text(lang).replace("{by}", by),
     };
     InstallStatus {
-        installed,
-        running: running_badge,
-        button,
-        hint,
-        again: !matches!(compared, Compared::NotInstalled | Compared::Older),
+        installed: (text.replace("{version}", version), Tone::Ok),
+        running: running_badge(running, role, lang),
+        button: running.is_none().then_some(T::Start),
+        hint: None,
+        again: false,
     }
 }
 
@@ -6798,14 +6910,25 @@ impl SettingsApp {
             .installed
             .as_ref()
             .map_or((false, None), |(_, i, v)| (*i, v.clone()));
-        let status = install_status(
-            installed,
-            version.as_deref(),
-            crate::install::OWN_VERSION,
-            self.running_now.as_deref(),
-            self.form.role,
-            lang,
-        );
+        // A Floe a package manager put in place is installed whether or
+        // not it starts at login: its switch does that.
+        let status = match kept_by() {
+            Some(k) => kept_status(
+                k,
+                crate::install::OWN_VERSION,
+                self.running_now.as_deref(),
+                self.form.role,
+                lang,
+            ),
+            None => install_status(
+                installed,
+                version.as_deref(),
+                crate::install::OWN_VERSION,
+                self.running_now.as_deref(),
+                self.form.role,
+                lang,
+            ),
+        };
         let helper = crate::service::available();
         let walled = self.form.role == Role::Server && {
             if self
@@ -9912,6 +10035,64 @@ mod tests {
     use std::net::Ipv4Addr;
 
     const SECRET: &str = "abcde-fghjk-mnpqr-stuvw-xyz23-45678";
+
+    #[test]
+    fn a_floe_a_package_manager_keeps_shows_installed_by_it_and_no_install_button() {
+        let own = "0.3.1 (abc1234)";
+        // Not starting at login, as install::installed() then says it is
+        // not installed: the card says who installed it all the same.
+        for (kept, en, ko) in [
+            (
+                KeptBy::Deb,
+                "Installed from the .deb package 0.3.1",
+                "deb 패키지로 설치됨 0.3.1",
+            ),
+            (
+                KeptBy::Rpm,
+                "Installed from the .rpm package 0.3.1",
+                "rpm 패키지로 설치됨 0.3.1",
+            ),
+            (
+                KeptBy::System,
+                "Installed by the system package manager 0.3.1",
+                "시스템 패키지 관리자로 설치됨 0.3.1",
+            ),
+            (
+                KeptBy::With("Homebrew"),
+                "Installed with Homebrew 0.3.1",
+                "Homebrew(으)로 설치됨 0.3.1",
+            ),
+        ] {
+            for running in [None, Some("client")] {
+                let s = kept_status(kept, own, running, Role::Client, Lang::En);
+                assert_eq!(s.installed, (en.to_string(), Tone::Ok), "{kept:?}");
+                assert_eq!(s.hint, None, "{kept:?}");
+                assert!(!s.again);
+                assert_ne!(s.button, Some(T::Install));
+                assert_eq!(s.button, running.is_none().then_some(T::Start));
+                let ko_s = kept_status(kept, own, running, Role::Client, Lang::Ko);
+                assert_eq!(ko_s.installed.0, ko);
+            }
+        }
+        // Starting at login or not, a Floe not kept by one is as before.
+        let off = install_status(false, None, own, None, Role::Client, Lang::Ko);
+        assert_eq!(off.installed.0, "설치 안 됨");
+        assert_eq!(off.button, Some(T::Install));
+        let on = install_status(true, Some(own), own, None, Role::Client, Lang::Ko);
+        assert_eq!(on.installed.0, "설치됨 0.3.1 (abc1234)");
+        assert_eq!(on.button, Some(T::Start));
+        for lang in Lang::ALL {
+            for k in [
+                T::InstalledDeb,
+                T::InstalledRpm,
+                T::InstalledSystem,
+                T::InstalledWith,
+            ] {
+                assert!(k.text(lang).contains("{version}"), "{k:?} {lang:?}");
+            }
+            assert!(T::InstalledWith.text(lang).contains("{by}"), "{lang:?}");
+        }
+    }
 
     #[test]
     fn one_update_button_shows_for_floe_and_its_helper_behind_together() {
