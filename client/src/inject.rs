@@ -100,6 +100,15 @@ impl fmt::Display for Rect {
     }
 }
 
+/// How far from a corner of its region [`Screen::out_of_sight`] keeps the
+/// cursor, in compositor pixels.
+pub const CORNER_CLEAR: i64 = 32;
+
+/// Whether the cursor is put out of sight ([`Screen::out_of_sight`]) when it
+/// leaves for another screen. Not on Windows, where a window of its own
+/// hides it where it crossed (`win::Cover`).
+const PUT_AWAY_ON_LEAVE: bool = cfg!(not(windows));
+
 /// The area the absolute pointer can reach: one or more regions (monitors).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Screen {
@@ -135,6 +144,34 @@ impl Screen {
             bounds,
             scale_pct: 100,
         })
+    }
+
+    /// Where a cursor not in use here shows the least, in compositor
+    /// pixels: on the right border of the rightmost region, nearest the
+    /// height `y`. A cursor image reaches right and down from its tip, so
+    /// there it lies off every region but for a sliver. The corners are kept
+    /// clear by [`CORNER_CLEAR`], as a cursor put there may set off what a
+    /// corner does (macOS hot corners).
+    pub fn out_of_sight(&self, y: i32) -> Pos {
+        let right = self
+            .regions
+            .iter()
+            .map(Rect::right)
+            .max()
+            .expect("a screen has at least one region");
+        let r = self
+            .regions
+            .iter()
+            .filter(|r| r.right() == right)
+            .min_by_key(|r| (i64::from(y) - r.clamp(0, i64::from(y)).1).abs())
+            .expect("the rightmost region is one of them");
+        let (top, bottom) = (i64::from(r.y), r.bottom() - 1);
+        let y = if bottom - top > 2 * CORNER_CLEAR {
+            i64::from(y).clamp(top + CORNER_CLEAR, bottom - CORNER_CLEAR)
+        } else {
+            (top + bottom) / 2
+        };
+        Pos::new((right - 1) as i32, y as i32)
     }
 
     /// Bounding box of all regions; its size is what `Hello` reports.
@@ -938,6 +975,13 @@ pub struct State {
     at: Option<Pos>,
     /// See [`State::away`].
     away: bool,
+    /// Whether the cursor is put out of sight as it leaves (see
+    /// [`PUT_AWAY_ON_LEAVE`]).
+    put_away: bool,
+    /// A button was held when the cursor last moved: a drag, which a
+    /// `Leave` ends where it crossed (the server lets go of the button just
+    /// before), so it is not put out of sight.
+    moved_holding: bool,
     keys: BTreeSet<u32>,
     buttons: BTreeSet<u32>,
     pub ignored: Ignored,
@@ -952,6 +996,8 @@ impl State {
             entered: false,
             at: None,
             away: false,
+            put_away: PUT_AWAY_ON_LEAVE,
+            moved_holding: false,
             keys: BTreeSet::new(),
             buttons: BTreeSet::new(),
             ignored: Ignored::default(),
@@ -990,6 +1036,7 @@ impl State {
     /// Where the cursor goes for the server position `p`, in compositor
     /// pixels, or `None` when it is there already.
     fn place(&mut self, p: Pos) -> Option<Pos> {
+        self.moved_holding = !self.buttons.is_empty();
         let p = self.screen.place(p);
         if self.at == Some(p) {
             return None;
@@ -1030,6 +1077,7 @@ impl State {
             out.extend(points.last().and_then(|&p| self.place(p)));
             return Picked::Newest;
         }
+        self.moved_holding = true;
         out.extend(points.iter().map(|&p| self.screen.place(p)));
         let mut picked = std::mem::take(&mut self.picked);
         let how = pick(self.at.map(Pos::whole), out, keep, &mut picked);
@@ -1088,10 +1136,20 @@ impl State {
                 self.move_to(Pos::new(x, y), out);
             }
             Cmd::Leave | Cmd::Disconnected => {
+                let put_away = self.put_away
+                    && self.entered
+                    && cmd == Cmd::Leave
+                    && !self.moved_holding
+                    && self.buttons.is_empty();
+                let y = self.at.map_or(self.screen.bounds.y, |p| p.y);
                 self.away = (self.entered || self.away) && cmd == Cmd::Leave;
                 self.entered = false;
                 self.at = None;
+                self.moved_holding = false;
                 self.release_all(out);
+                if put_away {
+                    out.push(self.screen.out_of_sight(y).move_to());
+                }
             }
             Cmd::Turn => {}
             _ if !self.entered => self.ignored.outside += 1,
@@ -1919,9 +1977,163 @@ mod tests {
         assert!(!st.away());
     }
 
+    fn two_side_by_side() -> Screen {
+        Screen::new(vec![rect(0, 0, 1920, 1080), rect(1920, 0, 1920, 1080)]).unwrap()
+    }
+
+    fn moved(x: f32, y: f32) -> Op {
+        Op::MoveTo { x, y }
+    }
+
+    #[test]
+    fn leaving_puts_the_cursor_on_the_right_border_of_the_rightmost_monitor() {
+        let mut st = State::new(two_side_by_side());
+        st.put_away = true;
+        // Left by the right end of the first monitor, between the two (a
+        // client split around the server): not left there in sight.
+        run(&mut st, &[Cmd::Enter { x: 1919, y: 500 }]);
+        assert_eq!(run(&mut st, &[Cmd::Leave]), [moved(3839.0, 500.0)]);
+        // By the left end of the second, and by the left border.
+        run(&mut st, &[Cmd::Enter { x: 1920, y: 700 }]);
+        assert_eq!(run(&mut st, &[Cmd::Leave]), [moved(3839.0, 700.0)]);
+        run(&mut st, &[Cmd::Enter { x: 0, y: 40 }]);
+        assert_eq!(run(&mut st, &[Cmd::Leave]), [moved(3839.0, 40.0)]);
+        // At the height it last moved to.
+        run(
+            &mut st,
+            &[Cmd::Enter { x: 0, y: 40 }, Cmd::Motion(Pos::new(3000, 600))],
+        );
+        assert_eq!(run(&mut st, &[Cmd::Leave]), [moved(3839.0, 600.0)]);
+        // Where it is already, it is put there again: harmless.
+        run(&mut st, &[Cmd::Enter { x: 3839, y: 300 }]);
+        assert_eq!(run(&mut st, &[Cmd::Leave]), [moved(3839.0, 300.0)]);
+        assert_eq!(st.ignored, Ignored::default());
+    }
+
+    #[test]
+    fn leaving_keeps_the_cursor_off_the_corners() {
+        let mut st = State::new(two_side_by_side());
+        st.put_away = true;
+        let clear = CORNER_CLEAR as f32;
+        run(&mut st, &[Cmd::Enter { x: 1919, y: 0 }]);
+        assert_eq!(run(&mut st, &[Cmd::Leave]), [moved(3839.0, clear)]);
+        run(&mut st, &[Cmd::Enter { x: 1919, y: 1079 }]);
+        assert_eq!(run(&mut st, &[Cmd::Leave]), [moved(3839.0, 1079.0 - clear)]);
+        // A monitor too low to keep both corners clear: its middle.
+        let low = Screen::new(vec![rect(0, 0, 1920, 1080), rect(1920, 0, 800, 50)]).unwrap();
+        let mut st = State::new(low);
+        st.put_away = true;
+        run(&mut st, &[Cmd::Enter { x: 100, y: 1000 }]);
+        assert_eq!(run(&mut st, &[Cmd::Leave]), [moved(2719.0, 24.0)]);
+    }
+
+    #[test]
+    fn leaving_picks_the_rightmost_monitor_nearest_the_height_it_left_at() {
+        // A big monitor and a laptop right of it, lower down; the screen's
+        // top left is off both.
+        let s = Screen::new(vec![rect(0, 0, 2560, 1440), rect(2560, 458, 1512, 982)]).unwrap();
+        let mut st = State::new(s);
+        st.put_away = true;
+        run(&mut st, &[Cmd::Enter { x: 2559, y: 100 }]);
+        assert_eq!(run(&mut st, &[Cmd::Leave]), [moved(4071.0, 490.0)]);
+        // Two stacked with the same right border: the one at that height.
+        let stacked = Screen::new(vec![rect(0, 0, 1920, 1080), rect(0, 1080, 1920, 1080)]).unwrap();
+        let mut st = State::new(stacked);
+        st.put_away = true;
+        run(&mut st, &[Cmd::Enter { x: 0, y: 1500 }]);
+        assert_eq!(run(&mut st, &[Cmd::Leave]), [moved(1919.0, 1500.0)]);
+        run(&mut st, &[Cmd::Enter { x: 0, y: 200 }]);
+        assert_eq!(run(&mut st, &[Cmd::Leave]), [moved(1919.0, 200.0)]);
+        // Monitors left of the screen's origin.
+        let left = Screen::new(vec![rect(-1920, 0, 1920, 1080), rect(0, 0, 1920, 1080)]).unwrap();
+        let mut st = State::new(left);
+        st.put_away = true;
+        run(&mut st, &[Cmd::Enter { x: 1919, y: 300 }]);
+        assert_eq!(run(&mut st, &[Cmd::Leave]), [moved(1919.0, 300.0)]);
+    }
+
+    #[test]
+    fn a_drag_that_leaves_stays_where_it_crossed() {
+        let down = |down| Cmd::Button { button: 1, down };
+        let mut st = State::new(two_side_by_side());
+        st.put_away = true;
+        // The server lets go of the button just before the Leave: the drop
+        // is where the cursor crossed, and it stays there.
+        let out = run(
+            &mut st,
+            &[
+                Cmd::Enter { x: 100, y: 100 },
+                down(true),
+                Cmd::Motion(Pos::new(1919, 500)),
+                down(false),
+                Cmd::Leave,
+            ],
+        );
+        assert_eq!(
+            out,
+            [
+                moved(100.0, 100.0),
+                Op::Button {
+                    code: BTN_LEFT,
+                    down: true
+                },
+                moved(1919.0, 500.0),
+                Op::Button {
+                    code: BTN_LEFT,
+                    down: false
+                },
+            ]
+        );
+        // The button still held as it leaves: let go there, not moved.
+        run(&mut st, &[Cmd::Enter { x: 100, y: 100 }, down(true)]);
+        let mut path = Vec::new();
+        st.path(
+            &[Pos::new(1900, 400), Pos::new(1919, 400)],
+            keep(5, 5),
+            &mut path,
+        );
+        assert_eq!(
+            run(&mut st, &[Cmd::Leave]),
+            [Op::Button {
+                code: BTN_LEFT,
+                down: false
+            }]
+        );
+        // A button clicked and let go before moving on: put away again.
+        let out = run(
+            &mut st,
+            &[
+                Cmd::Enter { x: 100, y: 100 },
+                down(true),
+                down(false),
+                Cmd::Motion(Pos::new(1919, 600)),
+                Cmd::Leave,
+            ],
+        );
+        assert_eq!(out.last(), Some(&moved(3839.0, 600.0)));
+    }
+
+    #[test]
+    fn the_cursor_is_put_away_only_as_it_leaves_and_only_where_it_cannot_be_hidden() {
+        let mut st = State::new(two_side_by_side());
+        assert_eq!(st.put_away, !cfg!(windows));
+        st.put_away = true;
+        assert!(run(&mut st, &[Cmd::Leave]).is_empty(), "never here");
+        run(&mut st, &[Cmd::Enter { x: 1919, y: 500 }]);
+        assert!(run(&mut st, &[Cmd::Disconnected]).is_empty(), "no server");
+        run(&mut st, &[Cmd::Enter { x: 1919, y: 500 }, Cmd::Leave]);
+        assert!(run(&mut st, &[Cmd::Leave]).is_empty(), "away already");
+        // Where a window hides it (Windows), it stays where it crossed.
+        st.put_away = false;
+        run(&mut st, &[Cmd::Enter { x: 1919, y: 500 }]);
+        assert!(run(&mut st, &[Cmd::Leave]).is_empty());
+    }
+
     #[test]
     fn nothing_is_injected_before_enter_or_after_leave() {
         let mut st = State::new(one());
+        // Putting the cursor away as it leaves has tests of its own.
+        st.put_away = false;
         let out = run(
             &mut st,
             &[
@@ -1958,6 +2170,8 @@ mod tests {
     #[test]
     fn a_position_sent_again_is_not_injected_again() {
         let mut st = State::new(one());
+        // Putting the cursor away as it leaves has tests of its own.
+        st.put_away = false;
         let out = run(
             &mut st,
             &[
