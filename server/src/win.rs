@@ -996,12 +996,22 @@ fn log_screens(plan: &Plan) {
         d.bottom
     );
     for root in plan.roots() {
-        let name = plan.placements()[root.slot].label();
+        let placement = &plan.placements()[root.slot];
+        let name = placement.label();
         let side = root.side;
+        // The far side of a split client is entered only once its monitors
+        // are known and can be cut there.
+        let when = if side == placement.side {
+            ""
+        } else {
+            " if its monitors can be split"
+        };
         match root.server_monitor {
-            None => log!("client {name}: entering on the {side} border of the virtual screen"),
+            None => {
+                log!("client {name}: entering on the {side} border of the virtual screen{when}")
+            }
             Some(n) if n < list.len() => {
-                log!("client {name}: entering on the {side} border of monitor {n}")
+                log!("client {name}: entering on the {side} border of monitor {n}{when}")
             }
             Some(n) => log!(
                 "client {name}: monitor {n} does not exist (there are {}), it cannot be entered",

@@ -263,9 +263,12 @@ fn log_cuts(
                 );
             }
             None => log!(
-                "client {name}: its {} monitors cannot be split at {n}: the whole screen is on \
-                 the {} of the server",
-                c.monitors.len(),
+                "client {name}: {} cannot be split at {n}: the whole screen is on the {} of the \
+                 server",
+                match c.monitors.len() {
+                    1 => "its one monitor".to_string(),
+                    k => format!("its {k} monitors"),
+                },
                 p.side
             ),
         }
