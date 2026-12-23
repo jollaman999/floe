@@ -34,8 +34,7 @@ Floe 为每秒上报 1000 次及以上的鼠标而设计。每次移动都立即
 - wlroots 桌面（Sway、Hyprland 等）上的 Linux，无需额外设置。已在 Sway 上测试，
   并在 Hyprland 上测试了客户端。
 - Linux X11 会话（Xfce、Cinnamon、MATE 等）。已在虚拟 X 显示上测试。
-- macOS 15 和 26：已在虚拟机中作为客户端测试，15 上也作为服务端测试过；在真实的
-  Mac 上也作为 Windows 服务端的客户端使用。
+- macOS 15、26。
 
 一个服务端可以同时连接多个客户端。Floe 使用自己的协议，不能与 Synergy、Deskflow、
 Input Leap 混用。
