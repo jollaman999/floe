@@ -33,8 +33,9 @@ use crate::config;
 pub struct Managed {
     /// The package manager, named as a user knows it.
     pub by: &'static str,
-    /// The command that updates Floe there.
-    pub update: &'static str,
+    /// The command that updates Floe there; none for a program in /usr,
+    /// which the package that has it updates ([`package_owner`]).
+    pub update: Option<&'static str>,
     /// Where the program stays across updates: start at login runs it.
     pub program: PathBuf,
     /// Whether the package gives Floe its app menu entry and icon.
@@ -45,17 +46,119 @@ pub struct Managed {
 /// How [`Managed::by`] names the package manager of a .deb or .rpm.
 pub const SYSTEM_PACKAGES: &str = "the system package manager";
 
-/// How a .deb or .rpm of Floe is updated on `arch`: by installing the next
-/// release's package of that architecture.
-pub fn system_packages_update(arch: &str) -> &'static str {
-    match arch {
-        "aarch64" => {
-            "sudo apt install ./floe_X.Y.Z_arm64.deb, or sudo dnf install ./floe-X.Y.Z-1.aarch64.rpm"
-        }
-        _ => {
-            "sudo apt install ./floe_X.Y.Z_amd64.deb, or sudo dnf install ./floe-X.Y.Z-1.x86_64.rpm"
-        }
+/// How [`Managed::by`] names an AUR helper, which updates a Floe from the
+/// AUR (`pacman` has its program).
+pub const AUR_HELPER: &str = "an AUR helper";
+
+/// How a .deb or .rpm of Floe is updated to `version` on `arch` by hand:
+/// by installing that release's package of that architecture.
+pub fn system_packages_update(arch: &str, version: &str) -> String {
+    let (deb, rpm) = match arch {
+        "aarch64" => ("arm64", "aarch64"),
+        _ => ("amd64", "x86_64"),
+    };
+    format!(
+        "sudo apt install ./floe_{version}_{deb}.deb, or sudo dnf install ./floe-{version}-1.{rpm}.rpm"
+    )
+}
+
+/// The package that has a program in /usr, as the system's package tool
+/// tells: its name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub enum Owner {
+    /// A .deb (`dpkg-query -S`).
+    Dpkg(String),
+    /// An .rpm (`rpm -qf`).
+    Rpm(String),
+    /// A pacman package, as the AUR's (`pacman -Qo`).
+    Pacman(String),
+}
+
+/// The package that has this running Floe, asked once: `None` when no
+/// package tool here says one has it, and off Linux.
+pub fn package_owner() -> Option<Owner> {
+    static OWNER: std::sync::OnceLock<Option<Owner>> = std::sync::OnceLock::new();
+    OWNER
+        .get_or_init(|| {
+            #[cfg(target_os = "linux")]
+            {
+                let exe = proto::exe::current_exe().ok()?;
+                owner_of(&exe, |tool, args| {
+                    let out = Command::new(tool)
+                        .args(args)
+                        // Its words as it says them in English: pacman's are
+                        // translated.
+                        .env("LC_ALL", "C")
+                        .stdin(std::process::Stdio::null())
+                        .output()
+                        .ok()?;
+                    out.status
+                        .success()
+                        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+                })
+            }
+            #[cfg(not(target_os = "linux"))]
+            None
+        })
+        .clone()
+}
+
+/// The package that has the program at `exe`: `run(tool, args)` gives what
+/// the tool printed when it ran and ended well. dpkg first, then rpm (which
+/// a Debian system may have too, with no packages), then pacman.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn owner_of(exe: &Path, run: impl Fn(&str, &[&str]) -> Option<String>) -> Option<Owner> {
+    let exe = exe.to_str()?;
+    if let Some(p) = run("dpkg-query", &["-S", exe]).and_then(|o| dpkg_owner(&o)) {
+        return Some(Owner::Dpkg(p));
     }
+    if let Some(p) = run("rpm", &["-qf", exe]).and_then(|o| rpm_owner(&o)) {
+        return Some(Owner::Rpm(p));
+    }
+    run("pacman", &["-Qo", exe])
+        .and_then(|o| pacman_owner(&o))
+        .map(Owner::Pacman)
+}
+
+/// The package `dpkg-query -S PATH` names: `floe: /usr/bin/floe`, or
+/// `floe:amd64: ...`, or several, `a, b: ...`; a diversion's line is not
+/// one.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn dpkg_owner(out: &str) -> Option<String> {
+    out.lines()
+        .filter(|l| !l.starts_with("diversion by "))
+        .find_map(|l| {
+            let (pkgs, path) = l.split_once(": ")?;
+            if !path.starts_with('/') {
+                return None;
+            }
+            let pkg = pkgs.split(", ").next()?.split(':').next()?.trim();
+            (!pkg.is_empty() && !pkg.contains(' ')).then(|| pkg.to_string())
+        })
+}
+
+/// The package `rpm -qf PATH` names, as `NAME-VERSION-RELEASE.ARCH`: the
+/// name. Its "file ... is not owned by any package" is not one.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn rpm_owner(out: &str) -> Option<String> {
+    let line = out.lines().next()?.trim();
+    if line.is_empty() || line.contains(' ') {
+        return None;
+    }
+    let mut parts = line.rsplitn(3, '-');
+    let (_release, _version, name) = (parts.next()?, parts.next()?, parts.next()?);
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// The package `pacman -Qo PATH` names: `PATH is owned by NAME VERSION`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn pacman_owner(out: &str) -> Option<String> {
+    out.lines().find_map(|l| {
+        let (_, rest) = l.split_once(" is owned by ")?;
+        let name = rest.split_whitespace().next()?;
+        Some(name.to_string())
+    })
 }
 
 /// The package manager this running Floe came from, if any.
@@ -74,7 +177,7 @@ fn managed_at(exe: &Path) -> Option<Managed> {
         // <prefix>/Cellar/floe/<version>/bin/floe, linked as <prefix>/bin/floe.
         return Some(Managed {
             by: "Homebrew",
-            update: "brew upgrade floe",
+            update: Some("brew upgrade floe"),
             program: PathBuf::from(format!("{}/bin/floe", &path[..i])),
             has_menu: false,
         });
@@ -82,7 +185,7 @@ fn managed_at(exe: &Path) -> Option<Managed> {
     if path.starts_with("/usr/") {
         return Some(Managed {
             by: SYSTEM_PACKAGES,
-            update: system_packages_update(std::env::consts::ARCH),
+            update: None,
             program: exe.to_path_buf(),
             has_menu: true,
         });
@@ -94,7 +197,7 @@ fn managed_at(exe: &Path) -> Option<Managed> {
         let rest = path[start..].find('\\').map_or("", |j| &path[start + j..]);
         return Some(Managed {
             by: "Scoop",
-            update: "scoop update floe",
+            update: Some("scoop update floe"),
             program: PathBuf::from(format!("{}current{rest}", &path[..start])),
             has_menu: false,
         });
@@ -102,7 +205,7 @@ fn managed_at(exe: &Path) -> Option<Managed> {
     if lower.contains(r"\microsoft\winget\packages\") {
         return Some(Managed {
             by: "winget",
-            update: "winget upgrade jollaman999.Floe",
+            update: Some("winget upgrade jollaman999.Floe"),
             program: exe.to_path_buf(),
             has_menu: false,
         });
@@ -4370,14 +4473,14 @@ mod tests {
         let m = |p: &str| managed_at(Path::new(p));
         let deb = m("/usr/bin/floe").unwrap();
         assert!(deb.has_menu);
-        assert_eq!(deb.update, system_packages_update(std::env::consts::ARCH));
+        assert_eq!(deb.update, None, "the package that has it updates it");
         assert_eq!(
-            system_packages_update("x86_64"),
-            "sudo apt install ./floe_X.Y.Z_amd64.deb, or sudo dnf install ./floe-X.Y.Z-1.x86_64.rpm"
+            system_packages_update("x86_64", "0.3.2"),
+            "sudo apt install ./floe_0.3.2_amd64.deb, or sudo dnf install ./floe-0.3.2-1.x86_64.rpm"
         );
         assert_eq!(
-            system_packages_update("aarch64"),
-            "sudo apt install ./floe_X.Y.Z_arm64.deb, or sudo dnf install ./floe-X.Y.Z-1.aarch64.rpm"
+            system_packages_update("aarch64", "0.3.2"),
+            "sudo apt install ./floe_0.3.2_arm64.deb, or sudo dnf install ./floe-0.3.2-1.aarch64.rpm"
         );
         assert_eq!(deb.program, Path::new("/usr/bin/floe"));
         let brew = m("/home/linuxbrew/.linuxbrew/Cellar/floe/0.1.2/bin/floe").unwrap();
@@ -4407,6 +4510,66 @@ mod tests {
         ] {
             assert_eq!(m(own), None, "{own}");
         }
+    }
+
+    #[test]
+    fn the_package_that_has_the_program_is_read_from_its_tool() {
+        // As each tool prints it, owned and not.
+        assert_eq!(dpkg_owner("floe: /usr/bin/floe\n").as_deref(), Some("floe"));
+        assert_eq!(
+            dpkg_owner("floe:amd64: /usr/bin/floe\n").as_deref(),
+            Some("floe")
+        );
+        assert_eq!(
+            dpkg_owner("diversion by x from: /usr/bin/floe\ndiversion by x to: /usr/bin/floe.real\nfloe, other: /usr/bin/floe\n")
+                .as_deref(),
+            Some("floe")
+        );
+        assert_eq!(
+            dpkg_owner("dpkg-query: no path found matching pattern /usr/bin/floe\n"),
+            None
+        );
+        assert_eq!(rpm_owner("floe-0.3.1-1.x86_64\n").as_deref(), Some("floe"));
+        assert_eq!(
+            rpm_owner("floe-kvm-0.3.1-1.fc41.aarch64\n").as_deref(),
+            Some("floe-kvm")
+        );
+        assert_eq!(
+            rpm_owner("file /usr/bin/floe is not owned by any package\n"),
+            None
+        );
+        assert_eq!(
+            pacman_owner("/usr/bin/floe is owned by floe-kvm-bin 0.3.1-1\n").as_deref(),
+            Some("floe-kvm-bin")
+        );
+        assert_eq!(pacman_owner("error: No package owns /usr/bin/floe\n"), None);
+
+        // The first tool that has it, in turn; a tool that is missing or
+        // fails says nothing.
+        let ask = |said: &'static [(&'static str, &'static str)]| {
+            owner_of(Path::new("/usr/bin/floe"), move |tool, args| {
+                assert_eq!(args.last(), Some(&"/usr/bin/floe"));
+                said.iter()
+                    .find(|(t, _)| *t == tool)
+                    .map(|(_, o)| o.to_string())
+            })
+        };
+        assert_eq!(
+            ask(&[
+                ("dpkg-query", "floe: /usr/bin/floe\n"),
+                ("rpm", "x-1-1.x\n")
+            ]),
+            Some(Owner::Dpkg("floe".into()))
+        );
+        assert_eq!(
+            ask(&[("rpm", "floe-0.3.1-1.x86_64\n")]),
+            Some(Owner::Rpm("floe".into()))
+        );
+        assert_eq!(
+            ask(&[("pacman", "/usr/bin/floe is owned by floe-kvm-bin 0.3.1-1\n")]),
+            Some(Owner::Pacman("floe-kvm-bin".into()))
+        );
+        assert_eq!(ask(&[]), None);
     }
 
     #[test]

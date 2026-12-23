@@ -4,8 +4,10 @@
 //! shows one, and an entry in the tray menu. Either installs it as the info
 //! window does, puts the new program in place of the input helper too when
 //! it is on (Windows, one administrator approval), and then starts the
-//! running one again. A Floe a package manager keeps is not updated here:
-//! the notification names the command that does it. An input helper left
+//! running one again: a Floe a .deb or .rpm put in place through its
+//! package, as the info window does it. A Floe another package manager
+//! keeps is not updated here: the notification names the command that does
+//! it. An input helper left
 //! on another version than this Floe is told once per version too, with a
 //! button that updates it, but not while a newer Floe is offered: its
 //! button puts the helper in place too.
@@ -101,7 +103,7 @@ fn to_tell(told: Option<&str>, version: &str) -> bool {
 /// The notification of the newer `version`: with a button, unless a
 /// package manager keeps this Floe (`managed`, its command), which updates
 /// it instead.
-fn note_for(version: &str, managed: Option<&'static str>) -> UpdateNote {
+fn note_for(version: &str, managed: Option<String>) -> UpdateNote {
     UpdateNote::Out {
         version: version.to_string(),
         managed,
@@ -185,7 +187,9 @@ fn run() {
                 look(&mut seen, lang_of(&cfg));
                 seen.checked = Some(at);
             }
-            let floe_offered = lock(&FOUND).is_some() && crate::install::managed().is_none();
+            let floe_offered = lock(&FOUND)
+                .as_ref()
+                .is_some_and(|r| crate::update::update_elsewhere(&r.version).is_none());
             if crate::service::available()
                 && let Some(v) = helper_to_tell(
                     &crate::service::state(),
@@ -213,7 +217,7 @@ fn look(seen: &mut Seen, lang: Lang) {
     match crate::update::check() {
         Ok(Some(rel)) => {
             eprintln!("floe: Floe {} is out", rel.version);
-            let managed = crate::install::managed().map(|m| m.update);
+            let managed = crate::update::update_elsewhere(&rel.version);
             tray::offer_update(crate::notify::update_entry(&rel.version, lang), || {
                 let _ = std::thread::Builder::new()
                     .name("update".into())
@@ -248,13 +252,14 @@ fn take(o: Offer) {
 
 /// Installs the newer release found, then the input helper, then starts
 /// the running one again. The info window does it instead, saying why,
-/// when a package manager keeps this Floe or copies are going (starting
-/// again cuts them off, and it asks first) or none was found.
+/// when a package manager other than a .deb's or .rpm's keeps this Floe or
+/// copies are going (starting again cuts them off, and it asks first) or
+/// none was found.
 fn update_now() {
     let rel = lock(&FOUND).clone();
-    let Some(rel) =
-        rel.filter(|_| crate::install::managed().is_none() && crate::live::copies_going() == 0)
-    else {
+    let Some(rel) = rel.filter(|r| {
+        crate::update::update_elsewhere(&r.version).is_none() && crate::live::copies_going() == 0
+    }) else {
         tray::open_info();
         return;
     };
@@ -388,7 +393,7 @@ mod tests {
             "{}",
             mine.body
         );
-        let kept = p.update_note(&note_for("9.9.9", Some("brew upgrade floe")));
+        let kept = p.update_note(&note_for("9.9.9", Some("brew upgrade floe".into())));
         assert_eq!(kept.title, "Floe 9.9.9 is out");
         assert_eq!(kept.button, None);
         assert!(kept.body.ends_with("brew upgrade floe"), "{}", kept.body);

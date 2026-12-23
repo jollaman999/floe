@@ -23,6 +23,17 @@
 //! ([`clean_old`]), taking the release's Floe.app of its own version
 //! (`own_bundle`).
 //!
+//! A Floe a .deb or .rpm put in /usr is updated with the release's own
+//! package instead: the one of this architecture, checked against the same
+//! signed SHA256SUMS, written to a fresh private folder and installed with
+//! the system's package tool (`apt-get`, `dnf` or `zypper`) run as root
+//! through `pkexec`, which asks for the password in a window of the
+//! desktop. When that cannot go (no pkexec, the prompt closed, the password
+//! refused, the tool failed), the package stays where it was written and
+//! the error gives the command that installs it by hand. A Floe that
+//! another package manager keeps (Homebrew, Scoop, winget, the AUR) is not
+//! updated here: the error names the command that updates it there.
+//!
 //! A development build (the `dev` feature, which `make build` turns on)
 //! installs a release on its checksum alone, without the signature: it is
 //! built where the release key may not be, and is not one to run where a
@@ -103,10 +114,15 @@ pub enum Error {
     /// The version line of release `.0`'s SHA256SUMS is refused.
     Version(String, release_sums::SumsError),
     /// A package manager keeps this Floe: `by`, updated with `update`.
-    Managed {
-        by: &'static str,
-        update: &'static str,
+    Managed { by: &'static str, update: String },
+    /// Installing the release's package did not go, for `why`; `command`
+    /// installs it by hand, the package kept where it names it.
+    Package {
+        why: PackageFailure,
+        command: String,
     },
+    /// Writing the package downloaded to `.0` failed: what the system said.
+    Keep(PathBuf, String),
     /// SHA256SUMS has no line for `.0`.
     NoSum(String),
     /// `name` has the SHA-256 `got`, the release says `want`.
@@ -160,6 +176,11 @@ impl std::fmt::Display for Error {
                     "this Floe was installed with {by}: update it there ({update})"
                 )
             }
+            Error::Package { why, command } => write!(
+                f,
+                "{why}. Install it by hand: {command}; or download it from {RELEASES_PAGE}"
+            ),
+            Error::Keep(p, e) => write!(f, "{}: {e}", p.display()),
             Error::NoSum(name) => write!(f, "SHA256SUMS has no line for {name}"),
             Error::SumDiffers { name, got, want } => {
                 write!(f, "{name}: SHA-256 {got}, the release says {want}")
@@ -171,6 +192,34 @@ impl std::fmt::Display for Error {
             Error::NotRelease(alone, e) => {
                 write!(f, "this program is not the release's {alone} ({e})")
             }
+        }
+    }
+}
+
+/// Why installing a release's package through pkexec did not go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackageFailure {
+    /// pkexec, which asks for the password, is not on this system.
+    NoPkexec,
+    /// The password prompt was closed (pkexec's 126).
+    Cancelled,
+    /// The password was refused or could not be asked for (pkexec's 127).
+    NotAuthorized,
+    /// The package tool ran and failed: what it or the system said.
+    Failed(String),
+}
+
+impl std::fmt::Display for PackageFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PackageFailure::NoPkexec => {
+                f.write_str("pkexec is not installed, so the password cannot be asked for")
+            }
+            PackageFailure::Cancelled => f.write_str("the password prompt was cancelled"),
+            PackageFailure::NotAuthorized => f.write_str(
+                "not authorized: the password was wrong, or no password prompt can show here",
+            ),
+            PackageFailure::Failed(e) => write!(f, "installing the package failed: {e}"),
         }
     }
 }
@@ -191,6 +240,9 @@ pub struct Release {
     program_url: String,
     sums_url: String,
     sig_url: Option<String>,
+    /// Every file of the release, as where it is downloaded: its package
+    /// for a Floe that a .deb or .rpm put in place is among them.
+    urls: Vec<String>,
 }
 
 fn agent() -> ureq::Agent {
@@ -297,11 +349,7 @@ pub fn check() -> Result<Option<Release>, Error> {
         return Ok(None);
     }
     let urls = values(&json, "browser_download_url");
-    let find = |file: &str| {
-        urls.iter()
-            .find(|u| u.rsplit('/').next() == Some(file))
-            .map(|u| u.to_string())
-    };
+    let find = |file: &str| url_of(&urls, file);
     let (Some(program_url), Some(sums_url)) = (find(name), find("SHA256SUMS")) else {
         return Err(Error::NoAsset {
             tag,
@@ -314,7 +362,16 @@ pub fn check() -> Result<Option<Release>, Error> {
         tag,
         program_url,
         sums_url,
+        urls: urls.iter().map(|u| u.to_string()).collect(),
     }))
+}
+
+/// Where in `urls` the file `file` is.
+fn url_of(urls: &[impl AsRef<str>], file: &str) -> Option<String> {
+    urls.iter()
+        .map(|u| u.as_ref())
+        .find(|u| u.rsplit('/').next() == Some(file))
+        .map(|u| u.to_string())
 }
 
 /// The SHA-256 `SHA256SUMS` gives for `file`, as hex.
@@ -364,14 +421,155 @@ pub fn install_held(rel: &Release) -> Result<(), Error> {
     r
 }
 
-fn install_checked(rel: &Release) -> Result<(), Error> {
-    if let Some(m) = crate::install::managed() {
-        return Err(Error::Managed {
-            by: m.by,
-            update: m.update,
-        });
+/// How this Floe is updated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Updater {
+    /// By putting the release's program in place of this one.
+    Itself,
+    /// By installing the release's package with this tool, as root.
+    Package(PackageTool),
+    /// Not here: by the package manager `by`, with `update`.
+    Elsewhere { by: &'static str, update: String },
+}
+
+/// The tool that installs a release's package of Floe, run as root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub enum PackageTool {
+    /// Debian and Ubuntu: the .deb.
+    Apt,
+    /// Fedora, RHEL and the like: the .rpm.
+    Dnf,
+    /// openSUSE: the .rpm, which is not signed.
+    Zypper,
+}
+
+impl PackageTool {
+    /// The command that installs the package at `file`, without asking.
+    fn command(self, file: &str) -> Vec<String> {
+        let words: &[&str] = match self {
+            PackageTool::Apt => &["apt-get", "install", "-y"],
+            PackageTool::Dnf => &["dnf", "install", "-y"],
+            PackageTool::Zypper => &[
+                "zypper",
+                "--non-interactive",
+                "install",
+                "--allow-unsigned-rpm",
+            ],
+        };
+        words
+            .iter()
+            .map(|w| w.to_string())
+            .chain([file.to_string()])
+            .collect()
     }
-    let name = asset_name().ok_or(Error::NoRelease)?;
+
+    /// The command a user runs to install the package at `file`.
+    fn by_hand(self, file: &Path) -> String {
+        let file = file.display().to_string();
+        let file = if file.contains(|c: char| c.is_whitespace() || c == '\'') {
+            format!("'{}'", file.replace('\'', r"'\''"))
+        } else {
+            file
+        };
+        format!("sudo {}", self.command(&file).join(" "))
+    }
+
+    /// The release's package of `version` for this tool on `arch`.
+    fn asset(self, arch: &str, version: &str) -> Option<String> {
+        match (self, arch) {
+            (PackageTool::Apt, "x86_64") => Some(format!("floe_{version}_amd64.deb")),
+            (PackageTool::Apt, "aarch64") => Some(format!("floe_{version}_arm64.deb")),
+            (PackageTool::Dnf | PackageTool::Zypper, "x86_64" | "aarch64") => {
+                Some(format!("floe-{version}-1.{arch}.rpm"))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// How the Floe that `managed` says a package manager keeps (`None`: none
+/// does) is updated to `version`. In /usr, the package that has it says:
+/// `owner`, with `has` telling which programs are on the PATH.
+fn updater_of(
+    managed: Option<&crate::install::Managed>,
+    owner: Option<&crate::install::Owner>,
+    version: &str,
+    has: impl Fn(&str) -> bool,
+) -> Updater {
+    use crate::install::{AUR_HELPER, Owner, SYSTEM_PACKAGES};
+    let Some(m) = managed else {
+        return Updater::Itself;
+    };
+    if let Some(update) = m.update {
+        return Updater::Elsewhere {
+            by: m.by,
+            update: update.to_string(),
+        };
+    }
+    match owner {
+        Some(Owner::Dpkg(_)) => Updater::Package(PackageTool::Apt),
+        Some(Owner::Rpm(_)) if has("dnf") || !has("zypper") => Updater::Package(PackageTool::Dnf),
+        Some(Owner::Rpm(_)) => Updater::Package(PackageTool::Zypper),
+        Some(Owner::Pacman(name)) => Updater::Elsewhere {
+            by: AUR_HELPER,
+            update: format!("yay -Syu {name}"),
+        },
+        None => Updater::Elsewhere {
+            by: SYSTEM_PACKAGES,
+            update: crate::install::system_packages_update(std::env::consts::ARCH, version),
+        },
+    }
+}
+
+/// How this running Floe is updated to `version`.
+pub fn updater(version: &str) -> Updater {
+    let managed = crate::install::managed();
+    let owner = managed
+        .as_ref()
+        .filter(|m| m.update.is_none())
+        .and_then(|_| crate::install::package_owner());
+    updater_of(managed.as_ref(), owner.as_ref(), version, |p| {
+        on_path(p).is_some()
+    })
+}
+
+/// The command that updates this Floe to `version` when a package manager
+/// does it rather than this program, for the notification.
+pub fn update_elsewhere(version: &str) -> Option<String> {
+    match updater(version) {
+        Updater::Elsewhere { update, .. } => Some(update),
+        _ => None,
+    }
+}
+
+/// Where the program `name` is on the PATH.
+fn on_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
+}
+
+fn install_checked(rel: &Release) -> Result<(), Error> {
+    let tool = match updater(&rel.version) {
+        Updater::Itself => None,
+        Updater::Package(tool) => Some(tool),
+        Updater::Elsewhere { by, update } => return Err(Error::Managed { by, update }),
+    };
+    let name = match tool {
+        Some(t) => t
+            .asset(std::env::consts::ARCH, &rel.version)
+            .ok_or(Error::NoRelease)?,
+        None => asset_name().ok_or(Error::NoRelease)?.to_string(),
+    };
+    let url = match tool {
+        Some(_) => url_of(&rel.urls, &name).ok_or_else(|| Error::NoAsset {
+            tag: rel.tag.clone(),
+            name: name.clone(),
+        })?,
+        None => rel.program_url.clone(),
+    };
     let agent = agent();
     if CHECK_SIGNATURE && rel.sig_url.is_none() {
         // Said before anything is downloaded.
@@ -396,8 +594,11 @@ fn install_checked(rel: &Release) -> Result<(), Error> {
             rel.tag
         );
     }
-    let program = get(&agent, &rel.program_url)?;
-    matches_sum(&String::from_utf8_lossy(&sums), name, &program)?;
+    let program = get(&agent, &url)?;
+    matches_sum(&String::from_utf8_lossy(&sums), &name, &program)?;
+    if let Some(tool) = tool {
+        return install_package(tool, &name, &program);
+    }
     let me = proto::exe::current_exe().map_err(|e| Error::NoProgram(e.to_string()))?;
     #[cfg(target_os = "macos")]
     if let Some(app) = crate::install::running_bundle() {
@@ -407,6 +608,93 @@ fn install_checked(rel: &Release) -> Result<(), Error> {
     }
     replace(&me, &program).map_err(|e| Error::Replace(me.clone(), e.to_string()))?;
     Ok(())
+}
+
+/// Writes the package `name` (`package`, checked) to a fresh folder only
+/// this user can open, which root reads too, and installs it with `tool`
+/// through pkexec. The folder goes once it is installed; it stays, with the
+/// package, for the command the error gives when it is not.
+fn install_package(tool: PackageTool, name: &str, package: &[u8]) -> Result<(), Error> {
+    let dir = private_dir().map_err(|e| Error::Keep(std::env::temp_dir(), e.to_string()))?;
+    let file = dir.join(name);
+    if let Err(e) = std::fs::write(&file, package) {
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_dir(&dir);
+        return Err(Error::Keep(file, e.to_string()));
+    }
+    let command = tool.command(&file.to_string_lossy());
+    eprintln!(
+        "floe: installing {} with pkexec {}",
+        name,
+        command.join(" ")
+    );
+    let failed = |why| Error::Package {
+        why,
+        command: tool.by_hand(&file),
+    };
+    // The tool by its full path, as the password prompt names it.
+    let program = on_path(&command[0]).unwrap_or_else(|| PathBuf::from(&command[0]));
+    let out = std::process::Command::new("pkexec")
+        .arg(&program)
+        .args(&command[1..])
+        .stdin(std::process::Stdio::null())
+        .output();
+    let out = match out {
+        Ok(out) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(failed(PackageFailure::NoPkexec));
+        }
+        Err(e) => return Err(failed(PackageFailure::Failed(format!("pkexec: {e}")))),
+    };
+    let said = String::from_utf8_lossy(&out.stderr);
+    if !out.stdout.is_empty() || !said.is_empty() {
+        eprintln!(
+            "floe: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            said.trim_end()
+        );
+    }
+    match package_outcome(out.status.code(), &out.status.to_string(), &said) {
+        None => {
+            let _ = std::fs::remove_file(&file);
+            let _ = std::fs::remove_dir(&dir);
+            Ok(())
+        }
+        Some(why) => Err(failed(why)),
+    }
+}
+
+/// What pkexec's exit `code` (`status` as the system says it, `stderr` what
+/// was written) says of the install: `None` when it went.
+fn package_outcome(code: Option<i32>, status: &str, stderr: &str) -> Option<PackageFailure> {
+    match code {
+        Some(0) => None,
+        Some(126) => Some(PackageFailure::Cancelled),
+        Some(127) => Some(PackageFailure::NotAuthorized),
+        _ => {
+            let last = stderr.lines().rev().map(str::trim).find(|l| !l.is_empty());
+            Some(PackageFailure::Failed(match last {
+                Some(l) => format!("{status}: {l}"),
+                None => status.to_string(),
+            }))
+        }
+    }
+}
+
+/// A new folder in the temporary folder that only this user can open:
+/// root, which installs from it, reads it all the same.
+fn private_dir() -> std::io::Result<PathBuf> {
+    use ring::rand::SecureRandom;
+    let mut bytes = [0u8; 8];
+    ring::rand::SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| std::io::Error::other("no random bytes"))?;
+    let dir = std::env::temp_dir().join(format!("floe-update-{}", hex(&bytes)));
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&dir)?;
+    #[cfg(not(unix))]
+    std::fs::DirBuilder::new().create(&dir)?;
+    Ok(dir)
 }
 
 /// Whether `file`, named `name`, has the SHA-256 `sums` (a release's
@@ -752,5 +1040,196 @@ mod tests {
             trust(SUMS, None, "v0.2.0", &release_sums::RELEASE_KEY, false),
             Ok(())
         );
+    }
+
+    fn usr() -> crate::install::Managed {
+        crate::install::Managed {
+            by: crate::install::SYSTEM_PACKAGES,
+            update: None,
+            program: PathBuf::from("/usr/bin/floe"),
+            has_menu: true,
+        }
+    }
+
+    #[test]
+    fn a_floe_a_deb_or_rpm_has_updates_with_its_package_tool() {
+        use crate::install::Owner;
+        let has = |progs: &'static [&'static str]| move |p: &str| progs.contains(&p);
+        let m = usr();
+        let deb = Owner::Dpkg("floe".into());
+        let rpm = Owner::Rpm("floe".into());
+        assert_eq!(updater_of(None, None, "0.3.2", has(&[])), Updater::Itself);
+        assert_eq!(
+            updater_of(Some(&m), Some(&deb), "0.3.2", has(&["apt-get"])),
+            Updater::Package(PackageTool::Apt)
+        );
+        assert_eq!(
+            updater_of(Some(&m), Some(&rpm), "0.3.2", has(&["dnf", "zypper"])),
+            Updater::Package(PackageTool::Dnf)
+        );
+        assert_eq!(
+            updater_of(Some(&m), Some(&rpm), "0.3.2", has(&["zypper"])),
+            Updater::Package(PackageTool::Zypper)
+        );
+        assert_eq!(
+            updater_of(Some(&m), Some(&rpm), "0.3.2", has(&[])),
+            Updater::Package(PackageTool::Dnf)
+        );
+        // The AUR's: its helper, with the package's own name.
+        assert_eq!(
+            updater_of(
+                Some(&m),
+                Some(&Owner::Pacman("floe-kvm-bin".into())),
+                "0.3.2",
+                has(&[])
+            ),
+            Updater::Elsewhere {
+                by: crate::install::AUR_HELPER,
+                update: "yay -Syu floe-kvm-bin".into(),
+            }
+        );
+        // No package has it: the commands, with the version.
+        let Updater::Elsewhere { by, update } = updater_of(Some(&m), None, "0.3.2", has(&[]))
+        else {
+            panic!("updated here");
+        };
+        assert_eq!(by, crate::install::SYSTEM_PACKAGES);
+        assert!(
+            update.contains("0.3.2") && !update.contains("X.Y.Z"),
+            "{update}"
+        );
+        // Homebrew, Scoop and winget as before, the package aside.
+        let brew = crate::install::Managed {
+            by: "Homebrew",
+            update: Some("brew upgrade floe"),
+            program: PathBuf::from("/opt/homebrew/bin/floe"),
+            has_menu: false,
+        };
+        assert_eq!(
+            updater_of(Some(&brew), Some(&deb), "0.3.2", has(&["apt-get"])),
+            Updater::Elsewhere {
+                by: "Homebrew",
+                update: "brew upgrade floe".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn the_package_of_each_tool_and_architecture_is_the_release_s() {
+        use PackageTool::*;
+        assert_eq!(
+            Apt.asset("x86_64", "0.3.1").as_deref(),
+            Some("floe_0.3.1_amd64.deb")
+        );
+        assert_eq!(
+            Apt.asset("aarch64", "0.3.1").as_deref(),
+            Some("floe_0.3.1_arm64.deb")
+        );
+        assert_eq!(
+            Dnf.asset("x86_64", "0.3.1").as_deref(),
+            Some("floe-0.3.1-1.x86_64.rpm")
+        );
+        assert_eq!(
+            Zypper.asset("aarch64", "0.3.1").as_deref(),
+            Some("floe-0.3.1-1.aarch64.rpm")
+        );
+        assert_eq!(Apt.asset("riscv64", "0.3.1"), None);
+        // As GitHub lists v0.3.1's.
+        let urls = [
+            "https://h/d/floe-0.3.1-1.aarch64.rpm",
+            "https://h/d/floe-0.3.1-1.x86_64.rpm",
+            "https://h/d/floe-linux-x86_64",
+            "https://h/d/floe_0.3.1_amd64.deb",
+            "https://h/d/floe_0.3.1_arm64.deb",
+            "https://h/d/SHA256SUMS",
+        ];
+        for tool in [Apt, Dnf, Zypper] {
+            for arch in ["x86_64", "aarch64"] {
+                let name = tool.asset(arch, "0.3.1").unwrap();
+                assert_eq!(
+                    url_of(&urls, &name),
+                    Some(format!("https://h/d/{name}")),
+                    "{tool:?} {arch}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_command_by_hand_installs_the_package_kept() {
+        let at = Path::new("/tmp/floe-update-0a1b/floe_0.3.2_amd64.deb");
+        assert_eq!(
+            PackageTool::Apt.by_hand(at),
+            "sudo apt-get install -y /tmp/floe-update-0a1b/floe_0.3.2_amd64.deb"
+        );
+        let rpm = Path::new("/tmp/floe-update-0a1b/floe-0.3.2-1.x86_64.rpm");
+        assert_eq!(
+            PackageTool::Dnf.by_hand(rpm),
+            "sudo dnf install -y /tmp/floe-update-0a1b/floe-0.3.2-1.x86_64.rpm"
+        );
+        assert_eq!(
+            PackageTool::Zypper.by_hand(rpm),
+            "sudo zypper --non-interactive install --allow-unsigned-rpm \
+             /tmp/floe-update-0a1b/floe-0.3.2-1.x86_64.rpm"
+        );
+        assert_eq!(
+            PackageTool::Apt.by_hand(Path::new("/t m/it's.deb")),
+            r"sudo apt-get install -y '/t m/it'\''s.deb'"
+        );
+    }
+
+    #[test]
+    fn pkexec_s_exit_says_what_happened() {
+        assert_eq!(package_outcome(Some(0), "exit status: 0", ""), None);
+        assert_eq!(
+            package_outcome(Some(126), "exit status: 126", ""),
+            Some(PackageFailure::Cancelled)
+        );
+        assert_eq!(
+            package_outcome(Some(127), "exit status: 127", "Error executing command"),
+            Some(PackageFailure::NotAuthorized)
+        );
+        assert_eq!(
+            package_outcome(
+                Some(100),
+                "exit status: 100",
+                "Reading package lists...\nE: Could not get lock /var/lib/dpkg/lock-frontend\n\n"
+            ),
+            Some(PackageFailure::Failed(
+                "exit status: 100: E: Could not get lock /var/lib/dpkg/lock-frontend".into()
+            ))
+        );
+        assert_eq!(
+            package_outcome(None, "signal: 9 (SIGKILL)", ""),
+            Some(PackageFailure::Failed("signal: 9 (SIGKILL)".into()))
+        );
+        let e = Error::Package {
+            why: PackageFailure::Cancelled,
+            command: "sudo apt-get install -y /tmp/x/floe_0.3.2_amd64.deb".into(),
+        }
+        .to_string();
+        assert_eq!(
+            e,
+            format!(
+                "the password prompt was cancelled. Install it by hand: \
+                 sudo apt-get install -y /tmp/x/floe_0.3.2_amd64.deb; or download it from \
+                 {RELEASES_PAGE}"
+            )
+        );
+    }
+
+    #[test]
+    fn the_package_goes_to_a_folder_only_this_user_opens() {
+        let dir = private_dir().unwrap();
+        let other = private_dir().unwrap();
+        assert_ne!(dir, other);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::remove_dir(&other).unwrap();
     }
 }

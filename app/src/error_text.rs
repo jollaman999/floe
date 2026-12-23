@@ -15,6 +15,7 @@ use crate::config::Error;
 use crate::i18n::Lang;
 use crate::install::{Error as InstallError, Part};
 use crate::update::Error as UpdateError;
+use crate::update::PackageFailure;
 use crate::update::release_sums::SumsError;
 
 /// The texts, each in [`Lang::ALL`] order. `{a}` and `{b}` are filled in.
@@ -150,7 +151,13 @@ pub enum E {
     UpdVersion,
     UpdManaged,
     UpdSystemPackages,
+    UpdAurHelper,
     UpdOr,
+    UpdPackage,
+    UpdNoPkexec,
+    UpdCancelled,
+    UpdNotAuthorized,
+    UpdPackageFailed,
     UpdNoSum,
     UpdSumDiffers,
     UpdReplace,
@@ -207,7 +214,7 @@ pub enum E {
 
 impl E {
     #[cfg(test)]
-    const ALL: [E; 183] = [
+    const ALL: [E; 189] = [
         E::WeakSecret,
         E::NotASize,
         E::ZeroSize,
@@ -338,7 +345,13 @@ impl E {
         E::UpdVersion,
         E::UpdManaged,
         E::UpdSystemPackages,
+        E::UpdAurHelper,
         E::UpdOr,
+        E::UpdPackage,
+        E::UpdNoPkexec,
+        E::UpdCancelled,
+        E::UpdNotAuthorized,
+        E::UpdPackageFailed,
         E::UpdNoSum,
         E::UpdSumDiffers,
         E::UpdReplace,
@@ -1752,6 +1765,66 @@ impl E {
                 "le gestionnaire de paquets du système",
                 "el gestor de paquetes del sistema",
             ],
+            E::UpdAurHelper => [
+                "an AUR helper",
+                "AUR 도우미",
+                "AUR ヘルパー",
+                "AUR 助手",
+                "AUR 助手",
+                "einem AUR-Helfer",
+                "un assistant AUR",
+                "un asistente de AUR",
+            ],
+            E::UpdPackage => [
+                "{a}. Install it by hand: {b}; or download it from {c}",
+                "{a}. 직접 설치하려면 다음 명령을 실행하세요: {b}. 또는 {c} 에서 내려받으세요",
+                "{a}。手動でインストールするには次を実行してください: {b}。または {c} からダウンロードしてください",
+                "{a}。请手动安装：{b}；或从 {c} 下载",
+                "{a}。請手動安裝：{b}；或從 {c} 下載",
+                "{a}. Von Hand installieren: {b}; oder von {c} herunterladen",
+                "{a}. Installez-le à la main : {b} ; ou téléchargez-le depuis {c}",
+                "{a}. Instálelo a mano: {b}; o descárguelo desde {c}",
+            ],
+            E::UpdNoPkexec => [
+                "pkexec is not installed, so the password cannot be asked for",
+                "pkexec 가 설치되어 있지 않아 비밀번호를 물을 수 없습니다",
+                "pkexec がインストールされていないため、パスワードを求められません",
+                "未安装 pkexec，无法请求输入密码",
+                "未安裝 pkexec，無法要求輸入密碼",
+                "pkexec ist nicht installiert, daher lässt sich das Passwort nicht abfragen",
+                "pkexec n'est pas installé : le mot de passe ne peut pas être demandé",
+                "pkexec no está instalado, así que no se puede pedir la contraseña",
+            ],
+            E::UpdCancelled => [
+                "the password prompt was cancelled",
+                "비밀번호 입력 창을 취소했습니다",
+                "パスワードの入力をキャンセルしました",
+                "已取消密码输入",
+                "已取消密碼輸入",
+                "die Passwortabfrage wurde abgebrochen",
+                "la demande de mot de passe a été annulée",
+                "se canceló la solicitud de contraseña",
+            ],
+            E::UpdNotAuthorized => [
+                "not authorized: the password was wrong, or no password prompt can show here",
+                "권한을 얻지 못했습니다. 비밀번호가 틀렸거나 이 세션에서 비밀번호 입력 창을 띄울 수 없습니다",
+                "権限を得られませんでした。パスワードが違うか、ここではパスワード入力を表示できません",
+                "未获授权：密码错误，或此处无法显示密码输入框",
+                "未獲授權：密碼錯誤，或此處無法顯示密碼輸入框",
+                "nicht berechtigt: das Passwort war falsch, oder hier kann keine Passwortabfrage erscheinen",
+                "non autorisé : le mot de passe était faux, ou aucune demande de mot de passe ne peut s'afficher ici",
+                "no autorizado: la contraseña era incorrecta o aquí no se puede mostrar la solicitud de contraseña",
+            ],
+            E::UpdPackageFailed => [
+                "installing the package failed: {a}",
+                "패키지를 설치하지 못했습니다: {a}",
+                "パッケージをインストールできませんでした: {a}",
+                "安装软件包失败：{a}",
+                "安裝套件失敗：{a}",
+                "das Paket ließ sich nicht installieren: {a}",
+                "l'installation du paquet a échoué : {a}",
+                "no se pudo instalar el paquete: {a}",
+            ],
             E::UpdOr => [
                 ", or ",
                 " 또는 ",
@@ -2528,14 +2601,24 @@ pub fn update(e: &UpdateError, lang: Lang) -> String {
             E::UpdVersion.fill3(lang, tag, &sums(e, lang), crate::update::RELEASES_PAGE)
         }
         U::Managed { by, update } => {
-            let by = if *by == crate::install::SYSTEM_PACKAGES {
-                E::UpdSystemPackages.text(lang)
-            } else {
-                by
+            let by = match *by {
+                crate::install::SYSTEM_PACKAGES => E::UpdSystemPackages.text(lang),
+                crate::install::AUR_HELPER => E::UpdAurHelper.text(lang),
+                by => by,
             };
             let update = update.replace(E::UpdOr.text(Lang::En), E::UpdOr.text(lang));
             E::UpdManaged.fill(lang, by, &update)
         }
+        U::Package { why, command } => {
+            let why = match why {
+                PackageFailure::NoPkexec => text(E::UpdNoPkexec),
+                PackageFailure::Cancelled => text(E::UpdCancelled),
+                PackageFailure::NotAuthorized => text(E::UpdNotAuthorized),
+                PackageFailure::Failed(said) => one(E::UpdPackageFailed, said),
+            };
+            E::UpdPackage.fill3(lang, &why, command, crate::update::RELEASES_PAGE)
+        }
+        U::Keep(p, why) => E::Write.fill(lang, &p.display().to_string(), why),
         U::NoSum(name) => one(E::UpdNoSum, name),
         U::SumDiffers { name, got, want } => E::UpdSumDiffers.fill3(lang, name, got, want),
         U::NoProgram(why) => one(E::InstNoProgram, why),
@@ -2971,16 +3054,43 @@ mod tests {
             U::BadSig(tag()),
             U::Managed {
                 by: "Homebrew",
-                update: "brew upgrade floe",
+                update: "brew upgrade floe".into(),
             },
             U::Managed {
                 by: crate::install::SYSTEM_PACKAGES,
-                update: crate::install::system_packages_update("x86_64"),
+                update: crate::install::system_packages_update("x86_64", "0.3.2"),
             },
             U::Managed {
                 by: crate::install::SYSTEM_PACKAGES,
-                update: crate::install::system_packages_update("aarch64"),
+                update: crate::install::system_packages_update("aarch64", "0.3.2"),
             },
+            U::Managed {
+                by: crate::install::AUR_HELPER,
+                update: "yay -Syu floe-kvm-bin".into(),
+            },
+            U::Package {
+                why: PackageFailure::NoPkexec,
+                command: "sudo apt-get install -y /tmp/floe-update-0a1b/floe_0.3.2_amd64.deb"
+                    .into(),
+            },
+            U::Package {
+                why: PackageFailure::Cancelled,
+                command: "sudo dnf install -y /tmp/floe-update-0a1b/floe-0.3.2-1.x86_64.rpm".into(),
+            },
+            U::Package {
+                why: PackageFailure::NotAuthorized,
+                command: "sudo apt-get install -y /tmp/floe-update-0a1b/floe_0.3.2_amd64.deb"
+                    .into(),
+            },
+            U::Package {
+                why: PackageFailure::Failed("exit status: 100: E: Unable to lock".into()),
+                command: "sudo apt-get install -y /tmp/floe-update-0a1b/floe_0.3.2_amd64.deb"
+                    .into(),
+            },
+            U::Keep(
+                PathBuf::from("/tmp/floe-update-0a1b/floe_0.3.2_amd64.deb"),
+                "No space left on device (os error 28)".into(),
+            ),
             U::NoSum("floe-linux-x86_64".into()),
             U::SumDiffers {
                 name: "floe-linux-x86_64".into(),
@@ -3012,6 +3122,8 @@ mod tests {
                 | U::BadSig(_)
                 | U::Version(..)
                 | U::Managed { .. }
+                | U::Package { .. }
+                | U::Keep(..)
                 | U::NoSum(_)
                 | U::SumDiffers { .. }
                 | U::NoProgram(_)
@@ -3049,7 +3161,7 @@ mod tests {
                 assert_ne!(t, &texts[0], "{what} {lang:?}: as in English");
                 assert!(!t.contains('{'), "{what} {lang:?}: {t}");
                 assert!(
-                    !t.contains("system package manager"),
+                    !t.contains("system package manager") && !t.contains("an AUR helper"),
                     "{what} {lang:?}: {t}"
                 );
                 assert!(!t.contains(", or "), "{what} {lang:?}: {t}");
@@ -3067,6 +3179,51 @@ mod tests {
                 Lang::Ko
             ),
             "지우지 못함(프로그램): Permission denied (os error 13)"
+        );
+    }
+
+    #[test]
+    fn a_package_not_installed_gives_the_command_and_the_page_in_every_language() {
+        let command = "sudo apt-get install -y /tmp/floe-update-0a1b/floe_0.3.2_amd64.deb";
+        for why in [
+            PackageFailure::NoPkexec,
+            PackageFailure::Cancelled,
+            PackageFailure::NotAuthorized,
+            PackageFailure::Failed("exit status: 100".into()),
+        ] {
+            let e = UpdateError::Package {
+                why,
+                command: command.into(),
+            };
+            for lang in Lang::ALL {
+                let t = update(&e, lang);
+                assert!(t.contains(command), "{lang:?}: {t}");
+                assert!(t.contains(crate::update::RELEASES_PAGE), "{lang:?}: {t}");
+            }
+        }
+        assert_eq!(
+            update(
+                &UpdateError::Package {
+                    why: PackageFailure::Cancelled,
+                    command: command.into(),
+                },
+                Lang::Ko
+            ),
+            format!(
+                "비밀번호 입력 창을 취소했습니다. 직접 설치하려면 다음 명령을 실행하세요: {command}. \
+                 또는 {} 에서 내려받으세요",
+                crate::update::RELEASES_PAGE
+            )
+        );
+        assert_eq!(
+            update(
+                &UpdateError::Managed {
+                    by: crate::install::AUR_HELPER,
+                    update: "yay -Syu floe-kvm-bin".into(),
+                },
+                Lang::Ko
+            ),
+            "이 Floe 는 AUR 도우미(으)로 설치했습니다. 그쪽에서 업데이트하세요(yay -Syu floe-kvm-bin)"
         );
     }
 

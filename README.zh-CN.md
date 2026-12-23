@@ -295,8 +295,11 @@ Deskflow 的商业构建。
   助手）并重新启动；**仅本次运行**则保留已安装的 Floe。
 - 在 Windows 上，输入助手会随 Floe 通过同一次 UAC 一并更新。如果只有输入助手落后，
   会用通知询问是否更新。
-- 用包管理器安装的 Floe 不会自行更新，通知中会给出命令（如 `brew upgrade floe`、
-  `scoop update floe`）。`.deb` 和 `.rpm` 请用与首次相同的方式安装新的安装包。
+- 用 `.deb` 或 `.rpm` 安装的 Floe 也会自行更新：下载新版本的安装包，询问管理员密码
+  （pkexec）后用 `apt-get`、`dnf` 或 `zypper` 安装。如果没有 pkexec、取消了密码输入
+  或安装失败，会给出手动安装已下载安装包的命令。
+- 用 Homebrew、Scoop、winget 或 AUR 安装的 Floe 不会自行更新，通知中会给出命令（如
+  `brew upgrade floe`、`scoop update floe`、`yay -Syu floe-kvm-bin`）。
 - 在 macOS 上，旧版本安装在 `~/.local/bin/floe` 的 Floe，会在新版本首次启动时移到
   `~/Applications/Floe.app`。这时 macOS 可能会再次请求辅助功能（服务端还有输入监控）
   和通知权限。

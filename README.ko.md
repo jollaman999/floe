@@ -331,8 +331,12 @@ Linux의 GNOME·KDE Plasma(Wayland)에서는 데스크톱이 서버에는 입력
   둡니다.
 - Windows에서는 입력 도우미도 Floe와 함께 UAC 창 한 번으로 업데이트합니다.
   도우미만 뒤처지면 알림으로 업데이트할지 묻습니다.
-- 패키지 관리자로 설치한 Floe는 스스로 업데이트하지 않고, 알림에 명령(`brew upgrade floe`,
-  `scoop update floe` 등)을 보여 줍니다. `.deb`나 `.rpm`은 새 패키지를 처음과 같은 방법으로 설치합니다.
+- `.deb`나 `.rpm`으로 설치한 Floe도 스스로 업데이트합니다. 새 릴리스의 패키지를
+  내려받아 관리자 비밀번호를 물은 뒤(pkexec) `apt-get`, `dnf`, `zypper`로 설치합니다.
+  pkexec가 없거나 비밀번호 창을 취소했거나 설치에 실패하면, 내려받은 패키지를 직접
+  설치하는 명령을 알려 줍니다.
+- Homebrew, Scoop, winget, AUR로 설치한 Floe는 스스로 업데이트하지 않고, 알림에
+  명령(`brew upgrade floe`, `scoop update floe`, `yay -Syu floe-kvm-bin` 등)을 보여 줍니다.
 - macOS에서 이전 버전이 `~/.local/bin/floe`로 설치한 Floe는 새 버전이 처음 시작할
   때 `~/Applications/Floe.app`으로 옮겨집니다. 이때 손쉬운 사용(서버라면 입력
   모니터링도)과 알림 허용을 다시 물을 수 있습니다.

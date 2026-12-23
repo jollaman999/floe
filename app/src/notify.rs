@@ -99,7 +99,7 @@ pub enum UpdateNote {
     /// there; there is no button then.
     Out {
         version: String,
-        managed: Option<&'static str>,
+        managed: Option<String>,
     },
     /// Installing `.0` started.
     Updating(String),

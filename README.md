@@ -350,10 +350,14 @@ notification say which side is behind.
   leaves the installed one alone.
 - On Windows, the input helper is updated with Floe in one UAC prompt. If the
   helper alone is left behind, a notification offers to update it.
-- A Floe from a package manager does not update itself. The notification
-  gives the command instead, such as `brew upgrade floe` or
-  `scoop update floe`. For a `.deb` or `.rpm`, install the new package the
-  same way as the first.
+- A Floe from the `.deb` or `.rpm` updates itself too: it downloads the new
+  release's package and installs it with `apt-get`, `dnf` or `zypper`, after
+  asking for the administrator password (pkexec). If that cannot go (no
+  pkexec, the prompt is cancelled, or the install fails), the message gives
+  the command that installs the downloaded package by hand.
+- A Floe from Homebrew, Scoop, winget or the AUR does not update itself. The
+  notification gives the command instead, such as `brew upgrade floe`,
+  `scoop update floe` or `yay -Syu floe-kvm-bin`.
 - On macOS, a Floe an earlier version put at `~/.local/bin/floe` moves to
   `~/Applications/Floe.app` the first time the new one starts. macOS may ask
   again for Accessibility (and Input Monitoring on a server) and
