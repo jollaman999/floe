@@ -3,8 +3,8 @@
 //! the app menu (Linux and Windows), and on a Windows server the firewall
 //! rules (through UAC, asked again at a start that finds them missing or
 //! wrong), on a macOS server Floe in the
-//! application firewall's list of allowed apps (asked for once with an
-//! administrator password).
+//! application firewall's list of allowed apps (with an administrator
+//! password, asked again at a start that finds it not let in).
 //!
 //! On macOS the fixed place is the app bundle `~/Applications/Floe.app`:
 //! notifications with buttons are only for a program in a bundle. Installed
@@ -2062,11 +2062,10 @@ fn do_install(role: &str) -> Result<PathBuf, Error> {
     Ok(bin)
 }
 
-/// Beside the settings. On Windows: Install asked the firewall to let the
-/// server in and was declined, so the server it starts right after does
-/// not ask again at once ([`ASK_DECLINED_AGE`]). On macOS: the program a
-/// server started as the installed Floe last asked the firewall to let in
-/// ([`allow_server`]), while that was not done since.
+/// Beside the settings: Install asked the firewall to let the server in
+/// and was declined (UAC on Windows, the administrator password on macOS),
+/// so the server it starts right after does not ask again at once
+/// ([`ASK_DECLINED_AGE`]).
 #[cfg(any(windows, target_os = "macos"))]
 fn firewall_asked() -> Option<PathBuf> {
     Some(config::path()?.with_file_name("firewall.asked"))
@@ -2074,7 +2073,7 @@ fn firewall_asked() -> Option<PathBuf> {
 
 /// Install's declined prompt older than this is from a start that did not
 /// come: the next start asks.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 const ASK_DECLINED_AGE: Duration = Duration::from_secs(60);
 
 /// Install makes the server's firewall rules only for a server, and they
@@ -2149,51 +2148,49 @@ pub fn allow_server(role: &str) {
     }
 }
 
-/// As on Windows, for the macOS application firewall: a server started as
-/// the installed Floe, while the firewall is on and does not let Floe's
-/// program in, asks for an administrator password to put it in the
-/// firewall's list of allowed apps, on a thread of its own, once for that
-/// program: declined, it is not asked again at each login, until a client
-/// starts here or the program moves (a Homebrew upgrade); Install again
-/// asks once more. While the firewall blocks all incoming connections no
-/// app is let in: it does not ask, and says why in the log.
+/// As on Windows, for the macOS application firewall: the program it lets
+/// in can stop being let in since Install (one installed as a client and
+/// turned into a server, the firewall turned on later, Floe taken out of
+/// its list or set to block there, as macOS's own "accept incoming
+/// connections" prompt declined does, a Homebrew upgrade into another
+/// Cellar folder). So each start of a server as the installed or
+/// package-managed Floe looks at the firewall, on a thread of its own, and
+/// while it is on and does not let Floe's program in asks for an
+/// administrator password to put it in its list of allowed apps, once for
+/// that start, also after an earlier decline; only not right after Install
+/// was declined. While the firewall blocks all incoming connections no app
+/// is let in: it does not ask, and says why in the log.
 #[cfg(target_os = "macos")]
 pub fn allow_server(role: &str) {
-    let Some(asked) = firewall_asked() else {
-        return;
-    };
-    if role != "server" {
-        let _ = fs::remove_file(&asked);
+    let declined = firewall_asked()
+        .as_deref()
+        .is_some_and(|a| take_declined_at(a, std::time::SystemTime::now(), ASK_DECLINED_AGE));
+    if !checks_server_rules(role, compared()) {
         return;
     }
     let Some(program) = firewall_program() else {
         return;
     };
-    let key = program.display().to_string();
-    let said = fs::read_to_string(&asked).ok();
-    if !asks_again(role, compared(), said.as_deref(), &key) {
-        return;
-    }
     let asking = move || {
+        let shown = program.display();
         let note = || {
-            // Noted before the prompt: a server started again meanwhile
-            // does not ask too.
-            let _ = fs::write(&asked, &key);
+            eprintln!("floe: macOS firewall: not allowed ({shown})");
             eprintln!("floe: {MAC_ASKING}");
         };
-        match mac_let_in(&program, note) {
-            LetIn::Open => {}
-            LetIn::Allowed => {
-                let _ = fs::remove_file(&asked);
-                eprintln!("floe: the macOS firewall lets Floe in");
-            }
+        match mac_let_in(&program, !declined, note) {
+            LetIn::Open(wall) => eprintln!("floe: macOS firewall: {} ({shown})", wall.word()),
+            LetIn::Allowed => eprintln!("floe: allowed: the macOS firewall lets Floe in ({shown})"),
+            LetIn::NotAsked => eprintln!(
+                "floe: macOS firewall: not allowed ({shown}); not asking again right after \
+                 Install was declined; the next start asks again"
+            ),
             LetIn::BlocksAll => eprintln!("floe: {MAC_BLOCKS_ALL}"),
             LetIn::Unknown(e) => {
                 eprintln!("floe: cannot tell whether the macOS firewall lets Floe in: {e}")
             }
             LetIn::Failed(e) => eprintln!(
-                "floe: the macOS firewall was not told to let Floe in ({e}): clients cannot \
-                 connect until it is; Install again in the settings window asks once more"
+                "floe: declined ({e}): clients cannot connect until the macOS firewall lets \
+                 Floe in; the next start asks again"
             ),
         }
     };
@@ -2358,18 +2355,38 @@ fn admin_applescript(script: &str) -> String {
 }
 
 /// What letting Floe through the macOS firewall came to.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
 enum LetIn {
-    /// Nothing to do: the firewall is off or lets Floe in already.
-    Open,
+    /// Nothing to do: the firewall is off or lets Floe in already (which
+    /// of the two).
+    Open(MacWall),
     /// Let in now, the administrator password given.
     Allowed,
+    /// Not let in, and not asked as told.
+    NotAsked,
     /// All incoming connections are blocked: not asked.
     BlocksAll,
     /// Its state could not be told: not asked.
     Unknown(String),
     /// Asked, and not let in: what was said.
     Failed(String),
+}
+
+/// What a firewall standing as `wall` to Floe's program comes to without
+/// asking for the administrator password: `None` when it is to be asked,
+/// that is while the firewall is on, does not let the program in and does
+/// not block all incoming connections, and `ask` says to.
+#[cfg(any(target_os = "macos", test))]
+fn without_asking(wall: MacWall, ask: bool) -> Option<LetIn> {
+    match wall {
+        MacWall::Off | MacWall::Allowed => Some(LetIn::Open(wall)),
+        MacWall::BlocksAll => Some(LetIn::BlocksAll),
+        MacWall::Unknown(e) => Some(LetIn::Unknown(e)),
+        MacWall::NotAllowed if ask => None,
+        MacWall::NotAllowed => Some(LetIn::NotAsked),
+    }
 }
 
 /// Runs `socketfilterfw` with `arg`: what it said, or what went wrong.
@@ -2428,16 +2445,13 @@ pub fn mac_firewall_blocks_all() -> bool {
 }
 
 /// Lets `program` through the macOS firewall, when it is on and does not
-/// yet: macOS asks for an administrator password once, `asking` called
-/// right before. Not asked while all incoming connections are blocked,
-/// as no app is let in then.
+/// yet and `ask` says to: macOS asks for an administrator password once,
+/// `asking` called right before. Not asked while all incoming connections
+/// are blocked, as no app is let in then.
 #[cfg(target_os = "macos")]
-fn mac_let_in(program: &Path, asking: impl FnOnce()) -> LetIn {
-    match mac_wall_now(program) {
-        MacWall::Off | MacWall::Allowed => return LetIn::Open,
-        MacWall::BlocksAll => return LetIn::BlocksAll,
-        MacWall::Unknown(e) => return LetIn::Unknown(e),
-        MacWall::NotAllowed => {}
+fn mac_let_in(program: &Path, ask: bool, asking: impl FnOnce()) -> LetIn {
+    if let Some(done) = without_asking(mac_wall_now(program), ask) {
+        return done;
     }
     asking();
     let script = admin_applescript(&mac_allow_script(SOCKETFILTERFW, program));
@@ -2699,10 +2713,11 @@ fn do_uninstall(purge: bool) -> Vec<(Part, Result<(), Error>)> {
 }
 
 /// Whether a server or client starting as `role`, this program being as
-/// `compared` to the installed one, looks at the Windows Firewall rules
-/// that let the server in: a server started as the installed or
-/// package-managed Floe, at every start.
-#[cfg(any(windows, test))]
+/// `compared` to the installed one, looks at the firewall (the Windows
+/// Firewall rules, the macOS application firewall) that lets the server
+/// in: a server started as the installed or package-managed Floe, at
+/// every start.
+#[cfg(any(windows, target_os = "macos", test))]
 fn checks_server_rules(role: &str, compared: Compared) -> bool {
     role == "server" && matches!(compared, Compared::Installed | Compared::Managed)
 }
@@ -2710,25 +2725,15 @@ fn checks_server_rules(role: &str, compared: Compared) -> bool {
 /// Whether Install's declined prompt, noted at `mark`, was at most `age`
 /// before `now`: the server started right after it does not ask again.
 /// The mark is taken away as read, so only that one start does not ask.
-/// One of Floe 0.3.1 or before (the port a server asked for) is old.
-#[cfg(any(windows, test))]
+/// One of Floe 0.3.1 or before (the port or program a server asked for)
+/// is old.
+#[cfg(any(windows, target_os = "macos", test))]
 fn take_declined_at(mark: &Path, now: std::time::SystemTime, age: Duration) -> bool {
     let Ok(modified) = fs::metadata(mark).and_then(|m| m.modified()) else {
         return false;
     };
     let _ = fs::remove_file(mark);
     now.duration_since(modified).unwrap_or_default() < age
-}
-
-/// Whether a server or client starting as `role`, this program being as
-/// `compared` to the installed one, asks the firewall to let the server
-/// in, for what `key` names (the program), the asking noted for what
-/// `asked` says.
-#[cfg(any(target_os = "macos", test))]
-fn asks_again(role: &str, compared: Compared, asked: Option<&str>, key: &str) -> bool {
-    role == "server"
-        && matches!(compared, Compared::Installed | Compared::Managed)
-        && asked.map(str::trim) != Some(key)
 }
 
 /// The PowerShell that writes, one line each, the server's rules and the
@@ -3122,8 +3127,9 @@ fn do_install(role: &str) -> Result<PathBuf, Error> {
         && let Some(program) = firewall_program()
     {
         let asking = || println!("floe: {MAC_ASKING}");
-        match mac_let_in(&program, asking) {
-            LetIn::Open => {}
+        let asked = firewall_asked();
+        match mac_let_in(&program, true, asking) {
+            LetIn::Open(_) | LetIn::NotAsked => {}
             LetIn::Allowed => println!("floe: the macOS firewall lets Floe in"),
             LetIn::BlocksAll => eprintln!("floe: {MAC_BLOCKS_ALL}"),
             LetIn::Unknown(e) => {
@@ -3131,10 +3137,14 @@ fn do_install(role: &str) -> Result<PathBuf, Error> {
             }
             LetIn::Failed(e) => {
                 eprintln!("floe: the macOS firewall was not told to let Floe in: {e}");
+                // The server started right after does not ask again at once.
+                if let Some(asked) = asked {
+                    let _ = fs::write(asked, "declined");
+                }
                 return Err(Error::MacFirewall(at));
             }
         }
-        if let Some(asked) = firewall_asked() {
+        if let Some(asked) = asked {
             let _ = fs::remove_file(asked);
         }
     }
@@ -4427,34 +4437,71 @@ mod mac_firewall_tests {
     }
 
     #[test]
-    fn a_server_started_as_the_installed_floe_asks_once_per_program() {
-        use Compared::*;
-        for (role, compared, asked, asks) in [
-            ("server", Installed, None, true),
-            ("server", Managed, None, true),
-            ("server", Installed, Some(PROGRAM), false),
-            (
-                "server",
-                Installed,
-                Some("/opt/homebrew/Cellar/floe/0.2.0/bin/floe\n"),
-                true,
-            ),
-            ("client", Installed, None, false),
-            ("server", Newer, None, false),
-            ("server", NotInstalled, None, false),
-        ] {
+    fn the_password_is_asked_for_only_while_the_firewall_is_on_and_does_not_let_floe_in() {
+        // Asked at every start that finds it so, after a decline too.
+        assert_eq!(without_asking(MacWall::NotAllowed, true), None);
+        // Only not right after Install was declined.
+        assert_eq!(
+            without_asking(MacWall::NotAllowed, false),
+            Some(LetIn::NotAsked)
+        );
+        for ask in [true, false] {
             assert_eq!(
-                asks_again(role, compared, asked, PROGRAM),
-                asks,
-                "{role} {compared:?} {asked:?}"
+                without_asking(MacWall::Off, ask),
+                Some(LetIn::Open(MacWall::Off))
+            );
+            assert_eq!(
+                without_asking(MacWall::Allowed, ask),
+                Some(LetIn::Open(MacWall::Allowed))
+            );
+            // No app is let in while all incoming connections are blocked.
+            assert_eq!(
+                without_asking(MacWall::BlocksAll, ask),
+                Some(LetIn::BlocksAll)
+            );
+            assert_eq!(
+                without_asking(MacWall::Unknown("x".into()), ask),
+                Some(LetIn::Unknown("x".into()))
             );
         }
-        assert!(!asks_again(
-            "server",
-            Installed,
-            Some(&format!("{PROGRAM}\n")),
-            PROGRAM
+    }
+
+    #[test]
+    fn a_server_declined_before_is_asked_again_when_floe_is_blocked_or_not_listed() {
+        let p = Path::new(PROGRAM);
+        // As macOS's own prompt declined leaves it, as taken out of the
+        // list, and as an older Homebrew Cellar folder listed.
+        for listed in [
+            apps(PROGRAM, false),
+            String::new(),
+            apps("/opt/homebrew/Cellar/floe/0.3.0/bin/floe", true),
+        ] {
+            let wall = mac_wall(ON, BLOCK_ALL_OFF, &listed, p);
+            assert_eq!(without_asking(wall, true), None, "{listed:?}");
+        }
+        let wall = mac_wall(ON, BLOCK_ALL_OFF, &apps(PROGRAM, true), p);
+        assert_eq!(
+            without_asking(wall, true),
+            Some(LetIn::Open(MacWall::Allowed))
+        );
+    }
+
+    #[test]
+    fn a_note_of_floe_0_3_1_does_not_keep_the_server_from_asking() {
+        // 0.3.1 wrote the program it asked for, kept until let in: an old
+        // one is taken away, and the start asks.
+        let dir = std::env::temp_dir().join(format!("floe-mac-asked-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mark = dir.join("firewall.asked");
+        fs::write(&mark, PROGRAM).unwrap();
+        let then = fs::metadata(&mark).unwrap().modified().unwrap();
+        assert!(!take_declined_at(
+            &mark,
+            then + Duration::from_secs(86400),
+            ASK_DECLINED_AGE
         ));
+        assert!(!mark.exists());
+        fs::remove_dir(&dir).unwrap();
     }
 }
 

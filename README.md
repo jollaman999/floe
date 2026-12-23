@@ -296,10 +296,15 @@ is lowest at both the median and the 99th percentile.
      for an incoming copy gets a Cancel button. Floe installed with Homebrew
      is not an app bundle and shows no such button.
    - Server, firewall: Floe is added to the allowed apps under System
-     Settings > Network > Firewall > Options. If **Block all incoming
-     connections** is on there, Floe does not ask and clients cannot connect:
-     turn it off. Declined, it does not ask at every login; press **Install
-     again** to be asked once more.
+     Settings > Network > Firewall > Options. Each time the server starts, it
+     checks that the firewall, when on, lets Floe in. If not (a client
+     switched to server, the firewall turned on later, Floe removed from the
+     list or set to block there, as declining macOS's own "accept incoming
+     connections" prompt does, Floe updated into another folder), macOS asks
+     for the administrator password again. Declined, the server runs without
+     it and asks again at its next start (the next login, or Floe started
+     again). If **Block all incoming connections** is on there, Floe does not
+     ask and clients cannot connect: turn it off.
    - To uninstall: `~/Applications/Floe.app/Contents/MacOS/floe uninstall`.
      With Homebrew, `floe uninstall` and then `brew uninstall floe`. Floe
      stays in the firewall's allowed apps: remove it there.
