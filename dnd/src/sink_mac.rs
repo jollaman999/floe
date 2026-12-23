@@ -408,8 +408,14 @@ mod imp {
     const ANY_DATA: &str = "public.data";
     /// The name of a promised file the drag does not know (any more).
     const UNKNOWN_NAME: &str = "file";
-    /// How long `begin` waits for the main thread to start the drag.
+    /// How long `begin` waits for the main thread to start the drag when
+    /// that thread has never run anything sent to it: no event loop runs
+    /// there.
     const BEGIN_WAIT: Duration = Duration::from_secs(1);
+    /// How long it waits when the main thread did run what was sent to it
+    /// before: its loop runs, held up meanwhile by a call into the window
+    /// server, which can take seconds to answer while a drag goes on.
+    const BUSY_BEGIN_WAIT: Duration = Duration::from_secs(10);
     /// Longest `begin` waits for the window server to find the drag's window
     /// under the cursor, before it lets the press go anyway; within
     /// [`BEGIN_WAIT`].
@@ -419,6 +425,16 @@ mod imp {
     /// How long the window the drag starts from waits for the press after
     /// `begin`: over the whole display, it takes every click there until then.
     const PRESS_WAIT: Duration = Duration::from_secs(2);
+    /// A wait on the main thread that ends this much later than it was due
+    /// found that thread held up: what came for it meanwhile, as the press,
+    /// may still be queued behind the wait's end.
+    const LATE: Duration = Duration::from_millis(250);
+    /// How long after such a late end the press is looked for again, once
+    /// the queued events had their turn.
+    const PRESS_AGAIN: Duration = Duration::from_millis(200);
+    /// The longest the window waits for the press in all, late ends
+    /// included.
+    const PRESS_WAIT_MAX: Duration = Duration::from_secs(10);
     /// How long `cancel` waits for the main thread to refuse the drop.
     const CANCEL_WAIT: Duration = Duration::from_millis(500);
     /// How long after a drop or cancel the window goes even when the session
@@ -507,7 +523,12 @@ mod imp {
 
     type Job = Box<dyn FnOnce() + Send>;
 
+    /// Set once the main thread ran something sent to it: an event loop
+    /// runs there.
+    static MAIN_RAN: AtomicBool = AtomicBool::new(false);
+
     unsafe extern "C" fn run_job(ctx: *mut c_void) {
+        MAIN_RAN.store(true, Ordering::Release);
         // SAFETY: made by `Box::into_raw` in `on_main` or `on_main_after`,
         // run once.
         let job = unsafe { Box::from_raw(ctx as *mut Job) };
@@ -1308,17 +1329,42 @@ mod imp {
     /// Takes the panel of drag `generation` away later when no press came
     /// on it by then.
     fn drop_unpressed_later(generation: u64) {
-        on_main_after(PRESS_WAIT, move || {
+        let start = Instant::now();
+        unpressed_after(generation, PRESS_WAIT, start + PRESS_WAIT, start);
+    }
+
+    /// Takes the panel of drag `generation`, put there at `start`, away
+    /// after `delay`, due at `due`, when no press came on it. When the main
+    /// thread gets to it [`LATE`] or more after `due`, it was held up and the
+    /// press may be queued behind: looked for again after [`PRESS_AGAIN`],
+    /// up to [`PRESS_WAIT_MAX`] after `start`.
+    fn unpressed_after(generation: u64, delay: Duration, due: Instant, start: Instant) {
+        on_main_after(delay, move || {
             let unpressed = CURRENT.with(|c| {
                 c.borrow()
                     .as_ref()
                     .is_some_and(|c| c.generation == generation && c.waiting.is_some())
             });
-            if unpressed {
-                log("file drag: no press came on the drag window, taken away");
-                // SAFETY: on the main thread.
-                unsafe { end_current() };
+            if !unpressed {
+                return;
             }
+            let late = due.elapsed();
+            if late >= LATE && start.elapsed() < PRESS_WAIT_MAX {
+                log(format!(
+                    "file drag: the main thread was held up {} ms; looking for the press again",
+                    late.as_millis()
+                ));
+                unpressed_after(
+                    generation,
+                    PRESS_AGAIN,
+                    Instant::now() + PRESS_AGAIN,
+                    start,
+                );
+                return;
+            }
+            log("file drag: no press came on the drag window, taken away");
+            // SAFETY: on the main thread.
+            unsafe { end_current() };
         });
     }
 
@@ -1546,6 +1592,9 @@ mod imp {
     impl MacDragSink {
         pub fn new(log: Log) -> MacDragSink {
             *lock(&LOG) = Some(log);
+            // Run once the main thread's loop does (`MAIN_RAN`), so that the
+            // first drag already tells a busy loop from none.
+            on_main(|| {});
             MacDragSink { _private: () }
         }
 
@@ -1571,11 +1620,28 @@ mod imp {
                     }
                 });
             }
-            match rx.recv_timeout(BEGIN_WAIT) {
+            let r = rx.recv_timeout(BEGIN_WAIT).or_else(|e| {
+                if !MAIN_RAN.load(Ordering::Acquire) {
+                    return Err(e);
+                }
+                log(format!(
+                    "file drag: the main thread did not start the drag in {} ms; waiting for it",
+                    BEGIN_WAIT.as_millis()
+                ));
+                rx.recv_timeout(BUSY_BEGIN_WAIT.saturating_sub(BEGIN_WAIT))
+            });
+            match r {
                 Ok(r) => r,
                 Err(_) => {
                     abandoned.store(true, Ordering::Release);
-                    Err("the main thread runs no AppKit event loop".into())
+                    Err(if MAIN_RAN.load(Ordering::Acquire) {
+                        format!(
+                            "the main thread did not start the drag in {} s",
+                            BUSY_BEGIN_WAIT.as_secs()
+                        )
+                    } else {
+                        "the main thread runs no AppKit event loop".into()
+                    })
                 }
             }
         }
