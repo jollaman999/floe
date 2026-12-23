@@ -5,7 +5,9 @@
 //! (`start_drag` takes that press's serial), so [`WaylandSink::begin`] puts
 //! a fully transparent surface under the cursor and returns once the
 //! pointer is over it; the drag's button-down is injected after that
-//! (`press_after_begin`) and lands on it. With the layer shell (KDE Plasma,
+//! (`press_after_begin`) and lands on it. A busy compositor may take a while
+//! to show the surface, so the wait for the pointer counts from its first
+//! frame ([`SHOW_WAIT`], then [`READY_WAIT`]). With the layer shell (KDE Plasma,
 //! wlroots) it is an overlay layer surface over the whole output; elsewhere
 //! (GNOME) a maximized toplevel, which covers the work area (not the top bar
 //! or the dock). On the press the drag starts with a `text/uri-list` of the
@@ -62,7 +64,7 @@ use std::time::{Duration, Instant};
 use rustix::event::{PollFd, PollFlags, Timespec};
 use wayland_client::protocol::wl_data_device_manager::DndAction;
 use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
+    wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
     wl_data_source, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
 };
 use wayland_client::{
@@ -81,7 +83,10 @@ const URI_LIST: &str = "text/uri-list";
 /// Offered along with the list by every drag of this sink: a drag that
 /// offers it is Floe's own.
 pub const OWN: &str = "application/x-floe-own-drag";
-/// Longest wait for the surface to be under the cursor.
+/// Longest wait for the compositor to show the surface (its first frame
+/// callback).
+const SHOW_WAIT: Duration = Duration::from_secs(5);
+/// Longest wait for the surface to be under the cursor once it is shown.
 const READY_WAIT: Duration = Duration::from_secs(1);
 /// Longest wait for the button-down after `begin`.
 const PRESS_WAIT: Duration = Duration::from_secs(5);
@@ -219,7 +224,7 @@ impl WaylandSink {
                 done.done();
             })
             .map_err(|e| format!("cannot start the drag thread: {e}"))?;
-        match ready_rx.recv_timeout(READY_WAIT + Duration::from_millis(500)) {
+        match ready_rx.recv_timeout(SHOW_WAIT + READY_WAIT + Duration::from_millis(500)) {
             Ok(Ok(())) => {
                 self.cmds = Some(tx);
                 self.kept = Some(kept);
@@ -381,6 +386,8 @@ struct St {
     /// What the target under the cursor said; see [`DragSink::taking`].
     said: Said,
     taking: Arc<Taking>,
+    /// When the first frame callback of the surface came: it is shown.
+    shown: Option<Instant>,
 }
 
 impl St {
@@ -424,6 +431,7 @@ impl St {
             took: None,
             said: Said::default(),
             taking: Arc::default(),
+            shown: None,
         };
         queue.roundtrip(&mut st).map_err(|e| e.to_string())?;
         let (Some(compositor), Some(_), Some(seat), Some(ddm)) = (
@@ -494,6 +502,7 @@ impl St {
         pool.destroy();
         surface.attach(Some(&buffer), 0, 0);
         surface.damage_buffer(0, 0, w, h);
+        surface.frame(qh, ());
         surface.commit();
     }
 
@@ -659,6 +668,20 @@ impl Said {
     }
 }
 
+/// Why `begin` gives up on the surface coming under the cursor, if it
+/// does: `since_start` after the drag thread started, its surface shown
+/// `since_shown` ago (`None`: not yet).
+fn not_ready(since_start: Duration, since_shown: Option<Duration>) -> Option<&'static str> {
+    match since_shown {
+        Some(t) if t >= READY_WAIT => {
+            Some("the drag surface is not under the cursor (on a panel or the dock?)")
+        }
+        Some(_) => None,
+        None if since_start >= SHOW_WAIT => Some("the compositor did not show the drag surface"),
+        None => None,
+    }
+}
+
 fn run(
     conn: Connection,
     mut queue: EventQueue<St>,
@@ -688,10 +711,8 @@ fn run(
             told = true;
             let _ = ready.send(Ok(()));
         }
-        if !told && started.elapsed() >= READY_WAIT {
-            let _ = ready.send(Err(
-                "the drag surface is not under the cursor (on a panel or the dock?)".into(),
-            ));
+        if !told && let Some(e) = not_ready(started.elapsed(), st.shown.map(|t| t.elapsed())) {
+            let _ = ready.send(Err(e.into()));
             break;
         }
         if st.phase == Phase::Armed
@@ -845,6 +866,21 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for St {
     event_created_child!(St, wl_data_device::WlDataDevice, [
         wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
     ]);
+}
+
+impl Dispatch<wl_callback::WlCallback, ()> for St {
+    fn event(
+        st: &mut Self,
+        _: &wl_callback::WlCallback,
+        ev: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = ev {
+            st.shown.get_or_insert_with(Instant::now);
+        }
+    }
 }
 
 impl Dispatch<xdg_wm_base::XdgWmBase, ()> for St {
@@ -1020,6 +1056,20 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for St {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn the_wait_for_the_cursor_starts_once_the_surface_is_shown() {
+        let ms = Duration::from_millis;
+        // Not shown yet: waits up to SHOW_WAIT.
+        assert_eq!(not_ready(ms(1500), None), None);
+        assert!(not_ready(SHOW_WAIT, None).is_some_and(|e| e.contains("did not show")));
+        // Shown late, by a busy compositor: the pointer still has its time.
+        assert_eq!(not_ready(ms(1500), Some(ms(300))), None);
+        assert!(
+            not_ready(ms(1500), Some(READY_WAIT))
+                .is_some_and(|e| e.contains("not under the cursor"))
+        );
+    }
 
     #[test]
     fn the_list_waits_for_the_files() {
