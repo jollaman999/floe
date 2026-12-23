@@ -1,12 +1,20 @@
 # The Windows side of the hero GIF
 
 `record_kvm.sh` films a Windows computer running the Floe server next to two
-containers running the client: Ubuntu 26.04 GNOME right of Windows, and
-Kubuntu 26.04 (KDE Plasma on X11, `../kde`) chained to the right of Ubuntu.
+computers running the client: a container with Ubuntu 26.04 GNOME right of
+Windows, and a macOS 26 VM (`../mac`) chained to the right of Ubuntu; then
+Ubuntu gets a second monitor and is split around the server. Every screen
+is 1920x1080 at 100%, so the cursor crosses 1:1 and the plan's points are
+"screen n, (x, y)".
 The Windows computer is a
 throwaway VM: [dockur/windows](https://github.com/dockur/windows) (QEMU/KVM in a
 container) with the Windows 11 Enterprise Evaluation image that it downloads
 from Microsoft (valid 90 days, shows a watermark). Nothing personal is in it.
+Once those 90 days are over, Windows shuts itself down about an hour after
+each boot (`slmgr /rearm` does not bring an expired evaluation back): restart
+the container (`docker restart -t 60 floe-kvm-win`) right before a take, which
+runs about 7 minutes, or install the evaluation again. The container's IP can
+change on a restart, so leave `KVM_HOST` unset and `record_kvm.sh` asks Docker.
 
 ## Set it up once (on a Linux PC with /dev/kvm and Docker, tens of GB free)
 
@@ -15,10 +23,11 @@ docker run -d --name floe-kvm-win --device=/dev/kvm --device=/dev/net/tun --cap-
   -e VERSION=11e -e RAM_SIZE=6G -e CPU_CORES=4 -e DISK_SIZE=40G \
   -e USERNAME=demo -e PASSWORD=demo -e LANGUAGE=English \
   -v $HOME/floe-kvm/storage:/storage -v $HOME/floe-kvm/shared:/shared \
+  -e ARGUMENTS="-global virtio-vga.xres=1920 -global virtio-vga.yres=1080" \
   --stop-timeout 120 dockurr/windows
 ```
 
-The install takes about 20 minutes and ends at the desktop (1280x800). Then:
+The install takes about 20 minutes and ends at the desktop. Then:
 
 1. Put the agent in place: copy `srv.py`, `agent.ps1` and `cap.py` from this folder
    into `$HOME/floe-kvm/shared`, and start the queue server in the container:
@@ -58,17 +67,18 @@ x86_64-pc-windows-gnu -p server --example demo_input`, in `examples/`) and a Lin
 `floe`, put the repo's `scripts/demo-gif` on the PC that hosts the VM, and run there:
 
 ```sh
-KVM_SSH=local DEMO_LANG=ko FLOE_DEB=floe_0.2.0_amd64.deb ./record_kvm.sh floe.exe demo_input.exe floe-linux docs/kvm.ko-X.Y.Z.gif
+KVM_SSH=local KVM_CONTAINER=floe-kvm-win KVM_SHARED=$HOME/floe-kvm/shared \
+  MAC_SSH=user@mac-vm-pc MAC_CONTAINER=floe-macos26 MAC_PASSWORD='~/mac-password' \
+  DEMO_LANG=ko ./record_kvm.sh floe.exe demo_input.exe floe-linux docs/kvm.ko-X.Y.Z.gif
 ```
 
 The GIFs carry the version in their names (`docs/kvm-X.Y.Z.gif`, `kvm.ko-X.Y.Z.gif`
 and so on), so a README pointing at a new one is not shown an old copy GitHub
 or a browser still holds; record into a new name and point the READMEs at it.
 
-`FLOE_DEB` is the `.deb` of the same build (`packaging/linux/build.sh`): the
-Kubuntu image installs it with apt, so its dependencies are resolved as on a
-real install. Both images are built when missing (they download packages);
-on a PC without internet access, build them elsewhere and `docker load` them.
+The Ubuntu image is built when missing (it downloads packages); on a PC
+without internet access, build it elsewhere and `docker load` it. The Mac
+needs its own Floe build and permissions once: `../mac/README.md`.
 
 (`KVM_SSH=user@host` runs it from another PC instead, but then the client
 containers must reach the VM's address and port 24931 themselves. When the
@@ -81,8 +91,13 @@ How it works:
   `floe settings` on the Windows guest, in a settings and status folder of its
   own (so it never touches the running server), with `language` set to the
   take's language. It starts with `ubuntu` right of Windows; the film adds
-  `kubuntu` and drags it right of `ubuntu`. The server itself runs with that
-  layout from the start (`client.kubuntu.of = ubuntu` in its settings file).
+  `macos` and drags it right of `ubuntu`. The server itself runs with that
+  layout from the start (`client.macos.of = ubuntu` in its settings file).
+  A second settings window, the server's own (its settings and status), is
+  shown while Ubuntu switches its second monitor on (a virtual monitor of
+  Mutter's, `desk.py addmon`) and redraws Ubuntu as its two monitors once the
+  client tells the server; later the film right-clicks Ubuntu there and picks
+  split, and the running server takes that at once.
 * The client containers run the real client; the Windows guest runs the real
   server. Nothing is faked on any side.
 * `plan.py` makes one timed event list (a person's mouse at 1000 Hz: flicks,
@@ -90,18 +105,26 @@ How it works:
   with `SendInput` (`guest.py` runs `demo_input.exe`, which also places the
   windows), so the server sees ordinary mouse and keyboard input. No C# through
   PowerShell's `Add-Type`: antivirus programs stop the DLL it compiles.
-* The cursor runs from Windows across both client screens and back; then text
-  goes from Notepad to the text editor on Ubuntu, an image from Paint to
-  LibreOffice Writer on Kubuntu, and two files are dragged from File Explorer
-  across Ubuntu into Dolphin on Kubuntu. `guest.py prep` stacks Notepad, Paint
-  and Explorer, `kvm/scene_kvm.py` puts the editor on Ubuntu and
-  `kde/scene.py` puts Writer and Dolphin side by side on Kubuntu. Dolphin asks
-  what to do with dropped files; the plan picks "Copy Here". All sides must
-  run the same Floe version.
+* Scene 1: a line copied in Notepad is pasted on Ubuntu and on the Mac, a
+  line is typed on each, an image copied in Paint is pasted on each, and a
+  file is dragged from File Explorer onto each. Scene 2: once Ubuntu has its
+  second monitor the cursor runs across both to the Mac and back; after the
+  split the same four go to both of Ubuntu's monitors and to the Mac.
+  `guest.py prep` stacks Notepad, Paint and Explorer; `kvm/scene_kvm.py`
+  puts the text editor, Writer and Files at the same places on each Ubuntu
+  monitor (the second one's wait behind the first one's until it is there),
+  and `mac/scene.py` puts TextEdit and the Finder at the editor's and Files'
+  places on the Mac. All sides must run the same Floe version.
 * The settings window also switches to a second layout profile and back.
   `guest.py prep` writes the two profiles, named in the take's language, to
   the window's `profiles.conf`.
-* `cap.py` records the guest's screen with the QEMU monitor's `screendump`.
+* `cap.py` records the guest's screen with the QEMU monitor's `screendump`;
+  `mac/rec.sh` records the Mac's the same way.
 * `compose.py` lines each client recording up on the moment the cursor first
-  crosses onto it, puts the three in monitor bezels with a keyboard and mouse drawing, the labels and
-  the captions (`KVM_LATENCY` trims the alignment).
+  crosses onto it, puts the screens in monitor bezels (three, then four
+  when Ubuntu's second monitor comes, then Ubuntu's first one left of Windows
+  for the split) with a keyboard and mouse drawing, the labels and
+  the captions (`KVM_LATENCY` trims the alignment). It plays the cursor's
+  moves 1.8 times and the waits 3 times as fast (`GIF_MOVE`, `GIF_WAIT`),
+  from the play's events in `arm.ps1`; a caption's first 2 seconds and what
+  a click or key does stay at the recording's pace.

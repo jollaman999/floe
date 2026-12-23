@@ -2,11 +2,17 @@
 # monitor's screendump, 25 a second at most, into DIR as numbered PPM frames,
 # and writes DIR/times.txt ("INDEX SECONDS" since the start) and DIR/t0.txt (the start, in unix time). Stops on
 # SIGINT/SIGTERM or when DIR/stop exists.
-# usage: cap.py DIR
+# With "fifo", every frame goes into the FIFO DIR/fifo instead, for
+# pipeenc.py to encode as it comes (no frames kept on the disk).
+# usage: cap.py DIR [fifo]
 import os, signal, socket, sys, time
 
 d = sys.argv[1]
 os.makedirs(d, exist_ok=True)
+to_fifo = len(sys.argv) > 2 and sys.argv[2] == "fifo"
+if to_fifo and not os.path.exists(os.path.join(d, "fifo")):
+    os.mkfifo(os.path.join(d, "fifo"))
+    os.chmod(os.path.join(d, "fifo"), 0o666)                  # the stop may come from another user
 s = socket.socket(socket.AF_UNIX)
 s.connect("/run/shm/monitor.sock")
 s.settimeout(5)
@@ -24,7 +30,7 @@ PERIOD = 1 / 25
 times = open(os.path.join(d, "times.txt"), "w")
 i = 0
 while run[0] and not os.path.exists(os.path.join(d, "stop")):
-    path = os.path.join(d, f"{i:05d}.ppm")
+    path = os.path.join(d, "fifo" if to_fifo else f"{i:05d}.ppm")
     t = time.monotonic() - t0
     s.sendall(f"screendump {path}\n".encode())
     got = b""

@@ -6,18 +6,21 @@
 //!
 //! Usage: demo_input STEP ARGS
 //!   noaccel                 pointer acceleration off, speed 10 (until logoff)
-//!   find PART               print the first visible window whose title contains PART (0: none)
+//!   find PART [SKIP]        print the first visible window whose title contains PART, other
+//!                           than the window SKIP (0: none)
 //!   move HWND X Y W H       move and size a window
 //!   front HWND              bring a window to the front
 //!   park HWND               put a window off screen without activating it
 //!   cursor X Y              set the cursor
-//!   play EVENTS SLOT [GO]   play the events in the file EVENTS (when the file GO
-//!                           appears, if given); SLOT is the window kinds 4 and 5 show and park
+//!   play EVENTS SLOT [GO [SLOT2]]
+//!                           play the events in the file EVENTS (when the file GO
+//!                           appears, if given); SLOT is the window kinds 4 and 5 show and park,
+//!                           SLOT2 the one kinds 6 and 7 do
 //!
 //! EVENTS has one event per line, `MS KIND A B`, MS from the start of the play:
-//! kind 0 relative move (A, B), 1 key (VK A, B 1 down 0 up), 2 left button
-//! (A 1 down 0 up), 3 set the cursor to (A, B), 4 show SLOT at (A, B) in front,
-//! 5 park SLOT.
+//! kind 0 relative move (A, B), 1 key (VK A, B 1 down 0 up), 2 a button
+//! (A 1 left down, 0 left up, 3 right down, 2 right up), 3 set the cursor to (A, B), 4 show SLOT at (A, B) in front,
+//! 5 park SLOT, 6 show SLOT2 at (A, B) in front, 7 park SLOT2.
 
 /// The events of an EVENTS file, `[ms, kind, a, b]` each.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -37,7 +40,7 @@ fn parse(text: &str) -> Result<Vec<[i32; 4]>, String> {
                 .parse()
                 .map_err(|_| format!("line {}: {s:?} is not a number", i + 1))?;
         }
-        if !(0..=5).contains(&e[1]) {
+        if !(0..=7).contains(&e[1]) {
             return Err(format!("line {}: no event kind {}", i + 1, e[1]));
         }
         out.push(e);
@@ -71,7 +74,8 @@ mod imp {
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
-        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput,
+        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+        MOUSEEVENTF_RIGHTUP, MOUSEINPUT, SendInput,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetWindowTextW, IsWindowVisible, MoveWindow, SPI_SETMOUSE, SPI_SETMOUSESPEED,
@@ -131,12 +135,13 @@ mod imp {
 
     struct Search {
         part: String,
+        skip: HWND,
         found: HWND,
     }
 
     unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
         let s = unsafe { &mut *(l as *mut Search) };
-        if unsafe { IsWindowVisible(h) } == 0 {
+        if unsafe { IsWindowVisible(h) } == 0 || h == s.skip {
             return 1;
         }
         let mut buf = [0u16; 256];
@@ -148,16 +153,32 @@ mod imp {
         1
     }
 
-    fn find(part: &str) -> HWND {
+    fn find(part: &str, skip: HWND) -> HWND {
         let mut s = Search {
             part: part.to_owned(),
+            skip,
             found: std::ptr::null_mut(),
         };
         unsafe { EnumWindows(Some(each), &mut s as *mut Search as LPARAM) };
         s.found
     }
 
-    fn play(events: &[[i32; 4]], slot: HWND) {
+    fn show(h: HWND, x: i32, y: i32) {
+        unsafe {
+            SetWindowPos(
+                h,
+                std::ptr::null_mut(),
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            SetForegroundWindow(h);
+        }
+    }
+
+    fn play(events: &[[i32; 4]], slot: HWND, slot2: HWND) {
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
         let start = Instant::now();
         for &[t, k, a, b] in events {
@@ -179,28 +200,20 @@ mod imp {
                 2 => mouse(
                     0,
                     0,
-                    if a == 1 {
-                        MOUSEEVENTF_LEFTDOWN
-                    } else {
-                        MOUSEEVENTF_LEFTUP
+                    match a {
+                        1 => MOUSEEVENTF_LEFTDOWN,
+                        3 => MOUSEEVENTF_RIGHTDOWN,
+                        2 => MOUSEEVENTF_RIGHTUP,
+                        _ => MOUSEEVENTF_LEFTUP,
                     },
                 ),
                 3 => unsafe {
                     SetCursorPos(a, b);
                 },
-                4 => unsafe {
-                    SetWindowPos(
-                        slot,
-                        std::ptr::null_mut(),
-                        a,
-                        b,
-                        0,
-                        0,
-                        SWP_NOSIZE | SWP_SHOWWINDOW,
-                    );
-                    SetForegroundWindow(slot);
-                },
-                _ => park(slot),
+                4 => show(slot, a, b),
+                5 => park(slot),
+                6 => show(slot2, a, b),
+                _ => park(slot2),
             }
         }
     }
@@ -225,7 +238,8 @@ mod imp {
             },
             "find" => match args.next() {
                 Some(part) => {
-                    println!("{}", find(&part) as isize);
+                    let skip = hwnd(args.next()).unwrap_or(std::ptr::null_mut());
+                    println!("{}", find(&part, skip) as isize);
                     true
                 }
                 None => false,
@@ -276,12 +290,14 @@ mod imp {
                             return ExitCode::FAILURE;
                         }
                     };
-                    if let Some(go) = args.next() {
+                    let go = args.next();
+                    let slot2 = hwnd(args.next()).unwrap_or(std::ptr::null_mut());
+                    if let Some(go) = go {
                         while !Path::new(&go).exists() {
                             thread::sleep(Duration::from_millis(1));
                         }
                     }
-                    play(&events, slot);
+                    play(&events, slot, slot2);
                     true
                 }
                 _ => false,
@@ -315,6 +331,6 @@ mod tests {
             parse("0 0 1 1\n5 x 1 1").unwrap_err(),
             "line 2: \"x\" is not a number"
         );
-        assert_eq!(parse("0 6 1 1").unwrap_err(), "line 1: no event kind 6");
+        assert_eq!(parse("0 8 1 1").unwrap_err(), "line 1: no event kind 8");
     }
 }

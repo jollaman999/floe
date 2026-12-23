@@ -26,7 +26,10 @@ sleep 0.5
 pw-cli create-node adapter '{ factory.name=support.null-audio-sink node.name=speakers
   node.description=Speakers media.class=Audio/Sink object.linger=true
   audio.position=[ FL FR ] }' > /tmp/sink.log 2>&1
-gnome-shell --wayland --headless --virtual-monitor "$SCREEN" --mode=ubuntu > /tmp/shell.log 2>&1 &
+# MONITORS (default 1) virtual monitors of SCREEN side by side
+mons=()
+for _ in $(seq "${MONITORS:-1}"); do mons+=(--virtual-monitor "$SCREEN"); done
+gnome-shell --wayland --headless "${mons[@]}" --mode=ubuntu > /tmp/shell.log 2>&1 &
 for _ in $(seq 100); do [ -S "$XDG_RUNTIME_DIR"/wayland-0 ] && break; sleep 0.2; done
 mv /tmp/bus.tmp /tmp/bus
 sleep infinity

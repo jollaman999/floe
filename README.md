@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/kvm-0.2.0.gif" alt="One mouse and keyboard on a Windows computer carry on across an Ubuntu (GNOME) computer and a Kubuntu (KDE Plasma) computer chained after it: Kubuntu is added in the settings window and dragged next to Ubuntu, a layout profile is picked and put back, the cursor runs from Windows through Ubuntu to Kubuntu, a line of text is pasted on Ubuntu and an image on Kubuntu, and files are dragged from Windows across Ubuntu onto Kubuntu" width="900" />
+  <img src="docs/kvm-0.3.0.gif" alt="One mouse and keyboard on a Windows computer carry on to an Ubuntu (GNOME) computer and a Mac (macOS 26) chained after it. The Mac is added in the settings window and put next to Ubuntu, and a layout profile is picked and put back. Text copied on Windows is pasted on Ubuntu and on the Mac, a line is typed on each with the server's keyboard, an image is pasted on each, and a file is dragged onto each. Then Ubuntu gets a second monitor and the settings window draws it at once; the cursor runs across both Ubuntu monitors to the Mac and back. Ubuntu is split in the settings window so that the server sits between its two monitors, and the text, typing, image and file go to both of them and to the Mac again" width="900" />
 </p>
 
 **Floe shares one mouse and keyboard between computers.** Push the cursor past

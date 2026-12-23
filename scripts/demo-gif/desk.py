@@ -1,13 +1,16 @@
 # Drives the headless GNOME Shell through Mutter's D-Bus APIs: one
-# RemoteDesktop session with a ScreenCast stream of the monitor (cursor
-# drawn in), pointer moves and clicks against that stream, recording the
+# RemoteDesktop session with a ScreenCast stream of the monitor, or of the
+# whole desktop with MONITORS side by side (cursor drawn in), pointer moves and clicks against that stream, recording the
 # stream with GStreamer into ffmpeg, single PNG shots, and the window list
 # from the floe-demo@local helper extension.
 #   desk.py serve                 hold the sessions, answer on SOCK
 #   desk.py CMD ARGS...           send one command to the server
 # Commands: move X Y [SECONDS] | click [left|right] | key KEYSYM |
 #   keys KEYSYM... (held down in order, then let go, as for Ctrl+V) |
-#   drag X0 Y0 X1 Y1 SECONDS | shot PATH | rec PATH | stop | windows | movewin TITLE X Y | pos
+#   drag X0 Y0 X1 Y1 SECONDS | shot PATH | rec PATH | stop | windows | movewin TITLE X Y |
+#   placewin TITLE X Y W H | pos |
+#   addmon PATH (a second monitor right of the first, a virtual one of
+#   Mutter's, recorded to PATH while it is there) | stopmon
 import json, math, os, socket, subprocess, sys, threading, time
 
 SOCK = "/tmp/desk.sock"
@@ -22,6 +25,7 @@ def serve():
     DBusGMainLoop(set_as_default=True)
     bus = dbus.SessionBus()
     w, h = (int(v) for v in os.environ["SCREEN"].split("x"))
+    mons = int(os.environ.get("MONITORS", "1"))
 
     dc = dbus.Interface(bus.get_object("org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig"),
                         "org.gnome.Mutter.DisplayConfig")
@@ -38,7 +42,12 @@ def serve():
                         "org.gnome.Mutter.ScreenCast")
     sc_path = sc.CreateSession({"remote-desktop-session-id": sid})
     scs = dbus.Interface(bus.get_object("org.gnome.Mutter.ScreenCast", sc_path), "org.gnome.Mutter.ScreenCast.Session")
-    stream = scs.RecordMonitor(connector, {"cursor-mode": dbus.UInt32(1)})
+    if mons > 1:
+        # the monitors side by side, as one stream of the whole desktop
+        w *= mons
+        stream = scs.RecordArea(0, 0, w, h, {"cursor-mode": dbus.UInt32(1)})
+    else:
+        stream = scs.RecordMonitor(connector, {"cursor-mode": dbus.UInt32(1)})
     node = []
     bus.add_signal_receiver(lambda n: node.append(int(n)), "PipeWireStreamAdded",
                             "org.gnome.Mutter.ScreenCast.Stream", path=stream)
@@ -126,6 +135,9 @@ def serve():
         if cmd == "movewin":
             title = " ".join(a[1:-2])
             return str(bool(demo.Move(title, int(a[-2]), int(a[-1]))))
+        if cmd == "placewin":
+            title = " ".join(a[1:-4])
+            return str(bool(demo.Place(title, *(int(v) for v in a[-4:]))))
         if cmd == "shot":
             r = subprocess.run(gst(["!", "videorate", "!", "pngenc", "snapshot=true", "!", "filesink",
                                     f"location={a[1]}"]), capture_output=True, text=True, timeout=20)
@@ -139,6 +151,48 @@ def serve():
             g.stdout.close()
             state["rec"] = (g, f, time.time())
             return f"ok {state['rec'][2]:.3f}"
+        if cmd == "addmon":
+            # a virtual monitor of Mutter's ScreenCast: it is there while its
+            # stream is read, at the size the reader asks for
+            vs_path = sc.CreateSession({})
+            vs = dbus.Interface(bus.get_object("org.gnome.Mutter.ScreenCast", vs_path),
+                                "org.gnome.Mutter.ScreenCast.Session")
+            vst = vs.RecordVirtual({"cursor-mode": dbus.UInt32(1)})
+            vnode = []
+            bus.add_signal_receiver(lambda n: vnode.append(int(n)), "PipeWireStreamAdded",
+                                    "org.gnome.Mutter.ScreenCast.Stream", path=vst)
+            vs.Start()
+            ctx = GLib.MainContext.default()
+            end = time.monotonic() + 10
+            while not vnode and time.monotonic() < end:
+                ctx.iteration(False)
+                time.sleep(0.01)
+            if not vnode:
+                return "fail no stream for the virtual monitor"
+            mw, mh = (int(v) for v in os.environ["SCREEN"].split("x"))
+            g = subprocess.Popen(["gst-launch-1.0", "-q", "pipewiresrc", f"path={vnode[0]}", "do-timestamp=true",
+                                  "keepalive-time=40", "always-copy=true", "!", "videoconvert", "!",
+                                  f"video/x-raw,width={mw},height={mh}", "!", "videoconvert", "!",
+                                  "video/x-raw,format=RGB", "!", "videorate", "!", "video/x-raw,framerate=25/1", "!",
+                                  "fdsink", "fd=1"], stdout=subprocess.PIPE)
+            f = subprocess.Popen(["ffmpeg", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                                  "-s", f"{mw}x{mh}", "-r", "25", "-i", "-", "-c:v", "libx264rgb", "-preset",
+                                  "ultrafast", "-qp", "0", a[1]], stdin=g.stdout)
+            g.stdout.close()
+            state["mon"] = (g, f, time.time(), vs)
+            return f"ok {state['mon'][2]:.3f}"
+        if cmd == "stopmon":
+            g, f, t0, vs = state["mon"]
+            t1 = time.time()
+            g.send_signal(2)
+            try:
+                g.wait(10)
+            except subprocess.TimeoutExpired:
+                g.kill()
+            f.wait(30)
+            vs.Stop()
+            state["mon"] = None
+            return f"ok {t0:.3f} {t1:.3f} ffmpeg={f.returncode}"
         if cmd == "stop":
             g, f, t0 = state["rec"]
             t1 = time.time()

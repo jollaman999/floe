@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/kvm.zh-CN-0.2.0.gif" alt="一套鼠标键盘从 Windows 电脑延伸到 Ubuntu（GNOME）电脑和接在它旁边的 Kubuntu（KDE Plasma）电脑：在设置窗口中添加 Kubuntu 并拖到 Ubuntu 旁边，切换布局方案后再切回，光标从 Windows 经过 Ubuntu 进入 Kubuntu；文字粘贴到 Ubuntu，图片粘贴到 Kubuntu，文件从 Windows 拖过 Ubuntu 放到 Kubuntu 上" width="900" />
+  <img src="docs/kvm.zh-CN-0.3.0.gif" alt="一套鼠标键盘从 Windows 电脑延伸到 Ubuntu（GNOME）电脑和接在它旁边的 Mac（macOS 26）。在设置窗口中添加 Mac 并放到 Ubuntu 旁边，切换布局方案后再切回。在 Windows 上复制的文字粘贴到 Ubuntu 和 Mac，用服务器的键盘在两边输入，把图片粘贴到两边，再把文件拖到两边。接着给 Ubuntu 接上第二台显示器，设置窗口立刻画出两台，光标穿过 Ubuntu 的两台显示器到 Mac 再回来。在设置窗口中拆分 Ubuntu，让服务器位于它的两台显示器之间，再在两边的显示器和 Mac 上演示文字、输入、图片和文件" width="900" />
 </p>
 
 **Floe 让多台电脑共用一套鼠标和键盘。** 把光标移出屏幕边缘，它就进入相邻的电脑，

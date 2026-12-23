@@ -1,15 +1,26 @@
-# Inside the container: puts the Windows VM's recording and the two Ubuntu
-# containers' recordings (Ubuntu, Kubuntu) side by side in three monitor bezels, with a keyboard
-# and mouse drawn under the Windows one, labels and a caption per step, and
-# writes the GIF. Each Ubuntu recording is lined up on the moment the cursor
-# first enters its screen.
+# Inside the container: puts the Windows VM's recording, the Ubuntu
+# container's recordings (its first monitor, and its second from the moment
+# it is plugged in) and the macOS VM's recording in monitor bezels, with a
+# keyboard and mouse drawn under the Windows one, labels and a caption per
+# step, and writes the GIF. Each client recording is lined up on the moment
+# the cursor first enters its screen. The film starts with three monitors:
+# Windows at the left, Ubuntu and the Mac in a row right of it. When Ubuntu
+# gets its second monitor, that one shows up between Ubuntu's first and the
+# Mac; once the settings window splits Ubuntu's monitors, Ubuntu's first
+# monitor and Windows trade places.
 # usage: compose.py DIR GIF
-#   DIR has win/ (PPM frames and times.txt), u1/ and u2/ with take.mkv and
-#   marks.txt (the Ubuntu takes, scene_kvm.py), plan.json (plan.py's marks, in
-#   ms) and win.json ({"go": seconds into the Windows recording when the play
+#   DIR has win/ (take.mkv, or PPM frames and times.txt), u1/ (Ubuntu: take.mkv of its
+#   first monitor, take2.mkv of its second, which starts at the mark "mon" of
+#   take.mkv's clock, and marks.txt: enter, mon, end), u2/ (the Mac, 16:9:
+#   take.mkv and marks.txt: enter, end), plan.json (plan.py's marks, in ms)
+#   and win.json ({"go": seconds into the Windows recording when the play
 #   started}).
-# Environment: DEMO_LANG (en, ko, ja, zh-CN), GIF_FPS (default 20), GIF_COLORS.
-import json, os, subprocess, sys
+#   DIR may also have arm.ps1 (guest.py arm: the play's events), which sets
+#   the pace: see pace().
+# Environment: DEMO_LANG (en, ko, ja, zh-CN), GIF_FPS (default 25), GIF_COLORS,
+# GIF_MOVE and GIF_WAIT (how much faster the cursor's moves and the waits
+# play, default 1.8 and 3; 1 and 1 keep the recording's pace).
+import bisect, json, os, re, subprocess, sys
 from PIL import Image, ImageDraw, ImageFont
 
 d, gif = sys.argv[1], sys.argv[2]
@@ -17,147 +28,267 @@ LANG = os.environ.get("DEMO_LANG", "en")
 FPS = int(os.environ.get("GIF_FPS", "25"))
 COLORS = int(os.environ.get("GIF_COLORS", "128"))
 
-CW, CH = 1440, 560
-SW, SH = 448, 280                                 # one screen
-BEZEL = 10
+SW, SH = 360, 203                                 # a 1920x1080 screen (all four are)
+MH = SH
+BEZEL = 8
 MON = (SW + 2 * BEZEL, SH + 2 * BEZEL)
-MON_Y = 48
+MAC_MON = (SW + 2 * BEZEL, MH + 2 * BEZEL)
 GAP = 12
-MON_X = [6 + i * (MON[0] + GAP) for i in range(3)]   # Windows, Ubuntu, Kubuntu
-# While the settings window is up, a larger view of it over the idle Ubuntu
-# monitors: the window's place on the Windows screen (plan.SET_AT; its top
-# 546 rows, down to the layout's side row once scrolled) and the view's scale
-# and place in the picture.
+STEP = MON[0] + GAP                               # from one place to the next
+SLOT = [6 + i * STEP for i in range(4)]
+CW = SLOT[3] + MON[0] + 6
+MON_Y = 44
+BASE = MON_Y + MON[1]                             # where every monitor stands
+CH = 520
+# Where each monitor's bezel is, in three stages: three monitors in the
+# middle of the picture (A), four once Ubuntu has its second monitor (B),
+# and Ubuntu's first one left of Windows once split (C).
+HALF = STEP // 2
+A = {"win": SLOT[0] + HALF, "u1": SLOT[1] + HALF, "mac": SLOT[2] + HALF}
+B = {"win": SLOT[0], "u1": SLOT[1], "u2": SLOT[2], "mac": SLOT[3]}
+C = {"win": SLOT[1], "u1": SLOT[0], "u2": SLOT[2], "mac": SLOT[3]}
+MOVE = 0.8                                        # how long a move takes
+SPLIT_DELAY = 0.3                                 # after split_on, when the move starts
+# While a settings window is up, a larger view of it over monitors that are
+# not Windows: the window's place on the Windows screen (plan.SET_AT; its
+# top 546 rows, down to the layout's side row once scrolled), the view's
+# scale, and where it sits: over Ubuntu and the Mac in the first stage, and
+# at the right end (clear of Windows in every stage) later; it steps away
+# while Ubuntu's second monitor shows up.
 ZOOM_SRC = (288, 14, 704, 546)
-ZOOM = 0.9
+ZOOM = 0.8
 ZW, ZH = round(ZOOM_SRC[2] * ZOOM), round(ZOOM_SRC[3] * ZOOM)
-ZOOM_AT = (MON_X[1] + (MON_X[2] + MON[0] - MON_X[1] - ZW) // 2, 10)
+ZOOM_Y = 8
+ZOOM_X = ((A["u1"] + A["mac"] + MON[0] - ZW) // 2 - 3, CW - ZW - 6 - 3)
+ZOOM_AWAY = 1.6                                   # seconds the view is away for the new monitor
+FAST_MOVE = float(os.environ.get("GIF_MOVE", "1.8"))
+FAST_WAIT = float(os.environ.get("GIF_WAIT", "3"))
+READ = 2.0                                        # seconds at the recording's pace after a caption comes
+RESULT = 0.8                                      # and after a click, key or window shown, for what it does
 LATENCY = float(os.environ.get("KVM_LATENCY", "0.15"))  # seconds the Windows play really starts after the go was sent (agent poll, HTTP), measured on the crossing
 
 TEXT = {
     "en": {
         "font": ("/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf", 0), "ass": "Ubuntu Sans",
-        "win": "Windows - server (mouse and keyboard here)", "ubu": ["Ubuntu - client", "Kubuntu - client"],
+        "win": "Windows - server (keyboard, mouse)",
+        "ubu": ["Ubuntu - client", "Ubuntu - client, monitor 1", "Ubuntu - client, monitor 2"], "mac": "macOS 26 - client",
         "c": ["Set it up in one window",
-              "Add a second client and drag it next to the first one",
-              "Profiles: keep several screen layouts and switch between them",
-              "Pick a profile and the screens move to its layout",
-              "Back to the first profile: the screens in a row again",
-              "The cursor carries on from Windows to Ubuntu (GNOME), and on to Kubuntu (KDE Plasma)",
-              "Type and copy on the Windows computer, the server",
-              "Move past the edge onto Ubuntu, 1000 Hz, no lag",
-              "The keyboard follows it, and the copied text pastes there",
-              "Copy an image on Windows...",
-              "...and paste it on Kubuntu, past Ubuntu",
-              "Drag files from Windows across Ubuntu and drop them on Kubuntu"],
+              "Add the Mac and put it next to Ubuntu",
+              "Profiles: switch the layout and back",
+              "Copy text on Windows, paste it on Ubuntu and on the Mac",
+              "Type on both with the server's keyboard",
+              "Copy an image, paste it on both",
+              "Drag a file onto each",
+              "Ubuntu gets a second monitor: the layout shows it",
+              "The cursor runs across both monitors to the Mac and back",
+              "Right-click Ubuntu and split it: the server goes between its monitors",
+              "Paste on both sides of the server, and on the Mac",
+              "Type on each",
+              "Paste the image on each",
+              "Drop a file on each"],
     },
     "ko": {
         "font": ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 1), "ass": "Noto Sans CJK KR",
-        "win": "Windows - 서버 (마우스와 키보드가 여기에 있음)", "ubu": ["Ubuntu - 클라이언트", "Kubuntu - 클라이언트"],
+        "win": "Windows - 서버 (키보드, 마우스)",
+        "ubu": ["Ubuntu - 클라이언트", "Ubuntu - 클라이언트, 모니터 1", "Ubuntu - 클라이언트, 모니터 2"], "mac": "macOS 26 - 클라이언트",
         "c": ["설정은 창 하나로",
-              "클라이언트를 하나 더 추가해 첫 번째 옆에 끌어다 붙입니다",
-              "프로필: 화면 배치를 여러 개 저장해 두고 바꿔 씁니다",
-              "프로필을 고르면 화면이 그 배치로 옮겨집니다",
-              "첫 번째 프로필로 돌아가면 다시 한 줄로 이어집니다",
-              "커서가 Windows에서 Ubuntu(GNOME)로, 다시 Kubuntu(KDE Plasma)로 이어집니다",
-              "서버인 Windows 컴퓨터에서 입력하고 복사합니다",
-              "가장자리를 넘어 Ubuntu로. 1000Hz, 지연 없이",
-              "키보드도 따라오고, 복사한 글이 그대로 붙여넣어집니다",
-              "Windows에서 이미지를 복사하고...",
-              "...Ubuntu를 지나 Kubuntu에 붙여넣습니다",
-              "파일을 Windows에서 끌어 Ubuntu를 지나 Kubuntu에 놓습니다"],
+              "Mac을 추가해 Ubuntu 옆에 놓습니다",
+              "프로필: 배치를 바꿨다가 되돌립니다",
+              "Windows에서 복사한 글을 Ubuntu와 Mac에 붙여넣습니다",
+              "서버 키보드로 양쪽에 입력합니다",
+              "이미지를 복사해 양쪽에 붙여넣습니다",
+              "파일을 하나씩 끌어다 놓습니다",
+              "Ubuntu에 모니터가 하나 더 생기면 배치 그림에 바로 나타납니다",
+              "커서가 두 모니터를 지나 Mac까지 갔다가 돌아옵니다",
+              "Ubuntu를 우클릭해 나누면 서버가 두 모니터 사이로 들어갑니다",
+              "서버 양쪽과 Mac에 붙여넣습니다",
+              "각각에 입력합니다",
+              "각각에 이미지를 붙여넣습니다",
+              "각각에 파일을 놓습니다"],
     },
     "ja": {
         "font": ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0), "ass": "Noto Sans CJK JP",
-        "win": "Windows - サーバー (マウスとキーボードはこちら)", "ubu": ["Ubuntu - クライアント", "Kubuntu - クライアント"],
+        "win": "Windows - サーバー (キーボード、マウス)",
+        "ubu": ["Ubuntu - クライアント", "Ubuntu - クライアント、モニター 1", "Ubuntu - クライアント、モニター 2"], "mac": "macOS 26 - クライアント",
         "c": ["設定はひとつのウィンドウで",
-              "クライアントをもうひとつ追加して、1 台目の隣へドラッグします",
-              "プロファイル: 画面の配置をいくつも保存して切り替えられます",
-              "プロファイルを選ぶと、画面がその配置に移ります",
-              "最初のプロファイルに戻すと、また一列につながります",
-              "カーソルは Windows から Ubuntu (GNOME) へ、さらに Kubuntu (KDE Plasma) へ続きます",
-              "サーバーの Windows で入力してコピーします",
-              "端を越えて Ubuntu へ。1000Hz、遅延なし",
-              "キーボードもついてきて、コピーしたテキストがそのまま貼り付きます",
-              "Windows で画像をコピーして...",
-              "...Ubuntu を越えて Kubuntu に貼り付けます",
-              "ファイルを Windows からドラッグし、Ubuntu を越えて Kubuntu に置きます"],
+              "Mac を追加して Ubuntu の隣に置きます",
+              "プロファイル: 配置を切り替えて戻します",
+              "Windows でコピーしたテキストを Ubuntu と Mac に貼り付けます",
+              "サーバーのキーボードで両方に入力します",
+              "画像をコピーして両方に貼り付けます",
+              "ファイルをそれぞれにドラッグします",
+              "Ubuntu に 2 台目のモニター: 配置図にすぐ現れます",
+              "カーソルは 2 台のモニターを通って Mac まで行き、戻ってきます",
+              "Ubuntu を右クリックして分割: サーバーが 2 台のモニターの間に入ります",
+              "サーバーの両側と Mac に貼り付けます",
+              "それぞれに入力します",
+              "それぞれに画像を貼り付けます",
+              "それぞれにファイルを置きます"],
     },
     "zh-CN": {
         "font": ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2), "ass": "Noto Sans CJK SC",
-        "win": "Windows - 服务器(鼠标和键盘在这里)", "ubu": ["Ubuntu - 客户端", "Kubuntu - 客户端"],
+        "win": "Windows - 服务器(键盘和鼠标)",
+        "ubu": ["Ubuntu - 客户端", "Ubuntu - 客户端，显示器 1", "Ubuntu - 客户端，显示器 2"], "mac": "macOS 26 - 客户端",
         "c": ["设置只需一个窗口",
-              "再添加一个客户端，把它拖到第一个旁边",
-              "方案：保存多个屏幕布局，随时切换",
-              "选中一个方案，屏幕就换成它的布局",
-              "切回第一个方案，屏幕又排成一行",
-              "光标从 Windows 进入 Ubuntu（GNOME），再继续进入 Kubuntu（KDE Plasma）",
-              "在服务器 Windows 上输入并复制",
-              "越过边缘进入 Ubuntu。1000Hz，零延迟",
-              "键盘也跟着过去,复制的文字直接粘贴",
-              "在 Windows 上复制一张图片...",
-              "...穿过 Ubuntu，粘贴到 Kubuntu 上",
-              "把文件从 Windows 拖过 Ubuntu，放到 Kubuntu 上"],
+              "添加 Mac，把它放到 Ubuntu 旁边",
+              "方案：切换布局，再切回来",
+              "在 Windows 上复制文字，粘贴到 Ubuntu 和 Mac 上",
+              "用服务器的键盘在两边输入",
+              "复制一张图片，两边都粘贴",
+              "把文件分别拖到两边",
+              "Ubuntu 接上第二台显示器：布局图里立刻就能看到",
+              "光标穿过两台显示器到 Mac，再回来",
+              "右键点击 Ubuntu 并拆分：服务器位于它的两台显示器之间",
+              "在服务器两侧和 Mac 上粘贴",
+              "分别输入",
+              "分别粘贴图片",
+              "分别放下一个文件"],
     },
 }[LANG]
+BG = (244, 245, 247)
+BLUE = (0, 120, 212)
 
 
-def background(path):
-    im = Image.new("RGB", (CW, CH), (244, 245, 247))
-    g = ImageDraw.Draw(im)
+def canvas(fill=None):
+    return Image.new("RGBA", (CW, CH), fill or (0, 0, 0, 0))
+
+
+def font(size):
     path_, idx = TEXT["font"]
-    font = ImageFont.truetype(path_, 20, index=idx)
-    for x, label in zip(MON_X, [TEXT["win"]] + TEXT["ubu"]):
-        w = g.textlength(label, font=font)
-        g.text((x + MON[0] / 2 - w / 2, 12), label, fill=(40, 44, 52), font=font)
-    for x in MON_X:
-        top = MON_Y
-        g.rounded_rectangle((x, top, x + MON[0], top + MON[1]), 15, fill=(38, 40, 46))
-        g.rounded_rectangle((x + 5, top + 5, x + MON[0] - 5, top + MON[1] - 5), 12, outline=(70, 73, 82), width=1)
-        cx = x + MON[0] // 2
-        g.polygon([(cx - 22, top + MON[1]), (cx + 22, top + MON[1]), (cx + 34, top + MON[1] + 22),
-                   (cx - 34, top + MON[1] + 22)], fill=(120, 124, 134))
-        g.rounded_rectangle((cx - 68, top + MON[1] + 20, cx + 68, top + MON[1] + 29), 4, fill=(96, 100, 110))
-    # the link: both Ubuntu computers talk to the Windows one
-    y0 = MON_Y + MON[1] + 29
+    return ImageFont.truetype(path_, size, index=idx)
+
+
+def monitor(g, x, label, size=MON):
+    """A bezel at x with its stand, standing on BASE, and its label above."""
+    top = BASE - size[1]
+    w = g.textlength(label, font=font(17))
+    g.text((x + size[0] / 2 - w / 2, top - 30), label, fill=(40, 44, 52), font=font(17))
+    g.rounded_rectangle((x, top, x + size[0], BASE), 13, fill=(38, 40, 46))
+    g.rounded_rectangle((x + 4, top + 4, x + size[0] - 4, BASE - 4), 10, outline=(70, 73, 82), width=1)
+    cx = x + size[0] // 2
+    g.polygon([(cx - 18, BASE), (cx + 18, BASE), (cx + 28, BASE + 18), (cx - 28, BASE + 18)], fill=(120, 124, 134))
+    g.rounded_rectangle((cx - 56, BASE + 16, cx + 56, BASE + 24), 4, fill=(96, 100, 110))
+
+
+def desk(g, x):
+    """The keyboard and mouse under the monitor at x, with their cables up to its stand."""
+    cx = x + MON[0] // 2
+    ky = BASE + 64
+    kx = cx - 170
+    g.rounded_rectangle((kx, ky, kx + 250, ky + 64), 10, fill=(214, 217, 224), outline=(150, 154, 164), width=2)
+    for r in range(3):
+        for c in range(12):
+            g.rounded_rectangle((kx + 10 + c * 19.5, ky + 8 + r * 13, kx + 10 + c * 19.5 + 15, ky + 8 + r * 13 + 9), 2,
+                                fill=(246, 247, 249))
+    g.rounded_rectangle((kx + 52, ky + 48, kx + 198, ky + 57), 2, fill=(246, 247, 249))
+    mx = kx + 280
+    g.rounded_rectangle((mx, ky - 4, mx + 42, ky + 68), 21, fill=(214, 217, 224), outline=(150, 154, 164), width=2)
+    g.line((mx + 21, ky - 3, mx + 21, ky + 26), fill=(150, 154, 164), width=2)
+    g.line((mx + 2, ky + 26, mx + 40, ky + 26), fill=(150, 154, 164), width=2)
+    g.rounded_rectangle((mx + 17, ky + 7, mx + 25, ky + 20), 4, fill=BLUE)
+    g.line((kx + 125, ky, kx + 125, BASE + 24), fill=(120, 124, 134), width=3)
+    g.line((mx + 21, ky - 4, mx + 21, ky - 14), fill=(120, 124, 134), width=3)
+    g.line((mx + 21, ky - 14, kx + 125, ky - 14), fill=(120, 124, 134), width=3)
+
+
+def link(where, path):
+    """The Floe link for one stage: a line from the Windows monitor to each client monitor."""
+    im = canvas()
+    g = ImageDraw.Draw(im)
+    y0 = BASE + 24
     y1 = y0 + 12
-    blue = (0, 120, 212)
-    xs = [MON_X[0] + MON[0] // 2 + 60, MON_X[1] + MON[0] // 2, MON_X[2] + MON[0] // 2]
-    for x in range(xs[0], xs[2], 14):
-        g.line((x, y1, min(x + 7, xs[2]), y1), fill=blue, width=3)
+    win = where["win"] + MON[0] // 2 + 60
+    xs = sorted([win] + [x + MON[0] // 2 for k, x in where.items() if k != "win"])
+    for x in range(xs[0], xs[-1], 14):
+        g.line((x, y1, min(x + 7, xs[-1]), y1), fill=BLUE, width=3)
     for x in xs:
-        g.line((x, y0, x, y1), fill=blue, width=3)
-        g.ellipse((x - 5, y0 - 5, x + 5, y0 + 5), fill=blue)
+        g.line((x, y0, x, y1), fill=BLUE, width=3)
+        g.ellipse((x - 5, y0 - 5, x + 5, y0 + 5), fill=BLUE)
+    # the label on the line next to the Windows monitor, on the side with more room
+    i = xs.index(win)
+    nb = xs[i + 1] if i + 1 < len(xs) else xs[i - 1]
     lf = ImageFont.truetype("/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf", 18)
     t = "Floe"
     w = g.textlength(t, font=lf)
-    xm = (xs[0] + xs[1]) // 2
-    g.rounded_rectangle((xm - w / 2 - 12, y1 - 16, xm + w / 2 + 12, y1 + 16), 14, fill=(244, 245, 247), outline=blue, width=2)
-    g.text((xm - w / 2, y1 - 12), t, fill=blue, font=lf)
-    # keyboard and mouse under the Windows monitor
-    ky = MON_Y + MON[1] + 74
-    kx = MON_X[0] + MON[0] // 2 - 200
-    g.rounded_rectangle((kx, ky, kx + 270, ky + 70), 10, fill=(214, 217, 224), outline=(150, 154, 164), width=2)
-    for r in range(4):
-        for c in range(13 if r < 3 else 0):
-            g.rounded_rectangle((kx + 10 + c * 19.5, ky + 8 + r * 14, kx + 10 + c * 19.5 + 15, ky + 8 + r * 14 + 10), 2,
-                                fill=(246, 247, 249))
-    g.rounded_rectangle((kx + 56, ky + 52, kx + 214, ky + 62), 2, fill=(246, 247, 249))
-    mx = kx + 300
-    g.rounded_rectangle((mx, ky - 4, mx + 46, ky + 74), 23, fill=(214, 217, 224), outline=(150, 154, 164), width=2)
-    g.line((mx + 23, ky - 3, mx + 23, ky + 28), fill=(150, 154, 164), width=2)
-    g.line((mx + 2, ky + 28, mx + 44, ky + 28), fill=(150, 154, 164), width=2)
-    g.rounded_rectangle((mx + 19, ky + 8, mx + 27, ky + 22), 4, fill=(0, 120, 212))
-    # cables up to the monitor's stand
-    g.line((kx + 135, ky, kx + 135, MON_Y + MON[1] + 29), fill=(120, 124, 134), width=3)
-    g.line((mx + 23, ky - 4, mx + 23, ky - 16), fill=(120, 124, 134), width=3)
-    g.line((mx + 23, ky - 16, kx + 135, ky - 16), fill=(120, 124, 134), width=3)
+    xm = (win + nb) // 2
+    g.rounded_rectangle((xm - w / 2 - 12, y1 - 16, xm + w / 2 + 12, y1 + 16), 14, fill=BG, outline=BLUE, width=2)
+    g.text((xm - w / 2, y1 - 12), t, fill=BLUE, font=lf)
     im.save(path)
+
+
+def layer(name, draw):
+    im = canvas()
+    draw(ImageDraw.Draw(im))
+    im.save(os.path.join(d, name))
+
+
+def pictures():
+    """The still layers. A moving monitor is drawn where it stands in the
+    first stage (A) and moved from there; Ubuntu's first monitor twice, with
+    the label it has before and after the second one comes; the second one
+    where it stays (B)."""
+    canvas(BG + (255,)).convert("RGB").save(os.path.join(d, "bg.png"))
+    layer("winmon.png", lambda g: (monitor(g, A["win"], TEXT["win"]), desk(g, A["win"])))
+    layer("u1mon0.png", lambda g: monitor(g, A["u1"], TEXT["ubu"][0]))
+    layer("u1mon1.png", lambda g: monitor(g, A["u1"], TEXT["ubu"][1]))
+    layer("u2mon.png", lambda g: monitor(g, B["u2"], TEXT["ubu"][2]))
+    layer("macmon.png", lambda g: monitor(g, A["mac"], TEXT["mac"], MAC_MON))
+    for n, where in enumerate((A, B, C)):
+        link(where, os.path.join(d, f"link{n}.png"))
 
 
 def ts(t):
     cs = int(round(max(t, 0) * 100))
     return f"{cs // 360000}:{cs // 6000 % 60:02d}:{cs // 100 % 60:02d}.{cs % 100:02d}"
+
+
+def ease(t0):
+    """0 before t0, 1 from t0 + MOVE, eased in between (overlay evaluates it per frame)."""
+    c = f"clip((t-{t0:.3f})/{MOVE},0,1)"
+    return f"({c}*{c}*(3-2*{c}))"
+
+
+def pace(pm, caps, still):
+    """How fast each part of the film plays, from the play's events (arm.ps1):
+    [(from, to, speed)] in seconds of the film, which starts 0.6 s before the
+    play. At the recording's pace: a while after each caption comes, after
+    each click, key or window the play shows (what it does shows then), and
+    the moments in still (plan-ms pairs: a monitor coming, the settings
+    window drawing anew); the cursor's moves FAST_MOVE times as fast, and
+    the waits with nothing moving FAST_WAIT times."""
+    arm = os.path.join(d, "arm.ps1")
+    t0, t1 = pm["start"] - 600, pm["end"]
+    film = lambda ms: (ms - t0) / 1000
+    if not os.path.exists(arm) or (FAST_MOVE == 1 and FAST_WAIT == 1):
+        return [(0.0, film(t1), 1.0)]
+    ev = [tuple(map(int, l.split())) for l in open(arm) if re.match(r"^\d+ \d+ -?\d+ -?\d+$", l.strip())]
+    keep = [(c, c + READ * 1000) for c in caps]
+    keep += [(e[0], e[0] + RESULT * 1000) for e in ev if e[1] in (1, 2, 4, 5, 6, 7)]
+    keep += still
+    moves = sorted(e[0] for e in ev if e[1] == 0)
+    step = 40                                     # a frame at 25 a second
+
+    def speed(t):
+        if any(a <= t < b for a, b in keep):
+            return 1.0
+        i = bisect.bisect_left(moves, t - 60)
+        return FAST_MOVE if i < len(moves) and moves[i] <= t + 60 else FAST_WAIT
+    runs = []
+    for t in range(t0, t1, step):
+        v = speed(t)
+        if runs and runs[-1][2] == v:
+            runs[-1][1] = t + step
+        else:
+            runs.append([t, t + step, v])
+    # no pace for less than a quarter second: it goes with the part before
+    out = []
+    for r in runs:
+        if out and (r[1] - r[0] < 250 or out[-1][2] == r[2]):
+            out[-1][1] = r[1]
+        else:
+            out.append(r)
+    out[-1][1] = t1
+    return [(film(a), film(b), v) for a, b, v in out]
 
 
 def main():
@@ -171,31 +302,41 @@ def main():
     ws = go + pm["start"] / 1000 - 0.6
     we = go + pm["end"] / 1000
     dur = we - ws
-    # Ubuntu n's time = Windows time + shift[n], on the first crossing onto it
+    # a client's time = Windows time + shift[n], on the first crossing onto it
     shift = [lm["enter"] - (go + pm[c] / 1000) for lm, c in zip(lms, ("cross", "cross2"))]
-    for n, (lm, a) in enumerate(zip(lms, shift), 1):
+    for name, lm, a in zip(("Ubuntu", "the Mac"), lms, shift):
         if lm["end"] < we + a:
-            sys.exit(f"compose: the take of Ubuntu {n} ends before the Windows play does")
+            sys.exit(f"compose: the take of {name} ends before the Windows play does")
         if ws + a < 0:
-            sys.exit(f"compose: the take of Ubuntu {n} starts after the Windows play does")
-    # concat list for the Windows frames, each held until the next one
-    times = [l.split() for l in open(os.path.join(d, "win", "times.txt"))]
-    lst = os.path.join(d, "win.txt")
-    with open(lst, "w") as f:
-        for i, (idx, t) in enumerate(times):
-            nxt = float(times[i + 1][1]) if i + 1 < len(times) else float(t) + 0.05
-            f.write(f"file 'win/{int(idx):05d}.ppm'\nduration {nxt - float(t):.4f}\n")
-    bg = os.path.join(d, "bg.png")
-    background(bg)
+            sys.exit(f"compose: the take of {name} starts after the Windows play does")
+    # the Windows recording: win/take.mkv (kvm/pipeenc.py, 25 a second from
+    # its first frame), or the PPM frames, each held until the next one
+    if os.path.exists(os.path.join(d, "win", "take.mkv")):
+        win_in = ["-i", os.path.join(d, "win", "take.mkv")]
+    else:
+        times = [l.split() for l in open(os.path.join(d, "win", "times.txt"))]
+        lst = os.path.join(d, "win.txt")
+        with open(lst, "w") as f:
+            for i, (idx, t) in enumerate(times):
+                nxt = float(times[i + 1][1]) if i + 1 < len(times) else float(t) + 0.05
+                f.write(f"file 'win/{int(idx):05d}.ppm'\nduration {nxt - float(t):.4f}\n")
+        win_in = ["-f", "concat", "-safe", "0", "-i", lst]
+    pictures()
     ass = os.path.join(d, "kvm.ass")
     m = {k: v / 1000 for k, v in pm.items()}
-    cap = [(m["set_start"], m["set_mid"]), (m["set_mid"], m["set_prof"]), (m["set_prof"], m["set_pick"]), (m["set_pick"], m["set_back"]),
-           (m["set_back"], m["set_end"]),
-           (m["chain_start"], m["chain_end"]),
-           (m["chain_end"], m["copied"] + 0.3), (m["copied"] + 0.3, m["paste"] - 0.4), (m["paste"] - 0.4, m["leave"]),
-           (m["leave"], m["img_paste"] - 0.5), (m["img_paste"] - 0.5, m["img_leave"] + 0.5),
-           (m["drag_press"] - 1.5, m["end"])]
+    cap = [(m["set_start"], m["set_mid"]), (m["set_mid"], m["set_prof"]), (m["set_prof"], m["set_end"]),
+           (m["notepad"], m["typ"]), (m["typ"], m["img"]), (m["img"], m["drop"]), (m["drop"], m["one_end"]),
+           (m["split_start"], m["mon_seen"]), (m["mon_seen"], m["trip_end"]), (m["trip_end"], m["split_end"]),
+           (m["sp_txt"], m["sp_typ"]), (m["sp_typ"], m["sp_img"]), (m["sp_img"], m["sp_drop"]), (m["sp_drop"], m["end"])]
     fs = 26 if LANG == "en" else 25
+    tm_ms = (lms[0]["mon"] - shift[0] - go) * 1000      # the second monitor comes, on the play's clock
+    runs = pace(pm, [pm[c] for c in ("set_start", "set_mid", "set_prof", "notepad", "typ", "img", "drop", "split_start",
+                                     "mon_seen", "trip_end", "sp_txt", "sp_typ", "sp_img", "sp_drop")],
+                [(tm_ms - 200, tm_ms + 1500), (pm["mon_seen"] - 2500, pm["mon_seen"] + 1500),
+                 (pm["split_on"], pm["split_on"] + 3000)])
+    # the film's time T, played at those paces: what it becomes
+    warp = "+".join(f"clip(T-{a:.3f},0,{b - a:.3f})/{v:g}" for a, b, v in runs)
+    out_dur = sum((b - a) / v for a, b, v in runs)
     with open(ass, "w") as f:
         f.write(f"[Script Info]\nScriptType: v4.00+\nPlayResX: {CW}\nPlayResY: {CH}\nWrapStyle: 0\n\n"
                 "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, "
@@ -205,36 +346,76 @@ def main():
                 "9,0,2,20,20,14,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
         for (a0, b0), text in zip(cap, TEXT["c"]):
             f.write(f"Dialogue: 0,{ts(a0 + go - ws)},{ts(b0 + go - ws)},Cap,,0,0,0,,{text}\n")
+    # times in the film
+    film = lambda t: t + go - ws
+    # Ubuntu's second monitor: its take starts at "mon" of the first one's clock
+    tm = min(max(lms[0]["mon"] - shift[0] - ws, 0.0), dur)
+    ta = film(m["split_on"]) + SPLIT_DELAY
+    tb = ta + MOVE
     # each recording is cut and scaled on its own first, so that no filter has
-    # to hold frames while it waits for another input
+    # to hold frames while it waits for another input; Ubuntu's second
+    # monitor is black until it comes on
     wclip, zclip = os.path.join(d, "win.mkv"), os.path.join(d, "zoom.mkv")
-    uclips = [os.path.join(d, f"ubuntu{n}.mkv") for n in (1, 2)]
+    u1a, u1b, mclip = (os.path.join(d, f"{n}.mkv") for n in ("ubuntu1", "ubuntu2", "mac"))
     scale = f"fps={FPS},scale={SW}:{SH}:flags=lanczos"
-    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", lst, "-vf",
-                    f"trim=start={ws:.3f}:duration={dur:.3f},setpts=PTS-STARTPTS,{scale}", "-c:v", "libx264", "-qp", "0",
-                    "-preset", "ultrafast", wclip], check=True)
+    enc = ["-c:v", "libx264", "-qp", "0", "-preset", "ultrafast"]
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", *win_in, "-vf",
+                    f"trim=start={ws:.3f}:duration={dur:.3f},setpts=PTS-STARTPTS,{scale}", *enc, wclip], check=True)
     zx, zy, zw, zh = ZOOM_SRC
-    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", lst, "-vf",
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", *win_in, "-vf",
                     f"trim=start={ws:.3f}:duration={dur:.3f},setpts=PTS-STARTPTS,fps={FPS},crop={zw}:{zh}:{zx}:{zy},"
-                    f"scale={ZW}:{ZH}:flags=lanczos,pad={ZW + 6}:{ZH + 6}:3:3:color=0x0078d4", "-c:v", "libx264",
-                    "-qp", "0", "-preset", "ultrafast", zclip], check=True)
-    z0, z1 = m["set_start"] + go - ws + 0.15, m["set_end"] + go - ws - 0.1
-    for n, (a, uclip) in enumerate(zip(shift, uclips), 1):
-        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-ss", f"{ws + a:.3f}", "-t", f"{dur:.3f}", "-i",
-                        os.path.join(d, f"u{n}", "take.mkv"), "-vf", f"setpts=PTS-STARTPTS,{scale}", "-c:v", "libx264",
-                        "-qp", "0", "-preset", "ultrafast", uclip], check=True)
-    y = MON_Y + BEZEL
+                    f"scale={ZW}:{ZH}:flags=lanczos,pad={ZW + 6}:{ZH + 6}:3:3:color=0x0078d4", *enc, zclip], check=True)
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-ss", f"{ws + shift[0]:.3f}", "-t", f"{dur:.3f}", "-i",
+                    os.path.join(d, "u1", "take.mkv"), "-vf", f"setpts=PTS-STARTPTS,{scale}", *enc, u1a], check=True)
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", os.path.join(d, "u1", "take2.mkv"), "-vf",
+                    f"setpts=PTS-STARTPTS,{scale},tpad=start_duration={tm:.3f}:color=black", "-t", f"{dur:.3f}",
+                    *enc, u1b], check=True)
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-ss", f"{ws + shift[1]:.3f}", "-t", f"{dur:.3f}", "-i",
+                    os.path.join(d, "u2", "take.mkv"), "-vf",
+                    f"setpts=PTS-STARTPTS,fps={FPS},scale={SW}:{MH}:flags=lanczos", *enc, mclip], check=True)
+    # how far each moving monitor is from where it stands first, at time t
+    e1, e2 = ease(tm), ease(ta)
+    dx = {k: f"({B[k] - A[k]}*{e1}+{C[k] - B[k]}*{e2})" for k in ("win", "u1", "mac")}
+    y = BASE - MON[1] + BEZEL
+    ym = BASE - MAC_MON[1] + BEZEL
+    # the settings window: laid out, shown for the second monitor (away while
+    # it comes in, and gone with the window), shown again for the split
+    zones = [(film(m["set_start"]) + 0.15, film(m["set_end"]) - 0.1),
+             (film(m["split_start"]) + 0.15, tm - 0.05), (tm + ZOOM_AWAY, film(m["mon_seen"]) + 1.5),
+             (film(m["trip_end"]) + 0.15, film(m["split_end"]) - 0.1)]
     graph = (
-        f"[0:v][1:v]overlay={MON_X[0] + BEZEL}:{y}[b1];[b1][2:v]overlay={MON_X[1] + BEZEL}:{y}[b2];"
-        f"[b2][3:v]overlay={MON_X[2] + BEZEL}:{y}[b3];"
-        f"[b3][4:v]overlay={ZOOM_AT[0] - 3}:{ZOOM_AT[1] - 3}:enable='between(t,{z0:.2f},{z1:.2f})',"
-        f"ass={ass},split[x][y];[x]palettegen=max_colors={COLORS}:stats_mode=diff[p];[y][p]paletteuse=dither=none:diff_mode=rectangle"
+        # the link of each stage: out as the monitors move, in again in its new shape
+        f"[5:v]format=rgba,fade=t=out:st={tm - 0.2:.3f}:d=0.3:alpha=1[l0];"
+        f"[6:v]format=rgba,fade=t=in:st={tm + MOVE - 0.1:.3f}:d=0.3:alpha=1,fade=t=out:st={ta - 0.2:.3f}:d=0.3:alpha=1[l1];"
+        f"[7:v]format=rgba,fade=t=in:st={tb - 0.1:.3f}:d=0.3:alpha=1[l2];"
+        # Ubuntu's first monitor takes its number as the second comes in
+        f"[8:v]format=rgba,fade=t=out:st={tm + 0.3:.3f}:d=0.2:alpha=1[ua];"
+        f"[9:v]format=rgba,fade=t=in:st={tm + 0.3:.3f}:d=0.2:alpha=1[ub];"
+        f"[12:v]format=rgba,fade=t=in:st={tm + 0.2:.3f}:d=0.6:alpha=1[u2m];"
+        f"[0:v][l0]overlay=0:0[a0];[a0][l1]overlay=0:0[a1];[a1][l2]overlay=0:0[a2];"
+        f"[a2][ua]overlay=x='{dx['u1']}':y=0[a3];[a3][ub]overlay=x='{dx['u1']}':y=0[a4];"
+        f"[a4][10:v]overlay=x='{dx['win']}':y=0[a5];[a5][11:v]overlay=x='{dx['mac']}':y=0[a6];"
+        f"[a6][u2m]overlay=0:0:enable='gte(t,{tm:.3f})'[a7];"
+        f"[a7][1:v]overlay=x='{A['win'] + BEZEL}+{dx['win']}':y={y}[b1];"
+        f"[b1][2:v]overlay=x='{A['u1'] + BEZEL}+{dx['u1']}':y={y}[b2];"
+        f"[b2][3:v]overlay={B['u2'] + BEZEL}:{y}:enable='gte(t,{tm + 0.5:.3f})'[b3];"
+        f"[b3][4:v]overlay=x='{A['mac'] + BEZEL}+{dx['mac']}':y={ym}[b4];"
+        f"[13:v]split=4[z0][z1][z2][z3];"
+        f"[b4][z0]overlay={ZOOM_X[0]}:{ZOOM_Y - 3}:enable='between(t,{zones[0][0]:.2f},{zones[0][1]:.2f})'[b5];"
+        f"[b5][z1]overlay={ZOOM_X[1]}:{ZOOM_Y - 3}:enable='between(t,{zones[1][0]:.2f},{zones[1][1]:.2f})'[b6];"
+        f"[b6][z2]overlay={ZOOM_X[1]}:{ZOOM_Y - 3}:enable='between(t,{zones[2][0]:.2f},{zones[2][1]:.2f})'[b7];"
+        f"[b7][z3]overlay={ZOOM_X[1]}:{ZOOM_Y - 3}:enable='between(t,{zones[3][0]:.2f},{zones[3][1]:.2f})',"
+        f"ass={ass},setpts='({warp})/TB',fps={FPS},split[x][y];[x]palettegen=max_colors={COLORS}:stats_mode=diff[p];[y][p]paletteuse=dither=none:diff_mode=rectangle"
     )
-    # the background is a still: one frame, held by -loop with the clips' rate
-    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-loop", "1", "-framerate", str(FPS), "-t", f"{dur:.3f}", "-i", bg,
-                    "-i", wclip, "-i", uclips[0], "-i", uclips[1], "-i", zclip, "-filter_complex", graph,
-                    "-t", f"{dur:.3f}", gif], check=True)
-    print(f"shift {shift[0]:.3f}s {shift[1]:.3f}s, {dur:.1f}s, {os.path.getsize(gif) // 1024} KB")
+    # the stills: one frame each, held by -loop with the clips' rate
+    still = lambda name: ["-loop", "1", "-framerate", str(FPS), "-t", f"{dur:.3f}", "-i", os.path.join(d, name)]
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", *still("bg.png"),
+                    "-i", wclip, "-i", u1a, "-i", u1b, "-i", mclip,
+                    *still("link0.png"), *still("link1.png"), *still("link2.png"),
+                    *still("u1mon0.png"), *still("u1mon1.png"), *still("winmon.png"), *still("macmon.png"),
+                    *still("u2mon.png"), "-i", zclip, "-filter_complex", graph, "-t", f"{out_dur:.3f}", gif], check=True)
+    print(f"shift {shift[0]:.3f}s {shift[1]:.3f}s, second monitor at {tm:.1f}s, {dur:.1f}s played in {out_dur:.1f}s, "
+          f"{os.path.getsize(gif) // 1024} KB")
 
 
 main()
