@@ -36,8 +36,9 @@
 - wlroots 데스크톱(Sway, Hyprland 등)의 Linux. 따로 설정할 것이 없습니다.
   Sway에서 시험했고, Hyprland에서는 클라이언트를 시험했습니다.
 - Linux X11 세션(Xfce, Cinnamon, MATE 등). 가상 X 디스플레이에서 시험했습니다.
-- macOS 15, 26 (Apple 실리콘, Intel). 서버로도 클라이언트로도 씁니다. 손쉬운
-  사용 권한이 필요하고, 서버라면 입력 모니터링 권한도 필요합니다.
+- macOS(Apple 실리콘, Intel). 서버로도 클라이언트로도 씁니다. macOS 15와 26에서
+  시험했습니다. 손쉬운 사용 권한이 필요하고, 서버라면 입력 모니터링 권한도
+  필요합니다.
 
 서버 하나에 클라이언트 여러 대를 함께 연결할 수 있습니다. Floe는 자체 프로토콜을
 쓰므로 Synergy, Deskflow, Input Leap과 섞어 쓸 수 없습니다.
