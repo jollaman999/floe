@@ -1504,7 +1504,7 @@ pub(crate) mod tests {
             let share = Arc::new(FileShare::new(t.0.join("in")));
             let (tx, ended) = mpsc::channel();
             let tx = Mutex::new(tx);
-            share.watch(Some(Arc::new(move |f: &Finished| {
+            share.watch(Some(Arc::new(move |_, f: &Finished| {
                 if matches!(
                     f,
                     Finished::Received { .. } | Finished::ReceiveFailed { .. }

@@ -458,8 +458,9 @@ pub(crate) enum Event {
     /// To the hub: the drag that crossed as transfer `id` is over on the
     /// client side; the local drag has to end.
     DragEnded(u64),
-    /// To the hub: the file copy `id` ended; `Ok` when all of it was sent.
-    DragSent(u64, Result<(), String>),
+    /// To the hub: the file copy `id` to the client of `session` (`None`
+    /// when it went nowhere) ended; `Ok` when all of it was sent.
+    DragSent(Option<u64>, u64, Result<(), String>),
     /// To the hub: client `session` called off the drag of transfer `id`.
     DragCancelFrom(u64, u64),
     /// To the hub: client `session` reports a file drag of these top-level
@@ -2184,9 +2185,11 @@ struct Hub<F, C> {
     /// says of them after, as it lets go of its drag, is not passed on.
     left: VecDeque<(u64, u64)>,
     /// A copy whose sending to the client its drag went on from was
-    /// stopped: the first end told of it, failed or, when it was all sent
-    /// just before, done, is that sending's.
-    stale_send: Option<u64>,
+    /// stopped, and the session of that client: the end told of it from
+    /// there, failed or, when it was all sent just before, done, is that
+    /// sending's. The same copy sent on to where the drag went may end
+    /// first.
+    stale_send: Option<(u64, u64)>,
     /// A drag that went on to a client whose `DragFiles` is still to go
     /// there, and its copy's source and paths when they are here: sent on
     /// to it once that went, else called off there.
@@ -2333,7 +2336,7 @@ where
                         s.end_drag();
                     }
                 }
-                Event::DragSent(id, r) => self.drag_sent(id, r),
+                Event::DragSent(session, id, r) => self.drag_sent(session, id, r),
                 Event::DragCancelFrom(session, id) => {
                     if self.left.contains(&(id, session)) {
                         continue;
@@ -2642,7 +2645,7 @@ where
                 if let Some(f) = self.files.as_ref().and_then(|f| f.of(from)) {
                     f.cancel_sending(id);
                 }
-                self.stale_send = Some(id);
+                self.stale_send = Some((id, from));
             }
             self.dragged = Some((id, paths));
             return;
@@ -2669,7 +2672,7 @@ where
                 if let Some(f) = self.files.as_ref().and_then(|f| f.of(from)) {
                     f.cancel_sending(id);
                 }
-                self.stale_send = Some(id);
+                self.stale_send = Some((id, from));
                 kept.map(|k| (k.source, k.paths))
             }
             Some(Stage::Dropped) => None,
@@ -2822,10 +2825,11 @@ where
         }
     }
 
-    /// The copy of a dragged file list ended: a failed one calls the drag
-    /// off on the client, which would otherwise wait for it.
-    fn drag_sent(&mut self, id: u64, r: Result<(), String>) {
-        if self.stale_send == Some(id) {
+    /// The copy of a dragged file list to the client of `session` ended: a
+    /// failed one calls the drag off on the client, which would otherwise
+    /// wait for it.
+    fn drag_sent(&mut self, session: Option<u64>, id: u64, r: Result<(), String>) {
+        if session.is_some_and(|s| self.stale_send == Some((id, s))) {
             self.stale_send = None;
             if r.is_err() {
                 log!(
@@ -2964,7 +2968,7 @@ where
         }
         let Some(m) = self.members.iter().find(|m| Some(m.id) == target) else {
             if let Some(id) = dragged {
-                self.drag_not_sent(id, "no client to send them to".into());
+                self.drag_not_sent(None, id, "no client to send them to".into());
             }
             if let Some(id) = relayed {
                 log!("dragged files (copy {id:016x}) have no client to go to; drag called off");
@@ -3046,7 +3050,7 @@ where
             Some((d, paths)) if d == id => paths,
             other => {
                 self.dragged = other;
-                return self.drag_not_sent(id, "its files are not known".into());
+                return self.drag_not_sent(Some(session), id, "its files are not known".into());
             }
         };
         let sent = self
@@ -3056,7 +3060,7 @@ where
             .is_some_and(|f| f.send_as(id, paths.clone()));
         if !sent {
             let why = format!("client {:?} has no file channel", self.name_of(session));
-            self.drag_not_sent(id, why);
+            self.drag_not_sent(Some(session), id, why);
             return;
         }
         self.own_drag = Some((id, paths));
@@ -3064,8 +3068,8 @@ where
 
     /// The files of drag `id` cannot go. Queued behind what the capture sent
     /// with the drag, so the client hears `DragCancel` after `DragFiles`.
-    fn drag_not_sent(&self, id: u64, why: String) {
-        let _ = self.tx.send(Event::DragSent(id, Err(why)));
+    fn drag_not_sent(&self, session: Option<u64>, id: u64, why: String) {
+        let _ = self.tx.send(Event::DragSent(session, id, Err(why)));
     }
 
     /// A file channel for `session`: its client's from now on, or kept until
@@ -3545,12 +3549,14 @@ where
     fn drag_files_through(&self, files: &Arc<filelink::FileShare>) {
         let tx = self.tx.clone();
         let relays = self.relays.clone();
-        files.watch(Some(Arc::new(move |f| {
+        files.watch(Some(Arc::new(move |session, f| {
             use clip::files::Finished;
             let relayed = |id: &u64| lock(&relays).contains_key(id);
             let (event, take) = match f {
-                Finished::Sent { id } => (Event::DragSent(*id, Ok(())), false),
-                Finished::SendFailed { id, why } => (Event::DragSent(*id, Err(why.clone())), false),
+                Finished::Sent { id } => (Event::DragSent(Some(session), *id, Ok(())), false),
+                Finished::SendFailed { id, why } => {
+                    (Event::DragSent(Some(session), *id, Err(why.clone())), false)
+                }
                 // The copy of a drag off a client: not for the clipboard.
                 Finished::Received { id, paths } if relayed(id) => {
                     (Event::RelayIn(*id, Ok(paths.clone())), true)

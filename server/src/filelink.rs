@@ -365,8 +365,9 @@ pub(crate) fn session_of(first: Msg) -> Result<u64, ProtoError> {
     }
 }
 
-/// What a client sends after copying files is told, by [`FileShare::watch`].
-pub(crate) type Watcher = Arc<dyn Fn(&Finished) -> bool + Send + Sync>;
+/// What a client sends after copying files is told, by [`FileShare::watch`],
+/// with the session of that client.
+pub(crate) type Watcher = Arc<dyn Fn(u64, &Finished) -> bool + Send + Sync>;
 /// Where a copy received from a client goes, by [`FileShare::deliver_to`].
 pub(crate) type Deliver = Arc<dyn Fn(Formats) + Send + Sync>;
 
@@ -467,7 +468,7 @@ impl Passing {
     fn watcher(&self, from: u64, hub: Option<Watcher>) -> clip::files::Watcher {
         let me = self.clone();
         Box::new(move |f| {
-            let took = hub.as_ref().is_some_and(|w| w(f));
+            let took = hub.as_ref().is_some_and(|w| w(from, f));
             me.heard(from, f, took)
         })
     }
@@ -822,7 +823,8 @@ impl FileShare {
         }
     }
 
-    /// Calls `watcher` with every copy that ends, with any client.
+    /// Calls `watcher` with every copy that ends, with any client, and the
+    /// session of that client.
     pub(crate) fn watch(&self, watcher: Option<Watcher>) {
         let passing = self.passing();
         let mut p = lock(&self.peers);
@@ -1280,7 +1282,7 @@ mod tests {
             let share = FileShare::new(dir.join(format!("in-{drag}")));
             let (tx, ended) = mpsc::channel();
             let tx = Mutex::new(tx);
-            share.watch(Some(Arc::new(move |f: &Finished| {
+            share.watch(Some(Arc::new(move |_, f: &Finished| {
                 if matches!(f, Finished::Sent { .. } | Finished::SendFailed { .. }) {
                     let _ = lock(&tx).send(f.clone());
                 }
@@ -1757,7 +1759,7 @@ mod tests {
         let share = FileShare::new(t.0.join("in"));
         // The hub's watcher: takes the drag's copy.
         let drag = clip::files::copy_id();
-        share.watch(Some(Arc::new(move |f: &Finished| match f {
+        share.watch(Some(Arc::new(move |_, f: &Finished| match f {
             Finished::Receiving { id, .. } | Finished::Received { id, .. } => *id == drag,
             _ => false,
         })));
