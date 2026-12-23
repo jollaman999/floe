@@ -21,7 +21,11 @@ fn main() {
     // The commit built, shown in the info window and logged at start:
     // FLOE_COMMIT when the builder has no .git, else git's answer.
     println!("cargo:rerun-if-env-changed=FLOE_COMMIT");
-    println!("cargo:rerun-if-changed=../.git/HEAD");
+    // HEAD only changes on a checkout; a commit on the branch moves the
+    // branch's ref (or packed-refs), so watch those too.
+    for path in git_paths_to_watch() {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
     let commit = std::env::var("FLOE_COMMIT")
         .ok()
         .or_else(|| {
@@ -57,6 +61,39 @@ fn main() {
 }
 
 /// What the program says it is, from Cargo.toml.
+/// The files whose change means another commit is checked out: HEAD, the
+/// branch HEAD names, and packed-refs, as git places them (a worktree's HEAD
+/// is in its own git dir, its branches in the common one). Without git, or
+/// outside a repository, the HEAD this crate was always watching.
+fn git_paths_to_watch() -> Vec<PathBuf> {
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let mut paths: Vec<PathBuf> = ["HEAD", "packed-refs"]
+        .iter()
+        .filter_map(|p| git(&["rev-parse", "--path-format=absolute", "--git-path", p]))
+        .map(PathBuf::from)
+        .collect();
+    if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"])
+        && let Some(p) = git(&["rev-parse", "--path-format=absolute", "--git-path", &branch])
+    {
+        paths.push(PathBuf::from(p));
+    }
+    // A watched file that is missing (no packed-refs yet) would make cargo
+    // run this script, and build the crate again, every time.
+    paths.retain(|p| p.exists());
+    if paths.is_empty() {
+        paths.push(PathBuf::from("../.git/HEAD"));
+    }
+    paths
+}
+
 struct Info {
     version: String,
     numeric: [String; 4],
