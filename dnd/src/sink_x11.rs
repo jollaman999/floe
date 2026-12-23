@@ -1,7 +1,9 @@
 //! File drag sink in an X11 session: an XDND drag source of Floe's own.
 //!
 //! [`X11Sink::begin`] maps a small `InputOnly` override-redirect window under
-//! the cursor and returns once it is there; the drag's button-down is
+//! the cursor and returns once it is there (a busy X server may take a while
+//! to map it, so the wait for the pointer counts from the map: [`SHOW_WAIT`],
+//! then [`READY_WAIT`]); the drag's button-down is
 //! injected after that (`press_after_begin`), so it lands on that window and
 //! the automatic grab that comes with it is Floe's. The window then moves
 //! off screen (it stays mapped: the grab lasts while it is viewable) and the
@@ -53,8 +55,11 @@ use crate::sink::{DragSink, Kept, Landing, Lease, Taking};
 use crate::stream::Feed;
 use crate::stream_linux::{CalledOff, Mount};
 
-/// Longest wait for the drag window to be mapped under the cursor, or for
-/// the pointer grab.
+/// Longest wait for the X server to map the drag window (its first answer
+/// after the map), counted from the start of the drag thread.
+const SHOW_WAIT: Duration = Duration::from_secs(5);
+/// Longest wait for the drag window to be under the cursor once it is
+/// mapped, or for the pointer grab.
 const READY_WAIT: Duration = Duration::from_secs(2);
 /// Longest wait for the button-down after `begin`.
 const PRESS_WAIT: Duration = Duration::from_secs(5);
@@ -205,10 +210,11 @@ impl X11Sink {
         thread::Builder::new()
             .name("drag-x11".into())
             .spawn(move || {
+                let started = Instant::now();
                 match Drag::open(paths, log, grab, said, done.clone()) {
                     Ok(mut d) => {
                         d.ready = ready;
-                        d.run(&ready_tx, &rx);
+                        d.run(started, &ready_tx, &rx);
                     }
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
@@ -217,7 +223,7 @@ impl X11Sink {
                 done.done();
             })
             .map_err(|e| format!("cannot start the drag thread: {e}"))?;
-        match ready_rx.recv_timeout(READY_WAIT) {
+        match ready_rx.recv_timeout(SHOW_WAIT + READY_WAIT + Duration::from_millis(500)) {
             Ok(Ok(())) => {
                 self.cmds = Some(tx);
                 self.kept = Some(kept);
@@ -429,6 +435,19 @@ struct Drag {
     kept: Arc<Kept>,
 }
 
+/// Why `begin` gives up on the drag window coming under the cursor, if it
+/// does: the window was mapped `shown_after` the drag thread started, and
+/// `since_shown` ago.
+fn not_ready(shown_after: Duration, since_shown: Duration) -> Option<&'static str> {
+    if shown_after >= SHOW_WAIT {
+        Some("the X server did not map the drag window in time")
+    } else if since_shown >= READY_WAIT {
+        Some("the drag window is not under the cursor")
+    } else {
+        None
+    }
+}
+
 impl Drag {
     fn open(
         paths: Vec<PathBuf>,
@@ -465,8 +484,8 @@ impl Drag {
     }
 
     /// Maps the press window centred on the pointer and waits until it is
-    /// the window under it.
-    fn arm(&self) -> Result<(), String> {
+    /// the window under it; `started`: when the drag thread started.
+    fn arm(&self, started: Instant) -> Result<(), String> {
         let e = |e: &dyn std::fmt::Display| e.to_string();
         let p = self
             .conn
@@ -498,8 +517,10 @@ impl Drag {
             .map_err(|x| e(&x))?;
         self.conn.map_window(self.win).map_err(|x| e(&x))?;
         self.conn.flush().map_err(|x| e(&x))?;
-        let deadline = Instant::now() + READY_WAIT;
-        while Instant::now() < deadline {
+        // The server answers in order: the first answer after the map comes
+        // once the window is mapped.
+        let mut shown = None;
+        loop {
             let under = self
                 .conn
                 .query_pointer(self.root)
@@ -510,9 +531,12 @@ impl Drag {
             if under == self.win {
                 return Ok(());
             }
+            let shown = *shown.get_or_insert_with(|| (Instant::now(), started.elapsed()));
+            if let Some(e) = not_ready(shown.1, shown.0.elapsed()) {
+                return Err(e.into());
+            }
             thread::sleep(Duration::from_millis(5));
         }
-        Err("the drag window is not under the cursor".into())
     }
 
     /// Maps the window off screen and grabs the pointer for it, trying
@@ -585,8 +609,17 @@ impl Drag {
         Err(format!("cannot grab the pointer for the drag: {last:?}"))
     }
 
-    fn run(&mut self, ready: &SyncSender<Result<(), String>>, cmds: &Receiver<Cmd>) {
-        let armed = if self.grab { self.grab() } else { self.arm() };
+    fn run(
+        &mut self,
+        started: Instant,
+        ready: &SyncSender<Result<(), String>>,
+        cmds: &Receiver<Cmd>,
+    ) {
+        let armed = if self.grab {
+            self.grab()
+        } else {
+            self.arm(started)
+        };
         let ok = armed.is_ok();
         let _ = ready.send(armed);
         if ok {
@@ -983,6 +1016,18 @@ mod tests {
     use super::*;
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    fn the_wait_for_the_cursor_starts_once_the_window_is_mapped() {
+        let ms = Duration::from_millis;
+        // Mapped late, by a busy X server: the pointer still has its time.
+        assert_eq!(not_ready(ms(1900), ms(300)), None);
+        assert!(
+            not_ready(ms(1900), READY_WAIT).is_some_and(|e| e.contains("not under the cursor"))
+        );
+        // Mapped too late: no wait for the pointer then.
+        assert!(not_ready(SHOW_WAIT, ms(0)).is_some_and(|e| e.contains("did not map")));
+    }
 
     #[test]
     fn uri_lists_escape_what_needs_it() {
