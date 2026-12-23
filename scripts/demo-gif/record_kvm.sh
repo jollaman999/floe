@@ -44,7 +44,7 @@
 #   MAC_REC_IMAGE  the image mac/rec.sh turns the Mac's frames into a take with (default:
 #                  floe-gif-ffmpeg, built there when missing)
 #   OUT_DIR, SCREEN (1920x1080, as the Windows VM and the Mac), GIF_FPS, GIF_COLORS as for record.sh,
-#   GIF_MOVE, GIF_WAIT (kvm/compose.py)
+#   GIF_MOVE, GIF_WAIT, GIF_THEME (light or dark) (kvm/compose.py)
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 EXE=${1:?usage: record_kvm.sh FLOE_EXE INPUT_EXE FLOE_LINUX GIF}
@@ -213,6 +213,14 @@ mpcin "cat > ~/floe-gif$TAG-cap.py" < "$HERE/kvm/cap.py"
 mpcin "cat > ~/floe-gif$TAG-pipeenc.py" < "$HERE/kvm/pipeenc.py"
 if [ "${MAC_DIRECT:-}" = 1 ]; then
   MSERVER=$HOST:$PORT
+  # the Mac's container reaches the server (a Windows VM just restarted can
+  # take a while to be reachable from it): up to 60 s
+  for _ in $(seq 30); do
+    mpc "docker exec $MAC_CONTAINER timeout 2 bash -c '</dev/tcp/$HOST/$PORT'" 2>/dev/null && break
+    sleep 2
+  done
+  mpc "docker exec $MAC_CONTAINER timeout 2 bash -c '</dev/tcp/$HOST/$PORT'" \
+    || { echo "record_kvm.sh: the Mac's container does not reach $HOST:$PORT" >&2; exit 1; }
 else
   GW=${MAC_GATEWAY:-$(mpc "docker network inspect bridge -f '{{range .IPAM.Config}}{{.Gateway}}{{end}}'")}
   MSERVER=$GW:$PORT
@@ -309,7 +317,7 @@ fi
 
 # 5. side by side (NO_COMPOSE=1: left for later, the same command on OUT_DIR)
 if [ "${NO_COMPOSE:-}" = 1 ]; then echo "takes in $OUT"; exit 0; fi
-docker run --rm -u 1000:1000 -e DEMO_LANG="$DEMO_LANG" -e GIF_FPS -e GIF_COLORS -e GIF_MOVE -e GIF_WAIT -v "$HERE":/v:ro -v "$OUT":/out "$IMAGE" \
+docker run --rm -u 1000:1000 -e DEMO_LANG="$DEMO_LANG" -e GIF_THEME -e GIF_FPS -e GIF_COLORS -e GIF_MOVE -e GIF_WAIT -v "$HERE":/v:ro -v "$OUT":/out "$IMAGE" \
   python3 /v/kvm/compose.py /out /out/kvm.gif
 mkdir -p "$(dirname "$GIF")"
 cp "$OUT/kvm.gif" "$GIF"

@@ -17,7 +17,8 @@
 #   started}).
 #   DIR may also have arm.ps1 (guest.py arm: the play's events), which sets
 #   the pace: see pace().
-# Environment: DEMO_LANG (en, ko, ja, zh-CN), GIF_FPS (default 25), GIF_COLORS,
+# Environment: DEMO_LANG (en, ko, ja, zh-CN), GIF_THEME (light: a white page,
+# the default; dark: GitHub's dark page), GIF_FPS (default 25), GIF_COLORS,
 # GIF_MOVE and GIF_WAIT (how much faster the cursor's moves and the waits
 # play, default 1.8 and 3; 1 and 1 keep the recording's pace).
 import bisect, json, os, re, subprocess, sys
@@ -32,7 +33,7 @@ COLORS = int(os.environ.get("GIF_COLORS", "128"))
 # shows it whole once there are four monitors, and in the first stage, with
 # three, a 1:1 part of it round them (a camera that pulls back as the fourth
 # one comes), so that the monitors fill the film's width in both.
-CW, CH = 1552, 540                                # the film
+CW, CH = 1552, 564                                # the film
 K = 4 / 3
 BW, BH = round(CW * K), round(CH * K)             # the big canvas
 SW, SH = 491, 276                                 # a 1920x1080 screen (all four are), on it
@@ -45,7 +46,8 @@ STEP = MON[0] + GAP                               # from one place to the next
 MARGIN = (BW - 4 * MON[0] - 3 * GAP) // 2
 SLOT = [MARGIN + i * STEP for i in range(4)]
 LABEL = 36                                        # the monitors' labels, at most
-LABEL_H = 48
+LABEL_H = 66
+LABEL_GAP = 22                                    # from a label's foot to its monitor
 KB = 0.85                                         # the keyboard and mouse, against their first size
 KB_Y = 72                                         # and how far under the monitors they are
 CONTENT = LABEL_H + MON[1] + KB_Y + round(72 * KB)    # labels down to the mouse
@@ -71,9 +73,8 @@ SPLIT_DELAY = 0.3                                 # after split_on, when the mov
 # the layout's heading down to the field to add a screen, and the view's
 # scale; it steps away while Ubuntu's second monitor shows up.
 ZOOM_SRC = (288, 188, 704, 318)
-ZH = CH - CAP_BAND - 12
-ZOOM = ZH / ZOOM_SRC[3]
-ZW = round(ZOOM_SRC[2] * ZOOM)
+ZOOM = min((CH - CAP_BAND - 12) / ZOOM_SRC[3], 1.45)    # (wider would cover Windows)
+ZW, ZH = round(ZOOM_SRC[2] * ZOOM), round(ZOOM_SRC[3] * ZOOM)
 ZOOM_Y = 4
 ZOOM_X = CW - ZW - 6 - 3
 ZOOM_AWAY = 1.6                                   # seconds the view is away for the new monitor
@@ -162,8 +163,25 @@ TEXT = {
               "分别放下一个文件"],
     },
 }[LANG]
-BG = (244, 245, 247)
-BLUE = (0, 120, 212)
+THEME = os.environ.get("GIF_THEME", "light")
+if THEME not in ("light", "dark"):
+    sys.exit("compose: GIF_THEME is light or dark")
+# the colours of each theme: the page, the labels, a bezel (its face, the line
+# inside it, and round it), a stand (post, foot), the keyboard and mouse
+# (body, edge, keys), their cables, the link, and the captions' box and text
+# (ASS: &HAABBGGRR)
+COL = {
+    "light": {"bg": (255, 255, 255), "label": (40, 44, 52), "bezel": (38, 40, 46), "inner": (70, 73, 82), "rim": None,
+              "post": (120, 124, 134), "foot": (96, 100, 110), "kb": (214, 217, 224), "kb_edge": (150, 154, 164),
+              "key": (246, 247, 249), "cable": (120, 124, 134), "link": (0, 120, 212),
+              "cap_box": "&H30302420", "cap_text": "&H00FFFFFF"},
+    "dark": {"bg": (13, 17, 23), "label": (230, 237, 243), "bezel": (33, 38, 45), "inner": (72, 79, 88), "rim": (110, 118, 129),
+             "post": (110, 118, 129), "foot": (139, 148, 158), "kb": (110, 118, 129), "kb_edge": (201, 209, 217),
+             "key": (230, 237, 243), "cable": (139, 148, 158), "link": (88, 166, 255),
+             "cap_box": "&H003D3630", "cap_text": "&H00FCF6F0"},
+}[THEME]
+BG = COL["bg"]
+BLUE = COL["link"]
 
 
 def canvas(fill=None):
@@ -187,12 +205,12 @@ def monitor(g, x, label, size=MON):
     top = BASE - size[1]
     f = fit(g, label, LABEL, size[0] - 8)
     w = g.textlength(label, font=f)
-    g.text((x + size[0] / 2 - w / 2, top - LABEL_H + 2), label, fill=(40, 44, 52), font=f)
-    g.rounded_rectangle((x, top, x + size[0], BASE), 15, fill=(38, 40, 46))
-    g.rounded_rectangle((x + 4, top + 4, x + size[0] - 4, BASE - 4), 11, outline=(70, 73, 82), width=1)
+    g.text((x + size[0] / 2 - w / 2, top - LABEL_GAP - g.textbbox((0, 0), label, font=f)[3]), label, fill=COL["label"], font=f)
+    g.rounded_rectangle((x, top, x + size[0], BASE), 15, fill=COL["bezel"], outline=COL["rim"], width=2)
+    g.rounded_rectangle((x + 4, top + 4, x + size[0] - 4, BASE - 4), 11, outline=COL["inner"], width=1)
     cx = x + size[0] // 2
-    g.polygon([(cx - 24, BASE), (cx + 24, BASE), (cx + 37, BASE + 22), (cx - 37, BASE + 22)], fill=(120, 124, 134))
-    g.rounded_rectangle((cx - 75, BASE + 20, cx + 75, BASE + 30), 5, fill=(96, 100, 110))
+    g.polygon([(cx - 24, BASE), (cx + 24, BASE), (cx + 37, BASE + 22), (cx - 37, BASE + 22)], fill=COL["post"])
+    g.rounded_rectangle((cx - 75, BASE + 20, cx + 75, BASE + 30), 5, fill=COL["foot"])
 
 
 def desk(g, x):
@@ -201,20 +219,20 @@ def desk(g, x):
     cx = x + MON[0] // 2
     ky = BASE + KB_Y
     kx = cx - 170 * k
-    g.rounded_rectangle((kx, ky, kx + 250 * k, ky + 64 * k), 9, fill=(214, 217, 224), outline=(150, 154, 164), width=2)
+    g.rounded_rectangle((kx, ky, kx + 250 * k, ky + 64 * k), 9, fill=COL["kb"], outline=COL["kb_edge"], width=2)
     for r in range(3):
         for c in range(12):
             x0, y0 = kx + (10 + c * 19.5) * k, ky + (8 + r * 13) * k
-            g.rounded_rectangle((x0, y0, x0 + 15 * k, y0 + 9 * k), 2, fill=(246, 247, 249))
-    g.rounded_rectangle((kx + 52 * k, ky + 48 * k, kx + 198 * k, ky + 57 * k), 2, fill=(246, 247, 249))
+            g.rounded_rectangle((x0, y0, x0 + 15 * k, y0 + 9 * k), 2, fill=COL["key"])
+    g.rounded_rectangle((kx + 52 * k, ky + 48 * k, kx + 198 * k, ky + 57 * k), 2, fill=COL["key"])
     mx = kx + 280 * k
-    g.rounded_rectangle((mx, ky - 4 * k, mx + 42 * k, ky + 68 * k), 18, fill=(214, 217, 224), outline=(150, 154, 164), width=2)
-    g.line((mx + 21 * k, ky - 3 * k, mx + 21 * k, ky + 26 * k), fill=(150, 154, 164), width=2)
-    g.line((mx + 2 * k, ky + 26 * k, mx + 40 * k, ky + 26 * k), fill=(150, 154, 164), width=2)
+    g.rounded_rectangle((mx, ky - 4 * k, mx + 42 * k, ky + 68 * k), 18, fill=COL["kb"], outline=COL["kb_edge"], width=2)
+    g.line((mx + 21 * k, ky - 3 * k, mx + 21 * k, ky + 26 * k), fill=COL["kb_edge"], width=2)
+    g.line((mx + 2 * k, ky + 26 * k, mx + 40 * k, ky + 26 * k), fill=COL["kb_edge"], width=2)
     g.rounded_rectangle((mx + 17 * k, ky + 7 * k, mx + 25 * k, ky + 20 * k), 4, fill=BLUE)
-    g.line((kx + 125 * k, ky, kx + 125 * k, BASE + 30), fill=(120, 124, 134), width=3)
-    g.line((mx + 21 * k, ky - 4 * k, mx + 21 * k, ky - 14), fill=(120, 124, 134), width=3)
-    g.line((mx + 21 * k, ky - 14, kx + 125 * k, ky - 14), fill=(120, 124, 134), width=3)
+    g.line((kx + 125 * k, ky, kx + 125 * k, BASE + 30), fill=COL["cable"], width=3)
+    g.line((mx + 21 * k, ky - 4 * k, mx + 21 * k, ky - 14), fill=COL["cable"], width=3)
+    g.line((mx + 21 * k, ky - 14, kx + 125 * k, ky - 14), fill=COL["cable"], width=3)
 
 
 def link(where, path):
@@ -374,7 +392,7 @@ def main():
                 "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, "
                 "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, "
                 "Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
-                f"Style: Cap,{TEXT['ass']},{fs},&H00FFFFFF,&H00FFFFFF,&H30302420,&H00000000,0,0,0,0,100,100,0,0,3,"
+                f"Style: Cap,{TEXT['ass']},{fs},{COL['cap_text']},{COL['cap_text']},{COL['cap_box']},&H00000000,0,0,0,0,100,100,0,0,3,"
                 "9,0,2,20,20,6,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
         for (a0, b0), text in zip(cap, TEXT["c"]):
             f.write(f"Dialogue: 0,{ts(a0 + go - ws)},{ts(b0 + go - ws)},Cap,,0,0,0,,{{\\fs{cap_font(text)}}}{text}\n")
@@ -396,7 +414,7 @@ def main():
     zx, zy, zw, zh = ZOOM_SRC
     subprocess.run(["ffmpeg", "-loglevel", "error", "-y", *win_in, "-vf",
                     f"trim=start={ws:.3f}:duration={dur:.3f},setpts=PTS-STARTPTS,fps={FPS},crop={zw}:{zh}:{zx}:{zy},"
-                    f"scale={ZW}:{ZH}:flags=lanczos,pad={ZW + 6}:{ZH + 6}:3:3:color=0x0078d4", *enc, zclip], check=True)
+                    f"scale={ZW}:{ZH}:flags=lanczos,pad={ZW + 6}:{ZH + 6}:3:3:color=0x{BLUE[0]:02x}{BLUE[1]:02x}{BLUE[2]:02x}", *enc, zclip], check=True)
     subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-ss", f"{ws + shift[0]:.3f}", "-t", f"{dur:.3f}", "-i",
                     os.path.join(d, "u1", "take.mkv"), "-vf", f"setpts=PTS-STARTPTS,{scale}", *enc, u1a], check=True)
     subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", os.path.join(d, "u1", "take2.mkv"), "-vf",
