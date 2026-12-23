@@ -365,10 +365,14 @@ is also in the tray menu. Saved changes apply at once.
   client.
 - **Screen layout** on a server: each of the server's monitors, with the
   clients dragged around them or beside each other. A client that has
-  connected once while the server runs is drawn as its monitors are, each
-  with its number and size. Right-click a client next to the server (or use
-  **split** below the layout) to put the server between its monitors: one
-  part on each side of the server.
+  connected once is drawn as its monitors are, each with its number and size;
+  while it is not connected, it is drawn faded with the monitors it had last
+  and marked "not connected". Right-click a client to put the server between
+  its monitors, one part on each side of the server (left and right, or above
+  and below: whichever way its monitors can be cut; **split** below the layout
+  does the same), to rename it, to change the side it is on or the monitor it
+  is next to, or to remove it. Right-click one of this computer's monitors, or
+  an empty spot, to add a client there.
 - Layout profiles: the list at the top right of the screen layout card
   switches profiles, and the server takes the one picked at once. **Add**
   makes one from the layout shown, the pencil renames the one in use, and

@@ -20,6 +20,7 @@ mod error_text;
 mod font;
 mod i18n;
 mod install;
+mod known_screens;
 mod layout;
 mod layout_conf;
 mod live;

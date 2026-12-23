@@ -274,11 +274,19 @@ enum T {
     MonitorSummary,
     WholeDesktop,
     NotHere,
-    SplitMenu,
     SplitSummary,
     SplitNone,
     SplitAt,
-    SplitBetween,
+    SplitLeftRight,
+    SplitTopBottom,
+    SplitOneMonitor,
+    SplitNoPlace,
+    SplitInTheWay,
+    NotConnected,
+    AttachSide,
+    NextToMonitor,
+    AddNextToThis,
+    AddClient,
     SectionConnection,
     ListenSummary,
     ServerSummary,
@@ -499,14 +507,31 @@ impl T {
             ),
             WholeDesktop => ("Whole desktop", "데스크톱 전체"),
             NotHere => ("not on this computer", "이 컴퓨터에 없음"),
-            SplitMenu => ("Split around this computer", "서버 양쪽으로 나누기"),
             SplitSummary => (
                 "The client's monitors cut in two: one part on each side of this computer's screen",
                 "클라이언트 모니터를 둘로 나눠 이 컴퓨터 화면 양쪽에 붙입니다",
             ),
             SplitNone => ("Do not split", "나누지 않음"),
             SplitAt => ("At place {n}", "{n}번째 자리에서"),
-            SplitBetween => ("Between {a} | {b}", "{a} | {b} 사이"),
+            SplitLeftRight => ("Left {a} | right {b}", "왼쪽 {a} | 오른쪽 {b}"),
+            SplitTopBottom => ("Above {a} | below {b}", "위 {a} | 아래 {b}"),
+            SplitOneMonitor => (
+                "One monitor: it cannot be split",
+                "모니터가 한 대라 나눌 수 없습니다",
+            ),
+            SplitNoPlace => (
+                "Its monitors cannot be split here",
+                "여기서는 모니터를 나눌 수 없습니다",
+            ),
+            SplitInTheWay => (
+                "No room: a monitor or another client is in the way",
+                "모니터나 다른 클라이언트가 자리에 있어 나눌 수 없습니다",
+            ),
+            NotConnected => ("not connected", "연결 안 됨"),
+            AttachSide => ("Side", "붙는 쪽"),
+            NextToMonitor => ("Next to monitor", "어느 모니터 옆"),
+            AddNextToThis => ("Add a client next to this", "이 옆에 클라이언트 추가"),
+            AddClient => ("Add a client", "클라이언트 추가"),
             SectionConnection => ("Connection", "연결"),
             ListenSummary => (
                 "Port the server takes connections on (TCP and UDP)",
@@ -1085,14 +1110,6 @@ impl T {
                 "absent de cet ordinateur",
                 "no está en este equipo",
             ],
-            SplitMenu => [
-                "サーバーの両側に分ける",
-                "分到服务器两侧",
-                "分到伺服器兩側",
-                "Um diesen Computer aufteilen",
-                "Répartir autour de cet ordinateur",
-                "Dividir a ambos lados de este equipo",
-            ],
             SplitSummary => [
                 "クライアントのモニターを二つに分け、このコンピューターの画面の両側に置きます",
                 "把客户端的显示器分成两部分，分别放在本机屏幕两侧",
@@ -1117,13 +1134,78 @@ impl T {
                 "À la place {n}",
                 "En el lugar {n}",
             ],
-            SplitBetween => [
-                "{a} | {b} の間",
-                "{a} | {b} 之间",
-                "{a} | {b} 之間",
-                "Zwischen {a} | {b}",
-                "Entre {a} | {b}",
-                "Entre {a} | {b}",
+            SplitLeftRight => [
+                "左 {a} | 右 {b}",
+                "左 {a} | 右 {b}",
+                "左 {a} | 右 {b}",
+                "Links {a} | rechts {b}",
+                "À gauche {a} | à droite {b}",
+                "Izquierda {a} | derecha {b}",
+            ],
+            SplitTopBottom => [
+                "上 {a} | 下 {b}",
+                "上 {a} | 下 {b}",
+                "上 {a} | 下 {b}",
+                "Oben {a} | unten {b}",
+                "Au-dessus {a} | en dessous {b}",
+                "Arriba {a} | abajo {b}",
+            ],
+            SplitOneMonitor => [
+                "モニターが1台なので分けられません",
+                "只有一台显示器，无法分开",
+                "只有一台顯示器，無法分開",
+                "Nur ein Monitor: nicht teilbar",
+                "Un seul écran : impossible de répartir",
+                "Un solo monitor: no se puede dividir",
+            ],
+            SplitNoPlace => [
+                "ここではモニターを分けられません",
+                "此处无法分开显示器",
+                "此處無法分開顯示器",
+                "Die Monitore lassen sich hier nicht teilen",
+                "Ses écrans ne peuvent pas être répartis ici",
+                "Sus monitores no se pueden dividir aquí",
+            ],
+            SplitInTheWay => [
+                "モニターか別のクライアントがあるため分けられません",
+                "显示器或其他客户端占着位置，无法分开",
+                "顯示器或其他用戶端佔著位置，無法分開",
+                "Kein Platz: ein Monitor oder ein anderer Client ist im Weg",
+                "Pas de place : un écran ou un autre client gêne",
+                "No hay sitio: un monitor u otro cliente estorba",
+            ],
+            NotConnected => [
+                "未接続",
+                "未连接",
+                "未連線",
+                "nicht verbunden",
+                "non connecté",
+                "no conectado",
+            ],
+            AttachSide => ["接する側", "靠哪一侧", "靠哪一側", "Seite", "Côté", "Lado"],
+            NextToMonitor => [
+                "隣のモニター",
+                "靠哪台显示器",
+                "靠哪台顯示器",
+                "Neben Monitor",
+                "À côté de l'écran",
+                "Junto al monitor",
+            ],
+            AddNextToThis => [
+                "この隣にクライアントを追加",
+                "在旁边添加客户端",
+                "在旁邊新增用戶端",
+                "Client daneben hinzufügen",
+                "Ajouter un client à côté",
+                "Añadir un cliente al lado",
+            ],
+            AddClient => [
+                "クライアントを追加",
+                "添加客户端",
+                "新增用戶端",
+                "Client hinzufügen",
+                "Ajouter un client",
+                "Añadir un cliente",
             ],
             SectionConnection => [
                 "接続",
@@ -4048,55 +4130,209 @@ fn monitor_label(
 /// The height a client monitor's box needs for its three lines.
 const MONITOR_LABEL_H: f32 = 48.0;
 
+/// The client of `list` screen `i` is the screen of: the one of its name,
+/// or for the only screen, kept in the single-client keys that any client
+/// takes, the only client of `list` (`only`), else the first (seen last).
+fn client_entry<'a>(
+    screens: &[Screen],
+    i: usize,
+    list: &'a layout::Shapes,
+    only: bool,
+) -> Option<&'a (String, Vec<proto::Monitor>)> {
+    let s = screens.get(i)?;
+    list.iter()
+        .find(|(n, _)| layout::same_name(n, &s.name))
+        .or_else(|| {
+            let any = screens.len() == 1
+                && s.of == Of::Server
+                && s.name == layout_conf::DEFAULT_NAME
+                && (!only || list.len() == 1);
+            any.then(|| list.first()).flatten()
+        })
+}
+
+/// What a right-click menu of the layout box is open on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuOn {
+    /// A client screen.
+    Screen(usize),
+    /// A monitor of this computer.
+    Monitor(usize),
+    /// The layout box where nothing is.
+    Desk,
+}
+
+/// A right-click menu of the layout box: what it is open on, where it was
+/// opened (server pixels), the name typed in it and why it was refused, and
+/// whether its name field is to take the keyboard.
+#[derive(Debug, Clone)]
+struct CanvasMenu {
+    on: MenuOn,
+    at: (i32, i32),
+    name: String,
+    error: Option<layout::NameError>,
+    focus: bool,
+}
+
+/// Room around the text of a menu entry, inside its highlight.
+const MENU_PAD: egui::Vec2 = egui::vec2(12.0, 5.0);
+
+/// The right-click menu of `resp`, made by `add`: open until a click
+/// outside it, Esc or an entry that closes it, so its name field can be
+/// clicked and typed in.
+/// Whether it is open.
+fn canvas_menu(resp: &egui::Response, add: impl FnOnce(&mut egui::Ui)) -> bool {
+    egui::Popup::context_menu(resp)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(add)
+        .is_some()
+}
+
+/// How wide a name field in a menu is.
+const MENU_FIELD_W: f32 = 150.0;
+
+/// Gives the menu in `ui` its entries' room (see [`MENU_PAD`]).
+fn menu_look(ui: &mut egui::Ui) {
+    ui.spacing_mut().button_padding = MENU_PAD;
+    ui.spacing_mut().item_spacing.y = 2.0;
+}
+
+/// What a split choice sets: no split, or the side and the place to cut
+/// at (see `layout::Placement::split`).
+type SplitTo = Option<(Side, u8)>;
+
 /// Where screen `i` can be split (see `layout::Placement::split`), each
 /// with its label: not at all, then each place its client's monitors can
-/// be cut at, by the monitors on each side of it; without them known, the
-/// first three places by number. None of them where the server monitor
-/// it is next to has another monitor on either side of the cut (`monitors`
-/// in server pixels). The place it is split at now is among them.
+/// be cut at, across (the parts left and right of this computer) and down
+/// (above and below it), by the monitors on each side of it; without them
+/// known, the first three places by number, on its side. The side of a
+/// place is the screen's own when that cuts the same way, else left or top.
+/// None where the server monitor it is next to has another monitor on
+/// either side of the cut (`monitors` in server pixels). The place it is
+/// split at now is among them. With no place to cut at, why not.
 fn split_choices(
     monitors: &[Rect],
     screens: &[Screen],
     i: usize,
     shapes: &layout::Shapes,
     lang: Lang,
-) -> Vec<(Option<u8>, String)> {
-    let mut out = vec![(None, T::SplitNone.text(lang).to_string())];
+) -> (Vec<(SplitTo, String)>, Option<String>) {
+    let mut out: Vec<(SplitTo, String)> = vec![(None, T::SplitNone.text(lang).to_string())];
     let at = |n: u8| T::SplitAt.text(lang).replace("{n}", &n.to_string());
-    let open = screens
-        .get(i)
-        .is_some_and(|s| match s.placement.server_monitor {
-            Some(n) if n < monitors.len() => layout::split_sides(s.placement.side)
-                .iter()
-                .all(|&side| layout::open_side(monitors, n, side)),
-            _ => true,
-        });
-    match layout::cut_places(screens, i, shapes) {
-        _ if !open => {}
-        Some(places) => {
-            let shape = layout::shape_of(screens, i, shapes).unwrap_or_default();
+    let Some(s) = screens.get(i) else {
+        return (out, None);
+    };
+    let side = s.placement.side;
+    let open = |cut: Side| match s.placement.server_monitor {
+        Some(n) if n < monitors.len() => layout::split_sides(cut)
+            .iter()
+            .all(|&side| layout::open_side(monitors, n, side)),
+        _ => true,
+    };
+    let across = matches!(side, Side::Left | Side::Right);
+    let ways = [
+        (if across { side } else { Side::Left }, T::SplitLeftRight),
+        (if across { Side::Top } else { side }, T::SplitTopBottom),
+    ];
+    let ways = if across { ways } else { [ways[1], ways[0]] };
+    let now = split_now(&s.placement);
+    // A place where a part would cover another client is not offered.
+    let free = |to: SplitTo| to == now || !split_covers(monitors, screens, i, to, shapes);
+    let mut blocked = false;
+    let mut why = None;
+    match layout::shape_of(screens, i, shapes) {
+        Some(shape) => {
             let names = |list: &[usize]| {
                 list.iter()
                     .filter_map(|&k| Some(client_monitor_name(k, shape.get(k)?, lang)))
                     .collect::<Vec<_>>()
                     .join(", ")
             };
-            for (n, (a, b)) in (1..).zip(&places) {
-                let label = T::SplitBetween
-                    .text(lang)
-                    .replace("{a}", &names(a))
-                    .replace("{b}", &names(b));
-                out.push((Some(n), label));
+            for (cut, text) in ways {
+                let places = layout::cut_places(shape, cut);
+                if !places.is_empty() && !open(cut) {
+                    blocked = true;
+                    continue;
+                }
+                for (n, (a, b)) in (1..).zip(&places) {
+                    if !free(Some((cut, n))) {
+                        blocked = true;
+                        continue;
+                    }
+                    let label = text
+                        .text(lang)
+                        .replace("{a}", &names(a))
+                        .replace("{b}", &names(b));
+                    out.push((Some((cut, n)), label));
+                }
+            }
+            if out.len() == 1 {
+                let one = shape.iter().filter(|m| m.w > 0 && m.h > 0).count() < 2;
+                let text = match (one, blocked) {
+                    (true, _) => T::SplitOneMonitor,
+                    (false, true) => T::SplitInTheWay,
+                    (false, false) => T::SplitNoPlace,
+                };
+                why = Some(text.text(lang).to_string());
             }
         }
-        None => out.extend((1..=3).map(|n| (Some(n), at(n)))),
+        None => {
+            if open(side) {
+                let places = (1..=3).filter(|&n| free(Some((side, n))));
+                out.extend(places.map(|n| (Some((side, n)), at(n))));
+            }
+            if out.len() == 1 {
+                why = Some(T::SplitInTheWay.text(lang).to_string());
+            }
+        }
     }
-    if let Some(n) = screens.get(i).and_then(|s| s.placement.split)
-        && !out.iter().any(|(v, _)| *v == Some(n))
+    if let Some(n) = s.placement.split
+        && !out.iter().any(|(v, _)| *v == Some((side, n)))
     {
-        out.push((Some(n), at(n)));
+        out.push((Some((side, n)), at(n)));
+        why = None;
     }
-    out
+    (out, why)
+}
+
+/// `p` split as `to` says (see [`split_choices`]): a new side starts again
+/// from no offset.
+fn split_to(p: Placement, to: SplitTo) -> Placement {
+    match to {
+        None => Placement { split: None, ..p },
+        Some((side, n)) => Placement {
+            side,
+            split: Some(n),
+            offset: if side == p.side { p.offset } else { 0 },
+            ..p
+        },
+    }
+}
+
+/// The split choice `p` is at now.
+fn split_now(p: &Placement) -> SplitTo {
+    p.split.map(|n| (p.side, n))
+}
+
+/// Whether screen `i` split as `to` would cover another screen, but for
+/// those that hang off it.
+fn split_covers(
+    monitors: &[Rect],
+    screens: &[Screen],
+    i: usize,
+    to: SplitTo,
+    shapes: &layout::Shapes,
+) -> bool {
+    let mut split = screens.to_vec();
+    split[i].placement = split_to(split[i].placement, to);
+    let parts = layout::screen_parts(monitors, &split, shapes);
+    let mine: Vec<Rect> = parts[i].iter().map(|p| p.rect).collect();
+    parts
+        .iter()
+        .enumerate()
+        .filter(|(j, _)| *j != i && !layout::hangs_off(&split, *j, i))
+        .flat_map(|(_, p)| p.iter())
+        .any(|o| mine.iter().any(|m| layout::overlaps(*m, o.rect)))
 }
 
 /// `title` in `color` over `lines` in `weak`, each line centred in `r`
@@ -4601,9 +4837,22 @@ pub struct SettingsApp {
     #[cfg_attr(not(test), allow(dead_code))]
     screen_labels: Vec<(usize, String, Vec<String>)>,
     /// Each client's monitors as the running server last saw them, read
-    /// with `live` unless given (tests).
-    client_shapes: Vec<(String, Vec<proto::Monitor>)>,
+    /// with `live` unless given (tests), and the clients connected now.
+    seen_shapes: Vec<(String, Vec<proto::Monitor>)>,
+    connected: Vec<String>,
     shapes_given: bool,
+    /// Each client's monitors as last seen, kept beside the settings file
+    /// (see [`crate::known_screens`]).
+    kept_shapes: Vec<(String, Vec<proto::Monitor>)>,
+    /// The monitors each screen is drawn with, by screen name (see
+    /// [`SettingsApp::shapes_for_screens`]), and the screens drawn with
+    /// those of a client not connected now.
+    client_shapes: Vec<(String, Vec<proto::Monitor>)>,
+    offline: Vec<usize>,
+    /// The right-click menu of the layout box open now, and whether it was
+    /// shown in the last frame.
+    menu: Option<CanvasMenu>,
+    menu_shown: bool,
     /// The name typed for a new screen, and why it was refused.
     new_name: String,
     name_error: Option<layout::NameError>,
@@ -4750,8 +4999,14 @@ impl SettingsApp {
             grab: egui::Vec2::ZERO,
             screen_boxes: Vec::new(),
             screen_labels: Vec::new(),
-            client_shapes: Vec::new(),
+            seen_shapes: Vec::new(),
+            connected: Vec::new(),
             shapes_given: false,
+            kept_shapes: Vec::new(),
+            client_shapes: Vec::new(),
+            offline: Vec::new(),
+            menu: None,
+            menu_shown: false,
             new_name: String::new(),
             name_error: None,
             renaming: None,
@@ -4832,11 +5087,67 @@ impl SettingsApp {
     }
 
     #[cfg(test)]
-    /// Draws the clients with `shapes` as their monitors, not those of the
-    /// status file.
+    /// Draws the clients with `shapes` as their monitors, all of them
+    /// connected, not those of the status file.
     pub fn give_client_shapes(&mut self, shapes: Vec<(String, Vec<proto::Monitor>)>) {
-        self.client_shapes = shapes;
+        let connected = shapes.iter().map(|(n, _)| n.clone()).collect();
+        self.give_clients(shapes, connected);
+    }
+
+    #[cfg(test)]
+    /// [`Self::give_client_shapes`], with only the clients `connected`
+    /// connected now.
+    pub fn give_clients(
+        &mut self,
+        shapes: Vec<(String, Vec<proto::Monitor>)>,
+        connected: Vec<String>,
+    ) {
         self.shapes_given = true;
+        self.take_shapes(shapes, connected);
+    }
+
+    /// Takes the clients' monitors the running server sees (`seen`) and
+    /// the clients connected now, and keeps the monitors of each beside
+    /// the settings file for when it is not.
+    fn take_shapes(&mut self, seen: Vec<(String, Vec<proto::Monitor>)>, connected: Vec<String>) {
+        self.seen_shapes = seen;
+        self.connected = connected;
+        let Some(path) = self.path.as_deref().map(crate::known_screens::path_beside) else {
+            return;
+        };
+        let kept = crate::known_screens::read(&path);
+        let now = crate::known_screens::merged(&kept, &self.seen_shapes);
+        if now != kept {
+            let _ = crate::known_screens::write(&path, &now);
+        }
+        self.kept_shapes = now;
+    }
+
+    /// The monitors each screen is drawn with, by screen name: those the
+    /// running server sees its client with, else those kept from before;
+    /// none for a client never seen. The screens drawn with kept ones, or
+    /// whose client is not connected now, are [`Self::offline`].
+    fn shapes_for_screens(&mut self) {
+        let screens = &self.form.screens;
+        let mut shapes = Vec::new();
+        let mut offline = Vec::new();
+        for (i, s) in screens.iter().enumerate() {
+            let seen = client_entry(screens, i, &self.seen_shapes, true);
+            let entry = seen.or_else(|| client_entry(screens, i, &self.kept_shapes, false));
+            let Some((name, list)) = entry else {
+                continue;
+            };
+            if !list.iter().any(|m| m.w > 0 && m.h > 0) {
+                continue;
+            }
+            shapes.push((s.name.clone(), list.clone()));
+            let on = seen.is_some() && self.connected.iter().any(|c| layout::same_name(c, name));
+            if !on {
+                offline.push(i);
+            }
+        }
+        self.client_shapes = shapes;
+        self.offline = offline;
     }
 
     pub fn can_save(&self) -> bool {
@@ -5026,7 +5337,8 @@ impl SettingsApp {
     /// read once a second, and not while a button is held (resizing or
     /// dragging), so nothing but the drag happens then.
     fn show_live(&mut self, ctx: &egui::Context) {
-        let t = |k: T| k.text(self.lang);
+        let lang = self.lang;
+        let t = |k: T| k.text(lang);
         let busy = ctx.input(|i| i.pointer.any_down());
         if !busy
             && self
@@ -5035,10 +5347,16 @@ impl SettingsApp {
                 .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(1))
         {
             self.versions = crate::live::versions();
-            if !self.shapes_given {
-                self.client_shapes = crate::live::client_screens();
-            }
             let running = crate::live::read_running(self.lang);
+            if !self.shapes_given {
+                // The peers of a running server are its clients.
+                let server = running.as_ref().is_some_and(|r| r.role == "server");
+                let connected: Vec<String> = match server {
+                    true => self.versions.peers.iter().map(|(n, _)| n.clone()).collect(),
+                    false => Vec::new(),
+                };
+                self.take_shapes(crate::live::client_screens(), connected);
+            }
             self.running_now = running.as_ref().map(|r| r.role.clone());
             // State and the other end only: the rate changes every second, and
             // a title changing that often makes the window stutter while resized.
@@ -5266,6 +5584,21 @@ impl SettingsApp {
     /// The layout box: the server's monitors and the client boxes to drag.
     fn draw_canvas(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang;
+        self.shapes_for_screens();
+        // egui closes a menu on a click outside it only: a press moved a
+        // few points before it is let go, as a box is dragged, is none, and
+        // it would stay open. Any press outside it closes it.
+        let pressed_at = ui.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()));
+        if self.menu_shown
+            && let Some(Some(at)) = pressed_at
+            && ui
+                .ctx()
+                .layer_id_at(at)
+                .is_none_or(|l| l.order != egui::Order::Foreground)
+        {
+            egui::Popup::close_all(ui.ctx());
+        }
+        let mut shown = false;
         let mons = self.rects();
         let screens = self.form.screens.clone();
         let shapes = self.client_shapes.clone();
@@ -5287,9 +5620,10 @@ impl SettingsApp {
         };
         let (resp, painter) = ui.allocate_painter(
             egui::vec2(ui.available_width(), CANVAS_HEIGHT),
-            egui::Sense::hover(),
+            egui::Sense::click(),
         );
-        let canvas = resp.rect;
+        let desk_resp = resp;
+        let canvas = desk_resp.rect;
         let visuals = ui.visuals().clone();
         let g = look(visuals.dark_mode);
         let radius = f32::from(CONTROL_ROUNDING + 4);
@@ -5336,9 +5670,38 @@ impl SettingsApp {
             spread: 0,
             color: egui::Color32::from_black_alpha(if visuals.dark_mode { 90 } else { 40 }),
         };
+        // Where the pointer is, in server pixels: where a menu opens.
+        let pointer_at = ui.input(|inp| inp.pointer.interact_pos()).map(|p| {
+            let x = ((p.x - origin.x) / scale).round() as i32 + world.left;
+            let y = ((p.y - origin.y) / scale).round() as i32 + world.top;
+            (x, y)
+        });
+        let open_menu = |menu: &mut Option<CanvasMenu>, on: MenuOn, name: String| {
+            // Adding a client asks for nothing but its name.
+            let focus = !matches!(on, MenuOn::Screen(_));
+            *menu = Some(CanvasMenu {
+                on,
+                at: pointer_at.unwrap_or_default(),
+                name,
+                error: None,
+                focus,
+            });
+        };
         let many = self.monitors.len() > 1;
-        for (i, m) in self.monitors.iter().enumerate() {
+        let monitors = self.monitors.clone();
+        for (i, m) in monitors.iter().enumerate() {
             let r = to_screen(m.rect).shrink(1.5);
+            let resp = ui.interact(
+                r,
+                ui.make_persistent_id(("monitor", i)),
+                egui::Sense::click(),
+            );
+            if resp.secondary_clicked() {
+                open_menu(&mut self.menu, MenuOn::Monitor(i), String::new());
+            }
+            shown |= canvas_menu(&resp, |ui| {
+                self.add_menu(ui, MenuOn::Monitor(i), &mons, &shapes);
+            });
             stands.push(monitor_stand(r, &g));
             painter.add(shadow.as_shape(r, BOX_ROUNDING));
             let screen = paint_monitor(&painter, r, g.server_screen, &g);
@@ -5382,7 +5745,12 @@ impl SettingsApp {
                 if resp.clicked() || resp.drag_started() || resp.secondary_clicked() {
                     self.selected = i;
                 }
+                if resp.secondary_clicked() {
+                    open_menu(&mut self.menu, MenuOn::Screen(i), screens[i].name.clone());
+                }
                 if resp.drag_started() {
+                    // A drag is not a click: the menu open would stay.
+                    egui::Popup::close_all(ui.ctx());
                     self.drag = Some((i, k, placed));
                     let origin = ui.input(|inp| inp.pointer.press_origin());
                     self.grab = origin.map_or(placed.size() / 2.0, |o| o - placed.min);
@@ -5419,21 +5787,9 @@ impl SettingsApp {
                         egui::CursorIcon::Grab
                     });
                 }
-                if screens[i].of == Of::Server {
-                    let choices = split_choices(&mons, &screens, i, &shapes, lang);
-                    let now = screens[i].placement.split;
-                    resp.context_menu(|ui| {
-                        ui.label(egui::RichText::new(T::SplitMenu.text(lang)).strong());
-                        for (v, label) in &choices {
-                            if ui.selectable_label(now == *v, label.as_str()).clicked() {
-                                if let Some(s) = self.form.screens.get_mut(i) {
-                                    s.placement.split = *v;
-                                }
-                                ui.close();
-                            }
-                        }
-                    });
-                }
+                shown |= canvas_menu(&resp, |ui| {
+                    self.screen_menu(ui, i, &mons, &screens, &shapes);
+                });
                 boxes.push((i, k, placed));
             }
         }
@@ -5541,6 +5897,17 @@ impl SettingsApp {
                 );
             }
             let screen = paint_monitor(&painter, boxed, g.client_screen, &g);
+            // Drawn with the monitors of a client not connected now: faded.
+            let offline = self.offline.contains(&i);
+            let (color, weak) = if offline {
+                painter.rect_filled(screen, 2, g.desk.0.gamma_multiply(0.6));
+                (
+                    egui::Color32::WHITE.gamma_multiply(0.7),
+                    g.screen_weak_text.gamma_multiply(0.8),
+                )
+            } else {
+                (egui::Color32::WHITE, g.screen_weak_text)
+            };
             if selected {
                 painter.rect_stroke(
                     boxed,
@@ -5590,15 +5957,14 @@ impl SettingsApp {
                                 egui::StrokeKind::Inside,
                             );
                         }
-                        let (title, lines) = monitor_label(name, n, m, mon.height(), lang);
-                        box_label(
-                            &painter,
-                            mon,
-                            &title,
-                            &lines,
-                            egui::Color32::WHITE,
-                            g.screen_weak_text,
-                        );
+                        let (title, mut lines) = monitor_label(name, n, m, mon.height(), lang);
+                        // Said before the size, which goes first where
+                        // there is no room.
+                        if offline {
+                            let at = lines.len().saturating_sub(1);
+                            lines.insert(at, T::NotConnected.text(lang).to_string());
+                        }
+                        box_label(&painter, mon, &title, &lines, color, weak);
                         self.screen_labels.push((i, title, lines));
                     }
                 }
@@ -5617,6 +5983,13 @@ impl SettingsApp {
             self.screen_boxes.push((i, shown));
         }
         painter.set(stands_at, egui::Shape::Vec(stands));
+        if desk_resp.secondary_clicked() {
+            open_menu(&mut self.menu, MenuOn::Desk, String::new());
+        }
+        shown |= canvas_menu(&desk_resp, |ui| {
+            self.add_menu(ui, MenuOn::Desk, &mons, &shapes);
+        });
+        self.menu_shown = shown;
         let lost: Vec<&str> = screens
             .iter()
             .zip(&rects)
@@ -5628,6 +6001,212 @@ impl SettingsApp {
                 ui.visuals().warn_fg_color,
                 format!("{}: {}", T::Unplaced.text(lang), lost.join(", ")),
             );
+        }
+    }
+
+    /// The right-click menu of client screen `i`: where to split it (next
+    /// to the server), then its name, the side it is on, the monitor it is
+    /// next to, and removing it.
+    fn screen_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        i: usize,
+        mons: &[Rect],
+        screens: &[Screen],
+        shapes: &layout::Shapes,
+    ) {
+        let lang = self.lang;
+        menu_look(ui);
+        let Some(s) = screens.get(i).cloned() else {
+            return;
+        };
+        if s.of == Of::Server {
+            let (choices, why) = split_choices(mons, screens, i, shapes, lang);
+            let now = split_now(&s.placement);
+            if choices.len() > 1 {
+                for (v, label) in &choices {
+                    if ui.selectable_label(now == *v, label.as_str()).clicked() {
+                        if let Some(x) = self.form.screens.get_mut(i) {
+                            x.placement = split_to(x.placement, *v);
+                        }
+                        ui.close();
+                    }
+                }
+            }
+            if let Some(why) = why {
+                ui.add_enabled(false, egui::Button::selectable(false, why));
+            }
+            ui.separator();
+        }
+        self.menu_name(
+            ui,
+            MenuOn::Screen(i),
+            &s.name,
+            (T::Rename, T::RenameDone),
+            |app, typed| layout::rename(&mut app.form.screens, i, &typed),
+        );
+        ui.separator();
+        ui.menu_button(T::AttachSide.text(lang), |ui| {
+            menu_look(ui);
+            for side in layout::SIDES {
+                let open = match s.placement.server_monitor {
+                    Some(n) if s.of == Of::Server && n < mons.len() => {
+                        layout::open_side(mons, n, side)
+                    }
+                    _ => true,
+                };
+                let now = s.placement.side == side;
+                if open && ui.selectable_label(now, side_label(side, lang)).clicked() {
+                    if let Some(x) = self.form.screens.get_mut(i)
+                        && !now
+                    {
+                        let p = x.placement;
+                        let same_way = layout::split_sides(p.side) == layout::split_sides(side);
+                        x.placement = Placement {
+                            side,
+                            offset: 0,
+                            split: p.split.filter(|_| same_way),
+                            ..p
+                        };
+                    }
+                    ui.close();
+                }
+            }
+        });
+        if self.monitors.len() > 1 {
+            let monitors = self.monitors.clone();
+            ui.menu_button(T::NextToMonitor.text(lang), |ui| {
+                menu_look(ui);
+                let items = std::iter::once(None).chain((0..monitors.len()).map(Some));
+                for n in items {
+                    let label = match n {
+                        None => T::WholeDesktop.text(lang).to_string(),
+                        Some(k) => {
+                            let name = T::Monitor.text(lang).replace("{n}", &(k + 1).to_string());
+                            match monitors[k].primary {
+                                true => format!("{name} ({})", T::Primary.text(lang)),
+                                false => name,
+                            }
+                        }
+                    };
+                    let now = s.of == Of::Server && s.placement.server_monitor == n;
+                    if ui.selectable_label(now, label).clicked() {
+                        if let Some(x) = self.form.screens.get_mut(i)
+                            && !now
+                        {
+                            let p = match x.of {
+                                Of::Server => x.placement,
+                                Of::Client(_) => Placement {
+                                    split: None,
+                                    ..x.placement
+                                },
+                            };
+                            x.of = Of::Server;
+                            x.placement = layout::on_monitor(mons, p, n);
+                        }
+                        ui.close();
+                    }
+                }
+            });
+        }
+        ui.separator();
+        if ui.button(T::Remove.text(lang)).clicked() {
+            layout::remove(&mut self.form.screens, i);
+            self.selected = self.selected.min(self.form.screens.len().saturating_sub(1));
+            self.menu = None;
+            ui.close();
+        }
+    }
+
+    /// The right-click menu of a monitor of this computer, or of the layout
+    /// box where nothing is: a client added by name next to that monitor,
+    /// or next to the server, where it comes closest to where the menu was
+    /// opened.
+    fn add_menu(&mut self, ui: &mut egui::Ui, on: MenuOn, mons: &[Rect], shapes: &layout::Shapes) {
+        menu_look(ui);
+        let title = match on {
+            MenuOn::Monitor(_) => T::AddNextToThis,
+            _ => T::AddClient,
+        };
+        let only = match on {
+            MenuOn::Monitor(n) => Some(n),
+            _ => None,
+        };
+        let at = self.menu.as_ref().filter(|m| m.on == on).map_or_else(
+            || {
+                let d = layout::desk(mons);
+                ((d.left + d.right) / 2, (d.top + d.bottom) / 2)
+            },
+            |m| m.at,
+        );
+        self.menu_name(ui, on, "", (title, T::Add), |app, typed| {
+            let name = layout::check_name(&app.form.screens, &typed)?;
+            layout::add_near(mons, &mut app.form.screens, name, at, only, shapes);
+            app.selected = app.form.screens.len() - 1;
+            Ok(())
+        });
+    }
+
+    /// A name typed in the menu open on `on` (`name` at first), under the
+    /// title of `words`, beside its button: that or Enter gives it to
+    /// `done`, and the menu closes once it takes it, else says why not.
+    fn menu_name(
+        &mut self,
+        ui: &mut egui::Ui,
+        on: MenuOn,
+        name: &str,
+        (title, button): (T, T),
+        done: impl FnOnce(&mut Self, String) -> Result<(), layout::NameError>,
+    ) {
+        let lang = self.lang;
+        if self.menu.as_ref().is_none_or(|m| m.on != on) {
+            self.menu = Some(CanvasMenu {
+                on,
+                at: (0, 0),
+                name: name.to_string(),
+                error: None,
+                focus: false,
+            });
+        }
+        let Some(menu) = self.menu.as_mut() else {
+            return;
+        };
+        ui.horizontal(|ui| {
+            ui.add_space(MENU_PAD.x);
+            ui.label(egui::RichText::new(title.text(lang)).weak());
+        });
+        let mut go = false;
+        ui.horizontal(|ui| {
+            ui.add_space(MENU_PAD.x - 4.0);
+            let edit = egui::TextEdit::singleline(&mut menu.name)
+                .hint_text(T::NewName.text(lang))
+                .desired_width(MENU_FIELD_W);
+            let r = ui.add(edit);
+            if std::mem::take(&mut menu.focus) {
+                r.request_focus();
+            }
+            go |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            go |= ui.button(button.text(lang)).clicked();
+        });
+        if let Some(e) = &menu.error {
+            ui.horizontal(|ui| {
+                ui.add_space(MENU_PAD.x);
+                ui.colored_label(ui.visuals().error_fg_color, name_error_text(e, lang));
+            });
+        }
+        if go {
+            let typed = menu.name.clone();
+            match done(self, typed) {
+                Ok(()) => {
+                    self.menu = None;
+                    ui.close();
+                }
+                Err(e) => {
+                    if let Some(m) = self.menu.as_mut() {
+                        m.error = Some(e);
+                    }
+                }
+            }
         }
     }
 
@@ -6088,11 +6667,12 @@ impl SettingsApp {
                         });
                     }
                     if to_server {
-                        let choices = split_choices(&mons, &screens_now, i, &shapes, lang);
+                        let (choices, why) = split_choices(&mons, &screens_now, i, &shapes, lang);
                         row(ui, w, "split", t(T::SplitSummary), None, |ui| {
+                            let mut now = split_now(p);
                             let shown = choices
                                 .iter()
-                                .find(|(v, _)| *v == p.split)
+                                .find(|(v, _)| *v == now)
                                 .map_or("", |(_, l)| l.as_str());
                             pick("split")
                                 .width(INPUT_WIDTH)
@@ -6100,9 +6680,18 @@ impl SettingsApp {
                                 .selected_text(shown)
                                 .show_ui(ui, |ui| {
                                     for (v, label) in &choices {
-                                        ui.selectable_value(&mut p.split, *v, label.as_str());
+                                        ui.selectable_value(&mut now, *v, label.as_str());
+                                    }
+                                    if let Some(why) = &why {
+                                        ui.add_enabled(
+                                            false,
+                                            egui::Button::selectable(false, why.as_str()),
+                                        );
                                     }
                                 });
+                            if now != split_now(p) {
+                                *p = split_to(*p, now);
+                            }
                         });
                     }
                 });
@@ -9986,6 +10575,7 @@ mod tests {
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(path.with_file_name(config::KEY_FILE));
         let _ = std::fs::remove_file(path.with_file_name(config::PROFILES_FILE));
+        let _ = std::fs::remove_file(path.with_file_name(crate::known_screens::FILE));
         let _ = std::fs::remove_dir(dir.join("floe"));
         let _ = std::fs::remove_dir(dir);
     }
@@ -11575,12 +12165,9 @@ mod tests {
         (ctx, app)
     }
 
-    /// Right-clicks screen `i`'s first box: the entries of the menu that
-    /// opens under its heading, top first.
-    fn right_click_screen(ctx: &egui::Context, app: &mut SettingsApp, i: usize) -> Vec<egui::Rect> {
-        let at = app.screen_box(i).expect("box drawn").center();
+    /// Clicks `at` with the right button.
+    fn right_click(ctx: &egui::Context, app: &mut SettingsApp, at: egui::Pos2) {
         frame(ctx, app, vec![egui::Event::PointerMoved(at)]);
-        let before = ctx.interactive_rects_last_pass();
         let right = |pressed| egui::Event::PointerButton {
             pos: at,
             button: egui::PointerButton::Secondary,
@@ -11591,20 +12178,12 @@ mod tests {
         frame(ctx, app, vec![right(false)]);
         frame(ctx, app, vec![]);
         frame(ctx, app, vec![]);
-        let mut items: Vec<egui::Rect> = ctx
-            .interactive_rects_last_pass()
-            .into_iter()
-            .filter(|r| !before.contains(r) && r.height() < 40.0)
-            .collect();
-        items.sort_by(|a, b| a.top().total_cmp(&b.top()));
-        // The entries are lined up under the menu's heading, a line of text
-        // lower than they are; what else turned up (the saved notice) is
-        // elsewhere.
-        let Some(last) = items.last().copied() else {
-            return items;
-        };
-        items.retain(|r| r.left() == last.left() && r.height() > last.height() * 0.75);
-        items
+    }
+
+    /// Right-clicks screen `i`'s first box.
+    fn right_click_screen(ctx: &egui::Context, app: &mut SettingsApp, i: usize) {
+        let at = app.screen_box(i).expect("box drawn").center();
+        right_click(ctx, app, at);
     }
 
     /// Clicks `at` with the left button.
@@ -11614,6 +12193,96 @@ mod tests {
         frame(ctx, app, vec![button(at, false)]);
         frame(ctx, app, vec![]);
         frame(ctx, app, vec![]);
+    }
+
+    /// Each text drawn in a menu (popups over the window) in a frame now,
+    /// and where, top first.
+    fn menu_texts(ctx: &egui::Context, app: &mut SettingsApp) -> Vec<(String, egui::Rect)> {
+        fn find(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| find(s, out)),
+                egui::Shape::Text(t) if !t.galley.text().is_empty() => {
+                    out.push((
+                        t.galley.text().to_string(),
+                        t.galley.rect.translate(t.pos.to_vec2()),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(WINDOW_SIZE[0], WINDOW_SIZE[1]),
+            )),
+            ..Default::default()
+        };
+        let mut all = Vec::new();
+        let _ = ctx.run_ui(input, |ui| {
+            layout(app, ui);
+            let ctx = ui.ctx();
+            let menus: Vec<egui::LayerId> = ctx.memory(|m| {
+                m.layer_ids()
+                    .filter(|l| l.order == egui::Order::Foreground)
+                    .collect()
+            });
+            ctx.graphics_mut(|g| {
+                for id in menus {
+                    if let Some(list) = g.get_mut(id) {
+                        for k in 0..list.next_idx().0 {
+                            list.mutate_shape(egui::layers::ShapeIdx(k), |c| {
+                                find(&c.shape, &mut all)
+                            });
+                        }
+                    }
+                }
+            });
+        });
+        all.sort_by(|a, b| a.1.top().total_cmp(&b.1.top()));
+        all
+    }
+
+    /// Where the menu entry saying `text` is, or why not.
+    fn entry(ctx: &egui::Context, app: &mut SettingsApp, text: &str) -> egui::Pos2 {
+        let texts = menu_texts(ctx, app);
+        match texts.iter().find(|(t, _)| t == text) {
+            Some((_, r)) => r.center(),
+            None => panic!("no {text:?} in the menu: {texts:?}"),
+        }
+    }
+
+    fn texts_of(texts: &[(String, egui::Rect)]) -> Vec<&str> {
+        texts.iter().map(|(t, _)| t.as_str()).collect()
+    }
+
+    /// Types `text` where the keyboard is, then Enter.
+    fn type_in(ctx: &egui::Context, app: &mut SettingsApp, text: &str) {
+        frame(ctx, app, vec![egui::Event::Text(text.into())]);
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(ctx, app, vec![enter]);
+        frame(ctx, app, vec![]);
+        frame(ctx, app, vec![]);
+    }
+
+    /// The screen box point at `(x, y)` of the layout (server pixels), by
+    /// the box of screen 0 at `box0` (server pixels) as drawn.
+    fn layout_point(app: &SettingsApp, box0: Rect, (x, y): (i32, i32)) -> egui::Pos2 {
+        let b = app.screen_box(0).expect("box drawn");
+        let scale = b.width() / box0.width() as f32;
+        b.min + egui::vec2((x - box0.left) as f32, (y - box0.top) as f32) * scale
+    }
+
+    /// Where [`server_app`]'s client is: right of monitor 1.
+    const RIGHT_OF_1: Rect = Rect::new(4480, 0, 1920, 1080);
+
+    fn mon(x: i32, y: i32, w: u32, h: u32) -> proto::Monitor {
+        proto::Monitor { x, y, w, h }
     }
 
     #[test]
@@ -11626,10 +12295,17 @@ mod tests {
             app.screen_labels(0),
             [(layout_conf::DEFAULT_NAME.to_string(), Vec::new())]
         );
-        // Do not split, at place 1, 2, 3.
-        let items = right_click_screen(&ctx, &mut app, 0);
-        assert_eq!(items.len(), 4, "{items:?}");
-        click(&ctx, &mut app, items[1].center());
+        // Do not split, at place 1, 2, 3, under no heading.
+        right_click_screen(&ctx, &mut app, 0);
+        let texts = menu_texts(&ctx, &mut app);
+        let said = texts_of(&texts);
+        assert_eq!(
+            said[..4],
+            ["Do not split", "At place 1", "At place 2", "At place 3"],
+            "{said:?}"
+        );
+        let at = entry(&ctx, &mut app, "At place 1");
+        click(&ctx, &mut app, at);
         assert_eq!(app.form().screens[0].placement.split, Some(1));
         let parts = app.screen_parts_drawn(0);
         assert_eq!(parts.len(), 2, "{parts:?}");
@@ -11647,8 +12323,9 @@ mod tests {
         let cfg = config::load(&path).unwrap();
         assert_eq!((cfg.side, cfg.split), (Some(Side::Left), Some(1)));
         // And back to whole from the menu.
-        let items = right_click_screen(&ctx, &mut app, 0);
-        click(&ctx, &mut app, items[0].center());
+        right_click_screen(&ctx, &mut app, 0);
+        let at = entry(&ctx, &mut app, "Do not split");
+        click(&ctx, &mut app, at);
         assert_eq!(app.form().screens[0].placement.split, None);
         assert_eq!(app.screen_parts_drawn(0).len(), 1);
         assert!(app.save(), "{:?}", app.error());
@@ -11678,27 +12355,30 @@ mod tests {
         assert_eq!(labels.len(), 2, "{labels:?}");
         assert!(said(&["Monitor 1", "2560 \u{d7} 1440"]), "{labels:?}");
         assert!(said(&["Monitor 2", "1512 \u{d7} 982"]), "{labels:?}");
-        // The menu names the one place to cut by its monitors.
+        // Connected: not faded, nothing said of it.
+        assert!(!said(&["not connected"]), "{labels:?}");
+        // The menu names the one place to cut by its monitors: side by side
+        // as they are, there is none above and below each other.
         let screens = app.form().screens.clone();
         let mons: Vec<Rect> = two_monitors().iter().map(|m| m.rect).collect();
+        let across = "Left Monitor 1 (2560 \u{d7} 1440) | right Monitor 2 (1512 \u{d7} 982)";
         assert_eq!(
             split_choices(&mons, &screens, 0, &desk_shapes(), Lang::En),
-            [
-                (None, "Do not split".to_string()),
-                (
-                    Some(1),
-                    "Between Monitor 1 (2560 \u{d7} 1440) | Monitor 2 (1512 \u{d7} 982)"
-                        .to_string()
-                ),
-            ]
+            (
+                vec![
+                    (None, "Do not split".to_string()),
+                    (Some((Side::Left, 1)), across.to_string()),
+                ],
+                None
+            )
         );
         assert_eq!(
-            split_choices(&mons, &screens, 0, &desk_shapes(), Lang::Ko)[1].1,
-            "모니터 1 (2560 \u{d7} 1440) | 모니터 2 (1512 \u{d7} 982) 사이"
+            split_choices(&mons, &screens, 0, &desk_shapes(), Lang::Ko).0[1].1,
+            "왼쪽 모니터 1 (2560 \u{d7} 1440) | 오른쪽 모니터 2 (1512 \u{d7} 982)"
         );
-        let items = right_click_screen(&ctx, &mut app, 0);
-        assert_eq!(items.len(), 2, "{items:?}");
-        click(&ctx, &mut app, items[1].center());
+        right_click_screen(&ctx, &mut app, 0);
+        let at = entry(&ctx, &mut app, across);
+        click(&ctx, &mut app, at);
         assert_eq!(app.form().screens[0].placement.split, Some(1));
         // The big monitor left of this computer, the laptop right of it,
         // each drawn as its own shape and still named.
@@ -11717,6 +12397,382 @@ mod tests {
         assert!(
             labels[1].0.contains("Monitor 2") || labels[1].1.contains(&"Monitor 2".to_string())
         );
+        remove(&path, &dir);
+    }
+
+    #[test]
+    fn a_client_on_top_is_split_to_the_left_and_right_of_this_computer() {
+        let (path, dir) = temp_conf("split-top");
+        let (ctx, mut app) = left_app(&path, desk_shapes());
+        // Above the whole desktop, its two monitors side by side.
+        app.form_mut().screens[0].placement = Placement {
+            side: Side::Top,
+            align: Align::Proportional,
+            offset: 0,
+            server_monitor: None,
+            split: None,
+        };
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![]);
+        right_click_screen(&ctx, &mut app, 0);
+        let across = "Left Monitor 1 (2560 \u{d7} 1440) | right Monitor 2 (1512 \u{d7} 982)";
+        let at = entry(&ctx, &mut app, across);
+        click(&ctx, &mut app, at);
+        let p = app.form().screens[0].placement;
+        assert_eq!(
+            (p.side, p.split, p.server_monitor),
+            (Side::Left, Some(1), None),
+            "{p:?}"
+        );
+        assert_eq!(app.screen_parts_drawn(0).len(), 2);
+        assert!(app.save(), "{:?}", app.error());
+        let cfg = config::load(&path).unwrap();
+        remove(&path, &dir);
+        assert_eq!((cfg.side, cfg.split), (Some(Side::Left), Some(1)));
+        // The server takes it so: the big monitor on its left, the laptop
+        // on its right.
+        let list = &desk_shapes()[0].1;
+        let pieces = server::layout::cut(Side::Left, 1, list).expect("cut");
+        let area = |side| {
+            let a = server::layout::piece_on(&pieces, side).area;
+            (a.left, a.top, a.right, a.bottom)
+        };
+        assert_eq!(area(Side::Left), (0, 0, 2560, 1440));
+        assert_eq!(area(Side::Right), (2560, 458, 4072, 1440));
+        let mut placed = server::layout::Placement::unnamed(Side::Left);
+        placed.split = cfg.split;
+        let plan = server::layout::Plan::new(vec![placed]).unwrap();
+        let sides: Vec<Side> = plan.roots().iter().map(|r| r.side).collect();
+        assert_eq!(sides, [Side::Left, Side::Right]);
+    }
+
+    #[test]
+    fn a_split_that_would_cover_another_client_is_not_offered() {
+        let mons: Vec<Rect> = two_monitors().iter().map(|m| m.rect).collect();
+        let shapes = vec![(
+            "mac".to_string(),
+            vec![mon(0, 0, 2560, 1440), mon(2560, 458, 1512, 982)],
+        )];
+        let at = |name: &str, side| Screen {
+            name: name.into(),
+            of: Of::Server,
+            placement: Placement {
+                side,
+                ..Placement::default()
+            },
+        };
+        // "pc" right of the desktop: the part right of it would cover it.
+        let screens = vec![at("mac", Side::Top), at("pc", Side::Right)];
+        assert_eq!(
+            split_choices(&mons, &screens, 0, &shapes, Lang::En),
+            (
+                vec![(None, "Do not split".to_string())],
+                Some("No room: a monitor or another client is in the way".to_string())
+            )
+        );
+        // Under it instead: left and right are free.
+        let screens = vec![at("mac", Side::Top), at("pc", Side::Bottom)];
+        let (choices, why) = split_choices(&mons, &screens, 0, &shapes, Lang::En);
+        assert_eq!(choices.len(), 2, "{choices:?}");
+        assert_eq!(choices[1].0, Some((Side::Left, 1)));
+        assert_eq!(why, None);
+    }
+
+    #[test]
+    fn a_client_of_one_monitor_says_why_it_cannot_be_split() {
+        let (path, dir) = temp_conf("split-one");
+        let one = vec![("mac".to_string(), vec![mon(0, 0, 1512, 982)])];
+        let (ctx, mut app) = left_app(&path, one);
+        right_click_screen(&ctx, &mut app, 0);
+        let why = "One monitor: it cannot be split";
+        let texts = menu_texts(&ctx, &mut app);
+        let said = texts_of(&texts);
+        assert_eq!(said[0], why, "{said:?}");
+        assert!(!said.contains(&"Do not split"), "{said:?}");
+        // It does nothing when clicked.
+        let at = entry(&ctx, &mut app, why);
+        click(&ctx, &mut app, at);
+        assert_eq!(app.form().screens[0].placement.split, None);
+        remove(&path, &dir);
+    }
+
+    #[test]
+    fn a_client_not_connected_is_drawn_and_split_with_the_monitors_seen_last() {
+        let (path, dir) = temp_conf("split-kept");
+        let mac = vec![(
+            "mac".to_string(),
+            vec![mon(0, 0, 2560, 1440), mon(2560, 458, 1512, 982)],
+        )];
+        // Seen connected once: kept beside the settings file.
+        let (ctx, mut app) = left_app(&path, mac.clone());
+        assert!(app.save(), "{:?}", app.error());
+        // Written once the settings folder is there.
+        app.give_client_shapes(mac.clone());
+        let kept = path.with_file_name(crate::known_screens::FILE);
+        assert_eq!(crate::known_screens::read(&kept), mac);
+        // Another window, no server running: drawn as it was, faded.
+        let mut app = SettingsApp::new(Some(path.clone()))
+            .with_system_language(Lang::En)
+            .with_monitors(two_monitors());
+        app.give_clients(Vec::new(), Vec::new());
+        let ctx2 = egui::Context::default();
+        frame(&ctx2, &mut app, vec![]);
+        frame(&ctx2, &mut app, vec![]);
+        drop(ctx);
+        let labels = app.screen_labels(0);
+        assert_eq!(labels.len(), 2, "{labels:?}");
+        for (_, lines) in &labels {
+            assert!(lines.contains(&"not connected".to_string()), "{labels:?}");
+        }
+        // And split by those monitors.
+        right_click_screen(&ctx2, &mut app, 0);
+        let across = "Left Monitor 1 (2560 \u{d7} 1440) | right Monitor 2 (1512 \u{d7} 982)";
+        let at = entry(&ctx2, &mut app, across);
+        click(&ctx2, &mut app, at);
+        let p = app.form().screens[0].placement;
+        assert_eq!((p.side, p.split), (Side::Left, Some(1)));
+        assert_eq!(app.screen_parts_drawn(0).len(), 2);
+        // Seen by the running server but gone: faded too.
+        app.give_clients(mac.clone(), Vec::new());
+        frame(&ctx2, &mut app, vec![]);
+        assert!(
+            app.screen_labels(0)[0]
+                .1
+                .contains(&"not connected".to_string())
+        );
+        app.give_clients(mac, vec!["MAC".into()]);
+        frame(&ctx2, &mut app, vec![]);
+        assert!(
+            !app.screen_labels(0)[0]
+                .1
+                .contains(&"not connected".to_string())
+        );
+        remove(&path, &dir);
+    }
+
+    #[test]
+    fn the_client_menu_has_no_heading_and_room_around_its_entries() {
+        let (path, dir) = temp_conf("menu-look");
+        let (ctx, mut app) = left_app(&path, desk_shapes());
+        right_click_screen(&ctx, &mut app, 0);
+        let texts = menu_texts(&ctx, &mut app);
+        let (first, r) = &texts[0];
+        assert_eq!(first, "Do not split", "{texts:?}");
+        let menu = ctx
+            .layer_id_at(r.center())
+            .and_then(|l| ctx.memory(|m| m.area_rect(l.id)))
+            .expect("menu");
+        // The first entry right under the menu's top: no heading over it.
+        assert!(r.top() - menu.top() < 20.0, "{r:?} {menu:?}");
+        // Its text inside its highlight, not against its rounded ends.
+        let item = ctx
+            .interactive_rects_last_pass()
+            .into_iter()
+            .filter(|b| b.contains(r.center()) && b.height() < 40.0)
+            .min_by(|a, b| a.area().total_cmp(&b.area()))
+            .expect("entry");
+        assert!(r.left() - item.left() >= 10.0, "{r:?} {item:?}");
+        assert!(item.bottom() - r.bottom() >= 3.0, "{r:?} {item:?}");
+        remove(&path, &dir);
+    }
+
+    #[test]
+    fn the_client_menu_renames_moves_and_removes_it() {
+        let (path, dir) = temp_conf("menu-edit");
+        let (ctx, mut app) = server_app(&path);
+        // Its name, typed over in the menu.
+        right_click_screen(&ctx, &mut app, 0);
+        let done = entry(&ctx, &mut app, "Done editing");
+        let field = done - egui::vec2(MENU_FIELD_W / 2.0 + 30.0, 0.0);
+        click(&ctx, &mut app, field);
+        let all = egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        frame(&ctx, &mut app, vec![all]);
+        frame(&ctx, &mut app, vec![egui::Event::Text("desk".into())]);
+        click(&ctx, &mut app, done);
+        assert_eq!(app.form().screens[0].name, "desk");
+        assert!(menu_texts(&ctx, &mut app).is_empty());
+        // The side it is on: above monitor 1, from its right.
+        right_click_screen(&ctx, &mut app, 0);
+        let at = entry(&ctx, &mut app, "Side");
+        click(&ctx, &mut app, at);
+        let texts = menu_texts(&ctx, &mut app);
+        // Not left: monitor 0 is there.
+        assert!(!texts_of(&texts).contains(&"Left"), "{texts:?}");
+        let at = entry(&ctx, &mut app, "Top");
+        click(&ctx, &mut app, at);
+        let p = app.form().screens[0].placement;
+        assert_eq!(
+            (p.side, p.server_monitor, p.offset),
+            (Side::Top, Some(1), 0)
+        );
+        // Next to monitor 1 instead: on a side open there.
+        right_click_screen(&ctx, &mut app, 0);
+        let at = entry(&ctx, &mut app, "Next to monitor");
+        click(&ctx, &mut app, at);
+        let at = entry(&ctx, &mut app, "Monitor 1 (primary)");
+        click(&ctx, &mut app, at);
+        let p = app.form().screens[0].placement;
+        assert_eq!((p.side, p.server_monitor), (Side::Top, Some(0)));
+        // Removed.
+        let mons: Vec<Rect> = two_monitors().iter().map(|m| m.rect).collect();
+        layout::add(&mons, &mut app.form_mut().screens, "pc".into());
+        frame(&ctx, &mut app, vec![]);
+        right_click_screen(&ctx, &mut app, 1);
+        let at = entry(&ctx, &mut app, "Remove");
+        click(&ctx, &mut app, at);
+        let names: Vec<&str> = app.form().screens.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["desk"]);
+        remove(&path, &dir);
+    }
+
+    #[test]
+    fn the_empty_layout_and_a_monitor_add_a_client_where_their_menu_opened() {
+        let (path, dir) = temp_conf("menu-add");
+        let (ctx, mut app) = server_app(&path);
+        // Under the client right of monitor 1: there is nothing.
+        let at = layout_point(&app, RIGHT_OF_1, (5440, 1300));
+        right_click(&ctx, &mut app, at);
+        let texts = menu_texts(&ctx, &mut app);
+        assert_eq!(texts_of(&texts)[0], "Add a client", "{texts:?}");
+        // The field has the keyboard: the name and Enter.
+        type_in(&ctx, &mut app, "desk");
+        let s = app.form().screens.last().unwrap().clone();
+        assert_eq!(s.name, "desk");
+        assert_eq!(s.of, Of::Server);
+        // The closest free edge: under monitor 1.
+        assert_eq!(
+            (s.placement.server_monitor, s.placement.side),
+            (Some(1), Side::Bottom)
+        );
+        assert!(menu_texts(&ctx, &mut app).is_empty());
+        // On monitor 0, a little above its middle: over it.
+        let at = layout_point(&app, RIGHT_OF_1, (1280, 600));
+        right_click(&ctx, &mut app, at);
+        let texts = menu_texts(&ctx, &mut app);
+        assert_eq!(
+            texts_of(&texts)[0],
+            "Add a client next to this",
+            "{texts:?}"
+        );
+        // A name taken is refused in the menu, which stays open.
+        type_in(&ctx, &mut app, "DESK");
+        assert_eq!(app.form().screens.len(), 3 - 1);
+        let texts = menu_texts(&ctx, &mut app);
+        assert!(
+            texts.iter().any(|(t, _)| t.contains("already a screen")),
+            "{texts:?}"
+        );
+        let field = entry(&ctx, &mut app, "Add") - egui::vec2(MENU_FIELD_W / 2.0 + 20.0, 0.0);
+        click(&ctx, &mut app, field);
+        let all = egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        frame(&ctx, &mut app, vec![all]);
+        type_in(&ctx, &mut app, "pc");
+        let s = app.form().screens.last().unwrap().clone();
+        assert_eq!(s.name, "pc");
+        assert_eq!(
+            (s.placement.server_monitor, s.placement.side),
+            (Some(0), Side::Top)
+        );
+        remove(&path, &dir);
+    }
+
+    #[test]
+    fn a_menu_closes_on_a_click_or_drag_elsewhere_and_on_esc() {
+        let (path, dir) = temp_conf("menu-close");
+        let (ctx, mut app) = server_app(&path);
+        let mons: Vec<Rect> = two_monitors().iter().map(|m| m.rect).collect();
+        layout::add(&mons, &mut app.form_mut().screens, "pc".into());
+        frame(&ctx, &mut app, vec![]);
+        let open = |ctx: &egui::Context, app: &mut SettingsApp| !menu_texts(ctx, app).is_empty();
+        // A left click on nothing in the layout box.
+        // Over "pc", left of monitor 0: away from where the menus open.
+        let nothing = layout_point(&app, RIGHT_OF_1, (-1280, -400));
+        right_click_screen(&ctx, &mut app, 0);
+        let menu = menu_texts(&ctx, &mut app)
+            .iter()
+            .fold(egui::Rect::NOTHING, |a, (_, r)| a.union(*r))
+            .expand(20.0);
+        assert!(
+            menu.is_positive() && !menu.contains(nothing),
+            "{menu:?} {nothing:?}"
+        );
+        click(&ctx, &mut app, nothing);
+        assert!(!open(&ctx, &mut app), "left click elsewhere");
+        // A press there moved a little before it is let go: no click to
+        // egui, which would leave the menu open.
+        right_click_screen(&ctx, &mut app, 0);
+        let moved = nothing + egui::vec2(8.0, 0.0);
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(nothing)]);
+        frame(&ctx, &mut app, vec![button(nothing, true)]);
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(moved)]);
+        frame(&ctx, &mut app, vec![button(moved, false)]);
+        frame(&ctx, &mut app, vec![]);
+        assert!(!open(&ctx, &mut app), "press moved elsewhere");
+        // A left click on a monitor of this computer.
+        right_click_screen(&ctx, &mut app, 0);
+        let on_0 = layout_point(&app, RIGHT_OF_1, (100, 100));
+        let menu = menu_texts(&ctx, &mut app)
+            .iter()
+            .fold(egui::Rect::NOTHING, |a, (_, r)| a.union(*r))
+            .expand(20.0);
+        assert!(!menu.contains(on_0), "{menu:?} {on_0:?}");
+        click(&ctx, &mut app, on_0);
+        assert!(!open(&ctx, &mut app), "left click on a monitor");
+        // A right click on nothing: the menu of that, in its place.
+        right_click_screen(&ctx, &mut app, 0);
+        right_click(&ctx, &mut app, nothing);
+        let texts = menu_texts(&ctx, &mut app);
+        assert_eq!(texts_of(&texts)[0], "Add a client", "{texts:?}");
+        // Another client's box: its menu, in place of the first one's.
+        right_click_screen(&ctx, &mut app, 0);
+        right_click_screen(&ctx, &mut app, 1);
+        let texts = menu_texts(&ctx, &mut app);
+        let said = texts_of(&texts);
+        assert!(said.contains(&"pc"), "{said:?}");
+        assert!(!said.contains(&layout_conf::DEFAULT_NAME), "{said:?}");
+        assert_eq!(said.iter().filter(|t| **t == "Remove").count(), 1);
+        // A drag of a box.
+        drag(&ctx, &mut app, 0, egui::vec2(0.0, 30.0));
+        assert!(!open(&ctx, &mut app), "drag");
+        // Esc, which leaves the window open.
+        right_click_screen(&ctx, &mut app, 0);
+        assert!(open(&ctx, &mut app));
+        let esc = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(WINDOW_SIZE[0], WINDOW_SIZE[1]),
+            )),
+            events: vec![esc],
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| layout(&mut app, ui));
+        let closing = out.viewport_output.values().any(|v| {
+            v.commands
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::Close))
+        });
+        assert!(!closing);
+        frame(&ctx, &mut app, vec![]);
+        assert!(!open(&ctx, &mut app), "esc");
         remove(&path, &dir);
     }
 
@@ -11787,15 +12843,21 @@ mod tests {
         };
         // Monitor 1 has monitor 0 on its left; top and bottom are open.
         assert_eq!(
-            split_choices(&mons, &one(p(Side::Right, Some(1))), 0, &[], Lang::En).len(),
+            split_choices(&mons, &one(p(Side::Right, Some(1))), 0, &[], Lang::En)
+                .0
+                .len(),
             1
         );
         assert_eq!(
-            split_choices(&mons, &one(p(Side::Top, Some(1))), 0, &[], Lang::En).len(),
+            split_choices(&mons, &one(p(Side::Top, Some(1))), 0, &[], Lang::En)
+                .0
+                .len(),
             4
         );
         assert_eq!(
-            split_choices(&mons, &one(p(Side::Right, None)), 0, &[], Lang::En).len(),
+            split_choices(&mons, &one(p(Side::Right, None)), 0, &[], Lang::En)
+                .0
+                .len(),
             4
         );
         // One split where it cannot be shows still, by its number.
@@ -11803,10 +12865,18 @@ mod tests {
         split.split = Some(5);
         assert_eq!(
             split_choices(&mons, &one(split), 0, &[], Lang::En),
-            [
-                (None, "Do not split".to_string()),
-                (Some(5), "At place 5".to_string())
-            ]
+            (
+                vec![
+                    (None, "Do not split".to_string()),
+                    (Some((Side::Right, 5)), "At place 5".to_string())
+                ],
+                None
+            )
+        );
+        // None at all: why not, as a line of its own.
+        assert_eq!(
+            split_choices(&mons, &one(p(Side::Right, Some(1))), 0, &[], Lang::En).1,
+            Some("No room: a monitor or another client is in the way".to_string())
         );
     }
 

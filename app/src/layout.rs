@@ -420,17 +420,11 @@ pub fn screen_parts(monitors: &[Rect], screens: &[Screen], shapes: &Shapes) -> V
     parts
 }
 
-/// The places the client of screen `i` can be cut at for its `side`, from
-/// 1, as the monitors on each side of each: the monitors before the cut
-/// that reach it and those after it that do (numbers in the client's list).
-/// `None` when its monitors are not known.
-pub fn cut_places(
-    screens: &[Screen],
-    i: usize,
-    shapes: &Shapes,
-) -> Option<Vec<(Vec<usize>, Vec<usize>)>> {
-    let shape = shape_of(screens, i, shapes)?;
-    let side = screens[i].placement.side;
+/// The places a client with the monitors `shape` can be cut at for a
+/// `side` (left or right: across, top or bottom: down), from 1, as the
+/// monitors on each side of each: the monitors before the cut that reach
+/// it and those after it that do (numbers in the client's list).
+pub fn cut_places(shape: &[proto::Monitor], side: Side) -> Vec<(Vec<usize>, Vec<usize>)> {
     let mut out = Vec::new();
     for n in 1..=crate::config::SPLIT_MAX {
         let exits = server::layout::split_exits(side, n, shape);
@@ -444,7 +438,7 @@ pub fn cut_places(
             b.into_iter().map(|(k, _)| k).collect(),
         ));
     }
-    Some(out)
+    out
 }
 
 /// True when screen `i` is `k` or hangs off `k`, directly or through others:
@@ -488,7 +482,8 @@ pub fn open_side(monitors: &[Rect], i: usize, side: Side) -> bool {
     })
 }
 
-fn overlaps(a: Rect, b: Rect) -> bool {
+/// Whether `a` and `b` share any pixel.
+pub fn overlaps(a: Rect, b: Rect) -> bool {
     a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }
 
@@ -793,6 +788,60 @@ pub fn add(monitors: &[Rect], screens: &mut Vec<Screen>, name: String) {
         name,
         of,
         placement: Placement::default(),
+    });
+}
+
+/// Adds a screen called `name` next to the server where it comes closest
+/// to `at` (server pixels): on an open side of server monitor `only`, or of
+/// any of them (the whole desktop's with one monitor), where it covers no
+/// monitor and no other screen; where it covers one only when every place
+/// does.
+pub fn add_near(
+    monitors: &[Rect],
+    screens: &mut Vec<Screen>,
+    name: String,
+    at: (i32, i32),
+    only: Option<usize>,
+    shapes: &Shapes,
+) {
+    let taken: Vec<Rect> = screen_parts(monitors, screens, shapes)
+        .into_iter()
+        .flatten()
+        .map(|p| p.rect)
+        .chain(monitors.iter().copied())
+        .collect();
+    let targets: Vec<Option<usize>> = match only {
+        _ if monitors.len() < 2 => vec![None],
+        Some(n) if n < monitors.len() => vec![Some(n)],
+        _ => (0..monitors.len()).map(Some).collect(),
+    };
+    let (ax, ay) = (i64::from(at.0), i64::from(at.1));
+    let mut best: Option<((bool, i64), Placement)> = None;
+    for server_monitor in targets {
+        for side in SIDES {
+            if let Some(n) = server_monitor
+                && !open_side(monitors, n, side)
+            {
+                continue;
+            }
+            let p = Placement {
+                side,
+                server_monitor,
+                ..Placement::default()
+            };
+            let r = client_rect(monitors, p);
+            let (cx, cy) = r.center();
+            let covers = taken.iter().any(|o| overlaps(r, *o));
+            let score = (covers, (cx - ax).pow(2) + (cy - ay).pow(2));
+            if best.as_ref().is_none_or(|(b, _)| score < *b) {
+                best = Some((score, p));
+            }
+        }
+    }
+    screens.push(Screen {
+        name,
+        of: Of::Server,
+        placement: best.map_or_else(Placement::default, |(_, p)| p),
     });
 }
 
@@ -1453,7 +1502,9 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(cut_places(&s, 0, &mac()), Some(vec![(vec![0], vec![1])]));
+        assert_eq!(cut_places(&mac()[0].1, Side::Left), [(vec![0], vec![1])]);
+        // Side by side: no place to cut down.
+        assert!(cut_places(&mac()[0].1, Side::Top).is_empty());
         // No second place: whole on its side, as the server puts it.
         let s = vec![screen("mac", Of::Server, split_at(Side::Left, 2))];
         let parts = screen_parts(&ONE, &s, &mac());
@@ -1465,7 +1516,6 @@ mod tests {
             screen("mac", of("pc"), split_at(Side::Right, 1)),
         ];
         assert_eq!(screen_parts(&ONE, &s, &mac())[1].len(), 1);
-        assert_eq!(cut_places(&s, 0, &mac()), None);
     }
 
     #[test]
@@ -1518,5 +1568,33 @@ mod tests {
             &[],
         );
         assert_eq!((o, p.split), (of("a"), None));
+    }
+
+    #[test]
+    fn a_screen_added_near_a_point_takes_the_closest_free_edge() {
+        // Left of the desktop, below it: as close to the point as it can.
+        let mut s = Vec::new();
+        add_near(&ONE, &mut s, "a".into(), (-100, 500), None, &[]);
+        assert_eq!(s[0].placement.side, Side::Left);
+        add_near(&ONE, &mut s, "b".into(), (900, 1200), None, &[]);
+        assert_eq!(s[1].placement.side, Side::Bottom);
+        // Taken on the left: the next free edge, not over "a".
+        add_near(&ONE, &mut s, "c".into(), (-100, 500), None, &[]);
+        assert!(
+            matches!(s[2].placement.side, Side::Top | Side::Right),
+            "{s:?}"
+        );
+        assert!(s.iter().all(|x| x.of == Of::Server));
+        // Only monitor 0, of two: not its right, where monitor 1 is.
+        let mut t = Vec::new();
+        add_near(&TWO, &mut t, "a".into(), (2600, 500), Some(0), &[]);
+        assert_eq!(t[0].placement.server_monitor, Some(0));
+        assert_ne!(t[0].placement.side, Side::Right);
+        // Any monitor: the right of monitor 1 is closest to a point there.
+        add_near(&TWO, &mut t, "b".into(), (4600, 500), None, &[]);
+        assert_eq!(
+            (t[1].placement.server_monitor, t[1].placement.side),
+            (Some(1), Side::Right)
+        );
     }
 }
