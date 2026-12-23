@@ -4960,6 +4960,10 @@ pub struct SettingsApp {
     /// lines of each.
     #[cfg_attr(not(test), allow(dead_code))]
     screen_labels: Vec<(usize, String, Vec<String>)>,
+    /// The layers the right-click menus of the layout box (and their
+    /// submenus) were drawn on in the last frame.
+    #[cfg_attr(not(test), allow(dead_code))]
+    menu_layers: Vec<egui::LayerId>,
     /// Each client's monitors as the running server last saw them, read
     /// with `live` unless given (tests), and the clients connected now.
     seen_shapes: Vec<(String, Vec<proto::Monitor>)>,
@@ -5132,6 +5136,7 @@ impl SettingsApp {
             grab: egui::Vec2::ZERO,
             screen_boxes: Vec::new(),
             screen_labels: Vec::new(),
+            menu_layers: Vec::new(),
             seen_shapes: Vec::new(),
             connected: Vec::new(),
             shapes_given: false,
@@ -5737,6 +5742,7 @@ impl SettingsApp {
             egui::Popup::close_all(ui.ctx());
         }
         let mut shown = false;
+        self.menu_layers.clear();
         let mons = self.rects();
         let screens = self.form.screens.clone();
         let shapes = self.client_shapes.clone();
@@ -6154,6 +6160,7 @@ impl SettingsApp {
         shapes: &layout::Shapes,
     ) {
         let lang = self.lang;
+        self.menu_layers.push(ui.layer_id());
         menu_look(ui);
         let Some(s) = screens.get(i).cloned() else {
             return;
@@ -6185,6 +6192,7 @@ impl SettingsApp {
         );
         ui.separator();
         ui.menu_button(T::AttachSide.text(lang), |ui| {
+            self.menu_layers.push(ui.layer_id());
             menu_look(ui);
             for side in layout::SIDES {
                 let open = match s.placement.server_monitor {
@@ -6214,6 +6222,7 @@ impl SettingsApp {
         if self.monitors.len() > 1 {
             let monitors = self.monitors.clone();
             ui.menu_button(T::NextToMonitor.text(lang), |ui| {
+                self.menu_layers.push(ui.layer_id());
                 menu_look(ui);
                 let items = std::iter::once(None).chain((0..monitors.len()).map(Some));
                 for n in items {
@@ -6261,6 +6270,7 @@ impl SettingsApp {
     /// or next to the server, where it comes closest to where the menu was
     /// opened.
     fn add_menu(&mut self, ui: &mut egui::Ui, on: MenuOn, mons: &[Rect], shapes: &layout::Shapes) {
+        self.menu_layers.push(ui.layer_id());
         menu_look(ui);
         let title = match on {
             MenuOn::Monitor(_) => T::AddNextToThis,
@@ -12212,6 +12222,10 @@ mod tests {
             server_monitor: Some(1),
             split: None,
         };
+        // Set up here, not edited: no save waits for it to rest, which
+        // on a slow or busy machine it would midway through a test, the
+        // notice that it saved showing over the window.
+        app.last_form = app.form.clone();
         let ctx = egui::Context::default();
         frame(&ctx, &mut app, vec![]);
         frame(&ctx, &mut app, vec![]);
@@ -12745,15 +12759,13 @@ mod tests {
             ..Default::default()
         };
         let mut all = Vec::new();
-        let _ = ctx.run_ui(input, |ui| {
+        // Those of the layout box's menus only: not the notice that a
+        // change was saved, also over the window, which shows once a change
+        // rested long enough, as on a slow or busy machine it does midway.
+        let mut out = ctx.run_ui(input, |ui| {
             layout(app, ui);
-            let ctx = ui.ctx();
-            let menus: Vec<egui::LayerId> = ctx.memory(|m| {
-                m.layer_ids()
-                    .filter(|l| l.order == egui::Order::Foreground)
-                    .collect()
-            });
-            ctx.graphics_mut(|g| {
+            let menus = app.menu_layers.clone();
+            ui.ctx().graphics_mut(|g| {
                 for id in menus {
                     if let Some(list) = g.get_mut(id) {
                         for k in 0..list.next_idx().0 {
@@ -12765,6 +12777,9 @@ mod tests {
                 }
             });
         });
+        // Glyphs drawn first in this frame (a notice that just showed) are
+        // in it: dropped unapplied, they fail a debug assertion.
+        out.textures_delta.clear();
         all.sort_by(|a, b| a.1.top().total_cmp(&b.1.top()));
         all
     }
@@ -13291,7 +13306,8 @@ mod tests {
             events: vec![esc],
             ..Default::default()
         };
-        let out = ctx.run_ui(input, |ui| layout(&mut app, ui));
+        let mut out = ctx.run_ui(input, |ui| layout(&mut app, ui));
+        out.textures_delta.clear();
         let closing = out.viewport_output.values().any(|v| {
             v.commands
                 .iter()
@@ -13314,7 +13330,8 @@ mod tests {
                 )),
                 ..Default::default()
             };
-            let out = ctx.run_ui(input, |ui| layout(app, ui));
+            let mut out = ctx.run_ui(input, |ui| layout(app, ui));
+            out.textures_delta.clear();
             out.shapes
                 .iter()
                 .any(|c| has_text(&c.shape, "its real size is known"))
