@@ -27,6 +27,28 @@ impl ksni::Tray for Item {
         APP_NAME.into()
     }
 
+    /// No StatusNotifierWatcher on the session bus: the panel has not
+    /// started one yet (a login that starts Floe before the panel), or it
+    /// went away (the panel restarted). The item stays, and the icon shows
+    /// once a watcher is there.
+    fn watcher_offline(&self, reason: ksni::OfflineReason) -> bool {
+        match reason {
+            ksni::OfflineReason::No => {
+                eprintln!(
+                    "floe: the tray's StatusNotifierWatcher went away; the icon comes back with it"
+                )
+            }
+            r => eprintln!(
+                "floe: no StatusNotifierWatcher yet ({r:?}); the tray icon shows once the panel has one"
+            ),
+        }
+        true
+    }
+
+    fn watcher_online(&self) {
+        eprintln!("floe: a StatusNotifierWatcher is there: showing the tray icon");
+    }
+
     /// A click on the icon opens the settings window.
     fn activate(&mut self, _x: i32, _y: i32) {
         super::open_settings();
@@ -126,10 +148,12 @@ impl Drop for Handle {
     }
 }
 
-/// Registers with the StatusNotifierWatcher on the session bus. Fails when
-/// there is no session bus or no watcher.
+/// Registers with the StatusNotifierWatcher on the session bus, or, when
+/// there is none yet, as soon as one starts: Floe started at login may come
+/// before the panel. Fails when there is no session bus.
 pub fn spawn(view: View, quit: Quit) -> Result<Handle, String> {
     Item { view, quit }
+        .assume_sni_available(true)
         .spawn()
         .map(Handle)
         .map_err(|e| e.to_string())
