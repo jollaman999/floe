@@ -363,13 +363,27 @@ fn udp_rules(rules: &[(&str, &Path)]) -> String {
     script
 }
 
+/// The PowerShell that takes away the firewall rules named `names` and
+/// fails only when one is left: PowerShell ends 1 after taking away rules
+/// of which one is not there, as on a server that never had them, even
+/// with its errors silenced.
+fn udp_rules_gone_checked(names: &[&str]) -> String {
+    let quoted: Vec<String> = names.iter().map(|n| ps_quoted(n)).collect();
+    format!(
+        "{}; if (Get-NetFirewallRule -DisplayName {} -ErrorAction SilentlyContinue) \
+         {{ exit 1 }} else {{ exit 0 }}",
+        udp_rules_gone(names),
+        quoted.join(",")
+    )
+}
+
 /// The firewall rules for the helper at `helper` and the user's Floe at
 /// `floe`, if named: a client's helper takes the mouse's movements over
 /// UDP, so both are let in; a server's takes nothing from the network, and
-/// its Floe has the server's own rules: the two go.
+/// its Floe has the server's own rules: the two go, done when none is left.
 fn helper_udp_rules(server: bool, helper: &Path, floe: Option<&Path>) -> String {
     if server {
-        return udp_rules_gone(&[HELPER_UDP_RULE, FLOE_UDP_RULE]);
+        return udp_rules_gone_checked(&[HELPER_UDP_RULE, FLOE_UDP_RULE]);
     }
     let mut rules = vec![(HELPER_UDP_RULE, helper)];
     if let Some(floe) = floe {
@@ -2119,11 +2133,14 @@ mod tests {
              -Program 'C:\\Program Files\\Floe\\floe.exe' -Protocol UDP -Profile Any \
              -Action Allow -ErrorAction Stop | Out-Null"
         );
-        // A server's helper takes nothing from the network: both go.
+        // A server's helper takes nothing from the network: both go, and
+        // that is done when neither is left, also when neither was there.
         assert_eq!(
             helper_udp_rules(true, helper, Some(floe)),
             "Remove-NetFirewallRule -DisplayName 'Floe input helper (UDP)','Floe (UDP)' \
-             -ErrorAction SilentlyContinue"
+             -ErrorAction SilentlyContinue; \
+             if (Get-NetFirewallRule -DisplayName 'Floe input helper (UDP)','Floe (UDP)' \
+             -ErrorAction SilentlyContinue) { exit 1 } else { exit 0 }"
         );
         assert_eq!(
             udp_rules_gone(&[HELPER_UDP_RULE]),
