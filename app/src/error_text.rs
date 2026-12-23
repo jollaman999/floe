@@ -118,9 +118,6 @@ pub enum E {
     InstNoProgram,
     InstAskQuit,
     InstDidNotQuit,
-    InstOlderAskQuit,
-    InstOlderNoAnswer,
-    InstOlderDidNotQuit,
     InstSpawn,
     InstEndedAtOnce,
     InstElevated,
@@ -210,7 +207,7 @@ pub enum E {
 
 impl E {
     #[cfg(test)]
-    const ALL: [E; 186] = [
+    const ALL: [E; 183] = [
         E::WeakSecret,
         E::NotASize,
         E::ZeroSize,
@@ -309,9 +306,6 @@ impl E {
         E::InstNoProgram,
         E::InstAskQuit,
         E::InstDidNotQuit,
-        E::InstOlderAskQuit,
-        E::InstOlderNoAnswer,
-        E::InstOlderDidNotQuit,
         E::InstSpawn,
         E::InstEndedAtOnce,
         E::InstElevated,
@@ -1424,36 +1418,6 @@ impl E {
                 "Floe en cours d'exécution n'a pas quitté (une version plus ancienne ?) : quittez-le depuis la zone de notification, puis relancez Floe",
                 "el Floe en ejecución no se cerró (¿una versión anterior?): ciérrelo desde la bandeja y vuelva a iniciar Floe",
             ],
-            E::InstOlderAskQuit => [
-                "cannot ask the Floe of an older version running here to quit: {a}",
-                "여기서 실행 중인 이전 버전 Floe 에 종료를 요청할 수 없습니다: {a}",
-                "ここで実行中の古いバージョンの Floe に終了を求められません: {a}",
-                "无法让此处运行的旧版 Floe 退出：{a}",
-                "無法讓此處執行的舊版 Floe 結束：{a}",
-                "das hier laufende Floe einer älteren Version lässt sich nicht zum Beenden auffordern: {a}",
-                "impossible de demander au Floe d'une version plus ancienne qui tourne ici de quitter : {a}",
-                "no se puede pedir al Floe de una versión anterior que se ejecuta aquí que se cierre: {a}",
-            ],
-            E::InstOlderNoAnswer => [
-                "a Floe of an older version runs here and cannot be asked to quit: quit it in its tray, then start Floe again",
-                "여기서 이전 버전 Floe 가 실행 중인데 종료를 요청할 수 없습니다. 트레이에서 종료한 뒤 Floe 를 다시 시작하세요",
-                "ここで古いバージョンの Floe が実行中で、終了を求められません。トレイから終了してから Floe をもう一度起動してください",
-                "此处运行着旧版 Floe，无法让它退出：请在托盘中退出它，再重新启动 Floe",
-                "此處執行著舊版 Floe，無法讓它結束：請在系統匣中結束它，再重新啟動 Floe",
-                "hier läuft ein Floe einer älteren Version, das sich nicht zum Beenden auffordern lässt: im Tray beenden, dann Floe neu starten",
-                "un Floe d'une version plus ancienne tourne ici et ne peut pas être prié de quitter : quittez-le depuis la zone de notification, puis relancez Floe",
-                "aquí se ejecuta un Floe de una versión anterior al que no se puede pedir que se cierre: ciérrelo desde la bandeja y vuelva a iniciar Floe",
-            ],
-            E::InstOlderDidNotQuit => [
-                "the Floe of an older version running here did not quit: quit it in its tray, then start Floe again",
-                "여기서 실행 중인 이전 버전 Floe 가 종료되지 않았습니다. 트레이에서 종료한 뒤 Floe 를 다시 시작하세요",
-                "ここで実行中の古いバージョンの Floe が終了しませんでした。トレイから終了してから Floe をもう一度起動してください",
-                "此处运行的旧版 Floe 没有退出：请在托盘中退出它，再重新启动 Floe",
-                "此處執行的舊版 Floe 沒有結束：請在系統匣中結束它，再重新啟動 Floe",
-                "das hier laufende Floe einer älteren Version hat sich nicht beendet: im Tray beenden, dann Floe neu starten",
-                "le Floe d'une version plus ancienne qui tourne ici n'a pas quitté : quittez-le depuis la zone de notification, puis relancez Floe",
-                "el Floe de una versión anterior que se ejecuta aquí no se cerró: ciérrelo desde la bandeja y vuelva a iniciar Floe",
-            ],
             E::InstSpawn => [
                 "{a}: {b}",
                 "프로그램을 시작할 수 없습니다({a}): {b}",
@@ -2521,9 +2485,6 @@ pub fn install(e: &InstallError, lang: Lang) -> String {
         I::NoFolder => text(E::NoFolder),
         I::AskQuit(why) => one(E::InstAskQuit, why),
         I::DidNotQuit => text(E::InstDidNotQuit),
-        I::OlderAskQuit(why) => one(E::InstOlderAskQuit, why),
-        I::OlderNoAnswer => text(E::InstOlderNoAnswer),
-        I::OlderDidNotQuit => text(E::InstOlderDidNotQuit),
         I::Spawn(p, why) => E::InstSpawn.fill(lang, &path(p), why),
         I::EndedAtOnce(status, log) => E::InstEndedAtOnce.fill(lang, status, &path(log)),
         I::Elevated => text(E::InstElevated),
@@ -2904,9 +2865,6 @@ mod tests {
             I::NoFolder,
             I::AskQuit(why()),
             I::DidNotQuit,
-            I::OlderAskQuit(why()),
-            I::OlderNoAnswer,
-            I::OlderDidNotQuit,
             I::Spawn(path(), why()),
             I::EndedAtOnce("exit status: 1".into(), PathBuf::from("/h/floe.log")),
             I::Elevated,
@@ -2941,9 +2899,6 @@ mod tests {
                 | I::NoFolder
                 | I::AskQuit(_)
                 | I::DidNotQuit
-                | I::OlderAskQuit(_)
-                | I::OlderNoAnswer
-                | I::OlderDidNotQuit
                 | I::Spawn(..)
                 | I::EndedAtOnce(..)
                 | I::Elevated

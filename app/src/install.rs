@@ -337,13 +337,6 @@ pub enum Error {
     AskQuit(String),
     /// The running Floe did not quit.
     DidNotQuit,
-    /// The Floe of an older version could not be asked to quit: what the
-    /// system said.
-    OlderAskQuit(String),
-    /// The Floe of an older version did not take the request to quit.
-    OlderNoAnswer,
-    /// The Floe of an older version did not quit.
-    OlderDidNotQuit,
     /// The program at `.0` could not be started: what the system said.
     Spawn(PathBuf, String),
     /// It ended at once (`.0`, as the system said it); the log is at `.1`.
@@ -401,18 +394,6 @@ impl std::fmt::Display for Error {
             Error::AskQuit(e) => write!(f, "cannot ask the running Floe to quit: {e}"),
             Error::DidNotQuit => f.write_str(
                 "the running Floe did not quit (an older version?): \
-                 quit it in its tray, then start Floe again",
-            ),
-            Error::OlderAskQuit(e) => write!(
-                f,
-                "cannot ask the Floe of an older version running here to quit: {e}"
-            ),
-            Error::OlderNoAnswer => f.write_str(
-                "a Floe of an older version runs here and cannot be asked \
-                 to quit: quit it in its tray, then start Floe again",
-            ),
-            Error::OlderDidNotQuit => f.write_str(
-                "the Floe of an older version running here did not quit: \
                  quit it in its tray, then start Floe again",
             ),
             Error::Spawn(p, e) => write!(f, "{}: {e}", p.display()),
@@ -969,7 +950,7 @@ fn install_and_start(role: &str) -> (Result<PathBuf, Error>, Option<Started>) {
     let started = match stopped {
         Err(e) => Some(Started::Failed(e)),
         // Started again even when installing failed: it ran before.
-        Ok(s) if s.current || s.older || installed.is_ok() => Some(start_reopening(role, s.older)),
+        Ok(ran) if ran || installed.is_ok() => Some(start_reopening(role)),
         Ok(_) => None,
     };
     (installed, started)
@@ -1074,14 +1055,13 @@ fn installed_program() -> PathBuf {
 /// are: for a newer Floe started by hand ([`Compared::Newer`]). When the
 /// running one does not quit, nothing is put in place.
 pub fn take_place(role: &str) -> (Result<PathBuf, Error>, Option<Started>) {
-    let stopped = match stop_running(false) {
-        Ok(s) => s,
+    let ran = match stop_running(false) {
+        Ok(ran) => ran,
         Err(e) => return (Err(e), None),
     };
     let put = put_program();
     // Started again even when putting it failed: it ran before.
-    let started = (stopped.current || stopped.older || put.is_ok())
-        .then(|| start_reopening(role, stopped.older));
+    let started = (ran || put.is_ok()).then(|| start_reopening(role));
     (put, started)
 }
 
@@ -1117,11 +1097,10 @@ fn put_program() -> Result<PathBuf, Error> {
 /// Starts the program put in place as `role`, closing first the settings
 /// and info windows other processes have open: they run the program from
 /// before. The one started opens them again ([`REOPEN_MARK`]); when it
-/// cannot be started, this process does. With `older`, a Floe from before
-/// 0.2.0 ran: its windows close too.
-fn start_reopening(role: &str, older: bool) -> Started {
+/// cannot be started, this process does.
+fn start_reopening(role: &str) -> Started {
     reopening(
-        crate::settings_ui::close_other_windows(older),
+        crate::settings_ui::close_other_windows(),
         config::path().map(|p| p.with_file_name(REOPEN_MARK)),
         || when_set_up(role, set_up, || start_program(role)),
         open_here,
@@ -1238,29 +1217,10 @@ pub fn quit_note(text: &str) -> &'static str {
 /// every second and may then take a few seconds to let go of the input.
 const STOP_WAIT: Duration = Duration::from_secs(10);
 
-/// What [`stop_running`] asked to quit.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct Stopped {
-    /// A server or client holding the one-instance lock.
-    current: bool,
-    /// One of a Floe from before 0.2.0 (see `compat`).
-    older: bool,
-}
-
-/// Asks the running server or client to quit and waits for it: which one
-/// ran, or why it is still running. One of a Floe from before 0.2.0, which
-/// holds a port in place of the lock, is asked as well (see `compat`).
-/// `uninstalling`: for uninstall, not for install run again.
-fn stop_running(uninstalling: bool) -> Result<Stopped, Error> {
-    let current = stop_lock_holder(uninstalling)?;
-    Ok(Stopped {
-        current,
-        older: crate::compat::stop_older()?,
-    })
-}
-
-/// [`stop_running`] for the one holding the one-instance lock.
-fn stop_lock_holder(uninstalling: bool) -> Result<bool, Error> {
+/// Asks the running server or client, the one holding the one-instance
+/// lock, to quit and waits for it: whether one ran, or why it is still
+/// running. `uninstalling`: for uninstall, not for install run again.
+fn stop_running(uninstalling: bool) -> Result<bool, Error> {
     if crate::take_lock(Duration::ZERO).is_some() {
         return Ok(false);
     }

@@ -15,7 +15,6 @@ use std::time::{Duration, Instant};
 
 use proto::status::Status;
 
-mod compat;
 mod config;
 mod error_text;
 mod font;
@@ -582,31 +581,12 @@ fn with_tray(
             Err(e) => fail(&format!("cannot open the settings window: {e}")),
         };
     }
-    // A Floe from before 0.2.0 does not take the lock but holds a port (see
-    // `compat`): asked to quit before this one starts. Before the log is
-    // taken over: that one writes to the same file.
-    let older_quit = match compat::take_server_port() {
-        Ok(quit) => quit,
-        Err(e) => {
-            notify::start();
-            notify::apply_settings();
-            notify::other_version_running();
-            return fail(&e.to_string());
-        }
-    };
     log_to_file_without_console();
     eprintln!(
         "floe {} ({})",
         env!("CARGO_PKG_VERSION"),
         env!("FLOE_COMMIT")
     );
-    // Its windows run that program: closed, and opened from this one.
-    let older_windows = if older_quit {
-        eprintln!("floe: the Floe of an older version running here quit to let this one start");
-        settings_ui::close_older_windows()
-    } else {
-        settings_ui::OpenWindows::default()
-    };
     update::clean_old();
     install::note_installed_version();
     install::refresh_entries(command);
@@ -657,8 +637,7 @@ fn with_tray(
             .get()
             .copied()
             .unwrap_or_default()
-            .with(install::take_reopen())
-            .with(older_windows),
+            .with(install::take_reopen()),
     );
     let mut quit_at: Option<Instant> = None;
     // Whether the wait for a permission was told, once per process.

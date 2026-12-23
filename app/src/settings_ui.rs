@@ -7344,13 +7344,6 @@ fn single_window(name: &str) -> Option<Single> {
         } else {
             own.info = true;
         }
-        drop(own);
-        // So that a Floe from before 0.2.0 opens no second one (see `compat`).
-        crate::compat::hold(if name == SETTINGS_WINDOW {
-            crate::compat::SETTINGS
-        } else {
-            crate::compat::INFO
-        });
     }
     single
 }
@@ -7565,24 +7558,14 @@ pub fn close_windows() -> OpenWindows {
 
 /// Closes the settings and info windows other processes of this user have
 /// open, as install run again starts the program it put in place, and says
-/// which to open again from that: they run the program from before. With
-/// `older`, a Floe from before 0.2.0 ran: its windows close too. A window
-/// of this process stays and is not opened again: it runs the program
-/// installed.
-pub fn close_other_windows(older: bool) -> OpenWindows {
+/// which to open again from that: they run the program from before. A
+/// window of this process stays and is not opened again: it runs the
+/// program installed.
+pub fn close_other_windows() -> OpenWindows {
     let own = *OWN_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
-    let open = match crate::live::dir() {
+    match crate::live::dir() {
         Some(dir) => close_others_in(&dir, own),
         None => OpenWindows::default(),
-    };
-    let open = if older {
-        open.with(close_older_windows_beside(own))
-    } else {
-        open
-    };
-    OpenWindows {
-        settings: open.settings && !own.settings,
-        info: open.info && !own.info,
     }
 }
 
@@ -7593,27 +7576,6 @@ fn close_others_in(dir: &Path, own: OpenWindows) -> OpenWindows {
     OpenWindows {
         settings: close(SETTINGS_WINDOW, own.settings),
         info: close(INFO_WINDOW, own.info),
-    }
-}
-
-/// Closes the settings and info windows of a Floe from before 0.2.0 that
-/// quit for this one (see `compat`), and says which were open.
-pub fn close_older_windows() -> OpenWindows {
-    close_older_windows_beside(OpenWindows::default())
-}
-
-/// [`close_older_windows`] beside the `own` windows of this process. A
-/// window of this version, which holds the old port as well, is left to
-/// [`close_others_in`].
-fn close_older_windows_beside(own: OpenWindows) -> OpenWindows {
-    let dir = crate::live::dir();
-    let close = |name: &str, port: u16, own: bool| {
-        (own || !dir.as_ref().is_some_and(|d| is_open(d, name)))
-            && crate::compat::close_window(port)
-    };
-    OpenWindows {
-        settings: close(SETTINGS_WINDOW, crate::compat::SETTINGS, own.settings),
-        info: close(INFO_WINDOW, crate::compat::INFO, own.info),
     }
 }
 

@@ -469,18 +469,6 @@ impl Planner {
         }
     }
 
-    /// A Floe of another version runs here, and this one did not start.
-    pub fn other_version(&self) -> Show {
-        Show::Note {
-            title: M::OtherVersion.text(self.lang).to_owned(),
-            body: M::OtherVersionBody.text(self.lang).to_owned(),
-            kind: Kind::Failed,
-            copy: None,
-            amount: String::new(),
-            group: None,
-        }
-    }
-
     /// A window above the user's integrity level drops the input injected
     /// on this Windows client, and the input helper is off.
     pub fn input_dropped(&self) -> Show {
@@ -943,8 +931,6 @@ enum M {
     NeedsAccessBody,
     ServerChanged,
     ServerChangedBody,
-    OtherVersion,
-    OtherVersionBody,
     InputDropped,
     InputDroppedBody,
     CrossUnseen,
@@ -1199,26 +1185,6 @@ impl M {
                 "Solange jemand per Remotedesktop oder Bildschirmfreigabe mit diesem Computer verbunden ist, gibt Floe Maus und Tastatur weder an andere Computer weiter noch nimmt es sie von dort an. Sobald die Fernverbindung endet, geht es von selbst weiter.",
                 "Tant que quelqu'un est connecté à cet ordinateur par bureau à distance ou partage d'écran, Floe ne transmet ni ne reçoit la souris et le clavier des autres ordinateurs. Il reprend tout seul dès que la connexion à distance se termine.",
                 "Mientras alguien esté conectado a este equipo por escritorio remoto o pantalla compartida, Floe no pasa el ratón y el teclado a otros equipos ni los recibe de ellos. Se reanuda solo cuando termina la conexión remota.",
-            ],
-            M::OtherVersion => [
-                "Another version of Floe is already running",
-                "다른 버전의 Floe가 이미 실행 중입니다",
-                "別のバージョンの Floe がすでに実行中です",
-                "另一个版本的 Floe 已在运行",
-                "另一個版本的 Floe 已在執行",
-                "Eine andere Version von Floe läuft bereits",
-                "Une autre version de Floe est déjà lancée",
-                "Ya se está ejecutando otra versión de Floe",
-            ],
-            M::OtherVersionBody => [
-                "Floe did not start. Quit the one running in its tray icon, then start Floe again.",
-                "Floe를 시작하지 않았습니다. 실행 중인 Floe를 트레이 아이콘에서 끈 뒤 다시 시작하세요.",
-                "Floe を起動しませんでした。実行中の Floe をトレイアイコンから終了してから、もう一度起動してください。",
-                "Floe 未启动。请在托盘图标中退出正在运行的 Floe，然后再启动 Floe。",
-                "Floe 未啟動。請在系統匣圖示中結束正在執行的 Floe，然後再啟動 Floe。",
-                "Floe wurde nicht gestartet. Beenden Sie das laufende Floe über sein Symbol im Infobereich und starten Sie Floe dann erneut.",
-                "Floe n'a pas démarré. Quittez celui qui tourne depuis son icône de la zone de notification, puis relancez Floe.",
-                "Floe no se inició. Cierre el que está en marcha desde su icono de la bandeja y vuelva a iniciar Floe.",
             ],
             M::NotSent => [
                 "Files not sent",
@@ -1676,7 +1642,6 @@ enum Msg {
     InputDropped,
     CrossUnseen,
     RemoteSession,
-    OtherVersion(Sender<()>),
     /// A notification about updates.
     Update(UpdateNote),
     /// A notification about updates, told on the sender once shown.
@@ -1846,22 +1811,9 @@ fn offer_pressed(o: Offer) {
     }
 }
 
-/// Longest wait in [`other_version_running`] for the notification to be
-/// shown.
+/// Longest wait for a notification told just before the process ends to
+/// be shown.
 const SHOWN_WAIT: Duration = Duration::from_secs(5);
-
-/// Says that a Floe of another version runs here and this one does not
-/// start, whatever `notify` is, and waits a moment at most for it to be
-/// shown: the process ends next.
-pub fn other_version_running() {
-    let (done, shown) = mpsc::channel();
-    let Some(tx) = lock(&TO_THREAD).clone() else {
-        return;
-    };
-    if tx.send(Msg::OtherVersion(done)).is_ok() {
-        let _ = shown.recv_timeout(SHOWN_WAIT);
-    }
-}
 
 /// Says that a window of Floe could not open (`title`, `body`), whatever
 /// `notify` is, and waits a moment at most for it to be shown: the process
@@ -1949,10 +1901,6 @@ fn run(rx: Receiver<Msg>, mut backend: Box<dyn Backend>, cancel: impl Fn(u64)) {
             Some(Msg::CrossUnseen) => backend.show(&planner.cross_unseen(), planner.cancel_text()),
             Some(Msg::RemoteSession) => {
                 backend.show(&planner.remote_session(), planner.cancel_text())
-            }
-            Some(Msg::OtherVersion(done)) => {
-                backend.show(&planner.other_version(), planner.cancel_text());
-                let _ = done.send(());
             }
             Some(Msg::Update(n)) => backend.offer(&planner.update_note(&n)),
             Some(Msg::UpdateShown(n, done)) => {
@@ -4990,8 +4938,6 @@ mod tests {
             M::NeedsAccessBody,
             M::ServerChanged,
             M::ServerChangedBody,
-            M::OtherVersion,
-            M::OtherVersionBody,
             M::InputDropped,
             M::InputDroppedBody,
             M::CrossUnseen,
