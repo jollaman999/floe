@@ -8344,6 +8344,12 @@ pub fn reopen_now_by(windows: OpenWindows, open: impl Fn(&'static str)) {
     }
 }
 
+/// The info window's title in `lang`, as the tray's entry that opens it
+/// says it.
+pub fn info_title(lang: Lang) -> &'static str {
+    T::InfoTitle.text(lang)
+}
+
 /// The tray menu's Settings, About and Quit in the settings' language, or
 /// the system's.
 pub fn tray_labels() -> [String; tray::LABEL_COUNT] {

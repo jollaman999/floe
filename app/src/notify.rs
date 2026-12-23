@@ -153,6 +153,10 @@ pub struct Offered {
     pub body: String,
     pub about: Offer,
     pub button: Option<&'static str>,
+    /// What a click on the notification itself does, opening the info
+    /// window, says where the server shows it as a button of its own
+    /// (XFCE's does; GNOME's and KDE's take the click and show no text).
+    pub details: &'static str,
 }
 
 impl Show {
@@ -584,6 +588,7 @@ impl Planner {
             body,
             about,
             button: button.then(|| t(M::UpdateButton)),
+            details: crate::settings_ui::info_title(self.lang),
         }
     }
 
@@ -2846,7 +2851,7 @@ mod backend {
                 .find(|(a, _)| *a == o.about)
                 .map_or(0, |x| x.1);
             let actions = match o.button {
-                Some(text) if server.actions => vec!["default", "", o.about.arg(), text],
+                Some(text) if server.actions => vec!["default", o.details, o.about.arg(), text],
                 _ => Vec::new(),
             };
             let mut hints: HashMap<&str, Value> = HashMap::new();
@@ -5507,6 +5512,7 @@ mod tests {
         assert_eq!(unwalled.button, None);
         let behind = p.update_note(&UpdateNote::HelperBehind);
         assert_eq!(behind.button, Some("Update"));
+        assert_eq!(behind.details, "About Floe");
         let updating = p.update_note(&UpdateNote::Updating("9.9.9".into()));
         assert_eq!(updating.title, "Updating Floe to 9.9.9");
         assert_eq!(updating.button, None);
