@@ -396,7 +396,9 @@ fn korean_key(key: KoreanKey) {
                     .press(&now, &infos);
                 match action {
                     HanYeong::Korean(id) => {
-                        if let Some((s, _)) = sources.iter().find(|(_, i)| i.id == id) {
+                        if let Some((s, _)) = sources.iter().find(|(_, i)| i.id == id)
+                            && !ask_focused_app(*s)
+                        {
                             select(*s, &id);
                         }
                     }
@@ -422,6 +424,133 @@ unsafe fn select(source: CFTypeRef, what: &str) {
     let err = unsafe { TISSelectInputSource(source) };
     if err != 0 {
         log(format!("cannot select {what} (error {err})"));
+    }
+}
+
+// Private calls of HIToolbox, CoreFoundation and the process manager, looked
+// up at run time so a macOS without one of them falls back to
+// TISSelectInputSource.
+unsafe extern "C" {
+    fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    fn CFStringCreateWithCString(alloc: CFTypeRef, s: *const c_char, encoding: u32) -> CFStringRef;
+    fn CFPropertyListCreateData(
+        alloc: CFTypeRef,
+        list: CFTypeRef,
+        format: isize,
+        options: usize,
+        error: *mut CFTypeRef,
+    ) -> CFTypeRef;
+    fn CFMessagePortSendRequest(
+        port: CFTypeRef,
+        id: i32,
+        data: CFTypeRef,
+        send_timeout: f64,
+        receive_timeout: f64,
+        reply_mode: CFStringRef,
+        reply: *mut CFTypeRef,
+    ) -> i32;
+    static kCFRunLoopDefaultMode: CFStringRef;
+}
+
+/// ProcessSerialNumber.
+#[repr(C)]
+#[derive(Default)]
+struct Psn {
+    high: u32,
+    low: u32,
+}
+
+/// Asks the process with keyboard focus to select the input method `source`,
+/// as the Input menu does: a request on the process's Text Services Manager
+/// port. TISSelectInputSource from Floe, which has no keyboard focus, makes
+/// the source current for the whole system before the focused application
+/// takes it, and an application busy at that moment is left showing the
+/// Korean source while its keys skip the input method. A request on its port
+/// waits until it reads it. False when it cannot be sent, for
+/// TISSelectInputSource to be used instead.
+///
+/// # Safety
+/// Main thread; `source` an input source.
+unsafe fn ask_focused_app(source: CFTypeRef) -> bool {
+    const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
+    const UTF8: u32 = 0x0800_0100;
+    const XML: isize = 100;
+    const SELECT_INPUT_SOURCE: i32 = 7;
+    /// kCFMessagePortReceiveTimeout: sent, the application busy.
+    const RECEIVE_TIMEOUT: i32 = -2;
+    // SAFETY: symbols looked up by name and called with the types they
+    // have; every object created here is released here.
+    unsafe {
+        let look = |name: &std::ffi::CStr| dlsym(RTLD_DEFAULT, name.as_ptr());
+        let (focus, pid_of, port_of, flatten) = (
+            look(c"CPSGetKeyFocusProcess"),
+            look(c"GetProcessPID"),
+            look(c"CFMessagePortCreatePerProcessRemote"),
+            look(c"_CreateFlattenedInputSource"),
+        );
+        if focus.is_null() || pid_of.is_null() || port_of.is_null() || flatten.is_null() {
+            return false;
+        }
+        let focus: unsafe extern "C" fn(*mut Psn, *mut u8) -> i32 = std::mem::transmute(focus);
+        let pid_of: unsafe extern "C" fn(*const Psn, *mut i32) -> i32 = std::mem::transmute(pid_of);
+        let port_of: unsafe extern "C" fn(CFTypeRef, CFStringRef, i32) -> CFTypeRef =
+            std::mem::transmute(port_of);
+        let flatten: unsafe extern "C" fn(CFTypeRef, *mut CFTypeRef) -> u8 =
+            std::mem::transmute(flatten);
+        let mut psn = Psn::default();
+        let mut front = 0u8;
+        let mut pid = -1;
+        if focus(&mut psn, &mut front) != 0 || pid_of(&psn, &mut pid) != 0 || pid <= 0 {
+            return false;
+        }
+        let mut flat: CFTypeRef = null();
+        if flatten(source, &mut flat) == 0 || flat.is_null() {
+            return false;
+        }
+        let key = CFStringCreateWithCString(null(), c"tsmInputSourceSelectedInpSrcKey".as_ptr(), UTF8);
+        let request = CFDictionaryCreate(
+            null(),
+            &key,
+            &flat,
+            1,
+            &raw const kCFTypeDictionaryKeyCallBacks,
+            &raw const kCFTypeDictionaryValueCallBacks,
+        );
+        CFRelease(key);
+        CFRelease(flat);
+        let data = CFPropertyListCreateData(null(), request, XML, 0, std::ptr::null_mut());
+        CFRelease(request);
+        let name = CFStringCreateWithCString(null(), c"com.apple.tsm.portname".as_ptr(), UTF8);
+        let port = port_of(null(), name, pid);
+        CFRelease(name);
+        if data.is_null() || port.is_null() {
+            for o in [data, port] {
+                if !o.is_null() {
+                    CFRelease(o);
+                }
+            }
+            return false;
+        }
+        let mut reply: CFTypeRef = null();
+        let status = CFMessagePortSendRequest(
+            port,
+            SELECT_INPUT_SOURCE,
+            data,
+            0.3,
+            0.3,
+            kCFRunLoopDefaultMode,
+            &mut reply,
+        );
+        if !reply.is_null() {
+            CFRelease(reply);
+        }
+        CFRelease(port);
+        CFRelease(data);
+        if status != 0 && status != RECEIVE_TIMEOUT {
+            log(format!("cannot ask process {pid} to select the input source (error {status})"));
+            return false;
+        }
+        true
     }
 }
 
