@@ -77,6 +77,9 @@ is lowest at both the median and the 99th percentile.
 - Lay out the screens as they sit on your desk: higher, lower, a different
   size or half off to the side. The cursor crosses where the edges line up.
 - Several clients at once, each beside the server or beside another client.
+- A client with several monitors can sit on both sides of the server: put its
+  left monitor to the server's left and its right one to the right, as on
+  your desk.
 - Physical keys are sent as they are, so each computer types with its own
   keyboard layout. The Korean Han/Yeong and Hanja keys work too; on a Mac
   client, Han/Yeong switches between a Korean input source (add one under
