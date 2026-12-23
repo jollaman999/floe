@@ -338,7 +338,8 @@ Update the server and every client to the same version: different versions
 may not connect. The About Floe and settings windows, the tray menu and a
 notification say which side is behind.
 
-- **About Floe** in the tray menu looks for a new release and installs it.
+- **About Floe** in the tray menu, and the settings window under **Install**,
+  show the version, look for a new release and install it with **Update**.
   Only a release whose signature checks out is installed.
 - A running Floe also looks every 6 hours, and soon after it starts if it has
   not looked in the last hour. A new version shows a notification with an
@@ -387,7 +388,8 @@ is also in the tray menu. Saved changes apply at once.
   switches profiles, and the server takes the one picked at once. **Add**
   makes one from the layout shown, the pencil renames the one in use, and
   **Remove** deletes it (the last one stays). Up to twenty.
-- **Install**: install, start at login, and how often to check for updates.
+- **Install**: install, start at login, how often to check for updates, and
+  the version with an **Update** button when a new one is out.
 
 ### The settings file
 

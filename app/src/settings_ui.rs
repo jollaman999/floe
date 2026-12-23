@@ -142,6 +142,8 @@ enum Ask {
     Uninstall,
     /// Remove the profile in use and its layout, which cannot be had back.
     RemoveProfile,
+    /// Install a newer release: the running one starts again with it.
+    Update,
 }
 
 /// What the name field under the profile list is for.
@@ -309,6 +311,7 @@ enum T {
     UpToDate,
     Checking,
     InstallVersion,
+    UpdateAvailable,
     Installing,
     Updated,
     UpdatedMac,
@@ -573,6 +576,7 @@ impl T {
             UpToDate => ("Up to date", "최신 버전입니다"),
             Checking => ("Checking…", "확인하는 중…"),
             InstallVersion => ("Install", "설치"),
+            UpdateAvailable => ("{version} available", "{version} 버전이 나왔습니다"),
             Installing => ("Installing…", "설치하는 중…"),
             Updated => (
                 "Updated: running Floe starts again",
@@ -1570,6 +1574,14 @@ impl T {
                 "Installieren",
                 "Installer",
                 "Instalar",
+            ],
+            UpdateAvailable => [
+                "{version} が利用できます",
+                "{version} 可用",
+                "{version} 可用",
+                "{version} verfügbar",
+                "{version} disponible",
+                "{version} disponible",
             ],
             Installing => [
                 "インストール中…",
@@ -4874,6 +4886,15 @@ pub struct SettingsApp {
     /// Opened by running the program with no arguments, before the settings
     /// were enough to run: see [`SettingsApp::start_when_ready`].
     start_when_ready: bool,
+    /// Whether the update check was started, and what it or installing the
+    /// release found says, as in the info window.
+    update_checked: bool,
+    update: std::sync::Arc<std::sync::Mutex<UpdateState>>,
+    /// What putting the update in place of the input helper said.
+    update_helper_note: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// The release to install once the user says the copies going may be
+    /// cut off ([`Ask::Update`]).
+    asking_update: Option<crate::update::Release>,
 }
 
 /// The form of the settings file at `path` with the role and command-line
@@ -5020,6 +5041,11 @@ impl SettingsApp {
             styled: false,
             esc_taken: false,
             start_when_ready: false,
+            // Tests say what the check found: none asks GitHub.
+            update_checked: cfg!(test),
+            update: Default::default(),
+            update_helper_note: Default::default(),
+            asking_update: None,
         }
     }
 
@@ -6826,6 +6852,7 @@ impl SettingsApp {
                     });
                 });
             });
+            self.draw_update(ui);
             if let Some(h) = &status.hint {
                 note(ui, h);
             }
@@ -6853,7 +6880,13 @@ impl SettingsApp {
         });
         ui.add_space(CARD_GAP);
         if helper {
-            let floe_update = status.button == Some(T::Update);
+            // Floe's update puts the helper in place too: the one of the
+            // installed copy, or of a newer release.
+            let floe_update = status.button == Some(T::Update)
+                || matches!(
+                    *self.update.lock().unwrap_or_else(|e| e.into_inner()),
+                    UpdateState::Available(_)
+                );
             group(ui, t(T::Helper), |ui| {
                 self.draw_helper(ui, floe_update);
                 if let Some(n) = &self.install_note {
@@ -6877,6 +6910,94 @@ impl SettingsApp {
             }
         }
         self.esc_taken = typing;
+    }
+
+    /// This Floe's version and what the update check found, as the info
+    /// window shows them: looked for once the window opens, and a newer
+    /// release installed from here with its Update button.
+    fn draw_update(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        let t = |k: T| k.text(lang);
+        let ctx = ui.ctx().clone();
+        if !self.update_checked {
+            self.update_checked = true;
+            check_update(&self.update, &ctx);
+        }
+        let state = self
+            .update
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut chosen = None;
+        chip_row(ui, |ui| {
+            let version = format!("{} {}", t(T::Version), env!("CARGO_PKG_VERSION"));
+            badge(ui, &version, Tone::Off);
+            match &state {
+                UpdateState::Checking => {
+                    ui.label(egui::RichText::new(t(T::Checking)).weak());
+                }
+                UpdateState::UpToDate => badge(ui, t(T::UpToDate), Tone::Ok),
+                UpdateState::Available(r) => {
+                    let out = t(T::UpdateAvailable).replace("{version}", &r.version);
+                    badge(ui, &out, Tone::Warn);
+                    if primary_button(ui, t(T::Update)).clicked() {
+                        chosen = Some(r.clone());
+                    }
+                }
+                UpdateState::Installing => {
+                    ui.label(egui::RichText::new(t(T::Installing)).weak());
+                }
+                UpdateState::Done | UpdateState::CheckFailed(_) | UpdateState::Failed(_) => {}
+            }
+        });
+        match &state {
+            UpdateState::Done => {
+                // macOS asks again for the permissions of a program it does
+                // not know as the one before.
+                let done = if cfg!(target_os = "macos") {
+                    T::UpdatedMac
+                } else {
+                    T::Updated
+                };
+                ui.add(egui::Label::new(t(done)).wrap());
+            }
+            UpdateState::CheckFailed(e) => {
+                let e = crate::error_text::update(e, lang);
+                note(ui, &E::CheckFailed.fill(lang, &e, ""));
+            }
+            UpdateState::Failed(e) => {
+                let e = crate::error_text::update(e, lang);
+                let e = E::UpdateFailed.fill(lang, &e, "");
+                ui.add(
+                    egui::Label::new(egui::RichText::new(e).color(ui.visuals().warn_fg_color))
+                        .wrap(),
+                );
+            }
+            _ => {}
+        }
+        let helper = self
+            .update_helper_note
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(n) = helper {
+            note(ui, &n);
+        }
+        if let Some(r) = chosen {
+            self.choose_update(r, crate::live::copies_going(), &ctx);
+        }
+    }
+
+    /// Installs release `r` now, or with `going` file copies in progress
+    /// asks first: the running one starts again with it.
+    fn choose_update(&mut self, r: crate::update::Release, going: usize, ctx: &egui::Context) {
+        match going {
+            0 => install_update(&self.update, ctx, r, &self.update_helper_note, self.lang),
+            n => {
+                self.asking_update = Some(r);
+                self.asking = Some((Ask::Update, n));
+            }
+        }
     }
 
     /// Says what install, uninstall, starting Floe or the input helper did
@@ -7371,6 +7492,7 @@ impl SettingsApp {
                     .replace("{name}", &profile_label(&self.form.profile, lang)),
                 T::Remove,
             ),
+            Ask::Update => (T::AskUpdate.text(lang).to_string(), T::Update),
         };
         let Some(go) = ask_cut(ctx, lang, n, &question, yes.text(lang)) else {
             return;
@@ -7394,6 +7516,12 @@ impl SettingsApp {
                 self.form.remove_profile();
                 self.left_profile();
             }
+            (Ask::Update, true) => {
+                if let Some(r) = self.asking_update.take() {
+                    install_update(&self.update, ctx, r, &self.update_helper_note, lang);
+                }
+            }
+            (Ask::Update, false) => self.asking_update = None,
             (_, false) => {}
         }
     }
@@ -8366,7 +8494,7 @@ struct InfoApp {
     asking_update: Option<(crate::update::Release, usize)>,
 }
 
-/// What the info window knows of updates.
+/// What the info and settings windows know of updates.
 #[derive(Default, Clone)]
 enum UpdateState {
     #[default]
@@ -8410,6 +8538,16 @@ fn install_update(
     });
 }
 
+/// Looks for a newer release on a thread of its own, saying what it found
+/// in `state`.
+fn check_update(state: &std::sync::Arc<std::sync::Mutex<UpdateState>>, ctx: &egui::Context) {
+    run_update(state, ctx, || match crate::update::check() {
+        Ok(Some(r)) => UpdateState::Available(r),
+        Ok(None) => UpdateState::UpToDate,
+        Err(e) => UpdateState::CheckFailed(e),
+    });
+}
+
 /// Runs `job` on a thread of its own, putting what it says in `state`.
 fn run_update(
     state: &std::sync::Arc<std::sync::Mutex<UpdateState>>,
@@ -8437,11 +8575,7 @@ impl eframe::App for InfoApp {
         }
         if !self.checked {
             self.checked = true;
-            run_update(&self.update, &ctx, || match crate::update::check() {
-                Ok(Some(r)) => UpdateState::Available(r),
-                Ok(None) => UpdateState::UpToDate,
-                Err(e) => UpdateState::CheckFailed(e),
-            });
+            check_update(&self.update, &ctx);
         }
         if let Some(l) = &self.single {
             answer(l, &ctx);
@@ -10207,6 +10341,209 @@ mod tests {
             assert!(!T::Change.text(lang).is_empty());
             assert!(!T::ApplyNow.text(lang).is_empty());
         }
+    }
+
+    /// Each text `app` draws in a frame with `events`, in a window tall
+    /// enough for all of it, and where.
+    fn drawn_texts(
+        ctx: &egui::Context,
+        app: &mut SettingsApp,
+        events: Vec<egui::Event>,
+    ) -> Vec<(String, egui::Rect)> {
+        fn find(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| find(s, out)),
+                egui::Shape::Text(t) if !t.galley.text().is_empty() => out.push((
+                    t.galley.text().to_string(),
+                    t.galley.rect.translate(t.pos.to_vec2()),
+                )),
+                _ => {}
+            }
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(WINDOW_SIZE[0], 2400.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| layout(app, ui));
+        out.textures_delta.clear();
+        let mut all = Vec::new();
+        for c in &out.shapes {
+            find(&c.shape, &mut all);
+        }
+        all
+    }
+
+    fn set_update(app: &SettingsApp, s: UpdateState) {
+        *app.update.lock().unwrap() = s;
+    }
+
+    fn client_app_ko(path: &Path) -> (egui::Context, SettingsApp) {
+        let mut app = SettingsApp::new(Some(path.to_path_buf()))
+            .with_system_language(Lang::Ko)
+            .with_monitors(two_monitors());
+        app.form_mut().role = Role::Client;
+        let ctx = egui::Context::default();
+        drawn_texts(&ctx, &mut app, vec![]);
+        // In Korean whether or not this system has a font for it: what is
+        // said is the same.
+        app.lang = Lang::Ko;
+        drawn_texts(&ctx, &mut app, vec![]);
+        (ctx, app)
+    }
+
+    #[test]
+    fn the_settings_window_shows_the_version_and_what_the_update_check_found() {
+        let (path, dir) = temp_conf("update-states");
+        let (ctx, mut app) = client_app_ko(&path);
+        let shown = |app: &mut SettingsApp, s: UpdateState| {
+            set_update(app, s);
+            drawn_texts(&ctx, app, vec![]);
+            drawn_texts(&ctx, app, vec![])
+                .into_iter()
+                .map(|(t, _)| t)
+                .collect::<Vec<_>>()
+        };
+        let version = format!("버전 {}", env!("CARGO_PKG_VERSION"));
+        let checking = shown(&mut app, UpdateState::Checking);
+        let up = shown(&mut app, UpdateState::UpToDate);
+        let out = shown(
+            &mut app,
+            UpdateState::Available(crate::update::Release::unreachable("9.9.9")),
+        );
+        let installing = shown(&mut app, UpdateState::Installing);
+        let done = shown(&mut app, UpdateState::Done);
+        let failed = shown(
+            &mut app,
+            UpdateState::Failed(crate::update::Error::Package {
+                why: crate::update::PackageFailure::Cancelled,
+                command: "sudo apt-get install -y /tmp/floe-update-0a1b/floe_9.9.9_amd64.deb"
+                    .into(),
+            }),
+        );
+        let check_failed = shown(
+            &mut app,
+            UpdateState::CheckFailed(crate::update::Error::NoTag),
+        );
+        remove(&path, &dir);
+        for texts in [
+            &checking,
+            &up,
+            &out,
+            &installing,
+            &done,
+            &failed,
+            &check_failed,
+        ] {
+            assert!(texts.contains(&version), "{texts:?}");
+        }
+        let has = |texts: &[String], t: &str| texts.iter().any(|x| x == t);
+        assert!(has(&checking, "확인하는 중…"), "{checking:?}");
+        assert!(has(&up, "최신 버전입니다"), "{up:?}");
+        assert!(has(&out, "9.9.9 버전이 나왔습니다"), "{out:?}");
+        assert!(has(&out, "업데이트"), "the button: {out:?}");
+        assert!(!has(&up, "9.9.9 버전이 나왔습니다"));
+        assert!(has(&installing, "설치하는 중…"), "{installing:?}");
+        assert!(
+            has(&done, "업데이트함: 실행 중인 Floe 가 다시 시작합니다"),
+            "{done:?}"
+        );
+        assert!(
+            failed.iter().any(|t| t
+                .starts_with("업데이트하지 못함: 비밀번호 입력 창을 취소했습니다")
+                && t.contains(
+                    "sudo apt-get install -y /tmp/floe-update-0a1b/floe_9.9.9_amd64.deb"
+                )),
+            "{failed:?}"
+        );
+        assert!(
+            check_failed
+                .iter()
+                .any(|t| t == "업데이트를 확인할 수 없음: 최신 릴리스에 태그가 없습니다"),
+            "{check_failed:?}"
+        );
+    }
+
+    #[test]
+    fn update_in_the_settings_window_installs_the_release_and_says_why_it_failed() {
+        let (path, dir) = temp_conf("update-press");
+        let (ctx, mut app) = client_app_ko(&path);
+        set_update(
+            &app,
+            UpdateState::Available(crate::update::Release::unreachable("9.9.9")),
+        );
+        let texts = drawn_texts(&ctx, &mut app, vec![]);
+        let badge = texts
+            .iter()
+            .find(|(t, _)| t == "9.9.9 버전이 나왔습니다")
+            .map(|(_, r)| *r)
+            .expect("the release offered");
+        // The Update button beside it.
+        let at = texts
+            .iter()
+            .find(|(t, r)| t == "업데이트" && (r.center().y - badge.center().y).abs() < 12.0)
+            .map(|(_, r)| r.center())
+            .unwrap_or_else(|| panic!("no Update beside {badge:?}: {texts:?}"));
+        drawn_texts(&ctx, &mut app, vec![egui::Event::PointerMoved(at)]);
+        drawn_texts(&ctx, &mut app, vec![button(at, true)]);
+        drawn_texts(&ctx, &mut app, vec![button(at, false)]);
+        // Installing on a thread of its own: a release that cannot be
+        // checked fails before anything is downloaded.
+        let mut state = None;
+        for _ in 0..200 {
+            let s = app.update.lock().unwrap().clone();
+            if let UpdateState::Failed(e) = s {
+                state = Some(e);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let e = state.expect("the install ended");
+        let texts = drawn_texts(&ctx, &mut app, vec![]);
+        remove(&path, &dir);
+        let said = E::UpdateFailed.fill(Lang::Ko, &crate::error_text::update(&e, Lang::Ko), "");
+        assert!(texts.iter().any(|(t, _)| *t == said), "{said}: {texts:?}");
+    }
+
+    #[test]
+    fn update_in_the_settings_window_asks_first_while_copies_are_going() {
+        let (path, dir) = temp_conf("update-ask");
+        let (ctx, mut app) = client_app_ko(&path);
+        let r = crate::update::Release::unreachable("9.9.9");
+        set_update(&app, UpdateState::Available(r.clone()));
+        app.choose_update(r, 2, &ctx);
+        // An area shows from its second frame, once it knows its size.
+        drawn_texts(&ctx, &mut app, vec![]);
+        let texts = drawn_texts(&ctx, &mut app, vec![]);
+        let asked = texts
+            .iter()
+            .find(|(t, _)| t.contains("진행 중인 복사 2개가 끊깁니다."))
+            .unwrap_or_else(|| panic!("not asked: {texts:?}"));
+        assert!(asked.0.ends_with("업데이트를 설치할까요?"), "{}", asked.0);
+        // Cancelled: nothing installed, the release still offered.
+        let cancel = texts
+            .iter()
+            .find(|(t, r)| t == "취소" && r.top() > asked.1.top())
+            .map(|(_, r)| r.center())
+            .expect("Cancel");
+        drawn_texts(&ctx, &mut app, vec![egui::Event::PointerMoved(cancel)]);
+        drawn_texts(&ctx, &mut app, vec![button(cancel, true)]);
+        drawn_texts(&ctx, &mut app, vec![button(cancel, false)]);
+        let texts = drawn_texts(&ctx, &mut app, vec![]);
+        remove(&path, &dir);
+        assert!(app.asking.is_none() && app.asking_update.is_none());
+        assert!(matches!(
+            *app.update.lock().unwrap(),
+            UpdateState::Available(_)
+        ));
+        assert!(
+            !texts
+                .iter()
+                .any(|(t, _)| t.contains("업데이트를 설치할까요?"))
+        );
     }
 
     #[test]

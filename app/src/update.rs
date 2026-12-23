@@ -366,6 +366,24 @@ pub fn check() -> Result<Option<Release>, Error> {
     }))
 }
 
+impl Release {
+    /// A release of `version` whose files are nowhere, for the windows'
+    /// tests: installing it fails before downloading anything (no
+    /// signature), or in a development build at its first file.
+    #[cfg(test)]
+    pub fn unreachable(version: &str) -> Release {
+        let url = |f: &str| format!("file:///nonexistent/floe-test/{f}");
+        Release {
+            version: version.to_string(),
+            tag: format!("v{version}"),
+            program_url: url("floe-linux-x86_64"),
+            sums_url: url("SHA256SUMS"),
+            sig_url: None,
+            urls: Vec::new(),
+        }
+    }
+}
+
 /// Where in `urls` the file `file` is.
 fn url_of(urls: &[impl AsRef<str>], file: &str) -> Option<String> {
     urls.iter()
