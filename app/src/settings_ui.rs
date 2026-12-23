@@ -8719,8 +8719,11 @@ impl eframe::App for InfoApp {
                                         ui.label(t(T::UpToDate));
                                     }
                                     UpdateState::Available(r) => {
+                                        // ASCII: egui's own font has no
+                                        // arrow, and a system font may not
+                                        // be loaded to draw one.
                                         ui.label(format!(
-                                            "{} \u{2192} {}",
+                                            "{} -> {}",
                                             env!("CARGO_PKG_VERSION"),
                                             r.version
                                         ));
