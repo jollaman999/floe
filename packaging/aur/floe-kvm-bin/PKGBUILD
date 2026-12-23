@@ -1,7 +1,7 @@
 # Maintainer: jollaman999
 pkgname=floe-kvm-bin
 _name=floe
-pkgver=0.3.1
+pkgver=0.3.2
 pkgrel=1
 pkgdesc='Low-latency, pixel-precise KVM built for high polling rate mice.'
 arch=('x86_64' 'aarch64')
@@ -14,11 +14,11 @@ provides=("floe-kvm=${pkgver}")
 conflicts=("${_name}")
 source_x86_64=("${pkgname}-${pkgver}-linux-x86_64::${url}/releases/download/v${pkgver}/floe-linux-x86_64"
                "LICENSE-${pkgver}::https://raw.githubusercontent.com/jollaman999/floe/v${pkgver}/LICENSE")
-sha256sums_x86_64=('cc3edbd937d6dc7872037389da1dd22f2cc38f1e70714bff2c852ce21cf73578'
+sha256sums_x86_64=('0361b1e66ad28ef641f08d1b6b1f3182dc34b33d7a6c7eee8534da3dc7e820fc'
                    'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30')
 source_aarch64=("${pkgname}-${pkgver}-linux-aarch64::${url}/releases/download/v${pkgver}/floe-linux-aarch64"
                 "LICENSE-${pkgver}::https://raw.githubusercontent.com/jollaman999/floe/v${pkgver}/LICENSE")
-sha256sums_aarch64=('7467c129958670396e813891de4605e720326889ebebe486cbf7bf7a11841ee9'
+sha256sums_aarch64=('9ca38a6fdb13ef58053f013865e176fc4f9322692d0bb3e63d5ba8cae4d7cf6e'
                     'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30')
 
 package() {
