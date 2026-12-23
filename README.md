@@ -256,10 +256,15 @@ is lowest at both the median and the 99th percentile.
    - The rules "Floe server (TCP)" and "Floe server (UDP)" allow TCP and UDP
      on the server's port (24900 unless changed), on private, domain and
      public networks.
-   - If you switch a client to server, or change the port, the server asks
-     again when it starts.
-   - Declined, it does not ask at every login. Press **Install again** to be
-     asked once more.
+   - Each time the server starts, it checks that these rules are there, turned
+     on, allow the port and name the program it runs as, and that no rule
+     blocks that program (Windows makes such a rule when its own "allow
+     access" prompt for Floe is cancelled). If not (a client switched to
+     server, the port changed, the rules removed, Floe updated into another
+     folder), UAC asks again; approving makes the rules again and removes
+     the blocking ones.
+   - Declined, the server runs without them and asks again at its next start
+     (the next login, or Floe started again).
 
    **Windows client, input helper**
 

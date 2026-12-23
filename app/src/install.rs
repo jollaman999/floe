@@ -1,7 +1,8 @@
 //! `floe install` and `floe uninstall`: the program in a fixed place, started
 //! at login as the server or the client (a launch agent on macOS), an entry in
 //! the app menu (Linux and Windows), and on a Windows server the firewall
-//! rules (asked for once through UAC), on a macOS server Floe in the
+//! rules (through UAC, asked again at a start that finds them missing or
+//! wrong), on a macOS server Floe in the
 //! application firewall's list of allowed apps (asked for once with an
 //! administrator password).
 //!
@@ -1917,6 +1918,24 @@ pub(crate) fn powershell(script: &str, elevated: bool) -> std::io::Result<bool> 
         .map(|s| s.success())
 }
 
+/// Runs PowerShell with `script`, not elevated, and gives what it wrote,
+/// read as UTF-8 (`script` sets the console's output to it): a path with
+/// letters outside the console's code page reads back as it is.
+#[cfg(windows)]
+fn powershell_output(script: &str) -> std::io::Result<String> {
+    let out = hidden("powershell")
+        .args(["-NoProfile", "-Command", script])
+        .output()?;
+    if !out.status.success() {
+        return Err(std::io::Error::other(format!(
+            "PowerShell ended with {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// The PowerShell that runs `script` in a new PowerShell started through
 /// UAC, waits for it and ends as it did. The script is one argument of the
 /// new PowerShell's command line, quoted as Windows reads it back, and that
@@ -2028,68 +2047,97 @@ fn do_install(role: &str) -> Result<PathBuf, Error> {
             "floe: asking Windows to allow the server through the firewall \
              (TCP and UDP port {port}, on private, domain and public networks)"
         );
+        let asked = firewall_asked();
         if !powershell(&rules, true).unwrap_or(false) {
+            // The server started right after does not ask again at once.
+            if let Some(asked) = asked {
+                let _ = fs::write(asked, "declined");
+            }
             return Err(Error::Firewall(bin));
         }
-        if let Some(asked) = firewall_asked() {
+        if let Some(asked) = asked {
             let _ = fs::remove_file(asked);
         }
     }
     Ok(bin)
 }
 
-/// Beside the settings: what a server started as the installed Floe last
-/// asked the firewall to let in ([`allow_server`]), while that was not done
-/// since: the port on Windows, the program on macOS.
+/// Beside the settings. On Windows: Install asked the firewall to let the
+/// server in and was declined, so the server it starts right after does
+/// not ask again at once ([`ASK_DECLINED_AGE`]). On macOS: the program a
+/// server started as the installed Floe last asked the firewall to let in
+/// ([`allow_server`]), while that was not done since.
 #[cfg(any(windows, target_os = "macos"))]
 fn firewall_asked() -> Option<PathBuf> {
     Some(config::path()?.with_file_name("firewall.asked"))
 }
 
-/// Install makes the server's firewall rules only for a server: one
-/// installed as a client and turned into a server since, in the settings
-/// window or the settings file, has none, and its clients cannot connect.
-/// Started as the installed Floe, a server without its rules for the port
-/// it listens on asks for them (UAC), on a thread of its own, once for that
-/// port: declined, it is not asked again at each login, until a client
-/// starts here or the port changes; Install again asks once more. Left as
-/// they are when a client starts: a UAC prompt at each change of role for
-/// rules that only let Floe's own program in on the server's port.
+/// Install's declined prompt older than this is from a start that did not
+/// come: the next start asks.
+#[cfg(any(windows, test))]
+const ASK_DECLINED_AGE: Duration = Duration::from_secs(60);
+
+/// Install makes the server's firewall rules only for a server, and they
+/// can go or stop fitting since: one installed as a client and turned into
+/// a server, rules taken away or turned off, a program in another place
+/// than the rules name (a package manager's update, another copy), or a
+/// rule of Windows' own that blocks Floe's program (made when its "allow
+/// access" prompt was cancelled), which wins over Floe's rules. So each
+/// start of a server as the installed or package-managed Floe looks at the
+/// rules, on a thread of its own, and when they do not let the server in
+/// asks for them again (UAC), once for that start, also after an earlier
+/// decline; only not right after Install was declined. Left as they are
+/// when a client starts: a UAC prompt at each change of role for rules that
+/// only let Floe's own program in on the server's port.
 #[cfg(windows)]
 pub fn allow_server(role: &str) {
-    let Some(asked) = firewall_asked() else {
-        return;
-    };
-    if role != "server" {
-        let _ = fs::remove_file(&asked);
-        return;
-    }
-    let port = server_port();
-    let said = fs::read_to_string(&asked).ok();
-    if !asks_server_rules(role, compared(), said.as_deref(), port) {
+    let asked = firewall_asked();
+    let declined = asked
+        .as_deref()
+        .is_some_and(|a| take_declined_at(a, std::time::SystemTime::now(), ASK_DECLINED_AGE));
+    if !checks_server_rules(role, compared()) {
         return;
     }
     let Some(bin) = user_program() else {
         return;
     };
+    let port = server_port();
     let asking = move || {
-        if powershell(&server_rules_found(port), false).unwrap_or(false) {
+        let faults = match powershell_output(&server_rules_check(&bin)) {
+            Ok(out) => rule_faults(&out, &bin, port),
+            Err(e) => {
+                eprintln!("floe: cannot look at the Windows Firewall rules: {e}");
+                return;
+            }
+        };
+        if faults.is_empty() {
+            eprintln!(
+                "floe: Windows Firewall rules let the server in on port {port} ({})",
+                bin.display()
+            );
             return;
         }
-        // Noted before the prompt: a server started again meanwhile (the
-        // settings saved once more) does not ask too.
-        let _ = fs::write(&asked, port.to_string());
+        for f in &faults {
+            eprintln!("floe: Windows Firewall: {f}");
+        }
+        if declined {
+            eprintln!(
+                "floe: not asking again right after Install was declined; \
+                 the next start asks again"
+            );
+            return;
+        }
         eprintln!(
             "floe: asking Windows to allow the server through the firewall \
-             (TCP and UDP port {port}, on private, domain and public networks)"
+             (TCP and UDP port {port} for {}, on private, domain and public networks)",
+            bin.display()
         );
         if powershell(&firewall_rules(&bin, port), true).unwrap_or(false) {
-            let _ = fs::remove_file(&asked);
-            eprintln!("floe: Windows Firewall lets the server in on port {port}");
+            eprintln!("floe: allowed: Windows Firewall lets the server in on port {port}");
         } else {
             eprintln!(
-                "floe: the firewall was not allowed (UAC cancelled?): clients cannot \
-                 connect until it is; Install again in the settings window asks once more"
+                "floe: declined (UAC cancelled?): clients cannot connect until the \
+                 firewall lets the server in; the next start asks again"
             );
         }
     };
@@ -2548,6 +2596,9 @@ fn server_port() -> u16 {
 /// on every network type, public ones included: a computer Windows put on a
 /// public network must still be reachable by its clients. Only that port is
 /// opened, and only clients holding the pairing secret get past the handshake.
+/// Inbound rules that block the program at `bin` go first: a block wins
+/// over an allow, and Windows makes such rules itself when its own "allow
+/// access" prompt for the program is cancelled.
 #[cfg(any(windows, test))]
 fn firewall_rules(bin: &Path, port: u16) -> String {
     let program = crate::service::ps_quoted(&bin.display().to_string());
@@ -2559,10 +2610,24 @@ fn firewall_rules(bin: &Path, port: u16) -> String {
         )
     };
     format!(
-        "Remove-NetFirewallRule -DisplayName 'Floe server (TCP)','Floe server (UDP)' \
+        "{}; Remove-NetFirewallRule -DisplayName 'Floe server (TCP)','Floe server (UDP)' \
          -ErrorAction SilentlyContinue; {}; {}",
+        program_block_rules(&program, "Remove-NetFirewallRule"),
         rule("TCP"),
         rule("UDP")
+    )
+}
+
+/// The PowerShell that sends the inbound rules blocking the program
+/// `program` (already quoted for PowerShell) to `then`. A rule's program
+/// may be written with environment variables or in other letter case.
+#[cfg(any(windows, test))]
+fn program_block_rules(program: &str, then: &str) -> String {
+    format!(
+        "Get-NetFirewallApplicationFilter -All | Where-Object {{ \
+         [Environment]::ExpandEnvironmentVariables($_.Program) -eq {program} }} | \
+         Get-NetFirewallRule | Where-Object {{ $_.Direction -eq 'Inbound' -and \
+         $_.Action -eq 'Block' }} | {then}"
     )
 }
 
@@ -2634,38 +2699,211 @@ fn do_uninstall(purge: bool) -> Vec<(Part, Result<(), Error>)> {
 }
 
 /// Whether a server or client starting as `role`, this program being as
-/// `compared` to the installed one, asks Windows to let the server in on
-/// `port`, the asking noted for the port `asked` says.
+/// `compared` to the installed one, looks at the Windows Firewall rules
+/// that let the server in: a server started as the installed or
+/// package-managed Floe, at every start.
 #[cfg(any(windows, test))]
-fn asks_server_rules(role: &str, compared: Compared, asked: Option<&str>, port: u16) -> bool {
-    asks_again(role, compared, asked, &port.to_string())
+fn checks_server_rules(role: &str, compared: Compared) -> bool {
+    role == "server" && matches!(compared, Compared::Installed | Compared::Managed)
+}
+
+/// Whether Install's declined prompt, noted at `mark`, was at most `age`
+/// before `now`: the server started right after it does not ask again.
+/// The mark is taken away as read, so only that one start does not ask.
+/// One of Floe 0.3.1 or before (the port a server asked for) is old.
+#[cfg(any(windows, test))]
+fn take_declined_at(mark: &Path, now: std::time::SystemTime, age: Duration) -> bool {
+    let Ok(modified) = fs::metadata(mark).and_then(|m| m.modified()) else {
+        return false;
+    };
+    let _ = fs::remove_file(mark);
+    now.duration_since(modified).unwrap_or_default() < age
 }
 
 /// Whether a server or client starting as `role`, this program being as
 /// `compared` to the installed one, asks the firewall to let the server
-/// in, for what `key` names (the port, the program), the asking noted for
-/// what `asked` says.
-#[cfg(any(windows, target_os = "macos", test))]
+/// in, for what `key` names (the program), the asking noted for what
+/// `asked` says.
+#[cfg(any(target_os = "macos", test))]
 fn asks_again(role: &str, compared: Compared, asked: Option<&str>, key: &str) -> bool {
     role == "server"
         && matches!(compared, Compared::Installed | Compared::Managed)
         && asked.map(str::trim) != Some(key)
 }
 
-/// The PowerShell that ends 1 unless the server's rules are there for
-/// `port`.
+/// The PowerShell that writes, one line each, the server's rules and the
+/// inbound rules blocking the program at `bin`: [`RULE_LINE`], then the
+/// rule's name, enabled, direction, action, protocol, local ports and
+/// program, apart by tabs ([`rule_faults`] reads them). Its output is UTF-8.
 #[cfg(any(windows, test))]
-fn server_rules_found(port: u16) -> String {
+fn server_rules_check(bin: &Path) -> String {
+    let program = crate::service::ps_quoted(&bin.display().to_string());
     let names: Vec<String> = SERVER_RULES
         .iter()
         .map(|n| crate::service::ps_quoted(n))
         .collect();
     format!(
-        "$f = Get-NetFirewallRule -DisplayName {} -ErrorAction SilentlyContinue | \
-         Get-NetFirewallPortFilter; \
-         if (@($f | Where-Object {{ $_.LocalPort -eq '{port}' }}).Count -lt 2) {{ exit 1 }}",
-        names.join(",")
+        "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
+         $own = @(Get-NetFirewallRule -DisplayName {} -ErrorAction SilentlyContinue); \
+         $blocks = @({}); \
+         foreach ($r in $own + $blocks) {{ \
+         $a = $r | Get-NetFirewallApplicationFilter; $f = $r | Get-NetFirewallPortFilter; \
+         @('{RULE_LINE}', $r.DisplayName, $r.Enabled, $r.Direction, $r.Action, $f.Protocol, \
+         (@($f.LocalPort) -join ','), [Environment]::ExpandEnvironmentVariables($a.Program)) \
+         -join [char]9 }}",
+        names.join(","),
+        program_block_rules(&program, "Write-Output")
     )
+}
+
+/// What starts each line of a rule [`server_rules_check`] writes.
+#[cfg(any(windows, test))]
+const RULE_LINE: &str = "floe-rule";
+
+/// Why the Windows Firewall does not let the server in, as
+/// [`rule_faults`] reads it.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RuleFault {
+    /// No rule of that name (`Floe server (TCP)`).
+    Missing(String),
+    /// The rule is there but turned off.
+    Disabled(String),
+    /// The rule does not allow (blocks) or is not for incoming connections.
+    NotAllowing(String),
+    /// The rule is for other ports than the server's.
+    OtherPort(String, String),
+    /// The rule lets another program in than the one the server runs as.
+    OtherProgram(String, String),
+    /// A rule blocks the server's program, which wins over an allow.
+    Blocked(String),
+}
+
+impl std::fmt::Display for RuleFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RuleFault::Missing(n) => write!(f, "rule '{n}' is missing"),
+            RuleFault::Disabled(n) => write!(f, "rule '{n}' is turned off"),
+            RuleFault::NotAllowing(n) => {
+                write!(f, "rule '{n}' does not allow incoming connections")
+            }
+            RuleFault::OtherPort(n, p) => write!(f, "rule '{n}' is for port {p}"),
+            RuleFault::OtherProgram(n, p) => {
+                write!(f, "rule '{n}' points at another program: {p}")
+            }
+            RuleFault::Blocked(n) => write!(f, "rule '{n}' blocks Floe's program"),
+        }
+    }
+}
+
+/// Whether `a` and `b` name the same program: Windows paths, in any letter
+/// case, with `/` or `\`, quoted or not.
+#[cfg(any(windows, test))]
+fn same_program(a: &str, b: &str) -> bool {
+    let norm = |s: &str| {
+        let s = s.trim().trim_matches('"').replace('/', "\\");
+        let s = s.strip_prefix(r"\\?\").unwrap_or(&s).to_string();
+        s.to_lowercase()
+    };
+    !a.trim().is_empty() && norm(a) == norm(b)
+}
+
+/// Whether the ports a rule names (`Any`, or numbers and ranges apart by
+/// commas) take `port`.
+#[cfg(any(windows, test))]
+fn takes_port(ports: &str, port: u16) -> bool {
+    ports.split(',').map(str::trim).any(|p| {
+        if p.eq_ignore_ascii_case("any") {
+            return true;
+        }
+        match p.split_once('-') {
+            Some((lo, hi)) => {
+                lo.trim().parse::<u16>().is_ok_and(|lo| lo <= port)
+                    && hi.trim().parse::<u16>().is_ok_and(|hi| port <= hi)
+            }
+            None => p.parse::<u16>() == Ok(port),
+        }
+    })
+}
+
+/// Why the rules [`server_rules_check`] wrote (`out`) do not let the server
+/// at `bin` in on `port`: none when they do. Each protocol needs a rule of
+/// its name that is on, inbound, allowing, for the port and for `bin`; and
+/// no rule on may block `bin` for that protocol and port.
+#[cfg(any(windows, test))]
+fn rule_faults(out: &str, bin: &Path, port: u16) -> Vec<RuleFault> {
+    struct Rule<'a> {
+        name: &'a str,
+        on: bool,
+        inbound: bool,
+        allow: bool,
+        protocol: &'a str,
+        ports: &'a str,
+        program: &'a str,
+    }
+    let rules: Vec<Rule> = out
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.trim_end_matches('\r').split('\t').collect();
+            if f.len() != 8 || f[0] != RULE_LINE {
+                return None;
+            }
+            Some(Rule {
+                name: f[1],
+                on: f[2].eq_ignore_ascii_case("true"),
+                inbound: f[3].eq_ignore_ascii_case("inbound"),
+                allow: f[4].eq_ignore_ascii_case("allow"),
+                protocol: f[5],
+                ports: f[6],
+                program: f[7],
+            })
+        })
+        .collect();
+    let bin = bin.display().to_string();
+    let mut faults = Vec::new();
+    for (name, proto) in SERVER_RULES.iter().zip(["TCP", "UDP"]) {
+        let named: Vec<&Rule> = rules.iter().filter(|r| r.name == *name).collect();
+        let good = |r: &Rule| {
+            r.on && r.inbound
+                && r.allow
+                && r.protocol.eq_ignore_ascii_case(proto)
+                && takes_port(r.ports, port)
+                && same_program(r.program, &bin)
+        };
+        if named.iter().any(|r| good(r)) {
+            continue;
+        }
+        let n = name.to_string();
+        faults.push(match named.first() {
+            None => RuleFault::Missing(n),
+            Some(r) if !r.on => RuleFault::Disabled(n),
+            Some(r) if !r.inbound || !r.allow => RuleFault::NotAllowing(n),
+            Some(r) if !takes_port(r.ports, port) => RuleFault::OtherPort(n, r.ports.into()),
+            Some(r) if !same_program(r.program, &bin) => {
+                RuleFault::OtherProgram(n, r.program.into())
+            }
+            // Another protocol under the name.
+            Some(_) => RuleFault::NotAllowing(n),
+        });
+    }
+    for r in &rules {
+        let covers = |proto: &str| {
+            r.protocol.eq_ignore_ascii_case(proto) || r.protocol.eq_ignore_ascii_case("any")
+        };
+        if r.on
+            && r.inbound
+            && !r.allow
+            && same_program(r.program, &bin)
+            && (covers("TCP") || covers("UDP"))
+            && takes_port(r.ports, port)
+        {
+            let fault = RuleFault::Blocked(r.name.to_string());
+            if !faults.contains(&fault) {
+                faults.push(fault);
+            }
+        }
+    }
+    faults
 }
 
 /// The firewall rules a server's install makes.
@@ -3605,9 +3843,16 @@ mod firewall_tests {
     #[test]
     fn rules_allow_only_the_port_on_every_network_type() {
         let r = firewall_rules(Path::new(r"C:\Users\u\AppData\Local\floe\floe.exe"), 25000);
+        // The rules blocking the program go first, then the server's own
+        // are made again.
         assert!(
             r.starts_with(
-                "Remove-NetFirewallRule -DisplayName 'Floe server (TCP)','Floe server (UDP)' "
+                "Get-NetFirewallApplicationFilter -All | Where-Object { \
+                 [Environment]::ExpandEnvironmentVariables($_.Program) -eq \
+                 'C:\\Users\\u\\AppData\\Local\\floe\\floe.exe' } | Get-NetFirewallRule | \
+                 Where-Object { $_.Direction -eq 'Inbound' -and $_.Action -eq 'Block' } | \
+                 Remove-NetFirewallRule; \
+                 Remove-NetFirewallRule -DisplayName 'Floe server (TCP)','Floe server (UDP)' "
             ),
             "{r}"
         );
@@ -3751,36 +3996,254 @@ mod firewall_tests {
     }
 
     #[test]
-    fn a_server_started_as_the_installed_floe_asks_for_its_rules_once_per_port() {
+    fn a_server_started_as_the_installed_floe_looks_at_its_rules_at_every_start() {
         use Compared::*;
-        for (role, compared, asked, port, asks) in [
-            ("server", Installed, None, 24900, true),
-            ("server", Managed, None, 24900, true),
-            ("server", Installed, Some("24900"), 24900, false),
-            ("server", Installed, Some("24900\n"), 24900, false),
-            ("server", Installed, Some("24900"), 25000, true),
-            ("client", Installed, None, 24900, false),
-            ("server", Older, None, 24900, false),
-            ("server", Newer, None, 24900, false),
-            ("server", Same, None, 24900, false),
-            ("server", NotInstalled, None, 24900, false),
+        for (role, compared, looks) in [
+            ("server", Installed, true),
+            ("server", Managed, true),
+            ("client", Installed, false),
+            ("client", Managed, false),
+            ("server", Older, false),
+            ("server", Newer, false),
+            ("server", Same, false),
+            ("server", NotInstalled, false),
         ] {
             assert_eq!(
-                asks_server_rules(role, compared, asked, port),
-                asks,
-                "{role} {compared:?} {asked:?} {port}"
+                checks_server_rules(role, compared),
+                looks,
+                "{role} {compared:?}"
             );
         }
     }
 
     #[test]
-    fn the_rules_are_found_only_for_the_port() {
-        let s = server_rules_found(25000);
-        for name in SERVER_RULES {
-            assert!(s.contains(&format!("'{name}'")), "{s}");
+    fn only_the_start_right_after_a_declined_install_does_not_ask() {
+        let dir = std::env::temp_dir().join(format!("floe-declined-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mark = dir.join("firewall.asked");
+        let age = Duration::from_secs(60);
+        // No mark: asks.
+        assert!(!take_declined_at(&mark, std::time::SystemTime::now(), age));
+        // Declined just now: this start does not ask, and the mark is gone,
+        // so the next start asks again.
+        fs::write(&mark, "declined").unwrap();
+        let now = fs::metadata(&mark).unwrap().modified().unwrap();
+        assert!(take_declined_at(&mark, now + Duration::from_secs(5), age));
+        assert!(!mark.exists());
+        assert!(!take_declined_at(&mark, now + Duration::from_secs(6), age));
+        // Declined long ago (or Floe 0.3.1's "asked once for this port"
+        // note): asks, and the mark is taken away.
+        fs::write(&mark, "24900").unwrap();
+        let then = fs::metadata(&mark).unwrap().modified().unwrap();
+        assert!(!take_declined_at(
+            &mark,
+            then + Duration::from_secs(3600),
+            age
+        ));
+        assert!(!mark.exists());
+        fs::remove_dir(&dir).unwrap();
+    }
+
+    const BIN: &str = r"C:\Users\u\AppData\Local\floe\floe.exe";
+
+    /// A line of `server_rules_check`'s output.
+    fn line(name: &str, on: &str, action: &str, proto: &str, ports: &str, program: &str) -> String {
+        [
+            RULE_LINE, name, on, "Inbound", action, proto, ports, program,
+        ]
+        .join("\t")
+    }
+
+    /// The two rules Install makes, for `program` on `port`.
+    fn own(program: &str, port: &str) -> Vec<String> {
+        vec![
+            line("Floe server (TCP)", "True", "Allow", "TCP", port, program),
+            line("Floe server (UDP)", "True", "Allow", "UDP", port, program),
+        ]
+    }
+
+    fn faults(lines: &[String]) -> Vec<RuleFault> {
+        rule_faults(&lines.join("\r\n"), Path::new(BIN), 24900)
+    }
+
+    #[test]
+    fn the_rules_let_the_server_in_when_both_are_on_allowing_its_port_and_program() {
+        assert_eq!(faults(&own(BIN, "24900")), []);
+        // Written by Windows in other letter case, or with a variable
+        // expanded already by the check, or with a trailing CR.
+        assert_eq!(
+            faults(&own(r"c:\users\u\appdata\local\floe\FLOE.EXE", "24900")),
+            []
+        );
+        assert_eq!(faults(&own(BIN, "Any")), []);
+        assert_eq!(faults(&own(BIN, "24000-25000")), []);
+        assert_eq!(faults(&own(BIN, "80,24900")), []);
+    }
+
+    #[test]
+    fn missing_rules_are_found() {
+        use RuleFault::*;
+        assert_eq!(
+            faults(&[]),
+            [
+                Missing("Floe server (TCP)".into()),
+                Missing("Floe server (UDP)".into())
+            ]
+        );
+        assert_eq!(
+            faults(&own(BIN, "24900")[..1]),
+            [Missing("Floe server (UDP)".into())]
+        );
+        // PowerShell's errors and other lines are not rules.
+        assert_eq!(
+            faults(&["Get-NetFirewallRule : No MSFT_NetFirewallRule".into()]).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn rules_for_another_program_are_found() {
+        let other = r"C:\Program Files\OldFloe\floe.exe";
+        assert_eq!(
+            faults(&own(other, "24900")),
+            [
+                RuleFault::OtherProgram("Floe server (TCP)".into(), other.into()),
+                RuleFault::OtherProgram("Floe server (UDP)".into(), other.into())
+            ]
+        );
+        // One good rule of the name is enough, beside a stale one.
+        let mut both = own(other, "24900");
+        both.extend(own(BIN, "24900"));
+        assert_eq!(faults(&both), []);
+    }
+
+    #[test]
+    fn rules_turned_off_blocking_or_for_another_port_are_found() {
+        use RuleFault::*;
+        let tcp = "Floe server (TCP)".to_string();
+        let udp = line("Floe server (UDP)", "True", "Allow", "UDP", "24900", BIN);
+        for (rule, fault) in [
+            (
+                line(&tcp, "False", "Allow", "TCP", "24900", BIN),
+                Disabled(tcp.clone()),
+            ),
+            (
+                line(&tcp, "True", "Allow", "TCP", "25000", BIN),
+                OtherPort(tcp.clone(), "25000".into()),
+            ),
+            (
+                line(&tcp, "True", "Allow", "UDP", "24900", BIN),
+                NotAllowing(tcp.clone()),
+            ),
+        ] {
+            assert_eq!(faults(&[rule.clone(), udp.clone()]), [fault], "{rule}");
         }
-        assert!(s.contains("$_.LocalPort -eq '25000'"), "{s}");
-        assert!(s.contains("-lt 2) { exit 1 }"), "{s}");
+        let outbound = [
+            RULE_LINE, &tcp, "True", "Outbound", "Allow", "TCP", "24900", BIN,
+        ]
+        .join("\t");
+        assert_eq!(faults(&[outbound, udp.clone()]), [NotAllowing(tcp.clone())]);
+        // An own rule that blocks also blocks the program.
+        let block = line(&tcp, "True", "Block", "TCP", "24900", BIN);
+        assert_eq!(
+            faults(&[block.clone(), udp.clone(), block]),
+            [NotAllowing(tcp.clone()), Blocked(tcp)]
+        );
+    }
+
+    #[test]
+    fn a_rule_of_windows_blocking_the_program_is_found_beside_good_rules() {
+        // What Windows makes when its "allow access" prompt is cancelled.
+        let mut lines = own(BIN, "24900");
+        lines.push(line(
+            "floe.exe",
+            "True",
+            "Block",
+            "TCP",
+            "Any",
+            r"c:\users\u\appdata\local\floe\floe.exe",
+        ));
+        assert_eq!(faults(&lines), [RuleFault::Blocked("floe.exe".into())]);
+        // Turned off, or for another port or program: no matter.
+        for blocking in [
+            line("floe.exe", "False", "Block", "TCP", "Any", BIN),
+            line("floe.exe", "True", "Block", "TCP", "80", BIN),
+            line("other.exe", "True", "Block", "Any", "Any", r"C:\other.exe"),
+        ] {
+            let mut lines = own(BIN, "24900");
+            lines.push(blocking.clone());
+            assert_eq!(faults(&lines), [], "{blocking}");
+        }
+    }
+
+    #[test]
+    fn programs_and_ports_compare_as_windows_does() {
+        assert!(same_program(BIN, r"c:\USERS\u\appdata\local\floe\floe.exe"));
+        assert!(same_program(&format!("\"{BIN}\""), BIN));
+        assert!(same_program(r"\\?\C:\a\floe.exe", "C:/a/floe.exe"));
+        assert!(same_program(
+            r"C:\Users\홍길동\AppData\Local\floe\floe.exe",
+            r"c:\users\홍길동\appdata\local\floe\floe.exe"
+        ));
+        assert!(!same_program(r"C:\b\floe.exe", r"C:\a\floe.exe"));
+        assert!(!same_program("", BIN));
+        assert!(!same_program("Any", BIN));
+        assert!(takes_port("24900", 24900));
+        assert!(takes_port("Any", 24900));
+        assert!(takes_port("80, 24000-25000", 24900));
+        assert!(!takes_port("24901", 24900));
+        assert!(!takes_port("", 24900));
+        assert!(!takes_port("25000-26000", 24900));
+    }
+
+    #[test]
+    fn the_check_lists_the_server_rules_and_the_ones_blocking_the_program() {
+        let s = server_rules_check(Path::new(r"C:\Users\O'Neil\floe.exe"));
+        assert!(
+            s.starts_with("[Console]::OutputEncoding = [Text.Encoding]::UTF8; "),
+            "{s}"
+        );
+        assert!(
+            s.contains(
+                "$own = @(Get-NetFirewallRule -DisplayName 'Floe server (TCP)',\
+                 'Floe server (UDP)' -ErrorAction SilentlyContinue)"
+            ),
+            "{s}"
+        );
+        assert!(
+            s.contains(
+                "ExpandEnvironmentVariables($_.Program) -eq 'C:\\Users\\O''Neil\\floe.exe' }"
+            ),
+            "{s}"
+        );
+        assert!(
+            s.contains("$_.Direction -eq 'Inbound' -and $_.Action -eq 'Block' } | Write-Output"),
+            "{s}"
+        );
+        assert!(
+            s.contains(&format!("@('{RULE_LINE}', $r.DisplayName, $r.Enabled")),
+            "{s}"
+        );
+        assert!(s.ends_with("-join [char]9 }"), "{s}");
+        // Passed to PowerShell as one argument: no double quote to escape.
+        assert!(!s.contains('"'), "{s}");
+    }
+
+    #[test]
+    fn the_faults_say_what_is_wrong() {
+        let other = r"C:\Program Files\OldFloe\floe.exe";
+        assert_eq!(
+            RuleFault::OtherProgram("Floe server (TCP)".into(), other.into()).to_string(),
+            format!("rule 'Floe server (TCP)' points at another program: {other}")
+        );
+        assert_eq!(
+            RuleFault::Missing("Floe server (UDP)".into()).to_string(),
+            "rule 'Floe server (UDP)' is missing"
+        );
+        assert_eq!(
+            RuleFault::Blocked("floe.exe".into()).to_string(),
+            "rule 'floe.exe' blocks Floe's program"
+        );
     }
 
     #[test]
@@ -3795,7 +4258,8 @@ mod firewall_tests {
             );
             assert!(r.contains(&rule), "{r}");
         }
-        assert_eq!(r.matches("O''Neil").count(), 2, "{r}");
+        // Twice in the rules, once in looking for the ones blocking it.
+        assert_eq!(r.matches("O''Neil").count(), 3, "{r}");
         assert!(!r.contains("O'N"), "{r}");
     }
 }
