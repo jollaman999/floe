@@ -180,11 +180,11 @@ def mac(pt, screen=2):
 SET_AT = (290, 16)
 SET = {
     "thumb": (684, 150), "scroll": 160,           # the scroll bar's thumb, and how far it is dragged down
-    "name": (242, 465), "add": (355, 466),        # after the scroll: the field to add a screen, and its button
-    "new": (197, 335),                            # where the added screen shows up: left of this computer
-    "chained": (640, 335),                        # where it goes: right of the Ubuntu screen
-    "profile": (420, 203),                        # the profile list (guest.py prep: two profiles, the first in use)
-    "first": (375, 235), "second": (379, 263),    # its items
+    "name": (242, 451), "add": (355, 452),        # after the scroll: the field to add a screen, and its button
+    "new": (197, 321),                            # where the added screen shows up: left of this computer
+    "chained": (640, 321),                        # where it goes: right of the Ubuntu screen
+    "profile": (420, 189),                        # the profile list (guest.py prep: two profiles, the first in use)
+    "first": (375, 221), "second": (379, 249),    # its items
 }
 
 
@@ -244,7 +244,7 @@ def settings_scene(p):
 LIVE = {
     "thumb": (684, 150), "scroll": 160,           # as in SET
     "ubuntu": (287, 339),                         # Ubuntu's box (its first monitor) in the layout, after the scroll
-    "split": (170, 72),                           # "Between Monitor 1 | Monitor 2" in its menu, from the right click
+    "split": (170, 46),                           # "Left Monitor 1 | right Monitor 2" in its menu, from the right click
 }
 
 

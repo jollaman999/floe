@@ -247,11 +247,13 @@ for _ in $(seq 60); do pc "test -f $SHARED/arm.done" && break; sleep 1; done
 pc "test -f $SHARED/arm.done" || { echo "record_kvm.sh: the guest did not load the events" >&2; exit 1; }
 pcin "cat > $SHARED/go.ready" < "$OUT/go.ps1"
 # When this script runs where the VM is, each frame goes through a FIFO in the
-# shared folder into an encoder (kvm/pipeenc.py), so none is kept on the
-# disk; else the frames are kept in the container and fetched at the end.
+# VM's storage folder into an encoder (kvm/pipeenc.py), so none is kept on the
+# disk; else the frames are kept in the container and fetched at the end. (Not
+# in the shared folder: the guest sees that one over SMB, and a FIFO there was
+# found replaced by a regular file of root's mid-take.)
 if [ "$SSH" = local ]; then
-  FRAMES=/shared/cap-$$
-  CAPDIR=$(pc "echo $SHARED")/cap-$$
+  FRAMES=/storage/floe-gif-cap-$$
+  CAPDIR=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/storage"}}{{.Source}}{{end}}{{end}}' "$VM")/floe-gif-cap-$$
   mkdir -p "$CAPDIR"; chmod 777 "$CAPDIR"; mkfifo -m 666 "$CAPDIR/fifo"
   docker run -d --rm --name "floe-gif-enc-$$" -v "$CAPDIR":/f -v "$HERE":/v:ro "$IMAGE" python3 /v/kvm/pipeenc.py /f >/dev/null
   pc "docker exec -d $VM python3 /shared/cap.py $FRAMES fifo"
@@ -305,7 +307,10 @@ docker exec "$NAME-1" cat /tmp/client.err > "$OUT/u1/client.log.tmp" && mv "$OUT
   || rm -f "$OUT/u1/client.log.tmp"
 rm -rf "$OUT/win"
 if [ "$SSH" = local ]; then
-  timeout 10 sh -c ": > '$CAPDIR/fifo'" || true     # tells the encoder it is over
+  # tells the encoder it is over (opened without O_CREAT: fs.protected_fifos refuses a
+  # create-open of another user's FIFO)
+  timeout 10 python3 -c "import os, sys; os.close(os.open(sys.argv[1], os.O_WRONLY))" "$CAPDIR/fifo" \
+    || timeout 10 docker exec "$VM" python3 -c "import os, sys; os.close(os.open(sys.argv[1], os.O_WRONLY))" "$FRAMES/fifo" || true
   timeout 300 docker wait "floe-gif-enc-$$" >/dev/null 2>&1 || true
   rm -f "$CAPDIR/fifo"
   mv "$CAPDIR" "$OUT/win"

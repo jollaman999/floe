@@ -41,7 +41,9 @@ stop)
   touch "$host/stop" 2>/dev/null || docker exec "$vm" touch "$frames/stop"
   sleep 1
   # an open with nothing written tells the encoder it is over
-  timeout 10 sh -c ": > '$host/fifo'" || true
+  # (opened without O_CREAT: fs.protected_fifos refuses a create-open of another user's FIFO)
+  timeout 10 python3 -c "import os, sys; os.close(os.open(sys.argv[1], os.O_WRONLY))" "$host/fifo" \
+    || timeout 10 docker exec "$vm" python3 -c "import os, sys; os.close(os.open(sys.argv[1], os.O_WRONLY))" "$frames/fifo" || true
   timeout 120 docker wait "$enc" >/dev/null 2>&1 || docker rm -f "$enc" >/dev/null 2>&1 || true
   cp "$host/t0.txt" "$out/t0.txt"
   cp "$host/take.mkv" "$out/take.mkv"
