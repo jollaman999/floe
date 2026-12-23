@@ -5821,11 +5821,21 @@ impl SettingsApp {
                 note(ui, t(T::LayoutHelp));
                 ui.add_space(2.0);
                 self.draw_canvas(ui);
-                let mut note = t(T::ClientSizeNote).to_string();
-                if self.monitors_as_one {
-                    note = format!("{note} {}", t(T::MonitorsAsOneNote));
+                let screens = &self.form.screens;
+                let unknown = (0..screens.len()).any(|i| {
+                    layout::shape_of(screens, i, &self.client_shapes)
+                        .is_none_or(|list| list.is_empty())
+                });
+                let mut notes = Vec::new();
+                if unknown {
+                    notes.push(t(T::ClientSizeNote));
                 }
-                self::note(ui, &note);
+                if self.monitors_as_one {
+                    notes.push(t(T::MonitorsAsOneNote));
+                }
+                if !notes.is_empty() {
+                    self::note(ui, &notes.join(" "));
+                }
                 if let Some(e) = error_of("layout") {
                     ui.colored_label(ui.visuals().error_fg_color, e);
                 }
@@ -11744,6 +11754,30 @@ mod tests {
         assert!(
             labels[1].0.contains("Monitor 2") || labels[1].1.contains(&"Monitor 2".to_string())
         );
+        remove(&path, &dir);
+    }
+
+    #[test]
+    fn the_size_note_shows_only_while_a_client_has_not_said_its_monitors() {
+        let (path, dir) = temp_conf("size-note");
+        let shown = |ctx: &egui::Context, app: &mut SettingsApp| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(WINDOW_SIZE[0], WINDOW_SIZE[1]),
+                )),
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| layout(app, ui));
+            out.shapes
+                .iter()
+                .any(|c| has_text(&c.shape, "its real size is known"))
+        };
+        let (ctx, mut app) = left_app(&path, desk_shapes());
+        assert!(!shown(&ctx, &mut app));
+        app.give_client_shapes(Vec::new());
+        shown(&ctx, &mut app);
+        assert!(shown(&ctx, &mut app));
         remove(&path, &dir);
     }
 
