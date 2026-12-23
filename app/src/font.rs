@@ -44,11 +44,14 @@ fn fc_lang(lang: Lang) -> &'static str {
 
 /// Reads what `fc-match -f '%{file}\n%{index}\n%{lang}'` printed. None
 /// when the best match does not cover `fc_lang`: fontconfig answers with
-/// some font even when none has the script.
+/// some font even when none has the script. For a named instance of a
+/// variable font fontconfig puts the instance in the index's upper 16 bits
+/// (openSUSE's NotoSansCJKkr-VF.otf comes as 262144, instance 4 of face 0):
+/// the face is the lower 16, and the font parser refuses the whole number.
 pub fn parse_fc_match(out: &str, fc_lang: &str) -> Option<FontFile> {
     let mut lines = out.splitn(3, '\n');
     let file = lines.next()?.trim();
-    let index = lines.next()?.trim().parse().ok()?;
+    let index = lines.next()?.trim().parse::<u32>().ok()? & 0xffff;
     let covers = lines
         .next()
         .unwrap_or("")
@@ -308,6 +311,20 @@ mod tests {
         assert_eq!(parse_fc_match("", "ko"), None);
         assert_eq!(parse_fc_match("/a.ttf\nx\nko", "ko"), None);
         assert_eq!(parse_fc_match("\n0\nko", "ko"), None);
+    }
+
+    #[test]
+    fn a_variable_font_s_named_instance_is_read_as_its_face() {
+        let out = "/usr/share/fonts/truetype/NotoSansCJKkr-VF.otf\n262144\nko";
+        assert_eq!(
+            parse_fc_match(out, "ko"),
+            Some(FontFile::new(
+                "/usr/share/fonts/truetype/NotoSansCJKkr-VF.otf",
+                0
+            ))
+        );
+        let ttc = "/usr/share/fonts/x/NotoSansCJK-VF.ttc\n196609\nko";
+        assert_eq!(parse_fc_match(ttc, "ko").map(|f| f.index), Some(1));
     }
 
     #[test]
