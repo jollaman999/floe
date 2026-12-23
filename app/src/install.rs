@@ -1620,6 +1620,61 @@ fn remove(p: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Removes the installed program at `bin`. Windows does not let the program
+/// this process runs go (the settings window's Uninstall, or `floe
+/// uninstall` of the installed program itself): it is moved aside, as an
+/// update moves a running copy ([`crate::update::clean_old`]), and a
+/// PowerShell takes it away once this process has ended.
+#[cfg(windows)]
+fn remove_program(bin: &Path) -> std::io::Result<()> {
+    match remove(bin) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && runs_here(bin) => {
+            let aside = bin.with_extension("old.exe");
+            let _ = fs::remove_file(&aside);
+            fs::rename(bin, &aside)?;
+            if let Err(e) = remove_after_exit(&aside) {
+                eprintln!("floe: {} stays: {e}", aside.display());
+            }
+            Ok(())
+        }
+        r => r,
+    }
+}
+
+/// Whether this process runs the program at `bin`.
+#[cfg(windows)]
+fn runs_here(bin: &Path) -> bool {
+    let canon = |p: &Path| fs::canonicalize(p).ok();
+    proto::exe::current_exe().is_ok_and(|me| canon(&me).is_some() && canon(&me) == canon(bin))
+}
+
+/// Starts a PowerShell without a window that removes the file at `path`
+/// once this process has ended. It gets a console of its own, which
+/// PowerShell needs, but none of this process's standard handles.
+#[cfg(windows)]
+fn remove_after_exit(path: &Path) -> std::io::Result<()> {
+    use std::process::Stdio;
+    let script = remove_after_exit_script(std::process::id(), path);
+    hidden("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(drop)
+}
+
+/// The PowerShell that waits for the process `pid` to end and removes the
+/// file at `path`.
+#[cfg(any(windows, test))]
+fn remove_after_exit_script(pid: u32, path: &Path) -> String {
+    format!(
+        "Wait-Process -Id {pid} -ErrorAction SilentlyContinue; \
+         Remove-Item -LiteralPath {} -Force -ErrorAction SilentlyContinue",
+        crate::service::ps_quoted(&path.display().to_string())
+    )
+}
+
 /// Removes the folder `p` and what is in it, if it is there.
 fn remove_dir(p: &Path) -> std::io::Result<()> {
     match fs::remove_dir_all(p) {
@@ -2687,11 +2742,6 @@ fn do_uninstall(purge: bool) -> Vec<(Part, Result<(), Error>)> {
     ));
     out.push((Part::NotificationName, said(forget_app_id())));
     out.push((Part::NotificationIcon, said(remove(&paths::icon()))));
-    // A package's program goes with the package.
-    if managed().is_none() {
-        out.push((Part::Program, said(remove(&paths::bin()))));
-        let _ = remove(&paths::version());
-    }
     // Asks for UAC only when the service is there.
     out.push((
         Part::Helper,
@@ -2708,6 +2758,12 @@ fn do_uninstall(purge: bool) -> Vec<(Part, Result<(), Error>)> {
     let (found, gone) = uninstall_firewall();
     if powershell(&found, false).unwrap_or(false) {
         let _ = powershell(&gone, true);
+    }
+    // A package's program goes with the package. Last: the steps before
+    // run this program as administrator, which may be the one going.
+    if managed().is_none() {
+        out.push((Part::Program, said(remove_program(&paths::bin()))));
+        let _ = remove(&paths::version());
     }
     out
 }
@@ -3988,6 +4044,25 @@ mod firewall_tests {
         assert_eq!(argv(r#""a\\" b"#), [r"a\", "b"]);
         assert_eq!(argv(r"a\\b"), [r"a\\b"]);
         assert_eq!(ps_unquoted("'it''s' x"), ("it's".to_string(), " x"));
+    }
+
+    #[test]
+    fn the_program_moved_aside_is_removed_once_this_process_ends() {
+        assert_eq!(
+            remove_after_exit_script(
+                4242,
+                Path::new(r"C:\Users\O'Neil\AppData\Local\floe\floe.old.exe")
+            ),
+            "Wait-Process -Id 4242 -ErrorAction SilentlyContinue; \
+             Remove-Item -LiteralPath 'C:\\Users\\O''Neil\\AppData\\Local\\floe\\floe.old.exe' \
+             -Force -ErrorAction SilentlyContinue"
+        );
+        // The name an update moves a running copy aside to, which the next
+        // start of a Floe there takes away too.
+        assert_eq!(
+            Path::new(r"C:\f\floe.exe").with_extension("old.exe"),
+            Path::new(r"C:\f\floe.old.exe")
+        );
     }
 
     #[test]
