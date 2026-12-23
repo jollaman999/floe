@@ -6051,7 +6051,8 @@ impl SettingsApp {
                         let name = |n: Option<usize>| match n {
                             None => t(T::WholeDesktop).to_string(),
                             Some(i) => {
-                                let mut s = T::Monitor.text(lang).replace("{n}", &(i + 1).to_string());
+                                let mut s =
+                                    T::Monitor.text(lang).replace("{n}", &(i + 1).to_string());
                                 match monitors.get(i) {
                                     Some(m) if m.primary => {
                                         s = format!("{s} ({})", t(T::Primary));
