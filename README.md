@@ -230,7 +230,10 @@ is lowest at both the median and the 99th percentile.
      windows run as administrator. Floe works without it, and you can install
      it later from the settings window.
    - macOS: allow Floe under System Settings > Privacy & Security >
-     Accessibility, and on a server under Input Monitoring too.
+     Accessibility, and on a server under Input Monitoring too. On macOS 15
+     and later, also allow Floe when macOS asks to find devices on the local
+     network (Privacy & Security > Local Network); without it Floe cannot
+     connect.
    - macOS server with the firewall on: macOS asks once for an administrator
      password to let Floe in.
 
