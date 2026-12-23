@@ -37,7 +37,8 @@ Floe runs as server and client on:
   up. Tried on Sway, and the client on Hyprland.
 - Linux X11 sessions (Xfce, Cinnamon, MATE and others). Tried on virtual X
   displays.
-- macOS: built and unit tested in CI, not yet tried on a real Mac.
+- macOS 15 and 26: tried in virtual machines as a client, and on 15 as a
+  server too, and used on a Mac as the client of a Windows server.
 
 A server takes several clients at once. Floe has its own protocol and does
 not work with Synergy, Deskflow or Input Leap.
