@@ -176,6 +176,57 @@ pub struct Engine {
     lock: &'static AtomicBool,
 }
 
+/// Whether the input went to another desktop than the capture's (Ctrl+Alt+Del,
+/// a UAC prompt), whose keys and buttons the hooks do not see.
+#[derive(Debug, Default)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct Desktop {
+    away: bool,
+}
+
+/// The desktop that gets the input, as `OpenInputDesktop` tells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum InputDesktop {
+    Named(String),
+    /// This process may not open it: a secure one.
+    Denied,
+    /// Not told, for another reason.
+    Unknown,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl Desktop {
+    /// Whether the input is on the capture's desktop, `own`; `None` when
+    /// that cannot be told. It is where the cursor's place can be read
+    /// (`cursor`). That it cannot be read may be a passing failure, so only
+    /// the input desktop (`input`, asked for then alone) says it is
+    /// elsewhere.
+    pub fn here(cursor: bool, own: &str, input: impl FnOnce() -> InputDesktop) -> Option<bool> {
+        if cursor {
+            return Some(true);
+        }
+        match input() {
+            InputDesktop::Denied => Some(false),
+            InputDesktop::Named(n) if !n.eq_ignore_ascii_case(own) => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Takes whether the input is on the capture's desktop now (`here`, see
+    /// [`Desktop::here`]; not known: as it was), and whether Windows just
+    /// told of a switch (`switched`). Returns whether
+    /// releases may have gone unseen and what is held is to be let go of
+    /// (see [`Engine::let_go_unseen`]): once as the input goes away, or at a
+    /// switch told of only once it is back. Not at the return from an
+    /// absence seen before: what is held then was pressed since.
+    pub fn look(&mut self, switched: bool, here: Option<bool>) -> bool {
+        let was_away = self.away;
+        self.away = here.map_or(was_away, |here| !here);
+        !was_away && (switched || self.away)
+    }
+}
+
 /// How long after a crossing a file drag the source reports is still
 /// carried over. Where the capture does not see the local press (InputCapture
 /// starts at the barrier), the compositor may tell the drop target strip
@@ -1146,6 +1197,32 @@ impl Engine {
         }
     }
 
+    /// The input was on another desktop, where the capture does not see keys
+    /// and buttons go up (see [`Desktop::look`]): lets go of everything held
+    /// on the client, and calls off a drag carried there so its button-up
+    /// does not drop. Returns whether anything was held.
+    ///
+    /// All of it, not only what is up by now: a press the hook swallowed
+    /// never gets into the key state Windows keeps, so `GetAsyncKeyState`
+    /// has every one of these up. One still down has to be pressed again
+    /// (the last key pressed is by its auto repeat), and its release goes on
+    /// to the server's own system. No
+    /// later release is waited for, not those of [`Engine::release_held`]
+    /// either: one that went unseen would swallow the key's next press.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn let_go_unseen(&mut self, out: &mut Vec<Out>) -> bool {
+        if !self.is_remote() {
+            return false;
+        }
+        let held = !self.held_keys.is_empty() || self.held_buttons != 0;
+        self.late_drag = None;
+        self.cancel_carried(out);
+        self.release_held(false, out);
+        self.orphan_keys.clear();
+        self.orphan_buttons = 0;
+        held
+    }
+
     /// Comes back to the server, if remote, while the server's session is
     /// locked or not at the console. Each event does this first; the
     /// capture calls it too when it learns of the lock.
@@ -1288,6 +1365,180 @@ pub(crate) mod tests {
         let mut out = Vec::new();
         assert!(e.on_local_move(&hit(1919, 540), &mut out));
         (e, out)
+    }
+
+    #[test]
+    fn what_went_up_on_another_desktop_is_let_go_of_on_the_client() {
+        const VK_LMENU: u32 = 0xA4;
+        let (mut e, mut out) = entered();
+        out.clear();
+        // Ctrl+Alt+Del: the presses are seen, the releases are not.
+        assert!(e.on_key(VK_LCONTROL, 0x1D, false, true, &mut out));
+        assert!(e.on_key(VK_LMENU, 0x38, false, true, &mut out));
+        assert!(e.on_button(BUTTON_RIGHT, true, &mut out));
+        out.clear();
+        assert!(e.let_go_unseen(&mut out));
+        assert_eq!(
+            out,
+            [
+                Out::Send(Msg::Key {
+                    code: 56,
+                    down: false
+                }),
+                Out::Send(Msg::Key {
+                    code: 29,
+                    down: false
+                }),
+                Out::Send(Msg::Button {
+                    button: BUTTON_RIGHT,
+                    down: false
+                }),
+            ]
+        );
+        assert!(e.is_remote(), "the cursor stays on the client");
+        out.clear();
+        assert!(!e.let_go_unseen(&mut out), "nothing held any more");
+        assert!(out.is_empty());
+        // The next press of each goes to the client as any other.
+        assert!(e.on_key(VK_LCONTROL, 0x1D, false, true, &mut out));
+        assert!(e.on_button(BUTTON_RIGHT, true, &mut out));
+        assert_eq!(
+            out,
+            [
+                Out::Send(Msg::Key {
+                    code: 29,
+                    down: true
+                }),
+                Out::Send(Msg::Button {
+                    button: BUTTON_RIGHT,
+                    down: true
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_carried_drag_is_called_off_before_its_unseen_button_up() {
+        let d = drag_state(true);
+        let mut e = single(RIGHT, CLIENT).with_drag(d.clone());
+        let mut out = Vec::new();
+        assert!(!e.on_button(BUTTON_LEFT, true, &mut out));
+        d.set_files(vec!["/src/a.txt".into()]);
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        out.clear();
+        assert!(e.let_go_unseen(&mut out));
+        assert_eq!(
+            out,
+            [
+                Out::Send(Msg::DragCancel { transfer_id: 100 }),
+                Out::Send(Msg::Button {
+                    button: BUTTON_LEFT,
+                    down: false
+                }),
+            ]
+        );
+        assert_eq!(e.drag_buttons(), 0);
+        assert!(e.is_remote());
+    }
+
+    #[test]
+    fn a_release_unseen_after_crossing_to_another_client_swallows_no_later_press() {
+        let (mut e, _s) = row();
+        let mut out = Vec::new();
+        assert!(e.on_local_move(&hit(1919, 300), &mut out));
+        assert!(e.on_key(VK_A, 0x1E, false, true, &mut out));
+        // Over to the next client with the key held: its release is waited
+        // for, and goes up on another desktop.
+        e.on_raw_motion(1919, 0, &mut out);
+        e.on_raw_motion(1, 0, &mut out);
+        assert_eq!(e.orphan_keys, [VK_A]);
+        e.let_go_unseen(&mut out);
+        out.clear();
+        assert!(e.on_key(VK_A, 0x1E, false, true, &mut out));
+        assert_eq!(
+            out,
+            [Out::Send(Msg::Key {
+                code: 30,
+                down: true
+            })]
+        );
+    }
+
+    #[test]
+    fn nothing_is_let_go_of_while_the_cursor_is_on_the_server() {
+        let mut e = single(RIGHT, CLIENT);
+        let mut out = Vec::new();
+        assert!(!e.on_key(VK_A, 0x1E, false, true, &mut out));
+        assert!(!e.let_go_unseen(&mut out));
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_trip_to_another_desktop_lets_go_once() {
+        // Looked at each second, no switch: never.
+        let mut d = Desktop::default();
+        let (here, away) = (Some(true), Some(false));
+        assert!(!d.look(false, here));
+        assert!(!d.look(false, here));
+        // Told of both ways.
+        assert!(d.look(true, away));
+        assert!(!d.look(false, away));
+        assert!(!d.look(false, None), "still away");
+        assert!(!d.look(true, here), "held since the return");
+        assert!(!d.look(false, here));
+        // Not told of: seen by the look.
+        assert!(d.look(false, away));
+        assert!(!d.look(false, here));
+        // Back before the switch away was looked at.
+        assert!(d.look(true, here));
+        assert!(!d.look(false, here));
+        // Told of, and where the input is cannot be told.
+        assert!(d.look(true, None));
+    }
+
+    #[test]
+    fn a_cursor_that_cannot_be_read_once_lets_go_of_nothing() {
+        let named = |n: &str| InputDesktop::Named(n.into());
+        let here = |cursor, input| Desktop::here(cursor, "Default", || input);
+        assert_eq!(here(true, InputDesktop::Denied), Some(true));
+        assert_eq!(here(false, InputDesktop::Denied), Some(false));
+        assert_eq!(here(false, named("Winlogon")), Some(false));
+        for input in [named("Default"), named("default"), InputDesktop::Unknown] {
+            assert_eq!(here(false, input.clone()), None, "{input:?}");
+            let mut d = Desktop::default();
+            assert!(!d.look(false, here(false, input.clone())), "{input:?}");
+            assert!(!d.look(false, here(false, input)));
+            assert!(d.look(false, here(false, InputDesktop::Denied)));
+        }
+        // Where it can be read, the desktop is not asked for.
+        let asked = Desktop::here(true, "Default", || unreachable!("asked for"));
+        assert_eq!(asked, Some(true));
+    }
+
+    #[test]
+    fn lines_logged_in_a_hook_go_to_the_captures_log() {
+        let s = shared(vec![Placement {
+            split: Some(1),
+            ..Placement::unnamed(Side::Right)
+        }]);
+        let mut e = Engine::new(s.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::log_through(Some(tx));
+        s.live.set(
+            0,
+            Some(Present {
+                id: 1,
+                size: CLIENT,
+                scale_pct: 100,
+                monitors: Monitors::default(),
+            }),
+        );
+        let mut out = Vec::new();
+        e.on_local_move(&[], &mut out);
+        crate::log_through(None);
+        let lines: Vec<String> = rx.try_iter().collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("cannot be split at 1"), "{lines:?}");
     }
 
     #[test]

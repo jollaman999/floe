@@ -40,22 +40,23 @@ use windows_sys::Win32::UI::Input::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    EVENT_SYSTEM_FOREGROUND, FindWindowExW, GetClassNameW, GetCursorPos, GetMessageW,
-    GetSystemMetrics, GetWindowThreadProcessId, HC_ACTION, HHOOK, HWND_MESSAGE, HWND_TOPMOST,
-    IsWindow, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, LLKHF_UP, LWA_ALPHA, MA_NOACTIVATE,
-    MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, PostMessageW, PostThreadMessageW, RegisterClassExW,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_REMOTESESSION, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor, SetCursorPos, SetLayeredWindowAttributes,
-    SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, UnregisterClassW,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_INPUT, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WM_WTSSESSION_CHANGE,
-    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WindowFromPoint, XBUTTON1, XBUTTON2,
+    EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND, FindWindowExW, GetClassNameW,
+    GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowThreadProcessId, HC_ACTION, HHOOK,
+    HWND_MESSAGE, HWND_TOPMOST, IsWindow, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, LLKHF_UP,
+    LWA_ALPHA, MA_NOACTIVATE, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, PostMessageW,
+    PostThreadMessageW, RegisterClassExW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_REMOTESESSION,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor,
+    SetCursorPos, SetLayeredWindowAttributes, SetTimer, SetWindowPos, SetWindowsHookExW,
+    ShowWindow, UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WINEVENT_OUTOFCONTEXT, WM_APP, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WM_WTSSESSION_CHANGE, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WindowFromPoint, XBUTTON1, XBUTTON2,
 };
 
 use crate::edge::Rect;
-use crate::engine::{Engine, Out};
+use crate::engine::{Desktop, Engine, InputDesktop, Out};
 use crate::helper::{self, Answer, INJECTED, INJECTED_SINK};
 use crate::layout::{self, Entry, Plan, Root};
 use crate::pointer::{self, Anchor};
@@ -286,12 +287,12 @@ fn follow_helper(remote: bool, again: bool) {
         let mut l = l.borrow_mut();
         let (linked, raised) = (l.linked(), l.raised);
         let relay = helper::relay_wanted(linked, raised, remote);
-        if relay != l.relay {
         if let Some(on) = helper::relay_post(relay, l.relay, again)
             && !l.agent.is_null()
         {
             unsafe { PostMessageW(l.agent, helper::RELAY, l.token, on as LPARAM) };
         }
+        if relay != l.relay {
             l.relay = relay;
             lines.push(if relay {
                 "a window above this process's integrity level is in front: the input helper hands on the input while the cursor is on the client".to_string()
@@ -425,6 +426,10 @@ struct Ctx {
     /// Where the mouse hook last saw the server's cursor while local, or
     /// the cursor was put on leaving a client (see [`Ctx::check_unseen`]).
     local_pt: Option<(i32, i32)>,
+    /// Whether the input is on another desktop (see [`follow_desktop`]).
+    desktop: Desktop,
+    /// The name of this thread's desktop.
+    own_desktop: String,
 }
 
 /// A call for the server sink, queued by the hooks.
@@ -1429,6 +1434,7 @@ unsafe extern "system" fn wnd_proc(
             if remote == Some(true) {
                 rehook_keyboard();
             }
+            follow_desktop(false);
             look_for_helper(remote == Some(true));
             return 0;
         }
@@ -1540,6 +1546,108 @@ unsafe extern "system" fn foreground_changed(
     if with_ctx(|c| c.engine.is_remote()) == Some(true) {
         rehook_keyboard();
     }
+}
+
+/// The input went to another desktop (Ctrl+Alt+Del, a UAC prompt), or came
+/// back.
+unsafe extern "system" fn desktop_switched(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    follow_desktop(true);
+}
+
+/// The desktop that gets the input. Asked for from the message loop only, not
+/// from the hooks.
+fn input_desktop() -> InputDesktop {
+    const DESKTOP_READOBJECTS: u32 = 1;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenInputDesktop(flags: u32, inherit: i32, access: u32) -> *mut c_void;
+        fn CloseDesktop(desk: *mut c_void) -> i32;
+    }
+    // SAFETY: plain calls; the handle is closed here.
+    unsafe {
+        let desk = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+        if desk.is_null() {
+            return match std::io::Error::last_os_error().raw_os_error() {
+                Some(ERROR_ACCESS_DENIED) => InputDesktop::Denied,
+                _ => InputDesktop::Unknown,
+            };
+        }
+        let name = desktop_name(desk);
+        CloseDesktop(desk);
+        name.map_or(InputDesktop::Unknown, InputDesktop::Named)
+    }
+}
+
+/// The name of this thread's desktop, `Default` when Windows does not tell.
+fn own_desktop() -> String {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetThreadDesktop(thread: u32) -> *mut c_void;
+    }
+    // SAFETY: plain calls; this handle is not to be closed.
+    let desk = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+    desktop_name(desk).unwrap_or_else(|| "Default".into())
+}
+
+/// The name of the open desktop `desk`.
+fn desktop_name(desk: *mut c_void) -> Option<String> {
+    const UOI_NAME: i32 = 2;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetUserObjectInformationW(
+            object: *mut c_void,
+            index: i32,
+            info: *mut c_void,
+            len: u32,
+            needed: *mut u32,
+        ) -> i32;
+    }
+    let mut buf = [0u16; 256];
+    let mut needed = 0u32;
+    // SAFETY: the buffer is as long as said; a bad handle fails the call.
+    let ok = unsafe {
+        GetUserObjectInformationW(
+            desk,
+            UOI_NAME,
+            buf.as_mut_ptr().cast(),
+            size_of::<[u16; 256]>() as u32,
+            &mut needed,
+        )
+    };
+    let len = buf.iter().position(|&c| c == 0)?;
+    (ok != 0).then(|| String::from_utf16_lossy(&buf[..len]))
+}
+
+/// Looks at whether the input is on this thread's desktop (see
+/// [`Desktop::here`]), and lets go on the client of what may have gone up
+/// elsewhere (see [`Desktop::look`]). `switched`: Windows told of a switch;
+/// else at the timer, in case it did not.
+fn follow_desktop(switched: bool) {
+    warp(
+        with_ctx(|c| {
+            let here = Desktop::here(cursor_pos().is_some(), &c.own_desktop, input_desktop);
+            if !c.desktop.look(switched, here) {
+                return None;
+            }
+            if c.engine.let_go_unseen(&mut c.out) {
+                c.log(
+                    "the input went to another desktop: let go of the keys and buttons held on the client"
+                        .into(),
+                );
+            }
+            c.flush()
+        })
+        .flatten(),
+    );
 }
 
 enum RawMove {
@@ -1716,6 +1824,8 @@ struct Resources {
     raw_registered: bool,
     /// Tells us when another window comes to the front.
     foreground: HWINEVENTHOOK,
+    /// Tells us when the input goes to another desktop or comes back.
+    desktop: HWINEVENTHOOK,
     /// The window gets the session's notifications (`WM_WTSSESSION_CHANGE`).
     session_notes: bool,
 }
@@ -1756,6 +1866,7 @@ impl Resources {
             hwnd,
             raw_registered: false,
             foreground: null_mut(),
+            desktop: null_mut(),
             session_notes: false,
         };
         if hwnd.is_null() {
@@ -1817,6 +1928,17 @@ impl Resources {
                 WINEVENT_OUTOFCONTEXT,
             )
         };
+        self.desktop = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_DESKTOPSWITCH,
+                EVENT_SYSTEM_DESKTOPSWITCH,
+                null_mut(),
+                Some(desktop_switched),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        };
         Ok(())
     }
 }
@@ -1834,6 +1956,9 @@ impl Drop for Resources {
             }
             if !self.foreground.is_null() {
                 UnhookWinEvent(self.foreground);
+            }
+            if !self.desktop.is_null() {
+                UnhookWinEvent(self.desktop);
             }
             let veil = VEIL.with(|v| v.replace(null_mut()));
             if !veil.is_null() {
@@ -1910,6 +2035,8 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
             sink: p.sink,
             sink_out: Vec::new(),
             local_pt: cursor_pos(),
+            desktop: Desktop::default(),
+            own_desktop: own_desktop(),
         })
     });
     if let Err(e) = res.hook() {
