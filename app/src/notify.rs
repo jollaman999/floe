@@ -103,7 +103,7 @@ pub enum UpdateNote {
     },
     /// Installing `.0` started.
     Updating(String),
-    /// The installed Floe was updated to `.0`, this one started by hand.
+    /// Floe was updated to `.0`, this one.
     Updated(String),
     /// Installing failed: why.
     Failed(crate::update::Error),
@@ -1768,8 +1768,9 @@ enum Msg {
     TakenOver(server::Takeover),
     /// A notification about updates.
     Update(UpdateNote),
-    /// A notification about updates, told on the sender once shown.
-    UpdateShown(UpdateNote, Sender<()>),
+    /// A notification about updates; whether it was shown is told on the
+    /// sender.
+    UpdateShown(UpdateNote, Sender<bool>),
     /// A note of its own (title, text), told on the sender once shown.
     #[cfg_attr(windows, allow(dead_code))]
     Said(String, String, Sender<()>),
@@ -1900,27 +1901,25 @@ pub fn taken_over(t: server::Takeover) {
 }
 
 /// Tells of updates ([`UpdateNote`]), whatever `notify` is: the settings
-/// turn them off with `update_check`.
+/// turn off looking for them, and what that finds, with `update_check`.
 pub fn update(n: UpdateNote) {
     if let Some(tx) = lock(&TO_THREAD).as_ref() {
         let _ = tx.send(Msg::Update(n));
     }
 }
 
-/// Says that the installed Floe was updated to `version` by this one,
-/// started by hand, whatever `notify` is, and waits a moment at most for it
-/// to be shown: the process ends next.
-pub fn updated(version: String) {
+/// Says that Floe was updated to `version`, whatever `notify` and
+/// `update_check` are: it is what came of an update the user asked for.
+/// Waits until it is shown; false when it could not be (no notification
+/// service yet, say).
+pub fn updated(version: String) -> bool {
     let (done, shown) = mpsc::channel();
     let Some(tx) = lock(&TO_THREAD).clone() else {
-        return;
+        return false;
     };
-    if tx
-        .send(Msg::UpdateShown(UpdateNote::Updated(version), done))
+    tx.send(Msg::UpdateShown(UpdateNote::Updated(version), done))
         .is_ok()
-    {
-        let _ = shown.recv_timeout(SHOWN_WAIT);
-    }
+        && shown.recv().unwrap_or(false)
 }
 
 /// The text of the tray's entry that updates to Floe `version`, in `lang`.
@@ -1946,6 +1945,7 @@ fn offer_pressed(o: Offer) {
 
 /// Longest wait for a notification told just before the process ends to
 /// be shown.
+#[cfg(not(windows))]
 const SHOWN_WAIT: Duration = Duration::from_secs(5);
 
 /// Says that a window of Floe could not open (`title`, `body`), whatever
@@ -1976,17 +1976,24 @@ pub trait Backend {
 
     /// Shows a notification about updates, with its button where the
     /// system can show one; in place of the one before with the same
-    /// button, if any. Without one here, a note.
-    fn offer(&mut self, o: &Offered) {
-        let s = Show::Note {
-            title: o.title.clone(),
-            body: o.body.clone(),
-            kind: Kind::Done,
-            copy: None,
-            amount: String::new(),
-            group: None,
-        };
-        self.show(&s, "");
+    /// button, if any. Without one here, a note. False when it was not
+    /// shown and may be later.
+    fn offer(&mut self, o: &Offered) -> bool {
+        self.show(&plain(o), "");
+        true
+    }
+}
+
+/// `o` as a note without its button.
+#[cfg_attr(any(target_os = "linux", windows), allow(dead_code))]
+fn plain(o: &Offered) -> Show {
+    Show::Note {
+        title: o.title.clone(),
+        body: o.body.clone(),
+        kind: Kind::Done,
+        copy: None,
+        amount: String::new(),
+        group: None,
     }
 }
 
@@ -2036,10 +2043,11 @@ fn run(rx: Receiver<Msg>, mut backend: Box<dyn Backend>, cancel: impl Fn(u64)) {
                 backend.show(&planner.remote_session(), planner.cancel_text())
             }
             Some(Msg::TakenOver(t)) => backend.show(&planner.taken_over(&t), planner.cancel_text()),
-            Some(Msg::Update(n)) => backend.offer(&planner.update_note(&n)),
-            Some(Msg::UpdateShown(n, done)) => {
+            Some(Msg::Update(n)) => {
                 backend.offer(&planner.update_note(&n));
-                let _ = done.send(());
+            }
+            Some(Msg::UpdateShown(n, done)) => {
+                let _ = done.send(backend.offer(&planner.update_note(&n)));
             }
             Some(Msg::Said(title, body, done)) => {
                 let s = Show::Note {
@@ -2672,6 +2680,11 @@ mod backend {
         cancel_id(key)
     }
 
+    /// Whether the call failed with no answer in time ([`ANSWER`]).
+    fn unanswered(e: &zbus::Error) -> bool {
+        matches!(e, zbus::Error::InputOutput(e) if e.kind() == std::io::ErrorKind::TimedOut)
+    }
+
     impl Bus {
         /// Closes the progress a run before left on screen ([`left_path`]).
         fn close_left(&mut self) {
@@ -2970,10 +2983,21 @@ mod backend {
             PACE_LINUX
         }
 
-        fn offer(&mut self, o: &Offered) {
+        fn offer(&mut self, o: &Offered) -> bool {
             let Some(conn) = self.conn() else {
-                return;
+                return false;
             };
+            // Asked first: the bus keeps a `Notify` for a server still
+            // starting (at login), which shows it after the wait for its
+            // answer is over, and once more when it is sent again.
+            if self.server.is_none()
+                && let Err(e) =
+                    conn.call_method(Some(DEST), PATH, Some(DEST), "GetCapabilities", &())
+                && unanswered(&e)
+            {
+                self.fail(e);
+                return false;
+            }
             let server = self.server(&conn);
             let replaces = lock(&self.offers)
                 .iter()
@@ -3012,8 +3036,14 @@ mod backend {
                     offers.push((o.about, id));
                     drop(offers);
                     self.failed = false;
+                    true
                 }
-                Err(e) => self.fail(e),
+                Err(e) => {
+                    // A server that answered before has it, and is slow.
+                    let has_it = unanswered(&e);
+                    self.fail(e);
+                    has_it
+                }
             }
         }
     }
@@ -3436,10 +3466,10 @@ mod backend {
             self.left.note(on);
         }
 
-        fn offer(&mut self, o: &Offered) {
+        fn offer(&mut self, o: &Offered) -> bool {
             if let Some(t) = &mut self.toasts {
                 match t.offer(o) {
-                    Ok(()) => return,
+                    Ok(()) => return true,
                     Err(e) => {
                         eprintln!(
                             "floe: no toasts from now on, notifications go to the tray icon: {e}"
@@ -3448,19 +3478,28 @@ mod backend {
                     }
                 }
             }
-            if !tray::balloon(&o.title, &o.body, false, false) {
+            let shown = tray::balloon(&o.title, &o.body, false, false);
+            if !shown {
                 eprintln!(
                     "floe: notification not shown (no tray icon): {}: {}",
                     o.title, o.body
                 );
             }
+            shown
         }
     }
 }
 
 #[cfg(target_os = "macos")]
 mod backend {
-    use super::{Backend, Call, Group, OnCancel, OnScreen, Show, cancel_of};
+    use std::time::{Duration, Instant};
+
+    use super::{Backend, Call, Group, Offered, OnCancel, OnScreen, Show, cancel_of, plain};
+
+    /// How long a notification about updates waits for the notification
+    /// center to say whether Floe's are allowed: at once when the user
+    /// answered before.
+    const ASK_WAIT: Duration = Duration::from_secs(3);
 
     /// Run from Floe.app, the notification center (`center`): a copy's
     /// progress comes with a button that calls the copy off. Elsewhere, or
@@ -3476,6 +3515,8 @@ mod backend {
         center: Option<center::Center>,
         /// The notes of failures counted, and their identifiers.
         runs: Vec<(Group, String)>,
+        /// When the center was asked.
+        opened: Instant,
     }
 
     pub fn open(on_cancel: OnCancel) -> Box<dyn Backend + Send> {
@@ -3485,6 +3526,7 @@ mod backend {
             screen: OnScreen::default(),
             center: center::open(on_cancel, cancel),
             runs: Vec::new(),
+            opened: Instant::now(),
         })
     }
 
@@ -3551,6 +3593,17 @@ mod backend {
                     _ => {}
                 }
             }
+        }
+
+        fn offer(&mut self, o: &Offered) -> bool {
+            // Only just started: the center has not answered yet. Nothing
+            // but an update done is told this early, and that is told again.
+            if self.center.as_ref().is_some_and(|c| c.asking()) && self.opened.elapsed() < ASK_WAIT
+            {
+                return false;
+            }
+            self.show(&plain(o), "");
+            true
         }
     }
 
@@ -3966,6 +4019,11 @@ mod backend {
             /// Whether the user allows Floe's notifications.
             pub fn allowed(&self) -> bool {
                 ALLOWED.load(Ordering::Acquire) == YES
+            }
+
+            /// Whether the user, or the center, has yet to say so.
+            pub fn asking(&self) -> bool {
+                ALLOWED.load(Ordering::Acquire) == ASKING
             }
 
             /// Registers the category of a copy's progress with a cancel

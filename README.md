@@ -363,6 +363,8 @@ notification say which side is behind.
 - Opening a newer downloaded Floe asks first. **Update** replaces the
   installed one (and the input helper, if on) and starts it; **Run this time**
   leaves the installed one alone.
+- However it was updated, Floe says so once in a notification when the new
+  version starts.
 - On Windows, the input helper is updated with Floe in one UAC prompt. If the
   helper alone is left behind, a notification offers to update it.
 - A Floe from the `.deb` or `.rpm` updates itself too: it downloads the new

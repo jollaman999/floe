@@ -1105,6 +1105,16 @@ fn move_profiles(path: &Path, text: &str) {
 /// beside it first (readable by its owner only on Unix), which then takes
 /// its place. Makes the folder when missing.
 pub fn write_file(path: &Path, text: &str) -> io::Result<()> {
+    write_whole(path, text, true)
+}
+
+/// [`write_file`], without waiting for the disk: a computer that goes down
+/// right after may leave the file empty. For one that can be done without.
+pub fn write_file_soon(path: &Path, text: &str) -> io::Result<()> {
+    write_whole(path, text, false)
+}
+
+fn write_whole(path: &Path, text: &str, sync: bool) -> io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
     let mut name = path.file_name().unwrap_or_default().to_os_string();
@@ -1119,7 +1129,10 @@ pub fn write_file(path: &Path, text: &str) -> io::Result<()> {
     }
     let written = open
         .open(&new)
-        .and_then(|mut f| io::Write::write_all(&mut f, text.as_bytes()).and_then(|()| f.sync_all()))
+        .and_then(|mut f| {
+            io::Write::write_all(&mut f, text.as_bytes())?;
+            if sync { f.sync_all() } else { Ok(()) }
+        })
         .and_then(|()| fs::rename(&new, path));
     if written.is_err() {
         let _ = fs::remove_file(&new);
@@ -1156,6 +1169,7 @@ pub fn save_value(path: &Path, key: &str, value: &str) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
+    crate::update_check::before_settings(path);
     let old = match fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
@@ -2022,9 +2036,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::metadata(&path).unwrap().permissions().mode() & 0o777
         };
-        fs::remove_file(&path).unwrap();
-        fs::remove_dir(dir.join("floe")).unwrap();
-        fs::remove_dir(&dir).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
         assert_eq!(cfg.secret.as_deref(), Some(OTHER));
         assert_eq!(cfg.side, Some(Side::Top));
         #[cfg(unix)]

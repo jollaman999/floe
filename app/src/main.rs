@@ -475,7 +475,8 @@ fn run_set_up() -> ExitCode {
 /// window does: the running server or client quits for it, and the input
 /// helper, when it is on and behind, is put in place too (one
 /// administrator approval; declined, it stays behind and the settings
-/// window says so). A notification says it is done. Cancel ends here.
+/// window says so). The one started there says in a notification that it is
+/// done ([`update_check::started`]). Cancel ends here.
 /// `None` when it is not for this one, Run this time was chosen or the
 /// update did not go, and it goes on as before: an older one, the same
 /// build, a Floe a package manager keeps or copies going (Update asks
@@ -514,9 +515,6 @@ fn take_installed_place(role: &str) -> Option<ExitCode> {
             Err(p) => eprintln!("floe: the input helper was not updated: {p}"),
         }
     }
-    notify::start();
-    notify::apply_settings();
-    notify::updated(install::updated_to(install::OWN_VERSION, before.as_deref()));
     Some(ExitCode::SUCCESS)
 }
 
@@ -605,10 +603,13 @@ fn with_tray(
         env!("FLOE_COMMIT")
     );
     update::clean_old();
-    install::note_installed_version();
+    let replaced = install::note_installed_version();
     install::refresh_entries(command);
     install::allow_server(command);
     notify::start();
+    // The language first, for what is told at once.
+    notify::apply_settings();
+    update_check::started(replaced);
     if role == tray::Role::Server {
         let told = std::sync::Mutex::new(notify::Limiter::default());
         server::report_takeovers(move |t| {

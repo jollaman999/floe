@@ -2976,6 +2976,7 @@ pub fn save(path: &Path, form: &Form) -> Result<(), FormError> {
         if let Some((key, Some(v))) = changes.iter().find(|(_, v)| v.is_some()) {
             config::save_value(path, key, v).map_err(at)?;
         }
+        crate::update_check::before_settings(path);
         std::fs::write(path, &new).map_err(at)
     })();
     if written.is_err()
@@ -11115,6 +11116,7 @@ mod tests {
         let _ = std::fs::remove_file(path.with_file_name(config::KEY_FILE));
         let _ = std::fs::remove_file(path.with_file_name(config::PROFILES_FILE));
         let _ = std::fs::remove_file(path.with_file_name(crate::known_screens::FILE));
+        let _ = std::fs::remove_file(path.with_file_name(crate::update_check::FILE));
         let _ = std::fs::remove_dir(dir.join("floe"));
         let _ = std::fs::remove_dir(dir);
     }

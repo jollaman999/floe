@@ -1002,22 +1002,40 @@ fn version_in(text: &str) -> Option<String> {
 
 /// Writes this program's version beside it when it is the one Install put
 /// in place: run as a server or client starts, so the file follows an
-/// update that replaced the program too.
-pub fn note_installed_version() {
+/// update that replaced the program too. The version it said before, when
+/// that was another.
+pub fn note_installed_version() -> Option<String> {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
         let me = proto::exe::current_exe()
             .ok()
             .and_then(|e| fs::canonicalize(e).ok());
-        if managed().is_none()
-            && me.is_some()
-            && me == fs::canonicalize(paths::bin()).ok()
-            && let Err(e) = write_version()
-        {
-            eprintln!("floe: cannot write {}: {e}", paths::version().display());
+        if managed().is_none() && me.is_some() && me == fs::canonicalize(paths::bin()).ok() {
+            let before = installed_version();
+            match write_version() {
+                Ok(()) => return before.filter(|v| v != OWN_VERSION),
+                Err(e) => eprintln!("floe: cannot write {}: {e}", paths::version().display()),
+            }
+        }
+    }
+    None
+}
+
+/// Has the program about to be put in place of the installed one, of the
+/// version `before`, tell of the update as it starts. Called once the
+/// running one has quit: it writes the same file.
+fn note_replaced(before: Option<&str>) {
+    if managed().is_none() {
+        match before {
+            Some(v) => crate::update_check::ran(v),
+            None => crate::update_check::ran_unless_known(UNKNOWN_VERSION),
         }
     }
 }
+
+/// The version of an installed Floe from before the version file was
+/// written: older than any.
+const UNKNOWN_VERSION: &str = "0";
 
 /// Writes this program's version as the installed one's.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -1044,11 +1062,19 @@ fn install_and_start(role: &str) -> (Result<PathBuf, Error>, Option<Started>) {
     if !installed() {
         keep_role(role, false);
         return match do_install(role) {
-            Ok(at) => (Ok(at), Some(start(role))),
+            Ok(at) => {
+                // Installed, not updated, whatever ran here before.
+                crate::update_check::ran(OWN_VERSION);
+                (Ok(at), Some(start(role)))
+            }
             Err(e) => (Err(e), None),
         };
     }
+    let before = installed_version();
     let stopped = stop_running(false);
+    if stopped.is_ok() {
+        note_replaced(before.as_deref());
+    }
     keep_role(role, false);
     let installed = do_install(role);
     let started = match stopped {
@@ -1159,10 +1185,12 @@ fn installed_program() -> PathBuf {
 /// are: for a newer Floe started by hand ([`Compared::Newer`]). When the
 /// running one does not quit, nothing is put in place.
 pub fn take_place(role: &str) -> (Result<PathBuf, Error>, Option<Started>) {
+    let before = installed_version();
     let ran = match stop_running(false) {
         Ok(ran) => ran,
         Err(e) => return (Err(e), None),
     };
+    note_replaced(before.as_deref());
     let put = put_program();
     // Started again even when putting it failed: it ran before.
     let started = (ran || put.is_ok()).then(|| start_reopening(role));
