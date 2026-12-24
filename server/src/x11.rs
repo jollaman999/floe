@@ -30,9 +30,17 @@
 //! held goes remote without the pointer grab as above until the button is
 //! up.
 //!
+//! A pointer that reports where it is rather than how far it moved (the
+//! tablet of a virtual machine) has its raw values turned into moves (see
+//! `Absolute`).
+//!
+//! The capture thread sleeps in `poll` on both connections and on a [`Wake`]
+//! that stopping it uses; it wakes on a timer only for a while after input.
+//!
 //! The clipboard is shared through the `CLIPBOARD` selection (text, HTML and
 //! PNG; see `clip::x11`).
 
+use std::os::fd::AsFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -41,6 +49,7 @@ use std::time::{Duration, Instant};
 
 use clip::{ClipError, Clipboard};
 use proto::status::Status;
+use proto::wake::Wake;
 use proto::{
     BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, Msg, SUBPIXELS,
 };
@@ -64,8 +73,6 @@ use crate::{
     start_time,
 };
 
-/// Longest wait on the X connection before the stop flag is looked at.
-const POLL: Duration = Duration::from_millis(10);
 const HOUSEKEEPING_EVERY: Duration = Duration::from_secs(1);
 /// How far the hidden cursor may drift from where it is held before it is
 /// put back, in pixels along either axis.
@@ -216,13 +223,21 @@ impl X {
             | xinput::XIEventMask::RAW_BUTTON_RELEASE
             | xinput::XIEventMask::RAW_KEY_PRESS
             | xinput::XIEventMask::RAW_KEY_RELEASE;
+        // Which devices there are, and what their axes are, may change.
+        let devices = xinput::XIEventMask::HIERARCHY | xinput::XIEventMask::DEVICE_CHANGED;
         self.raw
             .xinput_xi_select_events(
                 self.root,
-                &[xinput::EventMask {
-                    deviceid: ALL_MASTER_DEVICES,
-                    mask: vec![mask],
-                }],
+                &[
+                    xinput::EventMask {
+                        deviceid: ALL_MASTER_DEVICES,
+                        mask: vec![mask],
+                    },
+                    xinput::EventMask {
+                        deviceid: ALL_DEVICES,
+                        mask: vec![devices],
+                    },
+                ],
             )
             .map_err(|e| e.to_string())?
             .check()
@@ -256,6 +271,36 @@ impl X {
             log!("no detectable auto repeat: a held key reaches the client as repeated presses");
         }
         Ok(())
+    }
+
+    /// The pointers whose x and y are positions, with the range of each.
+    fn absolute_devices(&self) -> Vec<(u16, Axes)> {
+        let Ok(Ok(reply)) = self
+            .raw
+            .xinput_xi_query_device(ALL_DEVICES)
+            .map(|c| c.reply())
+        else {
+            return Vec::new();
+        };
+        reply
+            .infos
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.type_,
+                    xinput::DeviceType::SLAVE_POINTER | xinput::DeviceType::FLOATING_SLAVE
+                )
+            })
+            .filter_map(|d| {
+                let axes: Vec<_> = d
+                    .classes
+                    .iter()
+                    .filter_map(|c| c.data.as_valuator())
+                    .map(|v| (v.number, v.mode, fp(v.min), fp(v.max)))
+                    .collect();
+                Some((d.deviceid, position_axes(&axes)?))
+            })
+            .collect()
     }
 
     /// The RandR monitors, or the root window when there are none.
@@ -470,10 +515,16 @@ fn fp(v: xinput::Fp3232) -> f64 {
     f64::from(v.integral) + f64::from(v.frac) / 4_294_967_296.0
 }
 
-/// The x and y motion of a raw event: the values of axes 0 and 1. `mask` has
-/// a bit for each axis that has a value, and `values` lists those in order.
+/// The x and y motion of a raw event of a relative device (see [`raw_axes`]).
 fn raw_xy(mask: &[u32], values: &[xinput::Fp3232]) -> (f64, f64) {
-    let (mut x, mut y) = (0.0, 0.0);
+    let [x, y] = raw_axes(mask, values);
+    (x.unwrap_or(0.0), y.unwrap_or(0.0))
+}
+
+/// The values of axes 0 and 1 in a raw event, where it has them. `mask` has
+/// a bit for each axis that has a value, and `values` lists those in order.
+fn raw_axes(mask: &[u32], values: &[xinput::Fp3232]) -> [Option<f64>; 2] {
+    let mut xy = [None; 2];
     let mut i = 0;
     for axis in 0..mask.len() * 32 {
         if mask[axis / 32] & (1 << (axis % 32)) == 0 {
@@ -482,14 +533,100 @@ fn raw_xy(mask: &[u32], values: &[xinput::Fp3232]) -> (f64, f64) {
         let Some(v) = values.get(i) else {
             break;
         };
-        match axis {
-            0 => x = fp(*v),
-            1 => y = fp(*v),
-            _ => break,
-        }
+        let Some(slot) = xy.get_mut(axis) else {
+            break;
+        };
+        *slot = Some(fp(*v));
         i += 1;
     }
-    (x, y)
+    xy
+}
+
+/// The least and the greatest value of an axis that reports positions; none
+/// when the greatest is not above the least.
+type Range = (f64, f64);
+
+/// Axes 0 and 1 of an absolute device: the range of one that reports
+/// positions, `None` for one that reports moves.
+type Axes = [Option<Range>; 2];
+
+/// Axes 0 and 1 among a device's valuators (number, mode, least and greatest
+/// value) when either reports positions.
+fn position_axes(axes: &[(u16, xinput::ValuatorMode, f64, f64)]) -> Option<Axes> {
+    let range = |n| {
+        axes.iter()
+            .find(|(number, mode, ..)| *number == n && *mode == xinput::ValuatorMode::ABSOLUTE)
+            .map(|&(_, _, min, max)| (min, max))
+    };
+    let xy = [range(0), range(1)];
+    (xy != [None, None]).then_some(xy)
+}
+
+/// Turns the positions of absolute devices into moves in pixels.
+#[derive(Debug, Default)]
+struct Absolute {
+    /// The absolute devices, by id.
+    devices: Vec<(u16, Axes)>,
+    /// The device the pointer last moved by, when it is one of them, and the
+    /// position it gave.
+    last: Option<(u16, [Option<f64>; 2])>,
+}
+
+impl Absolute {
+    /// The axes of `device` when it is absolute. Another kind forgets the
+    /// last position: the pointer goes on from elsewhere.
+    fn axes(&mut self, device: u16) -> Option<Axes> {
+        let axes = self
+            .devices
+            .iter()
+            .find(|(id, _)| *id == device)
+            .map(|(_, axes)| *axes);
+        if axes.is_none() {
+            self.last = None;
+        }
+        axes
+    }
+
+    /// The move of each axis to `at` from where `device` was before, a range
+    /// spanning `size` pixels as the X server maps it (a value is a pixel
+    /// without a range); of an axis that reports moves, what `raw` says.
+    /// `None` for the first position of a device after another one.
+    fn step(
+        &mut self,
+        device: u16,
+        axes: Axes,
+        at: [Option<f64>; 2],
+        raw: [Option<f64>; 2],
+        size: (i32, i32),
+    ) -> [Option<f64>; 2] {
+        let was = self
+            .last
+            .filter(|(d, _)| *d == device)
+            .map_or([None; 2], |(_, v)| v);
+        self.last = Some((device, [at[0].or(was[0]), at[1].or(was[1])]));
+        let size = [size.0, size.1];
+        std::array::from_fn(|i| {
+            let Some((min, max)) = axes[i] else {
+                return Some(raw[i].unwrap_or(0.0));
+            };
+            let Some(at) = at[i] else {
+                return Some(0.0);
+            };
+            let scale = if max > min {
+                f64::from(size[i]) / (max - min + 1.0)
+            } else {
+                1.0
+            };
+            Some((at - was[i]?) * scale)
+        })
+    }
+
+    fn set_devices(&mut self, devices: Vec<(u16, Axes)>) {
+        if devices != self.devices {
+            self.devices = devices;
+            self.last = None;
+        }
+    }
 }
 
 /// Turns fractional motion into 1/[`SUBPIXELS`] of a pixel, keeping the
@@ -512,8 +649,7 @@ impl Accum {
 }
 
 /// How long a pointer position looked up while local is trusted: raw motion
-/// does not see warps by other programs, and absolute devices report
-/// positions rather than moves.
+/// does not see warps by other programs.
 const SPARE_FOR: Duration = Duration::from_millis(100);
 /// How many times the summed raw motion is taken as the farthest the pointer
 /// may have gone, and how many pixels are added to it.
@@ -561,7 +697,16 @@ impl Spare {
     /// A motion went without a lookup and the last lookup is too old: the
     /// pointer may have stopped on a border.
     fn due(&self) -> bool {
-        self.spared && self.last.is_none_or(|(t, ..)| t.elapsed() >= SPARE_FOR)
+        self.due_in() == Some(Duration::ZERO)
+    }
+
+    /// How long until [`Spare::due`], if it comes to that without motion.
+    fn due_in(&self) -> Option<Duration> {
+        self.spared.then(|| {
+            self.last.map_or(Duration::ZERO, |(t, ..)| {
+                SPARE_FOR.saturating_sub(t.elapsed())
+            })
+        })
     }
 
     fn forget(&mut self) {
@@ -586,20 +731,30 @@ fn border_room((x, y): (i32, i32), monitors: &[Rect]) -> Option<(i32, i32)> {
     Some((room_x, room_y))
 }
 
+/// Ends the capture thread: the flag, and what wakes it to look at it.
+struct Stop {
+    flag: AtomicBool,
+    wake: Wake,
+}
+
 struct X11Capture {
-    stop: Arc<AtomicBool>,
+    stop: Arc<Stop>,
     thread: JoinHandle<()>,
 }
 
 impl Capture for X11Capture {
     fn stop(self: Box<Self>) {
-        self.stop.store(true, Ordering::Release);
+        self.stop.flag.store(true, Ordering::Release);
+        self.stop.wake.wake();
         let _ = self.thread.join();
     }
 }
 
 pub(crate) fn start_capture(p: CaptureParams) -> Result<Box<dyn Capture>, ServerError> {
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(Stop {
+        flag: AtomicBool::new(false),
+        wake: Wake::new()?,
+    });
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
     let thread = {
         let stop = stop.clone();
@@ -694,6 +849,7 @@ struct Ctx {
     out: Vec<Out>,
     monitors: Vec<Rect>,
     moves: Accum,
+    absolute: Absolute,
     spare: Spare,
     /// Where the hidden cursor is held while remote.
     held: Option<(i32, i32)>,
@@ -706,28 +862,35 @@ struct Ctx {
 }
 
 impl Ctx {
+    /// The move of a raw motion in pixels: `raw` for a relative device, or
+    /// the step between positions for an absolute one ([`Absolute::step`]).
+    fn moved(
+        &mut self,
+        e: &xinput::RawButtonPressEvent,
+        raw: &[xinput::Fp3232],
+    ) -> [Option<f64>; 2] {
+        let Some(axes) = self.absolute.axes(e.sourceid) else {
+            let (x, y) = raw_xy(&e.valuator_mask, raw);
+            return [Some(x), Some(y)];
+        };
+        // The range spans the whole desktop, with the device's transformation
+        // (a tablet mapped to one monitor) in `axisvalues` only.
+        let size = desktop(&self.monitors).map_or((0, 0), |d| (d.width(), d.height()));
+        let at = raw_axes(&e.valuator_mask, &e.axisvalues);
+        let raw = raw_axes(&e.valuator_mask, raw);
+        self.absolute.step(e.sourceid, axes, at, raw, size)
+    }
+
     fn on_event(&mut self, ev: XEvent) -> Result<(), String> {
+        if let XEvent::XinputRawMotion(e) = &ev {
+            return self.on_motion(e);
+        }
         let out = &mut self.out;
         match ev {
-            XEvent::XinputRawMotion(e) => {
-                if self.engine.is_remote() {
-                    self.stats.moves += 1;
-                    let (dx, dy) = raw_xy(&e.valuator_mask, &e.axisvalues_raw);
-                    let (dx, dy) = self.moves.take(dx, dy);
-                    if dx != 0 || dy != 0 {
-                        self.engine.on_fine_motion(dx, dy, out);
-                    }
-                    if let Some(u) = self.ungrabbed {
-                        self.x.warp(u.edge);
-                        let _ = self.x.conn.flush();
-                        self.regrab();
-                    }
-                } else {
-                    let (dx, dy) = raw_xy(&e.valuator_mask, &e.axisvalues);
-                    if self.spare.needs_lookup(dx, dy) {
-                        self.local_move()?;
-                    }
-                }
+            XEvent::XinputHierarchy(_) => self.absolute.set_devices(self.x.absolute_devices()),
+            // The other reason is the pointer going from one device to another.
+            XEvent::XinputDeviceChanged(e) if e.reason == xinput::ChangeReason::DEVICE_CHANGE => {
+                self.absolute.set_devices(self.x.absolute_devices());
             }
             // While local, buttons held matter (the engine does not cross
             // with one held, but for a file drag). While remote the grab
@@ -820,6 +983,32 @@ impl Ctx {
         Ok(())
     }
 
+    fn on_motion(&mut self, e: &xinput::RawMotionEvent) -> Result<(), String> {
+        if self.engine.is_remote() {
+            self.stats.moves += 1;
+            let [dx, dy] = self.moved(e, &e.axisvalues_raw);
+            let (dx, dy) = self.moves.take(dx.unwrap_or(0.0), dy.unwrap_or(0.0));
+            if dx != 0 || dy != 0 {
+                self.engine.on_fine_motion(dx, dy, &mut self.out);
+            }
+            if let Some(u) = self.ungrabbed {
+                self.x.warp(u.edge);
+                let _ = self.x.conn.flush();
+                self.regrab();
+            }
+        } else {
+            let lookup = match self.moved(e, &e.axisvalues) {
+                [Some(dx), Some(dy)] => self.spare.needs_lookup(dx, dy),
+                _ => true,
+            };
+            if lookup {
+                self.local_move()?;
+            }
+        }
+        self.flush_all();
+        Ok(())
+    }
+
     /// Remote without the pointer grab and the file drag over (no button
     /// held): grabs the pointer again once the file manager let it go, and
     /// holds the cursor as usual.
@@ -858,13 +1047,27 @@ impl Ctx {
 
     /// Looks up the local pointer when motion went without a lookup for a
     /// while (see [`Spare::due`]).
-    fn local_recheck(&mut self) -> Result<(), String> {
-        if self.engine.is_remote() || !self.spare.due() {
-            return Ok(());
+    /// True if it did: its replies may have brought events along.
+    fn local_recheck(&mut self) -> Result<bool, String> {
+        if self.recheck_in() != Some(Duration::ZERO) {
+            return Ok(false);
         }
         self.local_move()?;
         self.flush_all();
-        Ok(())
+        Ok(true)
+    }
+
+    /// How long until [`Ctx::local_recheck`] has something to do; not before
+    /// the edges are looked at again after a failed grab.
+    fn recheck_in(&self) -> Option<Duration> {
+        if self.engine.is_remote() {
+            return None;
+        }
+        let due = self.spare.due_in()?;
+        let grab = self
+            .grab_failed
+            .map_or(Duration::ZERO, |t| GRAB_RETRY.saturating_sub(t.elapsed()));
+        Some(due.max(grab))
     }
 
     /// Carries out queued outputs and the cursor actions they lead to.
@@ -1056,35 +1259,66 @@ impl Ctx {
             match ev {
                 Ok(Some(ev)) => self.on_event(ev)?,
                 Ok(None) => {
-                    let r = self.local_recheck();
+                    let again = self.local_recheck();
                     self.motion.flush();
-                    return r;
+                    if !again? {
+                        return Ok(());
+                    }
                 }
                 Err(e) => return Err(e.to_string()),
             }
         }
     }
 
-    /// Waits until an X connection is readable or `POLL` passed.
-    fn wait(&self) {
-        let mut fds = [
-            PollFd::new(self.x.conn.stream(), PollFlags::IN),
-            PollFd::new(self.x.raw.stream(), PollFlags::IN),
-        ];
-        let t = Timespec {
-            tv_sec: 0,
-            tv_nsec: POLL.as_nanos() as _,
-        };
-        let _ = rustix::event::poll(&mut fds, Some(&t));
+    /// Waits until an X connection is readable, the capture is to stop, or
+    /// something is due: a lookup of the pointer, or at `housekeeping` the
+    /// statistics of what happened since the last ones.
+    fn wait(&self, stop: &Stop, housekeeping: Instant) -> Result<(), String> {
+        let stats = (proto::status::verbose() && self.stats_pending())
+            .then(|| housekeeping.saturating_duration_since(Instant::now()));
+        let timeout = [self.recheck_in(), stats].into_iter().flatten().min();
+        wait_ready(
+            [self.x.conn.stream().as_fd(), self.x.raw.stream().as_fd()],
+            stop,
+            timeout,
+        )
+        .map_err(|e| format!("poll: {e}"))
+    }
+
+    fn stats_pending(&self) -> bool {
+        self.stats.moves != 0
+            || self.motion.sent() != self.stats.motions_logged
+            || self.motion.send_errors() != self.stats.errors_logged
     }
 }
 
-fn capture_thread(
-    p: CaptureParams,
-    stop: Arc<AtomicBool>,
-    ready: mpsc::SyncSender<Result<(), String>>,
-) {
+/// Blocks until one of `fds` is readable (or hung up), `stop` was woken, or
+/// `timeout` passed (`None`: no limit).
+fn wait_ready(
+    fds: [std::os::fd::BorrowedFd<'_>; 2],
+    stop: &Stop,
+    timeout: Option<Duration>,
+) -> std::io::Result<()> {
+    let mut fds = [
+        PollFd::from_borrowed_fd(fds[0], PollFlags::IN),
+        PollFd::from_borrowed_fd(fds[1], PollFlags::IN),
+        // Left readable: it is woken only to stop.
+        PollFd::from_borrowed_fd(stop.wake.as_fd(), PollFlags::IN),
+    ];
+    let t = timeout.map(|d| Timespec {
+        tv_sec: d.as_secs() as _,
+        tv_nsec: d.subsec_nanos() as _,
+    });
+    match rustix::event::poll(&mut fds, t.as_ref()) {
+        Ok(_) | Err(rustix::io::Errno::INTR) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn capture_thread(p: CaptureParams, stop: Arc<Stop>, ready: mpsc::SyncSender<Result<(), String>>) {
     proto::prio::raise_current_thread("capture");
+    // Dropped last: the hub hears of the end once the input is let go of.
+    let mut end = p.end;
     let x = match X::connect().and_then(|x| x.select_input().map(|()| x)) {
         Ok(x) => x,
         Err(e) => {
@@ -1101,6 +1335,10 @@ fn capture_thread(
     let mut motion = p.motion;
     // This loop reads the input itself: positions go out from here.
     motion.set_direct();
+    let absolute = Absolute {
+        devices: x.absolute_devices(),
+        last: None,
+    };
     let mut c = Ctx {
         x,
         roots,
@@ -1111,6 +1349,7 @@ fn capture_thread(
         out: Vec::new(),
         monitors,
         moves: Accum::default(),
+        absolute,
         spare: Spare::default(),
         held: None,
         grab_failed: None,
@@ -1123,9 +1362,11 @@ fn capture_thread(
 
     let mut next = Instant::now() + HOUSEKEEPING_EVERY;
     let mut broken = None;
-    while !stop.load(Ordering::Acquire) {
+    while !stop.flag.load(Ordering::Acquire) {
         // Housekeeping first: its replies may queue events, which the drain
-        // below then handles before waiting on the socket again.
+        // below then handles before waiting on the socket again. After an
+        // idle time it comes with the first event: the monitors matter only
+        // once the pointer moves.
         if Instant::now() >= next {
             next = Instant::now() + HOUSEKEEPING_EVERY;
             c.refresh_monitors();
@@ -1135,7 +1376,10 @@ fn capture_thread(
             broken = Some(e);
             break;
         }
-        c.wait();
+        if let Err(e) = c.wait(&stop, next) {
+            broken = Some(e);
+            break;
+        }
     }
 
     let was_remote = c.engine.is_remote();
@@ -1145,7 +1389,10 @@ fn capture_thread(
         sink.stop();
     }
     match broken {
-        Some(e) => log!("input capture ended, X connection: {e}"),
+        Some(e) => {
+            log!("input capture ended, X connection: {e}");
+            end.because(ServerError::Capture(format!("X connection: {e}")));
+        }
         None if was_remote => log!("input capture stopped while remote, local input released"),
         None => log!("input capture stopped"),
     }
@@ -1204,6 +1451,268 @@ mod tests {
         // Too few values for the mask.
         assert_eq!(raw_xy(&[0b11], &[v(1, 0)]), (1.0, 0.0));
         assert_eq!(raw_xy(&[], &[]), (0.0, 0.0));
+    }
+
+    const TABLET: u16 = 9;
+    const OTHER: u16 = 11;
+
+    #[test]
+    fn a_device_is_absolute_when_x_or_y_is_a_position() {
+        use xinput::ValuatorMode as Mode;
+        let tablet = [
+            (0, Mode::ABSOLUTE, 0.0, 32767.0),
+            (1, Mode::ABSOLUTE, 0.0, 32767.0),
+            (2, Mode::RELATIVE, 0.0, -1.0),
+        ];
+        let range = Some((0.0, 32767.0));
+        assert_eq!(position_axes(&tablet), Some([range, range]));
+        let mouse = [
+            (0, Mode::RELATIVE, -1.0, -1.0),
+            (1, Mode::RELATIVE, -1.0, -1.0),
+        ];
+        assert_eq!(position_axes(&mouse), None);
+        // An absolute dial on a mouse is not its position.
+        let dial = [mouse[0], mouse[1], (2, Mode::ABSOLUTE, 0.0, 255.0)];
+        assert_eq!(position_axes(&dial), None);
+        assert_eq!(position_axes(&[tablet[0], mouse[1]]), Some([range, None]));
+    }
+
+    #[test]
+    fn positions_of_an_absolute_device_become_moves_in_pixels() {
+        let axes = [Some((0.0, 32767.0)); 2];
+        let mut a = Absolute {
+            devices: vec![(TABLET, axes), (OTHER, axes)],
+            last: None,
+        };
+        let step = |a: &mut Absolute, device, x, y| {
+            a.step(device, axes, [x, y], [Some(999.0); 2], (1920, 1080))
+        };
+        assert_eq!(a.axes(TABLET), Some(axes));
+        // The first position moves nothing.
+        let first = [None, None];
+        assert_eq!(step(&mut a, TABLET, Some(16384.0), Some(16384.0)), first);
+        // A quarter of the range is a quarter of the desktop.
+        assert_eq!(
+            step(&mut a, TABLET, Some(24576.0), Some(8192.0)),
+            [Some(480.0), Some(-270.0)]
+        );
+        // Only one axis changed, and the other goes on from where it was.
+        assert_eq!(
+            step(&mut a, TABLET, None, Some(16384.0)),
+            [Some(0.0), Some(270.0)]
+        );
+        assert_eq!(
+            step(&mut a, TABLET, Some(16384.0), None),
+            [Some(-480.0), Some(0.0)]
+        );
+        // Another absolute device, and back: no jump either way.
+        assert_eq!(step(&mut a, OTHER, Some(0.0), Some(0.0)), first);
+        assert_eq!(step(&mut a, TABLET, Some(32767.0), Some(0.0)), first);
+        // A mouse in between: what it moved is not made up for.
+        assert_eq!(a.axes(2), None);
+        assert_eq!(step(&mut a, TABLET, Some(0.0), Some(0.0)), first);
+        // The same devices listed again change nothing; others do.
+        a.set_devices(vec![(TABLET, axes), (OTHER, axes)]);
+        assert!(a.last.is_some());
+        a.set_devices(vec![(TABLET, axes)]);
+        assert!(a.last.is_none());
+    }
+
+    #[test]
+    fn each_axis_is_turned_into_moves_by_its_own_mode() {
+        let mut a = Absolute::default();
+        let axes = [Some((0.0, 999.0)), None];
+        let size = (2000, 1000);
+        // The relative axis moves from the first event on, unscaled.
+        assert_eq!(
+            a.step(
+                TABLET,
+                axes,
+                [Some(500.0), Some(7.0)],
+                [Some(500.0), Some(3.0)],
+                size
+            ),
+            [None, Some(3.0)]
+        );
+        assert_eq!(
+            a.step(
+                TABLET,
+                axes,
+                [Some(510.0), Some(9.0)],
+                [Some(510.0), Some(-4.0)],
+                size
+            ),
+            [Some(20.0), Some(-4.0)]
+        );
+        assert_eq!(
+            a.step(TABLET, axes, [Some(500.0), None], [Some(500.0), None], size),
+            [Some(-20.0), Some(0.0)]
+        );
+    }
+
+    #[test]
+    fn a_range_not_from_zero_or_none_is_scaled_as_the_x_server_does() {
+        let mut a = Absolute::default();
+        let axes = [Some((-100.0, 99.0)), Some((0.0, 0.0))];
+        let none = [None; 2];
+        a.step(TABLET, axes, [Some(-100.0), Some(5.0)], none, (400, 300));
+        assert_eq!(
+            a.step(TABLET, axes, [Some(-90.0), Some(8.0)], none, (400, 300)),
+            [Some(20.0), Some(3.0)]
+        );
+    }
+
+    #[test]
+    fn an_idle_wait_ends_on_input_and_on_stop_only() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        let ((a, _a), (b, mut to_b)) = (UnixStream::pair().unwrap(), UnixStream::pair().unwrap());
+        let stop = Arc::new(Stop {
+            flag: AtomicBool::new(false),
+            wake: Wake::new().unwrap(),
+        });
+        let t = {
+            let stop = stop.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(200));
+                to_b.write_all(b"x").unwrap();
+                thread::sleep(Duration::from_millis(200));
+                stop.wake.wake();
+                to_b
+            })
+        };
+        let began = Instant::now();
+        wait_ready([a.as_fd(), b.as_fd()], &stop, None).unwrap();
+        assert!(began.elapsed() >= Duration::from_millis(190), "woke idle");
+        let (c, _c) = UnixStream::pair().unwrap();
+        wait_ready([a.as_fd(), c.as_fd()], &stop, None).unwrap();
+        assert!(began.elapsed() >= Duration::from_millis(390), "woke idle");
+        t.join().unwrap();
+    }
+
+    /// How often thread `name` of this process went to sleep so far.
+    fn sleeps(name: &str) -> u64 {
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter_map(|t| std::fs::read_to_string(t.ok()?.path().join("status")).ok())
+            .find(|s| s.starts_with(&format!("Name:\t{name}\n")))
+            .and_then(|s| {
+                let n = s
+                    .lines()
+                    .find_map(|l| l.strip_prefix("voluntary_ctxt_switches:"))?;
+                n.trim().parse().ok()
+            })
+            .unwrap()
+    }
+
+    /// Starts an X server of its own, so run it alone:
+    /// `cargo test -p server --lib -- --ignored on_a_real_x_server`.
+    #[test]
+    #[ignore = "needs Xvfb"]
+    fn on_a_real_x_server_an_idle_capture_sleeps_and_its_end_is_told() {
+        use std::io::{BufRead, BufReader};
+        use x11rb::protocol::xtest::ConnectionExt as _;
+        let mut server = std::process::Command::new("Xvfb")
+            .args(["-displayfd", "1", "-screen", "0", "1280x720x24"])
+            .args(["-nolisten", "tcp", "-noreset"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut n = String::new();
+        BufReader::new(server.stdout.take().unwrap())
+            .read_line(&mut n)
+            .unwrap();
+        let display = format!(":{}", n.trim());
+        // SAFETY: run alone, no other thread reads the environment now.
+        unsafe { std::env::set_var("DISPLAY", &display) };
+
+        let plan = layout::Plan::new(vec![crate::Placement::unnamed(crate::Side::Right)]).unwrap();
+        let live = Arc::new(layout::Live::new(plan.len()));
+        live.set(
+            0,
+            Some(layout::Present {
+                id: 7,
+                size: crate::edge::Size { w: 800, h: 600 },
+                scale_pct: 100,
+                monitors: layout::Monitors::default(),
+            }),
+        );
+        let (events, rx) = mpsc::channel();
+        let capture = start_capture(CaptureParams {
+            engine: Engine::new(layout::Shared {
+                plan: Arc::new(plan),
+                live,
+            }),
+            motion: MotionOut::start(Arc::default(), Arc::default()).unwrap(),
+            events: events.clone(),
+            sink: SinkSlot::default(),
+            end: crate::CaptureEnd {
+                run: 3,
+                events,
+                why: None,
+            },
+            may_ask: true,
+            drag: crate::drag::DragState::new(),
+        })
+        .unwrap();
+        let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        thread::sleep(Duration::from_millis(500));
+        let before = sleeps("capture");
+        thread::sleep(Duration::from_secs(3));
+        let idle = sleeps("capture") - before;
+        println!("idle: {idle} wakes in 3 s");
+        assert!(idle <= 3, "{idle} wakes in 3 s idle");
+
+        let (user, screen) = RustConnection::connect(None).unwrap();
+        let root = user.setup().roots[screen].root;
+        let put = |ty: u8, detail: u8, x: i16| {
+            user.xtest_fake_input(ty, detail, 0, root, x, 0, 0).unwrap();
+            user.flush().unwrap();
+        };
+        // Over the right edge, relative.
+        let t = Instant::now();
+        put(xproto::MOTION_NOTIFY_EVENT, 1, 2000);
+        assert!(matches!(next(), Event::Target(7)));
+        assert!(matches!(next(), Event::Send(Msg::Enter { .. })));
+        println!("entered after {:?}", t.elapsed());
+        thread::sleep(Duration::from_millis(300));
+        let mut took = Vec::new();
+        for i in 0..100u32 {
+            let down = i % 2 == 0;
+            let ty = if down {
+                xproto::KEY_PRESS_EVENT
+            } else {
+                xproto::KEY_RELEASE_EVENT
+            };
+            let t = Instant::now();
+            put(ty, 38, 0);
+            assert!(matches!(next(), Event::Send(Msg::Key { down: d, .. }) if d == down));
+            took.push(t.elapsed());
+            thread::sleep(Duration::from_millis(7));
+        }
+        took.sort();
+        println!("key to event: median {:?}, worst {:?}", took[50], took[99]);
+        let before = sleeps("capture");
+        thread::sleep(Duration::from_secs(2));
+        println!(
+            "idle on the client: {} wakes in 2 s",
+            sleeps("capture") - before
+        );
+
+        // The X server goes while a key is held.
+        put(xproto::KEY_PRESS_EVENT, 38, 0);
+        assert!(matches!(next(), Event::Send(Msg::Key { down: true, .. })));
+        server.kill().unwrap();
+        server.wait().unwrap();
+        assert!(matches!(next(), Event::Send(Msg::Key { down: false, .. })));
+        assert!(matches!(next(), Event::Send(Msg::Leave)));
+        assert!(matches!(
+            next(),
+            Event::CaptureEnded(3, ServerError::Capture(_))
+        ));
+        capture.stop();
     }
 
     #[test]
@@ -1268,7 +1777,12 @@ mod tests {
         let one = [rect(0, 0, 1920, 1080)];
         let mut s = Spare::default();
         s.looked_up((960, 540), &one);
+        assert_eq!(s.due_in(), None, "nothing to wait for");
         assert!(!s.needs_lookup(1.0, 1.0));
+        assert!(
+            s.due_in()
+                .is_some_and(|d| d > Duration::ZERO && d <= SPARE_FOR)
+        );
         s.last = s.last.map(|(t, x, y)| (t - SPARE_FOR, x, y));
         assert!(s.due());
         assert!(s.needs_lookup(1.0, 1.0));
