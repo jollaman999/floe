@@ -1771,7 +1771,8 @@ mod tests {
         path: &mut Vec<(i32, i32)>,
         done: impl Fn(&MotionReceiver, (i32, i32)) -> bool,
     ) -> ((i32, i32), u64) {
-        let (latest, superseded, fine) = drain_fine_until(rx, first.into(), done);
+        let (latest, superseded, fine) =
+            drain_fine_until(rx, first.into(), |rx, at| done(rx, at.whole()));
         path.clear();
         path.extend(fine.iter().map(|p| p.whole()));
         (latest.whole(), superseded)
@@ -1781,13 +1782,13 @@ mod tests {
     fn drain_fine_until(
         rx: &mut MotionReceiver,
         first: Pos,
-        done: impl Fn(&MotionReceiver, (i32, i32)) -> bool,
+        done: impl Fn(&MotionReceiver, Pos) -> bool,
     ) -> (Pos, u64, Vec<Pos>) {
         let deadline = Instant::now() + Duration::from_secs(1);
         let mut path = Vec::new();
         let (mut latest, mut superseded) = drain_newest(rx, first, &mut path);
         let mut more = Vec::new();
-        while !done(rx, latest.whole()) && Instant::now() < deadline {
+        while !done(rx, latest) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(1));
             let (l, s) = drain_newest(rx, latest, &mut more);
             path.extend_from_slice(&more[1..]);
@@ -1808,9 +1809,9 @@ mod tests {
             tx.send_to(p, to).unwrap();
         }
         let (first, _) = rx.recv().unwrap();
-        let all_in = |_: &MotionReceiver, at: (i32, i32)| at == (11, 1);
-        let (latest, superseded, path) = drain_fine_until(&mut rx, first.into(), all_in);
         let fine = |x, y, frac| Pos { x, y, frac };
+        let all_in = |_: &MotionReceiver, at: Pos| at == fine(11, 1, (3, 250));
+        let (latest, superseded, path) = drain_fine_until(&mut rx, first.into(), all_in);
         assert_eq!(superseded, 2);
         assert_eq!(latest, fine(11, 1, (3, 250)));
         assert_eq!(

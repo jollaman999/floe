@@ -10648,7 +10648,9 @@ mod tests {
         assert!(!has(&up, "9.9.9 버전이 나왔습니다"));
         assert!(has(&installing, "설치하는 중…"), "{installing:?}");
         assert!(
-            has(&done, "업데이트함: 실행 중인 Floe 가 다시 시작합니다"),
+            // On macOS it goes on about the permissions.
+            done.iter()
+                .any(|t| t.starts_with("업데이트함: 실행 중인 Floe 가 다시 시작합니다")),
             "{done:?}"
         );
         assert!(
@@ -13558,10 +13560,14 @@ mod tests {
             at: ago(Duration::from_millis(500)),
         });
         assert!(app.save(), "{:?}", app.error());
+        // The times are set anew after save(), here and below: it may take
+        // long under load, and "500 ms ago" from before it is then older
+        // than a second ago, or gone already.
+        assert!(app.saved_at.is_some());
+        app.saved_at = Some(Instant::now());
+        app.toast.as_mut().unwrap().at = ago(Duration::from_millis(500));
         let said: Vec<_> = app.notices().into_iter().map(|n| n.0).collect();
         assert_eq!(said, ["Saved", "broke"]);
-        // Both times are set anew here: save() may take long under load,
-        // and "500 ms ago" from before it is then older than a second ago.
         app.saved_at = Some(ago(Duration::from_secs(1)));
         app.toast.as_mut().unwrap().at = ago(Duration::from_millis(500));
         let said: Vec<_> = app.notices().into_iter().map(|n| n.0).collect();
