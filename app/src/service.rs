@@ -19,6 +19,9 @@
 //! - the service `Floe` (LocalSystem, started at boot) is registered and
 //!   started. It keeps one `floe agent` running as SYSTEM in the session at
 //!   the console, started again when it ends or the console session changes.
+//!   It asks the helper to end, through an event only SYSTEM opens, before
+//!   it ends the process: the helper lets go of the keys and buttons it
+//!   holds down.
 //!
 //! The helper connects under the client's name only while another desktop
 //! than the user's gets the input, or a window there of a process above the
@@ -721,12 +724,15 @@ mod win {
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_CALL_NOT_IMPLEMENTED, HANDLE, NO_ERROR, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CALL_NOT_IMPLEMENTED, GENERIC_ALL, GetLastError,
+        HANDLE, NO_ERROR, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Security::{
-        DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
-        TOKEN_ADJUST_SESSIONID, TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
-        TOKEN_QUERY, TokenPrimary, TokenSessionId,
+        ACL, ACL_REVISION, AddAccessAllowedAce, CreateWellKnownSid, DuplicateTokenEx,
+        InitializeAcl, InitializeSecurityDescriptor, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
+        SecurityImpersonation, SetSecurityDescriptorDacl, SetTokenInformation,
+        TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY,
+        TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary, TokenSessionId, WinLocalSystemSid,
     };
     use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
     use windows_sys::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
@@ -745,8 +751,9 @@ mod win {
     };
     use windows_sys::Win32::System::Threading::{
         CREATE_NO_WINDOW, CreateEventW, CreateProcessAsUserW, GetCurrentProcess,
-        GetExitCodeProcess, OpenProcessToken, PROCESS_INFORMATION, STARTUPINFOW, SetEvent,
-        TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
+        GetExitCodeProcess, INFINITE, OpenEventW, OpenProcessToken, PROCESS_INFORMATION,
+        STARTUPINFOW, SYNCHRONIZATION_SYNCHRONIZE, SetEvent, TerminateProcess,
+        WaitForMultipleObjects, WaitForSingleObject,
     };
 
     use super::*;
@@ -763,6 +770,9 @@ mod win {
     const RAN_LONG: Duration = Duration::from_secs(30);
     /// How long the service is given to stop.
     const STOP_WAIT: Duration = Duration::from_secs(15);
+    /// How long the helper is given to end once asked, before its process is
+    /// ended; well below [`STOP_WAIT`].
+    const LET_GO_WAIT: Duration = Duration::from_secs(1);
     /// The longest the elevated process is waited for.
     const ELEVATED_WAIT: Duration = Duration::from_secs(300);
     /// How long the helper is given to start as the program put in place.
@@ -1590,9 +1600,113 @@ mod win {
         set_status(SERVICE_STOPPED);
     }
 
+    /// The event that asks a helper to end. No handle can be inherited by a
+    /// process in another session, so it has a name; it is random, and only
+    /// SYSTEM opens the event, so no program of the user's ends the helper.
+    struct StopEvent {
+        event: HANDLE,
+        name: String,
+    }
+
+    impl StopEvent {
+        fn new() -> io::Result<StopEvent> {
+            use ring::rand::{SecureRandom, SystemRandom};
+            let mut random = [0u8; 16];
+            SystemRandom::new()
+                .fill(&mut random)
+                .map_err(|_| io::Error::other("no random numbers from the system"))?;
+            StopEvent::named(format!(
+                r"Global\floe-agent-stop-{:032x}",
+                u128::from_le_bytes(random)
+            ))
+        }
+
+        /// Fails when there is an event of that name: whoever made it could
+        /// set it.
+        fn named(name: String) -> io::Result<StopEvent> {
+            let wide_name = wide(&name);
+            // Room for a SID (at most 68 bytes) and an ACL of one entry for
+            // it, aligned as they have to be.
+            let mut sid = [0u32; 17];
+            let mut acl = [0u32; 32];
+            // SAFETY: the buffers are as long as said and outlive the calls;
+            // the event is closed when dropped, or here.
+            unsafe {
+                let mut sd: SECURITY_DESCRIPTOR = std::mem::zeroed();
+                let sd = (&raw mut sd).cast::<c_void>();
+                let mut len = size_of_val(&sid) as u32;
+                let acl_ptr = acl.as_mut_ptr().cast::<ACL>();
+                if CreateWellKnownSid(
+                    WinLocalSystemSid,
+                    std::ptr::null_mut(),
+                    sid.as_mut_ptr().cast(),
+                    &mut len,
+                ) == 0
+                    || InitializeAcl(acl_ptr, size_of_val(&acl) as u32, ACL_REVISION) == 0
+                    || AddAccessAllowedAce(
+                        acl_ptr,
+                        ACL_REVISION,
+                        GENERIC_ALL,
+                        sid.as_mut_ptr().cast(),
+                    ) == 0
+                    // SECURITY_DESCRIPTOR_REVISION
+                    || InitializeSecurityDescriptor(sd, 1) == 0
+                    || SetSecurityDescriptorDacl(sd, 1, acl_ptr, 0) == 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                let attributes = SECURITY_ATTRIBUTES {
+                    nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                    lpSecurityDescriptor: sd,
+                    bInheritHandle: 0,
+                };
+                let event = CreateEventW(&attributes, 1, 0, wide_name.as_ptr());
+                let e = GetLastError();
+                if event.is_null() {
+                    return Err(io::Error::from_raw_os_error(e as i32));
+                }
+                if e == ERROR_ALREADY_EXISTS {
+                    CloseHandle(event);
+                    return Err(io::Error::from_raw_os_error(e as i32));
+                }
+                Ok(StopEvent { event, name })
+            }
+        }
+    }
+
+    impl Drop for StopEvent {
+        fn drop(&mut self) {
+            // SAFETY: made by CreateEventW, closed once.
+            unsafe { CloseHandle(self.event) };
+        }
+    }
+
+    /// The helper: calls `asked` on a thread of its own once the service
+    /// asks it to end through the event `name`.
+    fn when_asked_to_stop(name: &str, asked: impl FnOnce() + Send + 'static) -> io::Result<()> {
+        let name = wide(name);
+        // SAFETY: a plain call; the handle stays open for the process.
+        let event = unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
+        if event.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let event = event as usize;
+        std::thread::Builder::new()
+            .name("stop".into())
+            .spawn(move || {
+                // SAFETY: as above.
+                if unsafe { WaitForSingleObject(event as HANDLE, INFINITE) } == WAIT_OBJECT_0 {
+                    asked();
+                }
+            })
+            .map(drop)
+    }
+
     /// A running helper.
     struct Agent {
         process: HANDLE,
+        /// Asks it to end; `None` when the event could not be made.
+        stop: Option<StopEvent>,
         session: u32,
         started: Instant,
     }
@@ -1611,11 +1725,22 @@ mod win {
             }
         }
 
+        /// Asks it to end, so that it lets go of what it holds down, and
+        /// ends its process when it has not within [`LET_GO_WAIT`].
         fn stop(self) {
             // SAFETY: as above; closed once.
             unsafe {
-                TerminateProcess(self.process, 1);
-                WaitForSingleObject(self.process, 5_000);
+                let asked = self.stop.as_ref().is_some_and(|s| SetEvent(s.event) != 0);
+                let wait = if asked { LET_GO_WAIT } else { Duration::ZERO };
+                if WaitForSingleObject(self.process, wait.as_millis() as u32) != WAIT_OBJECT_0 {
+                    log(if asked {
+                        "the helper did not end when asked: ending its process"
+                    } else {
+                        "the helper could not be asked to end: ending its process"
+                    });
+                    TerminateProcess(self.process, 1);
+                    WaitForSingleObject(self.process, 5_000);
+                }
                 CloseHandle(self.process);
             }
         }
@@ -1686,7 +1811,13 @@ mod win {
     /// moved to that session.
     fn start_agent(session: u32) -> io::Result<Agent> {
         let exe = proto::exe::current_exe()?;
-        let mut cmd = wide(format!("\"{}\" agent", exe.display()));
+        let stop = StopEvent::new()
+            .inspect_err(|e| log(format!("no event to ask the helper to end with: {e}")))
+            .ok();
+        let mut cmd = wide(match &stop {
+            Some(s) => format!("\"{}\" agent {}", exe.display(), s.name),
+            None => format!("\"{}\" agent", exe.display()),
+        });
         let app = wide(&exe);
         let mut desktop = wide(r"winsta0\default");
         // SAFETY: the handles are closed before returning, the process's
@@ -1756,6 +1887,7 @@ mod win {
             CloseHandle(pi.hThread);
             Ok(Agent {
                 process: pi.hProcess,
+                stop,
                 session,
                 started: Instant::now(),
             })
@@ -1764,7 +1896,8 @@ mod win {
 
     // ---- The helper ----
 
-    /// `floe agent`: the helper, as the service starts it.
+    /// `floe agent [event]`: the helper, as the service starts it, and the
+    /// event the service asks it to end with (see [`StopEvent`]).
     pub fn agent() -> ExitCode {
         log_to_file(false);
         let say = |m: &str| eprintln!("floe agent: {m}");
@@ -1773,12 +1906,22 @@ mod win {
         if let Err(e) = note_running(&dir) {
             say(&format!("{}: {e}", dir.join(RUNNING_FILE).display()));
         }
+        let on_stop = |asked: Box<dyn FnOnce() + Send>| {
+            if let Some(name) = std::env::args().nth(2)
+                && let Err(e) = when_asked_to_stop(&name, asked)
+            {
+                say(&format!("cannot hear when the service asks to end: {e}"));
+            }
+        };
         let path = data_dir().join(AGENT_CONF);
         let file = crate::config::load(&path).map_err(String::from);
         if let Ok(f) = &file
             && f.role.as_deref() == Some("server")
         {
             say("the helper of a server");
+            // It puts no key or button in: nothing to let go of, and its
+            // hooks go with the process.
+            on_stop(Box::new(|| std::process::exit(0)));
             let raised = || {
                 client::windesk::input_desktop().is_some_and(|d| d.eq_ignore_ascii_case("Default"))
                     && client::windesk::front_raised()
@@ -1807,11 +1950,45 @@ mod win {
             }
         };
         let status = std::sync::Arc::new(proto::status::Status::new());
+        let quit = status.clone();
+        on_stop(Box::new(move || quit.request_quit()));
         match client::run_agent(cfg, status) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 say(&e.to_string());
                 ExitCode::FAILURE
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+        /// Whether this process runs as SYSTEM.
+        fn as_system() -> bool {
+            std::env::var("USERNAME").is_ok_and(|u| u == "SYSTEM" || u.ends_with('$'))
+        }
+
+        #[test]
+        fn only_system_opens_the_event_that_ends_the_helper() {
+            let e = StopEvent::new().unwrap();
+            assert!(e.name.starts_with(r"Global\floe-agent-stop-"));
+            assert!(StopEvent::named(e.name.clone()).is_err(), "made twice");
+            if !as_system() {
+                let r = when_asked_to_stop(&e.name, || {});
+                assert_eq!(
+                    r.unwrap_err().raw_os_error(),
+                    Some(ERROR_ACCESS_DENIED as i32)
+                );
+            }
+            // The one who made it sets it all the same.
+            // SAFETY: the event is open until dropped.
+            unsafe {
+                assert_eq!(WaitForSingleObject(e.event, 0), WAIT_TIMEOUT);
+                assert_ne!(SetEvent(e.event), 0);
+                assert_eq!(WaitForSingleObject(e.event, 0), WAIT_OBJECT_0);
             }
         }
     }

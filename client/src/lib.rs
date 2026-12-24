@@ -249,7 +249,8 @@ pub fn run_with(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientErro
 /// and sent the input while the UAC prompt, the lock screen or the logon
 /// screen gets it, where the user's client cannot inject (see `turn`).
 /// Input only: no clipboard, no files, no drags. Returns as [`run_with`]
-/// does.
+/// does: after [`Status::request_quit`], which its service asks for before
+/// it ends the process, with the keys and buttons held down let go of.
 #[cfg(windows)]
 pub fn run_agent(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientError> {
     let (events_tx, events) = std::sync::mpsc::channel();
