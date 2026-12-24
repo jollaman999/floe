@@ -69,7 +69,7 @@ use std::io;
 use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -454,6 +454,10 @@ struct Out {
     /// The file channel is there and has not failed or closed: copies may
     /// be queued.
     open: bool,
+    /// Counts the file channels: the number of the one attached last. The
+    /// threads of the one before may still be ending as copies are queued
+    /// for it, and leave `open` and those copies alone.
+    channel: u64,
     /// Copies the writer did not take yet, oldest first.
     queue: VecDeque<Queued>,
     /// The copies the writer has: offered, and sent piece by piece in turn
@@ -625,14 +629,16 @@ struct Chan {
     /// The read thread; it hands its reader back as it ends, so the socket
     /// handle a read is blocked in stays open until the join.
     reader: JoinHandle<ConnReader>,
-    writer: JoinHandle<()>,
+    /// `None` when it could not be started.
+    writer: Option<JoinHandle<()>>,
     /// The handle the read thread reads from (see [`ConnReader::raw_socket`]).
     #[cfg(windows)]
     reading: std::os::windows::io::RawSocket,
 }
 
 impl Chan {
-    fn close(self) {
+    /// Has both threads end, without waiting for them.
+    fn stop(&self) {
         self.stop.store(true, Ordering::Release);
         let _ = self.socket.shutdown(Shutdown::Both);
         // On Windows a shutdown from another handle does not end a read
@@ -641,10 +647,20 @@ impl Chan {
         // called off on its own handle, open until the join.
         #[cfg(windows)]
         cancel_reads(self.reading);
+    }
+
+    /// Waits for both threads to end, after [`Chan::stop`].
+    fn join(self) {
         let _ = self.reader.join();
-        let _ = self.writer.join();
+        if let Some(w) = self.writer {
+            let _ = w.join();
+        }
     }
 }
+
+/// How long a new file channel waits for the threads of the one before
+/// without a word in the log.
+const ENDING_LONG: Duration = Duration::from_secs(5);
 
 struct Shared {
     root: PathBuf,
@@ -704,9 +720,25 @@ struct Shared {
     hold: AtomicBool,
     #[cfg(test)]
     holding: AtomicBool,
+    /// The channel thread of this name does not start.
+    #[cfg(test)]
+    unstarted: Mutex<Option<&'static str>>,
 }
 
 impl Shared {
+    /// Starts the channel thread `name`, running `f`.
+    fn start<T: Send + 'static>(
+        &self,
+        name: &'static str,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> io::Result<JoinHandle<T>> {
+        #[cfg(test)]
+        if *lock(&self.unstarted) == Some(name) {
+            return Err(io::Error::other("not started"));
+        }
+        thread::Builder::new().name(name.into()).spawn(f)
+    }
+
     /// Tells the watcher, if any, that a copy ended; true when it took it.
     fn finished(&self, f: &Finished) -> bool {
         if let Finished::SendFailed { id, .. } = f {
@@ -1046,6 +1078,8 @@ impl Files {
                 hold: AtomicBool::new(false),
                 #[cfg(test)]
                 holding: AtomicBool::new(false),
+                #[cfg(test)]
+                unstarted: Mutex::new(None),
             }),
         };
         let mut all = lock(&ALL);
@@ -1056,46 +1090,95 @@ impl Files {
     }
 
     /// Uses `conn`, a file channel whose stream `socket` is a clone of, in
-    /// place of the one before (which is closed).
+    /// place of the one before (which is closed). Does not wait for the
+    /// threads of that one, which may be listing a large folder or waiting
+    /// on the clipboard: those of `conn` do, before they read or send
+    /// anything. Copies queued from now on go over `conn`. When it fails,
+    /// there is no channel, and the next one waits for what still runs.
     pub fn attach(&self, conn: Conn, socket: TcpStream) -> io::Result<()> {
         let _swap = lock(&self.shared.swap);
-        close(&self.shared);
+        let before = stop(&self.shared);
+        let closer = match socket.try_clone_private() {
+            Ok(c) => c,
+            Err(e) => {
+                *lock(&self.shared.chan) = before;
+                return Err(e);
+            }
+        };
         // Before the threads start: a channel failing at once marks itself
         // gone after this.
-        lock(&self.shared.out).open = true;
+        let channel = {
+            let mut out = lock(&self.shared.out);
+            out.open = true;
+            out.channel += 1;
+            out.channel
+        };
         let (mut reader, writer) = conn.split();
         #[cfg(windows)]
         let reading = reader.raw_socket();
         let stop = Arc::new(AtomicBool::new(false));
-        let closer = socket.try_clone_private()?;
+        // Apart from the read thread, which waits for it, to have it back
+        // when that does not start.
+        let before = Arc::new(Mutex::new(before));
+        // Dropped by the read thread once the channel before is over.
+        let (over, wait_over) = mpsc::channel::<()>();
         let r = {
-            let (s, stop) = (self.shared.clone(), stop.clone());
-            thread::Builder::new()
-                .name("files-in".into())
-                .spawn(move || {
-                    read_loop(&s, &mut reader, &stop);
-                    // A frame that does not open (another key, changed on
-                    // the way) or the peer leaving ends the channel both
-                    // ways, so the peer hears of it and the writer stops.
-                    let _ = closer.shutdown(Shutdown::Both);
-                    reader
-                })?
+            let (s, stop, before) = (self.shared.clone(), stop.clone(), before.clone());
+            self.shared.start("files-in", move || {
+                let before = lock(&before).take();
+                if let Some(c) = before {
+                    ended(&s, c);
+                }
+                drop(over);
+                read_loop(&s, &mut reader, &stop, channel);
+                // A frame that does not open (another key, changed on
+                // the way) or the peer leaving ends the channel both
+                // ways, so the peer hears of it and the writer stops.
+                let _ = closer.shutdown(Shutdown::Both);
+                reader
+            })
+        };
+        let r = match r {
+            Ok(r) => r,
+            Err(e) => {
+                lock(&self.shared.out).open = false;
+                *lock(&self.shared.chan) = lock(&before).take();
+                return Err(e);
+            }
         };
         let w = {
             let (s, stop) = (self.shared.clone(), stop.clone());
-            thread::Builder::new()
-                .name("files-out".into())
-                .spawn(move || write_loop(&s, writer, &stop))?
+            self.shared.start("files-out", move || {
+                if let Err(mpsc::RecvTimeoutError::Timeout) = wait_over.recv_timeout(ENDING_LONG) {
+                    note(&format!(
+                        "file channel: the one before did not end in {} s; copies wait for it",
+                        ENDING_LONG.as_secs()
+                    ));
+                    let _ = wait_over.recv();
+                }
+                write_loop(&s, writer, &stop, channel)
+            })
         };
-        *lock(&self.shared.chan) = Some(Chan {
+        let (w, failed) = match w {
+            Ok(w) => (Some(w), None),
+            Err(e) => {
+                lock(&self.shared.out).open = false;
+                (None, Some(e))
+            }
+        };
+        let chan = Chan {
             socket,
             stop,
             reader: r,
             writer: w,
             #[cfg(windows)]
             reading,
-        });
-        Ok(())
+        };
+        if failed.is_some() {
+            chan.stop();
+        }
+        *lock(&self.shared.chan) = Some(chan);
+        failed.map_or(Ok(()), Err)
     }
 
     /// Closes the file channel, calling off copies on their way both ways.
@@ -1426,10 +1509,37 @@ fn quit(s: &Shared) {
     close(s);
 }
 
-/// Closes the file channel of `s`, for a caller holding `swap`.
+/// Closes the file channel of `s` and waits for its threads, for a caller
+/// holding `swap`.
 fn close(s: &Shared) {
+    match stop(s) {
+        Some(c) => ended(s, c),
+        None => {
+            drop_incoming(s, |_, _| true);
+        }
+    }
+}
+
+/// Waits for the threads of `c`, stopped with [`stop`], to end, and drops
+/// what they leave behind, before anything of a channel after it.
+fn ended(s: &Shared, c: Chan) {
+    c.join();
+    // Refused of the copies that came over it: the next channel's peer is
+    // not to hear of them.
+    {
+        let mut out = lock(&s.out);
+        out.refuse.clear();
+        out.clip_changed = None;
+    }
+    drop_incoming(s, |_, _| true);
+}
+
+/// Has the file channel of `s` end, if it has one, and returns it to wait
+/// for with [`ended`]; the copies queued for it go with it. For a caller
+/// holding `swap`.
+fn stop(s: &Shared) -> Option<Chan> {
     let old = lock(&s.chan).take();
-    if let Some(c) = old {
+    if let Some(c) = &old {
         {
             // Under the lock the writer checks `stop` with, so it cannot
             // miss the wake-up.
@@ -1442,7 +1552,7 @@ fn close(s: &Shared) {
         if let Some(a) = lock(&s.asking).take() {
             a.give_up();
         }
-        c.close();
+        c.stop();
     }
     // Copies the writer never took go with the channel: say so, or
     // whoever waits for them waits for nothing.
@@ -1466,7 +1576,7 @@ fn close(s: &Shared) {
         });
     }
     s.not_sent_all(&queued, reason);
-    drop_incoming(s, |_, _| true);
+    old
 }
 
 /// Drops copy `id` with its folder if `s` receives it, and tells the peer,
@@ -1561,7 +1671,8 @@ fn cancel_reads(socket: std::os::windows::io::RawSocket) {
     unsafe { CancelIoEx(socket as _, std::ptr::null()) };
 }
 
-fn read_loop(s: &Shared, reader: &mut ConnReader, stop: &AtomicBool) {
+/// Reads channel number `channel` ([`Out::channel`]) until it ends.
+fn read_loop(s: &Shared, reader: &mut ConnReader, stop: &AtomicBool, channel: u64) {
     let mut joiner = transfer::Joiner::default();
     // A frame that failed authentication: the copies coming in are told
     // as damaged on the way, not as a lost connection.
@@ -1650,7 +1761,9 @@ fn read_loop(s: &Shared, reader: &mut ConnReader, stop: &AtomicBool) {
     // from now on are not.
     {
         let mut out = lock(&s.out);
-        out.open = false;
+        if out.channel == channel {
+            out.open = false;
+        }
         stop.store(true, Ordering::Release);
     }
     s.wake.notify_all();
@@ -2320,7 +2433,8 @@ fn empty_offer(id: u64) -> Msg {
     }
 }
 
-fn write_loop(s: &Shared, mut writer: ConnWriter, stop: &AtomicBool) {
+/// Sends over channel number `channel` ([`Out::channel`]) until it ends.
+fn write_loop(s: &Shared, mut writer: ConnWriter, stop: &AtomicBool, channel: u64) {
     let mut going = Vec::new();
     let r = send_all(s, &mut writer, stop, &mut going);
     let quit = s.quitting.load(Ordering::Acquire);
@@ -2331,15 +2445,20 @@ fn write_loop(s: &Shared, mut writer: ConnWriter, stop: &AtomicBool) {
         let _ = writer.shutdown();
     }
     // The copies still on their way go with the channel, and those queued
-    // for it: none is queued after, and whoever waits for one hears.
+    // for it: none is queued after, and whoever waits for one hears. Those
+    // queued for a channel attached meanwhile are that one's.
     let queued: Vec<(u64, bool)> = {
         let mut out = lock(&s.out);
-        out.open = false;
         out.active.clear();
         out.refuse.clear();
-        out.called_off.clear();
         out.clip_changed = None;
-        out.queue.drain(..).map(|q| (q.id, q.drag)).collect()
+        if out.channel == channel {
+            out.open = false;
+            out.called_off.clear();
+            out.queue.drain(..).map(|q| (q.id, q.drag)).collect()
+        } else {
+            Vec::new()
+        }
     };
     let why = if quit { WHY_QUIT } else { WHY_CLOSED };
     let failed = r.is_err();
@@ -2715,7 +2834,6 @@ pub(crate) mod tests {
     use proto::Channel;
     use std::net::TcpListener;
     use std::sync::atomic::AtomicU64;
-    use std::sync::mpsc;
 
     /// The `seq` of a clipboard change of a sender driven by hand: each
     /// newer than the one before.
@@ -2755,16 +2873,9 @@ pub(crate) mod tests {
             .to_vec()
     }
 
-    /// Two `Files` joined by a file channel over loopback; each delivers to a
-    /// channel of its own.
-    fn pair(
-        t: &TempDir,
-    ) -> (
-        Files,
-        mpsc::Receiver<Formats>,
-        Files,
-        mpsc::Receiver<Formats>,
-    ) {
+    /// The two ends of a file channel over loopback, as `Files::attach`
+    /// takes them.
+    fn ends() -> ((Conn, TcpStream), (Conn, TcpStream)) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
@@ -2791,7 +2902,20 @@ pub(crate) mod tests {
         let s = TcpStream::connect(addr).unwrap();
         let socket = s.try_clone().unwrap();
         let client = Conn::client_for(s, "pw", None, Channel::Files).unwrap();
-        let (server, server_socket) = server.join().unwrap();
+        ((client, socket), server.join().unwrap())
+    }
+
+    /// Two `Files` joined by a file channel over loopback; each delivers to a
+    /// channel of its own.
+    fn pair(
+        t: &TempDir,
+    ) -> (
+        Files,
+        mpsc::Receiver<Formats>,
+        Files,
+        mpsc::Receiver<Formats>,
+    ) {
+        let ((client, socket), (server, server_socket)) = ends();
         let make = |name: &str| {
             let (tx, rx) = mpsc::channel();
             let tx = Mutex::new(tx);
@@ -3030,6 +3154,115 @@ pub(crate) mod tests {
             started.elapsed()
         );
         assert!(!f.attached());
+    }
+
+    #[test]
+    fn a_new_channel_is_attached_at_once_and_starts_after_the_one_before_is_over() {
+        let t = TempDir::new("attach-aside");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        for name in ["old.txt", "back.txt", "new.txt"] {
+            fs::write(src.join(name), name).unwrap();
+        }
+        let (a, _a_rx, b, b_rx) = pair(&t);
+        // The read thread of the first channel is held in its copy.
+        let (held_tx, held_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let mut once = Some((held_tx, go_rx));
+        *lock(&b.shared.after_write) = Some(Box::new(move |_| {
+            if let Some((held, go)) = once.take() {
+                let _ = held.send(());
+                let _ = go.recv_timeout(Duration::from_secs(3));
+            }
+        }));
+        a.send(vec![src.join("old.txt")]).unwrap();
+        held_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let ((far, far_socket), (near, near_socket)) = ends();
+        let (c_tx, c_rx) = mpsc::channel();
+        let c_tx = Mutex::new(c_tx);
+        let c = Files::new(
+            t.path().join("c-in"),
+            Box::new(move |formats| {
+                let _ = lock(&c_tx).send(formats);
+            }),
+        );
+        c.attach(far, far_socket).unwrap();
+        let started = Instant::now();
+        b.attach(near, near_socket).unwrap();
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(1), "attach took {took:?}");
+        assert!(b.attached());
+
+        // Both ways wait for the channel before to be over.
+        b.send(vec![src.join("back.txt")]).unwrap();
+        let new = c.send(vec![src.join("new.txt")]).unwrap();
+        assert!(c_rx.recv_timeout(Duration::from_millis(500)).is_err());
+        assert!(lock(&b.shared.incoming).find(new).is_none());
+        assert_eq!(lock(&b.shared.out).queue.len(), 1);
+
+        // Its end leaves the new channel and what waits for it alone.
+        go_tx.send(()).unwrap();
+        let back = files_of(&c_rx.recv_timeout(Duration::from_secs(10)).unwrap()).unwrap();
+        assert!(back[0].ends_with("back.txt"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let got = files_of(&b_rx.recv_timeout(left).unwrap()).unwrap();
+            if got[0].ends_with("new.txt") {
+                break;
+            }
+        }
+        assert!(b.attached());
+    }
+
+    #[test]
+    fn a_channel_that_does_not_start_leaves_the_one_before_to_wait_for() {
+        for name in ["files-in", "files-out"] {
+            let t = TempDir::new("unstarted");
+            let src = t.path().join("old.txt");
+            fs::write(&src, "old").unwrap();
+            let (a, _a_rx, b, b_rx) = pair(&t);
+            let (held_tx, held_rx) = mpsc::channel();
+            let (go_tx, go_rx) = mpsc::channel::<()>();
+            let mut once = Some((held_tx, go_rx));
+            *lock(&b.shared.after_write) = Some(Box::new(move |_| {
+                if let Some((held, go)) = once.take() {
+                    let _ = held.send(());
+                    let _ = go.recv_timeout(Duration::from_secs(10));
+                }
+            }));
+            a.send(vec![src.clone()]).unwrap();
+            held_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+            *lock(&b.shared.unstarted) = Some(name);
+            let (_far, (near, near_socket)) = ends();
+            assert!(b.attach(near, near_socket).is_err());
+            assert!(!b.attached(), "{name}");
+            assert_eq!(b.send(vec![src.clone()]), None, "{name}");
+            *lock(&b.shared.unstarted) = None;
+
+            // The next one still waits for the first, held in its copy.
+            let ((far, far_socket), (near, near_socket)) = ends();
+            let c = Files::new(t.path().join("c-in"), Box::new(|_| {}));
+            c.attach(far, far_socket).unwrap();
+            b.attach(near, near_socket).unwrap();
+            let new = t.path().join("new.txt");
+            fs::write(&new, "new").unwrap();
+            let id = c.send(vec![new]).unwrap();
+            thread::sleep(Duration::from_millis(300));
+            assert!(lock(&b.shared.incoming).find(id).is_none(), "{name}");
+            go_tx.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let got = files_of(&b_rx.recv_timeout(left).unwrap()).unwrap();
+                if got[0].ends_with("new.txt") {
+                    break;
+                }
+            }
+            assert!(b.attached(), "{name}");
+        }
     }
 
     #[test]
