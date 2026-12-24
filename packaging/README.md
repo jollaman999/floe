@@ -29,8 +29,10 @@ X.Y.Z` on this machine once the release is up. It rewrites the manifests with
 manifest to the Scoop bucket (their workflows install them on macOS and
 Windows), opens the winget pull request (and answers its CLA bot with the
 agreement), and pushes the AUR package when the AUR takes this machine's SSH
-key. A step already done is skipped, and a failed step does not stop the others:
-run `make packages` again to retry. The winget pull request still needs a
+key. When `bump.sh` fails, as for a `SHA256SUMS` without the release key's
+signature, it stops there and nothing is pushed or submitted. Otherwise a step
+already done is skipped, and a failed step does not stop the others: run
+`make packages` again to retry. The winget pull request still needs a
 reviewer to merge it.
 
 ## Linux packages
@@ -65,7 +67,13 @@ git diff -- packaging
 
 `bump.sh` downloads `SHA256SUMS` from the release and `LICENSE` from the tag,
 then rewrites the versions, URLs and hashes in all four manifests. It does not
-commit or submit anything. It stops if a file is missing from `SHA256SUMS`,
+commit or submit anything. It first checks `SHA256SUMS.sig`, the release key's
+signature over `SHA256SUMS`, and that the first line of `SHA256SUMS` names this
+version; without both it stops with an error and changes no manifest. That needs
+OpenSSL 3 (macOS' own `openssl` is LibreSSL: `brew install openssl@3`).
+`packaging/bump-test.sh` tries it, and `publish.sh` after it, with a made-up
+release and key and stand-ins for `curl`, `git`, `gh` and `ssh`.
+It also stops if a file is missing from `SHA256SUMS`,
 but for the macOS programs, without which the Homebrew formula is left as it
 is, and the ARM64 programs, without which the ARM64 parts are left as they are.
 The AUR `pkgrel` is reset to 1. Run it again, then redo the submission step of

@@ -2,7 +2,10 @@
 # Usage: packaging/bump.sh VERSION      (VERSION without the leading v, e.g. 0.1.2)
 # Downloads SHA256SUMS of the release and the LICENSE at the tag, then rewrites
 # the version and hashes in every manifest under packaging/. Nothing is
-# committed, pushed or submitted.
+# committed, pushed or submitted. SHA256SUMS is believed only with the release
+# key's signature over it (SHA256SUMS.sig), and only for the version its first
+# line names, as an update does (app/src/release_sums.rs); otherwise it stops
+# before any manifest is changed. Needs OpenSSL 3 for that.
 set -euo pipefail
 
 ver="${1:?usage: bump.sh VERSION}"
@@ -13,9 +16,28 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo=jollaman999/floe
 base="https://github.com/$repo/releases/download/v$ver"
 tmp="$(mktemp -d)"
-trap 'rm -f -- "$tmp/SHA256SUMS" "$tmp/LICENSE"; rmdir "$tmp"' EXIT
+trap 'rm -f -- "$tmp/SHA256SUMS" "$tmp/SHA256SUMS.sig" "$tmp/key.der" "$tmp/LICENSE"; rmdir "$tmp"' EXIT
 
-curl -fsSL -o "$tmp/SHA256SUMS" "$base/SHA256SUMS"
+stop() { echo "$1; no manifest was changed" >&2; exit 1; }
+
+# LibreSSL (macOS' own openssl) and OpenSSL 1.1 cannot check an Ed25519
+# signature over a file.
+openssl pkeyutl -help 2>&1 | grep -e -rawin >/dev/null ||
+    stop "OpenSSL 3 is needed to check the signature of SHA256SUMS (on macOS: brew install openssl@3, and put its bin folder first on the PATH)"
+key="$(sed -n '/^pub const RELEASE_KEY/,/^];/p' "$here/../app/src/release_sums.rs" | { grep -oE '0x[0-9a-f]{2}' || true; } | sed 's/^0x/\\x/' | tr -d '\n')"
+[ "${#key}" -eq 128 ] || stop "no release key in app/src/release_sums.rs"
+# The 32 bytes of the key after the header of an Ed25519 public key in DER.
+printf '%b' '\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00' "$key" > "$tmp/key.der"
+
+curl -fsSL -o "$tmp/SHA256SUMS" "$base/SHA256SUMS" || stop "cannot download SHA256SUMS of v$ver"
+curl -fsSL -o "$tmp/SHA256SUMS.sig" "$base/SHA256SUMS.sig" ||
+    stop "cannot download SHA256SUMS.sig of v$ver, so its SHA256SUMS cannot be checked"
+openssl pkeyutl -verify -pubin -keyform DER -inkey "$tmp/key.der" -rawin \
+    -in "$tmp/SHA256SUMS" -sigfile "$tmp/SHA256SUMS.sig" >/dev/null ||
+    stop "SHA256SUMS of v$ver is not signed by the release key"
+# An old release put up again under a newer tag carries its own version.
+signed="$(head -n 1 "$tmp/SHA256SUMS")"
+[ "$signed" = "# floe v$ver" ] || stop "SHA256SUMS of v$ver is signed as \"$signed\""
 curl -fsSL -o "$tmp/LICENSE" "https://raw.githubusercontent.com/$repo/v$ver/LICENSE"
 
 sum() {

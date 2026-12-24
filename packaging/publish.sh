@@ -7,7 +7,9 @@
 #  4. opens a pull request with the winget manifests on microsoft/winget-pkgs,
 #  5. pushes the AUR package when the AUR takes this machine's SSH key.
 # A step that is already done (same files, or an open pull request) is skipped.
-# A failed step does not stop the others; the script exits 1 when any failed.
+# When bump.sh fails (SHA256SUMS not signed by the release key, say) nothing
+# else is done: the manifests are not those of this release. Any other failed
+# step does not stop the others; the script exits 1 when any failed.
 set -uo pipefail
 
 ver="${1:?usage: publish.sh VERSION}"
@@ -45,7 +47,8 @@ if "$here/bump.sh" "$ver"; then
         echo "already at $ver"
     fi
 else
-    fail "bump.sh"
+    echo "FAILED: bump.sh, for the reason above: nothing was committed, pushed or submitted" >&2
+    exit 1
 fi
 
 # push_copy REPO SRC DEST: copies SRC to DEST in REPO and pushes it if it changed.
