@@ -5,13 +5,14 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use clip::Formats;
+use clip::files::{Finished, Reason};
 use dnd::sink::{Drag, DragCtl, SharedSink};
 use proto::status::{Failure, Status};
 use proto::{
@@ -321,14 +322,7 @@ fn serve_turns(
                 status.clear_mismatch(&server);
                 status.set_peer_apps(vec![(server.clone(), conn.server_app.clone())]);
                 let r = wait_conn(&conn, id, &mut screen, status, events, mode);
-                if status.quit_requested()
-                    && let Some(files) = inj.clip.as_ref().and_then(|l| l.files())
-                {
-                    // Copies on their way are told as dropped for the quit.
-                    files.quit();
-                }
-                let reason = conn.close();
-                let _ = inj.cmds.send(Cmd::Disconnected);
+                let reason = conn.end(status.quit_requested());
                 match r {
                     Wait::Ended(why) => log(format!("disconnected: {}", why.unwrap_or(reason))),
                     Wait::ScreenChanged => {
@@ -597,6 +591,8 @@ struct Connection {
     out: Sender<Out>,
     /// To the injector.
     cmds: CmdSender,
+    /// The copy the last `DragFiles` named (0: none yet).
+    last_drag: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     /// The control thread; it hands its reader back as it ends, so the socket
     /// handle a read is blocked in stays open until the join.
@@ -872,7 +868,9 @@ impl Connection {
             }
         }
         let out = out_tx.clone();
+        let last_drag = Arc::new(AtomicU64::new(0));
         let control = {
+            let last_drag = last_drag.clone();
             let (cmds, events) = (inj.cmds.clone(), events_tx.clone());
             let (stop, clip, drag) = (stop.clone(), inj.clip.clone(), drag.clone());
             thread::Builder::new()
@@ -884,6 +882,7 @@ impl Connection {
                         &cmds,
                         clip.as_deref(),
                         &drag,
+                        &last_drag,
                         &mut drag_out,
                     );
                     stop.store(true, Ordering::Relaxed);
@@ -903,6 +902,7 @@ impl Connection {
             drag: Some(drag),
             out,
             cmds: inj.cmds.clone(),
+            last_drag,
             stop,
             control: Some(control),
             writer: Some(writer),
@@ -924,6 +924,34 @@ impl Connection {
     /// Sends `m` to the server after what is queued.
     fn send(&self, m: Msg) {
         let _ = self.out.send(Out::Send(m));
+    }
+
+    /// Ends the connection, as the client quits when `quit`; returns why the
+    /// control channel ended. What is held down is let go of first: the
+    /// rest waits for the threads of the file copy, which a slow disk may
+    /// hold up, and of the connection. Input these still bring in meanwhile
+    /// is let go of after them.
+    fn end(self, quit: bool) -> String {
+        let cmds = self.cmds.clone();
+        if let Some(drag) = &self.drag {
+            if quit {
+                // The files of its drag do not come any more: heard here, as
+                // the file copy says it below, it is not told as called off
+                // for a lost connection.
+                (drag.watcher())(&Finished::ReceiveFailed {
+                    id: self.last_drag.load(Ordering::Acquire),
+                    why: Reason::Quit.to_string(),
+                });
+            }
+            let_go(drag, &cmds);
+        }
+        if quit && let Some(files) = self.clip.as_ref().and_then(|l| l.files()) {
+            // Copies on their way are told as dropped for the quit.
+            files.quit();
+        }
+        let reason = self.close();
+        let _ = cmds.send(Cmd::Disconnected);
+        reason
     }
 
     /// Stops both threads and the clipboard sharing; returns why the control
@@ -963,6 +991,15 @@ impl Connection {
         // Calls a drag still going on off, letting its button go.
         drop(self.drag.take());
         reason
+    }
+}
+
+/// Lets go of what is held down, at the end of a connection: through `drag`,
+/// which calls a drag going on off first, so that its button going up drops
+/// nothing.
+fn let_go(drag: &DragCtl, cmds: &CmdSender) {
+    if let Some(c) = drag.cmd(Cmd::Disconnected) {
+        let _ = cmds.send(c);
     }
 }
 
@@ -1021,6 +1058,7 @@ fn control_loop(
     cmds: &CmdSender,
     clip: Option<&ClipLink>,
     drag: &DragCtl,
+    last_drag: &AtomicU64,
     drag_out: &mut DragOut,
 ) -> String {
     let mut ignored_kinds: Vec<&'static str> = Vec::new();
@@ -1107,6 +1145,7 @@ fn control_loop(
                 let dir = clip
                     .and_then(ClipLink::files)
                     .map(|f| f.dir_of(*transfer_id));
+                last_drag.store(*transfer_id, Ordering::Release);
                 drag.files(*transfer_id, names, dir.as_deref());
                 continue;
             }
@@ -2269,6 +2308,7 @@ mod tests {
                     down: true
                 },
                 Cmd::Disconnected,
+                Cmd::Disconnected,
             ]
         );
     }
@@ -2495,8 +2535,275 @@ mod tests {
                     down: false
                 },
                 Cmd::Disconnected,
+                Cmd::Disconnected,
             ]
         );
+    }
+
+    /// An injector whose motions wait until the test opens it.
+    struct Gate(Mutex<bool>, std::sync::Condvar);
+
+    impl DirectMotion for Gate {
+        fn motion(&self, _: Pos) -> bool {
+            let shut = self.0.lock().unwrap();
+            drop(self.1.wait_while(shut, |shut| *shut).unwrap());
+            true
+        }
+    }
+
+    #[test]
+    fn a_lost_connection_lets_go_before_its_threads_end_and_again_after() {
+        let (listener, udp) = loopback_ports();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || fake_server(listener, udp));
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let cmds = CmdSender::from(cmd_tx);
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let cfg = ClientConfig {
+            server: addr,
+            secret: "pw".into(),
+            trust: pinned(),
+            name: "test-desk".into(),
+        };
+        // The motion thread is held in its first motion, so the connection
+        // cannot finish closing.
+        let gate = Arc::new(Gate(Mutex::new(true), std::sync::Condvar::new()));
+        let client = {
+            let (ev_tx, cmds, gate) = (ev_tx.clone(), cmds.clone(), gate.clone());
+            thread::spawn(move || {
+                let inj = InjectorHandle {
+                    cmds,
+                    direct: Some(gate),
+                    clip: None,
+                };
+                serve(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx)
+            })
+        };
+        server.join().unwrap();
+        let mut got = Vec::new();
+        while let Ok(c) = cmd_rx.recv_timeout(Duration::from_secs(2)) {
+            got.push(c);
+            if c == Cmd::Disconnected {
+                break;
+            }
+        }
+        let early = got.last() == Some(&Cmd::Disconnected);
+        // What the closing threads still bring in.
+        let late = Cmd::Key {
+            code: 42,
+            down: true,
+        };
+        cmds.send(Cmd::Enter { x: 0, y: 0 }).unwrap();
+        cmds.send(late).unwrap();
+        *gate.0.lock().unwrap() = false;
+        gate.1.notify_all();
+        ev_tx.send(Event::Stop).unwrap();
+        assert!(client.join().unwrap().is_ok());
+        assert!(early, "still held while the connection closes: {got:?}");
+        let after: Vec<Cmd> = cmd_rx.try_iter().collect();
+        assert_eq!(after.last(), Some(&Cmd::Disconnected), "{after:?}");
+
+        // Each press is let go of once, however often the end is told.
+        let mut state = crate::inject::State::new(screen());
+        let mut ops = Vec::new();
+        for c in got.into_iter().chain(after).chain([Cmd::Disconnected]) {
+            state.handle(c, &mut ops);
+        }
+        let keys: Vec<(u32, bool)> = ops
+            .iter()
+            .filter_map(|o| match o {
+                crate::inject::Op::Key { code, down } => Some((*code, *down)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(keys, [(30, true), (30, false), (42, true), (42, false)]);
+    }
+
+    #[test]
+    fn a_quit_lets_go_before_the_file_copy_ends_and_its_drop_is_told_as_quit() {
+        use crate::cliplink::tests::{Boxed, FakeClipboard};
+        use clip::files::Notice;
+
+        struct Sink;
+        impl dnd::sink::DragSink for Sink {
+            fn begin(&mut self, _: Vec<std::path::PathBuf>) -> Result<(), String> {
+                Ok(())
+            }
+            fn cancel(&mut self) {}
+        }
+        const DRAG: u64 = 0x5e55_0001;
+        const STUCK: u64 = 0x5e55_0002;
+        let wait = Duration::from_secs(5);
+
+        let root = std::env::temp_dir().join(format!("floe-client-quit-{}", std::process::id()));
+        let link = Arc::new(ClipLink::start(Box::new(Boxed(FakeClipboard::default()))).unwrap());
+        link.enable_files(root.clone());
+        // The file copy's read thread is held in telling of the refused copy
+        // `STUCK`, as a disk would hold it.
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let (stuck_tx, stuck_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let go_rx = Mutex::new(go_rx);
+        clip::files::report_to(Some({
+            let told = told.clone();
+            Arc::new(move |n: &Notice| match n {
+                Notice::NotReceived { id: STUCK, .. } => {
+                    let _ = stuck_tx.send(());
+                    let _ = go_rx.lock().unwrap().recv_timeout(wait * 4);
+                }
+                Notice::NotReceived { id: DRAG, .. } | Notice::DragCalledOff { id: DRAG, .. } => {
+                    told.lock().unwrap().push(n.clone());
+                }
+                _ => {}
+            })
+        }));
+
+        let (listener, _udp) = loopback_ports();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let control = accept(&listener);
+            let (s, _) = listener.accept().unwrap();
+            let mut files = Conn::server_for(s, "pw", server_id(), proto::Channel::Files).unwrap();
+            assert!(matches!(files.recv().unwrap(), Msg::Welcome { .. }));
+            (control, files)
+        });
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (ev_tx, _ev_rx) = mpsc::channel();
+        let cfg = ClientConfig {
+            server: addr,
+            secret: "pw".into(),
+            trust: pinned(),
+            name: "test-desk".into(),
+        };
+        let inj = InjectorHandle {
+            cmds: cmd_tx.into(),
+            direct: None,
+            clip: Some(link),
+        };
+        let mode = Mode {
+            turn: &Always,
+            grace: TURN_GRACE,
+            drags: false,
+            helper: false,
+            remote: &|| false,
+        };
+        let sink: SharedSink = Arc::new(Mutex::new(Box::new(Sink)));
+        let conn = Connection::open(&cfg, &screen(), &inj, &sink, &ev_tx, 1, &mode).unwrap();
+        let (mut control, mut files) = server.join().unwrap();
+
+        // A drop that waits for its files, with a key held.
+        let button = |down| Msg::Button {
+            button: BUTTON_LEFT,
+            down,
+        };
+        for m in [
+            Msg::Enter { x: 1, y: 1 },
+            Msg::DragFiles {
+                transfer_id: DRAG,
+                names: vec!["f".into()],
+            },
+            button(true),
+            Msg::Key {
+                code: 30,
+                down: true,
+            },
+            button(false),
+            Msg::Ping { t_us: 3 },
+        ] {
+            control.send(&m).unwrap();
+        }
+        while control.recv().unwrap() != (Msg::Pong { t_us: 3 }) {}
+        let offer = |id, drag, name: &str| Msg::FileOffer {
+            transfer_id: id,
+            drag,
+            seq: 1,
+            files: vec![(name.into(), 1 << 20)],
+        };
+        files.send(&offer(DRAG, true, "f")).unwrap();
+        files.send(&offer(STUCK, false, "../f")).unwrap();
+        stuck_rx.recv_timeout(wait).unwrap();
+
+        let ending = thread::spawn(move || conn.end(true));
+        let mut got = Vec::new();
+        while !got.contains(&Cmd::Disconnected) {
+            match cmd_rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(c) => got.push(c),
+                Err(_) => break,
+            }
+        }
+        let early = !ending.is_finished();
+        go_tx.send(()).unwrap();
+        ending.join().unwrap();
+        clip::files::report_to(None);
+        let _ = std::fs::remove_dir(&root);
+
+        assert!(early, "the file copy did not hold the end up");
+        let up = |down| Cmd::Button {
+            button: BUTTON_LEFT,
+            down,
+        };
+        assert_eq!(
+            got,
+            [
+                Cmd::Enter { x: 1, y: 1 },
+                up(true),
+                Cmd::Key {
+                    code: 30,
+                    down: true
+                },
+                up(false),
+                Cmd::Disconnected,
+            ]
+        );
+        assert_eq!(cmd_rx.try_iter().last(), Some(Cmd::Disconnected));
+        assert_eq!(
+            *told.lock().unwrap(),
+            [Notice::NotReceived {
+                id: DRAG,
+                why: Reason::Quit
+            }]
+        );
+    }
+
+    #[test]
+    fn letting_go_calls_the_drag_off_before_its_button_goes_up() {
+        #[derive(Debug, PartialEq)]
+        enum Did {
+            Begun,
+            Cancelled(Vec<Cmd>),
+        }
+        struct Sink(Arc<Mutex<Vec<Did>>>, Receiver<Cmd>);
+        impl dnd::sink::DragSink for Sink {
+            fn begin(&mut self, _: Vec<std::path::PathBuf>) -> Result<(), String> {
+                self.0.lock().unwrap().push(Did::Begun);
+                Ok(())
+            }
+            fn cancel(&mut self) {
+                let sent = self.1.try_iter().collect();
+                self.0.lock().unwrap().push(Did::Cancelled(sent));
+            }
+        }
+        let press = Cmd::Button {
+            button: BUTTON_LEFT,
+            down: true,
+        };
+        let did = Arc::new(Mutex::new(Vec::new()));
+        // What the sink sees of the commands sent, and what the injector does.
+        let (seen_tx, seen_rx) = mpsc::channel();
+        let sink: SharedSink = Arc::new(Mutex::new(Box::new(Sink(did.clone(), seen_rx))));
+        // Nothing is removed: the folder of the copy is only a name here.
+        let core = Drag::new(sink, CmdSender::from(seen_tx), Box::new(|_| {}))
+            .removing(Arc::new(|_, _| {}));
+        let drag = DragCtl::start(core).unwrap();
+        let dir = std::env::temp_dir().join("floe-test-no-such-copy");
+        drag.files(7, &["a.txt".into()], Some(&dir));
+        assert_eq!(drag.cmd(press), None, "the drag puts its press in itself");
+
+        let (tx, rx) = mpsc::channel();
+        let_go(&drag, &CmdSender::from(tx));
+        let did = std::mem::take(&mut *did.lock().unwrap());
+        assert_eq!(did, [Did::Begun, Did::Cancelled(vec![press])]);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Cmd::Disconnected]);
     }
 
     /// An injector that writes down what it is given, in order.
