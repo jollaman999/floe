@@ -114,6 +114,24 @@ fn image_of(w: HWND) -> (u32, Option<PathBuf>) {
     }
 }
 
+/// What the drive `letter` stands for in this process, as a path of the
+/// object manager. Only a name is looked up: the drive is not opened, which
+/// `GetDriveTypeW` may do.
+fn device_of(letter: char) -> Option<String> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryDosDeviceW(name: *const u16, target: *mut u16, len: u32) -> u32;
+    }
+    let name = wide(&format!("{letter}:"));
+    let mut buf = [0u16; 1024];
+    // SAFETY: the name ends in 0 and lives through the call, which writes
+    // at most the length given.
+    let n = unsafe { QueryDosDeviceW(name.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    // Several names, each ending in 0: the first is the one in use.
+    let first = buf[..n.min(buf.len())].split(|&c| c == 0).next()?;
+    (!first.is_empty()).then(|| String::from_utf16_lossy(first))
+}
+
 /// The process of the window `w` and its program, for the log.
 fn owner_of(w: HWND) -> String {
     match image_of(w) {
@@ -125,7 +143,8 @@ fn owner_of(w: HWND) -> String {
 /// Whether the window of process `pid`, running the program at `path`,
 /// may say hello as the server: its process runs in the session at the
 /// console and its program is this helper's, byte for byte (another build
-/// or version is not). Why not, if not.
+/// or version is not), read only from a local disk ([`helper::may_open`]).
+/// Why not, if not.
 fn trusted(pid: u32, path: Option<PathBuf>) -> Result<(), String> {
     let mut session = u32::MAX;
     // SAFETY: plain calls; the session is written into a local.
@@ -136,6 +155,7 @@ fn trusted(pid: u32, path: Option<PathBuf>) -> Result<(), String> {
         ));
     }
     let path = path.ok_or_else(|| format!("the program of process {pid} cannot be read"))?;
+    helper::may_open(&path, device_of).map_err(|e| format!("process {pid}: {e}"))?;
     let own = proto::exe::current_exe().map_err(|e| format!("this helper's program: {e}"))?;
     match helper::same_program(&path, &own) {
         Ok(true) => Ok(()),

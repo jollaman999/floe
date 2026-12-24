@@ -340,6 +340,41 @@ fn keep<T: PartialEq>(kept: &mut VecDeque<T>, v: T) {
     kept.push_back(v);
 }
 
+/// Whether the helper may open the program at `path`, which another process
+/// picked: it is on a disk of this computer. Opened over the network, as
+/// SYSTEM, it would sign in to a computer the other process chose, and wait
+/// for it. Told from the path and from what its drive letter stands for
+/// (`device_of`, as `QueryDosDeviceW` gives it), with nothing opened. Why
+/// not, if not.
+pub fn may_open(
+    path: &std::path::Path,
+    device_of: impl FnOnce(char) -> Option<String>,
+) -> Result<(), String> {
+    let text = path.to_string_lossy();
+    let &[letter, b':', b'\\', ..] = text.as_bytes() else {
+        return Err(format!("{text} is not on a drive of this computer"));
+    };
+    if !letter.is_ascii_alphabetic() {
+        return Err(format!("{text} is not on a drive of this computer"));
+    }
+    let letter = char::from(letter);
+    match device_of(letter) {
+        Some(d) if on_disk(&d) => Ok(()),
+        Some(d) => Err(format!("{text}: drive {letter}: is {d}, not a local disk")),
+        None => Err(format!("{text}: no drive {letter}: here")),
+    }
+}
+
+/// Whether `device`, what a drive letter stands for, is a volume of a local
+/// disk (`\Device\HarddiskVolume3`). A network drive is
+/// `\Device\LanmanRedirector\...`, a folder put on a letter with `subst`
+/// `\??\...`, which may be on the network as well.
+fn on_disk(device: &str) -> bool {
+    device
+        .strip_prefix(r"\Device\HarddiskVolume")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Whether the programs at `a` and `b` are the same, byte for byte.
 pub fn same_program(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<bool> {
     use std::io::Read;
@@ -477,6 +512,59 @@ mod tests {
         assert!(!s.over(t + sec * 63 + STOPS_OVER), "once");
         assert!(!s.going_on());
         assert!(s.stopped(Stop::Unanswered, t + sec * 100), "told anew");
+    }
+
+    #[test]
+    fn only_a_program_on_a_local_disk_may_be_opened() {
+        use std::path::Path;
+        let device_of = |letter: char| {
+            let d = match letter {
+                'C' | 'c' => r"\Device\HarddiskVolume3",
+                'D' => r"\Device\HarddiskVolume12",
+                'E' => r"\Device\CdRom0",
+                'S' => r"\??\C:\some\folder",
+                'T' => r"\??\UNC\host\share",
+                'V' => r"\Device\HarddiskVolume",
+                'W' => r"\Device\HarddiskVolume3\..\Mup\host\share",
+                'Z' => r"\Device\LanmanRedirector\;Z:0000000000012345\host\share",
+                _ => return None,
+            };
+            Some(d.to_string())
+        };
+        for ok in [
+            r"C:\Program Files\Floe\floe.exe",
+            r"c:\Program Files\Floe\floe.exe",
+            r"D:\tools\floe.exe",
+        ] {
+            assert_eq!(may_open(Path::new(ok), device_of), Ok(()), "{ok}");
+        }
+        for (no, looked_up) in [
+            (r"\\host\share\floe.exe", false),
+            (r"\\?\UNC\host\share\floe.exe", false),
+            (r"\\?\C:\Program Files\Floe\floe.exe", false),
+            (r"\\.\pipe\floe", false),
+            (r"\Device\Mup\host\share\floe.exe", false),
+            (r"\??\C:\floe.exe", false),
+            (r"C:floe.exe", false),
+            (r"1:\floe.exe", false),
+            ("floe.exe", false),
+            ("", false),
+            (r"E:\floe.exe", true),
+            (r"S:\floe.exe", true),
+            (r"T:\floe.exe", true),
+            (r"V:\floe.exe", true),
+            (r"W:\floe.exe", true),
+            (r"Z:\floe.exe", true),
+            (r"Q:\floe.exe", true),
+        ] {
+            let looked = std::cell::Cell::new(false);
+            let r = may_open(Path::new(no), |l| {
+                looked.set(true);
+                device_of(l)
+            });
+            assert!(r.is_err(), "{no}");
+            assert_eq!(looked.get(), looked_up, "{no}");
+        }
     }
 
     #[test]
