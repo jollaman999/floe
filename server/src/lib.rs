@@ -819,6 +819,16 @@ struct MotionShared {
 
 impl MotionOut {
     fn start(targets: Motions, status: Arc<Status>) -> io::Result<MotionOut> {
+        Self::start_with(targets, status, timer_period)
+    }
+
+    /// [`MotionOut::start`] with what asks for the 1 ms system timer (see
+    /// [`FineTimer`]).
+    fn start_with(
+        targets: Motions,
+        status: Arc<Status>,
+        timer: impl FnMut(bool) -> bool + Send + 'static,
+    ) -> io::Result<MotionOut> {
         let shared = Arc::new(MotionShared::default());
         let thread = {
             let (shared, targets, status) = (shared.clone(), targets.clone(), status.clone());
@@ -826,7 +836,7 @@ impl MotionOut {
                 .name("motion".into())
                 .spawn(move || {
                     proto::prio::raise_current_thread("motion out");
-                    motion_loop(&shared, &targets, &status)
+                    motion_loop(&shared, &targets, &status, FineTimer::new(timer))
                 })?
         };
         Ok(MotionOut {
@@ -1128,9 +1138,81 @@ fn count_sent(shared: &MotionShared, status: &Status, sent: Option<bool>, again:
     }
 }
 
+/// Holds the system timer at 1 ms through `set` while a re-send is due, so
+/// the first of [`RESEND_AFTER`] is not put off to the default tick (15.6 ms
+/// on Windows). That is only while the cursor moves on a client and until
+/// the last re-send after it. A hold is let go once: when no re-send is due,
+/// or when this is dropped as the thread ends.
+struct FineTimer<F: FnMut(bool) -> bool> {
+    /// Asks for (true) or lets go of (false) the 1 ms timer; true when done.
+    set: F,
+    /// As last asked for, and whether that was done.
+    wanted: bool,
+    held: bool,
+}
+
+impl<F: FnMut(bool) -> bool> FineTimer<F> {
+    fn new(set: F) -> Self {
+        FineTimer {
+            set,
+            wanted: false,
+            held: false,
+        }
+    }
+
+    fn hold(&mut self, on: bool) {
+        self.wanted = on;
+        if on != self.held {
+            let done = (self.set)(on);
+            self.held = on && done;
+        }
+    }
+}
+
+impl<F: FnMut(bool) -> bool> Drop for FineTimer<F> {
+    fn drop(&mut self) {
+        self.hold(false);
+    }
+}
+
+/// `timeBeginPeriod(1)` or `timeEndPeriod(1)`; false (logged) when refused.
+#[cfg(windows)]
+fn timer_period(fine: bool) -> bool {
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        fn timeBeginPeriod(ms: u32) -> u32;
+        fn timeEndPeriod(ms: u32) -> u32;
+    }
+    // SAFETY: plain calls with a number; every begin is matched by one end
+    // (see `FineTimer`).
+    let (call, r) = unsafe {
+        if fine {
+            ("timeBeginPeriod", timeBeginPeriod(1))
+        } else {
+            ("timeEndPeriod", timeEndPeriod(1))
+        }
+    };
+    if r != 0 {
+        log!("motion: {call}(1) failed ({r})");
+    }
+    r == 0
+}
+
+/// The timers waits use elsewhere are fine as they are.
+#[cfg(not(windows))]
+fn timer_period(_fine: bool) -> bool {
+    true
+}
+
 /// The thread of [`MotionOut`]: sends each queued position, then the last one
-/// again at [`RESEND_AFTER`] while nothing newer comes.
-fn motion_loop(shared: &MotionShared, targets: &Motions, status: &Status) {
+/// again at [`RESEND_AFTER`] while nothing newer comes, with `fine` held
+/// meanwhile.
+fn motion_loop<F: FnMut(bool) -> bool>(
+    shared: &MotionShared,
+    targets: &Motions,
+    status: &Status,
+    mut fine: FineTimer<F>,
+) {
     let mut p = lock(&shared.pending);
     loop {
         let (q, again) = loop {
@@ -1144,6 +1226,14 @@ fn motion_loop(shared: &MotionShared, targets: &Motions, status: &Status) {
                 .last
                 .filter(|(q, _, n)| q.selection == p.selection && *n < RESEND_AFTER.len())
                 .map(|(q, at, n)| (q, at + RESEND_AFTER[n]));
+            if due.is_some() != fine.wanted {
+                // With `pending` let go: the hook's next position does not
+                // wait for the call.
+                drop(p);
+                fine.hold(due.is_some());
+                p = lock(&shared.pending);
+                continue;
+            }
             match due {
                 Some((q, due)) => {
                     let now = Instant::now();
@@ -1210,6 +1300,14 @@ mod motion_tests {
     /// A [`MotionOut`] whose session 1 sends to `to`, with the client end of
     /// its connection.
     fn motion_out(to: SocketAddr) -> (MotionOut, Conn) {
+        motion_out_with(to, |_| true)
+    }
+
+    /// [`motion_out`] with `timer` for [`MotionOut::start_with`].
+    fn motion_out_with(
+        to: SocketAddr,
+        timer: impl FnMut(bool) -> bool + Send + 'static,
+    ) -> (MotionOut, Conn) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let client = thread::spawn(move || {
@@ -1235,9 +1333,77 @@ mod motion_tests {
         };
         let targets = Motions::default();
         lock(&targets).insert(1, target);
-        let mut out = MotionOut::start(targets, Arc::new(Status::new())).unwrap();
+        let mut out = MotionOut::start_with(targets, Arc::new(Status::new()), timer).unwrap();
         out.select(1);
         (out, client)
+    }
+
+    /// The calls to a timer that says `done` to each, and the timer.
+    #[allow(clippy::type_complexity)]
+    fn timer(done: bool) -> (Arc<Mutex<Vec<bool>>>, impl FnMut(bool) -> bool + Send) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let to = calls.clone();
+        (calls, move |on| {
+            lock(&to).push(on);
+            done
+        })
+    }
+
+    #[test]
+    fn a_threads_log_lines_go_where_it_hands_them() {
+        let (tx, rx) = mpsc::channel();
+        log_through(Some(tx.clone()));
+        log!("from {}", "here");
+        // Another thread's are its own.
+        thread::spawn(|| log!("from another thread"))
+            .join()
+            .unwrap();
+        log_through(None);
+        log!("written directly");
+        drop(tx);
+        assert_eq!(rx.iter().collect::<Vec<_>>(), ["from here"]);
+
+        let handed = || LOG_TO.with(|l| l.borrow().is_some());
+        let logger = LogThread::start();
+        assert!(handed());
+        log!("through the thread");
+        drop(logger);
+        assert!(!handed());
+    }
+
+    #[test]
+    fn the_fine_timer_is_held_only_while_a_resend_is_due() {
+        let sock = client_socket(Duration::from_millis(50));
+        let (calls, set) = timer(true);
+        let (mut out, client) = motion_out_with(sock.local_addr().unwrap(), set);
+        let mut rx = client.motion_receiver(sock);
+        thread::sleep(Duration::from_millis(20));
+        assert!(lock(&calls).is_empty(), "nothing sent yet");
+        stroke(&mut out);
+        assert_eq!(*lock(&calls), [true], "held through the stroke");
+        arrivals(&mut rx, &out, 0);
+        assert_eq!(*lock(&calls), [true, false], "let go at rest");
+        // Ended with a re-send due: let go all the same.
+        out.send(60, 7, (0, 0));
+        let until = Instant::now() + Duration::from_secs(10);
+        while lock(&calls).len() < 3 {
+            assert!(Instant::now() < until, "not held again");
+            thread::yield_now();
+        }
+        drop(out);
+        assert_eq!(*lock(&calls), [true, false, true, false]);
+    }
+
+    #[test]
+    fn a_fine_timer_refused_is_not_let_go_nor_asked_for_at_each_wait() {
+        let sock = client_socket(Duration::from_millis(50));
+        let (calls, set) = timer(false);
+        let (mut out, client) = motion_out_with(sock.local_addr().unwrap(), set);
+        let mut rx = client.motion_receiver(sock);
+        out.send(5, 7, (0, 0));
+        assert_eq!(arrivals(&mut rx, &out, 0).len(), 1 + RESEND_AFTER.len());
+        drop(out);
+        assert_eq!(*lock(&calls), [true]);
     }
 
     /// A socket for the client end, which gives up waiting after `wait`.
@@ -1603,6 +1769,11 @@ mod motion_tests {
                 10 => held = None,
                 _ => {}
             }
+            // On a busy machine the sender may not run for longer than the
+            // queue lasts, which drops by design: not what is looked at here.
+            while held.is_none() && lock(&out.shared.pending).queue.len() > QUEUE_MAX / 2 {
+                thread::sleep(Duration::from_micros(100));
+            }
             out.send(x, 7, (0, 0));
             let due = start + Duration::from_micros(500 * (x as u64 + 1));
             thread::sleep(due.saturating_duration_since(Instant::now()));
@@ -1612,7 +1783,12 @@ mod motion_tests {
         // the re-sends of the last position.
         let got = xs(&reader.join().unwrap());
         let lost = (0..n).filter(|x| !got.contains(x)).count();
-        assert_eq!(lost, 0, "{lost} of {n} positions never went out");
+        assert_eq!(
+            lost,
+            0,
+            "{lost} of {n} positions never came ({} dropped unsent)",
+            out.dropped()
+        );
         assert_eq!(got, (0..n).collect::<Vec<_>>());
         assert_eq!(out.send_errors(), 0);
         assert!(out.behind() > 0, "the sender never fell behind");

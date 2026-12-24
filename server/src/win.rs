@@ -75,7 +75,8 @@ const RECENTER_AT: i32 = 200;
 const BLANK_WAIT: Duration = Duration::from_millis(50);
 /// Remote moves are the moves Windows makes of the server's own cursor, with
 /// its pointer speed, "Enhance pointer precision" and sub-pixel remainder,
-/// as the user feels them locally. Raw Input counts are only the fallback.
+/// as the user feels them locally. Raw Input counts are only the fallback,
+/// asked of Windows only when this is false.
 const MOVES_FROM_HOOK: bool = true;
 /// Shows (wparam 1) or hides (0) the veil that hides the server's cursor.
 const WM_VEIL: u32 = WM_APP + 4;
@@ -1759,20 +1760,24 @@ impl Resources {
                 std::io::Error::last_os_error()
             ));
         }
-        let device = RAWINPUTDEVICE {
-            usUsagePage: 0x01,
-            usUsage: 0x02,
-            dwFlags: RIDEV_INPUTSINK,
-            hwndTarget: hwnd,
-        };
-        if unsafe { RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) } == 0 {
-            return Err(format!(
-                "RegisterRawInputDevices failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
         let mut res = res;
-        res.raw_registered = true;
+        if !MOVES_FROM_HOOK {
+            let device = RAWINPUTDEVICE {
+                usUsagePage: 0x01,
+                usUsage: 0x02,
+                dwFlags: RIDEV_INPUTSINK,
+                hwndTarget: hwnd,
+            };
+            if unsafe { RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) }
+                == 0
+            {
+                return Err(format!(
+                    "RegisterRawInputDevices failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            res.raw_registered = true;
+        }
         unsafe { SetTimer(hwnd, STATS_TIMER, 1000, None) };
         // The lock comes at once through these, else at the timer.
         res.session_notes =
