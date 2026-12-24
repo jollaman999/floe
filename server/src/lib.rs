@@ -165,8 +165,66 @@ fn start_time() -> Instant {
     *START.get_or_init(Instant::now)
 }
 
+thread_local! {
+    /// Takes the log lines of this thread (see [`log_through`]).
+    static LOG_TO: std::cell::RefCell<Option<mpsc::Sender<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Hands the log lines of the calling thread, whatever code on it logs them,
+/// to `to` instead of writing them; `None` writes them again. For a capture
+/// whose hooks or event tap run on it: every move and key of the desktop
+/// waits for that thread, and writing to a console waits as long as the
+/// console does not take the text.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+pub(crate) fn log_through(to: Option<mpsc::Sender<String>>) {
+    LOG_TO.with(|l| *l.borrow_mut() = to);
+}
+
+/// A `capture-log` thread that writes the log lines of the thread that
+/// started it ([`log_through`]). Dropped there, it writes what is queued and
+/// ends; later lines are written directly again.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) struct LogThread(Option<thread::JoinHandle<()>>);
+
+#[cfg(any(target_os = "macos", test))]
+impl LogThread {
+    pub fn start() -> LogThread {
+        let (tx, rx) = mpsc::channel::<String>();
+        let thread = thread::Builder::new()
+            .name("capture-log".into())
+            .spawn(move || {
+                for line in rx {
+                    log!("{line}");
+                }
+            });
+        if thread.is_ok() {
+            log_through(Some(tx));
+        }
+        LogThread(thread.ok())
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Drop for LogThread {
+    fn drop(&mut self) {
+        log_through(None);
+        if let Some(t) = self.0.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 #[doc(hidden)]
 pub fn log_line(args: fmt::Arguments<'_>) {
+    let handed_on = LOG_TO.try_with(|l| {
+        l.borrow()
+            .as_ref()
+            .is_some_and(|to| to.send(args.to_string()).is_ok())
+    });
+    if handed_on == Ok(true) {
+        return;
+    }
     let t = start_time().elapsed();
     eprintln!("[{:>4}.{:03}] {args}", t.as_secs(), t.subsec_millis());
 }

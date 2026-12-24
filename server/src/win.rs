@@ -178,9 +178,6 @@ thread_local! {
     /// helper sends the input to.
     static WINDOW: std::cell::Cell<HWND> = const { std::cell::Cell::new(null_mut()) };
     static LINK: RefCell<Link> = RefCell::new(Link::new());
-    /// Lines for the `capture-log` thread, where the capture state is out of
-    /// reach.
-    static LOG: RefCell<Option<mpsc::Sender<String>>> = const { RefCell::new(None) };
 }
 
 /// Runs `f` on the capture state unless it is missing or already borrowed.
@@ -188,13 +185,10 @@ fn with_ctx<R>(f: impl FnOnce(&mut Ctx) -> R) -> Option<R> {
     CTX.with(|c| c.try_borrow_mut().ok()?.as_mut().map(f))
 }
 
-/// Logs a line through the `capture-log` thread.
+/// Logs a line, on the capture thread through the `capture-log` thread (see
+/// [`crate::log_through`]).
 fn say(line: String) {
-    LOG.with(|l| {
-        if let Some(tx) = l.borrow().as_ref() {
-            let _ = tx.send(line);
-        }
-    });
+    log!("{line}");
 }
 
 /// The input helper of this computer (see `helper`), if its service
@@ -1880,7 +1874,7 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
                 log!("{line}");
             }
         });
-    LOG.with(|l| *l.borrow_mut() = Some(log_tx.clone()));
+    crate::log_through(Some(log_tx.clone()));
     CTX.with(|c| {
         *c.borrow_mut() = Some(Ctx {
             roots: p.engine.roots(),
@@ -1982,7 +1976,7 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
     let (was_remote, to) = released.unwrap_or((false, None));
     warp(to);
     // The hooks are out: lines still queued are written before the last one.
-    LOG.with(|l| l.borrow_mut().take());
+    crate::log_through(None);
     drop(log_tx);
     if let Ok(t) = logger {
         let _ = t.join();

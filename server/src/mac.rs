@@ -697,6 +697,9 @@ fn capture_thread(
         return;
     }
     log_screens(&monitors);
+    // The event tap runs on this thread, from its run loop, and every event
+    // of the desktop waits for it: the log is written on another.
+    let logger = crate::LogThread::start();
     let roots = p.engine.roots();
     let sink = p.sink.clone();
     CTX.with(|c| {
@@ -797,6 +800,8 @@ fn capture_thread(
     if let Some(sink) = crate::lock(&sink).clone() {
         sink.stop();
     }
+    // The tap is gone: lines still queued are written before the last one.
+    drop(logger);
     if was_remote {
         log!("input capture stopped while remote, local input released");
     } else {
