@@ -1046,14 +1046,14 @@ mod tests {
         // The handshake (CPace over the secret) fails on both ends, so no
         // offer can follow.
         let s = TcpStream::connect(addr).unwrap();
-        let raw = s.try_clone().unwrap();
+        let mut raw = s.try_clone().unwrap();
+        // Set now: macOS refuses it once the server closed the connection.
+        raw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let e = Conn::client_for(s, "not-the-secret", None, Channel::Files).err();
         println!("client with another secret: {e:?}");
         assert!(matches!(e, Some(ProtoError::SecretMismatch)), "{e:?}");
         // Bytes sent anyway after the failed handshake go nowhere.
-        let mut raw = raw;
         let _ = io::Write::write_all(&mut raw, &[0u8; 64]);
-        raw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut buf = [0u8; 16];
         let r = io::Read::read(&mut raw, &mut buf);
         let closed = match &r {
