@@ -13,7 +13,7 @@
 use std::collections::BTreeSet;
 use std::ffi::{c_char, c_void};
 use std::ptr::null;
-use std::sync::mpsc::{RecvTimeoutError, Sender};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -31,6 +31,7 @@ use crate::mac_logic::{
     Clicks, HanYeong, HanYeongToggle, KeySwap, KoreanKey, MAC_KANA, Modifiers, Source, WheelLines,
     hanja_keys, mac_button, swap_control_command,
 };
+use crate::pass::pass;
 use crate::session::{Event, InjectorHandle};
 
 type CFTypeRef = *const c_void;
@@ -287,33 +288,34 @@ pub(crate) fn start(
 }
 
 /// The `inject` thread: runs until every command sender is gone; returns why.
+/// The displays are looked at after the input that came (see [`pass`]).
 fn run(shared: &Shared<Injector>, rx: &CmdReceiver) -> String {
     let mut batch = Vec::new();
     let mut screen_at = Instant::now();
     loop {
-        match rx.recv_timeout(POLL) {
-            Ok(c) => {
-                batch.push(c);
-                batch.extend(rx.try_iter());
+        // Until the displays are due: input that comes later than that finds
+        // them read again.
+        let wait = POLL.min(SCREEN_EVERY.saturating_sub(screen_at.elapsed()));
+        let apply = |batch: &mut Vec<Cmd>| {
+            let received = batch.len();
+            let mut inj = shared.lock();
+            inj.apply(batch);
+            rx.applied(received);
+        };
+        let look = || {
+            if screen_at.elapsed() < SCREEN_EVERY {
+                return;
             }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return "stopped".into(),
-        }
-        if screen_at.elapsed() >= SCREEN_EVERY {
-            screen_at = Instant::now();
             // Read without the lock, so the motion thread does not wait.
             if let Some(screen) = screen() {
                 shared.lock().update_screen(screen);
             }
+            screen_at = Instant::now();
+        };
+        if !pass(rx, &mut batch, wait, apply, look) {
+            return "stopped".into();
         }
-        let mut inj = shared.lock();
-        if !batch.is_empty() {
-            let received = batch.len();
-            inj.apply(&mut batch);
-            rx.applied(received);
-            batch.clear();
-        }
-        inj.log_stats();
+        shared.lock().log_stats();
     }
 }
 

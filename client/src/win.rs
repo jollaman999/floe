@@ -21,7 +21,7 @@
 use std::mem::zeroed;
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -57,6 +57,7 @@ use crate::inject::{
     Cmd, CmdReceiver, Ignored, InputCost, MoveNow, Op, Picked, Pos, Rect, Screen, Shared, State,
     Tally, apply_turns, cmd_channel, coalesce,
 };
+use crate::pass::pass;
 use crate::session::{Event, InjectorHandle};
 use crate::winmap::{self, Input, Repeating};
 
@@ -341,7 +342,10 @@ struct Injector {
 /// The `inject` thread: runs until the connection side goes away; returns
 /// why. With `follow` (the input helper), the thread goes where the
 /// input goes, every [`DESKTOP_POLL`] and at once when the turn changed
-/// ([`Cmd::Turn`]), before the input that came after the change.
+/// ([`Cmd::Turn`]), before the input that came after the change: off the
+/// desktop that gets the input, `SendInput` reaches nothing. The monitors,
+/// and whether input is dropped, are looked at after the input that came
+/// (see [`pass`]).
 fn run(
     shared: &Shared<Injector>,
     rx: &CmdReceiver,
@@ -353,11 +357,7 @@ fn run(
     let mut tally_at = Instant::now();
     // The last read found no monitor; logged once until one is found.
     let mut monitorless = false;
-    let wait = if follow.is_some() {
-        DESKTOP_POLL
-    } else {
-        SCREEN_POLL
-    };
+    let agent = follow.is_some();
     loop {
         if let Some(f) = &mut follow
             && desk_at.is_none_or(|at| at.elapsed() >= DESKTOP_POLL)
@@ -369,15 +369,30 @@ fn run(
             log_tally(shared, tally_at.elapsed());
             tally_at = Instant::now();
         }
-        match rx.recv_timeout(wait) {
-            Ok(c) => {
-                batch.push(c);
-                batch.extend(rx.try_iter());
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return "stopped".into(),
+        // Until the monitors are due: input that comes later than that finds
+        // them read again.
+        let mut wait = SCREEN_POLL.saturating_sub(screen_at.elapsed());
+        if agent {
+            wait = wait.min(DESKTOP_POLL);
         }
-        if screen_at.elapsed() >= SCREEN_POLL {
+        let apply = |batch: &mut Vec<Cmd>| {
+            let received = batch.len();
+            apply_turns(
+                batch,
+                |cmds| shared.lock().apply(cmds),
+                || {
+                    if let Some(f) = &mut follow {
+                        follow_input(shared, f);
+                        desk_at = Some(Instant::now());
+                    }
+                },
+            );
+            rx.applied(received);
+        };
+        let look = || {
+            if screen_at.elapsed() < SCREEN_POLL {
+                return;
+            }
             // Read without the lock, so the motion thread does not wait.
             match Layout::read() {
                 Some(layout) => {
@@ -393,7 +408,7 @@ fn run(
                 }
                 None => {}
             }
-            if follow.is_none() {
+            if !agent {
                 let (entered, status) = {
                     let inj = shared.lock();
                     (inj.state.state.entered(), inj.status.clone())
@@ -401,21 +416,9 @@ fn run(
                 check_dropped(&status, entered);
             }
             screen_at = Instant::now();
-        }
-        if !batch.is_empty() {
-            let received = batch.len();
-            apply_turns(
-                &mut batch,
-                |cmds| shared.lock().apply(cmds),
-                || {
-                    if let Some(f) = &mut follow {
-                        follow_input(shared, f);
-                        desk_at = Some(Instant::now());
-                    }
-                },
-            );
-            rx.applied(received);
-            batch.clear();
+        };
+        if !pass(rx, &mut batch, wait, apply, look) {
+            return "stopped".into();
         }
         shared.lock().log_stats();
     }
