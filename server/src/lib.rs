@@ -1752,6 +1752,11 @@ mod motion_tests {
 
     const SECRET: &str = "0123456789abcdef0123456789abcdef";
 
+    /// How much nearer to each other the stamps of a position and of its
+    /// re-send may be than the re-send's delay, which counts from just before
+    /// the first is stamped: a thread may lose its turn in between.
+    const STAMP_LATE: Duration = Duration::from_millis(2);
+
     /// A [`MotionOut`] whose session 1 sends to `to`, with the client end of
     /// its connection.
     fn motion_out(to: SocketAddr) -> (MotionOut, Conn) {
@@ -2010,7 +2015,7 @@ mod motion_tests {
         // Each at least its delay after the first, by the sender's clock.
         for (m, after) in last[1..].iter().zip(RESEND_AFTER) {
             let gap = Duration::from_micros(u64::from(m.t_us.wrapping_sub(last[0].t_us)));
-            assert!(gap >= after, "{gap:?} < {after:?}");
+            assert!(gap + STAMP_LATE >= after, "{gap:?} < {after:?}");
         }
         // A test thread slept past 4 ms mid-stroke shows as more re-sends.
         let resent = out.shared.resent.load(Ordering::Relaxed);
@@ -2146,7 +2151,7 @@ mod motion_tests {
         assert_eq!(last.len(), 1 + RESEND_AFTER.len(), "{got:?}");
         for (m, after) in last[1..].iter().zip(RESEND_AFTER) {
             let gap = Duration::from_micros(u64::from(m.t_us.wrapping_sub(last[0].t_us)));
-            assert!(gap >= after, "{gap:?} < {after:?}");
+            assert!(gap + STAMP_LATE >= after, "{gap:?} < {after:?}");
         }
         assert_eq!(out.sent(), 50);
         let resent = out.shared.resent.load(Ordering::Relaxed);
@@ -2204,13 +2209,21 @@ mod motion_tests {
         let sock = client_socket(Duration::from_millis(300));
         let (mut out, client) = motion_out(sock.local_addr().unwrap());
         let mut rx = client.motion_receiver(sock);
-        // Read as they come: the socket's buffer does not hold them all.
+        // Read as they come: not every system's socket buffer holds them all.
+        // A pause longer than the read timeout is not the end while the
+        // stroke is still being made, as this thread may wait for its turn.
+        let made = Arc::new(AtomicBool::new(false));
+        let all_made = made.clone();
         let reader = thread::spawn(move || {
             let mut got = Vec::new();
-            while let Ok((m, _)) = rx.recv() {
-                got.push(m);
+            loop {
+                let ended = all_made.load(Ordering::Relaxed);
+                match rx.recv() {
+                    Ok((m, _)) => got.push(m),
+                    Err(_) if ended => return got,
+                    Err(_) => {}
+                }
             }
-            got
         });
         // Keeps the sessions from the sender for 6 positions out of every
         // 20, as a thread that does not get its turn at once. Held here
@@ -2218,8 +2231,9 @@ mod motion_tests {
         // the stalls.
         let targets = out.targets.clone();
         let mut held = None;
-        // 2000 positions a second, as a fast mouse moved quickly.
-        let n = 400;
+        // 2000 positions a second, as a fast mouse moved quickly. Not more
+        // than Linux keeps for a reader that does not get its turn (278).
+        let n = 240;
         let start = Instant::now();
         for x in 0..n {
             match x % 20 {
@@ -2237,6 +2251,7 @@ mod motion_tests {
             thread::sleep(due.saturating_duration_since(Instant::now()));
         }
         drop(held);
+        made.store(true, Ordering::Relaxed);
         // The reader stops once nothing came for its read timeout, after
         // the re-sends of the last position.
         let got = xs(&reader.join().unwrap());
