@@ -484,6 +484,29 @@ pub(crate) enum Event {
     TurnFrom(u64, bool),
 }
 
+/// The connection of a client's user's Floe closed for one of the same name
+/// from another address, as [`report_takeovers`] tells it. Not an input
+/// helper's: it and its user's Floe may reach the server from two addresses
+/// of one computer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Takeover {
+    /// The name, as the newer connection says it.
+    pub name: String,
+    /// Where the connection closed came from.
+    pub from: IpAddr,
+    /// Where the newer one comes from.
+    pub to: IpAddr,
+}
+
+type OnTakeover = Arc<dyn Fn(Takeover) + Send + Sync>;
+static ON_TAKEOVER: Mutex<Option<OnTakeover>> = Mutex::new(None);
+
+/// Has `f` told of each [`Takeover`] from now on. It is called on the thread
+/// that keeps track of the clients: it must not wait.
+pub fn report_takeovers(f: impl Fn(Takeover) + Send + Sync + 'static) {
+    *lock(&ON_TAKEOVER) = Some(Arc::new(f));
+}
+
 /// A session that finished the handshake, as the hub keeps it.
 pub(crate) struct Joined {
     id: u64,
@@ -3132,6 +3155,7 @@ where
         // elsewhere than its user's Floe, and any other client in the same
         // place, are closed. A connection of the other kind stays: the
         // client's two connections take turns with its input.
+        let mut from = None;
         while let Some(i) = self.members.iter().position(|m| {
             let same = m.name.eq_ignore_ascii_case(&j.name);
             let stray = !j.helper && m.helper && m.ip != j.ip;
@@ -3139,6 +3163,9 @@ where
         }) {
             let old = &self.members[i];
             let again = old.name.eq_ignore_ascii_case(&j.name);
+            if again && !old.helper && !j.helper && old.ip != j.ip {
+                from = Some(old.ip);
+            }
             if again && old.helper != j.helper {
                 log!(
                     "client {:?}: closing its input helper's connection from {}: its user's Floe connected from {}",
@@ -3163,6 +3190,14 @@ where
             // Its place, and the cursor on it, are left for the newer
             // connection ([`Hub::seat`]).
             self.take_out(i, again);
+        }
+        let on_takeover = lock(&ON_TAKEOVER).clone();
+        if let (Some(from), Some(tell)) = (from, on_takeover) {
+            tell(Takeover {
+                name: j.name.clone(),
+                from,
+                to: j.ip,
+            });
         }
         match slot {
             Some(s) => {
@@ -5138,6 +5173,65 @@ mod tests {
         );
         assert_eq!(answered(&mut user), Msg::Turn { mine: false });
         assert!(matches!(answered(&mut helper), Msg::Enter { .. }));
+    }
+
+    /// The takeovers of the client `name` told so far. Each test that looks
+    /// has a client name of its own.
+    #[cfg(target_os = "linux")]
+    fn takeovers(name: &str) -> Vec<(IpAddr, IpAddr)> {
+        static TOLD: Mutex<Vec<Takeover>> = Mutex::new(Vec::new());
+        report_takeovers(|t| lock(&TOLD).push(t));
+        let told = lock(&TOLD);
+        told.iter()
+            .filter(|t| t.name.eq_ignore_ascii_case(name))
+            .map(|t| (t.from, t.to))
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_client_taken_over_from_another_address_is_told_and_one_from_its_own_is_not() {
+        let Some((_script, v4, v6, _watch)) = placed_a_on_both(None) else {
+            return;
+        };
+        let name = "taken-over";
+        assert_eq!(takeovers(name), []);
+        // The user's Floe and its input helper, each connecting again.
+        let mut user = hello(v4, name, 1920, 1080);
+        let mut helper = hello_as(v4, name, 1920, 1080, true).0;
+        let _user = hello(v4, name, 1920, 1080);
+        assert!(closed_soon(&mut user));
+        let _helper = hello_as(v4, name, 1920, 1080, true).0;
+        assert!(closed_soon(&mut helper));
+        // A helper from elsewhere is closed itself: nothing was taken over.
+        let mut stray = hello_as(v6, name, 1920, 1080, true).0;
+        assert!(closed_soon(&mut stray));
+        assert_eq!(takeovers(name), []);
+        // From elsewhere, both older connections go: told once.
+        let mut moved = hello(v6, "Taken-Over", 1920, 1080);
+        wait_for("the takeover", || !takeovers(name).is_empty());
+        let _helper = hello_as(v6, name, 1920, 1080, true).0;
+        quiet(&mut moved, 300);
+        assert_eq!(takeovers(name), [(v4.ip(), v6.ip())]);
+        drop(moved);
+        drop(_helper);
+        // A user's Floe closing a helper from another address, and a helper
+        // closing one: a computer with two addresses, not told.
+        let pair = "taken-over-pair";
+        let mut helper = hello_as(v6, pair, 1920, 1080, true).0;
+        let user = hello(v4, pair, 1920, 1080);
+        assert!(closed_soon(&mut helper));
+        drop(user);
+        thread::sleep(Duration::from_millis(500));
+        let mut helper = hello_as(v6, pair, 1920, 1080, true).0;
+        let _other = hello_as(v4, pair, 1920, 1080, true).0;
+        assert!(closed_soon(&mut helper));
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(takeovers(pair), []);
+        // One that ended before is not taken over from.
+        let mut back = hello(v4, name, 1920, 1080);
+        quiet(&mut back, 300);
+        assert_eq!(takeovers(name).len(), 1);
     }
 
     #[cfg(target_os = "linux")]

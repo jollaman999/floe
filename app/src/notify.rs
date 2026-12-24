@@ -347,6 +347,80 @@ impl Run {
     }
 }
 
+/// The most characters of a client's name a notification shows.
+const NAME_MAX: usize = 64;
+
+/// Something told is not told again until it was not seen for this long.
+const TOLD_QUIET: Duration = Duration::from_secs(60 * 60);
+/// The most a [`Limiter`] lets through in [`TOLD_SPAN`], whatever it is about.
+const TOLD_MOST: usize = 3;
+const TOLD_SPAN: Duration = Duration::from_secs(60);
+/// The most a [`Limiter`] remembers, and so lets through in [`TOLD_QUIET`]:
+/// while it is full nothing new is told.
+const TOLD_KEPT: usize = 64;
+
+/// `ip` as a [`Limiter`] counts it: an IPv6 address by its /64, in which one
+/// computer can take any address.
+fn network(ip: std::net::IpAddr) -> String {
+    match ip.to_canonical() {
+        std::net::IpAddr::V6(v6) => {
+            let [a, b, c, d, ..] = v6.segments();
+            format!("{a:x}:{b:x}:{c:x}:{d:x}::/64")
+        }
+        v4 => v4.to_string(),
+    }
+}
+
+/// Bounds the notifications other computers on the network can cause.
+#[derive(Debug, Default)]
+pub struct Limiter {
+    /// What was told, and when it was last seen.
+    told: Vec<(String, Instant)>,
+    /// When something was told within [`TOLD_SPAN`].
+    recent: Vec<Instant>,
+}
+
+impl Limiter {
+    /// Whether to tell of `m` at `now`. By the address alone: the version
+    /// is what the peer says before it proves it knows the secret. The tray
+    /// and the windows show a mismatch that is not told all the same.
+    pub fn mismatch(&mut self, m: &proto::status::Mismatch, now: Instant) -> bool {
+        match m.peer.parse() {
+            Ok(ip) => self.tell(&network(ip), now),
+            Err(_) => self.tell(&m.peer, now),
+        }
+    }
+
+    /// Whether to tell of `t` at `now`: once for each address a name goes
+    /// to, so two computers of one name taking turns are not told on and on.
+    pub fn takeover(&mut self, t: &server::Takeover, now: Instant) -> bool {
+        self.tell(
+            &format!("{} {}", network(t.to), t.name.to_ascii_lowercase()),
+            now,
+        )
+    }
+
+    /// Whether to tell of `what`, seen at `now`. What is held back for
+    /// [`TOLD_MOST`] or [`TOLD_KEPT`] is not remembered, so it is told when
+    /// seen later.
+    fn tell(&mut self, what: &str, now: Instant) -> bool {
+        self.told
+            .retain(|(_, seen)| now.saturating_duration_since(*seen) < TOLD_QUIET);
+        if let Some((_, seen)) = self.told.iter_mut().find(|(w, _)| w == what) {
+            *seen = now;
+            return false;
+        }
+        self.recent
+            .retain(|at| now.saturating_duration_since(*at) < TOLD_SPAN);
+        if self.recent.len() >= TOLD_MOST || self.told.len() >= TOLD_KEPT {
+            return false;
+        }
+        self.recent.push(now);
+        self.told.push((what.to_owned(), now));
+        true
+    }
+}
+
 /// Turns notices into what to show.
 pub struct Planner {
     lang: Lang,
@@ -506,6 +580,28 @@ impl Planner {
         Show::Note {
             title: M::RemoteSession.text(self.lang).to_owned(),
             body: M::RemoteSessionBody.text(self.lang).to_owned(),
+            kind: Kind::Failed,
+            copy: None,
+            amount: String::new(),
+            group: None,
+        }
+    }
+
+    /// A client's connection was closed for one of the same name from
+    /// another address.
+    pub fn taken_over(&self, t: &server::Takeover) -> Show {
+        // The name last: it is the client's own words, blanks and all.
+        let name: String = t
+            .name
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(NAME_MAX)
+            .collect();
+        let (from, to) = (t.from.to_string(), t.to.to_string());
+        let with = [("{b}", &*from), ("{k}", &*to), ("{a}", &*name)];
+        Show::Note {
+            title: fill(M::TakenOver.text(self.lang), &with),
+            body: fill(M::TakenOverBody.text(self.lang), &with),
             kind: Kind::Failed,
             copy: None,
             amount: String::new(),
@@ -942,6 +1038,8 @@ enum M {
     CrossUnseenBody,
     RemoteSession,
     RemoteSessionBody,
+    TakenOver,
+    TakenOverBody,
     Cancel,
     UpdateOut,
     UpdateOutBody,
@@ -1190,6 +1288,26 @@ impl M {
                 "Solange jemand per Remotedesktop oder Bildschirmfreigabe mit diesem Computer verbunden ist, gibt Floe Maus und Tastatur weder an andere Computer weiter noch nimmt es sie von dort an. Sobald die Fernverbindung endet, geht es von selbst weiter.",
                 "Tant que quelqu'un est connecté à cet ordinateur par bureau à distance ou partage d'écran, Floe ne transmet ni ne reçoit la souris et le clavier des autres ordinateurs. Il reprend tout seul dès que la connexion à distance se termine.",
                 "Mientras alguien esté conectado a este equipo por escritorio remoto o pantalla compartida, Floe no pasa el ratón y el teclado a otros equipos ni los recibe de ellos. Se reanuda solo cuando termina la conexión remota.",
+            ],
+            M::TakenOver => [
+                "Client {a} is now connected from another address",
+                "클라이언트 {a}의 접속 주소가 바뀌었습니다",
+                "クライアント {a} の接続元アドレスが変わりました",
+                "客户端 {a} 的连接地址已变更",
+                "用戶端 {a} 的連線位址已變更",
+                "Client {a} ist jetzt von einer anderen Adresse verbunden",
+                "Le client {a} est maintenant connecté depuis une autre adresse",
+                "El cliente {a} está conectado ahora desde otra dirección",
+            ],
+            M::TakenOverBody => [
+                "While {b} was connected as {a}, {k} connected with the same name. Floe closed the connection from {b} and now uses the one from {k}.",
+                "{b}에서 {a}(으)로 접속해 있는 동안 {k}에서 같은 이름으로 접속했습니다. Floe는 {b}의 연결을 닫고 이제 {k}의 연결을 씁니다.",
+                "{b} が {a} として接続している間に、{k} が同じ名前で接続しました。Floe は {b} の接続を閉じ、{k} の接続を使っています。",
+                "{b} 以 {a} 的名称连接期间，{k} 用相同的名称连接了。Floe 已关闭来自 {b} 的连接，现在使用来自 {k} 的连接。",
+                "{b} 以 {a} 的名稱連線期間，{k} 用相同的名稱連線了。Floe 已關閉來自 {b} 的連線，現在使用來自 {k} 的連線。",
+                "Während {b} als {a} verbunden war, hat sich {k} mit demselben Namen verbunden. Floe hat die Verbindung von {b} geschlossen und verwendet jetzt die von {k}.",
+                "Alors que {b} était connecté sous le nom {a}, {k} s'est connecté avec le même nom. Floe a fermé la connexion depuis {b} et utilise maintenant celle depuis {k}.",
+                "Mientras {b} estaba conectado como {a}, {k} se conectó con el mismo nombre. Floe cerró la conexión desde {b} y ahora usa la de {k}.",
             ],
             M::NotSent => [
                 "Files not sent",
@@ -1647,6 +1765,7 @@ enum Msg {
     InputDropped,
     CrossUnseen,
     RemoteSession,
+    TakenOver(server::Takeover),
     /// A notification about updates.
     Update(UpdateNote),
     /// A notification about updates, told on the sender once shown.
@@ -1768,6 +1887,15 @@ pub fn cross_unseen() {
 pub fn remote_session() {
     if let Some(tx) = lock(&TO_THREAD).as_ref() {
         let _ = tx.send(Msg::RemoteSession);
+    }
+}
+
+/// Says that a client's connection was closed for one of the same name
+/// from another address, whatever `notify` is: the cursor goes to that
+/// computer from now on.
+pub fn taken_over(t: server::Takeover) {
+    if let Some(tx) = lock(&TO_THREAD).as_ref() {
+        let _ = tx.send(Msg::TakenOver(t));
     }
 }
 
@@ -1907,6 +2035,7 @@ fn run(rx: Receiver<Msg>, mut backend: Box<dyn Backend>, cancel: impl Fn(u64)) {
             Some(Msg::RemoteSession) => {
                 backend.show(&planner.remote_session(), planner.cancel_text())
             }
+            Some(Msg::TakenOver(t)) => backend.show(&planner.taken_over(&t), planner.cancel_text()),
             Some(Msg::Update(n)) => backend.offer(&planner.update_note(&n)),
             Some(Msg::UpdateShown(n, done)) => {
                 backend.offer(&planner.update_note(&n));
@@ -4949,6 +5078,8 @@ mod tests {
             M::CrossUnseenBody,
             M::RemoteSession,
             M::RemoteSessionBody,
+            M::TakenOver,
+            M::TakenOverBody,
             M::Cancel,
             M::UpdateOut,
             M::UpdateOutBody,
@@ -5037,6 +5168,145 @@ mod tests {
             title,
             "Floe pausiert, solange dieser Computer aus der Ferne benutzt wird"
         );
+    }
+
+    #[test]
+    fn a_client_taken_over_is_told_with_both_addresses() {
+        let mut p = Planner::new(Lang::En, PACE);
+        let mut t = server::Takeover {
+            name: "desk".into(),
+            from: "10.0.0.2".parse().unwrap(),
+            to: "10.0.0.3".parse().unwrap(),
+        };
+        let told = |p: &Planner, t: &server::Takeover| match p.taken_over(t) {
+            Show::Note { title, body, .. } => (title, body),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            told(&p, &t),
+            (
+                "Client desk is now connected from another address".into(),
+                "While 10.0.0.2 was connected as desk, 10.0.0.3 connected with the same name. \
+                 Floe closed the connection from 10.0.0.2 and now uses the one from 10.0.0.3."
+                    .into()
+            )
+        );
+        for lang in Lang::ALL {
+            p.set_lang(lang);
+            let (title, body) = told(&p, &t);
+            assert!(!title.contains('{') && !body.contains('{'), "{lang:?}");
+        }
+        // A name is shown as it is, on one line and not without end.
+        p.set_lang(Lang::En);
+        t.name = format!("{{b}}\n{}", "x".repeat(500));
+        let (title, _) = told(&p, &t);
+        assert!(title.starts_with("Client {b} xxx"), "{title}");
+        assert!(title.len() < 120, "{title}");
+    }
+
+    /// A mismatch of the peer at 10.0.`net`.`host`.
+    fn differs(net: u8, host: u8, theirs: u16) -> proto::status::Mismatch {
+        proto::status::Mismatch {
+            peer: format!("10.0.{net}.{host}"),
+            theirs,
+        }
+    }
+
+    #[test]
+    fn one_computer_saying_version_after_version_is_told_once() {
+        let mut l = Limiter::default();
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        assert!(l.mismatch(&differs(0, 2, 5), t0));
+        let more = (0..600).filter(|&i| l.mismatch(&differs(0, 2, i as u16), t0 + s(i)));
+        assert_eq!(more.count(), 0);
+        // Another one is told all the same, once.
+        assert!(l.mismatch(&differs(0, 3, 5), t0 + s(600)));
+        assert!(!l.mismatch(&differs(0, 3, 5), t0 + s(601)));
+        // Not seen for a while, it is told again.
+        let later = t0 + s(599) + TOLD_QUIET;
+        assert!(!l.mismatch(&differs(0, 2, 5), later - s(1)));
+        assert!(l.mismatch(&differs(0, 2, 5), later + TOLD_QUIET));
+    }
+
+    #[test]
+    fn many_addresses_are_told_a_few_a_minute_and_remembered_up_to_a_bound() {
+        let mut l = Limiter::default();
+        let t0 = Instant::now();
+        let flood = (0..=255).filter(|&h| l.mismatch(&differs(1, h, 5), t0));
+        assert_eq!(flood.count(), TOLD_MOST);
+        // One held back by the bound is told when it is seen after it.
+        assert!(!l.mismatch(&differs(0, 2, 5), t0 + TOLD_SPAN / 2));
+        assert!(l.mismatch(&differs(0, 2, 5), t0 + TOLD_SPAN));
+        for i in 0..200u32 {
+            l.mismatch(&differs(2, i as u8, 5), t0 + TOLD_SPAN * (2 + i / 8));
+            assert!(l.told.len() <= TOLD_KEPT && l.recent.len() <= TOLD_MOST);
+        }
+        assert_eq!(l.told.len(), TOLD_KEPT);
+    }
+
+    #[test]
+    fn a_hundred_addresses_for_hours_are_told_within_the_bound_and_a_real_one_once() {
+        let t0 = Instant::now();
+        let hours = 6 * 60 * 60;
+        // One a second of `who(second)`, and a computer already there that
+        // tries every few seconds: when the first were told, and how often
+        // the computer was.
+        let run = |who: &dyn Fn(u64) -> String| {
+            let mut l = Limiter::default();
+            let (mut told, mut real) = (Vec::new(), 0);
+            for i in 0..hours {
+                let now = t0 + Duration::from_secs(i);
+                if i % 7 == 0 && l.mismatch(&differs(0, 9, 5), now) {
+                    real += 1;
+                }
+                let m = proto::status::Mismatch {
+                    peer: who(i),
+                    theirs: i as u16,
+                };
+                if l.mismatch(&m, now) {
+                    told.push(i);
+                }
+            }
+            (told, real)
+        };
+        let in_an_hour = |told: &[u64]| {
+            told.iter()
+                .map(|&a| told.iter().filter(|&&b| (a..a + 3600).contains(&b)).count())
+                .max()
+        };
+        // The same hundred over and over: none is told twice.
+        let (told, real) = run(&|i| format!("2001:db8:0:{:x}::1", i % 100));
+        assert_eq!((told.len(), real), (TOLD_KEPT - 1, 1));
+        // A new one every time: as many again only as the first are forgotten.
+        let (told, real) = run(&|i| format!("2001:db8:{:x}:{:x}::1", i >> 8, i & 0xff));
+        assert!(
+            in_an_hour(&told) <= Some(TOLD_KEPT),
+            "{:?}",
+            in_an_hour(&told)
+        );
+        assert_eq!(real, 1);
+        // A hundred of one /64 are one, and so are both ways to write IPv4.
+        let (told, real) = run(&|i| format!("2001:db8::{:x}", i % 100));
+        assert_eq!((told.len(), real), (1, 1));
+        let (told, _) = run(&|i| ["10.0.0.9", "::ffff:10.0.0.9"][i as usize % 2].into());
+        assert_eq!(told.len(), 0);
+    }
+
+    #[test]
+    fn two_computers_of_one_name_are_told_once_each() {
+        let mut l = Limiter::default();
+        let t0 = Instant::now();
+        let ip = |h: u64| std::net::IpAddr::from([10, 0, 0, 2 + (h % 2) as u8]);
+        let told = (0..100).filter(|&i| {
+            let t = server::Takeover {
+                name: if i % 3 == 0 { "Desk" } else { "desk" }.into(),
+                from: ip(i),
+                to: ip(i + 1),
+            };
+            l.takeover(&t, t0 + Duration::from_secs(i))
+        });
+        assert_eq!(told.count(), 2);
     }
 
     #[test]

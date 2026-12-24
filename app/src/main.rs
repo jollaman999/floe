@@ -609,6 +609,15 @@ fn with_tray(
     install::refresh_entries(command);
     install::allow_server(command);
     notify::start();
+    if role == tray::Role::Server {
+        let told = std::sync::Mutex::new(notify::Limiter::default());
+        server::report_takeovers(move |t| {
+            let mut told = told.lock().unwrap_or_else(|e| e.into_inner());
+            if told.takeover(&t, Instant::now()) {
+                notify::taken_over(t);
+            }
+        });
+    }
     update_check::start();
     if lock.as_ref().is_some_and(|l| l._file.is_some()) {
         clip::files::receiving_alone();
@@ -661,8 +670,8 @@ fn with_tray(
     );
     // Whether the wait for a permission was told, once per process.
     let mut told = false;
-    // The peers of another protocol version told, once each.
-    let mut told_versions = std::collections::HashSet::new();
+    // The peers of another protocol version told.
+    let mut told_versions = notify::Limiter::default();
     // Whether the server's identity changed at the last look: told each time
     // it does.
     let mut changed = false;
@@ -701,7 +710,7 @@ fn with_tray(
             watch_access(status.clone(), restart.clone());
         }
         if let Some(m) = status.mismatch()
-            && told_versions.insert((m.peer.clone(), m.theirs))
+            && told_versions.mismatch(&m, Instant::now())
         {
             notify::version_mismatch(m);
         }
