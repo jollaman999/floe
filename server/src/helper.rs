@@ -34,7 +34,9 @@ const WM_APP: u32 = 0x8000;
 /// program ([`same_program`]).
 pub const HELLO: u32 = WM_APP + 0x40;
 /// Server to helper (posted): wparam the server's token ([`RAISED`]),
-/// lparam 1 to hand it the input, 0 to stop.
+/// lparam 1 to hand it the input, 0 to stop. Asked again each second while
+/// wanted ([`relay_post`]): the helper stops by itself when the server does
+/// not answer ([`UNANSWERED_MAX`]) or its hooks cannot be put in.
 pub const RELAY: u32 = WM_APP + 0x41;
 /// Server to helper (posted): wparam the server's token ([`RAISED`]),
 /// lparam the place ([`pack_xy`]) to put the cursor. Followed only while
@@ -164,6 +166,61 @@ impl Answer {
 /// cursor is on a client. On the server the input stays unread.
 pub fn relay_wanted(linked: bool, raised: bool, remote: bool) -> bool {
     linked && raised && remote
+}
+
+/// What the server posts to the helper as [`RELAY`], if anything: a change
+/// of `wanted` ([`relay_wanted`]) from what it last asked (`asked`), and at
+/// the server's timer (`again`) what is wanted once more, as the helper may
+/// have stopped by itself.
+pub fn relay_post(wanted: bool, asked: bool, again: bool) -> Option<bool> {
+    (wanted != asked || (wanted && again)).then_some(wanted)
+}
+
+/// Why the helper stopped handing on the input by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    /// The server did not answer ([`UNANSWERED_MAX`]).
+    Unanswered = 0,
+    /// The hooks could not be put in.
+    Unhooked = 1,
+}
+
+/// How long the helper has to go without stopping by itself for its stops to
+/// be over.
+const STOPS_OVER: Duration = Duration::from_secs(10);
+
+/// The helper's stops by itself, for the log: the server asks again each
+/// second, so they may follow one another, and are told of once until they
+/// are over.
+#[derive(Debug, Default)]
+pub struct Stops {
+    last: Option<Instant>,
+    told: [bool; 2],
+}
+
+impl Stops {
+    /// The helper stopped for `why` at `now`. Returns whether to tell the
+    /// log.
+    pub fn stopped(&mut self, why: Stop, now: Instant) -> bool {
+        self.last = Some(now);
+        !std::mem::replace(&mut self.told[why as usize], true)
+    }
+
+    /// Stops may still follow one another: starting and stopping is not told.
+    pub fn going_on(&self) -> bool {
+        self.last.is_some()
+    }
+
+    /// Whether the stops are over at `now`, once.
+    pub fn over(&mut self, now: Instant) -> bool {
+        let over = self
+            .last
+            .is_some_and(|t| now.saturating_duration_since(t) >= STOPS_OVER);
+        if over {
+            *self = Stops::default();
+        }
+        over
+    }
 }
 
 /// Whether the server looks for the cursor at a client's border itself:
@@ -383,6 +440,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_input_is_asked_for_again_while_it_is_wanted() {
+        assert_eq!(relay_post(true, false, false), Some(true));
+        assert_eq!(relay_post(false, true, false), Some(false));
+        assert_eq!(relay_post(true, true, false), None, "asked already");
+        // The helper may have stopped by itself since.
+        assert_eq!(relay_post(true, true, true), Some(true));
+        assert_eq!(relay_post(false, true, true), Some(false));
+        assert_eq!(relay_post(false, false, true), None);
+        assert_eq!(relay_post(false, false, false), None);
+    }
+
+    #[test]
+    fn stops_that_follow_one_another_are_told_once() {
+        let t = Instant::now();
+        let sec = Duration::from_secs(1);
+        let mut s = Stops::default();
+        assert!(!s.going_on());
+        assert!(!s.over(t));
+        // Stopped and asked again each second, for a minute.
+        assert!(s.stopped(Stop::Unanswered, t));
+        for i in 1..60 {
+            assert!(!s.over(t + sec * i));
+            assert!(s.going_on());
+            assert!(!s.stopped(Stop::Unanswered, t + sec * i), "{i}");
+        }
+        // For another reason: told, once too.
+        assert!(s.stopped(Stop::Unhooked, t + sec * 60));
+        assert!(!s.stopped(Stop::Unhooked, t + sec * 61));
+        assert!(!s.stopped(Stop::Unanswered, t + sec * 62));
+        assert!(!s.over(t + sec * 62 + STOPS_OVER - Duration::from_millis(1)));
+        assert!(s.over(t + sec * 62 + STOPS_OVER));
+        assert!(!s.over(t + sec * 63 + STOPS_OVER), "once");
+        assert!(!s.going_on());
+        assert!(s.stopped(Stop::Unanswered, t + sec * 100), "told anew");
     }
 
     #[test]

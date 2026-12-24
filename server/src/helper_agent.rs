@@ -24,6 +24,7 @@ use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
+use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -33,17 +34,20 @@ use windows_sys::Win32::System::RemoteDesktop::{
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
+use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DispatchMessageW,
-    GetMessageW, GetWindowThreadProcessId, HC_ACTION, HHOOK, HWND_MESSAGE, IsWindow,
-    KBDLLHOOKSTRUCT, MSG, MSGFLT_ALLOW, MSLLHOOKSTRUCT, PostMessageW, RegisterClassExW,
-    SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, SetCursorPos, SetTimer, SetWindowsHookExW,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_TIMER, WNDCLASSEXW,
+    EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND, GetMessageW, GetWindowThreadProcessId,
+    HC_ACTION, HHOOK, HWND_MESSAGE, IsWindow, KBDLLHOOKSTRUCT, MSG, MSGFLT_ALLOW, MSLLHOOKSTRUCT,
+    PostMessageW, RegisterClassExW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW,
+    SetCursorPos, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WINEVENT_OUTOFCONTEXT, WM_TIMER, WNDCLASSEXW,
 };
 
-use crate::helper::{self, Answer, Refused};
+use crate::helper::{self, Answer, Refused, Stop, Stops};
 
-/// How often the window in front and the server's window are looked at.
+/// How often the window in front and the server's window are looked at, in
+/// case Windows did not tell of a change (see [`front_changed`]).
 const LOOK_EVERY_MS: u32 = 200;
 const LOOK_TIMER: usize = 1;
 
@@ -76,6 +80,8 @@ struct State {
     keys: HHOOK,
     /// Events the server did not answer in time, in a row.
     unanswered: u32,
+    /// The times it stopped handing on the input by itself, for the log.
+    stops: Stops,
 }
 
 thread_local! {
@@ -161,10 +167,12 @@ fn apply(s: &mut State) {
             s.mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), module, 0);
             s.keys = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), module, 0);
             if s.mouse.is_null() || s.keys.is_null() {
-                say(&format!(
-                    "cannot hook the mouse and keyboard: {}",
-                    std::io::Error::last_os_error()
-                ));
+                let e = std::io::Error::last_os_error();
+                if s.stops.stopped(Stop::Unhooked, Instant::now()) {
+                    say(&format!(
+                        "cannot hook the mouse and keyboard: {e} (tried again each second, not told again meanwhile)"
+                    ));
+                }
                 for h in [s.mouse, s.keys] {
                     if !h.is_null() {
                         UnhookWindowsHookEx(h);
@@ -174,9 +182,11 @@ fn apply(s: &mut State) {
                 s.keys = null_mut();
                 s.wants = false;
             } else {
-                say(
-                    "handing the server the input: a window above the user's integrity level is in front and the cursor is on a client",
-                );
+                if !s.stops.going_on() {
+                    say(
+                        "handing the server the input: a window above the user's integrity level is in front and the cursor is on a client",
+                    );
+                }
             }
             s.unanswered = 0;
         } else {
@@ -186,7 +196,9 @@ fn apply(s: &mut State) {
             if !s.keys.is_null() {
                 UnhookWindowsHookEx(s.keys);
             }
-            say("no longer handing the server the input");
+            if !s.stops.going_on() {
+                say("no longer handing the server the input");
+            }
         }
     }
     if !want {
@@ -220,6 +232,25 @@ fn look(s: &mut State) {
         }
     }
     apply(s);
+    if s.stops.over(Instant::now()) && !s.mouse.is_null() {
+        say("handing the server the input again");
+    }
+}
+
+/// Another window came to the front, or the input went to another desktop
+/// or came back: looked at right away. The hooks for these are the desktop's
+/// this thread is on, which it never leaves, so they stay in while the input
+/// is on another one. Called from the message loop.
+unsafe extern "system" fn front_changed(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    with_state(look);
 }
 
 /// A random token for the server's window (see `helper::RAISED`), never
@@ -297,10 +328,12 @@ unsafe extern "system" fn wnd_proc(
         }
         helper::RELAY_OFF => {
             with_state(|s| {
-                say(&format!(
-                    "the server did not answer {} events in a row",
-                    helper::UNANSWERED_MAX
-                ));
+                if s.stops.stopped(Stop::Unanswered, Instant::now()) {
+                    say(&format!(
+                        "the server did not answer {} events in a row: not handing it the input until it asks again (each second, not told again meanwhile)",
+                        helper::UNANSWERED_MAX
+                    ));
+                }
                 s.wants = false;
                 apply(s);
             });
@@ -468,7 +501,29 @@ pub fn run(raised_now: impl Fn() -> bool + 'static) -> Result<(), String> {
             mouse: null_mut(),
             keys: null_mut(),
             unanswered: 0,
+            stops: Stops::default(),
         })
+    });
+    let events = [EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_DESKTOPSWITCH].map(|event| {
+        // SAFETY: a plain call; the callback runs on this thread, from the
+        // message loop below.
+        let hook = unsafe {
+            SetWinEventHook(
+                event,
+                event,
+                null_mut(),
+                Some(front_changed),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        };
+        if hook.is_null() {
+            say(&format!(
+                "Windows does not tell of event {event:#x}: the window in front is looked at every {LOOK_EVERY_MS} ms"
+            ));
+        }
+        hook
     });
     // SAFETY: plain calls on this thread's window and queue.
     unsafe {
@@ -476,6 +531,11 @@ pub fn run(raised_now: impl Fn() -> bool + 'static) -> Result<(), String> {
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             DispatchMessageW(&msg);
+        }
+        for hook in events {
+            if !hook.is_null() {
+                UnhookWinEvent(hook);
+            }
         }
     }
     Ok(())

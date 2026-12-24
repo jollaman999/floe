@@ -205,7 +205,8 @@ struct Link {
     /// It last said a window above this process's integrity level is in
     /// front.
     raised: bool,
-    /// It was asked to hand on the input.
+    /// It was asked to hand on the input. It may have stopped by itself
+    /// since: asked again each second (see [`helper::relay_post`]).
     relay: bool,
     /// [`POLL_TIMER`] runs.
     polling: bool,
@@ -268,13 +269,14 @@ fn look_for_helper(remote: bool) {
         }
     });
     lines.into_iter().for_each(say);
-    follow_helper(remote);
+    follow_helper(remote, true);
 }
 
 /// Asks the helper to hand on the input or not, and looks for the cursor at
 /// a client's border or not, as [`helper::relay_wanted`] and
-/// [`helper::polls`] say for `remote`.
-fn follow_helper(remote: bool) {
+/// [`helper::polls`] say for `remote`. `again`: asks for the input once more
+/// (see [`helper::relay_post`]).
+fn follow_helper(remote: bool, again: bool) {
     let window = WINDOW.with(|w| w.get());
     if window.is_null() {
         return;
@@ -285,10 +287,12 @@ fn follow_helper(remote: bool) {
         let (linked, raised) = (l.linked(), l.raised);
         let relay = helper::relay_wanted(linked, raised, remote);
         if relay != l.relay {
+        if let Some(on) = helper::relay_post(relay, l.relay, again)
+            && !l.agent.is_null()
+        {
+            unsafe { PostMessageW(l.agent, helper::RELAY, l.token, on as LPARAM) };
+        }
             l.relay = relay;
-            if !l.agent.is_null() {
-                unsafe { PostMessageW(l.agent, helper::RELAY, l.token, relay as LPARAM) };
-            }
             lines.push(if relay {
                 "a window above this process's integrity level is in front: the input helper hands on the input while the cursor is on the client".to_string()
             } else {
@@ -549,7 +553,7 @@ impl Ctx {
                 Out::SinkUp(button) => queue_sink(&mut self.sink_out, SinkCall::Up(button)),
             }
         }
-        follow_helper(self.engine.is_remote());
+        follow_helper(self.engine.is_remote(), false);
         warp
     }
 
@@ -1447,7 +1451,7 @@ unsafe extern "system" fn wnd_proc(
                     "the input helper says no window above this process's integrity level is in front".into()
                 });
             }
-            follow_helper(with_ctx(|c| c.engine.is_remote()) == Some(true));
+            follow_helper(with_ctx(|c| c.engine.is_remote()) == Some(true), false);
             return 0;
         }
         helper::MOUSE => {
