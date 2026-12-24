@@ -21,8 +21,9 @@ use std::io::{self, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -198,6 +199,55 @@ pub(crate) fn check_code(step: &str, code: u32) -> Result<(), String> {
 /// portal's dialog.
 pub fn cancelled(err: &str) -> bool {
     err.ends_with(CANCELLED)
+}
+
+/// How everything fails once the portal closed the session: the user ended
+/// it (GNOME's indicator in the top bar), or the desktop did.
+pub(crate) const CLOSED: &str = "the portal closed the input capture session";
+
+/// How a try fails after [`Attempt::cancel`].
+const CALLED_OFF: &str = "called off";
+
+/// How often a wait for the portal looks for [`Attempt::cancel`].
+const CANCEL_POLL: Duration = Duration::from_millis(100);
+
+/// One try to open a session, shared with who may call it off.
+#[derive(Debug, Default)]
+pub(crate) struct Attempt {
+    asked: AtomicBool,
+    cancelled: Mutex<bool>,
+}
+
+impl Attempt {
+    /// The step that may show the desktop's dialog begins.
+    pub fn asking(&self) {
+        self.asked.store(true, Ordering::Release);
+    }
+
+    /// Whether the dialog may have been shown.
+    pub fn asked(&self) -> bool {
+        self.asked.load(Ordering::Acquire)
+    }
+
+    /// Calls the try off: its request is closed, dialog and all, and it
+    /// fails soon. From now on it leaves the restore token alone, which may
+    /// be that of a later one.
+    pub fn cancel(&self) {
+        *crate::lock(&self.cancelled) = true;
+    }
+
+    pub fn cancelled(&self) -> bool {
+        *crate::lock(&self.cancelled)
+    }
+
+    /// Runs `f`, which writes or removes the restore token, unless called
+    /// off.
+    fn with_token(&self, f: impl FnOnce()) {
+        let cancelled = crate::lock(&self.cancelled);
+        if !*cancelled {
+            f();
+        }
+    }
 }
 
 /// A pointer barrier on the edge of one zone.
@@ -394,12 +444,17 @@ pub struct Portal {
     early: VecDeque<Signal>,
     clipboard: bool,
     tokens: u32,
+    attempt: Arc<Attempt>,
 }
 
 impl Portal {
     /// Opens a session with keyboard and pointer; may wait for the user.
     /// `log` gets one line per step that may need the user.
-    pub fn open(token_file: Option<&Path>, log: impl Fn(&str)) -> Result<Portal, String> {
+    pub fn open(
+        token_file: Option<&Path>,
+        attempt: Arc<Attempt>,
+        log: impl Fn(&str),
+    ) -> Result<Portal, String> {
         let conn = Connection::session().map_err(|e| format!("session bus: {e}"))?;
         let wake = Arc::new(Wake::new().map_err(|e| format!("eventfd: {e}"))?);
         let signals = subscribe(&conn, wake.clone())?;
@@ -427,6 +482,7 @@ impl Portal {
             early: VecDeque::new(),
             clipboard: false,
             tokens: 0,
+            attempt,
         };
         if version >= 2 {
             portal.start_v2(token_file, &log)?;
@@ -461,24 +517,34 @@ impl Portal {
         let deadline = Instant::now() + wait;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            match self.signals.recv_timeout(left) {
+            match self.signals.recv_timeout(left.min(CANCEL_POLL)) {
                 Ok(Raw::Response {
                     path,
                     code,
                     results,
                 }) if path == request => return Ok((code, results)),
                 Ok(Raw::Session { path, signal }) if path == self.path => {
-                    if signal == Signal::Closed {
-                        return Err("the portal closed the session".into());
-                    }
+                    let closed = signal == Signal::Closed;
+                    // Kept also for the thread that runs the session: it is over.
                     self.early.push_back(signal);
+                    if closed {
+                        return Err(CLOSED.into());
+                    }
                 }
                 Ok(_) => {}
                 Err(RecvTimeoutError::Timeout) => {
+                    let cancelled = self.attempt.cancelled();
+                    if !cancelled && Instant::now() < deadline {
+                        continue;
+                    }
                     let _ =
                         self.conn
                             .call_method(Some(PORTAL), request, Some(REQUEST), "Close", &());
-                    return Err("no answer from the portal".into());
+                    return Err(if cancelled {
+                        CALLED_OFF.into()
+                    } else {
+                        "no answer from the portal".into()
+                    });
                 }
                 Err(RecvTimeoutError::Disconnected) => {
                     return Err("session bus connection lost".into());
@@ -500,6 +566,16 @@ impl Portal {
         Ok(results)
     }
 
+    /// Before the call that may show the desktop's dialog: none once the try
+    /// was called off.
+    fn ask(&self) -> Result<(), String> {
+        if self.attempt.cancelled() {
+            return Err(CALLED_OFF.into());
+        }
+        self.attempt.asking();
+        Ok(())
+    }
+
     fn create_v1(&mut self, log: &impl Fn(&str)) -> Result<(), String> {
         let (handle, session) = (self.token(), self.token());
         let options: HashMap<&str, Value> = HashMap::from([
@@ -508,6 +584,7 @@ impl Portal {
             ("capabilities", (CAP_KEYBOARD | CAP_POINTER).into()),
         ]);
         log("opening the input capture session: allow it in the dialog your desktop shows");
+        self.ask()?;
         let reply = self.conn.call_method(
             Some(PORTAL),
             PORTAL_PATH,
@@ -562,6 +639,8 @@ impl Portal {
         } else {
             "starting the input capture session: allow it in the dialog your desktop shows"
         });
+        // With a token too: the desktop asks when it no longer takes it.
+        self.ask()?;
         let reply = self.conn.call_method(
             Some(PORTAL),
             PORTAL_PATH,
@@ -570,32 +649,42 @@ impl Portal {
             &(self.session_path(), "", options),
         );
         let started = self.finish("Start", reply, DIALOG_WAIT);
+        let attempt = self.attempt.clone();
         let results = match started {
             Ok(r) => r,
             Err(e) => {
                 if let Some(p) = token_file {
-                    let _ = forget_token(p);
+                    attempt.with_token(|| {
+                        let _ = forget_token(p);
+                    });
                 }
                 return Err(e);
             }
         };
         if let Some(p) = token_file {
-            let saved = match dict_str(&results, "restore_token").and_then(|t| parse_token(&t)) {
-                Some(t) => save_token(p, &t),
-                None => {
-                    log("the portal gave no restore token: the desktop will ask again next time");
-                    forget_token(p)
+            attempt.with_token(|| {
+                let token = dict_str(&results, "restore_token").and_then(|t| parse_token(&t));
+                let saved = match token {
+                    Some(t) => save_token(p, &t),
+                    None => {
+                        log(
+                            "the portal gave no restore token: the desktop will ask again next time",
+                        );
+                        forget_token(p)
+                    }
+                };
+                if let Err(e) = saved {
+                    log(&format!("restore token {}: {e}", p.display()));
                 }
-            };
-            if let Err(e) = saved {
-                log(&format!("restore token {}: {e}", p.display()));
-            }
+            });
         }
         self.clipboard = dict_bool(&results, "clipboard_enabled").unwrap_or(false);
         let caps = dict_u32(&results, "capabilities").unwrap_or(0);
         if let Err(e) = check_capabilities(caps) {
             if let Some(p) = token_file {
-                let _ = forget_token(p);
+                attempt.with_token(|| {
+                    let _ = forget_token(p);
+                });
             }
             return Err(e);
         }
@@ -791,6 +880,112 @@ mod tests {
         );
         assert!(e.contains("too old for a Floe server on Wayland"), "{e}");
         assert!(e.contains("Ubuntu on Xorg"), "{e}");
+    }
+
+    #[test]
+    fn a_try_called_off_leaves_the_restore_token_alone() {
+        let a = Attempt::default();
+        let mut ran = 0;
+        a.with_token(|| ran += 1);
+        assert_eq!(ran, 1);
+        a.cancel();
+        a.with_token(|| ran += 1);
+        assert_eq!(ran, 1);
+    }
+
+    /// Runs on a bus of its own with a portal that shows its dialog and never
+    /// answers, so run it alone:
+    /// `cargo test -p server --lib -- --ignored on_a_real_bus`.
+    #[test]
+    #[ignore = "needs dbus-daemon"]
+    fn on_a_real_bus_a_try_called_off_closes_its_request() {
+        use std::io::{BufRead, BufReader};
+        let mut daemon = std::process::Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut address = String::new();
+        BufReader::new(daemon.stdout.take().unwrap())
+            .read_line(&mut address)
+            .unwrap();
+        // SAFETY: run alone, no other thread reads the environment now.
+        unsafe { std::env::set_var("DBUS_SESSION_BUS_ADDRESS", address.trim()) };
+        let bus = Connection::session().unwrap();
+        bus.request_name(PORTAL).unwrap();
+        let request = "/org/freedesktop/portal/desktop/request/1";
+        let (told, calls) = mpsc::channel();
+        let served = bus.clone();
+        thread::spawn(move || {
+            for m in MessageIterator::from(served.clone()).flatten() {
+                let h = m.header();
+                if h.message_type() != Type::MethodCall {
+                    continue;
+                }
+                let member = h.member().unwrap().to_string();
+                let path = |p: &str| OwnedObjectPath::try_from(p).unwrap();
+                let _ = match member.as_str() {
+                    "Get" => served.reply(&h, &Value::from(2u32)),
+                    "CreateSession2" => {
+                        let d = HashMap::from([(
+                            "session_handle",
+                            Value::from("/org/freedesktop/portal/desktop/session/1"),
+                        )]);
+                        served.reply(&h, &d)
+                    }
+                    "Start" => served.reply(&h, &path(request)),
+                    _ => served.reply(&h, &()),
+                };
+                let at = h.path().map(|p| p.to_string()).unwrap_or_default();
+                if told.send((member, at)).is_err() {
+                    return;
+                }
+            }
+        });
+        let called = |name: &str| loop {
+            let (member, at) = calls.recv_timeout(Duration::from_secs(5)).unwrap();
+            if member == name {
+                return at;
+            }
+        };
+
+        let token = std::env::temp_dir().join(format!("floe-test-token-{}", std::process::id()));
+        save_token(&token, "old").unwrap();
+        let attempt = Arc::new(Attempt::default());
+        let opening = {
+            let (attempt, token) = (attempt.clone(), token.clone());
+            thread::spawn(move || Portal::open(Some(&token), attempt, |_| {}).err())
+        };
+        called("Start");
+        assert!(attempt.asked());
+        // The next server got a token of its own.
+        save_token(&token, "new").unwrap();
+        let t = Instant::now();
+        attempt.cancel();
+        assert_eq!(called("Close"), request);
+        assert_eq!(opening.join().unwrap().as_deref(), Some("called off"));
+        println!("over {:?} after it was called off", t.elapsed());
+        assert!(t.elapsed() < Duration::from_secs(1));
+        assert_eq!(load_token(&token).as_deref(), Some("new"));
+
+        // Called off before the dialog: it does not come up.
+        let attempt = Arc::new(Attempt::default());
+        attempt.cancel();
+        let failed = Portal::open(Some(&token), attempt.clone(), |_| {}).err();
+        assert_eq!(failed.as_deref(), Some("called off"));
+        assert!(!attempt.asked());
+        bus.call_method(Some(PORTAL), "/end", None::<&str>, "End", &())
+            .unwrap();
+        loop {
+            let (member, _) = calls.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_ne!(member, "Start");
+            if member == "End" {
+                break;
+            }
+        }
+        forget_token(&token).unwrap();
+        daemon.kill().unwrap();
+        daemon.wait().unwrap();
     }
 
     #[test]

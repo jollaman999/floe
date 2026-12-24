@@ -327,6 +327,10 @@ next. An X11 session asks nothing.
 
 - GNOME 46 asks the server at every start, and the server does not share its
   own clipboard: GNOME 46's input capture portal offers neither.
+- If you stop input capture on the desktop while the server runs, the tray
+  shows why, and the server asks again when a client next connects, 30 seconds
+  later at the earliest. Each refusal makes that wait longer, up to an hour. A
+  desktop that remembers the permission may not ask.
 - On KDE Plasma, tick "without asking next time" in that dialog. A client on
   GNOME or KDE Plasma asks once and remembers the answer.
 - Remote control on the server is asked once. With it, files dragged from a

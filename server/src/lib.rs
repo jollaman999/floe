@@ -119,6 +119,9 @@ pub enum ServerError {
     Protocol(String),
     /// Hooks or Raw Input could not be set up.
     Capture(String),
+    /// The input capture is off until the user does something: a dialog of
+    /// the desktop waits for an answer, or the user ended or refused it.
+    CaptureHeld(String),
     /// The arrangement of client screens does not hold together.
     Layout(String),
     /// Input capture is only implemented on Windows, Linux and macOS.
@@ -132,6 +135,7 @@ impl fmt::Display for ServerError {
             Self::Proto(e) => write!(f, "protocol error: {e}"),
             Self::Protocol(m) => write!(f, "client error: {m}"),
             Self::Capture(m) => write!(f, "input capture failed: {m}"),
+            Self::CaptureHeld(m) => write!(f, "no input capture: {m}"),
             Self::Layout(m) => write!(f, "screen arrangement: {m}"),
             Self::Unsupported => f.write_str("the server only runs on Windows, Linux and macOS"),
         }
@@ -540,6 +544,13 @@ pub(crate) enum Event {
     /// To the hub: client `session` says whether its connection has the
     /// turn to inject (`Msg::Turn`).
     TurnFrom(u64, bool),
+    /// To the hub: capture run `0` (see [`CaptureEnd`]) is over, for this
+    /// reason unless the hub stopped it.
+    CaptureEnded(u64, ServerError),
+    /// To the hub: what a [`ServerError::CaptureHeld`] waited for was
+    /// answered; start the capture again to learn how.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    CaptureAnswered,
 }
 
 /// The connection of a client's user's Floe closed for one of the same name
@@ -641,9 +652,166 @@ pub(crate) struct CaptureParams {
     /// starts the drop there and lets its button go, and a test stands in
     /// for it.
     pub sink: SinkSlot,
+    /// Tells the hub when the capture is over: kept until then.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub end: CaptureEnd,
+    /// The desktop may ask the user again for this one: a client connected
+    /// since the last start, or the last capture ran for [`CAPTURE_STEADY`].
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub may_ask: bool,
     /// The file drag the engine carries, for a test to report a drag on.
     #[cfg(test)]
     pub drag: Arc<drag::DragState>,
+}
+
+/// Tells the hub that a capture is over as it is dropped, so also when the
+/// capture's thread panics. The hub ignores it for a capture it stopped or
+/// that never started.
+pub(crate) struct CaptureEnd {
+    run: u64,
+    events: mpsc::Sender<Event>,
+    why: Option<ServerError>,
+}
+
+impl CaptureEnd {
+    /// Why the capture ends.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn because(&mut self, why: ServerError) {
+        self.why = Some(why);
+    }
+}
+
+impl Drop for CaptureEnd {
+    fn drop(&mut self) {
+        let why = self
+            .why
+            .take()
+            .unwrap_or_else(|| ServerError::Capture("the capture thread ended".into()));
+        let _ = self.events.send(Event::CaptureEnded(self.run, why));
+    }
+}
+
+/// How long after a capture failed it is started again, by the tries before;
+/// after the last one only a client connecting starts it.
+const CAPTURE_RETRY: [Duration; 8] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(16),
+    Duration::from_secs(30),
+    Duration::from_secs(30),
+    Duration::from_secs(30),
+];
+/// A capture that ran this long counts as working: the tries start over.
+const CAPTURE_STEADY: Duration = Duration::from_secs(60);
+/// How long after a [`ServerError::CaptureHeld`] a client connecting does not
+/// start the capture, which may ask the user again: four times as long after
+/// each one in a row, up to [`CAPTURE_ASK_MAX`].
+const CAPTURE_ASK: Duration = Duration::from_secs(30);
+const CAPTURE_ASK_MAX: Duration = Duration::from_secs(3600);
+
+/// The [`ServerError::CaptureHeld`] of a capture whose dialog is up, until
+/// [`Event::CaptureAnswered`].
+pub(crate) const CAPTURE_ASKING: &str =
+    "waiting for the desktop to allow it: accept the dialog it shows";
+
+/// When to start a capture again that ended on its own or could not start.
+#[derive(Debug, Default)]
+struct Recovery {
+    /// What the status shows while there is no capture.
+    down: Option<String>,
+    /// When the capture is started again.
+    next: Option<Instant>,
+    /// Until when a client connecting does not start it.
+    ask_after: Option<Instant>,
+    /// Failures and holds in a row.
+    tries: usize,
+    held: u32,
+    /// Since when the capture runs.
+    started: Option<Instant>,
+    /// The next start may ask the user ([`CaptureParams::may_ask`]).
+    may_ask: bool,
+    /// The dialog is up ([`CAPTURE_ASKING`]).
+    asking: bool,
+    /// The user was asked and the answer is in: a hold now is that answer,
+    /// not one more.
+    answered: bool,
+}
+
+impl Recovery {
+    fn started(&mut self, now: Instant) {
+        self.down = None;
+        self.next = None;
+        self.ask_after = None;
+        self.held = 0;
+        self.answered = false;
+        self.started = Some(now);
+    }
+
+    /// The capture was stopped, as no client needs it.
+    fn stopped(&mut self) {
+        self.started = None;
+    }
+
+    /// The capture ended, or did not start, for `why`.
+    fn failed(&mut self, why: &ServerError, now: Instant) {
+        let answered = std::mem::take(&mut self.answered);
+        if let Some(t) = self.started.take()
+            && now.saturating_duration_since(t) >= CAPTURE_STEADY
+        {
+            self.tries = 0;
+            self.may_ask = true;
+        }
+        self.down = Some(why.to_string());
+        if let ServerError::CaptureHeld(held) = why {
+            self.next = None;
+            // Clients that connect while one dialog is up are no more of them.
+            let up = std::mem::replace(&mut self.asking, held == CAPTURE_ASKING);
+            if !answered && !(up && self.asking) {
+                self.held = self.held.saturating_add(1);
+                self.hold(now);
+            }
+        } else {
+            self.next = CAPTURE_RETRY.get(self.tries).map(|d| now + *d);
+            self.tries += 1;
+            self.ask_after = None;
+        }
+    }
+
+    /// No client connecting starts the capture for a while from now on.
+    fn hold(&mut self, now: Instant) {
+        let wait = CAPTURE_ASK.saturating_mul(4u32.saturating_pow(self.held.saturating_sub(1)));
+        self.ask_after = Some(now + wait.min(CAPTURE_ASK_MAX));
+    }
+
+    /// A client of the layout connected: starts the capture now, unless it
+    /// runs or that may ask the user again too soon.
+    fn joined(&mut self, now: Instant) {
+        if self.down.is_none() {
+            self.may_ask = true;
+        } else if self.ask_after.is_none_or(|t| now >= t) {
+            self.next = Some(now);
+            self.may_ask = true;
+            self.answered = false;
+        }
+    }
+
+    /// The user answered, or did not in time: the capture is started to see
+    /// what came of it, and the wait for the next time counts from here.
+    fn answered(&mut self, now: Instant) {
+        self.asking = false;
+        if self.down.is_some() {
+            self.next = Some(now);
+            self.answered = true;
+            self.hold(now);
+        }
+    }
+
+    /// Whether to start the capture now, when a client needs one.
+    fn due(&self, now: Instant) -> bool {
+        self.down.is_none() || self.next.is_some_and(|t| now >= t)
+    }
 }
 
 /// The drop on the server of a file drag that came over from a client, as
@@ -2403,6 +2571,9 @@ struct Hub<F, C> {
     members: Vec<Member>,
     target: Option<u64>,
     capture: Option<Box<dyn Capture>>,
+    /// Counts the captures started, to tell the end of this one.
+    capture_run: u64,
+    recovery: Recovery,
     clip: Option<Arc<cliplink::ClipLink>>,
     /// The client offer put on the local clipboard last (session, seq),
     /// for a `ClipClear` of it.
@@ -2516,6 +2687,8 @@ where
             members: Vec::new(),
             target: None,
             capture: None,
+            capture_run: 0,
+            recovery: Recovery::default(),
             clip: None,
             clip_local: None,
             clip_origin: None,
@@ -2543,7 +2716,21 @@ where
         // Open before any client: one connecting later is sent what was
         // copied here before it came.
         self.open_clip();
-        while let Ok(event) = rx.recv() {
+        loop {
+            let event = match self.retry_in() {
+                None => rx.recv().ok(),
+                Some(wait) => match rx.recv_timeout(wait) {
+                    Ok(e) => Some(e),
+                    Err(RecvTimeoutError::Timeout) => {
+                        self.settle();
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => None,
+                },
+            };
+            let Some(event) = event else {
+                break;
+            };
             match event {
                 Event::Quit => {
                     self.quit(rx);
@@ -2655,6 +2842,17 @@ where
                 }
                 Event::DragLanded(from, id, taken) => self.drag_landed(from, id, taken),
                 Event::SinkDrops => self.send_edges(),
+                Event::CaptureEnded(run, why) => self.capture_ended(run, &why),
+                Event::CaptureAnswered => {
+                    // A new session of the desktop: the clipboard of the one
+                    // before went with it.
+                    if self.recovery.down.is_some() {
+                        self.clip = None;
+                        self.clip_local = None;
+                    }
+                    self.recovery.answered(Instant::now());
+                    self.settle();
+                }
                 Event::Clip | Event::ClipAcked(_) | Event::Closed(_) => {}
             }
         }
@@ -3486,6 +3684,7 @@ where
         if let Some(s) = slot {
             self.seat(s);
             self.home_if_gone(s);
+            self.recovery.joined(Instant::now());
         }
         self.settle();
         self.clip_to_joined(j.id);
@@ -3662,18 +3861,77 @@ where
         self.watch.update(|s| s.cursor = c);
     }
 
-    /// Runs the capture while a placed client is connected and shares the
-    /// clipboard while any client is.
-    fn settle(&mut self) {
-        // A placed client none of whose connections has the turn (its
-        // input helper alone, off its turn) takes no input.
+    /// Whether a client that takes input is connected. A placed client none
+    /// of whose connections has the turn (its input helper alone, off its
+    /// turn) takes none.
+    fn placed(&self) -> bool {
         let seated = self.shared.live.read();
-        let placed = self.members.iter().any(|m| {
+        self.members.iter().any(|m| {
             m.slot
                 .and_then(|s| seated.get(s).copied().flatten())
                 .is_some_and(|p| p.id == m.id)
-        });
-        if placed && self.capture.is_none() {
+        })
+    }
+
+    /// How long until the capture is to be started again, if it is.
+    fn retry_in(&self) -> Option<Duration> {
+        let next = self.recovery.next?;
+        (self.capture.is_none() && self.placed())
+            .then(|| next.saturating_duration_since(Instant::now()))
+    }
+
+    /// Capture `run` is over. When that is the one running, it ended on its
+    /// own: the cursor is brought home, and it is started again later.
+    fn capture_ended(&mut self, run: u64, why: &ServerError) {
+        if run != self.capture_run {
+            return;
+        }
+        let Some(c) = self.capture.take() else {
+            return;
+        };
+        c.stop();
+        self.stop_source();
+        if matches!(self.watch.get().cursor, layout::Cursor::Client(_)) {
+            // It did not let go of the input: the client does, on a Leave.
+            self.remote.set_on(None);
+            self.to_target(Msg::Leave);
+            // Also when the connection it was on is gone.
+            self.cursor_to(layout::Cursor::Server);
+        }
+        // A capture whose thread panicked did none of this. A client calls
+        // off the drag it holds on the Leave.
+        self.drag.set_away(false);
+        self.drag.end_local();
+        let sink = lock(&self.sink).clone();
+        if let Some(sink) = sink {
+            sink.stop();
+        }
+        self.recovery.failed(why, Instant::now());
+        self.log_down();
+        self.settle();
+    }
+
+    fn log_down(&self) {
+        let Some(why) = &self.recovery.down else {
+            return;
+        };
+        match self.recovery.next {
+            Some(t) => log!(
+                "{why}; starting it again in {:.0} s",
+                t.saturating_duration_since(Instant::now()).as_secs_f32()
+            ),
+            None => log!("{why}; not started again until a client connects"),
+        }
+    }
+
+    /// Runs the capture while a placed client is connected and shares the
+    /// clipboard while any client is.
+    fn settle(&mut self) {
+        let placed = self.placed();
+        if placed && self.capture.is_none() && self.recovery.due(Instant::now()) {
+            self.capture_run += 1;
+            let may_ask =
+                std::mem::take(&mut self.recovery.may_ask) || self.recovery.down.is_none();
             let started = MotionOut::start(self.motions.clone(), self.status.clone())
                 .map_err(ServerError::from)
                 .and_then(|motion| {
@@ -3684,6 +3942,12 @@ where
                         motion,
                         events: self.tx.clone(),
                         sink: self.sink.clone(),
+                        end: CaptureEnd {
+                            run: self.capture_run,
+                            events: self.tx.clone(),
+                            why: None,
+                        },
+                        may_ask,
                         #[cfg(test)]
                         drag: self.drag.clone(),
                     })
@@ -3691,7 +3955,14 @@ where
             match started {
                 Ok(c) => {
                     self.capture = Some(c);
+                    self.recovery.started(Instant::now());
                     self.start_source();
+                }
+                Err(e)
+                    if self.recovery.down.is_some() || matches!(e, ServerError::CaptureHeld(_)) =>
+                {
+                    self.recovery.failed(&e, Instant::now());
+                    self.log_down();
                 }
                 Err(e) => {
                     log!("{e}: closing the placed clients");
@@ -3702,6 +3973,7 @@ where
             }
         } else if !placed && let Some(c) = self.capture.take() {
             c.stop();
+            self.recovery.stopped();
             self.stop_source();
             log!("local mode");
         }
@@ -3741,7 +4013,10 @@ where
             self.status.set_waiting();
         } else {
             let names: Vec<&str> = self.shown().map(|m| m.name.as_str()).collect();
-            self.status.set_connected(&names.join(", "));
+            match &self.recovery.down {
+                Some(why) if placed => self.status.set_error(why),
+                _ => self.status.set_connected(&names.join(", ")),
+            }
             self.status.set_peer_apps(
                 self.shown()
                     .map(|m| (m.name.clone(), m.app.clone()))
@@ -4848,6 +5123,364 @@ mod tests {
         );
         let mut client = hello(addr, "", 100, 100);
         assert!(client.recv().is_err());
+    }
+
+    #[test]
+    fn a_failed_capture_is_tried_again_ever_later_and_not_for_ever() {
+        let mut now = Instant::now();
+        let failed = ServerError::Capture("x".into());
+        let mut r = Recovery::default();
+        assert!(r.due(now));
+        r.started(now);
+        for wait in CAPTURE_RETRY {
+            r.failed(&failed, now);
+            assert!(!r.due(now + wait - Duration::from_millis(1)));
+            assert!(r.due(now + wait));
+            // A capture that starts and ends at once starts nothing over.
+            now += wait;
+            r.started(now);
+        }
+        r.failed(&failed, now);
+        assert_eq!(r.next, None);
+        // A client connecting is worth one more try.
+        r.joined(now);
+        assert!(r.due(now));
+        r.failed(&failed, now);
+        assert_eq!(r.next, None);
+        // One that ran for a while was fine.
+        r.started(now);
+        now += CAPTURE_STEADY;
+        r.failed(&failed, now);
+        assert_eq!(r.next, Some(now + CAPTURE_RETRY[0]));
+    }
+
+    #[test]
+    fn a_capture_the_user_ended_is_not_asked_for_again_at_once() {
+        let now = Instant::now();
+        let held = ServerError::CaptureHeld("x".into());
+        let mut r = Recovery::default();
+        r.started(now);
+        r.failed(&held, now);
+        assert_eq!(r.down.as_deref(), Some("no input capture: x"));
+        assert!(!r.due(now + CAPTURE_ASK_MAX), "no try on its own");
+        r.joined(now + CAPTURE_ASK - Duration::from_millis(1));
+        assert_eq!(r.next, None);
+        r.joined(now + CAPTURE_ASK);
+        assert!(r.due(now + CAPTURE_ASK));
+        // Refused: longer before the next.
+        r.failed(&held, now);
+        r.joined(now + CAPTURE_ASK * 4 - Duration::from_millis(1));
+        assert_eq!(r.next, None);
+        for _ in 0..40 {
+            r.failed(&held, now);
+        }
+        r.joined(now + CAPTURE_ASK_MAX);
+        assert!(r.due(now + CAPTURE_ASK_MAX));
+        // The answer to a dialog is looked at whenever it comes.
+        r.failed(&held, now);
+        r.answered(now);
+        assert!(r.due(now));
+    }
+
+    #[test]
+    fn an_answer_counts_with_the_question_it_is_for() {
+        let mut now = Instant::now();
+        let held = ServerError::CaptureHeld("x".into());
+        let mut r = Recovery::default();
+        r.started(now);
+        // Asked, and refused a while later with no client to start for.
+        r.failed(&held, now);
+        now += Duration::from_secs(300);
+        r.answered(now);
+        // One that comes back soon only learns of it.
+        r.joined(now + CAPTURE_ASK - Duration::from_millis(1));
+        assert!(!r.may_ask);
+        r.failed(&held, now + CAPTURE_ASK - Duration::from_millis(1));
+        now += CAPTURE_ASK;
+        r.joined(now);
+        assert!(r.due(now) && r.may_ask);
+        r.may_ask = false;
+        // The second question.
+        r.failed(&held, now);
+        r.joined(now + CAPTURE_ASK * 4 - Duration::from_millis(1));
+        assert!(!r.may_ask);
+        r.joined(now + CAPTURE_ASK * 4);
+        assert!(r.may_ask);
+    }
+
+    #[test]
+    fn clients_connecting_while_a_dialog_is_up_make_no_later_wait_longer() {
+        let mut now = Instant::now();
+        let asking = ServerError::CaptureHeld(CAPTURE_ASKING.into());
+        let mut r = Recovery::default();
+        r.started(now);
+        r.failed(&asking, now);
+        for _ in 0..27 {
+            now += Duration::from_secs(10);
+            r.joined(now);
+            if r.due(now) {
+                r.failed(&asking, now);
+            }
+        }
+        r.answered(now);
+        r.failed(&ServerError::CaptureHeld("refused".into()), now);
+        r.joined(now + CAPTURE_ASK - Duration::from_millis(1));
+        assert_eq!(r.next, None);
+        now += CAPTURE_ASK;
+        r.joined(now);
+        assert!(r.due(now));
+        // The next dialog counts.
+        r.failed(&asking, now);
+        r.answered(now);
+        r.failed(&ServerError::CaptureHeld("refused".into()), now);
+        r.joined(now + CAPTURE_ASK * 4 - Duration::from_millis(1));
+        assert_eq!(r.next, None);
+        r.joined(now + CAPTURE_ASK * 4);
+        assert!(r.due(now + CAPTURE_ASK * 4));
+        // So does one put up after an answer no client was there for.
+        r.failed(&asking, now);
+        r.answered(now);
+        r.joined(now + CAPTURE_ASK_MAX);
+        let held = r.held;
+        r.failed(&asking, now + CAPTURE_ASK_MAX);
+        assert_eq!(r.held, held + 1);
+    }
+
+    #[test]
+    fn a_capture_that_ran_for_a_while_may_ask_the_user_again() {
+        let now = Instant::now();
+        let failed = ServerError::Capture("x".into());
+        let steady = now + CAPTURE_STEADY;
+        let mut r = Recovery::default();
+        r.started(now);
+        r.failed(&failed, steady - Duration::from_millis(1));
+        assert!(!r.may_ask);
+        r.started(now);
+        r.failed(&failed, steady);
+        assert!(r.may_ask && r.next.is_some());
+        // Not one that was stopped long ago.
+        let mut r = Recovery::default();
+        r.started(now);
+        r.stopped();
+        r.failed(&failed, steady);
+        assert!(!r.may_ask);
+        // One the user ended does not come back on its own.
+        r.started(now);
+        r.failed(&ServerError::CaptureHeld("x".into()), steady);
+        assert_eq!(r.next, None);
+    }
+
+    #[test]
+    fn a_client_that_connects_while_the_capture_runs_lets_the_next_one_ask() {
+        // The same client in place of its old connection, and a second one.
+        for joins in ["a", "b"] {
+            let asks = Arc::new(Mutex::new(Vec::new()));
+            let end = Arc::new(AtomicU32::new(0));
+            let (seen, over) = (asks.clone(), end.clone());
+            let (addr, _server) = start(
+                config(
+                    [("a", Side::Right), ("b", Side::Left)]
+                        .map(|(name, side)| Placement {
+                            name: Some(name.into()),
+                            ..Placement::unnamed(side)
+                        })
+                        .into(),
+                ),
+                fake(Arc::default(), move |p, stop| {
+                    let n = {
+                        let mut seen = lock(&seen);
+                        seen.push(p.may_ask);
+                        seen.len() as u32
+                    };
+                    while !stop.load(Ordering::Acquire) && over.load(Ordering::Acquire) < n {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }),
+                no_clipboard,
+            );
+            let starts = |n: usize| wait_for("the capture", || lock(&asks).len() == n);
+            let _a = hello(addr, "a", 100, 100);
+            starts(1);
+            end.store(1, Ordering::Release);
+            starts(2);
+            let _joined = hello(addr, joins, 100, 100);
+            end.store(2, Ordering::Release);
+            starts(3);
+            assert_eq!(*lock(&asks), [true, false, true], "{joins}");
+        }
+    }
+
+    #[test]
+    fn a_capture_waiting_for_the_user_keeps_the_client_and_starts_once_answered() {
+        use proto::status::LinkState;
+        let starts = Arc::new(AtomicU32::new(0));
+        let n = starts.clone();
+        let running = fake_capture(Arc::default());
+        let (tx, rx) = mpsc::channel();
+        let (addr, server) = start(
+            single(),
+            Box::new(move |p| {
+                if n.fetch_add(1, Ordering::AcqRel) > 0 {
+                    return running(p);
+                }
+                tx.send(p.events.clone()).unwrap();
+                Err(ServerError::CaptureHeld("allow it in the dialog".into()))
+            }),
+            no_clipboard,
+        );
+        let mut client = hello(addr, "", 100, 100);
+        let hub = rx.recv().unwrap();
+        wait_for("the wait in the status", || {
+            let s = server.status.snapshot();
+            s.state == LinkState::Error && s.error.contains("allow it in the dialog")
+        });
+        // Nothing starts it but the answer.
+        thread::sleep(Duration::from_millis(1500));
+        assert_eq!(starts.load(Ordering::Acquire), 1);
+        hub.send(Event::CaptureAnswered).unwrap();
+        assert_eq!(next(&mut client), Msg::Enter { x: 0, y: 7 });
+        wait_for("the status to be connected", || {
+            server.status.snapshot().state == LinkState::Connected
+        });
+    }
+
+    /// A capture that enters the client with a key held. The first `ends`
+    /// times it then ends on its own, letting go of the input first with
+    /// `tidy`; after that it runs until stopped. Counts its starts.
+    fn ending_capture(ends: u32, tidy: bool, starts: Arc<AtomicU32>) -> Factory {
+        fake(Arc::default(), move |p, stop| {
+            let n = starts.fetch_add(1, Ordering::AcqRel);
+            let (mut e, mut motion, mut out) = (p.engine, p.motion, Vec::new());
+            apply(&mut e, Input::Local(1919, 76), &mut out);
+            apply(&mut e, Input::Key(0x41, 0x1e, true), &mut out);
+            deliver(&mut out, &mut motion, &p.events);
+            if n < ends {
+                if tidy {
+                    e.release(&mut out);
+                    deliver(&mut out, &mut motion, &p.events);
+                }
+                return;
+            }
+            while !stop.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(5));
+            }
+        })
+    }
+
+    #[test]
+    fn a_capture_that_ends_on_its_own_shows_in_the_status_and_is_started_again() {
+        use proto::status::LinkState;
+        let starts = Arc::new(AtomicU32::new(0));
+        let (addr, server) = start(
+            single(),
+            ending_capture(1, true, starts.clone()),
+            no_clipboard,
+        );
+        let mut client = connect(addr);
+        assert!(matches!(next(&mut client), Msg::Key { down: true, .. }));
+        assert!(matches!(next(&mut client), Msg::Key { down: false, .. }));
+        assert_eq!(next(&mut client), Msg::Leave);
+        wait_for("the error in the status", || {
+            server.status.snapshot().state == LinkState::Error
+        });
+        let error = server.status.snapshot().error;
+        assert!(error.contains("capture"), "{error}");
+        assert_eq!(server.get().cursor, Cursor::Server);
+        // The client stayed connected, and the new capture reaches it.
+        assert_eq!(next(&mut client), Msg::Enter { x: 0, y: 7 });
+        wait_for("the status to be connected again", || {
+            server.status.snapshot().state == LinkState::Connected
+        });
+        assert_eq!(server.status.snapshot().error, "");
+        assert_eq!(starts.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn a_capture_that_ends_after_its_client_connected_again_brings_the_cursor_home() {
+        let end = Arc::new(AtomicBool::new(false));
+        let now = end.clone();
+        let (addr, server) = start(
+            single(),
+            fake(Arc::default(), move |p, stop| {
+                if now.load(Ordering::Acquire) {
+                    return;
+                }
+                let (mut e, mut motion, mut out) = (p.engine, p.motion, Vec::new());
+                apply(&mut e, Input::Local(1919, 76), &mut out);
+                deliver(&mut out, &mut motion, &p.events);
+                // No input comes, so the engine does not learn of the new
+                // connection.
+                while !stop.load(Ordering::Acquire) && !now.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }),
+            no_clipboard,
+        );
+        let mut old = hello(addr, "desk", 100, 100);
+        assert!(matches!(next(&mut old), Msg::Enter { .. }));
+        let _new = hello(addr, "desk", 100, 100);
+        while old.recv().is_ok() {}
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(server.get().cursor, Cursor::Client("desk".into()));
+        end.store(true, Ordering::Release);
+        wait_for("the cursor home", || server.get().cursor == Cursor::Server);
+    }
+
+    #[test]
+    fn a_capture_that_dies_in_a_drag_stops_the_drop_here() {
+        /// Tells when it is stopped, on which a real one calls its copy off
+        /// ([`Event::SinkCalledOff`]).
+        struct Stops(Mutex<mpsc::Sender<()>>);
+        impl SinkFiles for Stops {
+            fn files(&self, _: u64, _: Vec<PathBuf>) {}
+            fn coming(&self, _: clip::files::Finished) {}
+            fn cancel(&self, _: u64) {}
+        }
+        impl sink::ServerSink for Stops {
+            fn start(&self, _: u64, _: Vec<String>, _: u32) {}
+            fn up(&self, _: u8) {}
+            fn stop(&self) {
+                let _ = lock(&self.0).send(());
+            }
+        }
+        let mut two = two_clients("capture-dies-sink", false, false);
+        let (tx, stopped) = mpsc::channel();
+        let sink = Arc::new(Stops(Mutex::new(tx)));
+        two.script.send(Input::Sink(sink)).unwrap();
+        two.press_on_a();
+        two.drag_off_a(0, "dragged.txt", -100);
+        assert!(stopped.try_recv().is_err());
+        // The capture's thread ends as its script does, letting go of nothing.
+        two.script = mpsc::channel().0;
+        stopped.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn a_capture_that_dies_with_a_relayed_drag_on_b_ends_it_on_both() {
+        let mut two = two_clients("capture-dies-relay", false, true);
+        let id = two.relayed_to_b();
+        two.script = mpsc::channel().0;
+        wait_got(&two.b, 5, |m| (m == Msg::Leave).then_some(()));
+        // As a client does with the drag it holds.
+        two.say_b(Msg::DragCancel { transfer_id: id });
+        wait_got(&two.a, 5, |m| {
+            (m == Msg::DragCancel { transfer_id: id }).then_some(())
+        });
+    }
+
+    #[test]
+    fn a_capture_that_ends_without_letting_go_brings_the_cursor_home() {
+        let (addr, server) = start(
+            single(),
+            ending_capture(1, false, Arc::default()),
+            no_clipboard,
+        );
+        let mut client = connect(addr);
+        assert!(matches!(next(&mut client), Msg::Key { down: true, .. }));
+        // The client lets go of what is held there on a Leave.
+        assert_eq!(next(&mut client), Msg::Leave);
+        wait_for("the cursor home", || server.get().cursor == Cursor::Server);
+        assert_eq!(next(&mut client), Msg::Enter { x: 0, y: 7 });
     }
 
     #[test]

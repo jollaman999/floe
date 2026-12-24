@@ -2,7 +2,8 @@
 //! portal and libei.
 //!
 //! One portal session lasts as long as the server: it is opened (and GNOME
-//! may ask for permission) before the server listens. While a client is
+//! may ask for permission) before the server listens, and opened again when
+//! it ended and a capture is wanted ([`Sessions`]). While a client is
 //! connected, pointer barriers lie on the configured edge of the desktop.
 //! When the pointer pushes against one, the portal reports `Activated` and
 //! from then on the compositor sends the local mouse and keyboard to the libei
@@ -27,8 +28,8 @@
 
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -49,10 +50,10 @@ use crate::edge::Rect;
 use crate::engine::{Engine, Out};
 use crate::layout::{self, Root};
 use crate::mac_logic::source_size;
-use crate::portal::{self, Barrier, Portal, Signal};
+use crate::portal::{self, Attempt, Barrier, Portal, Signal};
 use crate::{
-    Capture, CaptureParams, Event, MotionOut, ServerConfig, ServerError, Side, SinkSlot, serve,
-    start_time,
+    CAPTURE_ASKING, Capture, CaptureEnd, CaptureParams, Event, MotionOut, ServerConfig,
+    ServerError, Side, SinkSlot, serve, start_time,
 };
 
 /// How long input that arrives before the portal's `Activated` waits for it.
@@ -61,6 +62,10 @@ const ACTIVATION_WAIT: Duration = Duration::from_millis(50);
 const SCROLL_PER_NOTCH: f32 = 10.0;
 const WHEEL_NOTCH: i32 = proto::WHEEL_DELTA;
 const STATS_EVERY: Duration = Duration::from_secs(5);
+/// How long the portal's `Closed` may come after libei failed: the
+/// compositor hangs up on libei as it ends a session, before the portal says
+/// so.
+const CLOSED_WAIT: Duration = Duration::from_millis(500);
 
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
@@ -75,19 +80,199 @@ pub(crate) fn run(
     status: Arc<Status>,
 ) -> Result<(), ServerError> {
     start_time();
-    let backend = Arc::new(Backend::open()?);
+    let Some(first) = open_unless(|| status.quit_requested(), Backend::open) else {
+        return Ok(());
+    };
+    let sessions = Arc::new(Sessions::new(first?, Arc::new(Backend::open)));
     let (listener, udp) = crate::held_ports(cfg.listen)?;
     log!("listening on {} (tcp+udp)", listener.local_addr()?);
-    let (b1, b2) = (backend.clone(), backend);
+    let (s1, s2) = (sessions.clone(), sessions);
     serve(
         listener,
         udp,
         &cfg,
         watch,
         status,
-        move |p| b1.start_capture(p),
-        move || b2.open_clipboard(),
+        move |p| s1.start_capture(p),
+        move || s2.with(|b| b.open_clipboard()),
     )
+}
+
+/// How often [`open_unless`] looks whether to call it off.
+const QUIT_POLL: Duration = Duration::from_millis(100);
+
+/// What `open` comes to, which may take as long as the user does to answer a
+/// dialog; `None` once `quit` says so, with the dialog called off.
+fn open_unless<B: Send>(
+    quit: impl Fn() -> bool,
+    open: impl FnOnce(Arc<Attempt>) -> Result<B, ServerError> + Send,
+) -> Option<Result<B, ServerError>> {
+    let attempt = Arc::new(Attempt::default());
+    let (tx, rx) = mpsc::channel();
+    let tried = attempt.clone();
+    let opened = thread::scope(|s| {
+        let t = s.spawn(move || {
+            let _ = tx.send(open(tried));
+        });
+        loop {
+            match rx.recv_timeout(QUIT_POLL) {
+                Ok(r) => return r,
+                Err(RecvTimeoutError::Timeout) => {
+                    if quit() {
+                        attempt.cancel();
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => match t.join() {
+                    Err(panic) => std::panic::resume_unwind(panic),
+                    Ok(()) => unreachable!("it sends before it ends"),
+                },
+            }
+        }
+    });
+    (!quit()).then_some(opened)
+}
+
+/// What [`Sessions`] keeps open: the portal session, or a test's.
+trait Opened: Send + 'static {
+    /// Why it ended, once it has.
+    fn failed(&mut self) -> Option<String>;
+    fn start_capture(&self, p: CaptureParams) -> Result<Box<dyn Capture>, ServerError>;
+}
+
+type Open<B> = Arc<dyn Fn(Arc<Attempt>) -> Result<B, ServerError> + Send + Sync>;
+
+/// The portal session in use, opened again once it ended and a capture is
+/// wanted. That may wait minutes for the user, so it goes on a thread of its
+/// own; the hub is told once it is done ([`Event::CaptureAnswered`]).
+///
+/// Opening one may show the desktop's dialog. That happens at most once on
+/// its own: whatever comes of it, the next one waits for a client to connect
+/// or for a capture to have run for a while ([`CaptureParams::may_ask`]). A
+/// try that failed before the dialog does not count.
+struct Sessions<B> {
+    slot: Arc<Mutex<Slot<B>>>,
+    open: Open<B>,
+}
+
+struct Slot<B> {
+    state: State<B>,
+    /// The dialog may have been shown since a start last was allowed to.
+    asked: bool,
+}
+
+enum State<B> {
+    Open(B),
+    Opening(Arc<Attempt>),
+    /// Why the last try to open one failed, and whether it may have asked.
+    Failed(String, bool),
+    /// Ended or not opened, for this reason, which was told.
+    Ended(String),
+}
+
+impl<B: Opened> Sessions<B> {
+    fn new(first: B, open: Open<B>) -> Sessions<B> {
+        Sessions {
+            slot: Arc::new(Mutex::new(Slot {
+                state: State::Open(first),
+                asked: false,
+            })),
+            open,
+        }
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&B) -> Result<R, ClipError>) -> Result<R, ClipError> {
+        match &crate::lock(&self.slot).state {
+            State::Open(b) => f(b),
+            _ => Err(ClipError::Portal("no input capture session is open".into())),
+        }
+    }
+
+    fn start_capture(&self, p: CaptureParams) -> Result<Box<dyn Capture>, ServerError> {
+        let mut slot = crate::lock(&self.slot);
+        if p.may_ask {
+            slot.asked = false;
+        }
+        let why = match &mut slot.state {
+            State::Opening(_) => return Err(ServerError::CaptureHeld(CAPTURE_ASKING.into())),
+            State::Failed(why, asked) if !p.may_ask => {
+                let (why, asked) = (std::mem::take(why), *asked);
+                slot.state = State::Ended(why.clone());
+                return Err(if asked {
+                    ServerError::CaptureHeld(why)
+                } else {
+                    ServerError::Capture(why)
+                });
+            }
+            State::Open(b) => match b.failed() {
+                None => return b.start_capture(p),
+                Some(why) => why,
+            },
+            // A client that just connected is not told of a try before it.
+            State::Failed(why, _) | State::Ended(why) => why.clone(),
+        };
+        if slot.asked {
+            slot.state = State::Ended(why.clone());
+            return Err(ServerError::CaptureHeld(why));
+        }
+        log!("no input capture session ({why}): opening another");
+        // Drops the session that ended, and closes it with that.
+        let attempt = Arc::new(Attempt::default());
+        slot.state = State::Opening(attempt.clone());
+        let (kept, open) = (Arc::downgrade(&self.slot), self.open.clone());
+        let events = p.events.clone();
+        let spawned = thread::Builder::new()
+            .name("portal-open".into())
+            .spawn(move || reopen(&kept, &open, attempt, &events));
+        if let Err(e) = spawned {
+            slot.state = State::Ended(why);
+            return Err(e.into());
+        }
+        Err(ServerError::CaptureHeld(CAPTURE_ASKING.into()))
+    }
+}
+
+/// The server ends: a dialog still up goes with it.
+impl<B> Drop for Sessions<B> {
+    fn drop(&mut self) {
+        if let State::Opening(attempt) = &crate::lock(&self.slot).state {
+            attempt.cancel();
+        }
+    }
+}
+
+/// Opens a session into `kept`, unless the server ended meanwhile: then it is
+/// closed again.
+fn reopen<B: Opened>(
+    kept: &Weak<Mutex<Slot<B>>>,
+    open: &Open<B>,
+    attempt: Arc<Attempt>,
+    events: &Sender<Event>,
+) {
+    let opened = open(attempt.clone());
+    let Some(kept) = kept.upgrade() else {
+        return;
+    };
+    let asked = attempt.asked();
+    {
+        let mut slot = crate::lock(&kept);
+        slot.asked |= asked;
+        slot.state = match opened {
+            Ok(b) => State::Open(b),
+            Err(ServerError::Capture(why)) => State::Failed(why, asked),
+            Err(e) => State::Failed(e.to_string(), asked),
+        };
+    }
+    let _ = events.send(Event::CaptureAnswered);
+}
+
+/// The capture's failure for `why`: held when the portal closed the session,
+/// as when the user ends it.
+fn failure(why: String) -> ServerError {
+    if why == portal::CLOSED {
+        ServerError::CaptureHeld(why)
+    } else {
+        ServerError::Capture(why)
+    }
 }
 
 enum Cmd {
@@ -121,10 +306,10 @@ struct Backend {
 }
 
 impl Backend {
-    fn open() -> Result<Backend, ServerError> {
+    fn open(attempt: Arc<Attempt>) -> Result<Backend, ServerError> {
         let token_file = portal::default_token_file();
-        let portal =
-            Portal::open(token_file.as_deref(), |m| log!("{m}")).map_err(ServerError::Capture)?;
+        let portal = Portal::open(token_file.as_deref(), attempt, |m| log!("{m}"))
+            .map_err(ServerError::Capture)?;
         log!(
             "input capture portal version {}, clipboard access {}",
             portal.version(),
@@ -199,7 +384,19 @@ impl Backend {
         })
     }
 
-    /// Why the capture thread ended, once it has.
+    fn open_clipboard(&self) -> Result<Box<dyn Clipboard + Send>, ClipError> {
+        let Some((conn, path)) = &self.clipboard else {
+            return Err(ClipError::Portal(
+                "the input capture session has no clipboard access".into(),
+            ));
+        };
+        let cb = PortalClipboard::attach(conn.clone(), path.clone())?;
+        *self.refresh.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb.refresher());
+        Ok(Box::new(cb))
+    }
+}
+
+impl Opened for Backend {
     fn failed(&mut self) -> Option<String> {
         if self.thread.as_ref().is_some_and(|t| !t.is_finished()) {
             return None;
@@ -215,22 +412,11 @@ impl Backend {
             .map_err(|_| ServerError::Capture("the input capture thread ended".into()))?;
         match rx.recv() {
             Ok(Ok(())) => Ok(Box::new(LinuxCapture { cmds })),
-            Ok(Err(e)) => Err(ServerError::Capture(e)),
+            Ok(Err(e)) => Err(failure(e)),
             Err(_) => Err(ServerError::Capture(
                 "the input capture thread ended".into(),
             )),
         }
-    }
-
-    fn open_clipboard(&self) -> Result<Box<dyn Clipboard + Send>, ClipError> {
-        let Some((conn, path)) = &self.clipboard else {
-            return Err(ClipError::Portal(
-                "the input capture session has no clipboard access".into(),
-            ));
-        };
-        let cb = PortalClipboard::attach(conn.clone(), path.clone())?;
-        *self.refresh.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb.refresher());
-        Ok(Box::new(cb))
     }
 }
 
@@ -308,6 +494,8 @@ struct Active {
     engine: Engine,
     motion: MotionOut,
     events: Sender<Event>,
+    /// Tells the hub that the capture is over, unless the hub stopped it.
+    end: CaptureEnd,
     /// The clients next to the server, and the monitors (zones) as the
     /// portal gave them when the barriers were placed.
     roots: Vec<Root>,
@@ -404,8 +592,7 @@ impl Capturer {
                 }
             }
             if let Err(why) = self.signals(Duration::ZERO) {
-                self.stop();
-                return why;
+                return self.fail(why);
             }
             while let Ok(dropped) = self.released.try_recv() {
                 self.sink_released(dropped);
@@ -415,8 +602,7 @@ impl Capturer {
                 self.stats_at = Instant::now();
             }
             if let Err(why) = self.read_ei() {
-                self.stop();
-                return why;
+                return self.fail(why);
             }
             // The newest position goes out once the input read so far is handled.
             if let Some(a) = &mut self.active {
@@ -426,8 +612,7 @@ impl Capturer {
             let timeout = (!self.stats.is_empty() && proto::status::verbose())
                 .then(|| STATS_EVERY.saturating_sub(self.stats_at.elapsed()));
             if let Err(e) = wake.wait(self.ctx.as_fd(), timeout) {
-                self.stop();
-                return format!("libei poll: {e}");
+                return self.fail(format!("libei poll: {e}"));
             }
         }
     }
@@ -450,6 +635,7 @@ impl Capturer {
             engine: p.engine,
             motion,
             events: p.events,
+            end: p.end,
             sink: p.sink,
             sink_buttons: 0,
             roots,
@@ -510,6 +696,40 @@ impl Capturer {
         Ok((zones, barriers))
     }
 
+    /// Ends the capture for `why`, told to the hub; returns what the reason
+    /// turned out to be. The input is let go of first, then the portal's
+    /// `Closed` is waited for a little: it says that `why` only followed from
+    /// the session being ended.
+    fn fail(&mut self, why: String) -> String {
+        if let Some(a) = &mut self.active {
+            a.engine.release(&mut self.out);
+            self.flush();
+        }
+        let why = if why == portal::CLOSED || self.closing() {
+            portal::CLOSED.into()
+        } else {
+            why
+        };
+        if let Some(a) = &mut self.active {
+            a.end.because(failure(why.clone()));
+        }
+        self.stop();
+        why
+    }
+
+    /// Whether the portal closed the session, or does within [`CLOSED_WAIT`].
+    fn closing(&mut self) -> bool {
+        let until = Instant::now() + CLOSED_WAIT;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            match self.portal.next_signal(left) {
+                Ok(Some(Signal::Closed)) => return true,
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => return false,
+            }
+        }
+    }
+
     /// Leaves remote mode, if in it, and disables the capture.
     fn stop(&mut self) {
         let Some(a) = &mut self.active else {
@@ -550,7 +770,7 @@ impl Capturer {
                 let _ = self.portal.release(id, None);
             }
             if s == Signal::Closed {
-                return Err("the portal closed the input capture session".into());
+                return Err(portal::CLOSED.into());
             }
             return Ok(());
         };
@@ -617,13 +837,26 @@ impl Capturer {
                     a.engine.release(&mut self.out);
                     self.flush();
                 }
-                let (zones, barriers) = self.place_barriers(&roots)?;
+                let (zones, barriers) = match self.place_barriers(&roots) {
+                    Ok(placed) => placed,
+                    Err(why) => {
+                        // The session is kept, unless it is what ended: the
+                        // hub starts a capture on it again with no dialog.
+                        let why = self.fail(why);
+                        return if why == portal::CLOSED {
+                            Err(why)
+                        } else {
+                            log!("placing the barriers: {why}");
+                            Ok(())
+                        };
+                    }
+                };
                 if let Some(a) = &mut self.active {
                     a.zones = zones;
                     a.barriers = barriers;
                 }
             }
-            Signal::Closed => return Err("the portal closed the input capture session".into()),
+            Signal::Closed => return Err(portal::CLOSED.into()),
         }
         Ok(())
     }
@@ -917,6 +1150,247 @@ impl Capturer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_closed_session_is_held_and_another_failure_is_not() {
+        assert!(matches!(
+            failure(portal::CLOSED.into()),
+            ServerError::CaptureHeld(_)
+        ));
+        // A step that shows no dialog timing out is not the user's doing.
+        for why in ["libei: broken pipe", "no answer from the portal"] {
+            assert!(matches!(failure(why.into()), ServerError::Capture(_)));
+        }
+    }
+
+    /// A portal session that is over from the start, or one that starts
+    /// captures.
+    struct FakeSession {
+        over: bool,
+    }
+
+    struct Started;
+
+    impl Capture for Started {
+        fn stop(self: Box<Self>) {}
+    }
+
+    impl Opened for FakeSession {
+        fn failed(&mut self) -> Option<String> {
+            self.over.then(|| "libei disconnected".into())
+        }
+
+        fn start_capture(&self, _: CaptureParams) -> Result<Box<dyn Capture>, ServerError> {
+            Ok(Box::new(Started))
+        }
+    }
+
+    fn params(events: &Sender<Event>) -> CaptureParams {
+        let plan = layout::Plan::new(vec![crate::Placement::unnamed(Side::Right)]).unwrap();
+        let live = Arc::new(layout::Live::new(plan.len()));
+        CaptureParams {
+            engine: Engine::new(layout::Shared {
+                plan: Arc::new(plan),
+                live,
+            }),
+            motion: MotionOut::start(Arc::default(), Arc::default()).unwrap(),
+            events: events.clone(),
+            sink: SinkSlot::default(),
+            end: CaptureEnd {
+                run: 1,
+                events: events.clone(),
+                why: None,
+            },
+            may_ask: false,
+            drag: crate::drag::DragState::new(),
+        }
+    }
+
+    fn answered(rx: &Receiver<Event>) {
+        loop {
+            match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                Event::CaptureAnswered => return,
+                Event::CaptureEnded(..) => {}
+                _ => panic!("another event"),
+            }
+        }
+    }
+
+    /// What a dialog, or a try before one, comes to.
+    #[derive(Clone, Copy)]
+    enum Comes {
+        /// Fails before the dialog.
+        NoBus,
+        /// The dialog, then this failure.
+        Fails(&'static str),
+        /// The dialog, then a session that ends as soon as it is used.
+        Dies,
+    }
+
+    /// Does as the hub does after a session ended, on a clock of its own, for
+    /// a day with no client connecting, then once as one connects. Returns
+    /// how often it was opened, and how often with a dialog, before that and
+    /// in all.
+    fn a_day_of(comes: Comes) -> [(u32, u32); 2] {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let (tries, dialogs) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+        let (t, d) = (tries.clone(), dialogs.clone());
+        let s = Sessions::new(
+            FakeSession { over: true },
+            Arc::new(move |attempt: Arc<Attempt>| {
+                t.fetch_add(1, Ordering::AcqRel);
+                if let Comes::NoBus = comes {
+                    return Err(ServerError::Capture("session bus: gone".into()));
+                }
+                attempt.asking();
+                d.fetch_add(1, Ordering::AcqRel);
+                match comes {
+                    Comes::Fails(why) => Err(ServerError::Capture(why.into())),
+                    _ => Ok(FakeSession { over: true }),
+                }
+            }),
+        );
+        let (tx, rx) = mpsc::channel();
+        let mut now = Instant::now();
+        let mut r = crate::Recovery::default();
+        r.started(now);
+        r.failed(&ServerError::Capture("libei disconnected".into()), now);
+        let run = |r: &mut crate::Recovery, now: &mut Instant| {
+            let end = *now + Duration::from_secs(24 * 3600);
+            while let Some(t) = r.next.filter(|t| *t < end) {
+                *now = t.max(*now);
+                let mut p = params(&tx);
+                p.may_ask = std::mem::take(&mut r.may_ask);
+                let why = s.start_capture(p).err().expect("no session holds");
+                let opening = matches!(&why, ServerError::CaptureHeld(w) if w == CAPTURE_ASKING);
+                r.failed(&why, *now);
+                if opening {
+                    answered(&rx);
+                    r.answered(*now);
+                }
+            }
+            *now = end;
+            (
+                tries.load(Ordering::Acquire),
+                dialogs.load(Ordering::Acquire),
+            )
+        };
+        let alone = run(&mut r, &mut now);
+        r.joined(now);
+        [alone, run(&mut r, &mut now)]
+    }
+
+    #[test]
+    fn the_dialog_comes_back_at_most_once_until_a_client_connects() {
+        for why in [
+            "Start: cancelled by the user",
+            "Start: the portal ended the request (2)",
+            "no answer from the portal",
+            "the session was granted capabilities 0x2, keyboard and pointer are needed",
+            "ConnectToEIS: org.freedesktop.DBus.Error.Failed: no",
+            "libei handshake: broken pipe",
+        ] {
+            assert_eq!(a_day_of(Comes::Fails(why)), [(1, 1), (2, 2)], "{why}");
+        }
+        assert_eq!(a_day_of(Comes::Dies), [(1, 1), (2, 2)]);
+    }
+
+    #[test]
+    fn a_client_that_connects_after_an_unanswered_dialog_gets_another() {
+        let dialogs = Arc::new(Mutex::new(0));
+        let shown = dialogs.clone();
+        let s = Sessions::new(
+            FakeSession { over: true },
+            Arc::new(move |attempt: Arc<Attempt>| {
+                attempt.asking();
+                *crate::lock(&shown) += 1;
+                Err(ServerError::Capture("no answer from the portal".into()))
+            }),
+        );
+        let (tx, rx) = mpsc::channel();
+        assert!(s.start_capture(params(&tx)).is_err());
+        // No client is there to start a capture for as it fails.
+        answered(&rx);
+        assert_eq!(*crate::lock(&dialogs), 1);
+        let mut p = params(&tx);
+        p.may_ask = true;
+        assert!(matches!(
+            s.start_capture(p),
+            Err(ServerError::CaptureHeld(why)) if why == CAPTURE_ASKING
+        ));
+        answered(&rx);
+        assert_eq!(*crate::lock(&dialogs), 2);
+    }
+
+    #[test]
+    fn the_first_dialog_is_called_off_on_a_quit() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let quit = AtomicBool::new(false);
+        let asked = open_unless(
+            || quit.load(Ordering::Acquire),
+            |attempt| {
+                quit.store(true, Ordering::Release);
+                let end = Instant::now() + Duration::from_secs(5);
+                while !attempt.cancelled() {
+                    assert!(Instant::now() < end, "not called off");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err::<(), _>(ServerError::Capture("called off".into()))
+            },
+        );
+        assert!(asked.is_none());
+        assert!(matches!(open_unless(|| false, |_| Ok(7)), Some(Ok(7))));
+        assert!(matches!(
+            open_unless(|| false, |_| Err::<(), _>(ServerError::Unsupported)),
+            Some(Err(ServerError::Unsupported))
+        ));
+    }
+
+    #[test]
+    fn a_session_that_fails_before_the_dialog_is_tried_again_on_its_own() {
+        let [alone, joined] = a_day_of(Comes::NoBus);
+        assert_eq!(alone, (crate::CAPTURE_RETRY.len() as u32, 0));
+        assert_eq!(joined, (alone.0 + 1, 0));
+    }
+
+    #[test]
+    fn a_session_that_ended_is_opened_again_for_the_next_capture() {
+        let (tx, rx) = mpsc::channel();
+        let s = Sessions::new(
+            FakeSession { over: true },
+            Arc::new(|_| Ok(FakeSession { over: false })),
+        );
+        // The hub is not kept waiting while the desktop asks.
+        assert!(matches!(
+            s.start_capture(params(&tx)),
+            Err(ServerError::CaptureHeld(_))
+        ));
+        answered(&rx);
+        assert!(s.start_capture(params(&tx)).is_ok());
+    }
+
+    #[test]
+    fn a_dialog_still_up_as_the_server_ends_is_called_off() {
+        let (tx, _rx) = mpsc::channel();
+        let (up, seen) = mpsc::channel();
+        let up = Mutex::new(up);
+        let s = Sessions::new(
+            FakeSession { over: true },
+            Arc::new(move |attempt: Arc<Attempt>| {
+                crate::lock(&up).send(attempt.clone()).unwrap();
+                let end = Instant::now() + Duration::from_secs(5);
+                while !attempt.cancelled() && Instant::now() < end {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Ok(FakeSession { over: false })
+            }),
+        );
+        assert!(s.start_capture(params(&tx)).is_err());
+        let attempt = seen.recv().unwrap();
+        assert!(!attempt.cancelled());
+        drop(s);
+        assert!(attempt.cancelled());
+    }
 
     #[test]
     fn evdev_buttons_map_to_protocol_buttons() {

@@ -19,8 +19,13 @@
 //!
 //! The clipboard is shared through the compositor's data-control protocol
 //! (`clip::wlr`).
+//!
+//! The capture thread sleeps in `poll` on the Wayland socket and on a
+//! [`Wake`] that stopping it uses, with a time limit only while something is
+//! due (see `State::due_in`).
 
 use std::fs::{File, OpenOptions};
+use std::io;
 use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,10 +36,12 @@ use std::time::{Duration, Instant};
 
 use clip::{ClipError, Clipboard};
 use proto::status::Status;
+use proto::wake::Wake;
 use proto::{
     BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, Msg, SUBPIXELS,
 };
-use rustix::event::{PollFd, PollFlags, Timespec};
+use rustix::event::{PollFd, PollFlags, poll};
+use wayland_client::backend::{ReadEventsGuard, WaylandError};
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
@@ -64,12 +71,16 @@ use crate::engine::{Engine, Out};
 use crate::layout::{self, Root};
 use crate::mac_logic::{desktop, monitor_at, source_size};
 use crate::{
-    Capture, CaptureParams, Event, MotionOut, ServerConfig, ServerError, Side, serve, start_time,
+    Capture, CaptureEnd, CaptureParams, Event, MotionOut, ServerConfig, ServerError, Side, serve,
+    start_time,
 };
 
-/// Longest wait on the Wayland socket before the stop flag is looked at.
-const POLL: Duration = Duration::from_millis(10);
-const HOUSEKEEPING_EVERY: Duration = Duration::from_secs(1);
+const STATS_EVERY: Duration = Duration::from_secs(1);
+/// How long after the monitors changed the strips are placed again: a change
+/// comes as several events.
+const SETTLE: Duration = Duration::from_millis(100);
+/// The least time from placing the strips to placing them again.
+const PLACE_EVERY: Duration = Duration::from_secs(1);
 /// How long the keyboard may be away from a held strip before the capture
 /// lets go: Sway takes it and gives it back at once when a keyboard is added
 /// or configured again.
@@ -419,20 +430,30 @@ impl Accum {
     }
 }
 
+/// Ends the capture thread: the flag, and what wakes it to look at it.
+struct Stop {
+    flag: AtomicBool,
+    wake: Wake,
+}
+
 struct WlrCapture {
-    stop: Arc<AtomicBool>,
+    stop: Arc<Stop>,
     thread: JoinHandle<()>,
 }
 
 impl Capture for WlrCapture {
     fn stop(self: Box<Self>) {
-        self.stop.store(true, Ordering::Release);
+        self.stop.flag.store(true, Ordering::Release);
+        self.stop.wake.wake();
         let _ = self.thread.join();
     }
 }
 
 fn start_capture(p: CaptureParams) -> Result<Box<dyn Capture>, ServerError> {
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(Stop {
+        flag: AtomicBool::new(false),
+        wake: Wake::new()?,
+    });
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
     let thread = {
         let stop = stop.clone();
@@ -596,6 +617,27 @@ struct Held {
     since: Instant,
 }
 
+impl Held {
+    /// When the keyboard being away, or never having come, ends the hold.
+    fn keyboard_due(&self) -> Option<Instant> {
+        keyboard_due(self.keyboard, self.keyboard_away, self.since)
+    }
+}
+
+/// See [`Held::keyboard_due`] and the fields of [`Held`].
+fn keyboard_due(keyboard: bool, away: Option<Instant>, since: Instant) -> Option<Instant> {
+    let back = away.map(|t| t + KEYBOARD_GRACE);
+    let come = (!keyboard).then(|| since + KEYBOARD_WAIT);
+    [back, come].into_iter().flatten().min()
+}
+
+/// When the strips are placed again after a change at `changed`, last placed
+/// at `placed`.
+fn place_at(changed: Instant, placed: Option<Instant>) -> Instant {
+    let settled = changed + SETTLE;
+    placed.map_or(settled, |t| settled.max(t + PLACE_EVERY))
+}
+
 #[derive(Default)]
 struct Stats {
     moves: u64,
@@ -630,6 +672,10 @@ struct State {
     next_strip: u32,
     /// A strip closed by the compositor: place them again.
     replace: bool,
+    /// When an output or a strip changed since the strips were placed.
+    changed: Option<Instant>,
+    /// When the strips were placed.
+    placed: Option<Instant>,
     /// The strip under the pointer, where on it, and the serial of entering it.
     focus: Option<u32>,
     at: (f64, f64),
@@ -644,6 +690,8 @@ struct State {
     wheel: Wheel,
     stats: Stats,
     failed: Option<String>,
+    /// Tells the hub that the capture is over, unless the hub stopped it.
+    end: CaptureEnd,
 }
 
 impl State {
@@ -660,6 +708,8 @@ impl State {
         self.strips.clear();
         self.focus = None;
         self.replace = false;
+        self.changed = None;
+        self.placed = Some(Instant::now());
         self.monitors = self.current_monitors();
         let rects: Vec<(Rect, wl_output::WlOutput)> = self
             .outputs
@@ -887,6 +937,44 @@ impl State {
         }
     }
 
+    /// Places the strips again if the monitors changed or a strip closed, once
+    /// that settled ([`place_at`]) and while local.
+    fn replace_strips(&mut self) {
+        let Some(changed) = self.changed else {
+            return;
+        };
+        if self.engine.is_remote() || Instant::now() < place_at(changed, self.placed) {
+            return;
+        }
+        if self.replace || self.current_monitors() != self.monitors {
+            log!("the monitors changed: placing the edge strips again");
+            self.place_strips();
+        } else {
+            self.changed = None;
+        }
+    }
+
+    /// How long until something is to be done without an event: the strips
+    /// placed again, the keyboard given up on, or the statistics logged.
+    /// `None` while there is nothing, as when idle.
+    fn due_in(&self, stats: Instant) -> Option<Duration> {
+        let place = self
+            .changed
+            .filter(|_| !self.engine.is_remote())
+            .map(|t| place_at(t, self.placed));
+        let keyboard = self.held.as_ref().and_then(Held::keyboard_due);
+        let stats = (proto::status::verbose() && self.stats_pending()).then_some(stats);
+        let due = [place, keyboard, stats].into_iter().flatten().min()?;
+        Some(due.saturating_duration_since(Instant::now()))
+    }
+
+    fn stats_pending(&self) -> bool {
+        let s = &self.stats;
+        (s.moves | s.keys | s.buttons) != 0
+            || self.motion.sent() != s.motions_logged
+            || self.motion.send_errors() != s.errors_logged
+    }
+
     /// At most one line per second, only while something happens and only
     /// when verbose logging is on.
     fn log_stats(&mut self) {
@@ -913,11 +1001,7 @@ impl State {
     }
 }
 
-fn capture_thread(
-    p: CaptureParams,
-    stop: Arc<AtomicBool>,
-    ready: mpsc::SyncSender<Result<(), String>>,
-) {
+fn capture_thread(p: CaptureParams, stop: Arc<Stop>, ready: mpsc::SyncSender<Result<(), String>>) {
     proto::prio::raise_current_thread("capture");
     let (conn, globals, mut queue) = match connect() {
         Ok(c) => c,
@@ -955,20 +1039,21 @@ fn capture_thread(
     let _ = ready.send(Ok(()));
     log!("input capture started");
 
-    let mut next = Instant::now() + HOUSEKEEPING_EVERY;
+    let mut next = Instant::now() + STATS_EVERY;
     let mut broken = None;
-    while !stop.load(Ordering::Acquire) {
-        if Instant::now() >= next {
-            next = Instant::now() + HOUSEKEEPING_EVERY;
-            state.log_stats();
-            if !state.engine.is_remote()
-                && (state.replace || state.current_monitors() != state.monitors)
-            {
-                log!("the monitors changed: placing the edge strips again");
-                state.place_strips();
-            }
+    while !stop.flag.load(Ordering::Acquire) {
+        // Before the wait: it may have failed while the strips were first
+        // placed, and no event may follow.
+        if let Some(e) = state.failed.take() {
+            broken = Some(e);
+            break;
         }
-        if let Err(e) = wait(&conn, &mut queue, &mut state) {
+        if Instant::now() >= next {
+            next = Instant::now() + STATS_EVERY;
+            state.log_stats();
+        }
+        state.replace_strips();
+        if let Err(e) = wait(&conn, &mut queue, &mut state, &stop.wake, next) {
             broken = Some(e);
             break;
         }
@@ -987,10 +1072,6 @@ fn capture_thread(
         {
             state.lost("the compositor did not give the edge the keyboard");
         }
-        if let Some(e) = state.failed.take() {
-            broken = Some(e);
-            break;
-        }
     }
 
     let was_remote = state.engine.is_remote();
@@ -1000,41 +1081,106 @@ fn capture_thread(
     // The compositor has the unlock and the warp before the connection closes.
     let _ = queue.roundtrip(&mut state);
     match broken {
-        Some(e) => log!("input capture ended, Wayland: {e}"),
+        Some(e) => {
+            log!("input capture ended, Wayland: {e}");
+            state
+                .end
+                .because(ServerError::Capture(format!("Wayland: {e}")));
+        }
         None if was_remote => log!("input capture stopped while remote, local input released"),
         None => log!("input capture stopped"),
     }
 }
 
-/// Sends what is queued, waits until the socket is readable or `POLL`
-/// passed, and handles what arrived. The newest position goes out each time
-/// the events read so far are handled.
-fn wait(conn: &Connection, queue: &mut EventQueue<State>, state: &mut State) -> Result<(), String> {
-    queue.dispatch_pending(state).map_err(|e| e.to_string())?;
-    state.motion.flush();
-    conn.flush().map_err(|e| e.to_string())?;
-    if let Some(guard) = queue.prepare_read() {
-        let readable = {
-            let fd = guard.connection_fd();
-            let mut fds = [PollFd::new(&fd, PollFlags::IN)];
-            let t = Timespec {
-                tv_sec: 0,
-                tv_nsec: POLL.as_nanos() as _,
-            };
-            matches!(rustix::event::poll(&mut fds, Some(&t)), Ok(n) if n > 0)
+/// How often [`send_all`] may find room on a socket without getting all sent
+/// before the connection counts as stuck. Far more than a capture queues has
+/// gone by then.
+const STUCK: u32 = 10;
+
+/// Sends all that is queued. On a full socket it waits for room, or until
+/// `wake` was woken, and returns `true`: events that came meanwhile were
+/// read, but not handled, as that would queue more. libwayland before 1.23
+/// never sends again once its 4 KiB of requests ran over on a full socket,
+/// and only says that the socket is full: that is an error.
+fn send_all(conn: &Connection, wake: &Wake) -> Result<bool, String> {
+    let (mut waited, mut stuck) = (false, 0);
+    loop {
+        match conn.flush() {
+            Ok(()) => return Ok(waited),
+            Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        if stuck >= STUCK {
+            return Err("the connection sends nothing more".into());
+        }
+        waited = true;
+        // None while events that were read wait for their turn.
+        let guard = conn.prepare_read();
+        let backend = conn.backend();
+        let fd = backend.poll_fd();
+        let wanted = match guard {
+            Some(_) => PollFlags::IN | PollFlags::OUT,
+            None => PollFlags::OUT,
         };
+        let mut fds = [PollFd::new(&fd, wanted), PollFd::new(wake, PollFlags::IN)];
+        match poll(&mut fds, None) {
+            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            Err(e) => return Err(format!("poll: {e}")),
+        }
+        let ready = fds[0].revents();
+        // Not used up: the next wait sees it too.
+        if !fds[1].revents().is_empty() {
+            return Ok(true);
+        }
+        if ready.contains(PollFlags::OUT) {
+            stuck += 1;
+        }
+        if let Some(guard) = guard
+            && !(ready - PollFlags::OUT).is_empty()
+        {
+            read(guard)?;
+        }
+    }
+}
+
+fn read(guard: ReadEventsGuard) -> Result<(), String> {
+    match guard.read() {
+        Ok(_) => Ok(()),
+        Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Sends what is queued, waits until the socket is readable, `wake` was woken
+/// or something is due ([`State::due_in`]), and handles what arrived. The
+/// newest position goes out each time the events read so far are handled.
+fn wait(
+    conn: &Connection,
+    queue: &mut EventQueue<State>,
+    state: &mut State,
+    wake: &Wake,
+    stats: Instant,
+) -> Result<(), String> {
+    queue.dispatch_pending(state).map_err(|e| e.to_string())?;
+    if state.failed.is_some() {
+        return Ok(());
+    }
+    state.motion.flush();
+    if send_all(conn, wake)? {
+        // What it read is to be handled before another wait.
+        return Ok(());
+    }
+    if let Some(guard) = queue.prepare_read() {
+        let readable = wake
+            .wait(guard.connection_fd(), state.due_in(stats))
+            .map_err(|e| format!("poll: {e}"))?;
         if readable {
-            match guard.read() {
-                Ok(_) => {}
-                Err(wayland_client::backend::WaylandError::Io(e))
-                    if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(e) => return Err(e.to_string()),
-            }
+            read(guard)?;
         }
     }
     queue.dispatch_pending(state).map_err(|e| e.to_string())?;
     state.motion.flush();
-    conn.flush().map_err(|e| e.to_string())
+    send_all(conn, wake).map(|_| ())
 }
 
 fn new_state(
@@ -1107,6 +1253,8 @@ fn new_state(
         strips: Vec::new(),
         next_strip: 1,
         replace: false,
+        changed: None,
+        placed: None,
         focus: None,
         at: (0.0, 0.0),
         serial: 0,
@@ -1120,6 +1268,7 @@ fn new_state(
         wheel: Wheel::default(),
         stats: Stats::default(),
         failed: None,
+        end: p.end,
     })
 }
 
@@ -1171,9 +1320,11 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
             } if interface == wl_output::WlOutput::interface().name => {
                 let o = new_output(registry, name, version, state.xdg_mgr.as_ref(), qh);
                 state.outputs.push(o);
+                state.changed = Some(Instant::now());
             }
             wl_registry::Event::GlobalRemove { name } => {
                 state.outputs.retain(|o| o.name != name);
+                state.changed = Some(Instant::now());
             }
             _ => {}
         }
@@ -1201,8 +1352,9 @@ impl Dispatch<wl_output::WlOutput, u32> for State {
                 ..
             } if flags.contains(wl_output::Mode::Current) => o.mode = Some((width, height)),
             wl_output::Event::Scale { factor } => o.scale = factor,
-            _ => {}
+            _ => return,
         }
+        state.changed = Some(Instant::now());
     }
 }
 
@@ -1223,8 +1375,9 @@ impl Dispatch<zxdg_output_v1::ZxdgOutputV1, u32> for State {
             zxdg_output_v1::Event::LogicalSize { width, height } => {
                 o.logical_size = Some((width, height));
             }
-            _ => {}
+            _ => return,
         }
+        state.changed = Some(Instant::now());
     }
 }
 
@@ -1544,6 +1697,7 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, u32> for State {
                     state.lost("the edge strip closed");
                 }
                 state.replace = true;
+                state.changed = Some(Instant::now());
             }
             _ => {}
         }
@@ -1568,6 +1722,8 @@ delegate_noop!(State: zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
 
     fn rect(left: i32, top: i32, w: i32, h: i32) -> Rect {
         Rect {
@@ -1583,6 +1739,103 @@ mod tests {
             slot: 0,
             side,
             server_monitor,
+        }
+    }
+
+    struct Nothing;
+    delegate_noop!(Nothing: ignore wayland_client::protocol::wl_callback::WlCallback);
+
+    /// A connection whose socket is full, the other end of that, and how much
+    /// is in it. `None` without libwayland, where the client uses that.
+    fn full_connection() -> Option<(Connection, UnixStream, usize)> {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let mut filler = ours.try_clone().unwrap();
+        let conn = Connection::from_socket(ours).ok()?;
+        let mut sent = 0;
+        for chunk in [4096, 1] {
+            while let Ok(n) = filler.write(&vec![0; chunk]) {
+                sent += n;
+            }
+        }
+        Some((conn, theirs, sent))
+    }
+
+    /// Queues `n` requests of [`SYNC`] bytes.
+    fn sync(conn: &Connection, n: usize) {
+        let queue = conn.new_event_queue::<Nothing>();
+        for _ in 0..n {
+            conn.display().sync(&queue.handle(), ());
+        }
+    }
+    const SYNC: usize = 12;
+
+    #[test]
+    fn what_a_full_socket_did_not_take_goes_out_once_it_has_room() {
+        let Some((conn, mut theirs, sent)) = full_connection() else {
+            return;
+        };
+        let wake = Wake::new().unwrap();
+        sync(&conn, 3);
+        // A stop does not wait for room, and is there for the next wait too.
+        wake.wake();
+        assert_eq!(send_all(&conn, &wake), Ok(true));
+        assert_eq!(send_all(&conn, &wake), Ok(true));
+        let (idle, _other) = UnixStream::pair().unwrap();
+        assert!(!wake.wait(idle.as_fd(), None).unwrap());
+
+        let (told, done) = mpsc::channel();
+        let sender = thread::spawn(move || {
+            told.send(send_all(&conn, &wake)).unwrap();
+            conn
+        });
+        assert!(
+            done.recv_timeout(Duration::from_millis(100)).is_err(),
+            "it is full"
+        );
+        let mut got = vec![0; sent + 3 * SYNC];
+        theirs.read_exact(&mut got).unwrap();
+        assert_eq!(done.recv_timeout(Duration::from_secs(5)), Ok(Ok(true)));
+        // wl_display (1), sync (0) and its length.
+        let head = [1u32.to_ne_bytes(), ((SYNC as u32) << 16).to_ne_bytes()].concat();
+        for sync in got[sent..].chunks(SYNC) {
+            assert_eq!(sync[..8], head);
+        }
+        let conn = sender.join().unwrap();
+        assert_eq!(send_all(&conn, &Wake::new().unwrap()), Ok(false));
+    }
+
+    #[test]
+    fn a_connection_that_ran_over_on_a_full_socket_sends_all_or_fails() {
+        let Some((conn, mut theirs, sent)) = full_connection() else {
+            return;
+        };
+        // More than the 4 KiB some clients hold.
+        let n = 1000;
+        sync(&conn, n);
+        let (told, done) = mpsc::channel();
+        thread::spawn(move || {
+            let r = send_all(&conn, &Wake::new().unwrap());
+            // Hangs up after this.
+            drop(conn);
+            told.send(r).unwrap();
+        });
+        // It finds the socket full first.
+        thread::sleep(Duration::from_millis(100));
+        let mut got = Vec::new();
+        theirs
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        theirs.read_to_end(&mut got).unwrap();
+        match done.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Ok(waited) => {
+                assert!(waited);
+                assert_eq!(got.len(), sent + n * SYNC);
+            }
+            Err(e) => {
+                println!("{e}");
+                assert!(got.len() < sent + n * SYNC);
+            }
         }
     }
 
@@ -1632,6 +1885,26 @@ mod tests {
                 &ServerError::Io(std::io::ErrorKind::AddrInUse.into())
             ),
             "not the portal"
+        );
+    }
+
+    #[test]
+    fn strips_are_placed_again_once_settled_and_at_most_once_a_second() {
+        let t = Instant::now();
+        assert_eq!(place_at(t, None), t + SETTLE);
+        assert_eq!(place_at(t + PLACE_EVERY, Some(t)), t + PLACE_EVERY + SETTLE);
+        assert_eq!(place_at(t, Some(t)), t + PLACE_EVERY);
+    }
+
+    #[test]
+    fn a_hold_waits_on_a_timer_only_while_the_keyboard_is_missing() {
+        let t = Instant::now();
+        assert_eq!(keyboard_due(true, None, t), None);
+        assert_eq!(keyboard_due(false, None, t), Some(t + KEYBOARD_WAIT));
+        let away = t + Duration::from_secs(9);
+        assert_eq!(
+            keyboard_due(true, Some(away), t),
+            Some(away + KEYBOARD_GRACE)
         );
     }
 
