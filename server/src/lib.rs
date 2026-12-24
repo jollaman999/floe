@@ -33,8 +33,9 @@ use std::time::{Duration, Instant};
 use clip::{ClipError, Clipboard, Formats};
 use proto::status::Status;
 use proto::{
-    ClipJoiner, ClipSender, Conn, ConnWriter, Frac, Identity, KEEPALIVE_FRACTIONS, LastHeard,
-    MOTION_PACKET_LEN, MotionFilter, MotionSender, Msg, PROTOCOL_VERSION, ProtoError,
+    ClipJoiner, ClipSender, Conn, ConnWriter, Form, Frac, Identity, KEEPALIVE_FRACTIONS,
+    KEEPALIVE_STROKES, LastHeard, MOTION_PACKET_LEN, MotionFilter, MotionSender, Msg,
+    PROTOCOL_VERSION, ProtoError, Spot,
 };
 
 use crate::layout::Plan;
@@ -844,6 +845,9 @@ pub(crate) struct MotionTarget {
     /// The client takes positions with fractions, as its keepalives say
     /// (see [`punch_loop`]).
     fine: Arc<AtomicBool>,
+    /// The client takes `Msg::ButtonAt` and the datagrams of a stroke, as
+    /// its keepalives say.
+    strokes: Arc<AtomicBool>,
     /// The socket `sender` sends on, to see whether a send would wait.
     socket: UdpSocket,
     /// Takes the socket for one whose send buffer is full, for tests.
@@ -853,17 +857,92 @@ pub(crate) struct MotionTarget {
 
 impl MotionTarget {
     /// Sends the position of `q`, with its fractions to a client that takes
-    /// them.
-    fn send(&mut self, q: &Queued) -> io::Result<u32> {
-        if self.fine.load(Ordering::Relaxed) {
-            self.sender.send_fine(q.at.0, q.at.1, q.frac)
+    /// them, and with those of the stroke before it, `trail`, if it is one
+    /// of a stroke.
+    fn send(&mut self, q: &Queued, trail: &[Spot]) -> io::Result<()> {
+        let form = if q.held {
+            Form::Stroke(q.count, trail)
+        } else if self.fine.load(Ordering::Relaxed) {
+            Form::Fine
         } else {
-            self.sender.send(q.at.0, q.at.1)
-        }
+            Form::Whole
+        };
+        let at = Spot {
+            x: q.at.0,
+            y: q.at.1,
+            frac: q.frac,
+        };
+        self.sender.send_as(q.index, at, form)
     }
 }
 
-type Motions = Arc<Mutex<HashMap<u64, MotionTarget>>>;
+/// What a capture needs of the session it sends to without waiting for a
+/// send to end, which holds the sessions.
+#[derive(Clone)]
+struct Line {
+    /// As in [`MotionTarget`].
+    fine: Arc<AtomicBool>,
+    /// As in [`MotionTarget`].
+    strokes: Arc<AtomicBool>,
+    /// The number of its next position ([`MotionSender::numbers`]).
+    next: Arc<AtomicU64>,
+}
+
+#[derive(Default)]
+struct Sessions {
+    /// Held while one of them sends.
+    targets: Mutex<HashMap<u64, MotionTarget>>,
+    /// Held only to look one up.
+    lines: Mutex<HashMap<u64, Line>>,
+}
+
+impl Sessions {
+    fn insert(&self, id: u64, t: MotionTarget) {
+        let line = Line {
+            fine: t.fine.clone(),
+            strokes: t.strokes.clone(),
+            next: t.sender.numbers(),
+        };
+        lock(&self.lines).insert(id, line);
+        lock(&self.targets).insert(id, t);
+    }
+
+    fn remove(&self, id: u64) {
+        lock(&self.lines).remove(&id);
+        lock(&self.targets).remove(&id);
+    }
+}
+
+type Motions = Arc<Sessions>;
+
+/// How far back the datagrams of a stroke go, for the positions of those lost
+/// before them.
+#[derive(Clone, Copy)]
+struct Reach {
+    /// Positions this much older than the datagram's own.
+    span: Duration,
+    /// At least this many, however old: a slow mouse sends few in `span`.
+    least: usize,
+    /// At most this many: a mouse that reports 8000 times a second would
+    /// fill a wireless network with more.
+    most: usize,
+}
+
+/// See [`Reach`]. Measured on strokes of 1000 positions a second with 5 % of
+/// the datagrams lost in runs of 16 on average: 99 % of the positions came
+/// with 16 ms, 99.6 % with 32 ms and all with 64 ms, in packets of 184 bytes.
+/// A count of positions that grows once the client tells of a loss, and
+/// shrinks again, brought 98.9 % in packets of 110 bytes: the first loss of a
+/// run comes before it can be told.
+const REACH: Reach = Reach {
+    span: Duration::from_millis(64),
+    least: 16,
+    most: 64,
+};
+
+/// The most positions of a stroke kept to send again. A button that goes up
+/// takes all of them along, for the end of the stroke.
+const TRAIL_MOST: usize = 256;
 
 /// Once the cursor on a client stops, its last position goes out again this
 /// long after the last move, each time. Motion goes over UDP and a position
@@ -902,6 +981,11 @@ const RESEND_AFTER: [Duration; 3] = [
 /// A position goes with its fractions of a pixel to a client that takes
 /// them. To one that does not, a position in the pixel of the one before,
 /// only its fractions changed, does not go at all.
+///
+/// While a button is held on a client that takes it, each position takes
+/// those just before it along ([`REACH`]), and the button messages say where
+/// the cursor was ([`MotionOut::place`]): the client then draws the stroke
+/// as it was made though datagrams are lost, or come after the button.
 pub(crate) struct MotionOut {
     shared: Arc<MotionShared>,
     targets: Motions,
@@ -912,11 +996,18 @@ pub(crate) struct MotionOut {
     /// Positions for [`MotionOut::flush`] (session, position, fractions),
     /// oldest first, at most [`QUEUE_MAX`].
     held: VecDeque<(u64, (i32, i32), Frac)>,
+    /// Positions of a stroke dropped from `held` to make room: not sent
+    /// themselves, but in the trail of those after them.
+    over: VecDeque<((i32, i32), Frac)>,
     /// The last position taken for the selected session.
     last: Option<((i32, i32), Frac)>,
-    /// Whether the selected session's client takes fractions, once looked
-    /// up (see [`MotionOut::takes_fractions`]).
-    fine: Option<Option<Arc<AtomicBool>>>,
+    /// Where the cursor is on the selected session's client: where it
+    /// entered, or was moved since.
+    spot: Option<Spot>,
+    /// The selected session, `None` when it is gone.
+    line: Option<Line>,
+    /// Kept from position to position.
+    trail: Vec<Spot>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -929,6 +1020,12 @@ struct PeerSlot {
 #[derive(Clone, Copy)]
 struct Queued {
     id: u64,
+    /// Its number in the session, taken as it is queued.
+    index: u64,
+    /// A button is held on the client, which takes strokes.
+    held: bool,
+    /// [`Pending::count`] as it was made.
+    count: u8,
     at: (i32, i32),
     frac: Frac,
     selection: u64,
@@ -951,6 +1048,17 @@ struct Pending {
     /// The last position sent, when it went out first, and how many times it
     /// went out again.
     last: Option<(Queued, Instant, usize)>,
+    /// The selected session, `None` when it is gone.
+    line: Option<Line>,
+    /// The buttons held on its client, bit `n`: button `n`.
+    buttons: u32,
+    /// How many buttons went down or up, up to [`proto::BUTTON_COUNTS`] and
+    /// from 0 again.
+    count: u8,
+    /// The positions since a button went down, sent or not, re-sends too:
+    /// their number, when they were made, `count` then and where, oldest
+    /// first, at most [`TRAIL_MOST`].
+    trail: VecDeque<(u64, Instant, u8, Spot)>,
     /// Positions are sent by the capture's thread (see
     /// [`MotionOut::set_direct`]).
     direct: bool,
@@ -962,6 +1070,71 @@ struct Pending {
     /// woken: it looks at `last` again when it wakes.
     idle: bool,
     stop: bool,
+}
+
+impl Pending {
+    /// Numbers a position made at `made` for session `id` and, during a
+    /// stroke, keeps it for the trail of the next ones.
+    fn number(&mut self, id: u64, at: (i32, i32), frac: Frac, made: Instant) -> Queued {
+        let mut q = Queued {
+            id,
+            index: 0,
+            held: false,
+            count: self.count,
+            at,
+            frac,
+            selection: self.selection,
+        };
+        let Some(line) = &self.line else {
+            return q;
+        };
+        q.index = line.next.fetch_add(1, Ordering::Relaxed);
+        q.held = self.buttons != 0 && line.strokes.load(Ordering::Relaxed);
+        if q.held {
+            if !line.fine.load(Ordering::Relaxed) {
+                q.frac = (0, 0);
+            }
+            if self.trail.len() == TRAIL_MOST {
+                self.trail.pop_front();
+            }
+            let spot = Spot {
+                x: at.0,
+                y: at.1,
+                frac: q.frac,
+            };
+            self.trail.push_back((q.index, made, q.count, spot));
+        }
+        q
+    }
+
+    /// The positions of the stroke numbered just before `index`, oldest
+    /// first, into `out`: all of them, or with `near` those as far as the
+    /// reach goes and made at that count of buttons.
+    fn before(&self, index: u64, near: Option<(Reach, u8)>, out: &mut Vec<Spot>) {
+        out.clear();
+        let end = self.trail.partition_point(|(i, ..)| *i < index);
+        let made = self.trail.get(end).map(|(_, made, ..)| *made);
+        for (i, at, count, spot) in self.trail.range(..end).rev() {
+            let near = near.zip(made).is_none_or(|((r, of), made)| {
+                *count == of
+                    && (out.len() < r.least
+                        || out.len() < r.most && made.saturating_duration_since(*at) <= r.span)
+            });
+            if *i + 1 + out.len() as u64 != index || !near {
+                break;
+            }
+            out.push(*spot);
+        }
+        out.reverse();
+    }
+
+    /// [`Pending::before`] for the datagram of `q`: none outside a stroke.
+    fn trail_of(&self, q: &Queued, out: &mut Vec<Spot>) {
+        out.clear();
+        if q.held {
+            self.before(q.index, Some((REACH, q.count)), out);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1014,8 +1187,11 @@ impl MotionOut {
             current: None,
             direct: false,
             held: VecDeque::new(),
+            over: VecDeque::new(),
             last: None,
-            fine: None,
+            spot: None,
+            line: None,
+            trail: Vec::new(),
             thread: Some(thread),
         })
     }
@@ -1038,21 +1214,68 @@ impl MotionOut {
         self.flush();
         self.current = Some(id);
         self.last = None;
-        self.fine = None;
-        lock(&self.shared.pending).selection += 1;
+        self.spot = None;
+        self.line = lock(&self.targets.lines).get(&id).cloned();
+        let mut p = lock(&self.shared.pending);
+        p.selection += 1;
+        p.line = self.line.clone();
+        p.buttons = 0;
+        p.trail.clear();
     }
 
-    /// Whether the client of the selected session `id` takes positions with
-    /// fractions. Its session is looked up once a selection, when no other
-    /// thread holds the sessions: until then, not.
-    fn takes_fractions(&mut self, id: u64) -> bool {
-        if self.fine.is_none() {
-            let Some(targets) = try_lock(&self.targets) else {
-                return false;
-            };
-            self.fine = Some(targets.get(&id).map(|t| t.fine.clone()));
+    /// Whether the client of the selected session takes positions with
+    /// fractions.
+    fn takes_fractions(&self) -> bool {
+        self.line
+            .as_ref()
+            .is_some_and(|l| l.fine.load(Ordering::Relaxed))
+    }
+
+    /// `msg` as it goes to the selected client, after the positions so far:
+    /// a button with where the cursor is, to a client that takes that. Every
+    /// message of the capture to its client goes through here, in order.
+    pub fn place(&mut self, msg: Msg) -> Msg {
+        match msg {
+            Msg::Enter { x, y } => {
+                self.spot = Some(Spot { x, y, frac: (0, 0) });
+                msg
+            }
+            Msg::Button { button, down } => {
+                self.flush();
+                let mut p = lock(&self.shared.pending);
+                let bit = 1 << u32::from(button).min(31);
+                if !down {
+                    p.buttons &= !bit;
+                } else {
+                    if p.buttons == 0 {
+                        p.trail.clear();
+                    }
+                    p.buttons |= bit;
+                }
+                p.count = (p.count + 1) % proto::BUTTON_COUNTS;
+                let (Some(line), Some(mut at)) = (&self.line, self.spot) else {
+                    return msg;
+                };
+                if !line.strokes.load(Ordering::Relaxed) {
+                    return msg;
+                }
+                if !line.fine.load(Ordering::Relaxed) {
+                    at.frac = (0, 0);
+                }
+                let before = line.next.load(Ordering::Relaxed);
+                let mut trail = Vec::with_capacity(p.trail.len());
+                p.before(before, None, &mut trail);
+                Msg::ButtonAt {
+                    button,
+                    down,
+                    count: p.count,
+                    at,
+                    before,
+                    trail,
+                }
+            }
+            m => m,
         }
-        matches!(&self.fine, Some(Some(f)) if f.load(Ordering::Relaxed))
     }
 
     /// Sends (x, y) and `frac` past it to the selected client now if that
@@ -1065,33 +1288,36 @@ impl MotionOut {
         if let Some((at, was)) = self.last.replace(((x, y), frac))
             && at == (x, y)
             && was != frac
-            && !self.takes_fractions(id)
+            && !self.takes_fractions()
         {
             return;
         }
+        self.spot = Some(Spot { x, y, frac });
         if self.direct {
             if self.held.len() == QUEUE_MAX {
-                self.held.pop_front();
+                if let Some((_, at, frac)) = self.held.pop_front() {
+                    if self.over.len() == TRAIL_MOST {
+                        self.over.pop_front();
+                    }
+                    self.over.push_back((at, frac));
+                }
                 self.shared.dropped.fetch_add(1, Ordering::Relaxed);
             }
             self.held.push_back((id, (x, y), frac));
             return;
         }
         let mut p = lock(&self.shared.pending);
-        let q = Queued {
-            id,
-            at: (x, y),
-            frac,
-            selection: p.selection,
-        };
+        let made = Instant::now();
+        let q = p.number(id, (x, y), frac, made);
+        p.trail_of(&q, &mut self.trail);
         // With `pending` held the thread starts no send of its own: the
         // re-sends of an older position follow this one.
         if p.queue.is_empty()
             && !p.sending
-            && let Some(sent) = send_now(&self.targets, &q)
+            && let Some(sent) = send_now(&self.targets, &q, &self.trail)
         {
             if sent.is_some() {
-                p.last = Some((q, Instant::now(), 0));
+                p.last = Some((q, made, 0));
                 if p.idle {
                     self.shared.ready.notify_one();
                 }
@@ -1125,14 +1351,19 @@ impl MotionOut {
         // newest one.
         let mut p = lock(&self.shared.pending);
         let mut last = None;
+        let made = Instant::now();
+        let over = self.over.drain(..);
+        if let Some(id) = self.current
+            && p.buttons != 0
+        {
+            for (at, frac) in over {
+                p.number(id, at, frac, made);
+            }
+        }
         for (id, at, frac) in self.held.drain(..) {
-            let q = Queued {
-                id,
-                at,
-                frac,
-                selection: p.selection,
-            };
-            let sent = send_queued(&self.targets, &q);
+            let q = p.number(id, at, frac, made);
+            p.trail_of(&q, &mut self.trail);
+            let sent = send_queued(&self.targets, &q, &self.trail);
             if sent.is_some() {
                 last = Some(q);
             }
@@ -1177,16 +1408,16 @@ impl MotionOut {
     }
 }
 
-/// Sends `q` to its session: `None` when the session is gone, else whether
-/// the datagram went out.
-fn send_queued(targets: &Motions, q: &Queued) -> Option<bool> {
-    let mut targets = lock(targets);
+/// Sends `q`, with `trail` before it, to its session: `None` when the session
+/// is gone, else whether the datagram went out.
+fn send_queued(targets: &Motions, q: &Queued, trail: &[Spot]) -> Option<bool> {
+    let mut targets = lock(&targets.targets);
     targets.get_mut(&q.id).map(|t| {
         if t.peer.changed.swap(false, Ordering::AcqRel) {
             let addr = *lock(&t.peer.addr);
             t.sender.set_peer(addr);
         }
-        let sent = t.send(q).is_ok();
+        let sent = t.send(q, trail).is_ok();
         if let Some((ip, e)) = t.sender.take_source_failure() {
             log!("motion could not go out from {ip}, so it goes from where routing picks: {e}");
         }
@@ -1197,8 +1428,8 @@ fn send_queued(targets: &Motions, q: &Queued) -> Option<bool> {
 /// Sends `q` to its session as [`send_queued`] does, but only when nothing
 /// on the way can wait: `None` when another thread holds the sessions or the
 /// peer address, or the socket's send buffer has no room.
-fn send_now(targets: &Motions, q: &Queued) -> Option<Option<bool>> {
-    let mut targets = try_lock(targets)?;
+fn send_now(targets: &Motions, q: &Queued, trail: &[Spot]) -> Option<Option<bool>> {
+    let mut targets = try_lock(&targets.targets)?;
     let Some(t) = targets.get_mut(&q.id) else {
         return Some(None);
     };
@@ -1216,7 +1447,7 @@ fn send_now(targets: &Motions, q: &Queued) -> Option<Option<bool>> {
     }
     // A failure to send from the client's address is logged by the next
     // send of the thread, not here in the hook.
-    Some(Some(t.send(q).is_ok()))
+    Some(Some(t.send(q, trail).is_ok()))
 }
 
 /// Whether `socket` has room for a datagram now, so sending one does not
@@ -1382,6 +1613,7 @@ fn motion_loop<F: FnMut(bool) -> bool>(
     mut fine: FineTimer<F>,
 ) {
     let mut p = lock(&shared.pending);
+    let mut trail = Vec::new();
     loop {
         let (q, again) = loop {
             if let Some(q) = p.queue.pop_front() {
@@ -1393,7 +1625,7 @@ fn motion_loop<F: FnMut(bool) -> bool>(
             let due = p
                 .last
                 .filter(|(q, _, n)| q.selection == p.selection && *n < RESEND_AFTER.len())
-                .map(|(q, at, n)| (q, at + RESEND_AFTER[n]));
+                .map(|(q, at, n)| (q, at, at + RESEND_AFTER[n]));
             if due.is_some() != fine.wanted {
                 // With `pending` let go: the hook's next position does not
                 // wait for the call.
@@ -1403,10 +1635,11 @@ fn motion_loop<F: FnMut(bool) -> bool>(
                 continue;
             }
             match due {
-                Some((q, due)) => {
+                Some((q, at, due)) => {
                     let now = Instant::now();
                     if now >= due {
-                        break (q, true);
+                        // A position of its own, made when the last one was.
+                        break (p.number(q.id, q.at, q.frac, at), true);
                     }
                     p = match shared.ready.wait_timeout(p, due - now) {
                         Ok((p, _)) => p,
@@ -1423,15 +1656,16 @@ fn motion_loop<F: FnMut(bool) -> bool>(
             #[cfg(test)]
             shared.wakes.fetch_add(1, Ordering::Relaxed);
         };
+        p.trail_of(&q, &mut trail);
         // With direct sends a re-send goes out with `pending` held (see
         // `MotionOut::flush`); otherwise only this thread sends, and the
         // capture is not kept waiting on the socket.
         let sent = if again && p.direct {
-            send_queued(targets, &q)
+            send_queued(targets, &q, &trail)
         } else {
             p.sending = true;
             drop(p);
-            let sent = send_queued(targets, &q);
+            let sent = send_queued(targets, &q, &trail);
             p = lock(&shared.pending);
             p.sending = false;
             sent
@@ -1497,10 +1731,11 @@ mod motion_tests {
                 addr: Mutex::new(to),
             }),
             fine: Arc::default(),
+            strokes: Arc::default(),
             full: false,
         };
         let targets = Motions::default();
-        lock(&targets).insert(1, target);
+        targets.insert(1, target);
         let mut out = MotionOut::start_with(targets, Arc::new(Status::new()), timer).unwrap();
         out.select(1);
         (out, client)
@@ -1663,7 +1898,7 @@ mod motion_tests {
     fn a_client_that_takes_fractions_gets_every_position_with_them() {
         let sock = client_socket(Duration::from_millis(300));
         let (mut out, client) = motion_out(sock.local_addr().unwrap());
-        lock(&out.targets)
+        lock(&out.targets.targets)
             .get(&1)
             .unwrap()
             .fine
@@ -1691,7 +1926,7 @@ mod motion_tests {
         out.send(3, 7, (1, 0));
         assert_eq!(out.sent(), 1);
         // Its keepalive said so after the lookup: the flag is shared.
-        lock(&out.targets)
+        lock(&out.targets.targets)
             .get(&1)
             .unwrap()
             .fine
@@ -1933,7 +2168,7 @@ mod motion_tests {
         let start = Instant::now();
         for x in 0..n {
             match x % 20 {
-                4 => held = Some(lock(&targets)),
+                4 => held = Some(lock(&targets.targets)),
                 10 => held = None,
                 _ => {}
             }
@@ -1970,7 +2205,7 @@ mod motion_tests {
         let mut rx = client.motion_receiver(sock);
         let n = QUEUE_MAX as i32 + 10;
         let targets = out.targets.clone();
-        let held = lock(&targets);
+        let held = lock(&targets.targets);
         // The thread may have taken the first one before it waits.
         out.send(-1, 7, (0, 0));
         thread::sleep(Duration::from_millis(20));
@@ -1988,6 +2223,242 @@ mod motion_tests {
 
     fn sent_now(out: &MotionOut) -> u64 {
         out.shared.sent_now.load(Ordering::Relaxed)
+    }
+
+    /// The client of session 1 takes strokes, with fractions or not.
+    fn take_strokes(out: &MotionOut, fine: bool) {
+        let targets = lock(&out.targets.targets);
+        let t = targets.get(&1).unwrap();
+        t.strokes.store(true, Ordering::Relaxed);
+        t.fine.store(fine, Ordering::Relaxed);
+    }
+
+    fn button(out: &mut MotionOut, down: bool) -> Msg {
+        out.place(Msg::Button {
+            button: proto::BUTTON_LEFT,
+            down,
+        })
+    }
+
+    /// Where a button message says it was made, how many positions came
+    /// before it, and the x of those of its trail.
+    fn made(m: Msg) -> ((i32, i32, Frac), u64, Vec<i32>) {
+        match m {
+            Msg::ButtonAt {
+                at, before, trail, ..
+            } => (
+                (at.x, at.y, at.frac),
+                before,
+                trail.iter().map(|s| s.x).collect(),
+            ),
+            m => panic!("{m:?}"),
+        }
+    }
+
+    #[test]
+    fn a_client_of_an_older_version_gets_buttons_and_motions_as_before() {
+        let sock = client_socket(Duration::from_millis(300));
+        let (mut out, _client) = motion_out(sock.local_addr().unwrap());
+        out.place(Msg::Enter { x: 1, y: 7 });
+        let down = button(&mut out, true);
+        assert!(matches!(down, Msg::Button { down: true, .. }), "{down:?}");
+        out.send(3, 7, (0, 0));
+        assert!(
+            datagrams(&sock)
+                .iter()
+                .all(|d| d.len() == MOTION_PACKET_LEN)
+        );
+        let up = button(&mut out, false);
+        assert!(matches!(up, Msg::Button { down: false, .. }), "{up:?}");
+    }
+
+    #[test]
+    fn a_button_says_where_it_was_made_and_what_came_before() {
+        let sock = client_socket(Duration::from_millis(100));
+        let (mut out, _client) = motion_out(sock.local_addr().unwrap());
+        take_strokes(&out, false);
+        out.place(Msg::Enter { x: 1, y: 7 });
+        // Not moved since the Enter.
+        let ((x, y, _), before, trail) = made(button(&mut out, true));
+        assert_eq!((x, y, before, trail), (1, 7, 0, vec![]));
+        button(&mut out, false);
+        // The numbers go on through re-sends: how many went out depends
+        // on the time.
+        out.send(3, 7, (128, 0));
+        let (at, a, trail) = made(button(&mut out, true));
+        assert_eq!((at, trail), ((3, 7, (0, 0)), vec![]));
+        assert!(a >= 1);
+        out.send(4, 7, (0, 0));
+        out.send(5, 7, (0, 0));
+        let (at, b, mut trail) = made(button(&mut out, false));
+        assert_eq!(at, (5, 7, (0, 0)));
+        assert_eq!(b - a, trail.len() as u64);
+        trail.dedup();
+        assert!(trail == [4, 5] || trail == [3, 4, 5], "{trail:?}");
+        // The next stroke has nothing of this one, nor of one on another
+        // screen.
+        assert_eq!(made(button(&mut out, true)).2, []);
+        out.send(6, 7, (0, 0));
+        out.select(1);
+        out.place(Msg::Enter { x: 9, y: 9 });
+        let (at, _, trail) = made(button(&mut out, true));
+        assert_eq!((at, trail), ((9, 9, (0, 0)), vec![]));
+        take_strokes(&out, true);
+        out.send(9, 9, (64, 1));
+        assert_eq!(made(button(&mut out, false)).0, (9, 9, (64, 1)));
+    }
+
+    /// The x of each position a client takes from `sock` when only the
+    /// datagrams `keep` picks come, each number once.
+    fn taken(sock: &UdpSocket, client: &Conn, keep: impl Fn(&proto::Motion) -> bool) -> Vec<i32> {
+        let mut peek = MotionFilter::new(client.udp_rx_key());
+        let mut rx = MotionFilter::new(client.udp_rx_key());
+        let mut buf = [0u8; proto::MOTION_PACKET_MAX + 1];
+        let mut got = Vec::new();
+        while let Ok(n) = sock.recv(&mut buf) {
+            if keep(&peek.open(&buf[..n]).unwrap()) {
+                let m = rx.open(&buf[..n]).unwrap();
+                assert!(m.held);
+                got.extend(rx.passed().iter().map(|m| (m.index, m.x)));
+                got.push((m.index, m.x));
+            }
+        }
+        assert!(got.windows(2).all(|w| w[0].0 < w[1].0), "{got:?}");
+        let mut xs: Vec<i32> = got.iter().map(|g| g.1).collect();
+        xs.dedup();
+        xs
+    }
+
+    #[test]
+    fn a_position_says_which_button_it_came_after_and_brings_only_those_after_it() {
+        for direct in [false, true] {
+            let sock = client_socket(Duration::from_millis(100));
+            let (mut out, client) = motion_out(sock.local_addr().unwrap());
+            if direct {
+                out.set_direct();
+            }
+            take_strokes(&out, false);
+            out.place(Msg::Enter { x: 0, y: 7 });
+            let mut counts = Vec::new();
+            for (n, (button, down)) in [
+                (proto::BUTTON_LEFT, true),
+                (proto::BUTTON_RIGHT, true),
+                (proto::BUTTON_RIGHT, false),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let m = out.place(Msg::Button { button, down });
+                let Msg::ButtonAt { count, trail, .. } = m else {
+                    panic!("{m:?}");
+                };
+                counts.push(count);
+                // The button has all of the stroke.
+                assert_eq!(trail.iter().any(|s| s.x == 1), n > 0, "{trail:?}");
+                for x in 1..=3 {
+                    out.send(n as i32 * 10 + x, 7, (0, 0));
+                }
+                out.flush();
+            }
+            assert_eq!(counts, [1, 2, 3]);
+            // Of each three only the last one comes, of the first none: the
+            // second button brings those.
+            let mut rx = MotionFilter::new(client.udp_rx_key());
+            let mut peek = MotionFilter::new(client.udp_rx_key());
+            let mut got = Vec::new();
+            for d in datagrams(&sock) {
+                if matches!(peek.open(&d).unwrap().x, 13 | 23) {
+                    let m = rx.open(&d).unwrap();
+                    got.extend(rx.passed().iter().chain([&m]).map(|m| (m.count, m.x)));
+                }
+            }
+            got.dedup();
+            let want = [2, 3].map(|c| [1, 2, 3].map(|x| (c, (i32::from(c) - 1) * 10 + x)));
+            assert_eq!(got, want.concat(), "direct {direct}");
+        }
+    }
+
+    #[test]
+    fn a_stroke_comes_whole_though_most_of_its_datagrams_are_lost() {
+        for direct in [false, true] {
+            let sock = client_socket(Duration::from_millis(300));
+            let (mut out, client) = motion_out(sock.local_addr().unwrap());
+            if direct {
+                out.set_direct();
+            }
+            take_strokes(&out, true);
+            out.place(Msg::Enter { x: 0, y: 7 });
+            button(&mut out, true);
+            for x in 1..=60 {
+                out.send(x, 7, (0, 0));
+                out.flush();
+            }
+            let got = taken(&sock, &client, |m| m.x % 16 == 0 || m.x == 60);
+            assert_eq!(got, Vec::from_iter(1..=60), "direct {direct}");
+        }
+    }
+
+    #[test]
+    fn positions_dropped_before_they_went_out_go_with_the_next_ones() {
+        let n = QUEUE_MAX as i32 + 30;
+        for direct in [false, true] {
+            let sock = client_socket(Duration::from_millis(300));
+            let (mut out, client) = motion_out(sock.local_addr().unwrap());
+            if direct {
+                out.set_direct();
+            }
+            take_strokes(&out, false);
+            out.place(Msg::Enter { x: 0, y: 7 });
+            button(&mut out, true);
+            let targets = out.targets.clone();
+            let held = lock(&targets.targets);
+            for x in 1..=n {
+                out.send(x, 7, (0, 0));
+            }
+            drop(held);
+            out.flush();
+            assert!(out.dropped() >= 29, "{}", out.dropped());
+            let got = taken(&sock, &client, |_| true);
+            assert_eq!(got, Vec::from_iter(1..=n), "direct {direct}");
+        }
+    }
+
+    #[test]
+    fn a_stroke_datagram_goes_back_no_further_than_the_reach() {
+        let mut p = Pending {
+            line: Some(Line {
+                fine: Arc::default(),
+                strokes: Arc::new(AtomicBool::new(true)),
+                next: Arc::default(),
+            }),
+            buttons: 1,
+            ..Pending::default()
+        };
+        let start = Instant::now();
+        let mut back = |every: Duration| {
+            p.trail.clear();
+            let mut out = Vec::new();
+            for i in 0..300 {
+                let q = p.number(1, (i, 0), (0, 0), start + every * i as u32);
+                p.trail_of(&q, &mut out);
+            }
+            assert_eq!(out.last().unwrap().x, 298);
+            out.len()
+        };
+        assert_eq!(back(Duration::from_millis(2)), 32);
+        assert_eq!(back(Duration::from_millis(8)), REACH.least);
+        assert_eq!(back(Duration::from_micros(125)), REACH.most);
+        assert_eq!(p.trail.len(), TRAIL_MOST);
+        // A number not known to be of the stroke ends the trail.
+        p.line
+            .as_ref()
+            .unwrap()
+            .next
+            .fetch_add(1, Ordering::Relaxed);
+        let q = p.number(1, (300, 0), (0, 0), start);
+        let mut out = Vec::new();
+        p.trail_of(&q, &mut out);
+        assert_eq!(out, []);
     }
 
     #[test]
@@ -2017,7 +2488,7 @@ mod motion_tests {
         let sock = client_socket(Duration::from_millis(300));
         let (mut out, client) = motion_out(sock.local_addr().unwrap());
         let mut rx = client.motion_receiver(sock);
-        lock(&out.targets).get_mut(&1).unwrap().full = true;
+        lock(&out.targets.targets).get_mut(&1).unwrap().full = true;
         out.send(4, 7, (0, 0));
         assert_eq!(sent_now(&out), 0);
         let got = arrivals(&mut rx, &out, 0);
@@ -2025,7 +2496,7 @@ mod motion_tests {
         assert_eq!(out.sent(), 1);
 
         // Once there is room again it goes out on the calling thread.
-        lock(&out.targets).get_mut(&1).unwrap().full = false;
+        lock(&out.targets.targets).get_mut(&1).unwrap().full = false;
         out.send(5, 7, (0, 0));
         assert_eq!(sent_now(&out), 1);
     }
@@ -2036,7 +2507,7 @@ mod motion_tests {
         let (mut out, client) = motion_out(sock.local_addr().unwrap());
         let mut rx = client.motion_receiver(sock);
         let targets = out.targets.clone();
-        let held = lock(&targets);
+        let held = lock(&targets.targets);
         let start = Instant::now();
         out.send(1, 7, (0, 0));
         out.send(2, 7, (0, 0));
@@ -2150,12 +2621,13 @@ fn greet(conn: &mut Conn, id: u64) -> Result<Greeting, ServerError> {
 }
 
 /// What [`punch_loop`] needs to learn one client's motion address, and
-/// whether it takes positions with fractions.
+/// whether it takes positions with fractions, and strokes.
 struct Puncher {
     ip: IpAddr,
     filter: MotionFilter,
     peer: Arc<PeerSlot>,
     fine: Arc<AtomicBool>,
+    strokes: Arc<AtomicBool>,
 }
 
 type Punchers = Arc<Mutex<HashMap<u64, Puncher>>>;
@@ -2164,7 +2636,8 @@ type Punchers = Arc<Mutex<HashMap<u64, Puncher>>>;
 /// server port, for clients whose UDP port differs from the server port. One
 /// thread reads them for every session, trying the keys of the sessions from
 /// the sender's address. A client that takes positions with fractions says
-/// so in these keepalives ([`KEEPALIVE_FRACTIONS`]).
+/// so in these keepalives ([`KEEPALIVE_FRACTIONS`]), and one that takes
+/// strokes ([`KEEPALIVE_STROKES`]).
 fn punch_loop(socket: UdpSocket, punchers: Punchers, stop: Arc<AtomicBool>) {
     let mut buf = [0u8; MOTION_PACKET_LEN + 1];
     loop {
@@ -2200,6 +2673,10 @@ fn punch_loop(socket: UdpSocket, punchers: Punchers, stop: Arc<AtomicBool>) {
         let fine = m.x & KEEPALIVE_FRACTIONS != 0;
         if p.fine.swap(fine, Ordering::Relaxed) != fine {
             log!("motion to {src} goes with fractions of a pixel: {fine}");
+        }
+        let strokes = m.x & KEEPALIVE_STROKES != 0;
+        if p.strokes.swap(strokes, Ordering::Relaxed) != strokes {
+            log!("buttons to {src} go with where the cursor is: {strokes}");
         }
         let mut addr = p.peer.addr.lock().unwrap_or_else(|e| e.into_inner());
         if *addr != src {
@@ -2257,10 +2734,12 @@ pub(crate) fn session(
     let mut sender = conn.motion_sender(net.udp.try_clone_private()?, default_peer);
     sender.set_source(control.local_addr()?.ip());
     let fine = Arc::new(AtomicBool::new(false));
+    let strokes = Arc::new(AtomicBool::new(false));
     let motion = MotionTarget {
         sender,
         peer: peer.clone(),
         fine: fine.clone(),
+        strokes: strokes.clone(),
         socket: net.udp.try_clone_private()?,
         #[cfg(test)]
         full: false,
@@ -2273,6 +2752,7 @@ pub(crate) fn session(
             filter: MotionFilter::new(conn.udp_rx_key()),
             peer,
             fine,
+            strokes,
         },
     );
 
@@ -3646,10 +4126,7 @@ where
                 j.name
             ),
         }
-        self.motions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(j.id, j.motion);
+        self.motions.insert(j.id, j.motion);
         let socket = j.socket.keep();
         // A client refused for its version before came back updated.
         if let Ok(a) = socket.peer_addr() {
@@ -3738,10 +4215,7 @@ where
         if !replaced && let Some(s) = m.slot {
             self.shared.live.set(s, None);
         }
-        self.motions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&m.id);
+        self.motions.remove(m.id);
         if !replaced && self.target == Some(m.id) {
             self.target = None;
             self.cursor_to(layout::Cursor::Server);
@@ -4322,6 +4796,7 @@ fn msg_name(m: &Msg) -> &'static str {
         Msg::Leave => "Leave",
         Msg::Key { .. } => "Key",
         Msg::Button { .. } => "Button",
+        Msg::ButtonAt { .. } => "ButtonAt",
         Msg::Wheel { .. } => "Wheel",
         Msg::ClipOffer { .. } => "ClipOffer",
         Msg::ClipRequest { .. } => "ClipRequest",
@@ -4399,7 +4874,7 @@ mod tests {
     fn deliver(out: &mut Vec<Out>, motion: &mut MotionOut, events: &mpsc::Sender<Event>) {
         for o in out.drain(..) {
             let _ = match o {
-                Out::Send(m) => events.send(Event::Send(m)),
+                Out::Send(m) => events.send(Event::Send(motion.place(m))),
                 Out::Motion(x, y, frac) => {
                     motion.send(x, y, frac);
                     Ok(())
@@ -4408,10 +4883,10 @@ mod tests {
                     motion.select(id);
                     events.send(Event::Target(id))
                 }
-                Out::Entered { client, .. } => events.send(Event::Send(Msg::Enter {
+                Out::Entered { client, .. } => events.send(Event::Send(motion.place(Msg::Enter {
                     x: client.0,
                     y: client.1,
-                })),
+                }))),
                 Out::Left { .. } => events.send(Event::Send(Msg::Leave)),
                 Out::SinkStart { .. } | Out::SinkUp(_) => Ok(()),
             };
@@ -4738,6 +5213,61 @@ mod tests {
             sender.send(x, 0).unwrap();
         }
         sock
+    }
+
+    #[test]
+    fn a_client_gets_buttons_with_their_place_only_when_it_asks() {
+        for (x, at) in [
+            (0, false),
+            (KEEPALIVE_FRACTIONS, false),
+            (KEEPALIVE_FRACTIONS | KEEPALIVE_STROKES, true),
+        ] {
+            let (script, input) = mpsc::channel();
+            let input = Mutex::new(input);
+            let cap: Factory = fake(Arc::default(), move |p, stop| {
+                let (mut e, mut motion, mut out) = (p.engine, p.motion, Vec::new());
+                let input = lock(&input);
+                while !stop.load(Ordering::Acquire) {
+                    if let Ok(i) = input.recv_timeout(Duration::from_millis(10)) {
+                        apply(&mut e, i, &mut out);
+                        deliver(&mut out, &mut motion, &p.events);
+                    }
+                }
+            });
+            let (addr, _server) = start(single(), cap, no_clipboard);
+            let mut client = hello(addr, "", 100, 100);
+            script.send(Input::Local(1919, 76)).unwrap();
+            assert_eq!(next(&mut client), Msg::Enter { x: 0, y: 7 });
+            let sock = punch_with(&client, addr, x);
+            // Its keepalives are in once a motion comes to where they
+            // came from, with what they ask for.
+            script.send(Input::Raw(5, 0)).unwrap();
+            let mut rx = client.motion_receiver(sock);
+            wait_for("a motion", || {
+                script.send(Input::Raw(0, 1)).unwrap();
+                rx.socket()
+                    .set_read_timeout(Some(Duration::from_millis(50)))
+                    .unwrap();
+                rx.recv().is_ok()
+            });
+            script.send(Input::Raw(200, 200)).unwrap();
+            script.send(Input::Raw(-9, -4)).unwrap();
+            script.send(Input::Button(BUTTON_LEFT, true)).unwrap();
+            match next(&mut client) {
+                Msg::ButtonAt {
+                    button,
+                    down,
+                    at: p,
+                    ..
+                } if at => {
+                    assert_eq!((button, down, p.x, p.y), (BUTTON_LEFT, true, 90, 95));
+                }
+                Msg::Button { button, down } if !at => {
+                    assert_eq!((button, down), (BUTTON_LEFT, true));
+                }
+                m => panic!("keepalives with {x}: {m:?}"),
+            }
+        }
     }
 
     /// Enters the client on the right of the server at server row 76, then

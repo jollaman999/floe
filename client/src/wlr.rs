@@ -1392,6 +1392,11 @@ impl MoveNow for Injector {
     /// A virtual pointer position is a fraction of an extent.
     const FRACTIONS: bool = true;
 
+    fn cmds_now(&mut self, cmds: &mut Vec<Cmd>) -> bool {
+        self.start_window();
+        self.apply(cmds).is_ok()
+    }
+
     /// A virtual pointer move, its frame and a flush (one write to the
     /// compositor), as `apply` does for a lone motion. The compositor's
     /// events are left for the `wayland` thread to read, and so is sending
@@ -1427,7 +1432,7 @@ impl MoveNow for Injector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::inject::{BTN_LEFT, DirectMotion};
+    use crate::inject::BTN_LEFT;
     use std::io::Read;
     use std::os::unix::net::UnixStream;
     use std::sync::mpsc::{self, Receiver};

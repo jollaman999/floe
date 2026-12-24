@@ -16,14 +16,16 @@ use clip::files::{Finished, Reason};
 use dnd::sink::{Drag, DragCtl, SharedSink};
 use proto::status::{Failure, Status};
 use proto::{
-    ClipJoiner, ClipSender, Conn, ConnReader, ConnWriter, MotionReceiver, MotionSender, Msg,
-    PROTOCOL_VERSION, ProtoError,
+    ClipJoiner, ClipSender, Conn, ConnReader, ConnWriter, Motion, MotionReceiver, MotionSender,
+    Msg, PROTOCOL_VERSION, ProtoError,
 };
 
 use crate::cliplink::ClipLink;
 use crate::drag::{self, DragHost};
 use crate::drag_out::{self, DragOut, Pointer};
-use crate::inject::{Cmd, CmdSender, DirectMotion, Pos, Screen};
+use crate::inject::{
+    Cmd, CmdSender, DirectMotion, Order, Pos, Screen, lock_order, queue_commands, queue_motions,
+};
 use crate::{ClientConfig, ClientError};
 use proto::sock::PrivateClone;
 
@@ -840,14 +842,18 @@ impl Connection {
             files.watch(drag.watcher());
         }
 
+        let order = Arc::new(Mutex::new(Order::default()));
+        let pointer = drag_out.pointer();
         let motion = {
             let (stop, cmds, direct) = (stop.clone(), inj.cmds.clone(), inj.direct.clone());
-            let pointer = drag_out.pointer();
+            let (order, pointer) = (order.clone(), pointer.clone());
             let server = cfg.server;
             thread::Builder::new()
                 .name("motion".into())
                 .spawn(move || {
-                    motion_loop(receiver, sender, server, cmds, direct, &pointer, &stop)
+                    motion_loop(
+                        receiver, sender, server, cmds, direct, &order, &pointer, &stop,
+                    )
                 })?
         };
         let writer = {
@@ -897,6 +903,7 @@ impl Connection {
         let control = {
             let last_drag = last_drag.clone();
             let (cmds, events) = (inj.cmds.clone(), events_tx.clone());
+            let direct = inj.direct.clone();
             let (stop, clip, drag) = (stop.clone(), inj.clip.clone(), drag.clone());
             thread::Builder::new()
                 .name("control".into())
@@ -909,6 +916,9 @@ impl Connection {
                         &drag,
                         &last_drag,
                         &mut drag_out,
+                        &order,
+                        &pointer,
+                        direct.as_deref(),
                     );
                     stop.store(true, Ordering::Relaxed);
                     let _ = events.send(Event::ConnEnded {
@@ -1039,6 +1049,7 @@ fn kind(m: &Msg) -> &'static str {
         Msg::Leave => "Leave",
         Msg::Key { .. } => "Key",
         Msg::Button { .. } => "Button",
+        Msg::ButtonAt { .. } => "ButtonAt",
         Msg::Wheel { .. } => "Wheel",
         Msg::ClipOffer { .. } => "ClipOffer",
         Msg::ClipRequest { .. } => "ClipRequest",
@@ -1079,7 +1090,63 @@ pub(crate) fn command_of(m: &Msg) -> Option<Cmd> {
     })
 }
 
+/// The way of the control thread to the injector.
+struct Injecting<'a> {
+    cmds: &'a CmdSender,
+    direct: Option<&'a dyn DirectMotion>,
+    order: &'a Mutex<Order>,
+    pointer: &'a Pointer,
+    /// Kept from button to button.
+    now: Vec<Cmd>,
+    path: Vec<Pos>,
+}
+
+impl Injecting<'_> {
+    /// Puts in the motions `decide` puts into the path, then `button`, then
+    /// those of a second call (see [`DirectMotion::commands`]). False when
+    /// the injector is gone.
+    fn put(
+        &mut self,
+        button: Option<Cmd>,
+        mut decide: impl FnMut(&mut Order, &mut Vec<Pos>),
+    ) -> bool {
+        let (path, pointer) = (&mut self.path, self.pointer);
+        let decide = &mut |o: &mut Order, now: &mut Vec<Cmd>| {
+            now.clear();
+            for button in [button, None] {
+                path.clear();
+                decide(o, path);
+                now.extend(path.iter().map(|&p| Cmd::Motion(p)));
+                if let Some(p) = path.last() {
+                    pointer.moved(p.x, p.y);
+                }
+                let Some(button) = button else { break };
+                now.push(button);
+            }
+        };
+        match self.direct {
+            Some(d) => d.commands(self.order, self.cmds, &mut self.now, decide),
+            None => queue_commands(self.order, self.cmds, &mut self.now, decide),
+        }
+    }
+
+    fn command(&mut self, c: Cmd) -> bool {
+        match c {
+            Cmd::Button { .. } => self.put(Some(c), |_, _| {}),
+            Cmd::Enter { .. } | Cmd::Leave | Cmd::Disconnected => {
+                // Queued with `order` locked: a motion comes before or after
+                // both.
+                let mut o = lock_order(self.order);
+                o.crossed();
+                self.cmds.send(c).is_ok()
+            }
+            c => self.cmds.send(c).is_ok(),
+        }
+    }
+}
+
 /// Reads control messages until the channel ends; returns why.
+#[allow(clippy::too_many_arguments)]
 fn control_loop(
     reader: &mut ConnReader,
     out: &Sender<Out>,
@@ -1088,9 +1155,20 @@ fn control_loop(
     drag: &DragCtl,
     last_drag: &AtomicU64,
     drag_out: &mut DragOut,
+    order: &Mutex<Order>,
+    pointer: &Pointer,
+    direct: Option<&dyn DirectMotion>,
 ) -> String {
     let mut ignored_kinds: Vec<&'static str> = Vec::new();
     let mut joiner = ClipJoiner::new();
+    let mut inject = Injecting {
+        cmds,
+        direct,
+        order,
+        pointer,
+        now: Vec::new(),
+        path: Vec::new(),
+    };
     loop {
         let msg = match reader.recv() {
             Ok(m) => m,
@@ -1165,6 +1243,47 @@ fn control_loop(
             }
             (m, _) => m,
         };
+        // A button that says where it was made goes in there.
+        let mut placed = false;
+        let msg = match msg {
+            Msg::ButtonAt {
+                button,
+                down,
+                count,
+                at,
+                before,
+                trail,
+            } => {
+                // A server that sends this sends `DragFiles` before the
+                // press of a drag, so the drag core need not keep a press
+                // back for one: it does not past another command.
+                let _ = drag.cmd(Cmd::Motion(at.into()));
+                let c = Cmd::Button { button, down };
+                let mut first = true;
+                let place = |o: &mut Order, path: &mut Vec<Pos>| {
+                    if std::mem::take(&mut first) {
+                        o.before_button((button, down, count), at, before, &trail, path);
+                    } else {
+                        o.after_button(path);
+                    }
+                };
+                // A drag going on has the button go through it below, which
+                // may take a while; the motions wait for it.
+                placed = !drag.idle();
+                let msg = Msg::Button { button, down };
+                if !placed {
+                    drag_out.msg(&msg, &clip);
+                }
+                if !inject.put((!placed).then_some(c), place) {
+                    return "injector stopped".into();
+                }
+                if !placed {
+                    continue;
+                }
+                msg
+            }
+            m => m,
+        };
         if drag_out.msg(&msg, &clip) {
             continue;
         }
@@ -1200,7 +1319,7 @@ fn control_loop(
         match command_of(&msg) {
             Some(c) => {
                 if let Some(c) = drag.cmd(c)
-                    && cmds.send(c).is_err()
+                    && !inject.command(c)
                 {
                     return "injector stopped".into();
                 }
@@ -1214,6 +1333,9 @@ fn control_loop(
                     ignored_kinds.push(k);
                 }
             }
+        }
+        if placed && !inject.put(None, |o, path| o.after_button(path)) {
+            return "injector stopped".into();
         }
     }
 }
@@ -1276,8 +1398,11 @@ fn writer_loop(mut writer: ConnWriter, out: &Receiver<Out>, slot: &ClipSlot, sto
 /// Per-second motion counts for the log.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MotionStats {
-    /// Accepted datagrams.
+    /// Positions taken, of accepted datagrams and of those lost before them.
     pub accepted: u64,
+    /// Those of them that came with a later datagram only, their own lost or
+    /// late.
+    pub made_up: u64,
     /// Accepted but at the position of the one before: the server sends a
     /// resting cursor's last position again. Not counted in the rate.
     pub repeated: u64,
@@ -1303,6 +1428,9 @@ impl MotionStats {
             "motion {rate}/s (repeated {}, superseded {}, dropped stale {}, bad {})",
             self.repeated, self.superseded, self.stale, self.bad
         );
+        if self.made_up > 0 {
+            line.push_str(&format!(", {} made up for", self.made_up));
+        }
         if self.brief_wakes > 0 {
             let wakes = self.brief_wakes as f64 / self.brief.as_secs_f64().max(1e-3);
             line.push_str(&format!(
@@ -1455,21 +1583,24 @@ fn nothing_came(e: &io::Error) -> bool {
 }
 
 /// The `x` of the keepalives: they ask for positions with fractions where
-/// the injector puts them in.
+/// the injector puts them in, and for strokes whatever the injector.
 fn keepalive_x(direct: Option<&dyn DirectMotion>) -> i32 {
-    if direct.is_some_and(|d| d.fractions()) {
+    let fractions = if direct.is_some_and(|d| d.fractions()) {
         proto::KEEPALIVE_FRACTIONS
     } else {
         0
-    }
+    };
+    fractions | proto::KEEPALIVE_STROKES
 }
 
+#[allow(clippy::too_many_arguments)]
 fn motion_loop(
     mut rx: MotionReceiver,
     mut keepalive: MotionSender,
     server: SocketAddr,
     cmds: CmdSender,
     direct: Option<Arc<dyn DirectMotion>>,
+    order: &Mutex<Order>,
     pointer: &Pointer,
     stop: &AtomicBool,
 ) {
@@ -1491,8 +1622,11 @@ fn motion_loop(
         Err(e) => log(format!("motion socket: {e}")),
     }
     let mut first = true;
-    // The positions of a read, kept from read to read.
-    let mut path = Vec::new();
+    // The positions of a read, and those of them to put in, kept from read
+    // to read.
+    let (mut read, mut path) = (Vec::new(), Vec::new());
+    // Motions wait for a button (see [`Order::waits`]).
+    let mut waits = false;
     // The newest position put in, to tell the server's repeats apart.
     let mut last_pos = None;
     #[cfg(not(target_os = "linux"))]
@@ -1537,22 +1671,32 @@ fn motion_loop(
                     log(first_motion_note(from, server));
                 }
                 last_motion = Some(Instant::now());
-                let (latest, superseded) = drain_newest(&mut rx, m.into(), &mut path);
-                stats.accepted += 1 + superseded;
+                took(&rx, m, &mut read);
+                let superseded = drain_waiting(&mut rx, &mut read);
+                stats.accepted += read.len() as u64;
                 stats.superseded += superseded;
-                stats.repeated += repeats(last_pos, &path);
-                last_pos = Some(latest);
-                let (x, y) = latest.whole();
-                pointer.moved(x, y);
-                if !put_in(&path, cmds.button_held(), direct.as_deref(), &cmds) {
-                    return;
-                }
+                stats.made_up += read.len() as u64 - 1 - superseded;
             }
             Err(e) if nothing_came(&e) => {}
             Err(e) => {
                 log(format!("motion socket: {e}"));
                 thread::sleep(Duration::from_millis(100));
             }
+        }
+        if !read.is_empty() || waits {
+            let put = put_in(direct.as_deref(), &cmds, order, &mut path, |o, path| {
+                o.moved(&read, path);
+                waits = o.waits();
+                stats.repeated += repeats(last_pos, path);
+                if let Some(&p) = path.last() {
+                    last_pos = Some(p);
+                    pointer.moved(p.x, p.y);
+                }
+            });
+            if !put {
+                return;
+            }
+            read.clear();
         }
         if want == MOTION_POLL_MOVING {
             stats.brief_wakes += 1;
@@ -1574,46 +1718,57 @@ fn motion_loop(
     }
 }
 
-/// Puts the positions of a read (oldest first) in: the newest alone, unless
-/// a button is held and more came at once (held up on a wireless network,
-/// say): then all of them, for the injector to keep as many as its shape
-/// takes without holding the newest up much (see [`crate::inject::pick`]),
-/// so a stroke in a paint program keeps its shape. Injected right here when
-/// nothing sent before waits for the injector thread; queued behind it
-/// otherwise. False when the injector is gone.
-fn put_in(path: &[Pos], held: bool, direct: Option<&dyn DirectMotion>, cmds: &CmdSender) -> bool {
-    let Some(&p) = path.last() else {
-        return true;
+/// Puts in the positions `decide` puts into `path` (oldest first): the newest
+/// alone, unless a button is held and more came at once (held up on a
+/// wireless network, say): then all of them, for the injector to keep as many
+/// as its shape takes without holding the newest up much (see
+/// [`crate::inject::pick`]), so a stroke in a paint program keeps its shape.
+/// Injected right here when nothing sent before waits for the injector
+/// thread; queued behind it otherwise. False when the injector is gone.
+fn put_in(
+    direct: Option<&dyn DirectMotion>,
+    cmds: &CmdSender,
+    order: &Mutex<Order>,
+    path: &mut Vec<Pos>,
+    mut decide: impl FnMut(&mut Order, &mut Vec<Pos>),
+) -> bool {
+    let decide = &mut |o: &mut Order, path: &mut Vec<Pos>| {
+        decide(o, path);
+        if !cmds.button_held() {
+            path.drain(..path.len().saturating_sub(1));
+        }
     };
-    if !held || path.len() == 1 {
-        return direct.is_some_and(|d| d.motion(p)) || cmds.send(Cmd::Motion(p)).is_ok();
+    match direct {
+        Some(d) => d.motions(order, cmds, path, decide),
+        None => queue_motions(order, cmds, path, decide),
     }
-    direct.is_some_and(|d| d.path(path)) || path.iter().all(|&p| cmds.send(Cmd::Motion(p)).is_ok())
 }
 
-/// Reads whatever accepted datagrams are already waiting and returns the newest
-/// position with how many were passed over; `path` gets every position, the
-/// first and the newest included.
+/// Adds `m`, which `rx` just accepted, to `read`, after the positions lost
+/// before it that it makes up for.
+fn took(rx: &MotionReceiver, m: Motion, read: &mut Vec<Motion>) {
+    read.extend_from_slice(rx.passed());
+    read.push(m);
+}
+
+/// Reads whatever accepted datagrams are already waiting, their positions
+/// into `read` behind those there (see [`took`]), and returns how many.
 ///
 /// `MSG_DONTWAIT` reads without waiting while the socket stays blocking for
 /// the next wait in [`motion_loop`]: one `recvfrom` per waiting datagram and
 /// one that finds none, where switching the socket to non-blocking and back
 /// cost two more system calls per motion.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn drain_newest(rx: &mut MotionReceiver, first: Pos, path: &mut Vec<Pos>) -> (Pos, u64) {
-    path.clear();
-    path.push(first);
-    let mut latest = first;
+fn drain_waiting(rx: &mut MotionReceiver, read: &mut Vec<Motion>) -> u64 {
     let mut superseded = 0;
     let mut buf = [0u8; proto::MOTION_PACKET_MAX + 1];
     while let Some(n) = recv_waiting(rx.socket(), &mut buf) {
         if let Some(m) = rx.accept(&buf[..n]) {
-            latest = m.into();
-            path.push(latest);
+            took(rx, m, read);
             superseded += 1;
         }
     }
-    (latest, superseded)
+    superseded
 }
 
 /// Reads a datagram already waiting into `buf` with `MSG_DONTWAIT`; its
@@ -1648,20 +1803,16 @@ fn recv_waiting(socket: &UdpSocket, buf: &mut [u8]) -> Option<usize> {
     usize::try_from(n).ok()
 }
 
-/// Reads whatever accepted datagrams are already waiting and returns the newest
-/// position with how many were passed over; `path` gets every position, the
-/// first and the newest included.
+/// Reads whatever accepted datagrams are already waiting, their positions
+/// into `read` behind those there (see [`took`]), and returns how many.
 ///
 /// Windows has no `MSG_DONTWAIT`: asking how much waiting data there is
 /// (`FIONREAD`) and reading only then costs one system call per motion,
 /// where switching the socket to non-blocking and back cost three.
 #[cfg(windows)]
-fn drain_newest(rx: &mut MotionReceiver, first: Pos, path: &mut Vec<Pos>) -> (Pos, u64) {
+fn drain_waiting(rx: &mut MotionReceiver, read: &mut Vec<Motion>) -> u64 {
     use std::os::windows::io::AsRawSocket;
     use windows_sys::Win32::Networking::WinSock::{FIONREAD, SOCKET, ioctlsocket};
-    path.clear();
-    path.push(first);
-    let mut latest = first;
     let mut superseded = 0;
     let mut buf = [0u8; proto::MOTION_PACKET_MAX + 1];
     loop {
@@ -1683,33 +1834,27 @@ fn drain_newest(rx: &mut MotionReceiver, first: Pos, path: &mut Vec<Pos>) -> (Po
             break;
         };
         if let Some(m) = rx.accept(&buf[..n]) {
-            latest = m.into();
-            path.push(latest);
+            took(rx, m, read);
             superseded += 1;
         }
     }
-    (latest, superseded)
+    superseded
 }
 
-/// Reads whatever accepted datagrams are already waiting and returns the newest
-/// position with how many were passed over; `path` gets every position, the
-/// first and the newest included.
+/// Reads whatever accepted datagrams are already waiting, their positions
+/// into `read` behind those there (see [`took`]), and returns how many.
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn drain_newest(rx: &mut MotionReceiver, first: Pos, path: &mut Vec<Pos>) -> (Pos, u64) {
-    path.clear();
-    path.push(first);
-    let mut latest = first;
+fn drain_waiting(rx: &mut MotionReceiver, read: &mut Vec<Motion>) -> u64 {
     let mut superseded = 0;
     if rx.socket().set_nonblocking(true).is_err() {
-        return (latest, 0);
+        return 0;
     }
     while let Ok((m, _)) = rx.recv() {
-        latest = m.into();
-        path.push(latest);
+        took(rx, m, read);
         superseded += 1;
     }
     let _ = rx.socket().set_nonblocking(false);
-    (latest, superseded)
+    superseded
 }
 
 #[cfg(test)]
@@ -1813,15 +1958,16 @@ mod tests {
         done: impl Fn(&MotionReceiver, Pos) -> bool,
     ) -> (Pos, u64, Vec<Pos>) {
         let deadline = Instant::now() + Duration::from_secs(1);
-        let mut path = Vec::new();
-        let (mut latest, mut superseded) = drain_newest(rx, first, &mut path);
-        let mut more = Vec::new();
-        while !done(rx, latest) && Instant::now() < deadline {
+        let (mut latest, mut superseded, mut path) = (first, 0, vec![first]);
+        loop {
+            let mut read = Vec::new();
+            superseded += drain_waiting(rx, &mut read);
+            path.extend(read.into_iter().map(Pos::from));
+            latest = path.last().copied().unwrap_or(latest);
+            if done(rx, latest) || Instant::now() >= deadline {
+                break;
+            }
             thread::sleep(Duration::from_millis(1));
-            let (l, s) = drain_newest(rx, latest, &mut more);
-            path.extend_from_slice(&more[1..]);
-            latest = l;
-            superseded += s;
         }
         (latest, superseded, path)
     }
@@ -1881,14 +2027,11 @@ mod tests {
         assert_eq!((rx.dropped_stale(), rx.dropped_bad()), (2, 1));
         assert_eq!(path, [(10, 1), (12, 1), (13, 1), (14, 1)]);
 
-        // Nothing waiting: the drain returns at once with the position given.
+        // Nothing waiting: the drain returns at once.
         let t = Instant::now();
         let mut fine = Vec::new();
-        assert_eq!(
-            drain_newest(&mut rx, Pos::new(14, 1), &mut fine),
-            (Pos::new(14, 1), 0)
-        );
-        assert_eq!(fine, [Pos::new(14, 1)]);
+        assert_eq!(drain_waiting(&mut rx, &mut fine), 0);
+        assert_eq!(fine, []);
         assert!(
             t.elapsed() < Duration::from_millis(100),
             "{:?}",
@@ -2057,7 +2200,7 @@ mod tests {
             let (n, from) = udp.recv_from(&mut buf).unwrap();
             match filter.open(&buf[..n]) {
                 Ok(m) => {
-                    assert_eq!((m.x, m.y), (0, 0));
+                    assert_eq!((m.x, m.y), (proto::KEEPALIVE_STROKES, 0));
                     break from;
                 }
                 Err(MotionDrop::Stale) => {}
@@ -2573,7 +2716,14 @@ mod tests {
     struct Gate(Mutex<bool>, std::sync::Condvar);
 
     impl DirectMotion for Gate {
-        fn motion(&self, _: Pos) -> bool {
+        fn motions(
+            &self,
+            order: &Mutex<Order>,
+            _: &CmdSender,
+            path: &mut Vec<Pos>,
+            decide: &mut dyn FnMut(&mut Order, &mut Vec<Pos>),
+        ) -> bool {
+            decide(&mut lock_order(order), path);
             let shut = self.0.lock().unwrap();
             drop(self.1.wait_while(shut, |shut| *shut).unwrap());
             true
@@ -2848,6 +2998,11 @@ mod tests {
             self.0.extend(points.iter().map(|&p| Cmd::Motion(p)));
             true
         }
+
+        fn cmds_now(&mut self, cmds: &mut Vec<Cmd>) -> bool {
+            self.0.append(cmds);
+            true
+        }
     }
 
     #[test]
@@ -2861,15 +3016,30 @@ mod tests {
             }
         }
         let (_tx, rx) = cmd_channel();
-        assert_eq!(keepalive_x(None), 0);
-        assert_eq!(keepalive_x(Some(&Shared::new(Log(Vec::new()), &rx))), 0);
+        let strokes = proto::KEEPALIVE_STROKES;
+        assert_eq!(keepalive_x(None), strokes);
+        let whole = Shared::new(Log(Vec::new()), &rx);
+        assert_eq!(keepalive_x(Some(&whole)), strokes);
         let fine = Shared::new(Fine, &rx);
-        assert_eq!(keepalive_x(Some(&fine)), proto::KEEPALIVE_FRACTIONS);
+        assert_eq!(
+            keepalive_x(Some(&fine)),
+            proto::KEEPALIVE_FRACTIONS | strokes
+        );
     }
 
     #[test]
     fn positions_that_came_at_once_all_go_in_only_while_a_button_is_held() {
         use crate::inject::{Shared, cmd_channel};
+        let order = Mutex::new(Order::default());
+        let put_in = |path: &[Pos], held, direct: Option<&dyn DirectMotion>, cmds: &CmdSender| {
+            cmds.follow(Cmd::Button {
+                button: BUTTON_LEFT,
+                down: held,
+            });
+            super::put_in(direct, cmds, &order, &mut Vec::new(), |_, p| {
+                p.extend_from_slice(path)
+            })
+        };
         let motions = |p: &[Pos]| -> Vec<Cmd> { p.iter().map(|&p| Cmd::Motion(p)).collect() };
         let ps = |p: &[(i32, i32)]| -> Vec<Pos> { p.iter().map(|&p| Pos::from(p)).collect() };
         let burst = ps(&[(1, 1), (2, 2), (3, 3), (4, 4)]);
@@ -2909,6 +3079,201 @@ mod tests {
         drop(rx);
         assert!(!put_in(&burst, false, None, &tx));
         assert!(!put_in(&burst, true, None, &tx));
+    }
+
+    /// What goes in when datagrams are late or lost around a stroke, on the
+    /// motion thread (`direct`) or all through the queue, as the input
+    /// helper has it.
+    fn stroke_through(direct: bool) -> Vec<Cmd> {
+        use crate::inject::{Shared, cmd_channel};
+        let (listener, udp) = loopback_ports();
+        let addr = listener.local_addr().unwrap();
+        let (cmd_tx, cmd_rx) = cmd_channel();
+        let shared = Arc::new(Shared::new(Log(Vec::new()), &cmd_rx));
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let cfg = ClientConfig {
+            server: addr,
+            secret: "pw".into(),
+            trust: pinned(),
+            name: "test-desk".into(),
+        };
+        let client = {
+            let (ev_tx, shared) = (ev_tx.clone(), shared.clone());
+            thread::spawn(move || {
+                let inj = InjectorHandle {
+                    cmds: cmd_tx,
+                    direct: direct.then_some(shared as Arc<dyn DirectMotion>),
+                    clip: None,
+                };
+                serve(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx)
+            })
+        };
+        let mut conn = accept(&listener);
+        let mut buf = [0u8; 64];
+        udp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (n, peer) = udp.recv_from(&mut buf).unwrap();
+        let m = MotionFilter::new(conn.udp_rx_key())
+            .open(&buf[..n])
+            .unwrap();
+        assert_eq!(m.x & proto::KEEPALIVE_STROKES, proto::KEEPALIVE_STROKES);
+
+        // Position number i is at x = 10 i.
+        let spot = |i: u64| proto::Spot {
+            x: i as i32 * 10,
+            y: 5,
+            frac: (0, 0),
+        };
+        let spots = |n: std::ops::Range<u64>| n.map(spot).collect::<Vec<_>>();
+        let key = conn.udp_tx_key();
+        let applied = || {
+            let mut log = shared.lock();
+            let got: Vec<Cmd> = cmd_rx.try_iter().collect();
+            cmd_rx.applied(got.len());
+            log.0.extend(got);
+            log.0.clone()
+        };
+        // Sent on the control channel and taken, as the Pong says.
+        let mut say = |m: Msg| {
+            conn.send(&m).unwrap();
+            conn.send(&Msg::Ping { t_us: 9 }).unwrap();
+            while conn.recv().unwrap() != (Msg::Pong { t_us: 9 }) {}
+            applied();
+        };
+        let button = |count: u8, before: u64, trail| Msg::ButtonAt {
+            button: BUTTON_LEFT,
+            down: count % 2 == 1,
+            count,
+            at: spot(before - 1),
+            before,
+            trail,
+        };
+        let come = |p: &[u8], x: i32| {
+            udp.send_to(p, peer).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while applied().last() != Some(&Cmd::Motion(Pos::new(x, 5))) {
+                assert!(Instant::now() < deadline, "no motion to {x}");
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let late = |p: &[u8]| {
+            udp.send_to(p, peer).unwrap();
+            thread::sleep(Duration::from_millis(50));
+            applied();
+        };
+
+        say(Msg::Enter { x: 0, y: 5 });
+        // The press overtakes numbers 0 to 3; 2 comes late.
+        say(button(1, 4, Vec::new()));
+        late(&key.seal(2, 0, 20, 5));
+        // 4 is lost and 5 brings it; 6 to 8 are lost and the button-up
+        // brings them; 7 comes late.
+        come(&key.seal_stroke(5, 0, spot(5), 1, &spots(4..5)), 50);
+        say(button(2, 9, spots(4..9)));
+        late(&key.seal_stroke(7, 0, spot(7), 1, &spots(4..7)));
+        // 9 and 10 come before the next press, made in between.
+        come(&key.seal(9, 0, 90, 5), 90);
+        come(&key.seal_stroke(10, 0, spot(10), 3, &[]), 100);
+        say(button(3, 10, Vec::new()));
+        // An older server, which says nothing of the place.
+        say(Msg::Button {
+            button: BUTTON_LEFT,
+            down: false,
+        });
+        ev_tx.send(Event::Stop).unwrap();
+        assert!(client.join().unwrap().is_ok());
+        let log = shared.lock().0.clone();
+        log
+    }
+
+    #[test]
+    fn the_server_gets_its_pong_though_the_injector_is_stuck() {
+        use crate::inject::{Shared, cmd_channel};
+        let (listener, _udp) = loopback_ports();
+        let addr = listener.local_addr().unwrap();
+        let (cmd_tx, cmd_rx) = cmd_channel();
+        let shared = Arc::new(Shared::new(Log(Vec::new()), &cmd_rx));
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let cfg = ClientConfig {
+            server: addr,
+            secret: "pw".into(),
+            trust: pinned(),
+            name: "test-desk".into(),
+        };
+        let client = {
+            let (ev_tx, shared) = (ev_tx.clone(), shared.clone());
+            thread::spawn(move || {
+                let inj = InjectorHandle {
+                    cmds: cmd_tx,
+                    direct: Some(shared as Arc<dyn DirectMotion>),
+                    clip: None,
+                };
+                serve(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx)
+            })
+        };
+        let mut conn = accept(&listener);
+        let button = |down| Msg::Button {
+            button: BUTTON_LEFT,
+            down,
+        };
+        let key = Msg::Key {
+            code: 30,
+            down: true,
+        };
+        let stuck = shared.lock();
+        for m in [button(true), key, button(false), Msg::Ping { t_us: 9 }] {
+            conn.send(&m).unwrap();
+        }
+        // An error once the read times out: the injector is stuck for as
+        // long as that takes.
+        while conn.recv().unwrap() != (Msg::Pong { t_us: 9 }) {}
+        drop(stuck);
+        let want = [
+            Cmd::Button {
+                button: BUTTON_LEFT,
+                down: true,
+            },
+            Cmd::Key {
+                code: 30,
+                down: true,
+            },
+            Cmd::Button {
+                button: BUTTON_LEFT,
+                down: false,
+            },
+        ];
+        assert_eq!(cmd_rx.try_iter().collect::<Vec<_>>(), want);
+        assert_eq!(shared.lock().0, []);
+        ev_tx.send(Event::Stop).unwrap();
+        assert!(client.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn a_stroke_goes_in_as_it_was_made_whatever_comes_late_or_not_at_all() {
+        let to = |x| Cmd::Motion(Pos::new(x, 5));
+        let button = |down| Cmd::Button {
+            button: BUTTON_LEFT,
+            down,
+        };
+        let want = [
+            Cmd::Enter { x: 0, y: 5 },
+            to(30),
+            button(true),
+            to(40),
+            to(50),
+            to(60),
+            to(70),
+            to(80),
+            button(false),
+            to(90),
+            to(100),
+            to(90),
+            button(true),
+            to(100),
+            button(false),
+        ];
+        for direct in [true, false] {
+            assert_eq!(stroke_through(direct), want, "direct {direct}");
+        }
     }
 
     #[test]

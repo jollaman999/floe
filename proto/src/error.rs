@@ -17,6 +17,9 @@ pub enum ProtoError {
     BadSide(u8),
     /// A monitor number past the most a client lists.
     BadMonitor(u16),
+    /// The positions before a motion or a button are not what they should be
+    /// (see [`crate::Spot`]).
+    BadTrail,
     /// A length field or an encoded message is larger than allowed.
     TooLarge {
         len: usize,
@@ -58,6 +61,7 @@ impl fmt::Display for ProtoError {
             Self::BadUtf8 => f.write_str("invalid utf-8 string"),
             Self::BadSide(s) => write!(f, "invalid drag side {s}"),
             Self::BadMonitor(m) => write!(f, "invalid monitor {m}"),
+            Self::BadTrail => f.write_str("invalid positions before a motion"),
             Self::TooLarge { len, max } => write!(f, "length {len} exceeds limit {max}"),
             Self::BadMagic => f.write_str("peer is not a Floe endpoint"),
             Self::VersionMismatch { ours, theirs } => {

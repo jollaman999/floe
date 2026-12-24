@@ -1449,6 +1449,12 @@ impl DragCtl {
         self.cmd_at(cmd, Instant::now)
     }
 
+    /// Whether [`DragCtl::cmd`] hands back any command but an Enter as it
+    /// is, without waiting for the drag.
+    pub fn idle(&self) -> bool {
+        !self.shared.busy.load(Ordering::Acquire)
+    }
+
     /// [`DragCtl::cmd`] with the clock passed in, read only on the slow
     /// path.
     fn cmd_at<C: Command>(&self, cmd: C, now: impl FnOnce() -> Instant) -> Option<C> {

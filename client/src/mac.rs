@@ -848,6 +848,11 @@ impl MoveNow for Injector {
     /// Quartz takes positions in points as doubles.
     const FRACTIONS: bool = true;
 
+    fn cmds_now(&mut self, cmds: &mut Vec<Cmd>) -> bool {
+        self.apply(cmds);
+        true
+    }
+
     /// One posted move, as `apply` does for a lone motion, with no
     /// allocation; a drag while a button is held, as there.
     fn move_now(&mut self, p: Pos) -> bool {

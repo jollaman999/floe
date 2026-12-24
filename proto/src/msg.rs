@@ -1,4 +1,5 @@
 use crate::error::ProtoError;
+use crate::trail::{self, Spot};
 use crate::wire::{Dec, Enc};
 use crate::{CLIP_PART_MAX, FILE_CHUNK_MAX, MAX_FRAME_LEN};
 
@@ -251,7 +252,29 @@ pub enum Msg {
     Turn {
         mine: bool,
     },
+    /// Server -> a client whose keepalives carry
+    /// [`crate::KEEPALIVE_STROKES`], in place of `Button`: the button and
+    /// where the cursor was, as the motion comes on another channel and can
+    /// be late or lost. The positions numbered below `before` (see
+    /// [`crate::Motion::index`]) were sent before it; one that comes later
+    /// is out of date. `trail` holds the last of those a button was held
+    /// at, oldest first, up to number `before - 1`: at most
+    /// [`MAX_TRAIL`] bytes of them, the newest. `count` counts these
+    /// messages, this one too, up to [`crate::BUTTON_COUNTS`] and from 0
+    /// again: the positions of a stroke say which of them they came after
+    /// (see [`crate::Motion::count`]).
+    ButtonAt {
+        button: u8,
+        down: bool,
+        count: u8,
+        at: Spot,
+        before: u64,
+        trail: Vec<Spot>,
+    },
 }
+
+/// The most bytes the `trail` of `Msg::ButtonAt` takes.
+pub const MAX_TRAIL: usize = 4096;
 
 const TAG_HELLO: u8 = 1;
 const TAG_WELCOME: u8 = 2;
@@ -280,6 +303,7 @@ const TAG_CLIP_CLEAR: u8 = 24;
 const TAG_FILE_CLIP_CHANGE: u8 = 25;
 const TAG_DRAG_LANDED: u8 = 26;
 const TAG_TURN: u8 = 27;
+const TAG_BUTTON_AT: u8 = 28;
 
 /// Sides in `DragOver` and `DragExits` are 0..=3.
 const SIDES: u8 = 4;
@@ -578,6 +602,27 @@ impl Msg {
                 e.bool(*mine);
                 e
             }
+            Msg::ButtonAt {
+                button,
+                down,
+                count,
+                at,
+                before,
+                trail,
+            } => {
+                let mut e = Enc::new(TAG_BUTTON_AT);
+                e.u8(*button);
+                e.bool(*down);
+                e.i32(at.x);
+                e.i32(at.y);
+                e.u8(at.frac.0);
+                e.u8(at.frac.1);
+                e.u64(*before);
+                let mut bytes = Vec::new();
+                trail::put(&mut bytes, *at, *count, trail, MAX_TRAIL);
+                e.bytes(&bytes)?;
+                e
+            }
         };
         if e.0.len() > MAX_FRAME_LEN {
             return Err(ProtoError::TooLarge {
@@ -769,6 +814,36 @@ impl Msg {
                 taken: d.bool()?,
             },
             TAG_TURN => Msg::Turn { mine: d.bool()? },
+            TAG_BUTTON_AT => {
+                let button = d.u8()?;
+                let down = d.bool()?;
+                let at = Spot {
+                    x: d.i32()?,
+                    y: d.i32()?,
+                    frac: (d.u8()?, d.u8()?),
+                };
+                let before = d.u64()?;
+                let bytes = d.bytes()?;
+                if bytes.len() > MAX_TRAIL {
+                    return Err(ProtoError::TooLarge {
+                        len: bytes.len(),
+                        max: MAX_TRAIL,
+                    });
+                }
+                let mut trail = Vec::new();
+                let count = trail::take(&bytes, at, &mut trail)?;
+                if trail.len() as u64 > before {
+                    return Err(ProtoError::BadTrail);
+                }
+                Msg::ButtonAt {
+                    button,
+                    down,
+                    count,
+                    at,
+                    before,
+                    trail,
+                }
+            }
             t => return Err(ProtoError::UnknownTag(t)),
         };
         d.finish()?;
@@ -932,6 +1007,41 @@ mod tests {
             },
             Msg::Turn { mine: true },
             Msg::Turn { mine: false },
+            Msg::ButtonAt {
+                button: BUTTON_LEFT,
+                down: true,
+                count: 0,
+                at: Spot {
+                    x: -5,
+                    y: 1439,
+                    frac: (0, 0),
+                },
+                before: 0,
+                trail: Vec::new(),
+            },
+            Msg::ButtonAt {
+                button: BUTTON_LEFT,
+                down: false,
+                count: 127,
+                at: Spot {
+                    x: 7,
+                    y: 8,
+                    frac: (128, 0),
+                },
+                before: u64::from(u32::MAX) + 2,
+                trail: vec![
+                    Spot {
+                        x: 3,
+                        y: 9,
+                        frac: (0, 64),
+                    },
+                    Spot {
+                        x: 5,
+                        y: 8,
+                        frac: (0, 0),
+                    },
+                ],
+            },
         ]
     }
 
@@ -944,7 +1054,7 @@ mod tests {
             tags.insert(buf[0]);
             assert_eq!(&Msg::decode(&buf).unwrap(), m);
         }
-        assert_eq!(tags.len(), 27, "a sample of every variant");
+        assert_eq!(tags.len(), 28, "a sample of every variant");
     }
 
     #[test]
@@ -1073,6 +1183,24 @@ mod tests {
 
     #[test]
     fn a_turn_is_its_tag_and_a_bool_and_a_hello_ends_with_the_helper_flag() {
+        let at = |before, trail| Msg::ButtonAt {
+            button: BUTTON_LEFT,
+            down: true,
+            count: 5,
+            at: Spot {
+                x: 2,
+                y: 1,
+                frac: (4, 5),
+            },
+            before,
+            trail,
+        };
+        let mut placed = vec![TAG_BUTTON_AT, 1, 1, 0, 0, 0, 2, 0, 0, 0, 1, 4, 5];
+        placed.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 1, 5 << 1 | 1]);
+        assert_eq!(at(9, Vec::new()).encode().unwrap(), placed);
+        // More positions than were numbered before it.
+        let more = at(1, vec![Spot::default(); 2]).encode().unwrap();
+        assert!(matches!(Msg::decode(&more), Err(ProtoError::BadTrail)));
         assert_eq!(Msg::Turn { mine: true }.encode().unwrap(), [TAG_TURN, 1]);
         assert_eq!(Msg::Turn { mine: false }.encode().unwrap(), [TAG_TURN, 0]);
         assert!(matches!(

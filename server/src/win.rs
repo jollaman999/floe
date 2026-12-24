@@ -464,7 +464,7 @@ impl Ctx {
         for out in self.out.drain(..) {
             match out {
                 Out::Send(msg) => {
-                    let _ = self.events.send(Event::Send(msg));
+                    let _ = self.events.send(Event::Send(self.motion.place(msg)));
                 }
                 Out::Motion(x, y, frac) => self.motion.send(x, y, frac),
                 Out::Target(id) => {
@@ -472,10 +472,10 @@ impl Ctx {
                     self.motion.select(id);
                 }
                 Out::Entered { client, server } => {
-                    let _ = self.events.send(Event::Send(Msg::Enter {
+                    let _ = self.events.send(Event::Send(self.motion.place(Msg::Enter {
                         x: client.0,
                         y: client.1,
-                    }));
+                    })));
                     let at = monitor_at(server).map_or(server, pointer::center);
                     // The field, not `Ctx::log`: `self.out` is borrowed.
                     let _ = self.log.send(format!(

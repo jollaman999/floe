@@ -437,7 +437,7 @@ impl Ctx {
             }
             match out {
                 Out::Send(msg) => {
-                    let _ = self.events.send(Event::Send(msg));
+                    let _ = self.events.send(Event::Send(self.motion.place(msg)));
                 }
                 Out::Motion(x, y, frac) => self.motion.send(x, y, frac),
                 Out::Target(id) => {
@@ -445,10 +445,10 @@ impl Ctx {
                     self.motion.select(id);
                 }
                 Out::Entered { client, server } => {
-                    let _ = self.events.send(Event::Send(Msg::Enter {
+                    let _ = self.events.send(Event::Send(self.motion.place(Msg::Enter {
                         x: client.0,
                         y: client.1,
-                    }));
+                    })));
                     let at = monitor_at(&self.monitors, server).map_or(server, pointer::center);
                     if let Some((w, h)) = source_size(&self.monitors, server) {
                         self.engine.set_source_size(w, h);

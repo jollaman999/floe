@@ -477,15 +477,19 @@ the name of the one in use (`default` when not given), and
   over UDP to the same port number, from the address the client connected to,
   so the client's firewall takes it as the answer to its keepalives. The
   client keeps only the newest position. While a button is held, positions
-  that came at once go in too, up to half a millisecond's worth, so a stroke
-  keeps its shape. While the cursor moves there, the client wakes every
-  millisecond so the processor does not sink into deep sleep.
+  that came at once go in too, up to half a millisecond's worth, and each
+  packet repeats the positions of the last 64 ms (at most 64), so a stroke
+  keeps its shape though packets are lost. While the cursor moves there, the
+  client wakes every millisecond so the processor does not sink into deep
+  sleep.
 - **Scale.** A move is scaled by the ratio of the client screen's size to
   the server's, so on equal screens one pixel is one pixel.
 - **Keys, clipboard, files.** Keys, buttons, the wheel and the clipboard go
-  over the TCP connection, and files over a second connection beside it.
-  While the cursor is on a client, the server sends files at three quarters of
-  the measured link speed, so the cursor and keys never wait behind them.
+  over the TCP connection, and files over a second connection beside it. A
+  button says where the cursor was, so it goes in there even when it
+  overtakes the cursor's position. While the cursor is on a client, the server
+  sends files at three quarters of the measured link speed, so the cursor and
+  keys never wait behind them.
   Files copied on a client go on to the other clients through the server as
   they arrive.
 - **Pasting from a terminal (Linux with FUSE).** A copy is on the clipboard

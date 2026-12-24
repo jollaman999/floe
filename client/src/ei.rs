@@ -639,6 +639,12 @@ impl MoveNow for Injector {
     /// libei takes absolute positions as floats.
     const FRACTIONS: bool = true;
 
+    fn cmds_now(&mut self, cmds: &mut Vec<Cmd>) -> bool {
+        self.start_window();
+        self.apply(cmds);
+        true
+    }
+
     /// `apply` for a lone motion, with no allocation.
     fn move_now(&mut self, p: Pos) -> bool {
         let core = self.core.clone();

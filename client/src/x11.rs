@@ -572,6 +572,10 @@ impl Injector {
 }
 
 impl MoveNow for Injector {
+    fn cmds_now(&mut self, cmds: &mut Vec<Cmd>) -> bool {
+        self.apply(cmds).is_ok()
+    }
+
     /// One `FakeInput` and a flush (one write to the X server, no round
     /// trip), as `apply` does for a lone motion. The errors the X server
     /// sends back are left for the injector thread to read.

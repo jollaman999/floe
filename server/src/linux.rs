@@ -903,7 +903,7 @@ impl Capturer {
             }
             match out {
                 Out::Send(msg) => {
-                    let _ = a.events.send(Event::Send(msg));
+                    let _ = a.events.send(Event::Send(a.motion.place(msg)));
                 }
                 Out::Motion(x, y, frac) => a.motion.send(x, y, frac),
                 Out::Target(id) => {
@@ -911,10 +911,10 @@ impl Capturer {
                     a.motion.select(id);
                 }
                 Out::Entered { client, server } => {
-                    let _ = a.events.send(Event::Send(Msg::Enter {
+                    let _ = a.events.send(Event::Send(a.motion.place(Msg::Enter {
                         x: client.0,
                         y: client.1,
-                    }));
+                    })));
                     log!(
                         "enter: server ({}, {}) -> client ({}, {})",
                         server.0,

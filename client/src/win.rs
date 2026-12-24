@@ -647,6 +647,16 @@ impl Injector {
 }
 
 impl MoveNow for Injector {
+    /// Not in the input helper: only its injector thread goes to the desktop
+    /// that gets the input.
+    fn cmds_now(&mut self, cmds: &mut Vec<Cmd>) -> bool {
+        if self.tally.is_some() {
+            return false;
+        }
+        self.apply(cmds);
+        true
+    }
+
     /// One `SendInput` of one absolute move, as `apply` does for a lone
     /// motion, with no allocation. A failed `SendInput` (another desktop is
     /// active) is logged and not retried, as in `apply`.

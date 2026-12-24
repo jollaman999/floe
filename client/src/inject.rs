@@ -2,15 +2,16 @@
 //! evdev-level operations, tracks held keys and buttons, and maps server
 //! coordinates onto the screen regions.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvError, RecvTimeoutError, SendError, Sender, TryIter};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, Instant};
 
 use proto::{
-    BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, Frac, SUBPIXELS,
+    BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, Frac, Motion, SUBPIXELS,
+    Spot,
 };
 
 /// evdev button codes (linux/input-event-codes.h).
@@ -311,14 +312,208 @@ impl From<Pos> for (i32, i32) {
     }
 }
 
-impl From<proto::Motion> for Pos {
-    fn from(m: proto::Motion) -> Pos {
+impl From<Motion> for Pos {
+    fn from(m: Motion) -> Pos {
         Pos {
             x: m.x,
             y: m.y,
             frac: m.frac,
         }
     }
+}
+
+impl From<Spot> for Pos {
+    fn from(s: Spot) -> Pos {
+        Pos {
+            x: s.x,
+            y: s.y,
+            frac: s.frac,
+        }
+    }
+}
+
+/// The most positions [`Order`] keeps: a quarter of a second of a fast
+/// mouse, longer than a press that was lost takes to be sent again.
+const RECENT_MOST: usize = 256;
+
+/// Puts the positions of one connection, which come as datagrams, and its
+/// buttons, which come on the control channel, in the order they were made.
+///
+/// The motion thread and the control thread share it. What it says goes in
+/// has to go in before the other thread asks it again: both ask with the
+/// injector locked ([`DirectMotion::motions`], [`DirectMotion::commands`]),
+/// or queue what it says with it locked ([`queue_motions`]).
+#[derive(Debug, Default)]
+pub struct Order {
+    /// The buttons down on the server, a bit each.
+    buttons: u32,
+    /// Between [`Order::before_button`] and [`Order::after_button`]: the
+    /// motions wait for the button.
+    pressing: bool,
+    /// The count of the last button (see `Msg::ButtonAt`).
+    count: u8,
+    /// Since when motions made after the next button wait for it, one being
+    /// down (see [`BUTTON_WAIT`]).
+    waiting: Option<Instant>,
+    /// They waited long enough: none waits for that button any more.
+    gone_ahead: bool,
+    /// The positions numbered below were made before the last button.
+    before: u64,
+    /// Of the positions made since the last button, with one down, those
+    /// numbered below went in, or came too late to. The others did not, be
+    /// they lost or not, and whatever else went in since.
+    undrawn: u64,
+    /// The newest positions from `before` on.
+    recent: VecDeque<Motion>,
+    /// Where the cursor was put last, `None` when it may be elsewhere.
+    at: Option<Pos>,
+}
+
+/// How long the motions made after a button wait for it, when they come
+/// before it and another is down: put in, they would draw the stroke on past
+/// its end. It is right behind them unless it was lost and is sent again, a
+/// fifth of a second later; the cursor does not stand still for that.
+pub const BUTTON_WAIT: Duration = Duration::from_millis(10);
+
+impl Order {
+    /// The positions of a read (oldest first, none when only time passed)
+    /// that are to go in, into `path`: those made after the last button.
+    pub fn moved(&mut self, read: &[Motion], path: &mut Vec<Pos>) {
+        path.clear();
+        for &m in read.iter().filter(|m| m.index >= self.before) {
+            if self.recent.len() == RECENT_MOST {
+                self.recent.pop_front();
+            }
+            self.recent.push_back(m);
+            let ahead = self.buttons != 0 && !self.of_stroke(&m);
+            if ahead && !self.gone_ahead && self.waiting.is_none() {
+                self.waiting = Some(Instant::now());
+            }
+            if self.waiting.is_none() && !self.pressing {
+                path.push(m.into());
+                if !ahead {
+                    self.undrawn = m.index + 1;
+                }
+            }
+        }
+        if !self.pressing && self.waiting.is_some_and(|t| t.elapsed() >= BUTTON_WAIT) {
+            self.waiting = None;
+            self.gone_ahead = true;
+            path.extend(self.recent.back().map(|&m| Pos::from(m)));
+        }
+        self.at = path.last().copied().or(self.at);
+    }
+
+    /// Whether `m`, not made before the last button, was made before the
+    /// next one, with a button down.
+    fn of_stroke(&self, m: &Motion) -> bool {
+        m.held && m.count == self.count
+    }
+
+    /// Whether motions wait for a button: [`Order::moved`] is to be asked
+    /// again soon though nothing comes.
+    pub fn waits(&self) -> bool {
+        self.waiting.is_some()
+    }
+
+    /// Before `button` goes down or up at `at`, as number `count`, after the
+    /// positions numbered below `before`, the last of which are `trail`:
+    /// those to go in first into `path`, the end of a stroke that did not go
+    /// in yet, and `at` unless the cursor is there. No motion goes in until
+    /// [`Order::after_button`].
+    pub fn before_button(
+        &mut self,
+        (button, down, count): (u8, bool, u8),
+        at: Spot,
+        before: u64,
+        trail: &[Spot],
+        path: &mut Vec<Pos>,
+    ) {
+        path.clear();
+        if self.buttons != 0 {
+            let first = before.saturating_sub(trail.len() as u64);
+            let end = (first..).zip(trail).filter(|(i, _)| *i >= self.undrawn);
+            path.extend(end.map(|(_, &s)| Pos::from(s)));
+        }
+        let at = Pos::from(at);
+        if path.last().copied().or(self.at) != Some(at) {
+            path.push(at);
+        }
+        self.at = Some(at);
+        let bit = 1 << u32::from(button).min(31);
+        if down {
+            self.buttons |= bit;
+        } else {
+            self.buttons &= !bit;
+        }
+        self.pressing = true;
+        self.count = count;
+        self.waiting = None;
+        self.gone_ahead = false;
+        self.before = before;
+        self.undrawn = before;
+        self.recent.retain(|m| m.index >= before);
+    }
+
+    /// After that button: the positions made after it that came before it,
+    /// into `path`. With a button still down, all those of the stroke, for
+    /// the cursor to go through again; one made after the next button waits
+    /// for that, which is on its way. Else the newest alone.
+    pub fn after_button(&mut self, path: &mut Vec<Pos>) {
+        path.clear();
+        self.pressing = false;
+        if self.buttons != 0 {
+            let stroke = self.recent.iter().take_while(|m| self.of_stroke(m));
+            path.extend(stroke.map(|&m| Pos::from(m)));
+            if let Some(last) = path.len().checked_sub(1) {
+                self.undrawn = self.recent[last].index + 1;
+            }
+            if path.len() < self.recent.len() {
+                self.waiting = Some(Instant::now());
+            }
+        } else {
+            path.extend(self.recent.back().map(|&m| Pos::from(m)));
+        }
+        self.at = path.last().copied().or(self.at);
+    }
+
+    /// The cursor entered or left: it is not where a motion put it, and the
+    /// server holds no button of before.
+    pub fn crossed(&mut self) {
+        self.at = None;
+        self.buttons = 0;
+        self.waiting = None;
+        self.gone_ahead = false;
+    }
+}
+
+pub fn lock_order(order: &Mutex<Order>) -> MutexGuard<'_, Order> {
+    order.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Queues what `decide` puts into `path`, for the injector thread. False
+/// when that is gone.
+pub fn queue_motions(
+    order: &Mutex<Order>,
+    cmds: &CmdSender,
+    path: &mut Vec<Pos>,
+    decide: &mut dyn FnMut(&mut Order, &mut Vec<Pos>),
+) -> bool {
+    let mut o = lock_order(order);
+    decide(&mut o, path);
+    path.iter().all(|&p| cmds.send(Cmd::Motion(p)).is_ok())
+}
+
+/// [`queue_motions`] for commands.
+pub fn queue_commands(
+    order: &Mutex<Order>,
+    cmds: &CmdSender,
+    now: &mut Vec<Cmd>,
+    decide: &mut dyn FnMut(&mut Order, &mut Vec<Cmd>),
+) -> bool {
+    let mut o = lock_order(order);
+    decide(&mut o, now);
+    now.iter().all(|&c| cmds.send(c).is_ok())
 }
 
 /// Input from the server, as the injector receives it.
@@ -432,7 +627,8 @@ impl CmdSender {
         self.held.load(Ordering::Acquire) != 0
     }
 
-    fn follow(&self, cmd: Cmd) {
+    /// Notes `cmd` as [`CmdSender::send`] does, for one applied without it.
+    pub fn follow(&self, cmd: Cmd) {
         match cmd {
             Cmd::Button { button, down } => {
                 let Some(bit) = button_bit(button) else {
@@ -522,16 +718,28 @@ pub fn cmd_channel() -> (CmdSender, CmdReceiver) {
 /// motion thread injects through this instead, unless commands sent before
 /// the motion still wait in the queue.
 pub trait DirectMotion: Send + Sync {
-    /// Moves the cursor to the server position `p` now. False when it
-    /// did not: commands sent earlier are not applied yet, or the injector
-    /// failed. The caller then sends it as [`Cmd::Motion`], behind them.
-    fn motion(&self, p: Pos) -> bool;
+    /// Puts in what `decide` puts into `path`, before anything else can go
+    /// in: right here when nothing sent before waits for the injector
+    /// thread, queued behind it otherwise. False when the injector is gone.
+    fn motions(
+        &self,
+        order: &Mutex<Order>,
+        cmds: &CmdSender,
+        path: &mut Vec<Pos>,
+        decide: &mut dyn FnMut(&mut Order, &mut Vec<Pos>),
+    ) -> bool;
 
-    /// Like [`DirectMotion::motion`] for server positions that came at once,
-    /// oldest first, while a button is held: by default the newest alone,
-    /// where the injector moves through them (see [`MoveNow::path_now`]).
-    fn path(&self, points: &[Pos]) -> bool {
-        points.last().is_none_or(|&p| self.motion(p))
+    /// [`DirectMotion::motions`] for commands, but queued too when another
+    /// thread keeps the injector for long: the control thread, which
+    /// answers the server, does not get stuck with it.
+    fn commands(
+        &self,
+        order: &Mutex<Order>,
+        cmds: &CmdSender,
+        now: &mut Vec<Cmd>,
+        decide: &mut dyn FnMut(&mut Order, &mut Vec<Cmd>),
+    ) -> bool {
+        queue_commands(order, cmds, now, decide)
     }
 
     /// Whether the injector puts the cursor at fractions of a pixel (see
@@ -558,6 +766,12 @@ pub trait MoveNow: Send {
     fn path_now(&mut self, points: &[Pos]) -> bool {
         points.last().is_none_or(|&p| self.move_now(p))
     }
+
+    /// Applies `cmds` as the injector thread does; false when they are left
+    /// to that thread.
+    fn cmds_now(&mut self, _cmds: &mut Vec<Cmd>) -> bool {
+        false
+    }
 }
 
 /// An injector that is not there yet queues every motion.
@@ -571,11 +785,17 @@ impl<T: MoveNow> MoveNow for Option<T> {
     fn path_now(&mut self, points: &[Pos]) -> bool {
         self.as_mut().is_some_and(|t| t.path_now(points))
     }
+
+    fn cmds_now(&mut self, cmds: &mut Vec<Cmd>) -> bool {
+        self.as_mut().is_some_and(|t| t.cmds_now(cmds))
+    }
 }
 
 /// An injector shared by its own thread and the motion thread.
 pub struct Shared<T> {
     inner: Mutex<T>,
+    /// Held while waiting for `inner`.
+    turn: Mutex<()>,
     backlog: Arc<AtomicUsize>,
 }
 
@@ -583,27 +803,107 @@ impl<T> Shared<T> {
     pub fn new(inner: T, rx: &CmdReceiver) -> Shared<T> {
         Shared {
             inner: Mutex::new(inner),
+            turn: Mutex::new(()),
             backlog: rx.backlog(),
         }
     }
 
+    /// Whoever waits comes before the one that lets go, should that one want
+    /// it again at once: motions that come faster than they go in would keep
+    /// a button out for as long as they come, a mutex not being fair.
     pub fn lock(&self) -> MutexGuard<'_, T> {
+        let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// [`Shared::lock`], but `None` when others keep it past [`LOCK_WAIT`].
+    fn lock_soon(&self) -> Option<MutexGuard<'_, T>> {
+        let mut turn = None;
+        let mut since = None;
+        loop {
+            turn = turn.or_else(|| try_lock(&self.turn));
+            if turn.is_some()
+                && let Some(inner) = try_lock(&self.inner)
+            {
+                return Some(inner);
+            }
+            if since.get_or_insert_with(Instant::now).elapsed() >= LOCK_WAIT {
+                return None;
+            }
+            std::thread::yield_now();
+        }
+    }
+}
+
+/// How long the control thread waits for the injector to be free: longer
+/// than an injection usually takes. A button that finds it kept longer goes
+/// through the queue, and what comes after it too until that is empty.
+const LOCK_WAIT: Duration = Duration::from_millis(1);
+
+fn try_lock<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(g) => Some(g),
+        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+#[cfg(test)]
+impl<T: MoveNow> Shared<T> {
+    /// Moves the cursor to `p` now; false when it did not, as commands sent
+    /// earlier are not applied yet or the injector failed.
+    pub fn motion(&self, p: Pos) -> bool {
+        let mut inner = self.lock();
+        self.backlog.load(Ordering::Acquire) == 0 && inner.move_now(p)
     }
 }
 
 impl<T: MoveNow> DirectMotion for Shared<T> {
-    fn motion(&self, p: Pos) -> bool {
+    fn motions(
+        &self,
+        order: &Mutex<Order>,
+        cmds: &CmdSender,
+        path: &mut Vec<Pos>,
+        decide: &mut dyn FnMut(&mut Order, &mut Vec<Pos>),
+    ) -> bool {
         let mut inner = self.lock();
-        // Checked under the lock the injector thread applies commands and
-        // marks them applied under: a command sent before this motion is
-        // either applied already or still counted.
-        self.backlog.load(Ordering::Acquire) == 0 && inner.move_now(p)
+        {
+            let mut o = lock_order(order);
+            decide(&mut o, path);
+            // Looked at under the lock the injector thread applies commands
+            // and marks them applied under: a command sent before this
+            // motion was decided on is either applied already or still
+            // counted.
+            if self.backlog.load(Ordering::Acquire) != 0 {
+                return path.iter().all(|&p| cmds.send(Cmd::Motion(p)).is_ok());
+            }
+        }
+        (match path[..] {
+            [] => true,
+            [p] => inner.move_now(p),
+            _ => inner.path_now(path),
+        }) || path.iter().all(|&p| cmds.send(Cmd::Motion(p)).is_ok())
     }
 
-    fn path(&self, points: &[Pos]) -> bool {
-        let mut inner = self.lock();
-        self.backlog.load(Ordering::Acquire) == 0 && inner.path_now(points)
+    fn commands(
+        &self,
+        order: &Mutex<Order>,
+        cmds: &CmdSender,
+        now: &mut Vec<Cmd>,
+        decide: &mut dyn FnMut(&mut Order, &mut Vec<Cmd>),
+    ) -> bool {
+        let inner = self.lock_soon();
+        let mut o = lock_order(order);
+        decide(&mut o, now);
+        // Queued with `order` locked: a motion decided on before is going in
+        // right now, with the injector locked, or counted in the queue; one
+        // decided on later finds these counted.
+        let Some(mut inner) = inner.filter(|_| self.backlog.load(Ordering::Acquire) == 0) else {
+            return now.iter().all(|&c| cmds.send(c).is_ok());
+        };
+        drop(o);
+        now.iter().for_each(|&c| cmds.follow(c));
+        inner.cmds_now(now) || now.iter().all(|&c| cmds.send(c).is_ok())
     }
 
     fn fractions(&self) -> bool {
@@ -1177,6 +1477,7 @@ impl State {
 mod tests {
     use super::*;
     use proto::WHEEL_DELTA;
+    use std::thread;
 
     fn rect(x: i32, y: i32, w: u32, h: u32) -> Rect {
         Rect { x, y, w, h }
@@ -1345,6 +1646,86 @@ mod tests {
             self.0.push(p.whole());
             true
         }
+
+        /// Each as (-1, how many went in at once).
+        fn cmds_now(&mut self, cmds: &mut Vec<Cmd>) -> bool {
+            self.0.push((-1, cmds.len() as i32));
+            true
+        }
+    }
+
+    #[test]
+    fn a_button_goes_in_directly_only_while_nothing_sent_before_it_waits() {
+        let press = Cmd::Button {
+            button: BUTTON_LEFT,
+            down: true,
+        };
+        let key = Cmd::Key {
+            code: 42,
+            down: true,
+        };
+        let (tx, rx) = cmd_channel();
+        let order = Mutex::new(Order::default());
+        let put = |to: &dyn DirectMotion| {
+            to.commands(&order, &tx, &mut Vec::new(), &mut |_, now| now.push(press))
+        };
+        let shared = Shared::new(Moves(Vec::new()), &rx);
+        assert!(put(&shared));
+        assert!(tx.button_held());
+        assert!(rx.try_iter().next().is_none());
+        tx.send(key).unwrap();
+        assert!(put(&shared));
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [key, press]);
+        rx.applied(2);
+        assert!(put(&shared));
+        assert_eq!(shared.lock().0, [(-1, 1), (-1, 1)]);
+
+        // One that leaves them to its thread.
+        struct Queues;
+        impl MoveNow for Queues {
+            fn move_now(&mut self, _: Pos) -> bool {
+                true
+            }
+        }
+        assert!(put(&Shared::new(Queues, &rx)));
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [press]);
+        rx.applied(1);
+        let queues = Shared::new(Queues, &rx);
+        drop(rx);
+        assert!(!put(&queues), "the injector is gone");
+    }
+
+    #[test]
+    fn motions_one_after_the_other_do_not_keep_a_button_out() {
+        let (_tx, rx) = cmd_channel();
+        let shared = Shared::new((), &rx);
+        let went_in = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
+        thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    let _injecting = shared.lock();
+                    let t = Instant::now();
+                    while t.elapsed() < Duration::from_micros(400) {
+                        std::hint::spin_loop();
+                    }
+                    went_in.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            // How many went in while this thread waited; the median, as it
+            // may not run for a while.
+            let mut passed: Vec<usize> = (0..51)
+                .map(|_| {
+                    thread::sleep(Duration::from_millis(1));
+                    let from = went_in.load(Ordering::Relaxed);
+                    let _button = shared.lock();
+                    went_in.load(Ordering::Relaxed) - from
+                })
+                .collect();
+            stop.store(true, Ordering::Relaxed);
+            passed.sort();
+            assert!(passed[25] <= 2, "{passed:?}");
+        });
     }
 
     #[test]
@@ -1371,6 +1752,419 @@ mod tests {
         drop(rx);
         assert!(tx.send(Cmd::Leave).is_err());
         assert!(shared.motion(Pos::new(5, 5)));
+    }
+
+    /// Position number `index`, at x = `index`, of the stroke after the
+    /// first button.
+    fn step(index: u64, held: bool) -> Motion {
+        Motion {
+            count: u8::from(held),
+            seq: index as u32,
+            index,
+            t_us: 0,
+            x: index as i32,
+            y: 7,
+            frac: (0, 0),
+            held,
+        }
+    }
+
+    fn steps(n: std::ops::Range<u64>, held: bool) -> Vec<Motion> {
+        n.map(|i| step(i, held)).collect()
+    }
+
+    fn spots(n: std::ops::Range<i32>) -> Vec<Spot> {
+        n.map(|x| Spot {
+            x,
+            y: 7,
+            frac: (0, 0),
+        })
+        .collect()
+    }
+
+    /// What goes in, as x, for motions read, and for a button made at
+    /// x = `before - 1`.
+    fn taken(o: &mut Order, read: &[Motion]) -> Vec<i32> {
+        let mut path = Vec::new();
+        o.moved(read, &mut path);
+        path.iter().map(|p| p.x).collect()
+    }
+
+    fn button(
+        o: &mut Order,
+        before: u64,
+        trail: std::ops::Range<i32>,
+        down: bool,
+    ) -> (Vec<i32>, Vec<i32>) {
+        let xs = |p: &[Pos]| p.iter().map(|p| p.x).collect::<Vec<_>>();
+        let mut path = Vec::new();
+        let at = spots(before as i32 - 1..before as i32)[0];
+        let next = (BUTTON_LEFT, down, o.count + 1);
+        o.before_button(next, at, before, &spots(trail), &mut path);
+        let first = xs(&path);
+        o.after_button(&mut path);
+        (first, xs(&path))
+    }
+
+    const PRESS: bool = true;
+    const RELEASE: bool = false;
+
+    #[test]
+    fn a_button_goes_in_where_it_was_made_however_the_motions_come() {
+        // In order: nothing but the button goes in.
+        let mut o = Order::default();
+        assert_eq!(taken(&mut o, &steps(0..10, false)), Vec::from_iter(0..10));
+        assert_eq!(button(&mut o, 10, 0..0, PRESS), (vec![], vec![]));
+
+        // Ahead of its motions: it takes the cursor there, and they are
+        // out of date when they come.
+        let mut o = Order::default();
+        taken(&mut o, &steps(0..5, false));
+        assert_eq!(button(&mut o, 10, 0..0, PRESS), (vec![9], vec![]));
+        assert_eq!(taken(&mut o, &steps(5..10, false)), []);
+        assert_eq!(taken(&mut o, &steps(9..12, true)), [10, 11]);
+
+        // Behind later ones: the press goes back to its place and through
+        // the stroke so far, the release to its place and to the newest.
+        let mut o = Order::default();
+        taken(&mut o, &steps(0..10, false));
+        taken(&mut o, &steps(10..14, true));
+        assert_eq!(
+            button(&mut o, 10, 0..0, PRESS),
+            (vec![9], vec![10, 11, 12, 13])
+        );
+        taken(&mut o, &steps(14..16, true));
+        // Those made after a release wait for it: the stroke ends in place.
+        assert_eq!(taken(&mut o, &steps(16..18, false)), []);
+        assert!(o.waits());
+        assert_eq!(taken(&mut o, &steps(18..19, false)), []);
+        assert_eq!(button(&mut o, 16, 10..16, RELEASE), (vec![], vec![18]));
+        assert!(!o.waits());
+        assert_eq!(taken(&mut o, &steps(19..20, false)), [19]);
+    }
+
+    #[test]
+    fn a_press_held_up_past_its_release_stops_at_the_end_of_the_stroke() {
+        let mut o = Order::default();
+        taken(&mut o, &steps(0..3, false));
+        taken(&mut o, &steps(3..6, true));
+        taken(&mut o, &steps(6..9, false));
+        assert_eq!(button(&mut o, 3, 0..0, PRESS), (vec![2], vec![3, 4, 5]));
+        assert_eq!(button(&mut o, 6, 3..6, RELEASE), (vec![], vec![8]));
+    }
+
+    #[test]
+    fn a_release_brings_the_end_of_the_stroke_that_was_lost() {
+        let mut o = Order::default();
+        taken(&mut o, &steps(0..3, false));
+        button(&mut o, 3, 0..0, PRESS);
+        taken(&mut o, &steps(3..6, true));
+        assert_eq!(
+            button(&mut o, 12, 4..12, RELEASE),
+            (vec![6, 7, 8, 9, 10, 11], vec![])
+        );
+        // A press brings nothing before it: no button was held there.
+        assert_eq!(taken(&mut o, &steps(10..14, false)), [12, 13]);
+        assert_eq!(button(&mut o, 20, 14..20, PRESS), (vec![19], vec![]));
+    }
+
+    #[test]
+    fn the_end_of_a_stroke_goes_in_though_a_later_motion_came_first() {
+        for gone_ahead in [false, true] {
+            let mut o = Order::default();
+            taken(&mut o, &steps(0..3, false));
+            button(&mut o, 3, 0..0, PRESS);
+            assert_eq!(taken(&mut o, &steps(3..6, true)), [3, 4, 5]);
+            // 6 to 9 are lost; 10 was made after the release.
+            assert_eq!(taken(&mut o, &steps(10..11, false)), []);
+            if gone_ahead {
+                o.waiting = Instant::now().checked_sub(BUTTON_WAIT);
+                assert_eq!(taken(&mut o, &[]), [10]);
+            }
+            assert_eq!(
+                button(&mut o, 10, 3..10, RELEASE),
+                (vec![6, 7, 8, 9], vec![10]),
+                "gone ahead: {gone_ahead}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stroke_does_not_run_on_into_the_next_one() {
+        let next = |n: std::ops::Range<u64>, count| {
+            Vec::from_iter(steps(n, true).into_iter().map(|m| Motion { count, ..m }))
+        };
+        // Let go and pressed again on the spot: the motions of the second
+        // stroke come before both buttons.
+        let mut o = Order::default();
+        button(&mut o, 3, 0..0, PRESS);
+        assert_eq!(taken(&mut o, &steps(3..5, true)), [3, 4]);
+        assert_eq!(taken(&mut o, &next(5..7, 3)), []);
+        assert!(o.waits());
+        assert_eq!(button(&mut o, 5, 3..5, RELEASE), (vec![], vec![6]));
+        assert_eq!(button(&mut o, 5, 0..0, PRESS), (vec![4], vec![5, 6]));
+        assert_eq!(taken(&mut o, &next(7..8, 3)), [7]);
+        // Another button goes down meanwhile: the same.
+        assert_eq!(taken(&mut o, &next(9..10, 4)), []);
+        let at = spots(8..9)[0];
+        let mut path = Vec::new();
+        o.before_button((3, true, 4), at, 9, &spots(5..9), &mut path);
+        assert_eq!(path, [Pos::from(at)]);
+        o.after_button(&mut path);
+        assert_eq!(path, [Pos::new(9, 7)]);
+        assert_eq!(button(&mut o, 11, 5..11, RELEASE), (vec![10], vec![]));
+    }
+
+    #[test]
+    fn a_button_after_a_crossing_puts_the_cursor_in_its_place_again() {
+        let mut o = Order::default();
+        taken(&mut o, &steps(0..3, false));
+        o.crossed();
+        assert_eq!(button(&mut o, 3, 0..0, PRESS), (vec![2], vec![]));
+        assert_eq!(o.at, Some(Pos::new(2, 7)));
+    }
+
+    #[test]
+    fn a_release_that_does_not_come_holds_the_cursor_up_only_for_a_moment() {
+        let mut o = Order::default();
+        button(&mut o, 1, 0..0, PRESS);
+        assert_eq!(taken(&mut o, &steps(1..3, true)), [1, 2]);
+        assert_eq!(taken(&mut o, &steps(3..5, false)), []);
+        o.waiting = Instant::now().checked_sub(BUTTON_WAIT);
+        assert_eq!(taken(&mut o, &[]), [4], "the newest, with nothing read");
+        assert!(!o.waits());
+        assert_eq!(taken(&mut o, &steps(5..7, false)), [5, 6]);
+        // It ends the stroke in its place all the same.
+        assert_eq!(button(&mut o, 3, 1..3, RELEASE), (vec![2], vec![6]));
+        assert_eq!(taken(&mut o, &steps(7..8, false)), [7]);
+        // The next one is waited for again.
+        button(&mut o, 8, 0..0, PRESS);
+        assert_eq!(taken(&mut o, &steps(8..9, false)), []);
+        // Not once the cursor left.
+        o.crossed();
+        assert_eq!(taken(&mut o, &steps(9..10, false)), [9]);
+    }
+
+    #[test]
+    fn no_motion_goes_in_between_a_button_and_its_place() {
+        let mut o = Order::default();
+        let mut path = Vec::new();
+        o.before_button((BUTTON_LEFT, true, 1), spots(0..1)[0], 1, &[], &mut path);
+        assert_eq!(path, [Pos::new(0, 7)]);
+        assert_eq!(taken(&mut o, &steps(1..3, true)), []);
+        o.after_button(&mut path);
+        assert_eq!(path, [Pos::new(1, 7), Pos::new(2, 7)]);
+        assert_eq!(taken(&mut o, &steps(3..4, true)), [3]);
+    }
+
+    /// An injector that takes `0` for each call, and writes down what went
+    /// in: a motion as its x, a button as -1 (down) or -2 (up).
+    struct Slow(Duration, Vec<i32>);
+
+    impl Slow {
+        fn take(&mut self) {
+            let t = Instant::now();
+            while t.elapsed() < self.0 {
+                std::hint::spin_loop();
+            }
+        }
+    }
+
+    impl MoveNow for Slow {
+        fn move_now(&mut self, p: Pos) -> bool {
+            self.path_now(&[p])
+        }
+
+        fn path_now(&mut self, points: &[Pos]) -> bool {
+            self.take();
+            self.1.extend(points.iter().map(|p| p.x));
+            true
+        }
+
+        fn cmds_now(&mut self, cmds: &mut Vec<Cmd>) -> bool {
+            self.take();
+            self.1.extend(cmds.iter().map(|c| match c {
+                Cmd::Motion(p) => p.x,
+                Cmd::Button { down: true, .. } => -1,
+                _ => -2,
+            }));
+            true
+        }
+    }
+
+    #[test]
+    fn buttons_and_strokes_are_whole_though_each_injection_takes_long() {
+        // The longest one has buttons go through the queue.
+        for (slow, held_for) in [(0, 7), (100, 7), (400, 7), (100, 1), (1500, 7)] {
+            let (tx, rx) = cmd_channel();
+            let slow = Duration::from_micros(slow);
+            let shared = Shared::new(Slow(slow, Vec::new()), &rx);
+            let order = Mutex::new(Order::default());
+            const BUTTONS: u64 = 200;
+            let last = BUTTONS * held_for;
+            let held = |i: u64| i / held_for % 2 == 1;
+            let (made, done) = (std::sync::atomic::AtomicU64::new(0), AtomicUsize::new(0));
+            // The positions up to the last button that went in.
+            let pressed = std::sync::atomic::AtomicU64::new(0);
+            let wait = |n: u64| {
+                while made.load(Ordering::Acquire) < n {
+                    std::hint::spin_loop();
+                }
+            };
+            thread::scope(|s| {
+                let (shared, over) = (&shared, &done);
+                s.spawn(move || {
+                    while over.load(Ordering::Acquire) < 2 || rx.backlog.load(Ordering::Acquire) > 0
+                    {
+                        let Ok(c) = rx.recv_timeout(Duration::from_millis(5)) else {
+                            continue;
+                        };
+                        let mut queued = Vec::from_iter([c].into_iter().chain(rx.try_iter()));
+                        let mut inner = shared.lock();
+                        inner.cmds_now(&mut queued);
+                        rx.applied(queued.len());
+                    }
+                });
+                s.spawn(|| {
+                    let start = Instant::now();
+                    for i in 0..last {
+                        // A thread that does not run for a while does not
+                        // get more behind than `Order` keeps.
+                        while start.elapsed() < Duration::from_micros(150) * i as u32
+                            || i > pressed.load(Ordering::Acquire) + 100
+                        {
+                            thread::yield_now();
+                        }
+                        made.store(i + 1, Ordering::Release);
+                    }
+                });
+                s.spawn(|| {
+                    let mut path = Vec::new();
+                    let mut from = 0;
+                    while from < last {
+                        wait(from + 1);
+                        let to = made.load(Ordering::Acquire);
+                        let read = Vec::from_iter((from..to).map(|i| Motion {
+                            count: (i / held_for) as u8 % proto::BUTTON_COUNTS,
+                            ..step(i, held(i))
+                        }));
+                        from = to;
+                        assert!(shared.motions(&order, &tx, &mut path, &mut |o, path| {
+                            o.moved(&read, path)
+                        }));
+                    }
+                    done.fetch_add(1, Ordering::AcqRel);
+                });
+                s.spawn(|| {
+                    let (mut now, mut path) = (Vec::new(), Vec::new());
+                    for n in 1..=BUTTONS {
+                        let before = n * held_for;
+                        // Made right after its place, as that is taken.
+                        wait(before);
+                        let down = n % 2 == 1;
+                        let start = if down { before } else { before - held_for };
+                        let trail = spots(start as i32..before as i32);
+                        let at = spots(before as i32 - 1..before as i32)[0];
+                        let button = (BUTTON_LEFT, down, n as u8 % proto::BUTTON_COUNTS);
+                        assert!(shared.commands(&order, &tx, &mut now, &mut |o, now| {
+                            now.clear();
+                            o.before_button(button, at, before, &trail, &mut path);
+                            now.extend(path.iter().map(|&p| Cmd::Motion(p)));
+                            now.push(Cmd::Button {
+                                button: BUTTON_LEFT,
+                                down,
+                            });
+                            o.after_button(&mut path);
+                            now.extend(path.iter().map(|&p| Cmd::Motion(p)));
+                        }));
+                        pressed.store(before, Ordering::Release);
+                    }
+                    done.fetch_add(1, Ordering::AcqRel);
+                });
+            });
+            let got = std::mem::take(&mut shared.lock().1);
+            let (mut at, mut buttons, mut stroke) = (0, 0, Vec::new());
+            for x in got {
+                if x >= 0 {
+                    at = x;
+                    stroke.push(x);
+                    continue;
+                }
+                buttons += 1;
+                let place = (buttons * held_for) as i32 - 1;
+                assert_eq!(at, place, "button {buttons}, {slow:?}");
+                if x == -2 {
+                    // More only where this thread did not run for as long as
+                    // `BUTTON_WAIT`.
+                    let mut went = stroke.iter();
+                    let whole =
+                        (place - held_for as i32 + 1..=place).all(|x| went.any(|&w| w == x));
+                    assert!(whole, "to button {buttons}, {slow:?}: {stroke:?}");
+                }
+                stroke.clear();
+            }
+            assert_eq!(buttons, BUTTONS);
+        }
+    }
+
+    #[test]
+    fn a_button_is_queued_behind_an_injection_that_takes_long() {
+        let (tx, rx) = cmd_channel();
+        let shared = Shared::new(Slow(Duration::ZERO, Vec::new()), &rx);
+        let order = Mutex::new(Order::default());
+        let press = |now: &mut Vec<Cmd>, x: i32| {
+            let c = Cmd::Button {
+                button: BUTTON_LEFT,
+                down: true,
+            };
+            let start = Instant::now();
+            assert!(shared.commands(&order, &tx, now, &mut |_, now| {
+                now.clear();
+                now.extend([Cmd::Motion(Pos::new(x, 7)), c]);
+            }));
+            start.elapsed()
+        };
+        let mut now = Vec::new();
+        let (stuck_tx, stuck) = mpsc::channel();
+        let (go, go_rx) = mpsc::channel();
+        thread::scope(|s| {
+            let shared = &shared;
+            s.spawn(move || {
+                let _kept = shared.lock();
+                stuck_tx.send(()).unwrap();
+                go_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            });
+            stuck.recv().unwrap();
+            let took = press(&mut now, 1);
+            assert!(took < Duration::from_secs(5), "{took:?}");
+            go.send(()).unwrap();
+        });
+        // What comes after it stays behind it, motions too.
+        press(&mut now, 2);
+        assert!(
+            shared.motions(&order, &tx, &mut Vec::new(), &mut |_, path| {
+                path.push(Pos::new(3, 7));
+            })
+        );
+        assert_eq!(shared.lock().1, []);
+        let mut queued = Vec::from_iter(rx.try_iter());
+        {
+            let mut inner = shared.lock();
+            inner.cmds_now(&mut queued);
+            rx.applied(queued.len());
+        }
+        press(&mut now, 4);
+        assert_eq!(shared.lock().1, [1, -1, 2, -1, 3, 4, -1]);
+    }
+
+    #[test]
+    fn the_positions_kept_for_a_late_press_are_bounded() {
+        let mut o = Order::default();
+        let n = RECENT_MOST as u64 + 50;
+        taken(&mut o, &steps(0..n, true));
+        let (_, after) = button(&mut o, 1, 0..0, PRESS);
+        assert_eq!(after.len(), RECENT_MOST);
+        assert_eq!(after.last(), Some(&(n as i32 - 1)));
     }
 
     #[test]

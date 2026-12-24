@@ -1,12 +1,15 @@
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use ring::aead::LessSafeKey;
 
 use crate::crypto::{self, TAG_LEN};
 use crate::sock;
+use crate::trail::{self, Spot};
 
 const HEADER_LEN: usize = 4;
 const BODY_LEN: usize = 12;
@@ -22,8 +25,17 @@ pub const MOTION_PACKET_LEN: usize = HEADER_LEN + BODY_LEN + TAG_LEN;
 /// that does not takes only [`MOTION_PACKET_LEN`] bytes.
 pub const MOTION_FINE_PACKET_LEN: usize = MOTION_PACKET_LEN + FRAC_LEN;
 
-/// The longest motion datagram.
-pub const MOTION_PACKET_MAX: usize = MOTION_FINE_PACKET_LEN;
+/// The longest motion datagram: one of a stroke, sent while a button is held
+/// to a client whose keepalives carry [`KEEPALIVE_STROKES`]:
+/// `seq:u32 | encrypted(t_us:u32 | x:i32 | y:i32 | fx:u8 | fy:u8 | trail) | tag:[u8;16]`.
+/// The trail (see [`crate::trail`]) holds the positions numbered just before
+/// `seq`, for those lost on the way, and is a byte at least, so the length
+/// tells it from the other two. It is cut so that the datagram fits in one
+/// packet on any network.
+pub const MOTION_PACKET_MAX: usize = 1200;
+
+/// The most bytes of a trail in a datagram.
+const TRAIL_ROOM: usize = MOTION_PACKET_MAX - MOTION_FINE_PACKET_LEN;
 
 /// How many parts a pixel is cut into for the fractions of a position.
 pub const SUBPIXELS: i32 = 256;
@@ -38,16 +50,41 @@ pub type Frac = (u8, u8);
 /// only checks that a keepalive is authentic and learns where it came from.
 pub const KEEPALIVE_FRACTIONS: i32 = 1;
 
+/// Bit of the `x` of a keepalive: the client takes `Msg::ButtonAt` and the
+/// datagrams of a stroke (see [`MOTION_PACKET_MAX`]). A server up to 0.3.2
+/// looks only at [`KEEPALIVE_FRACTIONS`].
+pub const KEEPALIVE_STROKES: i32 = 2;
+
 /// Absolute cursor position in client screen pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Motion {
     pub seq: u32,
+    /// `seq` extended past its wraps: the number of the position.
+    pub index: u64,
     /// Sender clock in microseconds, wraps every ~71 minutes.
     pub t_us: u32,
     pub x: i32,
     pub y: i32,
     /// Past (x, y); (0, 0) from a [`MOTION_PACKET_LEN`] datagram.
     pub frac: Frac,
+    /// The sender held a button down: from a datagram of a stroke.
+    pub held: bool,
+    /// Of a stroke: how many buttons had gone down or up when the position
+    /// was made, as `Msg::ButtonAt` counts them.
+    pub count: u8,
+}
+
+/// What a datagram carries besides its position.
+#[derive(Debug, Clone, Copy)]
+pub enum Form<'a> {
+    /// Nothing, the fractions dropped: [`MOTION_PACKET_LEN`].
+    Whole,
+    /// The fractions: [`MOTION_FINE_PACKET_LEN`].
+    Fine,
+    /// The fractions, the [`Motion::count`] and the positions numbered just
+    /// before it with the same count, oldest first and none left out: as
+    /// many of the newest as fit.
+    Stroke(u8, &'a [Spot]),
 }
 
 /// Key for one direction of the motion channel, obtained from a [`crate::Conn`].
@@ -83,6 +120,43 @@ impl MotionKey {
         frac: Frac,
     ) -> [u8; MOTION_FINE_PACKET_LEN] {
         self.seal_body(index, t_us, x, y, Some(frac))
+    }
+
+    /// [`MotionKey::seal_fine`] with the count and the positions numbered
+    /// just before `index` (see [`Form::Stroke`]): at most
+    /// [`MOTION_PACKET_MAX`] bytes.
+    pub fn seal_stroke(
+        &self,
+        index: u64,
+        t_us: u32,
+        at: Spot,
+        count: u8,
+        trail: &[Spot],
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        self.seal_stroke_into(index, t_us, at, (count, trail), &mut buf);
+        buf
+    }
+
+    /// [`MotionKey::seal_stroke`] into `buf`, whatever is in it.
+    fn seal_stroke_into(
+        &self,
+        index: u64,
+        t_us: u32,
+        at: Spot,
+        (count, trail): (u8, &[Spot]),
+        buf: &mut Vec<u8>,
+    ) {
+        let header = (index as u32).to_be_bytes();
+        buf.clear();
+        buf.extend_from_slice(&header);
+        buf.extend_from_slice(&t_us.to_be_bytes());
+        buf.extend_from_slice(&at.x.to_be_bytes());
+        buf.extend_from_slice(&at.y.to_be_bytes());
+        buf.extend_from_slice(&[at.frac.0, at.frac.1]);
+        trail::put(buf, at, count, trail, TRAIL_ROOM);
+        crypto::seal(&self.0, index, &header, buf, HEADER_LEN)
+            .expect("sealing a short buffer cannot fail");
     }
 
     fn seal_body<const N: usize>(
@@ -128,11 +202,27 @@ pub enum MotionDrop {
 pub struct MotionFilter {
     key: MotionKey,
     highest: Option<u64>,
+    /// See [`MotionFilter::passed`].
+    passed: Vec<Motion>,
+    /// Kept from datagram to datagram.
+    spots: Vec<Spot>,
 }
 
 impl MotionFilter {
     pub fn new(key: MotionKey) -> Self {
-        Self { key, highest: None }
+        Self {
+            key,
+            highest: None,
+            passed: Vec::new(),
+            spots: Vec::new(),
+        }
+    }
+
+    /// The positions between the packet accepted before the last one and
+    /// the last one, as far as its trail holds them: lost, or late (then
+    /// stale when they come). Oldest first, each once.
+    pub fn passed(&self) -> &[Motion] {
+        &self.passed
     }
 
     /// Index of the newest accepted packet.
@@ -156,18 +246,29 @@ impl MotionFilter {
         }
     }
 
-    /// Opens a [`MOTION_PACKET_LEN`] or a [`MOTION_FINE_PACKET_LEN`] datagram.
+    /// Opens a [`MOTION_PACKET_LEN`] or a [`MOTION_FINE_PACKET_LEN`]
+    /// datagram, or a longer one of a stroke, up to [`MOTION_PACKET_MAX`].
     pub fn open(&mut self, packet: &[u8]) -> Result<Motion, MotionDrop> {
-        if packet.len() != MOTION_PACKET_LEN && packet.len() != MOTION_FINE_PACKET_LEN {
-            return Err(MotionDrop::Malformed);
+        match packet.len() {
+            MOTION_PACKET_LEN | MOTION_FINE_PACKET_LEN => {
+                self.open_in(packet, &mut [0; BODY_LEN + FRAC_LEN + TAG_LEN])
+            }
+            n if n > MOTION_FINE_PACKET_LEN && n <= MOTION_PACKET_MAX => {
+                self.open_in(packet, &mut [0; MOTION_PACKET_MAX])
+            }
+            _ => Err(MotionDrop::Malformed),
         }
+    }
+
+    /// [`MotionFilter::open`] for a datagram of a length checked, with room
+    /// in `body` for what follows its header.
+    fn open_in(&mut self, packet: &[u8], body: &mut [u8]) -> Result<Motion, MotionDrop> {
         let header = [packet[0], packet[1], packet[2], packet[3]];
         let seq = u32::from_be_bytes(header);
         let index = self.index_of(seq);
         if self.highest.is_some_and(|h| index <= h) {
             return Err(MotionDrop::Stale);
         }
-        let mut body = [0u8; BODY_LEN + FRAC_LEN + TAG_LEN];
         let body = &mut body[..packet.len() - HEADER_LEN];
         body.copy_from_slice(&packet[HEADER_LEN..]);
         let plain =
@@ -177,13 +278,45 @@ impl MotionFilter {
             BODY_LEN => (0, 0),
             _ => (plain[BODY_LEN], plain[BODY_LEN + 1]),
         };
-        let m = Motion {
+        let trail = plain.get(BODY_LEN + FRAC_LEN..).unwrap_or_default();
+        let mut m = Motion {
             seq,
+            index,
             t_us: u32::from_be_bytes(word(0)),
             x: i32::from_be_bytes(word(4)),
             y: i32::from_be_bytes(word(8)),
             frac,
+            held: !trail.is_empty(),
+            count: 0,
         };
+        self.spots.clear();
+        if m.held {
+            let at = Spot {
+                x: m.x,
+                y: m.y,
+                frac,
+            };
+            m.count = trail::take(trail, at, &mut self.spots).map_err(|_| MotionDrop::Malformed)?;
+            if self.spots.len() as u64 > index {
+                return Err(MotionDrop::Malformed);
+            }
+        }
+        let first = index - self.spots.len() as u64;
+        let known = self.highest.map_or(0, |h| h + 1);
+        self.passed.clear();
+        self.passed.extend(
+            (first..index)
+                .zip(&self.spots)
+                .filter(|(i, _)| *i >= known)
+                .map(|(i, s)| Motion {
+                    seq: i as u32,
+                    index: i,
+                    x: s.x,
+                    y: s.y,
+                    frac: s.frac,
+                    ..m
+                }),
+        );
         self.highest = Some(index);
         Ok(m)
     }
@@ -194,7 +327,13 @@ pub struct MotionSender {
     socket: UdpSocket,
     peer: SocketAddr,
     key: MotionKey,
-    next: u64,
+    /// The number of the next position (see [`MotionSender::numbers`]).
+    next: Arc<AtomicU64>,
+    /// No datagram went out under this number or a later one: its nonce is
+    /// free.
+    free: u64,
+    /// The datagram of a stroke, kept so that one allocates nothing.
+    stroke: Vec<u8>,
     start: Instant,
     source: Option<IpAddr>,
     source_failed: Option<(IpAddr, io::Error)>,
@@ -206,7 +345,9 @@ impl MotionSender {
             socket,
             peer,
             key,
-            next: 0,
+            next: Arc::default(),
+            free: 0,
+            stroke: Vec::with_capacity(MOTION_PACKET_MAX),
             start: Instant::now(),
             source: None,
             source_failed: None,
@@ -235,13 +376,44 @@ impl MotionSender {
         &self.socket
     }
 
+    /// The number of the next position. Whoever numbers a position before
+    /// it can be sent takes the number here, adding one, and sends it with
+    /// [`MotionSender::send_as`].
+    pub fn numbers(&self) -> Arc<AtomicU64> {
+        self.next.clone()
+    }
+
+    /// Sends `at` as position number `index`, which was taken from
+    /// [`MotionSender::numbers`]. Refused when that number or a later one
+    /// went out before: no nonce is used twice.
+    pub fn send_as(&mut self, index: u64, at: Spot, form: Form<'_>) -> io::Result<()> {
+        if index < self.free {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a later position went out before",
+            ));
+        }
+        self.free = index + 1;
+        let t_us = self.start.elapsed().as_micros() as u32;
+        match form {
+            Form::Whole => self.send_packet(&self.key.seal(index, t_us, at.x, at.y)),
+            Form::Fine => self.send_packet(&self.key.seal_fine(index, t_us, at.x, at.y, at.frac)),
+            Form::Stroke(count, trail) => {
+                let mut packet = std::mem::take(&mut self.stroke);
+                self.key
+                    .seal_stroke_into(index, t_us, at, (count, trail), &mut packet);
+                let sent = self.send_packet(&packet);
+                self.stroke = packet;
+                sent
+            }
+        }
+    }
+
     /// Sends the absolute position (x, y) and returns the `seq` used.
     pub fn send(&mut self, x: i32, y: i32) -> io::Result<u32> {
-        let index = self.next;
-        self.next += 1;
-        let t_us = self.start.elapsed().as_micros() as u32;
-        let packet = self.key.seal(index, t_us, x, y);
-        self.send_packet(&packet)?;
+        let index = self.next.fetch_add(1, Ordering::Relaxed);
+        let at = Spot { x, y, frac: (0, 0) };
+        self.send_as(index, at, Form::Whole)?;
         Ok(index as u32)
     }
 
@@ -249,11 +421,8 @@ impl MotionSender {
     /// [`MOTION_FINE_PACKET_LEN`] datagram: only for a client that takes
     /// them (see [`KEEPALIVE_FRACTIONS`]).
     pub fn send_fine(&mut self, x: i32, y: i32, frac: Frac) -> io::Result<u32> {
-        let index = self.next;
-        self.next += 1;
-        let t_us = self.start.elapsed().as_micros() as u32;
-        let packet = self.key.seal_fine(index, t_us, x, y, frac);
-        self.send_packet(&packet)?;
+        let index = self.next.fetch_add(1, Ordering::Relaxed);
+        self.send_as(index, Spot { x, y, frac }, Form::Fine)?;
         Ok(index as u32)
     }
 
@@ -324,6 +493,12 @@ impl MotionReceiver {
                 None
             }
         }
+    }
+
+    /// The positions the trail of the last datagram accepted made up for
+    /// (see [`MotionFilter::passed`]).
+    pub fn passed(&self) -> &[Motion] {
+        self.filter.passed()
     }
 
     /// Late or duplicate datagrams dropped so far.
@@ -413,10 +588,13 @@ mod tests {
             f.open(&k.seal_fine(7, 9, -3, 4, (1, 255))),
             Ok(Motion {
                 seq: 7,
+                index: 7,
                 t_us: 9,
                 x: -3,
                 y: 4,
-                frac: (1, 255)
+                frac: (1, 255),
+                held: false,
+                count: 0
             })
         );
         // A whole datagram has no fractions; both kinds share the window.
@@ -424,10 +602,13 @@ mod tests {
             f.open(&k.seal(8, 1, 5, 6)),
             Ok(Motion {
                 seq: 8,
+                index: 8,
                 t_us: 1,
                 x: 5,
                 y: 6,
-                frac: (0, 0)
+                frac: (0, 0),
+                held: false,
+                count: 0
             })
         );
         assert_eq!(
@@ -496,10 +677,13 @@ mod tests {
             f.open(&p5).unwrap(),
             Motion {
                 seq: 5,
+                index: 5,
                 t_us: 0,
                 x: 50,
                 y: 51,
-                frac: (0, 0)
+                frac: (0, 0),
+                held: false,
+                count: 0
             }
         );
         assert_eq!(f.open(&p5), Err(MotionDrop::Stale));
@@ -554,5 +738,127 @@ mod tests {
             Err(MotionDrop::Stale)
         );
         assert_eq!(f.highest(), Some(1 << 32 | 3));
+    }
+
+    fn spot(x: i32, y: i32, frac: Frac) -> Spot {
+        Spot { x, y, frac }
+    }
+
+    fn whole(xs: std::ops::Range<i32>) -> Vec<Spot> {
+        xs.map(|x| spot(x, 7, (0, 0))).collect()
+    }
+
+    fn passed(f: &MotionFilter) -> Vec<(u64, i32)> {
+        f.passed().iter().map(|m| (m.index, m.x)).collect()
+    }
+
+    #[test]
+    fn a_stroke_makes_up_for_what_was_lost_and_only_that() {
+        let k = key(1);
+        let mut f = MotionFilter::new(k.clone());
+        f.open(&k.seal_stroke(10, 0, spot(10, 7, (0, 0)), 3, &[]))
+            .unwrap();
+        // 11 and 12 are lost: 13 brings them, and 10, which is known.
+        let m = f
+            .open(&k.seal_stroke(13, 0, spot(13, 7, (0, 0)), 3, &whole(10..13)))
+            .unwrap();
+        assert_eq!((m.index, m.x, m.held, m.count), (13, 13, true, 3));
+        assert_eq!(passed(&f), [(11, 11), (12, 12)]);
+        assert!(f.passed().iter().all(|p| p.held && p.count == 3));
+        // Late, 12 is stale; nothing goes in twice.
+        assert_eq!(
+            f.open(&k.seal_stroke(12, 0, spot(12, 7, (0, 0)), 3, &whole(10..12))),
+            Err(MotionDrop::Stale)
+        );
+        f.open(&k.seal_stroke(14, 0, spot(14, 7, (0, 0)), 3, &whole(10..14)))
+            .unwrap();
+        assert_eq!(passed(&f), []);
+        // One without a button held says so and brings nothing.
+        let m = f.open(&k.seal(20, 0, 20, 7)).unwrap();
+        assert!(!m.held);
+        assert_eq!(passed(&f), []);
+    }
+
+    #[test]
+    fn a_stroke_goes_on_past_the_wrap_of_seq() {
+        let k = key(1);
+        let mut f = MotionFilter::new(k.clone());
+        let last = u64::from(u32::MAX);
+        f.open(&k.seal(last - 1, 0, 0, 7)).unwrap();
+        let m = f
+            .open(&k.seal_stroke(last + 3, 0, spot(4, 7, (0, 0)), 3, &whole(-1..4)))
+            .unwrap();
+        assert_eq!((m.seq, m.index), (2, last + 3));
+        assert_eq!(passed(&f), [(last, 1), (last + 1, 2), (last + 2, 3)]);
+        assert_eq!(f.passed()[1].seq, 0);
+    }
+
+    #[test]
+    fn a_long_trail_is_cut_to_the_newest_that_fit() {
+        let k = key(1);
+        let far: Vec<Spot> = (0..2000)
+            .map(|i| spot(i * 1000, -i * 1000, (i as u8, 3)))
+            .collect();
+        let p = k.seal_stroke(5000, 0, spot(0, 0, (0, 0)), 3, &far);
+        assert!(p.len() <= MOTION_PACKET_MAX, "{}", p.len());
+        assert!(p.len() > MOTION_PACKET_MAX - 20, "{}", p.len());
+        let mut f = MotionFilter::new(k);
+        f.open(&p).unwrap();
+        let n = f.passed().len();
+        assert!(n > 100, "{n}");
+        let got: Vec<Spot> = f.passed().iter().map(|m| spot(m.x, m.y, m.frac)).collect();
+        assert_eq!(got, far[far.len() - n..]);
+        assert_eq!(f.passed()[0].index, 5000 - n as u64);
+    }
+
+    #[test]
+    fn a_broken_stroke_is_refused_and_moves_nothing_on() {
+        let k = key(1);
+        let mut f = MotionFilter::new(k.clone());
+        f.open(&k.seal(1, 0, 1, 7)).unwrap();
+        let p = k.seal_stroke(9, 0, spot(9, 7, (0, 0)), 3, &whole(2..9));
+        for n in 0..p.len() {
+            assert!(f.open(&p[..n]).is_err(), "cut to {n}");
+        }
+        let long = vec![0; MOTION_PACKET_MAX + 1];
+        assert_eq!(f.open(&long), Err(MotionDrop::Malformed));
+        assert_eq!(f.open(&long[1..]), Err(MotionDrop::Stale));
+        let mut bad = p.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert_eq!(f.open(&bad), Err(MotionDrop::BadTag));
+        // Sealed with the key, but more positions than were ever numbered,
+        // or a trail that does not end where it should.
+        assert_eq!(
+            f.open(&k.seal_stroke(2, 0, spot(9, 7, (0, 0)), 3, &whole(0..9))),
+            Err(MotionDrop::Malformed)
+        );
+        let header = 9u32.to_be_bytes();
+        let mut cut = header.to_vec();
+        cut.extend_from_slice(&[0; BODY_LEN + FRAC_LEN]);
+        cut.extend_from_slice(&[0, 0x80]);
+        crypto::seal(&k.0, 9, &header, &mut cut, HEADER_LEN).unwrap();
+        assert_eq!(f.open(&cut), Err(MotionDrop::Malformed));
+        assert_eq!((f.highest(), f.passed().len()), (Some(1), 0));
+        assert!(f.open(&p).is_ok());
+    }
+
+    #[test]
+    fn a_number_goes_out_once() {
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = rx.local_addr().unwrap();
+        let mut tx = MotionSender::new(UdpSocket::bind("127.0.0.1:0").unwrap(), to, key(1));
+        let numbers = tx.numbers();
+        let at = spot(1, 2, (0, 0));
+        let (a, b) = (
+            numbers.fetch_add(1, Ordering::Relaxed),
+            numbers.fetch_add(1, Ordering::Relaxed),
+        );
+        tx.send_as(b, at, Form::Whole).unwrap();
+        for used in [a, b] {
+            let e = tx.send_as(used, at, Form::Stroke(0, &[])).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        }
+        assert_eq!(tx.send(3, 4).unwrap(), 2);
+        assert_eq!(numbers.load(Ordering::Relaxed), 3);
     }
 }
