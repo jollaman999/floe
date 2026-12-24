@@ -859,7 +859,7 @@ fn read_selection(s: &Shared, mime: &str, limit: usize) -> io::Result<Vec<u8>> {
 // ---- pipes ----
 
 const POLLIN: i16 = 1;
-const POLLOUT: i16 = 4;
+pub(crate) const POLLOUT: i16 = 4;
 /// Writes of at most this many bytes to a pipe that polls writable do not
 /// block.
 const PIPE_BUF: usize = 4096;
@@ -876,7 +876,7 @@ unsafe extern "C" {
 }
 
 /// Waits for `fd` to be ready for `events`; false on timeout.
-fn ready(fd: &impl AsRawFd, events: i16, wait: Duration) -> io::Result<bool> {
+pub(crate) fn ready(fd: &impl AsRawFd, events: i16, wait: Duration) -> io::Result<bool> {
     let mut pfd = PollFd {
         fd: fd.as_raw_fd(),
         events,

@@ -1,5 +1,15 @@
 //! wlroots injector (Sway, Hyprland, river, Wayfire): the compositor's own
-//! virtual input protocols, on a thread of its own.
+//! virtual input protocols, on two threads of its own.
+//!
+//! The `inject` thread blocks on the commands and injects each batch as soon
+//! as it arrives; the motion thread injects motion itself (see
+//! `DirectMotion`). The `wayland` thread sleeps in `poll` on the Wayland
+//! socket and on a [`Wake`], and reads the compositor's events. They share
+//! the connection under a lock. Neither wakes up while nothing happens.
+//!
+//! A compositor that does not read for a moment lets the socket fill up.
+//! Input is then kept on this side, only the newest position of moves in a
+//! row, and the `wayland` thread sends it once the socket takes more.
 //!
 //! These desktops have no RemoteDesktop portal with libei, so input goes in
 //! through `zwlr_virtual_pointer_v1` (absolute motion over the whole output
@@ -17,18 +27,21 @@
 //!
 //! The clipboard is shared through data-control (see `clip::wlr`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{ErrorKind, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use proto::SUBPIXELS;
 use proto::status::Status;
+use proto::wake::Wake;
+use rustix::event::{PollFd, PollFlags, poll};
 use wayland_client::backend::WaylandError;
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat};
@@ -44,14 +57,33 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 use crate::ClientError;
 use crate::cliplink::ClipLink;
 use crate::inject::{
-    Cmd, CmdReceiver, Ignored, InputCost, MoveNow, Op, Pos, Rect, Screen, Shared, State,
+    Cmd, CmdReceiver, CmdSender, Ignored, InputCost, MoveNow, Op, Pos, Rect, Screen, Shared, State,
     cmd_channel, coalesce,
 };
 use crate::portal;
 use crate::session::{Event, InjectorHandle};
 
-const POLL: Duration = Duration::from_millis(10);
 const STATS_EVERY: Duration = Duration::from_secs(1);
+/// Most bytes of requests written and not taken by the socket. Up to 1.22
+/// the buffer of libwayland has 4096 bytes, and a request with no room there
+/// while the socket is full breaks the connection; in newer ones it grows
+/// without limit, and what the socket does not take is to stay in
+/// [`Injector::pending`]. The rest is for `wl_seat.get_keyboard`, the one
+/// request not counted (once, 12 bytes).
+const BUFFER: usize = 4096 - 12;
+/// Bytes of the requests that bind an output, let one go and set a keymap
+/// with its modifiers.
+const OUTPUT_ADD: usize = 52;
+const OUTPUT_DROP: usize = 16;
+const KEYMAP_SET: usize = 40;
+/// A socket that is writable takes a full [`BUFFER`]. After this many
+/// refusals in a row from one, the connection is broken: libwayland repeats
+/// the error of a request it had no room for, which is the same one as for a
+/// full socket.
+const REFUSALS: u32 = 8;
+/// Longest wait, once the command senders are gone, for a compositor that
+/// does not read to take the last input (the release of what is held).
+const LAST_WAIT: Duration = Duration::from_secs(1);
 const NOTCH: i32 = proto::WHEEL_DELTA;
 /// What one wheel notch scrolls, in `wl_pointer.axis` units (as libinput).
 const NOTCH_AXIS: f64 = 15.0;
@@ -113,16 +145,56 @@ fn missing_globals(globals: &GlobalList) -> Vec<&'static str> {
     })
 }
 
-/// Connects to the compositor and starts the injector thread. The first
-/// screen layout is sent as [`Event::Screen`] before this returns. The thread
-/// ends when every command sender is dropped, after applying what was queued.
+/// Connects to the compositor and starts the injector threads. The first
+/// screen layout is sent as [`Event::Screen`] before this returns. The
+/// returned thread ends when every command sender is dropped, after applying
+/// what was queued, and once the `wayland` thread has ended.
 pub(crate) fn start(
     events: Sender<Event>,
     status: Arc<Status>,
 ) -> Result<(InjectorHandle, JoinHandle<()>), ClientError> {
+    let conn = Connection::connect_to_env()
+        .map_err(|e| ClientError::Injector(format!("Wayland display: {e}")))?;
+    let injector = open(conn, events, status)?;
+    let clip = match clip::wlr::WlrClipboard::new()
+        .map_err(|e| e.to_string())
+        .and_then(|cb| {
+            let protocol = cb.protocol();
+            ClipLink::start(Box::new(cb))
+                .map(|l| (l, protocol))
+                .map_err(|e| e.to_string())
+        }) {
+        Ok((link, protocol)) => {
+            log(format!("clipboard shared through {protocol}"));
+            Some(Arc::new(link))
+        }
+        Err(e) => {
+            log(format!("clipboard not shared: {e}"));
+            None
+        }
+    };
+    let screen = injector.state.screen().clone();
+    let _ = injector.events.send(Event::Screen(screen));
+    let (cmds, direct, thread) = spawn(injector)?;
+    Ok((
+        InjectorHandle {
+            cmds,
+            clip,
+            direct: Some(direct),
+        },
+        thread,
+    ))
+}
+
+/// Takes the seat, the outputs and the keymap of the compositor on `conn`,
+/// and makes the virtual pointer and keyboard.
+fn open(
+    conn: Connection,
+    events: Sender<Event>,
+    status: Arc<Status>,
+) -> Result<Injector, ClientError> {
     let fail =
         |what: &str, e: &dyn std::fmt::Display| ClientError::Injector(format!("{what}: {e}"));
-    let conn = Connection::connect_to_env().map_err(|e| fail("Wayland display", &e))?;
     let (globals, mut queue) =
         registry_queue_init::<Wl>(&conn).map_err(|e| fail("Wayland registry", &e))?;
     let missing = missing_globals(&globals);
@@ -146,6 +218,8 @@ pub(crate) fn start(
         keymap: None,
         keymap_new: false,
         outputs_changed: false,
+        found: VecDeque::new(),
+        gone: Vec::new(),
     };
     for g in globals.contents().clone_list() {
         if g.interface == "wl_output" {
@@ -190,62 +264,78 @@ pub(crate) fn start(
             "no xdg-output"
         }
     ));
-    let clip = match clip::wlr::WlrClipboard::new()
-        .map_err(|e| e.to_string())
-        .and_then(|cb| {
-            let protocol = cb.protocol();
-            ClipLink::start(Box::new(cb))
-                .map(|l| (l, protocol))
-                .map_err(|e| e.to_string())
-        }) {
-        Ok((link, protocol)) => {
-            log(format!("clipboard shared through {protocol}"));
-            Some(Arc::new(link))
-        }
-        Err(e) => {
-            log(format!("clipboard not shared: {e}"));
-            None
-        }
-    };
-    let _ = events.send(Event::Screen(screen.clone()));
+    let wake = Arc::new(Wake::new().map_err(|e| fail("eventfd", &e))?);
+    Ok(Injector {
+        conn,
+        queue,
+        wl,
+        pointer,
+        keyboard,
+        mods: Mods::new(&keymap),
+        keymap,
+        state: State::new(screen),
+        wheel: Wheel::default(),
+        events,
+        status,
+        moves: 0,
+        coalesced: 0,
+        stats_at: Instant::now(),
+        ignored_logged: Ignored::default(),
+        ops: Vec::new(),
+        places: Vec::new(),
+        pending: VecDeque::new(),
+        unsent: 0,
+        full: false,
+        refused: 0,
+        wake,
+    })
+}
+
+/// Starts the threads of `injector`: its commands, the way in for the motion
+/// thread, and the thread to join.
+#[allow(clippy::type_complexity)]
+fn spawn(
+    injector: Injector,
+) -> std::io::Result<(CmdSender, Arc<Shared<Injector>>, JoinHandle<()>)> {
     let (tx, rx) = cmd_channel();
-    let shared = Arc::new(Shared::new(
-        Injector {
-            _conn: conn,
-            queue,
-            wl,
-            pointer,
-            keyboard,
-            mods: Mods::new(&keymap),
-            keymap,
-            state: State::new(screen),
-            wheel: Wheel::default(),
-            events,
-            status,
-            moves: 0,
-            coalesced: 0,
-            stats_at: Instant::now(),
-            ignored_logged: Ignored::default(),
-            places: Vec::new(),
-        },
-        &rx,
-    ));
+    let (conn, wake) = (injector.conn.clone(), injector.wake.clone());
+    let events = injector.events.clone();
+    let shared = Arc::new(Shared::new(injector, &rx));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (wl_shared, wl_wake, wl_stop) = (shared.clone(), wake.clone(), stop.clone());
+    let wl_events = events.clone();
     let direct = shared.clone();
     let thread = thread::Builder::new()
         .name("inject".into())
         .spawn(move || {
             proto::prio::raise_current_thread("inject");
+            let reading = thread::Builder::new()
+                .name("wayland".into())
+                .spawn(move || {
+                    proto::prio::raise_current_thread("wayland");
+                    if let Some(why) = watch(&wl_shared, &conn, &wl_wake, &wl_stop) {
+                        let _ = wl_events.send(Event::InjectorFailed(why));
+                    }
+                });
+            let reading = match reading {
+                Ok(t) => t,
+                Err(e) => {
+                    let _ = events.send(Event::InjectorFailed(format!("wayland thread: {e}")));
+                    return;
+                }
+            };
             let why = run(&shared, &rx);
-            let _ = shared.lock().events.send(Event::InjectorFailed(why));
+            // The `wayland` thread sends what is left, unless it ended.
+            let end = Instant::now() + LAST_WAIT;
+            while shared.lock().full && !reading.is_finished() && Instant::now() < end {
+                thread::sleep(Duration::from_millis(5));
+            }
+            stop.store(true, Ordering::Release);
+            wake.wake();
+            let _ = reading.join();
+            let _ = events.send(Event::InjectorFailed(why));
         })?;
-    Ok((
-        InjectorHandle {
-            cmds: tx,
-            clip,
-            direct: Some(direct),
-        },
-        thread,
-    ))
+    Ok((tx, direct, thread))
 }
 
 /// Gives `keyboard` the keymap `text` (NUL-terminated, as `wl_keyboard`
@@ -684,6 +774,10 @@ struct Wl {
     keymap: Option<Vec<u8>>,
     keymap_new: bool,
     outputs_changed: bool,
+    /// Outputs that came and are not bound yet, and those that went and are
+    /// not let go yet: that takes requests, which wait for room.
+    found: VecDeque<(wl_registry::WlRegistry, u32, u32)>,
+    gone: Vec<Output>,
 }
 
 impl Wl {
@@ -738,23 +832,19 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Wl {
         event: wl_registry::Event,
         _: &GlobalListContents,
         _: &Connection,
-        qh: &QueueHandle<Self>,
+        _: &QueueHandle<Self>,
     ) {
         match event {
             wl_registry::Event::Global {
                 name,
                 interface,
                 version,
-            } if interface == "wl_output" => wl.add_output(registry, name, version, qh),
+            } if interface == "wl_output" => wl.found.push_back((registry.clone(), name, version)),
             wl_registry::Event::GlobalRemove { name } => {
+                wl.found.retain(|(_, n, _)| *n != name);
                 if let Some(i) = wl.outputs.iter().position(|o| o.global == name) {
                     let o = wl.outputs.remove(i);
-                    if let Some(x) = o.xdg {
-                        x.destroy();
-                    }
-                    if o.wl.version() >= 3 {
-                        o.wl.release();
-                    }
+                    wl.gone.push(o);
                     wl.outputs_changed = true;
                 }
             }
@@ -896,8 +986,7 @@ fn now_ms() -> u32 {
 }
 
 struct Injector {
-    /// Kept open for the proxies below.
-    _conn: Connection,
+    conn: Connection,
     queue: EventQueue<Wl>,
     wl: Wl,
     pointer: zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
@@ -913,8 +1002,23 @@ struct Injector {
     coalesced: u64,
     stats_at: Instant,
     ignored_logged: Ignored,
-    /// Kept from path to path, so a path allocates nothing.
+    /// Kept from batch to batch and path to path, so they allocate nothing.
+    ops: Vec<Op>,
     places: Vec<Pos>,
+    /// Operations not written to the connection yet, in order, with when
+    /// they came ([`now_ms`]); empty unless `full`. A scroll in it is whole
+    /// notches.
+    pending: VecDeque<(u32, Op)>,
+    /// Most bytes the library may still hold; at most [`BUFFER`].
+    unsent: usize,
+    /// The socket did not take everything written: the compositor is not
+    /// reading. Until the `wayland` thread has it all sent, input waits in
+    /// `pending`.
+    full: bool,
+    /// Flushes in a row that a writable socket refused (see [`REFUSALS`]).
+    refused: u32,
+    /// Wakes the `wayland` thread, to wait for room in the socket or to end.
+    wake: Arc<Wake>,
 }
 
 /// The `inject` thread: runs until the connection side goes away or the
@@ -922,44 +1026,173 @@ struct Injector {
 fn run(shared: &Shared<Injector>, rx: &CmdReceiver) -> String {
     let mut batch = Vec::new();
     loop {
-        let first = rx.recv_timeout(POLL);
-        let mut inj = shared.lock();
+        // Waits without limit unless a rate line is due.
+        let due = shared.lock().stats_due();
+        let first = match due {
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            Some(left) => rx.recv_timeout(left),
+        };
         match first {
             Ok(c) => {
                 batch.push(c);
                 batch.extend(rx.try_iter());
             }
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => {
-                let _ = inj.queue.flush();
-                return "stopped".into();
-            }
+            Err(RecvTimeoutError::Disconnected) => return "stopped".into(),
         }
+        let mut inj = shared.lock();
+        inj.start_window();
         let received = batch.len();
-        let step = inj.step(&mut batch);
+        let applied = inj.apply(&mut batch);
         rx.applied(received);
         batch.clear();
-        if let Err(why) = step {
+        if let Err(why) = applied {
             return why;
+        }
+        inj.log_stats();
+    }
+}
+
+/// The `wayland` thread: reads the compositor's events, and sends what waits
+/// for room in the socket. Runs until the `inject` thread ends (`None`) or
+/// the Wayland connection breaks (`Some(why)`).
+fn watch(
+    shared: &Shared<Injector>,
+    conn: &Connection,
+    wake: &Wake,
+    stop: &AtomicBool,
+) -> Option<String> {
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
+        let full = {
+            let mut inj = shared.lock();
+            if let Err(why) = inj.step() {
+                return Some(why);
+            }
+            inj.full
+        };
+        if let Err(e) = wait(conn, wake, full) {
+            return Some(format!("Wayland poll: {e}"));
         }
     }
 }
 
+/// Blocks until the compositor sent something (or went away), a wake came
+/// or, with `room`, the socket takes more.
+fn wait(conn: &Connection, wake: &Wake, room: bool) -> std::io::Result<()> {
+    let fd = conn.as_fd();
+    if !room {
+        return wake.wait(fd, None).map(|_| ());
+    }
+    let mut fds = [
+        PollFd::new(&fd, PollFlags::IN | PollFlags::OUT),
+        PollFd::new(wake, PollFlags::IN),
+    ];
+    match poll(&mut fds, None) {
+        Ok(_) | Err(rustix::io::Errno::INTR) => {}
+        Err(e) => return Err(e.into()),
+    }
+    // Uses up a wake that came.
+    wake.wait(fd, Some(Duration::ZERO)).map(|_| ())
+}
+
+fn writable(conn: &Connection) -> bool {
+    let fd = conn.as_fd();
+    let mut fds = [PollFd::new(&fd, PollFlags::OUT)];
+    poll(&mut fds, Some(&Default::default())).is_ok_and(|n| n > 0)
+}
+
+/// Bytes of the requests [`Injector::write`] makes for `op`, at most.
+fn size(op: &Op) -> usize {
+    match op {
+        Op::MoveTo { .. } => 28 + 8,
+        Op::Button { .. } => 20 + 8,
+        Op::Scroll { dx, dy } => 12 + 24 * (usize::from(*dx != 0) + usize::from(*dy != 0)) + 8,
+        // With the modifiers.
+        Op::Key { .. } => 20 + 24,
+    }
+}
+
 impl Injector {
-    /// What the `inject` thread does each time it wakes up: reads the
-    /// compositor's events, then applies `batch`.
-    fn step(&mut self, batch: &mut Vec<Cmd>) -> Result<(), String> {
+    /// What the `wayland` thread does each time it wakes up: reads the
+    /// compositor's events and sends what waits for room in the socket.
+    fn step(&mut self) -> Result<(), String> {
         self.read_wayland()?;
-        self.check_keymap();
         self.check_screen();
-        if !batch.is_empty() {
-            self.apply(batch);
+        if self.full {
+            self.flush()?;
         }
-        if let Err(e) = self.queue.flush() {
-            return Err(format!("Wayland connection: {e}"));
+        self.check_outputs()?;
+        self.check_keymap()?;
+        self.send_pending()
+    }
+
+    /// Hands what is written to the compositor. A socket with no room is no
+    /// error: the library keeps the rest, and the `wayland` thread goes on
+    /// once there is room.
+    fn flush(&mut self) -> Result<(), String> {
+        match self.queue.flush() {
+            Ok(()) => {
+                self.unsent = 0;
+                self.full = false;
+                self.refused = 0;
+            }
+            Err(WaylandError::Io(e)) if e.kind() == ErrorKind::WouldBlock => {
+                if writable(&self.conn) {
+                    self.refused += 1;
+                    if self.refused >= REFUSALS {
+                        return Err("Wayland connection: a request found no room".into());
+                    }
+                } else {
+                    self.refused = 0;
+                }
+                if !self.full {
+                    self.full = true;
+                    self.wake.wake();
+                }
+            }
+            Err(e) => return Err(format!("Wayland connection: {e}")),
         }
-        self.log_stats();
         Ok(())
+    }
+
+    /// Queues `op` behind what waits. While the socket is full, a move
+    /// replaces the move right before it.
+    fn queue_op(&mut self, t: u32, op: Op) {
+        if self.full
+            && matches!(op, Op::MoveTo { .. })
+            && let Some(last @ (_, Op::MoveTo { .. })) = self.pending.back_mut()
+        {
+            *last = (t, op);
+            return;
+        }
+        self.pending.push_back((t, op));
+    }
+
+    /// Whether requests of `bytes` may be written now; counts them.
+    fn reserve(&mut self, bytes: usize) -> Result<bool, String> {
+        if !self.full && self.unsent + bytes > BUFFER {
+            self.flush()?;
+        }
+        if self.full {
+            return Ok(false);
+        }
+        self.unsent += bytes;
+        Ok(true)
+    }
+
+    /// Writes and flushes what waits, until the socket is full.
+    fn send_pending(&mut self) -> Result<(), String> {
+        while let Some(&(t, op)) = self.pending.front() {
+            if !self.reserve(size(&op))? {
+                return Ok(());
+            }
+            self.pending.pop_front();
+            self.write(t, op);
+        }
+        if self.full { Ok(()) } else { self.flush() }
     }
 
     /// Dispatches the events that came in, without waiting for more.
@@ -984,15 +1217,16 @@ impl Injector {
     /// Gives the virtual keyboard the seat's keymap when it changed (the
     /// user switched layouts). The seat also reports the virtual keyboard's
     /// own keymap once its keys are used; that is the same one.
-    fn check_keymap(&mut self) {
-        if !std::mem::take(&mut self.wl.keymap_new) {
-            return;
+    fn check_keymap(&mut self) -> Result<(), String> {
+        if !self.wl.keymap_new || !self.reserve(KEYMAP_SET)? {
+            return Ok(());
         }
+        self.wl.keymap_new = false;
         let Some(k) = self.wl.keymap.take() else {
-            return;
+            return Ok(());
         };
         if k == self.keymap {
-            return;
+            return Ok(());
         }
         match upload_keymap(&self.keyboard, &k) {
             Ok(()) => {
@@ -1003,6 +1237,28 @@ impl Injector {
             }
             Err(e) => log(format!("keymap: {e}")),
         }
+        Ok(())
+    }
+
+    /// Binds the outputs that came and lets go of those that went.
+    fn check_outputs(&mut self) -> Result<(), String> {
+        while !self.wl.found.is_empty() && self.reserve(OUTPUT_ADD)? {
+            if let Some((registry, name, version)) = self.wl.found.pop_front() {
+                let qh = self.queue.handle();
+                self.wl.add_output(&registry, name, version, &qh);
+            }
+        }
+        while !self.wl.gone.is_empty() && self.reserve(OUTPUT_DROP)? {
+            if let Some(o) = self.wl.gone.pop() {
+                if let Some(x) = o.xdg {
+                    x.destroy();
+                }
+                if o.wl.version() >= 3 {
+                    o.wl.release();
+                }
+            }
+        }
+        Ok(())
     }
 
     fn check_screen(&mut self) {
@@ -1024,9 +1280,9 @@ impl Injector {
             .modifiers(self.mods.depressed(), 0, self.mods.locked, 0);
     }
 
-    fn apply(&mut self, batch: &mut Vec<Cmd>) {
+    fn apply(&mut self, batch: &mut Vec<Cmd>) -> Result<(), String> {
         self.coalesced += coalesce(batch, &self.state, MOVE_COST.keep()) as u64;
-        let mut ops = Vec::new();
+        let mut ops = std::mem::take(&mut self.ops);
         let was = self.state.entered();
         for c in batch.iter() {
             self.state.handle(*c, &mut ops);
@@ -1038,64 +1294,88 @@ impl Injector {
                 self.ignored_logged = self.state.ignored;
             }
         }
-        let bounds = self.state.screen().bounds();
-        for op in &ops {
-            let t = now_ms();
-            match *op {
-                Op::MoveTo { x, y } => {
-                    self.moves += 1;
-                    self.status.count_motion();
-                    let (x, y, w, h) = absolute(bounds, x, y);
-                    self.pointer.motion_absolute(t, x, y, w, h);
-                    self.pointer.frame();
-                }
-                Op::Button { code, down } => {
-                    let state = if down {
-                        wl_pointer::ButtonState::Pressed
-                    } else {
-                        wl_pointer::ButtonState::Released
-                    };
-                    self.pointer.button(t, code, state);
-                    self.pointer.frame();
-                }
+        let t = now_ms();
+        for op in ops.drain(..) {
+            match op {
                 Op::Scroll { dx, dy } => {
                     let (nx, ny) = self.wheel.notches(dx, dy);
-                    if nx == 0 && ny == 0 {
-                        continue;
+                    if nx != 0 || ny != 0 {
+                        self.queue_op(t, Op::Scroll { dx: nx, dy: ny });
                     }
-                    self.pointer.axis_source(wl_pointer::AxisSource::Wheel);
-                    for (axis, n) in [
-                        (wl_pointer::Axis::VerticalScroll, ny),
-                        (wl_pointer::Axis::HorizontalScroll, nx),
-                    ] {
-                        if n != 0 {
-                            self.pointer
-                                .axis_discrete(t, axis, NOTCH_AXIS * f64::from(n), n);
-                        }
-                    }
-                    self.pointer.frame();
                 }
-                Op::Key { code, down } => {
-                    let state = if down {
-                        wl_keyboard::KeyState::Pressed
-                    } else {
-                        wl_keyboard::KeyState::Released
-                    };
-                    self.keyboard.key(t, code, state.into());
-                    if self.mods.key(code, down) {
-                        self.send_mods();
+                op => self.queue_op(t, op),
+            }
+        }
+        self.ops = ops;
+        self.send_pending()
+    }
+
+    /// Writes the requests for an operation of [`Injector::pending`].
+    fn write(&mut self, t: u32, op: Op) {
+        match op {
+            Op::MoveTo { x, y } => {
+                self.moves += 1;
+                self.status.count_motion();
+                let (x, y, w, h) = absolute(self.state.screen().bounds(), x, y);
+                self.pointer.motion_absolute(t, x, y, w, h);
+                self.pointer.frame();
+            }
+            Op::Button { code, down } => {
+                let state = if down {
+                    wl_pointer::ButtonState::Pressed
+                } else {
+                    wl_pointer::ButtonState::Released
+                };
+                self.pointer.button(t, code, state);
+                self.pointer.frame();
+            }
+            Op::Scroll { dx: nx, dy: ny } => {
+                self.pointer.axis_source(wl_pointer::AxisSource::Wheel);
+                for (axis, n) in [
+                    (wl_pointer::Axis::VerticalScroll, ny),
+                    (wl_pointer::Axis::HorizontalScroll, nx),
+                ] {
+                    if n != 0 {
+                        self.pointer
+                            .axis_discrete(t, axis, NOTCH_AXIS * f64::from(n), n);
                     }
+                }
+                self.pointer.frame();
+            }
+            Op::Key { code, down } => {
+                let state = if down {
+                    wl_keyboard::KeyState::Pressed
+                } else {
+                    wl_keyboard::KeyState::Released
+                };
+                self.keyboard.key(t, code, state.into());
+                if self.mods.key(code, down) {
+                    self.send_mods();
                 }
             }
         }
     }
 
+    /// The window of the next rate starts with its first move.
+    fn start_window(&mut self) {
+        if self.moves == 0 {
+            self.stats_at = Instant::now();
+            self.coalesced = 0;
+        }
+    }
+
+    /// How long until a rate line is due; `None` when none is.
+    fn stats_due(&self) -> Option<Duration> {
+        (self.moves > 0 && proto::status::verbose())
+            .then(|| STATS_EVERY.saturating_sub(self.stats_at.elapsed()))
+    }
+
     fn log_stats(&mut self) {
         let elapsed = self.stats_at.elapsed();
-        if elapsed < STATS_EVERY {
+        if self.moves == 0 || elapsed < STATS_EVERY {
             return;
         }
-        if self.moves > 0 && proto::status::verbose() {
+        if proto::status::verbose() {
             log(format!(
                 "current rate {} Hz (coalesced {})",
                 (self.moves as f64 / elapsed.as_secs_f64()).round(),
@@ -1114,47 +1394,45 @@ impl MoveNow for Injector {
 
     /// A virtual pointer move, its frame and a flush (one write to the
     /// compositor), as `apply` does for a lone motion. The compositor's
-    /// events are left for the injector thread to read.
+    /// events are left for the `wayland` thread to read, and so is sending
+    /// the move when the socket is full: this never waits for room.
     fn move_now(&mut self, p: Pos) -> bool {
+        self.start_window();
         let Some(p) = self.state.motion(p) else {
             return true;
         };
-        self.moves += 1;
-        self.status.count_motion();
-        let (x, y) = p.xy();
-        let (x, y, w, h) = absolute(self.state.screen().bounds(), x, y);
-        self.pointer.motion_absolute(now_ms(), x, y, w, h);
-        self.pointer.frame();
-        let flushed = self.queue.flush().is_ok();
+        self.queue_op(now_ms(), p.move_to());
+        let sent = self.send_pending().is_ok();
         self.log_stats();
-        flushed
+        sent
     }
 
     /// A move and its frame for each place [`State::path`] keeps, and one
     /// flush: the compositor moves through them in order.
     fn path_now(&mut self, points: &[Pos]) -> bool {
+        self.start_window();
         let mut places = std::mem::take(&mut self.places);
         self.state.path(points, MOVE_COST.keep(), &mut places);
-        let bounds = self.state.screen().bounds();
         let t = now_ms();
         for p in &places {
-            self.moves += 1;
-            self.status.count_motion();
-            let (x, y) = p.xy();
-            let (x, y, w, h) = absolute(bounds, x, y);
-            self.pointer.motion_absolute(t, x, y, w, h);
-            self.pointer.frame();
+            self.queue_op(t, p.move_to());
         }
-        let flushed = places.is_empty() || self.queue.flush().is_ok();
         self.places = places;
+        let sent = self.send_pending().is_ok();
         self.log_stats();
-        flushed
+        sent
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::inject::{BTN_LEFT, DirectMotion};
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc::{self, Receiver};
+    use std::sync::{Mutex, MutexGuard};
+    use wayland_client::ConnectError;
 
     /// Parts of `xkbcli compile-keymap --layout de` (xkbcommon 1.13).
     const DE: &str = "xkb_keymap {
@@ -1340,5 +1618,515 @@ xkb_symbols \"pc_de_inet(evdev)\" {
         };
         assert_eq!(turned.region().map(|r| (r.w, r.h)), Some((1080, 1920)));
         assert_eq!(OutInfo::default().region(), None);
+    }
+
+    /// The compositor's end of a Wayland connection, as far as [`open`] and
+    /// the injector need one. It reads nothing by itself once it is made.
+    struct Compositor {
+        stream: UnixStream,
+        unread: Vec<u8>,
+        /// The interface of each object the client made.
+        objects: HashMap<u32, String>,
+        got: Vec<Got>,
+        /// The times of the buttons in `got`.
+        times: Vec<u32>,
+        /// Bytes of input requests read.
+        bytes: usize,
+    }
+
+    /// Input that reached the compositor.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Got {
+        Move(u32, u32),
+        Button(u32, bool),
+        Key(u32, bool),
+        Wheel(i32),
+    }
+
+    fn wire_str(s: &str) -> Vec<u8> {
+        let mut v = (s.len() as u32 + 1).to_ne_bytes().to_vec();
+        v.extend(s.as_bytes());
+        v.push(0);
+        v.resize(v.len().next_multiple_of(4), 0);
+        v
+    }
+
+    fn word(b: &[u8], i: usize) -> u32 {
+        u32::from_ne_bytes(b[i * 4..i * 4 + 4].try_into().unwrap())
+    }
+
+    impl Compositor {
+        fn event(&mut self, object: u32, opcode: u32, args: &[u8]) {
+            let mut m = object.to_ne_bytes().to_vec();
+            m.extend((((args.len() as u32 + 8) << 16) | opcode).to_ne_bytes());
+            m.extend(args);
+            self.stream.write_all(&m).unwrap();
+        }
+
+        /// An output of `w` x `h` pixels.
+        fn mode(&mut self, output: u32, w: u32, h: u32) {
+            let args = [1, w, h, 60_000].map(u32::to_ne_bytes).concat();
+            self.event(output, 1, &args);
+            self.event(output, 2, &[]);
+        }
+
+        fn request(&mut self, object: u32, opcode: u32, args: &[u8]) {
+            let interface = self.objects.get(&object).cloned().unwrap_or_default();
+            if ["pointer", "keyboard"].contains(&interface.as_str()) {
+                self.bytes += 8 + args.len();
+            }
+            match (interface.as_str(), opcode) {
+                ("wl_display", 0) => self.event(word(args, 0), 0, &[0; 4]),
+                ("wl_display", 1) => {
+                    let registry = word(args, 0);
+                    self.objects.insert(registry, "wl_registry".into());
+                    for (i, (name, version)) in [
+                        ("wl_seat", 4u32),
+                        ("wl_output", 3),
+                        (POINTER_MANAGER, 2),
+                        (KEYBOARD_MANAGER, 1),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let mut a = (i as u32 + 1).to_ne_bytes().to_vec();
+                        a.extend(wire_str(name));
+                        a.extend(version.to_ne_bytes());
+                        self.event(registry, 0, &a);
+                    }
+                }
+                ("wl_registry", 0) => {
+                    let len = word(args, 1) as usize;
+                    let name = String::from_utf8(args[8..8 + len - 1].to_vec()).unwrap();
+                    let id = word(args, args.len() / 4 - 1);
+                    let output = name == "wl_output";
+                    self.objects.insert(id, name);
+                    if output {
+                        self.mode(id, 1920, 1080);
+                    }
+                }
+                (POINTER_MANAGER, 0) => {
+                    self.objects.insert(word(args, 1), "pointer".into());
+                }
+                (KEYBOARD_MANAGER, 0) => {
+                    self.objects.insert(word(args, 1), "keyboard".into());
+                }
+                ("pointer", 1) => self.got.push(Got::Move(
+                    word(args, 1) / SUBPIXELS as u32,
+                    word(args, 2) / SUBPIXELS as u32,
+                )),
+                ("pointer", 2) => {
+                    self.times.push(word(args, 0));
+                    self.got
+                        .push(Got::Button(word(args, 1), word(args, 2) == 1));
+                }
+                ("pointer", 7) => self.got.push(Got::Wheel(word(args, 3) as i32)),
+                ("keyboard", 1) => self.got.push(Got::Key(word(args, 1), word(args, 2) == 1)),
+                _ => {}
+            }
+        }
+
+        /// Reads until nothing more came for `quiet`.
+        fn read(&mut self, quiet: Duration) {
+            self.stream.set_read_timeout(Some(quiet)).unwrap();
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = self.stream.read(&mut buf) {
+                if n == 0 {
+                    return;
+                }
+                self.unread.extend(&buf[..n]);
+                while self.unread.len() >= 8 {
+                    let len = (word(&self.unread, 1) >> 16) as usize;
+                    if self.unread.len() < len {
+                        break;
+                    }
+                    let m: Vec<u8> = self.unread.drain(..len).collect();
+                    self.request(word(&m, 0), word(&m, 1) & 0xffff, &m[8..]);
+                }
+            }
+        }
+    }
+
+    /// Held by a test that runs the injector threads, for
+    /// [`the_injector_sleeps_while_nothing_happens`] to find its own.
+    fn threads() -> MutexGuard<'static, ()> {
+        static THREADS: Mutex<()> = Mutex::new(());
+        THREADS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// An injector on a compositor that answered while it was made. `None`,
+    /// with a note, where floe uses the system's libwayland and there is none.
+    fn injector() -> Option<(Injector, Compositor, Receiver<Event>)> {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let conn = match Connection::from_socket(ours) {
+            Err(e @ ConnectError::NoWaylandLib) => {
+                eprintln!("no libwayland-client here ({e}): wlroots injector test skipped");
+                return None;
+            }
+            c => c.unwrap(),
+        };
+        let made = Arc::new(AtomicBool::new(false));
+        let made2 = made.clone();
+        let answering = thread::spawn(move || {
+            let mut c = Compositor {
+                stream: theirs,
+                unread: Vec::new(),
+                objects: HashMap::from([(1, "wl_display".to_owned())]),
+                got: Vec::new(),
+                times: Vec::new(),
+                bytes: 0,
+            };
+            while !made2.load(Ordering::Acquire) {
+                c.read(Duration::from_millis(10));
+            }
+            c
+        });
+        let (tx, rx) = mpsc::channel();
+        let inj = open(conn, tx, Arc::new(Status::new()));
+        made.store(true, Ordering::Release);
+        let c = answering.join().unwrap();
+        Some((inj.unwrap(), c, rx))
+    }
+
+    /// Puts a motion in as the motion thread does.
+    fn put(direct: &Shared<Injector>, cmds: &CmdSender, x: i32, y: i32) {
+        let p = Pos::new(x, y);
+        if !direct.motion(p) {
+            let _ = cmds.send(Cmd::Motion(p));
+        }
+    }
+
+    /// Reads until `done`, however long the machine takes.
+    fn read_until(comp: &mut Compositor, done: impl Fn(&Compositor) -> bool) {
+        let end = Instant::now() + Duration::from_secs(30);
+        while !done(comp) {
+            assert!(Instant::now() < end, "it never came: {:?}", comp.got.last());
+            comp.read(Duration::from_millis(20));
+        }
+    }
+
+    /// Enters, and once that is applied moves until the socket is full.
+    fn stall(direct: &Shared<Injector>, cmds: &CmdSender) {
+        cmds.send(Cmd::Enter { x: 5, y: 5 }).unwrap();
+        let end = Instant::now() + Duration::from_secs(30);
+        while !direct.lock().state.entered() {
+            assert!(Instant::now() < end, "the injector does not run");
+            thread::sleep(Duration::from_millis(1));
+        }
+        // With the lock held no other thread sends or merges any of them.
+        let mut inj = direct.lock();
+        for x in 0..100_000 {
+            if inj.full {
+                return;
+            }
+            assert!(inj.move_now(Pos::new(x % 1900, 900)));
+        }
+        panic!("the socket never filled up");
+    }
+
+    fn still_running(events: &Receiver<Event>) {
+        assert!(
+            matches!(events.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "the injector ended"
+        );
+    }
+
+    #[test]
+    fn input_waits_for_a_compositor_that_does_not_read() {
+        let _threads = threads();
+        let Some((inj, mut comp, events)) = injector() else {
+            return;
+        };
+        let (cmds, direct, thread) = spawn(inj).unwrap();
+        stall(&direct, &cmds);
+        let mut want = Vec::new();
+        let mut moves = 0;
+        for round in 0..1000 {
+            for y in 0..5 {
+                put(&direct, &cmds, 10 + round, y);
+                moves += 1;
+            }
+            if round % 10 != 0 {
+                continue;
+            }
+            for down in [true, false] {
+                let button = proto::BUTTON_LEFT;
+                let _ = cmds.send(Cmd::Button { button, down });
+                let _ = cmds.send(Cmd::Key { code: 30, down });
+                want.push((Got::Button(0x110, down), (10 + round as u32, 4)));
+                want.push((Got::Key(30, down), (10 + round as u32, 4)));
+            }
+            let _ = cmds.send(Cmd::Wheel { dx: 0, dy: 120 });
+            // Up is negative on Wayland.
+            want.push((Got::Wheel(-1), (10 + round as u32, 4)));
+        }
+        put(&direct, &cmds, 1234, 567);
+        still_running(&events);
+
+        read_until(&mut comp, |c| c.got.last() == Some(&Got::Move(1234, 567)));
+        // Everything but moves, each with the position it came at.
+        let mut at = (0, 0);
+        let mut got = Vec::new();
+        for g in &comp.got {
+            match *g {
+                Got::Move(x, y) => at = (x, y),
+                g => got.push((g, at)),
+            }
+        }
+        assert_eq!(got.len(), want.len());
+        assert_eq!(got, want);
+        let arrived = comp.got.len() - got.len();
+        assert!(arrived < moves / 2, "{arrived} of {moves} moves arrived");
+
+        // Motion goes in at once again.
+        let end = Instant::now() + Duration::from_secs(30);
+        while !direct.motion(Pos::new(7, 8)) {
+            assert!(Instant::now() < end, "motion is not taken");
+        }
+        read_until(&mut comp, |c| c.got.last() == Some(&Got::Move(7, 8)));
+
+        // What is held is let go when the session ends in a stall.
+        stall(&direct, &cmds);
+        cmds.send(Cmd::Key {
+            code: 31,
+            down: true,
+        })
+        .unwrap();
+        cmds.send(Cmd::Disconnected).unwrap();
+        drop(cmds);
+        read_until(&mut comp, |c| c.got.contains(&Got::Key(31, false)));
+        thread.join().unwrap();
+    }
+
+    /// More requests at once than the socket takes, so the buffer of the
+    /// library fills up too. The moves before them change where in the
+    /// requests the socket is full.
+    #[test]
+    fn a_burst_larger_than_the_socket_arrives_whole() {
+        let _threads = threads();
+        for moves in (0..160).step_by(20) {
+            let Some((inj, mut comp, events)) = injector() else {
+                return;
+            };
+            let (cmds, direct, thread) = spawn(inj).unwrap();
+            for x in 0..moves {
+                let _ = cmds.send(Cmd::Enter { x, y: 9 });
+            }
+            let mut want = Vec::new();
+            {
+                // They wait for the lock, to go in as one batch.
+                let _held = direct.lock();
+                for i in 0..5_000 {
+                    // Shift, for the modifiers sent with it.
+                    let down = i % 2 == 0;
+                    cmds.send(Cmd::Enter { x: 5, y: 5 }).unwrap();
+                    cmds.send(Cmd::Key { code: 42, down }).unwrap();
+                    cmds.send(Cmd::Wheel { dx: 120, dy: 120 }).unwrap();
+                    want.extend([Got::Key(42, down), Got::Wheel(-1), Got::Wheel(1)]);
+                }
+            }
+            let end = Instant::now() + Duration::from_secs(30);
+            while !direct.lock().full {
+                assert!(Instant::now() < end, "the socket never filled up");
+                thread::sleep(Duration::from_millis(1));
+            }
+            still_running(&events);
+            let input = |c: &Compositor| -> Vec<Got> {
+                let all = c.got.iter().copied();
+                all.filter(|g| !matches!(g, Got::Move(..))).collect()
+            };
+            read_until(&mut comp, |c| input(c).len() >= want.len());
+            assert!(input(&comp) == want, "out of order after {moves} moves");
+            drop(cmds);
+            thread.join().unwrap();
+        }
+    }
+
+    /// Input keeps the time it came at, or clicks kept back would arrive as
+    /// a double click.
+    #[test]
+    fn input_kept_back_keeps_its_time() {
+        let _threads = threads();
+        let Some((inj, mut comp, _events)) = injector() else {
+            return;
+        };
+        let (cmds, direct, thread) = spawn(inj).unwrap();
+        stall(&direct, &cmds);
+        let mut sent = Vec::new();
+        for down in [true, false] {
+            sent.push(now_ms());
+            let button = proto::BUTTON_LEFT;
+            cmds.send(Cmd::Button { button, down }).unwrap();
+            thread::sleep(Duration::from_millis(300));
+        }
+        sent.push(now_ms());
+        read_until(&mut comp, |c| c.times.len() == 2);
+        for (i, t) in comp.times.iter().enumerate() {
+            assert!(
+                (sent[i]..=sent[i + 1]).contains(t),
+                "{:?} {sent:?}",
+                comp.times
+            );
+        }
+        drop(cmds);
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn requests_are_counted_with_their_size() {
+        let _threads = threads();
+        let Some((mut inj, mut comp, _events)) = injector() else {
+            return;
+        };
+        comp.read(Duration::from_millis(20));
+        // Shift, for the modifiers sent with it.
+        for op in [
+            Op::MoveTo { x: 1.5, y: 2.0 },
+            Op::Button {
+                code: BTN_LEFT,
+                down: true,
+            },
+            Op::Scroll { dx: 1, dy: 0 },
+            Op::Scroll { dx: -1, dy: 2 },
+            Op::Key {
+                code: 42,
+                down: true,
+            },
+        ] {
+            comp.bytes = 0;
+            inj.write(0, op);
+            inj.flush().unwrap();
+            let want = size(&op);
+            read_until(&mut comp, |c| c.bytes >= want);
+            comp.read(Duration::from_millis(5));
+            assert_eq!(comp.bytes, want, "{op:?}");
+        }
+    }
+
+    /// Requests libwayland had no room for break its connection, with the
+    /// error of a full socket: the injector ends, for a new one to start,
+    /// rather than trying again forever. From 1.23 on there is room.
+    #[test]
+    fn a_broken_connection_ends_the_injector() {
+        let _threads = threads();
+        let Some((inj, mut comp, events)) = injector() else {
+            return;
+        };
+        let (cmds, direct, thread) = spawn(inj).unwrap();
+        stall(&direct, &cmds);
+        for x in 0..200 {
+            // Not counted.
+            direct.lock().write(
+                0,
+                Op::MoveTo {
+                    x: x as f32,
+                    y: 0.0,
+                },
+            );
+        }
+        direct.motion(Pos::new(1234, 567));
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            assert!(Instant::now() < end, "neither goes on nor ends");
+            comp.read(Duration::from_millis(20));
+            if let Ok(Event::InjectorFailed(why)) = events.try_recv() {
+                assert!(why.contains("found no room"), "{why}");
+                break;
+            }
+            if comp.got.last() == Some(&Got::Move(1234, 567)) {
+                break;
+            }
+        }
+        drop(cmds);
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_compositor_that_went_away_ends_the_injector() {
+        let _threads = threads();
+        for stalled in [false, true] {
+            let Some((inj, comp, events)) = injector() else {
+                return;
+            };
+            let (cmds, direct, thread) = spawn(inj).unwrap();
+            if stalled {
+                stall(&direct, &cmds);
+                still_running(&events);
+            }
+            drop(comp);
+            let ended = events.recv_timeout(Duration::from_secs(30)).unwrap();
+            let Event::InjectorFailed(why) = ended else {
+                panic!("not the end of the injector");
+            };
+            assert!(why.contains("Wayland connection"), "{why}");
+            drop(cmds);
+            // With nobody to read, nothing waits for `LAST_WAIT`.
+            let t = Instant::now();
+            thread.join().unwrap();
+            assert!(t.elapsed() < LAST_WAIT, "{:?}", t.elapsed());
+        }
+    }
+
+    #[test]
+    fn the_injector_sleeps_while_nothing_happens() {
+        /// How often the threads of the injector went to sleep so far.
+        fn sleeps() -> u64 {
+            let mut n = 0;
+            for t in std::fs::read_dir("/proc/self/task").unwrap() {
+                let dir = t.unwrap().path();
+                let read = |f| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
+                if ["inject", "wayland"].contains(&read("comm").trim()) {
+                    n += read("status")
+                        .lines()
+                        .find_map(|l| l.strip_prefix("voluntary_ctxt_switches:"))
+                        .map_or(0, |v| v.trim().parse::<u64>().unwrap());
+                }
+            }
+            n
+        }
+        let _threads = threads();
+        let Some((inj, mut comp, events)) = injector() else {
+            return;
+        };
+        let (cmds, _direct, thread) = spawn(inj).unwrap();
+        // On a busy machine they may still be starting at first.
+        let idle = (0..10).any(|_| {
+            let before = sleeps();
+            thread::sleep(Duration::from_millis(500));
+            let idle = sleeps() - before;
+            eprintln!("the injector woke up {idle} times in 500 ms");
+            idle <= 2
+        });
+        assert!(idle);
+
+        // It still sees what the compositor says, a new output too, and a
+        // command.
+        let find = |c: &Compositor, interface: &str| {
+            let all = c.objects.iter().filter(|(_, i)| *i == interface);
+            all.map(|(id, _)| *id).max().unwrap()
+        };
+        let width = |events: &Receiver<Event>| {
+            let Event::Screen(s) = events.recv_timeout(Duration::from_secs(30)).unwrap() else {
+                panic!("no new screen");
+            };
+            (s.bounds().w, s.bounds().h)
+        };
+        let output = find(&comp, "wl_output");
+        comp.mode(output, 800, 600);
+        assert_eq!(width(&events), (800, 600));
+        let registry = find(&comp, "wl_registry");
+        let mut a = 9u32.to_ne_bytes().to_vec();
+        a.extend(wire_str("wl_output"));
+        a.extend(3u32.to_ne_bytes());
+        comp.event(registry, 0, &a);
+        read_until(&mut comp, |c| find(c, "wl_output") != output);
+        // Both at 0, 0.
+        assert_eq!(width(&events), (1920, 1080));
+        comp.event(registry, 1, &9u32.to_ne_bytes());
+        assert_eq!(width(&events), (800, 600));
+        cmds.send(Cmd::Enter { x: 3, y: 4 }).unwrap();
+        read_until(&mut comp, |c| c.got == [Got::Move(3, 4)]);
+        drop(cmds);
+        thread.join().unwrap();
     }
 }
