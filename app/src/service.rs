@@ -454,19 +454,39 @@ fn acl_args(dir: &Path) -> Vec<String> {
     ]
 }
 
+/// The folder `id` as Windows has it, not as the environment says, which
+/// the user can change for the elevated process too.
+#[cfg(windows)]
+fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    // SAFETY: the path is read before it is freed, once, as the call asks.
+    unsafe {
+        let path = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        let dir = PathBuf::from(std::ffi::OsString::from_wide(path.as_wide()));
+        CoTaskMemFree(Some(path.as_ptr().cast()));
+        Some(dir)
+    }
+}
+
 /// The folder of the helper's settings and log.
 fn data_dir() -> PathBuf {
-    std::env::var_os("ProgramData")
-        .filter(|v| !v.is_empty())
-        .map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from)
+    #[cfg(windows)]
+    let dir = known_folder(&windows::Win32::UI::Shell::FOLDERID_ProgramData);
+    #[cfg(not(windows))]
+    let dir = None;
+    dir.unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
         .join("floe")
 }
 
 /// The folder of the helper's program.
 fn program_dir() -> PathBuf {
-    std::env::var_os("ProgramFiles")
-        .filter(|v| !v.is_empty())
-        .map_or_else(|| PathBuf::from(r"C:\Program Files"), PathBuf::from)
+    #[cfg(windows)]
+    let dir = known_folder(&windows::Win32::UI::Shell::FOLDERID_ProgramFiles);
+    #[cfg(not(windows))]
+    let dir = None;
+    dir.unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
         .join("Floe")
 }
 
@@ -1268,7 +1288,7 @@ mod win {
         remove_dir(&dir)?;
         fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let ok = proto::child::spawn(
-            crate::install::hidden("icacls")
+            crate::install::hidden("icacls.exe")
                 .args(acl_args(&dir))
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null()),

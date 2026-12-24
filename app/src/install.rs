@@ -1495,7 +1495,7 @@ fn role_free_entry(text: &str, autostart: bool) -> Option<String> {
 
 #[cfg(windows)]
 fn refresh_own_entries() {
-    let run = hidden("reg")
+    let run = hidden("reg.exe")
         .args(["query", RUN_KEY, "/v", "Floe"])
         .output();
     if let Ok(o) = run
@@ -1655,7 +1655,7 @@ fn runs_here(bin: &Path) -> bool {
 fn remove_after_exit(path: &Path) -> std::io::Result<()> {
     use std::process::Stdio;
     let script = remove_after_exit_script(std::process::id(), path);
-    hidden("powershell")
+    hidden(POWERSHELL)
         .args(["-NoProfile", "-Command", &script])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1946,14 +1946,39 @@ const ICON: &[u8] = include_bytes!("../../assets/floe.ico");
 #[cfg(windows)]
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
-/// `program`, a console program, run without a console window of its own:
-/// the settings window opened by a double-click has let its console go (see
-/// main.rs), and Windows would open a new window for each one.
+/// Windows PowerShell, in [`system_dir`].
+#[cfg(any(windows, test))]
+const POWERSHELL: &str = r"WindowsPowerShell\v1.0\powershell.exe";
+
+/// Windows' system folder, asked of Windows rather than read from the
+/// environment, which the user can change for the elevated Floe too.
+#[cfg(windows)]
+fn system_dir() -> PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    }
+    let mut buf = [0u16; 260];
+    // SAFETY: the buffer is as long as said.
+    let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 || n >= buf.len() {
+        return PathBuf::from(r"C:\Windows\System32");
+    }
+    PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]))
+}
+
+/// `program`, a console program in [`system_dir`], run without a console
+/// window of its own: the settings window opened by a double-click has let
+/// its console go (see main.rs), and Windows would open a new window for
+/// each one. By its full path: a program named alone is looked for in
+/// Floe's own folder and on the PATH too, where the user can put another,
+/// and Floe may be running as administrator.
 #[cfg(windows)]
 pub(crate) fn hidden(program: &str) -> Command {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let mut cmd = Command::new(program);
+    let mut cmd = Command::new(system_dir().join(program));
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
 }
@@ -1963,11 +1988,11 @@ pub(crate) fn hidden(program: &str) -> Command {
 #[cfg(windows)]
 pub(crate) fn powershell(script: &str, elevated: bool) -> std::io::Result<bool> {
     let script = if elevated {
-        elevated_script(script)
+        elevated_script(&system_dir().join(POWERSHELL), script)
     } else {
         script.to_string()
     };
-    hidden("powershell")
+    hidden(POWERSHELL)
         .args(["-NoProfile", "-Command", &script])
         .status()
         .map(|s| s.success())
@@ -1978,7 +2003,7 @@ pub(crate) fn powershell(script: &str, elevated: bool) -> std::io::Result<bool> 
 /// letters outside the console's code page reads back as it is.
 #[cfg(windows)]
 fn powershell_output(script: &str) -> std::io::Result<String> {
-    let out = hidden("powershell")
+    let out = hidden(POWERSHELL)
         .args(["-NoProfile", "-Command", script])
         .output()?;
     if !out.status.success() {
@@ -1991,17 +2016,18 @@ fn powershell_output(script: &str) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// The PowerShell that runs `script` in a new PowerShell started through
-/// UAC, waits for it and ends as it did. The script is one argument of the
-/// new PowerShell's command line, quoted as Windows reads it back, and that
-/// line one single-quoted string here: neither PowerShell reads a `$`, a
-/// backtick or a quote of a path in it.
+/// The PowerShell that runs `script` in a new PowerShell, the program at
+/// `powershell`, started through UAC, waits for it and ends as it did. The
+/// script is one argument of the new PowerShell's command line, quoted as
+/// Windows reads it back, and that line one single-quoted string here:
+/// neither PowerShell reads a `$`, a backtick or a quote of a path in it.
 #[cfg(any(windows, test))]
-fn elevated_script(script: &str) -> String {
+fn elevated_script(powershell: &Path, script: &str) -> String {
     let line = format!("-NoProfile -Command {}", crate::service::quote_arg(script));
     format!(
-        "try {{ $p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden \
+        "try {{ $p = Start-Process {} -Verb RunAs -Wait -PassThru -WindowStyle Hidden \
          -ErrorAction Stop -ArgumentList {}; exit $p.ExitCode }} catch {{ exit 1 }}",
+        crate::service::ps_quoted(&powershell.display().to_string()),
         crate::service::ps_quoted(&line)
     )
 }
@@ -2009,7 +2035,7 @@ fn elevated_script(script: &str) -> String {
 /// Whether Floe starts at login.
 #[cfg(windows)]
 pub fn autostart_enabled() -> bool {
-    hidden("reg")
+    hidden("reg.exe")
         .args(["query", RUN_KEY, "/v", "Floe"])
         .output()
         .is_ok_and(|o| o.status.success())
@@ -2060,7 +2086,7 @@ pub fn set_autostart(on: bool) -> Result<(), Error> {
             .map(String::from)
             .to_vec()
     };
-    let ok = hidden("reg")
+    let ok = hidden("reg.exe")
         .args(&args)
         .output()
         .map_err(make(Part::Autostart))?
@@ -2708,7 +2734,7 @@ fn forget_app_id() -> std::io::Result<()> {
         r"HKCU\Software\Classes\AppUserModelId\{}",
         crate::notify::APP_USER_MODEL_ID
     );
-    if !hidden("reg")
+    if !hidden("reg.exe")
         .args(["query", &key])
         .output()?
         .status
@@ -2716,7 +2742,7 @@ fn forget_app_id() -> std::io::Result<()> {
     {
         return Ok(());
     }
-    if hidden("reg")
+    if hidden("reg.exe")
         .args(["delete", &key, "/f"])
         .output()?
         .status
@@ -3667,6 +3693,16 @@ mod start_tests {
         eprintln!("elevation type {t}, high integrity {high}");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn the_system_programs_run_are_where_windows_keeps_them() {
+        for program in ["reg.exe", "icacls.exe", POWERSHELL] {
+            let at = system_dir().join(program);
+            assert!(at.is_absolute() && at.is_file(), "{}", at.display());
+            assert_eq!(hidden(program).get_program(), at.as_os_str());
+        }
+    }
+
     /// Waits for `p` to end: its exit code.
     #[cfg(windows)]
     fn ended(p: &detached::Process) -> u32 {
@@ -4010,10 +4046,13 @@ mod firewall_tests {
             "{}; Write-Output \"done\" ",
             firewall_rules(Path::new(program), 24900)
         );
-        let outer = elevated_script(&script);
+        let powershell = format!(r"C:\Windows\System32\{POWERSHELL}");
+        let outer = elevated_script(Path::new(&powershell), &script);
         assert!(
             outer.starts_with(
-                "try { $p = Start-Process powershell -Verb RunAs -Wait -PassThru \
+                "try { $p = Start-Process \
+                 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe' \
+                 -Verb RunAs -Wait -PassThru \
                  -WindowStyle Hidden -ErrorAction Stop -ArgumentList '"
             ),
             "{outer}"

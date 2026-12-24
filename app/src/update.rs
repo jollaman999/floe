@@ -508,7 +508,7 @@ impl PackageTool {
 
 /// How the Floe that `managed` says a package manager keeps (`None`: none
 /// does) is updated to `version`. In /usr, the package that has it says:
-/// `owner`, with `has` telling which programs are on the PATH.
+/// `owner`, with `has` telling which programs the system has.
 fn updater_of(
     managed: Option<&crate::install::Managed>,
     owner: Option<&crate::install::Owner>,
@@ -548,7 +548,7 @@ pub fn updater(version: &str) -> Updater {
         .filter(|m| m.update.is_none())
         .and_then(|_| crate::install::package_owner());
     updater_of(managed.as_ref(), owner.as_ref(), version, |p| {
-        on_path(p).is_some()
+        system_program(p).is_some()
     })
 }
 
@@ -561,11 +561,15 @@ pub fn update_elsewhere(version: &str) -> Option<String> {
     }
 }
 
-/// Where the program `name` is on the PATH.
-fn on_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|d| d.join(name))
+/// Where a system keeps the programs only root can change.
+const SYSTEM_BIN: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+
+/// Where the system's program `name` is. Not looked for on the PATH: it is
+/// run as root, and the PATH can name folders the user can write to.
+fn system_program(name: &str) -> Option<PathBuf> {
+    SYSTEM_BIN
+        .iter()
+        .map(|d| Path::new(d).join(name))
         .find(|p| p.is_file())
 }
 
@@ -651,7 +655,8 @@ fn install_package(tool: PackageTool, name: &str, package: &[u8]) -> Result<(), 
         command: tool.by_hand(&file),
     };
     // The tool by its full path, as the password prompt names it.
-    let program = on_path(&command[0]).unwrap_or_else(|| PathBuf::from(&command[0]));
+    let program =
+        system_program(&command[0]).unwrap_or_else(|| Path::new(SYSTEM_BIN[0]).join(&command[0]));
     let out = std::process::Command::new("pkexec")
         .arg(&program)
         .args(&command[1..])
