@@ -621,6 +621,10 @@ struct FilesAgain {
     link: Arc<ClipLink>,
     busy: Arc<AtomicBool>,
     next: std::sync::Mutex<Backoff>,
+    /// Whether the connection is closing. Held while a channel is attached,
+    /// so that one opened too late never takes the place of the next
+    /// connection's.
+    closing: Arc<Mutex<bool>>,
 }
 
 /// When to try again: after `wait` from `since`, doubling at each try.
@@ -672,15 +676,35 @@ impl FilesAgain {
         log("the file channel closed while the connection stays: opening it again");
         let (cfg, key, session) = (self.cfg.clone(), self.key, self.session);
         let (link, busy) = (self.link.clone(), self.busy.clone());
+        let closing = self.closing.clone();
         let spawned = thread::Builder::new()
             .name("files-again".into())
             .spawn(move || {
-                crate::filelink::open(&cfg, key, &link, session);
+                match crate::filelink::connect(&cfg, key, session) {
+                    Ok((conn, socket)) => {
+                        let closing = closing.lock().unwrap_or_else(|e| e.into_inner());
+                        if *closing {
+                            log("file channel dropped: its connection closed meanwhile");
+                        } else {
+                            log("file channel open");
+                            link.attach_files(conn, socket);
+                        }
+                    }
+                    Err(e) => log(format!(
+                        "file channel to {}: {e}; files not shared",
+                        cfg.server
+                    )),
+                }
                 busy.store(false, Ordering::Release);
             });
         if spawned.is_err() {
             self.busy.store(false, Ordering::Release);
         }
+    }
+
+    /// The connection closes: a channel still being opened is dropped.
+    fn close(&self) {
+        *self.closing.lock().unwrap_or_else(|e| e.into_inner()) = true;
     }
 }
 
@@ -864,6 +888,7 @@ impl Connection {
                     link: link.clone(),
                     busy: Arc::new(AtomicBool::new(false)),
                     next: std::sync::Mutex::new(Backoff::new(Instant::now())),
+                    closing: Arc::default(),
                 });
             }
         }
@@ -964,6 +989,9 @@ impl Connection {
             link.disconnect();
             if let Some(files) = link.files() {
                 files.unwatch();
+            }
+            if let Some(again) = &self.files_again {
+                again.close();
             }
             link.detach_files();
         }
@@ -3474,6 +3502,77 @@ mod tests {
         })
         .unwrap();
         Some((next, hello))
+    }
+
+    /// Answers a file channel `s` of the client, with its raw stream.
+    fn answer_files(s: TcpStream) -> (Conn, TcpStream) {
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let raw = s.try_clone().unwrap();
+        let mut conn = Conn::server_for(s, "pw", server_id(), proto::Channel::Files).unwrap();
+        assert!(matches!(conn.recv().unwrap(), Msg::Welcome { .. }));
+        (conn, raw)
+    }
+
+    /// Whether the client leaves the channel of `raw` open for `wait`.
+    fn stays_open(raw: &TcpStream, wait: Duration) -> bool {
+        use std::io::Read;
+        raw.set_read_timeout(Some(wait)).unwrap();
+        match (&*raw).read(&mut [0u8; 1]) {
+            Ok(n) => n > 0,
+            Err(e) => matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
+        }
+    }
+
+    #[test]
+    fn a_file_channel_opened_again_too_late_leaves_the_next_connections_alone() {
+        use crate::cliplink::tests::{Boxed, FakeClipboard};
+        let (listener, _udp) = loopback_ports();
+        let addr = listener.local_addr().unwrap();
+        let root = std::env::temp_dir().join(format!("floe-again-test-{}", std::process::id()));
+        let link = Arc::new(ClipLink::start(Box::new(Boxed(FakeClipboard::default()))).unwrap());
+        link.enable_files(root.clone());
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let cfg = ClientConfig {
+            server: addr,
+            secret: "pw".into(),
+            trust: pinned(),
+            name: "test-desk".into(),
+        };
+        let client = {
+            let ev_tx = ev_tx.clone();
+            thread::spawn(move || {
+                let inj = InjectorHandle {
+                    cmds: cmd_tx.into(),
+                    direct: None,
+                    clip: Some(link),
+                };
+                serve(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx)
+            })
+        };
+
+        let first = accept(&listener);
+        let (files, raw) = answer_files(listener.accept().unwrap().0);
+        raw.shutdown(Shutdown::Both).unwrap();
+        drop((files, raw));
+        // Opened again, but not answered before the next connection is there.
+        let late = listener.accept().unwrap().0;
+        drop(first);
+        let _second = accept(&listener);
+        let (_files, raw) = answer_files(listener.accept().unwrap().0);
+        let (_late, late_raw) = answer_files(late);
+        assert!(
+            stays_open(&raw, Duration::from_secs(1)),
+            "the late channel took the place of the connection's own"
+        );
+        assert!(!stays_open(&late_raw, Duration::from_secs(1)));
+
+        ev_tx.send(Event::Stop).unwrap();
+        assert!(client.join().unwrap().is_ok());
+        let _ = std::fs::remove_dir(&root);
     }
 
     #[test]

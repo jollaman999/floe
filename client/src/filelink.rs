@@ -45,7 +45,9 @@ pub(crate) fn open(cfg: &ClientConfig, key: Fingerprint, link: &ClipLink, sessio
     }
 }
 
-fn connect(
+/// Opens a file channel for session `session` to the server holding `key`,
+/// without attaching it; returns it with a clone of its stream.
+pub(crate) fn connect(
     cfg: &ClientConfig,
     key: Fingerprint,
     session: u64,
