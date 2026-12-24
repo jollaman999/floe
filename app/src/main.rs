@@ -84,6 +84,22 @@ const SECRET_GROUP_LEN: usize = 5;
 /// How long Quit in the tray waits for the server or client to let go of
 /// the input before the process ends anyway.
 const QUIT_WAIT: Duration = Duration::from_secs(3);
+/// When the process was first asked to end, which `QUIT_WAIT` counts from.
+static QUIT_ASKED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// Asks the server or client to return for the process to end.
+fn request_end(status: &Status) {
+    QUIT_ASKED.get_or_init(Instant::now);
+    status.request_quit();
+}
+
+/// How often the main loop looks at the status for something to tell; the
+/// server or client ending wakes it at once.
+const LOOK: Duration = Duration::from_secs(1);
+/// The same on Windows until a window above the user's integrity level in
+/// the way was told: the cursor may be held at a border by one, or be on
+/// this client under one, for a moment only.
+const LOOK_RAISED: Duration = Duration::from_millis(250);
 
 fn main() -> ExitCode {
     log_panics_whole();
@@ -304,7 +320,7 @@ fn watch_access(status: Arc<Status>, restart: Arc<AtomicBool>) {
             if given && status.waits_for_permission() {
                 eprintln!("floe: Accessibility allowed, starting again");
                 restart.store(true, Ordering::Release);
-                status.request_quit();
+                request_end(&status);
                 return;
             }
         }
@@ -629,6 +645,9 @@ fn with_tray(
         return fail(&e.to_string());
     }
     tray::set_labels(settings_ui::tray_labels());
+    tray::on_quit(|| {
+        QUIT_ASKED.get_or_init(Instant::now);
+    });
     let tray = tray::spawn(role, status.clone(), exit.clone())
         .map_err(|e| eprintln!("floe: no tray icon: {e}"))
         .ok();
@@ -640,7 +659,6 @@ fn with_tray(
             .unwrap_or_default()
             .with(install::take_reopen()),
     );
-    let mut quit_at: Option<Instant> = None;
     // Whether the wait for a permission was told, once per process.
     let mut told = false;
     // The peers of another protocol version told, once each.
@@ -660,13 +678,19 @@ fn with_tray(
     // last look: told each time it comes to be.
     let mut remote = false;
     #[cfg(unix)]
-    stop_signal::catch();
-    let result = loop {
-        #[cfg(unix)]
-        if stop_signal::caught() && !exit.swap(true, Ordering::AcqRel) {
-            eprintln!("floe: asked to stop by a signal, quitting");
-            status.request_quit();
+    {
+        let (status, exit) = (status.clone(), exit.clone());
+        let caught = stop_signal::catch(move || {
+            if !exit.swap(true, Ordering::AcqRel) {
+                eprintln!("floe: asked to stop by a signal, quitting");
+                request_end(&status);
+            }
+        });
+        if let Err(e) = caught {
+            eprintln!("floe: a stop signal ends this at once: {e}");
         }
+    }
+    let result = loop {
         // macOS: the main thread runs the AppKit event loop the file drags need.
         #[cfg(target_os = "macos")]
         server::pump_main(Duration::from_millis(100));
@@ -699,12 +723,25 @@ fn with_tray(
             notify::remote_session();
         }
         remote = now_remote;
-        let wait = if cfg!(target_os = "macos") { 1 } else { 100 };
-        match done.recv_timeout(Duration::from_millis(wait)) {
+        let raised_untold = match role {
+            tray::Role::Server => !told_unseen,
+            tray::Role::Client => !told_dropped,
+        };
+        let wait = if cfg!(target_os = "macos") {
+            // Waited in `pump_main` above.
+            Duration::from_millis(1)
+        } else if ending(&status, &reload, &exit) {
+            Duration::from_millis(100)
+        } else if cfg!(windows) && raised_untold {
+            LOOK_RAISED
+        } else {
+            LOOK
+        };
+        match done.recv_timeout(wait) {
             Ok(r) => break r,
             Err(RecvTimeoutError::Disconnected) => break Err("stopped unexpectedly".into()),
             Err(RecvTimeoutError::Timeout) if ending(&status, &reload, &exit) => {
-                if quit_at.get_or_insert_with(Instant::now).elapsed() > QUIT_WAIT {
+                if QUIT_ASKED.get_or_init(Instant::now).elapsed() > QUIT_WAIT {
                     eprintln!("floe: did not stop within {QUIT_WAIT:?}, quitting anyway");
                     break Ok(());
                 }
@@ -835,14 +872,16 @@ fn panics_written(
 /// A stop signal (`SIGTERM` at logout, from systemd or `kill`; `SIGINT`
 /// typed in the terminal; `SIGHUP` when it closes) ends the process as Quit
 /// in the tray does, so that what it holds goes: mounts, notifications,
-/// copies coming in. The handler only sets a flag, which the main loop of
-/// [`with_tray`] looks at, and puts the default back: a second signal ends
-/// the process at once. A signal ignored when the process started
+/// copies coming in. The handler only writes to a pipe, which wakes the
+/// thread that asks for the quit, and puts the default back: a second signal
+/// ends the process at once. A signal ignored when the process started
 /// (`nohup`) stays ignored.
 #[cfg(unix)]
 mod stop_signal {
-    use std::ffi::c_int;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::ffi::{c_int, c_void};
+    use std::io::Read;
+    use std::os::fd::IntoRawFd;
+    use std::sync::atomic::{AtomicI32, Ordering};
 
     // The same on Linux and macOS.
     const SIGHUP: c_int = 1;
@@ -851,20 +890,35 @@ mod stop_signal {
     const SIG_DFL: usize = 0;
     const SIG_IGN: usize = 1;
 
-    static CAUGHT: AtomicBool = AtomicBool::new(false);
+    /// The writing end of the pipe, open for the life of the process.
+    static WAKE: AtomicI32 = AtomicI32::new(-1);
 
     unsafe extern "C" {
         fn signal(signum: c_int, handler: usize) -> usize;
+        fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
     }
 
     extern "C" fn on_signal(sig: c_int) {
-        CAUGHT.store(true, Ordering::SeqCst);
-        // SAFETY: `signal` is safe to call in a signal handler.
-        unsafe { signal(sig, SIG_DFL) };
+        // SAFETY: `write` and `signal` are safe to call in a signal handler;
+        // the byte lives through the call.
+        unsafe {
+            write(WAKE.load(Ordering::SeqCst), [1u8].as_ptr().cast(), 1);
+            signal(sig, SIG_DFL);
+        }
     }
 
-    /// Catches the stop signals from now on.
-    pub fn catch() {
+    /// Catches the stop signals from now on: each calls `on_stop`, on a
+    /// thread of its own. Once per process.
+    pub fn catch(on_stop: impl Fn() + Send + 'static) -> std::io::Result<()> {
+        let (mut woken, wake) = std::io::pipe()?;
+        std::thread::Builder::new()
+            .name("stop-signal".into())
+            .spawn(move || {
+                while woken.read_exact(&mut [0]).is_ok() {
+                    on_stop();
+                }
+            })?;
+        WAKE.store(wake.into_raw_fd(), Ordering::SeqCst);
         let handler = on_signal as extern "C" fn(c_int) as usize;
         for sig in [SIGHUP, SIGINT, SIGTERM] {
             // SAFETY: the handler only stores to an atomic and calls `signal`.
@@ -874,11 +928,7 @@ mod stop_signal {
                 unsafe { signal(sig, SIG_IGN) };
             }
         }
-    }
-
-    /// Whether a stop signal came.
-    pub fn caught() -> bool {
-        CAUGHT.load(Ordering::SeqCst)
+        Ok(())
     }
 
     #[cfg(test)]
@@ -891,13 +941,16 @@ mod stop_signal {
 
         #[test]
         fn a_stop_signal_is_caught_once_and_an_ignored_one_stays_ignored() {
+            let (tx, stops) = std::sync::mpsc::channel();
+            let soon = std::time::Duration::from_secs(5);
             // SAFETY: plain calls; no other test of this program handles signals.
             unsafe {
                 signal(SIGINT, SIG_IGN);
-                catch();
-                assert!(!caught());
+                catch(move || tx.send(()).unwrap()).unwrap();
+                assert_eq!(raise(SIGINT), 0);
                 assert_eq!(raise(SIGHUP), 0);
-                assert!(caught(), "the handler ran before raise returned");
+                assert_eq!(stops.recv_timeout(soon), Ok(()), "told of the signal");
+                assert!(stops.try_recv().is_err(), "the ignored one was told");
                 assert_eq!(signal(SIGHUP, SIG_DFL), SIG_DFL, "the default is back");
                 assert_eq!(signal(SIGINT, SIG_DFL), SIG_IGN, "still ignored");
                 let handler = on_signal as extern "C" fn(c_int) as usize;
@@ -1172,14 +1225,14 @@ fn watch_settings(
                     eprintln!("{}", install::quit_note(&quit));
                     handed_over.store(true, Ordering::Release);
                     exit.store(true, Ordering::Release);
-                    status.request_quit();
+                    request_end(&status);
                     return;
                 }
                 if std::fs::remove_file(&mark).is_ok() {
                     eprintln!("floe: updated, starting the new program");
                     updated.store(true, Ordering::Release);
                     restart.store(true, Ordering::Release);
-                    status.request_quit();
+                    request_end(&status);
                     return;
                 }
                 let now_settings = read();
@@ -1191,7 +1244,7 @@ fn watch_settings(
                         eprintln!("floe: the role changed to {r}, starting again");
                         *cmd = r;
                         restart.store(true, Ordering::Release);
-                        status.request_quit();
+                        request_end(&status);
                         return;
                     }
                     Change::Apply => {

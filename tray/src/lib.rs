@@ -11,6 +11,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -340,17 +341,26 @@ impl Backend {
 
 /// A shown tray icon. Dropping it removes the icon.
 pub struct Tray {
-    stop: Arc<AtomicBool>,
+    /// Dropped to wake the refresher and end it.
+    stop: Option<mpsc::Sender<()>>,
     refresher: Option<JoinHandle<()>>,
 }
 
 impl Drop for Tray {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        drop(self.stop.take());
         if let Some(t) = self.refresher.take() {
             let _ = t.join();
         }
     }
+}
+
+static ON_QUIT: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+
+/// Has Quit in the menu call `f` as well, first; once per process, before
+/// [`spawn`].
+pub fn on_quit(f: impl Fn() + Send + Sync + 'static) {
+    let _ = ON_QUIT.set(Box::new(f));
 }
 
 /// What Quit in the menu does: marks that the program is to end, then asks
@@ -372,6 +382,9 @@ impl Quit {
         allow(dead_code)
     )]
     pub(crate) fn quit(&self) {
+        if let Some(f) = ON_QUIT.get() {
+            f();
+        }
         self.exit.store(true, Ordering::Release);
         self.status.request_quit();
     }
@@ -480,32 +493,21 @@ pub fn spawn(role: Role, status: Arc<Status>, exit: Arc<AtomicBool>) -> Result<T
         exit,
     };
     let backend = open(view.clone(), quit)?;
-    let stop = Arc::new(AtomicBool::new(false));
-    let refresher = {
-        let stop = stop.clone();
-        thread::Builder::new()
-            .name("tray".into())
-            .spawn(move || {
-                let tick = Duration::from_millis(100);
-                let mut waited = Duration::ZERO;
-                while !stop.load(Ordering::Acquire) {
-                    thread::sleep(tick);
-                    waited += tick;
-                    if waited < REFRESH {
-                        continue;
-                    }
-                    waited = Duration::ZERO;
-                    let next = View::new(role, &status.snapshot());
-                    if next != view {
-                        view = next;
-                        backend.update(view.clone());
-                    }
+    let (stop, stopped) = mpsc::channel::<()>();
+    let refresher = thread::Builder::new()
+        .name("tray".into())
+        .spawn(move || {
+            while stopped.recv_timeout(REFRESH) == Err(mpsc::RecvTimeoutError::Timeout) {
+                let next = View::new(role, &status.snapshot());
+                if next != view {
+                    view = next;
+                    backend.update(view.clone());
                 }
-            })
-            .map_err(|e| e.to_string())?
-    };
+            }
+        })
+        .map_err(|e| e.to_string())?;
     Ok(Tray {
-        stop,
+        stop: Some(stop),
         refresher: Some(refresher),
     })
 }

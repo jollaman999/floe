@@ -7,7 +7,6 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -166,14 +165,13 @@ pub fn log_path() -> PathBuf {
 
 /// How often the status file is written.
 const EVERY: Duration = Duration::from_secs(1);
-/// How often the writing thread looks whether it is to stop.
-const STOP_POLL: Duration = Duration::from_millis(50);
 /// Longest wait in [`Publisher::stop`] for the writing thread.
 const STOP_WAIT: Duration = Duration::from_secs(1);
 
 /// The thread that writes the status file; [`Publisher::stop`] ends it.
 pub struct Publisher {
-    stop: Arc<AtomicBool>,
+    /// Dropped to wake the writing thread and end it.
+    stop: Option<mpsc::Sender<()>>,
     /// Disconnected once the thread is done writing.
     done: Option<mpsc::Receiver<()>>,
 }
@@ -182,7 +180,7 @@ impl Publisher {
     /// Ends the writing thread, waiting a moment at most: after this no
     /// write comes, so [`clear`] can remove the file for good.
     pub fn stop(self) {
-        self.stop.store(true, Ordering::Release);
+        drop(self.stop);
         if let Some(done) = self.done {
             let _ = done.recv_timeout(STOP_WAIT);
         }
@@ -198,7 +196,7 @@ pub fn publish(role: tray::Role, status: Arc<Status>) -> Publisher {
         None => {
             eprintln!("floe: no status for the settings window: set XDG_RUNTIME_DIR or HOME");
             Publisher {
-                stop: Arc::default(),
+                stop: None,
                 done: None,
             }
         }
@@ -206,33 +204,27 @@ pub fn publish(role: tray::Role, status: Arc<Status>) -> Publisher {
 }
 
 fn publish_to(path: PathBuf, role: tray::Role, status: Arc<Status>) -> Publisher {
-    let stop = Arc::new(AtomicBool::new(false));
+    let (stop, stopped) = mpsc::channel::<()>();
     let (done_tx, done) = mpsc::channel::<()>();
     if let Some(dir) = path.parent() {
         let _ = make_dir(dir);
     }
-    let started = {
-        let stop = stop.clone();
-        thread::Builder::new().name("live".into()).spawn(move || {
-            // Dropped as the thread ends, which `Publisher::stop` waits for.
-            let _done = done_tx;
-            while !stop.load(Ordering::Acquire) {
-                let snap = status.snapshot();
-                let prio = proto::prio::encode(&proto::prio::threads());
-                let copies = clip::files::copies_going();
-                let text =
-                    status_text(role, &snap, &prio, copies) + &screens_line(&status.screens());
-                let _ = write_private(&path, text.as_bytes());
-                let mut waited = Duration::ZERO;
-                while waited < EVERY && !stop.load(Ordering::Acquire) {
-                    thread::sleep(STOP_POLL);
-                    waited += STOP_POLL;
-                }
+    let started = thread::Builder::new().name("live".into()).spawn(move || {
+        // Dropped as the thread ends, which `Publisher::stop` waits for.
+        let _done = done_tx;
+        loop {
+            let snap = status.snapshot();
+            let prio = proto::prio::encode(&proto::prio::threads());
+            let copies = clip::files::copies_going();
+            let text = status_text(role, &snap, &prio, copies) + &screens_line(&status.screens());
+            let _ = write_private(&path, text.as_bytes());
+            if stopped.recv_timeout(EVERY) != Err(mpsc::RecvTimeoutError::Timeout) {
+                break;
             }
-        })
-    };
+        }
+    });
     Publisher {
-        stop,
+        stop: Some(stop),
         done: started.is_ok().then_some(done),
     }
 }
