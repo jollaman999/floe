@@ -5,6 +5,7 @@
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use dnd::sink::{Command, DragSink, Host, Input, Lease, Remove};
 
@@ -84,8 +85,14 @@ impl Command for Cmd {
             Cmd::Button { button, down } => Input::Button { button, down },
             Cmd::Key { code, down } => Input::Key { code, down },
             Cmd::Leave => Input::Leave,
-            Cmd::Disconnected => Input::Disconnected,
-            Cmd::Motion { .. } | Cmd::Wheel { .. } | Cmd::Turn => Input::Other,
+            Cmd::Disconnected | Cmd::Kept => Input::Disconnected,
+            Cmd::Motion { .. }
+            | Cmd::Wheel { .. }
+            | Cmd::Turn
+            | Cmd::Helped(_)
+            | Cmd::Beside { .. }
+            | Cmd::HoldsKey { .. }
+            | Cmd::HoldsButton { .. } => Input::Other,
         }
     }
 }
@@ -100,11 +107,27 @@ impl Host for CmdSender {
     }
 }
 
+/// The drags from the server of one connection, counted for
+/// `proto::HelperNote::DragDone`.
+#[derive(Default)]
+pub(crate) struct DragCount {
+    came: AtomicU32,
+    over: AtomicU32,
+}
+
+impl DragCount {
+    /// The last drag that is over, counted from 1; 0 before any.
+    pub fn over(&self) -> u32 {
+        self.over.load(Ordering::Acquire)
+    }
+}
+
 /// The host of the drag core of one connection: the injector, and the
 /// drags out that must not take the core's drags for the user's.
 pub(crate) struct DragHost {
     pub cmds: CmdSender,
     pub own: OwnDrags,
+    pub count: Arc<DragCount>,
 }
 
 impl Host for DragHost {
@@ -118,6 +141,16 @@ impl Host for DragHost {
 
     fn lease(&self, id: u64) -> Lease {
         self.own.lease(id)
+    }
+
+    fn drag_lease(&self, id: u64) -> Lease {
+        let lease = self.lease(id);
+        let count = self.count.clone();
+        let n = count.came.fetch_add(1, Ordering::AcqRel) + 1;
+        Lease::new(Box::new(move || {
+            drop(lease);
+            count.over.fetch_max(n, Ordering::AcqRel);
+        }))
     }
 }
 

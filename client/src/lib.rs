@@ -246,8 +246,9 @@ pub fn run_with(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientErro
 /// The input helper of a Windows client (`floe agent`, run as SYSTEM
 /// in the session at the console by the `Floe` service): connected under
 /// the client's name next to the user's client while its service runs,
-/// and sent the input while the UAC prompt, the lock screen or the logon
-/// screen gets it, where the user's client cannot inject (see `turn`).
+/// and sent all of the client's input, or, by turns, only what the user's
+/// client cannot inject: while the UAC prompt, the lock screen or the logon
+/// screen gets it, or an elevated window is in the way (see `turn`).
 /// Input only: no clipboard, no files, no drags. Returns as [`run_with`]
 /// does: after [`Status::request_quit`], which its service asks for before
 /// it ends the process, with the keys and buttons held down let go of.

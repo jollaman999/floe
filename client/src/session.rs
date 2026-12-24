@@ -3,25 +3,26 @@
 //! Platform independent; the injector behind [`InjectorHandle`] does the
 //! platform part.
 
+use std::collections::VecDeque;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use clip::Formats;
 use clip::files::{Finished, Reason};
 use dnd::sink::{Drag, DragCtl, SharedSink};
-use proto::status::{Failure, Status};
+use proto::status::{Failure, Rate, Status};
 use proto::{
-    ClipJoiner, ClipSender, Conn, ConnReader, ConnWriter, Motion, MotionReceiver, MotionSender,
-    Msg, PROTOCOL_VERSION, ProtoError,
+    ClipJoiner, ClipSender, Conn, ConnReader, ConnWriter, HelperNote, Motion, MotionReceiver,
+    MotionSender, Msg, PROTOCOL_VERSION, ProtoError,
 };
 
 use crate::cliplink::ClipLink;
-use crate::drag::{self, DragHost};
+use crate::drag::{self, DragCount, DragHost};
 use crate::drag_out::{self, DragOut, Pointer};
 use crate::inject::{
     Cmd, CmdSender, DirectMotion, Order, Pos, Screen, lock_order, queue_commands, queue_motions,
@@ -88,6 +89,13 @@ pub(crate) trait Turn: Send + Sync {
     /// again.
     fn stays(&self) -> bool {
         false
+    }
+
+    /// While the server has the input helper take all of the client's input
+    /// (`proto::HelperNote`): whether this side can inject where the input
+    /// goes, the user's Floe for a drag of files that comes to it.
+    fn mine_helped(&self) -> bool {
+        self.mine()
     }
 
     /// Whether the turn may change: then the client asks for it, and looks
@@ -437,6 +445,9 @@ fn wait_conn(
     // What the server takes the turn to be: until told otherwise, a user's
     // Floe has it and the helper does not.
     let mut said = !mode.helper;
+    // The last drag from the server told to be over.
+    let mut drags_told = 0;
+    let mut beat = Beat::default();
     tell_turn(conn, mode, &mut said);
     let (quit_poll, turn_poll) = polls(mode);
     let mut settle = Settle::new(screen.clone());
@@ -461,6 +472,9 @@ fn wait_conn(
                     continue;
                 }
                 turn_at = Instant::now();
+                conn.beat(&mut beat);
+                tell_drags(conn, &mut drags_told);
+                status.set_rate(conn.helped.rate());
                 if let Some(again) = &conn.files_again {
                     again.look();
                 }
@@ -526,12 +540,116 @@ fn wait_conn(
     }
 }
 
+/// What the server said of the input helper on a connection.
+#[derive(Default)]
+struct Helped {
+    /// The helper takes all of this client's input.
+    on: AtomicBool,
+    /// The rate of the motion that goes to it, once told.
+    rate: Mutex<Option<Rate>>,
+    /// Which message the control thread is at, counted up as it starts and
+    /// as it is done: odd while it is at one.
+    control: AtomicU64,
+    pings: Mutex<Pings>,
+}
+
+/// The pings of the server while the helper takes the input.
+#[derive(Default)]
+struct Pings {
+    last: Option<Instant>,
+    /// When the last came that followed the one before by less than
+    /// [`QUICK_PINGS`].
+    quick: Option<Instant>,
+    /// When the last beat went (see [`Connection::beat`]).
+    beat: Option<Instant>,
+}
+
+/// Pings closer together than this are those of a server that watches for a
+/// side that hangs: the cursor is on this client.
+const QUICK_PINGS: Duration = Duration::from_millis(500);
+/// How long after the last such ping the beats go on: longer than a lost
+/// segment holds pings up before the server gives the connection up.
+const BEATS_FOR: Duration = Duration::from_secs(3);
+/// How far apart the beats go.
+const BEATS_EVERY: Duration = Duration::from_millis(100);
+
+impl Pings {
+    fn came(&mut self, now: Instant) {
+        let last = self.last.replace(now);
+        if last.is_some_and(|at| now.saturating_duration_since(at) < QUICK_PINGS) {
+            self.quick = Some(now);
+        }
+    }
+
+    /// Whether the server watches this side at `now`.
+    fn watched(&self, now: Instant) -> bool {
+        self.quick
+            .is_some_and(|at| now.saturating_duration_since(at) < BEATS_FOR)
+    }
+
+    /// Whether a beat goes at `now`.
+    fn beat_due(&mut self, now: Instant) -> bool {
+        let due = self
+            .beat
+            .is_none_or(|at| now.saturating_duration_since(at) >= BEATS_EVERY);
+        if due {
+            self.beat = Some(now);
+        }
+        due
+    }
+}
+
+impl Helped {
+    fn on(&self) -> bool {
+        self.on.load(Ordering::Acquire)
+    }
+
+    fn set(&self, on: bool) {
+        self.on.store(on, Ordering::Release);
+        self.set_rate(None);
+        *self.pings() = Pings::default();
+    }
+
+    fn pings(&self) -> MutexGuard<'_, Pings> {
+        self.pings.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The message the control thread is at, if it is at one.
+    fn control_at(&self) -> Option<u64> {
+        let n = self.control.load(Ordering::Acquire);
+        (n % 2 == 1).then_some(n)
+    }
+
+    fn rate(&self) -> Option<Rate> {
+        *self.rate.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set_rate(&self, rate: Option<Rate>) {
+        *self.rate.lock().unwrap_or_else(|e| e.into_inner()) = rate;
+    }
+}
+
+/// Tells the server which drags from it are over here, if more are than it
+/// was `told` last, once their last button went in: it then sends the input
+/// back to the input helper (`proto::HelperNote::DragDone`).
+fn tell_drags(conn: &Connection, told: &mut u32) {
+    let over = conn.drags.over();
+    if over != *told && conn.helped.on() && conn.cmds.idle() {
+        *told = over;
+        conn.send(Msg::Helper(HelperNote::DragDone(over)));
+    }
+}
+
 /// Tells the server whether this connection has the turn now, if that is
 /// not what it was told last (`said`); returns whether it has. The
 /// injector hears of a change first ([`Cmd::Turn`]), ahead of the input
 /// the server sends after it.
 fn tell_turn(conn: &Connection, mode: &Mode, said: &mut bool) -> bool {
-    let mine = mode.turn.mine();
+    let mine = if conn.helped.on() {
+        mode.turn.mine_helped()
+    } else {
+        mode.turn.mine()
+    };
     if mine != *said {
         *said = mine;
         let _ = conn.cmds.send(Cmd::Turn);
@@ -595,6 +713,12 @@ struct Connection {
     cmds: CmdSender,
     /// The copy the last `DragFiles` named (0: none yet).
     last_drag: Arc<AtomicU64>,
+    helped: Arc<Helped>,
+    direct: Option<Arc<dyn DirectMotion>>,
+    /// Sends the keepalives, on the motion thread but for the beats.
+    keepalive: Arc<Mutex<MotionSender>>,
+    /// The drags from the server.
+    drags: Arc<DragCount>,
     stop: Arc<AtomicBool>,
     /// The control thread; it hands its reader back as it ends, so the socket
     /// handle a read is blocked in stays open until the join.
@@ -793,7 +917,7 @@ impl Connection {
         let udp = UdpSocket::bind(SocketAddr::new(local, 0))?;
         proto::sock::expedite(&udp);
         let receiver = conn.motion_receiver(udp.try_clone_private()?);
-        let sender = conn.motion_sender(udp, cfg.server);
+        let keepalive = Arc::new(Mutex::new(conn.motion_sender(udp, cfg.server)));
         let (mut reader, writer) = conn.split();
         reader.set_read_timeout(Some(SERVER_SILENCE))?;
         #[cfg(windows)]
@@ -811,6 +935,7 @@ impl Connection {
                     source: Box::new(|| None),
                     monitors: Box::new(Vec::new),
                     sink_dirs: Box::new(|_| Vec::new()),
+                    local: Box::new(|| None),
                 }
             };
             DragOut::new(
@@ -821,11 +946,14 @@ impl Connection {
             )
         };
         drag_out.set_screen(b.w, b.h, screen.monitors());
+        let count: Arc<DragCount> = Arc::default();
+        let helped: Arc<Helped> = Arc::default();
         let drag = {
             let out = out_tx.clone();
             let host = DragHost {
                 cmds: inj.cmds.clone(),
                 own: drag_out.own_drags(),
+                count: count.clone(),
             };
             Arc::new(DragCtl::start(
                 Drag::new(
@@ -839,7 +967,16 @@ impl Connection {
             )?)
         };
         if let Some(files) = inj.clip.as_ref().and_then(|l| l.files()) {
-            files.watch(drag.watcher());
+            let (out, helped, watch) = (out_tx.clone(), helped.clone(), drag.watcher());
+            files.watch(Box::new(move |f| {
+                // Before the drag hears of it, which may take a while.
+                if let Finished::Received { id, .. } | Finished::ReceiveFailed { id, .. } = f
+                    && helped.on()
+                {
+                    let _ = out.send(Out::Send(Msg::Helper(HelperNote::FilesIn(*id))));
+                }
+                watch(f)
+            }));
         }
 
         let order = Arc::new(Mutex::new(Order::default()));
@@ -847,12 +984,13 @@ impl Connection {
         let motion = {
             let (stop, cmds, direct) = (stop.clone(), inj.cmds.clone(), inj.direct.clone());
             let (order, pointer) = (order.clone(), pointer.clone());
+            let (out, sender) = (out_tx.clone(), keepalive.clone());
             let server = cfg.server;
             thread::Builder::new()
                 .name("motion".into())
                 .spawn(move || {
                     motion_loop(
-                        receiver, sender, server, cmds, direct, &order, &pointer, &stop,
+                        receiver, &sender, server, cmds, direct, &order, &pointer, &out, &stop,
                     )
                 })?
         };
@@ -905,6 +1043,7 @@ impl Connection {
             let (cmds, events) = (inj.cmds.clone(), events_tx.clone());
             let direct = inj.direct.clone();
             let (stop, clip, drag) = (stop.clone(), inj.clip.clone(), drag.clone());
+            let helped = helped.clone();
             thread::Builder::new()
                 .name("control".into())
                 .spawn(move || {
@@ -919,7 +1058,12 @@ impl Connection {
                         &order,
                         &pointer,
                         direct.as_deref(),
+                        &helped,
                     );
+                    if helped.on() {
+                        helped.set(false);
+                        let _ = cmds.send(Cmd::Helped(false));
+                    }
                     stop.store(true, Ordering::Relaxed);
                     let _ = events.send(Event::ConnEnded {
                         id,
@@ -938,6 +1082,10 @@ impl Connection {
             out,
             cmds: inj.cmds.clone(),
             last_drag,
+            helped,
+            direct: inj.direct.clone(),
+            keepalive,
+            drags: count,
             stop,
             control: Some(control),
             writer: Some(writer),
@@ -953,6 +1101,27 @@ impl Connection {
             if e.kind() != io::ErrorKind::NotConnected || proto::status::verbose() {
                 log(format!("shutting the connection to the server down: {e}"));
             }
+        }
+    }
+
+    /// Tells the server that this side gets on, while it looks for one that
+    /// hangs, and unless this one does: past the control channel, which a
+    /// lost segment holds up.
+    fn beat(&self, beat: &mut Beat) {
+        let now = Instant::now();
+        if !self.helped.on() || !self.helped.pings().watched(now) {
+            return;
+        }
+        let at = [
+            self.cmds.waiting(),
+            self.direct.as_ref().and_then(|d| d.working()),
+            self.helped.control_at(),
+        ];
+        if !beat.hangs(at, now) && self.helped.pings().beat_due(now) {
+            let x = keepalive_x(self.direct.as_deref());
+            let mut sender = lock_keepalive(&self.keepalive);
+            // One lost is as good as one that failed.
+            let _ = sender.send(x, proto::KEEPALIVE_BEAT);
         }
     }
 
@@ -1071,6 +1240,7 @@ fn kind(m: &Msg) -> &'static str {
         Msg::FileClipChange { .. } => "FileClipChange",
         Msg::DragLanded { .. } => "DragLanded",
         Msg::Turn { .. } => "Turn",
+        Msg::Helper(_) => "Helper",
     }
 }
 
@@ -1086,6 +1256,13 @@ pub(crate) fn command_of(m: &Msg) -> Option<Cmd> {
         // here is let go of, as at the end of a connection, and the cursor,
         // still on this screen, is not covered as after a `Leave`.
         Msg::Turn { mine: false } => Cmd::Disconnected,
+        Msg::Helper(HelperNote::On) => Cmd::Helped(true),
+        Msg::Helper(HelperNote::Off) => Cmd::Helped(false),
+        Msg::Helper(HelperNote::Here) => Cmd::Beside { here: true },
+        Msg::Helper(HelperNote::Away) => Cmd::Beside { here: false },
+        Msg::Helper(HelperNote::Kept) => Cmd::Kept,
+        Msg::Helper(HelperNote::HoldsKey { code, down }) => Cmd::HoldsKey { code, down },
+        Msg::Helper(HelperNote::HoldsButton { button, down }) => Cmd::HoldsButton { button, down },
         _ => return None,
     })
 }
@@ -1133,7 +1310,7 @@ impl Injecting<'_> {
     fn command(&mut self, c: Cmd) -> bool {
         match c {
             Cmd::Button { .. } => self.put(Some(c), |_, _| {}),
-            Cmd::Enter { .. } | Cmd::Leave | Cmd::Disconnected => {
+            Cmd::Enter { .. } | Cmd::Leave | Cmd::Disconnected | Cmd::Kept => {
                 // Queued with `order` locked: a motion comes before or after
                 // both.
                 let mut o = lock_order(self.order);
@@ -1143,6 +1320,147 @@ impl Injecting<'_> {
             c => self.cmds.send(c).is_ok(),
         }
     }
+}
+
+/// How long the injector may be at one thing for a ping to be answered, and
+/// how long apart two looks have to be to tell (see [`Beat`]).
+const BEAT: Duration = Duration::from_millis(150);
+
+/// Whether this side gets on: the injector, looked at with each ping of the
+/// server, and the control thread too, looked at from another
+/// ([`Connection::beat`]).
+#[derive(Default)]
+struct Beat {
+    /// When it was looked at, and what each was at then, if at anything: how
+    /// many commands were applied while others waited
+    /// ([`CmdSender::waiting`]), what the injector was at
+    /// ([`DirectMotion::working`]), and the control thread
+    /// ([`Helped::control_at`]).
+    last: Option<(Instant, [Option<u64>; 3])>,
+    hung: bool,
+}
+
+impl Beat {
+    /// Whether it hangs at `now`, at `doing`: one of them is at what it was
+    /// at the last look.
+    fn hangs(&mut self, doing: [Option<u64>; 3], now: Instant) -> bool {
+        if let Some((at, was)) = self.last {
+            if now.saturating_duration_since(at) < BEAT {
+                return self.hung;
+            }
+            self.hung = doing.iter().zip(was).any(|(d, w)| d.is_some() && *d == w);
+        }
+        self.last = Some((now, doing));
+        self.hung
+    }
+}
+
+/// Whether the injector hangs, as a ping came; the commands it leaves
+/// waiting are then dropped if the input goes elsewhere meanwhile.
+fn hangs(beat: &mut Beat, cmds: &CmdSender, direct: Option<&dyn DirectMotion>) -> bool {
+    let was = beat.hung;
+    let doing = [cmds.waiting(), direct.and_then(|d| d.working()), None];
+    let hung = beat.hangs(doing, Instant::now());
+    if hung != was {
+        cmds.set_hung(hung);
+        log(if hung {
+            "the injector does not get on: not answering the server's pings"
+        } else {
+            "the injector gets on again"
+        });
+    }
+    hung
+}
+
+/// How long nothing at all has to have come, on a connection the server
+/// pings five times a second while it has the input, for what comes then to
+/// be looked at first (see [`Late`]).
+const LATE_AFTER: Duration = Duration::from_millis(400);
+
+/// Finds what is out of date after this side, or its connection, hung: the
+/// input went over to the client's other connection meanwhile, and the keys
+/// before that would go in beside what the user types there now. What comes
+/// after the pause waits until the server answers a ping, a round trip.
+#[derive(Default)]
+struct Late {
+    /// The cursor is on this connection.
+    here: bool,
+    last: Option<Instant>,
+    /// How many such pings went, and whether the last waits for its answer.
+    asked: u64,
+    waits: bool,
+    /// What came since.
+    came: Vec<Msg>,
+}
+
+impl Late {
+    /// `msg` came, on a connection of a client whose helper takes its input
+    /// (`helped`) or not: what goes on now into `ready`, and the ping to
+    /// send, if any.
+    fn came(
+        &mut self,
+        msg: Msg,
+        helped: bool,
+        now: Instant,
+        ready: &mut VecDeque<Msg>,
+    ) -> Option<Msg> {
+        let paused = self
+            .last
+            .replace(now)
+            .is_some_and(|at| now.saturating_duration_since(at) >= LATE_AFTER);
+        if self.waits && msg == (Msg::Pong { t_us: self.asked }) {
+            self.waits = false;
+            let mut came = std::mem::take(&mut self.came);
+            drop_late(&mut came);
+            came.iter().for_each(|m| self.follow(m));
+            ready.extend(came);
+            return None;
+        }
+        let mut ask = None;
+        if !self.waits && helped && self.here && paused {
+            self.waits = true;
+            self.asked += 1;
+            ask = Some(Msg::Ping { t_us: self.asked });
+        }
+        // Answered as they come: the server is to know this side is back.
+        if self.waits && !matches!(msg, Msg::Ping { .. }) {
+            self.came.push(msg);
+            return ask;
+        }
+        self.follow(&msg);
+        ready.push_back(msg);
+        ask
+    }
+
+    fn follow(&mut self, msg: &Msg) {
+        match msg {
+            Msg::Enter { .. } => self.here = true,
+            Msg::Leave | Msg::Turn { mine: false } | Msg::Helper(HelperNote::Kept) => {
+                self.here = false;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Drops the keys, buttons and wheel of `came` that came before the input
+/// went over to the client's other connection.
+fn drop_late(came: &mut Vec<Msg>) {
+    let Some(over) = came
+        .iter()
+        .rposition(|m| matches!(m, Msg::Helper(HelperNote::Kept) | Msg::Turn { mine: false }))
+    else {
+        return;
+    };
+    let mut i = 0;
+    came.retain(|m| {
+        i += 1;
+        i > over
+            || !matches!(
+                m,
+                Msg::Key { .. } | Msg::Button { .. } | Msg::ButtonAt { .. } | Msg::Wheel { .. }
+            )
+    });
 }
 
 /// Reads control messages until the channel ends; returns why.
@@ -1158,6 +1476,7 @@ fn control_loop(
     order: &Mutex<Order>,
     pointer: &Pointer,
     direct: Option<&dyn DirectMotion>,
+    helped: &Helped,
 ) -> String {
     let mut ignored_kinds: Vec<&'static str> = Vec::new();
     let mut joiner = ClipJoiner::new();
@@ -1169,8 +1488,21 @@ fn control_loop(
         now: Vec::new(),
         path: Vec::new(),
     };
+    let (mut beat, mut late) = (Beat::default(), Late::default());
+    let mut ready = VecDeque::new();
+    // At work until it waits for a message.
+    let count = || helped.control.fetch_add(1, Ordering::AcqRel);
+    count();
+    let mut next = || {
+        count();
+        let msg = reader.recv();
+        count();
+        msg
+    };
     loop {
-        let msg = match reader.recv() {
+        let again = ready.pop_front();
+        let fresh = again.is_none();
+        let msg = match again.map_or_else(&mut next, Ok) {
             Ok(m) => m,
             Err(proto::ProtoError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
                 return "server closed the connection".into();
@@ -1185,6 +1517,15 @@ fn control_loop(
             }
             Err(e) => return e.to_string(),
         };
+        if fresh {
+            if let Some(ping) = late.came(msg, helped.on(), Instant::now(), &mut ready) {
+                log("nothing came for a while: asking whether the input is still this side's");
+                if out.send(Out::Send(ping)).is_err() {
+                    return "writer stopped".into();
+                }
+            }
+            continue;
+        }
         let msg = match msg {
             Msg::ClipPart {
                 seq,
@@ -1308,6 +1649,15 @@ fn control_loop(
             Msg::Turn { mine: false } => {
                 log("the input goes to this client's other connection: letting go of what is held")
             }
+            Msg::Helper(HelperNote::Kept) => {
+                log("the input goes to this client's other connection, with what is held")
+            }
+            Msg::Ping { .. } if helped.on() => helped.pings().came(Instant::now()),
+            _ => {}
+        }
+        match &msg {
+            // Unanswered, the server sends the input to the other side.
+            Msg::Ping { .. } if helped.on() && hangs(&mut beat, cmds, direct) => {}
             Msg::Ping { t_us } => {
                 if out.send(Out::Send(Msg::Pong { t_us: *t_us })).is_err() {
                     return "writer stopped".into();
@@ -1315,6 +1665,34 @@ fn control_loop(
             }
             Msg::Bye => return "server said Bye".into(),
             _ => {}
+        }
+        if let Msg::Helper(note) = msg
+            && note != HelperNote::Kept
+        {
+            // The drag has no say in it. The injector hears of it before
+            // the turn is asked for as it goes now, and looks where the
+            // input goes.
+            if let Some(c) = command_of(&msg)
+                && cmds.send(c).is_err()
+            {
+                return "injector stopped".into();
+            }
+            if let HelperNote::On | HelperNote::Off = note {
+                let on = note == HelperNote::On;
+                log(if on {
+                    "the input helper takes this client's input, whatever window is in front"
+                } else {
+                    "the input helper takes turns with this client's input again"
+                });
+                if cmds.send(Cmd::Turn).is_err() {
+                    return "injector stopped".into();
+                }
+                helped.set(on);
+            }
+            if let HelperNote::Rate { hz, live } = note {
+                helped.set_rate(Some(if live { Rate::Live(hz) } else { Rate::Last(hz) }));
+            }
+            continue;
         }
         match command_of(&msg) {
             Some(c) => {
@@ -1582,26 +1960,37 @@ fn nothing_came(e: &io::Error) -> bool {
     )
 }
 
+fn lock_keepalive(m: &Mutex<MotionSender>) -> MutexGuard<'_, MotionSender> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The `x` of the keepalives: they ask for positions with fractions where
-/// the injector puts them in, and for strokes whatever the injector.
+/// the injector puts them in, and for strokes whatever the injector, and say
+/// whether this side takes `Msg::Helper`.
 fn keepalive_x(direct: Option<&dyn DirectMotion>) -> i32 {
     let fractions = if direct.is_some_and(|d| d.fractions()) {
         proto::KEEPALIVE_FRACTIONS
     } else {
         0
     };
-    fractions | proto::KEEPALIVE_STROKES
+    let helper = if direct.is_some_and(|d| d.helper_notes()) {
+        proto::KEEPALIVE_HELPER
+    } else {
+        0
+    };
+    fractions | proto::KEEPALIVE_STROKES | helper
 }
 
 #[allow(clippy::too_many_arguments)]
 fn motion_loop(
     mut rx: MotionReceiver,
-    mut keepalive: MotionSender,
+    keepalive: &Mutex<MotionSender>,
     server: SocketAddr,
     cmds: CmdSender,
     direct: Option<Arc<dyn DirectMotion>>,
     order: &Mutex<Order>,
     pointer: &Pointer,
+    out: &Sender<Out>,
     stop: &AtomicBool,
 ) {
     proto::prio::raise_current_thread("motion in");
@@ -1636,7 +2025,7 @@ fn motion_loop(
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
         if now >= next_keepalive {
-            if let Err(e) = keepalive.send(keepalive_x, 0) {
+            if let Err(e) = lock_keepalive(keepalive).send(keepalive_x, 0) {
                 log(format!("motion keepalive: {e}"));
             }
             next_keepalive = now + KEEPALIVE_EVERY;
@@ -1676,6 +2065,9 @@ fn motion_loop(
                 stats.accepted += read.len() as u64;
                 stats.superseded += superseded;
                 stats.made_up += read.len() as u64 - 1 - superseded;
+                if take_probes(&mut read) {
+                    let _ = out.send(Out::Send(Msg::Helper(HelperNote::Hears)));
+                }
             }
             Err(e) if nothing_came(&e) => {}
             Err(e) => {
@@ -1742,6 +2134,17 @@ fn put_in(
         Some(d) => d.motions(order, cmds, path, decide),
         None => queue_motions(order, cmds, path, decide),
     }
+}
+
+/// Takes the motions that move nothing ([`proto::MOTION_PROBE`]) out of
+/// `read`; whether there were any.
+fn take_probes(read: &mut Vec<Motion>) -> bool {
+    let probe = |m: &Motion| (m.x, m.y) == (proto::MOTION_PROBE, proto::MOTION_PROBE);
+    if !read.iter().any(probe) {
+        return false;
+    }
+    read.retain(|m| !probe(m));
+    true
 }
 
 /// Adds `m`, which `rx` just accepted, to `read`, after the positions lost
@@ -2985,6 +3388,17 @@ mod tests {
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Cmd::Disconnected]);
     }
 
+    /// An injector that goes along with an input helper.
+    struct Noted;
+
+    impl crate::inject::MoveNow for Noted {
+        const HELPER_NOTES: bool = true;
+
+        fn move_now(&mut self, _: Pos) -> bool {
+            true
+        }
+    }
+
     /// An injector that writes down what it is given, in order.
     struct Log(Vec<Cmd>);
 
@@ -3025,6 +3439,8 @@ mod tests {
             keepalive_x(Some(&fine)),
             proto::KEEPALIVE_FRACTIONS | strokes
         );
+        let noted = Shared::new(Noted, &rx);
+        assert_eq!(keepalive_x(Some(&noted)), proto::KEEPALIVE_HELPER | strokes);
     }
 
     #[test]
@@ -3595,6 +4011,437 @@ mod tests {
 
         ev_tx.send(Event::Stop).unwrap();
         assert!(client.join().unwrap().is_ok());
+    }
+
+    /// A turn of this side only while the helper takes the input.
+    struct Helped;
+
+    impl Turn for Helped {
+        fn mine(&self) -> bool {
+            false
+        }
+
+        fn stays(&self) -> bool {
+            true
+        }
+
+        fn mine_helped(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_side_told_the_helper_takes_the_input_says_it_can_and_when_a_drag_is_over() {
+        let (listener, _udp) = loopback_ports();
+        let addr = listener.local_addr().unwrap();
+        let (cmds, rx) = crate::inject::cmd_channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let cfg = ClientConfig {
+            server: addr,
+            secret: "pw".into(),
+            trust: pinned(),
+            name: "test-desk".into(),
+        };
+        let status = Arc::new(Status::new());
+        let client = {
+            let (ev_tx, status) = (ev_tx.clone(), status.clone());
+            thread::spawn(move || {
+                let inj = InjectorHandle {
+                    cmds,
+                    direct: None,
+                    clip: None,
+                };
+                let mode = Mode {
+                    turn: &Helped,
+                    grace: TURN_GRACE,
+                    drags: true,
+                    helper: false,
+                    remote: &|| false,
+                };
+                serve_with(&cfg, screen(), &inj, &status, &ev_tx, &ev_rx, &mode)
+            })
+        };
+        let wait = Duration::from_secs(5);
+        let took = |cmd| {
+            assert_eq!(rx.recv_timeout(wait).unwrap(), cmd);
+            rx.applied(1);
+        };
+        let mut conn = accept(&listener);
+        assert_eq!(conn.recv().unwrap(), Msg::Turn { mine: false });
+        took(Cmd::Turn);
+        conn.send(&Msg::Helper(HelperNote::On)).unwrap();
+        took(Cmd::Helped(true));
+        took(Cmd::Turn);
+        assert_eq!(conn.recv().unwrap(), Msg::Turn { mine: true });
+        took(Cmd::Turn);
+        conn.send(&Msg::Helper(HelperNote::Here)).unwrap();
+        took(Cmd::Beside { here: true });
+        conn.send(&Msg::Helper(HelperNote::Away)).unwrap();
+        took(Cmd::Beside { here: false });
+
+        // The rate of the motion that goes to the helper is shown here.
+        for (hz, live) in [(125, true), (90, false)] {
+            conn.send(&Msg::Helper(HelperNote::Rate { hz, live }))
+                .unwrap();
+            let want = if live { Rate::Live(hz) } else { Rate::Last(hz) };
+            let since = Instant::now();
+            while status.snapshot().rate != want {
+                assert!(since.elapsed() < wait, "{:?}", status.snapshot().rate);
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        // A drag refused here is over, told once what was sent before it
+        // went in.
+        conn.send(&Msg::Enter { x: 1, y: 1 }).unwrap();
+        conn.send(&Msg::DragFiles {
+            transfer_id: 9,
+            names: vec!["a".into()],
+        })
+        .unwrap();
+        assert_eq!(conn.recv().unwrap(), Msg::DragCancel { transfer_id: 9 });
+        conn.set_read_timeout(Some(TAKING_TURNS_POLL * 6)).unwrap();
+        assert!(conn.recv().is_err(), "the Enter is not in yet");
+        conn.set_read_timeout(Some(wait)).unwrap();
+        took(Cmd::Enter { x: 1, y: 1 });
+        let done = Msg::Helper(HelperNote::DragDone(1));
+        assert_eq!(conn.recv().unwrap(), done);
+
+        // The two take turns again; the connection's end ends it too.
+        conn.send(&Msg::Helper(HelperNote::Off)).unwrap();
+        took(Cmd::Helped(false));
+        took(Cmd::Turn);
+        assert_eq!(conn.recv().unwrap(), Msg::Turn { mine: false });
+        took(Cmd::Turn);
+        conn.send(&Msg::Helper(HelperNote::On)).unwrap();
+        took(Cmd::Helped(true));
+        took(Cmd::Turn);
+        ev_tx.send(Event::Stop).unwrap();
+        assert!(client.join().unwrap().is_ok());
+        let rest: Vec<Cmd> = rx.try_iter().filter(|c| *c != Cmd::Turn).collect();
+        // What is held is let go of first, by the thread that ends it, and
+        // once more at the very end.
+        assert_eq!(rest.last(), Some(&Cmd::Disconnected));
+        let (helped, rest): (Vec<Cmd>, Vec<Cmd>) =
+            rest.into_iter().partition(|c| matches!(c, Cmd::Helped(_)));
+        assert_eq!(helped, [Cmd::Helped(false)]);
+        assert_eq!(rest, [Cmd::Disconnected; 2]);
+    }
+
+    #[test]
+    fn a_side_beside_the_helper_says_when_the_files_of_a_copy_are_in() {
+        use crate::cliplink::tests::{Boxed, FakeClipboard};
+        struct Sink;
+        impl dnd::sink::DragSink for Sink {
+            fn begin(&mut self, _: Vec<std::path::PathBuf>) -> Result<(), String> {
+                Ok(())
+            }
+            fn cancel(&mut self) {}
+        }
+        let root = std::env::temp_dir().join(format!("floe-client-in-{}", std::process::id()));
+        let src = root.join("one.txt");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&src, "one").unwrap();
+        let link = Arc::new(ClipLink::start(Box::new(Boxed(FakeClipboard::default()))).unwrap());
+        link.enable_files(root.join("client"));
+        let (listener, _udp) = loopback_ports();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let control = accept(&listener);
+            let (s, _) = listener.accept().unwrap();
+            let mut files = Conn::server_for(s, "pw", server_id(), proto::Channel::Files).unwrap();
+            assert!(matches!(files.recv().unwrap(), Msg::Welcome { .. }));
+            (control, files)
+        });
+        let cfg = ClientConfig {
+            server: addr,
+            secret: "pw".into(),
+            trust: pinned(),
+            name: "test-desk".into(),
+        };
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        let (ev_tx, _ev_rx) = mpsc::channel();
+        let inj = InjectorHandle {
+            cmds: cmd_tx.into(),
+            direct: None,
+            clip: Some(link),
+        };
+        let mode = Mode {
+            turn: &Always,
+            grace: TURN_GRACE,
+            drags: false,
+            helper: false,
+            remote: &|| false,
+        };
+        let sink: SharedSink = Arc::new(Mutex::new(Box::new(Sink)));
+        let conn = Connection::open(&cfg, &screen(), &inj, &sink, &ev_tx, 1, &mode).unwrap();
+        let (mut control, files) = server.join().unwrap();
+        files.set_read_timeout(None).unwrap();
+        let socket = files.try_clone_socket().unwrap();
+        let from = clip::files::Files::new(root.join("server"), Box::new(|_| {}));
+        from.attach(files, socket).unwrap();
+        // What it says of files that are in, once a ping after them came
+        // back; a server that does not know the message hears nothing.
+        let mut said = |helped: bool| {
+            if helped {
+                control.send(&Msg::Helper(HelperNote::On)).unwrap();
+                control.send(&Msg::Ping { t_us: 1 }).unwrap();
+                while control.recv().unwrap() != (Msg::Pong { t_us: 1 }) {}
+            }
+            let id = clip::files::copy_id();
+            assert!(from.send_as(id, vec![src.clone()]));
+            let file = root.join("client").join(clip::files::dir_name(id));
+            let since = Instant::now();
+            while helped != conn.helped.on() || !file.join("one.txt").exists() {
+                assert!(since.elapsed() < Duration::from_secs(5), "not in");
+                thread::sleep(Duration::from_millis(5));
+            }
+            control
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .unwrap();
+            let mut notes = Vec::new();
+            while let Ok(m) = control.recv() {
+                if let Msg::Helper(n) = m {
+                    notes.push(n);
+                }
+            }
+            (id, notes)
+        };
+        assert_eq!(said(false).1, []);
+        let (id, notes) = said(true);
+        assert_eq!(notes, [HelperNote::FilesIn(id)]);
+        conn.end(true);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_side_that_hung_does_not_answer_and_drops_what_went_elsewhere_meanwhile() {
+        let (listener, udp) = loopback_ports();
+        let addr = listener.local_addr().unwrap();
+        let (cmds, rx) = crate::inject::cmd_channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let cfg = ClientConfig {
+            server: addr,
+            secret: "pw".into(),
+            trust: pinned(),
+            name: "test-desk".into(),
+        };
+        let client = {
+            let ev_tx = ev_tx.clone();
+            thread::spawn(move || {
+                let inj = InjectorHandle {
+                    cmds,
+                    direct: None,
+                    clip: None,
+                };
+                let mode = Mode {
+                    turn: &Helped,
+                    grace: TURN_GRACE,
+                    drags: false,
+                    helper: true,
+                    remote: &|| false,
+                };
+                serve_with(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx, &mode)
+            })
+        };
+        let key = |code, down| Msg::Key { code, down };
+        let kept = || Msg::Helper(HelperNote::Kept);
+        let mut conn = accept(&listener);
+        // The commands that came within `ms`, applied.
+        let came = |ms| {
+            thread::sleep(Duration::from_millis(ms));
+            let mut got: Vec<Cmd> = rx.try_iter().collect();
+            let n = got.len();
+            rx.drop_stale(&mut got);
+            rx.applied(n);
+            got.retain(|c| *c != Cmd::Turn);
+            got
+        };
+        // What came of the client within `ms`; its own pings are answered
+        // only when `answer`.
+        let heard = |conn: &mut Conn, ms, answer: bool| {
+            conn.set_read_timeout(Some(Duration::from_millis(ms)))
+                .unwrap();
+            let mut got = Vec::new();
+            while let Ok(m) = conn.recv() {
+                if let (Msg::Ping { t_us }, true) = (&m, answer) {
+                    conn.send(&Msg::Pong { t_us: *t_us }).unwrap();
+                } else {
+                    got.push(m);
+                }
+            }
+            got
+        };
+        // A motion that moves nothing: told of, and not put in.
+        let mut filter = MotionFilter::new(conn.udp_rx_key());
+        let mut buf = [0u8; 64];
+        let (n, from) = udp.recv_from(&mut buf).unwrap();
+        filter.open(&buf[..n]).unwrap();
+        let heard_on = udp.try_clone().unwrap();
+        let mut motion = conn.motion_sender(udp, from);
+        motion
+            .send(proto::MOTION_PROBE, proto::MOTION_PROBE)
+            .unwrap();
+        let said = heard(&mut conn, 300, true);
+        let hears = Msg::Helper(HelperNote::Hears);
+        assert_eq!(said.iter().filter(|m| **m == hears).count(), 1, "{said:?}");
+        assert!(!came(0).iter().any(|c| matches!(c, Cmd::Motion(_))));
+        motion.send(5, 6).unwrap();
+        assert!(!heard(&mut conn, 100, true).contains(&hears));
+        assert_eq!(came(0), [Cmd::Motion(Pos::new(5, 6))]);
+
+        conn.send(&Msg::Helper(HelperNote::On)).unwrap();
+        conn.send(&Msg::Enter { x: 1, y: 1 }).unwrap();
+        assert!(came(200).contains(&Cmd::Enter { x: 1, y: 1 }));
+        heard(&mut conn, 50, true);
+
+        // Pinged often, it says that it gets on past the control channel too,
+        // and no more once it does not.
+        let beats = |udp: &UdpSocket, filter: &mut MotionFilter, ms| {
+            udp.set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            let (since, mut n, mut buf) = (Instant::now(), 0, [0u8; 64]);
+            while since.elapsed() < Duration::from_millis(ms) {
+                if let Ok((len, _)) = udp.recv_from(&mut buf) {
+                    let m = filter.open(&buf[..len]).unwrap();
+                    n += u32::from(m.y == proto::KEEPALIVE_BEAT);
+                }
+            }
+            n
+        };
+        assert_eq!(beats(&heard_on, &mut filter, 300), 0);
+        for t_us in [6001, 6002] {
+            conn.send(&Msg::Ping { t_us }).unwrap();
+        }
+        assert!(beats(&heard_on, &mut filter, 500) >= 2);
+        conn.send(&key(29, true)).unwrap();
+        heard(&mut conn, 100, true);
+        beats(&heard_on, &mut filter, 500);
+        assert_eq!(beats(&heard_on, &mut filter, 500), 0, "a key waits");
+        assert_eq!(came(0).len(), 1);
+        assert!(beats(&heard_on, &mut filter, 500) >= 2, "it went in");
+        // What it asks after the pause is answered, and the next ping comes
+        // late enough for it to look again.
+        conn.send(&Msg::Ping { t_us: 6003 }).unwrap();
+        heard(&mut conn, BEAT.as_millis() as u64 + 20, true);
+
+        // Keys wait in the injector for a while: pings go unanswered.
+        conn.send(&key(30, true)).unwrap();
+        conn.send(&Msg::Ping { t_us: 7001 }).unwrap();
+        assert_eq!(heard(&mut conn, 100, true), [Msg::Pong { t_us: 7001 }]);
+        thread::sleep(BEAT);
+        conn.send(&Msg::Ping { t_us: 7002 }).unwrap();
+        assert_eq!(heard(&mut conn, 100, true), []);
+        // The input went elsewhere: that key does not go in here any more.
+        conn.send(&kept()).unwrap();
+        heard(&mut conn, 100, true);
+        assert_eq!(came(100), [Cmd::Kept]);
+        thread::sleep(BEAT);
+        conn.send(&Msg::Ping { t_us: 7003 }).unwrap();
+        assert_eq!(heard(&mut conn, 100, true), [Msg::Pong { t_us: 7003 }]);
+
+        // Here again, then nothing comes for a while: what comes then waits
+        // for the server to say what else is on the way.
+        conn.send(&Msg::Enter { x: 2, y: 2 }).unwrap();
+        thread::sleep(LATE_AFTER + Duration::from_millis(100));
+        assert_eq!(came(0), [Cmd::Enter { x: 2, y: 2 }]);
+        conn.send(&key(31, true)).unwrap();
+        let asked = heard(&mut conn, 100, false);
+        assert!(matches!(asked[..], [Msg::Ping { .. }]), "{asked:?}");
+        let Msg::Ping { t_us } = asked[0] else {
+            unreachable!()
+        };
+        assert_eq!(came(0), []);
+        conn.send(&kept()).unwrap();
+        conn.send(&Msg::Pong { t_us }).unwrap();
+        assert_eq!(came(200), [Cmd::Kept]);
+
+        ev_tx.send(Event::Stop).unwrap();
+        assert!(client.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn an_injector_at_the_same_thing_at_two_looks_hangs() {
+        let t = Instant::now();
+        let at = |n: u64| t + BEAT * n as u32;
+        let mut b = Beat::default();
+        let waits = [Some(3), None, None];
+        let nothing = [None; 3];
+        assert!(!b.hangs(waits, at(0)), "the first look");
+        assert!(!b.hangs(waits, at(0) + BEAT / 2), "too soon to tell");
+        assert!(b.hangs(waits, at(1)));
+        assert!(b.hangs(nothing, at(1) + BEAT / 2), "too soon to tell");
+        assert!(!b.hangs(nothing, at(2)));
+        // At work both times, at another thing.
+        assert!(!b.hangs([Some(4), Some(1), None], at(3)));
+        assert!(!b.hangs([Some(5), Some(2), Some(1)], at(4)));
+        assert!(b.hangs([Some(6), Some(2), Some(3)], at(5)));
+        assert!(b.hangs([None, None, Some(3)], at(6)));
+        assert!(!b.hangs([None, None, Some(5)], at(7)));
+    }
+
+    #[test]
+    fn beats_go_only_while_the_server_pings_often_and_a_while_after() {
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let mut p = Pings::default();
+        p.came(ms(0));
+        p.came(ms(1000));
+        p.came(ms(2000));
+        assert!(!p.watched(ms(2000)), "the cursor is elsewhere");
+        p.came(ms(2200));
+        assert!(p.watched(ms(2200)) && p.watched(ms(5199)));
+        assert!(!p.watched(ms(5200)));
+        assert!(p.beat_due(ms(2200)));
+        assert!(!p.beat_due(ms(2299)));
+        assert!(p.beat_due(ms(2300)));
+    }
+
+    #[test]
+    fn what_comes_after_a_pause_waits_and_is_dropped_only_where_the_input_left() {
+        let key = |code| Msg::Key { code, down: true };
+        let ping = Msg::Ping { t_us: 99 };
+        let kept = Msg::Helper(HelperNote::Kept);
+        let enter = Msg::Enter { x: 0, y: 0 };
+        let t = Instant::now();
+        // What goes on of `came` after a pause, once the ping is answered.
+        let after = |here: bool, helped: bool, came: &[Msg]| {
+            let (mut late, mut ready) = (Late::default(), VecDeque::new());
+            if here {
+                assert_eq!(late.came(enter.clone(), helped, t, &mut ready), None);
+            } else {
+                late.came(ping.clone(), helped, t, &mut ready);
+            }
+            ready.clear();
+            let mut asked = None;
+            for m in came {
+                let ask = late.came(m.clone(), helped, t + LATE_AFTER, &mut ready);
+                assert!(asked.is_none() || ask.is_none(), "asked twice");
+                asked = asked.or(ask);
+            }
+            let before: Vec<Msg> = ready.drain(..).collect();
+            if let Some(Msg::Ping { t_us }) = asked {
+                late.came(Msg::Pong { t_us }, helped, t + LATE_AFTER, &mut ready);
+            }
+            (before, Vec::from(ready))
+        };
+        let came = [ping.clone(), key(30), kept.clone(), enter.clone(), key(31)];
+        assert_eq!(
+            after(true, true, &came),
+            (
+                vec![ping.clone()],
+                vec![kept.clone(), enter.clone(), key(31)]
+            )
+        );
+        // The input stayed: nothing is lost.
+        assert_eq!(
+            after(true, true, &[key(30), key(31)]),
+            (vec![], vec![key(30), key(31)])
+        );
+        // Not where the cursor is elsewhere, nor where the two take turns.
+        for (here, helped) in [(false, true), (true, false)] {
+            assert_eq!(after(here, helped, &came), (came.to_vec(), vec![]));
+        }
     }
 
     #[test]
@@ -4452,7 +5299,7 @@ mod tests {
         let fake = thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
             asked_tx.send(()).unwrap();
-            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
             let other = proto::Identity::generate().unwrap();
             let _ = Conn::server(s, "pw", &other);
         });

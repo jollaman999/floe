@@ -1,6 +1,17 @@
 //! Whose turn it is to be connected on a Windows client whose input
 //! helper runs.
 //!
+//! With a server that knows how (`proto::HelperNote`), and both sides
+//! taking part, the helper takes all of the client's input, whatever window
+//! is in front, and nothing goes from one side to the other as windows come
+//! and go. The user's client has the input only while files dragged from
+//! the server are dropped, which its own drag does, and once the helper is
+//! gone, does not answer or gets to no desktop. What is held down goes along,
+//! let go of on neither side. The server decides that; each side only says
+//! whether it can inject where the input goes ([`mine_helped`]). What follows is how the two take
+//! turns otherwise: with an older server or side, or where the motion's UDP
+//! does not get through.
+//!
 //! The user's client injects on the user's desktop (`Default`). The UAC
 //! prompt, the lock screen and the logon screen are on other desktops
 //! (`Winlogon`, `Screen-saver`), which only SYSTEM opens: there the helper
@@ -159,6 +170,90 @@ pub(crate) fn mine(who: Who, desktop: Option<&str>, raised: bool, console: bool)
     }
 }
 
+/// [`mine`] while the helper takes all of the client's input: whether `who`
+/// can inject where the input goes. The helper can on every desktop of the
+/// session at the console; the user's client on the user's, for the drags
+/// it drops there. A window that drops the user's client's input does not
+/// count.
+pub(crate) fn mine_helped(who: Who, desktop: Option<&str>, console: bool) -> bool {
+    match who {
+        Who::User { service: false } => true,
+        Who::Agent { service: false } => false,
+        Who::User { service: true } => {
+            console && desktop.is_some_and(|d| d.eq_ignore_ascii_case(USER_DESKTOP))
+        }
+        Who::Agent { service: true } => console && desktop.is_some(),
+    }
+}
+
+/// How long the helper may not get to the input desktop before the helper that takes all
+/// of the client's input says it cannot inject: while that switches it does
+/// not open for a moment. Longer than [`MOVE_AGAIN`]: one failure does not
+/// count.
+pub(crate) const UNOPENED: Duration = Duration::from_millis(400);
+
+/// Whether the helper gets to the input desktop, but for a moment (see [`UNOPENED`]).
+#[derive(Debug, Default)]
+pub(crate) struct Opens {
+    /// Since when it does not.
+    not: Option<Instant>,
+}
+
+impl Opens {
+    /// It was looked at at `now` and opened, or did not.
+    pub(crate) fn step(&mut self, open: bool, now: Instant) -> bool {
+        if open {
+            self.not = None;
+            return true;
+        }
+        now.saturating_duration_since(*self.not.get_or_insert(now)) < UNOPENED
+    }
+}
+
+/// How long after a failed move to the input desktop a thread tries again,
+/// unless that switched since.
+pub(crate) const MOVE_AGAIN: Duration = Duration::from_millis(200);
+
+/// Whether a thread that failed to move to the input desktop at `failed`
+/// tries again at `now`; `switched`: the desktop did since.
+pub(crate) fn move_due(failed: Option<Instant>, switched: bool, now: Instant) -> bool {
+    switched || failed.is_none_or(|at| now.saturating_duration_since(at) >= MOVE_AGAIN)
+}
+
+/// Whether a thread of the helper looks for the input desktop again before
+/// it injects: switches were heard of (`now`, counted) since it last looked
+/// (`seen`), or it is not on the desktop that gets the input.
+pub(crate) fn look_due(seen: u64, now: u64, on: bool) -> bool {
+    seen != now || !on
+}
+
+/// What an injection of the helper's is worth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Sent {
+    /// It went where the input goes.
+    In,
+    /// All of it was taken, but the input desktop switched meanwhile: it may
+    /// have gone to the one left. Where it put the cursor is not taken for
+    /// where the cursor is; keys and buttons are not put in twice.
+    Doubtful,
+    /// The system took only the first of it: if the input desktop is
+    /// another now, the rest goes in there.
+    Short,
+}
+
+/// What an injection of `of` inputs is worth of which the system took
+/// `taken`, with `before` and `after` switches of the input desktop heard
+/// of before and after it.
+pub(crate) fn sent(before: u64, after: u64, taken: usize, of: usize) -> Sent {
+    if taken < of {
+        Sent::Short
+    } else if before != after {
+        Sent::Doubtful
+    } else {
+        Sent::In
+    }
+}
+
 /// Whether `who` stays connected while it is not its turn (see
 /// `session::Turn::stays`): while the helper's service runs, both sides in
 /// the session at the console do, and the turn goes from one connection to
@@ -208,6 +303,65 @@ mod tests {
         // On a secure desktop it is the helper's either way.
         assert!(mine(AGENT, Some("Winlogon"), true, true));
         assert!(!mine(user, Some("Winlogon"), true, true));
+    }
+
+    #[test]
+    fn a_helper_that_takes_the_input_can_inject_whatever_is_in_front() {
+        let user = Who::User { service: true };
+        for desk in ["Default", "Winlogon"] {
+            assert!(mine_helped(AGENT, Some(desk), true), "{desk:?}");
+            assert!(!mine_helped(AGENT, Some(desk), false), "behind the console");
+        }
+        // The user's client goes on where the helper opens no desktop.
+        assert!(!mine_helped(AGENT, None, true));
+        // The user's client drops files on the user's desktop only.
+        assert!(mine_helped(user, Some("default"), true));
+        assert!(!mine_helped(user, Some("Winlogon"), true));
+        assert!(!mine_helped(user, None, true));
+        assert!(!mine_helped(user, Some("Default"), false));
+        // Without the service it is the user's client's.
+        for desk in [Some("Default"), None] {
+            assert!(mine_helped(Who::User { service: false }, desk, false));
+            assert!(!mine_helped(Who::Agent { service: false }, desk, true));
+        }
+    }
+
+    #[test]
+    fn a_desktop_that_does_not_open_for_a_moment_opens() {
+        let t = Instant::now();
+        let mut o = Opens::default();
+        assert!(o.step(true, t));
+        assert!(o.step(false, t + ms(100)));
+        assert!(o.step(false, t + ms(499)));
+        assert!(!o.step(false, t + ms(500)));
+        assert!(!o.step(false, t + ms(5000)));
+        // Once it opens, the next time counts anew.
+        assert!(o.step(true, t + ms(5001)));
+        assert!(o.step(false, t + ms(5002)));
+    }
+
+    #[test]
+    fn a_failed_move_is_tried_again_after_a_while_or_a_switch() {
+        let t = Instant::now();
+        assert!(move_due(None, false, t));
+        assert!(!move_due(Some(t), false, t + ms(199)));
+        assert!(move_due(Some(t), false, t + ms(200)));
+        assert!(move_due(Some(t), true, t + ms(1)));
+    }
+
+    #[test]
+    fn the_input_desktop_is_looked_for_after_a_switch_and_while_off_it() {
+        assert!(!look_due(3, 3, true));
+        assert!(look_due(3, 4, true), "a switch was heard of");
+        assert!(look_due(3, 3, false), "not on it");
+    }
+
+    #[test]
+    fn an_injection_across_a_switch_is_not_taken_for_one_that_went_in() {
+        assert_eq!(sent(5, 5, 2, 2), Sent::In);
+        assert_eq!(sent(5, 6, 2, 2), Sent::Doubtful);
+        assert_eq!(sent(5, 5, 1, 2), Sent::Short);
+        assert_eq!(sent(5, 6, 0, 2), Sent::Short);
     }
 
     #[test]

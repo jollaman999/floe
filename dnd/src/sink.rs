@@ -588,6 +588,13 @@ pub trait Host: Send {
         let _ = id;
         Lease::default()
     }
+
+    /// [`Host::lease`] for the core's own lease, asked for once for each
+    /// `DragFiles`: when it is let go of, that drag is over, with the
+    /// buttons it put in let go of or on their way in.
+    fn drag_lease(&self, id: u64) -> Lease {
+        self.lease(id)
+    }
 }
 
 /// The drag going on.
@@ -912,7 +919,7 @@ impl Drag {
 
     fn files_at(&mut self, id: u64, names: &[String], dir: Option<&Path>, now: Instant) {
         // Let go of at once when the drag is refused.
-        let lease = Arc::new(self.host.lease(id));
+        let lease = Arc::new(self.host.drag_lease(id));
         if self.active.is_some() {
             self.call_off(Why::Here, "a new drag came");
         }

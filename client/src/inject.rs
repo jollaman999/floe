@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvError, RecvTimeoutError, SendError, Sender, TryIter};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
@@ -544,7 +544,64 @@ pub enum Cmd {
     /// where the input goes at once (see [`apply_turns`]). Nothing to
     /// inject.
     Turn,
+    /// The server has the input helper take all of this client's input, or
+    /// ends that (`proto::HelperNote`). Nothing to inject.
+    Helped(bool),
+    /// The cursor is on this screen (`here`) or left it, the input going to
+    /// this client's other connection; to the helper: the input comes from
+    /// that one with the `Enter` that follows. Nothing to inject.
+    Beside {
+        here: bool,
+    },
+    /// The input goes to this client's other connection with what is held:
+    /// it is forgotten, not let go of (`proto::HelperNote::Kept`), but for
+    /// what was pressed only after that (see [`State::went_in`]).
+    Kept,
+    /// The other connection holds the key down, for this side to let go of
+    /// (`down`), or let go of it last (`proto::HelperNote::HoldsKey`).
+    HoldsKey {
+        code: u32,
+        down: bool,
+    },
+    /// [`Cmd::HoldsKey`] for a button.
+    HoldsButton {
+        button: u8,
+        down: bool,
+    },
 }
+
+/// Drops the keys, buttons and wheel of `batch` that came before the input
+/// went over to the client's other connection, from a side that hung
+/// meanwhile: that one has what came since, and these are out of date.
+pub fn drop_stale(batch: &mut Vec<Cmd>) {
+    let Some(kept) = batch.iter().rposition(|c| *c == Cmd::Kept) else {
+        return;
+    };
+    let mut i = 0;
+    batch.retain(|c| {
+        i += 1;
+        i > kept || !is_input(c)
+    });
+}
+
+/// Whether `c` is input of the user's, out of date once the input went over
+/// to the client's other connection.
+fn is_input(c: &Cmd) -> bool {
+    matches!(
+        c,
+        Cmd::Key { .. } | Cmd::Button { .. } | Cmd::Wheel { .. } | Cmd::Motion(_)
+    )
+}
+
+/// How long commands taken off the queue may be on their way in before the
+/// input may have gone over to the client's other connection meanwhile: less
+/// than the server takes to find that a side hangs.
+pub const OVERDUE: Duration = Duration::from_millis(400);
+
+/// How long after presses went in that late the [`Cmd::Kept`] that says so
+/// may come: a side that hung as a whole has yet to read it, and to hear
+/// from the server that nothing else is on the way.
+const OVERDUE_KEPT: Duration = Duration::from_secs(1);
 
 /// Applies `batch` in order with `apply`, and at each [`Cmd::Turn`] in it
 /// calls `turned` between the commands before it and those after it. The
@@ -603,6 +660,20 @@ pub struct CmdSender {
     tx: Sender<Cmd>,
     backlog: Option<Arc<AtomicUsize>>,
     held: Arc<AtomicU32>,
+    went: Arc<Went>,
+}
+
+/// How the injector gets on with the commands sent.
+#[derive(Debug, Default)]
+struct Went {
+    /// Commands applied so far.
+    applied: AtomicU64,
+    /// See [`CmdSender::set_hung`].
+    hung: AtomicBool,
+    /// How many [`Cmd::Kept`] were queued, and how many of them the injector
+    /// took off the queue.
+    kept: AtomicU64,
+    kept_taken: AtomicU64,
 }
 
 impl CmdSender {
@@ -610,6 +681,9 @@ impl CmdSender {
         // Counted before it can be applied, so the count never goes below zero.
         if let Some(b) = &self.backlog {
             b.fetch_add(1, Ordering::AcqRel);
+        }
+        if cmd == Cmd::Kept {
+            self.went.kept.fetch_add(1, Ordering::AcqRel);
         }
         self.tx
             .send(cmd)
@@ -627,6 +701,24 @@ impl CmdSender {
         self.held.load(Ordering::Acquire) != 0
     }
 
+    /// Whether every command sent was applied.
+    pub fn idle(&self) -> bool {
+        self.backlog
+            .as_ref()
+            .is_none_or(|b| b.load(Ordering::Acquire) == 0)
+    }
+
+    /// While commands wait to be applied: how many were so far.
+    pub fn waiting(&self) -> Option<u64> {
+        (!self.idle()).then(|| self.went.applied.load(Ordering::Acquire))
+    }
+
+    /// The injector does not get on (`on`): what waits may be out of date by
+    /// the time it does (see [`CmdReceiver::drop_stale`]).
+    pub fn set_hung(&self, on: bool) {
+        self.went.hung.store(on, Ordering::Release);
+    }
+
     /// Notes `cmd` as [`CmdSender::send`] does, for one applied without it.
     pub fn follow(&self, cmd: Cmd) {
         match cmd {
@@ -640,7 +732,11 @@ impl CmdSender {
                     self.held.fetch_and(!bit, Ordering::AcqRel);
                 }
             }
-            Cmd::Leave | Cmd::Disconnected => self.held.store(0, Ordering::Release),
+            Cmd::HoldsButton { button, down: true } => {
+                self.held
+                    .fetch_or(button_bit(button).unwrap_or(0), Ordering::AcqRel);
+            }
+            Cmd::Leave | Cmd::Disconnected | Cmd::Kept => self.held.store(0, Ordering::Release),
             _ => {}
         }
     }
@@ -652,6 +748,7 @@ impl From<Sender<Cmd>> for CmdSender {
             tx,
             backlog: None,
             held: Arc::default(),
+            went: Arc::default(),
         }
     }
 }
@@ -667,6 +764,7 @@ fn button_bit(button: u8) -> Option<u32> {
 pub struct CmdReceiver {
     rx: Receiver<Cmd>,
     backlog: Arc<AtomicUsize>,
+    went: Arc<Went>,
 }
 
 impl CmdReceiver {
@@ -688,7 +786,33 @@ impl CmdReceiver {
     /// lock [`DirectMotion::motion`] takes, after applying them, so a motion
     /// never goes in ahead of a command sent before it.
     pub fn applied(&self, n: usize) {
+        self.went.applied.fetch_add(n as u64, Ordering::AcqRel);
         self.backlog.fetch_sub(n, Ordering::AcqRel);
+    }
+
+    /// [`drop_stale`] once the injector was found to hang. Call it once for
+    /// each batch taken off the queue.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn drop_stale(&self, batch: &mut Vec<Cmd>) {
+        let kept = batch.iter().filter(|c| **c == Cmd::Kept).count() as u64;
+        self.went.kept_taken.fetch_add(kept, Ordering::AcqRel);
+        if self.went.hung.load(Ordering::Acquire) {
+            drop_stale(batch);
+        }
+    }
+
+    /// Drops the keys, buttons, wheel and motion of `batch`, taken off the
+    /// queue at `since` and about to go in, when that took so long
+    /// ([`OVERDUE`]) that the input went over to the client's other
+    /// connection meanwhile.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn drop_overdue(&self, batch: &mut Vec<Cmd>, since: Instant) {
+        let went = &self.went;
+        if since.elapsed() >= OVERDUE
+            && went.kept.load(Ordering::Acquire) > went.kept_taken.load(Ordering::Acquire)
+        {
+            batch.retain(|c| !is_input(c));
+        }
     }
 
     /// The count a [`Shared`] checks before injecting a motion itself.
@@ -701,13 +825,15 @@ impl CmdReceiver {
 pub fn cmd_channel() -> (CmdSender, CmdReceiver) {
     let (tx, rx) = mpsc::channel();
     let backlog = Arc::new(AtomicUsize::new(0));
+    let went = Arc::new(Went::default());
     (
         CmdSender {
             tx,
             backlog: Some(backlog.clone()),
             held: Arc::default(),
+            went: went.clone(),
         },
-        CmdReceiver { rx, backlog },
+        CmdReceiver { rx, backlog, went },
     )
 }
 
@@ -742,9 +868,21 @@ pub trait DirectMotion: Send + Sync {
         queue_commands(order, cmds, now, decide)
     }
 
+    /// While the injector is at work, which piece of work that is, counted
+    /// up: the same one later on is one that hangs.
+    fn working(&self) -> Option<u64> {
+        None
+    }
+
     /// Whether the injector puts the cursor at fractions of a pixel (see
     /// [`MoveNow::FRACTIONS`]).
     fn fractions(&self) -> bool {
+        false
+    }
+
+    /// Whether this side takes `Msg::Helper` (see
+    /// [`MoveNow::HELPER_NOTES`]).
+    fn helper_notes(&self) -> bool {
         false
     }
 }
@@ -755,6 +893,10 @@ pub trait MoveNow: Send {
     /// is told to send them (see [`proto::KEEPALIVE_FRACTIONS`]). One that
     /// takes whole pixels only gets no more positions than it did before.
     const FRACTIONS: bool = false;
+
+    /// The injector goes along with an input helper that takes all of the
+    /// client's input (see [`proto::KEEPALIVE_HELPER`]).
+    const HELPER_NOTES: bool = false;
 
     /// Like applying `Cmd::Motion(p)` alone, without allocating; false when
     /// the injector cannot inject any more.
@@ -777,6 +919,7 @@ pub trait MoveNow: Send {
 /// An injector that is not there yet queues every motion.
 impl<T: MoveNow> MoveNow for Option<T> {
     const FRACTIONS: bool = T::FRACTIONS;
+    const HELPER_NOTES: bool = T::HELPER_NOTES;
 
     fn move_now(&mut self, p: Pos) -> bool {
         self.as_mut().is_some_and(|t| t.move_now(p))
@@ -797,6 +940,8 @@ pub struct Shared<T> {
     /// Held while waiting for `inner`.
     turn: Mutex<()>,
     backlog: Arc<AtomicUsize>,
+    /// How many times it was locked.
+    locked: AtomicU64,
 }
 
 impl<T> Shared<T> {
@@ -805,6 +950,7 @@ impl<T> Shared<T> {
             inner: Mutex::new(inner),
             turn: Mutex::new(()),
             backlog: rx.backlog(),
+            locked: AtomicU64::new(0),
         }
     }
 
@@ -813,7 +959,9 @@ impl<T> Shared<T> {
     /// a button out for as long as they come, a mutex not being fair.
     pub fn lock(&self) -> MutexGuard<'_, T> {
         let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.locked.fetch_add(1, Ordering::Relaxed);
+        inner
     }
 
     /// [`Shared::lock`], but `None` when others keep it past [`LOCK_WAIT`].
@@ -906,8 +1054,17 @@ impl<T: MoveNow> DirectMotion for Shared<T> {
         inner.cmds_now(now) || now.iter().all(|&c| cmds.send(c).is_ok())
     }
 
+    fn working(&self) -> Option<u64> {
+        matches!(self.inner.try_lock(), Err(TryLockError::WouldBlock))
+            .then(|| self.locked.load(Ordering::Relaxed))
+    }
+
     fn fractions(&self) -> bool {
         T::FRACTIONS
+    }
+
+    fn helper_notes(&self) -> bool {
+        T::HELPER_NOTES
     }
 }
 
@@ -1177,7 +1334,8 @@ pub fn coalesce(cmds: &mut Vec<Cmd>, state: &State, keep: Keep) -> usize {
                 }
             }
             Cmd::Enter { x, y } => at = Some(state.screen.map(x, y)),
-            Cmd::Leave | Cmd::Disconnected => {
+            Cmd::HoldsButton { button, down: true } => held |= button_bit(button).unwrap_or(0),
+            Cmd::Leave | Cmd::Disconnected | Cmd::Kept => {
                 held = 0;
                 at = None;
             }
@@ -1220,7 +1378,15 @@ impl Tally {
         match cmd {
             Cmd::Motion { .. } => self.moves_in += 1,
             Cmd::Key { .. } | Cmd::Button { .. } | Cmd::Wheel { .. } => self.presses_in += 1,
-            Cmd::Enter { .. } | Cmd::Leave | Cmd::Disconnected | Cmd::Turn => return,
+            Cmd::Enter { .. }
+            | Cmd::Leave
+            | Cmd::Disconnected
+            | Cmd::Turn
+            | Cmd::Helped(_)
+            | Cmd::Beside { .. }
+            | Cmd::Kept
+            | Cmd::HoldsKey { .. }
+            | Cmd::HoldsButton { .. } => return,
         }
         if paused {
             self.off_turn += 1;
@@ -1284,6 +1450,10 @@ pub struct State {
     moved_holding: bool,
     keys: BTreeSet<u32>,
     buttons: BTreeSet<u32>,
+    /// The keys and buttons pressed [`OVERDUE`], evdev codes, and when the
+    /// last of them went in.
+    overdue: BTreeSet<u32>,
+    overdue_at: Option<Instant>,
     pub ignored: Ignored,
     /// Kept from path to path (see [`State::path`]).
     picked: Vec<usize>,
@@ -1300,6 +1470,8 @@ impl State {
             moved_holding: false,
             keys: BTreeSet::new(),
             buttons: BTreeSet::new(),
+            overdue: BTreeSet::new(),
+            overdue_at: None,
             ignored: Ignored::default(),
             picked: Vec::new(),
         }
@@ -1318,9 +1490,34 @@ impl State {
         self.entered
     }
 
+    /// The evdev keys and buttons held.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn pressed(&self) -> impl Iterator<Item = u32> + '_ {
+        self.keys.iter().chain(&self.buttons).copied()
+    }
+
+    /// `batch`, taken off the queue at `since`, just went in. When that took
+    /// so long ([`OVERDUE`]) that the input may have gone over to the
+    /// client's other connection before, what it pressed is let go of should
+    /// the [`Cmd::Kept`] of that come now: the other connection let go of it
+    /// already, or presses it again as it hears that this one is back.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn went_in(&mut self, batch: &[Cmd], since: Instant) {
+        if since.elapsed() < OVERDUE {
+            return;
+        }
+        self.overdue.extend(batch.iter().filter_map(|c| match *c {
+            Cmd::Key { code, down: true } => Some(code),
+            Cmd::Button { button, down: true } => evdev_button(button),
+            _ => None,
+        }));
+        self.overdue_at = Some(Instant::now());
+    }
+
     /// The cursor went over to another screen and stays where it crossed,
     /// not in use here: from a `Leave` until the next `Enter` or
-    /// `Disconnected`. The injector hides it meanwhile, where it can.
+    /// `Disconnected`, or as [`Cmd::Beside`] says. The injector hides it
+    /// meanwhile, where it can.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn away(&self) -> bool {
         self.away
@@ -1451,7 +1648,26 @@ impl State {
                     out.push(self.screen.out_of_sight(y).move_to());
                 }
             }
-            Cmd::Turn => {}
+            Cmd::Turn | Cmd::Helped(_) => {}
+            Cmd::Beside { here } => self.away = !self.entered && !here,
+            Cmd::Kept => {
+                self.entered = false;
+                self.away = false;
+                self.at = None;
+                self.moved_holding = false;
+                let overdue = std::mem::take(&mut self.overdue);
+                if self
+                    .overdue_at
+                    .take()
+                    .is_some_and(|at| at.elapsed() < OVERDUE_KEPT)
+                {
+                    self.buttons.retain(|code| overdue.contains(code));
+                    self.keys.retain(|code| overdue.contains(code));
+                    self.release_all(out);
+                }
+                self.keys.clear();
+                self.buttons.clear();
+            }
             _ if !self.entered => self.ignored.outside += 1,
             Cmd::Motion(p) => self.move_to(p, out),
             Cmd::Key { code, down } => {
@@ -1469,6 +1685,14 @@ impl State {
                 }
             }
             Cmd::Wheel { dx, dy } => out.extend(scroll_of(dx, dy, reverse_wheel())),
+            Cmd::HoldsKey { code, down: true } => {
+                self.keys.insert(code);
+            }
+            Cmd::HoldsButton { button, down: true } => {
+                self.buttons.extend(evdev_button(button));
+            }
+            // Only looked at where the system tells what is down.
+            Cmd::HoldsKey { .. } | Cmd::HoldsButton { .. } => {}
         }
     }
 }
@@ -1531,6 +1755,32 @@ mod tests {
             "moves in 2, keys/buttons/wheel in 3, of them off its turn 2, moves out 0, \
              inputs taken 5, refused 2"
         );
+    }
+
+    #[test]
+    fn a_cursor_moved_by_the_other_connection_is_away_once_it_left() {
+        let mut st = State::new(one());
+        let (here, gone) = (Cmd::Beside { here: true }, Cmd::Beside { here: false });
+        assert_eq!(run(&mut st, &[Cmd::Helped(true), here]), []);
+        assert!(!st.away() && !st.entered());
+        assert_eq!(run(&mut st, &[gone]), []);
+        assert!(st.away());
+        run(&mut st, &[here]);
+        assert!(!st.away());
+        // The input is here: what the other one did does not count.
+        run(&mut st, &[Cmd::Enter { x: 1, y: 1 }, gone]);
+        assert!(!st.away() && st.entered());
+        assert_eq!(st.ignored, Ignored::default());
+    }
+
+    #[test]
+    fn a_queue_is_idle_once_what_was_sent_is_applied() {
+        let (tx, rx) = cmd_channel();
+        assert!(tx.idle());
+        tx.send(Cmd::Leave).unwrap();
+        assert!(!tx.idle());
+        rx.applied(rx.try_iter().count());
+        assert!(tx.idle());
     }
 
     fn run(state: &mut State, cmds: &[Cmd]) -> Vec<Op> {
@@ -1652,6 +1902,168 @@ mod tests {
             self.0.push((-1, cmds.len() as i32));
             true
         }
+    }
+
+    #[test]
+    fn what_is_held_goes_from_one_side_to_the_other_without_being_let_go_of() {
+        let key = |down| Cmd::Key { code: 29, down };
+        let button = |down| Cmd::Button {
+            button: BUTTON_LEFT,
+            down,
+        };
+        let (tx, rx) = cmd_channel();
+        let mut s = State::new(one());
+        let mut run = |cmds: &[Cmd]| {
+            let mut out = Vec::new();
+            for &c in cmds {
+                tx.send(c).unwrap();
+                rx.applied(1);
+                s.handle(c, &mut out);
+            }
+            out.retain(|o| !matches!(o, Op::MoveTo { .. }));
+            (out, tx.button_held())
+        };
+        run(&[Cmd::Enter { x: 1, y: 1 }, key(true), button(true)]);
+        assert_eq!(run(&[Cmd::Kept]), (vec![], false));
+        assert_eq!(run(&[key(false), Cmd::Disconnected]), (vec![], false));
+        // On the side it goes to: nothing is pressed, the releases go in.
+        let holds = [
+            Cmd::Enter { x: 1, y: 1 },
+            Cmd::HoldsKey {
+                code: 29,
+                down: true,
+            },
+            Cmd::HoldsButton {
+                button: BUTTON_LEFT,
+                down: true,
+            },
+            Cmd::HoldsKey {
+                code: 30,
+                down: false,
+            },
+        ];
+        assert_eq!(run(&holds), (vec![], true));
+        let up = Op::Key {
+            code: 29,
+            down: false,
+        };
+        let left_up = Op::Button {
+            code: BTN_LEFT,
+            down: false,
+        };
+        assert_eq!(
+            run(&[key(false), button(false)]),
+            (vec![up, left_up], false)
+        );
+        // One that goes away meanwhile lets go of it too.
+        run(&holds);
+        assert_eq!(run(&[Cmd::Leave]).0, [left_up, up]);
+    }
+
+    #[test]
+    fn an_injector_that_hung_drops_the_keys_before_the_input_went_elsewhere() {
+        let key = |code| Cmd::Key { code, down: true };
+        let enter = Cmd::Enter { x: 1, y: 1 };
+        let (tx, rx) = cmd_channel();
+        assert_eq!(tx.waiting(), None);
+        let sent = [
+            enter,
+            key(30),
+            Cmd::Wheel { dx: 0, dy: 1 },
+            Cmd::Kept,
+            enter,
+            key(31),
+        ];
+        sent.iter().for_each(|&c| tx.send(c).unwrap());
+        assert_eq!(tx.waiting(), Some(0));
+        let mut batch = sent.to_vec();
+        // It got on: a key right before is down there too.
+        rx.drop_stale(&mut batch);
+        assert_eq!(batch, sent);
+        tx.set_hung(true);
+        rx.drop_stale(&mut batch);
+        assert_eq!(batch, [enter, Cmd::Kept, enter, key(31)]);
+        let mut stayed = vec![enter, key(30)];
+        rx.drop_stale(&mut stayed);
+        assert_eq!(stayed, [enter, key(30)]);
+        rx.applied(2);
+        assert_eq!(tx.waiting(), Some(2));
+
+        let shared = Shared::new(Moves(Vec::new()), &rx);
+        assert_eq!(shared.working(), None);
+        let first = shared.lock();
+        let at = shared.working();
+        assert!(at.is_some());
+        drop(first);
+        let _next = shared.lock();
+        assert!(shared.working() > at);
+    }
+
+    #[test]
+    fn a_press_that_went_in_after_the_input_went_elsewhere_is_let_go_of() {
+        let key = |code, down| Cmd::Key { code, down };
+        let button = |down| Cmd::Button {
+            button: BUTTON_LEFT,
+            down,
+        };
+        let up = |code| Op::Key { code, down: false };
+        let left_up = Op::Button {
+            code: BTN_LEFT,
+            down: false,
+        };
+        let enter = Cmd::Enter { x: 1, y: 1 };
+        let long_ago = Instant::now().checked_sub(OVERDUE).unwrap();
+        // Ctrl was held before; A and the button were taken off the queue,
+        // and went in at once or only after the input went elsewhere.
+        let let_go = |since: Instant, on_time: &[Cmd]| {
+            let mut s = State::new(one());
+            let mut out = Vec::new();
+            s.handle(enter, &mut out);
+            s.handle(key(29, true), &mut out);
+            let batch = [key(30, true), button(true)];
+            batch.iter().for_each(|&c| s.handle(c, &mut out));
+            s.went_in(&batch, since);
+            on_time.iter().for_each(|&c| s.handle(c, &mut out));
+            out.clear();
+            s.handle(Cmd::Kept, &mut out);
+            assert_eq!(s.pressed().count(), 0);
+            // Told once.
+            s.handle(enter, &mut Vec::new());
+            s.handle(key(30, true), &mut Vec::new());
+            let mut again = Vec::new();
+            s.handle(Cmd::Kept, &mut again);
+            assert_eq!(again, []);
+            out
+        };
+        assert_eq!(let_go(long_ago, &[]), [left_up, up(30)]);
+        assert_eq!(let_go(long_ago, &[key(30, false)]), [left_up]);
+        assert_eq!(let_go(Instant::now(), &[]), []);
+    }
+
+    #[test]
+    fn a_batch_the_input_went_past_while_it_waited_does_not_go_in() {
+        let key = Cmd::Key {
+            code: 30,
+            down: true,
+        };
+        let enter = Cmd::Enter { x: 1, y: 1 };
+        let late = [enter, key, Cmd::Wheel { dx: 0, dy: 1 }, Cmd::Kept];
+        let long_ago = Instant::now().checked_sub(OVERDUE).unwrap();
+        let (tx, rx) = cmd_channel();
+        let left = |since| {
+            let mut batch = late[..3].to_vec();
+            rx.drop_overdue(&mut batch, since);
+            batch
+        };
+        late[..3].iter().for_each(|&c| tx.send(c).unwrap());
+        rx.drop_stale(&mut rx.try_iter().collect());
+        assert_eq!(left(long_ago), late[..3], "the input is still here");
+        tx.send(Cmd::Kept).unwrap();
+        assert_eq!(left(Instant::now()), late[..3], "pressed before it went");
+        assert_eq!(left(long_ago), [enter]);
+        // What comes once that was taken off the queue goes in, however late.
+        rx.drop_stale(&mut rx.try_iter().collect());
+        assert_eq!(left(long_ago), late[..3]);
     }
 
     #[test]

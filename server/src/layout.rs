@@ -594,6 +594,31 @@ pub struct Live {
     /// The last sessions that took over from an older session of the same
     /// client (older id, newer id), newest last.
     successors: Mutex<Vec<(u64, u64)>>,
+    /// The two connections of each client whose input helper takes its
+    /// input, or did, newest last.
+    pairs: Mutex<Vec<Pair>>,
+    /// The session the capture took the cursor to with a drag, ahead of the
+    /// hub: (slot, session).
+    ahead: Mutex<Option<(usize, u64)>>,
+}
+
+/// See [`Live::set_pair`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pair {
+    /// The input helper's session and the user's Floe's.
+    pub helper: u64,
+    pub user: u64,
+    /// Whether each can take input now.
+    pub helper_can: bool,
+    pub user_can: bool,
+    /// The helper takes the client's input.
+    pub on: bool,
+}
+
+impl Pair {
+    fn same(&self, other: &Pair) -> bool {
+        (self.helper, self.user) == (other.helper, other.user)
+    }
 }
 
 /// How many takeovers [`Live`] remembers.
@@ -605,6 +630,106 @@ impl Live {
             generation: AtomicU64::new(0),
             slots: Mutex::new(vec![None; slots]),
             successors: Mutex::new(Vec::new()),
+            pairs: Mutex::new(Vec::new()),
+            ahead: Mutex::new(None),
+        }
+    }
+
+    /// The two connections of a client whose input helper takes its input
+    /// are as `pair` says now.
+    pub fn set_pair(&self, pair: Pair) {
+        {
+            let mut pairs = lock(&self.pairs);
+            if let Some(p) = pairs.iter_mut().find(|p| p.same(&pair)) {
+                if *p == pair {
+                    return;
+                }
+                *p = pair;
+            } else {
+                if pairs.len() == SUCCESSORS_KEPT {
+                    pairs.remove(0);
+                }
+                pairs.push(pair);
+            }
+        }
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Session `id` is gone: it can take no input any more.
+    pub fn gone(&self, id: u64) {
+        let mut any = false;
+        for p in lock(&self.pairs).iter_mut() {
+            p.helper_can &= p.helper != id;
+            p.user_can &= p.user != id;
+            any |= p.helper == id || p.user == id;
+        }
+        if any {
+            self.generation.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// The session a drag of files onto the client of session `id` goes to:
+    /// its user's Floe's, with the input while the drag lasts, when its
+    /// helper takes the input.
+    pub fn drags_by(&self, id: u64) -> u64 {
+        lock(&self.pairs)
+            .iter()
+            .rev()
+            .find(|p| p.helper == id && p.on && p.user_can)
+            .map_or(id, |p| p.user)
+    }
+
+    /// Whether `a` and `b` are the two connections of one client that pass
+    /// the input on to each other with what is held down.
+    pub fn paired(&self, a: u64, b: u64) -> bool {
+        lock(&self.pairs)
+            .iter()
+            .any(|p| (p.helper, p.user) == (a, b) || (p.helper, p.user) == (b, a))
+    }
+
+    /// Whether session `id`, one of a pair, can still take input.
+    pub fn can(&self, id: u64) -> bool {
+        lock(&self.pairs)
+            .iter()
+            .any(|p| (p.helper == id && p.helper_can) || (p.user == id && p.user_can))
+    }
+
+    /// The capture takes the cursor to session `id` of the client in `slot`
+    /// with a drag, though another session of it is in the placement: until
+    /// [`Live::caught_up`], the cursor stays there.
+    pub fn go_ahead(&self, slot: usize, id: u64) {
+        *lock(&self.ahead) = Some((slot, id));
+    }
+
+    /// A capture starts: what the one before did ahead of the hub is over,
+    /// also when that ended before the hub heard.
+    pub fn starts(&self) {
+        *lock(&self.ahead) = None;
+    }
+
+    /// Whether the capture went to session `id` ahead of the hub.
+    pub fn is_ahead(&self, id: u64) -> bool {
+        lock(&self.ahead).is_some_and(|(_, a)| a == id)
+    }
+
+    /// The hub heard that the cursor went to session `id`, and put in the
+    /// placement whichever gets the input: when that is another one, the
+    /// cursor goes over to it.
+    pub fn caught_up(&self, id: u64) {
+        let slot = {
+            let mut ahead = lock(&self.ahead);
+            match *ahead {
+                Some((slot, a)) if a == id => {
+                    *ahead = None;
+                    slot
+                }
+                _ => return,
+            }
+        };
+        if let Some(p) = self.read().get(slot).copied().flatten()
+            && p.id != id
+        {
+            self.hand_over(slot, id, p);
         }
     }
 

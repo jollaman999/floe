@@ -70,12 +70,12 @@ pub use conn::{Channel, Conn, ConnReader, ConnWriter, LastHeard};
 pub use error::ProtoError;
 pub use identity::{FINGERPRINT_TEXT_LEN, Fingerprint, Identity, ServerKey, Trust};
 pub use motion::{
-    Form, Frac, KEEPALIVE_FRACTIONS, KEEPALIVE_STROKES, MOTION_FINE_PACKET_LEN, MOTION_PACKET_LEN,
-    MOTION_PACKET_MAX, Motion, MotionDrop, MotionFilter, MotionKey, MotionReceiver, MotionSender,
-    SUBPIXELS,
+    Form, Frac, KEEPALIVE_BEAT, KEEPALIVE_FRACTIONS, KEEPALIVE_HELPER, KEEPALIVE_STROKES,
+    MOTION_FINE_PACKET_LEN, MOTION_PACKET_LEN, MOTION_PACKET_MAX, MOTION_PROBE, Motion,
+    MotionDrop, MotionFilter, MotionKey, MotionReceiver, MotionSender, SUBPIXELS,
 };
 pub use msg::{
-    BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, DragExit,
+    BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, DragExit, HelperNote,
     MAX_DRAG_EXITS, MAX_MONITORS, Monitor, Msg, WHEEL_DELTA,
 };
 pub use trail::{BUTTON_COUNTS, Spot};

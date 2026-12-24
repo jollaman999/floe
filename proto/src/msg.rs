@@ -47,6 +47,60 @@ impl DragExit {
     pub const DESKTOP: u16 = u16::MAX;
 }
 
+/// What `Msg::Helper` says. A Windows client's input helper takes all of its
+/// input, whatever window is in front, once the client's two connections
+/// both say in their keepalives that they take this message
+/// ([`crate::KEEPALIVE_HELPER`]), and the motion gets to the helper
+/// ([`HelperNote::Hears`]); it goes to no other connection. The server
+/// alone decides which connection gets the input, and each injects what it
+/// is sent. The user's Floe gets it only while files dragged onto the client
+/// are being dropped, while the helper does not answer, and once it is gone.
+///
+/// What is held down as the input goes from one to the other stays down: the
+/// one forgets it ([`HelperNote::Kept`]), the other takes it for its own
+/// ([`HelperNote::HoldsKey`], [`HelperNote::HoldsButton`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelperNote {
+    /// Server -> client: the connections take turns again (`Msg::Turn`).
+    Off,
+    /// Server -> client: the helper takes the input. From now on a helper's
+    /// `Msg::Turn` says whether it can inject at all, and the user's Floe's
+    /// whether it can on the user's desktop.
+    On,
+    /// Server -> the user's Floe: the cursor entered the client's screen,
+    /// the input going to the helper. Server -> the helper: the input comes
+    /// to it from the user's Floe with the `Enter` that follows.
+    Here,
+    /// Server -> the user's Floe: the cursor left the client's screen, the
+    /// input having gone to the helper.
+    Away,
+    /// Server -> the user's Floe: the rate of the motion that goes to the
+    /// helper, which its status shows for its own: `hz` a second, now
+    /// (`live`) or as the cursor last moved.
+    Rate { hz: u32, live: bool },
+    /// The user's Floe -> server: the drag of the `n`th `DragFiles` of this
+    /// connection, counted from 1, and those before it are over here, with
+    /// their buttons let go of.
+    DragDone(u32),
+    /// Server -> client: the input goes to the client's other connection,
+    /// with what is held down: this one forgets that without letting go.
+    Kept,
+    /// Server -> client, after the `Enter` that follows [`HelperNote::Kept`]:
+    /// the other connection pressed the key and it is held (`down`): it is
+    /// this one's to let go of. Else it was let go of there last, which may
+    /// not have gone in.
+    HoldsKey { code: u32, down: bool },
+    /// [`HelperNote::HoldsKey`] for a button.
+    HoldsButton { button: u8, down: bool },
+    /// The input helper -> server: a motion with [`crate::MOTION_PROBE`]
+    /// came, so motion gets here.
+    Hears,
+    /// The user's Floe -> server: the files of copy `0` are all in here, or
+    /// do not come any more. The server only knows when it sent the last of
+    /// them, which on a slow network is long before.
+    FilesIn(u64),
+}
+
 /// Control channel message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Msg {
@@ -271,6 +325,8 @@ pub enum Msg {
         before: u64,
         trail: Vec<Spot>,
     },
+    /// See [`HelperNote`].
+    Helper(HelperNote),
 }
 
 /// The most bytes the `trail` of `Msg::ButtonAt` takes.
@@ -304,6 +360,7 @@ const TAG_FILE_CLIP_CHANGE: u8 = 25;
 const TAG_DRAG_LANDED: u8 = 26;
 const TAG_TURN: u8 = 27;
 const TAG_BUTTON_AT: u8 = 28;
+const TAG_HELPER: u8 = 29;
 
 /// Sides in `DragOver` and `DragExits` are 0..=3.
 const SIDES: u8 = 4;
@@ -623,6 +680,41 @@ impl Msg {
                 e.bytes(&bytes)?;
                 e
             }
+            Msg::Helper(note) => {
+                let mut e = Enc::new(TAG_HELPER);
+                match note {
+                    HelperNote::Off => e.u8(0),
+                    HelperNote::On => e.u8(1),
+                    HelperNote::Here => e.u8(2),
+                    HelperNote::Away => e.u8(3),
+                    HelperNote::DragDone(n) => {
+                        e.u8(4);
+                        e.u32(*n);
+                    }
+                    HelperNote::Rate { hz, live } => {
+                        e.u8(5);
+                        e.u32(*hz);
+                        e.bool(*live);
+                    }
+                    HelperNote::Kept => e.u8(6),
+                    HelperNote::HoldsKey { code, down } => {
+                        e.u8(7);
+                        e.u32(*code);
+                        e.bool(*down);
+                    }
+                    HelperNote::HoldsButton { button, down } => {
+                        e.u8(8);
+                        e.u8(*button);
+                        e.bool(*down);
+                    }
+                    HelperNote::Hears => e.u8(9),
+                    HelperNote::FilesIn(id) => {
+                        e.u8(10);
+                        e.u64(*id);
+                    }
+                }
+                e
+            }
         };
         if e.0.len() > MAX_FRAME_LEN {
             return Err(ProtoError::TooLarge {
@@ -844,6 +936,29 @@ impl Msg {
                     trail,
                 }
             }
+            TAG_HELPER => Msg::Helper(match d.u8()? {
+                0 => HelperNote::Off,
+                1 => HelperNote::On,
+                2 => HelperNote::Here,
+                3 => HelperNote::Away,
+                4 => HelperNote::DragDone(d.u32()?),
+                5 => HelperNote::Rate {
+                    hz: d.u32()?,
+                    live: d.bool()?,
+                },
+                6 => HelperNote::Kept,
+                7 => HelperNote::HoldsKey {
+                    code: d.u32()?,
+                    down: d.bool()?,
+                },
+                8 => HelperNote::HoldsButton {
+                    button: d.u8()?,
+                    down: d.bool()?,
+                },
+                9 => HelperNote::Hears,
+                10 => HelperNote::FilesIn(d.u64()?),
+                n => return Err(ProtoError::BadHelperNote(n)),
+            }),
             t => return Err(ProtoError::UnknownTag(t)),
         };
         d.finish()?;
@@ -1042,6 +1157,26 @@ mod tests {
                     },
                 ],
             },
+            Msg::Helper(HelperNote::Off),
+            Msg::Helper(HelperNote::On),
+            Msg::Helper(HelperNote::Here),
+            Msg::Helper(HelperNote::Away),
+            Msg::Helper(HelperNote::DragDone(u32::MAX)),
+            Msg::Helper(HelperNote::Kept),
+            Msg::Helper(HelperNote::HoldsKey {
+                code: 0x0700E0,
+                down: true,
+            }),
+            Msg::Helper(HelperNote::HoldsButton {
+                button: 1,
+                down: false,
+            }),
+            Msg::Helper(HelperNote::Hears),
+            Msg::Helper(HelperNote::FilesIn(u64::MAX - 1)),
+            Msg::Helper(HelperNote::Rate {
+                hz: 1000,
+                live: true,
+            }),
         ]
     }
 
@@ -1054,7 +1189,7 @@ mod tests {
             tags.insert(buf[0]);
             assert_eq!(&Msg::decode(&buf).unwrap(), m);
         }
-        assert_eq!(tags.len(), 28, "a sample of every variant");
+        assert_eq!(tags.len(), 29, "a sample of every variant");
     }
 
     #[test]
@@ -1209,6 +1344,14 @@ mod tests {
         ));
         assert!(Msg::decode(&[TAG_TURN]).is_err());
         assert!(Msg::decode(&[TAG_TURN, 1, 0]).is_err());
+        assert_eq!(
+            Msg::Helper(HelperNote::DragDone(7)).encode().unwrap(),
+            [29, 4, 0, 0, 0, 7]
+        );
+        assert!(matches!(
+            Msg::decode(&[29, 11]),
+            Err(ProtoError::BadHelperNote(11))
+        ));
         let hello = |helper| Msg::Hello {
             version: crate::PROTOCOL_VERSION,
             screen_w: 1,

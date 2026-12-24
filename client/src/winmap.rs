@@ -4,6 +4,7 @@
 //! tested on every platform; `win.rs` checks the flag values against the API.
 
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
 use crate::inject::{BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE, Cmd, Op, Rect, State};
 
@@ -186,6 +187,155 @@ pub fn inputs_of(op: &Op, desk: &Rect, out: &mut Vec<Input>) -> bool {
     true
 }
 
+/// The virtual keys the number pad's keys give with Num Lock on, by scan
+/// code: without it they are those of the keys apart.
+const NUMPAD: [(u16, u16); 11] = [
+    (0x47, 0x67),
+    (0x48, 0x68),
+    (0x49, 0x69),
+    (0x4B, 0x64),
+    (0x4C, 0x65),
+    (0x4D, 0x66),
+    (0x4F, 0x61),
+    (0x50, 0x62),
+    (0x51, 0x63),
+    (0x52, 0x60),
+    (0x53, 0x6E),
+];
+
+/// The buttons as evdev codes, with their virtual keys.
+const BUTTONS: [(u32, u16); 5] = [
+    (BTN_LEFT, 0x01),
+    (BTN_RIGHT, 0x02),
+    (BTN_MIDDLE, 0x04),
+    (BTN_SIDE, 0x05),
+    (BTN_EXTRA, 0x06),
+];
+
+/// The evdev codes of the control, shift, alt and Windows keys.
+const MODIFIERS: [u32; 8] = [29, 42, 54, 56, 97, 100, 125, 126];
+
+/// How long after taking the input over a side looks at the keys and buttons
+/// the other had (see [`leftovers`]): that side's own releases, on a
+/// connection of their own, go in meanwhile.
+const LEFTOVERS_AFTER: Duration = Duration::from_millis(250);
+
+/// The keys and buttons the client's other connection had, evdev codes, each
+/// with whether it was still held ([`Cmd::HoldsKey`]), and when to look at
+/// them.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Default)]
+pub struct Taken {
+    presses: Vec<(u32, bool)>,
+    at: Option<Instant>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl Taken {
+    /// The other side had `code`, still held or not.
+    pub fn take(&mut self, code: u32, held: bool, now: Instant) {
+        self.presses.retain(|&(c, _)| c != code);
+        self.presses.push((code, held));
+        self.again(now);
+    }
+
+    /// When to look at them, if there are any.
+    pub fn look_at(&self) -> Option<Instant> {
+        self.at
+    }
+
+    /// They cannot be put right at `now`: looked at later.
+    pub fn again(&mut self, now: Instant) {
+        self.at = Some(now + LEFTOVERS_AFTER);
+    }
+
+    /// The input goes back to the other side: what that let go of last is
+    /// looked at right away, what is held is that one's to look at.
+    pub fn leaves(&mut self, now: Instant) {
+        self.presses.retain(|&(_, held)| !held);
+        self.at = (!self.presses.is_empty()).then_some(now);
+    }
+
+    /// All of them, which are looked at now.
+    pub fn all(&mut self) -> Vec<(u32, bool)> {
+        self.at = None;
+        std::mem::take(&mut self.presses)
+    }
+}
+
+/// What puts right the keys and buttons the client's other connection had
+/// (`taken`, evdev codes, each with whether it was still held), once its own
+/// releases, if any, went in: one let go of there last that is down (`down`,
+/// by virtual key) and not held by this side (`held`) goes up, as its
+/// release did not go in; a modifier held that is up goes down again, as
+/// that side let go of it on its way out. No other key is looked at: the
+/// system does not tell one pressed at the PC itself from the rest. `vk_of`
+/// gives the virtual key of a scan code, with 0xE000 for an extended one, 0
+/// for none.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn leftovers(
+    taken: &[(u32, bool)],
+    held: &BTreeSet<u32>,
+    vk_of: impl Fn(u16) -> u16,
+    down: impl Fn(u16) -> bool,
+) -> Vec<Input> {
+    let no_desk = Rect {
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    };
+    let mut out = Vec::new();
+    // The virtual keys of a key, with its scan code and whether extended.
+    let keys_of = |code: u32| -> Vec<(u16, u16, bool)> {
+        match win_key(code) {
+            Some(WinKey::Vk(vk)) => vec![(vk, 0, false)],
+            Some(WinKey::Scan { code, extended }) => {
+                let full = if extended { 0xE000 | code } else { code };
+                let pad = NUMPAD.iter().find(|(s, _)| !extended && *s == code);
+                [Some(vk_of(full)), pad.map(|(_, vk)| *vk)]
+                    .into_iter()
+                    .flatten()
+                    .filter(|vk| *vk != 0)
+                    .map(|vk| (vk, code, extended))
+                    .collect()
+            }
+            None => Vec::new(),
+        }
+    };
+    let mine: BTreeSet<u16> = held
+        .iter()
+        .flat_map(|&code| keys_of(code))
+        .map(|(vk, ..)| vk)
+        .collect();
+    for &(code, was_held) in taken {
+        if let Some((_, vk)) = BUTTONS.iter().find(|(c, _)| *c == code) {
+            if !held.contains(&code) && down(*vk) {
+                inputs_of(&Op::Button { code, down: false }, &no_desk, &mut out);
+            }
+            continue;
+        }
+        let keys = keys_of(code);
+        if held.contains(&code) {
+            if was_held && MODIFIERS.contains(&code) && !keys.iter().any(|&(vk, ..)| down(vk)) {
+                inputs_of(&Op::Key { code, down: true }, &no_desk, &mut out);
+            }
+            continue;
+        }
+        for (vk, scan, extended) in keys
+            .into_iter()
+            .filter(|&(vk, ..)| down(vk) && !mine.contains(&vk))
+        {
+            out.push(Input::Key {
+                vk,
+                scan,
+                flags: KEYEVENTF_KEYUP | if extended { KEYEVENTF_EXTENDEDKEY } else { 0 },
+            });
+        }
+    }
+    out
+}
+
 /// `input` as a move of a stroke drawn with a button held: Windows then
 /// does not merge it with the moves before it into one mouse message to the
 /// window under the cursor, so a paint program gets every position. Other
@@ -234,6 +384,13 @@ impl Repeating {
             self.repeats += 1;
             out.push(Op::Key { code, down: true });
             return;
+        }
+        match cmd {
+            Cmd::Kept => self.held.clear(),
+            Cmd::HoldsKey { code, down: true } if self.state.entered() => {
+                self.held.insert(code);
+            }
+            _ => {}
         }
         let from = out.len();
         self.state.handle(cmd, out);
@@ -287,6 +444,90 @@ mod tests {
     /// The pixel Windows puts the cursor on for normalized `n`.
     fn pixel(n: i32, origin: i32, size: u32) -> i64 {
         i64::from(origin) + i64::from(n) * i64::from(size) / 65536
+    }
+
+    #[test]
+    fn what_the_other_side_left_down_is_put_right_and_no_other_key_is() {
+        // A as VK 0x41, the left and right Ctrl as 0xA2 and 0xA3, Home
+        // (extended) and the number pad's 7 as 0x24.
+        let vk_of = |scan: u16| match scan {
+            0x1E => 0x41,
+            0x1D => 0xA2,
+            0xE01D => 0xA3,
+            0x47 | 0xE047 => 0x24,
+            _ => 0,
+        };
+        let up = |vk, scan, extended: bool| Input::Key {
+            vk,
+            scan,
+            flags: KEYEVENTF_KEYUP | if extended { KEYEVENTF_EXTENDEDKEY } else { 0 },
+        };
+        let left_up = Input::Mouse {
+            dx: 0,
+            dy: 0,
+            data: 0,
+            flags: MOUSEEVENTF_LEFTUP,
+        };
+        let none = BTreeSet::new();
+        let down = |vks: &'static [u16]| move |vk| vks.contains(&vk);
+        let gone = |codes: &[u32]| codes.iter().map(|&c| (c, false)).collect::<Vec<_>>();
+        let all = down(&[0x01, 0x41, 0xA3]);
+        assert_eq!(
+            leftovers(&gone(&[30, 97, BTN_LEFT]), &none, vk_of, |_| false),
+            []
+        );
+        // Those of the other side alone: A may be down under a finger.
+        assert_eq!(leftovers(&[], &none, vk_of, all), []);
+        assert_eq!(
+            leftovers(&gone(&[97, BTN_LEFT]), &none, vk_of, all),
+            [up(0xA3, 0x1D, true), left_up]
+        );
+        // Pressed here since: this side's to let go of.
+        let held = BTreeSet::from([30, BTN_LEFT]);
+        assert_eq!(leftovers(&gone(&[30, BTN_LEFT]), &held, vk_of, all), []);
+        // Held as the input came here: a modifier the other side let go of
+        // goes down again, another key does not.
+        let held = BTreeSet::from([29, 30]);
+        let both = [(29, true), (30, true)];
+        assert_eq!(
+            leftovers(&both, &held, vk_of, |_| false),
+            [Input::Key {
+                vk: 0,
+                scan: 0x1D,
+                flags: KEYEVENTF_SCANCODE
+            }]
+        );
+        assert_eq!(leftovers(&both, &held, vk_of, down(&[0xA2, 0x41])), []);
+        // One virtual key of two keys: not while either is held.
+        assert_eq!(
+            leftovers(&gone(&[71]), &none, vk_of, down(&[0x24, 0x67])),
+            [up(0x24, 0x47, false), up(0x67, 0x47, false)]
+        );
+        let home = BTreeSet::from([102]);
+        assert_eq!(leftovers(&gone(&[71]), &home, vk_of, down(&[0x24])), []);
+    }
+
+    #[test]
+    fn what_the_other_side_had_is_looked_at_once_and_not_after_the_input_left() {
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let mut taken = Taken::default();
+        assert_eq!(taken.look_at(), None);
+        taken.take(29, true, t);
+        taken.take(30, false, ms(10));
+        taken.take(29, true, ms(20));
+        assert_eq!(taken.look_at(), Some(ms(270)));
+        assert_eq!(taken.all(), [(30, false), (29, true)]);
+        assert_eq!((taken.look_at(), taken.all()), (None, vec![]));
+        // The input goes back before that: the key held is held there.
+        taken.take(29, true, t);
+        taken.leaves(ms(5));
+        assert_eq!((taken.look_at(), taken.all()), (None, vec![]));
+        taken.take(29, true, t);
+        taken.take(30, false, t);
+        taken.leaves(ms(5));
+        assert_eq!(taken.look_at(), Some(ms(5)));
+        assert_eq!(taken.all(), [(30, false)]);
     }
 
     #[test]
@@ -643,6 +884,32 @@ mod tests {
         assert_eq!(r.repeats, 3);
         assert_eq!(r.state.ignored.unmatched, 1);
         assert_eq!(r.state.ignored.outside, 2);
+
+        // A key the other side pressed repeats here too, once this side has
+        // it, and no more once it went back.
+        ops.clear();
+        for c in [
+            Cmd::Enter { x: 0, y: 0 },
+            Cmd::HoldsKey {
+                code: 30,
+                down: true,
+            },
+            key(30, true),
+            Cmd::Kept,
+            Cmd::Enter { x: 0, y: 0 },
+            key(30, false),
+        ] {
+            r.handle(c, &mut ops);
+        }
+        ops.retain(|o| !matches!(o, Op::MoveTo { .. }));
+        assert_eq!(
+            ops,
+            [Op::Key {
+                code: 30,
+                down: true
+            }]
+        );
+        assert_eq!(r.repeats, 4);
     }
 
     #[test]

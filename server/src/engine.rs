@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use proto::{BUTTON_FORWARD, BUTTON_LEFT, Frac, Msg, SUBPIXELS};
+use proto::{BUTTON_FORWARD, BUTTON_LEFT, Frac, HelperNote, Msg, SUBPIXELS};
 
 use crate::Side;
 use crate::drag::{DragState, RemoteDrag};
@@ -174,6 +174,9 @@ pub struct Engine {
     /// Set while the server's session is locked or not at the console: the
     /// cursor comes back and stays on the server.
     lock: &'static AtomicBool,
+    /// The input is to go to the client's other connection once no button
+    /// is held (see [`Engine::check_live`]).
+    waits: bool,
 }
 
 /// Whether the input went to another desktop than the capture's (Ctrl+Alt+Del,
@@ -332,6 +335,7 @@ impl Engine {
     pub(crate) fn new(shared: layout::Shared) -> Self {
         #[cfg(not(test))]
         session_lock::watch();
+        shared.live.starts();
         let seen = (shared.live.generation(), shared.live.read());
         let cuts = cuts_of(&shared.plan, &seen.1);
         log_cuts(&shared.plan, &[], &seen.1, &cuts);
@@ -361,6 +365,7 @@ impl Engine {
             source_size: None,
             remainder: (0, 0),
             lock: &session_lock::LOCKED,
+            waits: false,
         }
     }
 
@@ -536,18 +541,31 @@ impl Engine {
     /// server if the client the cursor is on is gone, or the server's session
     /// is locked (see [`Engine::check_lock`]). When the same client
     /// connected again in its place, the cursor stays and goes over to the
-    /// new session.
+    /// new session; to the client's other connection only once no button is
+    /// held, while the one it is on can still take input.
     fn check_live(&mut self, out: &mut Vec<Out>) {
         self.check_lock(out);
         let generation = self.live.generation();
-        if generation == self.seen.0 {
+        if generation != self.seen.0 {
+            self.take_live(generation);
+        } else if !self.waits || self.held_buttons != 0 {
             return;
         }
-        self.take_live(generation);
+        self.waits = false;
         if let Mode::Remote(r) = self.mode {
             match self.seen.1.get(r.slot).copied().flatten() {
                 Some(p) if p.id == r.id => {}
-                Some(p) if self.live.succeeds(r.id, p.id) => self.hand_over(r, p, out),
+                // Just carried a drag to the client's user's Floe: the hub
+                // gives it the input as it hears of the drag.
+                Some(_) if self.live.is_ahead(r.id) => {}
+                Some(p) if self.live.succeeds(r.id, p.id) => {
+                    self.waits = self.held_buttons != 0
+                        && self.live.paired(r.id, p.id)
+                        && self.live.can(r.id);
+                    if !self.waits {
+                        self.hand_over(r, p, out);
+                    }
+                }
                 _ => self.leave(LeaveReason::Gone, out),
             }
         }
@@ -560,12 +578,19 @@ impl Engine {
     /// releases of it are swallowed, as when crossing to another client;
     /// the older session, if it is still there, hears that the input goes
     /// elsewhere (`Msg::Turn`) rather than a `Leave`, the cursor being
-    /// still on its screen.
+    /// still on its screen. Between the two connections of a client whose
+    /// input helper takes its input, what is held stays down and goes along
+    /// ([`HelperNote::Kept`]), but for the buttons of a drag carried there.
     fn hand_over(&mut self, mut r: Remote, to: Present, out: &mut Vec<Out>) {
         self.late_drag = None;
         self.cancel_carried(out);
-        self.release_held(true, out);
-        out.push(Out::Send(Msg::Turn { mine: false }));
+        if self.live.paired(r.id, to.id) {
+            self.let_go_of_drag(out);
+            out.push(Out::Send(Msg::Helper(HelperNote::Kept)));
+        } else {
+            self.release_held(true, out);
+            out.push(Out::Send(Msg::Turn { mine: false }));
+        }
         let v = (
             r.v.0.clamp(0, (to.size.w - 1).max(0)),
             r.v.1.clamp(0, (to.size.h - 1).max(0)),
@@ -625,9 +650,15 @@ impl Engine {
             } else {
                 None
             };
+            let carries = dragged.is_some() || (sinking != 0 && self.sink_copy.is_some());
+            let id = if carries {
+                self.drags_session(hit.slot, present.id)
+            } else {
+                present.id
+            };
             self.mode = Mode::Remote(Remote {
                 slot: hit.slot,
-                id: present.id,
+                id,
                 size: present.size,
                 v,
                 frac: (0, 0),
@@ -640,12 +671,12 @@ impl Engine {
                 piece,
                 root_piece: piece,
             });
-            out.push(Out::Target(present.id));
+            out.push(Out::Target(id));
             out.push(Out::Entered {
                 client: v,
                 server: pin,
             });
-            self.remote.set_on(Some(present.id));
+            self.remote.set_on(Some(id));
             if let Some(d) = &self.drag {
                 d.set_away(true);
             }
@@ -751,7 +782,32 @@ impl Engine {
         }
         self.late_drag = None;
         if let Some(m) = self.drag.as_ref().and_then(|d| d.cross()) {
+            self.to_drags_session(out);
             self.carry_own(m, out);
+        }
+    }
+
+    /// The session a drag goes to on the client in `slot`, whose input goes
+    /// to session `id`; the cursor goes there with it.
+    fn drags_session(&self, slot: usize, id: u64) -> u64 {
+        let to = self.live.drags_by(id);
+        if to != id {
+            self.live.go_ahead(slot, to);
+        }
+        to
+    }
+
+    /// The cursor is on a client whose drags go to its other connection
+    /// (see [`Live::set_drags_by`]): it goes over to that one.
+    fn to_drags_session(&mut self, out: &mut Vec<Out>) {
+        let Mode::Remote(r) = self.mode else {
+            return;
+        };
+        let id = self.drags_session(r.slot, r.id);
+        if id != r.id
+            && let Some(p) = self.seen.1.get(r.slot).copied().flatten()
+        {
+            self.hand_over(r, Present { id, ..p }, out);
         }
     }
 
@@ -854,7 +910,7 @@ impl Engine {
             Some(piece) if side == piece.door => Hop::Server,
             piece => layout::hop(&self.plan, &self.seen.1, r.slot, side, at, piece.is_some()),
         };
-        let next = match hop {
+        let mut next = match hop {
             Hop::Stay => {
                 if at != r.v || past(at) != r.frac {
                     self.moved(r, at, past(at), out);
@@ -884,6 +940,14 @@ impl Engine {
             Some((id, names)) if self.drag_buttons != 0 => Some((*id, names.clone())),
             _ => None,
         };
+        let carries =
+            dragged.is_some() || handed.is_some() || (self.own.is_some() && self.drag_buttons != 0);
+        if carries
+            && let Hop::Client { slot, .. } = hop
+            && let Some(n) = &mut next
+        {
+            n.id = self.drags_session(slot, n.id);
+        }
         if let Some((id, _)) = &handed {
             // Before the hub hears of the `DragCancel` below.
             self.remote.hand_on(*id, next.map(|n| n.id));
@@ -1167,6 +1231,25 @@ impl Engine {
             out.push(Out::Send(Msg::Wheel { dx, dy }));
         }
         true
+    }
+
+    /// Lets go of the buttons of the drag carried to the current client;
+    /// their later releases are swallowed.
+    fn let_go_of_drag(&mut self, out: &mut Vec<Out>) {
+        let held = self.held_buttons & self.drag_buttons;
+        for button in BUTTON_LEFT..=BUTTON_FORWARD {
+            if held & bit(button) != 0 {
+                out.push(Out::Send(Msg::Button {
+                    button,
+                    down: false,
+                }));
+            }
+        }
+        self.orphan_buttons |= held;
+        self.held_buttons &= !held;
+        if self.drag_buttons != 0 {
+            self.end_drag();
+        }
     }
 
     /// Lets go of every key and button held on the current client. With
@@ -3145,6 +3228,164 @@ pub(crate) mod tests {
         out.clear();
         assert!(e.on_button(BUTTON_LEFT, false, &mut out));
         assert_eq!(out.len(), 1);
+    }
+
+    fn session(id: u64) -> Present {
+        Present {
+            id,
+            size: CLIENT,
+            scale_pct: 100,
+            monitors: Monitors::default(),
+        }
+    }
+
+    const KEPT: Msg = Msg::Helper(HelperNote::Kept);
+
+    #[test]
+    fn a_hand_over_between_a_pair_waits_for_the_buttons_and_keeps_the_keys() {
+        let held_on = |button: bool| {
+            let mut e = single(RIGHT, CLIENT);
+            e.live.set_pair(both(2, 1));
+            let mut out = Vec::new();
+            assert!(e.on_local_move(&hit(1919, 540), &mut out));
+            assert!(e.on_key(0xA2, 0x1D, false, true, &mut out));
+            if button {
+                assert!(e.on_button(BUTTON_RIGHT, true, &mut out));
+            }
+            e.live.hand_over(0, 1, session(2));
+            out.clear();
+            (e, out)
+        };
+        // Nothing but a key: over at once, the key let go of nowhere.
+        let (mut e, mut out) = held_on(false);
+        e.on_raw_motion(1, 0, &mut out);
+        assert_eq!(out[..2], [Out::Send(KEPT), Out::Target(2)]);
+        let up = Out::Send(Msg::Key {
+            code: 29,
+            down: false,
+        });
+        assert!(!out.contains(&up), "{out:?}");
+        out.clear();
+        assert!(e.on_key(0xA2, 0x1D, false, false, &mut out));
+        assert_eq!(out, [up]);
+
+        // A button: not until it is up, though nothing else changes.
+        let (mut e, mut out) = held_on(true);
+        e.on_raw_motion(1, 0, &mut out);
+        assert!(e.on_button(BUTTON_RIGHT, false, &mut out));
+        assert!(!out.contains(&Out::Target(2)), "{out:?}");
+        out.clear();
+        e.on_raw_motion(1, 0, &mut out);
+        assert_eq!(out[..2], [Out::Send(KEPT), Out::Target(2)]);
+
+        // Unless the one it is on can take no more input.
+        for gone in [true, false] {
+            let (mut e, mut out) = held_on(true);
+            e.on_raw_motion(1, 0, &mut out);
+            assert!(!out.contains(&Out::Target(2)), "{out:?}");
+            out.clear();
+            if gone {
+                e.live.gone(1);
+            } else {
+                e.live.set_pair(layout::Pair {
+                    user_can: false,
+                    ..both(2, 1)
+                });
+            }
+            e.on_raw_motion(1, 0, &mut out);
+            assert_eq!(out[..2], [Out::Send(KEPT), Out::Target(2)], "gone: {gone}");
+        }
+    }
+
+    /// The helper's session and the user's Floe's, both able to inject.
+    fn both(helper: u64, user: u64) -> layout::Pair {
+        layout::Pair {
+            helper,
+            user,
+            helper_can: true,
+            user_can: true,
+            on: true,
+        }
+    }
+
+    #[test]
+    fn a_drag_goes_to_the_users_session_of_a_helped_client_and_stays_until_the_hub_heard() {
+        let d = drag_state(true);
+        let mut e = single(RIGHT, CLIENT).with_drag(d.clone());
+        let live = e.live.clone();
+        // Session 1 is the helper's, 2 the user's Floe's.
+        live.set_pair(both(1, 2));
+        let mut out = Vec::new();
+        e.on_button(BUTTON_LEFT, true, &mut out);
+        d.set_files(vec!["/src/a.txt".into()]);
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        assert_eq!(out[0], Out::Target(2));
+        out.clear();
+        // Another client comes, and the drop is let go of, before the hub
+        // put session 2 in the placement: the cursor stays there.
+        live.set(0, Some(session(1)));
+        assert!(e.on_button(BUTTON_LEFT, false, &mut out));
+        live.set(0, Some(session(1)));
+        e.on_raw_motion(1, 0, &mut out);
+        assert!(
+            matches!(
+                out[..],
+                [Out::Send(Msg::Button { down: false, .. }), Out::Motion(..)]
+            ),
+            "{out:?}"
+        );
+        out.clear();
+        // The hub heard, and the drag was over already: back to the helper,
+        // though nothing was handed over before.
+        live.caught_up(2);
+        e.on_raw_motion(1, 0, &mut out);
+        assert_eq!(out[..2], [Out::Send(KEPT), Out::Target(1)]);
+        // Heard once only.
+        let generation = live.generation();
+        live.caught_up(2);
+        assert_eq!(live.generation(), generation);
+    }
+
+    #[test]
+    fn a_capture_that_starts_again_is_not_ahead_of_the_hub() {
+        let s = shared(vec![Placement::unnamed(RIGHT.side)]);
+        // The capture before it ended with a drag the hub never heard of.
+        s.live.go_ahead(0, 2);
+        s.live.set(0, Some(session(2)));
+        let mut e = Engine::new(s.clone());
+        let mut out = Vec::new();
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        assert_eq!(out[0], Out::Target(2));
+        out.clear();
+        s.live.hand_over(0, 2, session(1));
+        e.on_raw_motion(1, 0, &mut out);
+        assert!(out.contains(&Out::Target(1)), "{out:?}");
+    }
+
+    #[test]
+    fn a_late_drag_takes_the_cursor_over_to_the_users_session() {
+        let d = drag_state(true);
+        let mut e = single(RIGHT, CLIENT).with_drag(d.clone());
+        e.live.set_pair(both(1, 2));
+        let mut out = Vec::new();
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        assert_eq!(out[0], Out::Target(1), "no drag: the helper's");
+        out.clear();
+        d.set_files(vec!["/src/a.txt".into()]);
+        e.on_raw_motion(5, 0, &mut out);
+        assert_eq!(
+            out[..4],
+            [
+                Out::Send(KEPT),
+                Out::Target(2),
+                Out::Send(Msg::Enter { x: 0, y: 720 }),
+                Out::Send(Msg::DragFiles {
+                    transfer_id: 100,
+                    names: vec!["a.txt".into()]
+                }),
+            ],
+            "{out:?}"
+        );
     }
 
     #[test]

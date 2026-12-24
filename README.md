@@ -271,6 +271,10 @@ is lowest at both the median and the 99th percentile.
    - The same approval adds the firewall rules "Floe input helper (UDP)" and
      "Floe (UDP)", for the cursor moves. Windows drops them without asking
      otherwise. Turning the helper off removes the rules.
+   - While it runs, it puts in all of the server's mouse and keyboard input,
+     so nothing pauses when a window run as administrator opens or closes.
+     Files you drag, and the clipboard, stay with Floe in your account. If the
+     helper stops or hangs, Floe takes the input over.
    - Declined, the settings window says why under **Also on the lock screen
      and UAC prompts**, with a button to install it later.
    - To go without it, untick that box, or put `secure_desktop = off` in the

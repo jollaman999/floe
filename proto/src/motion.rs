@@ -55,6 +55,23 @@ pub const KEEPALIVE_FRACTIONS: i32 = 1;
 /// looks only at [`KEEPALIVE_FRACTIONS`].
 pub const KEEPALIVE_STROKES: i32 = 2;
 
+/// Bit of the `x` of a keepalive: this connection of a Windows client (its
+/// user's Floe's, or its input helper's) takes `Msg::Helper`, so the server
+/// may have the helper take all of the client's input (see
+/// [`crate::HelperNote`]). It does once both connections say so.
+pub const KEEPALIVE_HELPER: i32 = 4;
+
+/// The `y` of a keepalive, else 0, of a connection that takes `Msg::Helper`
+/// and gets on with what it is sent: several a second while the server pings
+/// it more often than usual. The server does not take it for one that hangs
+/// then, though its answers are held up behind segments the network lost.
+pub const KEEPALIVE_BEAT: i32 = 1;
+
+/// The x and y of a motion that moves nothing: the server sends it to an
+/// input helper that takes `Msg::Helper`, to learn whether the motion gets
+/// there at all (see [`crate::HelperNote::Hears`]).
+pub const MOTION_PROBE: i32 = i32::MIN;
+
 /// Absolute cursor position in client screen pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Motion {

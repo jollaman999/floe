@@ -3,9 +3,11 @@
 //! front there or the one under the cursor drops the user's client's input,
 //! whether this process is in the session at the console or one used from
 //! another computer, whether the helper's service runs, and following the
-//! input desktop on the injecting thread (the helper).
+//! input desktop on the injecting threads (the helper).
 
+use std::cell::RefCell;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE, HWND, POINT};
@@ -31,12 +33,13 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId,
-    SM_REMOTESESSION, WindowFromPoint,
+    DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+    GetWindowThreadProcessId, MSG, SM_REMOTESESSION, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    WindowFromPoint,
 };
 
 use crate::session::Turn;
-use crate::turn::{self, Who};
+use crate::turn::{self, Opens, Who};
 
 /// The service that starts the input helper.
 pub const SERVICE: &str = "Floe";
@@ -255,6 +258,23 @@ fn button_held() -> bool {
     [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
         .into_iter()
         .any(|k| unsafe { GetAsyncKeyState(k as i32) } < 0)
+}
+
+/// Where the cursor is from the virtual desktop's top left corner, as the
+/// server's positions are, and whether a mouse button is down (see
+/// `drag_out::System::local`). A button is not seen down while a window
+/// above the user's integrity level is in front.
+pub(crate) fn cursor_here() -> Option<((i32, i32), bool)> {
+    let mut at = POINT { x: 0, y: 0 };
+    // SAFETY: plain calls; the point is written into a local.
+    let (known, x, y) = unsafe {
+        (
+            GetCursorPos(&mut at) != 0,
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+        )
+    };
+    known.then(|| ((at.x - x, at.y - y), button_held()))
 }
 
 /// The window in front and the one under the cursor, with their process
@@ -480,6 +500,16 @@ impl Turn for UserTurn {
         )
     }
 
+    fn mine_helped(&self) -> bool {
+        turn::mine_helped(
+            Who::User {
+                service: self.service.running(),
+            },
+            input_desktop().as_deref(),
+            on_console(),
+        )
+    }
+
     fn stays(&self) -> bool {
         turn::stays(
             Who::User {
@@ -497,12 +527,14 @@ impl Turn for UserTurn {
 /// session at the console.
 pub(crate) struct AgentTurn {
     service: ServiceSeen,
+    opens: Mutex<Opens>,
 }
 
 impl AgentTurn {
     pub(crate) fn new() -> AgentTurn {
         AgentTurn {
             service: ServiceSeen::new(true),
+            opens: Mutex::default(),
         }
     }
 }
@@ -521,6 +553,22 @@ impl Turn for AgentTurn {
         )
     }
 
+    fn mine_helped(&self) -> bool {
+        let desktop = input_desktop().filter(|_| REACHED.load(Ordering::Acquire));
+        let opens = self
+            .opens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .step(desktop.is_some(), Instant::now());
+        turn::mine_helped(
+            Who::Agent {
+                service: self.service.running(),
+            },
+            desktop.as_deref().or(opens.then_some("")),
+            on_console(),
+        )
+    }
+
     fn stays(&self) -> bool {
         turn::stays(
             Who::Agent {
@@ -531,44 +579,218 @@ impl Turn for AgentTurn {
     }
 }
 
-/// The desktop the injecting thread of the input helper is on, kept
+/// Counts the switches of the input desktop, heard of ([`watch_switches`])
+/// or seen by a thread that looked.
+static SWITCHES: AtomicU64 = AtomicU64::new(0);
+/// When the last of them was.
+static SWITCHED: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn switched() {
+    *SWITCHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    SWITCHES.fetch_add(1, Ordering::AcqRel);
+}
+
+/// The switches of the input desktop so far.
+pub(crate) fn switches() -> u64 {
+    SWITCHES.load(Ordering::Acquire)
+}
+
+/// When the input desktop last switched.
+pub(crate) fn switched_at() -> Option<Instant> {
+    *SWITCHED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+type WinEventProc =
+    unsafe extern "system" fn(*mut core::ffi::c_void, u32, HWND, i32, i32, u32, u32);
+
+// In a feature of `windows-sys` not used otherwise.
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn SetWinEventHook(
+        first: u32,
+        last: u32,
+        module: *mut core::ffi::c_void,
+        proc: Option<WinEventProc>,
+        process: u32,
+        thread: u32,
+        flags: u32,
+    ) -> *mut core::ffi::c_void;
+}
+
+const EVENT_SYSTEM_DESKTOPSWITCH: u32 = 0x0020;
+const WINEVENT_OUTOFCONTEXT: u32 = 0;
+
+unsafe extern "system" fn on_switch(
+    _: *mut core::ffi::c_void,
+    _: u32,
+    _: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    switched();
+}
+
+/// The input helper: hears of switches of the input desktop as Windows
+/// tells them, on a thread of its own, whose messages hold no injection up.
+/// The injecting thread looks now and then all the same.
+pub(crate) fn watch_switches() {
+    let spawned = std::thread::Builder::new()
+        .name("desktops".into())
+        .spawn(|| {
+            // SAFETY: the hook's procedure lives as long as the program, and
+            // this thread takes the messages it comes with.
+            unsafe {
+                let hook = SetWinEventHook(
+                    EVENT_SYSTEM_DESKTOPSWITCH,
+                    EVENT_SYSTEM_DESKTOPSWITCH,
+                    std::ptr::null_mut(),
+                    Some(on_switch),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                );
+                if hook.is_null() {
+                    eprintln!(
+                        "{} client: not told of desktop switches ({}): looking for them now \
+                         and then",
+                        crate::APP,
+                        std::io::Error::last_os_error()
+                    );
+                    return;
+                }
+                let mut msg: MSG = std::mem::zeroed();
+                while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                    DispatchMessageW(&msg);
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("{} client: not told of desktop switches: {e}", crate::APP);
+    }
+}
+
+/// Whether the injecting thread that looked last got to the input desktop.
+static REACHED: AtomicBool = AtomicBool::new(true);
+
+thread_local! {
+    static FOLLOW: RefCell<Follow> = RefCell::new(Follow::new());
+}
+
+/// Moves the calling thread of the input helper to the desktop that gets
+/// the input; whether it is on it.
+pub(crate) fn follow() -> bool {
+    FOLLOW.with_borrow_mut(Follow::step)
+}
+
+/// [`follow`], looking for another desktop only when `turn::look_due`.
+pub(crate) fn follow_heard() -> bool {
+    FOLLOW.with_borrow_mut(|f| {
+        if turn::look_due(f.seen, switches(), f.on) {
+            f.step()
+        } else {
+            true
+        }
+    })
+}
+
+/// Whether the calling thread moved from one desktop to another since this
+/// was last asked.
+pub(crate) fn follow_moved() -> bool {
+    FOLLOW.with_borrow_mut(|f| std::mem::take(&mut f.moved))
+}
+
+/// Whether the desktop the calling thread was last moved to is where the
+/// helper injects when the two sides take turns (see [`Follow::injects`]).
+pub(crate) fn follow_injects() -> bool {
+    FOLLOW.with_borrow_mut(Follow::injects)
+}
+
+/// The name of the desktop the calling thread was last moved to.
+pub(crate) fn follow_desktop() -> String {
+    FOLLOW.with_borrow(|f| f.name.clone())
+}
+
+/// The desktop an injecting thread of the input helper is on, kept
 /// the one that gets the input: `SendInput` reaches only the desktop of the
 /// thread that calls it.
-pub(crate) struct Follow {
-    desk: HDESK,
+struct Follow {
     name: String,
+    /// The switches heard of ([`switches`]) before it last looked.
+    seen: u64,
+    /// It is on the desktop that got the input then.
+    on: bool,
+    /// See [`follow_moved`].
+    moved: bool,
     /// On the user's desktop: whether the window in front or under the
     /// cursor was last seen dropping the user's client's input.
     raised: bool,
     /// The input desktop could not be opened last time (logged once).
     unopened: bool,
+    /// When it last failed to go to the input desktop, while it does.
+    failed: Option<Instant>,
+    /// The desktop it last failed to move to (logged once).
+    unmoved: String,
 }
 
-// SAFETY: the desktop handle is a plain kernel handle; only the thread
-// that owns the `Follow` sets it.
-unsafe impl Send for Follow {}
+/// The desktops the injecting threads went to, by name, kept open while the
+/// program runs: a thread that ends leaves its desktop only as it is gone,
+/// and one a thread is on cannot be closed. There are three at most.
+static DESKS: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
+
+/// The desktop `name` kept open, `desk` if it is the first of that name and
+/// else closed.
+fn keep_open(name: &str, desk: HDESK) -> HDESK {
+    let mut desks = DESKS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, kept)) = desks.iter().find(|(n, _)| n == name) {
+        // SAFETY: opened by the caller, not set on any thread.
+        unsafe { CloseDesktop(desk) };
+        return *kept as HDESK;
+    }
+    desks.push((name.into(), desk as usize));
+    desk
+}
 
 impl Follow {
-    pub(crate) fn new() -> Follow {
+    fn new() -> Follow {
         Follow {
-            desk: std::ptr::null_mut(),
             name: String::new(),
+            seen: 0,
+            on: false,
+            moved: false,
             raised: false,
             unopened: false,
+            failed: None,
+            unmoved: String::new(),
         }
     }
 
-    /// The name of the desktop the thread was last moved to.
-    pub(crate) fn desktop(&self) -> &str {
-        &self.name
+    /// Moves the calling thread to the input desktop if that changed;
+    /// whether it is on it. Logs each move and each failure to move.
+    fn step(&mut self) -> bool {
+        // Before the look: a switch that comes during it is looked for again.
+        let heard = switches();
+        if !turn::move_due(self.failed, heard != self.seen, Instant::now()) {
+            return false;
+        }
+        let before = std::mem::take(&mut self.moved);
+        self.on = self.to_input();
+        self.failed = (!self.on).then(Instant::now);
+        REACHED.store(self.on, Ordering::Release);
+        let moved = self.moved;
+        self.moved |= before;
+        if moved && heard == self.seen {
+            // Seen first here: the other injecting thread looks too.
+            switched();
+            self.seen = heard + 1;
+        } else {
+            self.seen = heard;
+        }
+        self.on
     }
 
-    /// Moves the calling thread to the input desktop if that changed; true
-    /// while that is another desktop than the user's, or the user's with a
-    /// window in front or under the cursor that drops the user's client's
-    /// input: where the helper injects. Logs each move, each failure to
-    /// move, and each such window coming and going.
-    pub(crate) fn step(&mut self) -> bool {
+    fn to_input(&mut self) -> bool {
         let Some(desk) = open_input(GENERIC_ALL) else {
             if !self.unopened {
                 self.unopened = true;
@@ -588,34 +810,40 @@ impl Follow {
         if name == self.name {
             // SAFETY: opened above, not set on any thread.
             unsafe { CloseDesktop(desk) };
-            return self.injects();
+            return !self.name.is_empty();
         }
+        let desk = keep_open(&name, desk);
         // SAFETY: this thread has no windows or hooks, which would keep it
-        // on its desktop. The one it leaves is closed once it is off it.
+        // on its desktop.
         if unsafe { SetThreadDesktop(desk) } == 0 {
-            eprintln!(
-                "{} client: cannot move to the desktop {name:?}: {}",
-                crate::APP,
-                std::io::Error::last_os_error()
-            );
-            unsafe { CloseDesktop(desk) };
+            if self.unmoved != name {
+                eprintln!(
+                    "{} client: cannot move to the desktop {name:?}: {} (tried again every {} ms)",
+                    crate::APP,
+                    std::io::Error::last_os_error(),
+                    turn::MOVE_AGAIN.as_millis()
+                );
+                self.unmoved = name;
+            }
             return false;
         }
+        self.unmoved.clear();
         eprintln!(
             "{} client: on the desktop {name:?} (thread {})",
             crate::APP,
             // SAFETY: a plain call.
             unsafe { GetCurrentThreadId() }
         );
-        if !self.desk.is_null() {
-            unsafe { CloseDesktop(self.desk) };
-        }
-        self.desk = desk;
+        self.moved = !self.name.is_empty();
         self.name = name;
         self.raised = false;
-        self.injects()
+        !self.name.is_empty()
     }
 
+    /// Whether the desktop the thread is on is where the helper injects when
+    /// the two sides take turns: another than the user's, or the user's with
+    /// a window in front or under the cursor that drops the user's client's
+    /// input. Logs each such window coming and going.
     fn injects(&mut self) -> bool {
         if self.name.is_empty() {
             return false;

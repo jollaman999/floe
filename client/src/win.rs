@@ -14,6 +14,12 @@
 //! user's client looks every `SCREEN_POLL` while the cursor is here and
 //! sets `Status::set_input_dropped`.
 //!
+//! With a server that has the helper take all of this client's input
+//! (`Msg::Helper`, see `turn`), the helper injects motion on the motion
+//! thread too, each of its injecting threads on the desktop that gets the
+//! input (see `windesk::follow`), and lets go of the keys and buttons the
+//! other side left down as it takes the input over.
+//!
 //! The cursor stays where it crossed to another screen. The user's client
 //! hides it there under a [`Cover`] until it comes back or this computer's
 //! own mouse moves it.
@@ -40,12 +46,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetSystemMetrics, HWND_TOPMOST, LWA_ALPHA, MA_NOACTIVATE, MSG, PostThreadMessageW,
-    RegisterClassExW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor, SetLayeredWindowAttributes, SetWindowPos,
-    ShowWindow, WM_APP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_QUIT, WM_RBUTTONDOWN,
-    WM_SETCURSOR, WM_XBUTTONDOWN, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, XBUTTON1, XBUTTON2,
+    GetSystemMetrics, HWND_TOPMOST, IsWindowVisible, KillTimer, LWA_ALPHA, MA_NOACTIVATE, MSG,
+    PostThreadMessageW, RegisterClassExW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor,
+    SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, WM_APP, WM_LBUTTONDOWN,
+    WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_QUIT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_TIMER,
+    WM_XBUTTONDOWN, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP, XBUTTON1, XBUTTON2,
 };
 use windows_sys::core::BOOL;
 
@@ -55,11 +62,12 @@ use crate::ClientError;
 use crate::cliplink::ClipLink;
 use crate::inject::{
     Cmd, CmdReceiver, Ignored, InputCost, MoveNow, Op, Picked, Pos, Rect, Screen, Shared, State,
-    Tally, apply_turns, cmd_channel, coalesce,
+    Tally, apply_turns, cmd_channel, coalesce, evdev_button,
 };
 use crate::pass::pass;
 use crate::session::{Event, InjectorHandle};
-use crate::winmap::{self, Input, Repeating};
+use crate::turn::{self, Sent};
+use crate::winmap::{self, Input, Repeating, Taken};
 
 const SCREEN_POLL: Duration = Duration::from_secs(1);
 const STATS_EVERY: Duration = Duration::from_secs(1);
@@ -71,9 +79,13 @@ const TALLY_EVERY: Duration = Duration::from_secs(2);
 /// What one input costs `SendInput` before it is measured here: about a
 /// third of a millisecond, as measured on Windows before.
 const INPUT_COST: InputCost = InputCost::new(Duration::from_micros(350));
-/// To the cover's thread: put the cover under the cursor (wparam 1) or take
-/// it down (0).
+/// To the cover's thread: put the cover under the cursor (wparam 1), do so
+/// again after [`COVER_AGAIN`] (2), or take it down (0).
 const WM_COVER: u32 = WM_APP + 1;
+/// The cursor the input helper moved here left: its last moves may go in
+/// just after this side hears of it, and the cover follows them this much
+/// later, in ms.
+const COVER_AGAIN: u32 = 60;
 
 const _: () = {
     assert!(winmap::MOUSEEVENTF_MOVE == km::MOUSEEVENTF_MOVE);
@@ -108,9 +120,9 @@ fn log(msg: impl AsRef<str>) {
 
 /// Makes the process DPI aware, opens the clipboard and starts the injector
 /// thread. The first screen layout is sent as [`Event::Screen`] before this
-/// returns. The input helper (`agent`) opens no clipboard, injects
-/// only on its thread, and moves that thread to the input desktop, injecting
-/// while that is another than the user's.
+/// returns. The input helper (`agent`) opens no clipboard, and moves its
+/// injecting threads to the input desktop. While the two sides take turns it
+/// injects only on its own thread, and where the user's client cannot.
 pub(crate) fn start(
     events: Sender<Event>,
     status: Arc<Status>,
@@ -149,6 +161,12 @@ pub(crate) fn start(
             failing: false,
             failures: 0,
             paused: agent,
+            agent,
+            whole: false,
+            whole_until_left: false,
+            taking: false,
+            taken: Taken::default(),
+            first_in: None,
             cost: INPUT_COST,
             places: Vec::new(),
             records: Vec::new(),
@@ -158,13 +176,15 @@ pub(crate) fn start(
         },
         &rx,
     ));
-    let direct = (!agent).then(|| shared.clone() as Arc<dyn crate::inject::DirectMotion>);
+    if agent {
+        crate::windesk::watch_switches();
+    }
+    let direct = Some(shared.clone() as Arc<dyn crate::inject::DirectMotion>);
     let thread = thread::Builder::new()
         .name("inject".into())
         .spawn(move || {
             proto::prio::raise_current_thread("inject");
-            let follow = agent.then(crate::windesk::Follow::new);
-            let why = run(&shared, &rx, follow);
+            let why = run(&shared, &rx, agent);
             let _ = shared.lock().events.send(Event::InjectorFailed(why));
         })?;
     Ok((
@@ -326,6 +346,21 @@ struct Injector {
     /// the user's desktop with no window above the user's integrity level in
     /// front, which is the user's client's.
     paused: bool,
+    /// This is the input helper.
+    agent: bool,
+    /// The server has the input helper take all of this client's input
+    /// ([`Cmd::Helped`]); ended while the input is here, it goes on until
+    /// that leaves (`whole_until_left`).
+    whole: bool,
+    whole_until_left: bool,
+    /// The input comes from the client's other connection with the next
+    /// `Enter`.
+    taking: bool,
+    /// The keys and buttons that side had.
+    taken: Taken,
+    /// Since when, and after what, the first input that goes in is waited
+    /// for, for the debug log.
+    first_in: Option<(Instant, &'static str)>,
     /// What one input takes `SendInput` here, averaged as it goes.
     cost: InputCost,
     /// Kept from path to path, so a path allocates only when it is longer.
@@ -340,32 +375,25 @@ struct Injector {
 }
 
 /// The `inject` thread: runs until the connection side goes away; returns
-/// why. With `follow` (the input helper), the thread goes where the
+/// why. For the input helper (`agent`), the thread goes where the
 /// input goes, every [`DESKTOP_POLL`] and at once when the turn changed
 /// ([`Cmd::Turn`]), before the input that came after the change: off the
 /// desktop that gets the input, `SendInput` reaches nothing. The monitors,
 /// and whether input is dropped, are looked at after the input that came
 /// (see [`pass`]).
-fn run(
-    shared: &Shared<Injector>,
-    rx: &CmdReceiver,
-    mut follow: Option<crate::windesk::Follow>,
-) -> String {
+fn run(shared: &Shared<Injector>, rx: &CmdReceiver, agent: bool) -> String {
     let mut batch = Vec::new();
     let mut screen_at = Instant::now();
     let mut desk_at: Option<Instant> = None;
     let mut tally_at = Instant::now();
     // The last read found no monitor; logged once until one is found.
     let mut monitorless = false;
-    let agent = follow.is_some();
     loop {
-        if let Some(f) = &mut follow
-            && desk_at.is_none_or(|at| at.elapsed() >= DESKTOP_POLL)
-        {
-            follow_input(shared, f);
+        if agent && desk_at.is_none_or(|at| at.elapsed() >= DESKTOP_POLL) {
+            follow_input(shared);
             desk_at = Some(Instant::now());
         }
-        if follow.is_some() && tally_at.elapsed() >= TALLY_EVERY {
+        if agent && tally_at.elapsed() >= TALLY_EVERY {
             log_tally(shared, tally_at.elapsed());
             tally_at = Instant::now();
         }
@@ -375,14 +403,23 @@ fn run(
         if agent {
             wait = wait.min(DESKTOP_POLL);
         }
+        if let Some(at) = shared.lock().taken.look_at() {
+            wait = wait.min(at.saturating_duration_since(Instant::now()));
+        }
         let apply = |batch: &mut Vec<Cmd>| {
             let received = batch.len();
+            let since = Instant::now();
+            rx.drop_stale(batch);
             apply_turns(
                 batch,
-                |cmds| shared.lock().apply(cmds),
+                |cmds| {
+                    let mut inj = shared.lock();
+                    rx.drop_overdue(cmds, since);
+                    inj.apply(cmds, since);
+                },
                 || {
-                    if let Some(f) = &mut follow {
-                        follow_input(shared, f);
+                    if agent {
+                        follow_input(shared);
                         desk_at = Some(Instant::now());
                     }
                 },
@@ -420,30 +457,24 @@ fn run(
         if !pass(rx, &mut batch, wait, apply, look) {
             return "stopped".into();
         }
-        shared.lock().log_stats();
+        let mut inj = shared.lock();
+        inj.let_go_of_leftovers();
+        inj.log_stats();
     }
 }
 
 /// The input helper: moves the injecting thread (the caller) where the
-/// input goes, and injects there only on the helper's turn (see
-/// `windesk::Follow::step`). Logs each change of turn.
-fn follow_input(shared: &Shared<Injector>, f: &mut crate::windesk::Follow) {
-    let injects = f.step();
+/// input goes, and injects there while the helper takes all of the client's
+/// input, or on the helper's turn (see `windesk::follow_injects`).
+fn follow_input(shared: &Shared<Injector>) {
+    let on = crate::windesk::follow();
+    let whole = shared.lock().whole;
+    let injects = on && (whole || crate::windesk::follow_injects());
     let mut inj = shared.lock();
-    if inj.paused == injects {
-        log(if injects {
-            format!(
-                "the helper's turn: injecting on the desktop {:?}",
-                f.desktop()
-            )
-        } else {
-            format!(
-                "not the helper's turn any more: not injecting on the desktop {:?}",
-                f.desktop()
-            )
-        });
+    if crate::windesk::follow_moved() {
+        inj.on_another_desktop();
     }
-    inj.paused = !injects;
+    inj.pause(!injects);
 }
 
 /// The input helper: what it did with the input since it last said so, if
@@ -501,6 +532,100 @@ fn check_dropped(status: &Status, entered: bool) {
 }
 
 impl Injector {
+    /// Injects no more (`paused`) or again; logs a change. The input that
+    /// comes as it does is taken over from the other side.
+    fn pause(&mut self, paused: bool) {
+        if self.paused == paused {
+            return;
+        }
+        let desktop = crate::windesk::follow_desktop();
+        log(if paused {
+            format!("not the helper's turn any more: not injecting on the desktop {desktop:?}")
+        } else {
+            format!("the helper's turn: injecting on the desktop {desktop:?}")
+        });
+        self.paused = paused;
+        self.taking |= !paused;
+    }
+
+    /// The input helper that takes all of the client's input: moves the
+    /// calling thread to the input desktop if that switched; whether it is
+    /// on it. Asks the system nothing otherwise.
+    fn on_input_desktop(&mut self) -> bool {
+        let on = crate::windesk::follow_heard();
+        if crate::windesk::follow_moved() {
+            self.on_another_desktop();
+        }
+        on
+    }
+
+    /// The input goes to another desktop now: the cursor is not taken to be
+    /// where it was put.
+    fn on_another_desktop(&mut self) {
+        self.state.state.forget_position();
+        self.first_in = Some((
+            crate::windesk::switched_at().unwrap_or_else(Instant::now),
+            "the input desktop switched",
+        ));
+    }
+
+    /// What `c` changes of who has the input, before it is applied.
+    fn note(&mut self, c: Cmd) {
+        match c {
+            Cmd::Helped(true) => {
+                self.whole = true;
+                self.whole_until_left = false;
+            }
+            Cmd::Helped(false) => {
+                self.whole_until_left = self.whole && self.state.state.entered();
+                self.whole = self.whole_until_left;
+            }
+            Cmd::Beside { here: true } if self.agent => self.taking = true,
+            Cmd::Enter { .. } if self.taking || (self.whole && !self.agent) => {
+                self.taking = false;
+                self.first_in = Some((Instant::now(), "the input came from the other side"));
+            }
+            Cmd::HoldsKey { code, down } => self.taken.take(code, down, Instant::now()),
+            Cmd::HoldsButton { button, down } => {
+                if let Some(code) = evdev_button(button) {
+                    self.taken.take(code, down, Instant::now());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Puts right the keys and buttons the other side had, once that is due
+    /// and this side injects.
+    fn let_go_of_leftovers(&mut self) {
+        let now = Instant::now();
+        if self.taken.look_at().is_none_or(|at| now < at) {
+            return;
+        }
+        if self.paused || (self.agent && !self.on_input_desktop()) {
+            self.taken.again(now);
+            return;
+        }
+        let taken = self.taken.all();
+        let held = self.state.state.pressed().collect();
+        // SAFETY: plain calls; the high bit is "down now".
+        let inputs = winmap::leftovers(
+            &taken,
+            &held,
+            |scan| unsafe { km::MapVirtualKeyW(scan.into(), km::MAPVK_VSC_TO_VK_EX) as u16 },
+            |vk| unsafe { km::GetAsyncKeyState(vk.into()) < 0 },
+        );
+        if inputs.is_empty() {
+            return;
+        }
+        log(format!(
+            "putting right {} key(s) and button(s) the other side left up or down",
+            inputs.len()
+        ));
+        let records: Vec<INPUT> = inputs.iter().map(to_win).collect();
+        self.send(&records);
+    }
+
     fn check_layout(&mut self, layout: Layout) {
         if layout == self.layout {
             return;
@@ -516,7 +641,19 @@ impl Injector {
         self.layout = layout;
     }
 
-    fn apply(&mut self, batch: &mut Vec<Cmd>) {
+    /// Puts `batch` in, taken off the queue at `since`.
+    fn apply(&mut self, batch: &mut Vec<Cmd>, since: Instant) {
+        if self.agent && self.whole {
+            let on = self.on_input_desktop();
+            self.pause(!on);
+        }
+        if batch.contains(&Cmd::Kept) {
+            // Looked at now: once the input left, what this side holds does
+            // not tell any more what is to stay down.
+            self.taken.leaves(Instant::now());
+            self.let_go_of_leftovers();
+            self.taken.all();
+        }
         if let Some(t) = &mut self.tally {
             for c in batch.iter() {
                 t.received(c, self.paused);
@@ -527,17 +664,22 @@ impl Injector {
         let was = self.state.state.entered();
         let was_away = self.state.state.away();
         for c in batch.iter() {
+            self.note(*c);
             if self.paused {
                 self.state.handle_paused(*c, &mut ops);
             } else {
                 self.state.handle(*c, &mut ops);
+            }
+            if self.whole_until_left && !self.state.state.entered() {
+                self.whole = false;
+                self.whole_until_left = false;
             }
         }
         let st = &self.state.state;
         if st.away() != was_away
             && let Some(cover) = &self.cover
         {
-            cover.put(st.away());
+            cover.put(st.away(), batch.contains(&Cmd::Beside { here: false }));
         }
         if was && !st.entered() && st.ignored != self.ignored_logged {
             log(format!(
@@ -573,23 +715,46 @@ impl Injector {
         }
         let records: Vec<INPUT> = inputs.iter().map(to_win).collect();
         self.send(&records);
+        self.state.state.went_in(batch, since);
     }
 
-    /// `SendInput`, logging when it starts and stops failing.
+    /// `SendInput`, logging when it starts and stops failing. For the input
+    /// helper that takes all of the client's input, what the system did not
+    /// take as the input desktop switched goes in on the one it switched to.
     fn send(&mut self, records: &[INPUT]) {
+        let switches = crate::windesk::switches();
         let started = Instant::now();
-        let sent = unsafe {
-            SendInput(
-                records.len() as u32,
-                records.as_ptr(),
-                size_of::<INPUT>() as i32,
-            )
-        };
+        let mut sent = send_input(records);
         self.cost.measured_call(started.elapsed(), records.len());
-        if let Some(t) = &mut self.tally {
-            t.sent(sent as usize, records.len());
+        if self.agent && self.whole {
+            match turn::sent(switches, crate::windesk::switches(), sent, records.len()) {
+                Sent::In => {}
+                Sent::Doubtful => {
+                    self.on_input_desktop();
+                }
+                Sent::Short => {
+                    let on = crate::windesk::follow();
+                    if crate::windesk::follow_moved() {
+                        self.on_another_desktop();
+                        if on {
+                            sent += send_input(&records[sent..]);
+                        }
+                    }
+                }
+            }
         }
-        if sent as usize == records.len() {
+        if let Some(t) = &mut self.tally {
+            t.sent(sent, records.len());
+        }
+        if sent == records.len() {
+            if let Some((since, what)) = self.first_in.take()
+                && proto::status::verbose()
+            {
+                log(format!(
+                    "first input in {:.1} ms after {what}",
+                    since.elapsed().as_secs_f64() * 1000.0
+                ));
+            }
             if self.failing {
                 log("SendInput works again");
                 self.failing = false;
@@ -646,14 +811,46 @@ impl Injector {
     }
 }
 
+/// `SendInput`: how many of `records` the system took.
+fn send_input(records: &[INPUT]) -> usize {
+    unsafe {
+        SendInput(
+            records.len() as u32,
+            records.as_ptr(),
+            size_of::<INPUT>() as i32,
+        ) as usize
+    }
+}
+
+impl Injector {
+    /// Whether motion and buttons go in on the calling thread, the one that
+    /// received them: the input helper's do only while it takes all of the
+    /// client's input, and on the desktop that gets it, where the thread
+    /// goes first. Neither of the two has windows or hooks, which would keep
+    /// it on its desktop; one that cannot go leaves them to the injector
+    /// thread.
+    fn takes_direct(&mut self) -> bool {
+        !self.agent || (self.whole && !self.paused && self.on_input_desktop())
+    }
+
+    /// Counts `came` motions received and `put` handed to the system on the
+    /// motion thread, for the input helper's [`Tally`].
+    fn tally_direct(&mut self, came: usize, put: usize) {
+        if let Some(t) = &mut self.tally {
+            t.moves_in += came as u64;
+            t.moves_out += put as u64;
+        }
+    }
+}
+
 impl MoveNow for Injector {
-    /// Not in the input helper: only its injector thread goes to the desktop
-    /// that gets the input.
+    const HELPER_NOTES: bool = true;
+
     fn cmds_now(&mut self, cmds: &mut Vec<Cmd>) -> bool {
-        if self.tally.is_some() {
+        if !self.takes_direct() {
             return false;
         }
-        self.apply(cmds);
+        self.apply(cmds, Instant::now());
         true
     }
 
@@ -661,11 +858,17 @@ impl MoveNow for Injector {
     /// motion, with no allocation. A failed `SendInput` (another desktop is
     /// active) is logged and not retried, as in `apply`.
     fn move_now(&mut self, p: Pos) -> bool {
-        let Some(Pos { x, y, .. }) = self.state.state.motion(p) else {
+        if !self.takes_direct() {
+            return false;
+        }
+        let place = self.state.state.motion(p);
+        self.tally_direct(1, usize::from(place.is_some()));
+        let Some(Pos { x, y, .. }) = place else {
             return true;
         };
         self.moves += 1;
         self.status.count_motion();
+        self.last_put = Some((x, y));
         self.inputs.clear();
         let op = Op::MoveTo {
             x: x as f32,
@@ -684,9 +887,16 @@ impl MoveNow for Injector {
     /// than alone. None of them is merged with the others in the window's
     /// mouse messages ([`winmap::uncoalesced`]).
     fn path_now(&mut self, points: &[Pos]) -> bool {
+        if !self.takes_direct() {
+            return false;
+        }
         let mut places = std::mem::take(&mut self.places);
         let mut records = std::mem::take(&mut self.records);
         let picked = self.state.state.path(points, self.cost.keep(), &mut places);
+        self.tally_direct(points.len(), places.len());
+        if let Some(p) = places.last() {
+            self.last_put = Some(p.whole());
+        }
         self.stroke_in += points.len() as u64;
         self.stroke_out += places.len() as u64;
         if let Picked::Shape { short } = picked {
@@ -744,9 +954,15 @@ impl Cover {
         rx.recv().ok().flatten().map(|thread| Cover { thread })
     }
 
-    /// Puts the cover under the cursor (`on`) or takes it down.
-    fn put(&self, on: bool) {
-        unsafe { PostThreadMessageW(self.thread, WM_COVER, on as WPARAM, 0) };
+    /// Puts the cover under the cursor (`on`), and once more shortly after
+    /// when `again`, or takes it down.
+    fn put(&self, on: bool, again: bool) {
+        let what = match (on, again) {
+            (false, _) => 0,
+            (true, false) => 1,
+            (true, true) => 2,
+        };
+        unsafe { PostThreadMessageW(self.thread, WM_COVER, what, 0) };
     }
 }
 
@@ -799,8 +1015,12 @@ fn cover_thread(ready: &Sender<Option<u32>>) {
     let mut msg: MSG = unsafe { zeroed() };
     while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
         if msg.hwnd.is_null() && msg.message == WM_COVER {
+            unsafe { KillTimer(hwnd, 1) };
             if msg.wParam != 0 {
                 cover_cursor(hwnd);
+                if msg.wParam == 2 {
+                    unsafe { SetTimer(hwnd, 1, COVER_AGAIN, None) };
+                }
             } else {
                 unsafe { ShowWindow(hwnd, SW_HIDE) };
             }
@@ -845,6 +1065,13 @@ unsafe extern "system" fn cover_proc(
             1
         }
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        WM_TIMER => {
+            unsafe { KillTimer(hwnd, wparam) };
+            if unsafe { IsWindowVisible(hwnd) } != 0 {
+                cover_cursor(hwnd);
+            }
+            0
+        }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
             unsafe { ShowWindow(hwnd, SW_HIDE) };
             0

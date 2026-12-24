@@ -27,7 +27,9 @@
 //! border ([`CursorState::near`]): a button the server put in is held, the
 //! cursor (from `Enter` and the motion channel, [`Pointer`]) is within
 //! `NEAR` of that border, and the button is not the one of the sink's drag
-//! (no lease on a copy is held).
+//! (no lease on a copy is held). While the input helper has the input
+//! (`Msg::Helper`), the server's messages and positions do not come here:
+//! the button and the cursor are then this system's own ([`System::local`]).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,7 +39,7 @@ use std::time::{Duration, Instant};
 use dnd::sink::Lease;
 use dnd::source::{CursorState, DragSource, Edge, OnFiles, names_of};
 use dnd::{Rect, Side};
-use proto::{DragExit, Msg};
+use proto::{DragExit, HelperNote, Msg};
 
 use crate::cliplink::ClipLink;
 
@@ -297,6 +299,24 @@ pub(crate) struct System {
     /// Where else than in its copy's folder the sink's drag of copy `id`
     /// has its files: where a copy still coming is mounted.
     pub sink_dirs: Box<dyn Fn(u64) -> Vec<PathBuf> + Send>,
+    /// Where the cursor is, as the server's positions see it, and whether a
+    /// button is down, asked for while the input helper moves it here.
+    pub local: Local,
+}
+
+/// See [`System::local`]; `None` where the system does not tell.
+pub(crate) type Local = Box<dyn Fn() -> Option<((i32, i32), bool)> + Send + Sync>;
+
+/// [`System::local`] of this system: only Windows has an input helper.
+fn local() -> Local {
+    #[cfg(windows)]
+    {
+        Box::new(crate::windesk::cursor_here)
+    }
+    #[cfg(not(windows))]
+    {
+        Box::new(|| None)
+    }
 }
 
 /// The drag source of this system.
@@ -312,6 +332,7 @@ pub(crate) fn system() -> System {
             }),
             monitors: Box::new(dnd::WinSource::monitors),
             sink_dirs: Box::new(|_| Vec::new()),
+            local: local(),
         }
     }
     #[cfg(target_os = "linux")]
@@ -325,6 +346,7 @@ pub(crate) fn system() -> System {
                 }),
                 monitors: Box::new(dnd::source_x11::monitors),
                 sink_dirs: Box::new(|id| dnd::stream_linux::drag_dir(id).into_iter().collect()),
+                local: local(),
             };
         }
         if std::env::var_os("WAYLAND_DISPLAY").is_some() {
@@ -338,6 +360,7 @@ pub(crate) fn system() -> System {
                 }),
                 monitors: Box::new(dnd::source_wayland::monitors),
                 sink_dirs: Box::new(|id| dnd::stream_linux::drag_dir(id).into_iter().collect()),
+                local: local(),
             };
         }
     }
@@ -351,6 +374,7 @@ pub(crate) fn system() -> System {
             }),
             monitors: Box::new(dnd::source_mac::MacDragSource::monitors),
             sink_dirs: Box::new(|_| Vec::new()),
+            local: local(),
         }
     }
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -359,6 +383,7 @@ pub(crate) fn system() -> System {
             source: Box::new(|| None),
             monitors: Box::new(Vec::new),
             sink_dirs: Box::new(|_| Vec::new()),
+            local: local(),
         }
     }
 }
@@ -393,6 +418,11 @@ struct Seen {
     caught: [Option<u64>; 4],
     /// The cursor is not on this screen.
     away: bool,
+    /// The cursor is here, moved by the input helper.
+    by_helper: bool,
+    /// The drag that left the border last, while the input helper had the
+    /// input: its button-up can come before the `DragSend` of its crossing.
+    left: Option<(Side, Vec<PathBuf>, Instant)>,
     /// How many times the cursor left this screen.
     crossings: u64,
     /// The buttons the server holds down here, a bit each.
@@ -439,6 +469,8 @@ struct Shared {
     /// Where the cursor is ([`pack`]), [`NOWHERE`] when not known; set on
     /// the motion thread without the lock.
     at: AtomicU64,
+    /// See [`System::local`].
+    local: Local,
 }
 
 /// What the source on one side reports into.
@@ -476,7 +508,12 @@ impl CursorState for Watch {
         // sink's window, not on a strip, and its drag is no drag out.
         let sinking = seen.own.iter().any(|o| o.leases > 0);
         let borders = &seen.borders[usize::from(number(self.side))];
-        seen.buttons != 0 && !sinking && near(self.side, at, seen.size, borders)
+        let (at, held) = match seen.by_helper {
+            true if sinking => return false,
+            true => (self.shared.local)().map_or((None, false), |(at, held)| (Some(at), held)),
+            false => (at, seen.buttons != 0),
+        };
+        held && !sinking && near(self.side, at, seen.size, borders)
     }
 }
 
@@ -592,7 +629,10 @@ impl Shared {
         let names = names_of(&paths);
         if names.is_empty() {
             if seen.over.as_ref().is_some_and(|(s, _)| *s == side) {
-                seen.over = None;
+                let left = seen.over.take();
+                seen.left = left
+                    .filter(|_| seen.by_helper)
+                    .map(|(s, paths)| (s, paths, Instant::now()));
                 log(format!("file drag left the {side} border"));
                 (self.send)(Msg::DragOver {
                     side: number(side),
@@ -641,7 +681,8 @@ impl DragOut {
     }
 
     /// `send` takes messages to the server; it may be called on any thread.
-    pub fn new(system: System, send: Box<dyn Fn(Msg) + Send + Sync>) -> DragOut {
+    pub fn new(mut system: System, send: Box<dyn Fn(Msg) + Send + Sync>) -> DragOut {
+        let local = std::mem::replace(&mut system.local, Box::new(|| None));
         DragOut {
             system,
             shared: Arc::new(Shared {
@@ -651,6 +692,7 @@ impl DragOut {
                 }),
                 send,
                 at: AtomicU64::new(NOWHERE),
+                local,
             }),
             sources: Vec::new(),
             edges: Vec::new(),
@@ -719,13 +761,38 @@ impl DragOut {
             }
             Msg::Enter { x, y } => {
                 self.shared.at.store(pack(*x, *y), Ordering::Relaxed);
-                lock(&self.shared.seen).away = false;
+                let mut seen = lock(&self.shared.seen);
+                seen.away = false;
+                seen.by_helper = false;
+                drop(seen);
                 self.end_crossed();
                 false
             }
-            Msg::Leave => {
+            Msg::Helper(HelperNote::Here) => {
+                let mut seen = lock(&self.shared.seen);
+                seen.away = false;
+                seen.by_helper = true;
+                seen.left = None;
+                drop(seen);
+                self.end_crossed();
+                false
+            }
+            Msg::Helper(HelperNote::Kept) => {
+                lock(&self.shared.seen).buttons = 0;
+                false
+            }
+            Msg::Helper(HelperNote::HoldsButton { button, down: true }) => {
+                lock(&self.shared.seen).buttons |= 1u32 << u32::from(*button).min(31);
+                false
+            }
+            Msg::Helper(HelperNote::Off) => {
+                lock(&self.shared.seen).by_helper = false;
+                false
+            }
+            Msg::Leave | Msg::Helper(HelperNote::Away) => {
                 let mut seen = lock(&self.shared.seen);
                 seen.away = true;
+                seen.by_helper = false;
                 seen.crossings += 1;
                 seen.buttons = 0;
                 false
@@ -815,7 +882,12 @@ impl DragOut {
     fn send(&mut self, id: u64, files: &dyn Outbox) {
         let (over, last) = {
             let mut seen = lock(&self.shared.seen);
-            (seen.over.take(), seen.last)
+            let left = seen
+                .left
+                .take()
+                .filter(|(_, _, at)| at.elapsed() < RECENT)
+                .map(|(side, paths, _)| (side, paths));
+            (seen.over.take().or(left), seen.last)
         };
         let side = match over {
             Some((side, paths)) => {
@@ -1127,6 +1199,8 @@ mod tests {
         out: DragOut,
         made: Arc<Mutex<Made>>,
         to_server: Arc<Mutex<Vec<Msg>>>,
+        /// What [`System::local`] tells.
+        here: Arc<Mutex<Option<((i32, i32), bool)>>>,
         files: FakeFiles,
     }
 
@@ -1135,6 +1209,7 @@ mod tests {
     fn rig_with(has_source: bool, monitors: Vec<Rect>, hellos: Vec<proto::Monitor>) -> Rig {
         let made: Arc<Mutex<Made>> = Arc::default();
         let to_server: Arc<Mutex<Vec<Msg>>> = Arc::default();
+        let here: Arc<Mutex<Option<((i32, i32), bool)>>> = Arc::default();
         let system = System {
             source: {
                 let made = made.clone();
@@ -1153,6 +1228,10 @@ mod tests {
             },
             monitors: Box::new(move || monitors.clone()),
             sink_dirs: Box::new(|id| vec![PathBuf::from(format!("/stream/{id:016x}"))]),
+            local: {
+                let here = here.clone();
+                Box::new(move || *lock(&here))
+            },
         };
         let mut out = {
             let to_server = to_server.clone();
@@ -1163,6 +1242,7 @@ mod tests {
             out,
             made,
             to_server,
+            here,
             files: FakeFiles::default(),
         }
     }
@@ -1554,6 +1634,59 @@ mod tests {
     }
 
     #[test]
+    fn a_cursor_the_helper_moves_is_watched_where_the_system_has_it() {
+        let mut r = rig();
+        r.out.set_screen(1920, 1080, vec![hello(0, 0, 1920, 1080)]);
+        r.msg(exits(0b0011));
+        let on = |n: usize| lock(&r.made).on_files[n].clone().expect("started");
+        let (left, right) = (on(0), on(1));
+        let here = r.here.clone();
+        let is = |at, held| *lock(&here) = Some((at, held));
+        is((1900, 500), true);
+        assert!(!right.near(), "not asked for while the server says");
+        r.msg(Msg::Helper(HelperNote::Here));
+        assert!(right.near() && !left.near());
+        is((40, 500), true);
+        assert!(left.near() && !right.near());
+        is((40, 500), false);
+        assert!(!left.near(), "no button");
+        is((40, 500), true);
+        r.msg(Msg::Helper(HelperNote::Away));
+        assert!(!left.near(), "the cursor left");
+        // The input comes here: the server's messages tell again.
+        r.msg(Msg::Helper(HelperNote::Here));
+        r.msg(Msg::Enter { x: 1900, y: 500 });
+        assert!(!left.near() && !right.near());
+        r.msg(Msg::Helper(HelperNote::Here));
+        assert!(left.near());
+        r.msg(Msg::Helper(HelperNote::Off));
+        assert!(!left.near());
+    }
+
+    #[test]
+    fn a_drag_the_helper_let_go_of_before_its_crossing_is_told_still_goes() {
+        let mut r = rig();
+        r.msg(exits(0b0011));
+        r.msg(Msg::Helper(HelperNote::Here));
+        r.report(1, &["/d/a"]);
+        r.report(1, &[]);
+        r.to_server();
+        r.msg(Msg::DragSend { transfer_id: 7 });
+        assert_eq!(*lock(&r.files.sent), [(7, vec![PathBuf::from("/d/a")])]);
+        assert!(r.to_server().is_empty(), "no call-off");
+        // Used up, and not kept past the next time the cursor comes.
+        r.msg(Msg::DragSend { transfer_id: 8 });
+        assert_eq!(r.to_server(), [Msg::DragCancel { transfer_id: 8 }]);
+        r.report(1, &["/d/b"]);
+        r.report(1, &[]);
+        r.msg(Msg::Helper(HelperNote::Away));
+        r.msg(Msg::Helper(HelperNote::Here));
+        r.to_server();
+        r.msg(Msg::DragSend { transfer_id: 9 });
+        assert_eq!(r.to_server(), [Msg::DragCancel { transfer_id: 9 }]);
+    }
+
+    #[test]
     fn a_held_button_near_a_border_says_a_drag_may_come_there() {
         let mut r = rig();
         r.out.set_screen(1920, 1080, vec![hello(0, 0, 1920, 1080)]);
@@ -1812,9 +1945,11 @@ mod tests {
         r.msg(exits(0b0001));
         let sink = LongSink::default();
         let (tx, _injected) = std::sync::mpsc::channel::<Cmd>();
+        let count: Arc<crate::drag::DragCount> = Arc::default();
         let host = DragHost {
             cmds: tx.into(),
             own: r.out.own_drags(),
+            count: count.clone(),
         };
         let mut core = Drag::new(
             Arc::new(Mutex::new(Box::new(sink.clone()))),
@@ -1837,7 +1972,9 @@ mod tests {
             let dir = r.drag_files(id, &["a"]);
             core.files(id, &["a".to_string()], Some(&dir));
             assert_eq!(r.owned(), [id], "{why}");
+            assert_eq!(count.over(), i as u32, "{why}: going on");
             core.cmd(end, Instant::now());
+            assert_eq!(count.over(), i as u32 + 1, "{why}: over for the core");
             assert_eq!(*lock(&sink.cancelled), i as u32 + 1, "{why}");
             r.catch_up(0);
             assert_eq!(r.owned(), [id], "{why}: its drag still runs");
@@ -1856,6 +1993,7 @@ mod tests {
         core.files(0x72, &["../x".to_string()], Some(&dir));
         r.catch_up(0);
         assert!(r.owned().is_empty(), "refused");
+        assert_eq!(count.over(), 5);
         assert!(r.to_server().is_empty());
     }
 }

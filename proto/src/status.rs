@@ -149,6 +149,8 @@ struct Link {
 pub struct Status {
     link: Mutex<Link>,
     rate: Mutex<RateWindow>,
+    /// See [`Status::set_rate`].
+    told_rate: Mutex<Option<Rate>>,
     quit: AtomicBool,
     /// Set by [`Status::wait_for_permission`] while it waits.
     permission: AtomicBool,
@@ -225,6 +227,7 @@ impl Status {
     /// Connected to `peer`; the rate starts over.
     pub fn set_connected(&self, peer: &str) {
         *lock(&self.rate) = RateWindow::default();
+        *lock(&self.told_rate) = None;
         self.set(LinkState::Connected, Some(peer), "");
     }
 
@@ -302,8 +305,15 @@ impl Status {
         lock(&self.rate).record(Instant::now());
     }
 
+    /// The rate of the motion injected for this client by its input helper,
+    /// in place of the one counted here; `None`: the one counted here.
+    pub fn set_rate(&self, rate: Option<Rate>) {
+        *lock(&self.told_rate) = rate;
+    }
+
     pub fn snapshot(&self) -> Snapshot {
-        let rate = lock(&self.rate).read(Instant::now());
+        let counted = lock(&self.rate).read(Instant::now());
+        let rate = lock(&self.told_rate).unwrap_or(counted);
         let mismatch = self.mismatch();
         let link = lock(&self.link);
         Snapshot {
@@ -672,6 +682,11 @@ mod tests {
         assert_eq!(snap.peer, "desk (10.0.0.2)");
         assert_eq!(snap.error, "");
         assert_eq!(snap.rate, Rate::Unknown);
+        // The one the helper's motion goes at, while told; not kept either.
+        s.set_rate(Some(Rate::Last(500)));
+        assert_eq!(s.snapshot().rate, Rate::Last(500));
+        s.set_connected("desk");
+        assert_eq!(s.snapshot().rate, Rate::Unknown);
         s.set_waiting();
         assert_eq!(s.snapshot().peer, "");
         assert!(!s.quit_requested());

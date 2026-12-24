@@ -31,11 +31,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use clip::{ClipError, Clipboard, Formats};
-use proto::status::Status;
+use proto::status::{Rate, Status};
 use proto::{
-    ClipJoiner, ClipSender, Conn, ConnWriter, Form, Frac, Identity, KEEPALIVE_FRACTIONS,
-    KEEPALIVE_STROKES, LastHeard, MOTION_PACKET_LEN, MotionFilter, MotionSender, Msg,
-    PROTOCOL_VERSION, ProtoError, Spot,
+    ClipJoiner, ClipSender, Conn, ConnWriter, Form, Frac, HelperNote, Identity, KEEPALIVE_BEAT,
+    KEEPALIVE_FRACTIONS, KEEPALIVE_HELPER, KEEPALIVE_STROKES, LastHeard, MOTION_PACKET_LEN,
+    MotionFilter, MotionSender, Msg, PROTOCOL_VERSION, ProtoError, Spot,
 };
 
 use crate::layout::Plan;
@@ -236,6 +236,28 @@ pub fn log_line(args: fmt::Arguments<'_>) {
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const PING_INTERVAL: Duration = Duration::from_secs(1);
+/// [`PING_INTERVAL`] for the two connections of a client whose input helper
+/// takes its input, while the cursor is there: one that hangs is known by
+/// [`HANG`] after its first ping unanswered.
+const PING_QUICK: Duration = Duration::from_millis(200);
+/// [`PING_QUICK`] while one of the two is [`BEHIND`] the other: one that
+/// hangs is known that much sooner, and a segment lost on the way is sent
+/// again as the next ones get there, not only once TCP has waited for it.
+const PING_BEHIND: Duration = Duration::from_millis(50);
+/// See [`Pulse::behind`]: more than the way to the two differs by.
+const BEHIND: Duration = Duration::from_millis(100);
+/// How much later the client's other connection has to have been sent a ping
+/// it answered than one of this connection's that is unanswered, for this one
+/// to hang (see [`Pulse::behind`]). A segment lost on one of them alone is
+/// sent again within this, but one lost several times in a row is not: a
+/// side whose beats still come does not hang either (see [`Pulse::quiet`]).
+const HANG: Duration = Duration::from_millis(500);
+/// How much later than its own last beat ([`KEEPALIVE_BEAT`]) one of the
+/// client's other connection has to come for a side to have stopped: several
+/// may be lost in a row.
+const QUIET: Duration = Duration::from_millis(400);
+/// See [`Hub::drag_held_up`].
+const DRAG_END_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 /// A client that sends nothing for this long, not even a part of a frame, is
 /// gone and its session ends. It answers each ping, so a live one never is.
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -552,6 +574,23 @@ pub(crate) enum Event {
     /// answered; start the capture again to learn how.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     CaptureAnswered,
+    /// To the hub: whether client `session` takes `Msg::Helper` changed.
+    HelperTaken(u64),
+    /// To the hub: the drag of the `n`th `DragFiles` sent to client
+    /// `session`, and those before it, are over there
+    /// ([`HelperNote::DragDone`]).
+    DragDoneFrom(u64, u32),
+    /// To the hub: client `session`, which takes `Msg::Helper`, answered a
+    /// ping (see [`Hub::answered`]).
+    Answered(u64),
+    /// To the hub: motion gets to client `session`, an input helper
+    /// ([`HelperNote::Hears`]).
+    Hears(u64),
+    /// To the hub: the files of a copy to client `session` are all in there,
+    /// or do not come any more ([`HelperNote::FilesIn`]).
+    FilesInFrom(u64, u64),
+    /// To a session: ping this often from now on.
+    PingEvery(Duration),
 }
 
 /// The connection of a client's user's Floe closed for one of the same name
@@ -593,6 +632,9 @@ pub(crate) struct Joined {
     tx: mpsc::Sender<Event>,
     clip: Arc<ClipSlot>,
     motion: MotionTarget,
+    /// It takes `Msg::Helper` (see [`Puncher::notes`]).
+    notes: Arc<AtomicBool>,
+    pulse: Arc<Mutex<Pulse>>,
     /// The connection, to end the session from the hub.
     socket: Hangup,
 }
@@ -905,6 +947,17 @@ impl Sessions {
         };
         lock(&self.lines).insert(id, line);
         lock(&self.targets).insert(id, t);
+    }
+
+    /// Sends session `id` a motion with [`proto::MOTION_PROBE`].
+    fn probe(&self, id: u64) {
+        if let Some(t) = lock(&self.targets).get_mut(&id) {
+            if t.peer.changed.swap(false, Ordering::AcqRel) {
+                let addr = *lock(&t.peer.addr);
+                t.sender.set_peer(addr);
+            }
+            let _ = t.sender.send(proto::MOTION_PROBE, proto::MOTION_PROBE);
+        }
     }
 
     fn remove(&self, id: u64) {
@@ -1710,6 +1763,7 @@ mod motion_tests {
         to: SocketAddr,
         timer: impl FnMut(bool) -> bool + Send + 'static,
     ) -> (MotionOut, Conn) {
+        super::tests::more_files();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let client = thread::spawn(move || {
@@ -1811,6 +1865,7 @@ mod motion_tests {
 
     /// A socket for the client end, which gives up waiting after `wait`.
     fn client_socket(wait: Duration) -> UdpSocket {
+        super::tests::more_files();
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         sock.set_read_timeout(Some(wait)).unwrap();
         sock
@@ -2628,6 +2683,11 @@ struct Puncher {
     peer: Arc<PeerSlot>,
     fine: Arc<AtomicBool>,
     strokes: Arc<AtomicBool>,
+    /// The connection takes `Msg::Helper` ([`KEEPALIVE_HELPER`]); the hub
+    /// hears of a change ([`Event::HelperTaken`]).
+    notes: Arc<AtomicBool>,
+    hub: mpsc::Sender<Event>,
+    pulse: Arc<Mutex<Pulse>>,
 }
 
 type Punchers = Arc<Mutex<HashMap<u64, Puncher>>>;
@@ -2636,8 +2696,9 @@ type Punchers = Arc<Mutex<HashMap<u64, Puncher>>>;
 /// server port, for clients whose UDP port differs from the server port. One
 /// thread reads them for every session, trying the keys of the sessions from
 /// the sender's address. A client that takes positions with fractions says
-/// so in these keepalives ([`KEEPALIVE_FRACTIONS`]), and one that takes
-/// strokes ([`KEEPALIVE_STROKES`]).
+/// so in these keepalives ([`KEEPALIVE_FRACTIONS`]), and so does one that
+/// takes strokes ([`KEEPALIVE_STROKES`]) and a connection that takes
+/// `Msg::Helper` ([`KEEPALIVE_HELPER`]).
 fn punch_loop(socket: UdpSocket, punchers: Punchers, stop: Arc<AtomicBool>) {
     let mut buf = [0u8; MOTION_PACKET_LEN + 1];
     loop {
@@ -2663,10 +2724,10 @@ fn punch_loop(socket: UdpSocket, punchers: Punchers, stop: Arc<AtomicBool>) {
             }
         };
         let mut punchers = lock(&punchers);
-        let Some((p, m)) = punchers
-            .values_mut()
-            .filter(|p| p.ip == src.ip())
-            .find_map(|p| p.filter.open(&buf[..n]).ok().map(|m| (p, m)))
+        let Some((id, p, m)) = punchers
+            .iter_mut()
+            .filter(|(_, p)| p.ip == src.ip())
+            .find_map(|(id, p)| p.filter.open(&buf[..n]).ok().map(|m| (*id, p, m)))
         else {
             continue;
         };
@@ -2677,6 +2738,13 @@ fn punch_loop(socket: UdpSocket, punchers: Punchers, stop: Arc<AtomicBool>) {
         let strokes = m.x & KEEPALIVE_STROKES != 0;
         if p.strokes.swap(strokes, Ordering::Relaxed) != strokes {
             log!("buttons to {src} go with where the cursor is: {strokes}");
+        }
+        let notes = m.x & KEEPALIVE_HELPER != 0;
+        if p.notes.swap(notes, Ordering::AcqRel) != notes {
+            let _ = p.hub.send(Event::HelperTaken(id));
+        }
+        if m.y == KEEPALIVE_BEAT {
+            lock(&p.pulse).beat = Some(Instant::now());
         }
         let mut addr = p.peer.addr.lock().unwrap_or_else(|e| e.into_inner());
         if *addr != src {
@@ -2735,6 +2803,8 @@ pub(crate) fn session(
     sender.set_source(control.local_addr()?.ip());
     let fine = Arc::new(AtomicBool::new(false));
     let strokes = Arc::new(AtomicBool::new(false));
+    let notes = Arc::new(AtomicBool::new(false));
+    let pulse: Arc<Mutex<Pulse>> = Arc::default();
     let motion = MotionTarget {
         sender,
         peer: peer.clone(),
@@ -2753,6 +2823,9 @@ pub(crate) fn session(
             peer,
             fine,
             strokes,
+            notes: notes.clone(),
+            hub: hub.clone(),
+            pulse: pulse.clone(),
         },
     );
 
@@ -2773,6 +2846,8 @@ pub(crate) fn session(
         tx: tx.clone(),
         clip: clip.clone(),
         motion,
+        notes: notes.clone(),
+        pulse: pulse.clone(),
         socket: Hangup(Some(control.try_clone_private()?)),
     }));
     if hub.send(joined).is_err() {
@@ -2784,12 +2859,18 @@ pub(crate) fn session(
         return Ok(());
     }
     let reader_thread = {
-        let (hub, name) = (hub.clone(), name.clone());
+        let (hub, name, answers) = (hub.clone(), name.clone(), pulse.clone());
         thread::spawn(move || {
             let mut joiner = ClipJoiner::new();
             loop {
                 let event = match reader.recv() {
-                    Ok(Msg::Pong { .. }) => continue,
+                    Ok(Msg::Pong { t_us }) => {
+                        lock(&answers).pong(t_us);
+                        if notes.load(Ordering::Acquire) {
+                            let _ = hub.send(Event::Answered(id));
+                        }
+                        continue;
+                    }
                     Ok(Msg::Bye) => {
                         let _ = tx.send(Event::Closed("client said bye".into()));
                         break;
@@ -2848,6 +2929,18 @@ pub(crate) fn session(
                         let _ = hub.send(Event::TurnFrom(id, mine));
                         continue;
                     }
+                    Ok(Msg::Helper(HelperNote::DragDone(n))) => {
+                        let _ = hub.send(Event::DragDoneFrom(id, n));
+                        continue;
+                    }
+                    Ok(Msg::Helper(HelperNote::Hears)) => {
+                        let _ = hub.send(Event::Hears(id));
+                        continue;
+                    }
+                    Ok(Msg::Helper(HelperNote::FilesIn(copy))) => {
+                        let _ = hub.send(Event::FilesInFrom(id, copy));
+                        continue;
+                    }
                     Ok(other) => {
                         log!("ignoring {}", msg_name(&other));
                         continue;
@@ -2862,7 +2955,7 @@ pub(crate) fn session(
         })
     };
 
-    let result = pump(&rx, &mut writer, &clip, &heard, &name);
+    let result = pump(&rx, &mut writer, &clip, &heard, &pulse, &name);
     let _ = writer.shutdown();
     lock(&punchers).remove(&id);
     let _ = hub.send(Event::Gone(id));
@@ -2880,10 +2973,13 @@ fn pump(
     writer: &mut ConnWriter,
     clip: &ClipSlot,
     heard: &LastHeard,
+    pulse: &Mutex<Pulse>,
     name: &str,
 ) -> Result<(), ServerError> {
     let started = Instant::now();
-    let mut next_ping = started + PING_INTERVAL;
+    let mut every = PING_INTERVAL;
+    let mut next_ping = started + every;
+    let mut presses = 0;
     let mut out = ClipSender::new();
     loop {
         let wait = if out.ready() {
@@ -2892,7 +2988,14 @@ fn pump(
             next_ping.saturating_duration_since(Instant::now())
         };
         match rx.recv_timeout(wait) {
-            Ok(Event::Send(msg)) => writer.send(&msg)?,
+            Ok(Event::Send(msg)) => {
+                writer.send(&msg)?;
+                presses += u64::from(Press::of(&msg).is_some());
+            }
+            Ok(Event::PingEvery(d)) => {
+                every = d;
+                next_ping = next_ping.min(Instant::now() + every);
+            }
             Ok(Event::Clip) => {
                 if let Some((seq, formats)) = clip.take()
                     && let Err(e) = out.offer(seq, formats)
@@ -2924,10 +3027,160 @@ fn pump(
                 return Ok(());
             }
             let t_us = started.elapsed().as_micros() as u64;
+            lock(pulse).ping(t_us, now, presses);
             writer.send(&Msg::Ping { t_us })?;
-            next_ping = now + PING_INTERVAL;
+            next_ping = now + every;
         }
     }
+}
+
+/// The pings of a session and what of them was answered: whether it still
+/// takes what it is sent.
+#[derive(Default)]
+struct Pulse {
+    /// Those not answered yet, oldest first: what they said, when they went
+    /// and how many keys and buttons went before them.
+    waiting: VecDeque<(u64, Instant, u64)>,
+    /// The newest one answered: when it went, and the keys and buttons
+    /// before it.
+    answered: Option<(Instant, u64)>,
+    /// When its last beat came ([`KEEPALIVE_BEAT`]).
+    beat: Option<Instant>,
+}
+
+impl Pulse {
+    fn ping(&mut self, t_us: u64, now: Instant, presses: u64) {
+        self.waiting.push_back((t_us, now, presses));
+    }
+
+    fn pong(&mut self, t_us: u64) {
+        while let Some(&(t, at, presses)) = self.waiting.front()
+            && t <= t_us
+        {
+            self.waiting.pop_front();
+            self.answered = Some((at, presses));
+        }
+    }
+
+    /// Whether its beats stopped while those of the client's other
+    /// connection, the last of them at `other`, went on; also where one of
+    /// the two sent none, which tells nothing.
+    fn quiet(&self, other: Option<Instant>) -> bool {
+        self.beat
+            .zip(other)
+            .is_none_or(|(at, o)| o.saturating_duration_since(at) >= QUIET)
+    }
+
+    /// How long before the ping the client's other connection answered last,
+    /// sent at `other`, one of this session's went that is unanswered. A
+    /// network that is slow, or gone for a moment, holds both up alike and
+    /// does not count.
+    fn behind(&self, other: Option<Instant>) -> Duration {
+        self.waiting
+            .front()
+            .zip(other)
+            .map_or(Duration::ZERO, |(&(_, at, _), o)| {
+                o.saturating_duration_since(at)
+            })
+    }
+}
+
+/// A key or button the server has a client press.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Press {
+    Key(u32),
+    Button(u8),
+}
+
+impl Press {
+    /// The one `msg` presses (true) or lets go of.
+    fn of(msg: &Msg) -> Option<(Press, bool)> {
+        Some(match *msg {
+            Msg::Key { code, down } => (Press::Key(code), down),
+            Msg::Button { button, down } | Msg::ButtonAt { button, down, .. } => {
+                (Press::Button(button), down)
+            }
+            _ => return None,
+        })
+    }
+
+    /// [`HelperNote::HoldsKey`] or [`HelperNote::HoldsButton`].
+    fn note(self, down: bool) -> Msg {
+        Msg::Helper(match self {
+            Press::Key(code) => HelperNote::HoldsKey { code, down },
+            Press::Button(button) => HelperNote::HoldsButton { button, down },
+        })
+    }
+}
+
+/// What a session that takes `Msg::Helper` was sent down, for the client's
+/// other connection to take over. Kept after the session ended until that
+/// one had it: one that was killed let go of nothing.
+struct Pressed {
+    session: u64,
+    /// The client.
+    name: String,
+    /// How many keys and buttons it was sent, up and down, and how many of
+    /// them are known to have gone in.
+    sent: u64,
+    known: u64,
+    /// Each down, or let go of there with the `n`th of them but not known
+    /// to have gone in yet.
+    presses: Vec<(Press, bool, u64)>,
+}
+
+impl Pressed {
+    fn takes(&mut self, press: Press, down: bool) {
+        self.sent += 1;
+        let was = self.presses.iter().position(|p| p.0 == press);
+        match was {
+            Some(i) => self.presses[i] = (press, down, self.sent),
+            None if down => self.presses.push((press, down, self.sent)),
+            None => {}
+        }
+    }
+
+    /// The client lets go of all of it on its own.
+    fn left(&mut self) {
+        for p in &mut self.presses {
+            p.1 = false;
+        }
+    }
+
+    /// The first `n` keys and buttons went in.
+    fn went_in(&mut self, n: u64) {
+        self.known = n;
+        self.presses.retain(|&(_, down, at)| down || at > n);
+    }
+
+    fn button(&self) -> bool {
+        self.presses
+            .iter()
+            .any(|&(p, down, _)| down && matches!(p, Press::Button(_)))
+    }
+}
+
+/// What a side that hung was sent and may put in only once it gets on
+/// again, long after the client's other connection took the input over: a
+/// press of a key let go of there since would stay down. Told to the side
+/// that has the input then (see [`Hub::tell_overdue`]).
+struct Overdue {
+    /// The client, and which of its two connections.
+    name: String,
+    helper: bool,
+    presses: Vec<Press>,
+}
+
+/// The drag of files from here a user's Floe has the input for.
+struct Dragging {
+    /// Counted from 1, the `DragFiles` that went to it.
+    n: u32,
+    transfer: u64,
+    /// Its files are all in there, or do not come any more.
+    ended: bool,
+    /// Since when nothing but the client holds it up: the files are there
+    /// and its buttons up.
+    since: Option<Instant>,
 }
 
 /// A connected client as the hub keeps it.
@@ -2954,6 +3207,28 @@ struct Member {
     claimed: Option<u64>,
     /// When it last let go of the turn, counted the same way.
     released: Option<u64>,
+    /// It takes `Msg::Helper` (see [`Puncher::notes`]).
+    notes: Arc<AtomicBool>,
+    /// It was told that the helper takes the client's input
+    /// ([`HelperNote::On`]).
+    helped: bool,
+    /// Motion gets to it, an input helper that takes `Msg::Helper`
+    /// ([`HelperNote::Hears`]).
+    hears: bool,
+    pulse: Arc<Mutex<Pulse>>,
+    /// It does not answer ([`Pulse::behind`]): its client's other connection
+    /// has the input meanwhile.
+    hangs: bool,
+    /// It is [`BEHIND`] the other, and does not hang yet.
+    behind: bool,
+    /// How often it is pinged.
+    pinged: Duration,
+    /// How many `DragFiles` went to it, and the last of them while its drag
+    /// goes on there.
+    drags: u32,
+    dragging: Option<Dragging>,
+    /// The rate it was told last ([`HelperNote::Rate`]).
+    rate: Option<HelperNote>,
     /// Its placement; `None` when its name is not placed.
     slot: Option<usize>,
     tx: mpsc::Sender<Event>,
@@ -3104,6 +3379,11 @@ struct Hub<F, C> {
     handing: Option<(u64, Option<(u64, Vec<PathBuf>)>)>,
     /// Counts the `Turn`s that claimed the turn, to tell which came last.
     turns: u64,
+    /// The user's Floe told last that the input goes to its client's other
+    /// connection, until the cursor enters a client again.
+    passed: Option<u64>,
+    pressed: Vec<Pressed>,
+    overdue: Vec<Overdue>,
     tx: mpsc::Sender<Event>,
     watch: Arc<layout::Watch>,
     status: Arc<Status>,
@@ -3184,6 +3464,9 @@ where
             stale_send: None,
             handing: None,
             turns: 0,
+            passed: None,
+            pressed: Vec::new(),
+            overdue: Vec::new(),
             tx,
             watch,
             status,
@@ -3221,6 +3504,9 @@ where
                 Event::Joined(j) => self.join(*j),
                 Event::Gone(id) => {
                     self.remote.forget(id);
+                    if let Some(h) = self.helper_of(id) {
+                        self.remote.forget(h);
+                    }
                     if self.kept.as_ref().is_some_and(|k| k.to == id) {
                         self.let_go_of_kept();
                     }
@@ -3231,6 +3517,32 @@ where
                     }
                 }
                 Event::TurnFrom(id, mine) => self.turn_from(id, mine),
+                Event::HelperTaken(id) => {
+                    self.probe(id);
+                    self.seat_of(id);
+                }
+                Event::Answered(id) => self.answered(id),
+                Event::Hears(id) => {
+                    if let Some(m) = self.members.iter_mut().find(|m| m.id == id) {
+                        m.hears = true;
+                        self.seat_of(id);
+                    }
+                }
+                Event::DragDoneFrom(id, n) => {
+                    if let Some(m) = self.members.iter_mut().find(|m| m.id == id)
+                        && m.dragging.as_ref().is_some_and(|d| d.n <= n)
+                    {
+                        m.dragging = None;
+                        self.seat_of(id);
+                    }
+                }
+                Event::FilesInFrom(id, copy) => {
+                    for m in self.members.iter_mut().filter(|m| m.id == id) {
+                        if let Some(d) = m.dragging.as_mut().filter(|d| d.transfer == copy) {
+                            d.ended = true;
+                        }
+                    }
+                }
                 Event::ClipLocal(Msg::ClipOffer { seq, formats }) => {
                     self.clip_local = None;
                     self.clip_origin = Some((None, seq));
@@ -3297,7 +3609,13 @@ where
                 }
                 Event::DragOverFrom(session, side, names) => {
                     let n = names.len();
-                    if self.remote.set_over(session, side, names) {
+                    // While its helper has the input, the cursor is on that
+                    // one's connection.
+                    let taken = self.remote.set_over(session, side, names.clone())
+                        || self
+                            .helper_of(session)
+                            .is_some_and(|h| self.remote.set_over(h, side, names));
+                    if taken {
                         log!(
                             "client {:?}: file drag of {n} item(s) at side {side}",
                             self.name_of(session)
@@ -3333,7 +3651,7 @@ where
                     self.recovery.answered(Instant::now());
                     self.settle();
                 }
-                Event::Clip | Event::ClipAcked(_) | Event::Closed(_) => {}
+                Event::Clip | Event::ClipAcked(_) | Event::Closed(_) | Event::PingEvery(_) => {}
             }
         }
         self.members.clear();
@@ -3764,7 +4082,14 @@ where
     /// failed one calls the drag off on the client, which would otherwise
     /// wait for it.
     fn drag_sent(&mut self, session: Option<u64>, id: u64, r: Result<(), String>) {
-        if session.is_some_and(|s| self.stale_send == Some((id, s))) {
+        let stale = session.is_some_and(|s| self.stale_send == Some((id, s)));
+        // Sent, they may still be on their way for long.
+        for m in self.members.iter_mut().filter(|_| !stale && r.is_err()) {
+            if let Some(d) = m.dragging.as_mut().filter(|d| d.transfer == id) {
+                d.ended = true;
+            }
+        }
+        if stale {
             self.stale_send = None;
             if r.is_err() {
                 log!(
@@ -3853,7 +4178,13 @@ where
     }
 
     fn to_target(&mut self, msg: Msg) {
-        let target = self.target;
+        let target = match (&msg, self.target) {
+            // A drag is the user's Floe's, whichever has the input. A
+            // `DragFiles` the engine sends the helper is one the user's Floe
+            // cannot take now; the helper refuses it.
+            (Msg::DragCancel { .. } | Msg::DragSend { .. }, Some(t)) => self.user_of(t).or(Some(t)),
+            (_, t) => t,
+        };
         let (mut dragged, mut relayed, mut called_off) = (None, None, None);
         let (mut sunk, mut handed) = (None, None);
         // A drag that went on to a server with nothing to drop it is
@@ -3901,7 +4232,37 @@ where
         if let (Some((id, to)), Some(from)) = (handed_on, target) {
             self.hand_on(from, id, to);
         }
+        if let (Msg::DragFiles { transfer_id, .. }, Some(id)) = (&msg, target) {
+            self.drag_starts(id, *transfer_id);
+        }
+        if let Some(t) = target {
+            self.note_pressed(t, &msg);
+        }
+        // What the client's user's Floe hears of a cursor that goes to the
+        // helper, and the helper of input that comes from there.
+        let note = match (&msg, target) {
+            (Msg::Enter { .. }, Some(t)) => {
+                let user = self.user_of(t);
+                let passed = self.passed.take();
+                if user.is_some() && user == passed {
+                    self.send_to(t, Msg::Helper(HelperNote::Here));
+                }
+                user.map(|u| (u, HelperNote::Here))
+            }
+            (Msg::Leave, Some(t)) => self.user_of(t).map(|u| (u, HelperNote::Away)),
+            (Msg::Turn { mine: false } | Msg::Helper(HelperNote::Kept), _) => {
+                self.passed = target;
+                None
+            }
+            _ => None,
+        };
+        if let Some((user, note)) = note {
+            self.send_to(user, Msg::Helper(note));
+        }
         let Some(m) = self.members.iter().find(|m| Some(m.id) == target) else {
+            if let Some(t) = target {
+                self.shared.live.caught_up(t);
+            }
             if let Some(id) = dragged {
                 self.drag_not_sent(None, id, "no client to send them to".into());
             }
@@ -3940,10 +4301,15 @@ where
         if let Msg::Enter { x, y } = &msg {
             log!("cursor on client {:?} at ({x}, {y})", m.name);
         }
+        let entered = matches!(msg, Msg::Enter { .. });
         let _ = m.tx.send(Event::Send(msg));
         let id = m.id;
+        if entered {
+            self.pass_pressed(id);
+        }
         if let Some(c) = cursor {
             self.cursor_to(c);
+            self.quicken();
         }
         if let Some(transfer) = dragged {
             self.send_dragged(id, transfer);
@@ -4151,6 +4517,16 @@ where
             claims: !j.helper,
             claimed: None,
             released: None,
+            notes: j.notes,
+            helped: false,
+            hears: false,
+            pulse: j.pulse,
+            hangs: false,
+            behind: false,
+            pinged: PING_INTERVAL,
+            drags: 0,
+            dragging: None,
+            rate: None,
             slot,
             tx: j.tx,
             clip: j.clip,
@@ -4186,7 +4562,394 @@ where
         self.take_out(i, twin);
         if twin && let Some(s) = slot {
             self.seat(s);
+            self.shared.live.caught_up(id);
             self.home_if_gone(s);
+        }
+    }
+
+    /// The other connection of the client of session `id`, of the kind
+    /// `helper` says, when its helper takes the input: both were told.
+    fn beside(&self, id: u64, helper: bool) -> Option<u64> {
+        let m = self
+            .members
+            .iter()
+            .find(|m| m.id == id && m.helped && m.helper != helper)?;
+        self.members
+            .iter()
+            .find(|o| o.helper == helper && o.helped && o.slot.is_some() && o.slot == m.slot)
+            .map(|o| o.id)
+    }
+
+    /// The input helper that takes the input of the client whose user's
+    /// Floe is session `user`.
+    fn helper_of(&self, user: u64) -> Option<u64> {
+        self.beside(user, true)
+    }
+
+    /// The user's Floe of the client whose input session `helper` takes.
+    fn user_of(&self, helper: u64) -> Option<u64> {
+        self.beside(helper, false)
+    }
+
+    /// [`Hub::seat`] for the client of session `id`.
+    fn seat_of(&mut self, id: u64) {
+        let slot = self
+            .members
+            .iter()
+            .find(|m| m.id == id)
+            .and_then(|m| m.slot);
+        if let Some(s) = slot
+            && self.seat(s)
+        {
+            self.settle();
+        }
+    }
+
+    /// Tells session `id`, when it is the user's Floe of a client whose
+    /// helper takes the input, the rate of the motion that goes to that one,
+    /// if it changed.
+    fn tell_rate(&mut self, id: u64) {
+        let Some(helper) = self.helper_of(id) else {
+            return;
+        };
+        let here = self.target == Some(helper);
+        let now = self.status.snapshot().rate;
+        let Some(m) = self.members.iter_mut().find(|m| m.id == id) else {
+            return;
+        };
+        let rate = match (here, now, m.rate) {
+            (true, Rate::Live(hz), _) => HelperNote::Rate { hz, live: true },
+            (true, Rate::Last(hz), _) | (false, _, Some(HelperNote::Rate { hz, .. })) => {
+                HelperNote::Rate { hz, live: false }
+            }
+            _ => return,
+        };
+        if m.rate != Some(rate) {
+            m.rate = Some(rate);
+            let _ = m.tx.send(Event::Send(Msg::Helper(rate)));
+        }
+    }
+
+    /// `msg` goes to session `id`: keeps what is down there.
+    fn note_pressed(&mut self, id: u64, msg: &Msg) {
+        let press = Press::of(msg);
+        let left = matches!(msg, Msg::Leave | Msg::Turn { mine: false });
+        if press.is_none() && !left {
+            return;
+        }
+        let known = self.pressed.iter().any(|p| p.session == id);
+        let placed = |m: &Member| m.id == id && m.slot.is_some();
+        if !known && (press.is_none() || !self.members.iter().any(placed)) {
+            return;
+        }
+        let p = self.pressed_of(id);
+        match press {
+            Some((press, down)) => p.takes(press, down),
+            None => p.left(),
+        }
+    }
+
+    /// What session `id` was sent down.
+    fn pressed_of(&mut self, id: u64) -> &mut Pressed {
+        let i = match self.pressed.iter().position(|p| p.session == id) {
+            Some(i) => i,
+            None => {
+                self.pressed.push(Pressed {
+                    session: id,
+                    name: self.name_of(id).to_owned(),
+                    sent: 0,
+                    known: 0,
+                    presses: Vec::new(),
+                });
+                self.pressed.len() - 1
+            }
+        };
+        &mut self.pressed[i]
+    }
+
+    /// The cursor entered session `id`: what the server had the client's
+    /// other connection, there or gone, press and that is down, or may be,
+    /// is this one's now.
+    fn pass_pressed(&mut self, id: u64) {
+        let Some(m) = self
+            .members
+            .iter()
+            .find(|m| m.id == id && m.notes.load(Ordering::Acquire))
+        else {
+            return;
+        };
+        let mut passed = Vec::new();
+        for p in &mut self.pressed {
+            if p.session != id
+                && p.name.eq_ignore_ascii_case(&m.name)
+                && (m.helped || self.shared.live.paired(p.session, id))
+            {
+                let late = p.presses.iter().filter(|&&(.., at)| at > p.known);
+                if let Some(o) = self.members.iter().find(|o| o.id == p.session && o.hangs) {
+                    self.overdue.push(Overdue {
+                        name: o.name.clone(),
+                        helper: o.helper,
+                        presses: late.map(|p| p.0).collect(),
+                    });
+                }
+                passed.append(&mut p.presses);
+            }
+        }
+        if passed.is_empty() {
+            return;
+        }
+        for &(press, down, _) in &passed {
+            let _ = m.tx.send(Event::Send(press.note(down)));
+        }
+        let down = passed.iter().filter(|p| p.1).map(|&(p, ..)| (p, true, 0));
+        self.pressed_of(id).presses.extend(down);
+        let members = &self.members;
+        self.pressed
+            .retain(|p| !p.presses.is_empty() || members.iter().any(|m| m.id == p.session));
+    }
+
+    /// Session `back` hung and gets on again, or a new one is there in its
+    /// place: what it had yet to put in as the input went elsewhere
+    /// ([`Overdue`]) may have gone in now. The side that has the input looks
+    /// at those keys and buttons, and so does this one should it get the
+    /// input back.
+    fn tell_overdue(&mut self, back: u64) {
+        let Some(m) = self.members.iter().find(|m| m.id == back) else {
+            return;
+        };
+        let of = |o: &Overdue| o.helper == m.helper && o.name.eq_ignore_ascii_case(&m.name);
+        let mut late: Vec<Press> = Vec::new();
+        for o in self.overdue.iter().filter(|o| of(o)) {
+            late.extend(&o.presses);
+        }
+        self.overdue.retain(|o| !of(o));
+        late.sort_unstable();
+        late.dedup();
+        if late.is_empty() {
+            return;
+        }
+        let to = self.beside(back, !m.helper).unwrap_or(back);
+        let p = self.pressed_of(to);
+        let mut notes = Vec::new();
+        for press in late {
+            let was = p.presses.iter().find(|p| p.0 == press);
+            notes.push(press.note(was.is_some_and(|p| p.1)));
+            if was.is_none() {
+                p.presses.push((press, false, p.sent + 1));
+            }
+        }
+        for note in notes {
+            self.send_to(to, note);
+        }
+    }
+
+    /// Client `id`, which takes `Msg::Helper`, answered a ping: what it was
+    /// sent before that went in. Looks whether its client's other
+    /// connection still answers too, and whether a drag there is held up.
+    fn answered(&mut self, id: u64) {
+        self.probe(id);
+        self.tell_rate(id);
+        let Some(m) = self.members.iter().find(|m| m.id == id) else {
+            return;
+        };
+        let answered = lock(&m.pulse).answered;
+        if let Some((_, presses)) = answered
+            && let Some(p) = self.pressed.iter_mut().find(|p| p.session == id)
+        {
+            p.went_in(presses);
+        }
+        let Some(other) = self.beside(id, !m.helper) else {
+            return;
+        };
+        let pulse = |id: u64| {
+            let m = self.members.iter().find(|m| m.id == id);
+            m.map_or((None, None), |m| {
+                let p = lock(&m.pulse);
+                (p.answered.map(|(at, _)| at), p.beat)
+            })
+        };
+        let (this, that) = (pulse(id), pulse(other));
+        let mut seat = false;
+        let mut back = None;
+        for (id, (answered, beat)) in [(id, that), (other, this)] {
+            let Some(m) = self.members.iter_mut().find(|m| m.id == id) else {
+                continue;
+            };
+            let pulse = lock(&m.pulse);
+            let (behind, quiet) = (pulse.behind(answered), pulse.quiet(beat));
+            drop(pulse);
+            // One that hung gets on again once it answers.
+            let hangs = behind >= HANG && (m.hangs || quiet);
+            m.behind = behind >= BEHIND && !hangs;
+            if hangs != m.hangs {
+                m.hangs = hangs;
+                seat = true;
+                if !hangs {
+                    back = Some(id);
+                }
+                log!(
+                    "client {:?}: its {} {}",
+                    m.name,
+                    if m.helper {
+                        "input helper"
+                    } else {
+                        "user's Floe"
+                    },
+                    if hangs {
+                        "does not answer while the other does"
+                    } else {
+                        "answers again"
+                    }
+                );
+            }
+        }
+        self.quicken();
+        if let Some(id) = back {
+            self.tell_overdue(id);
+        }
+        for id in [id, other] {
+            seat |= self.drag_held_up(id);
+        }
+        if seat {
+            self.seat_of(id);
+        }
+    }
+
+    /// Calls the drag off that session `id` has the input for, once its
+    /// files are there and its buttons up for [`DRAG_END_WAIT`] and it is
+    /// not over all the same; whether it did.
+    fn drag_held_up(&mut self, id: u64) -> bool {
+        let holds = self.pressed.iter().any(|p| p.session == id && p.button());
+        let Some(m) = self.members.iter_mut().find(|m| m.id == id) else {
+            return false;
+        };
+        let Some(d) = &mut m.dragging else {
+            return false;
+        };
+        if holds || !d.ended {
+            d.since = None;
+            return false;
+        }
+        if d.since.get_or_insert_with(Instant::now).elapsed() < DRAG_END_WAIT {
+            return false;
+        }
+        let transfer_id = d.transfer;
+        log!(
+            "client {:?}: the drag of copy {transfer_id:016x} does not end there: called off",
+            m.name
+        );
+        m.dragging = None;
+        let _ = m.tx.send(Event::Send(Msg::DragCancel { transfer_id }));
+        true
+    }
+
+    /// Sends a motion that moves nothing to session `id`, an input helper
+    /// that takes `Msg::Helper` and is not known to get motion yet.
+    fn probe(&self, id: u64) {
+        let wanted = self
+            .members
+            .iter()
+            .any(|m| m.id == id && m.helper && !m.hears && m.notes.load(Ordering::Acquire));
+        if wanted && self.target != Some(id) {
+            self.motions.probe(id);
+        }
+    }
+
+    /// Has the two connections of a client whose helper takes its input
+    /// pinged more often while the cursor is there, and more so while one of
+    /// them is behind the other.
+    fn quicken(&mut self) {
+        let on_client = matches!(self.watch.get().cursor, layout::Cursor::Client(_));
+        let slot = self
+            .members
+            .iter()
+            .find(|m| on_client && Some(m.id) == self.target)
+            .and_then(|m| m.slot);
+        let there = |m: &Member| m.helped && slot.is_some() && m.slot == slot;
+        let quick = if self.members.iter().any(|m| there(m) && m.behind) {
+            PING_BEHIND
+        } else {
+            PING_QUICK
+        };
+        for m in &mut self.members {
+            let every = if there(m) { quick } else { PING_INTERVAL };
+            if m.pinged != every {
+                m.pinged = every;
+                let _ = m.tx.send(Event::PingEvery(every));
+            }
+        }
+    }
+
+    /// `DragFiles` goes to session `id`: a user's Floe keeps the input until
+    /// it says that drag is over ([`HelperNote::DragDone`]).
+    fn drag_starts(&mut self, id: u64, transfer: u64) {
+        let Some(m) = self.members.iter_mut().find(|m| m.id == id && !m.helper) else {
+            return;
+        };
+        m.drags = m.drags.wrapping_add(1);
+        m.dragging = Some(Dragging {
+            n: m.drags,
+            transfer,
+            ended: false,
+            since: None,
+        });
+        self.seat_of(id);
+        self.shared.live.caught_up(id);
+    }
+
+    /// Tells the connections of the client in `slot` whether its input
+    /// helper takes all of its input: it does while both take
+    /// `Msg::Helper` and the motion gets to the helper. One whose other is
+    /// gone takes turns again.
+    fn agree(&mut self, slot: usize) {
+        let here = |m: &&mut Member| m.slot == Some(slot);
+        let of = |members: &[Member], helper: bool| {
+            members
+                .iter()
+                .find(|m| m.slot == Some(slot) && m.helper == helper)
+                .is_some_and(|m| m.notes.load(Ordering::Acquire) && (m.hears || !helper))
+        };
+        let on = of(&self.members, false) && of(&self.members, true);
+        let helper_id = self
+            .members
+            .iter()
+            .find(|m| m.slot == Some(slot) && m.helper)
+            .map(|m| m.id);
+        let mut told = Vec::new();
+        for m in self.members.iter_mut().filter(here) {
+            if on == m.helped {
+                continue;
+            }
+            told.push(m.id);
+            m.helped = on;
+            m.hangs = false;
+            m.behind = false;
+            m.rate = None;
+            let note = if on { HelperNote::On } else { HelperNote::Off };
+            let _ = m.tx.send(Event::Send(Msg::Helper(note)));
+            // The cursor is on it already, by the helper.
+            if on
+                && !m.helper
+                && self.target.is_some()
+                && self.target == helper_id
+                && self.watch.get().cursor == layout::Cursor::Client(m.name.clone())
+            {
+                let _ = m.tx.send(Event::Send(Msg::Helper(HelperNote::Here)));
+            }
+            if m.helper {
+                log!(
+                    "client {:?}: {}",
+                    m.name,
+                    if on {
+                        "its input helper takes its input, whatever window is in front"
+                    } else {
+                        "its user's Floe and its input helper take turns with its input"
+                    }
+                );
+            }
+        }
+        if on {
+            told.into_iter().for_each(|id| self.tell_overdue(id));
         }
     }
 
@@ -4208,6 +4971,13 @@ where
     /// [`Hub::seat`] to hand over ([`layout::Live::hand_over`]).
     fn take_out(&mut self, i: usize, replaced: bool) {
         let m = self.members.remove(i);
+        self.shared.live.gone(m.id);
+        if !replaced {
+            self.pressed
+                .retain(|p| !p.name.eq_ignore_ascii_case(&m.name));
+            self.overdue
+                .retain(|o| !o.name.eq_ignore_ascii_case(&m.name));
+        }
         if let Some(f) = &self.files {
             f.forget(m.id);
         }
@@ -4264,6 +5034,14 @@ where
     /// so (`Msg::Turn`), and this one is entered where the cursor is.
     /// Returns whether the placement went from empty to taken or back.
     fn seat(&mut self, slot: usize) -> bool {
+        self.agree(slot);
+        self.quicken();
+        for m in &mut self.members {
+            // The drag cannot go on there: another desktop gets the input.
+            if m.slot == Some(slot) && m.helped && (!m.claims || m.hangs) {
+                m.dragging = None;
+            }
+        }
         let legs: Vec<&Member> = self
             .members
             .iter()
@@ -4273,12 +5051,30 @@ where
             .iter()
             .map(|m| Leg {
                 helper: m.helper,
-                claims: m.claims,
+                claims: m.claims && !m.hangs,
                 claimed: m.claimed,
                 released: m.released,
             })
             .collect();
-        let want = turn_holder(&states).map(|i| legs[i]);
+        let helped = legs.iter().filter(|m| m.helped).count() == 2;
+        let dragging = legs.iter().any(|m| m.dragging.is_some());
+        let want = match helped {
+            true => helped_holder(&states, dragging),
+            false => turn_holder(&states),
+        }
+        .map(|i| legs[i]);
+        if let Some(h) = legs.iter().find(|m| m.helper)
+            && let Some(u) = legs.iter().find(|m| !m.helper)
+            && (helped || self.shared.live.paired(h.id, u.id))
+        {
+            self.shared.live.set_pair(layout::Pair {
+                helper: h.id,
+                user: u.id,
+                helper_can: h.claims && !h.hangs,
+                user_can: u.claims && !u.hangs,
+                on: helped,
+            });
+        }
         let now = self.shared.live.read().get(slot).copied().flatten();
         match (now, want) {
             (Some(p), Some(m)) if p.id == m.id => false,
@@ -4774,6 +5570,18 @@ fn turn_holder(legs: &[Leg]) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
+/// [`turn_holder`] for a client whose input helper takes its input: the
+/// helper once it says it can inject, whatever window is in front, and the
+/// user's Floe while a drag of files goes on there (`dragging`) and it can
+/// inject. Until the helper says so, whichever has it by turns.
+fn helped_holder(legs: &[Leg], dragging: bool) -> Option<usize> {
+    let can = |helper: bool| legs.iter().position(|l| l.helper == helper && l.claims);
+    can(false)
+        .filter(|_| dragging)
+        .or_else(|| can(true))
+        .or_else(|| turn_holder(legs))
+}
+
 /// The top-level names a drag relayed through here goes on with: its copy
 /// lands here first, named as this system takes it, and goes on under
 /// those names (see `clip::files::list::local_top_names` and `names_of`).
@@ -4818,6 +5626,7 @@ fn msg_name(m: &Msg) -> &'static str {
         Msg::FileClipChange { .. } => "FileClipChange",
         Msg::DragLanded { .. } => "DragLanded",
         Msg::Turn { .. } => "Turn",
+        Msg::Helper(_) => "Helper",
     }
 }
 
@@ -4902,6 +5711,8 @@ mod tests {
         /// The drag source reports these files dragged over an edge.
         Drag(Vec<std::path::PathBuf>),
         Button(u8, bool),
+        /// The input went to the server's secure desktop.
+        Away,
         /// Files dragged over from a client to the server go here.
         Sink(Arc<dyn sink::ServerSink>),
         /// Straight to the hub, as the sink would send it.
@@ -4917,6 +5728,9 @@ mod tests {
             Input::Raw(dx, dy) => e.on_raw_motion(dx, dy, out),
             Input::Key(vk, scan, down) => {
                 e.on_key(vk, scan, false, down, out);
+            }
+            Input::Away => {
+                e.let_go_unseen(out);
             }
             Input::Button(button, down) => {
                 e.on_button(button, down, out);
@@ -5003,12 +5817,19 @@ mod tests {
     /// Lets this test process open as many files as the system allows:
     /// the tests run side by side, each with servers and connections of
     /// its own, and on a machine with many cores 1024 at once (a common
-    /// soft limit) ran out ("Too many open files").
-    fn more_files() {
-        #[cfg(target_os = "linux")]
+    /// soft limit) ran out ("Too many open files"), as did the 256 of macOS.
+    pub(super) fn more_files() {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             use std::ffi::{c_int, c_ulong};
-            const RLIMIT_NOFILE: c_int = 7;
+            const RLIMIT_NOFILE: c_int = if cfg!(target_os = "macos") { 8 } else { 7 };
+            // macOS says that there is no limit, but refuses one above its
+            // own for a process.
+            const MOST: c_ulong = if cfg!(target_os = "macos") {
+                4096
+            } else {
+                c_ulong::MAX
+            };
             #[repr(C)]
             struct Rlimit {
                 cur: c_ulong,
@@ -5024,8 +5845,8 @@ mod tests {
                 // SAFETY: plain calls with a valid pointer to a struct of
                 // the kernel's layout.
                 unsafe {
-                    if getrlimit(RLIMIT_NOFILE, &mut r) == 0 && r.cur < r.max {
-                        r.cur = r.max;
+                    if getrlimit(RLIMIT_NOFILE, &mut r) == 0 && r.cur < r.max.min(MOST) {
+                        r.cur = r.max.min(MOST);
                         setrlimit(RLIMIT_NOFILE, &r);
                     }
                 }
@@ -5205,12 +6026,22 @@ mod tests {
     }
 
     /// [`punch`] with keepalives whose `x` is `x`, returning the socket.
+    /// Those of a client that takes `Msg::Helper` go on for a while: the
+    /// server passes over any that come before it has the session.
     fn punch_with(client: &Conn, server: SocketAddr, x: i32) -> UdpSocket {
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut sender = client.motion_sender(sock.try_clone().unwrap(), server);
         for _ in 0..3 {
             sender.send(x, 0).unwrap();
+        }
+        if x & KEEPALIVE_HELPER != 0 {
+            thread::spawn(move || {
+                for _ in 0..100 {
+                    thread::sleep(Duration::from_millis(50));
+                    let _ = sender.send(x, 0);
+                }
+            });
         }
         sock
     }
@@ -6242,11 +7073,14 @@ mod tests {
         let (addr, watch) = start(cfg, fake_capture(stopped.clone()), no_clipboard);
         let mut client = hello(addr, name, 100, 100);
         assert_eq!(next(&mut client), Msg::Enter { x: 0, y: 7 });
+        // Told of the cursor just after the client is.
+        wait_for("the cursor on it", || {
+            watch.get().cursor == Cursor::Client(name.into())
+        });
         let s = watch.get();
         assert_eq!(s.clients.len(), 1);
         assert_eq!(s.clients[0].name, name);
         assert!(s.clients[0].placed);
-        assert_eq!(s.cursor, Cursor::Client(name.into()));
         client.send(&Msg::Bye).unwrap();
         wait_for("the capture to stop", || {
             stopped.load(Ordering::Acquire) == 1
@@ -6480,6 +7314,828 @@ mod tests {
         assert_eq!(answered(&mut user), Msg::Leave);
         wait_for("the cursor home", || watch.get().cursor == Cursor::Server);
         quiet(&mut helper, 100);
+    }
+
+    /// Client "a"'s two connections, its user's Floe's and its input
+    /// helper's, each answered on a thread of its own.
+    struct Pair {
+        user: Got,
+        user_say: Arc<Mutex<ConnWriter>>,
+        helper: Got,
+        helper_say: Arc<Mutex<ConnWriter>>,
+        _sockets: [UdpSocket; 2],
+    }
+
+    /// [`Pair`] with keepalives whose `x` are `user` and `helper`.
+    fn pair(addr: SocketAddr, watch: &Running, user: i32, helper: i32) -> Pair {
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let h = hello_as(addr, "a", 1920, 1080, true).0;
+        let sockets = [punch_with(&u, addr, user), punch_with(&h, addr, helper)];
+        let ((user, user_say), (helper, helper_say)) = (answering(u), answering(h));
+        // As a helper does once a probe came; the socket is not read here.
+        lock(&helper_say).send(&note(HelperNote::Hears)).unwrap();
+        thread::sleep(Duration::from_millis(200));
+        Pair {
+            user,
+            user_say,
+            helper,
+            helper_say,
+            _sockets: sockets,
+        }
+    }
+
+    fn says(to: &Arc<Mutex<ConnWriter>>, m: Msg) {
+        lock(to).send(&m).unwrap();
+        thread::sleep(Duration::from_millis(200));
+    }
+
+    fn note(n: HelperNote) -> Msg {
+        Msg::Helper(n)
+    }
+
+    fn key(code: u32, down: bool) -> Msg {
+        Msg::Key { code, down }
+    }
+
+    fn holds(code: u32, down: bool) -> Msg {
+        note(HelperNote::HoldsKey { code, down })
+    }
+
+    fn holds_left(down: bool) -> Msg {
+        note(HelperNote::HoldsButton {
+            button: BUTTON_LEFT,
+            down,
+        })
+    }
+
+    fn left(down: bool) -> Msg {
+        Msg::Button {
+            button: BUTTON_LEFT,
+            down,
+        }
+    }
+
+    /// What of the input, and of who has it, came within `ms`.
+    fn input_of(got: &Got, ms: u64) -> Vec<Msg> {
+        thread::sleep(Duration::from_millis(ms));
+        got.try_iter()
+            .filter_map(|(_, m)| m.ok())
+            .filter(|m| {
+                !matches!(
+                    m,
+                    Msg::DragExits { .. }
+                        | Msg::DragFiles { .. }
+                        | Msg::Helper(
+                            HelperNote::Rate { .. } | HelperNote::Here | HelperNote::Away
+                        )
+                )
+            })
+            .collect()
+    }
+
+    /// Both of `p` are told the helper takes the input, and it says it can.
+    fn helped(p: &Pair) {
+        assert_eq!(next_got(&p.user), note(HelperNote::On));
+        assert_eq!(next_got(&p.helper), note(HelperNote::On));
+        says(&p.helper_say, Msg::Turn { mine: true });
+    }
+
+    #[test]
+    fn a_helper_that_takes_the_input_keeps_it_whatever_window_is_in_front() {
+        let (script, addr, watch) = placed_a();
+        let p = pair(addr, &watch, KEEPALIVE_HELPER, KEEPALIVE_HELPER);
+        helped(&p);
+        script.send(Input::Local(1919, 300)).unwrap();
+        assert_eq!(next_got(&p.helper), Msg::Enter { x: 0, y: 300 });
+        // The user's Floe hears where the cursor is, and gets no input.
+        assert_eq!(next_got(&p.user), note(HelperNote::Here));
+        script.send(Input::Key(0x41, 0x1E, true)).unwrap();
+        assert_eq!(next_got(&p.helper), key(30, true));
+        // An administrator's window comes and goes: nothing is handed over,
+        // and the key held stays down.
+        for mine in [false, true, false, true] {
+            says(&p.user_say, Msg::Turn { mine });
+            script.send(Input::Raw(1, 0)).unwrap();
+        }
+        script.send(Input::Key(0x41, 0x1E, false)).unwrap();
+        assert_eq!(next_got(&p.helper), key(30, false));
+        script.send(Input::Raw(-3000, 0)).unwrap();
+        assert_eq!(next_got(&p.helper), Msg::Leave);
+        assert_eq!(next_got(&p.user), note(HelperNote::Away));
+        none_within(&p.user, 100, |m| {
+            !matches!(m, Msg::Helper(HelperNote::Rate { .. }))
+        });
+    }
+
+    #[test]
+    fn a_users_floe_is_told_the_rate_of_the_motion_that_goes_to_its_helper() {
+        let (script, addr, watch) = placed_a();
+        let p = pair(addr, &watch, KEEPALIVE_HELPER, KEEPALIVE_HELPER);
+        helped(&p);
+        script.send(Input::Local(1919, 300)).unwrap();
+        let rate = |got: &Got, script: &mpsc::Sender<Input>, moving: bool| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while Instant::now() < deadline {
+                if moving {
+                    script.send(Input::Raw(1, 0)).unwrap();
+                }
+                thread::sleep(Duration::from_millis(5));
+                for (_, m) in got.try_iter() {
+                    if let Ok(Msg::Helper(HelperNote::Rate { hz, live })) = m
+                        && live == moving
+                    {
+                        return hz;
+                    }
+                }
+            }
+            panic!("no rate told, moving: {moving}");
+        };
+        let live = rate(&p.user, &script, true);
+        assert!((1..=1000).contains(&live), "{live}");
+        assert!(rate(&p.user, &script, false) > 0);
+        none_within(&p.helper, 50, |m| matches!(m, Msg::Helper(_)));
+    }
+
+    #[test]
+    fn a_helper_gone_leaves_the_input_to_the_users_floe_and_a_new_one_takes_it() {
+        let (script, addr, watch) = placed_a();
+        let p = pair(addr, &watch, KEEPALIVE_HELPER, KEEPALIVE_HELPER);
+        helped(&p);
+        script.send(Input::Local(1919, 300)).unwrap();
+        assert_eq!(next_got(&p.user), note(HelperNote::Here));
+        lock(&p.helper_say).shutdown().unwrap();
+        thread::sleep(Duration::from_millis(200));
+        script.send(Input::Key(0x41, 0x1E, true)).unwrap();
+        // It takes the input as one alone does, whatever is in front.
+        assert_eq!(next_got(&p.user), note(HelperNote::Off));
+        assert_eq!(next_got(&p.user), Msg::Enter { x: 0, y: 300 });
+        assert_eq!(next_got(&p.user), key(30, true));
+
+        // The helper is started again: the user's Floe has the input until
+        // the new one takes the message and says it can inject.
+        let h = hello_as(addr, "a", 1920, 1080, true).0;
+        thread::sleep(Duration::from_millis(200));
+        script.send(Input::Key(0x41, 0x1E, false)).unwrap();
+        assert_eq!(next_got(&p.user), key(30, false));
+        let _socket = punch_with(&h, addr, KEEPALIVE_HELPER);
+        let (helper, helper_say) = answering(h);
+        lock(&helper_say).send(&note(HelperNote::Hears)).unwrap();
+        assert_eq!(next_got(&helper), note(HelperNote::On));
+        assert_eq!(next_got(&p.user), note(HelperNote::On));
+        script.send(Input::Key(0x42, 0x30, true)).unwrap();
+        assert_eq!(next_got(&p.user), key(48, true));
+        // Until the release before is known to have gone in.
+        thread::sleep(PING_QUICK * 3);
+        says(&helper_say, Msg::Turn { mine: true });
+        script.send(Input::Raw(1, 0)).unwrap();
+        // The key held goes along, let go of nowhere.
+        assert_eq!(next_got(&p.user), note(HelperNote::Kept));
+        assert_eq!(next_got(&p.user), note(HelperNote::Here));
+        assert_eq!(next_got(&helper), note(HelperNote::Here));
+        assert_eq!(next_got(&helper), Msg::Enter { x: 0, y: 300 });
+        assert_eq!(next_got(&helper), holds(48, true));
+        script.send(Input::Key(0x42, 0x30, false)).unwrap();
+        assert_eq!(next_got(&helper), key(48, false));
+    }
+
+    #[test]
+    fn without_both_sides_taking_part_the_two_take_turns_as_before() {
+        for (u, h) in [
+            (0, 0),
+            (KEEPALIVE_HELPER, 0),
+            (0, KEEPALIVE_HELPER),
+            (KEEPALIVE_FRACTIONS, KEEPALIVE_FRACTIONS),
+        ] {
+            let (script, addr, watch) = placed_a();
+            let p = pair(addr, &watch, u, h);
+            script.send(Input::Local(1919, 300)).unwrap();
+            assert_eq!(next_got(&p.user), Msg::Enter { x: 0, y: 300 }, "{u} {h}");
+            says(&p.user_say, Msg::Turn { mine: false });
+            says(&p.helper_say, Msg::Turn { mine: true });
+            script.send(Input::Key(0x41, 0x1E, true)).unwrap();
+            assert_eq!(next_got(&p.user), Msg::Turn { mine: false });
+            assert_eq!(next_got(&p.helper), Msg::Enter { x: 0, y: 300 });
+            assert_eq!(next_got(&p.helper), key(30, true));
+            says(&p.helper_say, Msg::Turn { mine: false });
+            says(&p.user_say, Msg::Turn { mine: true });
+            script.send(Input::Raw(1, 0)).unwrap();
+            assert_eq!(next_got(&p.helper), key(30, false));
+            assert_eq!(next_got(&p.helper), Msg::Turn { mine: false });
+            assert_eq!(next_got(&p.user), Msg::Enter { x: 0, y: 300 });
+            let told = |m: &Msg| matches!(m, Msg::Helper(_));
+            none_within(&p.user, 50, told);
+            none_within(&p.helper, 50, told);
+        }
+    }
+
+    #[test]
+    fn every_key_goes_to_one_connection_while_the_helper_takes_the_input_over() {
+        let (script, addr, watch) = placed_a();
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let mut h = hello_as(addr, "a", 1920, 1080, true).0;
+        script.send(Input::Local(1919, 300)).unwrap();
+        let ended = Arc::new(AtomicBool::new(false));
+        let typing = {
+            let (script, ended) = (script.clone(), ended.clone());
+            thread::spawn(move || {
+                let mut n = 0;
+                while !ended.load(Ordering::Acquire) {
+                    for down in [true, false] {
+                        script.send(Input::Key(0x41, 0x1E, down)).unwrap();
+                    }
+                    n += 1;
+                    thread::sleep(Duration::from_millis(1));
+                }
+                n
+            })
+        };
+        // The one side takes part, then the other; the helper says it can;
+        // windows come and go.
+        h.send(&note(HelperNote::Hears)).unwrap();
+        let mut sockets = Vec::new();
+        for c in [&u, &h] {
+            sockets.push(punch_with(c, addr, KEEPALIVE_HELPER));
+            thread::sleep(Duration::from_millis(50));
+        }
+        let ((user, user_say), (helper, helper_say)) = (answering(u), answering(h));
+        for (to, mine) in [
+            (&helper_say, true),
+            (&user_say, false),
+            (&helper_say, false),
+            (&helper_say, true),
+            (&user_say, true),
+        ] {
+            lock(to).send(&Msg::Turn { mine }).unwrap();
+            thread::sleep(Duration::from_millis(50));
+        }
+        ended.store(true, Ordering::Release);
+        let typed = typing.join().unwrap();
+        thread::sleep(Duration::from_millis(300));
+        let tally = |got: &Got| {
+            let (mut downs, mut held) = (0, 0);
+            for (_, m) in got.try_iter() {
+                match m {
+                    Ok(Msg::Key { down, .. }) => {
+                        downs += i32::from(down);
+                        held += if down { 1 } else { -1 };
+                    }
+                    // Down as the input went over: it goes along.
+                    Ok(Msg::Helper(HelperNote::Kept)) => held = 0,
+                    Ok(Msg::Helper(HelperNote::HoldsKey { down: true, .. })) => held += 1,
+                    _ => {}
+                }
+                assert!((0..=1).contains(&held), "pressed twice or let go of twice");
+            }
+            assert_eq!(held, 0, "left down");
+            downs
+        };
+        let (to_user, to_helper) = (tally(&user), tally(&helper));
+        assert_eq!(to_user + to_helper, typed, "{to_user} and {to_helper}");
+        assert!(to_user > 0 && to_helper > 0, "{to_user} and {to_helper}");
+    }
+
+    /// "a" of `two` with an input helper that takes the input.
+    fn helper_of_a(two: &Two) -> (Got, Arc<Mutex<ConnWriter>>, UdpSocket) {
+        let h = hello_as(two.addr, "a", 1920, 1080, true).0;
+        let socket = punch_with(&h, two.addr, KEEPALIVE_HELPER);
+        let (got, say) = answering(h);
+        lock(&say).send(&note(HelperNote::Hears)).unwrap();
+        wait_got(&got, 5, |m| (m == note(HelperNote::On)).then_some(()));
+        says(&say, Msg::Turn { mine: true });
+        (got, say, socket)
+    }
+
+    #[test]
+    fn a_drag_onto_a_helped_client_goes_to_its_users_floe_until_it_is_over_there() {
+        let two = two_clients("helped-drag", false, true);
+        let (helper, _say, _socket) = helper_of_a(&two);
+        let is_input = |m: &Msg| {
+            matches!(
+                m,
+                Msg::Enter { .. } | Msg::Key { .. } | Msg::Button { .. } | Msg::DragFiles { .. }
+            )
+        };
+        let id = two.drag_onto_a("one.txt");
+        let left = |down| Msg::Button {
+            button: BUTTON_LEFT,
+            down,
+        };
+        assert_eq!(next_got(&two.a), left(true));
+        // Whatever comes meanwhile stays with the drag.
+        two.script.send(Input::Key(0x41, 0x1E, true)).unwrap();
+        two.script.send(Input::Key(0x41, 0x1E, false)).unwrap();
+        two.script.send(Input::Button(BUTTON_LEFT, false)).unwrap();
+        assert_eq!(next_got(&two.a), key(30, true));
+        assert_eq!(next_got(&two.a), key(30, false));
+        assert_eq!(next_got(&two.a), left(false));
+        two.script.send(Input::Raw(1, 0)).unwrap();
+        none_within(&helper, 200, is_input);
+
+        // Dropped: the input goes back to the helper, once.
+        two.say_a(Msg::DragLanded {
+            transfer_id: id,
+            taken: true,
+        });
+        two.say_a(note(HelperNote::DragDone(1)));
+        thread::sleep(Duration::from_millis(200));
+        two.script.send(Input::Key(0x42, 0x30, true)).unwrap();
+        wait_got(&helper, 5, |m| (m == note(HelperNote::Here)).then_some(()));
+        assert!(matches!(next_got(&helper), Msg::Enter { .. }));
+        assert_eq!(next_got(&helper), key(48, true));
+        assert_eq!(next_got(&two.a), note(HelperNote::Kept));
+        assert_eq!(next_got(&two.a), note(HelperNote::Here));
+        none_within(&two.a, 100, is_input);
+    }
+
+    #[test]
+    fn what_is_held_as_a_drag_ends_stays_down_on_the_side_that_has_the_input() {
+        let two = two_clients("helped-drag-held", false, true);
+        let (helper, _say, _socket) = helper_of_a(&two);
+        two.drag_onto_a("one.txt");
+        let ctrl = |down| Input::Key(0xA2, 0x1D, down);
+        use proto::BUTTON_RIGHT;
+        let right = |down| Msg::Button {
+            button: BUTTON_RIGHT,
+            down,
+        };
+        two.script.send(ctrl(true)).unwrap();
+        two.script.send(Input::Button(BUTTON_LEFT, false)).unwrap();
+        two.script.send(Input::Button(BUTTON_RIGHT, true)).unwrap();
+        input_of(&two.a, 200);
+        // The drag is over there: the button held keeps the input there
+        // until it goes up; the key held goes along.
+        two.say_a(note(HelperNote::DragDone(1)));
+        thread::sleep(Duration::from_millis(200));
+        two.script.send(Input::Raw(1, 0)).unwrap();
+        assert_eq!(input_of(&two.a, 200), []);
+        assert_eq!(input_of(&helper, 0), []);
+        two.script.send(Input::Button(BUTTON_RIGHT, false)).unwrap();
+        thread::sleep(PING_QUICK * 3);
+        two.script.send(Input::Key(0x43, 0x2E, true)).unwrap();
+        two.script.send(Input::Key(0x43, 0x2E, false)).unwrap();
+        two.script.send(ctrl(false)).unwrap();
+        assert_eq!(
+            input_of(&two.a, 300),
+            [right(false), note(HelperNote::Kept)]
+        );
+        let got = input_of(&helper, 0);
+        assert!(matches!(got[0], Msg::Enter { .. }), "{got:?}");
+        assert_eq!(
+            got[1..],
+            [
+                holds(29, true),
+                key(46, true),
+                key(46, false),
+                key(29, false)
+            ]
+        );
+    }
+
+    #[test]
+    fn what_a_side_that_died_had_down_is_told_to_the_other_once() {
+        // The user's Floe in a drag: its button is let go of, unseen there.
+        let two = two_clients("helped-drag-died", false, true);
+        let (helper, _say, _socket) = helper_of_a(&two);
+        two.drag_onto_a("one.txt");
+        input_of(&two.a, 200);
+        lock(&two.a_say).shutdown().unwrap();
+        thread::sleep(Duration::from_millis(300));
+        two.script.send(Input::Key(0x41, 0x1E, true)).unwrap();
+        let got = input_of(&helper, 300);
+        assert!(got.contains(&holds_left(false)), "{got:?}");
+        assert!(!got.contains(&left(false)), "{got:?}");
+        assert_eq!(got.last(), Some(&key(30, true)));
+
+        // The helper, with a button and a key down: both are the user's
+        // Floe's now, until they go up.
+        let (script, addr, watch) = placed_a();
+        let p = pair(addr, &watch, KEEPALIVE_HELPER, KEEPALIVE_HELPER);
+        helped(&p);
+        script.send(Input::Local(1919, 300)).unwrap();
+        script.send(Input::Key(0x41, 0x1E, true)).unwrap();
+        script.send(Input::Button(BUTTON_LEFT, true)).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        lock(&p.helper_say).shutdown().unwrap();
+        thread::sleep(Duration::from_millis(200));
+        script.send(Input::Button(BUTTON_LEFT, false)).unwrap();
+        script.send(Input::Key(0x41, 0x1E, false)).unwrap();
+        assert_eq!(
+            input_of(&p.user, 300),
+            [
+                note(HelperNote::Off),
+                Msg::Enter { x: 0, y: 300 },
+                holds(30, true),
+                holds_left(true),
+                left(false),
+                key(30, false),
+            ]
+        );
+        // Told once: not again with the next entry.
+        script.send(Input::Raw(-3000, 0)).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        script.send(Input::Local(1919, 300)).unwrap();
+        assert_eq!(
+            input_of(&p.user, 300),
+            [Msg::Leave, Msg::Enter { x: 0, y: 300 }]
+        );
+    }
+
+    #[test]
+    fn a_drag_that_does_not_end_gives_the_input_back() {
+        let two = two_clients("helped-drag-stuck", false, true);
+        let (helper, _say, _socket) = helper_of_a(&two);
+        let id = two.drag_onto_a("one.txt");
+        let called_off = || input_of(&two.a, 0).contains(&Msg::DragCancel { transfer_id: id });
+        // Held for longer than the wait: it goes on.
+        two.say_a(note(HelperNote::FilesIn(id)));
+        thread::sleep(DRAG_END_WAIT + Duration::from_millis(500));
+        assert!(!called_off());
+        two.script.send(Input::Button(BUTTON_LEFT, false)).unwrap();
+        let since = Instant::now();
+        let (at, ()) = wait_got(&two.a, 10, |m| {
+            (m == Msg::DragCancel { transfer_id: id }).then_some(())
+        });
+        assert!(at - since > DRAG_END_WAIT / 2, "{:?}", at - since);
+        thread::sleep(Duration::from_millis(200));
+        two.script.send(Input::Key(0x41, 0x1E, true)).unwrap();
+        let got = input_of(&helper, 200);
+        assert_eq!(got.last(), Some(&key(30, true)), "{got:?}");
+    }
+
+    #[test]
+    fn a_drop_that_waits_for_files_still_on_their_way_is_not_called_off() {
+        let two = two_clients("helped-drag-slow", false, true);
+        let (helper, _say, _socket) = helper_of_a(&two);
+        let id = two.drag_onto_a("one.txt");
+        two.script.send(Input::Button(BUTTON_LEFT, false)).unwrap();
+        // All sent, as the server sees it, but not there yet.
+        let slow = DRAG_END_WAIT * 2 + Duration::from_millis(500);
+        let cancel = Msg::DragCancel { transfer_id: id };
+        assert!(!input_of(&two.a, slow.as_millis() as u64).contains(&cancel));
+        // Those of another copy do not count.
+        two.say_a(note(HelperNote::FilesIn(id ^ 1)));
+        let more = DRAG_END_WAIT + Duration::from_millis(500);
+        assert!(!input_of(&two.a, more.as_millis() as u64).contains(&cancel));
+        two.say_a(note(HelperNote::FilesIn(id)));
+        two.say_a(note(HelperNote::DragDone(1)));
+        thread::sleep(Duration::from_millis(200));
+        two.script.send(Input::Key(0x41, 0x1E, true)).unwrap();
+        assert_eq!(input_of(&helper, 200).last(), Some(&key(30, true)));
+        assert!(!input_of(&two.a, 0).contains(&cancel));
+    }
+
+    #[test]
+    fn a_helper_no_motion_gets_to_does_not_take_the_input() {
+        let (script, addr, watch) = placed_a();
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let h = hello_as(addr, "a", 1920, 1080, true).0;
+        let [_user_socket, mut motion] =
+            [&u, &h].map(|c| c.motion_receiver(punch_with(c, addr, KEEPALIVE_HELPER)));
+        let ((user, _user_say), (helper, helper_say)) = (answering(u), answering(h));
+        // Probed until it says one came, and not before.
+        for _ in 0..2 {
+            let (m, _) = motion.recv().unwrap();
+            assert_eq!((m.x, m.y), (proto::MOTION_PROBE, proto::MOTION_PROBE));
+        }
+        let on = |m: &Msg| *m == note(HelperNote::On);
+        none_within(&user, 100, on);
+        none_within(&helper, 0, on);
+        script.send(Input::Local(1919, 300)).unwrap();
+        assert_eq!(next_got(&user), Msg::Enter { x: 0, y: 300 });
+        says(&helper_say, note(HelperNote::Hears));
+        assert_eq!(next_got(&helper), note(HelperNote::On));
+        assert_eq!(next_got(&user), note(HelperNote::On));
+    }
+
+    #[test]
+    fn only_a_session_whose_client_answers_later_pings_elsewhere_hangs() {
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let mut p = Pulse::default();
+        for i in 0..4 {
+            p.ping(i, ms(200 * i), i);
+        }
+        // Both held up alike: the other has nothing later either.
+        let behind = |p: &Pulse, other| p.behind(other).as_millis();
+        assert_eq!(behind(&p, None), 0);
+        assert_eq!(behind(&p, Some(ms(499))), 499);
+        // An answer counts for those before it.
+        p.pong(1);
+        assert_eq!(p.answered, Some((ms(200), 1)));
+        assert_eq!(behind(&p, Some(ms(300))), 0);
+        assert_eq!(behind(&p, Some(ms(900))), 500);
+        p.pong(3);
+        assert_eq!(behind(&p, Some(ms(5000))), 0, "nothing unanswered");
+    }
+
+    #[test]
+    fn a_side_is_quiet_once_only_the_others_beats_go_on() {
+        let t = Instant::now();
+        let ms = |n| Some(t + Duration::from_millis(n));
+        let mut p = Pulse::default();
+        assert!(p.quiet(None) && p.quiet(ms(0)), "it never sent one");
+        p.beat = ms(100);
+        assert!(p.quiet(None), "the other never sent one");
+        // Neither's come: the network, not this side.
+        assert!(!p.quiet(ms(0)));
+        assert!(!p.quiet(ms(499)));
+        assert!(p.quiet(ms(500)));
+    }
+
+    #[test]
+    fn a_release_is_told_to_the_other_side_until_it_is_known_to_have_gone_in() {
+        let (a, b) = (Press::Key(30), Press::Button(BUTTON_LEFT));
+        let mut p = Pressed {
+            session: 1,
+            name: "a".into(),
+            sent: 0,
+            known: 0,
+            presses: Vec::new(),
+        };
+        for (press, down) in [(a, true), (b, true), (a, false), (b, false), (b, true)] {
+            p.takes(press, down);
+        }
+        assert_eq!(p.presses, [(a, false, 3), (b, true, 5)]);
+        assert!(p.button());
+        p.went_in(2);
+        assert_eq!(p.presses.len(), 2);
+        p.went_in(5);
+        assert_eq!(p.presses, [(b, true, 5)], "what is down stays");
+        p.left();
+        assert_eq!(p.presses, [(b, false, 5)]);
+        assert!(!p.button());
+    }
+
+    #[test]
+    fn a_drag_onto_a_helped_client_called_off_at_the_servers_uac_prompt_is_over_once() {
+        let two = two_clients("helped-drag-uac", false, true);
+        let (helper, _say, _socket) = helper_of_a(&two);
+        let id = two.drag_onto_a("one.txt");
+        let left = |down| Msg::Button {
+            button: BUTTON_LEFT,
+            down,
+        };
+        assert_eq!(next_got(&two.a), left(true));
+        two.script.send(Input::Away).unwrap();
+        // Both go to the user's Floe, whose drag it is, and no other release
+        // comes as the input goes back to the helper.
+        assert_eq!(next_got(&two.a), Msg::DragCancel { transfer_id: id });
+        assert_eq!(next_got(&two.a), left(false));
+        two.say_a(note(HelperNote::DragDone(1)));
+        thread::sleep(Duration::from_millis(200));
+        two.script.send(Input::Key(0x41, 0x1E, true)).unwrap();
+        wait_got(&helper, 5, |m| {
+            assert!(!matches!(m, Msg::Button { .. } | Msg::DragCancel { .. }));
+            matches!(m, Msg::Key { .. }).then(|| assert_eq!(m, key(30, true)))
+        });
+        assert_eq!(next_got(&two.a), note(HelperNote::Kept));
+    }
+
+    /// Client "a" answers pings until told to stop, as a process that hangs
+    /// with its connection open.
+    fn answering_until(mut c: Conn, stopped: Arc<AtomicBool>) -> thread::JoinHandle<Conn> {
+        thread::spawn(move || {
+            c.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+            while !stopped.load(Ordering::Acquire) {
+                if let Ok(Msg::Ping { t_us }) = c.recv() {
+                    c.send(&Msg::Pong { t_us }).unwrap();
+                }
+            }
+            c
+        })
+    }
+
+    #[test]
+    fn a_helper_that_hangs_leaves_the_input_to_the_users_floe() {
+        let (script, addr, watch) = placed_a();
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let mut h = hello_as(addr, "a", 1920, 1080, true).0;
+        let _sockets = [&u, &h].map(|c| punch_with(c, addr, KEEPALIVE_HELPER));
+        let (user, _user_say) = answering(u);
+        h.send(&note(HelperNote::Hears)).unwrap();
+        h.send(&Msg::Turn { mine: true }).unwrap();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let hung = answering_until(h, stopped.clone());
+        assert_eq!(next_got(&user), note(HelperNote::On));
+        thread::sleep(Duration::from_millis(200));
+        script.send(Input::Local(1919, 300)).unwrap();
+        assert_eq!(next_got(&user), note(HelperNote::Here));
+        // Anywhere between two pings.
+        let phase = std::time::UNIX_EPOCH.elapsed().unwrap().subsec_millis() % 200;
+        thread::sleep(PING_QUICK * 2 + Duration::from_millis(phase.into()));
+
+        stopped.store(true, Ordering::Release);
+        let hung = hung.join().unwrap();
+        hung.set_read_timeout(None).unwrap();
+        // Goes to it all the same, and in only once it gets on again.
+        script.send(Input::Key(0x41, 0x1E, true)).unwrap();
+        let since = Instant::now();
+        let entered = |m: &Msg| matches!(m, Msg::Enter { .. });
+        let took = wait_moving(&script, &user, entered) - since;
+        eprintln!("the input went over {took:?} after the helper hung");
+        // And what a busy computer adds, to the answers before it too.
+        let slack = Duration::from_millis(300);
+        assert!(
+            took < HANG + PING_QUICK + PING_BEHIND * 2 + slack,
+            "{took:?}"
+        );
+        assert_eq!(next_got(&user), holds(30, true));
+        script.send(Input::Key(0x41, 0x1E, false)).unwrap();
+        assert_eq!(next_got(&user), key(30, false));
+        // Long enough for that to be known to have gone in.
+        assert_eq!(input_of(&user, 1300), []);
+
+        // Its connection stays. Once it answers, both look at the key it had
+        // yet to press: the one that has the input, and it as it has it
+        // again.
+        let (helper, _say) = answering(hung);
+        assert_eq!(next_got(&user), holds(30, false));
+        let kept = |m: &Msg| *m == note(HelperNote::Kept);
+        wait_moving(&script, &user, kept);
+        wait_moving(&script, &helper, kept);
+        wait_moving(&script, &helper, entered);
+        assert_eq!(next_got(&helper), holds(30, false));
+        // Told once.
+        input_of(&user, 0);
+        assert_eq!(input_of(&user, 300), []);
+        assert_eq!(input_of(&helper, 0), []);
+    }
+
+    /// When the first message `f` picks came to `got`, the cursor moving all
+    /// the while: the input goes over with what comes next, whether `got`
+    /// gets anything meanwhile or not.
+    fn wait_moving(script: &mpsc::Sender<Input>, got: &Got, f: impl Fn(&Msg) -> bool) -> Instant {
+        let since = Instant::now();
+        loop {
+            script.send(Input::Raw(1, 0)).unwrap();
+            match got.recv_timeout(Duration::from_millis(5)) {
+                Ok((at, Ok(m))) if f(&m) => return at,
+                Ok((_, Err(e))) => panic!("the connection ended: {e}"),
+                _ => {}
+            }
+            assert!(since.elapsed() < Duration::from_secs(20), "never");
+        }
+    }
+
+    #[test]
+    fn a_key_a_helper_that_hung_and_was_dropped_had_yet_to_press_is_looked_at() {
+        let (script, addr, watch) = placed_a();
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let mut h = hello_as(addr, "a", 1920, 1080, true).0;
+        let _sockets = [&u, &h].map(|c| punch_with(c, addr, KEEPALIVE_HELPER));
+        let (user, _user_say) = answering(u);
+        h.send(&note(HelperNote::Hears)).unwrap();
+        h.send(&Msg::Turn { mine: true }).unwrap();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let hung = answering_until(h, stopped.clone());
+        assert_eq!(next_got(&user), note(HelperNote::On));
+        thread::sleep(Duration::from_millis(200));
+        script.send(Input::Local(1919, 300)).unwrap();
+        assert_eq!(next_got(&user), note(HelperNote::Here));
+        // Known to have gone in before it hangs: nothing to look at.
+        script.send(Input::Key(0x42, 0x30, true)).unwrap();
+        thread::sleep(PING_QUICK * 3);
+        stopped.store(true, Ordering::Release);
+        let hung = hung.join().unwrap();
+        script.send(Input::Key(0x41, 0x1E, true)).unwrap();
+        wait_moving(&script, &user, |m| *m == holds(30, true));
+        script.send(Input::Key(0x41, 0x1E, false)).unwrap();
+        drop(hung);
+        wait_moving(&script, &user, |m| *m == note(HelperNote::Off));
+
+        // It gets on, lost its connection and is there again.
+        let h = hello_as(addr, "a", 1920, 1080, true).0;
+        let _socket = punch_with(&h, addr, KEEPALIVE_HELPER);
+        let (_helper, helper_say) = answering(h);
+        lock(&helper_say).send(&note(HelperNote::Hears)).unwrap();
+        wait_got(&user, 5, |m| (m == note(HelperNote::On)).then_some(()));
+        assert_eq!(input_of(&user, 300), [holds(30, false)]);
+    }
+
+    #[test]
+    fn a_helper_whose_answers_are_held_up_on_a_lossy_network_keeps_the_input() {
+        let (script, addr, watch) = placed_a();
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let mut h = hello_as(addr, "a", 1920, 1080, true).0;
+        // Both say that they get on all the while.
+        let mut senders =
+            [&u, &h].map(|c| c.motion_sender(UdpSocket::bind("127.0.0.1:0").unwrap(), addr));
+        let ended = Arc::new(AtomicBool::new(false));
+        let beating = {
+            let ended = ended.clone();
+            thread::spawn(move || {
+                while !ended.load(Ordering::Acquire) {
+                    for s in &mut senders {
+                        s.send(KEEPALIVE_HELPER, KEEPALIVE_BEAT).unwrap();
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+            })
+        };
+        let (user, _user_say) = answering(u);
+        h.send(&note(HelperNote::Hears)).unwrap();
+        h.send(&Msg::Turn { mine: true }).unwrap();
+        // Holds up its answers, and all after them, for as long as told, as
+        // a segment lost does until it is sent again.
+        let (hold, held) = mpsc::channel::<Duration>();
+        let (mut reader, mut writer) = h.split();
+        let answers = thread::spawn(move || {
+            let mut downs = 0;
+            loop {
+                match reader.recv() {
+                    Ok(Msg::Ping { t_us }) => {
+                        if let Ok(d) = held.try_recv() {
+                            thread::sleep(d);
+                        }
+                        if writer.send(&Msg::Pong { t_us }).is_err() {
+                            return downs;
+                        }
+                    }
+                    Ok(Msg::Key { down, .. }) => downs += u32::from(down),
+                    Ok(_) => {}
+                    Err(_) => return downs,
+                }
+            }
+        });
+        assert_eq!(next_got(&user), note(HelperNote::On));
+        thread::sleep(Duration::from_millis(200));
+        script.send(Input::Local(1919, 300)).unwrap();
+        assert_eq!(next_got(&user), note(HelperNote::Here));
+        let mut typed = 0;
+        // Lost once, then three times and four times in a row.
+        for lost in [230, 780, 1600] {
+            hold.send(Duration::from_millis(lost)).unwrap();
+            for _ in 0..40 {
+                for down in [true, false] {
+                    script.send(Input::Key(0x41, 0x1E, down)).unwrap();
+                }
+                typed += 1;
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+        assert_eq!(input_of(&user, 0), []);
+        drop(script);
+        drop(watch);
+        assert_eq!(answers.join().unwrap(), typed);
+        ended.store(true, Ordering::Release);
+        beating.join().unwrap();
+    }
+
+    #[test]
+    fn a_users_floe_gone_in_a_drag_or_off_its_desktop_leaves_the_input_to_the_helper() {
+        for gone in [true, false] {
+            let two = two_clients("helped-drag-gone", false, true);
+            let (helper, _say, _socket) = helper_of_a(&two);
+            two.drag_onto_a("one.txt");
+            if gone {
+                lock(&two.a_say).shutdown().unwrap();
+            } else {
+                // A UAC prompt: the desktop is another.
+                two.say_a(Msg::Turn { mine: false });
+            }
+            thread::sleep(Duration::from_millis(300));
+            two.script.send(Input::Key(0x41, 0x1E, true)).unwrap();
+            wait_got(&helper, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
+            wait_got(&helper, 5, |m| (m == key(30, true)).then_some(()));
+        }
+    }
+
+    #[test]
+    fn a_drag_off_a_helped_client_is_its_users_floes() {
+        let two = two_clients("helped-drag-off", false, true);
+        let (helper, _say, _socket) = helper_of_a(&two);
+        two.script.send(Input::Local(1919, 300)).unwrap();
+        two.script.send(Input::Button(BUTTON_LEFT, true)).unwrap();
+        wait_got(&helper, 5, |m| {
+            matches!(m, Msg::Button { down: true, .. }).then_some(())
+        });
+        // The user's Floe sees the drag at its border and sends its files.
+        let id = two.drag_off_a(1, "off.txt", 3000);
+        wait_got(&two.b, 5, |m| {
+            matches!(m, Msg::DragFiles { transfer_id, .. } if transfer_id == id).then_some(())
+        });
+        // The helper lets go of the button, and hears nothing of the drag.
+        wait_got(&helper, 5, |m| {
+            assert!(!matches!(m, Msg::DragSend { .. }), "{m:?}");
+            matches!(m, Msg::Leave).then_some(())
+        });
+        assert_eq!(next_got(&two.a), note(HelperNote::Away));
+        // How it landed goes to the user's Floe.
+        two.say_b(Msg::DragLanded {
+            transfer_id: id,
+            taken: true,
+        });
+        let landed = Msg::DragLanded {
+            transfer_id: id,
+            taken: true,
+        };
+        wait_got(&two.a, 5, |m| (m == landed).then_some(()));
     }
 
     /// The server of [`placed_a`], on both loopback addresses: one
@@ -7312,6 +8968,8 @@ mod tests {
         a: Got,
         a_id: u64,
         a_say: Arc<Mutex<ConnWriter>>,
+        /// a's keepalives said it takes `Msg::Helper`.
+        _a_socket: UdpSocket,
         a_files: Option<(clip::files::Files, Copies)>,
         b_files: (clip::files::Files, Copies),
         b: Got,
@@ -7350,6 +9008,7 @@ mod tests {
         });
         let (a, a_id) = hello_session(addr, "a", 1920, 1080);
         let (b, b_id) = hello_session(addr, "b", 1920, 1080);
+        let a_socket = punch_with(&a, addr, KEEPALIVE_HELPER);
         let (a, a_say) = answering(a);
         let (b, b_say) = answering(b);
         wait_for("two clients", || watch.get().clients.len() == 2);
@@ -7369,6 +9028,7 @@ mod tests {
             a,
             a_id,
             a_say,
+            _a_socket: a_socket,
             a_files,
             b_files,
             b,
@@ -7472,10 +9132,15 @@ mod tests {
         }
     }
 
-    /// The next message `got` got other than `DragExits`, within 5 seconds.
+    /// The next message `got` got other than `DragExits` and the rate of a
+    /// helper's motion, within 5 seconds.
     fn next_got(got: &Got) -> Msg {
         wait_got(got, 5, |m| {
-            (!matches!(m, Msg::DragExits { .. })).then_some(m)
+            let other = matches!(
+                m,
+                Msg::DragExits { .. } | Msg::Helper(HelperNote::Rate { .. })
+            );
+            (!other).then_some(m)
         })
         .1
     }

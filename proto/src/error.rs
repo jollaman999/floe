@@ -20,6 +20,8 @@ pub enum ProtoError {
     /// The positions before a motion or a button are not what they should be
     /// (see [`crate::Spot`]).
     BadTrail,
+    /// A `HelperNote` of no known kind.
+    BadHelperNote(u8),
     /// A length field or an encoded message is larger than allowed.
     TooLarge {
         len: usize,
@@ -62,6 +64,7 @@ impl fmt::Display for ProtoError {
             Self::BadSide(s) => write!(f, "invalid drag side {s}"),
             Self::BadMonitor(m) => write!(f, "invalid monitor {m}"),
             Self::BadTrail => f.write_str("invalid positions before a motion"),
+            Self::BadHelperNote(n) => write!(f, "invalid helper note {n}"),
             Self::TooLarge { len, max } => write!(f, "length {len} exceeds limit {max}"),
             Self::BadMagic => f.write_str("peer is not a Floe endpoint"),
             Self::VersionMismatch { ours, theirs } => {
