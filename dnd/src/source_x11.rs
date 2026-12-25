@@ -881,6 +881,9 @@ impl Xdnd {
         let mut released_at: Option<Instant> = None;
         let mut raised = Instant::now();
         let mut end_at: Option<Instant> = None;
+        // The button of the drag to end went up: one held at `end_at` is of
+        // a click after it.
+        let mut let_go = false;
         let mut wl = Wl {
             crossings: on_files.crossings(),
             ..Wl::default()
@@ -938,6 +941,7 @@ impl Xdnd {
                         // it are in.
                         declining = true;
                         end_at = Some(Instant::now() + END_SETTLE);
+                        let_go = held == 0;
                     }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => return,
@@ -969,7 +973,7 @@ impl Xdnd {
             } else {
                 if end_at.is_some_and(|t| Instant::now() >= t) {
                     end_at = None;
-                    if held == 0 {
+                    if let_go {
                         // The button went up while on the client: the file
                         // manager dropped on a strip, which declined it.
                         declining = over.is_some();
@@ -1036,6 +1040,7 @@ impl Xdnd {
                 XEvent::XinputRawButtonRelease(e) if e.detail <= 3 => {
                     held = held.saturating_sub(1);
                     if held == 0 {
+                        let_go = true;
                         released_at = Some(Instant::now());
                         if over.is_none() {
                             declining = false;
@@ -1351,6 +1356,61 @@ mod tests {
         // Its files went to a client with it: still taken, so the
         // button-up after the crossing drops it here and it is done.
         assert!(takes(true, true, true));
+    }
+
+    /// Needs an X server of its own (`DISPLAY`), whose buttons it presses.
+    #[test]
+    #[ignore]
+    fn a_click_right_after_the_drop_is_not_taken_for_the_drag() {
+        struct Here;
+        impl crate::source::CursorState for Here {
+            fn away(&self) -> bool {
+                false
+            }
+            fn crossings(&self) -> u64 {
+                0
+            }
+        }
+        let (c, screen) = RustConnection::connect(None).unwrap();
+        let root = c.setup().roots[screen].root;
+        c.xinput_xi_query_version(2, 2).unwrap().reply().unwrap();
+        let mask = xinput::EventMask {
+            deviceid: ALL_MASTER_DEVICES,
+            mask: vec![xinput::XIEventMask::RAW_KEY_PRESS],
+        };
+        c.xinput_xi_select_events(root, &[mask]).unwrap();
+        let button = |down| {
+            let kind = if down {
+                xproto::BUTTON_PRESS_EVENT
+            } else {
+                xproto::BUTTON_RELEASE_EVENT
+            };
+            c.xtest_fake_input(kind, 1, 0, root, 0, 0, 0).unwrap();
+            c.flush().unwrap();
+            thread::sleep(Duration::from_millis(30));
+        };
+        let edge = Edge {
+            side: Side::Right,
+            server_monitor: None,
+        };
+        let mut source = X11Source::new(|a| eprintln!("{a}"));
+        source
+            .start(vec![edge], OnFiles::new(Box::new(|_| {}), Arc::new(Here)))
+            .unwrap();
+        // What the button does once the drag is over, and the Escapes.
+        for (after, escapes) in [(&[][..], 1), (&[false][..], 0), (&[false, true][..], 0)] {
+            button(true);
+            source.end_drag();
+            after.iter().for_each(|&down| button(down));
+            thread::sleep(END_SETTLE + Duration::from_millis(150));
+            button(false);
+            let mut keys = 0;
+            while let Some(e) = c.poll_for_event().unwrap() {
+                keys += i32::from(matches!(e, XEvent::XinputRawKeyPress(_)));
+            }
+            assert_eq!(keys, escapes, "{after:?}");
+        }
+        source.stop();
     }
 
     #[test]
