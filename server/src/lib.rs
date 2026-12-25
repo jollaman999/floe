@@ -1152,6 +1152,13 @@ pub(crate) type SinkSlot = Arc<Mutex<Option<Arc<dyn sink::ServerSink>>>>;
 
 /// A running input capture. `stop` returns once local input is no longer captured.
 pub(crate) trait Capture {
+    /// Has it stop, without waiting. Followed by [`Capture::stop`].
+    fn ask_to_stop(&self) {}
+    /// Whether [`Capture::stop`] would return soon, after
+    /// [`Capture::ask_to_stop`].
+    fn stopped(&self) -> bool {
+        true
+    }
     fn stop(self: Box<Self>);
 }
 
@@ -4761,6 +4768,14 @@ where
     /// one that is held up.
     fn quit(&mut self, rx: &mpsc::Receiver<Event>) {
         if let Some(c) = self.capture.take() {
+            c.ask_to_stop();
+            // It may take long to end after it let go of the input: what is
+            // held on the client is let go of meanwhile.
+            while !c.stopped() {
+                if let Ok(event) = rx.recv_timeout(Duration::from_millis(10)) {
+                    self.at_quit(event);
+                }
+            }
             c.stop();
         }
         // Copies on their way are told as dropped for the quit.
@@ -4768,15 +4783,7 @@ where
         self.stop_source();
         let closed = files.as_ref().is_none_or(|f| f.wait(QUIT_FILES_SOON));
         for event in rx.try_iter() {
-            match event {
-                Event::Send(msg) => self.to_target(msg),
-                Event::Target(id) => self.target = Some(id),
-                // Too late to join: dropping it shuts its socket down, which
-                // ends its session. So does dropping one still queued when
-                // the hub ends.
-                Event::Joined(j) => drop(j),
-                _ => {}
-            }
+            self.at_quit(event);
         }
         for m in &self.members {
             let _ = m.tx.send(Event::Send(Msg::Bye));
@@ -4794,6 +4801,19 @@ where
         }
         self.members.clear();
         self.settle();
+    }
+
+    /// What came while the server quits.
+    fn at_quit(&mut self, event: Event) {
+        match event {
+            Event::Send(msg) => self.to_target(msg),
+            Event::Target(id) => self.target = Some(id),
+            // Too late to join: dropping it shuts its socket down, which
+            // ends its session. So does dropping one still queued when
+            // the hub ends.
+            Event::Joined(j) => drop(j),
+            _ => {}
+        }
     }
 
     fn name_of(&self, id: u64) -> &str {
@@ -6462,6 +6482,14 @@ mod tests {
     }
 
     impl Capture for FakeCapture {
+        fn ask_to_stop(&self) {
+            self.stop.store(true, Ordering::Release);
+        }
+
+        fn stopped(&self) -> bool {
+            self.thread.is_finished()
+        }
+
         fn stop(self: Box<Self>) {
             self.stop.store(true, Ordering::Release);
             let _ = self.thread.join();
@@ -7924,6 +7952,32 @@ mod tests {
             "{:?}",
             ended - since
         );
+    }
+
+    #[test]
+    fn a_capture_slow_to_end_holds_no_key_down_on_the_client() {
+        const SLOW: Duration = Duration::from_secs(2);
+        let capture = fake(Arc::default(), |p, stop| {
+            let (mut e, mut motion, mut out) = (p.engine, p.motion, Vec::new());
+            apply(&mut e, Input::Local(1919, 76), &mut out);
+            apply(&mut e, Input::Key(0x41, 0x1e, true), &mut out);
+            deliver(&mut out, &mut motion, &p.events);
+            while !stop.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            e.release(&mut out);
+            deliver(&mut out, &mut motion, &p.events);
+            thread::sleep(SLOW);
+        });
+        let (addr, server) = start(single(), capture, no_clipboard);
+        let mut client = hello(addr, "test", 2560, 1440);
+        while !matches!(next(&mut client), Msg::Key { down: true, .. }) {}
+        let since = Instant::now();
+        server.status.request_quit();
+        while next(&mut client) != Msg::Leave {}
+        assert!(since.elapsed() < SLOW / 2, "{:?}", since.elapsed());
+        while next(&mut client) != Msg::Bye {}
+        assert!(since.elapsed() >= SLOW, "{:?}", since.elapsed());
     }
 
     /// When `server`, which was asked to quit, ended.

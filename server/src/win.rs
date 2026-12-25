@@ -131,10 +131,19 @@ struct WinCapture {
 }
 
 impl Capture for WinCapture {
-    fn stop(self: Box<Self>) {
+    fn ask_to_stop(&self) {
         unsafe {
             PostThreadMessageW(self.thread_id, WM_STOP, 0, 0);
         }
+    }
+
+    /// It may wait for the Terminal Services once the input is let go of.
+    fn stopped(&self) -> bool {
+        self.thread.is_finished()
+    }
+
+    fn stop(self: Box<Self>) {
+        self.ask_to_stop();
         let _ = self.thread.join();
     }
 }
@@ -1943,17 +1952,21 @@ impl Resources {
     }
 }
 
+/// Removes the mouse and keyboard hooks, if they are in.
+fn unhook() {
+    for hook in [&MOUSE_HOOK, &KBD_HOOK] {
+        let (h, _) = hook.with(|k| k.replace((null_mut(), null_mut())));
+        if !h.is_null() {
+            // SAFETY: a hook of this thread, removed once.
+            unsafe { UnhookWindowsHookEx(h) };
+        }
+    }
+}
+
 impl Drop for Resources {
     fn drop(&mut self) {
+        unhook();
         unsafe {
-            let (mouse, _) = MOUSE_HOOK.with(|k| k.replace((null_mut(), null_mut())));
-            if !mouse.is_null() {
-                UnhookWindowsHookEx(mouse);
-            }
-            let (kbd, _) = KBD_HOOK.with(|k| k.replace((null_mut(), null_mut())));
-            if !kbd.is_null() {
-                UnhookWindowsHookEx(kbd);
-            }
             if !self.foreground.is_null() {
                 UnhookWinEvent(self.foreground);
             }
@@ -2039,6 +2052,10 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
             own_desktop: own_desktop(),
         })
     });
+    // Before the hooks are in, as it may wait for the Terminal Services. The
+    // cursor is on the server: there is none to bring back. A change from
+    // here on is told of by a notification.
+    look_at_session();
     if let Err(e) = res.hook() {
         drop(res);
         CTX.with(|c| c.borrow_mut().take());
@@ -2047,7 +2064,6 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
     }
     let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
     let _ = log_tx.send("input capture started".into());
-    follow_session();
     let (session_stop, session_rx) = mpsc::channel::<()>();
     let capture_id = unsafe { GetCurrentThreadId() };
     let session = thread::Builder::new()
@@ -2091,12 +2107,12 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
         unsafe { DispatchMessageW(&msg) };
     }
 
+    // The hooks go first: no message is taken any more, and every mouse move
+    // and key of the desktop would wait out LowLevelHooksTimeout for them.
+    unhook();
+    // The session thread ends.
     drop(session_stop);
-    if let Ok(t) = session {
-        let _ = t.join();
-    }
-    let_go_of_helper();
-    drop(res);
+    // Then what is held on the client, before anything that may take long.
     let released = with_ctx(|c| {
         let was_remote = c.engine.is_remote();
         c.engine.release(&mut c.out);
@@ -2110,7 +2126,15 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
     hand_on_sink_calls();
     CTX.with(|c| c.borrow_mut().take());
     let (was_remote, to) = released.unwrap_or((false, None));
+    // Before the helper is let go of: it puts the cursor there while a window
+    // above this process's integrity level is in front.
     warp(to);
+    let_go_of_helper();
+    drop(res);
+    // It may be waiting for the Terminal Services.
+    if let Ok(t) = session {
+        let _ = t.join();
+    }
     // The hooks are out: lines still queued are written before the last one.
     crate::log_through(None);
     drop(log_tx);
