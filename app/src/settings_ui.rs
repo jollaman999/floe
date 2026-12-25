@@ -61,6 +61,11 @@ pub(crate) fn helper_problem(p: &crate::service::Problem, lang: Lang) -> String 
         Problem::NotStarted => E::HelperNotStarted.text(lang).to_string(),
         Problem::NoFolder => E::HelperNoFolder.text(lang).to_string(),
         Problem::NoFirewall => E::HelperFirewall.text(lang).to_string(),
+        Problem::NotInstalled => E::HelperNotInstalled.text(lang).to_string(),
+        Problem::BadFolder => {
+            let dir = crate::service::data_dir().display().to_string();
+            E::HelperBadFolder.fill(lang, &dir, "")
+        }
     }
 }
 
@@ -71,6 +76,7 @@ fn gap_text(gap: crate::service::Gap, version: Option<&str>, lang: Lang) -> (Str
     let (why, button) = match gap {
         Gap::NotInstalled => (T::HelperNotInstalled, T::Install),
         Gap::Declined => (T::HelperDeclinedOff, T::InstallAgain),
+        Gap::BadFolder => (T::HelperBadFolder, T::InstallAgain),
         Gap::Stopped => (T::HelperStopped, T::InstallAgain),
         Gap::OtherVersion => (T::HelperOtherVersion, T::Update),
         Gap::StillOn => (T::HelperStillOn, T::Uninstall),
@@ -392,6 +398,7 @@ enum T {
     HelperFailed,
     HelperNotInstalled,
     HelperDeclinedOff,
+    HelperBadFolder,
     HelperStopped,
     HelperOtherVersion,
     HelperUnknownVersion,
@@ -772,6 +779,10 @@ impl T {
             HelperDeclinedOff => (
                 "Off, because installing it was declined.",
                 "설치를 거절해서 꺼져 있습니다.",
+            ),
+            HelperBadFolder => (
+                "The helper's folder cannot be trusted, so it is off: install it again.",
+                "도우미 폴더를 믿을 수 없어 꺼져 있습니다. 다시 설치하세요.",
             ),
             HelperStopped => ("The helper is stopped.", "도우미가 멈춰 있습니다."),
             HelperOtherVersion => (
@@ -1994,6 +2005,14 @@ impl T {
                 "Aus, weil die Installation abgelehnt wurde.",
                 "Désactivé, car l'installation a été refusée.",
                 "Desactivado, porque se rechazó la instalación.",
+            ],
+            HelperBadFolder => [
+                "ヘルパーのフォルダーを信頼できないため、オフになっています。もう一度インストールしてください。",
+                "助手的文件夹不可信，因此已停用。请重新安装。",
+                "助手的資料夾不可信，因此已停用。請重新安裝。",
+                "Dem Ordner des Helfers ist nicht zu trauen, daher ist er aus: bitte neu installieren.",
+                "Le dossier de l'assistant n'est pas fiable, il est donc désactivé : réinstallez-le.",
+                "La carpeta del asistente no es de fiar, así que está desactivado: vuelva a instalarlo.",
             ],
             HelperStopped => [
                 "ヘルパーが停止しています。",
@@ -10278,6 +10297,7 @@ mod tests {
         let gaps = [
             Gap::NotInstalled,
             Gap::Declined,
+            Gap::BadFolder,
             Gap::Stopped,
             Gap::OtherVersion,
             Gap::StillOn,
@@ -10308,6 +10328,7 @@ mod tests {
             gap_text(Gap::Declined, None, Lang::Ko),
             ("설치를 거절해서 꺼져 있습니다.".to_string(), "다시 설치")
         );
+        assert_eq!(gap_text(Gap::BadFolder, None, Lang::En).1, "Install again");
         assert_eq!(
             gap_text(Gap::OtherVersion, v, Lang::En),
             (

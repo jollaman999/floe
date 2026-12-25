@@ -83,6 +83,8 @@ pub enum E {
     HelperNotStarted,
     HelperNoFolder,
     HelperFirewall,
+    HelperNotInstalled,
+    HelperBadFolder,
     MacFirewallBlocksAll,
     InstallFailed,
     UninstallFailed,
@@ -215,7 +217,7 @@ pub enum E {
 
 impl E {
     #[cfg(test)]
-    const ALL: [E; 190] = [
+    const ALL: [E; 192] = [
         E::WeakSecret,
         E::NotASize,
         E::ZeroSize,
@@ -278,6 +280,8 @@ impl E {
         E::HelperNotStarted,
         E::HelperNoFolder,
         E::HelperFirewall,
+        E::HelperNotInstalled,
+        E::HelperBadFolder,
         E::MacFirewallBlocksAll,
         E::InstallFailed,
         E::UninstallFailed,
@@ -1062,6 +1066,26 @@ impl E {
                 "Kein Einstellungsordner: APPDATA setzen",
                 "Aucun dossier de réglages : définissez APPDATA",
                 "No hay carpeta de ajustes: defina APPDATA",
+            ],
+            E::HelperNotInstalled => [
+                "The input helper is not installed",
+                "입력 도우미가 설치되어 있지 않습니다",
+                "入力ヘルパーがインストールされていません",
+                "未安装输入助手",
+                "未安裝輸入助手",
+                "Der Eingabehelfer ist nicht installiert",
+                "L'assistant de saisie n'est pas installé",
+                "El asistente de entrada no está instalado",
+            ],
+            E::HelperBadFolder => [
+                "{a} is missing, in use, or was not made by an administrator, so the input helper does not use it: turn the helper off and on again to make it anew",
+                "입력 도우미가 {a} 폴더를 쓸 수 없습니다. 폴더가 없거나, 사용 중이거나, 관리자가 만든 것이 아닙니다. 도우미를 껐다 다시 켜면 폴더를 새로 만듭니다",
+                "入力ヘルパーは {a} を使えません。フォルダーがないか、使用中か、管理者が作成したものではありません。ヘルパーをオフにしてからオンにすると、作り直します",
+                "输入助手无法使用 {a}：该文件夹不存在、正在使用，或不是由管理员创建的；关闭再打开输入助手即可重新创建",
+                "輸入助手無法使用 {a}：該資料夾不存在、正在使用，或不是由管理員建立的；關閉再開啟輸入助手即可重新建立",
+                "Der Eingabehelfer kann {a} nicht verwenden: Der Ordner fehlt, wird gerade benutzt oder wurde nicht von einem Administrator angelegt. Den Helfer aus- und wieder einschalten, um ihn neu anzulegen",
+                "L'assistant de saisie ne peut pas utiliser {a} : le dossier est absent, en cours d'utilisation ou n'a pas été créé par un administrateur ; désactivez puis réactivez l'assistant pour le recréer",
+                "El asistente de entrada no puede usar {a}: la carpeta no existe, está en uso o no la creó un administrador; desactive y vuelva a activar el asistente para crearla de nuevo",
             ],
             E::HelperFirewall => [
                 "The input helper runs, but Windows Firewall was not told to let it take the mouse's movements (UDP), so the cursor may not move here: turn the helper off and on again to try once more",

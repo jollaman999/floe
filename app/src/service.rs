@@ -21,7 +21,10 @@
 //!   the console, started again when it ends or the console session changes.
 //!   It asks the helper to end, through an event only SYSTEM opens, before
 //!   it ends the process: the helper lets go of the keys and buttons it
-//!   holds down.
+//!   holds down. While `%ProgramData%\floe` is missing or a user's, who
+//!   could name another server there, it starts no helper and says it is
+//!   paused: the user's client then does as without a helper, and the
+//!   settings window says to install it again.
 //!
 //! The helper connects under the client's name only while another desktop
 //! than the user's gets the input, or a window there of a process above the
@@ -80,6 +83,10 @@ const NO_SETTINGS: u32 = 3;
 const NO_SERVER_KEY: u32 = 4;
 /// All was done but the firewall rules ([`udp_rules`]).
 const NO_FIREWALL: u32 = 5;
+/// The service is not registered.
+const NOT_INSTALLED: u32 = 6;
+/// The helper's folder cannot be used ([`data_dir`]).
+const BAD_FOLDER: u32 = 7;
 /// What starting it through UAC gives when the prompt was declined
 /// (`ERROR_CANCELLED`).
 const CANCELLED: u32 = 1223;
@@ -98,6 +105,11 @@ pub enum Problem {
     /// All was done but the firewall rules: the helper runs, and Windows
     /// may drop the mouse's movements to it.
     NoFirewall,
+    /// The helper to give settings to or to update is not installed.
+    NotInstalled,
+    /// The helper's folder is missing, could not be made, or was made by a
+    /// user, who could read and change what is in it.
+    BadFolder,
     /// The elevated process failed with this exit code: why is in
     /// [`log_path`], for administrators.
     Failed(u32),
@@ -124,6 +136,8 @@ impl Problem {
             NO_SETTINGS => Some(Problem::NoSettings),
             NO_SERVER_KEY => Some(Problem::NoServerKey),
             NO_FIREWALL => Some(Problem::NoFirewall),
+            NOT_INSTALLED => Some(Problem::NotInstalled),
+            BAD_FOLDER => Some(Problem::BadFolder),
             code => Some(Problem::Failed(code)),
         }
     }
@@ -150,6 +164,13 @@ impl std::fmt::Display for Problem {
                 "the input helper runs, but Windows Firewall was not told to let it take \
                  the mouse's movements (UDP), so the cursor may not move here: turn the \
                  helper off and on again to try once more",
+            ),
+            Problem::NotInstalled => f.write_str("the input helper is not installed"),
+            Problem::BadFolder => write!(
+                f,
+                "{} is missing, in use, or was not made by an administrator, so the input \
+                 helper does not use it: turn the helper off and on again to make it anew",
+                data_dir().display()
             ),
             Problem::Failed(code) => write!(
                 f,
@@ -441,17 +462,22 @@ fn split_program<'a>(args: &'a [&'a str]) -> (&'a [&'a str], Option<&'a str>) {
     }
 }
 
-/// The `icacls` arguments that leave `dir` and what is made in it to SYSTEM
-/// and Administrators alone: nothing inherited, nothing else granted.
-fn acl_args(dir: &Path) -> Vec<String> {
-    vec![
-        dir.display().to_string(),
-        "/inheritance:r".into(),
-        "/grant:r".into(),
-        "*S-1-5-18:(OI)(CI)F".into(),
-        "/grant:r".into(),
-        "*S-1-5-32-544:(OI)(CI)F".into(),
-    ]
+/// The security the helper's folder is made with, as Windows writes it:
+/// owned by Administrators, nothing inherited (`P`), and all access for
+/// SYSTEM and Administrators alone, to it and what is made in it.
+const DIR_SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+
+/// The exit code of an elevated process that cannot use the helper as it
+/// is: the service is not `registered`, or its folder is not `ours`. Said
+/// before anything is written in that folder, the log included.
+fn unusable(registered: bool, ours: impl FnOnce() -> bool) -> Option<u32> {
+    if !registered {
+        Some(NOT_INSTALLED)
+    } else if !ours() {
+        Some(BAD_FOLDER)
+    } else {
+        None
+    }
 }
 
 /// The folder `id` as Windows has it, not as the environment says, which
@@ -471,7 +497,7 @@ fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
 }
 
 /// The folder of the helper's settings and log.
-fn data_dir() -> PathBuf {
+pub(crate) fn data_dir() -> PathBuf {
     #[cfg(windows)]
     let dir = known_folder(&windows::Win32::UI::Shell::FOLDERID_ProgramData);
     #[cfg(not(windows))]
@@ -552,6 +578,7 @@ fn on_state(running: bool, version: Option<String>, stale: bool, want: &str) -> 
         version,
         other_version,
         stale,
+        bad_folder: false,
     }
 }
 
@@ -621,6 +648,8 @@ pub struct State {
     pub other_version: bool,
     /// The user's settings changed since the helper was given them.
     pub stale: bool,
+    /// The service starts no helper: its folder is missing or a user's.
+    pub bad_folder: bool,
 }
 
 /// Whether the settings `cfg` want the helper: on unless they say
@@ -645,6 +674,9 @@ pub enum Gap {
     NotInstalled,
     /// Wanted, and the UAC prompt to turn it on was declined.
     Declined,
+    /// Turned on, but its service waits for a folder of its own: installing
+    /// it again makes one.
+    BadFolder,
     /// Turned on, but its service does not run.
     Stopped,
     /// Turned on, with another version or build than this program.
@@ -659,6 +691,7 @@ pub fn gap(wanted: bool, s: &State) -> Option<Gap> {
     match (wanted, s.on) {
         (true, false) if s.declined => Some(Gap::Declined),
         (true, false) => Some(Gap::NotInstalled),
+        (true, true) if s.bad_folder => Some(Gap::BadFolder),
         (true, true) if !s.running => Some(Gap::Stopped),
         (true, true) if s.other_version => Some(Gap::OtherVersion),
         (true, true) => None,
@@ -745,14 +778,24 @@ mod win {
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CALL_NOT_IMPLEMENTED, GENERIC_ALL, GetLastError,
-        HANDLE, NO_ERROR, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        HANDLE, LocalFree, NO_ERROR, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+        SE_FILE_OBJECT,
     };
     use windows_sys::Win32::Security::{
         ACL, ACL_REVISION, AddAccessAllowedAce, CreateWellKnownSid, DuplicateTokenEx,
-        InitializeAcl, InitializeSecurityDescriptor, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
-        SecurityImpersonation, SetSecurityDescriptorDacl, SetTokenInformation,
-        TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY,
-        TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary, TokenSessionId, WinLocalSystemSid,
+        InitializeAcl, InitializeSecurityDescriptor, IsWellKnownSid, OWNER_SECURITY_INFORMATION,
+        SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SecurityImpersonation, SetSecurityDescriptorDacl,
+        SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ALL_ACCESS,
+        TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary, TokenSessionId,
+        WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateDirectoryW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        READ_CONTROL,
     };
     use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
     use windows_sys::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
@@ -765,9 +808,10 @@ mod win {
         SERVICE_CONFIG_DESCRIPTION, SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_INTERROGATE,
         SERVICE_CONTROL_SESSIONCHANGE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
         SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_NO_CHANGE,
-        SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
-        SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW,
-        SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
+        SERVICE_PAUSED, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING,
+        SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STOPPED,
+        SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus,
+        StartServiceCtrlDispatcherW, StartServiceW,
     };
     use windows_sys::Win32::System::Threading::{
         CREATE_NO_WINDOW, CreateEventW, CreateProcessAsUserW, GetCurrentProcess,
@@ -865,12 +909,11 @@ mod win {
                 ..State::default()
             };
         }
-        let running = manager(SC_MANAGER_CONNECT)
+        let service = manager(SC_MANAGER_CONNECT)
             .and_then(|m| open_service(&m, SERVICE_QUERY_STATUS))
             .and_then(|svc| query(&svc))
-            .is_ok_and(|st| {
-                st.dwCurrentState == SERVICE_RUNNING || st.dwCurrentState == SERVICE_START_PENDING
-            });
+            .map(|st| st.dwCurrentState);
+        let running = matches!(service, Ok(SERVICE_RUNNING | SERVICE_START_PENDING));
         let stale = crate::config::path()
             .and_then(|p| {
                 let text = agent_text(&p).ok()?;
@@ -882,7 +925,10 @@ mod win {
             crate::install::compared(),
             crate::install::installed_version(),
         );
-        on_state(running, running_version(&program_dir()), stale, &want)
+        State {
+            bad_folder: matches!(service, Ok(SERVICE_PAUSED)),
+            ..on_state(running, running_version(&program_dir()), stale, &want)
+        }
     }
 
     /// Runs this program as `floe service ARGS` through UAC and waits for it.
@@ -1106,15 +1152,30 @@ mod win {
         OK
     }
 
-    /// Sends the output to the helper's log, kept in bounds when `turn`.
-    fn log_to_file(turn: bool) {
-        let log = data_dir().join(AGENT_LOG);
+    /// Opens the log in the helper's folder `dir`, kept in bounds when
+    /// `turn`; `None` when it cannot be, or the folder is not [`ours`]: a
+    /// user's could have a link there to a file only SYSTEM may write.
+    fn open_log(dir: &Path, turn: bool) -> Option<fs::File> {
+        ours(dir).inspect_err(|e| log(e)).ok()?;
+        let log = dir.join(AGENT_LOG);
         if turn && fs::metadata(&log).is_ok_and(|m| m.len() > LOG_LIMIT) {
             let _ = fs::rename(&log, log.with_extension("log.old"));
         }
-        let Ok(f) = fs::File::options().create(true).append(true).open(&log) else {
-            return;
+        fs::File::options()
+            .create(true)
+            .append(true)
+            .open(&log)
+            .ok()
+    }
+
+    /// Sends the output to the helper's log ([`open_log`]). Without it the
+    /// service and the helper run all the same. Whether it was opened.
+    fn log_to_file(turn: bool) -> bool {
+        let dir = data_dir();
+        let Some(f) = open_log(&dir, turn) else {
+            return false;
         };
+        let log = dir.join(AGENT_LOG);
         use std::os::windows::io::IntoRawHandle;
         let h = f.into_raw_handle();
         // SAFETY: the handle stays open for the process.
@@ -1134,6 +1195,7 @@ mod win {
                 SetStdHandle(STD_OUTPUT_HANDLE, std::ptr::null_mut());
             }
         });
+        true
     }
 
     fn log(msg: impl AsRef<str>) {
@@ -1149,9 +1211,15 @@ mod win {
             Ok(e) => e,
             Err(_) => return FAILED,
         };
+        if let Err(e) = stop_service() {
+            log_to_file(false);
+            return done(Err(e));
+        }
+        if let Err(e) = fresh_data_dir() {
+            log(e);
+            return BAD_FOLDER;
+        }
         let r = (|| -> Result<(), String> {
-            stop_service()?;
-            fresh_data_dir()?;
             log_to_file(false);
             log(format!("installing Floe {OWN_VERSION} as the input helper"));
             write_conf(&text)?;
@@ -1164,16 +1232,23 @@ mod win {
         done(r)
     }
 
+    /// [`unusable`], of the service and the folder as they are.
+    fn unusable_now() -> Option<u32> {
+        unusable(registered(), || {
+            ours(&data_dir()).inspect_err(|e| log(e)).is_ok()
+        })
+    }
+
     fn give(from: &Path) -> u32 {
         let text = match agent_text(from) {
             Ok(t) => t,
             Err(r) => return r.code,
         };
+        if let Some(code) = unusable_now() {
+            return code;
+        }
         log_to_file(false);
         let r = (|| -> Result<(), String> {
-            if !data_dir().is_dir() || !registered() {
-                return Err("the input helper is not installed".into());
-            }
             stop_service()?;
             write_conf(&text)?;
             describe_registered();
@@ -1184,11 +1259,11 @@ mod win {
     }
 
     fn replace_program() -> u32 {
+        if let Some(code) = unusable_now() {
+            return code;
+        }
         log_to_file(false);
         let r = (|| -> Result<(), String> {
-            if !registered() {
-                return Err("the input helper is not installed".into());
-            }
             let exe = proto::exe::current_exe().map_err(|e| e.to_string())?;
             let program = fs::read(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
             stop_service()?;
@@ -1286,26 +1361,87 @@ mod win {
     fn fresh_data_dir() -> Result<(), String> {
         let dir = data_dir();
         remove_dir(&dir)?;
-        fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let ok = proto::child::spawn(
-            crate::install::hidden("icacls.exe")
-                .args(acl_args(&dir))
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null()),
-        )
-        .and_then(|mut c| c.wait())
-        .is_ok_and(|s| s.success());
-        if !ok {
-            let _ = fs::remove_dir(&dir);
-            return Err(format!("cannot limit who reads {}", dir.display()));
+        make_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        ours(&dir)
+    }
+
+    /// Makes the folder `dir` with [`DIR_SDDL`] from the start: no user can
+    /// put anything in it, or a junction in its place, before it is limited.
+    /// Fails when something is there.
+    fn make_dir(dir: &Path) -> io::Result<()> {
+        let (path, sddl) = (wide(dir), wide(DIR_SDDL));
+        let mut sd = std::ptr::null_mut();
+        // SAFETY: the strings live through the calls; the descriptor is
+        // freed once, after the folder is made.
+        unsafe {
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let attributes = SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd,
+                bInheritHandle: 0,
+            };
+            let r = if CreateDirectoryW(path.as_ptr(), &attributes) == 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            };
+            LocalFree(sd);
+            r
         }
-        // Made a moment ago and limited only then: anything in it was put
-        // there by someone else in between, and may be theirs.
-        let empty = fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_none());
-        if !empty {
-            let _ = remove_dir(&dir);
+    }
+
+    /// Whether `dir` is a folder, not a junction or another link, owned by
+    /// Administrators or SYSTEM; why not otherwise. All is asked of one
+    /// handle, opened without following a link.
+    fn ours(dir: &Path) -> Result<(), String> {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::windows::io::AsRawHandle;
+        let failed = |e: io::Error| format!("{}: {e}", dir.display());
+        let f = fs::File::options()
+            .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(dir)
+            .map_err(failed)?;
+        let attributes = f.metadata().map_err(failed)?.file_attributes();
+        if attributes & FILE_ATTRIBUTE_DIRECTORY == 0
+            || attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        {
+            return Err(format!("{} is a link or not a folder", dir.display()));
+        }
+        let (mut owner, mut sd) = (std::ptr::null_mut(), std::ptr::null_mut());
+        // SAFETY: the handle is open; the owner points into the descriptor,
+        // which is freed once, after the owner is read.
+        let trusted = unsafe {
+            let e = GetSecurityInfo(
+                f.as_raw_handle(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut sd,
+            );
+            if e != NO_ERROR {
+                return Err(failed(io::Error::from_raw_os_error(e as i32)));
+            }
+            let trusted = !owner.is_null()
+                && (IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0
+                    || IsWellKnownSid(owner, WinLocalSystemSid) != 0);
+            LocalFree(sd);
+            trusted
+        };
+        if !trusted {
             return Err(format!(
-                "something else was put in {} as it was made",
+                "{} is owned by neither Administrators nor SYSTEM",
                 dir.display()
             ));
         }
@@ -1546,7 +1682,8 @@ mod win {
     }
 
     fn set_status(state: u32) {
-        let accepts = if state == SERVICE_RUNNING {
+        let settled = state == SERVICE_RUNNING || state == SERVICE_PAUSED;
+        let accepts = if settled {
             SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE
         } else {
             0
@@ -1558,7 +1695,7 @@ mod win {
             dwWin32ExitCode: NO_ERROR,
             dwServiceSpecificExitCode: 0,
             dwCheckPoint: 0,
-            dwWaitHint: if state == SERVICE_RUNNING || state == SERVICE_STOPPED {
+            dwWaitHint: if settled || state == SERVICE_STOPPED {
                 0
             } else {
                 STOP_WAIT.as_millis() as u32
@@ -1611,11 +1748,10 @@ mod win {
             );
         }
         set_status(SERVICE_START_PENDING);
-        log_to_file(true);
+        let logged = log_to_file(true);
         log(format!("Floe {OWN_VERSION} started"));
         let _ = fs::write(program_dir().join(VERSION_FILE), OWN_VERSION);
-        set_status(SERVICE_RUNNING);
-        supervise();
+        supervise(logged);
         log("stopped");
         set_status(SERVICE_STOPPED);
     }
@@ -1767,8 +1903,20 @@ mod win {
     }
 
     /// Keeps one helper running in the session at the console until the
-    /// service is asked to stop.
-    fn supervise() {
+    /// service is asked to stop; none is started while its folder is not
+    /// [`ours`]. The service says it runs, or that it is paused while it
+    /// waits for the folder: the user's client leaves input to the helper
+    /// only while the service runs. `logged`: the log is open.
+    fn supervise(mut logged: bool) {
+        let state_for = |ready| {
+            if ready {
+                SERVICE_RUNNING
+            } else {
+                SERVICE_PAUSED
+            }
+        };
+        let mut ready = ours(&data_dir()).is_ok();
+        set_status(state_for(ready));
         let events = [STOP.load(Ordering::Acquire), WAKE.load(Ordering::Acquire)];
         let mut agent: Option<Agent> = None;
         let mut delay = Duration::from_secs(1);
@@ -1805,6 +1953,23 @@ mod win {
                     a.stop();
                 } else {
                     agent = Some(a);
+                }
+            }
+            if agent.is_none() {
+                let folder = ours(&data_dir());
+                if folder.is_ok() != ready {
+                    ready = folder.is_ok();
+                    if ready && !logged {
+                        logged = log_to_file(false);
+                    }
+                    log(match folder {
+                        Ok(()) => "the helper's folder can be used again".to_string(),
+                        Err(e) => format!("{e}: starting no helper until it is installed again"),
+                    });
+                    set_status(state_for(ready));
+                }
+                if !ready {
+                    continue;
                 }
             }
             // No session at the console: one is being switched to.
@@ -1916,6 +2081,14 @@ mod win {
 
     // ---- The helper ----
 
+    /// The helper's settings in its folder `dir`, read only when that is
+    /// [`ours`]: a user's could name any server, which would then put input
+    /// in as SYSTEM.
+    fn read_conf(dir: &Path) -> Result<crate::config::Config, String> {
+        ours(dir)?;
+        crate::config::load(&dir.join(AGENT_CONF)).map_err(String::from)
+    }
+
     /// `floe agent [event]`: the helper, as the service starts it, and the
     /// event the service asks it to end with (see [`StopEvent`]).
     pub fn agent() -> ExitCode {
@@ -1934,7 +2107,7 @@ mod win {
             }
         };
         let path = data_dir().join(AGENT_CONF);
-        let file = crate::config::load(&path).map_err(String::from);
+        let file = read_conf(&data_dir());
         if let Ok(f) = &file
             && f.role.as_deref() == Some("server")
         {
@@ -1985,6 +2158,139 @@ mod win {
     mod tests {
         use super::*;
         use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+        /// A path in the temporary folder where nothing is yet.
+        fn free(name: &str) -> PathBuf {
+            let dir =
+                std::env::temp_dir().join(format!("floe-service-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            dir
+        }
+
+        /// Whether this process may make a folder Administrators own.
+        fn as_administrator() -> bool {
+            manager(SC_MANAGER_ALL_ACCESS).is_ok()
+        }
+
+        #[test]
+        fn a_folder_made_is_ours_and_what_was_there_is_not_taken() {
+            let dir = free("made");
+            if !as_administrator() {
+                assert!(make_dir(&dir).is_err(), "not without its owner");
+                eprintln!("skipped: not run as administrator");
+                return;
+            }
+            make_dir(&dir).unwrap();
+            ours(&dir).unwrap();
+            fs::write(dir.join(AGENT_CONF), "x").unwrap();
+            let again = make_dir(&dir).unwrap_err();
+            assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn a_junction_is_not_ours() {
+            let (to, link) = (free("to"), free("junction"));
+            fs::create_dir(&to).unwrap();
+            let made = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .args([&link, &to])
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+            let said = ours(&link);
+            // Taken away as itself: what it points at stays.
+            fs::write(to.join("kept"), "x").unwrap();
+            remove_dir(&link).unwrap();
+            assert!(!link.exists() && to.join("kept").exists());
+            fs::remove_dir_all(&to).unwrap();
+            assert!(said.unwrap_err().contains("is a link"));
+            assert!(ours(&link).is_err(), "nothing there");
+        }
+
+        #[test]
+        fn a_folder_of_a_user_is_not_ours() {
+            if as_administrator() {
+                eprintln!("skipped: what an administrator makes is Administrators'");
+                return;
+            }
+            let dir = free("user");
+            fs::create_dir(&dir).unwrap();
+            let said = ours(&dir);
+            fs::remove_dir(&dir).unwrap();
+            assert!(said.unwrap_err().contains("is owned by neither"));
+        }
+
+        #[test]
+        fn the_helpers_settings_are_read_only_in_a_folder_of_ours() {
+            let dir = free("read-conf");
+            if as_administrator() {
+                make_dir(&dir).unwrap();
+            } else {
+                fs::create_dir(&dir).unwrap();
+            }
+            fs::write(dir.join(AGENT_CONF), "role = server\n").unwrap();
+            let role = read_conf(&dir).map(|c| c.role);
+            fs::remove_dir_all(&dir).unwrap();
+            // What an administrator makes is ours, what a user makes is not.
+            if as_administrator() {
+                assert_eq!(role, Ok(Some("server".to_string())));
+            } else {
+                assert!(role.unwrap_err().contains("is owned by neither"));
+            }
+        }
+
+        #[test]
+        fn a_log_is_opened_only_in_a_folder_of_ours() {
+            let (dir, to) = (free("log"), free("log-to"));
+            let log = dir.join(AGENT_LOG);
+            fs::create_dir(&to).unwrap();
+            let link = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .args([&dir, &to])
+                .output()
+                .unwrap();
+            assert!(link.status.success(), "{link:?}");
+            let through = open_log(&dir, true).is_some();
+            let written = to.join(AGENT_LOG).exists();
+            remove_dir(&dir).unwrap();
+            fs::remove_dir_all(&to).unwrap();
+            assert!(!through && !written, "through a junction");
+
+            if as_administrator() {
+                make_dir(&dir).unwrap();
+            } else {
+                fs::create_dir(&dir).unwrap();
+            }
+            // Past the bound: turning the log would rename it.
+            let long = fs::File::create(&log).unwrap();
+            long.set_len(LOG_LIMIT + 1).unwrap();
+            drop(long);
+            let opened = open_log(&dir, true).is_some();
+            let turned = log.with_extension("log.old").exists();
+            fs::remove_dir_all(&dir).unwrap();
+            // What an administrator makes is ours, what a user makes is not.
+            assert_eq!((opened, turned), (as_administrator(), as_administrator()));
+        }
+
+        /// Only where no helper is installed: one there would be stopped.
+        #[test]
+        fn without_the_helper_nothing_is_written_in_its_folder() {
+            let dir = data_dir();
+            if registered() || fs::create_dir(&dir).is_err() {
+                eprintln!("skipped: the helper, or its folder, is there");
+                return;
+            }
+            let conf = free("conf");
+            fs::write(&conf, "role = server\n").unwrap();
+            let codes = (give(&conf), replace_program());
+            let empty = fs::read_dir(&dir).unwrap().next().is_none();
+            fs::remove_file(&conf).unwrap();
+            let _ = fs::remove_file(dir.join(AGENT_LOG));
+            fs::remove_dir(&dir).unwrap();
+            assert!(empty, "nothing is written");
+            assert_eq!(codes, (NOT_INSTALLED, NOT_INSTALLED));
+        }
 
         /// Whether this process runs as SYSTEM.
         fn as_system() -> bool {
@@ -2087,6 +2393,15 @@ mod tests {
         assert_eq!(gap(true, &declined), Some(Gap::Declined));
         assert_eq!(gap(true, &runs), None);
         assert_eq!(gap(true, &stopped), Some(Gap::Stopped));
+        // Waiting for its folder, whatever else: only installing it again
+        // helps.
+        let waits = State {
+            bad_folder: true,
+            other_version: true,
+            ..stopped.clone()
+        };
+        assert_eq!(gap(true, &waits), Some(Gap::BadFolder));
+        assert_eq!(gap(false, &waits), Some(Gap::StillOn));
         // Installing again starts it and puts this program in place.
         let both = State {
             other_version: true,
@@ -2375,15 +2690,28 @@ mod tests {
 
     #[test]
     fn the_helpers_folder_is_for_system_and_administrators_alone() {
-        let args = acl_args(Path::new(r"C:\ProgramData\floe"));
-        assert_eq!(args[0], r"C:\ProgramData\floe");
-        assert!(args.contains(&"/inheritance:r".to_string()));
-        let granted: Vec<&str> = args
-            .windows(2)
-            .filter(|w| w[0] == "/grant:r")
-            .map(|w| w[1].as_str())
-            .collect();
-        assert_eq!(granted, ["*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"]);
+        let aces = DIR_SDDL
+            .strip_prefix("O:BAD:P")
+            .expect("owned by Administrators, nothing inherited");
+        let granted: Vec<&str> = aces.trim_matches(['(', ')']).split(")(").collect();
+        assert_eq!(granted, ["A;OICI;FA;;;SY", "A;OICI;FA;;;BA"]);
+    }
+
+    #[test]
+    fn the_helper_is_used_only_registered_and_with_a_folder_of_ours() {
+        assert_eq!(unusable(true, || true), None);
+        assert_eq!(unusable(true, || false), Some(BAD_FOLDER));
+        assert_eq!(
+            unusable(false, || panic!("no folder to look at")),
+            Some(NOT_INSTALLED)
+        );
+        // Told without the log, which is not written then.
+        for code in [NOT_INSTALLED, BAD_FOLDER] {
+            let p = Problem::of_exit(code).unwrap();
+            assert!(!matches!(p, Problem::Failed(_)), "{p:?}");
+            assert!(!went(&Err(p.clone())));
+            assert!(!p.to_string().contains(AGENT_LOG), "{p}");
+        }
     }
 
     #[test]
