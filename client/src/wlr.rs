@@ -670,9 +670,16 @@ struct Wheel {
 impl Wheel {
     /// Adds a scroll (120 per notch, positive = down / right, as
     /// [`Op::Scroll`]) and returns the whole notches to send per axis, (x, y).
-    /// What is left over waits for the next scroll.
+    /// What is left over waits for the next scroll the same way: part of a
+    /// notch sent as a continuous scroll goes 1.5 times as far in Qt, GTK 3
+    /// and Xwayland and runs a wheel binding of Sway each time. A turn the
+    /// other way starts anew, as in the kernel and wlroots, or what is left
+    /// would swallow its first notch.
     fn notches(&mut self, dx: i32, dy: i32) -> (i32, i32) {
         let take = |rest: &mut i32, d: i32| {
+            if rest.signum() == -d.signum() {
+                *rest = 0;
+            }
             *rest = rest.saturating_add(d);
             let n = *rest / NOTCH;
             *rest -= n * NOTCH;
@@ -1566,6 +1573,10 @@ xkb_symbols \"pc_de_inet(evdev)\" {
         assert_eq!(w, Wheel { x: 0, y: 30 });
         assert_eq!(w.notches(0, -100), (0, 0));
         assert_eq!(w.notches(0, -60), (0, -1));
+        // The other way what is left does not count; each axis on its own.
+        assert_eq!(w.notches(180, 180), (1, 1));
+        assert_eq!(w.notches(0, -120), (0, -1));
+        assert_eq!(w, Wheel { x: 60, y: 0 });
     }
 
     #[test]
@@ -1637,6 +1648,9 @@ xkb_symbols \"pc_de_inet(evdev)\" {
         times: Vec<u32>,
         /// Bytes of input requests read.
         bytes: usize,
+        /// The pointer requests that scroll, `frame` among them (opcodes 3
+        /// to 7), with their arguments.
+        scroll: Vec<(u32, Vec<u32>)>,
     }
 
     /// Input that reached the compositor.
@@ -1679,6 +1693,10 @@ xkb_symbols \"pc_de_inet(evdev)\" {
             let interface = self.objects.get(&object).cloned().unwrap_or_default();
             if ["pointer", "keyboard"].contains(&interface.as_str()) {
                 self.bytes += 8 + args.len();
+            }
+            if interface == "pointer" && (3..=7).contains(&opcode) {
+                let args = (0..args.len() / 4).map(|i| word(args, i)).collect();
+                self.scroll.push((opcode, args));
             }
             match (interface.as_str(), opcode) {
                 ("wl_display", 0) => self.event(word(args, 0), 0, &[0; 4]),
@@ -1780,6 +1798,7 @@ xkb_symbols \"pc_de_inet(evdev)\" {
                 got: Vec::new(),
                 times: Vec::new(),
                 bytes: 0,
+                scroll: Vec::new(),
             };
             while !made2.load(Ordering::Acquire) {
                 c.read(Duration::from_millis(10));
@@ -1975,6 +1994,65 @@ xkb_symbols \"pc_de_inet(evdev)\" {
         }
         drop(cmds);
         thread.join().unwrap();
+    }
+
+    /// The requests for a wheel: whole notches as steps, parts of one once
+    /// they fill it, and the first notch the other way whatever is left.
+    #[test]
+    fn the_wheel_is_sent_as_steps() {
+        const FRAME: u32 = 4;
+        const AXIS_SOURCE: u32 = 5;
+        const AXIS_DISCRETE: u32 = 7;
+        let _threads = threads();
+        let Some((mut inj, mut comp, _events)) = injector() else {
+            return;
+        };
+        inj.apply(&mut vec![Cmd::Enter { x: 5, y: 5 }]).unwrap();
+        comp.read(Duration::from_millis(20));
+        let notch = |axis: u32, n: i32| vec![AXIS_DISCRETE, axis, (n * 15 * 256) as u32, n as u32];
+        let mut turns = vec![
+            (0, -120, vec![notch(0, 1)]),
+            (0, 120, vec![notch(0, -1)]),
+            (0, 360, vec![notch(0, -3)]),
+            (120, 0, vec![notch(1, 1)]),
+            (-240, 0, vec![notch(1, -2)]),
+            (120, -240, vec![notch(0, 2), notch(1, 1)]),
+        ];
+        for (dx, dy, want) in [(0, -15, notch(0, 1)), (15, 0, notch(1, 1))] {
+            turns.extend(vec![(dx, dy, vec![]); 7]);
+            turns.push((dx, dy, vec![want]));
+        }
+        turns.extend([
+            (0, -180, vec![notch(0, 1)]),
+            (0, 120, vec![notch(0, -1)]),
+            (-180, 0, vec![notch(1, -1)]),
+            (120, 0, vec![notch(1, 1)]),
+        ]);
+        for (i, (dx, dy, steps)) in turns.into_iter().enumerate() {
+            comp.scroll.clear();
+            // Positive dy is up, as the server sends it.
+            inj.apply(&mut vec![Cmd::Wheel { dx, dy }]).unwrap();
+            comp.read(Duration::from_millis(20));
+            let mut want = Vec::new();
+            if !steps.is_empty() {
+                want.push(vec![AXIS_SOURCE, 0]);
+                want.extend(steps);
+                want.push(vec![FRAME]);
+            }
+            let got: Vec<Vec<u32>> = comp
+                .scroll
+                .drain(..)
+                .map(|(opcode, mut args)| {
+                    if opcode == AXIS_DISCRETE {
+                        // The time.
+                        args.remove(0);
+                    }
+                    args.insert(0, opcode);
+                    args
+                })
+                .collect();
+            assert_eq!(got, want, "{i}: {dx} {dy}");
+        }
     }
 
     #[test]

@@ -318,10 +318,15 @@ struct Wheel {
 impl Wheel {
     /// Adds a scroll (120 per notch, positive = down / right, as [`Op::Scroll`])
     /// and returns the X buttons to click, one per whole notch: 4 up, 5 down,
-    /// 6 left, 7 right. What is left over waits for the next scroll.
+    /// 6 left, 7 right. What is left over waits for the next scroll the same
+    /// way; a turn the other way starts anew, as in the kernel, or what is
+    /// left would swallow its first notch.
     fn clicks(&mut self, dx: i32, dy: i32) -> Vec<u8> {
         let mut out = Vec::new();
         for (rest, d, less, more) in [(&mut self.y, dy, 4u8, 5u8), (&mut self.x, dx, 6, 7)] {
+            if rest.signum() == -d.signum() {
+                *rest = 0;
+            }
             *rest = rest.saturating_add(d);
             while *rest >= NOTCH {
                 *rest -= NOTCH;
@@ -684,6 +689,27 @@ mod tests {
         assert_eq!(w.clicks(0, 60), vec![5]);
         assert_eq!(w.clicks(0, -50), Vec::<u8>::new());
         assert_eq!(w, Wheel { x: 0, y: -50 });
+    }
+
+    #[test]
+    fn a_notch_the_other_way_clicks_whatever_is_left() {
+        let mut w = Wheel::default();
+        for (dx, dy, want) in [
+            (0, 180, vec![5]),
+            (0, -120, vec![4]),
+            (-180, 0, vec![6]),
+            (120, 0, vec![7]),
+            // What is left goes on the same way, and each axis on its own.
+            (60, 60, vec![]),
+            (0, 60, vec![5]),
+            (60, -15, vec![7]),
+        ] {
+            assert_eq!(w.clicks(dx, dy), want, "{dx} {dy}");
+        }
+        assert_eq!(w, Wheel { x: 0, y: -15 });
+        for i in 1..8 {
+            assert_eq!(w.clicks(0, -15), if i == 7 { vec![4] } else { vec![] });
+        }
     }
 
     #[test]
