@@ -4753,8 +4753,11 @@ where
             }
             let _ = old.socket.shutdown(std::net::Shutdown::Both);
             // Its place, and the cursor on it, are left for the newer
-            // connection ([`Hub::seat`]).
+            // connection ([`Hub::seat`]). A drag of files is not: its
+            // `Event::Gone` finds it taken out already.
+            let old = old.id;
             self.take_out(i, again);
+            self.relays_gone(old);
         }
         let on_takeover = lock(&ON_TAKEOVER).clone();
         if let (Some((from, old_name)), Some(tell)) = (from, on_takeover) {
@@ -7177,6 +7180,42 @@ mod tests {
         // The capture's thread ends as its script does, letting go of nothing.
         two.script = mpsc::channel().0;
         stopped.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn a_client_that_connects_again_ends_the_drag_relayed_from_it_once() {
+        let two = two_clients("rejoin-source", true, true);
+        let id = two.relayed_to_b();
+        none_within(&two.b, 300, |m| matches!(m, Msg::DragCancel { .. }));
+        let (_a, _) = hello_session(two.addr, "a", 1920, 1080);
+        wait_got(&two.b, 8, |m| {
+            (m == Msg::DragCancel { transfer_id: id }).then_some(())
+        });
+        // Nor again as the older session ends.
+        none_within(&two.b, 1000, |m| matches!(m, Msg::DragCancel { .. }));
+    }
+
+    #[test]
+    fn a_client_that_connects_again_ends_the_drag_relayed_to_it_once() {
+        let two = two_clients("rejoin-target", true, true);
+        let id = two.relayed_to_b();
+        none_within(&two.a, 300, |m| matches!(m, Msg::DragCancel { .. }));
+        let (_b, _) = hello_session(two.addr, "b", 1920, 1080);
+        wait_got(&two.a, 8, |m| {
+            (m == Msg::DragCancel { transfer_id: id }).then_some(())
+        });
+        none_within(&two.a, 1000, |m| matches!(m, Msg::DragCancel { .. }));
+    }
+
+    #[test]
+    fn a_client_that_connects_again_ends_its_drop_on_the_server_once() {
+        let two = two_clients("rejoin-sink", true, true);
+        let sunk = with_sink(&two);
+        two.press_on_a();
+        let id = two.drag_off_a(0, "dragged.txt", -100);
+        let (_a, _) = hello_session(two.addr, "a", 1920, 1080);
+        assert_eq!(sunk.recv_timeout(Duration::from_secs(8)), Ok((id, None)));
+        assert!(sunk.recv_timeout(Duration::from_secs(1)).is_err());
     }
 
     #[test]
