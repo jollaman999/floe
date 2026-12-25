@@ -453,6 +453,9 @@ struct Active {
     id: u64,
     drag: bool,
     stop: Option<Stop>,
+    /// The bytes that went out of it and, while it waits for a slot, of the
+    /// copies it waits for.
+    moved: u64,
 }
 
 #[derive(Default)]
@@ -1463,6 +1466,16 @@ impl Files {
         *lock(&self.shared.link) = Some(link);
     }
 
+    /// While copy `id` is queued or not all written to the channel: a count
+    /// that grows as it gets on (see [`Active::moved`]).
+    pub fn sending(&self, id: u64) -> Option<u64> {
+        let out = lock(&self.shared.out);
+        match out.active.iter().find(|a| a.id == id) {
+            Some(a) => Some(a.moved),
+            None => out.queue.iter().any(|q| q.id == id).then_some(0),
+        }
+    }
+
     /// Whether the copies sent are paced ([`Files::set_paced`]).
     pub fn paced(&self) -> bool {
         self.shared.paced.load(Ordering::Acquire)
@@ -2291,6 +2304,8 @@ struct Going {
     small: bool,
     /// Has a slot: its pieces go.
     running: bool,
+    /// See [`Active::moved`].
+    moved: u64,
     /// Could not open a file for too many open files: tries again then.
     retry: Option<Instant>,
     logged: Tenths,
@@ -2447,6 +2462,7 @@ fn take_work(s: &Shared, stop: &AtomicBool, wait: Option<Duration>) -> Option<Wo
                 id: q.id,
                 drag: q.drag,
                 stop: None,
+                moved: 0,
             });
             w.start.push(q);
         }
@@ -2625,6 +2641,11 @@ fn send_all(
             out.slots = slots.now;
             out.running = going.iter().filter(|g| g.running && !g.small).count();
             out.running_small = going.iter().filter(|g| g.running && g.small).count();
+            for a in out.active.iter_mut() {
+                if let Some(g) = going.iter().find(|g| g.out.id() == a.id) {
+                    a.moved = g.moved;
+                }
+            }
             #[cfg(test)]
             {
                 out.peak.0 = out.peak.0.max(out.running);
@@ -2683,12 +2704,18 @@ fn send_all(
             blocked += t.elapsed();
             r
         });
-        slots.sent(g.out.sent() - before, blocked);
+        let n = g.out.sent() - before;
+        slots.sent(n, blocked);
         let at = Instant::now();
-        pacer.sent(g.out.sent() - before, blocked, at);
+        pacer.sent(n, blocked, at);
         if let Some(l) = &link {
-            l.sent(part, g.out.sent() - before, blocked, at);
+            l.sent(part, n, blocked, at);
         }
+        g.moved += n;
+        for g in going.iter_mut().filter(|g| !g.running) {
+            g.moved += n;
+        }
+        let g = &mut going[i];
         match r {
             Ok(Step::More) => {
                 let sent = g.out.sent();
@@ -2845,6 +2872,7 @@ fn going(out: Outgoing, total: u64) -> Going {
         total,
         small: total < SMALL,
         running: false,
+        moved: 0,
         retry: None,
         logged: Tenths::default(),
         started: Instant::now(),
@@ -3080,6 +3108,7 @@ pub(crate) mod tests {
             id: 2,
             drag: true,
             stop: None,
+            moved: 0,
         });
         lock(&f.shared.incoming)
             .copies
@@ -3658,6 +3687,51 @@ pub(crate) mod tests {
                 }
                 _ => continue,
             }
+        }
+    }
+
+    #[test]
+    fn a_copy_going_out_gets_on_by_its_own_bytes_or_those_it_waits_for() {
+        let t = TempDir::new("moved");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        let (a, _a_rx, b, _b_rx) = pair(&t);
+        lock(&a.shared.out).fixed_slots = Some(1);
+        let big = |name: &str| {
+            let p = src.join(name);
+            let f = fs::File::create(&p).unwrap();
+            f.set_len(1 << 30).unwrap();
+            p
+        };
+        assert_eq!(a.sending(1), None);
+        assert!(a.send_as(1, vec![big("one.bin")]));
+        receiving_other_than(&b, None);
+        assert!(a.send_as(2, vec![big("two.bin")]));
+        let two = |more: u64| {
+            let until = Instant::now() + Duration::from_secs(10);
+            while a.sending(2).is_none_or(|n| n <= more) {
+                assert!(Instant::now() < until, "{:?}", a.sending(2));
+                thread::sleep(Duration::from_millis(5));
+            }
+            a.sending(2).unwrap()
+        };
+        // It has no slot: the first one's bytes count.
+        let n = two(0);
+        assert!(two(n) > n);
+        assert!(a.sending(1) > a.sending(2));
+        // With its slot, its own do.
+        a.cancel_sending(1);
+        let until = Instant::now() + Duration::from_secs(10);
+        while a.sending(1).is_some() {
+            assert!(Instant::now() < until);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let n = two(n);
+        assert!(two(n) > n);
+        a.cancel_sending(2);
+        while a.sending(2).is_some() {
+            assert!(Instant::now() < until + Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(5));
         }
     }
 

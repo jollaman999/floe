@@ -917,6 +917,13 @@ impl FileShare {
         Quitting(closed)
     }
 
+    /// [`Files::sending`] of copy `id` to the client of `session`. Takes no
+    /// reference to a file copy, as [`FileShare::any_attached`].
+    pub(crate) fn sending(&self, session: u64, id: u64) -> Option<u64> {
+        let p = lock(&self.peers);
+        p.files.get(&session).and_then(|f| f.sending(id))
+    }
+
     /// Closes every file channel.
     pub(crate) fn close_all(&self) {
         let all: Vec<Arc<Files>> = lock(&self.peers).files.drain().map(|(_, f)| f).collect();

@@ -258,6 +258,20 @@ const HANG: Duration = Duration::from_millis(500);
 const QUIET: Duration = Duration::from_millis(400);
 /// See [`Hub::drag_held_up`].
 const DRAG_END_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+/// How long nothing more of the files of a drag, with its buttons up, comes in
+/// here or is written to the client's file channel, while some of them still
+/// has to, before it is called off (see [`Hub::drag_held_up`]). A client that
+/// hears nothing of them gives up on its own after [`clip::files::STALL`],
+/// half of this.
+const DRAG_STILL: Duration = if cfg!(test) {
+    Duration::from_secs(8)
+} else {
+    clip::files::STALL.saturating_mul(2)
+};
+/// [`DRAG_STILL`] once all of them is written: the server does not see how the
+/// client takes what the buffers on the way hold, several MB, which a slow
+/// network or disk may take minutes for.
+const DRAG_TAIL: Duration = Duration::from_secs(if cfg!(test) { 20 } else { 600 });
 /// Longest a quit waits for the file channels to close before it says Bye:
 /// closed before, their copies are told as dropped for the quit, not for a
 /// lost connection.
@@ -3607,6 +3621,22 @@ struct Dragging {
     /// Since when nothing but the client holds it up: the files are there
     /// and its buttons up.
     since: Option<Instant>,
+    /// How far its files are, and since when, with its buttons up.
+    still: Option<(Moved, Instant)>,
+}
+
+/// How far the files of a drag are on their way to the client it went to, as
+/// the server sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Moved {
+    /// Coming in from the client the drag came from ([`Stage::Coming`]).
+    Coming,
+    /// Not all written to the client: [`clip::files::Files::sending`].
+    Writing(u64),
+    /// All written.
+    Written,
+    /// They do not go there any more: the drag went on with the cursor.
+    Elsewhere,
 }
 
 /// A connected client as the hub keeps it.
@@ -4209,10 +4239,15 @@ where
     /// Relayed copy `id` is coming in: a drop on the server hears how, so
     /// that it can go before the copy is in. A drag to a client is known
     /// here by then (see [`Relay::to`]).
-    fn relay_coming(&self, f: clip::files::Finished) {
+    fn relay_coming(&mut self, f: clip::files::Finished) {
         let clip::files::Finished::Receiving { id, .. } = &f else {
             return;
         };
+        for d in self.members.iter_mut().filter_map(|m| m.dragging.as_mut()) {
+            if d.transfer == *id {
+                d.still = None;
+            }
+        }
         let Some(relay) = self.relay(*id) else {
             return;
         };
@@ -5276,30 +5311,107 @@ where
 
     /// Calls the drag off that session `id` has the input for, once its
     /// files are there and its buttons up for [`DRAG_END_WAIT`] and it is
-    /// not over all the same; whether it did.
+    /// not over all the same, or once its files did not get on for
+    /// [`DRAG_STILL`] ([`DRAG_TAIL`]) with its buttons up; whether it did.
     fn drag_held_up(&mut self, id: u64) -> bool {
         let holds = self.pressed.iter().any(|p| p.session == id && p.button());
+        let drag = self.members.iter().find(|m| m.id == id);
+        let Some(moved) = drag
+            .and_then(|m| m.dragging.as_ref())
+            .map(|d| self.moved(id, d.transfer))
+        else {
+            return false;
+        };
         let Some(m) = self.members.iter_mut().find(|m| m.id == id) else {
             return false;
         };
         let Some(d) = &mut m.dragging else {
             return false;
         };
-        if holds || !d.ended {
+        if holds {
             d.since = None;
+            d.still = None;
             return false;
         }
-        if d.since.get_or_insert_with(Instant::now).elapsed() < DRAG_END_WAIT {
-            return false;
+        let (transfer_id, ended) = (d.transfer, d.ended);
+        if ended {
+            if d.since.get_or_insert_with(Instant::now).elapsed() < DRAG_END_WAIT {
+                return false;
+            }
+            log!(
+                "client {:?}: the drag of copy {transfer_id:016x} does not end there: called off",
+                m.name
+            );
+        } else {
+            let most = match moved {
+                Moved::Written => DRAG_TAIL,
+                _ => DRAG_STILL,
+            };
+            match d.still {
+                Some((was, at)) if was == moved => {
+                    if at.elapsed() < most {
+                        return false;
+                    }
+                }
+                _ => {
+                    d.still = Some((moved, Instant::now()));
+                    return false;
+                }
+            }
+            log!(
+                "client {:?}: the files of dragged copy {transfer_id:016x} did not get on for {} s ({moved:?}): called off",
+                m.name,
+                most.as_secs()
+            );
         }
-        let transfer_id = d.transfer;
-        log!(
-            "client {:?}: the drag of copy {transfer_id:016x} does not end there: called off",
-            m.name
-        );
         m.dragging = None;
         let _ = m.tx.send(Event::Send(Msg::DragCancel { transfer_id }));
+        if !ended {
+            self.stop_dragged(id, transfer_id);
+        }
         true
+    }
+
+    /// How far the files of the drag of copy `id` are on their way to the
+    /// client of `session`.
+    fn moved(&self, session: u64, id: u64) -> Moved {
+        if self.left.contains(&(id, session)) {
+            return Moved::Elsewhere;
+        }
+        if self
+            .relay(id)
+            .is_some_and(|r| r.to == Some(session) && r.stage == Stage::Coming)
+        {
+            return Moved::Coming;
+        }
+        match self.files.as_ref().and_then(|f| f.sending(session, id)) {
+            Some(n) => Moved::Writing(n),
+            None => Moved::Written,
+        }
+    }
+
+    /// Stops the files of the drag of copy `id`, called off on the client of
+    /// `session` it went to, where they come from. One that went on from
+    /// there with the cursor has them go where it went: they stay.
+    fn stop_dragged(&mut self, session: u64, id: u64) {
+        if self.left.contains(&(id, session)) {
+            return;
+        }
+        if self
+            .kept
+            .as_ref()
+            .is_some_and(|k| k.id == id && k.to == session)
+        {
+            self.let_go_of_kept();
+        }
+        if self.relay(id).is_some_and(|r| r.to == Some(session)) {
+            self.call_off_relay(id, true, false);
+        } else if self.drag.end(id) {
+            if let Some(f) = self.files.as_ref().and_then(|f| f.of(session)) {
+                f.cancel_sending(id);
+            }
+            self.drag.end_local();
+        }
     }
 
     /// Sends a motion that moves nothing to session `id`, an input helper
@@ -5351,6 +5463,7 @@ where
             transfer,
             ended: false,
             since: None,
+            still: None,
         });
         self.seat_of(id);
         self.shared.live.caught_up(id);
@@ -8528,6 +8641,196 @@ mod tests {
     }
 
     #[test]
+    fn a_drop_whose_files_stop_coming_gives_the_input_back() {
+        let two = two_clients("helped-drag-no-files", false, true);
+        let (helper, _say, _socket) = helper_of_a(&two);
+        let id = two.drag_onto_a("one.txt");
+        two.script.send(Input::Button(BUTTON_LEFT, false)).unwrap();
+        let since = Instant::now();
+        // Neither FilesIn nor DragDone comes.
+        let (at, ()) = wait_got(&two.a, 40, |m| {
+            (m == Msg::DragCancel { transfer_id: id }).then_some(())
+        });
+        assert!(at - since > Duration::from_secs(16), "{:?}", at - since);
+        thread::sleep(Duration::from_millis(200));
+        two.script.send(Input::Key(0x41, 0x1E, true)).unwrap();
+        let got = input_of(&helper, 200);
+        assert_eq!(got.last(), Some(&key(30, true)), "{got:?}");
+    }
+
+    #[test]
+    fn a_drop_whose_files_come_slowly_is_called_off_only_once_they_stop() {
+        let two = two_clients("helped-drag-crawls", false, false);
+        let mut files = raw_file_channel(two.addr, two.a_id);
+        wait_for("a's file channel", || {
+            lock(&FILES_TAKEN).contains(&two.a_id)
+        });
+        let (_helper, _say, _socket) = helper_of_a(&two);
+        std::fs::File::create(two.src.join("big.bin"))
+            .and_then(|f| f.set_len(1 << 30))
+            .unwrap();
+        two.script
+            .send(Input::Drag(vec![two.src.join("big.bin")]))
+            .unwrap();
+        two.script.send(Input::Local(1919, 300)).unwrap();
+        let (_, id) = wait_got(&two.a, 5, |m| match m {
+            Msg::DragFiles { transfer_id, .. } => Some(transfer_id),
+            _ => None,
+        });
+        two.script.send(Input::Button(BUTTON_LEFT, false)).unwrap();
+        // Read slowly, for longer than a drop whose files stopped waits.
+        let cancel = Msg::DragCancel { transfer_id: id };
+        let since = Instant::now();
+        let mut read = 0;
+        while since.elapsed() < Duration::from_secs(11) {
+            if let Msg::FileChunk { data, .. } = files.recv().unwrap() {
+                read += data.len();
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(read < 1 << 30, "all of it came: {read}");
+        assert!(!input_of(&two.a, 0).contains(&cancel));
+        let stopped = Instant::now();
+        let (at, ()) = wait_got(&two.a, 20, |m| (m == cancel).then_some(()));
+        assert!(at - stopped > Duration::from_secs(6), "{:?}", at - stopped);
+    }
+
+    #[test]
+    fn a_drop_is_not_called_off_while_the_client_reads_what_was_written() {
+        let two = two_clients("helped-drag-tail", false, false);
+        let mut files = raw_file_channel(two.addr, two.a_id);
+        wait_for("a's file channel", || {
+            lock(&FILES_TAKEN).contains(&two.a_id)
+        });
+        let (_helper, _say, _socket) = helper_of_a(&two);
+        let size = 40 * proto::FILE_CHUNK_MAX as u64;
+        std::fs::File::create(two.src.join("tail.bin"))
+            .and_then(|f| f.set_len(size))
+            .unwrap();
+        two.script
+            .send(Input::Drag(vec![two.src.join("tail.bin")]))
+            .unwrap();
+        two.script.send(Input::Local(1919, 300)).unwrap();
+        let (_, id) = wait_got(&two.a, 5, |m| match m {
+            Msg::DragFiles { transfer_id, .. } => Some(transfer_id),
+            _ => None,
+        });
+        two.script.send(Input::Button(BUTTON_LEFT, false)).unwrap();
+        // All of it fits the buffers, and is read for longer than files
+        // still to be written may stand still.
+        let since = Instant::now();
+        let mut read = 0;
+        while read < size {
+            if let Msg::FileChunk { data, .. } = files.recv().unwrap() {
+                read += data.len() as u64;
+                thread::sleep(Duration::from_millis(300));
+            }
+        }
+        assert!(since.elapsed() > DRAG_STILL + Duration::from_secs(2));
+        let cancel = Msg::DragCancel { transfer_id: id };
+        assert!(!input_of(&two.a, 0).contains(&cancel));
+    }
+
+    #[test]
+    fn a_drag_gone_on_to_b_keeps_its_files_when_a_is_given_up_on() {
+        let two = two_clients("helped-drag-went-on", false, true);
+        let mut files = raw_file_channel(two.addr, two.b_id);
+        thread::sleep(Duration::from_millis(500));
+        let (_helper, _say, _socket) = helper_of_a(&two);
+        std::fs::File::create(two.src.join("big.bin"))
+            .and_then(|f| f.set_len(1 << 30))
+            .unwrap();
+        two.script
+            .send(Input::Drag(vec![two.src.join("big.bin")]))
+            .unwrap();
+        two.script.send(Input::Local(1919, 300)).unwrap();
+        let (_, id) = wait_got(&two.a, 5, |m| match m {
+            Msg::DragFiles { transfer_id, .. } => Some(transfer_id),
+            _ => None,
+        });
+        // On to b, the button held; a never says its drag is over.
+        two.script.send(Input::Raw(3000, 0)).unwrap();
+        wait_got(&two.b, 5, |m| {
+            matches!(m, Msg::DragFiles { transfer_id, .. } if transfer_id == id).then_some(())
+        });
+        two.script.send(Input::Button(BUTTON_LEFT, false)).unwrap();
+        let cancel = Msg::DragCancel { transfer_id: id };
+        // The one that lets go of it on a as it goes on.
+        wait_got(&two.a, 5, |m| (m == cancel).then_some(()));
+        let since = Instant::now();
+        let (mut given_up, mut after) = (false, 0);
+        // More than the buffers on the way may hold, once a was given up on.
+        while after < 32 << 20 {
+            assert!(
+                since.elapsed() < Duration::from_secs(60),
+                "a not given up on"
+            );
+            match files.recv().unwrap() {
+                Msg::FileChunk { data, .. } if given_up => after += data.len(),
+                Msg::FileOffer { files, .. } => assert!(!files.is_empty(), "called off"),
+                _ => {}
+            }
+            given_up = given_up || input_of(&two.a, 0).contains(&cancel);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!input_of(&two.b, 0).contains(&cancel));
+    }
+
+    #[test]
+    fn a_relayed_drop_is_called_off_only_once_its_files_stop_coming_in() {
+        // Dragged off b onto a, which has the helper.
+        let two = two_clients("helped-relay-crawls", false, true);
+        let mut files = raw_file_channel(two.addr, two.b_id);
+        thread::sleep(Duration::from_millis(500));
+        let (_helper, _say, _socket) = helper_of_a(&two);
+        two.script.send(Input::Local(1919, 300)).unwrap();
+        two.script.send(Input::Raw(3000, 0)).unwrap();
+        wait_got(&two.b, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
+        two.script.send(Input::Button(BUTTON_LEFT, true)).unwrap();
+        wait_got(&two.b, 5, |m| (m == left(true)).then_some(()));
+        two.say_b(Msg::DragOver {
+            side: 0,
+            names: vec!["big.bin".into()],
+        });
+        thread::sleep(Duration::from_millis(300));
+        two.script.send(Input::Raw(-3000, 0)).unwrap();
+        let (_, id) = wait_got(&two.b, 5, |m| match m {
+            Msg::DragSend { transfer_id } => Some(transfer_id),
+            _ => None,
+        });
+        wait_got(&two.a, 5, |m| {
+            matches!(m, Msg::DragFiles { transfer_id, .. } if transfer_id == id).then_some(())
+        });
+        two.script.send(Input::Button(BUTTON_LEFT, false)).unwrap();
+        files
+            .send(&Msg::FileOffer {
+                transfer_id: id,
+                drag: true,
+                seq: 0,
+                files: vec![("big.bin".into(), 1 << 20)],
+            })
+            .unwrap();
+        let cancel = Msg::DragCancel { transfer_id: id };
+        for n in 0..22u64 {
+            files
+                .send(&Msg::FileChunk {
+                    transfer_id: id,
+                    index: 0,
+                    offset: n * 1000,
+                    data: vec![7; 1000],
+                })
+                .unwrap();
+            thread::sleep(Duration::from_millis(500));
+        }
+        assert!(!input_of(&two.a, 0).contains(&cancel));
+        let stopped = Instant::now();
+        let (at, ()) = wait_got(&two.a, 20, |m| (m == cancel).then_some(()));
+        assert!(at - stopped > Duration::from_secs(4), "{:?}", at - stopped);
+        // So does its source.
+        wait_got(&two.b, 5, |m| (m == cancel).then_some(()));
+    }
+
+    #[test]
     fn a_helper_no_motion_gets_to_does_not_take_the_input() {
         let (script, addr, watch) = placed_a();
         let u = hello(addr, "a", 1920, 1080);
@@ -10341,6 +10644,7 @@ mod tests {
         a_files: Option<(clip::files::Files, Copies)>,
         b_files: (clip::files::Files, Copies),
         b: Got,
+        b_id: u64,
         b_say: Arc<Mutex<ConnWriter>>,
         /// Quits after the clients above have gone.
         _server: Running,
@@ -10400,6 +10704,7 @@ mod tests {
             a_files,
             b_files,
             b,
+            b_id,
             b_say,
             _server: watch,
             _t: t,
