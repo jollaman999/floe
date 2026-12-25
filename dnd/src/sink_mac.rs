@@ -198,7 +198,7 @@ fn fill_cancelled(fills: &mut [Fill], i: usize) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-pub use imp::{MacDragSink, stop_copies_with};
+pub use imp::{MacDragSink, carrying, stop_copies_with};
 
 #[cfg(target_os = "macos")]
 mod imp {
@@ -488,8 +488,38 @@ mod imp {
         /// Where to tell how it ended.
         landing: Option<Landing>,
         /// Let go of with the drag, once its session ended and its window
-        /// is gone: the core waits for that ([`DragSink::ending`]).
-        _going: mpsc::Sender<()>,
+        /// is gone.
+        _going: Going,
+    }
+
+    /// True from before a drag has its press until it is over.
+    static CARRYING: AtomicBool = AtomicBool::new(false);
+
+    /// True while files are dragged here. A button-up then has to follow a
+    /// move with the button held: AppKit drops a drag that saw none where
+    /// the cursor is by the time it looks, not where the button went up.
+    pub fn carrying() -> bool {
+        CARRYING.load(Ordering::Acquire)
+    }
+
+    /// A drag going on, for [`carrying`] and the core, which waits for it to
+    /// be over ([`DragSink::ending`]).
+    struct Going {
+        _core: mpsc::Sender<()>,
+    }
+
+    impl Going {
+        fn new(core: mpsc::Sender<()>) -> Going {
+            CARRYING.store(true, Ordering::Release);
+            Going { _core: core }
+        }
+    }
+
+    impl Drop for Going {
+        /// Before the core hears of it and lets the next buttons in.
+        fn drop(&mut self) {
+            CARRYING.store(false, Ordering::Release);
+        }
     }
 
     /// The files a drag promised, what its delegate answers from.
@@ -1261,7 +1291,7 @@ mod imp {
                     generation,
                     promised: false,
                     landing: None,
-                    _going: going,
+                    _going: Going::new(going),
                 })
             });
             drop_unpressed_later(generation);

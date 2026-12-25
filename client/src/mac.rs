@@ -28,8 +28,8 @@ use crate::inject::{
     cmd_channel, coalesce,
 };
 use crate::mac_logic::{
-    Clicks, HanYeong, HanYeongToggle, KeySwap, KoreanKey, MAC_KANA, Modifiers, Source, WheelLines,
-    hanja_keys, mac_button, swap_control_command,
+    Clicks, HanYeong, HanYeongToggle, KeySwap, KoreanKey, MAC_KANA, Modifiers, Source, Still,
+    WheelLines, hanja_keys, mac_button, swap_control_command,
 };
 use crate::pass::pass;
 use crate::session::{Event, InjectorHandle};
@@ -653,6 +653,7 @@ struct Injector {
     /// Control and Command swapped when the settings say so.
     keys: KeySwap,
     clicks: Clicks,
+    still: Still,
     wheel: WheelLines,
     /// evdev key codes already logged as having no macOS key.
     unmapped: BTreeSet<u32>,
@@ -700,6 +701,7 @@ impl Injector {
             modifiers: Modifiers::default(),
             keys: KeySwap::default(),
             clicks: Clicks::default(),
+            still: Still::default(),
             wheel: WheelLines::default(),
             unmapped: BTreeSet::new(),
             moves: 0,
@@ -743,6 +745,14 @@ impl Injector {
     }
 
     fn post(&mut self, op: Op) {
+        if matches!(op, Op::Button { down: false, .. })
+            && self.still.needs_move(dnd::sink_mac::carrying())
+        {
+            self.post(Op::MoveTo {
+                x: self.pos.x as f32,
+                y: self.pos.y as f32,
+            });
+        }
         // SAFETY: each event is created, filled, posted and released here.
         unsafe {
             let event = match op {
@@ -772,6 +782,7 @@ impl Injector {
                         }
                     }
                     self.pos = to;
+                    self.still.moved();
                     self.moves += 1;
                     self.status.count_motion();
                     e
@@ -781,6 +792,7 @@ impl Injector {
                         return;
                     };
                     let clicks = if down {
+                        self.still.press(!self.buttons.is_empty());
                         self.buttons.insert(code);
                         self.clicks
                             .press(b.number, (self.pos.x, self.pos.y), Instant::now())

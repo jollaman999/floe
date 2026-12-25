@@ -202,6 +202,29 @@ impl Clicks {
     }
 }
 
+/// Whether the cursor stayed where it was since the button held was pressed.
+#[derive(Debug, Default)]
+pub struct Still(bool);
+
+impl Still {
+    /// A button went down, with others held before it or not.
+    pub fn press(&mut self, others: bool) {
+        if !others {
+            self.0 = true;
+        }
+    }
+
+    pub fn moved(&mut self) {
+        self.0 = false;
+    }
+
+    /// True when a button-up needs a move with the button held before it, in
+    /// the same place: the drop of files `carrying` that did not move yet.
+    pub fn needs_move(&mut self, carrying: bool) -> bool {
+        carrying && std::mem::take(&mut self.0)
+    }
+}
+
 /// Points of a line of scrolling, as CGEventSourceGetPixelsPerLine has it
 /// unless it is set.
 const POINTS_PER_LINE: i32 = 10;
@@ -583,6 +606,21 @@ mod tests {
         // The release of another button says nothing of this one.
         assert_eq!(c.release(1, (80.0, 10.0)), 1);
         assert_eq!(c.press(0, (10.0, 10.0), t + Duration::from_millis(200)), 2);
+    }
+
+    #[test]
+    fn only_files_dropped_without_a_move_need_one() {
+        let mut s = Still::default();
+        assert!(!s.needs_move(true), "nothing pressed");
+        s.press(false);
+        assert!(!s.needs_move(false), "a plain click");
+        assert!(s.needs_move(true));
+        assert!(!s.needs_move(true), "it had its move");
+        s.press(false);
+        s.moved();
+        assert!(!s.needs_move(true), "it moved");
+        s.press(true);
+        assert!(!s.needs_move(true), "it moved before the second button");
     }
 
     #[test]
