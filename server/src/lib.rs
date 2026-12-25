@@ -1359,14 +1359,22 @@ struct Pending {
     /// The thread sends a position with `pending` let go: one sent by
     /// [`MotionOut::send`] meanwhile would go out before it.
     sending: bool,
-    /// The thread waits without a timeout, so a position sent directly has
-    /// to wake it for the re-sends. While it waits for a re-send it is not
-    /// woken: it looks at `last` again when it wakes.
+    /// The thread waits without a timeout.
     idle: bool,
+    /// The thread waits for a re-send due then. A position sent directly
+    /// wakes it only when its own first re-send is due before (see
+    /// [`Pending::sleeps_past`]): else it looks at `last` again when it wakes.
+    until: Option<Instant>,
     stop: bool,
 }
 
 impl Pending {
+    /// Whether the thread has to be woken for the first re-send of a
+    /// position sent at `sent`.
+    fn sleeps_past(&self, sent: Instant) -> bool {
+        self.idle || self.until.is_some_and(|at| at > sent + RESEND_AFTER[0])
+    }
+
     /// Numbers a position made at `made` for session `id` and, during a
     /// stroke, keeps it for the trail of the next ones.
     fn number(&mut self, id: u64, at: (i32, i32), frac: Frac, made: Instant) -> Queued {
@@ -1612,7 +1620,7 @@ impl MotionOut {
         {
             if sent.is_some() {
                 p.last = Some((q, made, 0));
-                if p.idle {
+                if p.sleeps_past(made) {
                     self.shared.ready.notify_one();
                 }
             }
@@ -1664,8 +1672,9 @@ impl MotionOut {
             count_sent(&self.shared, &self.status, sent, false);
         }
         if let Some(q) = last {
-            p.last = Some((q, Instant::now(), 0));
-            if p.idle {
+            let sent = Instant::now();
+            p.last = Some((q, sent, 0));
+            if p.sleeps_past(sent) {
                 self.shared.ready.notify_one();
             }
         }
@@ -1935,10 +1944,12 @@ fn motion_loop<F: FnMut(bool) -> bool>(
                         // A position of its own, made when the last one was.
                         break (p.number(q.id, q.at, q.frac, at), true);
                     }
+                    p.until = Some(due);
                     p = match shared.ready.wait_timeout(p, due - now) {
                         Ok((p, _)) => p,
                         Err(e) => e.into_inner().0,
                     };
+                    p.until = None;
                 }
                 None => {
                     p.last = None;
@@ -2095,6 +2106,58 @@ mod motion_tests {
         }
         drop(out);
         assert_eq!(*lock(&calls), [true, false, true, false]);
+    }
+
+    /// Waits until the thread of `out` waits for re-send `n` (from 0) of the
+    /// last position.
+    fn wait_for_re_send(out: &MotionOut, n: usize) {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let p = lock(&out.shared.pending);
+            if p.until.is_some() && p.last.is_some_and(|(_, _, sent)| sent == n) {
+                return;
+            }
+            drop(p);
+            assert!(Instant::now() < until, "re-send {n} never due");
+            thread::sleep(Duration::from_micros(200));
+        }
+    }
+
+    #[test]
+    fn a_move_made_while_a_later_re_send_is_due_gets_its_own_in_time() {
+        for direct in [false, true] {
+            // Once the one before it went out: this much is left to wait.
+            for n in [2, RESEND_AFTER.len() - 1] {
+                let sock = client_socket(Duration::from_secs(5));
+                let (mut out, client) = motion_out(sock.local_addr().unwrap());
+                let mut rx = client.motion_receiver(sock);
+                if direct {
+                    out.set_direct();
+                }
+                // The least of a few: a busy machine may hold any one up.
+                let mut least = Duration::MAX;
+                for x in 0..5 {
+                    out.send(2 * x, 7, (0, 0));
+                    out.flush();
+                    wait_for_re_send(&out, n);
+                    out.send(2 * x + 1, 7, (0, 0));
+                    out.flush();
+                    let mut at = Vec::new();
+                    while at.len() < 2 {
+                        let (m, _) = rx.recv().unwrap();
+                        if m.x == 2 * x + 1 {
+                            at.push(m.t_us);
+                        }
+                    }
+                    let gap = Duration::from_micros(u64::from(at[1].wrapping_sub(at[0])));
+                    least = least.min(gap);
+                }
+                assert!(
+                    least < Duration::from_millis(20),
+                    "{least:?} while re-send {n} was due, direct {direct}"
+                );
+            }
+        }
     }
 
     #[test]
