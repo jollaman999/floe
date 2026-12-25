@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/floe-512.png" alt="Floe のアイコン: 氷盤から別の氷盤へ飛び移るカーソル" width="200" />
+  <img src="assets/floe.svg" alt="Floe のアイコン: 氷盤から別の氷盤へ飛び移るカーソル" width="200" />
 </p>
 
 <h1 align="center">Floe</h1>

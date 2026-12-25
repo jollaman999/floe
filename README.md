@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/floe-512.png" alt="The Floe icon: a cursor hopping from one ice floe to another" width="200" />
+  <img src="assets/floe.svg" alt="The Floe icon: a cursor hopping from one ice floe to another" width="200" />
 </p>
 
 <h1 align="center">Floe</h1>

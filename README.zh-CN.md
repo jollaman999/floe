@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/floe-512.png" alt="Floe 图标：光标从一块浮冰跳到另一块浮冰" width="200" />
+  <img src="assets/floe.svg" alt="Floe 图标：光标从一块浮冰跳到另一块浮冰" width="200" />
 </p>
 
 <h1 align="center">Floe</h1>

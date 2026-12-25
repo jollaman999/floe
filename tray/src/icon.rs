@@ -173,8 +173,10 @@ pub fn cached(size: u32, dot: Dot) -> Arc<Image> {
 /// the bar's pictures, and the state mark to its right.
 pub const MENU_BAR: (u32, u32) = (25, 18);
 /// How light (the least of red, green and blue) a pixel of the icon must be
-/// to begin to be part of the glyph: the blue square is darker.
+/// to begin to be part of the glyph, and to be all of it: the blue square is
+/// darker, and the shaded sides of the cursor and the floes are lighter.
 const GLYPH_FROM: f32 = 90.0;
+const GLYPH_FULL: f32 = 150.0;
 /// The mark, in heights of the picture: its centre's distance from the
 /// right and bottom edges, its radius, the width of the ring and half the
 /// width of the cross's strokes.
@@ -204,7 +206,7 @@ fn glyph(size: u32) -> image::GrayImage {
     let side = icon.size;
     let light = image::GrayImage::from_fn(side, side, |x, y| {
         let [r, g, b, a] = icon.pixel(x, y);
-        let l = ((r.min(g).min(b) as f32 - GLYPH_FROM) / (255.0 - GLYPH_FROM)).clamp(0.0, 1.0);
+        let l = ((r.min(g).min(b) as f32 - GLYPH_FROM) / (GLYPH_FULL - GLYPH_FROM)).clamp(0.0, 1.0);
         image::Luma([(l * a as f32).round() as u8])
     });
     let (mut x0, mut y0, mut x1, mut y1) = (side, side, 0, 0);
@@ -342,15 +344,15 @@ mod tests {
             assert!((36..50).all(|x| m.at(x, 2) == 0));
         }
         // The glyph is the same in each, and its light parts only: the
-        // middle of the cursor and of the right floe, not the blue around
+        // middle of the cursor and of the front floe, not the blue around
         // them nor the picture's corner.
         for x in 0..36 {
             for y in 0..36 {
                 assert_eq!(green.at(x, y), red.at(x, y), "{x},{y}");
             }
         }
-        let floe = green.at(31, 31);
-        let cursor = green.at(26, 8);
+        let floe = green.at(24, 27);
+        let cursor = green.at(21, 10);
         assert!(floe > 220 && cursor > 220, "{floe} {cursor}");
         assert_eq!(green.at(0, 0), 0);
         assert!(green.at(4, 4) < 30, "{}", green.at(4, 4));

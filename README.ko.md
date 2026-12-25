@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/floe-512.png" alt="Floe 아이콘: 얼음덩이에서 다른 얼음덩이로 건너뛰는 커서" width="200" />
+  <img src="assets/floe.svg" alt="Floe 아이콘: 얼음덩이에서 다른 얼음덩이로 건너뛰는 커서" width="200" />
 </p>
 
 <h1 align="center">Floe</h1>
