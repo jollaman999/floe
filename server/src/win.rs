@@ -52,7 +52,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
     WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WM_WTSSESSION_CHANGE, WM_XBUTTONDOWN, WM_XBUTTONUP,
     WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    WindowFromPoint, XBUTTON1, XBUTTON2,
+    WTS_SESSION_LOCK, WTS_SESSION_UNLOCK, WindowFromPoint, XBUTTON1, XBUTTON2,
 };
 
 use crate::edge::Rect;
@@ -189,6 +189,18 @@ thread_local! {
     /// helper sends the input to.
     static WINDOW: std::cell::Cell<HWND> = const { std::cell::Cell::new(null_mut()) };
     static LINK: RefCell<Link> = RefCell::new(Link::new());
+    static LOOKER: RefCell<Looker> = const { RefCell::new(Looker::Nobody) };
+}
+
+/// Who looks at the session when a notification comes.
+enum Looker {
+    /// Before the message loop, and once it ended.
+    Nobody,
+    /// The session thread (see [`watch_session`]), woken by this. It ends
+    /// once this is dropped.
+    Thread(mpsc::Sender<()>),
+    /// The capture thread, as there is no session thread.
+    Here,
 }
 
 /// Runs `f` on the capture state unless it is missing or already borrowed.
@@ -1096,15 +1108,13 @@ fn remote_session() -> bool {
 /// Looks at whether this session is locked, not the active one, or used
 /// from another computer, and sets [`session_lock`] for it. Returns true
 /// once it just came to be, when the cursor has to be brought back to the
-/// server. A lock Windows does not tell stays as it was.
+/// server.
 fn look_at_session() -> bool {
-    let locked = session_held().unwrap_or_else(session_lock::was_locked);
-    let hold = session_lock::hold(locked, Some(remote_session()));
-    session_lock::bring_back(session_lock::set(hold), hold)
+    session_lock::look(|| (session_held(), remote_session()))
 }
 
 /// [`look_at_session`], then brings the cursor back when it says so. On
-/// the capture thread.
+/// the capture thread, only when there is no session thread.
 fn follow_session() {
     if look_at_session() {
         bring_back_cursor();
@@ -1123,17 +1133,46 @@ fn bring_back_cursor() {
     );
 }
 
-/// Looks at the session every [`SESSION_EVERY`] until `stop` is dropped, and
-/// posts [`WM_SESSION`] to the capture thread `capture` when the cursor has
-/// to come back. Not on the capture thread: it runs the mouse hook, and
-/// every mouse move of the desktop would wait for the Terminal Services
-/// calls.
-fn watch_session(capture: u32, stop: mpsc::Receiver<()>) {
-    while let Err(mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(SESSION_EVERY) {
+/// Looks at the session at each notification (`wake`) and every
+/// [`SESSION_EVERY`] until the sender of `wake` is dropped, and posts
+/// [`WM_SESSION`] to the capture thread `capture` when the cursor has to
+/// come back. Not on the capture thread: it runs the hooks, and every mouse
+/// move and key of the desktop would wait for the Terminal Services calls.
+/// The capture thread sets [`session_lock`] as well, when it is told of a
+/// lock: a look begun before that does not undo it.
+///
+/// Its lines go to `log`, let go of as it ends: while one waits to be
+/// written, the cursor could not be brought back.
+fn watch_session(capture: u32, wake: mpsc::Receiver<()>, log: mpsc::Sender<String>) {
+    crate::log_through(Some(log));
+    session_lock::look_when_woken(&wake, SESSION_EVERY, || {
         if look_at_session() {
             // SAFETY: plain call; the thread may have ended, then it fails.
             unsafe { PostThreadMessageW(capture, WM_SESSION, 0, 0) };
         }
+    });
+    crate::log_through(None);
+}
+
+/// The session changed, as the notification `event` tells. A lock brings the
+/// cursor back at once: a look may take long, and what is typed meanwhile
+/// would go to the client. On the capture thread.
+fn session_changed(event: u32) {
+    let lock = match event {
+        WTS_SESSION_LOCK => Some(true),
+        WTS_SESSION_UNLOCK => Some(false),
+        _ => None,
+    };
+    if lock.is_some_and(session_lock::notice) {
+        bring_back_cursor();
+    }
+    let here = LOOKER.with(|l| match &*l.borrow() {
+        Looker::Nobody => false,
+        Looker::Thread(wake) => wake.send(()).is_err(),
+        Looker::Here => true,
+    });
+    if here {
+        follow_session();
     }
 }
 
@@ -1427,7 +1466,7 @@ unsafe extern "system" fn wnd_proc(
             }
         }
         WM_WTSSESSION_CHANGE => {
-            follow_session();
+            session_changed(wparam as u32);
             return 0;
         }
         WM_TIMER if wparam == STATS_TIMER => {
@@ -1903,7 +1942,8 @@ impl Resources {
             res.raw_registered = true;
         }
         unsafe { SetTimer(hwnd, STATS_TIMER, 1000, None) };
-        // The lock comes at once through these, else at the timer.
+        // The lock comes at once through these, else at the session thread's
+        // look each second.
         res.session_notes =
             unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) } != 0;
         Ok(res)
@@ -2064,14 +2104,20 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
     }
     let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
     let _ = log_tx.send("input capture started".into());
-    let (session_stop, session_rx) = mpsc::channel::<()>();
+    let (session_wake, session_rx) = mpsc::channel::<()>();
     let capture_id = unsafe { GetCurrentThreadId() };
+    let session_log = log_tx.clone();
     let session = thread::Builder::new()
         .name("capture-session".into())
-        .spawn(move || watch_session(capture_id, session_rx));
-    if let Err(e) = &session {
-        let _ = log_tx.send(format!("cannot follow the session's lock each second: {e}"));
-    }
+        .spawn(move || watch_session(capture_id, session_rx, session_log));
+    let looker = match &session {
+        Ok(_) => Looker::Thread(session_wake),
+        Err(e) => {
+            let _ = log_tx.send(format!("cannot follow the session's lock each second: {e}"));
+            Looker::Here
+        }
+    };
+    LOOKER.with(|l| *l.borrow_mut() = looker);
 
     let mut msg: MSG = unsafe { zeroed() };
     loop {
@@ -2110,8 +2156,8 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
     // The hooks go first: no message is taken any more, and every mouse move
     // and key of the desktop would wait out LowLevelHooksTimeout for them.
     unhook();
-    // The session thread ends.
-    drop(session_stop);
+    // The session thread ends, and no notification leads to a look any more.
+    LOOKER.with(|l| *l.borrow_mut() = Looker::Nobody);
     // Then what is held on the client, before anything that may take long.
     let released = with_ctx(|c| {
         let was_remote = c.engine.is_remote();
@@ -2131,7 +2177,8 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
     warp(to);
     let_go_of_helper();
     drop(res);
-    // It may be waiting for the Terminal Services.
+    // It may be waiting for the Terminal Services. It lets go of the log,
+    // which ends only then.
     if let Ok(t) = session {
         let _ = t.join();
     }
