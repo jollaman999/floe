@@ -38,6 +38,9 @@ pub(crate) const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 /// learns, and NATs and firewalls keep open, the address motion is sent back to.
 /// The first one goes right after `Welcome`.
 const KEEPALIVE_EVERY: Duration = Duration::from_secs(2);
+/// The waits after the first ones, in ms: until one gets there the server may
+/// not know where motion goes, nor what this client takes.
+const KEEPALIVE_FIRST: [u64; 5] = [20, 50, 100, 250, 500];
 const MOTION_POLL: Duration = Duration::from_millis(500);
 /// How long the motion thread waits while the pointer moves on this screen.
 /// Waking every millisecond keeps the processor out of its deepest idle state
@@ -2091,6 +2094,7 @@ fn motion_loop(
         return;
     }
     let mut next_keepalive = Instant::now();
+    let mut first_waits = KEEPALIVE_FIRST.iter().map(|&ms| Duration::from_millis(ms));
     let keepalive_x = keepalive_x(direct.as_deref());
     let mut stats = MotionStats::default();
     let mut interval_start = Instant::now();
@@ -2121,9 +2125,10 @@ fn motion_loop(
             if let Err(e) = lock_keepalive(keepalive).send(keepalive_x, 0) {
                 log(format!("motion keepalive: {e}"));
             }
-            next_keepalive = now + KEEPALIVE_EVERY;
+            next_keepalive = now + first_waits.next().unwrap_or(KEEPALIVE_EVERY);
         }
-        let want = motion_wait(last_motion, now);
+        let want =
+            motion_wait(last_motion, now).min((next_keepalive - now).max(2 * MOTION_POLL_MOVING));
         let arrived = if want == MOTION_POLL {
             true
         } else {
@@ -2704,7 +2709,7 @@ mod tests {
     }
 
     /// A fake server: checks Hello, learns the motion address from the
-    /// keepalive, then plays Enter, motion, a key and Leave, answers Ping and
+    /// second keepalive, as if the first was lost, then plays Enter, motion, a key and Leave, answers Ping and
     /// hangs up. Returns the Hello it got and the Pong.
     fn fake_server(listener: TcpListener, udp: UdpSocket) -> (Msg, Msg) {
         let (s, _) = listener.accept().unwrap();
@@ -2718,12 +2723,17 @@ mod tests {
         .unwrap();
         let mut filter = MotionFilter::new(conn.udp_rx_key());
         let mut buf = [0u8; 64];
+        let mut lost = None;
         let peer = loop {
             let (n, from) = udp.recv_from(&mut buf).unwrap();
             match filter.open(&buf[..n]) {
                 Ok(m) => {
                     assert_eq!((m.x, m.y), (proto::KEEPALIVE_STROKES, 0));
-                    break from;
+                    let first = *lost.get_or_insert(m.index);
+                    if m.index != first {
+                        break from;
+                    }
+                    udp.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
                 }
                 Err(MotionDrop::Stale) => {}
                 Err(e) => panic!("keepalive rejected: {e:?}"),
