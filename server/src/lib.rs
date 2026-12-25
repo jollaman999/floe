@@ -1242,12 +1242,20 @@ const TRAIL_MOST: usize = 256;
 /// long after the last move, each time. Motion goes over UDP and a position
 /// lost on the way is only made up for by the next one, so without these the
 /// cursor would rest short of where it was put until the mouse moves again.
-/// Positions are absolute: one that arrives twice changes nothing.
-const RESEND_AFTER: [Duration; 3] = [
+/// The last ones are for a network gone for a moment (a wireless one that
+/// changes its channel or access point). Positions are absolute: one that
+/// arrives twice changes nothing.
+const RESEND_AFTER: [Duration; 5] = [
     Duration::from_millis(4),
     Duration::from_millis(20),
     Duration::from_millis(60),
+    Duration::from_millis(200),
+    Duration::from_secs(1),
 ];
+
+/// The re-sends this long after the last move or later may come a tick of
+/// the default timer late: the 1 ms one is not held for them.
+const RESEND_COARSE: Duration = Duration::from_millis(100);
 
 /// Motion sender for the capture, with a thread of its own.
 ///
@@ -1840,11 +1848,11 @@ fn count_sent(shared: &MotionShared, status: &Status, sent: Option<bool>, again:
     }
 }
 
-/// Holds the system timer at 1 ms through `set` while a re-send is due, so
-/// the first of [`RESEND_AFTER`] is not put off to the default tick (15.6 ms
-/// on Windows). That is only while the cursor moves on a client and until
-/// the last re-send after it. A hold is let go once: when no re-send is due,
-/// or when this is dropped as the thread ends.
+/// Holds the system timer at 1 ms through `set` while a re-send is due soon,
+/// so the first of [`RESEND_AFTER`] is not put off to the default tick
+/// (15.6 ms on Windows). That is only while the cursor moves on a client and
+/// until the last re-send before [`RESEND_COARSE`]. A hold is let go once:
+/// when no such re-send is due, or when this is dropped as the thread ends.
 struct FineTimer<F: FnMut(bool) -> bool> {
     /// Asks for (true) or lets go of (false) the 1 ms timer; true when done.
     set: F,
@@ -1928,18 +1936,19 @@ fn motion_loop<F: FnMut(bool) -> bool>(
             let due = p
                 .last
                 .filter(|(q, _, n)| q.selection == p.selection && *n < RESEND_AFTER.len())
-                .map(|(q, at, n)| (q, at, at + RESEND_AFTER[n]));
-            if due.is_some() != fine.wanted {
+                .map(|(q, at, n)| (q, at, RESEND_AFTER[n]));
+            let soon = due.is_some_and(|(_, _, after)| after < RESEND_COARSE);
+            if soon != fine.wanted {
                 // With `pending` let go: the hook's next position does not
                 // wait for the call.
                 drop(p);
-                fine.hold(due.is_some());
+                fine.hold(soon);
                 p = lock(&shared.pending);
                 continue;
             }
             match due {
-                Some((q, at, due)) => {
-                    let now = Instant::now();
+                Some((q, at, after)) => {
+                    let (now, due) = (Instant::now(), at + after);
                     if now >= due {
                         // A position of its own, made when the last one was.
                         break (p.number(q.id, q.at, q.frac, at), true);
@@ -2106,6 +2115,16 @@ mod motion_tests {
         }
         drop(out);
         assert_eq!(*lock(&calls), [true, false, true, false]);
+    }
+
+    #[test]
+    fn the_fine_timer_is_not_held_for_the_late_re_sends() {
+        let sock = client_socket(Duration::from_millis(50));
+        let (calls, set) = timer(true);
+        let (mut out, _client) = motion_out_with(sock.local_addr().unwrap(), set);
+        out.send(5, 7, (0, 0));
+        wait_for_re_send(&out, RESEND_AFTER.len() - 1);
+        assert_eq!(*lock(&calls), [true, false]);
     }
 
     /// Waits until the thread of `out` waits for re-send `n` (from 0) of the
@@ -2304,7 +2323,7 @@ mod motion_tests {
     }
 
     #[test]
-    fn a_resting_cursor_goes_out_again_three_times_then_nothing() {
+    fn a_resting_cursor_goes_out_again_a_few_times_then_nothing() {
         let sock = client_socket(Duration::from_millis(300));
         let (mut out, client) = motion_out(sock.local_addr().unwrap());
         let mut rx = client.motion_receiver(sock);
@@ -2323,7 +2342,7 @@ mod motion_tests {
         }
         // A test thread slept past 4 ms mid-stroke shows as more re-sends.
         let resent = out.shared.resent.load(Ordering::Relaxed);
-        assert!(resent >= 3, "{resent}");
+        assert!(resent >= RESEND_AFTER.len() as u64, "{resent}");
         assert_eq!(out.sent() + resent, got.len() as u64);
         assert_eq!(out.send_errors(), 0);
 
@@ -2390,6 +2409,27 @@ mod motion_tests {
         let end = got.last().map(|m| (m.x, m.y));
         assert_eq!(end, Some((49, 7)), "{got:?}");
     }
+
+    #[test]
+    fn a_last_position_gets_there_though_the_network_was_gone_for_a_moment() {
+        for gone in [100, 500].map(Duration::from_millis) {
+            let sock = client_socket(Duration::from_secs(3));
+            let (mut out, client) = motion_out(sock.local_addr().unwrap());
+            let mut rx = client.motion_receiver(sock);
+            out.send(5, 7, (0, 0));
+            let since = Instant::now();
+            let came = loop {
+                let Ok((m, _)) = rx.recv() else {
+                    break None;
+                };
+                if since.elapsed() >= gone {
+                    break Some((m.x, m.y));
+                }
+            };
+            assert_eq!(came, Some((5, 7)), "gone for {gone:?}");
+        }
+    }
+
     /// As [`stroke`], for a capture that sends directly: a flush after each
     /// move, as after each batch of input read.
     fn direct_stroke(out: &mut MotionOut) {

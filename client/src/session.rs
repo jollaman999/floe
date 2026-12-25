@@ -1846,6 +1846,14 @@ fn repeats<P: Copy + PartialEq>(before: Option<P>, path: &[P]) -> u64 {
     path.iter().filter(|&&p| prev.replace(p) == Some(p)).count() as u64
 }
 
+/// Whether `read` (oldest first) goes anywhere from `last`, which becomes
+/// its newest position.
+fn moves_on(last: &mut Option<Pos>, read: &[Motion]) -> bool {
+    let from = *last;
+    *last = read.last().map(|&m| m.into()).or(from);
+    read.iter().any(|&m| Some(m.into()) != from)
+}
+
 /// Holds the system timer at 1 ms through `set` while the pointer moves
 /// here, so the motion socket's 1 ms receive timeout is not rounded up to
 /// the default tick (15.6 ms on Windows). A hold is let go once: when the
@@ -2034,8 +2042,9 @@ fn motion_loop(
     let (mut read, mut path) = (Vec::new(), Vec::new());
     // Motions wait for a button (see [`Order::waits`]).
     let mut waits = false;
-    // The newest position put in, to tell the server's repeats apart.
-    let mut last_pos = None;
+    // The newest position put in, and the newest read, to tell the server's
+    // repeats apart.
+    let (mut last_pos, mut last_read) = (None, None);
     #[cfg(not(target_os = "linux"))]
     let mut wait = MOTION_POLL;
     #[cfg(windows)]
@@ -2077,7 +2086,7 @@ fn motion_loop(
                     first = false;
                     log(first_motion_note(from, server));
                 }
-                last_motion = Some(Instant::now());
+                let came = Instant::now();
                 took(&rx, m, &mut read);
                 let superseded = drain_waiting(&mut rx, &mut read);
                 stats.accepted += read.len() as u64;
@@ -2085,6 +2094,11 @@ fn motion_loop(
                 stats.made_up += read.len() as u64 - 1 - superseded;
                 if take_probes(&mut read) {
                     let _ = out.send(Out::Send(Msg::Helper(HelperNote::Hears)));
+                }
+                // The server's repeats of a resting cursor's position do
+                // not have this thread wake that often again.
+                if moves_on(&mut last_read, &read) {
+                    last_motion = Some(came);
                 }
             }
             Err(e) if nothing_came(&e) => {}
@@ -2328,6 +2342,27 @@ mod tests {
         assert_eq!(motion_wait(Some(recent), now), MOTION_POLL_MOVING);
         let idle = now - MOVING_FOR;
         assert_eq!(motion_wait(Some(idle), now), MOTION_POLL);
+    }
+
+    #[test]
+    fn a_resting_cursors_position_sent_again_is_no_motion() {
+        let at = |x, index| Motion {
+            seq: index as u32,
+            index,
+            t_us: 0,
+            x,
+            y: 5,
+            frac: (0, 0),
+            held: false,
+            count: 0,
+        };
+        let mut last = None;
+        assert!(moves_on(&mut last, &[at(5, 0)]));
+        assert!(!moves_on(&mut last, &[at(5, 1), at(5, 2)]));
+        assert!(!moves_on(&mut last, &[]));
+        assert!(moves_on(&mut last, &[at(5, 3), at(6, 4)]));
+        assert!(moves_on(&mut last, &[at(5, 5), at(6, 6)]));
+        assert!(!moves_on(&mut last, &[at(6, 7)]));
     }
     use proto::{BUTTON_LEFT, MotionDrop, MotionFilter};
     use std::net::TcpListener;
