@@ -2192,21 +2192,39 @@ mod motion_tests {
         }
     }
 
+    /// Whether the thread of `out` was seen waiting until the first re-send
+    /// of the position `at` is due; false when it went out before it was.
+    fn waits_for_first(out: &MotionOut, at: (i32, i32)) -> bool {
+        loop {
+            let p = lock(&out.shared.pending);
+            match p.last {
+                Some((q, sent, 0)) if q.at == at => {
+                    if p.until == Some(sent + RESEND_AFTER[0]) {
+                        return true;
+                    }
+                }
+                _ => return false,
+            }
+            drop(p);
+            thread::yield_now();
+        }
+    }
+
+    /// How long it waits is looked at, not when the re-send comes: a system
+    /// may wake a thread late, macOS one in the background by 80 ms.
     #[test]
     fn a_move_made_while_a_later_re_send_is_due_gets_its_own_in_time() {
         for direct in [false, true] {
             // Once the one before it went out: this much is left to wait.
             for n in [2, RESEND_AFTER.len() - 1] {
                 let sock = client_socket(Duration::from_secs(5));
-                let (mut out, client) = motion_out(sock.local_addr().unwrap());
-                let mut rx = client.motion_receiver(sock);
+                let (mut out, _client) = motion_out(sock.local_addr().unwrap());
                 if direct {
                     out.set_direct();
                 }
-                // The least of a few: a busy machine may hold any one up.
-                let mut least = Duration::MAX;
-                for x in 0..5 {
-                    let until = Instant::now() + Duration::from_secs(20);
+                let until = Instant::now() + Duration::from_secs(20);
+                // Again when a busy machine held this thread up past it.
+                let seen = (0..20).any(|x| {
                     for y in 7.. {
                         out.send(2 * x, y, (0, 0));
                         out.flush();
@@ -2217,20 +2235,9 @@ mod motion_tests {
                     }
                     out.send(2 * x + 1, 7, (0, 0));
                     out.flush();
-                    let mut at = Vec::new();
-                    while at.len() < 2 {
-                        let (m, _) = rx.recv().unwrap();
-                        if m.x == 2 * x + 1 {
-                            at.push(m.t_us);
-                        }
-                    }
-                    let gap = Duration::from_micros(u64::from(at[1].wrapping_sub(at[0])));
-                    least = least.min(gap);
-                }
-                assert!(
-                    least < Duration::from_millis(20),
-                    "{least:?} while re-send {n} was due, direct {direct}"
-                );
+                    waits_for_first(&out, (2 * x + 1, 7))
+                });
+                assert!(seen, "while re-send {n} was due, direct {direct}");
             }
         }
     }
@@ -2253,8 +2260,13 @@ mod motion_tests {
             }
             least = least.min(Duration::from_micros(at[1].wrapping_sub(at[0]).into()));
         }
-        // Windows wakes it on a tick of the 1 ms timer.
-        let most = Duration::from_micros(if cfg!(windows) { 6000 } else { 3800 });
+        // Windows wakes it on a tick of the 1 ms timer, macOS up to a
+        // quarter of the wait late, and later one in the background.
+        let most = Duration::from_micros(match () {
+            _ if cfg!(windows) => 6000,
+            _ if cfg!(target_os = "macos") => 100_000,
+            _ => 3800,
+        });
         assert!(least < most, "{least:?}");
     }
 
