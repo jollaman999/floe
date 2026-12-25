@@ -191,9 +191,24 @@ impl SinkCall {
 /// Wheel for `Msg::Wheel` from a scroll event's line deltas
 /// (kCGScrollWheelEventFixedPtDeltaAxis1 and 2): positive axis 1 is up and
 /// positive axis 2 is left, while the message has positive dx to the right.
-pub fn wheel_of(axis1: f64, axis2: f64) -> (i32, i32) {
-    let units = |lines: f64| (lines * f64::from(WHEEL_DELTA)).round() as i32;
-    (units(-axis2), units(axis1))
+/// What rounding to whole units leaves is kept for the next event.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct WheelUnits {
+    x: f64,
+    y: f64,
+}
+
+impl WheelUnits {
+    pub fn take(&mut self, axis1: f64, axis2: f64) -> (i32, i32) {
+        let units = |rest: &mut f64, lines: f64| {
+            let sum = *rest + lines * f64::from(WHEEL_DELTA);
+            // Ties to even, so a notch is 120 with any rest.
+            let whole = sum.round_ties_even();
+            *rest = sum - whole;
+            whole as i32
+        };
+        (units(&mut self.x, -axis2), units(&mut self.y, axis1))
+    }
 }
 
 /// Turns the fractional mouse deltas of the events (kCGMouseEventDeltaX and
@@ -371,10 +386,31 @@ mod tests {
         assert_eq!(button_of(3), Some(BUTTON_BACK));
         assert_eq!(button_of(4), Some(BUTTON_FORWARD));
         assert_eq!(button_of(5), None);
-        assert_eq!(wheel_of(1.0, 0.0), (0, WHEEL_DELTA));
-        assert_eq!(wheel_of(-2.0, 0.0), (0, -2 * WHEEL_DELTA));
-        assert_eq!(wheel_of(0.0, 1.0), (-WHEEL_DELTA, 0));
-        assert_eq!(wheel_of(0.25, -0.5), (60, 30));
+        let mut w = WheelUnits::default();
+        assert_eq!(w.take(1.0, 0.0), (0, WHEEL_DELTA));
+        assert_eq!(w.take(-2.0, 0.0), (0, -2 * WHEEL_DELTA));
+        assert_eq!(w.take(0.0, 1.0), (-WHEEL_DELTA, 0));
+        assert_eq!(w.take(0.25, -0.5), (60, 30));
+    }
+
+    #[test]
+    fn small_scrolls_add_up_and_leave_notches_whole() {
+        // 0.36 units each.
+        let mut w = WheelUnits::default();
+        let mut sum = (0, 0);
+        for _ in 0..1000 {
+            let (dx, dy) = w.take(0.003, -0.003);
+            sum = (sum.0 + dx, sum.1 + dy);
+        }
+        assert_eq!(sum, (360, 360));
+        // A notch is a notch whatever is left before it, half a unit too.
+        for rest in [0.5, -0.5, 0.49, 0.1, -0.3] {
+            let mut w = WheelUnits::default();
+            assert_eq!(w.take(rest / 120.0, 0.0), (0, 0));
+            for n in [1, -1, 3, -2] {
+                assert_eq!(w.take(f64::from(n), 0.0), (0, n * WHEEL_DELTA), "{rest}");
+            }
+        }
     }
 
     #[test]

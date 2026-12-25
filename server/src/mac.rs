@@ -36,8 +36,8 @@ use crate::edge::Rect;
 use crate::engine::{Engine, Out};
 use crate::layout::{self, Root};
 use crate::mac_logic::{
-    Accum, KEY_CAPS_LOCK, SinkCall, button_number, button_of, desktop, engine_key, modifier_down,
-    monitor_at, source_size, wheel_of,
+    Accum, KEY_CAPS_LOCK, SinkCall, WheelUnits, button_number, button_of, desktop, engine_key,
+    modifier_down, monitor_at, source_size,
 };
 use crate::pointer;
 use crate::{Capture, CaptureParams, Event, MotionOut, ServerError, SinkSlot};
@@ -337,6 +337,8 @@ struct Ctx {
     monitors: Vec<Rect>,
     /// The fractions of the mouse deltas not sent yet, while remote.
     moves: Accum,
+    /// The same of the wheel.
+    wheel: WheelUnits,
     stats: Stats,
     /// Drops here the files of a drag from a client, if this server can.
     sink: SinkSlot,
@@ -394,7 +396,7 @@ impl Ctx {
                         CGEventGetDoubleValueField(event, SCROLL_FIXED_DELTA_AXIS_2),
                     )
                 };
-                let (dx, dy) = wheel_of(a1, a2);
+                let (dx, dy) = self.wheel.take(a1, a2);
                 self.engine.on_wheel(dx, dy, out)
             }
             KEY_DOWN | KEY_UP => {
@@ -454,6 +456,7 @@ impl Ctx {
                         self.engine.set_source_size(w, h);
                     }
                     self.moves = Accum::default();
+                    self.wheel = WheelUnits::default();
                     log!(
                         "enter: server ({}, {}) -> client ({}, {}), cursor held at ({}, {})",
                         server.0,
@@ -711,6 +714,7 @@ fn capture_thread(
             out: Vec::new(),
             monitors,
             moves: Accum::default(),
+            wheel: WheelUnits::default(),
             stats: Stats::default(),
             sink: p.sink,
             sink_out: Vec::new(),
