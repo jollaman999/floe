@@ -1545,11 +1545,9 @@ mod tests {
 
     /// The id of the next copy coming in to `end`, within [`WAIT`].
     fn next_coming(end: &mpsc::Receiver<Finished>) -> u64 {
-        loop {
-            match end.recv_timeout(WAIT).unwrap() {
-                Finished::Receiving { id, .. } => return id,
-                f => panic!("{f:?}"),
-            }
+        match end.recv_timeout(WAIT).unwrap() {
+            Finished::Receiving { id, .. } => id,
+            f => panic!("{f:?}"),
         }
     }
 
