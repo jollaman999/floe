@@ -7,10 +7,12 @@
 //! socket buffers on both ends fill with clipboard bytes (megabytes), and a
 //! key written after them waits for them all to cross a slow link.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use crate::error::ProtoError;
-use crate::msg::Msg;
+use crate::msg::{Msg, TAG_CLIP_OFFER};
+use crate::wire::Dec;
 use crate::{CLIP_PART_MAX, MAX_FRAME_LEN};
 
 /// Bytes of `ClipPart` data the sender sends ahead of the receiver's
@@ -115,6 +117,58 @@ impl ClipSender {
     }
 }
 
+/// An offer come whole in parts, found to be a sound `ClipOffer`. Its data
+/// is yet to be copied out, which takes milliseconds when it is large: for
+/// a thread that keys do not wait for.
+pub struct ClipWhole {
+    seq: u32,
+    bytes: Vec<u8>,
+    /// Its formats, and where in `bytes` the data of each is.
+    formats: Vec<(String, Range<usize>)>,
+}
+
+impl ClipWhole {
+    fn new(bytes: Vec<u8>) -> Result<ClipWhole, ProtoError> {
+        let mut d = Dec::new(&bytes);
+        let tag = d.u8()?;
+        if tag != TAG_CLIP_OFFER {
+            return Err(ProtoError::UnknownTag(tag));
+        }
+        let seq = d.u32()?;
+        let mut formats = Vec::new();
+        for _ in 0..d.count()? {
+            let mime = d.string()?;
+            let len = d.skip_bytes()?;
+            let end = bytes.len() - d.left();
+            formats.push((mime, end - len..end));
+        }
+        d.finish()?;
+        Ok(ClipWhole {
+            seq,
+            bytes,
+            formats,
+        })
+    }
+
+    pub fn seq(&self) -> u32 {
+        self.seq
+    }
+
+    /// Its formats, and the size of each.
+    pub fn sizes(&self) -> impl Iterator<Item = (&str, usize)> {
+        self.formats.iter().map(|(m, r)| (m.as_str(), r.len()))
+    }
+
+    /// The formats of the `ClipOffer`.
+    pub fn into_formats(self) -> Vec<(String, Vec<u8>)> {
+        let ClipWhole { bytes, formats, .. } = self;
+        formats
+            .into_iter()
+            .map(|(m, r)| (m, bytes[r].to_vec()))
+            .collect()
+    }
+}
+
 /// Puts the `ClipPart`s of an offer back together.
 #[derive(Default)]
 pub struct ClipJoiner {
@@ -143,6 +197,21 @@ impl ClipJoiner {
         total: u32,
         data: &[u8],
     ) -> Result<Option<Msg>, ProtoError> {
+        let whole = self.part_whole(seq, offset, total, data)?;
+        Ok(whole.map(|w| Msg::ClipOffer {
+            seq: w.seq(),
+            formats: w.into_formats(),
+        }))
+    }
+
+    /// [`ClipJoiner::part`], the data left to be copied out elsewhere.
+    pub fn part_whole(
+        &mut self,
+        seq: u32,
+        offset: u32,
+        total: u32,
+        data: &[u8],
+    ) -> Result<Option<ClipWhole>, ProtoError> {
         let (offset, total) = (offset as usize, total as usize);
         if total > MAX_FRAME_LEN {
             return Err(ProtoError::TooLarge {
@@ -165,7 +234,8 @@ impl ClipJoiner {
         if offset == 0 {
             self.seq = seq;
             self.total = total;
-            self.buf = Vec::new();
+            // At once: growing it would copy what came again and again.
+            self.buf = Vec::with_capacity(total);
         } else if self.total == 0
             || seq != self.seq
             || total != self.total
@@ -181,10 +251,7 @@ impl ClipJoiner {
         }
         let bytes = std::mem::take(&mut self.buf);
         self.total = 0;
-        match Msg::decode(&bytes)? {
-            m @ Msg::ClipOffer { .. } => Ok(Some(m)),
-            _ => Err(ProtoError::UnknownTag(bytes[0])),
-        }
+        ClipWhole::new(bytes).map(Some)
     }
 
     /// The peer emptied its offer `seq` (`ClipClear`): what came of it is
@@ -388,5 +455,25 @@ mod tests {
         // Whole, but not a ClipOffer.
         let bye = Msg::Bye.encode().unwrap();
         assert!(j.part(1, 0, bye.len() as u32, &bye).is_err());
+        // One cut short or with something after it.
+        let mut offer = Msg::ClipOffer {
+            seq: 1,
+            formats: vec![("a".into(), vec![1, 2]), ("b".into(), Vec::new())],
+        }
+        .encode()
+        .unwrap();
+        let w = j.part_whole(1, 0, offer.len() as u32, &offer).unwrap();
+        let w = w.unwrap();
+        assert_eq!(w.seq(), 1);
+        assert_eq!(w.sizes().collect::<Vec<_>>(), [("a", 2), ("b", 0)]);
+        assert_eq!(
+            w.into_formats(),
+            [("a".into(), vec![1, 2]), ("b".into(), Vec::new())]
+        );
+        for len in 1..offer.len() {
+            assert!(j.part(1, 0, len as u32, &offer[..len]).is_err(), "{len}");
+        }
+        offer.push(0);
+        assert!(j.part(1, 0, offer.len() as u32, &offer).is_err());
     }
 }

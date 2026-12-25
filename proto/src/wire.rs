@@ -116,6 +116,17 @@ impl<'a> Dec<'a> {
         Ok(self.take(len)?.to_vec())
     }
 
+    /// Passes over what [`Dec::bytes`] would return; returns its length.
+    pub(crate) fn skip_bytes(&mut self) -> Result<usize, ProtoError> {
+        let len = self.u32()? as usize;
+        Ok(self.take(len)?.len())
+    }
+
+    /// Bytes left.
+    pub(crate) fn left(&self) -> usize {
+        self.buf.len()
+    }
+
     pub(crate) fn string(&mut self) -> Result<String, ProtoError> {
         String::from_utf8(self.bytes()?).map_err(|_| ProtoError::BadUtf8)
     }

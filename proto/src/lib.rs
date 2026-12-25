@@ -65,7 +65,7 @@ mod trail;
 pub mod wake;
 mod wire;
 
-pub use clipparts::{CLIP_WINDOW, ClipJoiner, ClipSender};
+pub use clipparts::{CLIP_WINDOW, ClipJoiner, ClipSender, ClipWhole};
 pub use conn::{Channel, Conn, ConnReader, ConnWriter, LastHeard};
 pub use error::ProtoError;
 pub use identity::{FINGERPRINT_TEXT_LEN, Fingerprint, Identity, ServerKey, Trust};

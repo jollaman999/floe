@@ -21,7 +21,7 @@ use proto::{
     MotionSender, Msg, PROTOCOL_VERSION, ProtoError,
 };
 
-use crate::cliplink::ClipLink;
+use crate::cliplink::{ClipLink, Offered};
 use crate::drag::{self, DragCount, DragHost};
 use crate::drag_out::{self, DragOut, Pointer};
 use crate::inject::{
@@ -1463,6 +1463,14 @@ fn drop_late(came: &mut Vec<Msg>) {
     });
 }
 
+/// Says that offer `seq` of the server has no clipboard to go on.
+fn not_put(seq: u32, offered: &Offered) {
+    log(format!(
+        "clipboard {seq} from the server: {}; not put here, the clipboard is not shared on this desktop",
+        offered.describe()
+    ));
+}
+
 /// Reads control messages until the channel ends; returns why.
 #[allow(clippy::too_many_arguments)]
 fn control_loop(
@@ -1534,17 +1542,19 @@ fn control_loop(
                 data,
             } => {
                 let len = data.len() as u32;
-                let whole = match joiner.part(seq, offset, total, &data) {
+                let whole = match joiner.part_whole(seq, offset, total, &data) {
                     Ok(w) => w,
                     Err(e) => return format!("bad clipboard part: {e}"),
                 };
                 if out.send(Out::Send(Msg::ClipAck { len })).is_err() {
                     return "writer stopped".into();
                 }
-                match whole {
-                    Some(m) => m,
-                    None => continue,
+                match (whole, clip) {
+                    (Some(w), Some(link)) => link.offer(w.seq(), w),
+                    (Some(w), None) => not_put(w.seq(), &w.into()),
+                    (None, _) => {}
                 }
+                continue;
             }
             Msg::ClipAck { len } => {
                 if out.send(Out::Acked(len)).is_err() {
@@ -1566,10 +1576,7 @@ fn control_loop(
                 continue;
             }
             (Msg::ClipOffer { seq, formats }, None) => {
-                log(format!(
-                    "clipboard {seq} from the server: {}; not put here, the clipboard is not shared on this desktop",
-                    crate::cliplink::describe(&formats)
-                ));
+                not_put(seq, &formats.into());
                 continue;
             }
             (Msg::ClipClear { seq }, Some(link)) => {
@@ -5323,5 +5330,219 @@ mod tests {
         status.request_quit();
         assert!(client.join().unwrap().is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A PNG of `w` by `h` whose first `noisy` rows do not compress.
+    fn picture(w: usize, h: usize, noisy: usize) -> Vec<u8> {
+        let mut dib = Vec::with_capacity(40 + w * h * 4);
+        dib.extend(40u32.to_le_bytes());
+        dib.extend((w as i32).to_le_bytes());
+        dib.extend((h as i32).to_le_bytes());
+        dib.extend(1u16.to_le_bytes());
+        dib.extend(32u16.to_le_bytes());
+        dib.extend([0; 24]);
+        let mut x = 1u32;
+        for i in 0..w * h {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            let p = if i < w * noisy { x | 0xFF00_0000 } else { !0 };
+            dib.extend(p.to_le_bytes());
+        }
+        clip::bitmap::dib_to_png(&dib).unwrap()
+    }
+
+    #[test]
+    fn a_key_does_not_wait_for_a_picture_before_it_to_be_taken_in() {
+        use crate::cliplink::tests::{Boxed, FakeClipboard};
+        // Little to send, much to unpack.
+        let formats = vec![(clip::MIME_PNG.to_owned(), picture(3840, 2160, 0))];
+        let started = Instant::now();
+        clip::fingerprint(&formats).unwrap();
+        let unpacking = started.elapsed();
+        let (listener, _udp) = loopback_ports();
+        let addr = listener.local_addr().unwrap();
+        let fake = FakeClipboard::default();
+        let link = Arc::new(ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap());
+        let (cmd_tx, cmds) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let cfg = ClientConfig {
+            server: addr,
+            secret: "pw".into(),
+            trust: pinned(),
+            name: "test-desk".into(),
+        };
+        let client = {
+            let ev_tx = ev_tx.clone();
+            thread::spawn(move || {
+                let inj = InjectorHandle {
+                    cmds: cmd_tx.into(),
+                    direct: None,
+                    clip: Some(link),
+                };
+                serve(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx)
+            })
+        };
+        let mut server = accept(&listener);
+        server.send(&Msg::Enter { x: 1, y: 1 }).unwrap();
+        let mut offer = ClipSender::new();
+        offer.offer(1, formats.clone()).unwrap();
+        while let Some(m) = offer.next() {
+            server.send(&m).unwrap();
+        }
+        let sent = Instant::now();
+        let key = Msg::Key {
+            code: 30,
+            down: true,
+        };
+        server.send(&key).unwrap();
+        while !matches!(
+            cmds.recv_timeout(Duration::from_secs(60)).unwrap(),
+            Cmd::Key { .. }
+        ) {}
+        let took = sent.elapsed();
+        assert!(
+            took < unpacking / 4,
+            "{took:?}, of {unpacking:?} to unpack it"
+        );
+        let deadline = Instant::now() + unpacking * 20;
+        while fake.sets.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "not put");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(*fake.sets.lock().unwrap(), vec![formats]);
+        ev_tx.send(Event::Stop).unwrap();
+        assert!(client.join().unwrap().is_ok());
+    }
+
+    /// Measures how long keys take from the server to the injector while
+    /// clipboards of the server's come in; run by hand, in release:
+    /// `cargo test --release -p client keys_beside -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn keys_beside_a_clipboard_coming_in_measured() {
+        use crate::cliplink::tests::{Boxed, FakeClipboard};
+        struct Sink;
+        impl dnd::sink::DragSink for Sink {
+            fn begin(&mut self, _: Vec<std::path::PathBuf>) -> Result<(), String> {
+                Ok(())
+            }
+            fn cancel(&mut self) {}
+        }
+        let (listener, _udp) = loopback_ports();
+        let addr = listener.local_addr().unwrap();
+        let fake = FakeClipboard::default();
+        let link = Arc::new(ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap());
+        let server = thread::spawn(move || accept(&listener));
+        let cfg = ClientConfig {
+            server: addr,
+            secret: "pw".into(),
+            trust: pinned(),
+            name: "test-desk".into(),
+        };
+        let (cmd_tx, cmds) = mpsc::channel();
+        let (ev_tx, _ev_rx) = mpsc::channel();
+        let inj = InjectorHandle {
+            cmds: cmd_tx.into(),
+            direct: None,
+            clip: Some(link),
+        };
+        let mode = Mode {
+            turn: &Always,
+            grace: TURN_GRACE,
+            drags: false,
+            helper: false,
+            remote: &|| false,
+        };
+        let sink: SharedSink = Arc::new(Mutex::new(Box::new(Sink)));
+        let conn = Connection::open(&cfg, &screen(), &inj, &sink, &ev_tx, 1, &mode).unwrap();
+        let (mut from, mut to) = server.join().unwrap().split();
+        from.set_read_timeout(None).unwrap();
+        let (acks_tx, acks) = mpsc::channel();
+        thread::spawn(move || {
+            while let Ok(m) = from.recv() {
+                if let Msg::ClipAck { len } = m {
+                    let _ = acks_tx.send(len);
+                }
+            }
+        });
+        let (keys_tx, keys) = mpsc::channel();
+        thread::spawn(move || {
+            for c in cmds {
+                if matches!(c, Cmd::Key { .. }) {
+                    let _ = keys_tx.send(Instant::now());
+                }
+            }
+        });
+        to.send(&Msg::Enter { x: 1, y: 1 }).unwrap();
+        let text = |len| vec![(clip::MIME_TEXT.to_owned(), vec![b'x'; len])];
+        let png = |w, h, noisy| vec![(clip::MIME_PNG.to_owned(), picture(w, h, noisy))];
+        let mut seq = 0;
+        for (what, formats) in [
+            ("nothing", Vec::new()),
+            ("text of 100 B", text(100)),
+            ("text of 60 KiB", text(60 << 10)),
+            ("text of 1 MiB", text(1 << 20)),
+            ("text of 4 MiB", text(4 << 20)),
+            ("text of 15 MiB", text(15 << 20)),
+            ("a plain 4K picture", png(3840, 2160, 0)),
+            ("a picture of 1 MiB", png(1920, 1080, 180)),
+            ("a picture of 4 MiB", png(2560, 1440, 540)),
+            ("a picture of 15 MiB", png(3840, 2160, 940)),
+        ] {
+            let len = clip::offer_len(&formats);
+            let mut sends = ClipSender::new();
+            let (mut pressed, mut times, mut put) = (Vec::new(), Vec::new(), Vec::new());
+            for _ in 0..10 {
+                fake.sets.lock().unwrap().clear();
+                let offered = Instant::now();
+                if !formats.is_empty() {
+                    seq += 1;
+                    let mut made = ClipSender::new();
+                    made.offer(seq, formats.clone()).unwrap();
+                    sends.take_over(made);
+                }
+                // The keys until a little after it is there.
+                let mut end = offered + Duration::from_secs(5);
+                let mut is_in = formats.is_empty();
+                if is_in {
+                    end = offered + Duration::from_millis(150);
+                }
+                let mut due = offered;
+                while Instant::now() < end {
+                    if Instant::now() >= due {
+                        pressed.push(Instant::now());
+                        let down = pressed.len() % 2 == 1;
+                        to.send(&Msg::Key { code: 30, down }).unwrap();
+                        due += Duration::from_millis(1);
+                    }
+                    if !is_in && !fake.sets.lock().unwrap().is_empty() {
+                        is_in = true;
+                        put.push(offered.elapsed());
+                        end = Instant::now() + Duration::from_millis(20);
+                    }
+                    acks.try_iter().for_each(|len| sends.acked(len));
+                    match sends.next() {
+                        Some(m) => to.send(&m).unwrap(),
+                        None => thread::sleep(Duration::from_micros(50)),
+                    }
+                }
+            }
+            for at in &pressed {
+                times.push(keys.recv_timeout(Duration::from_secs(5)).unwrap() - *at);
+            }
+            times.sort();
+            put.sort();
+            let n = times.len();
+            println!(
+                "{what} ({len} B): {n} keys, p50 {:?}, p99 {:?}, p99.9 {:?}, most {:?}; put after {:?}",
+                times[n / 2],
+                times[n * 99 / 100],
+                times[n * 999 / 1000],
+                times[n - 1],
+                put.get(put.len() / 2)
+            );
+        }
+        conn.end(true);
     }
 }

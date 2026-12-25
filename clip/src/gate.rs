@@ -266,8 +266,8 @@ impl Gate {
     /// [`Gate::peer_set`] of formats of fingerprint `fp`, if they are still
     /// `wanted`: false otherwise, and nothing is recorded. A change being
     /// read is waited for first, and told: it may be what they are not
-    /// wanted for. Not waited for any more once they are not. Called right before they are put, and not while holding
-    /// what a read waits for.
+    /// wanted for. Not waited for any more once they are not. Called right
+    /// before they are put, and not while holding what a read waits for.
     pub fn peer_put(&self, fp: Option<u64>, wanted: &dyn Fn() -> bool) -> bool {
         let until = Instant::now() + READ_MAX;
         let mut s = lock(&self.state);

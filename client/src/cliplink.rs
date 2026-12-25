@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use clip::files::{self, Files, Paste};
 use clip::{Clipboard, Formats, OnChange};
-use proto::{Conn, Msg};
+use proto::{ClipWhole, Conn, Msg};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use clip::files::Answer;
@@ -65,9 +65,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// What the setter thread does, in the order asked.
 enum Job {
-    /// Puts these, of this fingerprint: what the peer offered, or a copy
-    /// that came in.
-    Set(Formats, Option<u64>),
+    Set(Set),
     /// Mounts a copy coming in, in the folder given, and puts its paths
     /// ([`MountPaste`]).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -76,8 +74,56 @@ enum Job {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Withdraw(u64),
     /// Empties the clipboard if it still holds the peer's offer of this
-    /// fingerprint (`ClipClear`).
-    Clear(u64),
+    /// `seq` (`ClipClear`).
+    Clear(u32),
+}
+
+/// What a [`Job::Set`] puts.
+enum Set {
+    /// A copy that came in, of this fingerprint.
+    Files(Formats, Option<u64>),
+    /// What the peer offered, and its `seq`.
+    Offer(u32, Offered),
+}
+
+/// The formats of an offer of the peer.
+pub(crate) enum Offered {
+    Formats(Formats),
+    Whole(ClipWhole),
+}
+
+impl From<Formats> for Offered {
+    fn from(f: Formats) -> Offered {
+        Offered::Formats(f)
+    }
+}
+
+impl From<ClipWhole> for Offered {
+    fn from(w: ClipWhole) -> Offered {
+        Offered::Whole(w)
+    }
+}
+
+impl Offered {
+    /// Its formats, and the size of each.
+    fn sizes(&self) -> Vec<(&str, usize)> {
+        match self {
+            Offered::Formats(f) => f.iter().map(|(m, d)| (m.as_str(), d.len())).collect(),
+            Offered::Whole(w) => w.sizes().collect(),
+        }
+    }
+
+    pub(crate) fn describe(&self) -> String {
+        described(self.sizes())
+    }
+
+    /// Takes as long as it is large.
+    fn into_formats(self) -> Formats {
+        match self {
+            Offered::Formats(f) => f,
+            Offered::Whole(w) => w.into_formats(),
+        }
+    }
 }
 
 /// Why a copy coming in is not put on the clipboard.
@@ -154,7 +200,7 @@ impl Inner {
     /// Hands `formats` to the setter thread.
     fn queue(&self, formats: Formats) {
         let fp = clip::fingerprint(&formats);
-        self.ask(Job::Set(formats, fp));
+        self.ask(Job::Set(Set::Files(formats, fp)));
     }
 
     fn ask(&self, job: Job) {
@@ -415,9 +461,9 @@ pub(crate) struct ClipLink {
     /// `seq` of the next clipboard change here, a copy of files among them
     /// ([`Files::with_changes`]); kept across connections.
     seq: Arc<AtomicU32>,
-    /// `seq` and fingerprint of the peer's offer put last, for its
+    /// `seq` of the peer's offer that came last to be put, for its
     /// `ClipClear`.
-    last: Mutex<Option<(u32, u64)>>,
+    last: Mutex<Option<u32>>,
     files: Arc<FilesSlot>,
     /// Where local changes go while connected ([`ClipLink::connect`]).
     /// Apart from the clipboard, so that connecting does not wait for a
@@ -434,9 +480,13 @@ pub(crate) struct ClipLink {
 
 /// "text/plain;charset=utf-8 5 B, image/png 300 B", for the log.
 pub(crate) fn describe(formats: &[(String, Vec<u8>)]) -> String {
-    let parts: Vec<String> = formats
-        .iter()
-        .map(|(m, d)| format!("{m} {} B", d.len()))
+    described(formats.iter().map(|(m, d)| (m.as_str(), d.len())))
+}
+
+fn described<'a>(sizes: impl IntoIterator<Item = (&'a str, usize)>) -> String {
+    let parts: Vec<String> = sizes
+        .into_iter()
+        .map(|(m, len)| format!("{m} {len} B"))
         .collect();
     parts.join(", ")
 }
@@ -665,13 +715,16 @@ impl ClipLink {
         self.watch();
     }
 
-    /// Puts what the peer offered on the clipboard, soon; returns at once.
-    /// Dropped when files the peer copied after it came first on the file
-    /// channel ([`Files::peer_change`]).
-    pub fn offer(&self, seq: u32, formats: Formats) {
+    /// Puts what the peer offered on the clipboard, soon, unless something is
+    /// copied here first; returns at once, as keys wait behind it: what takes
+    /// as long as the offer is large, or its picture is, is left to the
+    /// setter thread. Dropped when files the peer copied after it came first
+    /// on the file channel ([`Files::peer_change`]).
+    pub fn offer(&self, seq: u32, offered: impl Into<Offered>) {
+        let offered = offered.into();
         note(&format!(
             "clipboard {seq} from the peer: {}",
-            describe(&formats)
+            offered.describe()
         ));
         let shared = lock(&self.files).clone();
         if let Some(f) = shared
@@ -682,24 +735,13 @@ impl ClipLink {
             ));
             return;
         }
-        let formats = files::without_files(formats);
-        let here = lock(&self.inner.incoming).here;
-        // Takes as long as they are large.
-        let fp = clip::fingerprint(&formats);
-        *lock(&self.last) = fp.map(|fp| (seq, fp));
-        if formats.is_empty() {
-            return;
+        // One of nothing but a file list puts nothing there.
+        let puts = |m: &str| !m.eq_ignore_ascii_case(files::MIME_FILES);
+        let puts = offered.sizes().iter().any(|(m, _)| puts(m));
+        *lock(&self.last) = puts.then_some(seq);
+        if puts {
+            self.inner.ask(Job::Set(Set::Offer(seq, offered)));
         }
-        let mut q = lock(&self.inner.incoming);
-        if q.here != here {
-            drop(q);
-            note(&format!(
-                "clipboard {seq} from the peer: something was copied here since; not put here"
-            ));
-            return;
-        }
-        q.push(Job::Set(formats, fp));
-        self.inner.wake.notify_one();
     }
 
     /// Empties the clipboard, soon, if it still holds the peer's offer
@@ -707,9 +749,9 @@ impl ClipLink {
     pub fn clear(&self, seq: u32) {
         let last = *lock(&self.last);
         match last {
-            Some((s, fp)) if s == seq => {
+            Some(s) if s == seq => {
                 *lock(&self.last) = None;
-                self.inner.ask(Job::Clear(fp));
+                self.inner.ask(Job::Clear(seq));
             }
             _ => note(&format!(
                 "clipboard {seq} emptied on the peer: not the offer put here last"
@@ -730,6 +772,8 @@ impl Drop for ClipLink {
 }
 
 fn set_loop(inner: &Inner) {
+    // `seq` and fingerprint of the peer's offer put last.
+    let mut last: Option<(u32, u64)> = None;
     loop {
         let (job, here) = {
             let mut q = lock(&inner.incoming);
@@ -744,12 +788,23 @@ fn set_loop(inner: &Inner) {
             }
         };
         match job {
-            Job::Set(formats, fp) => inner.set(formats, fp, here),
+            Job::Set(Set::Files(formats, fp)) => inner.set(formats, fp, here),
+            Job::Set(Set::Offer(seq, offered)) => {
+                let formats = files::without_files(offered.into_formats());
+                let fp = clip::fingerprint(&formats);
+                last = fp.map(|fp| (seq, fp));
+                inner.set(formats, fp, here);
+            }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Job::Offer(feed, answer, root) => inner.offer(feed, answer, &root, here),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Job::Withdraw(id) => inner.withdraw(id),
-            Job::Clear(fp) => inner.clear(fp),
+            Job::Clear(seq) => match last {
+                Some((s, fp)) if s == seq => inner.clear(fp),
+                _ => note(&format!(
+                    "clipboard {seq} emptied on the peer: not put here"
+                )),
+            },
         }
     }
 }
@@ -1142,7 +1197,7 @@ pub(crate) mod tests {
             link.seq.clone(),
         ));
         *lock(&link.files) = Some(f.clone());
-        let last = |link: &ClipLink| lock(&link.last).map(|(seq, _)| seq);
+        let last = |link: &ClipLink| *lock(&link.last);
 
         link.offer(6, text("newer"));
         assert_eq!(fake.wait_sets(1), vec![text("newer")]);
@@ -1278,6 +1333,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_offer_emptied_while_it_is_taken_in_is_emptied_and_the_next_one_stays() {
+        let fake = FakeClipboard::default();
+        let link = ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap();
+        let large = vec![(MIME_TEXT.to_owned(), vec![b'x'; 4 << 20])];
+        link.offer(1, large.clone());
+        link.clear(1);
+        assert_eq!(fake.wait_sets(2), vec![large, Formats::new()]);
+        let large = vec![(MIME_TEXT.to_owned(), vec![b'y'; 4 << 20])];
+        link.offer(2, large);
+        link.offer(3, text("last"));
+        link.clear(2);
+        for _ in 0..500 {
+            if *lock(&fake.now) == text("last") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(*lock(&fake.now), text("last"));
+    }
+
+    #[test]
     fn what_is_copied_here_stays_whatever_of_the_peers_was_on_its_way_there() {
         let fake = FakeClipboard::default();
         let link = ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap();
@@ -1305,18 +1382,10 @@ pub(crate) mod tests {
         let link = ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap();
         link.connect(|_| true);
         let large = vec![(MIME_TEXT.to_owned(), vec![b'x'; 15 << 20])];
-        thread::scope(|s| {
-            let (begins, begun) = mpsc::channel();
-            let link = &link;
-            let offering = s.spawn(move || {
-                begins.send(()).unwrap();
-                link.offer(1, large);
-            });
-            begun.recv().unwrap();
-            thread::sleep(Duration::from_millis(5));
-            assert!(!offering.is_finished(), "taken in at once");
-            fake.change(text("here"));
-        });
+        link.offer(1, large);
+        thread::sleep(Duration::from_millis(5));
+        assert!(lock(&fake.sets).is_empty(), "taken in at once");
+        fake.change(text("here"));
         link.offer(2, text("last"));
         assert_eq!(fake.wait_sets(1), vec![text("last")]);
     }
@@ -1346,23 +1415,24 @@ pub(crate) mod tests {
     #[test]
     fn jobs_keep_their_order_and_a_set_drops_the_sets_waiting() {
         let mut q = Incoming::default();
-        q.push(Job::Set(text("a"), None));
+        q.push(Job::Set(Set::Files(text("a"), None)));
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         q.push(Job::Withdraw(1));
-        q.push(Job::Set(text("b"), None));
+        q.push(Job::Set(Set::Files(text("b"), None)));
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         q.push(Job::Withdraw(2));
-        q.push(Job::Set(text("c"), None));
+        q.push(Job::Set(Set::Files(text("c"), None)));
         let got: Vec<String> = q
             .jobs
             .iter()
             .map(|j| match j {
-                Job::Set(f, _) => format!("set {}", String::from_utf8_lossy(&f[0].1)),
+                Job::Set(Set::Files(f, _)) => format!("set {}", String::from_utf8_lossy(&f[0].1)),
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 Job::Withdraw(id) => format!("withdraw {id}"),
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 Job::Offer(..) => "offer".into(),
-                Job::Clear(fp) => format!("clear {fp}"),
+                Job::Set(Set::Offer(seq, _)) => format!("offer {seq}"),
+                Job::Clear(seq) => format!("clear {seq}"),
             })
             .collect();
         #[cfg(any(target_os = "linux", target_os = "macos"))]
