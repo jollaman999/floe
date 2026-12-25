@@ -786,15 +786,19 @@ impl Drop for Keep {
 /// once nothing [`keep`]s it. Until then the mark is there, so that a start
 /// after the program stopped meanwhile removes the folder.
 pub fn remove_dir(dir: &Path) {
-    {
+    let marked = {
         let mut kept = super::lock(&KEPT);
-        if let Some(k) = kept.iter_mut().find(|k| k.dir == dir) {
+        kept.iter_mut().find(|k| k.dir == dir).map(|k| {
             k.remove = true;
-            put_mark(dir);
-            return;
-        }
+            put_mark(dir)
+        })
+    };
+    match marked {
+        None => remove_now(dir),
+        Some(Ok(())) => {}
+        // Said with `KEPT` let go of: what lets go of a feed waits for it.
+        Some(Err(e)) => eprintln!("clip: files: marking {}: {e}", part_mark(dir).display()),
     }
-    remove_now(dir);
 }
 
 /// Removes at once, with their marks, the folders asked to go that are
@@ -824,17 +828,15 @@ fn mark_text() -> &'static [u8] {
 }
 
 /// Makes the mark of the copy folder `dir`, if missing.
-fn put_mark(dir: &Path) {
-    let mark = part_mark(dir);
+fn put_mark(dir: &Path) -> io::Result<()> {
     let made = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&mark)
+        .open(part_mark(dir))
         .and_then(|mut f| f.write_all(mark_text()));
     match made {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => eprintln!("clip: files: marking {}: {e}", mark.display()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        made => made,
     }
 }
 

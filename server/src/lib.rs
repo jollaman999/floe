@@ -220,8 +220,21 @@ impl Drop for LogThread {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Called as this thread logs a line.
+    static LOGGED: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[doc(hidden)]
 pub fn log_line(args: fmt::Arguments<'_>) {
+    #[cfg(test)]
+    LOGGED.with(|f| {
+        if let Some(f) = &*f.borrow() {
+            f();
+        }
+    });
     let handed_on = LOG_TO.try_with(|l| {
         l.borrow()
             .as_ref()
@@ -1746,17 +1759,27 @@ impl MotionOut {
 /// is gone, else whether the datagram went out.
 fn send_queued(targets: &Motions, q: &Queued, trail: &[Spot]) -> Option<bool> {
     let mut targets = lock(&targets.targets);
-    targets.get_mut(&q.id).map(|t| {
+    let mut failed = None;
+    let sent = targets.get_mut(&q.id).map(|t| {
         if t.peer.changed.swap(false, Ordering::AcqRel) {
             let addr = *lock(&t.peer.addr);
             t.sender.set_peer(addr);
         }
         let sent = t.send(q, trail).is_ok();
-        if let Some((ip, e)) = t.sender.take_source_failure() {
-            log!("motion could not go out from {ip}, so it goes from where routing picks: {e}");
-        }
+        failed = t.sender.take_source_failure();
         sent
-    })
+    });
+    drop(targets);
+    if let Some((ip, e)) = failed {
+        // The caller may hold the queue the capture puts positions in: the
+        // log, which may be slow, is not written here.
+        let _ = thread::Builder::new()
+            .name("motion-log".into())
+            .spawn(move || {
+                log!("motion could not go out from {ip}, so it goes from where routing picks: {e}");
+            });
+    }
+    sent
 }
 
 /// Sends `q` to its session as [`send_queued`] does, but only when nothing
@@ -2857,6 +2880,86 @@ mod motion_tests {
     }
 
     #[test]
+    fn a_source_that_fails_is_not_logged_on_the_thread_that_sends() {
+        let sock = client_socket(Duration::from_millis(500));
+        let (mut out, _client) = motion_out(sock.local_addr().unwrap());
+        out.set_direct();
+        let gone = [192, 0, 2, 1].into();
+        lock(&out.targets.targets)
+            .get_mut(&1)
+            .unwrap()
+            .sender
+            .set_source(gone);
+        let (tx, logged) = mpsc::channel();
+        log_through(Some(tx));
+        // The flush holds the queue as it sends.
+        out.send(5, 6, (0, 0));
+        out.flush();
+        log_through(None);
+        assert_eq!(out.sent(), 1);
+        let failed = lock(&out.targets.targets)
+            .get_mut(&1)
+            .unwrap()
+            .sender
+            .take_source_failure();
+        assert!(failed.is_none(), "taken to be logged");
+        assert!(logged.try_recv().is_err(), "logged here");
+    }
+
+    #[test]
+    fn a_new_address_is_logged_with_no_lock_held_that_motion_waits_for() {
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp.set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let to = udp.local_addr().unwrap();
+        let sock = client_socket(Duration::from_millis(300));
+        let (_out, client) = motion_out(sock.local_addr().unwrap());
+        let peer = Arc::new(PeerSlot {
+            changed: AtomicBool::new(false),
+            addr: Mutex::new(to),
+        });
+        let punchers = Punchers::default();
+        lock(&punchers).insert(
+            1,
+            Puncher {
+                ip: to.ip(),
+                // The client's own keepalives, opened as the server does.
+                filter: MotionFilter::new(client.udp_tx_key()),
+                peer: peer.clone(),
+                fine: Arc::default(),
+                strokes: Arc::default(),
+                notes: Arc::default(),
+                hub: mpsc::channel().0,
+                pulse: Arc::default(),
+            },
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let (said, lines) = mpsc::channel();
+        let thread = {
+            let (punchers, peer, stop) = (punchers.clone(), peer.clone(), stop.clone());
+            thread::spawn(move || {
+                let held = punchers.clone();
+                LOGGED.set(Some(Box::new(move || {
+                    let free = try_lock(&peer.addr).is_some() && try_lock(&held).is_some();
+                    let _ = said.send(free);
+                })));
+                punch_loop(udp, punchers, stop);
+            })
+        };
+        let mut sender = client.motion_sender(sock.try_clone().unwrap(), to);
+        sender
+            .send(KEEPALIVE_FRACTIONS | KEEPALIVE_STROKES, 0)
+            .unwrap();
+        let free: Vec<bool> = (0..3)
+            .map(|_| lines.recv_timeout(Duration::from_secs(5)).unwrap())
+            .collect();
+        stop.store(true, Ordering::Release);
+        thread.join().unwrap();
+        assert_eq!(free, [true; 3]);
+        assert_eq!(*lock(&peer.addr), sock.local_addr().unwrap());
+    }
+
+    #[test]
     fn positions_dropped_before_they_went_out_go_with_the_next_ones() {
         let n = QUEUE_MAX as i32 + 30;
         for direct in [false, true] {
@@ -3136,6 +3239,8 @@ fn punch_loop(socket: UdpSocket, punchers: Punchers, stop: Arc<AtomicBool>) {
                 continue;
             }
         };
+        // Logged once the locks are let go of: motion waits for `addr`.
+        let mut said = Vec::new();
         let mut punchers = lock(&punchers);
         let Some((id, p, m)) = punchers
             .iter_mut()
@@ -3146,11 +3251,15 @@ fn punch_loop(socket: UdpSocket, punchers: Punchers, stop: Arc<AtomicBool>) {
         };
         let fine = m.x & KEEPALIVE_FRACTIONS != 0;
         if p.fine.swap(fine, Ordering::Relaxed) != fine {
-            log!("motion to {src} goes with fractions of a pixel: {fine}");
+            said.push(format!(
+                "motion to {src} goes with fractions of a pixel: {fine}"
+            ));
         }
         let strokes = m.x & KEEPALIVE_STROKES != 0;
         if p.strokes.swap(strokes, Ordering::Relaxed) != strokes {
-            log!("buttons to {src} go with where the cursor is: {strokes}");
+            said.push(format!(
+                "buttons to {src} go with where the cursor is: {strokes}"
+            ));
         }
         let notes = m.x & KEEPALIVE_HELPER != 0;
         if p.notes.swap(notes, Ordering::AcqRel) != notes {
@@ -3163,7 +3272,12 @@ fn punch_loop(socket: UdpSocket, punchers: Punchers, stop: Arc<AtomicBool>) {
         if *addr != src {
             *addr = src;
             p.peer.changed.store(true, Ordering::Release);
-            log!("motion goes to {src}");
+            said.push(format!("motion goes to {src}"));
+        }
+        drop(addr);
+        drop(punchers);
+        for line in said {
+            log!("{line}");
         }
     }
 }

@@ -162,6 +162,12 @@ pub const COMING_ENTRIES_MAX: usize = 4 * MAX_ENTRIES;
 pub const COMING_NAMES_MAX: usize = 4 * list::OFFER_MAX;
 
 fn note(msg: &str) {
+    #[cfg(test)]
+    tests::NOTED.with(|f| {
+        if let Some(f) = &*f.borrow() {
+            f(msg);
+        }
+    });
     eprintln!("clip: files: {msg}");
 }
 
@@ -820,6 +826,7 @@ impl Shared {
         let answer = {
             let st = lock(&self.incoming);
             if st.find(id).is_none() {
+                drop(st);
                 note(&format!(
                     "copy {id:016x} called off before it went on the clipboard"
                 ));
@@ -1019,25 +1026,27 @@ impl Shared {
     /// ours, the peer refused or stopped it; stops it here and returns true.
     fn refused_by_peer(&self, id: u64) -> bool {
         let mut out = lock(&self.out);
+        // Said with `out` let go of: a drag that crosses to the peer waits for
+        // it ([`Files::attached`]).
         if let Some(a) = out.active.iter_mut().find(|a| a.id == id) {
-            note(&format!("copy {id:016x} {WHY_REFUSED}"));
             // The writer sees it and says so as it stops.
             a.stop = Some(Stop::Refused);
             drop(out);
             self.wake.notify_all();
+            note(&format!("copy {id:016x} {WHY_REFUSED}"));
             return true;
         }
         if let Some(i) = out.queue.iter().position(|q| q.id == id) {
-            note(&format!("copy {id:016x} {WHY_REFUSED}"));
             out.queue.remove(i);
             drop(out);
+            note(&format!("copy {id:016x} {WHY_REFUSED}"));
             self.stopped_by_peer(id);
             return true;
         }
         if out.sent.contains(&id) {
             // Gone out already, and dropped there after all.
-            note(&format!("copy {id:016x} {WHY_REFUSED}"));
             drop(out);
+            note(&format!("copy {id:016x} {WHY_REFUSED}"));
             self.unshared(id);
             return true;
         }
@@ -1374,15 +1383,13 @@ impl Files {
     /// but one a paste reads already, which comes in whole (see
     /// [`clip_changed`]).
     pub fn cancel_outgoing(&self, seq: u32) {
+        let mut drags = Vec::new();
         let pending = {
             let mut out = lock(&self.shared.out);
             let mut pending = Vec::new();
             out.queue.retain(|q| {
                 if q.drag {
-                    note(&format!(
-                        "copy {:016x} is a drag's: a newer clipboard change leaves it",
-                        q.id
-                    ));
+                    drags.push(q.id);
                     return true;
                 }
                 pending.push(q.id);
@@ -1394,6 +1401,11 @@ impl Files {
             pending
         };
         self.shared.wake.notify_all();
+        for id in drags {
+            note(&format!(
+                "copy {id:016x} is a drag's: a newer clipboard change leaves it"
+            ));
+        }
         for id in pending {
             self.shared.finished(&Finished::SendFailed {
                 id,
@@ -1859,19 +1871,21 @@ fn peer_changed(s: &Shared, seq: u32, change: &str) -> bool {
 /// stop sending them. One a paste reads comes in whole, no longer what the
 /// clipboard holds.
 fn clip_changed(s: &Shared, before: Option<u32>, change: &str) {
+    // Noted once the locks `drop_incoming` holds are let go of.
+    let mut said = Vec::new();
     let dropped = drop_incoming(s, |t, pasting| {
         if before.is_some_and(|b| t.seq >= b) {
             return false;
         }
         if t.drag {
-            note(&format!(
+            said.push(format!(
                 "copy {:016x} is a drag's: {change} leaves it",
                 t.id
             ));
             return false;
         }
         if pasting.read(t.id) {
-            note(&format!(
+            said.push(format!(
                 "copy {:016x} is being pasted: {change} leaves it",
                 t.id
             ));
@@ -1880,6 +1894,7 @@ fn clip_changed(s: &Shared, before: Option<u32>, change: &str) {
         }
         true
     });
+    said.iter().for_each(|m| note(m));
     for id in dropped {
         s.refuse(id);
     }
@@ -1983,11 +1998,6 @@ fn offered(
     let (_, total) = inc.progress();
     let (items, entries) = (inc.items(), Arc::<[Entry]>::from(inc.entries()));
     let renamed = inc.renamed();
-    note(&format!(
-        "receiving copy {id:016x}: {} entries, {}",
-        entries.len(),
-        mib(total)
-    ));
     let t = &mut st.copies[i];
     t.items = items;
     t.entries = entries.clone();
@@ -1995,6 +2005,11 @@ fn offered(
     t.told = Instant::now();
     t.inc = Some(inc);
     drop(st);
+    note(&format!(
+        "receiving copy {id:016x}: {} entries, {}",
+        entries.len(),
+        mib(total)
+    ));
     // Its offer says whether it is a drag's, also when the drag's
     // `DragFiles` comes after it; the watcher may know it too.
     let known = s.finished(&Finished::Receiving {
@@ -2050,24 +2065,27 @@ fn offered(
 /// as on the sender, but one a paste reads already, which comes in whole
 /// and stays off the clipboard. The peer stops sending those that go.
 fn replace_older(s: &Shared, id: u64, serial: u64) {
+    // Noted once the locks `drop_incoming` holds are let go of.
+    let mut said = Vec::new();
     let dropped = drop_incoming(s, |t, pasting| {
         if t.id == id || t.serial > serial || t.drag {
             return false;
         }
         if pasting.read(t.id) {
-            note(&format!(
+            said.push(format!(
                 "copy {:016x} is being pasted: newer copy {id:016x} leaves it to come in whole",
                 t.id
             ));
             return false;
         }
-        note(&format!(
+        said.push(format!(
             "copy {:016x} {} {id:016x}",
             t.id,
             notice::WHY_REPLACED
         ));
         true
     });
+    said.iter().for_each(|m| note(m));
     for old in dropped {
         s.refuse(old);
     }
@@ -3688,6 +3706,89 @@ pub(crate) mod tests {
                 _ => continue,
             }
         }
+    }
+
+    thread_local! {
+        /// Called with each note of this thread.
+        pub(super) static NOTED: std::cell::RefCell<Option<Box<dyn Fn(&str)>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// The notes this thread makes from now on, each with whether a lock of
+    /// `f` was held that a drag crossing, or the server's hub, waits for.
+    /// Other threads hold those for a moment only.
+    fn noted(f: &Files) -> std::rc::Rc<std::cell::RefCell<Vec<(String, bool)>>> {
+        let s = f.shared.clone();
+        let notes = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let to = notes.clone();
+        NOTED.set(Some(Box::new(move |msg| {
+            let held = || {
+                s.out.try_lock().is_err()
+                    || s.incoming.try_lock().is_err()
+                    || s.pasting.try_lock().is_err()
+            };
+            let until = Instant::now() + Duration::from_secs(1);
+            while held() && Instant::now() < until {
+                thread::sleep(Duration::from_millis(1));
+            }
+            to.borrow_mut().push((msg.to_owned(), held()));
+        })));
+        notes
+    }
+
+    #[test]
+    fn nothing_is_noted_with_a_lock_held_that_the_input_waits_for() {
+        let t = TempDir::new("noted");
+        let f = Files::new(t.path().join("in"), Box::new(|_| {}));
+        let s = &f.shared;
+        let notes = noted(&f);
+        let noted = || {
+            let notes = notes.take();
+            let held: Vec<&String> = notes.iter().filter(|n| n.1).map(|n| &n.0).collect();
+            assert!(held.is_empty(), "with a lock held: {held:?}");
+            notes.len()
+        };
+        let queued = |id, drag| Queued {
+            id,
+            paths: Vec::new(),
+            drag,
+            seq: 0,
+            feed: None,
+        };
+        // Refused by the peer: being sent, queued and sent.
+        {
+            let mut out = lock(&s.out);
+            out.active.push(Active {
+                id: 1,
+                drag: false,
+                stop: None,
+                moved: 0,
+            });
+            out.queue.extend([queued(2, false), queued(4, true)]);
+            out.sent.push_back(3);
+        }
+        for id in 1..=3 {
+            assert!(s.refused_by_peer(id));
+            assert_eq!(noted(), 1, "{id}");
+        }
+        // A newer clipboard change leaves the drag queued.
+        f.cancel_outgoing(1);
+        assert_eq!(noted(), 1);
+        // Offers coming in; the newer one replaces the one before, and a
+        // clipboard change leaves the drag's.
+        let stop = AtomicBool::new(false);
+        let files = [("a.bin".to_owned(), 100)];
+        offered(s, 5, true, 0, &files, None, &stop);
+        offered(s, 6, false, 1, &files, None, &stop);
+        offered(s, 7, false, 2, &files, None, &stop);
+        assert!(noted() >= 4);
+        f.cancel_incoming();
+        assert!(noted() >= 2);
+        // Called off before it went on the clipboard.
+        f.paste_to(Some(Arc::new(FakePaste::default())));
+        s.coming(8, &Arc::from(Vec::new()), false, &stop);
+        assert_eq!(noted(), 1);
+        NOTED.set(None);
     }
 
     #[test]
