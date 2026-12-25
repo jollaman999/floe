@@ -548,10 +548,10 @@ fn run_server(args: &[String]) -> ExitCode {
     }
     let _ = STARTED_WITH.set(("server".into(), args.to_vec()));
     let args = args.to_vec();
-    // After the first run the settings file alone: what the settings window
-    // saved is all there.
-    with_tray(tray::Role::Server, "server", move |s, first| {
-        let a = if first { args.clone() } else { Vec::new() };
+    // Once the settings changed the settings file alone: what the settings
+    // window saved is all there.
+    with_tray(tray::Role::Server, "server", move |s, unchanged| {
+        let a = if unchanged { args.clone() } else { Vec::new() };
         let cfg = config::server_config(&a)?;
         notify::apply_settings();
         server::run_with(cfg, s).map_err(|e| e.to_string())
@@ -564,8 +564,8 @@ fn run_client(args: &[String]) -> ExitCode {
     }
     let _ = STARTED_WITH.set(("client".into(), args.to_vec()));
     let args = args.to_vec();
-    with_tray(tray::Role::Client, "client", move |s, first| {
-        let a = if first { args.clone() } else { Vec::new() };
+    with_tray(tray::Role::Client, "client", move |s, unchanged| {
+        let a = if unchanged { args.clone() } else { Vec::new() };
         let cfg = config::client_config(&a)?;
         notify::apply_settings();
         client::run_with(cfg, s).map_err(|e| e.to_string())
@@ -1022,20 +1022,21 @@ fn find_x_authority(
 
 /// Runs the server or client, again each time the settings changed
 /// (`reload`), until it returns for good: Quit in the tray (`exit`) ends it
-/// even when the settings changed too. One that fails to start does not end
-/// the process: its error shows, and it runs again after [`RUN_RETRY`] or
-/// as soon as the settings change.
+/// even when the settings changed too. `run` is told whether they did not
+/// change yet: the startup options still apply. One that fails to start does
+/// not end the process: its error shows, and it runs again after
+/// [`RUN_RETRY`] or as soon as the settings change.
 fn run_until_done(
     run: &impl Fn(Arc<Status>, bool) -> Result<(), String>,
     status: &Arc<Status>,
     reload: &AtomicBool,
     exit: &AtomicBool,
 ) -> Result<(), String> {
-    let mut first = true;
+    let mut unchanged = true;
     loop {
-        let r = run(status.clone(), first);
-        first = false;
+        let r = run(status.clone(), unchanged);
         if !exit.load(Ordering::Acquire) && reload.swap(false, Ordering::AcqRel) {
+            unchanged = false;
             status.reset_quit();
             // A Quit between the look above and the reset: its request was
             // just taken back, so end here.
@@ -1061,6 +1062,7 @@ fn run_until_done(
                 thread::sleep(Duration::from_millis(100));
             }
             if reload.swap(false, Ordering::AcqRel) {
+                unchanged = false;
                 status.reset_quit();
                 eprintln!("floe: the settings changed, applying them");
             }
@@ -1568,6 +1570,24 @@ mod tests {
         );
         assert_eq!((r, runs.get()), (Ok(()), 2));
         assert!(started.elapsed() < RUN_RETRY, "{:?}", started.elapsed());
+
+        // They do not change: it runs again as it was started.
+        let (reload, exit) = (AtomicBool::new(false), AtomicBool::new(false));
+        runs.set(0);
+        let r = run_until_done(
+            &|_: Arc<Status>, unchanged| {
+                runs.set(runs.get() + 1);
+                assert!(unchanged);
+                if runs.get() == 1 {
+                    return Err("no address".into());
+                }
+                Ok(())
+            },
+            &Arc::new(Status::new()),
+            &reload,
+            &exit,
+        );
+        assert_eq!((r, runs.get()), (Ok(()), 2));
 
         // The settings change only once it waits: it runs again at once.
         let status = Arc::new(Status::new());
