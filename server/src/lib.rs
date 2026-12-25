@@ -596,11 +596,14 @@ pub(crate) enum Event {
 /// The connection of a client's user's Floe closed for one of the same name
 /// from another address, as [`report_takeovers`] tells it. Not an input
 /// helper's: it and its user's Floe may reach the server from two addresses
-/// of one computer.
+/// of one computer. Also a client whose connection was still open, closed for
+/// one of another name from another address that takes its place in the layout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Takeover {
     /// The name, as the newer connection says it.
     pub name: String,
+    /// The name of the client closed.
+    pub old_name: String,
     /// Where the connection closed came from.
     pub from: IpAddr,
     /// Where the newer one comes from.
@@ -3135,6 +3138,7 @@ pub(crate) fn session(
                         continue;
                     }
                     Ok(Msg::Bye) => {
+                        lock(&answers).ended = true;
                         let _ = tx.send(Event::Closed("client said bye".into()));
                         break;
                     }
@@ -3211,6 +3215,9 @@ pub(crate) fn session(
                     Err(e) => Event::Closed(format!("connection lost: {e}")),
                 };
                 let end = matches!(event, Event::Closed(_));
+                if end {
+                    lock(&answers).ended = true;
+                }
                 if tx.send(event).is_err() || end {
                     break;
                 }
@@ -3221,6 +3228,7 @@ pub(crate) fn session(
     let result = pump(&rx, &mut writer, &clip, &heard, &pulse, &name);
     let _ = writer.shutdown();
     lock(&punchers).remove(&id);
+    lock(&pulse).ended = true;
     let _ = hub.send(Event::Gone(id));
     let _ = reader_thread.join();
     result
@@ -3307,6 +3315,10 @@ struct Pulse {
     answered: Option<(Instant, u64)>,
     /// When its last beat came ([`KEEPALIVE_BEAT`]).
     beat: Option<Instant>,
+    /// The client said `Bye`, or its connection ended; the hub hears of it
+    /// ([`Event::Gone`]) a moment later. One that only stopped answering is
+    /// still connected.
+    ended: bool,
 }
 
 impl Pulse {
@@ -4711,8 +4723,13 @@ where
         }) {
             let old = &self.members[i];
             let again = old.name.eq_ignore_ascii_case(&j.name);
-            if again && !old.helper && !j.helper && old.ip != j.ip {
-                from = Some(old.ip);
+            let pushed_out = if again {
+                !old.helper && !j.helper
+            } else {
+                !lock(&old.pulse).ended
+            };
+            if pushed_out && old.ip != j.ip {
+                from = Some((old.ip, old.name.clone()));
             }
             if again && old.helper != j.helper {
                 log!(
@@ -4740,9 +4757,10 @@ where
             self.take_out(i, again);
         }
         let on_takeover = lock(&ON_TAKEOVER).clone();
-        if let (Some(from), Some(tell)) = (from, on_takeover) {
+        if let (Some((from, old_name)), Some(tell)) = (from, on_takeover) {
             tell(Takeover {
                 name: j.name.clone(),
+                old_name,
                 from,
                 to: j.ip,
             });
@@ -8630,6 +8648,110 @@ mod tests {
         let mut back = hello(v4, name, 1920, 1080);
         quiet(&mut back, 300);
         assert_eq!(takeovers(name).len(), 1);
+    }
+
+    /// The server with one unnamed placement, on both loopback addresses
+    /// (see [`placed_a_on_both`]).
+    #[cfg(target_os = "linux")]
+    fn unnamed_on_both() -> Option<(mpsc::Sender<Input>, SocketAddr, SocketAddr, Running)> {
+        if TcpListener::bind("[::1]:0").is_err() {
+            eprintln!("no IPv6 loopback here: not looked at");
+            return None;
+        }
+        let (script, inputs) = mpsc::channel();
+        let (addr, server) = start_on(
+            ports_on("[::]:0"),
+            None,
+            single(),
+            scripted(Arc::default(), inputs),
+            no_clipboard,
+        );
+        let v4 = SocketAddr::from(([127, 0, 0, 1], addr.port()));
+        let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, addr.port()));
+        Some((script, v4, v6, server))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_client_pushed_out_by_one_of_another_name_is_told() {
+        let Some((_script, v4, v6, watch)) = unnamed_on_both() else {
+            return;
+        };
+        let there = |n: usize| wait_for("the clients", || watch.get().clients.len() == n);
+        // It left before the other laptop came.
+        let left = hello(v4, "push-first", 1920, 1080);
+        there(1);
+        drop(left);
+        there(0);
+        let mut second = hello(v6, "push-second", 1920, 1080);
+        quiet(&mut second, 1500);
+        assert_eq!(takeovers("push-second"), []);
+        // Another name from the same address.
+        let mut third = hello(v6, "push-third", 1920, 1080);
+        assert!(closed_soon(&mut second));
+        quiet(&mut third, 1500);
+        assert_eq!(takeovers("push-third"), []);
+        // From elsewhere, while that one is there and answers.
+        let mut fourth = hello(v4, "push-fourth", 1920, 1080);
+        assert!(closed_soon(&mut third));
+        quiet(&mut fourth, 300);
+        assert_eq!(takeovers("push-fourth"), [(v6.ip(), v4.ip())]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_client_that_only_stopped_answering_is_told_as_pushed_out() {
+        let Some((_script, v4, v6, watch)) = unnamed_on_both() else {
+            return;
+        };
+        // Its connection stays, and nothing on it is answered any more.
+        let _held_up = hello(v4, "mute-first", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        thread::sleep(PING_INTERVAL * 2 + Duration::from_millis(300));
+        assert_eq!(watch.get().clients.len(), 1);
+        let mut next = hello(v6, "mute-second", 1920, 1080);
+        quiet(&mut next, 300);
+        assert_eq!(takeovers("mute-second"), [(v4.ip(), v6.ip())]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_client_that_said_bye_is_not_told_as_pushed_out() {
+        if TcpListener::bind("[::1]:0").is_err() {
+            eprintln!("no IPv6 loopback here: not looked at");
+            return;
+        }
+        for bye in [false, true] {
+            // The hub is held up from the first client on, and hears of the
+            // second before it hears that the first is gone.
+            let (go, wait) = mpsc::channel::<()>();
+            let running = fake_capture(Arc::default());
+            let (addr, _server) = start_on(
+                ports_on("[::]:0"),
+                None,
+                single(),
+                Box::new(move |p| {
+                    let _ = wait.recv();
+                    running(p)
+                }),
+                no_clipboard,
+            );
+            let v4 = SocketAddr::from(([127, 0, 0, 1], addr.port()));
+            let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, addr.port()));
+            let name = format!("bye-second-{bye}");
+            let mut first = hello(v4, "bye-first", 1920, 1080);
+            thread::sleep(Duration::from_millis(300));
+            let _second = hello(v6, &name, 1920, 1080);
+            thread::sleep(Duration::from_millis(300));
+            if bye {
+                first.send(&Msg::Bye).unwrap();
+                thread::sleep(Duration::from_millis(300));
+            }
+            go.send(()).unwrap();
+            assert!(closed_soon(&mut first));
+            thread::sleep(Duration::from_millis(300));
+            assert_eq!(takeovers(&name).len(), usize::from(!bye), "{bye}");
+        }
     }
 
     /// What [`greet`] makes of `first`, and the lines it logs.

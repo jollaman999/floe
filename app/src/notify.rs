@@ -587,21 +587,26 @@ impl Planner {
         }
     }
 
-    /// A client's connection was closed for one of the same name from
-    /// another address.
+    /// A client's connection was closed for one from another address, of
+    /// the same name or of another in its place.
     pub fn taken_over(&self, t: &server::Takeover) -> Show {
-        // The name last: it is the client's own words, blanks and all.
-        let name: String = t
-            .name
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .take(NAME_MAX)
-            .collect();
+        let shown = |name| proto::plain(name, NAME_MAX);
+        let (name, old_name) = (shown(&t.name), shown(&t.old_name));
         let (from, to) = (t.from.to_string(), t.to.to_string());
-        let with = [("{b}", &*from), ("{k}", &*to), ("{a}", &*name)];
+        let with = [
+            ("{b}", &*from),
+            ("{k}", &*to),
+            ("{a}", &*name),
+            ("{n}", &*old_name),
+        ];
+        let (title, body) = if t.name.eq_ignore_ascii_case(&t.old_name) {
+            (M::TakenOver, M::TakenOverBody)
+        } else {
+            (M::PushedOut, M::PushedOutBody)
+        };
         Show::Note {
-            title: fill(M::TakenOver.text(self.lang), &with),
-            body: fill(M::TakenOverBody.text(self.lang), &with),
+            title: fill(title.text(self.lang), &with),
+            body: fill(body.text(self.lang), &with),
             kind: Kind::Failed,
             copy: None,
             amount: String::new(),
@@ -1040,6 +1045,8 @@ enum M {
     RemoteSessionBody,
     TakenOver,
     TakenOverBody,
+    PushedOut,
+    PushedOutBody,
     Cancel,
     UpdateOut,
     UpdateOutBody,
@@ -1308,6 +1315,26 @@ impl M {
                 "Während {b} als {a} verbunden war, hat sich {k} mit demselben Namen verbunden. Floe hat die Verbindung von {b} geschlossen und verwendet jetzt die von {k}.",
                 "Alors que {b} était connecté sous le nom {a}, {k} s'est connecté avec le même nom. Floe a fermé la connexion depuis {b} et utilise maintenant celle depuis {k}.",
                 "Mientras {b} estaba conectado como {a}, {k} se conectó con el mismo nombre. Floe cerró la conexión desde {b} y ahora usa la de {k}.",
+            ],
+            M::PushedOut => [
+                "Client {a} took the place of client {n}",
+                "클라이언트 {n}의 자리에 {a}(이)가 들어왔습니다",
+                "クライアント {n} の位置にクライアント {a} が入りました",
+                "客户端 {a} 取代了客户端 {n} 的位置",
+                "用戶端 {a} 取代了用戶端 {n} 的位置",
+                "Client {a} hat den Platz von Client {n} übernommen",
+                "Le client {a} a pris la place du client {n}",
+                "El cliente {a} ocupó el lugar del cliente {n}",
+            ],
+            M::PushedOutBody => [
+                "While {n} was connected from {b}, {a} connected from {k}. The screen layout has one place for both, so Floe closed the connection of {n} and now uses the one of {a}.",
+                "{b}에서 {n}(으)로 접속해 있는 동안 {k}에서 {a}(으)로 접속했습니다. 화면 배치에서 두 컴퓨터의 자리가 같아, Floe는 {n}의 연결을 닫고 이제 {a}의 연결을 씁니다.",
+                "{n} が {b} から接続している間に、{a} が {k} から接続しました。画面の配置では両方が同じ位置になるため、Floe は {n} の接続を閉じ、{a} の接続を使っています。",
+                "{n} 从 {b} 连接期间，{a} 从 {k} 连接了。两者在屏幕布局中是同一个位置，因此 Floe 已关闭 {n} 的连接，现在使用 {a} 的连接。",
+                "{n} 從 {b} 連線期間，{a} 從 {k} 連線了。兩者在螢幕配置中是同一個位置，因此 Floe 已關閉 {n} 的連線，現在使用 {a} 的連線。",
+                "Während {n} von {b} verbunden war, hat sich {a} von {k} verbunden. In der Bildschirmanordnung gibt es für beide nur einen Platz. Floe hat deshalb die Verbindung von {n} geschlossen und verwendet jetzt die von {a}.",
+                "Alors que {n} était connecté depuis {b}, {a} s'est connecté depuis {k}. La disposition des écrans n'a qu'une place pour les deux : Floe a donc fermé la connexion de {n} et utilise maintenant celle de {a}.",
+                "Mientras {n} estaba conectado desde {b}, {a} se conectó desde {k}. La disposición de pantallas tiene un solo lugar para los dos, así que Floe cerró la conexión de {n} y ahora usa la de {a}.",
             ],
             M::NotSent => [
                 "Files not sent",
@@ -1648,11 +1675,23 @@ impl M {
     }
 }
 
-/// `template` with each placeholder replaced.
+/// `template` with each placeholder replaced; what looks like one in what
+/// takes its place is left as it is.
 fn fill(template: &str, with: &[(&str, &str)]) -> String {
-    let mut out = template.to_owned();
-    for (k, v) in with {
-        out = out.replace(k, v);
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(c) = rest.chars().next() {
+        let len = match with.iter().find(|(k, _)| rest.starts_with(k)) {
+            Some((k, v)) => {
+                out.push_str(v);
+                k.len()
+            }
+            None => {
+                out.push(c);
+                c.len_utf8()
+            }
+        };
+        rest = &rest[len..];
     }
     out
 }
@@ -5138,6 +5177,8 @@ mod tests {
             M::RemoteSessionBody,
             M::TakenOver,
             M::TakenOverBody,
+            M::PushedOut,
+            M::PushedOutBody,
             M::Cancel,
             M::UpdateOut,
             M::UpdateOutBody,
@@ -5233,6 +5274,7 @@ mod tests {
         let mut p = Planner::new(Lang::En, PACE);
         let mut t = server::Takeover {
             name: "desk".into(),
+            old_name: "Desk".into(),
             from: "10.0.0.2".parse().unwrap(),
             to: "10.0.0.3".parse().unwrap(),
         };
@@ -5257,9 +5299,48 @@ mod tests {
         // A name is shown as it is, on one line and not without end.
         p.set_lang(Lang::En);
         t.name = format!("{{b}}\n{}", "x".repeat(500));
+        t.old_name = t.name.clone();
         let (title, _) = told(&p, &t);
         assert!(title.starts_with("Client {b} xxx"), "{title}");
         assert!(title.len() < 120, "{title}");
+    }
+
+    #[test]
+    fn a_client_pushed_out_by_one_of_another_name_is_told_with_both_names() {
+        let mut p = Planner::new(Lang::En, PACE);
+        let mut t = server::Takeover {
+            name: "tablet".into(),
+            old_name: "desk".into(),
+            from: "10.0.0.2".parse().unwrap(),
+            to: "10.0.0.3".parse().unwrap(),
+        };
+        let told = |p: &Planner, t: &server::Takeover| match p.taken_over(t) {
+            Show::Note { title, body, .. } => (title, body),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            told(&p, &t),
+            (
+                "Client tablet took the place of client desk".into(),
+                "While desk was connected from 10.0.0.2, tablet connected from 10.0.0.3. The \
+                 screen layout has one place for both, so Floe closed the connection of \
+                 desk and now uses the one of tablet."
+                    .into()
+            )
+        );
+        for lang in Lang::ALL {
+            p.set_lang(lang);
+            let (title, body) = told(&p, &t);
+            assert!(!title.contains('{') && !body.contains('{'), "{lang:?}");
+            for name in ["desk", "tablet"] {
+                assert!(title.contains(name) && body.contains(name), "{lang:?}");
+            }
+        }
+        // A name is not taken for a blank, and turns no text around.
+        p.set_lang(Lang::En);
+        t.old_name = "{a}\u{202e}x".into();
+        t.name = "{n}".into();
+        assert_eq!(told(&p, &t).0, "Client {n} took the place of client {a} x");
     }
 
     /// A mismatch of the peer at 10.0.`net`.`host`.
@@ -5359,6 +5440,7 @@ mod tests {
         let told = (0..100).filter(|&i| {
             let t = server::Takeover {
                 name: if i % 3 == 0 { "Desk" } else { "desk" }.into(),
+                old_name: "desk".into(),
                 from: ip(i),
                 to: ip(i + 1),
             };
