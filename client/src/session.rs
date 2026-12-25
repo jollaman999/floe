@@ -1058,6 +1058,7 @@ impl Connection {
             thread::Builder::new()
                 .name("control".into())
                 .spawn(move || {
+                    proto::prio::raise_current_thread_aside("control in");
                     let reason = control_loop(
                         &mut reader,
                         &out_tx,
@@ -3776,6 +3777,110 @@ mod tests {
         assert_eq!(cmd_rx.try_iter().collect::<Vec<_>>(), want);
         assert_eq!(shared.lock().0, []);
         ev_tx.send(Event::Stop).unwrap();
+        assert!(client.join().unwrap().is_ok());
+    }
+
+    /// A system bus as far as its Hello: what is asked after that is counted
+    /// in `asked` and never answered.
+    #[cfg(target_os = "linux")]
+    fn mute_bus(s: std::os::unix::net::UnixStream, asked: &AtomicUsize) -> std::io::Result<()> {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let (mut r, mut w) = (BufReader::new(s.try_clone()?), s);
+        loop {
+            let mut line = String::new();
+            r.read_line(&mut line)?;
+            match line.trim_start_matches('\0').trim_end() {
+                "BEGIN" => break,
+                "NEGOTIATE_UNIX_FD" => w.write_all(b"AGREE_UNIX_FD\r\n")?,
+                "AUTH EXTERNAL" => w.write_all(b"DATA\r\n")?,
+                "" => return Ok(()),
+                _ => w.write_all(b"OK 0123456789abcdef0123456789abcdef\r\n")?,
+            }
+        }
+        let mut head = [0; 16];
+        r.read_exact(&mut head)?;
+        let fields = u32::from_le_bytes([head[12], head[13], head[14], head[15]]);
+        r.read_exact(&mut vec![0; fields.next_multiple_of(8) as usize])?;
+        // The answer: its body is 9 bytes, its header fields are 15.
+        let mut hello = b"l\x02\x01\x01\x09\0\0\0\x01\0\0\0\x0f\0\0\0\x05\x01u\0".to_vec();
+        hello.extend(&head[8..12]);
+        hello.extend(b"\x08\x01g\0\x01s\0\0\x04\0\0\0:1.1\0");
+        w.write_all(&hello)?;
+        r.read_exact(&mut head)?;
+        asked.fetch_add(1, Ordering::Relaxed);
+        r.read_to_end(&mut Vec::new())?;
+        Ok(())
+    }
+
+    /// Runs the test `name` by itself, on a system bus whose rtkit does not
+    /// answer, and returns the least of a few times it printed (`took <ms>`).
+    #[cfg(target_os = "linux")]
+    fn least_without_an_answer(name: &str) -> u64 {
+        let path = std::env::temp_dir().join(format!("floe-mute-client-{}", std::process::id()));
+        let bus = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let its = asked.clone();
+        thread::spawn(move || {
+            for s in bus.incoming() {
+                let its = its.clone();
+                thread::spawn(move || mute_bus(s.unwrap(), &its));
+            }
+        });
+        let least = (0..3)
+            .map(|_| {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", &format!("session::tests::{name}"), "--nocapture"])
+                    .env(
+                        "DBUS_SYSTEM_BUS_ADDRESS",
+                        format!("unix:path={}", path.display()),
+                    )
+                    .env("FLOE_TEST_ALONE", "1")
+                    .output()
+                    .unwrap();
+                let said = String::from_utf8_lossy(&out.stdout).into_owned();
+                let took = said.split("took ").nth(1).and_then(|s| s.split(' ').next());
+                took.and_then(|s| s.parse().ok()).expect(&said)
+            })
+            .min();
+        std::fs::remove_file(&path).unwrap();
+        assert!(asked.load(Ordering::Relaxed) >= 3, "rtkit was not asked");
+        least.unwrap()
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_first_message_does_not_wait_for_an_rtkit_that_does_not_answer() {
+        if std::env::var_os("FLOE_TEST_ALONE").is_none() {
+            let least = least_without_an_answer(
+                "the_first_message_does_not_wait_for_an_rtkit_that_does_not_answer",
+            );
+            assert!(least < 700, "{least} ms");
+            return;
+        }
+        let (listener, _udp) = loopback_ports();
+        let cfg = ClientConfig {
+            server: listener.local_addr().unwrap(),
+            secret: "pw".into(),
+            trust: pinned(),
+            name: "test-desk".into(),
+        };
+        let (cmd_tx, _cmd_rx) = crate::inject::cmd_channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let stop = ev_tx.clone();
+        let client = thread::spawn(move || {
+            let inj = InjectorHandle {
+                cmds: cmd_tx,
+                direct: None,
+                clip: None,
+            };
+            serve(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx)
+        });
+        let mut conn = accept(&listener);
+        let since = Instant::now();
+        conn.send(&Msg::Ping { t_us: 9 }).unwrap();
+        while conn.recv().unwrap() != (Msg::Pong { t_us: 9 }) {}
+        println!("took {} ms", since.elapsed().as_millis());
+        stop.send(Event::Stop).unwrap();
         assert!(client.join().unwrap().is_ok());
     }
 

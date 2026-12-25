@@ -422,6 +422,7 @@ where
         let tx = hub_tx.clone();
         let status = status.clone();
         thread::Builder::new().name("hub".into()).spawn(move || {
+            proto::prio::raise_current_thread_aside("hub");
             let mut hub = Hub::new(plan, tx, watch, status, start_capture, open_clipboard);
             hub.files_root = files_root;
             hub.run(&hub_rx)
@@ -3350,6 +3351,7 @@ fn pump(
     pulse: &Mutex<Pulse>,
     name: &str,
 ) -> Result<(), ServerError> {
+    proto::prio::raise_current_thread_aside("control out");
     let started = Instant::now();
     let mut every = PING_INTERVAL;
     let mut next_ping = started + every;
@@ -7353,6 +7355,100 @@ mod tests {
         assert_eq!(next(&mut client), Msg::Leave);
         wait_for("the cursor home", || server.get().cursor == Cursor::Server);
         assert_eq!(next(&mut client), Msg::Enter { x: 0, y: 7 });
+    }
+
+    /// A system bus as far as its Hello: what is asked after that is counted
+    /// in `asked` and never answered.
+    #[cfg(target_os = "linux")]
+    fn mute_bus(s: std::os::unix::net::UnixStream, asked: &AtomicU32) -> std::io::Result<()> {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let (mut r, mut w) = (BufReader::new(s.try_clone()?), s);
+        loop {
+            let mut line = String::new();
+            r.read_line(&mut line)?;
+            match line.trim_start_matches('\0').trim_end() {
+                "BEGIN" => break,
+                "NEGOTIATE_UNIX_FD" => w.write_all(b"AGREE_UNIX_FD\r\n")?,
+                "AUTH EXTERNAL" => w.write_all(b"DATA\r\n")?,
+                "" => return Ok(()),
+                _ => w.write_all(b"OK 0123456789abcdef0123456789abcdef\r\n")?,
+            }
+        }
+        let mut head = [0; 16];
+        r.read_exact(&mut head)?;
+        let fields = u32::from_le_bytes([head[12], head[13], head[14], head[15]]);
+        r.read_exact(&mut vec![0; fields.next_multiple_of(8) as usize])?;
+        // The answer: its body is 9 bytes, its header fields are 15.
+        let mut hello = b"l\x02\x01\x01\x09\0\0\0\x01\0\0\0\x0f\0\0\0\x05\x01u\0".to_vec();
+        hello.extend(&head[8..12]);
+        hello.extend(b"\x08\x01g\0\x01s\0\0\x04\0\0\0:1.1\0");
+        w.write_all(&hello)?;
+        r.read_exact(&mut head)?;
+        asked.fetch_add(1, Ordering::Relaxed);
+        r.read_to_end(&mut Vec::new())?;
+        Ok(())
+    }
+
+    /// Runs the test `name` by itself, on a system bus whose rtkit does not
+    /// answer, and returns the least of a few times it printed (`took <ms>`).
+    #[cfg(target_os = "linux")]
+    fn least_without_an_answer(name: &str) -> u64 {
+        let path = std::env::temp_dir().join(format!("floe-mute-server-{}", std::process::id()));
+        let bus = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let asked = Arc::new(AtomicU32::new(0));
+        let its = asked.clone();
+        thread::spawn(move || {
+            for s in bus.incoming() {
+                let its = its.clone();
+                thread::spawn(move || mute_bus(s.unwrap(), &its));
+            }
+        });
+        let least = (0..3)
+            .map(|_| {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", &format!("tests::{name}"), "--nocapture"])
+                    .env(
+                        "DBUS_SYSTEM_BUS_ADDRESS",
+                        format!("unix:path={}", path.display()),
+                    )
+                    .env("FLOE_TEST_ALONE", "1")
+                    .output()
+                    .unwrap();
+                let said = String::from_utf8_lossy(&out.stdout).into_owned();
+                let took = said.split("took ").nth(1).and_then(|s| s.split(' ').next());
+                took.and_then(|s| s.parse().ok()).expect(&said)
+            })
+            .min();
+        std::fs::remove_file(&path).unwrap();
+        assert!(asked.load(Ordering::Relaxed) >= 3, "rtkit was not asked");
+        least.unwrap()
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_first_message_does_not_wait_for_an_rtkit_that_does_not_answer() {
+        if std::env::var_os("FLOE_TEST_ALONE").is_none() {
+            let least = least_without_an_answer(
+                "the_first_message_does_not_wait_for_an_rtkit_that_does_not_answer",
+            );
+            assert!(least < 700, "{least} ms");
+            return;
+        }
+        let since = Instant::now();
+        let (addr, _server) = start(single(), fake_capture(Arc::default()), no_clipboard);
+        let _client = connect(addr);
+        println!("took {} ms", since.elapsed().as_millis());
+    }
+
+    #[test]
+    fn the_threads_the_keys_go_through_are_raised() {
+        let (addr, _server) = start(single(), fake_capture(Arc::default()), no_clipboard);
+        let _client = connect(addr);
+        for name in ["hub", "control out"] {
+            wait_for(name, || {
+                proto::prio::threads().iter().any(|(n, _)| *n == name)
+            });
+        }
     }
 
     #[test]
