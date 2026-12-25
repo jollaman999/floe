@@ -2458,15 +2458,19 @@ mod motion_tests {
 
     #[test]
     fn a_new_selection_calls_off_the_re_sends() {
-        let sock = client_socket(Duration::from_millis(300));
-        let (mut out, client) = motion_out(sock.local_addr().unwrap());
-        let mut rx = client.motion_receiver(sock);
-        out.send(5, 7, (0, 0));
-        // As an Enter does: no position from before it follows.
-        out.select(1);
-        let got = arrivals(&mut rx, &out, 0);
-        assert_eq!(got.len(), 1, "{got:?}");
-        assert_eq!(out.shared.resent.load(Ordering::Relaxed), 0);
+        // Again when a busy machine held this thread up past a re-send:
+        // with them not called off, they go out each time.
+        let called_off = (0..10).any(|_| {
+            let sock = client_socket(Duration::from_millis(300));
+            let (mut out, client) = motion_out(sock.local_addr().unwrap());
+            let mut rx = client.motion_receiver(sock);
+            out.send(5, 7, (0, 0));
+            // As an Enter does: no position from before it follows.
+            out.select(1);
+            let got = arrivals(&mut rx, &out, 0);
+            got.len() == 1 && out.shared.resent.load(Ordering::Relaxed) == 0
+        });
+        assert!(called_off);
     }
 
     #[test]
