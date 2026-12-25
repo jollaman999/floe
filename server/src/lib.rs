@@ -2896,7 +2896,12 @@ mod motion_tests {
         let sock = client_socket(Duration::from_millis(500));
         let (mut out, _client) = motion_out(sock.local_addr().unwrap());
         out.set_direct();
-        let gone = [192, 0, 2, 1].into();
+        // For documentation, and not here: a container network may use one.
+        let gone = [[192, 0, 2, 1], [198, 51, 100, 1], [203, 0, 113, 1]]
+            .map(std::net::IpAddr::from)
+            .into_iter()
+            .find(|ip| UdpSocket::bind((*ip, 0)).is_err())
+            .unwrap();
         lock(&out.targets.targets)
             .get_mut(&1)
             .unwrap()

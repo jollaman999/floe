@@ -416,7 +416,7 @@ fn not_inherited(socket: u64) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -496,13 +496,24 @@ mod tests {
         assert_eq!(pinned, SocketAddr::new(Ipv6Addr::LOCALHOST.into(), port));
     }
 
+    /// An address for documentation that no interface here has: a container
+    /// network may use one of them.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn address_not_here() -> IpAddr {
+        [[192, 0, 2, 1], [198, 51, 100, 1], [203, 0, 113, 1]]
+            .map(IpAddr::from)
+            .into_iter()
+            .find(|ip| UdpSocket::bind((*ip, 0)).is_err())
+            .expect("an address that is not here")
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn sending_from_an_address_not_here_fails() {
         let tx = UdpSocket::bind("0.0.0.0:0").unwrap();
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
         let to = rx.local_addr().unwrap();
-        assert!(send_from(&tx, b"motion", [192, 0, 2, 1].into(), to).is_err());
+        assert!(send_from(&tx, b"motion", address_not_here(), to).is_err());
         let v6 = "2001:db8::1".parse::<IpAddr>().unwrap();
         assert_eq!(
             send_from(&tx, b"motion", v6, to).unwrap_err().kind(),

@@ -577,7 +577,7 @@ mod tests {
         let port = socket.local_addr().unwrap().port();
         let to = socket.local_addr().unwrap();
         let mut sender = MotionSender::new(socket, to, k.clone());
-        let gone: IpAddr = [192, 0, 2, 1].into();
+        let gone = crate::sock::tests::address_not_here();
         sender.set_source(gone);
         let first = SocketAddr::from(([127, 0, 0, 1], port));
         assert_eq!(sent_by(&mut sender, &k, 1), [first]);
