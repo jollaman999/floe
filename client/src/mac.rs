@@ -89,6 +89,7 @@ unsafe extern "C" {
     ) -> CGEventRef;
     fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
     fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
+    fn CGEventSetDoubleValueField(event: CGEventRef, field: u32, value: f64);
     fn CGEventSetFlags(event: CGEventRef, flags: u64);
     fn CGEventPost(tap: u32, event: CGEventRef);
     fn CGGetActiveDisplayList(max: u32, displays: *mut CGDirectDisplayID, count: *mut u32) -> i32;
@@ -165,6 +166,10 @@ const MOUSE_CLICK_STATE: u32 = 1;
 const MOUSE_BUTTON_NUMBER: u32 = 3;
 const MOUSE_DELTA_X: u32 = 4;
 const MOUSE_DELTA_Y: u32 = 5;
+const SCROLL_FIXED_DELTA_AXIS_1: u32 = 93;
+const SCROLL_FIXED_DELTA_AXIS_2: u32 = 94;
+const SCROLL_POINT_DELTA_AXIS_1: u32 = 96;
+const SCROLL_POINT_DELTA_AXIS_2: u32 = 97;
 
 /// How long the thread waits for commands before it looks at the screen
 /// layout and the statistics.
@@ -789,11 +794,28 @@ impl Injector {
                     e
                 }
                 Op::Scroll { dx, dy } => {
-                    let (v, h) = self.wheel.lines(dx, dy);
-                    if v == 0 && h == 0 {
+                    let Some(scroll) = self.wheel.scroll(dx, dy) else {
                         return;
+                    };
+                    let (v, h) = scroll.lines;
+                    let e = CGEventCreateScrollWheelEvent2(self.source, SCROLL_LINE, 2, v, h, 0);
+                    if let Some((fixed, points)) = scroll.parts
+                        && !e.is_null()
+                    {
+                        for (field, lines) in [
+                            (SCROLL_FIXED_DELTA_AXIS_1, fixed.0),
+                            (SCROLL_FIXED_DELTA_AXIS_2, fixed.1),
+                        ] {
+                            CGEventSetDoubleValueField(e, field, lines);
+                        }
+                        for (field, n) in [
+                            (SCROLL_POINT_DELTA_AXIS_1, points.0),
+                            (SCROLL_POINT_DELTA_AXIS_2, points.1),
+                        ] {
+                            CGEventSetIntegerValueField(e, field, n.into());
+                        }
                     }
-                    CGEventCreateScrollWheelEvent2(self.source, SCROLL_LINE, 2, v, h, 0)
+                    e
                 }
                 Op::Key { code, down } => {
                     let code = self.keys.key(code, down, swap_control_command());

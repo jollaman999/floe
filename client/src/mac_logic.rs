@@ -194,22 +194,64 @@ impl Clicks {
     }
 }
 
+/// Points of a line of scrolling, as CGEventSourceGetPixelsPerLine has it
+/// unless it is set.
+const POINTS_PER_LINE: i32 = 10;
+
+/// The amounts of a scroll event, axis 1 (positive up) and axis 2 (positive
+/// left).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollEvent {
+    /// Whole lines (kCGScrollWheelEventDeltaAxis1 and 2), which the event is
+    /// made with.
+    pub lines: (i32, i32),
+    /// Lines with fractions (kCGScrollWheelEventFixedPtDeltaAxis1 and 2) and
+    /// points (kCGScrollWheelEventPointDeltaAxis1 and 2), to be set when they
+    /// are not what macOS makes of `lines`.
+    pub parts: Option<((f64, f64), (i32, i32))>,
+}
+
 /// Turns wheel amounts (120 per notch, positive = down / right, as
-/// `inject::Op::Scroll` has them) into whole lines for a scroll event:
-/// axis 1 positive up, axis 2 positive left. What is left of a line is kept
-/// for the next amount.
+/// `inject::Op::Scroll` has them) into scroll events, a line for a notch.
+/// Part of a notch goes out as the whole points it fills, also in the lines
+/// with fractions: AppKit's text views round those to points in each event
+/// and drop the rest, so smaller parts would not scroll at all. What is left
+/// is kept for the next amount the same way.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct WheelLines {
+    /// Of a line not sent whole yet, per axis. Its whole points are sent.
     rest: (i32, i32),
 }
 
 impl WheelLines {
-    /// `(axis 1, axis 2)` lines for the amount `(dx, dy)`.
-    pub fn lines(&mut self, dx: i32, dy: i32) -> (i32, i32) {
-        let v = self.rest.1.saturating_sub(dy);
-        let h = self.rest.0.saturating_sub(dx);
-        self.rest = (h % WHEEL_DELTA, v % WHEEL_DELTA);
-        (v / WHEEL_DELTA, h / WHEEL_DELTA)
+    /// The event for the amount `(dx, dy)`; none while it fills no point.
+    pub fn scroll(&mut self, dx: i32, dy: i32) -> Option<ScrollEvent> {
+        const POINT: i32 = WHEEL_DELTA / POINTS_PER_LINE;
+        // Lines and points.
+        let axis = |rest: &mut i32, d: i32| {
+            if rest.signum() == -d.signum() {
+                *rest = 0;
+            }
+            if d % WHEEL_DELTA == 0 {
+                let n = d / WHEEL_DELTA;
+                return (n, n.saturating_mul(POINTS_PER_LINE));
+            }
+            let sum = rest.saturating_add(d);
+            let points = sum / POINT - *rest / POINT;
+            *rest = sum % WHEEL_DELTA;
+            (sum / WHEEL_DELTA, points)
+        };
+        let v = axis(&mut self.rest.0, dy.saturating_neg());
+        let h = axis(&mut self.rest.1, dx.saturating_neg());
+        if v.1 == 0 && h.1 == 0 {
+            return None;
+        }
+        let plain = |(lines, points): (i32, i32)| points == lines.saturating_mul(POINTS_PER_LINE);
+        let fixed = |points: i32| f64::from(points) / f64::from(POINTS_PER_LINE);
+        Some(ScrollEvent {
+            lines: (v.0, h.0),
+            parts: (!plain(v) || !plain(h)).then_some(((fixed(v.1), fixed(h.1)), (v.1, h.1))),
+        })
     }
 }
 
@@ -523,17 +565,116 @@ mod tests {
     }
 
     #[test]
-    fn wheel_amounts_become_lines_and_keep_the_rest() {
+    fn whole_notches_are_plain_line_events() {
         let mut w = WheelLines::default();
+        let plain = |v, h| {
+            Some(ScrollEvent {
+                lines: (v, h),
+                parts: None,
+            })
+        };
         // One notch down: one line on axis 1, negative (down).
-        assert_eq!(w.lines(0, WHEEL_DELTA), (-1, 0));
+        assert_eq!(w.scroll(0, WHEEL_DELTA), plain(-1, 0));
         // Two notches up, one right.
-        assert_eq!(w.lines(WHEEL_DELTA, -2 * WHEEL_DELTA), (2, -1));
-        // Half notches add up to a line.
-        assert_eq!(w.lines(0, -60), (0, 0));
-        assert_eq!(w.lines(0, -60), (1, 0));
-        assert_eq!(w.lines(-30, 0), (0, 0));
-        assert_eq!(w.lines(-90, 0), (0, 1));
+        assert_eq!(w.scroll(WHEEL_DELTA, -2 * WHEEL_DELTA), plain(2, -1));
+        assert_eq!(w.scroll(-WHEEL_DELTA, 0), plain(0, 1));
+        // Also between parts of a notch.
+        w.scroll(-90, -90);
+        assert_eq!(w.scroll(0, -WHEEL_DELTA), plain(1, 0));
+        assert_eq!(w.scroll(3 * WHEEL_DELTA, 0), plain(0, -3));
+        assert_eq!(w.scroll(0, 0), None);
+    }
+
+    /// Scrolls by each amount and sums up the events, per axis: lines and
+    /// points. Each event has whole points, the same in both fields.
+    fn summed(w: &mut WheelLines, amounts: &[(i32, i32)]) -> ((i32, i32), (i32, i32)) {
+        let (mut lines, mut points) = ((0, 0), (0, 0));
+        for &(dx, dy) in amounts {
+            let Some(e) = w.scroll(dx, dy) else {
+                continue;
+            };
+            let (l, whole) = (e.lines, (e.lines.0 * 10, e.lines.1 * 10));
+            let (f, p) = e.parts.unwrap_or(((f64::from(l.0), f64::from(l.1)), whole));
+            assert_ne!(p, (0, 0), "{dx} {dy}");
+            for (l, f, p) in [(l.0, f.0, p.0), (l.1, f.1, p.1)] {
+                assert_eq!(f * 10.0, f64::from(p), "{dx} {dy}");
+                assert!(l == 0 || p.signum() == l.signum(), "{dx} {dy}: {e:?}");
+            }
+            lines = (lines.0 + l.0, lines.1 + l.1);
+            points = (points.0 + p.0, points.1 + p.1);
+        }
+        (lines, points)
+    }
+
+    #[test]
+    fn parts_of_a_notch_go_out_in_points_and_add_up_to_lines() {
+        for (d, n) in [
+            (15, 8),
+            (5, 24),
+            (1, 120),
+            (50, 12),
+            (20, 6),
+            (119, 120),
+            (180, 2),
+        ] {
+            let want = d * n as i32 / WHEEL_DELTA;
+            for (sx, sy) in [(0, 1), (0, -1), (1, 0), (-1, 0), (1, -1)] {
+                let mut w = WheelLines::default();
+                let (lines, points) = summed(&mut w, &vec![(sx * d, sy * d); n]);
+                assert_eq!(lines, (-sy * want, -sx * want), "{d} x {n}");
+                assert_eq!(points, (lines.0 * 10, lines.1 * 10), "{d} x {n}");
+                assert_eq!(w, WheelLines::default());
+            }
+        }
+        // As soon as it fills a point.
+        let mut w = WheelLines::default();
+        assert_eq!(w.scroll(0, -11), None);
+        let e = w.scroll(0, -1).unwrap();
+        assert_eq!((e.lines, e.parts), ((0, 0), Some(((0.1, 0.0), (1, 0)))));
+    }
+
+    /// No line without points, from anything left before it.
+    #[test]
+    fn a_line_never_goes_out_without_points() {
+        for rest in -119..120 {
+            for d in -400..=400 {
+                let mut w = WheelLines { rest: (rest, 0) };
+                summed(&mut w, &[(0, d)]);
+                let mut w = WheelLines { rest: (rest, 0) };
+                let left = if rest.signum() == d.signum() { 0 } else { rest };
+                if w.scroll(0, d).is_none() {
+                    assert_eq!((left - d) / 120, 0, "{rest} {d}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_turn_the_other_way_starts_a_line_anew() {
+        let mut w = WheelLines::default();
+        assert_eq!(summed(&mut w, &[(0, 110)]), ((0, 0), (-9, 0)));
+        assert_eq!(summed(&mut w, &[(0, -15); 8]), ((1, 0), (10, 0)));
+        assert_eq!(w, WheelLines::default());
+        // Also after a whole notch the other way.
+        w.scroll(0, 110);
+        assert_eq!(summed(&mut w, &[(0, -120)]), ((1, 0), (10, 0)));
+        assert_eq!(w, WheelLines::default());
+    }
+
+    #[test]
+    fn each_axis_scrolls_on_its_own() {
+        // One axis whole, the other not: both are set.
+        let mut w = WheelLines::default();
+        assert_eq!(
+            w.scroll(60, -WHEEL_DELTA),
+            Some(ScrollEvent {
+                lines: (1, 0),
+                parts: Some(((1.0, -0.5), (10, -5))),
+            })
+        );
+        let mut w = WheelLines::default();
+        let mixed = summed(&mut w, &[(5, -15); 24]);
+        assert_eq!(mixed, ((3, -1), (30, -10)));
         assert_eq!(w, WheelLines::default());
     }
 }
