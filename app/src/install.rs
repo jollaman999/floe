@@ -1684,7 +1684,7 @@ fn remove_after_exit(path: &Path) -> std::io::Result<()> {
     use std::process::Stdio;
     let script = remove_after_exit_script(std::process::id(), path);
     hidden(POWERSHELL)
-        .args(["-NoProfile", "-Command", &script])
+        .args(["-NoProfile", "-Command", &system_modules(&script)])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -2011,6 +2011,17 @@ pub(crate) fn hidden(program: &str) -> Command {
     cmd
 }
 
+/// `script`, told first to find commands only in the modules Windows itself
+/// has, beside PowerShell. Else PowerShell looks for them first in a folder
+/// of the user's Documents and where the user's `PSModulePath` says, also
+/// as administrator. Said in the script and not in the environment it is
+/// started with: PowerShell adds the user's folder to that one as it starts,
+/// and one started through UAC gets the user's.
+#[cfg(any(windows, test))]
+fn system_modules(script: &str) -> String {
+    format!("$env:PSModulePath = $PSHOME + '\\Modules'; {script}")
+}
+
 /// Runs PowerShell with `script`; with `elevated`, in a new PowerShell
 /// started through UAC, waiting for it.
 #[cfg(windows)]
@@ -2021,7 +2032,7 @@ pub(crate) fn powershell(script: &str, elevated: bool) -> std::io::Result<bool> 
         script.to_string()
     };
     hidden(POWERSHELL)
-        .args(["-NoProfile", "-Command", &script])
+        .args(["-NoProfile", "-Command", &system_modules(&script)])
         .status()
         .map(|s| s.success())
 }
@@ -2032,7 +2043,7 @@ pub(crate) fn powershell(script: &str, elevated: bool) -> std::io::Result<bool> 
 #[cfg(windows)]
 fn powershell_output(script: &str) -> std::io::Result<String> {
     let out = hidden(POWERSHELL)
-        .args(["-NoProfile", "-Command", script])
+        .args(["-NoProfile", "-Command", &system_modules(script)])
         .output()?;
     if !out.status.success() {
         return Err(std::io::Error::other(format!(
@@ -2046,12 +2057,16 @@ fn powershell_output(script: &str) -> std::io::Result<String> {
 
 /// The PowerShell that runs `script` in a new PowerShell, the program at
 /// `powershell`, started through UAC, waits for it and ends as it did. The
-/// script is one argument of the new PowerShell's command line, quoted as
-/// Windows reads it back, and that line one single-quoted string here:
-/// neither PowerShell reads a `$`, a backtick or a quote of a path in it.
+/// script, with Windows' own modules alone ([`system_modules`]), is one
+/// argument of the new PowerShell's command line, quoted as Windows reads it
+/// back, and that line one single-quoted string here: neither PowerShell
+/// reads a `$`, a backtick or a quote of a path in it.
 #[cfg(any(windows, test))]
 fn elevated_script(powershell: &Path, script: &str) -> String {
-    let line = format!("-NoProfile -Command {}", crate::service::quote_arg(script));
+    let line = format!(
+        "-NoProfile -Command {}",
+        crate::service::quote_arg(&system_modules(script))
+    );
     format!(
         "try {{ $p = Start-Process {} -Verb RunAs -Wait -PassThru -WindowStyle Hidden \
          -ErrorAction Stop -ArgumentList {}; exit $p.ExitCode }} catch {{ exit 1 }}",
@@ -4088,7 +4103,7 @@ mod firewall_tests {
         let line = elevated_line(&outer);
         assert_eq!(
             argv(&line),
-            ["-NoProfile", "-Command", script.as_str()],
+            ["-NoProfile", "-Command", system_modules(&script).as_str()],
             "{line}"
         );
         // The outer PowerShell reads nothing in the script: it is inside
@@ -4101,6 +4116,49 @@ mod firewall_tests {
         assert!(
             script.contains(r"-Program 'C:\Users\a$x `b''c  d\floe.exe'"),
             "{script}"
+        );
+    }
+
+    #[test]
+    fn powershell_is_told_of_windows_modules_before_the_script() {
+        assert_eq!(
+            system_modules("Get-NetFirewallRule"),
+            r"$env:PSModulePath = $PSHOME + '\Modules'; Get-NetFirewallRule"
+        );
+    }
+
+    /// A module of the user's with the name of one of Windows' is not the
+    /// one a script finds.
+    #[cfg(windows)]
+    #[test]
+    fn a_script_finds_windows_modules_not_the_users() {
+        let modules = std::env::temp_dir().join(format!("floe-modules-{}", std::process::id()));
+        let fake = modules.join("NetSecurity");
+        fs::create_dir_all(&fake).unwrap();
+        fs::write(
+            fake.join("NetSecurity.psm1"),
+            "function Get-NetFirewallRule { 'fake' }",
+        )
+        .unwrap();
+        let users = format!(
+            "$env:PSModulePath = {} + ';' + $env:PSModulePath",
+            crate::service::ps_quoted(&modules.display().to_string())
+        );
+        let from = |script: &str| {
+            let out = hidden(POWERSHELL)
+                .args(["-NoProfile", "-Command", &format!("{users}; {script}")])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_lowercase()
+        };
+        let script = "(Get-Command Get-NetFirewallRule).Module.ModuleBase";
+        let fooled = from(script);
+        let found = from(&system_modules(script));
+        fs::remove_dir_all(&modules).unwrap();
+        assert!(fooled.contains("floe-modules-"), "{fooled}");
+        assert!(
+            found.contains(r"\windowspowershell\v1.0\modules\netsecurity"),
+            "{found}"
         );
     }
 
