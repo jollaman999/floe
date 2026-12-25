@@ -733,7 +733,7 @@ struct Connection {
     control: Option<JoinHandle<(String, ConnReader)>>,
     writer: Option<JoinHandle<()>>,
     motion: Option<JoinHandle<()>>,
-    /// What opens the file channel again when it closes while this
+    /// What opens the file channel, and again when it closes while this
     /// connection stays; `None` when file copy is off.
     files_again: Option<FilesAgain>,
 }
@@ -743,18 +743,19 @@ const FILES_AGAIN_FIRST: Duration = Duration::from_secs(2);
 /// The longest wait between two tries to open it again.
 const FILES_AGAIN_MOST: Duration = Duration::from_secs(60);
 
-/// Opens the file channel of a connection again when it closed while the
-/// control channel stays: a server that dropped it (one end of a copy it
+/// Opens the file channel of a connection, and again when it closed while
+/// the control channel stays: a server that dropped it (one end of a copy it
 /// gave up on, say) would otherwise leave every later drag without its
 /// files. The tries are 2 s apart, then twice as far each time, at most
-/// a minute, and each runs on a thread of its own.
+/// a minute. Each runs on a thread of its own: it may take 15 s, and the
+/// input goes on meanwhile.
 struct FilesAgain {
     cfg: ClientConfig,
     key: proto::Fingerprint,
     session: u64,
     link: Arc<ClipLink>,
     busy: Arc<AtomicBool>,
-    next: std::sync::Mutex<Backoff>,
+    next: Arc<Mutex<Backoff>>,
     /// Whether the connection is closing. Held while a channel is attached,
     /// so that one opened too late never takes the place of the next
     /// connection's.
@@ -808,37 +809,71 @@ impl FilesAgain {
             return;
         }
         log("the file channel closed while the connection stays: opening it again");
-        let (cfg, key, session) = (self.cfg.clone(), self.key, self.session);
-        let (link, busy) = (self.link.clone(), self.busy.clone());
-        let closing = self.closing.clone();
-        let spawned = thread::Builder::new()
-            .name("files-again".into())
-            .spawn(move || {
-                match crate::filelink::connect(&cfg, key, session) {
-                    Ok((conn, socket)) => {
-                        let closing = closing.lock().unwrap_or_else(|e| e.into_inner());
-                        if *closing {
-                            log("file channel dropped: its connection closed meanwhile");
-                        } else {
-                            log("file channel open");
-                            link.attach_files(conn, socket);
-                        }
-                    }
-                    Err(e) => log(format!(
-                        "file channel to {}: {e}; files not shared",
-                        cfg.server
-                    )),
-                }
-                busy.store(false, Ordering::Release);
-            });
-        if spawned.is_err() {
+        if self.spawn(None).is_err() {
             self.busy.store(false, Ordering::Release);
         }
+    }
+
+    /// Opens the first one, which the file copy expects
+    /// (`clip::files::Files::expect`).
+    fn first(&self, out: &Sender<Out>) {
+        self.busy.store(true, Ordering::Release);
+        if let Err(e) = self.spawn(Some(out.clone())) {
+            log(format!("file channel: {e}; files not shared"));
+            expected(&self.link, out);
+            self.busy.store(false, Ordering::Release);
+        }
+    }
+
+    /// `first`: to the writer, for the first channel.
+    fn spawn(&self, first: Option<Sender<Out>>) -> io::Result<()> {
+        let (cfg, key, session) = (self.cfg.clone(), self.key, self.session);
+        let (link, busy) = (self.link.clone(), self.busy.clone());
+        let (closing, next) = (self.closing.clone(), self.next.clone());
+        let name = if first.is_some() {
+            "files-open"
+        } else {
+            "files-again"
+        };
+        thread::Builder::new().name(name.into()).spawn(move || {
+            let opened = crate::filelink::connect(&cfg, key, session);
+            let closing = closing.lock().unwrap_or_else(|e| e.into_inner());
+            match opened {
+                Ok(_) if *closing => {
+                    log("file channel dropped: its connection closed meanwhile");
+                }
+                Ok((conn, socket)) => {
+                    log("file channel open");
+                    link.attach_files(conn, socket);
+                }
+                Err(e) => log(format!(
+                    "file channel to {}: {e}; files not shared",
+                    cfg.server
+                )),
+            }
+            if let Some(out) = first {
+                if !*closing {
+                    expected(&link, &out);
+                }
+                *next.lock().unwrap_or_else(|e| e.into_inner()) = Backoff::new(Instant::now());
+            }
+            busy.store(false, Ordering::Release);
+        })?;
+        Ok(())
     }
 
     /// The connection closes: a channel still being opened is dropped.
     fn close(&self) {
         *self.closing.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    }
+}
+
+/// The first file channel was attached to `link`, or does not come: then
+/// the server is told that the drags sent meanwhile are off.
+fn expected(link: &ClipLink, out: &Sender<Out>) {
+    let off = link.files().map(|f| f.expected()).unwrap_or_default();
+    for transfer_id in off {
+        let _ = out.send(Out::Send(Msg::DragCancel { transfer_id }));
     }
 }
 
@@ -1013,6 +1048,10 @@ impl Connection {
         };
         let mut files_again = None;
         if let Some(link) = &inj.clip {
+            // Before anything is copied for this connection, here or there.
+            if let Some(files) = link.files() {
+                files.expect();
+            }
             let out = out_tx.clone();
             // Only hands the offer over: the clipboard backend calls this
             // with its lock held, and the writer may take seconds to send it.
@@ -1035,14 +1074,13 @@ impl Connection {
                 m => out.send(Out::Send(m)).is_ok(),
             });
             if link.files_enabled() {
-                crate::filelink::open(cfg, server_key, link, session_id);
                 files_again = Some(FilesAgain {
                     cfg: cfg.clone(),
                     key: server_key,
                     session: session_id,
                     link: link.clone(),
                     busy: Arc::new(AtomicBool::new(false)),
-                    next: std::sync::Mutex::new(Backoff::new(Instant::now())),
+                    next: Arc::new(Mutex::new(Backoff::new(Instant::now()))),
                     closing: Arc::default(),
                 });
             }
@@ -1084,6 +1122,10 @@ impl Connection {
                     (reason, reader)
                 })?
         };
+        // Once the input is read: the server may take its time to answer.
+        if let Some(files) = &files_again {
+            files.first(&out);
+        }
         Ok(Connection {
             stream: control_stream,
             #[cfg(windows)]
@@ -5096,6 +5138,158 @@ mod tests {
                 io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
             ),
         }
+    }
+
+    /// A client that shares files, received under a folder of `name`, on a
+    /// thread of its own until the test ends.
+    struct Sharing {
+        listener: TcpListener,
+        _udp: UdpSocket,
+        clipboard: crate::cliplink::tests::FakeClipboard,
+        link: Arc<ClipLink>,
+        cmds: Receiver<Cmd>,
+        events: Sender<Event>,
+        client: Option<JoinHandle<Result<(), ClientError>>>,
+        root: std::path::PathBuf,
+    }
+
+    impl Sharing {
+        fn start(name: &str) -> Sharing {
+            use crate::cliplink::tests::{Boxed, FakeClipboard};
+            let (listener, udp) = loopback_ports();
+            let root = std::env::temp_dir().join(format!("floe-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            let clipboard = FakeClipboard::default();
+            let link = Arc::new(ClipLink::start(Box::new(Boxed(clipboard.clone()))).unwrap());
+            link.enable_files(root.join("in"));
+            let (cmd_tx, cmds) = mpsc::channel();
+            let (events, ev_rx) = mpsc::channel();
+            let cfg = ClientConfig {
+                server: listener.local_addr().unwrap(),
+                secret: "pw".into(),
+                trust: pinned(),
+                name: "test-desk".into(),
+            };
+            let client = {
+                let (events, clip) = (events.clone(), Some(link.clone()));
+                thread::spawn(move || {
+                    let inj = InjectorHandle {
+                        cmds: cmd_tx.into(),
+                        direct: None,
+                        clip,
+                    };
+                    serve(&cfg, screen(), &inj, &Status::new(), &events, &ev_rx)
+                })
+            };
+            Sharing {
+                listener,
+                _udp: udp,
+                clipboard,
+                link,
+                cmds,
+                events,
+                client: Some(client),
+                root,
+            }
+        }
+
+        #[cfg(unix)]
+        fn wait_attached(&self) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !self.link.files().unwrap().attached() {
+                assert!(Instant::now() < deadline, "no file channel");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    impl Drop for Sharing {
+        fn drop(&mut self) {
+            let _ = self.events.send(Event::Stop);
+            let ended = self.client.take().unwrap().join();
+            let _ = std::fs::remove_dir_all(&self.root);
+            if !thread::panicking() {
+                assert!(ended.unwrap().is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn input_goes_in_and_copies_wait_while_the_file_channel_opens() {
+        let c = Sharing::start("opening");
+        let copied = c.root.join("copied.txt");
+        std::fs::write(&copied, b"copied").unwrap();
+        let mut control = accept(&c.listener);
+        // Accepted, not answered.
+        let files = c.listener.accept().unwrap().0;
+        let sent = Instant::now();
+        control.send(&Msg::Enter { x: 1, y: 1 }).unwrap();
+        control.send(&Msg::Ping { t_us: 9 }).unwrap();
+        let first = c.cmds.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(first, Cmd::Enter { x: 1, y: 1 });
+        while control.recv().unwrap() != (Msg::Pong { t_us: 9 }) {}
+        assert!(sent.elapsed() < Duration::from_secs(5));
+
+        let list = clip::files::uri_list(&[copied]);
+        c.clipboard
+            .change(vec![(clip::files::MIME_FILES.into(), list)]);
+        assert!(!c.link.files().unwrap().attached());
+        let (mut files, _raw) = answer_files(files);
+        loop {
+            match files.recv().unwrap() {
+                Msg::FileOffer { files, .. } => {
+                    assert_eq!(files, [("copied.txt".to_owned(), 6)]);
+                    break;
+                }
+                m => assert!(matches!(m, Msg::FileOfferMore { .. }), "{m:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_drag_sent_while_the_file_channel_opens_is_called_off_when_it_does_not_come() {
+        let c = Sharing::start("not-opening");
+        let mut control = accept(&c.listener);
+        let files = c.listener.accept().unwrap().0;
+        let file = c.root.join("a.txt");
+        std::fs::write(&file, b"a").unwrap();
+        // Expected before the control channel is read.
+        control.send(&Msg::Enter { x: 1, y: 1 }).unwrap();
+        c.cmds.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(c.link.files().unwrap().send_as(5, vec![file]));
+        drop(files);
+        loop {
+            match control.recv().unwrap() {
+                Msg::DragCancel { transfer_id } => break assert_eq!(transfer_id, 5),
+                m => eprintln!("{m:?}"),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_became_a_pipe_does_not_keep_the_client_from_connecting_again() {
+        let c = Sharing::start("pipe");
+        let (big, small) = (c.root.join("a.bin"), c.root.join("b.txt"));
+        std::fs::write(&big, vec![7u8; 32 << 20]).unwrap();
+        std::fs::write(&small, b"small").unwrap();
+        let first = accept(&c.listener);
+        let (mut files, _raw) = answer_files(c.listener.accept().unwrap().0);
+        c.wait_attached();
+        let copy = vec![big, small.clone()];
+        c.link.files().unwrap().send(copy).unwrap();
+        // The offer is out: the second file becomes one that does not open.
+        while !matches!(files.recv().unwrap(), Msg::FileOffer { .. }) {}
+        std::fs::remove_file(&small).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&small).status();
+        assert!(made.unwrap().success());
+        files
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        while files.recv().is_ok() {}
+        drop((files, first));
+        let again = accept_within(&c.listener, Duration::from_secs(15));
+        assert!(again.is_some(), "still in the file");
     }
 
     #[test]

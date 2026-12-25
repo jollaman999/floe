@@ -28,25 +28,9 @@ pub(crate) fn enable(link: &ClipLink) {
     link.enable_files(root);
 }
 
-/// Opens a file channel to the server for session `session` (from its
-/// `Welcome`) and gives it to `link`. The server must prove it holds `key`,
-/// the key its control channel proved. A failure is logged: the session goes
-/// on without file copy.
-pub(crate) fn open(cfg: &ClientConfig, key: Fingerprint, link: &ClipLink, session: u64) {
-    match connect(cfg, key, session) {
-        Ok((conn, socket)) => {
-            log("file channel open");
-            link.attach_files(conn, socket);
-        }
-        Err(e) => log(format!(
-            "file channel to {}: {e}; files not shared",
-            cfg.server
-        )),
-    }
-}
-
-/// Opens a file channel for session `session` to the server holding `key`,
-/// without attaching it; returns it with a clone of its stream.
+/// Opens a file channel for session `session` (from its `Welcome`) to the
+/// server, which must prove it holds `key`, the key its control channel
+/// proved; returns it, not attached, with a clone of its stream.
 pub(crate) fn connect(
     cfg: &ClientConfig,
     key: Fingerprint,

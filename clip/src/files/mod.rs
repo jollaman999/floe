@@ -68,7 +68,7 @@ use std::fs;
 use std::io;
 use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -462,6 +462,8 @@ struct Active {
     /// The bytes that went out of it and, while it waits for a slot, of the
     /// copies it waits for.
     moved: u64,
+    /// The folders its files are read in.
+    from: Vec<PathBuf>,
 }
 
 #[derive(Default)]
@@ -469,10 +471,15 @@ struct Out {
     /// The file channel is there and has not failed or closed: copies may
     /// be queued.
     open: bool,
+    /// One is being opened ([`Files::expect`]): copies are queued for it.
+    coming: bool,
     /// Counts the file channels: the number of the one attached last. The
     /// threads of the one before may still be ending as copies are queued
     /// for it, and leave `open` and those copies alone.
     channel: u64,
+    /// The channels up to this number are over or left behind ([`leave`]):
+    /// nothing here is theirs any more.
+    past: u64,
     /// Copies the writer did not take yet, oldest first.
     queue: VecDeque<Queued>,
     /// The copies the writer has: offered, and sent piece by piece in turn
@@ -584,9 +591,14 @@ struct In {
     last: Vec<u64>,
     /// The serial of the copy that started last.
     serials: u64,
+    /// The copies that started last by id and serial, newest last: a folder
+    /// is that of the newest one of its id.
+    begun: VecDeque<(u64, u64)>,
     /// The newest of the peer's clipboard changes heard of, by its `seq`:
     /// one older that comes after it is not taken.
     newest: Option<u32>,
+    /// As [`Out::past`].
+    past: u64,
 }
 
 impl In {
@@ -609,6 +621,12 @@ impl In {
         self.copies
             .iter()
             .position(|t| t.id == id && t.serial == serial)
+    }
+
+    /// Whether copy `id` started again since the one numbered `serial`: its
+    /// folder is no longer that one's to remove.
+    fn begun_since(&self, id: u64, serial: u64) -> bool {
+        self.begun.iter().any(|&(i, n)| i == id && n > serial)
     }
 
     /// Why a copy of offer `files` cannot come in beside those coming in
@@ -648,6 +666,34 @@ struct Chan {
     /// The handle the read thread reads from (see [`ConnReader::raw_socket`]).
     #[cfg(windows)]
     reading: std::os::windows::io::RawSocket,
+    /// Its number ([`Out::channel`]).
+    number: u64,
+    /// The channels before it that its read thread waits for before it
+    /// reads anything, or, once it was stopped ([`stop`]), that whatever
+    /// waits for it is to wait for too.
+    before: Arc<Mutex<Vec<Chan>>>,
+    /// When it was stopped.
+    stopped: Option<Instant>,
+}
+
+/// Longest a file channel closed is waited for: a thread of it may be stuck
+/// opening, reading or writing a file (a network drive that went away), and
+/// the next session has copies of its own. One that takes longer is left
+/// behind ([`leave`]).
+const CLOSE_WAIT: Duration = Duration::from_secs(2);
+
+/// Most threads left behind ([`leave`]) that hang at one place. While that
+/// many do, the copies from there, or into there, are given up at once: they
+/// would hang too, each session leaving one more thread. All other copies
+/// go on.
+const LEFT_MAX: usize = 4;
+
+/// The threads of a channel left behind, until they end.
+struct Left {
+    reader: JoinHandle<ConnReader>,
+    writer: JoinHandle<()>,
+    /// The folders its copies were sent from.
+    from: Vec<PathBuf>,
 }
 
 impl Chan {
@@ -663,35 +709,19 @@ impl Chan {
         cancel_reads(self.reading);
     }
 
+    fn is_finished(&self) -> bool {
+        self.reader.is_finished() && self.writer.is_finished()
+    }
+
+    /// Whether it was waited for long enough.
+    fn overdue(&self) -> bool {
+        self.stopped.is_some_and(|t| t.elapsed() >= CLOSE_WAIT)
+    }
+
     /// Waits for both threads to end, after [`Chan::stop`].
     fn join(self) {
         let _ = self.reader.join();
         let _ = self.writer.join();
-    }
-}
-
-/// How long a new file channel waits for the threads of the one before
-/// without a word in the log.
-const ENDING_LONG: Duration = Duration::from_secs(5);
-
-/// Most channels in a row that wait for one before them to end; another is
-/// refused, as each holds two threads and its socket meanwhile.
-const WAITING_MAX: usize = 4;
-
-/// A channel waiting for the one before it to end, counted in
-/// [`Shared::waiting`] until this is dropped.
-struct Waiting(Arc<AtomicUsize>);
-
-impl Waiting {
-    fn new(count: &Arc<AtomicUsize>) -> Waiting {
-        count.fetch_add(1, Ordering::AcqRel);
-        Waiting(count.clone())
-    }
-}
-
-impl Drop for Waiting {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -718,9 +748,8 @@ struct Shared {
     /// each close the channel before and then both put theirs in place,
     /// leaving one running that nothing stops.
     swap: Mutex<()>,
-    /// The channels waiting for the one before them to end, at most
-    /// [`WAITING_MAX`].
-    waiting: Arc<AtomicUsize>,
+    /// The threads left behind ([`leave`]).
+    left: Mutex<Vec<Left>>,
     /// This program is ending ([`quit_all`]): copies dropped as the channel
     /// closes are told as dropped for that.
     quitting: AtomicBool,
@@ -736,6 +765,9 @@ struct Shared {
     /// back: lets a test call the copy off right then.
     #[cfg(test)]
     after_write: Mutex<Option<Box<dyn FnMut(u64) + Send>>>,
+    /// Run by the write thread before it reads the next piece of a copy.
+    #[cfg(test)]
+    before_read: Mutex<Option<Box<dyn FnMut(u64) + Send>>>,
     /// Gets the notices in place of the process's reporter.
     #[cfg(test)]
     reporter: Mutex<Option<Reporter>>,
@@ -762,6 +794,27 @@ struct Shared {
 }
 
 impl Shared {
+    /// Whether channel number `channel` was left behind ([`leave`]): its
+    /// threads are to end without touching anything here.
+    fn left_behind(&self, channel: u64) -> bool {
+        channel <= lock(&self.incoming).past
+    }
+
+    /// Whether [`LEFT_MAX`] threads left behind hang at a place `at` says
+    /// yes to.
+    fn hangs(&self, at: impl Fn(&Left) -> bool) -> bool {
+        let mut left = lock(&self.left);
+        left.retain(|l| !(l.reader.is_finished() && l.writer.is_finished()));
+        left.iter().filter(|l| at(l)).count() >= LEFT_MAX
+    }
+
+    /// Whether too many threads hang sending files next to one of `paths`,
+    /// in one or above.
+    fn hangs_at(&self, paths: &[PathBuf]) -> bool {
+        let near = |f: &PathBuf| paths.iter().any(|p| p.starts_with(f) || f.starts_with(p));
+        self.hangs(|l| !l.writer.is_finished() && l.from.iter().any(near))
+    }
+
     /// Starts the channel thread `name`, running `f`.
     fn start<T: Send + 'static>(
         &self,
@@ -844,11 +897,18 @@ impl Shared {
             let mut asking = lock(&self.asking);
             if stop.load(Ordering::Acquire) {
                 answer.give_up();
+            } else {
+                *asking = Some(answer.clone());
             }
-            *asking = Some(answer.clone());
         }
         let answered = answer.wait(OFFER_WAIT);
-        *lock(&self.asking) = None;
+        {
+            // Once `stop` is set, what is there may be the next channel's.
+            let mut asking = lock(&self.asking);
+            if !stop.load(Ordering::Acquire) {
+                *asking = None;
+            }
+        }
         match answered {
             Ok(()) => note(&format!(
                 "copy {id:016x} on the clipboard while it comes in: a paste reads it as it comes"
@@ -911,6 +971,15 @@ impl Shared {
             return;
         }
         notice::report_for(id, &n);
+    }
+
+    /// Why the copies of a channel that closes end.
+    fn closing(&self) -> Reason {
+        if self.quitting.load(Ordering::Acquire) {
+            Reason::Quit
+        } else {
+            Reason::ConnectionLost
+        }
     }
 
     /// Copy `id` was not received: tells the watcher and the user.
@@ -1099,13 +1168,15 @@ impl Files {
                 clipboard: AtomicBool::new(true),
                 pasting: Mutex::new(Pasting::default()),
                 swap: Mutex::new(()),
-                waiting: Arc::default(),
+                left: Mutex::new(Vec::new()),
                 quitting: AtomicBool::new(false),
                 paced: AtomicBool::new(false),
                 link: Mutex::new(None),
                 asking: Mutex::new(None),
                 #[cfg(test)]
                 after_write: Mutex::new(None),
+                #[cfg(test)]
+                before_read: Mutex::new(None),
                 #[cfg(test)]
                 reporter: Mutex::new(None),
                 #[cfg(test)]
@@ -1133,22 +1204,16 @@ impl Files {
     /// place of the one before (which is closed). Does not wait for the
     /// threads of that one, which may be listing a large folder or waiting
     /// on the clipboard: those of `conn` do, before they read or send
-    /// anything. Copies queued from now on go over `conn`. When it fails,
-    /// as with [`WAITING_MAX`] waiting already, there is no channel, and the
-    /// next one waits for what still runs.
+    /// anything, up to [`CLOSE_WAIT`]. Copies queued from now on go over
+    /// `conn`. When it fails, there is no channel, and the next one waits
+    /// for what still runs.
     pub fn attach(&self, conn: Conn, socket: TcpStream) -> io::Result<()> {
         let _swap = lock(&self.shared.swap);
         let before = stop(&self.shared);
-        if self.shared.waiting.load(Ordering::Acquire) >= WAITING_MAX {
-            *lock(&self.shared.chan) = before;
-            return Err(io::Error::other(format!(
-                "{WAITING_MAX} file channels wait for one before them to end"
-            )));
-        }
         let closer = match socket.try_clone_private() {
             Ok(c) => c,
             Err(e) => {
-                *lock(&self.shared.chan) = before;
+                self.put_back(before);
                 return Err(e);
             }
         };
@@ -1175,15 +1240,7 @@ impl Files {
         let w = {
             let (s, stop) = (self.shared.clone(), stop.clone());
             self.shared.start("files-out", move || {
-                let mut started = wait_over.recv_timeout(ENDING_LONG);
-                if let Err(mpsc::RecvTimeoutError::Timeout) = started {
-                    note(&format!(
-                        "file channel: the one before did not end in {} s; copies wait for it",
-                        ENDING_LONG.as_secs()
-                    ));
-                    started = wait_over.recv().map_err(Into::into);
-                }
-                if started.is_ok() {
+                if wait_over.recv().is_ok() {
                     write_loop(&s, writer, &stop, channel)
                 }
             })
@@ -1194,15 +1251,11 @@ impl Files {
         };
         let r = {
             let (s, stop, before) = (self.shared.clone(), stop.clone(), before.clone());
-            let waiting = Waiting::new(&s.waiting);
             self.shared.start("files-in", move || {
-                let before = lock(&before).take();
-                if let Some(c) = before {
-                    ended(&s, c);
+                if wait_ended(&s, &before, &stop) {
+                    let _ = over.send(());
+                    read_loop(&s, &mut reader, &stop, channel);
                 }
-                drop(waiting);
-                let _ = over.send(());
-                read_loop(&s, &mut reader, &stop, channel);
                 // A frame that does not open (another key, changed on
                 // the way) or the peer leaving ends the channel both
                 // ways, so the peer hears of it and the writer stops.
@@ -1224,20 +1277,62 @@ impl Files {
             writer: w,
             #[cfg(windows)]
             reading,
+            number: channel,
+            before,
+            stopped: None,
         };
         *lock(&self.shared.chan) = Some(chan);
         Ok(())
     }
 
-    /// A thread of a new channel did not start: `before` is again the one
-    /// to wait for.
-    fn unattached(&self, before: &Mutex<Option<Chan>>, e: io::Error) -> io::Result<()> {
+    /// A thread of a new channel did not start: `before` are again those to
+    /// wait for.
+    fn unattached(&self, before: &Mutex<Vec<Chan>>, e: io::Error) -> io::Result<()> {
         lock(&self.shared.out).open = false;
-        *lock(&self.shared.chan) = lock(before).take();
+        self.put_back(std::mem::take(&mut *lock(before)));
         Err(e)
     }
 
+    /// Has the next channel wait for `before`, from [`stop`].
+    fn put_back(&self, mut before: Vec<Chan>) {
+        let last = before.pop();
+        if let Some(c) = &last {
+            lock(&c.before).append(&mut before);
+        }
+        *lock(&self.shared.chan) = last;
+    }
+
+    /// A new connection to the peer came up and its file channel is being
+    /// opened: copies queued from now on wait for it instead of failing for
+    /// want of one, until [`Files::expected`]. The peer's clipboard changes
+    /// are numbered anew, as after [`Files::detach`].
+    pub fn expect(&self) {
+        let _swap = lock(&self.shared.swap);
+        lock(&self.shared.incoming).newest = None;
+        lock(&self.shared.out).coming = true;
+    }
+
+    /// The channel of [`Files::expect`] was attached, or does not come: then
+    /// the copies that waited for it are told as not sent, and the ids of
+    /// the drags' among them returned.
+    pub fn expected(&self) -> Vec<u64> {
+        let s = &self.shared;
+        let queued: Vec<(u64, bool)> = {
+            let mut out = lock(&s.out);
+            if !std::mem::take(&mut out.coming) || out.open {
+                return Vec::new();
+            }
+            out.called_off.clear();
+            out.queue.drain(..).map(|q| (q.id, q.drag)).collect()
+        };
+        not_sent_queued(s, &queued, "there is no file channel", Reason::NoChannel);
+        let drags = queued.iter().filter(|(_, drag)| *drag);
+        drags.map(|&(id, _)| id).collect()
+    }
+
     /// Closes the file channel, calling off copies on their way both ways.
+    /// Threads of it that do not end in [`CLOSE_WAIT`] are left behind, for
+    /// good: nothing waits for them again.
     /// The peer's clipboard changes are numbered anew from now on: the
     /// next peer may be another run of it.
     pub fn detach(&self) {
@@ -1297,20 +1392,25 @@ impl Files {
         }
         // Looked at under `out`, which the writer marks the channel gone
         // under as it takes what is queued: nothing queued after is left.
-        let open = lock(&self.shared.chan).is_some() && lock(&self.shared.out).open;
+        let there = lock(&self.shared.chan).is_some();
+        let hangs = self.shared.hangs_at(&paths);
         let mut out = lock(&self.shared.out);
-        if !open || !out.open {
+        let open = out.coming || there && out.open;
+        if !open || hangs {
             drop(out);
-            note("files copied, but there is no file channel to the peer; not sent");
+            let why = if open {
+                note(&format!(
+                    "files copied, but {LEFT_MAX} copies from there still hang; not sent"
+                ));
+                Reason::Failed(Fault::Listing(timed_out()))
+            } else {
+                note("files copied, but there is no file channel to the peer; not sent");
+                Reason::NoChannel
+            };
             if !drag {
                 crate::files_not_shared(&paths);
             }
-            self.shared.notice_for(
-                id,
-                Notice::NotSent {
-                    why: Reason::NoChannel,
-                },
-            );
+            self.shared.notice_for(id, Notice::NotSent { why });
             return false;
         }
         let mut replaced = Vec::new();
@@ -1513,7 +1613,12 @@ impl Files {
     /// dropped. Else it is the newest, and [`Files::cancel_incoming`] for
     /// the copies the peer offered before it; those offered after it go on.
     pub fn peer_change(&self, seq: u32) -> bool {
-        peer_changed(&self.shared, seq, "a newer clipboard change on the peer")
+        peer_changed(
+            &self.shared,
+            seq,
+            "a newer clipboard change on the peer",
+            None,
+        )
     }
 
     /// Drops copy `id` with its folder if it is being received, whatever it
@@ -1579,19 +1684,42 @@ fn quit(s: &Shared) {
     close(s);
 }
 
-/// Closes the file channel of `s` and waits for its threads, for a caller
-/// holding `swap`.
+/// Closes the file channel of `s` and waits for its threads, up to
+/// [`CLOSE_WAIT`], for a caller holding `swap`.
 fn close(s: &Shared) {
-    match stop(s) {
-        Some(c) => ended(s, c),
-        None => {
-            drop_incoming(s, |_, _| true);
+    lock(&s.out).coming = false;
+    let before = Mutex::new(stop(s));
+    wait_ended(s, &before, &AtomicBool::new(false));
+    drop_incoming(s, |_, _| true);
+}
+
+/// Waits for the channels `before`, stopped with [`stop`], to end, each up
+/// to [`CLOSE_WAIT`] from its stop, and drops what they leave behind, before
+/// anything of a channel after them. Gives up, returning false, when
+/// `stopped`: whoever set that waits for them itself.
+fn wait_ended(s: &Shared, before: &Mutex<Vec<Chan>>, stopped: &AtomicBool) -> bool {
+    loop {
+        {
+            let mut before = lock(before);
+            for c in before.extract_if(.., |c| c.is_finished() || c.overdue()) {
+                if c.is_finished() {
+                    ended(s, c);
+                } else {
+                    leave(s, c);
+                }
+            }
+            if stopped.load(Ordering::Acquire) {
+                return false;
+            }
+            if before.is_empty() {
+                return true;
+            }
         }
+        thread::sleep(Duration::from_millis(1));
     }
 }
 
-/// Waits for the threads of `c`, stopped with [`stop`], to end, and drops
-/// what they leave behind, before anything of a channel after it.
+/// Drops what channel `c`, whose threads ended, leaves behind.
 fn ended(s: &Shared, c: Chan) {
     c.join();
     // Refused of the copies that came over it: the next channel's peer is
@@ -1604,17 +1732,72 @@ fn ended(s: &Shared, c: Chan) {
     drop_incoming(s, |_, _| true);
 }
 
+/// Leaves channel `c` behind, whose threads did not end in time: its copies
+/// end now, and what its threads still do is their own. They find that as
+/// they get on ([`Out::past`]), and end without touching anything.
+fn leave(s: &Shared, c: Chan) {
+    note(&format!(
+        "file channel: its threads did not end in {} s; left to end by themselves",
+        CLOSE_WAIT.as_secs()
+    ));
+    let sending = {
+        let mut out = lock(&s.out);
+        out.past = out.past.max(c.number);
+        out.refuse.clear();
+        out.clip_changed = None;
+        std::mem::take(&mut out.active)
+    };
+    {
+        let mut st = lock(&s.incoming);
+        st.past = st.past.max(c.number);
+    }
+    drop_incoming(s, |_, _| true);
+    let ids: Vec<(u64, bool)> = sending.iter().map(|a| (a.id, a.drag)).collect();
+    let (why, reason) = if s.quitting.load(Ordering::Acquire) {
+        (WHY_QUIT, Reason::Quit)
+    } else {
+        (WHY_CLOSED, Reason::ConnectionLost)
+    };
+    not_sent_queued(s, &ids, why, reason);
+    lock(&s.left).push(Left {
+        reader: c.reader,
+        writer: c.writer,
+        from: sending.into_iter().flat_map(|a| a.from).collect(),
+    });
+}
+
+/// Runs `hook` for copy `id`, not locked meanwhile: it may hold this thread
+/// up.
+#[cfg(test)]
+fn run_hook(hook: &Mutex<Option<Box<dyn FnMut(u64) + Send>>>, id: u64) {
+    let taken = lock(hook).take();
+    if let Some(mut f) = taken {
+        f(id);
+        lock(hook).get_or_insert(f);
+    }
+}
+
+/// What the system says of something that took too long.
+fn timed_out() -> String {
+    io::Error::from(io::ErrorKind::TimedOut).to_string()
+}
+
 /// Has the file channel of `s` end, if it has one, and returns it to wait
-/// for with [`ended`]; the copies queued for it go with it. For a caller
-/// holding `swap`.
-fn stop(s: &Shared) -> Option<Chan> {
-    let old = lock(&s.chan).take();
-    if let Some(c) = &old {
+/// for with [`wait_ended`], after those it waited for itself; the copies
+/// queued for it go with it, but not those waiting for the one expected
+/// ([`Files::expect`]). For a caller holding `swap`.
+fn stop(s: &Shared) -> Vec<Chan> {
+    let mut old = lock(&s.chan).take();
+    if let Some(c) = &mut old {
+        c.stopped.get_or_insert_with(Instant::now);
         {
             // Under the lock the writer checks `stop` with, so it cannot
             // miss the wake-up.
             let mut out = lock(&s.out);
             out.open = false;
+            // Its threads, should they end late, find it is not theirs any
+            // more.
+            out.channel += 1;
             c.stop.store(true, Ordering::Release);
         }
         s.wake.notify_all();
@@ -1629,24 +1812,39 @@ fn stop(s: &Shared) -> Option<Chan> {
     let queued: Vec<(u64, bool)> = {
         let mut out = lock(&s.out);
         out.refuse.clear();
-        out.called_off.clear();
         out.clip_changed = None;
-        out.queue.drain(..).map(|q| (q.id, q.drag)).collect()
+        if out.coming {
+            Vec::new()
+        } else {
+            out.called_off.clear();
+            out.queue.drain(..).map(|q| (q.id, q.drag)).collect()
+        }
     };
     let (why, reason) = if s.quitting.load(Ordering::Acquire) {
         (WHY_QUIT, Reason::Quit)
     } else {
         (WHY_CLOSED, Reason::ConnectionLost)
     };
-    for &(id, _) in &queued {
+    not_sent_queued(s, &queued, why, reason);
+    let Some(c) = old else {
+        return Vec::new();
+    };
+    let mut all = std::mem::take(&mut *lock(&c.before));
+    all.push(c);
+    all
+}
+
+/// Says that the copies `queued` (their ids, and whether a drag's), taken
+/// off the queue, are not sent.
+fn not_sent_queued(s: &Shared, queued: &[(u64, bool)], why: &str, reason: Reason) {
+    for &(id, _) in queued {
         note(&format!("copy {id:016x} not sent: {why}"));
         s.finished(&Finished::SendFailed {
             id,
             why: why.into(),
         });
     }
-    s.not_sent_all(&queued, reason);
-    old
+    s.not_sent_all(queued, reason);
 }
 
 /// Drops copy `id` with its folder if `s` receives it, and tells the peer,
@@ -1762,6 +1960,9 @@ fn read_loop(s: &Shared, reader: &mut ConnReader, stop: &AtomicBool, channel: u6
                 break;
             }
         };
+        if stop.load(Ordering::Acquire) && s.left_behind(channel) {
+            return;
+        }
         let (msg, over) = match msg {
             Msg::FileOfferMore {
                 transfer_id, files, ..
@@ -1811,9 +2012,10 @@ fn read_loop(s: &Shared, reader: &mut ConnReader, stop: &AtomicBool, channel: u6
             Msg::FileDone {
                 transfer_id,
                 sha256,
-            } => done(s, transfer_id, sha256),
+            } => done(s, transfer_id, sha256, channel),
             Msg::FileClipChange { seq } => {
-                if !peer_changed(s, seq, "a newer clipboard change on the peer") {
+                let change = "a newer clipboard change on the peer";
+                if !peer_changed(s, seq, change, Some(stop)) {
                     note(&format!(
                         "clipboard change {seq} of the peer: a newer one came first; left"
                     ));
@@ -1837,13 +2039,16 @@ fn read_loop(s: &Shared, reader: &mut ConnReader, stop: &AtomicBool, channel: u6
         stop.store(true, Ordering::Release);
     }
     s.wake.notify_all();
-    let left = std::mem::take(&mut lock(&s.incoming).copies);
-    let why = if s.quitting.load(Ordering::Acquire) {
-        Reason::Quit
-    } else if damaged {
-        Reason::Damaged
-    } else {
-        Reason::ConnectionLost
+    let left = {
+        let mut st = lock(&s.incoming);
+        if channel <= st.past {
+            return;
+        }
+        std::mem::take(&mut st.copies)
+    };
+    let why = match s.closing() {
+        Reason::ConnectionLost if damaged => Reason::Damaged,
+        why => why,
     };
     for t in left {
         note(&format!("copy {:016x} not received: {why}", t.id));
@@ -1857,9 +2062,17 @@ fn read_loop(s: &Shared, reader: &mut ConnReader, stop: &AtomicBool, channel: u6
 /// The peer's clipboard change `seq`, `change`: false, and nothing done,
 /// when a newer one of the peer came before it. Else it is the newest, and
 /// the copies the peer offered before it go as for [`clip_changed`].
-fn peer_changed(s: &Shared, seq: u32, change: &str) -> bool {
-    if !lock(&s.incoming).newer(seq) {
-        return false;
+/// One that came over a channel closed meanwhile (`stop`) is no longer the
+/// peer's.
+fn peer_changed(s: &Shared, seq: u32, change: &str, stop: Option<&AtomicBool>) -> bool {
+    {
+        let mut st = lock(&s.incoming);
+        if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+            return true;
+        }
+        if !st.newer(seq) {
+            return false;
+        }
     }
     clip_changed(s, Some(seq), change);
     true
@@ -1938,10 +2151,18 @@ fn offered(
     over: Option<Reason>,
     stop: &AtomicBool,
 ) {
+    let hangs = s.hangs(|l| !l.reader.is_finished());
     // Taken in under the lock as starting, so a call-off finds it; its
     // folder is made outside.
     let (serial, others, prev, again, over) = {
         let mut st = lock(&s.incoming);
+        if stop.load(Ordering::Acquire) {
+            // The channel closed meanwhile: it does not come, and its number
+            // says nothing of the next peer's changes.
+            drop(st);
+            s.not_received(id, s.closing());
+            return;
+        }
         if !drag && !st.newer(seq) {
             drop(st);
             note(&format!(
@@ -1953,9 +2174,15 @@ fn offered(
         }
         let again = st.copies.iter().position(|t| t.id == id);
         let again = again.map(|i| st.copies.remove(i));
-        let over = over.or_else(|| st.crowded(files));
+        let over = over
+            .or_else(|| st.crowded(files))
+            .or_else(|| hangs.then(|| Reason::Failed(Fault::Making(s.root.clone(), timed_out()))));
         st.serials += 1;
         let serial = st.serials;
+        if st.begun.len() == SENT_KEPT {
+            st.begun.pop_front();
+        }
+        st.begun.push_back((id, serial));
         let others = st.others_left(id);
         st.copies.push(Taking {
             drag,
@@ -2018,6 +2245,10 @@ fn offered(
         got: 0,
         total,
     });
+    if lock(&s.incoming).position(id, serial).is_none() {
+        // Called off meanwhile, and told so.
+        return;
+    }
     let drag = drag || known;
     if !drag && !s.clipboard.load(Ordering::Acquire) {
         let t = {
@@ -2143,8 +2374,11 @@ fn piece(s: &Shared, id: u64, index: u32, offset: u64, data: &[u8], stop: &Atomi
         match st.position(id, serial) {
             Some(i) => st.copies[i].inc = Some(inc),
             None => {
+                let again = st.begun_since(id, serial);
                 drop(st);
-                inc.abort();
+                if !again {
+                    inc.abort();
+                }
             }
         }
         return;
@@ -2155,15 +2389,17 @@ fn piece(s: &Shared, id: u64, index: u32, offset: u64, data: &[u8], stop: &Atomi
         written = s.still_fits(got, total, others);
     }
     #[cfg(test)]
-    if let Some(hook) = lock(&s.after_write).as_mut() {
-        hook(id);
-    }
+    run_hook(&s.after_write, id);
     let mut st = lock(&s.incoming);
     let Some(i) = st.position(id, serial) else {
         // Called off while being written: its folder is ours to remove,
-        // now that nothing writes to it.
+        // now that nothing writes to it, unless the same copy came again
+        // while this thread hung.
+        let again = st.begun_since(id, serial);
         drop(st);
-        inc.abort();
+        if !again {
+            inc.abort();
+        }
         return;
     };
     if let Err(why) = written {
@@ -2223,7 +2459,7 @@ fn piece(s: &Shared, id: u64, index: u32, offset: u64, data: &[u8], stop: &Atomi
 }
 
 /// The end of copy `id`: checked, and put where it goes.
-fn done(s: &Shared, id: u64, sha256: [u8; 32]) {
+fn done(s: &Shared, id: u64, sha256: [u8; 32], channel: u64) {
     let (inc, serial) = {
         let mut st = lock(&s.incoming);
         let Some(t) = st.copies.iter_mut().find(|t| t.id == id) else {
@@ -2240,8 +2476,9 @@ fn done(s: &Shared, id: u64, sha256: [u8; 32]) {
     let Some(i) = st.position(id, serial) else {
         // Called off while it was checked, and told so; a copy that failed
         // the check is removed already.
+        let again = st.begun_since(id, serial);
         drop(st);
-        if finished.is_ok() {
+        if finished.is_ok() && !again {
             transfer::remove_dir(&s.root.join(dir_name(id)));
         }
         return;
@@ -2262,6 +2499,11 @@ fn done(s: &Shared, id: u64, sha256: [u8; 32]) {
         id,
         paths: paths.clone(),
     });
+    if s.left_behind(channel) {
+        // What was copied since is not to be replaced.
+        note(&format!("copy {id:016x} received too late: left"));
+        return;
+    }
     // Checked: a paste reading it gets its last bytes.
     let (landed, pasted) = {
         let mut p = lock(&s.pasting);
@@ -2476,11 +2718,20 @@ fn take_work(s: &Shared, stop: &AtomicBool, wait: Option<Duration>) -> Option<Wo
             }
         }
         while let Some(q) = out.queue.pop_front() {
+            let from = match &q.feed {
+                Some(f) => vec![f.dir().to_path_buf()],
+                None => {
+                    let mut from: Vec<_> = q.paths.iter().filter_map(|p| p.parent()).collect();
+                    from.dedup();
+                    from.into_iter().map(Path::to_path_buf).collect()
+                }
+            };
             out.active.push(Active {
                 id: q.id,
                 drag: q.drag,
                 stop: None,
                 moved: 0,
+                from,
             });
             w.start.push(q);
         }
@@ -2517,7 +2768,7 @@ fn empty_offer(id: u64) -> Msg {
 /// Sends over channel number `channel` ([`Out::channel`]) until it ends.
 fn write_loop(s: &Shared, mut writer: ConnWriter, stop: &AtomicBool, channel: u64) {
     let mut going = Vec::new();
-    let r = send_all(s, &mut writer, stop, &mut going);
+    let r = send_all(s, &mut writer, stop, &mut going, channel);
     let quit = s.quitting.load(Ordering::Acquire);
     if let Err(e) = &r {
         if !stop.load(Ordering::Acquire) {
@@ -2530,6 +2781,9 @@ fn write_loop(s: &Shared, mut writer: ConnWriter, stop: &AtomicBool, channel: u6
     // queued for a channel attached meanwhile are that one's.
     let queued: Vec<(u64, bool)> = {
         let mut out = lock(&s.out);
+        if channel <= out.past {
+            return;
+        }
         out.active.clear();
         out.refuse.clear();
         out.clip_changed = None;
@@ -2573,7 +2827,10 @@ fn send_all(
     writer: &mut ConnWriter,
     stop: &AtomicBool,
     going: &mut Vec<Going>,
+    channel: u64,
 ) -> Result<(), String> {
+    // The channel was left behind while a file held this up.
+    let left = || stop.load(Ordering::Acquire) && s.left_behind(channel);
     let mut buf = vec![0u8; proto::FILE_CHUNK_MAX];
     let mut turn = 0;
     let mut slots = Slots::new(Instant::now());
@@ -2622,9 +2879,12 @@ fn send_all(
             }
         }
         for q in w.start {
-            if let Some(g) = start(s, q, stop) {
+            if let Some(g) = start(s, q, stop, channel) {
                 going.push(g);
             }
+        }
+        if left() {
+            return Ok(());
         }
         // Every copy is offered at once, so that the peer can drop or paste
         // it while it waits for a slot; a long offer in all its parts.
@@ -2711,6 +2971,8 @@ fn send_all(
         let id = g.out.id();
         let before = g.out.sent();
         let mut blocked = Duration::ZERO;
+        #[cfg(test)]
+        run_hook(&s.before_read, id);
         let r = g.out.step(&mut buf, &mut |m| {
             #[cfg(test)]
             while s.hold.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
@@ -2722,6 +2984,9 @@ fn send_all(
             blocked += t.elapsed();
             r
         });
+        if left() {
+            return Ok(());
+        }
         let n = g.out.sent() - before;
         slots.sent(n, blocked);
         let at = Instant::now();
@@ -2813,8 +3078,9 @@ fn give_slots(going: &mut [Going], slots: usize) {
 
 /// Lists copy `q` to start sending it; `None`, said so, when there is
 /// nothing to send in it, or the channel closes (`stop`) while it is
-/// listed.
-fn start(s: &Shared, q: Queued, stop: &AtomicBool) -> Option<Going> {
+/// listed; `None` without a word when channel number `channel` was left
+/// behind meanwhile ([`leave`]).
+fn start(s: &Shared, q: Queued, stop: &AtomicBool, channel: u64) -> Option<Going> {
     if let Some(feed) = q.feed {
         let total = feed.total();
         note(&format!(
@@ -2826,7 +3092,11 @@ fn start(s: &Shared, q: Queued, stop: &AtomicBool) -> Option<Going> {
         ));
         return Some(going(Outgoing::fed(q.id, q.seq, feed), total));
     }
-    let listed = match list::list_until(&q.paths, stop) {
+    let listed = list::list_until(&q.paths, stop);
+    if stop.load(Ordering::Acquire) && s.left_behind(channel) {
+        return None;
+    }
+    let listed = match listed {
         Ok(l) if l.entries.is_empty() => {
             note("nothing to send in the copied files");
             Err(Reason::NothingToSend)
@@ -3127,6 +3397,7 @@ pub(crate) mod tests {
             drag: true,
             stop: None,
             moved: 0,
+            from: Vec::new(),
         });
         lock(&f.shared.incoming)
             .copies
@@ -3250,6 +3521,352 @@ pub(crate) mod tests {
         assert!(!f.attached());
     }
 
+    /// Holds the read thread of `f`, writing the next piece, until what is
+    /// returned second goes; the first tells once it is held.
+    fn stuck(f: &Files) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (hook, held, go) = holding();
+        *lock(&f.shared.after_write) = Some(hook);
+        (held, go)
+    }
+
+    /// [`stuck`] of the write thread, reading the next piece.
+    fn stuck_sending(f: &Files) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (hook, held, go) = holding();
+        *lock(&f.shared.before_read) = Some(hook);
+        (held, go)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn holding() -> (
+        Box<dyn FnMut(u64) + Send>,
+        mpsc::Receiver<()>,
+        mpsc::Sender<()>,
+    ) {
+        let (held_tx, held_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let mut once = Some((held_tx, go_rx));
+        let hook = Box::new(move |_| {
+            if let Some((held, go)) = once.take() {
+                let _ = held.send(());
+                let _ = go.recv_timeout(Duration::from_secs(120));
+            }
+        });
+        (hook, held_rx, go_tx)
+    }
+
+    /// A new peer, receiving into `root`, attached to `b` anew.
+    fn joined(b: &Files, root: PathBuf) -> (Files, mpsc::Receiver<Formats>) {
+        let ((far, far_socket), (near, near_socket)) = ends();
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let c = Files::new(
+            root,
+            Box::new(move |formats| {
+                let _ = lock(&tx).send(formats);
+            }),
+        );
+        c.attach(far, far_socket).unwrap();
+        b.attach(near, near_socket).unwrap();
+        (c, rx)
+    }
+
+    /// Waits for the copy of `name`.
+    fn comes(rx: &mpsc::Receiver<Formats>, name: &str) {
+        let got = rx.recv_timeout(Duration::from_secs(10)).expect(name);
+        let got = files_of(&got).unwrap();
+        assert!(got[0].ends_with(name), "{got:?} for {name}");
+    }
+
+    #[test]
+    fn detaching_leaves_a_stuck_thread_behind_which_touches_nothing_after() {
+        let t = TempDir::new("detach-stuck");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        for name in ["old.txt", "new.txt", "back.txt"] {
+            fs::write(src.join(name), name).unwrap();
+        }
+        let (a, _a_rx, b, b_rx) = pair(&t);
+        let (held, go) = stuck(&b);
+        let old = a.send(vec![src.join("old.txt")]).unwrap();
+        held.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(b.peer_change(9));
+
+        let started = Instant::now();
+        b.detach();
+        let took = started.elapsed();
+        assert!(took < CLOSE_WAIT + Duration::from_secs(2), "took {took:?}");
+        assert!(!b.attached());
+        assert_eq!(going_in(&b.shared), 0);
+        // Waited for once only.
+        let started = Instant::now();
+        b.detach();
+        b.quit();
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(1), "again: {took:?}");
+        b.shared.quitting.store(false, Ordering::Release);
+
+        // The next connection, whose peer numbers its changes anew.
+        let heard = watched(&b, false);
+        b.expect();
+        assert!(b.peer_change(3));
+        let back = b.send(vec![src.join("back.txt")]).unwrap();
+        let ((far, far_socket), (near, near_socket)) = ends();
+        let (c_tx, c_rx) = mpsc::channel();
+        let c_tx = Mutex::new(c_tx);
+        let c = Files::with_changes(
+            t.path().join("c-in"),
+            Box::new(move |formats| {
+                let _ = lock(&c_tx).send(formats);
+            }),
+            Arc::new(AtomicU32::new(4)),
+        );
+        c.attach(far, far_socket).unwrap();
+        b.attach(near, near_socket).unwrap();
+        assert!(b.expected().is_empty());
+        let new = c.send(vec![src.join("new.txt")]).unwrap();
+        drop(go);
+        let got = files_of(&b_rx.recv_timeout(Duration::from_secs(10)).unwrap()).unwrap();
+        assert!(got[0].ends_with("new.txt"), "{got:?}");
+        let got = files_of(&c_rx.recv_timeout(Duration::from_secs(10)).unwrap()).unwrap();
+        assert!(got[0].ends_with("back.txt"), "{got:?}");
+        assert!(b.attached());
+        let failed: Vec<Finished> = heard
+            .try_iter()
+            .filter(|f| match f {
+                Finished::ReceiveFailed { id, .. } | Finished::SendFailed { id, .. } => {
+                    *id == new || *id == back
+                }
+                _ => false,
+            })
+            .collect();
+        assert!(failed.is_empty(), "{failed:?}");
+        assert!(!b.dir_of(old).exists());
+    }
+
+    #[test]
+    fn a_thread_stuck_in_a_copy_leaves_the_same_copy_come_again_alone() {
+        let t = TempDir::new("same-again");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("d.txt"), "drag").unwrap();
+        let (a, _a_rx, b, _b_rx) = pair(&t);
+        let heard = watched(&b, true);
+        let (held, go) = stuck(&b);
+        assert!(a.send_as(42, vec![src.join("d.txt")]));
+        held.recv_timeout(Duration::from_secs(10)).unwrap();
+        b.detach();
+        let (c, _c_rx) = joined(&b, t.path().join("c"));
+        assert!(c.send_as(42, vec![src.join("d.txt")]));
+        let paths = loop {
+            let f = heard.recv_timeout(Duration::from_secs(10)).unwrap();
+            if let Finished::Received { paths, .. } = f {
+                break paths;
+            }
+        };
+        drop(go);
+        // The thread wakes, and has nothing to say of it.
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(fs::read(&paths[0]).unwrap(), b"drag");
+    }
+
+    #[test]
+    fn a_new_session_copies_both_ways_past_threads_stuck_in_the_ones_before() {
+        for sending in [false, true] {
+            let t = TempDir::new("past-stuck");
+            let src = t.path().join("src");
+            fs::create_dir_all(&src).unwrap();
+            for name in ["old.txt", "new.txt", "back.txt"] {
+                fs::write(src.join(name), name).unwrap();
+            }
+            let (a, _a_rx, b, b_rx) = pair(&t);
+            let heard = watched(&b, false);
+            let mut held = Vec::new();
+            let mut olds = Vec::new();
+            let mut hang = |b: &Files, far: &Files| {
+                let (at, go) = if sending { stuck_sending(b) } else { stuck(b) };
+                let from = if sending { b } else { far };
+                olds.push(from.send(vec![src.join("old.txt")]).unwrap());
+                at.recv_timeout(Duration::from_secs(10)).unwrap();
+                held.push(go);
+            };
+            let mut far = a;
+            for i in 0..LEFT_MAX - 1 {
+                hang(&b, &far);
+                let started = Instant::now();
+                b.detach();
+                assert_eq!(going_in(&b.shared), 0);
+                let (c, c_rx) = joined(&b, t.path().join(format!("in{i}")));
+                b.send(vec![src.join("back.txt")]).unwrap();
+                comes(&c_rx, "back.txt");
+                c.send(vec![src.join("new.txt")]).unwrap();
+                comes(&b_rx, "new.txt");
+                let took = started.elapsed();
+                assert!(took < CLOSE_WAIT + Duration::from_secs(3), "{i}: {took:?}");
+                // Those left behind are not waited for again.
+                let started = Instant::now();
+                b.detach();
+                let took = started.elapsed();
+                assert!(took < Duration::from_secs(1), "{i}: again {took:?}");
+                (far, _) = joined(&b, t.path().join(format!("again{i}")));
+            }
+            assert_eq!(lock(&b.shared.left).len(), LEFT_MAX - 1);
+
+            // They get on, all at once, beside copies of the session now.
+            let told = |f: &Finished, id: u64| match f {
+                Finished::ReceiveFailed { id: i, .. } | Finished::SendFailed { id: i, .. } => {
+                    *i == id
+                }
+                _ => false,
+            };
+            let before: Vec<Finished> = heard.try_iter().collect();
+            for &id in &olds {
+                assert_eq!(before.iter().filter(|f| told(f, id)).count(), 1);
+            }
+            let (c, c_rx) = joined(&b, t.path().join("last"));
+            let (at, go) = stuck(&b);
+            let new = c.send(vec![src.join("new.txt")]).unwrap();
+            at.recv_timeout(Duration::from_secs(10)).unwrap();
+            b.shared.refuse(77);
+            held.clear();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while b.shared.hangs(|_| true) || !lock(&b.shared.left).is_empty() {
+                assert!(Instant::now() < deadline, "still there");
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(lock(&b.shared.incoming).find(new).is_some());
+            assert!(b.attached());
+            drop(go);
+            comes(&b_rx, "new.txt");
+            b.send(vec![src.join("back.txt")]).unwrap();
+            comes(&c_rx, "back.txt");
+            assert!(b_rx.try_recv().is_err());
+            for f in heard.try_iter() {
+                assert!(olds.iter().all(|&id| !told(&f, id)), "told twice: {f:?}");
+            }
+            for id in olds {
+                assert!(sending || !b.dir_of(id).exists());
+            }
+        }
+    }
+
+    #[test]
+    fn copies_at_a_place_too_many_threads_hang_at_are_given_up_and_no_others() {
+        for sending in [false, true] {
+            let t = TempDir::new("hung-place");
+            let [slow, fast] = ["slow", "fast"].map(|d| t.path().join(d));
+            for dir in [&slow, &fast] {
+                fs::create_dir_all(dir).unwrap();
+                fs::write(dir.join("one.txt"), "one").unwrap();
+                fs::write(dir.join("two.txt"), "two").unwrap();
+            }
+            let (mut far, _a_rx, b, b_rx) = pair(&t);
+            let mut far_rx = mpsc::channel().1;
+            let mut held = Vec::new();
+            for i in 0..LEFT_MAX {
+                assert!(!b.shared.hangs_at(&[slow.join("two.txt")]));
+                let (at, go) = if sending {
+                    stuck_sending(&b)
+                } else {
+                    stuck(&b)
+                };
+                let from = if sending { &b } else { &far };
+                from.send(vec![slow.join("one.txt")]).unwrap();
+                at.recv_timeout(Duration::from_secs(10)).unwrap();
+                held.push(go);
+                b.detach();
+                (far, far_rx) = joined(&b, t.path().join(format!("in{i}")));
+            }
+            let heard = watched(&b, false);
+            if sending {
+                assert_eq!(b.send(vec![slow.join("two.txt")]), None);
+                assert_eq!(b.send(vec![slow.clone()]), None);
+                assert!(b.send(vec![fast.join("two.txt")]).is_some());
+                comes(&far_rx, "two.txt");
+                far.send(vec![slow.join("two.txt")]).unwrap();
+                comes(&b_rx, "two.txt");
+            } else {
+                // Into the folder copies land in.
+                let id = far.send(vec![fast.join("one.txt")]).unwrap();
+                loop {
+                    match heard.recv_timeout(Duration::from_secs(10)).unwrap() {
+                        Finished::ReceiveFailed { id: f, .. } if f == id => break,
+                        _ => {}
+                    }
+                }
+                b.send(vec![slow.join("two.txt")]).unwrap();
+                comes(&far_rx, "two.txt");
+            }
+            // One gets on: they go again.
+            held.pop();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while b.shared.hangs(|_| true) {
+                assert!(Instant::now() < deadline, "still there");
+                thread::sleep(Duration::from_millis(1));
+            }
+            if sending {
+                b.send(vec![slow.join("one.txt")]).unwrap();
+                comes(&far_rx, "one.txt");
+            } else {
+                far.send(vec![fast.join("one.txt")]).unwrap();
+                comes(&b_rx, "one.txt");
+            }
+        }
+    }
+
+    #[test]
+    fn copies_made_while_the_channel_opens_wait_for_it() {
+        let t = TempDir::new("expected");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        for name in ["one.txt", "drag.txt"] {
+            fs::write(src.join(name), name).unwrap();
+        }
+        let one = || vec![src.join("one.txt")];
+        let f = Files::new(t.path().join("in"), Box::new(|_| {}));
+        let heard = watched(&f, false);
+        assert_eq!(f.send(one()), None, "no channel expected");
+
+        // It does not come.
+        f.expect();
+        let id = f.send(one()).unwrap();
+        assert!(f.send_as(77, vec![src.join("drag.txt")]));
+        assert!(heard.try_recv().is_err());
+        assert_eq!(f.expected(), [77]);
+        let failed: Vec<u64> = heard
+            .try_iter()
+            .map(|e| match e {
+                Finished::SendFailed { id, .. } => id,
+                e => panic!("{e:?}"),
+            })
+            .collect();
+        assert_eq!(failed, [id, 77]);
+        assert_eq!(f.send(one()), None);
+
+        // The connection ends first.
+        f.expect();
+        let id = f.send(one()).unwrap();
+        f.detach();
+        assert!(matches!(heard.try_recv(), Ok(Finished::SendFailed { id: i, .. }) if i == id));
+        assert!(f.expected().is_empty());
+
+        // It comes: both go over it.
+        f.expect();
+        f.send(one()).unwrap();
+        assert!(f.send_as(78, vec![src.join("drag.txt")]));
+        let ((far, far_socket), (near, near_socket)) = ends();
+        let c = Files::new(t.path().join("c-in"), Box::new(|_| {}));
+        let got = watched(&c, false);
+        c.attach(far, far_socket).unwrap();
+        f.attach(near, near_socket).unwrap();
+        assert!(f.expected().is_empty());
+        for name in ["one.txt", "drag.txt"] {
+            match got.recv_timeout(Duration::from_secs(10)).unwrap() {
+                Finished::Received { paths, .. } => assert!(paths[0].ends_with(name)),
+                e => panic!("{name}: {e:?}"),
+            }
+        }
+    }
+
     #[test]
     fn a_new_channel_is_attached_at_once_and_starts_after_the_one_before_is_over() {
         let t = TempDir::new("attach-aside");
@@ -3370,7 +3987,7 @@ pub(crate) mod tests {
         let t = TempDir::new("replaced");
         let (_a, _a_rx, b, _b_rx) = pair(&t);
         let mut fars = Vec::new();
-        for i in 0..WAITING_MAX * 3 {
+        for i in 0..12 {
             let (far, (near, near_socket)) = ends();
             fars.push(far);
             assert!(b.attach(near, near_socket).is_ok(), "{i}");
@@ -3384,42 +4001,34 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn channels_waiting_for_one_that_does_not_end_are_limited() {
+    fn channels_replaced_while_waiting_for_one_that_does_not_end_do_not_pile_up() {
         let t = TempDir::new("waiting-max");
-        let src = t.path().join("old.txt");
-        fs::write(&src, "old").unwrap();
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        for name in ["old.txt", "back.txt"] {
+            fs::write(src.join(name), name).unwrap();
+        }
         let (a, _a_rx, b, _b_rx) = pair(&t);
-        let (held_tx, held_rx) = mpsc::channel();
-        let (go_tx, go_rx) = mpsc::channel::<()>();
-        let mut once = Some((held_tx, go_rx));
-        *lock(&b.shared.after_write) = Some(Box::new(move |_| {
-            if let Some((held, go)) = once.take() {
-                let _ = held.send(());
-                let _ = go.recv_timeout(Duration::from_secs(60));
-            }
-        }));
-        a.send(vec![src]).unwrap();
-        held_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (held, go) = stuck(&b);
+        a.send(vec![src.join("old.txt")]).unwrap();
+        held.recv_timeout(Duration::from_secs(10)).unwrap();
+        let holding = Arc::strong_count(&b.shared);
+        let started = Instant::now();
         let mut fars = Vec::new();
-        for i in 0..WAITING_MAX + 3 {
+        for i in 0..12 {
             let (far, (near, near_socket)) = ends();
-            assert_eq!(b.attach(near, near_socket).is_ok(), i < WAITING_MAX, "{i}");
+            assert!(b.attach(near, near_socket).is_ok(), "{i}");
             fars.push(far);
         }
-        assert!(!b.attached());
-        go_tx.send(()).unwrap();
-        // Once it ends, the next one is taken.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let (far, (near, near_socket)) = ends();
-            fars.push(far);
-            if b.attach(near, near_socket).is_ok() {
-                break;
-            }
-            assert!(Instant::now() < deadline, "still refused");
-            thread::sleep(Duration::from_millis(20));
-        }
-        assert!(b.attached());
+        let (_c, c_rx) = joined(&b, t.path().join("c-in"));
+        b.send(vec![src.join("back.txt")]).unwrap();
+        comes(&c_rx, "back.txt");
+        let took = started.elapsed();
+        assert!(took < CLOSE_WAIT + Duration::from_secs(3), "{took:?}");
+        // The one held, and the two of the last channel.
+        assert!(Arc::strong_count(&b.shared) <= holding + 2);
+        assert_eq!(lock(&b.shared.left).len(), 1);
+        drop(go);
     }
 
     #[test]
@@ -3763,6 +4372,7 @@ pub(crate) mod tests {
                 drag: false,
                 stop: None,
                 moved: 0,
+                from: Vec::new(),
             });
             out.queue.extend([queued(2, false), queued(4, true)]);
             out.sent.push_back(3);

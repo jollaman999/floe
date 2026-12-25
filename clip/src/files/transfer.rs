@@ -291,7 +291,7 @@ impl Outgoing {
             let read = |err: io::Error| SendError::Source(Fault::Read(shown(), err.to_string()));
             let f = match &mut self.file {
                 Some(f) => f,
-                None => match File::open(src) {
+                None => match open_regular(src) {
                     Ok(f) => {
                         self.offset = 0;
                         self.file.insert(f)
@@ -411,6 +411,16 @@ impl Outgoing {
         .map_err(SendError::Channel)?;
         Ok(Step::Done)
     }
+}
+
+/// Opens the file at `src` to read it. One put in its place since it was
+/// listed that is no regular file is refused unopened: opening a pipe
+/// nobody writes to waits for as long as nobody does.
+fn open_regular(src: &Path) -> io::Result<File> {
+    if !fs::metadata(src)?.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    File::open(src)
 }
 
 /// Puts offers that came in parts back together, each copy's on its own:
@@ -1616,5 +1626,26 @@ mod tests {
             receive(t.path(), &msgs).unwrap_err(),
             Reason::ListTooLarge.to_string()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_in_the_place_of_a_file_is_refused_unopened() {
+        let t = TempDir::new("pipe");
+        let path = t.path().join("a.txt");
+        fs::write(&path, b"a").unwrap();
+        assert!(open_regular(&path).is_ok());
+        fs::remove_file(&path).unwrap();
+        assert_eq!(
+            open_regular(&path).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pipe = path.clone();
+        std::thread::spawn(move || tx.send(open_regular(&pipe).map_err(|e| e.to_string())));
+        let r = rx.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(r.expect("waits").unwrap_err(), "not a regular file");
     }
 }
