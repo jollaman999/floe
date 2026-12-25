@@ -1245,9 +1245,10 @@ const TRAIL_MOST: usize = 256;
 /// cursor would rest short of where it was put until the mouse moves again.
 /// The last ones are for a network gone for a moment (a wireless one that
 /// changes its channel or access point). Positions are absolute: one that
-/// arrives twice changes nothing.
+/// arrives twice changes nothing. The first is later than the next move of a
+/// 500 Hz mouse, 2 ms on, which would else find the thread sending it.
 const RESEND_AFTER: [Duration; 5] = [
-    Duration::from_millis(4),
+    Duration::from_millis(3),
     Duration::from_millis(20),
     Duration::from_millis(60),
     Duration::from_millis(200),
@@ -2181,6 +2182,27 @@ mod motion_tests {
     }
 
     #[test]
+    fn a_position_goes_out_again_at_once() {
+        let sock = client_socket(Duration::from_secs(5));
+        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let mut rx = client.motion_receiver(sock);
+        // The least of a few: a busy machine may hold any one up.
+        let mut least = Duration::MAX;
+        for x in 0..20 {
+            out.send(x, 7, (0, 0));
+            let mut at = Vec::new();
+            while at.len() < 2 {
+                let (m, _) = rx.recv().unwrap();
+                if m.x == x {
+                    at.push(m.t_us);
+                }
+            }
+            least = least.min(Duration::from_micros(at[1].wrapping_sub(at[0]).into()));
+        }
+        assert!(least < Duration::from_micros(3800), "{least:?}");
+    }
+
+    #[test]
     fn a_fine_timer_refused_is_not_let_go_nor_asked_for_at_each_wait() {
         let sock = client_socket(Duration::from_millis(50));
         let (calls, set) = timer(false);
@@ -2341,7 +2363,7 @@ mod motion_tests {
             let gap = Duration::from_micros(u64::from(m.t_us.wrapping_sub(last[0].t_us)));
             assert!(gap + STAMP_LATE >= after, "{gap:?} < {after:?}");
         }
-        // A test thread slept past 4 ms mid-stroke shows as more re-sends.
+        // A test thread slept past 3 ms mid-stroke shows as more re-sends.
         let resent = out.shared.resent.load(Ordering::Relaxed);
         assert!(resent >= RESEND_AFTER.len() as u64, "{resent}");
         assert_eq!(out.sent() + resent, got.len() as u64);
@@ -2489,7 +2511,7 @@ mod motion_tests {
         out.set_direct();
         direct_stroke(&mut out);
         let got = arrivals(&mut rx, &out, 0);
-        // Re-sends during the stroke (a test thread slept past 4 ms) and
+        // Re-sends during the stroke (a test thread slept past 3 ms) and
         // after it never put the cursor back.
         assert!(got.windows(2).all(|w| w[0].x <= w[1].x), "{got:?}");
         let last: Vec<_> = got.iter().filter(|m| (m.x, m.y) == (49, 7)).collect();
