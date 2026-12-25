@@ -3895,6 +3895,10 @@ where
                             .helper_of(session)
                             .is_some_and(|h| self.remote.set_over(h, side, names));
                     if taken {
+                        #[cfg(target_os = "linux")]
+                        if n > 0 {
+                            remote_desktop::need();
+                        }
                         log!(
                             "client {:?}: file drag of {n} item(s) at side {side}",
                             self.name_of(session)
@@ -4829,6 +4833,8 @@ where
             self.seat(s);
             self.home_if_gone(s);
             self.recovery.joined(Instant::now());
+            #[cfg(target_os = "linux")]
+            remote_desktop::may_ask();
         }
         // Before anyone hears of the client: what is copied again once it
         // is there goes to it.
@@ -8791,6 +8797,39 @@ mod tests {
             thread::sleep(Duration::from_millis(300));
             assert_eq!(takeovers(&name).len(), usize::from(!bye), "{bye}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn each_client_that_connects_lets_the_remote_desktop_session_ask() {
+        let hub = Arc::new(Mutex::new(Vec::new()));
+        let (starts, running) = (hub.clone(), fake_capture(Arc::default()));
+        let (addr, _server) = start(
+            config(
+                [("a", Side::Right), ("b", Side::Left)]
+                    .map(|(name, side)| Placement {
+                        name: Some(name.into()),
+                        ..Placement::unnamed(side)
+                    })
+                    .into(),
+            ),
+            Box::new(move |p| {
+                lock(&starts).push(thread::current().id());
+                running(p)
+            }),
+            no_clipboard,
+        );
+        let _a = hello(addr, "a", 100, 100);
+        wait_for("the capture", || lock(&hub).len() == 1);
+        let id = lock(&hub)[0];
+        let asks = || {
+            let by = lock(&remote_desktop::MAY_ASKS);
+            by.iter().filter(|t| **t == id).count()
+        };
+        assert_eq!(asks(), 1);
+        let _b = hello(addr, "b", 100, 100);
+        wait_for("the second", || asks() == 2);
+        assert_eq!(lock(&hub).len(), 1, "the capture was started again");
     }
 
     /// What [`greet`] makes of `first`, and the lines it logs.

@@ -57,6 +57,7 @@ use std::io::Write;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -105,16 +106,23 @@ const POLL: Duration = Duration::from_millis(20);
 const BUTTONS: [u32; 3] = [0x110, 0x111, 0x112];
 
 /// See [`Held::ended`].
-pub type Ended = Arc<dyn Fn(bool) + Send + Sync>;
+pub type Ended = Arc<dyn Fn(u64, bool) + Send + Sync>;
+/// [`Ended`] of one drag.
+type OwnEnded = Arc<dyn Fn(bool) + Send + Sync>;
+/// [`Held::click`] of one drag.
+type Click = Arc<dyn Fn() + Send + Sync>;
 
 /// Puts button `n` (`proto::BUTTON_*`) in up, then down again (see
 /// [`WaylandSink::repressing`]).
 pub type Repress = Arc<dyn Fn(u8) + Send + Sync>;
 
-/// What the sink of a server needs of it (see the module comment). Both are
-/// called from the drag thread.
+/// What the sink of a server needs of it (see the module comment). `ended`
+/// and `click` are called from the drag thread, with the copy id of its
+/// drag: a newer one may have come since.
 #[derive(Clone)]
 pub struct Held {
+    /// The copy id of the drag that begins next, or began last.
+    pub drag: Arc<AtomicU64>,
     /// Told once when the compositor's side of a drag that began is over:
     /// `true` when the button went up over a target that takes the drop,
     /// `false` when it ended any other way (let go over nothing, Escape,
@@ -122,7 +130,19 @@ pub struct Held {
     pub ended: Ended,
     /// Lets go of the press put in after `begin`, then presses and lets go
     /// of another button.
-    pub click: Arc<dyn Fn() + Send + Sync>,
+    pub click: Arc<dyn Fn(u64) + Send + Sync>,
+}
+
+impl Held {
+    /// `ended` and `click` of the drag that begins now.
+    fn of_drag(&self) -> (OwnEnded, Click) {
+        let id = self.drag.load(Ordering::Acquire);
+        let (ended, click) = (self.ended.clone(), self.click.clone());
+        (
+            Arc::new(move |dropped| ended(id, dropped)),
+            Arc::new(move || click(id)),
+        )
+    }
 }
 
 /// What the sink tells the drag thread.
@@ -191,7 +211,8 @@ impl WaylandSink {
             return Err("no files to drag".into());
         }
         let list = format_uri_list(&paths);
-        let (log, held, repress) = (self.log, self.held.clone(), self.repress.clone());
+        let (log, repress) = (self.log, self.repress.clone());
+        let (ended, click) = self.held.as_ref().map(Held::of_drag).unzip();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (tx, rx) = mpsc::channel();
         let kept = Arc::new(Kept::default());
@@ -201,10 +222,6 @@ impl WaylandSink {
         thread::Builder::new()
             .name("drag-wayland".into())
             .spawn(move || {
-                let (ended, click) = match held {
-                    Some(h) => (Some(h.ended), Some(h.click)),
-                    None => (None, None),
-                };
                 let mut told = Told(ended);
                 match St::open(list, log, click) {
                     Ok((conn, queue, mut st)) => {
@@ -319,7 +336,7 @@ impl DragSink for WaylandSink {
 }
 
 /// [`Ended`], told once.
-struct Told(Option<Ended>);
+struct Told(Option<OwnEnded>);
 
 impl Told {
     fn tell(&mut self, dropped: bool) {
@@ -366,7 +383,7 @@ struct St {
     /// The drag began with its button down already (a server).
     held: bool,
     /// Asks for a click when the press does not come (see [`Held::click`]).
-    click: Option<Arc<dyn Fn() + Send + Sync>>,
+    click: Option<Click>,
     /// The click was asked for: its button-up starts the drag.
     clicked: bool,
     /// On a client: puts the press in again (see [`Repress`]).
@@ -394,7 +411,7 @@ impl St {
     fn open(
         list: String,
         log: Log,
-        click: Option<Arc<dyn Fn() + Send + Sync>>,
+        click: Option<Click>,
     ) -> Result<(Connection, EventQueue<St>, St), String> {
         let held = click.is_some();
         let conn = Connection::connect_to_env()
@@ -1159,6 +1176,27 @@ mod tests {
         s.target(None, next);
         assert_eq!(s.taking(next + ANSWER_WAIT / 2), None);
         assert_eq!(s.taking(next + ANSWER_WAIT), Some(false));
+    }
+
+    #[test]
+    fn each_drag_tells_of_itself_after_a_newer_one_began() {
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let (e, c) = (got.clone(), got.clone());
+        let held = Held {
+            drag: Arc::new(AtomicU64::new(1)),
+            ended: Arc::new(move |id, d| e.lock().unwrap().push((id, Some(d)))),
+            click: Arc::new(move |id| c.lock().unwrap().push((id, None))),
+        };
+        let (ended, click) = held.of_drag();
+        held.drag.store(2, Ordering::Release);
+        let (newer, _) = held.of_drag();
+        click();
+        ended(false);
+        newer(true);
+        assert_eq!(
+            *got.lock().unwrap(),
+            [(1, None), (1, Some(false)), (2, Some(true))]
+        );
     }
 
     #[test]

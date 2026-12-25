@@ -55,9 +55,9 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::path::PathBuf;
-#[cfg(target_os = "linux")]
-use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicU8, AtomicU64};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -99,7 +99,8 @@ pub(crate) trait ServerSink: SinkFiles {
 
     /// Where the capture does not see the drag's button go up (the input
     /// capture portal): `released` is told when the system's drag of the
-    /// sink is over there, `true` when it dropped (the button went up over
+    /// sink is over there, with its copy id (a newer drag may have come
+    /// since), `true` when it dropped (the button went up over
     /// a target) and `false` when it ended any other way, or did not start.
     /// Replaces what was told before. Does nothing by default: the capture
     /// sees the release itself.
@@ -117,7 +118,7 @@ pub(crate) trait ServerSink: SinkFiles {
 }
 
 /// See [`ServerSink::on_release`].
-pub(crate) type Released = Box<dyn Fn(bool) + Send>;
+pub(crate) type Released = Box<dyn Fn(u64, bool) + Send>;
 
 /// Where a sink keeps what [`ServerSink::on_release`] was told.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -226,17 +227,22 @@ fn open_portal_sink(
 ) -> Option<Arc<dyn ServerSink>> {
     let slot: ReleaseSlot = Arc::default();
     let told = slot.clone();
-    let ended: dnd::sink_wayland::Ended = Arc::new(move |dropped| {
+    let ended: dnd::sink_wayland::Ended = Arc::new(move |id, dropped| {
         if let Some(f) = &*lock(&told) {
-            f(dropped);
+            f(id, dropped);
         }
     });
+    let drag = Arc::new(AtomicU64::new(0));
     let pressed = Arc::new(AtomicU8::new(NONE));
-    let down = pressed.clone();
-    let click = Arc::new(move || {
+    let (down, not_pressed, newest) = (pressed.clone(), ended.clone(), drag.clone());
+    let click = Arc::new(move |id| {
+        if newest.load(Ordering::Acquire) != id {
+            // The button down is of a newer drag.
+            return;
+        }
         let held = down.swap(NONE, Ordering::AcqRel);
         if held != NONE {
-            let _ = crate::remote_desktop::button(held, false);
+            crate::remote_desktop::let_go(held);
         }
         let other = if held == proto::BUTTON_MIDDLE {
             proto::BUTTON_RIGHT
@@ -245,19 +251,31 @@ fn open_portal_sink(
         };
         for down in [true, false] {
             if let Err(e) = crate::remote_desktop::button(other, down) {
-                log(format_args!("file drag from a client: click: {e}"));
+                log(format_args!(
+                    "file drag from a client: click: {e}; drag called off"
+                ));
+                not_pressed(id, false);
+                return;
             }
         }
     });
     let held = dnd::sink_wayland::Held {
+        drag: drag.clone(),
         ended: ended.clone(),
         click,
     };
     let sink = Box::new(Pressed {
         inner: Box::new(dnd::sink_wayland::WaylandSink::held(log, held)),
-        ended,
+        drag: drag.clone(),
+        ended: ended.clone(),
     });
-    let host = PortalHost { log, pressed };
+    let host = PortalHost {
+        log,
+        drag,
+        pressed,
+        ended,
+        put: crate::remote_desktop::button,
+    };
     let d = Dropper::new(sink, host, clip::files::incoming_root(), sinking)
         .map(|d| d.telling(called_off, landed).carrying(carried_on));
     match d.and_then(|d| Queued::start(d, Some(slot))) {
@@ -879,20 +897,23 @@ impl Host for MacHost {
 #[cfg(target_os = "linux")]
 struct Pressed {
     inner: Box<dyn DragSink>,
+    /// See [`PortalHost::drag`].
+    drag: Arc<AtomicU64>,
     ended: dnd::sink_wayland::Ended,
 }
 
 #[cfg(target_os = "linux")]
 impl Pressed {
     fn can_press(&self) -> Result<(), String> {
-        let why = match crate::remote_desktop::pointer() {
+        let why = match crate::remote_desktop::pointer_now() {
             crate::remote_desktop::Grant::Yes => return Ok(()),
             crate::remote_desktop::Grant::Pending => {
                 "the remote desktop permission is not answered yet"
             }
+            crate::remote_desktop::Grant::Ended => "the remote desktop session ended",
             crate::remote_desktop::Grant::No => "no remote desktop session with the pointer",
         };
-        (self.ended)(false);
+        (self.ended)(self.drag.load(Ordering::Acquire), false);
         Err(why.into())
     }
 }
@@ -951,9 +972,17 @@ const NONE: u8 = u8::MAX;
 #[derive(Clone)]
 struct PortalHost {
     log: Log,
+    /// The copy id of the drag that came last, set before anything is done
+    /// for it.
+    drag: Arc<AtomicU64>,
     /// The button put in down and not let go of yet, or [`NONE`]: the
     /// sink's click lets go of it first.
     pressed: Arc<AtomicU8>,
+    /// Told `false` when the press did not go in: no drag comes of it, and
+    /// the capture lets go of its button.
+    ended: dnd::sink_wayland::Ended,
+    /// `remote_desktop::button`.
+    put: fn(u8, bool) -> Result<(), String>,
 }
 
 #[cfg(target_os = "linux")]
@@ -970,18 +999,29 @@ impl Host for PortalHost {
             // The click let go of it already.
             return;
         }
-        match crate::remote_desktop::button(button, down) {
+        match (self.put)(button, down) {
             Ok(()) => (self.log)(format_args!(
                 "file drag from a client: put button {button} {what} in"
             )),
-            Err(e) => (self.log)(format_args!(
-                "file drag from a client: putting button {button} {what} in: {e}"
-            )),
+            Err(e) => {
+                (self.log)(format_args!(
+                    "file drag from a client: putting button {button} {what} in: {e}"
+                ));
+                if down {
+                    self.pressed.store(NONE, Ordering::Release);
+                    (self.ended)(self.drag.load(Ordering::Acquire), false);
+                }
+            }
         }
     }
 
     fn log(&self, args: fmt::Arguments<'_>) {
         (self.log)(args);
+    }
+
+    fn drag_lease(&self, id: u64) -> dnd::sink::Lease {
+        self.drag.store(id, Ordering::Release);
+        self.lease(id)
     }
 }
 
@@ -1961,17 +2001,17 @@ mod tests {
         let g = got.clone();
         let slot: ReleaseSlot = Arc::default();
         let q = Queued::start(fake(), Some(slot.clone())).unwrap();
-        q.on_release(Box::new(move |d| lock(&g).push(d)));
+        q.on_release(Box::new(move |id, d| lock(&g).push((id, d))));
         let told = lock(&slot);
         let f = told.as_ref().expect("kept");
-        f(true);
-        f(false);
-        assert_eq!(*lock(&got), [true, false]);
+        f(1, true);
+        f(2, false);
+        assert_eq!(*lock(&got), [(1, true), (2, false)]);
         assert!(q.drops());
 
         // A sink that sees the release itself keeps nothing.
         let q = Queued::start(fake(), None).unwrap();
-        q.on_release(Box::new(|_| panic!("told")));
+        q.on_release(Box::new(|_, _| panic!("told")));
         assert!(q.drops());
     }
 
@@ -1992,12 +2032,44 @@ mod tests {
                 press_after: true,
                 landing: Arc::default(),
             }),
-            ended: Arc::new(move |d| lock(&t).push(d)),
+            drag: Arc::new(AtomicU64::new(42)),
+            ended: Arc::new(move |id, d| lock(&t).push((id, d))),
         };
         assert!(p.press_after_begin());
         assert!(p.begin(paths()).is_err());
         assert!(lock(&calls).is_empty(), "begun");
-        assert_eq!(*lock(&told), [false], "the capture lets go of its button");
+        assert_eq!(
+            *lock(&told),
+            [(42, false)],
+            "the capture lets go of its button"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_press_the_portal_does_not_take_ends_the_drag() {
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let t = told.clone();
+        let mut host = PortalHost {
+            log: |_| {},
+            drag: Arc::default(),
+            pressed: Arc::new(AtomicU8::new(NONE)),
+            ended: Arc::new(move |id, d| lock(&t).push((id, d))),
+            put: |_, _| Ok(()),
+        };
+        let _drag = host.drag_lease(41);
+        host.button(BUTTON_LEFT, true);
+        host.button(BUTTON_LEFT, false);
+        assert_eq!(*lock(&told), []);
+        let _drag = host.drag_lease(42);
+        host.put = |_, _| Err("the session ended".into());
+        host.button(BUTTON_LEFT, true);
+        assert_eq!(
+            *lock(&told),
+            [(42, false)],
+            "the capture lets go of its button"
+        );
+        assert_eq!(host.pressed.load(Ordering::Acquire), NONE);
     }
 
     #[test]

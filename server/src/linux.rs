@@ -406,6 +406,9 @@ impl Opened for Backend {
     }
 
     fn start_capture(&self, p: CaptureParams) -> Result<Box<dyn Capture>, ServerError> {
+        if p.may_ask {
+            crate::remote_desktop::may_ask();
+        }
         let cmds = self.cmds.clone().expect("set until drop");
         let (tx, rx) = mpsc::sync_channel(1);
         cmds.send(Cmd::Start(p, tx))
@@ -511,9 +514,35 @@ struct Active {
     frame_scroll: (f32, f32),
     /// Where a file drag that comes over from a client is dropped.
     sink: SinkSlot,
-    /// Bit `n`: button `n` holds a drag of the sink, whose release the
-    /// capture does not see.
-    sink_buttons: u32,
+    /// The buttons that hold a drag of the sink.
+    sunk: Sunk,
+}
+
+/// The buttons that hold a drag of the sink, whose release the capture does
+/// not see.
+#[derive(Default)]
+struct Sunk {
+    /// The copy id of the drag started last.
+    drag: u64,
+    /// Bit `n`: button `n`.
+    buttons: u32,
+}
+
+impl Sunk {
+    fn start(&mut self, drag: u64, buttons: u32) {
+        self.drag = drag;
+        self.buttons |= buttons;
+    }
+
+    /// The buttons that go up as `drag` is over: none when a newer one came
+    /// since.
+    fn over(&mut self, drag: u64) -> u32 {
+        if drag == self.drag {
+            std::mem::take(&mut self.buttons)
+        } else {
+            0
+        }
+    }
 }
 
 #[derive(Default)]
@@ -541,10 +570,10 @@ struct Capturer {
     /// The portal lets the session read the clipboard only while it
     /// captures, so a change made before is read again on entering.
     refresh: Arc<Mutex<Option<Refresh>>>,
-    /// How the sink's drags ended (see `ServerSink::on_release`), and
-    /// where the sink tells it.
-    released: Receiver<bool>,
-    released_tx: Sender<bool>,
+    /// The sink's drags that ended, and how (see `ServerSink::on_release`),
+    /// and where the sink tells it.
+    released: Receiver<(u64, bool)>,
+    released_tx: Sender<(u64, bool)>,
 }
 
 impl Capturer {
@@ -594,8 +623,8 @@ impl Capturer {
             if let Err(why) = self.signals(Duration::ZERO) {
                 return self.fail(why);
             }
-            while let Ok(dropped) = self.released.try_recv() {
-                self.sink_released(dropped);
+            while let Ok((drag, dropped)) = self.released.try_recv() {
+                self.sink_released(drag, dropped);
             }
             if self.stats.is_empty() {
                 // The window of the next statistics starts with their first input.
@@ -626,8 +655,8 @@ impl Capturer {
         if let Some(sink) = crate::lock(&p.sink).clone() {
             let tx = self.released_tx.clone();
             let wake = self.portal.waker();
-            sink.on_release(Box::new(move |dropped| {
-                let _ = tx.send(dropped);
+            sink.on_release(Box::new(move |drag, dropped| {
+                let _ = tx.send((drag, dropped));
                 wake.wake();
             }));
         }
@@ -637,7 +666,7 @@ impl Capturer {
             events: p.events,
             end: p.end,
             sink: p.sink,
-            sink_buttons: 0,
+            sunk: Sunk::default(),
             roots,
             zones: Vec::new(),
             barriers: Vec::new(),
@@ -861,14 +890,14 @@ impl Capturer {
         Ok(())
     }
 
-    /// The sink's drag is over (see `ServerSink::on_release`): its
+    /// The sink's `drag` is over (see `ServerSink::on_release`): its
     /// buttons went up where the capture does not see them. Called off
     /// first when it did not drop.
-    fn sink_released(&mut self, dropped: bool) {
+    fn sink_released(&mut self, drag: u64, dropped: bool) {
         let Some(a) = &mut self.active else {
             return;
         };
-        let buttons = std::mem::take(&mut a.sink_buttons);
+        let buttons = a.sunk.over(drag);
         if buttons == 0 {
             return;
         }
@@ -895,7 +924,7 @@ impl Capturer {
             self.out.clear();
             return;
         };
-        let mut unsunk = false;
+        let mut unsunk = None;
         for out in self.out.drain(..) {
             if !matches!(out, Out::Motion(..)) {
                 // Motion so far goes out before what follows it.
@@ -957,27 +986,27 @@ impl Capturer {
                     // drag surface only after. GNOME ignores a release of
                     // a button this session never pressed.
                     for button in held(buttons) {
-                        let _ = crate::remote_desktop::button(button, false);
+                        crate::remote_desktop::let_go(button);
                     }
-                    a.sink_buttons |= buttons;
+                    a.sunk.start(id, buttons);
                     match crate::lock(&a.sink).clone() {
                         Some(sink) => sink.start(id, names, buttons),
-                        None => unsunk = true,
+                        None => unsunk = Some(id),
                     }
                 }
                 Out::SinkUp(button) => {
                     // Let go of here already: the cursor went over to a
                     // client with it held.
-                    a.sink_buttons &= !(1u32 << button);
+                    a.sunk.buttons &= !(1u32 << button);
                     if let Some(sink) = crate::lock(&a.sink).clone() {
                         sink.up(button);
                     }
                 }
             }
         }
-        if unsunk {
+        if let Some(drag) = unsunk {
             // Nothing drops here: the buttons count as up at once.
-            self.sink_released(false);
+            self.sink_released(drag, false);
         }
     }
 
@@ -1150,6 +1179,17 @@ impl Capturer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drag_told_as_over_late_leaves_the_buttons_of_a_newer_one() {
+        let mut s = Sunk::default();
+        s.start(1, 0b10);
+        assert_eq!(s.over(1), 0b10);
+        s.start(2, 0b10);
+        assert_eq!(s.over(1), 0);
+        assert_eq!(s.over(2), 0b10);
+        assert_eq!(s.over(2), 0);
+    }
 
     #[test]
     fn a_closed_session_is_held_and_another_failure_is_not() {

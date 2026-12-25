@@ -340,7 +340,9 @@ next. An X11 session asks nothing.
 - Remote control on the server is asked once. With it, files dragged from a
   client can be dropped on the server, and a KDE Plasma server presses Escape
   after a file drag to a client so the drag ends there too. Without it,
-  everything else works.
+  everything else works. If the desktop ends it while the server runs, the
+  next file drag opens it again; a desktop that does not remember the
+  permission asks then.
 - Without FUSE on such a server (fuse3 not installed, or no /dev/fuse as in a
   container), a KDE program such as Dolphin does not take files from a client
   that are still arriving, as with a large folder: it waits a second at most.
