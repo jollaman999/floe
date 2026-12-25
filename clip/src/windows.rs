@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HWND, LPARAM, LRESULT, S_OK, WPARAM};
 use windows_sys::Win32::System::DataExchange::{
@@ -51,9 +51,10 @@ use windows_sys::Win32::System::Ole::{
 };
 use windows_sys::Win32::UI::Shell::CFSTR_FILEDESCRIPTORW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowThreadProcessId, HWND_MESSAGE, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClassNameW, GetMessageW,
+    GetWindowThreadProcessId, HWND_MESSAGE, KillTimer, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassW, SetTimer, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_TIMER,
+    WNDCLASSW,
 };
 
 use crate::convert::{from_cf_html, text_to_utf16, to_cf_html, utf16_to_text};
@@ -67,6 +68,20 @@ use crate::{
 /// Tries to open the clipboard, which another program may hold for a moment.
 const OPEN_TRIES: u32 = 20;
 const OPEN_PAUSE: Duration = Duration::from_millis(10);
+/// How long a copy put there through OLE is left alone before it is read.
+/// Its data is made only when asked for, by the program that copied, and
+/// many programs open the clipboard again right after the copy to leave the
+/// data itself there (`OleFlushClipboard`; every .NET program that copies
+/// text does). Read in between, this side has the clipboard open and waits
+/// for that program's data while it waits for the clipboard: it gives up
+/// after a second, and tells its user that the copy failed.
+const SETTLE: Duration = Duration::from_millis(100);
+/// A clipboard that keeps changing is read after this long all the same.
+const SETTLE_MAX: Duration = Duration::from_millis(500);
+/// The window's timer for [`SETTLE`].
+const SETTLE_TIMER: usize = 1;
+/// The class of the window OLE owns the clipboard with.
+const OLE_CLASS: &str = "CLIPBRDWNDCLASS";
 /// Largest DIB read: an 8K image at 32 bits, with room for any header.
 const DIB_MAX: usize = bitmap::MAX_IMAGE_PIXELS as usize * 4 + 4096;
 /// Largest `CF_HDROP` read.
@@ -158,6 +173,9 @@ struct Window {
     shared: Arc<Shared>,
     hwnd: HWND,
     last_seq: u32,
+    /// The read to begin once the copy has settled ([`SETTLE`]): what
+    /// `Gate::begin_read` gave, and when the first change waited for came.
+    settling: Option<(u64, Instant)>,
 }
 
 thread_local! {
@@ -326,6 +344,7 @@ fn run_window(shared: Arc<Shared>, tx: mpsc::Sender<Result<usize, ClipError>>) {
                 shared,
                 hwnd,
                 last_seq: GetClipboardSequenceNumber(),
+                settling: None,
             })
         });
         if AddClipboardFormatListener(hwnd) == 0 {
@@ -349,6 +368,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             WINDOW.with(|w| {
                 if let Some(w) = w.borrow_mut().as_mut() {
                     w.changed();
+                }
+            });
+            0
+        }
+        WM_TIMER if wparam == SETTLE_TIMER => {
+            WINDOW.with(|w| {
+                if let Some(w) = w.borrow_mut().as_mut() {
+                    w.settled();
                 }
             });
             0
@@ -464,6 +491,18 @@ struct Raw {
     dib: Option<Vec<u8>>,
 }
 
+/// Whether `owner` is a program's OLE clipboard window.
+fn ole_owned(owner: HWND) -> bool {
+    let mut name = [0u16; 32];
+    // SAFETY: the buffer and its length; a window gone gives 0.
+    let n = unsafe { GetClassNameW(owner, name.as_mut_ptr(), name.len() as i32) };
+    n > 0
+        && name[..n as usize]
+            .iter()
+            .copied()
+            .eq(OLE_CLASS.encode_utf16())
+}
+
 impl Window {
     /// Whether `owner` is this window, or another of its thread (the OLE
     /// clipboard window, owning what `OleSetClipboard` put).
@@ -486,11 +525,47 @@ impl Window {
             return;
         }
         self.last_seq = seq;
+        let waited = self.stop_settling();
         if self.own(owner) {
+            // What was waited for is gone.
+            if let Some((generation, _)) = waited {
+                self.shared.gate.deliver(generation, Vec::new());
+            }
             return;
         }
+        // Begun before the wait: what the peer sends meanwhile is older.
+        let generation = self.shared.gate.begin_read();
+        let since = waited.map_or_else(Instant::now, |(_, since)| since);
+        if ole_owned(owner)
+            && since.elapsed() < SETTLE_MAX
+            // SAFETY: this thread's window; no callback.
+            && unsafe { SetTimer(self.hwnd, SETTLE_TIMER, SETTLE.as_millis() as u32, None) } != 0
+        {
+            self.settling = Some((generation, since));
+            return;
+        }
+        self.take(generation);
+    }
+
+    /// Nothing changed the clipboard for [`SETTLE`].
+    fn settled(&mut self) {
+        if let Some((generation, _)) = self.stop_settling() {
+            self.take(generation);
+        }
+    }
+
+    fn stop_settling(&mut self) -> Option<(u64, Instant)> {
+        let waited = self.settling.take();
+        if waited.is_some() {
+            // SAFETY: this thread's window.
+            unsafe { KillTimer(self.hwnd, SETTLE_TIMER) };
+        }
+        waited
+    }
+
+    /// Reads the clipboard, and tells the gate as the read `generation`.
+    fn take(&self, generation: u64) {
         let gate = &self.shared.gate;
-        let generation = gate.begin_read();
         let raw = match self.read() {
             Ok(Read::Raw(raw)) => raw,
             Ok(Read::Empty) => {
