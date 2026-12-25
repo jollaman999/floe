@@ -258,6 +258,13 @@ const HANG: Duration = Duration::from_millis(500);
 const QUIET: Duration = Duration::from_millis(400);
 /// See [`Hub::drag_held_up`].
 const DRAG_END_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+/// Longest a quit waits for the file channels to close before it says Bye:
+/// closed before, their copies are told as dropped for the quit, not for a
+/// lost connection.
+const QUIT_FILES_SOON: Duration = Duration::from_millis(100);
+/// Longest a quit waits for them after Bye: a thread of theirs may be held up
+/// by a slow disk or another program.
+const QUIT_FILES: Duration = Duration::from_secs(2);
 /// A client that sends nothing for this long, not even a part of a frame, is
 /// gone and its session ends. It answers each ping, so a live one never is.
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -4570,15 +4577,16 @@ where
 
     /// Releases local input, passes on what the capture sent on its way out
     /// (key releases and Leave), says Bye to every client and forgets them.
+    /// The file channels close meanwhile: neither the input nor Bye waits for
+    /// one that is held up.
     fn quit(&mut self, rx: &mpsc::Receiver<Event>) {
-        // Copies on their way are told as dropped for the quit.
-        if let Some(f) = &self.files {
-            f.quit_all();
-        }
         if let Some(c) = self.capture.take() {
             c.stop();
         }
+        // Copies on their way are told as dropped for the quit.
+        let files = self.files.as_ref().map(|f| f.quit_all());
         self.stop_source();
+        let closed = files.as_ref().is_none_or(|f| f.wait(QUIT_FILES_SOON));
         for event in rx.try_iter() {
             match event {
                 Event::Send(msg) => self.to_target(msg),
@@ -4597,6 +4605,12 @@ where
         thread::sleep(Duration::from_millis(200));
         for m in &self.members {
             let _ = m.socket.shutdown(std::net::Shutdown::Both);
+        }
+        if !closed && files.is_some_and(|f| !f.wait(QUIT_FILES)) {
+            log!(
+                "a file channel did not close in {} s; not waited for",
+                QUIT_FILES.as_secs()
+            );
         }
         self.members.clear();
         self.settle();
@@ -6292,7 +6306,8 @@ mod tests {
         })
     }
 
-    /// Applies what the test sends on `script` until stopped.
+    /// Applies what the test sends on `script` until stopped, then lets go of
+    /// the input as every capture does.
     fn scripted(stopped: Arc<AtomicU32>, script: mpsc::Receiver<Input>) -> Factory {
         let script = Mutex::new(script);
         fake(stopped, move |p, stop| {
@@ -6312,6 +6327,8 @@ mod tests {
                 }
                 deliver(&mut out, &mut motion, &p.events);
             }
+            e.release(&mut out);
+            deliver(&mut out, &mut motion, &p.events);
         })
     }
 
@@ -7611,6 +7628,54 @@ mod tests {
             took.is_some_and(|t| t >= at_least && t < HANDSHAKE_TIMEOUT * 3 / 2),
             "{took:?}"
         );
+    }
+
+    #[test]
+    fn quitting_waits_for_no_file_thread_to_let_go_of_the_input_and_say_bye() {
+        use clip::files::{Notice, report_to};
+        let two = two_clients("quit-stuck", true, true);
+        two.press_on_a();
+        // The thread that takes copies in from a is held up as it tells of
+        // this one, known by its size.
+        const SIZE: u64 = 12_347;
+        let (held, stuck) = mpsc::channel();
+        let (go, wait) = mpsc::channel::<()>();
+        let (held, wait) = (Mutex::new(held), Mutex::new(wait));
+        report_to(Some(Arc::new(move |n: &Notice| {
+            if matches!(n, Notice::Receiving { total: SIZE, .. }) {
+                let _ = lock(&held).send(());
+                let _ = lock(&wait).recv_timeout(Duration::from_secs(30));
+            }
+        })));
+        let path = two.file("stuck.bin");
+        std::fs::write(&path, vec![1; SIZE as usize]).unwrap();
+        two.a_files.as_ref().unwrap().0.send(vec![path]).unwrap();
+        stuck.recv_timeout(Duration::from_secs(5)).unwrap();
+        let since = Instant::now();
+        two._server.status.request_quit();
+        let (up, ()) = wait_got(&two.a, 20, |m| (m == left(false)).then_some(()));
+        let (bye, ()) = wait_got(&two.a, 20, |m| (m == Msg::Bye).then_some(()));
+        let ended = wait_ended(&two._server, 20);
+        report_to(None);
+        let _ = go.send(());
+        for at in [up, bye] {
+            assert!(at - since < Duration::from_millis(1500), "{:?}", at - since);
+        }
+        assert!(
+            ended - since < Duration::from_secs(6),
+            "{:?}",
+            ended - since
+        );
+    }
+
+    /// When `server`, which was asked to quit, ended.
+    fn wait_ended(server: &Running, secs: u64) -> Instant {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while !server.thread.as_ref().unwrap().is_finished() {
+            assert!(Instant::now() < deadline, "still running after {secs} s");
+            thread::sleep(Duration::from_millis(5));
+        }
+        Instant::now()
     }
 
     #[test]

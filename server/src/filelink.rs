@@ -742,6 +742,17 @@ fn removed(dir: PathBuf, c: Relayed) {
     }
 }
 
+/// The file channels [`FileShare::quit_all`] closes: nothing is sent, and it
+/// ends once all are closed.
+pub(crate) struct Quitting(mpsc::Receiver<()>);
+
+impl Quitting {
+    /// Waits at most `most` for all of them to close; whether they did.
+    pub(crate) fn wait(&self, most: Duration) -> bool {
+        self.0.recv_timeout(most) == Err(mpsc::RecvTimeoutError::Disconnected)
+    }
+}
+
 /// File copy with every client, each over its own file channel. Received
 /// copies all go into folders under one root.
 pub(crate) struct FileShare {
@@ -886,11 +897,24 @@ impl FileShare {
     }
 
     /// Closes every file channel as the program ends: the copies on their
-    /// way are told as dropped for that (see `Files::quit`).
-    pub(crate) fn quit_all(&self) {
+    /// way are told as dropped for that (see `Files::quit`). Each on a
+    /// thread of its own, as closing one waits for its threads, which may be
+    /// held up; [`Quitting`] tells when all are closed.
+    pub(crate) fn quit_all(&self) -> Quitting {
+        let (closing, closed) = mpsc::channel();
         for f in self.all() {
-            f.quit();
+            let closing = closing.clone();
+            let spawned = thread::Builder::new()
+                .name("files-quit".into())
+                .spawn(move || {
+                    f.quit();
+                    drop(closing);
+                });
+            if let Err(e) = spawned {
+                log!("no thread to close a file channel on: {e}");
+            }
         }
+        Quitting(closed)
     }
 
     /// Closes every file channel.
