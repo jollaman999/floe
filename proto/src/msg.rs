@@ -432,6 +432,41 @@ fn read_file_list(d: &mut Dec<'_>) -> Result<Vec<(String, u64)>, ProtoError> {
 }
 
 impl Msg {
+    /// Its kind, without what it holds, for the log.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Hello { .. } => "Hello",
+            Self::Welcome { .. } => "Welcome",
+            Self::Enter { .. } => "Enter",
+            Self::Leave => "Leave",
+            Self::Key { .. } => "Key",
+            Self::Button { .. } => "Button",
+            Self::ButtonAt { .. } => "ButtonAt",
+            Self::Wheel { .. } => "Wheel",
+            Self::ClipOffer { .. } => "ClipOffer",
+            Self::ClipRequest { .. } => "ClipRequest",
+            Self::FileOffer { .. } => "FileOffer",
+            Self::FileOfferMore { .. } => "FileOfferMore",
+            Self::FileChunk { .. } => "FileChunk",
+            Self::FileDone { .. } => "FileDone",
+            Self::Ping { .. } => "Ping",
+            Self::ClipPart { .. } => "ClipPart",
+            Self::ClipAck { .. } => "ClipAck",
+            Self::Pong { .. } => "Pong",
+            Self::Bye => "Bye",
+            Self::DragFiles { .. } => "DragFiles",
+            Self::DragCancel { .. } => "DragCancel",
+            Self::DragExits { .. } => "DragExits",
+            Self::DragOver { .. } => "DragOver",
+            Self::DragSend { .. } => "DragSend",
+            Self::ClipClear { .. } => "ClipClear",
+            Self::FileClipChange { .. } => "FileClipChange",
+            Self::DragLanded { .. } => "DragLanded",
+            Self::Turn { .. } => "Turn",
+            Self::Helper(_) => "Helper",
+        }
+    }
+
     /// Encodes as `tag:u8 | fields`, integers big-endian, strings and byte
     /// strings as `len:u32 | bytes`, lists as `count:u32 | items`.
     pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {

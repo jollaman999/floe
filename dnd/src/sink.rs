@@ -528,7 +528,8 @@ pub fn paths_in(dir: &Path, names: &[String]) -> Result<Vec<PathBuf>, String> {
         return Err("no files".into());
     }
     if let Some(n) = names.iter().find(|n| n.contains('/')) {
-        return Err(format!("{n:?} is not a top-level name"));
+        let n = clip::files::list::shown(n);
+        return Err(format!("{n} is not a top-level name"));
     }
     Ok(clip::files::list::local_top_names(names)
         .map_err(|e| e.to_string())?

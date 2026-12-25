@@ -496,11 +496,7 @@ pub(crate) struct ClipLink {
 
 /// "text/plain;charset=utf-8 5 B, image/png 300 B", for the log.
 pub(crate) fn describe(formats: &[(String, Vec<u8>)]) -> String {
-    let parts: Vec<String> = formats
-        .iter()
-        .map(|(m, d)| format!("{m} {} B", d.len()))
-        .collect();
-    parts.join(", ")
+    clip::sizes_said(formats.iter().map(|(m, d)| (m.as_str(), d.len())))
 }
 
 impl ClipLink {

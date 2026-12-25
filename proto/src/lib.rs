@@ -84,6 +84,33 @@ pub use trail::{BUTTON_COUNTS, Spot};
 /// goes up, add the release that speaks it to [`RELEASES`].
 pub const PROTOCOL_VERSION: u16 = 8;
 
+/// The most characters of the Floe version a peer says it runs that are kept.
+pub const APP_MAX: usize = 64;
+
+/// The characters that turn the direction text is shown in (Unicode's
+/// `Bidi_Control`): in a name they make it look like another, `exe.txt`
+/// shown for `txt.exe`.
+pub fn bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// `text`, which the peer chose, as menus, windows and notifications show
+/// it: on one line, with a blank for each character that breaks the line,
+/// controls or turns the direction, and at most `max` characters.
+pub fn plain(text: &str, max: usize) -> String {
+    text.chars()
+        .take(max)
+        .map(|c| match c {
+            '\u{2028}' | '\u{2029}' => ' ',
+            c if c.is_control() || bidi_control(c) => ' ',
+            c => c,
+        })
+        .collect()
+}
+
 /// The Floe releases that speak each protocol version, oldest first, so a
 /// peer refused for another version can be named by the release to install.
 /// Versions without a row were never released. Add a row with every new
@@ -133,5 +160,20 @@ mod tests {
         assert_eq!(release_of(6), None);
         assert_eq!(release_of(7), Some("0.2.x"));
         assert_eq!(release_of(PROTOCOL_VERSION), Some("0.3.x"));
+    }
+
+    #[test]
+    fn what_the_peer_says_is_shown_on_one_line_and_not_turned_around() {
+        for kept in [
+            "0.3.3",
+            "거실 노트북",
+            "my desk 🐧👩\u{200d}💻",
+            "ü\u{301}",
+            "",
+        ] {
+            assert_eq!(plain(kept, 64), kept);
+        }
+        assert_eq!(plain("a\nb\tc\u{202e}d\u{2028}e\u{7f}", 64), "a b c d e ");
+        assert_eq!(plain("거실 노트북", 3), "거실 ");
     }
 }

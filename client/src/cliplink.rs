@@ -114,7 +114,7 @@ impl Offered {
     }
 
     pub(crate) fn describe(&self) -> String {
-        described(self.sizes())
+        clip::sizes_said(self.sizes())
     }
 
     /// Takes as long as it is large.
@@ -480,15 +480,7 @@ pub(crate) struct ClipLink {
 
 /// "text/plain;charset=utf-8 5 B, image/png 300 B", for the log.
 pub(crate) fn describe(formats: &[(String, Vec<u8>)]) -> String {
-    described(formats.iter().map(|(m, d)| (m.as_str(), d.len())))
-}
-
-fn described<'a>(sizes: impl IntoIterator<Item = (&'a str, usize)>) -> String {
-    let parts: Vec<String> = sizes
-        .into_iter()
-        .map(|(m, len)| format!("{m} {len} B"))
-        .collect();
-    parts.join(", ")
+    clip::sizes_said(formats.iter().map(|(m, d)| (m.as_str(), d.len())))
 }
 
 impl ClipLink {

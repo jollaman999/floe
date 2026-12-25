@@ -51,6 +51,7 @@ pub mod wlr;
 #[cfg(target_os = "linux")]
 pub mod x11;
 
+pub use files::list::said;
 pub use gate::{Delivery, Gate, Sharing, files_not_shared, fingerprint, offer_len};
 
 /// UTF-8 text with LF line ends.
@@ -187,9 +188,42 @@ pub fn usable(mut formats: Formats) -> Result<Formats, ClipError> {
     Ok(out)
 }
 
+/// The most types [`sizes_said`] lists.
+const SAID_MAX: usize = 16;
+
+/// "text/plain;charset=utf-8 5 B, image/png 300 B", for the log. The peer
+/// chose the types: each is shown as [`said`] shows it, and the first
+/// [`SAID_MAX`] alone.
+pub fn sizes_said<'a>(sizes: impl IntoIterator<Item = (&'a str, usize)>) -> String {
+    let mut sizes = sizes.into_iter();
+    let mut parts: Vec<String> = sizes
+        .by_ref()
+        .take(SAID_MAX)
+        .map(|(m, len)| format!("{} {len} B", said(m)))
+        .collect();
+    let more = sizes.count();
+    if more > 0 {
+        parts.push(format!("{more} more"));
+    }
+    parts.join(", ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn types_of_the_peer_stay_on_one_short_line() {
+        assert_eq!(
+            sizes_said([(MIME_TEXT, 5), (MIME_PNG, 300)]),
+            "text/plain;charset=utf-8 5 B, image/png 300 B"
+        );
+        assert_eq!(sizes_said([("a\n[1.0] forged", 1)]), "a\\n[1.0] forged 1 B");
+        let long = "x".repeat(1000);
+        let line = sizes_said(vec![(long.as_str(), 1); 1000]);
+        assert!(line.ends_with(", 984 more"), "{line}");
+        assert!(line.len() < 2000, "{}", line.len());
+    }
 
     #[test]
     fn mimes_are_matched_without_case_and_ordered() {

@@ -174,6 +174,14 @@ fn log(msg: impl AsRef<str>) {
     eprintln!("{} client: {}", crate::APP, msg.as_ref());
 }
 
+/// The log line of a new connection; the server said it runs `app`.
+fn connected_line(server: SocketAddr, session: u64, app: &str, (w, h): (u32, u32)) -> String {
+    format!(
+        "connected to {server} (session {session:016x}, Floe {}), sent screen {w}x{h}",
+        clip::said(app)
+    )
+}
+
 /// Waits for the injector's first screen layout.
 pub(crate) fn wait_screen(events: &Receiver<Event>) -> Result<Screen, ClientError> {
     loop {
@@ -905,10 +913,13 @@ impl Connection {
         conn.set_read_timeout(None)?;
         conn.set_write_timeout(None)?;
         let control_stream = conn.try_clone_socket()?;
-        log(format!(
-            "connected to {} (session {session_id:016x}, Floe {server_app}), sent screen {}x{}",
-            cfg.server, b.w, b.h
+        log(connected_line(
+            cfg.server,
+            session_id,
+            &server_app,
+            (b.w, b.h),
         ));
+        let server_app = proto::plain(&server_app, proto::APP_MAX);
 
         let local: IpAddr = match cfg.server.ip() {
             IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
@@ -2661,6 +2672,69 @@ mod tests {
             }
         }
         panic!("no loopback port free for both tcp and udp");
+    }
+
+    #[test]
+    fn what_the_server_says_of_itself_stays_on_its_line_of_the_log() {
+        let server = "10.0.0.1:24900".parse().unwrap();
+        let line = |app: &str| connected_line(server, 7, app, (1280, 800));
+        assert_eq!(
+            line("0.3.3"),
+            "connected to 10.0.0.1:24900 (session 0000000000000007, Floe 0.3.3), \
+             sent screen 1280x800"
+        );
+        let forged = line(&format!(
+            "1\n[   1.000] forged \u{202e}{}",
+            "x".repeat(100_000)
+        ));
+        assert!(!forged.contains(['\n', '\u{202e}']), "{forged}");
+        assert!(forged.contains("Floe 1\\n[   1.000] forged"), "{forged}");
+        assert!(forged.len() < 600, "{}", forged.len());
+    }
+
+    #[test]
+    fn the_version_the_server_says_is_kept_short_and_plain() {
+        let (listener, _udp) = loopback_ports();
+        let cfg = ClientConfig {
+            server: listener.local_addr().unwrap(),
+            secret: "pw".into(),
+            trust: pinned(),
+            name: "test-desk".into(),
+        };
+        let status = Arc::new(Status::new());
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let client = {
+            let (status, ev_tx) = (status.clone(), ev_tx.clone());
+            let (cmd_tx, _cmd_rx) = mpsc::channel();
+            thread::spawn(move || {
+                let inj = InjectorHandle {
+                    cmds: cmd_tx.into(),
+                    direct: None,
+                    clip: None,
+                };
+                serve(&cfg, screen(), &inj, &status, &ev_tx, &ev_rx)
+            })
+        };
+        let (s, _) = listener.accept().unwrap();
+        let mut conn = Conn::server(s, "pw", server_id()).unwrap();
+        assert!(matches!(conn.recv().unwrap(), Msg::Hello { .. }));
+        conn.send(&Msg::Welcome {
+            version: PROTOCOL_VERSION,
+            session_id: 1,
+            app: format!("1\n\u{202e}{}", "x".repeat(1000)),
+        })
+        .unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        let app = loop {
+            if let Some((_, app)) = status.snapshot().peer_apps.pop() {
+                break app;
+            }
+            assert!(Instant::now() < end, "not connected");
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(app, format!("1  {}", "x".repeat(proto::APP_MAX - 3)));
+        ev_tx.send(Event::Stop).unwrap();
+        client.join().unwrap().unwrap();
     }
 
     /// Accepts the client's next connection and answers its Hello.

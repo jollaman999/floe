@@ -2855,6 +2855,12 @@ fn try_lock<T>(m: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
     }
 }
 
+/// The most characters of a client's name that are kept: longer than any
+/// host name, and short enough for the log lines that have it.
+const CLIENT_NAME_MAX: usize = 255;
+/// The most of them the tray and the info window show of each client.
+const SHOWN_NAME_MAX: usize = 64;
+
 /// What a client's `Hello` said.
 struct Greeting {
     size: edge::Size,
@@ -2885,7 +2891,8 @@ fn greet(conn: &mut Conn, id: u64) -> Result<Greeting, ServerError> {
         ),
         other => {
             return Err(ServerError::Protocol(format!(
-                "expected Hello, got {other:?}"
+                "expected Hello, got {}",
+                msg_name(&other)
             )));
         }
     };
@@ -2909,11 +2916,14 @@ fn greet(conn: &mut Conn, id: u64) -> Result<Greeting, ServerError> {
         100
     };
     let monitors = layout::Monitors::new(&monitors);
+    let name: String = name.chars().take(CLIENT_NAME_MAX).collect();
     log!(
-        "client {name:?}{} Floe {app}, screen {w}x{h}, scale {scale_pct}%, {} monitor(s)",
+        "client {name:?}{} Floe {}, screen {w}x{h}, scale {scale_pct}%, {} monitor(s)",
         if helper { " (its input helper)" } else { "" },
+        clip::said(&app),
         monitors.len()
     );
+    let app = proto::plain(&app, proto::APP_MAX);
     let size = edge::Size {
         w: w as i32,
         h: h as i32,
@@ -5544,7 +5554,10 @@ where
         if self.members.is_empty() {
             self.status.set_waiting();
         } else {
-            let names: Vec<&str> = self.shown().map(|m| m.name.as_str()).collect();
+            let names: Vec<String> = self
+                .shown()
+                .map(|m| proto::plain(&m.name, SHOWN_NAME_MAX))
+                .collect();
             match &self.recovery.down {
                 Some(why) if placed => self.status.set_error(why),
                 _ => self.status.set_connected(&names.join(", ")),
@@ -8617,6 +8630,85 @@ mod tests {
         let mut back = hello(v4, name, 1920, 1080);
         quiet(&mut back, 300);
         assert_eq!(takeovers(name).len(), 1);
+    }
+
+    /// What [`greet`] makes of `first`, and the lines it logs.
+    fn greeted(first: Msg) -> (Result<Greeting, ServerError>, Vec<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = thread::spawn(move || {
+            let mut c = Conn::client(TcpStream::connect(addr).unwrap(), SECRET, None).unwrap();
+            c.send(&first).unwrap();
+            let _ = c.recv();
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let mut conn = Conn::server(stream, SECRET, &Identity::generate().unwrap()).unwrap();
+        let (tx, lines) = mpsc::channel();
+        log_through(Some(tx));
+        let greeting = greet(&mut conn, 1);
+        log_through(None);
+        drop(conn);
+        client.join().unwrap();
+        (greeting, lines.try_iter().collect())
+    }
+
+    #[test]
+    fn what_a_client_says_of_itself_stays_on_its_line_of_the_log() {
+        let hello = |name: &str, app: &str| Msg::Hello {
+            version: PROTOCOL_VERSION,
+            screen_w: 100,
+            screen_h: 100,
+            name: name.into(),
+            scale_pct: 100,
+            monitors: Vec::new(),
+            app: app.into(),
+            helper: false,
+        };
+        let (_, lines) = greeted(hello("desk", "0.3.3"));
+        assert_eq!(
+            lines,
+            ["client \"desk\" Floe 0.3.3, screen 100x100, scale 100%, 0 monitor(s)"]
+        );
+        let long = "x".repeat(100_000);
+        let forged = format!("1\n[   1.000] forged \u{202e}{long}");
+        let (greeting, lines) = greeted(hello(&format!("a\nb{long}"), &forged));
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].contains(['\n', '\u{202e}']), "{}", lines[0]);
+        assert!(
+            lines[0].contains("Floe 1\\n[   1.000] forged"),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[0].len() < 600, "{}", lines[0].len());
+        let greeting = greeting.ok().unwrap();
+        assert_eq!(greeting.name.len(), CLIENT_NAME_MAX);
+        // The info window shows it.
+        assert!(greeting.app.starts_with("1 [   1.000] forged  xxx"));
+        assert_eq!(greeting.app.len(), proto::APP_MAX);
+        for app in ["0.3.0", "0.3.3", ""] {
+            assert_eq!(greeted(hello("desk", app)).0.ok().unwrap().app, app);
+        }
+    }
+
+    #[test]
+    fn a_long_name_is_cut_where_the_status_shows_it() {
+        let (addr, server) = start(single(), fake_capture(Arc::default()), no_clipboard);
+        let _c = hello(addr, &"거실\n".repeat(80), 100, 100);
+        wait_for("the client", || server.get().clients.len() == 1);
+        let shown = "거실 ".repeat(22);
+        wait_for("the status", || {
+            server.status.snapshot().peer == shown[..shown.len() - ("실 ".len())]
+        });
+    }
+
+    #[test]
+    fn a_message_in_place_of_hello_is_told_by_its_kind_alone() {
+        let (greeting, _) = greeted(Msg::ClipOffer {
+            seq: 1,
+            formats: vec![("text/plain".into(), b"hunter2".to_vec())],
+        });
+        let e = greeting.err().unwrap().to_string();
+        assert_eq!(e, "client error: expected Hello, got ClipOffer");
     }
 
     #[cfg(target_os = "linux")]

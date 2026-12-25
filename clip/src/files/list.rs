@@ -7,6 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use proto::bidi_control;
 use unicode_normalization::UnicodeNormalization;
 
 use super::MAX_ENTRIES;
@@ -76,21 +77,16 @@ fn reserved_on_windows(part: &str) -> bool {
     )
 }
 
-/// The characters that turn the direction text is shown in (Unicode's
-/// `Bidi_Control`): in a name they make it look like another, `exe.txt`
-/// shown for `txt.exe`.
-fn bidi_control(c: char) -> bool {
-    matches!(
-        c,
-        '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-    )
-}
-
 /// `name`, which the peer chose, as error texts and notifications show it:
 /// quoted, with control and direction characters escaped, and cut after
 /// [`SHOWN_MAX`] characters.
 pub fn shown(name: &str) -> String {
-    let mut out = String::from("\"");
+    format!("\"{}\"", said(name))
+}
+
+/// [`shown`] without the quotes.
+pub fn said(name: &str) -> String {
+    let mut out = String::new();
     for (i, c) in name.chars().enumerate() {
         if i == SHOWN_MAX {
             out.push('\u{2026}');
@@ -102,7 +98,6 @@ pub fn shown(name: &str) -> String {
             out.extend(c.escape_debug());
         }
     }
-    out.push('"');
     out
 }
 

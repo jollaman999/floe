@@ -9,6 +9,8 @@ use crate::i18n::Lang;
 
 /// This Floe's version.
 const OURS: &str = env!("CARGO_PKG_VERSION");
+/// The most characters of the peer's name the version line shows.
+const NAME_MAX: usize = 64;
 
 /// The texts, in [`Lang::ALL`] order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +160,7 @@ pub fn peers_line(peers: &[(String, String)], lang: Lang) -> Option<(&'static st
         .iter()
         .filter(|(_, v)| !v.is_empty())
         .map(|(who, v)| {
+            let who = proto::plain(who, NAME_MAX);
             if v == OURS {
                 format!("{who}: {v}")
             } else {
@@ -244,5 +247,9 @@ mod tests {
         );
         assert_eq!(peers_line(&peers[2..], Lang::En), None);
         assert_eq!(peers_line(&[], Lang::Ko), None);
+        // The name is the client's own words.
+        let peers = [(format!("거실\u{202e}\n{}", "x".repeat(500)), OURS.into())];
+        let (_, line) = peers_line(&peers, Lang::En).unwrap();
+        assert_eq!(line, format!("거실  {}: {OURS}", "x".repeat(NAME_MAX - 4)));
     }
 }

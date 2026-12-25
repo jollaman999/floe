@@ -165,6 +165,12 @@ fn note(msg: &str) {
     eprintln!("clip: files: {msg}");
 }
 
+/// The log line of a message with no business on the file channel: its kind
+/// alone, as it may hold what was copied or typed.
+fn ignored(m: &Msg) -> String {
+    format!("ignoring {} on the file channel", m.name())
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -1793,7 +1799,7 @@ fn read_loop(s: &Shared, reader: &mut ConnReader, stop: &AtomicBool, channel: u6
             Msg::Ping { .. } => {
                 s.pings.fetch_add(1, Ordering::AcqRel);
             }
-            other => note(&format!("ignoring {other:?} on the file channel")),
+            other => note(&ignored(&other)),
         }
     }
     // The channel is gone both ways: the writer stops, and copies queued
@@ -6850,5 +6856,14 @@ pub(crate) mod tests {
         f.attach(conn.0, conn.1).unwrap();
         assert!(f.attached());
         assert!(f.send_as(copy_id(), big()));
+    }
+
+    #[test]
+    fn a_message_that_does_not_belong_here_is_logged_by_its_kind_alone() {
+        let m = Msg::ClipOffer {
+            seq: 1,
+            formats: vec![("text/plain".into(), b"hunter2".to_vec())],
+        };
+        assert_eq!(ignored(&m), "ignoring ClipOffer on the file channel");
     }
 }

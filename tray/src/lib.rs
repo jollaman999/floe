@@ -105,6 +105,7 @@ impl View {
         label: impl Fn(usize) -> String,
         why_max: usize,
     ) -> View {
+        let peer = &proto::plain(&s.peer, usize::MAX);
         let dot = match s.state {
             _ if s.mismatch.is_some() => Dot::Red,
             LinkState::Connected => Dot::Green,
@@ -119,14 +120,14 @@ impl View {
                 Rate::Unknown => label(3),
             },
             (None, LinkState::Waiting) => label(5),
-            (None, LinkState::Connecting) => format!("{} {}…", label(6), s.peer),
+            (None, LinkState::Connecting) => format!("{} {peer}…", label(6)),
             (None, LinkState::Error) => match failure_label(s.failure) {
-                Some(i) => cut(&label(i).replace("{peer}", &s.peer), LINE_MAX),
+                Some(i) => cut(&label(i).replace("{peer}", peer), LINE_MAX),
                 None => match proto::status::cannot_connect_why(&s.error, &s.peer) {
                     // What the system said, after words of the language.
                     Some(why) if !s.peer.is_empty() => cut(
                         &label(CANNOT_CONNECT)
-                            .replace("{peer}", &s.peer)
+                            .replace("{peer}", peer)
                             .replace("{why}", &cut(why, why_max)),
                         LINE_MAX,
                     ),
@@ -136,9 +137,9 @@ impl View {
         };
         let peer_line = match (role, s.state) {
             (_, LinkState::Connecting) => None,
-            _ if s.peer.is_empty() || status_line.contains(s.peer.as_str()) => None,
-            (Role::Server, _) => Some(format!("{}: {}", label(7), s.peer)),
-            (Role::Client, _) => Some(format!("{}: {}", label(8), s.peer)),
+            _ if peer.is_empty() || status_line.contains(peer.as_str()) => None,
+            (Role::Server, _) => Some(format!("{}: {peer}", label(7))),
+            (Role::Client, _) => Some(format!("{}: {peer}", label(8))),
         };
         let name = match role {
             Role::Server => "Floe server",
@@ -547,6 +548,18 @@ mod tests {
             rate,
             mismatch: None,
             peer_apps: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_name_of_a_client_stays_on_its_line_and_turns_nothing_around() {
+        let line = |name: &str| {
+            let s = snap(LinkState::Connected, name, "", Rate::Unknown);
+            View::new(Role::Server, &s).peer_line.unwrap()
+        };
+        assert_eq!(line("a\nQuit\u{202e}x\u{2028}y"), "Client: a Quit x y");
+        for name in ["거실 노트북 🐧", "desk, my tablet"] {
+            assert_eq!(line(name), format!("Client: {name}"));
         }
     }
 
