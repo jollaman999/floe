@@ -9,7 +9,10 @@
 //! dragging item for each path (the drag image is the file's icon). The
 //! panel then shrinks to a small square at the cursor and lets the pointer
 //! through. The injected moves carry the drag; the injected button-up drops
-//! it where the cursor is. `cancel` ends the drag without a drop: the source
+//! it where the cursor is. Until AppKit says the session ended, what is
+//! pressed next is taken for the drag and lost, wherever it is made, so the
+//! core holds a click made right after the drop back until then
+//! ([`DragSink::ending`]). `cancel` ends the drag without a drop: the source
 //! allows no operation any more, the panel moves under the cursor (no
 //! program gets the button-up there) and an Escape ends the session.
 //!
@@ -484,6 +487,9 @@ mod imp {
         promised: bool,
         /// Where to tell how it ended.
         landing: Option<Landing>,
+        /// Let go of with the drag, once its session ended and its window
+        /// is gone: the core waits for that ([`DragSink::ending`]).
+        _going: mpsc::Sender<()>,
     }
 
     /// The files a drag promised, what its delegate answers from.
@@ -1191,11 +1197,11 @@ mod imp {
 
     /// Puts the panel the drag starts from over the display the cursor is
     /// on; the press on it starts the drag of `items`. Returns the drag's
-    /// generation.
+    /// generation; `going` is let go of when it is over.
     ///
     /// # Safety
     /// Main thread only.
-    unsafe fn start(items: Items) -> Result<u64, String> {
+    unsafe fn start(items: Items, going: mpsc::Sender<()>) -> Result<u64, String> {
         let _pool = Pool::new();
         unsafe {
             app();
@@ -1255,6 +1261,7 @@ mod imp {
                     generation,
                     promised: false,
                     landing: None,
+                    _going: going,
                 })
             });
             drop_unpressed_later(generation);
@@ -1354,12 +1361,7 @@ mod imp {
                     "file drag: the main thread was held up {} ms; looking for the press again",
                     late.as_millis()
                 ));
-                unpressed_after(
-                    generation,
-                    PRESS_AGAIN,
-                    Instant::now() + PRESS_AGAIN,
-                    start,
-                );
+                unpressed_after(generation, PRESS_AGAIN, Instant::now() + PRESS_AGAIN, start);
                 return;
             }
             log("file drag: no press came on the drag window, taken away");
@@ -1586,7 +1588,8 @@ mod imp {
     /// The macOS drag sink: one `NSDraggingSession` at a time, made and
     /// ended on the main thread.
     pub struct MacDragSink {
-        _private: (),
+        /// Hung up on once the drag begun last is over.
+        ending: Option<mpsc::Receiver<()>>,
     }
 
     impl MacDragSink {
@@ -1595,13 +1598,15 @@ mod imp {
             // Run once the main thread's loop does (`MAIN_RAN`), so that the
             // first drag already tells a busy loop from none.
             on_main(|| {});
-            MacDragSink { _private: () }
+            MacDragSink { ending: None }
         }
 
         /// Puts the panel the drag of `items` starts from under the cursor,
         /// on the main thread.
         fn begin_with(&mut self, items: Items) -> Result<(), String> {
             let (tx, rx) = mpsc::channel();
+            let (going, ending) = mpsc::channel();
+            self.ending = Some(ending);
             // Set when `begin` gave up waiting, so a late start does not
             // leave a drag nobody follows.
             let abandoned = Arc::new(AtomicBool::new(false));
@@ -1612,7 +1617,7 @@ mod imp {
                         return;
                     }
                     // SAFETY: on the main thread.
-                    match unsafe { start(items) } {
+                    match unsafe { start(items, going) } {
                         Ok(generation) => tell_when_shown(generation, Instant::now(), tx),
                         Err(e) => {
                             let _ = tx.send(Err(e));
@@ -1679,6 +1684,10 @@ mod imp {
             // The button-up comes right after: the drop must be refused by
             // then.
             let _ = rx.recv_timeout(CANCEL_WAIT);
+        }
+
+        fn ending(&mut self) -> Option<mpsc::Receiver<()>> {
+            self.ending.take()
         }
 
         fn landing(&mut self, landing: Landing) {
