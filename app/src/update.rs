@@ -28,9 +28,11 @@
 //! signed SHA256SUMS, written to a fresh private folder and installed with
 //! the system's package tool (`apt-get`, `dnf` or `zypper`) run as root
 //! through `pkexec`, which asks for the password in a window of the
-//! desktop. When that cannot go (no pkexec, the prompt closed, the password
-//! refused, the tool failed), the package stays where it was written and
-//! the error gives the command that installs it by hand. A Floe that
+//! desktop. What root installs is a copy of its own that has the SHA-256
+//! checked before ([`ROOT_INSTALL`]). When that cannot go (no pkexec, the
+//! prompt closed, the password refused, the tool failed), the package stays
+//! where it was written and the error gives the command that installs it by
+//! hand. A Floe that
 //! another package manager keeps (Homebrew, Scoop, winget, the AUR) is not
 //! updated here: the error names the command that updates it there.
 //!
@@ -45,6 +47,7 @@
 #[path = "release_sums.rs"]
 pub mod release_sums;
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -131,6 +134,9 @@ pub enum Error {
         got: String,
         want: String,
     },
+    /// The package `.0` was not the one checked any more when root was to
+    /// install it.
+    Changed(String),
     /// Where this program is is not known: what the system said.
     NoProgram(String),
     /// Putting the new program at `.0` failed: what the system said.
@@ -185,6 +191,11 @@ impl std::fmt::Display for Error {
             Error::SumDiffers { name, got, want } => {
                 write!(f, "{name}: SHA-256 {got}, the release says {want}")
             }
+            Error::Changed(name) => write!(
+                f,
+                "{name} changed after it was checked, so it was not installed: another program \
+                 may have replaced it. Update again, or download it from {RELEASES_PAGE}"
+            ),
             Error::NoProgram(e) => f.write_str(e),
             Error::Replace(p, e) => write!(f, "replacing {}: {e}", p.display()),
             Error::ReplaceBundle(p, e) => write!(f, "replacing {}: {e}", p.display()),
@@ -463,9 +474,10 @@ pub enum PackageTool {
 }
 
 impl PackageTool {
-    /// The command that installs the package at `file`, without asking.
-    fn command(self, file: &str) -> Vec<String> {
-        let words: &[&str] = match self {
+    /// The command that installs the package named after it, without
+    /// asking.
+    fn words(self) -> &'static [&'static str] {
+        match self {
             PackageTool::Apt => &["apt-get", "install", "-y"],
             PackageTool::Dnf => &["dnf", "install", "-y"],
             PackageTool::Zypper => &[
@@ -474,12 +486,7 @@ impl PackageTool {
                 "install",
                 "--allow-unsigned-rpm",
             ],
-        };
-        words
-            .iter()
-            .map(|w| w.to_string())
-            .chain([file.to_string()])
-            .collect()
+        }
     }
 
     /// The command a user runs to install the package at `file`.
@@ -490,7 +497,7 @@ impl PackageTool {
         } else {
             file
         };
-        format!("sudo {}", self.command(&file).join(" "))
+        format!("sudo {} {file}", self.words().join(" "))
     }
 
     /// The release's package of `version` for this tool on `arch`.
@@ -632,10 +639,60 @@ fn install_checked(rel: &Release) -> Result<(), Error> {
     Ok(())
 }
 
+/// What root runs, as `sh -c ROOT_INSTALL NAME SHA256 PACKAGE OPTION TOOL
+/// ARGS...`: copies the package to a new folder only root can open, and
+/// installs that copy with the tool, told OPTION too unless it is empty,
+/// when it has that SHA-256. The package itself is in a folder of the
+/// user's, where any program of the user's can put something else in its
+/// place while the password is asked for. So only a file is read, not what
+/// a link names, without waiting for a pipe's other end, no more than a
+/// download can have ([`LIMIT`]) and not for ever; and what root read is
+/// not told, its SHA-256 included. A package that is not the one checked is
+/// not installed: that ends with [`CHANGED`].
+///
+/// The first line is what the password prompt begins with: pkexec shows the
+/// first 38 bytes of a long command and its last 37 ([`root_command`]).
+const ROOT_INSTALL: &str = r#"# Install an update of Floe
+PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH
+changed() { echo 'the package changed after it was checked' >&2; exit 65; }
+[ -f "$2" ] && [ ! -L "$2" ] || changed
+d=$(mktemp -d /tmp/floe-root.XXXXXXXXXX) || exit 1
+f=$d/${2##*/}
+trap 'rm -f -- "$f"; rmdir -- "$d"' EXIT
+trap 'exit 1' HUP INT TERM
+timeout -k 5 60 dd if="$2" of="$f" iflag=nofollow,nonblock bs=1M count=64 status=none || exit 1
+got=$(sha256sum <"$f") || exit 1
+[ "${got%% *}" = "$1" ] || changed
+option=$3
+shift 3
+"$@" $option "$f"
+exit $?"#;
+
+/// [`ROOT_INSTALL`]'s exit code for a package that changed since it was
+/// checked; no package tool here ends with it.
+const CHANGED: i32 = 65;
+
+/// The command root runs to install the package at `file`, of the SHA-256
+/// `sum`, with `tool`, whose program is at `program`. The tool by its full
+/// path and what it is to do come last, where the password prompt names
+/// them.
+fn root_command(tool: PackageTool, program: &Path, file: &Path, sum: &str) -> Vec<OsString> {
+    let (option, args) = match tool {
+        PackageTool::Apt | PackageTool::Dnf => ("", ["install", "-y"]),
+        PackageTool::Zypper => ("--allow-unsigned-rpm", ["-n", "install"]),
+    };
+    ["/bin/sh", "-c", ROOT_INSTALL, "floe-update", sum]
+        .map(OsString::from)
+        .into_iter()
+        .chain([file.into(), option.into(), program.into()])
+        .chain(args.map(OsString::from))
+        .collect()
+}
+
 /// Writes the package `name` (`package`, checked) to a fresh folder only
 /// this user can open, which root reads too, and installs it with `tool`
-/// through pkexec. The folder goes once it is installed; it stays, with the
-/// package, for the command the error gives when it is not.
+/// through pkexec. The folder goes once it is installed, or found changed
+/// since; else it stays, with the package, for the command the error gives.
 fn install_package(tool: PackageTool, name: &str, package: &[u8]) -> Result<(), Error> {
     let dir = private_dir().map_err(|e| Error::Keep(std::env::temp_dir(), e.to_string()))?;
     let file = dir.join(name);
@@ -644,22 +701,20 @@ fn install_package(tool: PackageTool, name: &str, package: &[u8]) -> Result<(), 
         let _ = std::fs::remove_dir(&dir);
         return Err(Error::Keep(file, e.to_string()));
     }
-    let command = tool.command(&file.to_string_lossy());
-    eprintln!(
-        "floe: installing {} with pkexec {}",
-        name,
-        command.join(" ")
-    );
+    let words = tool.words();
+    eprintln!("floe: installing {name} with pkexec {}", words.join(" "));
     let failed = |why| Error::Package {
         why,
         command: tool.by_hand(&file),
     };
-    // The tool by its full path, as the password prompt names it.
     let program =
-        system_program(&command[0]).unwrap_or_else(|| Path::new(SYSTEM_BIN[0]).join(&command[0]));
-    let out = std::process::Command::new("pkexec")
-        .arg(&program)
-        .args(&command[1..])
+        system_program(words[0]).unwrap_or_else(|| Path::new(SYSTEM_BIN[0]).join(words[0]));
+    let sum = hex(ring::digest::digest(&ring::digest::SHA256, package).as_ref());
+    let Some(pkexec) = system_program("pkexec") else {
+        return Err(failed(PackageFailure::NoPkexec));
+    };
+    let out = std::process::Command::new(pkexec)
+        .args(root_command(tool, &program, &file, &sum))
         .stdin(std::process::Stdio::null())
         .output();
     let out = match out {
@@ -677,10 +732,18 @@ fn install_package(tool: PackageTool, name: &str, package: &[u8]) -> Result<(), 
             said.trim_end()
         );
     }
+    let clear = || {
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_dir(&dir);
+    };
+    if out.status.code() == Some(CHANGED) {
+        // Not kept: the command by hand would install what was refused.
+        clear();
+        return Err(Error::Changed(name.to_string()));
+    }
     match package_outcome(out.status.code(), &out.status.to_string(), &said) {
         None => {
-            let _ = std::fs::remove_file(&file);
-            let _ = std::fs::remove_dir(&dir);
+            clear();
             Ok(())
         }
         Some(why) => Err(failed(why)),
@@ -1199,6 +1262,165 @@ mod tests {
             PackageTool::Apt.by_hand(Path::new("/t m/it's.deb")),
             r"sudo apt-get install -y '/t m/it'\''s.deb'"
         );
+    }
+
+    #[test]
+    fn root_is_given_the_tool_by_its_path_and_the_sum_checked() {
+        let sum = "ab".repeat(32);
+        let args = root_command(
+            PackageTool::Zypper,
+            Path::new("/usr/bin/zypper"),
+            Path::new("/t m/it's.rpm"),
+            &sum,
+        );
+        assert_eq!(
+            args,
+            [
+                "/bin/sh",
+                "-c",
+                ROOT_INSTALL,
+                "floe-update",
+                &sum,
+                "/t m/it's.rpm",
+                "--allow-unsigned-rpm",
+                "/usr/bin/zypper",
+                "-n",
+                "install",
+            ]
+        );
+    }
+
+    /// pkexec shows a command longer than 80 bytes as its first 38, " ... "
+    /// and its last 37.
+    #[test]
+    fn the_password_prompt_says_what_is_installed_and_with_what() {
+        use PackageTool::*;
+        for (tool, program, file, does) in [
+            (
+                Apt,
+                "/usr/bin/apt-get",
+                "floe_0.3.3_amd64.deb",
+                "/usr/bin/apt-get install -y",
+            ),
+            (
+                Dnf,
+                "/usr/bin/dnf",
+                "floe-0.3.3-1.x86_64.rpm",
+                "/usr/bin/dnf install -y",
+            ),
+            (
+                Zypper,
+                "/usr/bin/zypper",
+                "floe-0.3.3-1.x86_64.rpm",
+                "/usr/bin/zypper -n install",
+            ),
+        ] {
+            let file = Path::new("/tmp/floe-update-0a1b").join(file);
+            let line = root_command(tool, Path::new(program), &file, &"ab".repeat(32))
+                .join(std::ffi::OsStr::new(" "))
+                .into_string()
+                .unwrap();
+            assert_eq!(&line[..38], "/bin/sh -c # Install an update of Floe");
+            let end = &line[line.len() - 37..];
+            assert!(end.ends_with(&format!(" {does}")), "{end}");
+        }
+    }
+
+    /// Runs `script`, [`ROOT_INSTALL`] or a part of it, as this user on the
+    /// package `file`, with a tool that says which file it was given and
+    /// what is in it, and ends with 7. Its exit code, 124 when it did not
+    /// end in 10 s, and what it wrote.
+    #[cfg(target_os = "linux")]
+    fn as_root_would(script: &str, file: &Path, sum: &str) -> (Option<i32>, String, String) {
+        let tool = r#"printf '%s\n' "$1"; stat -c %a "${1%/*}"; cat -- "$1"; exit 7"#;
+        let mut args = root_command(PackageTool::Apt, Path::new("/bin/sh"), file, sum);
+        args[2] = script.into();
+        // `sh -c TOOL tool FILE` in place of `apt-get install -y FILE`.
+        args.truncate(8);
+        args.extend(["-c", tool, "tool"].map(OsString::from));
+        let out = std::process::Command::new("timeout")
+            .arg("10")
+            .args(args)
+            .output()
+            .unwrap();
+        let text = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sum_of(bytes: &[u8]) -> String {
+        hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn root_installs_a_copy_of_its_own_only_when_the_sum_matches() {
+        let dir = private_dir().unwrap();
+        let file = dir.join("it's a $(false) `x`.deb");
+        std::fs::write(&file, "checked").unwrap();
+        let sum = sum_of(b"checked");
+
+        let (code, said, err) = as_root_would(ROOT_INSTALL, &file, &sum);
+        assert_eq!(code, Some(7), "the tool's own exit code: {err}");
+        let lines: Vec<&str> = said.lines().collect();
+        let [copy, mode, content] = lines[..] else {
+            panic!("{said}")
+        };
+        assert_eq!((mode, content), ("700", "checked"));
+        let copy = Path::new(copy);
+        assert_ne!(copy, file);
+        assert_eq!(copy.file_name(), file.file_name());
+        assert!(!copy.parent().unwrap().exists(), "the copy goes");
+
+        // Another package in its place since it was checked: the tool does
+        // not run, and what is there is not told.
+        std::fs::write(&file, "swapped").unwrap();
+        let (code, said, err) = as_root_would(ROOT_INSTALL, &file, &sum);
+        assert_eq!((code, said.as_str()), (Some(CHANGED), ""), "{err}");
+        assert!(!err.contains(&sum_of(b"swapped")), "{err}");
+
+        // Gone.
+        std::fs::remove_file(&file).unwrap();
+        let (code, said, err) = as_root_would(ROOT_INSTALL, &file, &sum);
+        assert_eq!((code, said.as_str()), (Some(CHANGED), ""), "{err}");
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn root_reads_no_pipe_and_follows_no_link() {
+        let dir = private_dir().unwrap();
+        let (file, other) = (dir.join("floe.deb"), dir.join("other"));
+        std::fs::write(&other, "secret").unwrap();
+        // The sum of what the link names: a link is refused all the same.
+        let sum = sum_of(b"secret");
+        // Without the look at what the file is, as when it is changed right
+        // after that look: opening it refuses it too.
+        let look = "[ -f \"$2\" ] && [ ! -L \"$2\" ] || changed\n";
+        let late = ROOT_INSTALL.replace(look, "");
+        assert_ne!(late, ROOT_INSTALL);
+        let pipe = || {
+            let made = std::process::Command::new("mkfifo").arg(&file).status();
+            assert!(made.unwrap().success());
+        };
+        let link = || std::os::unix::fs::symlink(&other, &file).unwrap();
+        for (what, make) in [("pipe", &pipe as &dyn Fn()), ("link", &link)] {
+            make();
+            let now = as_root_would(ROOT_INSTALL, &file, &sum);
+            let then = as_root_would(&late, &file, &sum);
+            std::fs::remove_file(&file).unwrap();
+            assert_eq!(
+                (now.0, now.1.as_str()),
+                (Some(CHANGED), ""),
+                "{what}: {now:?}"
+            );
+            // An empty pipe reads as an empty file, a link does not open.
+            assert!(matches!(then.0, Some(1 | CHANGED)), "{what}: {then:?}");
+            assert_eq!(then.1, "", "{what}: the tool does not run");
+            assert!(!then.2.contains(&sum), "{what}: {then:?}");
+        }
+        std::fs::remove_file(&other).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]

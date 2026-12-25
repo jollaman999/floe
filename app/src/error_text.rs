@@ -160,6 +160,7 @@ pub enum E {
     UpdPackageFailed,
     UpdNoSum,
     UpdSumDiffers,
+    UpdChanged,
     UpdReplace,
     UpdNotRelease,
     SumsNotUtf8,
@@ -214,7 +215,7 @@ pub enum E {
 
 impl E {
     #[cfg(test)]
-    const ALL: [E; 189] = [
+    const ALL: [E; 190] = [
         E::WeakSecret,
         E::NotASize,
         E::ZeroSize,
@@ -354,6 +355,7 @@ impl E {
         E::UpdPackageFailed,
         E::UpdNoSum,
         E::UpdSumDiffers,
+        E::UpdChanged,
         E::UpdReplace,
         E::UpdNotRelease,
         E::SumsNotUtf8,
@@ -1855,6 +1857,16 @@ impl E {
                 "{a} : SHA-256 {b}, la version indique {c}",
                 "{a}: SHA-256 {b}, la versión indica {c}",
             ],
+            E::UpdChanged => [
+                "{a} changed after it was checked, so it was not installed: another program may have replaced it. Update again, or download it from {b}",
+                "{a} 파일이 확인한 뒤에 바뀌어 설치하지 않았습니다. 다른 프로그램이 바꿔 놓았을 수 있습니다. 다시 업데이트하거나 {b} 에서 내려받으세요",
+                "{a} は確認した後に変わったため、インストールしませんでした。ほかのプログラムが置き換えた可能性があります。もう一度アップデートするか、{b} からダウンロードしてください",
+                "{a} 在检查之后被改动，因此没有安装；可能是其他程序替换了它。请重新更新，或从 {b} 下载",
+                "{a} 在檢查之後被更動，因此沒有安裝；可能是其他程式替換了它。請重新更新，或從 {b} 下載",
+                "{a} hat sich nach der Prüfung geändert und wurde deshalb nicht installiert: Ein anderes Programm hat die Datei vielleicht ersetzt. Noch einmal aktualisieren oder von {b} herunterladen",
+                "{a} a changé après sa vérification et n'a donc pas été installé : un autre programme l'a peut-être remplacé. Relancez la mise à jour ou téléchargez-le depuis {b}",
+                "{a} cambió después de comprobarlo, así que no se instaló: puede que otro programa lo haya sustituido. Actualice otra vez o descárguelo desde {b}",
+            ],
             E::UpdReplace => [
                 "replacing {a}: {b}",
                 "바꿔 넣지 못함({a}): {b}",
@@ -2621,6 +2633,7 @@ pub fn update(e: &UpdateError, lang: Lang) -> String {
         U::Keep(p, why) => E::Write.fill(lang, &p.display().to_string(), why),
         U::NoSum(name) => one(E::UpdNoSum, name),
         U::SumDiffers { name, got, want } => E::UpdSumDiffers.fill3(lang, name, got, want),
+        U::Changed(name) => E::UpdChanged.fill(lang, name, crate::update::RELEASES_PAGE),
         U::NoProgram(why) => one(E::InstNoProgram, why),
         U::Replace(p, why) => E::UpdReplace.fill(lang, &p.display().to_string(), why),
         U::ReplaceBundle(p, e) => {
@@ -3097,6 +3110,7 @@ mod tests {
                 got: "ab".into(),
                 want: "cd".into(),
             },
+            U::Changed("floe_0.3.2_amd64.deb".into()),
             U::NoProgram("No such file or directory (os error 2)".into()),
             U::Replace(
                 PathBuf::from("/h/floe"),
@@ -3126,6 +3140,7 @@ mod tests {
                 | U::Keep(..)
                 | U::NoSum(_)
                 | U::SumDiffers { .. }
+                | U::Changed(_)
                 | U::NoProgram(_)
                 | U::Replace(..)
                 | U::ReplaceBundle(..)
