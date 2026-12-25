@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use clip::Formats;
 use clip::files::{Finished, Reason};
-use dnd::sink::{Drag, DragCtl, SharedSink};
+use dnd::sink::{Beginner, Drag, DragCtl};
 use proto::status::{Failure, Rate, Status};
 use proto::{
     ClipJoiner, ClipSender, Conn, ConnReader, ConnWriter, HelperNote, Motion, MotionReceiver,
@@ -313,11 +313,11 @@ fn serve_turns(
 ) -> Result<(), ClientError> {
     log(format!("screen {screen}"));
     let server = cfg.server.to_string();
-    let sink: SharedSink = Arc::new(Mutex::new(if mode.drags {
+    let sink = Beginner::start(Arc::new(Mutex::new(if mode.drags {
         drag::open_sink(&inj.cmds)
     } else {
         Box::new(drag::NoSink)
-    }));
+    })))?;
     let mut id = 0;
     let (quit_poll, _) = polls(mode);
     loop {
@@ -882,7 +882,7 @@ impl Connection {
         cfg: &ClientConfig,
         screen: &Screen,
         inj: &InjectorHandle,
-        sink: &SharedSink,
+        sink: &Beginner,
         events_tx: &Sender<Event>,
         id: u64,
         mode: &Mode,
@@ -994,22 +994,27 @@ impl Connection {
         drag_out.set_screen(b.w, b.h, screen.monitors());
         let count: Arc<DragCount> = Arc::default();
         let helped: Arc<Helped> = Arc::default();
+        let order = Arc::new(Mutex::new(Order::default()));
         let drag = {
             let out = out_tx.clone();
             let host = DragHost {
                 cmds: inj.cmds.clone(),
                 own: drag_out.own_drags(),
                 count: count.clone(),
+                direct: inj.direct.clone(),
+                order: order.clone(),
+                moved: Default::default(),
             };
             Arc::new(DragCtl::start(
                 Drag::new(
-                    sink.clone(),
+                    sink.sink().clone(),
                     host,
                     Box::new(move |m| {
                         let _ = out.send(Out::Send(m));
                     }),
                 )
-                .removing(crate::drag::remover()),
+                .removing(crate::drag::remover())
+                .apart(sink),
             )?)
         };
         if let Some(files) = inj.clip.as_ref().and_then(|l| l.files()) {
@@ -1025,7 +1030,6 @@ impl Connection {
             }));
         }
 
-        let order = Arc::new(Mutex::new(Order::default()));
         let pointer = drag_out.pointer();
         let motion = {
             let (stop, cmds, direct) = (stop.clone(), inj.cmds.clone(), inj.direct.clone());
@@ -2685,8 +2689,8 @@ mod tests {
         proto::Trust::Pinned(server_id().fingerprint())
     }
 
-    fn no_sink() -> SharedSink {
-        Arc::new(Mutex::new(Box::new(drag::NoSink)))
+    fn no_sink() -> Beginner {
+        Beginner::start(Arc::new(Mutex::new(Box::new(drag::NoSink)))).unwrap()
     }
 
     fn screen() -> Screen {
@@ -3462,7 +3466,7 @@ mod tests {
             helper: false,
             remote: &|| false,
         };
-        let sink: SharedSink = Arc::new(Mutex::new(Box::new(Sink)));
+        let sink = Beginner::start(Arc::new(Mutex::new(Box::new(Sink)))).unwrap();
         let conn = Connection::open(&cfg, &screen(), &inj, &sink, &ev_tx, 1, &mode).unwrap();
         let (mut control, mut files) = server.join().unwrap();
 
@@ -3565,7 +3569,8 @@ mod tests {
         let did = Arc::new(Mutex::new(Vec::new()));
         // What the sink sees of the commands sent, and what the injector does.
         let (seen_tx, seen_rx) = mpsc::channel();
-        let sink: SharedSink = Arc::new(Mutex::new(Box::new(Sink(did.clone(), seen_rx))));
+        let sink: dnd::sink::SharedSink =
+            Arc::new(Mutex::new(Box::new(Sink(did.clone(), seen_rx))));
         // Nothing is removed: the folder of the copy is only a name here.
         let core = Drag::new(sink, CmdSender::from(seen_tx), Box::new(|_| {}))
             .removing(Arc::new(|_, _| {}));
@@ -4575,7 +4580,7 @@ mod tests {
             helper: false,
             remote: &|| false,
         };
-        let sink: SharedSink = Arc::new(Mutex::new(Box::new(Sink)));
+        let sink = Beginner::start(Arc::new(Mutex::new(Box::new(Sink)))).unwrap();
         let conn = Connection::open(&cfg, &screen(), &inj, &sink, &ev_tx, 1, &mode).unwrap();
         let (mut control, files) = server.join().unwrap();
         files.set_read_timeout(None).unwrap();
@@ -5293,6 +5298,137 @@ mod tests {
     }
 
     #[test]
+    fn a_drag_slow_to_begin_holds_no_other_input_up_and_its_buttons_keep_their_place() {
+        /// Waits in `begin` for a go.
+        struct Slow(Receiver<()>);
+        impl dnd::sink::DragSink for Slow {
+            fn begin(&mut self, _: Vec<std::path::PathBuf>) -> Result<(), String> {
+                self.0
+                    .recv_timeout(Duration::from_secs(60))
+                    .map_err(|e| e.to_string())
+            }
+            fn begin_streamed(
+                &mut self,
+                paths: Vec<std::path::PathBuf>,
+                _: Arc<dnd::stream::Feed>,
+            ) -> Result<(), String> {
+                self.begin(paths)
+            }
+            fn streams(&self) -> bool {
+                true
+            }
+            fn cancel(&mut self) {}
+            fn press_after_begin(&self) -> bool {
+                true
+            }
+        }
+        use crate::cliplink::tests::{Boxed, FakeClipboard};
+        let (listener, _udp) = loopback_ports();
+        let cfg = ClientConfig {
+            server: listener.local_addr().unwrap(),
+            secret: "pw".into(),
+            trust: pinned(),
+            name: "test-desk".into(),
+        };
+        let link = Arc::new(ClipLink::start(Box::new(Boxed(FakeClipboard::default()))).unwrap());
+        let root = std::env::temp_dir().join(format!("floe-slow-begin-{}", std::process::id()));
+        link.enable_files(root);
+        let (cmd_tx, cmds) = mpsc::channel();
+        let (ev_tx, _ev_rx) = mpsc::channel();
+        let inj = InjectorHandle {
+            cmds: cmd_tx.into(),
+            direct: None,
+            clip: Some(link),
+        };
+        let mode = Mode {
+            turn: &Always,
+            grace: TURN_GRACE,
+            drags: false,
+            helper: false,
+            remote: &|| false,
+        };
+        let (go, go_rx) = mpsc::channel();
+        let sink = Beginner::start(Arc::new(Mutex::new(Box::new(Slow(go_rx))))).unwrap();
+        let server = thread::spawn(move || {
+            let control = accept(&listener);
+            (control, answer_files(listener.accept().unwrap().0))
+        });
+        let conn = Connection::open(&cfg, &screen(), &inj, &sink, &ev_tx, 1, &mode).unwrap();
+        let (mut control, (mut files, _raw)) = server.join().unwrap();
+        files
+            .send(&Msg::FileOffer {
+                transfer_id: 7,
+                drag: true,
+                seq: 0,
+                files: vec![("a.txt".into(), 6)],
+            })
+            .unwrap();
+        let at = |x, y| proto::Spot { x, y, frac: (0, 0) };
+        let button = |down, x, count| Msg::ButtonAt {
+            button: BUTTON_LEFT,
+            down,
+            count,
+            at: at(x, 0),
+            before: 0,
+            trail: Vec::new(),
+        };
+        let key = |down| Msg::Key { code: 30, down };
+        let names = vec!["a.txt".into()];
+        for m in [
+            Msg::Enter { x: 5, y: 5 },
+            Msg::DragFiles {
+                transfer_id: 7,
+                names,
+            },
+            button(true, 10, 1),
+            key(true),
+            button(false, 20, 2),
+            key(false),
+            button(true, 500, 3),
+            button(false, 510, 4),
+            Msg::Ping { t_us: 99 },
+        ] {
+            control.send(&m).unwrap();
+        }
+        while control.recv().unwrap() != (Msg::Pong { t_us: 99 }) {}
+        let motion = |x| Cmd::Motion(Pos::new(x, 0));
+        let press = |down| Cmd::Button {
+            button: BUTTON_LEFT,
+            down,
+        };
+        let typed = |down| Cmd::Key { code: 30, down };
+        assert_eq!(
+            cmds.try_iter().collect::<Vec<_>>(),
+            [
+                Cmd::Enter { x: 5, y: 5 },
+                motion(10),
+                typed(true),
+                motion(20),
+                typed(false),
+                motion(500),
+                motion(510),
+            ]
+        );
+        // The drag begins, and its buttons go in in order, each where it was
+        // made: it drops where it was let go of.
+        go.send(()).unwrap();
+        for want in [
+            press(true),
+            motion(20),
+            press(false),
+            motion(500),
+            press(true),
+            motion(510),
+            press(false),
+            motion(510),
+        ] {
+            assert_eq!(cmds.recv_timeout(Duration::from_secs(10)).unwrap(), want);
+        }
+        conn.close();
+        assert!(cmds.try_iter().next().is_none());
+    }
+
+    #[test]
     fn a_file_channel_opened_again_too_late_leaves_the_next_connections_alone() {
         use crate::cliplink::tests::{Boxed, FakeClipboard};
         let (listener, _udp) = loopback_ports();
@@ -6001,7 +6137,7 @@ mod tests {
             helper: false,
             remote: &|| false,
         };
-        let sink: SharedSink = Arc::new(Mutex::new(Box::new(Sink)));
+        let sink = Beginner::start(Arc::new(Mutex::new(Box::new(Sink)))).unwrap();
         let conn = Connection::open(&cfg, &screen(), &inj, &sink, &ev_tx, 1, &mode).unwrap();
         let (mut from, mut to) = server.join().unwrap().split();
         from.set_read_timeout(None).unwrap();

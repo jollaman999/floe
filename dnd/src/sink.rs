@@ -44,17 +44,25 @@
 //! ([`DragSink::taking`]), rather than once they are all in. The source
 //! hears how the drop ended as it is known (`Msg::DragLanded`), so that it
 //! tells its user of the copy only when the drop was taken.
+//!
+//! A sink's `begin` may wait seconds for its window. With a [`Beginner`]
+//! ([`Drag::apart`]) it runs on a thread of its own, and the thread that
+//! brings the input goes on: keys, motions and pings pass, and the buttons
+//! wait and go in, in order, once the drag began. A drag called off
+//! meanwhile ends as soon as its `begin` returns; its press, if it did not
+//! go in, stays out with its button-up.
 
 use std::collections::VecDeque;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use clip::files::{Entry, Finished, Notice, Reason};
-use proto::Msg;
+use proto::{Msg, Spot};
 
 use crate::stream::Feed;
 
@@ -79,6 +87,10 @@ pub const KEPT_AFTER_DROP: Duration = clip::files::UNFINISHED_AFTER;
 /// How long a button-down right after an Enter waits for a `DragFiles`
 /// that may come after it (a server that sends the press first).
 pub const PRESS_WAIT: Duration = Duration::from_millis(50);
+/// Longest a drag begun on a [`Beginner`] may take to begin before it is
+/// called off: longer than the sinks themselves wait, up to 10 s and again
+/// as long when the one with `begin_streamed` did not start.
+pub const BEGIN_WAIT: Duration = Duration::from_secs(25);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -94,7 +106,8 @@ pub trait DragSink: Send {
     /// Starts a drag at the cursor carrying `paths`. They do not exist yet:
     /// they do, complete and checked, by the time the held button-up is
     /// injected. Returns at once (the drag runs on a thread or loop of the
-    /// sink's own); an error calls the drag off.
+    /// sink's own), or once its window is there ([`Beginner`]); an error
+    /// calls the drag off.
     fn begin(&mut self, paths: Vec<PathBuf>) -> Result<(), String>;
 
     /// Ends the drag without a drop. The held button-up, if any, is injected
@@ -538,6 +551,155 @@ pub fn paths_in(dir: &Path, names: &[String]) -> Result<Vec<PathBuf>, String> {
         .collect())
 }
 
+/// Runs the `begin`s of a sink on a thread of its own, one after the other,
+/// for the [`Drag`]s of every connection in turn (see the module comment).
+/// The thread ends once this and the drags using it are gone.
+#[derive(Clone)]
+pub struct Beginner {
+    sink: SharedSink,
+    begins: Sender<Begin>,
+    /// What the sink says of itself, asked once: it is locked while a drag
+    /// begins.
+    streams: bool,
+    press_after: bool,
+}
+
+impl Beginner {
+    pub fn start(sink: SharedSink) -> std::io::Result<Beginner> {
+        let (begins, todo) = mpsc::channel();
+        let (streams, press_after) = {
+            let s = lock(&sink);
+            (s.streams(), s.press_after_begin())
+        };
+        {
+            let sink = sink.clone();
+            thread::Builder::new()
+                .name("drag-begin".into())
+                .spawn(move || begin_loop(&sink, &todo))?;
+        }
+        Ok(Beginner {
+            sink,
+            begins,
+            streams,
+            press_after,
+        })
+    }
+
+    pub fn sink(&self) -> &SharedSink {
+        &self.sink
+    }
+}
+
+/// A drag for a [`Beginner`] to begin.
+struct Begin {
+    id: u64,
+    stage: Arc<Mutex<Stage>>,
+    paths: Vec<PathBuf>,
+    feed: Option<Arc<Feed>>,
+    copies: Weak<Mutex<Copies>>,
+    lease: Lease,
+    /// Whose drag it is, told how it went.
+    back: Weak<Shared>,
+}
+
+/// Who ends a drag that a [`Beginner`] begins: the last to change this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Going,
+    /// `begin` went through: the core's to end.
+    Over,
+    /// `begin` failed: nothing to end.
+    Failed,
+    /// Called off before that: the beginner's to end.
+    Off,
+}
+
+/// How a `begin` went.
+struct Began {
+    r: Result<(), String>,
+    /// Why it was not begun with `begin_streamed`, when that was tried.
+    not_streamed: Option<String>,
+}
+
+impl Begin {
+    fn off(&self) -> bool {
+        *lock(&self.stage) == Stage::Off
+    }
+
+    /// Begins the drag on `sink`; `None` when it was called off, and then
+    /// nothing of it is left on the sink.
+    fn run(&mut self, sink: &SharedSink) -> Option<Began> {
+        let mut sink = lock(sink);
+        if self.off() {
+            return None;
+        }
+        let paths = std::mem::take(&mut self.paths);
+        let streamed = self
+            .feed
+            .take()
+            .map(|f| sink.begin_streamed(paths.clone(), f));
+        let (r, not_streamed) = match streamed {
+            Some(Ok(())) => (Ok(()), None),
+            Some(Err(_)) if self.off() => return None,
+            Some(Err(e)) => (sink.begin(paths), Some(e)),
+            None => (sink.begin(paths), None),
+        };
+        if r.is_ok() {
+            sink.landing(Landing {
+                id: self.id,
+                copies: Some(self.copies.clone()),
+            });
+            sink.keep(std::mem::take(&mut self.lease));
+        }
+        {
+            let mut stage = lock(&self.stage);
+            if *stage == Stage::Going {
+                *stage = if r.is_ok() {
+                    Stage::Over
+                } else {
+                    Stage::Failed
+                };
+                return Some(Began { r, not_streamed });
+            }
+        }
+        if r.is_ok() {
+            sink.cancel();
+        }
+        None
+    }
+}
+
+fn begin_loop(sink: &SharedSink, todo: &Receiver<Begin>) {
+    for mut b in todo {
+        if let Some(began) = b.run(sink)
+            && let Some(s) = b.back.upgrade()
+        {
+            s.with(|d| d.begun(&b.stage, began));
+        }
+    }
+}
+
+/// A button held back while its drag begins, and where the cursor was then
+/// ([`Host::place`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Late {
+    button: u8,
+    down: bool,
+    at: Option<Spot>,
+}
+
+/// A drag that a [`Beginner`] begins right now.
+struct Beginning {
+    stage: Arc<Mutex<Stage>>,
+    /// Its press went in before it.
+    pressed: bool,
+    /// Its press, held back until it began.
+    press: Option<u8>,
+    /// Buttons after that press, held back in order.
+    after: Vec<Late>,
+    until: Instant,
+}
+
 /// What a [`Drag`] needs to know of an input command on its way in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
@@ -577,6 +739,23 @@ pub trait Host: Send {
     /// Puts a mouse button in on this system: the presses and button-ups
     /// the drag held back.
     fn button(&self, button: u8, down: bool);
+
+    /// Where the button on its way in was made; `None` when not known.
+    fn place(&self) -> Option<Spot> {
+        None
+    }
+
+    /// [`Host::button`] for one held back while a drag began, made at `at`
+    /// ([`Host::place`] of then): the cursor may have moved on since. As
+    /// `button` by default.
+    fn late_button(&self, button: u8, down: bool, at: Option<Spot>) {
+        let _ = at;
+        self.button(button, down);
+    }
+
+    /// The buttons held back are all in: the cursor goes back to where it
+    /// is by now.
+    fn late_over(&self) {}
 
     /// Writes a log line with the program's prefix.
     fn log(&self, args: fmt::Arguments<'_>);
@@ -621,12 +800,13 @@ struct Active {
 struct Sizing {
     paths: Vec<PathBuf>,
     dir: PathBuf,
-    /// Its press, held back until it begins.
+    /// Its press, held back until it begins, and where it was made.
     press: Option<u8>,
+    press_at: Option<Spot>,
     /// Buttons after that press, held back in order (the button-up of a
     /// drop let go of before the drag began, say): they go in as they came
     /// once it began.
-    after: Vec<(u8, bool)>,
+    after: Vec<Late>,
     until: Instant,
 }
 
@@ -691,6 +871,14 @@ pub struct Drag {
     waiting: Option<(Vec<PathBuf>, Option<Arc<Feed>>)>,
     /// The active drag waits for what its copy holds.
     sizing: Option<Sizing>,
+    /// Begins the drags apart from the threads that call in here, if set.
+    apart: Option<Beginner>,
+    /// The active drag begins there right now.
+    beginning: Option<Beginning>,
+    /// Itself among its threads, for that to call back.
+    back: Weak<Shared>,
+    /// A button held back while it began goes in now, made there.
+    late: Option<Option<Spot>>,
     /// What copies coming in hold, newest last, until a drag takes one or
     /// it ends: that may come before `DragFiles`.
     heard: VecDeque<(u64, Arc<[Entry]>)>,
@@ -728,6 +916,10 @@ impl Drag {
             active: None,
             waiting: None,
             sizing: None,
+            apart: None,
+            beginning: None,
+            back: Weak::new(),
+            late: None,
             heard: VecDeque::new(),
             flowing: VecDeque::new(),
             after_enter: None,
@@ -748,6 +940,27 @@ impl Drag {
     pub fn removing(self, remove: Remove) -> Drag {
         lock(&self.copies).remove = remove;
         self
+    }
+
+    /// Has `beginner`, of the same sink, begin the drags on its thread (see
+    /// the module comment), once this runs in a [`DragCtl`].
+    pub fn apart(mut self, beginner: &Beginner) -> Drag {
+        self.apart = Some(beginner.clone());
+        self
+    }
+
+    fn streams(&self) -> bool {
+        match &self.apart {
+            Some(b) => b.streams,
+            None => lock(&self.sink).streams(),
+        }
+    }
+
+    fn press_after_begin(&self) -> bool {
+        match &self.apart {
+            Some(b) => b.press_after,
+            None => lock(&self.sink).press_after_begin(),
+        }
     }
 
     fn copy(&self, id: u64, f: impl FnOnce(&mut Leftover)) {
@@ -777,7 +990,15 @@ impl Drag {
     }
 
     fn button(&self, button: u8, down: bool) {
-        self.host.button(button, down);
+        match self.late {
+            Some(at) => self.host.late_button(button, down, at),
+            None => self.host.button(button, down),
+        }
+    }
+
+    /// Where the button on its way in was made.
+    fn place(&self) -> Option<Spot> {
+        self.late.unwrap_or_else(|| self.host.place())
     }
 
     /// Injects the held button-down, if any.
@@ -805,23 +1026,34 @@ impl Drag {
         let (r, feed) = match (streamed, feed) {
             (Some(Ok(())), feed) => (Ok(()), feed),
             (Some(Err(e)), Some(f)) => {
-                self.host.log(format_args!(
-                    "drag of copy {:016x} cannot drop before its files are in: {e}; its drop waits for them",
-                    f.id()
-                ));
+                self.log_not_streamed(f.id(), &e);
                 (lock(&self.sink).begin(paths), None)
             }
             _ => (lock(&self.sink).begin(paths), None),
         };
+        if let (Ok(()), Some(id)) = (&r, self.active.as_ref().map(|a| a.id)) {
+            lock(&self.sink).landing(Landing {
+                id,
+                copies: Some(Arc::downgrade(&self.copies)),
+            });
+            lock(&self.sink).keep(self.host.lease(id));
+        }
+        self.began(r, feed)
+    }
+
+    fn log_not_streamed(&self, id: u64, why: &str) {
+        self.host.log(format_args!(
+            "drag of copy {id:016x} cannot drop before its files are in: {why}; its drop waits for them"
+        ));
+    }
+
+    /// The sink's `begin` of the active drag returned `r`, which this hands
+    /// on; it drops at once when `feed`.
+    fn began(&mut self, r: Result<(), String>, feed: Option<Arc<Feed>>) -> Result<(), String> {
         match (&r, self.active.as_mut()) {
             (Ok(()), Some(a)) => {
                 a.begun = true;
                 let id = a.id;
-                lock(&self.sink).landing(Landing {
-                    id,
-                    copies: Some(Arc::downgrade(&self.copies)),
-                });
-                lock(&self.sink).keep(self.host.lease(id));
                 if feed.is_some() {
                     lock(&self.copies).with(id, |c| c.streamed = true);
                 }
@@ -851,10 +1083,107 @@ impl Drag {
         r
     }
 
+    /// Has `beginner` begin the active drag, with its `press` to go in
+    /// after, or gone in before when `pressed`; [`Drag::begun`] is told.
+    fn begin_apart(
+        &mut self,
+        beginner: &Beginner,
+        paths: Vec<PathBuf>,
+        press: Option<u8>,
+        pressed: bool,
+        feed: Option<Arc<Feed>>,
+    ) {
+        let Some(a) = self.active.as_mut() else {
+            return;
+        };
+        // Told how the copy goes from now on.
+        a.feed = feed.clone();
+        let stage = Arc::new(Mutex::new(Stage::Going));
+        let begin = Begin {
+            id: a.id,
+            stage: stage.clone(),
+            paths,
+            feed,
+            copies: Arc::downgrade(&self.copies),
+            lease: self.host.lease(a.id),
+            back: self.back.clone(),
+        };
+        self.beginning = Some(Beginning {
+            stage: stage.clone(),
+            pressed,
+            press,
+            after: Vec::new(),
+            until: Instant::now() + BEGIN_WAIT,
+        });
+        if beginner.begins.send(begin).is_err() {
+            let r = Err("the thread that begins drags is gone".into());
+            self.begun(
+                &stage,
+                Began {
+                    r,
+                    not_streamed: None,
+                },
+            );
+        }
+    }
+
+    /// The `begin` of `stage` returned, before its drag was called off: the
+    /// press goes in, and the buttons that came since.
+    fn begun(&mut self, stage: &Arc<Mutex<Stage>>, began: Began) {
+        let theirs = |b: &mut Beginning| Arc::ptr_eq(&b.stage, stage);
+        let Some(b) = self.beginning.take_if(theirs) else {
+            return;
+        };
+        let Some(a) = self.active.as_mut() else {
+            return;
+        };
+        let (id, mut feed) = (a.id, a.feed.take());
+        if let Some(e) = began.not_streamed {
+            self.log_not_streamed(id, &e);
+            feed = None;
+        }
+        let ok = self.began(began.r, feed).is_ok();
+        if ok && let Some(button) = b.press {
+            self.button(button, true);
+            self.pressed(button);
+        } else if !ok && !b.pressed {
+            self.refuse_press(b.press, Instant::now());
+        }
+        self.put_late(b.after, Instant::now());
+    }
+
+    /// Takes the buttons `after`, held back while a drag began, through
+    /// [`Drag::cmd`], each made where it was.
+    fn put_late(&mut self, after: Vec<Late>, now: Instant) {
+        if after.is_empty() {
+            return;
+        }
+        for Late { button, down, at } in after {
+            self.late = Some(at);
+            if let Some(Input::Button { button, down }) =
+                self.cmd(Input::Button { button, down }, now)
+            {
+                self.button(button, down);
+            }
+        }
+        self.late = None;
+        self.host.late_over();
+    }
+
     /// Begins the active drag with its press, if it came, before or after
     /// the sink's `begin` as [`DragSink::press_after_begin`] says.
     fn start(&mut self, paths: Vec<PathBuf>, press: Option<u8>, feed: Option<Arc<Feed>>) {
-        let after = lock(&self.sink).press_after_begin();
+        let after = self.press_after_begin();
+        if let Some(beginner) = self.apart.clone()
+            && (after || press.is_some())
+        {
+            if let (Some(button), false) = (press, after) {
+                self.button(button, true);
+            }
+            let held = press.filter(|_| after);
+            self.begin_apart(&beginner, paths, held, !after, feed);
+            return;
+        }
         match (press, after) {
             (Some(button), true) => {
                 if self.begin(paths, feed).is_ok() {
@@ -884,7 +1213,7 @@ impl Drag {
             return;
         };
         a.pressed = true;
-        if lock(&self.sink).press_after_begin() {
+        if self.press_after_begin() {
             lock(&self.sink).pressed(button);
         }
     }
@@ -901,13 +1230,7 @@ impl Drag {
         };
         let feed = entries.map(|e| Feed::new(id, s.dir.clone(), e));
         self.start(s.paths, s.press, feed);
-        for (button, down) in s.after {
-            if let Some(Input::Button { button, down }) =
-                self.cmd(Input::Button { button, down }, now)
-            {
-                self.button(button, down);
-            }
-        }
+        self.put_late(s.after, now);
     }
 
     /// `Msg::DragFiles`: copy `id` of `names` is on its way into `dir`
@@ -958,7 +1281,7 @@ impl Drag {
             _lease: lease,
         });
         let press = self.press.take().map(|(b, _)| b);
-        if lock(&self.sink).streams() {
+        if self.streams() {
             match self.heard.iter().position(|(h, _)| *h == id) {
                 Some(i) => {
                     let (_, entries) = self.heard.remove(i).expect("found above");
@@ -970,6 +1293,7 @@ impl Drag {
                         paths,
                         dir: dir.to_path_buf(),
                         press,
+                        press_at: self.host.place(),
                         after: Vec::new(),
                         until: now + ENTRIES_WAIT,
                     });
@@ -1044,6 +1368,10 @@ impl Drag {
                     self.refused = None;
                     return None;
                 }
+                // Pressed anew: its button-up was missed.
+                (Refused::Up(b), Input::Button { button, down: true }) if button == b => {
+                    self.refused = None;
+                }
                 (_, Input::Leave | Input::Disconnected) => self.refused = None,
                 _ => {}
             }
@@ -1056,11 +1384,26 @@ impl Drag {
             return Some(cmd);
         };
         match input {
+            Input::Button { button, down } if self.beginning.is_some() => {
+                let at = self.place();
+                let b = self.beginning.as_mut().expect("checked above");
+                match (b.pressed || b.press.is_some(), down) {
+                    (false, true) => b.press = Some(button),
+                    (true, _) => b.after.push(Late { button, down, at }),
+                    (false, false) => {
+                        // Its press never came: nothing to drop.
+                        self.call_off(Why::Here, "the button went up before the drag began");
+                        return Some(cmd);
+                    }
+                }
+                None
+            }
             Input::Button { button, down } if self.sizing.is_some() => {
+                let at = self.place();
                 let s = self.sizing.as_mut().expect("checked above");
                 match (s.press, down) {
-                    (None, true) => s.press = Some(button),
-                    (Some(_), _) => s.after.push((button, down)),
+                    (None, true) => (s.press, s.press_at) = (Some(button), at),
+                    (Some(_), _) => s.after.push(Late { button, down, at }),
                     (None, false) => {
                         // Its press never came: nothing to drop.
                         self.call_off(Why::Here, "the button went up before the drag began");
@@ -1070,9 +1413,9 @@ impl Drag {
                 None
             }
             Input::Button { button, down: true } if !a.begun => {
-                self.button(button, true);
-                if let Some((paths, feed)) = self.waiting.take() {
-                    let _ = self.begin(paths, feed);
+                match self.waiting.take() {
+                    Some((paths, feed)) => self.start(paths, Some(button), feed),
+                    None => self.button(button, true),
                 }
                 None
             }
@@ -1125,6 +1468,7 @@ impl Drag {
             }
             Input::Leave => {
                 self.call_off(Why::Here, "the cursor left");
+                self.refused = None;
                 Some(cmd)
             }
             Input::Disconnected => {
@@ -1133,6 +1477,7 @@ impl Drag {
                     "disconnected",
                     Tell::Held(Reason::ConnectionLost),
                 );
+                self.refused = None;
                 Some(cmd)
             }
             _ => Some(cmd),
@@ -1243,8 +1588,12 @@ impl Drag {
         let held = self.active.as_ref().and_then(|a| a.held).map(|(_, t)| t);
         let press = self.press.map(|(_, t)| t);
         let sizing = self.sizing.as_ref().map(|s| s.until);
+        let beginning = self.beginning.as_ref().map(|b| b.until);
         let copy = lock(&self.copies).next();
-        [held, press, sizing, copy].into_iter().flatten().min()
+        [held, press, sizing, beginning, copy]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// Injects a held press whose `DragFiles` did not come, begins a drag
@@ -1268,6 +1617,14 @@ impl Drag {
                 ));
             }
             self.listed(None, now);
+        }
+        if self.beginning.as_ref().is_some_and(|b| now >= b.until) {
+            let secs = BEGIN_WAIT.as_secs();
+            self.call_off_as(
+                Why::Here,
+                &format!("it did not begin in {secs} s"),
+                Tell::Never,
+            );
         }
         if self
             .active
@@ -1295,6 +1652,7 @@ impl Drag {
                 "the connection ended",
                 Tell::Held(Reason::ConnectionLost),
             );
+            self.refused = None;
         }
         // Their end is not heard any more.
         for f in self.flowing.drain(..) {
@@ -1368,10 +1726,17 @@ impl Drag {
     }
 
     fn call_off_as(&mut self, why: Why, reason: &str, tell: Tell) {
-        let Some(a) = self.active.take() else {
+        let Some(mut a) = self.active.take() else {
             return;
         };
         self.waiting = None;
+        let beginning = self.beginning.take();
+        if let Some(b) = &beginning {
+            // Begun, though not told yet: ended below. Else the beginner
+            // ends it as `begin` returns.
+            let was = std::mem::replace(&mut *lock(&b.stage), Stage::Off);
+            a.begun = was == Stage::Over;
+        }
         self.host.log(format_args!(
             "drag of copy {:016x} called off: {reason}",
             a.id
@@ -1386,10 +1751,13 @@ impl Drag {
             // Held while the drag waited for its entries: they go in as
             // they came.
             if let Some(button) = s.press {
-                self.button(button, true);
+                self.host.late_button(button, true, s.press_at);
             }
-            for (button, down) in s.after {
-                self.button(button, down);
+            for l in &s.after {
+                self.host.late_button(l.button, l.down, l.at);
+            }
+            if s.press.is_some() {
+                self.host.late_over();
             }
         }
         if a.begun {
@@ -1401,6 +1769,12 @@ impl Drag {
         self.over(a.id, Over::CalledOff);
         if why == Why::Here {
             self.reply(Msg::DragCancel { transfer_id: a.id });
+        }
+        if let Some(b) = beginning {
+            if let Some(button) = b.press {
+                self.refused = Some(Refused::Up(button));
+            }
+            self.put_late(b.after, Instant::now());
         }
     }
 }
@@ -1433,8 +1807,11 @@ pub struct DragCtl {
 
 impl DragCtl {
     pub fn start(drag: Drag) -> std::io::Result<DragCtl> {
-        let shared = Arc::new(Shared {
-            drag: Mutex::new(drag),
+        let shared = Arc::new_cyclic(|back| Shared {
+            drag: Mutex::new(Drag {
+                back: back.clone(),
+                ..drag
+            }),
             busy: AtomicBool::new(false),
             wake: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -3282,5 +3659,443 @@ pub(crate) mod tests {
         assert_eq!(*lock(&removed), [42], "kept for its target");
         r.drag.tick(now + KEPT_AFTER_DROP);
         assert_eq!(*lock(&removed), [42, 43]);
+    }
+
+    /// A sink whose `begin` waits, after telling, until told how it went.
+    struct SlowSink {
+        fake: FakeSink,
+        began: Sender<()>,
+        go: Receiver<Result<(), String>>,
+    }
+
+    impl DragSink for SlowSink {
+        fn begin(&mut self, paths: Vec<PathBuf>) -> Result<(), String> {
+            let _ = self.began.send(());
+            self.go.recv_timeout(THREAD_WAIT).unwrap()?;
+            self.fake.begin(paths)
+        }
+
+        fn begin_streamed(&mut self, paths: Vec<PathBuf>, feed: Arc<Feed>) -> Result<(), String> {
+            let _ = self.began.send(());
+            self.go.recv_timeout(THREAD_WAIT).unwrap()?;
+            self.fake.begin_streamed(paths, feed)
+        }
+
+        fn streams(&self) -> bool {
+            self.fake.streams
+        }
+
+        fn press_after_begin(&self) -> bool {
+            self.fake.press_after
+        }
+
+        fn cancel(&mut self) {
+            self.fake.cancel();
+        }
+
+        fn dropped(&mut self) {
+            self.fake.dropped();
+        }
+
+        fn pressed(&mut self, button: u8) {
+            self.fake.pressed(button);
+        }
+    }
+
+    /// Where the cursor is in [`LateHost`].
+    type Cursor = Arc<Mutex<Option<Spot>>>;
+
+    /// Tells the buttons put in, and whether late; those late ones, and
+    /// their end (`None`), with where each was made too.
+    #[derive(Clone)]
+    struct LateHost {
+        put: Sender<(Cmd, bool)>,
+        placed: Sender<Option<(Cmd, Option<Spot>)>>,
+        cursor: Cursor,
+    }
+
+    impl Host for LateHost {
+        fn button(&self, button: u8, down: bool) {
+            let _ = self.put.send((Cmd::Button { button, down }, false));
+        }
+
+        fn place(&self) -> Option<Spot> {
+            *lock(&self.cursor)
+        }
+
+        fn late_button(&self, button: u8, down: bool, at: Option<Spot>) {
+            let c = Cmd::Button { button, down };
+            let _ = self.put.send((c, true));
+            let _ = self.placed.send(Some((c, at)));
+        }
+
+        fn late_over(&self) {
+            let _ = self.placed.send(None);
+        }
+
+        fn log(&self, args: fmt::Arguments<'_>) {
+            eprintln!("{args}");
+        }
+    }
+
+    struct Apart {
+        ctl: DragCtl,
+        beginner: Beginner,
+        calls: Arc<Mutex<Vec<Call>>>,
+        began: Receiver<()>,
+        go: Sender<Result<(), String>>,
+        injected: Receiver<(Cmd, bool)>,
+        placed: Receiver<Option<(Cmd, Option<Spot>)>>,
+        cursor: Cursor,
+        replies: Receiver<Msg>,
+    }
+
+    fn apart(streams: bool, press_after: bool) -> Apart {
+        let fake = FakeSink {
+            streams,
+            press_after,
+            ..FakeSink::default()
+        };
+        let calls = fake.calls.clone();
+        let (began_tx, began) = mpsc::channel();
+        let (go, go_rx) = mpsc::channel();
+        let sink: SharedSink = Arc::new(Mutex::new(Box::new(SlowSink {
+            fake,
+            began: began_tx,
+            go: go_rx,
+        })));
+        let beginner = Beginner::start(sink).unwrap();
+        let (put, injected) = mpsc::channel();
+        let (placed_tx, placed) = mpsc::channel();
+        let cursor = Cursor::default();
+        let (reply_tx, replies) = mpsc::channel();
+        let drag = Drag::new(
+            beginner.sink().clone(),
+            LateHost {
+                put,
+                placed: placed_tx,
+                cursor: cursor.clone(),
+            },
+            replying(reply_tx, mpsc::channel().0),
+        )
+        .removing(Arc::new(|_, _| {}))
+        .apart(&beginner);
+        Apart {
+            ctl: DragCtl::start(drag).unwrap(),
+            beginner,
+            calls,
+            began,
+            go,
+            injected,
+            placed,
+            cursor,
+            replies,
+        }
+    }
+
+    impl Apart {
+        /// A button made at `x`, held back.
+        fn held(&self, c: Cmd, x: i32) {
+            *lock(&self.cursor) = spot(x);
+            assert_eq!(self.ctl.cmd(c), None, "{c:?} at {x}");
+        }
+
+        fn placed(&self) -> Vec<Option<(Cmd, Option<Spot>)>> {
+            self.placed.try_iter().collect()
+        }
+
+        /// `DragFiles` and the press; returns with `begin` going on.
+        fn begin(&self) {
+            self.ctl.files(42, &names(), Some(&dir()));
+            assert_eq!(self.ctl.cmd(DOWN), None);
+            self.began.recv_timeout(THREAD_WAIT).unwrap();
+        }
+
+        /// Waits until the beginner is done with what it was given.
+        fn settled(&self) {
+            let deadline = Instant::now() + THREAD_WAIT;
+            loop {
+                let going = lock(&self.ctl.shared.drag).beginning.is_some();
+                let free = self.beginner.sink.try_lock().is_ok();
+                if free && !going {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "still beginning");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        fn injected(&self) -> Vec<(Cmd, bool)> {
+            self.injected.try_iter().collect()
+        }
+
+        fn ended(&self) -> Vec<&'static str> {
+            let calls = lock(&self.calls);
+            calls
+                .iter()
+                .map(|c| match c {
+                    Call::Begin(_) => "begin",
+                    Call::Streamed(..) => "streamed",
+                    Call::Cancel => "cancel",
+                    Call::Dropped => "dropped",
+                })
+                .collect()
+        }
+    }
+
+    const KEY: Cmd = Cmd::Key {
+        code: 30,
+        down: true,
+    };
+    const ESC: Cmd = Cmd::Key {
+        code: KEY_ESC,
+        down: true,
+    };
+    const RIGHT_DOWN: Cmd = Cmd::Button {
+        button: BUTTON_RIGHT,
+        down: true,
+    };
+
+    #[test]
+    fn input_goes_on_while_a_drag_begins_and_its_buttons_keep_their_order() {
+        let a = apart(false, true);
+        let started = Instant::now();
+        a.begin();
+        assert_eq!(a.ctl.cmd(KEY), Some(KEY));
+        assert_eq!(a.ctl.cmd(Cmd::Other), Some(Cmd::Other));
+        assert_eq!(a.ctl.cmd(UP), None);
+        assert!((a.ctl.watcher())(&received(42)));
+        assert!(started.elapsed() < THREAD_WAIT / 2);
+        assert!(a.injected().is_empty(), "the press waits for the window");
+        a.go.send(Ok(())).unwrap();
+        a.settled();
+        assert_eq!(a.injected(), [(DOWN, false), (UP, true)]);
+        assert_eq!(a.ended(), ["begin", "dropped"]);
+        assert!(a.ctl.idle());
+        assert!(a.replies.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_streamed_drag_let_go_of_while_it_begins_drops_once_begun() {
+        let a = apart(true, true);
+        let coming = Finished::Receiving {
+            id: 42,
+            entries: entries(7),
+            got: 0,
+            total: 7,
+        };
+        assert!(!(a.ctl.watcher())(&coming));
+        a.begin();
+        assert_eq!(a.ctl.cmd(UP), None);
+        a.go.send(Ok(())).unwrap();
+        a.settled();
+        assert_eq!(a.injected(), [(DOWN, false), (UP, true)]);
+        assert_eq!(a.ended(), ["streamed", "dropped"]);
+        assert!((a.ctl.watcher())(&received(42)), "the drop reads it");
+
+        // Not streamed after all: its drop waits for the files.
+        assert!(!(a.ctl.watcher())(&Finished::Receiving {
+            id: 43,
+            entries: entries(7),
+            got: 0,
+            total: 7,
+        }));
+        a.ctl.files(43, &names(), Some(&dir()));
+        assert_eq!(a.ctl.cmd(DOWN), None);
+        assert_eq!(a.ctl.cmd(UP), None);
+        a.go.send(Err("no mount".into())).unwrap();
+        a.go.send(Ok(())).unwrap();
+        a.settled();
+        assert_eq!(a.injected(), [(DOWN, false)]);
+        assert!((a.ctl.watcher())(&received(43)));
+        assert_eq!(a.injected(), [(UP, false)]);
+        assert_eq!(a.ended()[2..], ["begin", "dropped"]);
+    }
+
+    #[test]
+    fn a_drag_called_off_while_it_begins_leaves_no_button_down() {
+        // How it ends, whether the button is up by then, and whether the
+        // server is told.
+        let ends: [(&str, bool, bool); 7] = [
+            ("escape", false, true),
+            ("escape", true, true),
+            ("leave", false, true),
+            ("leave", true, true),
+            ("disconnected", false, false),
+            ("server", true, false),
+            ("late", false, true),
+        ];
+        for (how, up, told) in ends {
+            let a = apart(false, true);
+            a.begin();
+            if up {
+                assert_eq!(a.ctl.cmd(UP), None, "{how}");
+            }
+            match how {
+                "escape" => assert_eq!(a.ctl.cmd(ESC), Some(ESC)),
+                "leave" => assert_eq!(a.ctl.cmd(Cmd::Leave), Some(Cmd::Leave)),
+                "disconnected" => {
+                    assert_eq!(a.ctl.cmd(Cmd::Disconnected), Some(Cmd::Disconnected));
+                }
+                "server" => a.ctl.server_cancel(42),
+                _ => {
+                    let until = lock(&a.ctl.shared.drag).deadline().unwrap();
+                    a.ctl.shared.with(|d| d.tick(until));
+                }
+            }
+            assert_eq!(a.replies.try_recv().is_ok(), told, "{how}");
+            if !up && matches!(how, "escape" | "late") {
+                assert_eq!(a.ctl.cmd(UP), None, "{how}: its press did not go in");
+            }
+            assert!(a.injected().is_empty(), "{how}");
+            // The next click goes in whole, the old drag still beginning.
+            assert_eq!(a.ctl.cmd(DOWN), Some(DOWN), "{how}");
+            assert_eq!(a.ctl.cmd(UP), Some(UP), "{how}");
+            a.go.send(Ok(())).unwrap();
+            a.settled();
+            assert!(a.injected().is_empty(), "{how}");
+            assert_eq!(a.ended(), ["begin", "cancel"], "{how}");
+            // And so does the next drag.
+            a.begin();
+            a.go.send(Ok(())).unwrap();
+            a.settled();
+            assert_eq!(a.injected(), [(DOWN, false)], "{how}");
+            assert_eq!(a.ended()[2..], ["begin"], "{how}");
+        }
+    }
+
+    #[test]
+    fn a_connection_closes_at_once_while_a_drag_begins() {
+        let a = apart(false, true);
+        a.begin();
+        let started = Instant::now();
+        drop(a.ctl);
+        assert!(started.elapsed() < THREAD_WAIT / 2);
+        a.go.send(Ok(())).unwrap();
+        let deadline = Instant::now() + THREAD_WAIT;
+        while lock(&a.calls).len() < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(lock(&a.calls).last(), Some(&Call::Cancel));
+        assert!(a.injected.try_iter().next().is_none());
+    }
+
+    #[test]
+    fn a_drag_that_fails_to_begin_keeps_its_press_and_button_up_out() {
+        let a = apart(false, true);
+        a.begin();
+        assert_eq!(a.ctl.cmd(RIGHT_DOWN), None);
+        assert_eq!(a.ctl.cmd(UP), None);
+        a.go.send(Err("no window".into())).unwrap();
+        a.settled();
+        assert_eq!(a.injected(), [(RIGHT_DOWN, true)]);
+        assert_eq!(
+            a.replies.try_recv().unwrap(),
+            Msg::DragCancel { transfer_id: 42 }
+        );
+        assert!(a.ended().is_empty());
+        assert!(a.ctl.idle());
+
+        // The button-up comes after it failed.
+        a.begin();
+        a.go.send(Err("no window".into())).unwrap();
+        a.settled();
+        assert_eq!(a.ctl.cmd(UP), None);
+        assert!(a.injected().is_empty());
+        assert!(a.ctl.idle());
+    }
+
+    #[test]
+    fn a_sink_that_takes_the_press_first_gets_it_first_and_the_button_up_after() {
+        let a = apart(false, false);
+        a.begin();
+        assert_eq!(a.injected(), [(DOWN, false)]);
+        assert_eq!(a.ctl.cmd(UP), None);
+        assert_eq!(a.ctl.cmd(KEY), Some(KEY));
+        assert!(a.injected().is_empty());
+        a.go.send(Err("slow".into())).unwrap();
+        a.settled();
+        assert_eq!(a.injected(), [(UP, true)]);
+        assert!(a.ctl.idle());
+    }
+
+    fn spot(x: i32) -> Option<Spot> {
+        Some(Spot {
+            x,
+            y: 0,
+            frac: (0, 0),
+        })
+    }
+
+    #[test]
+    fn each_button_held_back_goes_in_where_it_was_made() {
+        const RIGHT_UP: Cmd = Cmd::Button {
+            button: BUTTON_RIGHT,
+            down: false,
+        };
+        let clicks = [
+            (UP, 20),
+            (RIGHT_DOWN, 300),
+            (RIGHT_UP, 310),
+            (DOWN, 500),
+            (UP, 510),
+        ];
+        let all: Vec<_> = clicks.iter().map(|&(c, x)| Some((c, spot(x)))).collect();
+        // Begun, failed, called off: the first button-up goes with its
+        // press.
+        for how in ["begun", "failed", "escape"] {
+            let a = apart(false, true);
+            assert!(!(a.ctl.watcher())(&received(42)));
+            a.begin();
+            for (c, x) in clicks {
+                a.held(c, x);
+            }
+            *lock(&a.cursor) = spot(800);
+            assert!(a.placed().is_empty(), "{how}");
+            match how {
+                "begun" => a.go.send(Ok(())).unwrap(),
+                "failed" => a.go.send(Err("no window".into())).unwrap(),
+                _ => {
+                    assert_eq!(a.ctl.cmd(ESC), Some(ESC));
+                    a.go.send(Ok(())).unwrap();
+                }
+            }
+            a.settled();
+            let mut want = all[usize::from(how != "begun")..].to_vec();
+            want.push(None);
+            assert_eq!(a.placed(), want, "{how}");
+        }
+    }
+
+    #[test]
+    fn a_button_held_back_before_the_files_are_known_keeps_its_place() {
+        // Then for the drag to begin too, or for its call-off.
+        for begins in [true, false] {
+            let a = apart(true, true);
+            a.ctl.files(42, &names(), Some(&dir()));
+            for (c, x) in [(DOWN, 10), (UP, 20), (DOWN, 500), (UP, 510)] {
+                a.held(c, x);
+            }
+            *lock(&a.cursor) = spot(800);
+            let mut want = vec![Some((UP, spot(20)))];
+            if begins {
+                assert!((a.ctl.watcher())(&Finished::Receiving {
+                    id: 42,
+                    entries: entries(7),
+                    got: 0,
+                    total: 7,
+                }));
+                a.began.recv_timeout(THREAD_WAIT).unwrap();
+                a.go.send(Ok(())).unwrap();
+                a.settled();
+                // Handed on to wait for the begin.
+                want.insert(0, None);
+            } else {
+                assert_eq!(a.ctl.cmd(ESC), Some(ESC));
+                want.insert(0, Some((DOWN, spot(10))));
+            }
+            want.extend([Some((DOWN, spot(500))), Some((UP, spot(510))), None]);
+            assert_eq!(a.placed(), want, "begins {begins}");
+        }
     }
 }

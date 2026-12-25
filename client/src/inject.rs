@@ -312,6 +312,16 @@ impl From<Pos> for (i32, i32) {
     }
 }
 
+impl From<Pos> for Spot {
+    fn from(p: Pos) -> Spot {
+        Spot {
+            x: p.x,
+            y: p.y,
+            frac: p.frac,
+        }
+    }
+}
+
 impl From<Motion> for Pos {
     fn from(m: Motion) -> Pos {
         Pos {
@@ -476,6 +486,11 @@ impl Order {
             path.extend(self.recent.back().map(|&m| Pos::from(m)));
         }
         self.at = path.last().copied().or(self.at);
+    }
+
+    /// Where the cursor was put last, as far as this knows.
+    pub fn at(&self) -> Option<Pos> {
+        self.at
     }
 
     /// The cursor entered or left: it is not where a motion put it, and the

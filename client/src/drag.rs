@@ -2,15 +2,17 @@
 //! system, and the injector and log the drag core ([`dnd::sink::Drag`])
 //! works through.
 
+use std::cell::Cell;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use dnd::sink::{Command, DragSink, Host, Input, Lease, Remove};
 
 use crate::drag_out::OwnDrags;
-use crate::inject::{Cmd, CmdSender};
+use crate::inject::{Cmd, CmdSender, DirectMotion, Order, Pos, lock_order, queue_commands};
+use proto::Spot;
 
 fn log(msg: impl AsRef<str>) {
     eprintln!("{} client: {}", crate::APP, msg.as_ref());
@@ -128,11 +130,49 @@ pub(crate) struct DragHost {
     pub cmds: CmdSender,
     pub own: OwnDrags,
     pub count: Arc<DragCount>,
+    pub direct: Option<Arc<dyn DirectMotion>>,
+    pub order: Arc<Mutex<Order>>,
+    /// The cursor was put where a button held back was made, and is to go
+    /// back.
+    pub moved: Cell<bool>,
+}
+
+impl DragHost {
+    /// Puts in what `decide` queues, at once for the motions beside it.
+    fn put(&self, decide: &mut dyn FnMut(&mut Order, &mut Vec<Cmd>)) {
+        let mut now = Vec::new();
+        match &self.direct {
+            Some(d) => d.commands(&self.order, &self.cmds, &mut now, decide),
+            None => queue_commands(&self.order, &self.cmds, &mut now, decide),
+        };
+    }
 }
 
 impl Host for DragHost {
     fn button(&self, button: u8, down: bool) {
         self.cmds.button(button, down);
+    }
+
+    fn place(&self) -> Option<Spot> {
+        lock_order(&self.order).at().map(Spot::from)
+    }
+
+    /// Where the user made it, for a drop or a click to land there.
+    fn late_button(&self, button: u8, down: bool, at: Option<Spot>) {
+        self.put(&mut |o, now| {
+            let at = at.map(Pos::from);
+            if self.moved.get() || o.at() != at {
+                now.extend(at.map(Cmd::Motion));
+                self.moved.set(self.moved.get() || at.is_some());
+            }
+            now.push(Cmd::Button { button, down });
+        });
+    }
+
+    fn late_over(&self) {
+        if self.moved.take() {
+            self.put(&mut |o, now| now.extend(o.at().map(Cmd::Motion)));
+        }
     }
 
     fn log(&self, args: fmt::Arguments<'_>) {
@@ -228,6 +268,95 @@ mod tests {
                     button: BUTTON_LEFT,
                     down: false,
                 },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_button_put_in_late_goes_in_where_it_was_made_and_the_cursor_back() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let order: Arc<Mutex<Order>> = Arc::default();
+        let nothing = crate::drag_out::System {
+            source: Box::new(|| None),
+            monitors: Box::new(Vec::new),
+            sink_dirs: Box::new(|_| Vec::new()),
+            local: Box::new(|| None),
+        };
+        let out = crate::drag_out::DragOut::new(nothing, Box::new(|_| {}));
+        let host = DragHost {
+            cmds: tx.into(),
+            own: out.own_drags(),
+            count: Arc::default(),
+            direct: None,
+            order: order.clone(),
+            moved: Cell::default(),
+        };
+        let button = |button, down| Cmd::Button { button, down };
+        let motion = |x| Cmd::Motion(Pos::new(x, 0));
+        let made = |b, down, x| {
+            let at = Spot {
+                x,
+                y: 0,
+                frac: (0, 0),
+            };
+            let mut o = order.lock().unwrap();
+            o.before_button((b, down, 1), at, 0, &[], &mut Vec::new());
+            o.after_button(&mut Vec::new());
+            drop(o);
+            let place = host.place();
+            assert_eq!(place, Some(at));
+            place
+        };
+        let got = || rx.try_iter().collect::<Vec<_>>();
+        assert_eq!(host.place(), None);
+        host.late_button(BUTTON_LEFT, false, None);
+        host.late_over();
+        assert_eq!(got(), [button(BUTTON_LEFT, false)], "not known where");
+
+        let up = made(BUTTON_LEFT, false, 20);
+        host.late_button(BUTTON_LEFT, false, up);
+        host.late_over();
+        assert_eq!(got(), [button(BUTTON_LEFT, false)], "the cursor is there");
+
+        let right = made(BUTTON_RIGHT, true, 300);
+        let right_up = made(BUTTON_RIGHT, false, 310);
+        let down = made(BUTTON_LEFT, true, 500);
+        let again = made(BUTTON_LEFT, false, 510);
+        // The cursor goes on by motions.
+        let on = proto::Motion {
+            seq: 1,
+            index: 1,
+            t_us: 0,
+            x: 800,
+            y: 0,
+            frac: (0, 0),
+            held: false,
+            count: 1,
+        };
+        let mut path = Vec::new();
+        order.lock().unwrap().moved(&[on], &mut path);
+        assert_eq!(path, [Pos::new(800, 0)]);
+        host.late_button(BUTTON_LEFT, false, up);
+        host.late_button(BUTTON_RIGHT, true, right);
+        host.late_button(BUTTON_RIGHT, false, right_up);
+        host.late_button(BUTTON_LEFT, true, down);
+        host.late_button(BUTTON_LEFT, false, again);
+        host.late_over();
+        host.late_over();
+        assert_eq!(
+            got(),
+            [
+                motion(20),
+                button(BUTTON_LEFT, false),
+                motion(300),
+                button(BUTTON_RIGHT, true),
+                motion(310),
+                button(BUTTON_RIGHT, false),
+                motion(500),
+                button(BUTTON_LEFT, true),
+                motion(510),
+                button(BUTTON_LEFT, false),
+                motion(800),
             ]
         );
     }

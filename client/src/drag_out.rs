@@ -1950,6 +1950,9 @@ mod tests {
             cmds: tx.into(),
             own: r.out.own_drags(),
             count: count.clone(),
+            direct: None,
+            order: Arc::default(),
+            moved: Default::default(),
         };
         let mut core = Drag::new(
             Arc::new(Mutex::new(Box::new(sink.clone()))),

@@ -99,6 +99,8 @@ pub fn format_uri_list(paths: &[PathBuf]) -> String {
 /// What `cancel` tells the drag thread.
 enum Cmd {
     Cancel,
+    /// The button-down went in.
+    Pressed,
     /// The files are in: a drop that waits goes.
     Ready,
 }
@@ -260,6 +262,12 @@ impl DragSink for X11Sink {
         }
     }
 
+    fn pressed(&mut self, _button: u8) {
+        if let Some(tx) = &self.cmds {
+            let _ = tx.send(Cmd::Pressed);
+        }
+    }
+
     fn files_in(&mut self) {
         if let Some(tx) = &self.cmds {
             let _ = tx.send(Cmd::Ready);
@@ -411,6 +419,8 @@ struct Drag {
     atoms: Atoms,
     list: Vec<u8>,
     phase: Phase,
+    /// The button-down went in, though it may still be on its way here.
+    pressed: bool,
     /// The button that started the drag.
     button: u8,
     target: Option<Target>,
@@ -470,6 +480,7 @@ impl Drag {
             atoms,
             list: format_uri_list(&paths).into_bytes(),
             phase: Phase::Armed,
+            pressed: false,
             button: 0,
             target: None,
             accepted: false,
@@ -640,6 +651,7 @@ impl Drag {
         loop {
             match cmds.try_recv() {
                 Ok(Cmd::Cancel) => self.cancel(&mut since),
+                Ok(Cmd::Pressed) => self.pressed = true,
                 Ok(Cmd::Ready) => {
                     self.ready = true;
                     if let Phase::Waiting(time) = self.phase {
@@ -786,10 +798,11 @@ impl Drag {
             self.took(false);
         }
         match self.phase {
-            Phase::Armed => {
-                // No button yet: nothing to undo but the window.
-                self.phase = Phase::Cancelled;
-            }
+            // The button-down is on its way: its button-up is not to drop.
+            Phase::Armed if self.pressed => self.phase = Phase::Cancelled,
+            // None comes: the window goes at once, or it would take the next
+            // click.
+            Phase::Armed => self.phase = Phase::Done,
             Phase::Dragging => {
                 self.leave();
                 self.phase = Phase::Cancelled;
@@ -1052,5 +1065,72 @@ mod tests {
         assert_eq!(held_button(1 << 10), Some(3));
         assert_eq!(held_button(1 << 9 | 1 << 10), Some(2));
         assert_eq!(held_button(1 << 8 | 1 << 10 | 4), Some(1));
+    }
+
+    /// Needs an X server of its own (`DISPLAY`), whose pointer it moves and
+    /// clicks with.
+    #[test]
+    #[ignore]
+    fn a_drag_called_off_before_its_press_takes_no_click_and_after_it_the_button_up() {
+        let (c, screen) = RustConnection::connect(None).unwrap();
+        let root = c.setup().roots[screen].root;
+        let win = c.generate_id().unwrap();
+        c.create_window(
+            0,
+            win,
+            root,
+            0,
+            0,
+            400,
+            400,
+            0,
+            xproto::WindowClass::INPUT_OUTPUT,
+            0,
+            &xproto::CreateWindowAux::new()
+                .override_redirect(1)
+                .event_mask(xproto::EventMask::BUTTON_PRESS | xproto::EventMask::BUTTON_RELEASE),
+        )
+        .unwrap();
+        c.map_window(win).unwrap();
+        c.xtest_fake_input(xproto::MOTION_NOTIFY_EVENT, 0, 0, root, 100, 100, 0)
+            .unwrap();
+        c.get_input_focus().unwrap().reply().unwrap();
+        let button = |down| {
+            let kind = if down {
+                xproto::BUTTON_PRESS_EVENT
+            } else {
+                xproto::BUTTON_RELEASE_EVENT
+            };
+            c.xtest_fake_input(kind, 1, 0, root, 0, 0, 0).unwrap();
+            c.flush().unwrap();
+        };
+        let heard = || {
+            thread::sleep(Duration::from_millis(200));
+            let mut n = 0;
+            while let Some(e) = c.poll_for_event().unwrap() {
+                n += i32::from(matches!(
+                    e,
+                    XEvent::ButtonPress(_) | XEvent::ButtonRelease(_)
+                ));
+            }
+            n
+        };
+        for pressed in [false, true] {
+            let mut sink = X11Sink::new(|a| eprintln!("{a}"));
+            sink.begin(vec!["/tmp/x".into()]).unwrap();
+            if pressed {
+                button(true);
+                sink.pressed(1);
+            }
+            sink.cancel();
+            thread::sleep(Duration::from_millis(100));
+            if pressed {
+                button(false);
+                assert_eq!(heard(), 0, "the drag's own click");
+            }
+            button(true);
+            button(false);
+            assert_eq!(heard(), 2, "the next click, pressed {pressed}");
+        }
     }
 }

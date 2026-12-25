@@ -62,11 +62,29 @@ const MK_BUTTONS: u32 = MK_LBUTTON | MK_RBUTTON | MK_MBUTTON;
 /// before it gives up (cancels): the drop source must see a button held
 /// before a release means "drop". The grip waits as long for the press.
 const ARM_WAIT: Duration = Duration::from_secs(2);
+/// Longest `begin` waits for the grip to be under the cursor: making it asks
+/// OLE and the shell, which may hang on a program that does not answer.
+#[cfg(windows)]
+const BEGIN_WAIT: Duration = Duration::from_secs(5);
 /// Width and height of the grip, in pixels, centred on the cursor, when the
 /// monitor the cursor is on cannot be had.
 const GRIP: i32 = 64;
 /// The count badge of the drag image, `0xRRGGBB`: Windows' own blue.
 const BADGE: u32 = 0x0078d7;
+
+/// The thread of a drag that did not start in time: while it hangs, none
+/// other is started, or they would add up with every drag tried.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct Hung(Option<std::thread::JoinHandle<()>>);
+
+#[cfg(any(windows, test))]
+impl Hung {
+    fn still(&mut self) -> bool {
+        self.0.take_if(|t| t.is_finished());
+        self.0.is_some()
+    }
+}
 
 /// The number on the drag image of `items` items; none for one.
 fn count_text(items: usize) -> Option<String> {
@@ -179,7 +197,7 @@ mod imp {
     use std::ptr::{null, null_mut};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-    use std::sync::mpsc;
+    use std::sync::mpsc::{self, RecvTimeoutError};
     use std::thread::{self, JoinHandle};
     use std::time::Instant;
 
@@ -217,7 +235,9 @@ mod imp {
     };
     use windows_sys::core::{BOOL, GUID, HRESULT};
 
-    use super::{ARM_WAIT, GRIP, Hold, Served, Step, count_text, over, pill, served};
+    use super::{
+        ARM_WAIT, BEGIN_WAIT, GRIP, Hold, Hung, Served, Step, count_text, over, pill, served,
+    };
     use crate::Log;
     use crate::sink::{DragSink, KEPT_AFTER_DROP, Kept, Landing, Lease, Taking};
     use crate::stream::{Feed, State};
@@ -268,6 +288,7 @@ mod imp {
     pub struct WinSink {
         /// The drag going on: its cancel flag and thread.
         current: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
+        hung: Hung,
         /// Where the thread of the drag begun last keeps its lease.
         kept: Option<Arc<Kept>>,
         /// What the target under the cursor said last of the drag begun
@@ -280,6 +301,7 @@ mod imp {
         pub fn new(log: Log) -> WinSink {
             WinSink {
                 current: None,
+                hung: Hung::default(),
                 kept: None,
                 taking: None,
                 log,
@@ -289,6 +311,9 @@ mod imp {
 
     impl WinSink {
         fn start(&mut self, offer: Offer) -> Result<(), String> {
+            if self.hung.still() {
+                return Err("the drag before it still hangs as it starts".into());
+            }
             if let Some((cancelled, thread)) = self.current.take() {
                 // A drag before this one may still be finishing its drop (the
                 // target copies before `DoDragDrop` returns); it ends alone.
@@ -312,7 +337,7 @@ mod imp {
                     done.done();
                 })
                 .map_err(|e| format!("starting the drag thread: {e}"))?;
-            match rx.recv() {
+            match rx.recv_timeout(BEGIN_WAIT) {
                 Ok(Ok(())) => {
                     self.current = Some((cancelled, thread));
                     self.kept = Some(kept);
@@ -323,7 +348,16 @@ mod imp {
                     let _ = thread.join();
                     Err(e)
                 }
-                Err(_) => {
+                Err(RecvTimeoutError::Timeout) => {
+                    // It ends alone, without the grip, once it gets on.
+                    cancelled.store(true, Ordering::SeqCst);
+                    self.hung = Hung(Some(thread));
+                    Err(format!(
+                        "the drag did not start in {} s",
+                        BEGIN_WAIT.as_secs()
+                    ))
+                }
+                Err(RecvTimeoutError::Disconnected) => {
                     let _ = thread.join();
                     Err("the drag thread ended".into())
                 }
@@ -616,6 +650,10 @@ mod imp {
                 return;
             }
         };
+        if cancelled.load(Ordering::SeqCst) {
+            unsafe { OleUninitialize() };
+            return;
+        }
         let grip = match show_grip() {
             Ok(g) => g,
             Err(e) => {
@@ -1161,6 +1199,22 @@ mod tests {
             Some(Served::Ended),
             "the target's word first"
         );
+    }
+
+    #[test]
+    fn a_drag_thread_hangs_until_it_ends() {
+        let mut hung = Hung::default();
+        assert!(!hung.still());
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        hung.0 = Some(std::thread::spawn(move || wait.recv().unwrap_or(())));
+        assert!(hung.still());
+        assert!(hung.still(), "asked again");
+        drop(go);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while hung.still() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!hung.still());
     }
 
     #[test]
