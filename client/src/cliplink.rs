@@ -357,6 +357,16 @@ fn let_go(mount: Option<Mount>) {
     }
 }
 
+/// Unmounts `mount`, which the clipboard did not take, on a thread of its
+/// own: the system may hold an unmount up for seconds, and what is copied
+/// next waits for this thread. In place if no thread can be started.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn take_down(mount: Mount) {
+    let _ = thread::Builder::new()
+        .name("clip-unmount".into())
+        .spawn(move || drop(mount));
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Inner {
     /// Mounts `feed` under `root` and puts its paths on the clipboard.
@@ -386,12 +396,12 @@ impl Inner {
         };
         let paths = listed(&mount);
         let fp = clip::fingerprint(&paths);
-        // Dropping the mount unmounts it.
         match self.put(paths, fp, here, true) {
             Ok(true) => {}
             Ok(false) => {
                 let changed = lock(&self.incoming).here != here;
                 let why = if changed { COPIED_SINCE } else { HELD_BY_READ };
+                take_down(mount);
                 answer.give(Err(why.into()));
                 return;
             }
@@ -400,6 +410,7 @@ impl Inner {
                     self.mounts_refused.store(true, Ordering::Release);
                     (self.releaser())();
                 }
+                take_down(mount);
                 answer.give(Err(e.to_string()));
                 return;
             }
