@@ -1285,32 +1285,32 @@ struct Injecting<'a> {
     direct: Option<&'a dyn DirectMotion>,
     order: &'a Mutex<Order>,
     pointer: &'a Pointer,
-    /// Kept from button to button.
+    /// Kept from press to press.
     now: Vec<Cmd>,
     path: Vec<Pos>,
 }
 
 impl Injecting<'_> {
-    /// Puts in the motions `decide` puts into the path, then `button`, then
+    /// Puts in the motions `decide` puts into the path, then `press`, then
     /// those of a second call (see [`DirectMotion::commands`]). False when
     /// the injector is gone.
     fn put(
         &mut self,
-        button: Option<Cmd>,
+        press: Option<Cmd>,
         mut decide: impl FnMut(&mut Order, &mut Vec<Pos>),
     ) -> bool {
         let (path, pointer) = (&mut self.path, self.pointer);
         let decide = &mut |o: &mut Order, now: &mut Vec<Cmd>| {
             now.clear();
-            for button in [button, None] {
+            for press in [press, None] {
                 path.clear();
                 decide(o, path);
                 now.extend(path.iter().map(|&p| Cmd::Motion(p)));
                 if let Some(p) = path.last() {
                     pointer.moved(p.x, p.y);
                 }
-                let Some(button) = button else { break };
-                now.push(button);
+                let Some(press) = press else { break };
+                now.push(press);
             }
         };
         match self.direct {
@@ -1321,7 +1321,9 @@ impl Injecting<'_> {
 
     fn command(&mut self, c: Cmd) -> bool {
         match c {
-            Cmd::Button { .. } => self.put(Some(c), |_, _| {}),
+            Cmd::Button { .. } | Cmd::Key { .. } | Cmd::Wheel { .. } => {
+                self.put(Some(c), |_, _| {})
+            }
             Cmd::Enter { .. } | Cmd::Leave | Cmd::Disconnected | Cmd::Kept => {
                 // Queued with `order` locked: a motion comes before or after
                 // both.
@@ -3947,6 +3949,72 @@ mod tests {
         while conn.recv().unwrap() != (Msg::Pong { t_us: 9 }) {}
         println!("took {} ms", since.elapsed().as_millis());
         stop.send(Event::Stop).unwrap();
+        assert!(client.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn keys_and_the_wheel_go_in_without_the_injector_thread_in_order() {
+        use crate::inject::{Shared, cmd_channel};
+        let (listener, _udp) = loopback_ports();
+        let addr = listener.local_addr().unwrap();
+        let (cmd_tx, cmd_rx) = cmd_channel();
+        let shared = Arc::new(Shared::new(Log(Vec::new()), &cmd_rx));
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let cfg = ClientConfig {
+            server: addr,
+            secret: "pw".into(),
+            trust: pinned(),
+            name: "test-desk".into(),
+        };
+        let client = {
+            let (ev_tx, shared) = (ev_tx.clone(), shared.clone());
+            thread::spawn(move || {
+                let inj = InjectorHandle {
+                    cmds: cmd_tx,
+                    direct: Some(shared as Arc<dyn DirectMotion>),
+                    clip: None,
+                };
+                serve(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx)
+            })
+        };
+        let mut conn = accept(&listener);
+        let key = |down| Msg::Key { code: 29, down };
+        let button = |down| Msg::Button {
+            button: BUTTON_LEFT,
+            down,
+        };
+        let sent = [
+            key(true),
+            button(true),
+            button(false),
+            Msg::Wheel { dx: 0, dy: 120 },
+            key(false),
+        ];
+        let want: Vec<Cmd> = sent.iter().filter_map(command_of).collect();
+        let mut say = |msgs: &[Msg]| {
+            for m in msgs.iter().chain([&Msg::Ping { t_us: 9 }]) {
+                conn.send(m).unwrap();
+            }
+            while conn.recv().unwrap() != (Msg::Pong { t_us: 9 }) {}
+        };
+        say(&sent);
+        let since = Instant::now();
+        while !proto::prio::threads()
+            .iter()
+            .any(|(n, _)| *n == "control in")
+        {
+            assert!(since.elapsed() < Duration::from_secs(10), "not raised");
+            thread::sleep(Duration::from_millis(5));
+        }
+        // No injector thread runs here.
+        assert_eq!(shared.lock().0, want);
+        assert_eq!(cmd_rx.try_iter().next(), None);
+        // Behind one that waits for that thread, they wait too.
+        say(&[&[Msg::Leave], &sent[..]].concat());
+        assert_eq!(shared.lock().0, want);
+        let queued: Vec<Cmd> = cmd_rx.try_iter().collect();
+        assert_eq!(queued, [&[Cmd::Leave], &want[..]].concat());
+        ev_tx.send(Event::Stop).unwrap();
         assert!(client.join().unwrap().is_ok());
     }
 

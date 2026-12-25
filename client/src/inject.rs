@@ -985,7 +985,7 @@ impl<T> Shared<T> {
 }
 
 /// How long the control thread waits for the injector to be free: longer
-/// than an injection usually takes. A button that finds it kept longer goes
+/// than an injection usually takes. What finds it kept longer goes
 /// through the queue, and what comes after it too until that is empty.
 const LOCK_WAIT: Duration = Duration::from_millis(1);
 
