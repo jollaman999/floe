@@ -2169,18 +2169,22 @@ mod motion_tests {
         let (calls, set) = timer(true);
         let (mut out, _client) = motion_out_with(sock.local_addr().unwrap(), set);
         out.send(5, 7, (0, 0));
-        wait_for_re_send(&out, RESEND_AFTER.len() - 1);
+        assert!(wait_for_re_send(&out, RESEND_AFTER.len() - 1));
         assert_eq!(*lock(&calls), [true, false]);
     }
 
     /// Waits until the thread of `out` waits for re-send `n` (from 0) of the
-    /// last position.
-    fn wait_for_re_send(out: &MotionOut, n: usize) {
+    /// last position; false when this thread was held up past that.
+    fn wait_for_re_send(out: &MotionOut, n: usize) -> bool {
         let until = Instant::now() + Duration::from_secs(10);
         loop {
             let p = lock(&out.shared.pending);
+            let over = p.idle && p.queue.is_empty() && p.last.is_none();
+            if over || p.last.is_some_and(|(_, _, sent)| sent > n) {
+                return false;
+            }
             if p.until.is_some() && p.last.is_some_and(|(_, _, sent)| sent == n) {
-                return;
+                return true;
             }
             drop(p);
             assert!(Instant::now() < until, "re-send {n} never due");
@@ -2202,9 +2206,15 @@ mod motion_tests {
                 // The least of a few: a busy machine may hold any one up.
                 let mut least = Duration::MAX;
                 for x in 0..5 {
-                    out.send(2 * x, 7, (0, 0));
-                    out.flush();
-                    wait_for_re_send(&out, n);
+                    let until = Instant::now() + Duration::from_secs(20);
+                    for y in 7.. {
+                        out.send(2 * x, y, (0, 0));
+                        out.flush();
+                        if wait_for_re_send(&out, n) {
+                            break;
+                        }
+                        assert!(Instant::now() < until, "re-send {n} never caught");
+                    }
                     out.send(2 * x + 1, 7, (0, 0));
                     out.flush();
                     let mut at = Vec::new();
@@ -2228,7 +2238,7 @@ mod motion_tests {
     #[test]
     fn a_position_goes_out_again_at_once() {
         let sock = client_socket(Duration::from_secs(5));
-        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let (mut out, client) = motion_out_with(sock.local_addr().unwrap(), timer_period);
         let mut rx = client.motion_receiver(sock);
         // The least of a few: a busy machine may hold any one up.
         let mut least = Duration::MAX;
@@ -2243,7 +2253,9 @@ mod motion_tests {
             }
             least = least.min(Duration::from_micros(at[1].wrapping_sub(at[0]).into()));
         }
-        assert!(least < Duration::from_micros(3800), "{least:?}");
+        // Windows wakes it on a tick of the 1 ms timer.
+        let most = Duration::from_micros(if cfg!(windows) { 6000 } else { 3800 });
+        assert!(least < most, "{least:?}");
     }
 
     #[test]
