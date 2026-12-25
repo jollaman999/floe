@@ -514,7 +514,8 @@ unsafe fn ask_focused_app(source: CFTypeRef) -> bool {
         if flatten(source, &mut flat) == 0 || flat.is_null() {
             return false;
         }
-        let key = CFStringCreateWithCString(null(), c"tsmInputSourceSelectedInpSrcKey".as_ptr(), UTF8);
+        let key =
+            CFStringCreateWithCString(null(), c"tsmInputSourceSelectedInpSrcKey".as_ptr(), UTF8);
         let request = CFDictionaryCreate(
             null(),
             &key,
@@ -554,7 +555,9 @@ unsafe fn ask_focused_app(source: CFTypeRef) -> bool {
         CFRelease(port);
         CFRelease(data);
         if status != 0 && status != RECEIVE_TIMEOUT {
-            log(format!("cannot ask process {pid} to select the input source (error {status})"));
+            log(format!(
+                "cannot ask process {pid} to select the input source (error {status})"
+            ));
             return false;
         }
         true
@@ -783,7 +786,7 @@ impl Injector {
                             .press(b.number, (self.pos.x, self.pos.y), Instant::now())
                     } else {
                         self.buttons.remove(&code);
-                        self.clicks.current()
+                        self.clicks.release(b.number, (self.pos.x, self.pos.y))
                     };
                     let ty = if down { b.down } else { b.up };
                     let e = CGEventCreateMouseEvent(self.source, ty, self.pos, b.number);

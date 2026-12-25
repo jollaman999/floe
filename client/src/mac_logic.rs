@@ -181,16 +181,24 @@ impl Clicks {
         let again = matches!(self.last, Some((b, p, t))
             if b == button
                 && now.saturating_duration_since(t) <= MULTI_CLICK_TIME
-                && (p.0 - at.0).abs() <= MULTI_CLICK_DISTANCE
-                && (p.1 - at.1).abs() <= MULTI_CLICK_DISTANCE);
+                && Self::near(p, at));
         self.count = if again { self.count + 1 } else { 1 };
         self.last = Some((button, at, now));
         self.count
     }
 
-    /// The click count of the release that follows a press.
-    pub fn current(&self) -> i64 {
+    /// The click count of the release of `button` at `at` that follows a
+    /// press. Let go of elsewhere it was a drag, and the next press is no
+    /// second click.
+    pub fn release(&mut self, button: u32, at: (f64, f64)) -> i64 {
+        if matches!(self.last, Some((b, p, _)) if b == button && !Self::near(p, at)) {
+            self.last = None;
+        }
         self.count.max(1)
+    }
+
+    fn near(a: (f64, f64), b: (f64, f64)) -> bool {
+        (a.0 - b.0).abs() <= MULTI_CLICK_DISTANCE && (a.1 - b.1).abs() <= MULTI_CLICK_DISTANCE
     }
 }
 
@@ -553,15 +561,28 @@ mod tests {
     fn quick_presses_in_one_place_count_up() {
         let t = Instant::now();
         let mut c = Clicks::default();
-        assert_eq!(c.current(), 1);
+        assert_eq!(c.release(0, (10.0, 10.0)), 1);
         assert_eq!(c.press(0, (10.0, 10.0), t), 1);
+        assert_eq!(c.release(0, (12.0, 10.0)), 1);
         assert_eq!(c.press(0, (11.0, 9.0), t + Duration::from_millis(200)), 2);
-        assert_eq!(c.current(), 2);
+        assert_eq!(c.release(0, (11.0, 9.0)), 2);
         assert_eq!(c.press(0, (11.0, 9.0), t + Duration::from_millis(400)), 3);
         // Too late, too far, or another button: a new click.
         assert_eq!(c.press(0, (11.0, 9.0), t + Duration::from_millis(1000)), 1);
         assert_eq!(c.press(0, (30.0, 9.0), t + Duration::from_millis(1100)), 1);
         assert_eq!(c.press(1, (30.0, 9.0), t + Duration::from_millis(1200)), 1);
+    }
+
+    #[test]
+    fn a_press_after_a_drag_is_no_second_click() {
+        let t = Instant::now();
+        let mut c = Clicks::default();
+        assert_eq!(c.press(0, (10.0, 10.0), t), 1);
+        assert_eq!(c.release(0, (80.0, 10.0)), 1);
+        assert_eq!(c.press(0, (10.0, 10.0), t + Duration::from_millis(100)), 1);
+        // The release of another button says nothing of this one.
+        assert_eq!(c.release(1, (80.0, 10.0)), 1);
+        assert_eq!(c.press(0, (10.0, 10.0), t + Duration::from_millis(200)), 2);
     }
 
     #[test]
