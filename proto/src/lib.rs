@@ -60,6 +60,7 @@ pub mod prio;
 pub mod remote;
 pub mod sock;
 pub mod status;
+mod tail;
 mod trail;
 #[cfg(target_os = "linux")]
 pub mod wake;
@@ -78,6 +79,7 @@ pub use msg::{
     BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, DragExit, HelperNote,
     MAX_DRAG_EXITS, MAX_MONITORS, Monitor, Msg, WHEEL_DELTA,
 };
+pub use tail::{TAIL_AFTER, TAIL_EVERY, TAIL_PING, Tail};
 pub use trail::{BUTTON_COUNTS, Spot};
 
 /// Protocol version sent in the handshake and in `Hello` / `Welcome`. When it

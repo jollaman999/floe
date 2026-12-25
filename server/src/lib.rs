@@ -3234,6 +3234,11 @@ pub(crate) fn session(
             let mut joiner = ClipJoiner::new();
             loop {
                 let event = match reader.recv() {
+                    // Its place was behind another message ([`proto::Tail`]):
+                    // it asks and answers nothing.
+                    Ok(Msg::Ping { t_us } | Msg::Pong { t_us }) if t_us == proto::TAIL_PING => {
+                        continue;
+                    }
                     Ok(Msg::Pong { t_us }) => {
                         lock(&answers).pong(t_us);
                         if notes.load(Ordering::Acquire) {
@@ -3341,8 +3346,10 @@ pub(crate) fn session(
 /// Writes queued messages, the clipboard and pings until the session ends.
 ///
 /// Messages from the hub go first; the clipboard goes in parts between them,
-/// so a key never waits for more than [`proto::CLIP_WINDOW`] bytes of it. The
-/// client is gone once [`SILENCE_TIMEOUT`] passes without a byte from it.
+/// so a key never waits for more than [`proto::CLIP_WINDOW`] bytes of it. A
+/// key, a button or the like with nothing after it gets a ping behind it (see
+/// [`proto::Tail`]). The client is gone once [`SILENCE_TIMEOUT`] passes
+/// without a byte from it.
 fn pump(
     rx: &mpsc::Receiver<Event>,
     writer: &mut ConnWriter,
@@ -3357,15 +3364,21 @@ fn pump(
     let mut next_ping = started + every;
     let mut presses = 0;
     let mut out = ClipSender::new();
+    let mut tail = proto::Tail::default();
+    let mut fine = FineTimer::new(timer_period);
     loop {
+        // A millisecond is one only with the fine timer.
+        fine.hold(tail.due().is_some());
         let wait = if out.ready() {
             Duration::ZERO
         } else {
-            next_ping.saturating_duration_since(Instant::now())
+            let next = tail.due().map_or(next_ping, |at| at.min(next_ping));
+            next.saturating_duration_since(Instant::now())
         };
         match rx.recv_timeout(wait) {
             Ok(Event::Send(msg)) => {
                 writer.send(&msg)?;
+                tail.wrote(&msg, Instant::now());
                 presses += u64::from(Press::of(&msg).is_some());
             }
             Ok(Event::PingEvery(d)) => {
@@ -3386,6 +3399,7 @@ fn pump(
             Err(RecvTimeoutError::Timeout) => {
                 if let Some(m) = out.next() {
                     writer.send(&m)?;
+                    tail.wrote(&m, Instant::now());
                 }
             }
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
@@ -3402,8 +3416,13 @@ fn pump(
             }
             let t_us = started.elapsed().as_micros() as u64;
             lock(pulse).ping(t_us, now, presses);
-            writer.send(&Msg::Ping { t_us })?;
+            let ping = Msg::Ping { t_us };
+            writer.send(&ping)?;
+            tail.wrote(&ping, now);
             next_ping = now + every;
+        }
+        if let Some(ping) = tail.take(now) {
+            writer.send(&ping)?;
         }
     }
 }
@@ -7449,6 +7468,34 @@ mod tests {
                 proto::prio::threads().iter().any(|(n, _)| *n == name)
             });
         }
+    }
+
+    #[test]
+    fn a_ping_goes_right_behind_the_last_message_before_a_pause() {
+        let (addr, _server) = start(single(), fake_capture(Arc::default()), no_clipboard);
+        let mut client = connect(addr);
+        let tail = Msg::Ping {
+            t_us: proto::TAIL_PING,
+        };
+        assert_eq!(client.recv().unwrap(), tail);
+        // As an older client answers it. Then only the pings of the session.
+        client
+            .send(&Msg::Pong {
+                t_us: proto::TAIL_PING,
+            })
+            .unwrap();
+        for _ in 0..2 {
+            let m = client.recv().unwrap();
+            let Msg::Ping { t_us } = m else {
+                panic!("unexpected {m:?}");
+            };
+            assert_ne!(t_us, proto::TAIL_PING);
+            client.send(&Msg::Pong { t_us }).unwrap();
+        }
+        // One from a client asks for nothing either.
+        client.send(&tail).unwrap();
+        client.send(&Msg::Ping { t_us: 7 }).unwrap();
+        assert_eq!(next(&mut client), Msg::Pong { t_us: 7 });
     }
 
     #[test]

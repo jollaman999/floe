@@ -372,7 +372,8 @@ pub struct Order {
 /// How long the motions made after a button wait for it, when they come
 /// before it and another is down: put in, they would draw the stroke on past
 /// its end. It is right behind them unless it was lost and is sent again, a
-/// fifth of a second later; the cursor does not stand still for that.
+/// round trip later or, at worst, a fifth of a second and more; the cursor
+/// does not stand still for that.
 pub const BUTTON_WAIT: Duration = Duration::from_millis(10);
 
 impl Order {

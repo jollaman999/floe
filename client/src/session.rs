@@ -1546,6 +1546,13 @@ fn control_loop(
             }
             continue;
         }
+        // Its place was behind another message ([`proto::Tail`]): it asks
+        // and answers nothing.
+        if let Msg::Ping { t_us } | Msg::Pong { t_us } = msg
+            && t_us == proto::TAIL_PING
+        {
+            continue;
+        }
         let msg = match msg {
             Msg::ClipPart {
                 seq,
@@ -1753,13 +1760,22 @@ type ClipSlot = Mutex<Option<(u32, Formats)>>;
 
 /// Writes what `out` brings, and the clipboard in parts between it, until the
 /// connection ends ([`Out::Stop`]). A failed write shuts the connection
-/// down, which ends the control loop too. Waits for `out` without a
-/// timeout, unless clipboard parts are ready to go.
+/// down, which ends the control loop too. A message with nothing after it
+/// gets a ping behind it (see [`proto::Tail`]). Waits for `out` without a
+/// timeout, unless that is due or clipboard parts are ready to go.
 fn writer_loop(mut writer: ConnWriter, out: &Receiver<Out>, slot: &ClipSlot, stop: &AtomicBool) {
     let mut clip = ClipSender::new();
+    let mut tail = proto::Tail::default();
+    #[cfg(windows)]
+    let mut fine = FineTimer::new(timer_period);
     while !stop.load(Ordering::Relaxed) {
+        // A millisecond is one only with the fine timer.
+        #[cfg(windows)]
+        fine.hold(tail.due().is_some());
         let got = if clip.ready() {
             out.recv_timeout(Duration::ZERO)
+        } else if let Some(at) = tail.due() {
+            out.recv_timeout(at.saturating_duration_since(Instant::now()))
         } else {
             out.recv().map_err(|_| RecvTimeoutError::Disconnected)
         };
@@ -1779,15 +1795,16 @@ fn writer_loop(mut writer: ConnWriter, out: &Receiver<Out>, slot: &ClipSlot, sto
                 clip.acked(len);
                 None
             }
-            Err(RecvTimeoutError::Timeout) => clip.next(),
+            Err(RecvTimeoutError::Timeout) => clip.next().or_else(|| tail.take(Instant::now())),
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        if let Some(m) = msg
-            && let Err(e) = writer.send(&m)
-        {
-            log(format!("sending {}: {e}", kind(&m)));
-            let _ = writer.shutdown();
-            return;
+        if let Some(m) = msg {
+            if let Err(e) = writer.send(&m) {
+                log(format!("sending {}: {e}", kind(&m)));
+                let _ = writer.shutdown();
+                return;
+            }
+            tail.wrote(&m, Instant::now());
         }
     }
 }
@@ -2773,6 +2790,16 @@ mod tests {
         client.join().unwrap().unwrap();
     }
 
+    /// The next message of the client other than a ping behind one before.
+    fn next(conn: &mut Conn) -> Msg {
+        loop {
+            let m = conn.recv().unwrap();
+            if !matches!(m, Msg::Ping { t_us } if t_us == proto::TAIL_PING) {
+                return m;
+            }
+        }
+    }
+
     /// Accepts the client's next connection and answers its Hello.
     fn accept(listener: &TcpListener) -> Conn {
         let (s, _) = listener.accept().unwrap();
@@ -2970,6 +2997,11 @@ mod tests {
         conn.send(&Msg::Key {
             code: 30,
             down: true,
+        })
+        .unwrap();
+        // The ping behind another message is not answered.
+        conn.send(&Msg::Ping {
+            t_us: proto::TAIL_PING,
         })
         .unwrap();
         conn.send(&Msg::Ping { t_us: 5 }).unwrap();
@@ -3214,8 +3246,8 @@ mod tests {
         })
         .unwrap();
         conn.send(&Msg::Ping { t_us: 2 }).unwrap();
-        assert_eq!(conn.recv().unwrap(), Msg::DragCancel { transfer_id: 5 });
-        assert_eq!(conn.recv().unwrap(), Msg::Pong { t_us: 2 });
+        assert_eq!(next(&mut conn), Msg::DragCancel { transfer_id: 5 });
+        assert_eq!(next(&mut conn), Msg::Pong { t_us: 2 });
         ev_tx.send(Event::Stop).unwrap();
         assert!(client.join().unwrap().is_ok());
         let got: Vec<Cmd> = cmd_rx.try_iter().collect();
@@ -3719,6 +3751,40 @@ mod tests {
     }
 
     #[test]
+    fn a_ping_goes_right_behind_the_last_message_before_a_pause() {
+        let (listener, _udp) = loopback_ports();
+        let addr = listener.local_addr().unwrap();
+        let ours = thread::spawn(move || {
+            Conn::client(TcpStream::connect(addr).unwrap(), "pw", None).unwrap()
+        });
+        let mut server = Conn::server(listener.accept().unwrap().0, "pw", server_id()).unwrap();
+        let (_reader, writer) = ours.join().unwrap().split();
+        let (out, rx) = mpsc::channel();
+        let writing = thread::spawn(move || {
+            writer_loop(writer, &rx, &ClipSlot::default(), &AtomicBool::new(false));
+        });
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let turn = Msg::Turn { mine: false };
+        out.send(Out::Send(turn.clone())).unwrap();
+        assert_eq!(server.recv().unwrap(), turn);
+        let tail = Msg::Ping {
+            t_us: proto::TAIL_PING,
+        };
+        assert_eq!(server.recv().unwrap(), tail);
+        // None behind an answer.
+        out.send(Out::Send(Msg::Pong { t_us: 3 })).unwrap();
+        assert_eq!(server.recv().unwrap(), Msg::Pong { t_us: 3 });
+        server
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        assert!(server.recv().is_err());
+        out.send(Out::Stop).unwrap();
+        writing.join().unwrap();
+    }
+
+    #[test]
     fn the_server_gets_its_pong_though_the_injector_is_stuck() {
         use crate::inject::{Shared, cmd_channel};
         let (listener, _udp) = loopback_ports();
@@ -4131,7 +4197,7 @@ mod tests {
         // It said the turn went and came back.
         let mut turns = Vec::new();
         loop {
-            match conn.recv().unwrap() {
+            match next(&mut conn) {
                 Msg::Turn { mine } => turns.push(mine),
                 m => {
                     assert_eq!(m, Msg::Pong { t_us: 9 });
@@ -4194,7 +4260,7 @@ mod tests {
         let (s, _) = listener.accept().unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut conn = Conn::server(s, "pw", server_id()).unwrap();
-        match conn.recv().unwrap() {
+        match next(&mut conn) {
             Msg::Hello { helper, .. } => assert!(helper),
             other => panic!("expected Hello, got {other:?}"),
         }
@@ -4210,15 +4276,15 @@ mod tests {
         let wait = Duration::from_secs(5);
         assert!(cmd_rx.try_recv().is_err(), "no change yet");
         turn.0.store(true, Ordering::Release);
-        assert_eq!(conn.recv().unwrap(), Msg::Turn { mine: true });
+        assert_eq!(next(&mut conn), Msg::Turn { mine: true });
         assert_eq!(cmd_rx.try_recv(), Ok(Cmd::Turn));
         turn.0.store(false, Ordering::Release);
-        assert_eq!(conn.recv().unwrap(), Msg::Turn { mine: false });
+        assert_eq!(next(&mut conn), Msg::Turn { mine: false });
         assert_eq!(cmd_rx.try_recv(), Ok(Cmd::Turn));
         // The connection stays well past the grace of one that lets go.
         thread::sleep(grace + TAKING_TURNS_POLL * 3);
         conn.send(&Msg::Ping { t_us: 5 }).unwrap();
-        assert_eq!(conn.recv().unwrap(), Msg::Pong { t_us: 5 });
+        assert_eq!(next(&mut conn), Msg::Pong { t_us: 5 });
 
         // The server sends the input to the client's other connection:
         // what was held here is let go of.
@@ -4288,12 +4354,12 @@ mod tests {
             rx.applied(1);
         };
         let mut conn = accept(&listener);
-        assert_eq!(conn.recv().unwrap(), Msg::Turn { mine: false });
+        assert_eq!(next(&mut conn), Msg::Turn { mine: false });
         took(Cmd::Turn);
         conn.send(&Msg::Helper(HelperNote::On)).unwrap();
         took(Cmd::Helped(true));
         took(Cmd::Turn);
-        assert_eq!(conn.recv().unwrap(), Msg::Turn { mine: true });
+        assert_eq!(next(&mut conn), Msg::Turn { mine: true });
         took(Cmd::Turn);
         conn.send(&Msg::Helper(HelperNote::Here)).unwrap();
         took(Cmd::Beside { here: true });
@@ -4320,19 +4386,24 @@ mod tests {
             names: vec!["a".into()],
         })
         .unwrap();
-        assert_eq!(conn.recv().unwrap(), Msg::DragCancel { transfer_id: 9 });
+        assert_eq!(next(&mut conn), Msg::DragCancel { transfer_id: 9 });
         conn.set_read_timeout(Some(TAKING_TURNS_POLL * 6)).unwrap();
-        assert!(conn.recv().is_err(), "the Enter is not in yet");
+        while let Ok(m) = conn.recv() {
+            let tail = Msg::Ping {
+                t_us: proto::TAIL_PING,
+            };
+            assert_eq!(m, tail, "the Enter is not in yet");
+        }
         conn.set_read_timeout(Some(wait)).unwrap();
         took(Cmd::Enter { x: 1, y: 1 });
         let done = Msg::Helper(HelperNote::DragDone(1));
-        assert_eq!(conn.recv().unwrap(), done);
+        assert_eq!(next(&mut conn), done);
 
         // The two take turns again; the connection's end ends it too.
         conn.send(&Msg::Helper(HelperNote::Off)).unwrap();
         took(Cmd::Helped(false));
         took(Cmd::Turn);
-        assert_eq!(conn.recv().unwrap(), Msg::Turn { mine: false });
+        assert_eq!(next(&mut conn), Msg::Turn { mine: false });
         took(Cmd::Turn);
         conn.send(&Msg::Helper(HelperNote::On)).unwrap();
         took(Cmd::Helped(true));
