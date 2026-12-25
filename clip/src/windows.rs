@@ -758,7 +758,12 @@ impl Clipboard for WinClipboard {
             .then(|| Arc::new(WinPaste(self.shared.clone())) as Arc<dyn Paste>)
     }
 
-    fn set(&mut self, formats: Formats) -> Result<(), ClipError> {
+    fn put(
+        &mut self,
+        formats: Formats,
+        fp: Option<u64>,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<bool, ClipError> {
         if let Some(paths) = files::files_of(&formats) {
             let names: Vec<String> = paths
                 .iter()
@@ -771,10 +776,7 @@ impl Clipboard for WinClipboard {
                     DROPEFFECT_COPY.to_le_bytes().to_vec(),
                 ),
             ];
-            self.shared
-                .gate
-                .peer_set(&[(MIME_FILES.to_owned(), files::uri_list(&paths))]);
-            return self.put_all(&out);
+            return self.put_wanted(&out, fp, wanted);
         }
         let items = crate::usable(formats)?;
         let mut out: Vec<(u32, Vec<u8>)> = Vec::new();
@@ -797,8 +799,7 @@ impl Clipboard for WinClipboard {
                 }
             }
         }
-        self.shared.gate.peer_set(&items);
-        self.put_all(&out)
+        self.put_wanted(&out, fp, wanted)
     }
 
     fn clear(&mut self, fp: u64) -> Result<bool, ClipError> {
@@ -822,6 +823,20 @@ impl Clipboard for WinClipboard {
 }
 
 impl WinClipboard {
+    /// [`WinClipboard::put_all`] of what has fingerprint `fp`, if it is
+    /// still `wanted`; returns whether it was put.
+    fn put_wanted(
+        &self,
+        out: &[(u32, Vec<u8>)],
+        fp: Option<u64>,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<bool, ClipError> {
+        if !self.shared.gate.peer_put(fp, wanted) {
+            return Ok(false);
+        }
+        self.put_all(out).map(|()| true)
+    }
+
     /// Empties the clipboard and puts each (format, bytes) pair.
     fn put_all(&self, out: &[(u32, Vec<u8>)]) -> Result<(), ClipError> {
         let open = Open::new(self.hwnd())?;

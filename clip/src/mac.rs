@@ -508,8 +508,11 @@ struct Shared {
     /// The change count after this side last wrote; a change with this count
     /// is not reported.
     own: AtomicIsize,
+    /// The change count looked at last ([`look`]).
+    seen: AtomicIsize,
     stop: AtomicBool,
-    /// Held while writing, so the watcher does not read half a change.
+    /// Held while writing, so the watcher does not read half a change, and
+    /// while reading.
     writing: Mutex<()>,
 }
 
@@ -525,6 +528,7 @@ impl MacClipboard {
         let shared = Arc::new(Shared {
             gate: Gate::new(),
             own: AtomicIsize::new(first),
+            seen: AtomicIsize::new(first),
             stop: AtomicBool::new(false),
             writing: Mutex::new(()),
         });
@@ -532,7 +536,7 @@ impl MacClipboard {
             let shared = shared.clone();
             thread::Builder::new()
                 .name("clip-watch".into())
-                .spawn(move || watch_loop(&shared, first))
+                .spawn(move || watch_loop(&shared))
                 .map_err(|e| ClipError::Os(e.to_string()))?
         };
         Ok(Self {
@@ -551,42 +555,48 @@ impl Drop for MacClipboard {
     }
 }
 
-fn watch_loop(shared: &Shared, mut last: isize) {
+fn watch_loop(shared: &Shared) {
     while !shared.stop.load(Ordering::Acquire) {
         thread::sleep(POLL);
-        let count = match change_count() {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("clip: pasteboard: {e}");
-                continue;
-            }
-        };
-        if count == last {
-            continue;
-        }
         let _writing = shared.writing.lock().unwrap_or_else(|e| e.into_inner());
-        last = count;
-        if count == shared.own.load(Ordering::Acquire) {
-            continue;
+        look(shared);
+    }
+}
+
+/// Reports what another program put on the pasteboard since the last look.
+/// Called with `writing` held.
+fn look(shared: &Shared) {
+    let count = match change_count() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("clip: pasteboard: {e}");
+            return;
         }
-        let generation = shared.gate.begin_read();
-        match read() {
-            Ok((read, at)) => {
-                last = at;
-                match read {
-                    Read::Formats(formats) => shared.gate.deliver(generation, formats),
-                    Read::Empty => shared.gate.emptied(generation),
-                    Read::Secret(m, text) => shared.gate.secret(generation, m, text),
-                };
-            }
-            Err(e @ ClipError::TooLarge { .. }) => {
-                eprintln!("clip: clipboard change {e}; not sent");
-                shared.gate.deliver(generation, Vec::new());
-            }
-            Err(e) => {
-                eprintln!("clip: reading the pasteboard: {e}");
-                shared.gate.deliver(generation, Vec::new());
-            }
+    };
+    if count == shared.seen.load(Ordering::Acquire) {
+        return;
+    }
+    shared.seen.store(count, Ordering::Release);
+    if count == shared.own.load(Ordering::Acquire) {
+        return;
+    }
+    let generation = shared.gate.begin_read();
+    match read() {
+        Ok((read, at)) => {
+            shared.seen.store(at, Ordering::Release);
+            match read {
+                Read::Formats(formats) => shared.gate.deliver(generation, formats),
+                Read::Empty => shared.gate.emptied(generation),
+                Read::Secret(m, text) => shared.gate.secret(generation, m, text),
+            };
+        }
+        Err(e @ ClipError::TooLarge { .. }) => {
+            eprintln!("clip: clipboard change {e}; not sent");
+            shared.gate.deliver(generation, Vec::new());
+        }
+        Err(e) => {
+            eprintln!("clip: reading the pasteboard: {e}");
+            shared.gate.deliver(generation, Vec::new());
         }
     }
 }
@@ -600,7 +610,12 @@ impl Clipboard for MacClipboard {
         self.shared.gate.watch(on_change);
     }
 
-    fn set(&mut self, formats: Formats) -> Result<(), ClipError> {
+    fn put(
+        &mut self,
+        formats: Formats,
+        fp: Option<u64>,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<bool, ClipError> {
         let paths = files::files_of(&formats);
         let items = match &paths {
             Some(p) => vec![(MIME_FILES.to_owned(), files::uri_list(p))],
@@ -611,15 +626,19 @@ impl Clipboard for MacClipboard {
             .writing
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        self.shared.gate.peer_set(&items);
+        // A copy made since the last look is newer than these.
+        look(&self.shared);
+        if !self.shared.gate.peer_put(fp, wanted) {
+            return Ok(false);
+        }
         let count = match &paths {
             Some(p) => write_files(p)?,
             None => write(&items)?,
         };
         self.shared.own.store(count, Ordering::Release);
         match &paths {
-            Some(p) => files_kept(p.len()),
-            None => Ok(()),
+            Some(p) => files_kept(p.len()).map(|()| true),
+            None => Ok(true),
         }
     }
 

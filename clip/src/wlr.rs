@@ -237,6 +237,7 @@ impl State {
             });
         if let Err(e) = r {
             eprintln!("clip: reading the clipboard: {e}");
+            self.gate.deliver(generation, Formats::new());
         }
     }
 
@@ -679,7 +680,12 @@ impl Clipboard for WlrClipboard {
         self.gate.watch(on_change);
     }
 
-    fn set(&mut self, formats: Formats) -> Result<(), ClipError> {
+    fn put(
+        &mut self,
+        formats: Formats,
+        fp: Option<u64>,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<bool, ClipError> {
         let items = match files::files_of(&formats) {
             Some(paths) => {
                 let mut items = vec![(MIME_FILES.to_owned(), files::uri_list(&paths))];
@@ -690,10 +696,12 @@ impl Clipboard for WlrClipboard {
             }
             None => crate::usable(formats)?,
         };
-        self.gate.peer_set(&items);
+        if !self.gate.peer_put(fp, wanted) {
+            return Ok(false);
+        }
         self.sets.send(items).map_err(|_| ClipError::Closed)?;
         self.wake.wake();
-        Ok(())
+        Ok(true)
     }
 
     fn clear(&mut self, fp: u64) -> Result<bool, ClipError> {

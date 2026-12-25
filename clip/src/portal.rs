@@ -377,6 +377,7 @@ fn start_read(s: &Arc<Shared>, types: Vec<String>) {
     if let Err(e) = spawned {
         eprintln!("clip: clipboard change not read: {e}");
         let _ = lock(&s.reading).done();
+        s.gate.deliver(generation, Vec::new());
     }
 }
 
@@ -406,23 +407,23 @@ impl Clipboard for PortalClipboard {
         self.shared.gate.watch(on_change);
     }
 
-    fn set(&mut self, formats: Formats) -> Result<(), ClipError> {
+    fn put(
+        &mut self,
+        formats: Formats,
+        fp: Option<u64>,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<bool, ClipError> {
         let s = &self.shared;
         if s.closed.load(Ordering::Relaxed) {
             return Err(ClipError::Closed);
         }
         let (offered, types) = match files::files_of(&formats) {
-            Some(paths) => {
-                s.gate
-                    .peer_set(&[(MIME_FILES.to_owned(), files::uri_list(&paths))]);
-                offer_files(&paths, mark::kde_secret_in(&formats))
-            }
-            None => {
-                let items = crate::usable(formats)?;
-                s.gate.peer_set(&items);
-                offer(items)
-            }
+            Some(paths) => offer_files(&paths, mark::kde_secret_in(&formats)),
+            None => offer(crate::usable(formats)?),
         };
+        if !s.gate.peer_put(fp, wanted) {
+            return Ok(false);
+        }
         // In place before the call, so a transfer asked for right after finds it.
         *lock(&s.offered) = offered;
         lock(&s.owning).set(Instant::now());
@@ -431,7 +432,7 @@ impl Clipboard for PortalClipboard {
             lock(&s.offered).clear();
             return Err(e);
         }
-        Ok(())
+        Ok(true)
     }
 
     fn clear(&mut self, fp: u64) -> Result<bool, ClipError> {

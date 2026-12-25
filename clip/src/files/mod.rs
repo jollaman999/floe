@@ -68,7 +68,7 @@ use std::fs;
 use std::io;
 use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -629,8 +629,7 @@ struct Chan {
     /// The read thread; it hands its reader back as it ends, so the socket
     /// handle a read is blocked in stays open until the join.
     reader: JoinHandle<ConnReader>,
-    /// `None` when it could not be started.
-    writer: Option<JoinHandle<()>>,
+    writer: JoinHandle<()>,
     /// The handle the read thread reads from (see [`ConnReader::raw_socket`]).
     #[cfg(windows)]
     reading: std::os::windows::io::RawSocket,
@@ -652,15 +651,34 @@ impl Chan {
     /// Waits for both threads to end, after [`Chan::stop`].
     fn join(self) {
         let _ = self.reader.join();
-        if let Some(w) = self.writer {
-            let _ = w.join();
-        }
+        let _ = self.writer.join();
     }
 }
 
 /// How long a new file channel waits for the threads of the one before
 /// without a word in the log.
 const ENDING_LONG: Duration = Duration::from_secs(5);
+
+/// Most channels in a row that wait for one before them to end; another is
+/// refused, as each holds two threads and its socket meanwhile.
+const WAITING_MAX: usize = 4;
+
+/// A channel waiting for the one before it to end, counted in
+/// [`Shared::waiting`] until this is dropped.
+struct Waiting(Arc<AtomicUsize>);
+
+impl Waiting {
+    fn new(count: &Arc<AtomicUsize>) -> Waiting {
+        count.fetch_add(1, Ordering::AcqRel);
+        Waiting(count.clone())
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 struct Shared {
     root: PathBuf,
@@ -685,6 +703,9 @@ struct Shared {
     /// each close the channel before and then both put theirs in place,
     /// leaving one running that nothing stops.
     swap: Mutex<()>,
+    /// The channels waiting for the one before them to end, at most
+    /// [`WAITING_MAX`].
+    waiting: Arc<AtomicUsize>,
     /// This program is ending ([`quit_all`]): copies dropped as the channel
     /// closes are told as dropped for that.
     quitting: AtomicBool,
@@ -1060,6 +1081,7 @@ impl Files {
                 clipboard: AtomicBool::new(true),
                 pasting: Mutex::new(Pasting::default()),
                 swap: Mutex::new(()),
+                waiting: Arc::default(),
                 quitting: AtomicBool::new(false),
                 paced: AtomicBool::new(false),
                 link: Mutex::new(None),
@@ -1094,10 +1116,17 @@ impl Files {
     /// threads of that one, which may be listing a large folder or waiting
     /// on the clipboard: those of `conn` do, before they read or send
     /// anything. Copies queued from now on go over `conn`. When it fails,
-    /// there is no channel, and the next one waits for what still runs.
+    /// as with [`WAITING_MAX`] waiting already, there is no channel, and the
+    /// next one waits for what still runs.
     pub fn attach(&self, conn: Conn, socket: TcpStream) -> io::Result<()> {
         let _swap = lock(&self.shared.swap);
         let before = stop(&self.shared);
+        if self.shared.waiting.load(Ordering::Acquire) >= WAITING_MAX {
+            *lock(&self.shared.chan) = before;
+            return Err(io::Error::other(format!(
+                "{WAITING_MAX} file channels wait for one before them to end"
+            )));
+        }
         let closer = match socket.try_clone_private() {
             Ok(c) => c,
             Err(e) => {
@@ -1120,16 +1149,41 @@ impl Files {
         // Apart from the read thread, which waits for it, to have it back
         // when that does not start.
         let before = Arc::new(Mutex::new(before));
-        // Dropped by the read thread once the channel before is over.
+        // From the read thread, once the channel before is over; never when
+        // that thread does not start.
         let (over, wait_over) = mpsc::channel::<()>();
+        // First, as it only waits: when either does not start, none is left
+        // and the channel before is still the one to wait for.
+        let w = {
+            let (s, stop) = (self.shared.clone(), stop.clone());
+            self.shared.start("files-out", move || {
+                let mut started = wait_over.recv_timeout(ENDING_LONG);
+                if let Err(mpsc::RecvTimeoutError::Timeout) = started {
+                    note(&format!(
+                        "file channel: the one before did not end in {} s; copies wait for it",
+                        ENDING_LONG.as_secs()
+                    ));
+                    started = wait_over.recv().map_err(Into::into);
+                }
+                if started.is_ok() {
+                    write_loop(&s, writer, &stop, channel)
+                }
+            })
+        };
+        let w = match w {
+            Ok(w) => w,
+            Err(e) => return self.unattached(&before, e),
+        };
         let r = {
             let (s, stop, before) = (self.shared.clone(), stop.clone(), before.clone());
+            let waiting = Waiting::new(&s.waiting);
             self.shared.start("files-in", move || {
                 let before = lock(&before).take();
                 if let Some(c) = before {
                     ended(&s, c);
                 }
-                drop(over);
+                drop(waiting);
+                let _ = over.send(());
                 read_loop(&s, &mut reader, &stop, channel);
                 // A frame that does not open (another key, changed on
                 // the way) or the peer leaving ends the channel both
@@ -1141,29 +1195,8 @@ impl Files {
         let r = match r {
             Ok(r) => r,
             Err(e) => {
-                lock(&self.shared.out).open = false;
-                *lock(&self.shared.chan) = lock(&before).take();
-                return Err(e);
-            }
-        };
-        let w = {
-            let (s, stop) = (self.shared.clone(), stop.clone());
-            self.shared.start("files-out", move || {
-                if let Err(mpsc::RecvTimeoutError::Timeout) = wait_over.recv_timeout(ENDING_LONG) {
-                    note(&format!(
-                        "file channel: the one before did not end in {} s; copies wait for it",
-                        ENDING_LONG.as_secs()
-                    ));
-                    let _ = wait_over.recv();
-                }
-                write_loop(&s, writer, &stop, channel)
-            })
-        };
-        let (w, failed) = match w {
-            Ok(w) => (Some(w), None),
-            Err(e) => {
-                lock(&self.shared.out).open = false;
-                (None, Some(e))
+                let _ = w.join();
+                return self.unattached(&before, e);
             }
         };
         let chan = Chan {
@@ -1174,11 +1207,16 @@ impl Files {
             #[cfg(windows)]
             reading,
         };
-        if failed.is_some() {
-            chan.stop();
-        }
         *lock(&self.shared.chan) = Some(chan);
-        failed.map_or(Ok(()), Err)
+        Ok(())
+    }
+
+    /// A thread of a new channel did not start: `before` is again the one
+    /// to wait for.
+    fn unattached(&self, before: &Mutex<Option<Chan>>, e: io::Error) -> io::Result<()> {
+        lock(&self.shared.out).open = false;
+        *lock(&self.shared.chan) = lock(before).take();
+        Err(e)
     }
 
     /// Closes the file channel, calling off copies on their way both ways.
@@ -1456,11 +1494,12 @@ impl Files {
 
     /// What of a local clipboard change goes to the peer as `ClipOffer`: a
     /// file list is sent as files here, and `None` returned; anything else
-    /// calls off copies on their way for the clipboard (it is newer; a
-    /// drag's and one a paste reads go on) and is returned with the `seq`
-    /// it takes (see [`Files::with_changes`]).
+    /// is returned with the `seq` it takes (see [`Files::with_changes`]).
+    /// Either calls off copies on their way for the clipboard (it is newer;
+    /// a drag's and one a paste reads go on).
     pub fn route(&self, formats: Formats) -> Option<(u32, Formats)> {
         if let Some(paths) = files_of(&formats) {
+            self.cancel_incoming();
             self.send(paths);
             return None;
         }
@@ -1884,7 +1923,10 @@ fn offered(
         st.serials += 1;
         let serial = st.serials;
         let others = st.others_left(id);
-        st.copies.push(Taking::starting(id, serial, seq, files));
+        st.copies.push(Taking {
+            drag,
+            ..Taking::starting(id, serial, seq, files)
+        });
         (serial, others, std::mem::take(&mut st.last), again, over)
     };
     // Offered again: what came of it before goes.
@@ -1933,7 +1975,6 @@ fn offered(
     t.total = total;
     t.told = Instant::now();
     t.inc = Some(inc);
-    t.drag = drag;
     drop(st);
     // Its offer says whether it is a drag's, also when the drag's
     // `DragFiles` comes after it; the watcher may know it too.
@@ -3236,9 +3277,15 @@ pub(crate) mod tests {
             held_rx.recv_timeout(Duration::from_secs(10)).unwrap();
 
             *lock(&b.shared.unstarted) = Some(name);
-            let (_far, (near, near_socket)) = ends();
-            assert!(b.attach(near, near_socket).is_err());
-            assert!(!b.attached(), "{name}");
+            // Each thread left would hold it.
+            let holding = Arc::strong_count(&b.shared);
+            for _ in 0..10 {
+                let (_far, (near, near_socket)) = ends();
+                assert!(b.attach(near, near_socket).is_err());
+                assert!(!b.attached(), "{name}");
+            }
+            // The write thread of the first ended with it.
+            assert!(Arc::strong_count(&b.shared) <= holding, "{name}");
             assert_eq!(b.send(vec![src.clone()]), None, "{name}");
             *lock(&b.shared.unstarted) = None;
 
@@ -3263,6 +3310,63 @@ pub(crate) mod tests {
             }
             assert!(b.attached(), "{name}");
         }
+    }
+
+    #[test]
+    fn channels_that_replace_live_ones_are_all_taken() {
+        let t = TempDir::new("replaced");
+        let (_a, _a_rx, b, _b_rx) = pair(&t);
+        let mut fars = Vec::new();
+        for i in 0..WAITING_MAX * 3 {
+            let (far, (near, near_socket)) = ends();
+            fars.push(far);
+            assert!(b.attach(near, near_socket).is_ok(), "{i}");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !b.attached() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+        assert!(b.attached());
+    }
+
+    #[test]
+    fn channels_waiting_for_one_that_does_not_end_are_limited() {
+        let t = TempDir::new("waiting-max");
+        let src = t.path().join("old.txt");
+        fs::write(&src, "old").unwrap();
+        let (a, _a_rx, b, _b_rx) = pair(&t);
+        let (held_tx, held_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let mut once = Some((held_tx, go_rx));
+        *lock(&b.shared.after_write) = Some(Box::new(move |_| {
+            if let Some((held, go)) = once.take() {
+                let _ = held.send(());
+                let _ = go.recv_timeout(Duration::from_secs(60));
+            }
+        }));
+        a.send(vec![src]).unwrap();
+        held_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let mut fars = Vec::new();
+        for i in 0..WAITING_MAX + 3 {
+            let (far, (near, near_socket)) = ends();
+            assert_eq!(b.attach(near, near_socket).is_ok(), i < WAITING_MAX, "{i}");
+            fars.push(far);
+        }
+        assert!(!b.attached());
+        go_tx.send(()).unwrap();
+        // Once it ends, the next one is taken.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (far, (near, near_socket)) = ends();
+            fars.push(far);
+            if b.attach(near, near_socket).is_ok() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "still refused");
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(b.attached());
     }
 
     #[test]
@@ -3589,6 +3693,47 @@ pub(crate) mod tests {
                 why: WHY_REFUSED.into()
             }
         );
+    }
+
+    #[test]
+    fn files_copied_here_call_off_the_peers_copy_coming_in_but_a_drags() {
+        for drag in [false, true] {
+            let t = TempDir::new("files-over-files");
+            let src = t.path().join("src");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("big.bin"), vec![2u8; 16 << 20]).unwrap();
+            fs::write(src.join("mine.txt"), b"mine").unwrap();
+            let (a, a_rx, b, b_rx) = pair(&t);
+            slowed(&b);
+            let sent = watched(&a, false);
+            let id = copy_id();
+            let _got = watched_drag(&b, if drag { id } else { 0 });
+            let id = if drag {
+                assert!(a.send_as(id, vec![src.join("big.bin")]));
+                id
+            } else {
+                a.send(vec![src.join("big.bin")]).unwrap()
+            };
+            assert_eq!(receiving_other_than(&b, None), id);
+            let copied = vec![(MIME_FILES.to_owned(), uri_list(&[src.join("mine.txt")]))];
+            assert_eq!(b.route(copied), None);
+            let there = files_of(&a_rx.recv_timeout(Duration::from_secs(10)).unwrap()).unwrap();
+            assert_eq!(fs::read(&there[0]).unwrap(), b"mine");
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while lock(&b.shared.incoming).find(id).is_some() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let over = b_rx.recv_timeout(Duration::from_millis(200));
+            if drag {
+                assert_eq!(end_of(&sent, id), Finished::Sent { id });
+            } else {
+                assert!(
+                    over.is_err(),
+                    "the older one goes over the files copied here"
+                );
+                assert!(matches!(end_of(&sent, id), Finished::SendFailed { .. }));
+            }
+        }
     }
 
     #[test]
@@ -5175,6 +5320,11 @@ pub(crate) mod tests {
             sha(&body),
             "read whole"
         );
+        // The paste has every byte before their digest is looked at.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while p.feed(1).state() == stream::State::Coming && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
         assert_eq!(p.feed(1).state(), stream::State::Done);
         assert!(matches!(
             next_notice(&p.says),
@@ -5248,6 +5398,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_drags_copy_is_left_by_a_change_here_from_its_offer_on() {
+        let t = TempDir::new("drag-starting");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"abc").unwrap();
+        let (a, _a_rx, b, b_rx) = pair(&t);
+        // Asked before the folder of the copy is made.
+        let shared = Arc::downgrade(&b.shared);
+        *lock(&b.shared.room) = Some((
+            Arc::new(move |_: &Path| {
+                clip_changed(&shared.upgrade().unwrap(), None, "a change here");
+                Ok(u64::MAX)
+            }),
+            None,
+        ));
+        let wait = Duration::from_secs(10);
+        assert!(a.send_as(copy_id(), vec![src.join("a.txt")]));
+        assert!(b_rx.recv_timeout(wait).is_ok(), "the drag's came in");
+        // One for the clipboard is called off.
+        a.send(vec![src.join("a.txt")]).unwrap();
+        assert!(b_rx.recv_timeout(Duration::from_secs(1)).is_err());
+    }
+
+    #[test]
     fn a_pasted_copy_goes_once_neither_the_clipboard_nor_a_paste_holds_it() {
         let t = TempDir::new("paste-gone");
         let mut p = pasting(&t);
@@ -5303,7 +5477,8 @@ pub(crate) mod tests {
         // The clipboard takes something else.
         lock(&p.paste.offered).clear();
         assert!(gone(&two), "copy 2 stays off the clipboard");
-        assert!(!transfer::part_mark(&two).exists(), "no mark left");
+        // Its mark goes after it.
+        assert!(gone(&transfer::part_mark(&two)), "no mark left");
     }
 
     #[test]
@@ -6212,12 +6387,16 @@ pub(crate) mod tests {
     fn a_copy_a_paste_reads_past_a_clipboard_change_is_not_taken_off_what_came_after() {
         let t = TempDir::new("read-past");
         let mut p = pasting(&t);
-        for (id, change) in [(1, "here"), (2, "on the peer")] {
+        for (id, change) in [(1, "here"), (2, "on the peer"), (3, "files here")] {
             p.offer(id, 100);
             p.wait_coming(id);
             let _r = p.feed(id).reader(0).unwrap();
             match change {
                 "here" => p.f.cancel_incoming(),
+                "files here" => {
+                    let list = uri_list(&[t.path().to_path_buf()]);
+                    assert_eq!(p.f.route(vec![(MIME_FILES.to_owned(), list)]), None);
+                }
                 _ => assert!(p.f.peer_change(next_seq())),
             }
             assert_eq!(p.receiving(), Some(id), "{change}: the paste reads it");

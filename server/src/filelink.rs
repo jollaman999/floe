@@ -921,9 +921,14 @@ impl FileShare {
         lock(&self.peers).files.values().any(|f| f.attached())
     }
 
-    /// Sends files copied here to every client.
+    /// Sends files copied here to every client, and calls off the copies for
+    /// the clipboard coming in from them, which are older, but those a paste
+    /// reads; a drag's goes on.
     pub(crate) fn send_to_all(&self, paths: Vec<std::path::PathBuf>) {
         let all = self.all();
+        for f in &all {
+            f.cancel_incoming();
+        }
         if all.is_empty() {
             log!("files copied, but no client has a file channel; not sent");
             clip::files_not_shared(&paths);
@@ -1748,6 +1753,51 @@ mod tests {
         );
         assert!(until(|| lock(&share.relays).copies.is_empty()));
         assert!(same(&copy.join("big.bin"), &big), "the clipboard's stays");
+        share.close_all();
+    }
+
+    #[test]
+    fn files_copied_here_stay_on_the_clipboard_though_a_clients_were_coming_in() {
+        use crate::cliplink::{ClipLink, tests as cliptest};
+        let t = Scratch::new("copied-here");
+        let big = t.file("big.bin", 8 << 20, 8);
+        let mine = t.file("mine.bin", 100, 9);
+        let share = Arc::new(FileShare::new(t.0.join("in")));
+        let fake = cliptest::FakeClipboard::default();
+        let link = ClipLink::start(Box::new(cliptest::Boxed(fake.clone()))).unwrap();
+        // Copies go on the clipboard once they are in, as where none can be
+        // mounted.
+        link.share_files(share.clone(), |_| None);
+        link.connect(|_| true);
+        let (a, a_end) = client(&share, 1, t.0.join("a"), Duration::from_millis(5));
+        let (_b, b_end) = client(&share, 2, t.0.join("b"), Duration::ZERO);
+
+        let id = a.send(vec![big]).unwrap();
+        next_coming(&b_end);
+        let copied = vec![(
+            clip::files::MIME_FILES.to_owned(),
+            clip::files::uri_list(std::slice::from_ref(&mine)),
+        )];
+        fake.change(copied.clone());
+        // The files copied here go to every client, and a's go nowhere more.
+        let (mut to_a, mut sent) = (false, None);
+        while !to_a || sent.is_none() {
+            match next_end(&a_end) {
+                Finished::Received { paths, .. } => to_a = same(&paths[0], &mine),
+                Finished::Sent { id: i } if i == id => sent = Some(true),
+                Finished::SendFailed { id: i, .. } if i == id => sent = Some(false),
+                f => panic!("{f:?}"),
+            }
+        }
+        while !matches!(next_end(&b_end), Finished::Received { paths, .. } if same(&paths[0], &mine))
+        {
+        }
+        assert!(until(|| lock(&share.relays).copies.is_empty()));
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(*lock(&fake.now), copied);
+        assert!(lock(&fake.sets).is_empty());
+        assert_eq!(sent, Some(false), "called off, as for a copied text");
+        link.close();
         share.close_all();
     }
 

@@ -83,7 +83,22 @@ pub trait Clipboard {
     /// when `formats` hold it, for clipboard history not to keep them.
     /// Otherwise types other than the three MIME constants are skipped, and
     /// none of them left is [`ClipError::NoUsableFormat`].
-    fn set(&mut self, formats: Formats) -> Result<(), ClipError>;
+    fn set(&mut self, formats: Formats) -> Result<(), ClipError> {
+        let fp = fingerprint(&formats);
+        self.put(formats, fp, &|| true).map(|_| ())
+    }
+
+    /// [`set`](Clipboard::set) of `formats`, whose [`fingerprint`] is `fp`,
+    /// if they are still `wanted`; returns whether they were put. Asked
+    /// right before they go there, once a change being read then was
+    /// reported, and now and then while that is waited for. Must not wait
+    /// for the clipboard itself.
+    fn put(
+        &mut self,
+        formats: Formats,
+        fp: Option<u64>,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<bool, ClipError>;
 
     /// Empties the desktop clipboard if it still holds what `set` put
     /// last, of [`fingerprint`] `fp`, nothing having changed it since;
@@ -156,14 +171,14 @@ pub fn canonical_mime(mime: &str) -> Option<&'static str> {
 
 /// `formats` with canonical MIME types, unknown ones and repeats dropped, in
 /// the order text, HTML, PNG.
-pub fn usable(formats: Formats) -> Result<Formats, ClipError> {
+pub fn usable(mut formats: Formats) -> Result<Formats, ClipError> {
     let mut out: Formats = Vec::new();
     for want in [MIME_TEXT, MIME_HTML, MIME_PNG] {
         if let Some((_, data)) = formats
-            .iter()
+            .iter_mut()
             .find(|(m, _)| canonical_mime(m) == Some(want))
         {
-            out.push((want.to_owned(), data.clone()));
+            out.push((want.to_owned(), std::mem::take(data)));
         }
     }
     if out.is_empty() {

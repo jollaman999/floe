@@ -20,8 +20,9 @@
 use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use clip::files::{self, Paste};
 use clip::{Clipboard, Formats, OnChange};
@@ -59,8 +60,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// What the setter thread does, in the order asked.
 enum Job {
-    /// Puts these: what the peer offered, or a copy that came in.
-    Set(Formats),
+    /// Puts these, of this fingerprint: what the peer offered, or a copy
+    /// that came in.
+    Set(Formats, Option<u64>),
     /// Mounts a copy coming in, in the folder given, and puts its paths
     /// ([`MountPaste`]).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -73,26 +75,127 @@ enum Job {
     Clear(u64),
 }
 
-/// Jobs waiting for the clipboard.
+/// What went to the clients last ([`ClipLink::joined`]), with its
+/// fingerprint: found once, and only when a client connects, as that takes
+/// as long as it is large.
+#[derive(Debug)]
+pub(crate) struct Shown {
+    pub formats: Arc<Formats>,
+    fp: OnceLock<Option<u64>>,
+}
+
+impl Shown {
+    fn new(formats: Formats) -> Shown {
+        Shown {
+            formats: Arc::new(formats),
+            fp: OnceLock::new(),
+        }
+    }
+
+    /// Its fingerprint; found here, or waited for, if it is not known yet.
+    fn fp(&self) -> Option<u64> {
+        *self.fp.get_or_init(|| clip::fingerprint(&self.formats))
+    }
+}
+
+/// What a client that connects is to get ([`ClipLink::joined`]).
+#[derive(Debug)]
+pub(crate) enum Joined {
+    Nothing,
+    Held(Arc<Formats>),
+    /// This, if [`ClipLink::still_shared`] says so: finding that out takes
+    /// as long as it is large.
+    Maybe(Arc<Shown>),
+}
+
+/// Why a copy coming in is not put on the clipboard.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const COPIED_SINCE: &str = "something else was copied here since";
+
+/// Why it is not yet.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const HELD_BY_READ: &str = "a clipboard change here is still being read";
+
+/// How long a change here being read (another program is slow to hand it
+/// over) may hold up what is newer than what waits to be put, and the file
+/// channel, which waits for a copy coming in to be put.
+const HELD_UP: Duration = Duration::from_millis(500);
+
+/// Jobs waiting for the clipboard, and the order of its changes: whatever
+/// comes, from a client or from a program here, takes its turn here as it
+/// comes, so the last to come is what the clipboard ends up with.
 #[derive(Default)]
 struct Incoming {
     jobs: VecDeque<Job>,
+    /// Counts the changes: an offer of a client's that takes long to get
+    /// ready goes on the clipboard only when it is still the last.
+    turn: u64,
+    /// `turn` as the set pushed last came: of the one waiting, if any.
+    set: u64,
+    /// Counts those of programs here ([`Inner::put`]).
+    here: u64,
+    /// The offer that is the last change, until the clipboard holds it: it
+    /// is not ready yet, waits to be put, or is being put.
+    putting: Option<Arc<Formats>>,
+    /// The changes here on their way to the hub, which has yet to hear of
+    /// them ([`ClipLink::heard`]).
+    unheard: u32,
     closed: bool,
 }
 
 impl Incoming {
     /// Adds `job` last. A set drops the sets waiting: it puts over them.
     fn push(&mut self, job: Job) {
-        if matches!(job, Job::Set(_)) {
-            self.jobs.retain(|j| !matches!(j, Job::Set(_)));
+        match job {
+            Job::Set(..) => {
+                self.jobs.retain(|j| !matches!(j, Job::Set(..)));
+                self.changed();
+                self.set = self.turn;
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Job::Offer(..) => self.changed(),
+            _ => {}
         }
         self.jobs.push_back(job);
+    }
+
+    /// Whether something waits to be put.
+    fn puts_wait(&self) -> bool {
+        self.jobs.iter().any(|j| match j {
+            Job::Set(..) => true,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Job::Offer(..) => true,
+            _ => false,
+        })
+    }
+
+    fn changed(&mut self) {
+        self.turn += 1;
+        self.putting = None;
+    }
+
+    /// A program here changed the clipboard: what waits to go there is
+    /// older and does not go any more.
+    fn changed_here(&mut self) {
+        self.changed();
+        self.here += 1;
+        self.jobs.retain(|j| match j {
+            Job::Set(..) => false,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Job::Offer(_, answer, _) => {
+                answer.give(Err(COPIED_SINCE.into()));
+                false
+            }
+            _ => true,
+        });
     }
 }
 
 struct Inner {
     clipboard: Mutex<Box<dyn Clipboard + Send>>,
-    incoming: Mutex<Incoming>,
+    /// Apart from the clipboard, for its own thread to hold: that one must
+    /// not be the last to hold the clipboard.
+    incoming: Arc<Mutex<Incoming>>,
     wake: Condvar,
     /// The mount whose paths the clipboard holds, if any.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -105,7 +208,8 @@ struct Inner {
 impl Inner {
     /// Hands `formats` to the setter thread.
     fn queue(&self, formats: Formats) {
-        self.ask(Job::Set(formats));
+        let fp = clip::fingerprint(&formats);
+        self.ask(Job::Set(formats, fp));
     }
 
     fn ask(&self, job: Job) {
@@ -113,11 +217,31 @@ impl Inner {
         self.wake.notify_one();
     }
 
-    /// Puts `formats` on the clipboard, in place of a copy it held.
-    fn set(&self, formats: Formats) {
-        let r = lock(&self.clipboard).set(formats);
-        match r {
-            Ok(()) => (self.releaser())(),
+    /// Puts `formats`, of fingerprint `fp`, on the clipboard unless a
+    /// program here changed it since `here` of its changes, or this link
+    /// went; returns whether it did. One that is `coming` in is given up
+    /// after [`HELD_UP`] too, and any other then for a newer one waiting.
+    fn put(
+        &self,
+        formats: Formats,
+        fp: Option<u64>,
+        here: u64,
+        coming: bool,
+    ) -> Result<bool, clip::ClipError> {
+        let asked = Instant::now();
+        let wanted = || {
+            let q = lock(&self.incoming);
+            let held_up = asked.elapsed() >= HELD_UP && (coming || q.puts_wait());
+            q.here == here && !q.closed && !held_up
+        };
+        lock(&self.clipboard).put(formats, fp, &wanted)
+    }
+
+    /// [`Inner::put`], in place of a copy the clipboard held.
+    fn set(&self, formats: Formats, fp: Option<u64>, here: u64) {
+        match self.put(formats, fp, here, false) {
+            Ok(true) => (self.releaser())(),
+            Ok(false) => note("not put on the clipboard: something newer came"),
             Err(e) => note(&format!("setting the clipboard: {e}")),
         }
     }
@@ -245,7 +369,7 @@ fn let_go(mount: Option<Mount>) {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Inner {
     /// Mounts `feed` under `root` and puts its paths on the clipboard.
-    fn offer(&self, feed: Arc<Feed>, answer: Answer, root: &Path) {
+    fn offer(&self, feed: Arc<Feed>, answer: Answer, root: &Path, here: u64) {
         if !answer.wanted() {
             return;
         }
@@ -269,15 +393,25 @@ impl Inner {
                 return;
             }
         };
-        let r = lock(&self.clipboard).set(listed(&mount));
-        if let Err(e) = r {
-            if matches!(e, clip::ClipError::Refused(_)) {
-                self.mounts_refused.store(true, Ordering::Release);
-                (self.releaser())();
+        let paths = listed(&mount);
+        let fp = clip::fingerprint(&paths);
+        // Dropping the mount unmounts it.
+        match self.put(paths, fp, here, true) {
+            Ok(true) => {}
+            Ok(false) => {
+                let changed = lock(&self.incoming).here != here;
+                let why = if changed { COPIED_SINCE } else { HELD_BY_READ };
+                answer.give(Err(why.into()));
+                return;
             }
-            // Dropping the mount unmounts it.
-            answer.give(Err(e.to_string()));
-            return;
+            Err(e) => {
+                if matches!(e, clip::ClipError::Refused(_)) {
+                    self.mounts_refused.store(true, Ordering::Release);
+                    (self.releaser())();
+                }
+                answer.give(Err(e.to_string()));
+                return;
+            }
         }
         let before = lock(&self.held).put(id, mount);
         let_go(before);
@@ -351,7 +485,7 @@ pub(crate) struct ClipLink {
     watching: Once,
     /// What went to the clients last, the server's own or a client's put
     /// here, for a client that connects later ([`ClipLink::joined`]).
-    now: Arc<Mutex<Option<Formats>>>,
+    now: Arc<Mutex<Option<Arc<Shown>>>>,
     /// What the clipboard takes the clients to hold.
     sharing: Option<clip::Sharing>,
     /// The clipboard as one that takes a copy before it is in
@@ -375,7 +509,7 @@ impl ClipLink {
         let paste = clipboard.paste();
         let inner = Arc::new(Inner {
             clipboard: Mutex::new(clipboard),
-            incoming: Mutex::new(Incoming::default()),
+            incoming: Arc::default(),
             wake: Condvar::new(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             held: Arc::default(),
@@ -419,7 +553,7 @@ impl ClipLink {
 
     /// [`ClipLink::use_files`], copies going on what `paste` gives as they
     /// start coming in.
-    fn share_files(
+    pub(crate) fn share_files(
         &self,
         share: Arc<FileShare>,
         paste: impl FnOnce(&Self) -> Option<Arc<dyn Paste>>,
@@ -488,11 +622,12 @@ impl ClipLink {
         let seq = self.seq.clone();
         let files = self.files.clone();
         let now = self.now.clone();
+        let incoming = self.inner.incoming.clone();
         // The offer the clipboard holds, sent through this `send`.
         let mut sent: Option<u32> = None;
         let before = lock(&self.peer).replace(Box::new(move |formats| {
-            *lock(&now) = None;
             if formats.is_empty() {
+                *lock(&now) = None;
                 // What was reported last went off the clipboard.
                 let Some(seq) = sent.take() else {
                     return false;
@@ -504,31 +639,43 @@ impl ClipLink {
             }
             sent = None;
             let shared = lock(&files).clone();
+            let paths = shared.as_ref().and_then(|_| files::files_of(&formats));
+            // Files do not go through the hub.
+            let formats = files::without_files(formats);
+            let len = clip::offer_len(&formats);
+            let goes = paths.is_none() && !formats.is_empty() && len <= proto::MAX_FRAME_LEN;
+            {
+                let mut q = lock(&incoming);
+                q.changed_here();
+                q.unheard += u32::from(goes);
+                *lock(&now) = None;
+            }
+            // A copy coming in may ask to go on the clipboard until it is
+            // called off: `changed_here` again after that.
             let mut change = None;
             if let Some(f) = &shared {
-                match files::files_of(&formats) {
+                match paths {
                     Some(paths) => {
                         f.send_to_all(paths);
+                        lock(&incoming).changed_here();
                         return true;
                     }
                     // Newer than copies on their way.
                     None => {
                         let n = seq.fetch_add(1, Ordering::Relaxed);
                         f.cancel_all(n);
+                        lock(&incoming).changed_here();
                         change = Some(n);
                     }
                 }
             }
-            let formats = files::without_files(formats);
-            if formats.is_empty() {
-                return false;
-            }
-            let len = clip::offer_len(&formats);
-            if len > proto::MAX_FRAME_LEN {
-                note(&format!(
-                    "clipboard change of {len} bytes exceeds {}; not sent",
-                    proto::MAX_FRAME_LEN
-                ));
+            if !goes {
+                if !formats.is_empty() {
+                    note(&format!(
+                        "clipboard change of {len} bytes exceeds {}; not sent",
+                        proto::MAX_FRAME_LEN
+                    ));
+                }
                 return false;
             }
             let seq = change.unwrap_or_else(|| seq.fetch_add(1, Ordering::Relaxed));
@@ -536,12 +683,14 @@ impl ClipLink {
                 "clipboard {seq} to the peer: {}",
                 describe(&formats)
             ));
-            let kept = formats.clone();
+            let kept = Shown::new(formats.clone());
             if !send(Msg::ClipOffer { seq, formats }) {
                 note("clipboard change not sent: the connection is gone");
+                lock(&incoming).unheard -= 1;
                 return false;
             }
-            *lock(&now) = Some(kept);
+            // Unless a client's offer, newer, is there already.
+            lock(&now).get_or_insert_with(|| Arc::new(kept));
             sent = Some(seq);
             true
         }));
@@ -571,19 +720,80 @@ impl ClipLink {
         self.watch();
     }
 
-    /// Puts what the peer offered on the clipboard, soon; returns at once.
-    /// The hub calls off the copies it is newer than first
-    /// ([`FileShare::clip_from`]).
-    pub fn offer(&self, seq: u32, formats: Formats) {
+    /// Stops everything of this link, which is to go: nothing goes on the
+    /// clipboard any more, and neither its changes nor files go through it.
+    /// The hub calls it before it opens another one, as an offer getting
+    /// ready may hold this one for a while longer.
+    pub fn close(&self) {
+        lock(&self.inner.incoming).closed = true;
+        self.inner.wake.notify_one();
+        self.disconnect();
+        self.stop_files();
+    }
+
+    /// The hub heard of the `ClipOffer` of a change here.
+    pub fn heard(&self) {
+        let mut q = lock(&self.inner.incoming);
+        q.unheard = q.unheard.saturating_sub(1);
+    }
+
+    /// A client's offer of `formats` came: its turn, for [`ClipLink::offer`]
+    /// once it can be made ready. `None` when a change here came before it
+    /// that the hub has yet to hear of, and sends to every client after it:
+    /// that one is to stay. The hub calls off the copies it is newer than
+    /// first ([`FileShare::clip_from`]).
+    pub fn expect(&self, formats: &Arc<Formats>) -> Option<u64> {
+        let mut q = lock(&self.inner.incoming);
+        if q.unheard > 0 {
+            return None;
+        }
+        // One of nothing but a file list puts nothing there.
+        let puts = |m: &str| !m.eq_ignore_ascii_case(files::MIME_FILES);
+        if formats.iter().any(|(m, _)| puts(m)) {
+            q.changed();
+            q.putting = Some(formats.clone());
+        }
+        Some(q.turn)
+    }
+
+    /// Puts the client's offer `seq` of turn `turn` ([`ClipLink::expect`])
+    /// on the clipboard, soon, unless something came since. Takes as long as
+    /// it is large; not for the hub's thread.
+    pub fn offer(&self, turn: u64, seq: u32, formats: Arc<Formats>) {
+        // Not said under the lock: the hub waits for it, and a console may
+        // be slow.
+        let late = || {
+            note(&format!(
+                "clipboard {seq} from the peer: something newer came; not put here"
+            ))
+        };
+        if lock(&self.inner.incoming).turn != turn {
+            return late();
+        }
         note(&format!(
             "clipboard {seq} from the peer: {}",
             describe(&formats)
         ));
-        let formats = files::without_files(formats);
-        *lock(&self.last) = clip::fingerprint(&formats).map(|fp| (seq, fp));
-        *lock(&self.now) = (!formats.is_empty()).then(|| formats.clone());
+        let formats = files::without_files(Arc::unwrap_or_clone(formats));
+        let fp = clip::fingerprint(&formats);
+        let shown = (!formats.is_empty()).then(|| {
+            Arc::new(Shown {
+                formats: Arc::new(formats.clone()),
+                fp: fp.into(),
+            })
+        });
+        let mut q = lock(&self.inner.incoming);
+        if q.turn != turn {
+            drop(q);
+            return late();
+        }
+        *lock(&self.last) = fp.map(|fp| (seq, fp));
+        *lock(&self.now) = shown;
         if !formats.is_empty() {
-            self.inner.queue(formats);
+            let putting = q.putting.take();
+            q.push(Job::Set(formats, fp));
+            q.putting = putting;
+            self.inner.wake.notify_one();
         }
     }
 
@@ -591,12 +801,52 @@ impl ClipLink {
     /// when that is what went to the clients last and nothing changed it
     /// since. Not a copy of files, which would start copying them all, nor
     /// one marked secret, which never went. Without it nothing is taken for
-    /// what the clients hold any more, so copying anything sends it.
-    pub fn joined(&self) -> Option<Formats> {
-        let now = lock(&self.now).clone();
-        let fp = now.as_deref().and_then(clip::fingerprint);
-        let sharing = self.sharing.as_ref()?;
-        if sharing.rejoined(fp) { now } else { None }
+    /// what the clients hold any more, so copying anything sends it. Does
+    /// not wait for the fingerprint of a large one ([`Joined::Maybe`]).
+    pub fn joined(&self) -> Joined {
+        let q = lock(&self.inner.incoming);
+        let Some(sharing) = &self.sharing else {
+            return match &q.putting {
+                Some(p) => Joined::Held(p.clone()),
+                None => Joined::Nothing,
+            };
+        };
+        // It goes to this client too, once the hub hears of it.
+        if q.unheard > 0 {
+            return Joined::Nothing;
+        }
+        // The clients hold it all, and are taken to once it is put. Until
+        // then what was put before is taken for theirs: the notice of that
+        // may be yet to come, and is no newer copy.
+        if let Some(p) = &q.putting {
+            return Joined::Held(p.clone());
+        }
+        let Some(now) = lock(&self.now).clone() else {
+            sharing.rejoined(None);
+            return Joined::Nothing;
+        };
+        if now.fp.get().is_none() && clip::offer_len(&now.formats) > proto::CLIP_PART_MAX {
+            sharing.rejoined(None);
+            return Joined::Maybe(now);
+        }
+        if sharing.rejoined(now.fp()) {
+            Joined::Held(now.formats.clone())
+        } else {
+            Joined::Nothing
+        }
+    }
+
+    /// Whether the clipboard still holds `shown` ([`Joined::Maybe`]), which
+    /// is then taken for what the clients hold. Takes as long as it is
+    /// large; not for the hub's thread.
+    pub fn still_shared(&self, shown: &Arc<Shown>) -> bool {
+        let fp = shown.fp();
+        // Held across: nothing newer is taken for shared before this.
+        let _q = lock(&self.inner.incoming);
+        let last = lock(&self.now)
+            .as_ref()
+            .is_some_and(|n| Arc::ptr_eq(n, shown));
+        last && self.sharing.as_ref().is_some_and(|s| s.rejoined(fp))
     }
 
     /// Empties the clipboard, soon, if it still holds the offer `seq` put
@@ -607,6 +857,12 @@ impl ClipLink {
         match last {
             Some((s, fp)) if s == seq => {
                 *lock(&self.last) = None;
+                {
+                    let mut q = lock(&self.inner.incoming);
+                    if q.turn == q.set {
+                        q.putting = None;
+                    }
+                }
                 self.inner.ask(Job::Clear(fp));
             }
             _ => note(&format!(
@@ -620,31 +876,34 @@ impl ClipLink {
 /// with it: not waited for, as the hub drops the link and a set can be slow.
 impl Drop for ClipLink {
     fn drop(&mut self) {
-        lock(&self.inner.incoming).closed = true;
-        self.inner.wake.notify_one();
-        self.disconnect();
-        self.stop_files();
+        self.close();
     }
 }
 
 fn set_loop(inner: &Inner) {
     loop {
-        let job = {
+        let (job, here, turn) = {
             let mut q = lock(&inner.incoming);
             loop {
                 if q.closed {
                     return;
                 }
                 if let Some(j) = q.jobs.pop_front() {
-                    break j;
+                    break (j, q.here, q.set);
                 }
                 q = inner.wake.wait(q).unwrap_or_else(|e| e.into_inner());
             }
         };
         match job {
-            Job::Set(formats) => inner.set(formats),
+            Job::Set(formats, fp) => {
+                inner.set(formats, fp, here);
+                let mut q = lock(&inner.incoming);
+                if q.turn == turn {
+                    q.putting = None;
+                }
+            }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Job::Offer(feed, answer, root) => inner.offer(feed, answer, &root),
+            Job::Offer(feed, answer, root) => inner.offer(feed, answer, &root, here),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Job::Withdraw(id) => inner.withdraw(id),
             Job::Clear(fp) => inner.clear(fp),
@@ -657,7 +916,7 @@ pub(crate) mod tests {
     use super::*;
     use clip::{ClipError, MIME_PNG, MIME_TEXT, OnChange};
     use std::sync::mpsc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// A clipboard whose changes the test makes and whose sets it reads.
     #[derive(Clone, Default)]
@@ -709,10 +968,18 @@ pub(crate) mod tests {
             *lock(&self.0.watcher) = Some(on_change);
         }
 
-        fn set(&mut self, formats: Formats) -> Result<(), ClipError> {
+        fn put(
+            &mut self,
+            formats: Formats,
+            _: Option<u64>,
+            wanted: &dyn Fn() -> bool,
+        ) -> Result<bool, ClipError> {
             if let Some((started, go)) = lock(&self.0.hold).as_ref() {
                 started.send(()).unwrap();
                 go.recv().unwrap();
+            }
+            if !wanted() {
+                return Ok(false);
             }
             if *lock(&self.0.refuse) {
                 lock(&self.0.now).clear();
@@ -720,7 +987,7 @@ pub(crate) mod tests {
             }
             *lock(&self.0.now) = formats.clone();
             lock(&self.0.sets).push(formats);
-            Ok(())
+            Ok(true)
         }
 
         /// Empties it when it holds `fp`, recording an empty set.
@@ -743,6 +1010,23 @@ pub(crate) mod tests {
 
     pub(crate) fn text(t: &str) -> Formats {
         vec![(MIME_TEXT.to_owned(), t.as_bytes().to_vec())]
+    }
+
+    /// The hub takes offer `seq` of `formats`, and it is made ready.
+    fn offer(link: &ClipLink, seq: u32, formats: Formats) {
+        let formats = Arc::new(formats);
+        let turn = link
+            .expect(&formats)
+            .expect("the hub heard of every change");
+        link.offer(turn, seq, formats);
+    }
+
+    /// What a client connecting is given.
+    fn held(link: &ClipLink) -> Option<Formats> {
+        match link.joined() {
+            Joined::Held(f) => Some(Arc::unwrap_or_clone(f)),
+            _ => None,
+        }
     }
 
     fn collector() -> (
@@ -808,7 +1092,7 @@ pub(crate) mod tests {
         let (started_tx, started) = mpsc::channel();
         let (go, go_rx) = mpsc::channel();
         *lock(&fake.hold) = Some((started_tx, go_rx));
-        link.offer(1, text("A"));
+        offer(&link, 1, text("A"));
         started.recv_timeout(Duration::from_secs(5)).unwrap();
 
         let (got, send) = collector();
@@ -834,7 +1118,11 @@ pub(crate) mod tests {
                 formats: text("a")
             }]
         );
-        assert_eq!(fake.wait_sets(1), vec![text("A")]);
+        // What was copied here meanwhile is newer than what was being put.
+        link.heard();
+        *lock(&fake.hold) = None;
+        offer(&link, 2, text("B"));
+        assert_eq!(fake.wait_sets(1), vec![text("B")]);
     }
 
     #[test]
@@ -844,7 +1132,7 @@ pub(crate) mod tests {
         let (started_tx, started) = mpsc::channel();
         let (go, go_rx) = mpsc::channel();
         *lock(&fake.hold) = Some((started_tx, go_rx));
-        link.offer(1, text("A"));
+        offer(&link, 1, text("A"));
         started.recv_timeout(Duration::from_secs(5)).unwrap();
 
         // The hub hands the link a file share as the first client joins.
@@ -869,6 +1157,88 @@ pub(crate) mod tests {
         link.stop_files();
     }
 
+    #[test]
+    fn what_comes_last_stays_however_long_it_takes_to_get_ready() {
+        let fake = FakeClipboard::default();
+        let link = ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap();
+        let (_got, send) = collector();
+        link.connect(send);
+        let formats = |t: &str| Arc::new(text(t));
+        let (a, b) = (formats("A"), formats("B"));
+        // A client's older offer, ready after its newer one.
+        let first = link.expect(&a).unwrap();
+        let second = link.expect(&b).unwrap();
+        link.offer(second, 2, b);
+        link.offer(first, 1, a.clone());
+        assert_eq!(fake.wait_sets(1), vec![text("B")]);
+        assert_eq!(lock(&link.last).map(|(seq, _)| seq), Some(2));
+        // Files of another client.
+        let turn = link.expect(&a).unwrap();
+        link.inner.queue(text("files"));
+        link.offer(turn, 3, a.clone());
+        assert_eq!(fake.wait_sets(2), vec![text("B"), text("files")]);
+        // A program here, whatever it copies.
+        let turn = link.expect(&a).unwrap();
+        fake.change(vec![(
+            files::MIME_FILES.to_owned(),
+            b"file:///tmp/a.txt\r\n".to_vec(),
+        )]);
+        link.offer(turn, 4, a.clone());
+        let turn = link.expect(&a).unwrap();
+        fake.change(text("here"));
+        link.offer(turn, 5, a.clone());
+        // An offer the hub takes before it hears of that is older too.
+        assert_eq!(link.expect(&a), None);
+        link.heard();
+        // One on its way there and one that waits for it as something is
+        // copied here.
+        let (started_tx, started) = mpsc::channel();
+        let (go, go_rx) = mpsc::channel();
+        *lock(&fake.hold) = Some((started_tx, go_rx));
+        offer(&link, 6, text("slow"));
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        offer(&link, 7, text("waits"));
+        fake.change(text("newer"));
+        link.heard();
+        go.send(()).unwrap();
+        offer(&link, 8, text("last"));
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        go.send(()).unwrap();
+        assert_eq!(
+            fake.wait_sets(3),
+            vec![text("B"), text("files"), text("last")]
+        );
+    }
+
+    #[test]
+    fn a_client_connecting_right_after_a_large_copy_does_not_wait_for_its_fingerprint() {
+        let gated = Gated::default();
+        let link = ClipLink::start(Box::new(gated.clone())).unwrap();
+        let (_got, send) = collector();
+        link.connect(send);
+        let large = |c: char| text(&c.to_string().repeat(proto::CLIP_PART_MAX + 1));
+        assert_eq!(gated.change(large('a')), clip::Delivery::Sent);
+        assert!(matches!(link.joined(), Joined::Nothing), "on its way");
+        link.heard();
+        let Joined::Maybe(shown) = link.joined() else {
+            panic!("its fingerprint is not known yet");
+        };
+        assert!(link.still_shared(&shown));
+        assert_eq!(gated.change(large('a')), clip::Delivery::Echo);
+        // Known from now on.
+        assert_eq!(held(&link), Some(large('a')));
+
+        assert_eq!(gated.change(large('b')), clip::Delivery::Sent);
+        link.heard();
+        let Joined::Maybe(shown) = link.joined() else {
+            panic!("its fingerprint is not known yet");
+        };
+        // Copied before that is found: goes to the client that came.
+        assert_eq!(gated.change(large('b')), clip::Delivery::Sent);
+        assert!(!link.still_shared(&shown));
+        assert_eq!(gated.change(large('b')), clip::Delivery::Echo);
+    }
+
     /// A clipboard whose changes go through a [`clip::Gate`], as those of
     /// a backend do.
     #[derive(Clone, Default)]
@@ -887,9 +1257,13 @@ pub(crate) mod tests {
             self.0.watch(on_change);
         }
 
-        fn set(&mut self, formats: Formats) -> Result<(), ClipError> {
-            self.0.peer_set(&formats);
-            Ok(())
+        fn put(
+            &mut self,
+            _: Formats,
+            fp: Option<u64>,
+            wanted: &dyn Fn() -> bool,
+        ) -> Result<bool, ClipError> {
+            Ok(self.0.peer_put(fp, wanted))
         }
 
         fn clear(&mut self, fp: u64) -> Result<bool, ClipError> {
@@ -902,34 +1276,55 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_offer_waits_for_a_change_here_being_read_and_goes_unless_it_is_newer() {
+        let fp = |t: &str| clip::fingerprint(&text(t)).unwrap();
+        for (copied, goes) in [("held", true), ("newer", false)] {
+            let gated = Gated::default();
+            let link = ClipLink::start(Box::new(gated.clone())).unwrap();
+            let (_got, send) = collector();
+            link.connect(send);
+            assert_eq!(gated.change(text("held")), clip::Delivery::Sent);
+            link.heard();
+            let g = gated.0.begin_read();
+            offer(&link, 7, text("offer"));
+            thread::sleep(Duration::from_millis(100));
+            gated.0.deliver(g, text(copied));
+            thread::sleep(Duration::from_millis(100));
+            assert_eq!(gated.0.peer_clear(fp("offer")), goes, "{copied}");
+        }
+    }
+
+    #[test]
     fn a_client_connecting_is_given_what_went_to_the_clients_last() {
         let gated = Gated::default();
         let link = ClipLink::start(Box::new(gated.clone())).unwrap();
         let (got, send) = collector();
         link.connect(send);
-        assert_eq!(link.joined(), None, "nothing copied yet");
+        assert_eq!(held(&link), None, "nothing copied yet");
         assert_eq!(gated.change(text("here")), clip::Delivery::Sent);
-        assert_eq!(link.joined(), Some(text("here")));
+        link.heard();
+        assert_eq!(held(&link), Some(text("here")));
         // Still taken for what the clients hold.
         assert_eq!(gated.change(text("here")), clip::Delivery::Echo);
 
         // What a client offered, once it is put.
-        link.offer(7, text("there"));
+        offer(&link, 7, text("there"));
         for _ in 0..500 {
-            if link.joined().is_some_and(|f| f == text("there")) {
+            if lock(&link.inner.incoming).putting.is_none() {
                 break;
             }
             thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(link.joined(), Some(text("there")));
+        assert_eq!(held(&link), Some(text("there")));
         assert_eq!(gated.change(text("there")), clip::Delivery::Echo);
 
         // Not a copy marked secret, which never went: and what went before
         // is not taken for what a client that came since holds.
         let g = gated.0.begin_read();
         gated.0.secret(g, clip::mark::KDE_HINT, b"pw".to_vec());
-        assert_eq!(link.joined(), None);
+        assert_eq!(held(&link), None);
         assert_eq!(gated.change(text("there")), clip::Delivery::Sent);
+        link.heard();
 
         // Nor files.
         let files = vec![(
@@ -937,7 +1332,7 @@ pub(crate) mod tests {
             b"file:///tmp/a.txt\r\n".to_vec(),
         )];
         gated.change(files);
-        assert_eq!(link.joined(), None);
+        assert_eq!(held(&link), None);
         assert_eq!(gated.change(text("here")), clip::Delivery::Sent);
         assert_eq!(
             *lock(&got),
@@ -1000,10 +1395,10 @@ pub(crate) mod tests {
         *lock(&fake.hold) = Some((started_tx, go_rx));
         let link = ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap();
 
-        link.offer(1, text("A"));
+        offer(&link, 1, text("A"));
         started.recv_timeout(Duration::from_secs(5)).unwrap();
-        link.offer(2, text("B"));
-        link.offer(3, text("C"));
+        offer(&link, 2, text("B"));
+        offer(&link, 3, text("C"));
         go.send(()).unwrap();
         started.recv_timeout(Duration::from_secs(5)).unwrap();
         go.send(()).unwrap();
@@ -1018,7 +1413,7 @@ pub(crate) mod tests {
         let link = ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap();
         let (got, send) = collector();
         link.connect(send);
-        link.offer(1, text("A"));
+        offer(&link, 1, text("A"));
         assert_eq!(fake.wait_sets(1), vec![text("A")]);
         // The peer's sender is the only other owner of `got`.
         assert_eq!(Arc::strong_count(&got), 2);
@@ -1041,7 +1436,7 @@ pub(crate) mod tests {
         let (started_tx, started) = mpsc::channel();
         let (go, go_rx) = mpsc::channel();
         *lock(&fake.hold) = Some((started_tx, go_rx));
-        link.offer(1, text("A"));
+        offer(&link, 1, text("A"));
         started.recv_timeout(Duration::from_secs(5)).unwrap();
 
         // The hub drops the link as it ends.
@@ -1054,8 +1449,7 @@ pub(crate) mod tests {
         go.send(()).unwrap();
         dropping.join().unwrap();
         assert!(waited.is_ok(), "the drop waited for the set");
-        // The set ends, then the clipboard goes.
-        assert_eq!(fake.wait_sets(1), vec![text("A")]);
+        // Nothing is put any more, and the clipboard goes.
         for _ in 0..500 {
             if *lock(&fake.dropped) {
                 break;
@@ -1063,6 +1457,7 @@ pub(crate) mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(*lock(&fake.dropped));
+        assert!(lock(&fake.sets).is_empty());
     }
 
     #[test]
@@ -1076,21 +1471,191 @@ pub(crate) mod tests {
         assert_eq!(describe(&[]), "");
     }
 
+    /// A [`Gated`] that takes long to put, before and after its gate hears
+    /// of it: each time it says so and waits for a go.
+    struct Slow(Gated, mpsc::Sender<()>, mpsc::Receiver<()>);
+
+    impl Slow {
+        fn stop(&self) {
+            self.1.send(()).unwrap();
+            self.2.recv().unwrap();
+        }
+    }
+
+    impl Clipboard for Slow {
+        fn watch(&mut self, on_change: OnChange) {
+            self.0.watch(on_change);
+        }
+
+        fn put(
+            &mut self,
+            formats: Formats,
+            fp: Option<u64>,
+            wanted: &dyn Fn() -> bool,
+        ) -> Result<bool, ClipError> {
+            self.stop();
+            let r = self.0.put(formats, fp, wanted);
+            self.stop();
+            r
+        }
+
+        fn clear(&mut self, fp: u64) -> Result<bool, ClipError> {
+            self.0.clear(fp)
+        }
+
+        fn sharing(&self) -> Option<clip::Sharing> {
+            self.0.sharing()
+        }
+    }
+
+    #[test]
+    fn a_client_connecting_is_given_an_offer_all_the_while_it_is_put() {
+        let gated = Gated::default();
+        let (at_tx, at) = mpsc::channel();
+        let (go, go_rx) = mpsc::channel();
+        let link = ClipLink::start(Box::new(Slow(gated.clone(), at_tx, go_rx))).unwrap();
+        let (_got, send) = collector();
+        link.connect(send);
+        assert_eq!(gated.change(text("here")), clip::Delivery::Sent);
+        link.heard();
+        offer(&link, 1, text("offer"));
+        for when in ["before its gate hears of it", "after"] {
+            at.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(held(&link), Some(text("offer")), "{when}");
+            go.send(()).unwrap();
+        }
+        for _ in 0..50 {
+            assert_eq!(held(&link), Some(text("offer")), "once put");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(gated.change(text("offer")), clip::Delivery::Echo);
+    }
+
+    #[test]
+    fn a_client_connecting_is_given_the_last_offer_while_older_ones_are_put() {
+        let gated = Gated::default();
+        let (at_tx, at) = mpsc::channel();
+        let (go, go_rx) = mpsc::channel();
+        let link = ClipLink::start(Box::new(Slow(gated.clone(), at_tx, go_rx))).unwrap();
+        let stops = || {
+            at.recv_timeout(Duration::from_secs(5)).unwrap();
+            go.send(()).unwrap();
+        };
+        offer(&link, 1, text("first"));
+        stops();
+        offer(&link, 2, text("second"));
+        let last = Arc::new(text("last"));
+        let turn = link.expect(&last).unwrap();
+        // The end of the first, all of the second.
+        for _ in 0..3 {
+            stops();
+        }
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(held(&link), Some(text("last")));
+        link.offer(turn, 3, last);
+        assert_eq!(held(&link), Some(text("last")));
+        // Emptied by its client before it is there.
+        link.clear(3);
+        assert_eq!(held(&link), None);
+        stops();
+        stops();
+    }
+
+    /// Waits for the offers of `link` to be on the clipboard.
+    fn all_put(link: &ClipLink) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while lock(&link.inner.incoming).putting.is_some() {
+            assert!(Instant::now() < deadline, "not put");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn the_notice_of_what_was_put_is_no_newer_copy_though_a_client_connected() {
+        for joins in [false, true] {
+            let gated = Gated::default();
+            let link = ClipLink::start(Box::new(gated.clone())).unwrap();
+            let (got, send) = collector();
+            link.connect(send);
+            offer(&link, 1, text("P"));
+            all_put(&link);
+            let q = Arc::new(text("Q"));
+            let turn = link.expect(&q).unwrap();
+            if joins {
+                assert_eq!(held(&link), Some(text("Q")));
+            }
+            assert_eq!(gated.change(text("P")), clip::Delivery::Echo, "{joins}");
+            link.offer(turn, 2, q);
+            all_put(&link);
+            assert!(lock(&got).is_empty(), "{joins}");
+            assert!(gated.0.peer_clear(clip::fingerprint(&text("Q")).unwrap()));
+        }
+    }
+
+    #[test]
+    fn a_copy_here_that_goes_to_nobody_leaves_the_clients_offers() {
+        let fake = FakeClipboard::default();
+        let link = ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap();
+        link.connect(|_| true);
+        let done = Arc::new(Mutex::new(false));
+        let copying = {
+            let done = done.clone();
+            thread::spawn(move || {
+                let list = (
+                    files::MIME_FILES.to_owned(),
+                    b"smb://nas/a.txt\r\n".to_vec(),
+                );
+                while !*lock(&done) {
+                    fake.change(vec![list.clone()]);
+                }
+            })
+        };
+        let offered = Arc::new(text("offer"));
+        let left = (0..100_000)
+            .filter(|_| link.expect(&offered).is_none())
+            .count();
+        *lock(&done) = true;
+        copying.join().unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn a_link_that_goes_puts_nothing_though_a_change_here_is_being_read() {
+        let gated = Gated::default();
+        let link = ClipLink::start(Box::new(gated.clone())).unwrap();
+        link.connect(|_| true);
+        let _read = gated.0.begin_read();
+        offer(&link, 7, text("offer"));
+        thread::sleep(Duration::from_millis(50));
+        drop(link);
+        // The setter ends, and its clipboard with it.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&gated.0) > 1 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(Arc::strong_count(&gated.0), 1, "still waiting");
+        assert!(
+            !gated
+                .0
+                .peer_clear(clip::fingerprint(&text("offer")).unwrap())
+        );
+    }
+
     #[test]
     fn jobs_keep_their_order_and_a_set_drops_the_sets_waiting() {
         let mut q = Incoming::default();
-        q.push(Job::Set(text("a")));
+        q.push(Job::Set(text("a"), None));
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         q.push(Job::Withdraw(1));
-        q.push(Job::Set(text("b")));
+        q.push(Job::Set(text("b"), None));
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         q.push(Job::Withdraw(2));
-        q.push(Job::Set(text("c")));
+        q.push(Job::Set(text("c"), None));
         let got: Vec<String> = q
             .jobs
             .iter()
             .map(|j| match j {
-                Job::Set(f) => format!("set {}", String::from_utf8_lossy(&f[0].1)),
+                Job::Set(f, _) => format!("set {}", String::from_utf8_lossy(&f[0].1)),
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 Job::Withdraw(id) => format!("withdraw {id}"),
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1236,6 +1801,33 @@ pub(crate) mod tests {
         }
 
         #[test]
+        fn a_copy_coming_in_is_not_held_up_by_a_change_here_being_read() {
+            if !can_mount() {
+                return;
+            }
+            let t = TempDir::new("held-up");
+            let gated = Gated::default();
+            let link = ClipLink::start(Box::new(gated.clone())).unwrap();
+            link.connect(|_| true);
+            let paste = link.mount_paste_in(t.0.join("stream"));
+            // Alone, and behind an offer that waits.
+            for (id, before) in [(51, false), (52, true)] {
+                let read = gated.0.begin_read();
+                if before {
+                    super::offer(&link, 7, text("offer"));
+                    thread::sleep(Duration::from_millis(50));
+                }
+                let asked = Instant::now();
+                let answer = paste.offer(copy(&t, id, 10)).wait(Duration::from_secs(20));
+                let took = asked.elapsed();
+                gated.0.deliver(read, text("here"));
+                link.heard();
+                assert!(answer.is_err(), "it goes there once in");
+                assert!(took < Duration::from_secs(3), "{before}: {took:?}");
+            }
+        }
+
+        #[test]
         fn an_offer_given_up_on_is_not_mounted() {
             let t = TempDir::new("given-up");
             let root = t.0.join("stream");
@@ -1247,12 +1839,12 @@ pub(crate) mod tests {
             let link = ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap();
             let paste = link.mount_paste_in(root.clone());
 
-            link.offer(1, text("A"));
+            offer(&link, 1, text("A"));
             started.recv_timeout(Duration::from_secs(5)).unwrap();
             let answer = paste.offer(feed);
             assert!(answer.wait(Duration::from_millis(20)).is_err());
             go.send(()).unwrap();
-            link.offer(2, text("B"));
+            offer(&link, 2, text("B"));
             started.recv_timeout(Duration::from_secs(5)).unwrap();
             go.send(()).unwrap();
             assert_eq!(fake.wait_sets(2), vec![text("A"), text("B")]);

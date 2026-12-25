@@ -7,6 +7,8 @@
 //! socket buffers on both ends fill with clipboard bytes (megabytes), and a
 //! key written after them waits for them all to cross a slow link.
 
+use std::sync::Arc;
+
 use crate::error::ProtoError;
 use crate::msg::Msg;
 use crate::{CLIP_PART_MAX, MAX_FRAME_LEN};
@@ -15,18 +17,24 @@ use crate::{CLIP_PART_MAX, MAX_FRAME_LEN};
 /// `ClipAck`s: about 60 ms of a 4 MiB/s link in front of a key.
 pub const CLIP_WINDOW: usize = 256 * 1024;
 
+#[derive(Clone)]
 enum Pending {
     /// Small enough for one `ClipOffer`.
     Whole(Msg),
     Parts {
         seq: u32,
-        bytes: Vec<u8>,
+        /// The encoded offer, shared by the senders it goes through.
+        bytes: Arc<Vec<u8>>,
         sent: usize,
     },
 }
 
 /// The clipboard offer one side has yet to send, newest only.
-#[derive(Default)]
+///
+/// Encoding a large offer takes milliseconds: a sender made for that on
+/// another thread, cloned for each peer (its bytes are shared), hands it over
+/// to the one that sends with [`ClipSender::take_over`].
+#[derive(Default, Clone)]
 pub struct ClipSender {
     pending: Option<Pending>,
     unacked: usize,
@@ -48,11 +56,18 @@ impl ClipSender {
         } else {
             Pending::Parts {
                 seq,
-                bytes,
+                bytes: Arc::new(bytes),
                 sent: 0,
             }
         });
         Ok(())
+    }
+
+    /// Makes the offer `from` has yet to send the one to send, as
+    /// [`ClipSender::offer`] does, without encoding or copying it. What is
+    /// not acknowledged yet still counts.
+    pub fn take_over(&mut self, from: ClipSender) {
+        self.pending = from.pending;
     }
 
     /// The receiver acknowledged `len` bytes of parts.
@@ -290,6 +305,30 @@ mod tests {
                 formats: formats(b'b', 1 << 20)
             }]
         );
+    }
+
+    #[test]
+    fn an_offer_encoded_elsewhere_replaces_one_half_sent_and_keeps_the_window() {
+        let mut encoded = ClipSender::new();
+        encoded.offer(2, formats(b'b', 1 << 20)).unwrap();
+        for _ in 0..2 {
+            let (mut s, mut j) = (ClipSender::new(), ClipJoiner::new());
+            s.offer(1, formats(b'a', 1 << 20)).unwrap();
+            let mut on_the_way = 0;
+            while let Some(Msg::ClipPart { data, .. }) = s.next() {
+                on_the_way += data.len();
+            }
+            s.take_over(encoded.clone());
+            assert!(!s.ready(), "the parts on the way still count");
+            s.acked(on_the_way as u32);
+            assert_eq!(
+                drain(&mut s, &mut j).1,
+                vec![Msg::ClipOffer {
+                    seq: 2,
+                    formats: formats(b'b', 1 << 20)
+                }]
+            );
+        }
     }
 
     #[test]

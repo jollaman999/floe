@@ -24,6 +24,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use clip::files::{self, Files, Paste};
 use clip::{Clipboard, Formats, OnChange};
@@ -64,8 +65,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// What the setter thread does, in the order asked.
 enum Job {
-    /// Puts these: what the peer offered, or a copy that came in.
-    Set(Formats),
+    /// Puts these, of this fingerprint: what the peer offered, or a copy
+    /// that came in.
+    Set(Formats, Option<u64>),
     /// Mounts a copy coming in, in the folder given, and puts its paths
     /// ([`MountPaste`]).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -78,26 +80,67 @@ enum Job {
     Clear(u64),
 }
 
+/// Why a copy coming in is not put on the clipboard.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const COPIED_SINCE: &str = "something else was copied here since";
+/// Why it is not yet.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const HELD_BY_READ: &str = "a clipboard change here is still being read";
+
+/// How long a change here being read (another program is slow to hand it
+/// over) may hold up what is newer than what waits to be put, and the file
+/// channel, which waits for a copy coming in to be put.
+const HELD_UP: Duration = Duration::from_millis(500);
+
 /// Jobs waiting for the clipboard.
 #[derive(Default)]
 struct Incoming {
     jobs: VecDeque<Job>,
+    /// Counts the changes programs here made ([`Inner::put`]).
+    here: u64,
     closed: bool,
 }
 
 impl Incoming {
     /// Adds `job` last. A set drops the sets waiting: it puts over them.
     fn push(&mut self, job: Job) {
-        if matches!(job, Job::Set(_)) {
-            self.jobs.retain(|j| !matches!(j, Job::Set(_)));
+        if matches!(job, Job::Set(..)) {
+            self.jobs.retain(|j| !matches!(j, Job::Set(..)));
         }
         self.jobs.push_back(job);
+    }
+
+    /// Whether something waits to be put.
+    fn puts_wait(&self) -> bool {
+        self.jobs.iter().any(|j| match j {
+            Job::Set(..) => true,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Job::Offer(..) => true,
+            _ => false,
+        })
+    }
+
+    /// A program here changed the clipboard: what waits to go there is
+    /// older and does not go any more.
+    fn changed_here(&mut self) {
+        self.here += 1;
+        self.jobs.retain(|j| match j {
+            Job::Set(..) => false,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Job::Offer(_, answer, _) => {
+                answer.give(Err(COPIED_SINCE.into()));
+                false
+            }
+            _ => true,
+        });
     }
 }
 
 struct Inner {
     clipboard: Mutex<Box<dyn Clipboard + Send>>,
-    incoming: Mutex<Incoming>,
+    /// Apart from the clipboard, for its own thread to hold: that one must
+    /// not be the last to hold the clipboard.
+    incoming: Arc<Mutex<Incoming>>,
     wake: Condvar,
     /// The mount whose paths the clipboard holds, if any.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -110,7 +153,8 @@ struct Inner {
 impl Inner {
     /// Hands `formats` to the setter thread.
     fn queue(&self, formats: Formats) {
-        self.ask(Job::Set(formats));
+        let fp = clip::fingerprint(&formats);
+        self.ask(Job::Set(formats, fp));
     }
 
     fn ask(&self, job: Job) {
@@ -118,11 +162,31 @@ impl Inner {
         self.wake.notify_one();
     }
 
-    /// Puts `formats` on the clipboard, in place of a copy it held.
-    fn set(&self, formats: Formats) {
-        let r = lock(&self.clipboard).set(formats);
-        match r {
-            Ok(()) => (self.releaser())(),
+    /// Puts `formats`, of fingerprint `fp`, on the clipboard unless a
+    /// program here changed it since `here` of its changes, or this link
+    /// went; returns whether it did. One that is `coming` in is given up
+    /// after [`HELD_UP`] too, and any other then for a newer one waiting.
+    fn put(
+        &self,
+        formats: Formats,
+        fp: Option<u64>,
+        here: u64,
+        coming: bool,
+    ) -> Result<bool, clip::ClipError> {
+        let asked = Instant::now();
+        let wanted = || {
+            let q = lock(&self.incoming);
+            let held_up = asked.elapsed() >= HELD_UP && (coming || q.puts_wait());
+            q.here == here && !q.closed && !held_up
+        };
+        lock(&self.clipboard).put(formats, fp, &wanted)
+    }
+
+    /// [`Inner::put`], in place of a copy the clipboard held.
+    fn set(&self, formats: Formats, fp: Option<u64>, here: u64) {
+        match self.put(formats, fp, here, false) {
+            Ok(true) => (self.releaser())(),
+            Ok(false) => note("not put on the clipboard: something newer came"),
             Err(e) => note(&format!("setting the clipboard: {e}")),
         }
     }
@@ -250,7 +314,7 @@ fn let_go(mount: Option<Mount>) {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Inner {
     /// Mounts `feed` under `root` and puts its paths on the clipboard.
-    fn offer(&self, feed: Arc<Feed>, answer: Answer, root: &Path) {
+    fn offer(&self, feed: Arc<Feed>, answer: Answer, root: &Path, here: u64) {
         if !answer.wanted() {
             return;
         }
@@ -274,15 +338,25 @@ impl Inner {
                 return;
             }
         };
-        let r = lock(&self.clipboard).set(listed(&mount));
-        if let Err(e) = r {
-            if matches!(e, clip::ClipError::Refused(_)) {
-                self.mounts_refused.store(true, Ordering::Release);
-                (self.releaser())();
+        let paths = listed(&mount);
+        let fp = clip::fingerprint(&paths);
+        // Dropping the mount unmounts it.
+        match self.put(paths, fp, here, true) {
+            Ok(true) => {}
+            Ok(false) => {
+                let changed = lock(&self.incoming).here != here;
+                let why = if changed { COPIED_SINCE } else { HELD_BY_READ };
+                answer.give(Err(why.into()));
+                return;
             }
-            // Dropping the mount unmounts it.
-            answer.give(Err(e.to_string()));
-            return;
+            Err(e) => {
+                if matches!(e, clip::ClipError::Refused(_)) {
+                    self.mounts_refused.store(true, Ordering::Release);
+                    (self.releaser())();
+                }
+                answer.give(Err(e.to_string()));
+                return;
+            }
         }
         let before = lock(&self.held).put(id, mount);
         let_go(before);
@@ -372,7 +446,7 @@ impl ClipLink {
         let sharing = clipboard.sharing();
         let inner = Arc::new(Inner {
             clipboard: Mutex::new(clipboard),
-            incoming: Mutex::new(Incoming::default()),
+            incoming: Arc::default(),
             wake: Condvar::new(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             held: Arc::default(),
@@ -554,10 +628,16 @@ impl ClipLink {
     fn watch(&self) {
         self.watching.call_once(|| {
             let peer = self.peer.clone();
+            let incoming = self.inner.incoming.clone();
             let mut release = self.inner.releaser();
             lock(&self.inner.clipboard).watch(Box::new(move |formats| {
                 release();
-                match lock(&peer).as_mut() {
+                // One of no bytes is no copy (see `connect`).
+                let copied = formats.iter().any(|(_, d)| !d.is_empty());
+                if copied {
+                    lock(&incoming).changed_here();
+                }
+                let sent = match lock(&peer).as_mut() {
                     Some(send) => send(formats),
                     None if formats.is_empty() => false,
                     None => {
@@ -567,7 +647,13 @@ impl ClipLink {
                         ));
                         false
                     }
+                };
+                // A copy coming in may have asked to go there until it was
+                // called off.
+                if copied {
+                    lock(&incoming).changed_here();
                 }
+                sent
             }));
         });
     }
@@ -597,10 +683,23 @@ impl ClipLink {
             return;
         }
         let formats = files::without_files(formats);
-        *lock(&self.last) = clip::fingerprint(&formats).map(|fp| (seq, fp));
-        if !formats.is_empty() {
-            self.inner.queue(formats);
+        let here = lock(&self.inner.incoming).here;
+        // Takes as long as they are large.
+        let fp = clip::fingerprint(&formats);
+        *lock(&self.last) = fp.map(|fp| (seq, fp));
+        if formats.is_empty() {
+            return;
         }
+        let mut q = lock(&self.inner.incoming);
+        if q.here != here {
+            drop(q);
+            note(&format!(
+                "clipboard {seq} from the peer: something was copied here since; not put here"
+            ));
+            return;
+        }
+        q.push(Job::Set(formats, fp));
+        self.inner.wake.notify_one();
     }
 
     /// Empties the clipboard, soon, if it still holds the peer's offer
@@ -632,22 +731,22 @@ impl Drop for ClipLink {
 
 fn set_loop(inner: &Inner) {
     loop {
-        let job = {
+        let (job, here) = {
             let mut q = lock(&inner.incoming);
             loop {
                 if q.closed {
                     return;
                 }
                 if let Some(j) = q.jobs.pop_front() {
-                    break j;
+                    break (j, q.here);
                 }
                 q = inner.wake.wait(q).unwrap_or_else(|e| e.into_inner());
             }
         };
         match job {
-            Job::Set(formats) => inner.set(formats),
+            Job::Set(formats, fp) => inner.set(formats, fp, here),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Job::Offer(feed, answer, root) => inner.offer(feed, answer, &root),
+            Job::Offer(feed, answer, root) => inner.offer(feed, answer, &root, here),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Job::Withdraw(id) => inner.withdraw(id),
             Job::Clear(fp) => inner.clear(fp),
@@ -660,7 +759,7 @@ pub(crate) mod tests {
     use super::*;
     use clip::{ClipError, MIME_PNG, MIME_TEXT, OnChange};
     use std::sync::mpsc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// A clipboard whose changes the test makes and whose sets it reads.
     #[derive(Clone, Default)]
@@ -712,10 +811,18 @@ pub(crate) mod tests {
             *lock(&self.0.watcher) = Some(on_change);
         }
 
-        fn set(&mut self, formats: Formats) -> Result<(), ClipError> {
+        fn put(
+            &mut self,
+            formats: Formats,
+            _: Option<u64>,
+            wanted: &dyn Fn() -> bool,
+        ) -> Result<bool, ClipError> {
             if let Some((started, go)) = lock(&self.0.hold).as_ref() {
                 started.send(()).unwrap();
                 go.recv().unwrap();
+            }
+            if !wanted() {
+                return Ok(false);
             }
             if *lock(&self.0.refuse) {
                 lock(&self.0.now).clear();
@@ -723,7 +830,7 @@ pub(crate) mod tests {
             }
             *lock(&self.0.now) = formats.clone();
             lock(&self.0.sets).push(formats);
-            Ok(())
+            Ok(true)
         }
 
         /// Empties it when it holds `fp`, recording an empty set.
@@ -819,9 +926,13 @@ pub(crate) mod tests {
             self.0.watch(on_change);
         }
 
-        fn set(&mut self, formats: Formats) -> Result<(), ClipError> {
-            self.0.peer_set(&formats);
-            Ok(())
+        fn put(
+            &mut self,
+            _: Formats,
+            fp: Option<u64>,
+            wanted: &dyn Fn() -> bool,
+        ) -> Result<bool, ClipError> {
+            Ok(self.0.peer_put(fp, wanted))
         }
 
         fn clear(&mut self, fp: u64) -> Result<bool, ClipError> {
@@ -955,7 +1066,10 @@ pub(crate) mod tests {
                 formats: text("a")
             }]
         );
-        assert_eq!(fake.wait_sets(1), vec![text("A")]);
+        // What was copied here meanwhile is newer than what was being put.
+        *lock(&fake.hold) = None;
+        link.offer(2, text("B"));
+        assert_eq!(fake.wait_sets(1), vec![text("B")]);
     }
 
     #[test]
@@ -1123,8 +1237,7 @@ pub(crate) mod tests {
         go.send(()).unwrap();
         dropping.join().unwrap();
         assert!(waited.is_ok(), "the drop waited for the set");
-        // The set ends, then the clipboard goes.
-        assert_eq!(fake.wait_sets(1), vec![text("A")]);
+        // Nothing is put any more, and the clipboard goes.
         for _ in 0..500 {
             if *lock(&fake.dropped) {
                 break;
@@ -1132,6 +1245,7 @@ pub(crate) mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(*lock(&fake.dropped));
+        assert!(lock(&fake.sets).is_empty());
     }
 
     #[test]
@@ -1146,20 +1260,104 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_offer_waits_for_a_change_here_being_read_and_goes_unless_it_is_newer() {
+        let fp = |t: &str| clip::fingerprint(&text(t)).unwrap();
+        for (copied, goes) in [("held", true), ("newer", false)] {
+            let gated = Gated::default();
+            let link = ClipLink::start(Box::new(gated.clone())).unwrap();
+            let (_got, send) = collector();
+            link.connect(send);
+            assert_eq!(gated.change(text("held")), clip::Delivery::Sent);
+            let g = gated.0.begin_read();
+            link.offer(7, text("offer"));
+            thread::sleep(Duration::from_millis(100));
+            gated.0.deliver(g, text(copied));
+            thread::sleep(Duration::from_millis(200));
+            assert_eq!(gated.0.peer_clear(fp("offer")), goes, "{copied}");
+        }
+    }
+
+    #[test]
+    fn what_is_copied_here_stays_whatever_of_the_peers_was_on_its_way_there() {
+        let fake = FakeClipboard::default();
+        let link = ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap();
+        link.connect(|_| true);
+        let (started_tx, started) = mpsc::channel();
+        let (go, go_rx) = mpsc::channel();
+        *lock(&fake.hold) = Some((started_tx, go_rx));
+        link.offer(1, text("on its way"));
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        link.offer(2, text("waits"));
+        fake.change(text("here"));
+        *lock(&fake.now) = text("here");
+        go.send(()).unwrap();
+        // What the peer copies after it goes there.
+        link.offer(3, text("last"));
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(*lock(&fake.now), text("here"));
+        go.send(()).unwrap();
+        assert_eq!(fake.wait_sets(1), vec![text("last")]);
+    }
+
+    #[test]
+    fn what_is_copied_here_stays_though_a_large_offer_was_being_taken_in() {
+        let fake = FakeClipboard::default();
+        let link = ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap();
+        link.connect(|_| true);
+        let large = vec![(MIME_TEXT.to_owned(), vec![b'x'; 15 << 20])];
+        thread::scope(|s| {
+            let (begins, begun) = mpsc::channel();
+            let link = &link;
+            let offering = s.spawn(move || {
+                begins.send(()).unwrap();
+                link.offer(1, large);
+            });
+            begun.recv().unwrap();
+            thread::sleep(Duration::from_millis(5));
+            assert!(!offering.is_finished(), "taken in at once");
+            fake.change(text("here"));
+        });
+        link.offer(2, text("last"));
+        assert_eq!(fake.wait_sets(1), vec![text("last")]);
+    }
+
+    #[test]
+    fn a_link_that_goes_puts_nothing_though_a_change_here_is_being_read() {
+        let gated = Gated::default();
+        let link = ClipLink::start(Box::new(gated.clone())).unwrap();
+        link.connect(|_| true);
+        let _read = gated.0.begin_read();
+        link.offer(7, text("offer"));
+        thread::sleep(Duration::from_millis(50));
+        drop(link);
+        // The setter ends, and its clipboard with it.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&gated.0) > 1 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(Arc::strong_count(&gated.0), 1, "still waiting");
+        assert!(
+            !gated
+                .0
+                .peer_clear(clip::fingerprint(&text("offer")).unwrap())
+        );
+    }
+
+    #[test]
     fn jobs_keep_their_order_and_a_set_drops_the_sets_waiting() {
         let mut q = Incoming::default();
-        q.push(Job::Set(text("a")));
+        q.push(Job::Set(text("a"), None));
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         q.push(Job::Withdraw(1));
-        q.push(Job::Set(text("b")));
+        q.push(Job::Set(text("b"), None));
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         q.push(Job::Withdraw(2));
-        q.push(Job::Set(text("c")));
+        q.push(Job::Set(text("c"), None));
         let got: Vec<String> = q
             .jobs
             .iter()
             .map(|j| match j {
-                Job::Set(f) => format!("set {}", String::from_utf8_lossy(&f[0].1)),
+                Job::Set(f, _) => format!("set {}", String::from_utf8_lossy(&f[0].1)),
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 Job::Withdraw(id) => format!("withdraw {id}"),
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1299,6 +1497,32 @@ pub(crate) mod tests {
             assert!(second.is_err(), "{second:?}");
             assert!(!root.join("000000000000002c").exists(), "not mounted");
             assert!(lock(&fake.sets).is_empty());
+        }
+
+        #[test]
+        fn a_copy_coming_in_is_not_held_up_by_a_change_here_being_read() {
+            if !can_mount() {
+                return;
+            }
+            let t = TempDir::new("held-up");
+            let gated = Gated::default();
+            let link = ClipLink::start(Box::new(gated.clone())).unwrap();
+            link.connect(|_| true);
+            let paste = link.mount_paste_in(t.0.join("stream"));
+            // Alone, and behind an offer that waits.
+            for (id, before) in [(51, false), (52, true)] {
+                let read = gated.0.begin_read();
+                if before {
+                    link.offer(7, text("offer"));
+                    thread::sleep(Duration::from_millis(50));
+                }
+                let asked = Instant::now();
+                let answer = paste.offer(copy(&t, id, 10)).wait(Duration::from_secs(20));
+                let took = asked.elapsed();
+                gated.0.deliver(read, text("here"));
+                assert!(answer.is_err(), "it goes there once in");
+                assert!(took < Duration::from_secs(3), "{before}: {took:?}");
+            }
         }
 
         #[test]

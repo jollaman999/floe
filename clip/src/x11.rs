@@ -184,22 +184,22 @@ impl Clipboard for X11Clipboard {
         self.gate.watch(on_change);
     }
 
-    fn set(&mut self, formats: Formats) -> Result<(), ClipError> {
+    fn put(
+        &mut self,
+        formats: Formats,
+        fp: Option<u64>,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<bool, ClipError> {
         let items = match files::files_of(&formats) {
-            Some(paths) => {
-                self.gate
-                    .peer_set(&[(MIME_FILES.to_owned(), files::uri_list(&paths))]);
-                offer_files(&paths, mark::kde_secret_in(&formats))
-            }
-            None => {
-                let items = crate::usable(formats)?;
-                self.gate.peer_set(&items);
-                items
-            }
+            Some(paths) => offer_files(&paths, mark::kde_secret_in(&formats)),
+            None => crate::usable(formats)?,
         };
+        if !self.gate.peer_put(fp, wanted) {
+            return Ok(false);
+        }
         self.sets.send(items).map_err(|_| ClipError::Closed)?;
         self.wake.wake();
-        Ok(())
+        Ok(true)
     }
 
     fn clear(&mut self, fp: u64) -> Result<bool, ClipError> {
@@ -764,6 +764,62 @@ mod tests {
         owner.take(Formats::new());
         assert_eq!(owner_now(), other_window, "left to the other program");
         assert!(owner.offered.is_empty());
+    }
+
+    /// What another program copied stays there when something older of the
+    /// peer's comes to be put while it is read, however long that program
+    /// takes to hand it over. Needs an X server (`DISPLAY`).
+    #[test]
+    fn a_copy_being_read_is_not_put_over_by_an_older_one() {
+        let _display = display();
+        let mut clip = match X11Clipboard::new() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("no X server here ({e}): X11 clipboard test skipped");
+                return;
+            }
+        };
+        let text = |t: &str| vec![(MIME_TEXT.to_owned(), t.as_bytes().to_vec())];
+        let newer = Arc::new(AtomicBool::new(false));
+        let n = newer.clone();
+        clip.watch(Box::new(move |_| {
+            n.store(true, Ordering::SeqCst);
+            true
+        }));
+        let (conn, window, atoms) = open().unwrap();
+        let mut other = Owner {
+            conn,
+            window,
+            atoms,
+            reader: open().unwrap(),
+            gate: Arc::new(Gate::new()),
+            offered: Formats::new(),
+        };
+        other.take(text("newer"));
+        thread::sleep(Duration::from_millis(100));
+        let put = thread::spawn(move || {
+            let old = text("older");
+            let fp = crate::fingerprint(&old);
+            let r = clip.put(old, fp, &|| !newer.load(Ordering::SeqCst));
+            (clip, r)
+        });
+        thread::sleep(Duration::from_millis(100));
+        // Only now does it answer.
+        let (_sets, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(Wake::new().unwrap());
+        let (stop2, wake2) = (stop.clone(), wake.clone());
+        let answers = thread::spawn(move || other.run(&rx, &stop2, &wake2));
+        let (_clip, r) = put.join().unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let Read::Formats(got) = read(&open().unwrap()).unwrap() else {
+            panic!("read as a secret");
+        };
+        stop.store(true, Ordering::Release);
+        wake.wake();
+        answers.join().unwrap();
+        assert_eq!(r, Ok(false));
+        assert_eq!(got, text("newer"));
     }
 
     /// Files copied in PCManFM read as files: libfm ends both of its lists

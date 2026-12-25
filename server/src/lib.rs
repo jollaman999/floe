@@ -26,7 +26,7 @@ use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -658,20 +658,40 @@ impl Drop for Hangup {
     }
 }
 
-/// The clipboard offer (seq, formats) a session has yet to take: only the
-/// newest, so offers made while a slow client takes one do not pile up.
+/// The clipboard offer (its seq, and it encoded, `None` until it is) a
+/// session has yet to take: only the newest, so offers made while a slow
+/// client takes one do not pile up.
 #[derive(Default)]
-pub(crate) struct ClipSlot(Mutex<Option<(u32, Formats)>>);
+pub(crate) struct ClipSlot(Mutex<Option<(u32, Option<ClipSender>)>>);
 
 impl ClipSlot {
-    /// Puts the offer in place of one not yet taken and wakes the session.
-    fn put(&self, tx: &mpsc::Sender<Event>, seq: u32, formats: Formats) {
-        *lock(&self.0) = Some((seq, formats));
+    /// Offer `seq`, to be encoded, takes the place of one not yet taken.
+    fn expect(&self, seq: u32) {
+        *lock(&self.0) = Some((seq, None));
+    }
+
+    /// Whether offer `seq` still waits here: no newer one took its place,
+    /// and it was not dropped.
+    fn expects(&self, seq: u32) -> bool {
+        lock(&self.0).as_ref().is_some_and(|(s, _)| *s == seq)
+    }
+
+    /// Offer `seq` is encoded: wakes the session for it if it still waits.
+    fn fill(&self, tx: &mpsc::Sender<Event>, seq: u32, offer: ClipSender) {
+        match lock(&self.0).as_mut() {
+            Some((s, encoded)) if *s == seq => *encoded = Some(offer),
+            _ => return,
+        }
         let _ = tx.send(Event::Clip);
     }
 
-    fn take(&self) -> Option<(u32, Formats)> {
-        lock(&self.0).take()
+    /// The offer, once it is encoded.
+    fn take(&self) -> Option<ClipSender> {
+        let mut slot = lock(&self.0);
+        if slot.as_ref().is_some_and(|(_, e)| e.is_some()) {
+            return slot.take()?.1;
+        }
+        None
     }
 
     /// Drops offer `seq` if the session has yet to take it; returns
@@ -683,6 +703,224 @@ impl ClipSlot {
             return true;
         }
         false
+    }
+}
+
+/// A client an offer waits for: its slot and its session.
+type ClipTo = (Arc<ClipSlot>, mpsc::Sender<Event>);
+
+/// Encodes offer `seq` for the clients `to` whose slot still expects it.
+fn encode_clip(to: &[ClipTo], seq: u32, formats: Arc<Formats>) {
+    if !to.iter().any(|(slot, _)| slot.expects(seq)) {
+        return;
+    }
+    let mut encoded = ClipSender::new();
+    match encoded.offer(seq, Arc::unwrap_or_clone(formats)) {
+        Ok(()) => {
+            for (slot, tx) in to {
+                slot.fill(tx, seq, encoded.clone());
+            }
+        }
+        Err(e) => {
+            log!("clipboard {seq} not sent to the clients: {e}");
+            for (slot, _) in to {
+                slot.take_if(seq);
+            }
+        }
+    }
+}
+
+/// Clipboard work that takes as long as the clipboard is large (copying,
+/// encoding, hashing, decoding a picture): done in order on a thread of its
+/// own, as the keys and buttons go through the hub and the sessions.
+enum ClipJob {
+    /// Encodes the offer, numbered `seq`, for the clients `to`, then puts it
+    /// on the local clipboard as `here` says.
+    Offer {
+        seq: u32,
+        to: Vec<ClipTo>,
+        formats: Arc<Formats>,
+        here: Option<Here>,
+    },
+    /// Encodes what the local clipboard holds, numbered `seq`, for the
+    /// client `to` that connected, if it still is what the clients hold.
+    Joined {
+        seq: u32,
+        to: Vec<ClipTo>,
+        link: Weak<cliplink::ClipLink>,
+        shown: Arc<cliplink::Shown>,
+    },
+    /// Empties the local clipboard if it still holds this offer.
+    Clear(Weak<cliplink::ClipLink>, u32),
+}
+
+/// A client's offer to put on the local clipboard.
+struct Here {
+    link: Weak<cliplink::ClipLink>,
+    /// The client's `seq` of it.
+    seq: u32,
+    /// Its turn there ([`cliplink::ClipLink::expect`]).
+    turn: u64,
+}
+
+/// The [`ClipJob`]s waiting.
+#[derive(Default)]
+struct ClipWaiting {
+    jobs: VecDeque<ClipJob>,
+    /// The hub is gone: the thread ends once these are done.
+    closed: bool,
+}
+
+impl ClipWaiting {
+    /// The local clipboard changes: the offers waiting to go there do not
+    /// any more, nor are they emptied. One neither to go there nor
+    /// expected by a client goes, with its bytes.
+    fn changed_here(&mut self) {
+        self.jobs.retain_mut(|j| match j {
+            ClipJob::Offer { seq, to, here, .. } => {
+                *here = None;
+                to.iter().any(|(slot, _)| slot.expects(*seq))
+            }
+            ClipJob::Joined { seq, to, .. } => to.iter().any(|(slot, _)| slot.expects(*seq)),
+            ClipJob::Clear(..) => false,
+        });
+    }
+
+    /// Adds `job` last.
+    fn push(&mut self, job: ClipJob) {
+        if let ClipJob::Offer {
+            formats,
+            here: Some(_),
+            ..
+        } = &job
+        {
+            // One of nothing but a file list puts nothing there.
+            let puts = |m: &str| !m.eq_ignore_ascii_case(clip::files::MIME_FILES);
+            if formats.iter().any(|(m, _)| puts(m)) {
+                self.changed_here();
+            }
+        } else {
+            // Those a newer one took the place of at every client.
+            self.jobs.retain(|j| match j {
+                ClipJob::Offer { seq, to, here, .. } => {
+                    here.is_some() || to.iter().any(|(slot, _)| slot.expects(*seq))
+                }
+                ClipJob::Joined { seq, to, .. } => to.iter().any(|(slot, _)| slot.expects(*seq)),
+                ClipJob::Clear(..) => true,
+            });
+        }
+        self.jobs.push_back(job);
+    }
+}
+
+/// The queue of the [`ClipJob`]s and the thread doing them, which ends once
+/// this is dropped and the jobs waiting are done.
+struct ClipJobs {
+    queue: Arc<(Mutex<ClipWaiting>, Condvar)>,
+    /// There is a thread; without one, the hub does each job at once.
+    thread: bool,
+}
+
+impl ClipJobs {
+    fn start() -> ClipJobs {
+        let queue: Arc<(Mutex<ClipWaiting>, Condvar)> = Arc::default();
+        let its = queue.clone();
+        let spawned = thread::Builder::new()
+            .name("clip-jobs".into())
+            .spawn(move || {
+                let (waiting, wake) = &*its;
+                loop {
+                    let job = {
+                        let mut w = lock(waiting);
+                        loop {
+                            if let Some(j) = w.jobs.pop_front() {
+                                break j;
+                            }
+                            if w.closed {
+                                return;
+                            }
+                            w = wake.wait(w).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    ClipJobs::run(job);
+                }
+            });
+        if let Err(e) = &spawned {
+            log!("no thread for the clipboard: {e}; its work is done between the keys");
+        }
+        ClipJobs {
+            queue,
+            thread: spawned.is_ok(),
+        }
+    }
+
+    /// Has `job` done after those before it.
+    fn push(&self, job: ClipJob) {
+        let (waiting, wake) = &*self.queue;
+        lock(waiting).push(job);
+        if self.thread {
+            wake.notify_one();
+            return;
+        }
+        loop {
+            let Some(job) = lock(waiting).jobs.pop_front() else {
+                return;
+            };
+            ClipJobs::run(job);
+        }
+    }
+
+    /// The local clipboard changed ([`ClipWaiting::changed_here`]).
+    fn changed_here(&self) {
+        lock(&self.queue.0).changed_here();
+    }
+
+    fn run(job: ClipJob) {
+        let (seq, to, formats, here) = match job {
+            ClipJob::Offer {
+                seq,
+                to,
+                formats,
+                here,
+            } => (seq, to, formats, here),
+            ClipJob::Joined {
+                seq,
+                to,
+                link,
+                shown,
+            } => {
+                if link.upgrade().is_some_and(|l| l.still_shared(&shown)) {
+                    encode_clip(&to, seq, shown.formats.clone());
+                } else {
+                    for (slot, _) in &to {
+                        slot.take_if(seq);
+                    }
+                }
+                return;
+            }
+            ClipJob::Clear(link, seq) => {
+                if let Some(link) = link.upgrade() {
+                    link.clear(seq);
+                }
+                return;
+            }
+        };
+        let Some(here) = here else {
+            return encode_clip(&to, seq, formats);
+        };
+        if !to.is_empty() {
+            encode_clip(&to, seq, formats.clone());
+        }
+        if let Some(link) = here.link.upgrade() {
+            link.offer(here.turn, here.seq, formats);
+        }
+    }
+}
+
+impl Drop for ClipJobs {
+    fn drop(&mut self) {
+        lock(&self.queue.0).closed = true;
+        self.queue.1.notify_one();
     }
 }
 
@@ -3012,10 +3250,8 @@ fn pump(
                 next_ping = next_ping.min(Instant::now() + every);
             }
             Ok(Event::Clip) => {
-                if let Some((seq, formats)) = clip.take()
-                    && let Err(e) = out.offer(seq, formats)
-                {
-                    log!("clipboard {seq} not sent to client {name:?}: {e}");
+                if let Some(offer) = clip.take() {
+                    out.take_over(offer);
                 }
             }
             Ok(Event::ClipAcked(len)) => out.acked(len),
@@ -3345,6 +3581,8 @@ struct Hub<F, C> {
     capture_run: u64,
     recovery: Recovery,
     clip: Option<Arc<cliplink::ClipLink>>,
+    /// The [`ClipJob`]s, done on a thread of their own.
+    clip_jobs: ClipJobs,
     /// The client offer put on the local clipboard last (session, seq),
     /// for a `ClipClear` of it.
     clip_local: Option<(u64, u32)>,
@@ -3465,6 +3703,7 @@ where
             capture_run: 0,
             recovery: Recovery::default(),
             clip: None,
+            clip_jobs: ClipJobs::start(),
             clip_local: None,
             clip_origin: None,
             clip_seq: Arc::default(),
@@ -3561,10 +3800,13 @@ where
                 Event::ClipLocal(Msg::ClipOffer { seq, formats }) => {
                     self.clip_local = None;
                     self.clip_origin = Some((None, seq));
-                    for m in self.members.iter_mut().filter(|m| !m.helper) {
-                        m.clip.put(&m.tx, seq, formats.clone());
-                        m.clip_last = Some((None, seq, seq));
+                    let to = self.clip_to(None, seq, (None, seq));
+                    // Newer than the clients' offers not put here yet.
+                    self.clip_jobs.changed_here();
+                    if let Some(link) = &self.clip {
+                        link.heard();
                     }
+                    self.send_clip(seq, to, Arc::new(formats), None);
                 }
                 Event::ClipLocal(Msg::ClipClear { seq }) => self.clear_members(None, seq),
                 Event::ClipLocal(_) => {}
@@ -3660,7 +3902,10 @@ where
                     // A new session of the desktop: the clipboard of the one
                     // before went with it.
                     if self.recovery.down.is_some() {
-                        self.clip = None;
+                        if let Some(link) = self.clip.take() {
+                            link.close();
+                        }
+                        self.clip_jobs.changed_here();
                         self.clip_local = None;
                     }
                     self.recovery.answered(Instant::now());
@@ -4554,8 +4799,10 @@ where
             self.home_if_gone(s);
             self.recovery.joined(Instant::now());
         }
-        self.settle();
+        // Before anyone hears of the client: what is copied again once it
+        // is there goes to it.
         self.clip_to_joined(j.id);
+        self.settle();
         let (early, rest) = std::mem::take(&mut self.early_files)
             .into_iter()
             .partition(|e| e.session == j.id);
@@ -5443,10 +5690,24 @@ where
     /// Sends client `id`, which just connected, what the local clipboard
     /// holds, when it is what went to the clients last: pasting there
     /// right away pastes it. Its own clipboard is not taken: it sends only
-    /// what is copied there from now on.
+    /// what is copied there from now on. Nothing is taken for what the
+    /// clients hold from here on, before the next event: what is copied
+    /// again after a client connected goes to it.
     fn clip_to_joined(&mut self, id: u64) {
-        let Some(formats) = self.clip.as_ref().and_then(|l| l.joined()) else {
+        let Some(link) = &self.clip else {
             return;
+        };
+        let held = link.joined();
+        let link = Arc::downgrade(link);
+        // Emptied since (`ClipClear`), or its event is still to come and
+        // brings it to this client too: nothing to send.
+        let Some((from, seq)) = self.clip_origin else {
+            return;
+        };
+        let (formats, maybe) = match held {
+            cliplink::Joined::Nothing => return,
+            cliplink::Joined::Held(formats) => (formats, None),
+            cliplink::Joined::Maybe(shown) => (shown.formats.clone(), Some(shown)),
         };
         let Some(m) = self.members.iter_mut().find(|m| m.id == id && !m.helper) else {
             return;
@@ -5457,8 +5718,51 @@ where
             m.name,
             cliplink::describe(&formats)
         );
-        m.clip.put(&m.tx, out, formats);
-        m.clip_last = self.clip_origin.map(|(from, seq)| (from, seq, out));
+        m.clip_last = Some((from, seq, out));
+        m.clip.expect(out);
+        let to = vec![(m.clip.clone(), m.tx.clone())];
+        match maybe {
+            Some(shown) => self.clip_jobs.push(ClipJob::Joined {
+                seq: out,
+                to,
+                link,
+                shown,
+            }),
+            None => self.send_clip(out, to, formats, None),
+        }
+    }
+
+    /// Has the slots of the clients other than `but` expect offer `out`,
+    /// which is `origin` (see [`Member::clip_last`]), and returns them.
+    fn clip_to(&mut self, but: Option<u64>, out: u32, origin: (Option<u64>, u32)) -> Vec<ClipTo> {
+        self.members
+            .iter_mut()
+            .filter(|m| Some(m.id) != but && !m.helper)
+            .map(|m| {
+                m.clip.expect(out);
+                m.clip_last = Some((origin.0, origin.1, out));
+                (m.clip.clone(), m.tx.clone())
+            })
+            .collect()
+    }
+
+    /// Sends offer `seq` to the clients `to`, whose slots expect it, and
+    /// puts it on the local clipboard as `here` says.
+    /// A small one is encoded in place, so it goes ahead of the keys that
+    /// come after it.
+    fn send_clip(&self, seq: u32, mut to: Vec<ClipTo>, formats: Arc<Formats>, here: Option<Here>) {
+        if clip::offer_len(&formats) <= proto::CLIP_PART_MAX {
+            encode_clip(&to, seq, formats.clone());
+            to.clear();
+        }
+        if !to.is_empty() || here.is_some() {
+            self.clip_jobs.push(ClipJob::Offer {
+                seq,
+                to,
+                formats,
+                here,
+            });
+        }
     }
 
     /// Puts a client's offer on the local clipboard and passes it on to the
@@ -5476,6 +5780,22 @@ where
             );
             return;
         }
+        let formats = Arc::new(formats);
+        let mut here = None;
+        if let Some(link) = &self.clip {
+            let Some(turn) = link.expect(&formats) else {
+                log!(
+                    "clipboard {seq} from client {:?}: something was copied here before it, on its way to every client; dropped",
+                    self.name_of(id),
+                );
+                return;
+            };
+            here = Some(Here {
+                link: Arc::downgrade(link),
+                seq,
+                turn,
+            });
+        }
         let others = self
             .members
             .iter()
@@ -5489,22 +5809,18 @@ where
                 self.name_of(id),
             );
         }
-        for m in self.members.iter_mut().filter(|m| m.id != id && !m.helper) {
-            m.clip.put(&m.tx, out, formats.clone());
-            m.clip_last = Some((Some(id), seq, out));
-        }
+        let to = self.clip_to(Some(id), out, (Some(id), seq));
         // Newer than the copies passed on between the clients.
         if let Some(f) = &self.files {
             f.cancel_relays();
         }
-        match &self.clip {
-            Some(link) => {
-                link.offer(seq, formats);
-                self.clip_local = Some((id, seq));
-                self.clip_origin = Some((Some(id), seq));
-            }
-            None => log!("ignoring ClipOffer: no clipboard"),
+        if here.is_some() {
+            self.clip_local = Some((id, seq));
+            self.clip_origin = Some((Some(id), seq));
+        } else {
+            log!("ignoring ClipOffer: no clipboard");
         }
+        self.send_clip(out, to, formats, here);
     }
 
     /// Client `id` emptied its clipboard, which held its offer `seq`:
@@ -5515,7 +5831,8 @@ where
         if self.clip_local == Some((id, seq)) {
             self.clip_local = None;
             if let Some(link) = &self.clip {
-                link.clear(seq);
+                let link = Arc::downgrade(link);
+                self.clip_jobs.push(ClipJob::Clear(link, seq));
             }
         }
         self.clear_members(Some(id), seq);
@@ -8784,6 +9101,417 @@ mod tests {
         );
         assert_eq!(formats, big(b'z'));
         assert_eq!(watch.get().clients.len(), 1);
+    }
+
+    #[test]
+    fn an_offer_goes_once_encoded_unless_a_newer_one_came_or_it_was_dropped() {
+        let slot = Arc::new(ClipSlot::default());
+        let (tx, woken) = mpsc::channel();
+        let to = vec![(slot.clone(), tx)];
+        let formats = |s: &str| vec![(clip::MIME_TEXT.to_owned(), s.as_bytes().to_vec())];
+        let sent = |slot: &ClipSlot| slot.take().and_then(|mut s| s.next());
+        slot.expect(1);
+        assert!(slot.take().is_none(), "not encoded yet");
+        assert!(slot.expects(1));
+        // A newer one waits: the older, encoded late, is not sent.
+        slot.expect(2);
+        encode_clip(&to, 1, Arc::new(formats("one")));
+        assert!(woken.try_recv().is_err());
+        assert!(slot.take().is_none());
+        encode_clip(&to, 2, Arc::new(formats("two")));
+        assert!(matches!(woken.try_recv(), Ok(Event::Clip)));
+        assert_eq!(
+            sent(&slot),
+            Some(Msg::ClipOffer {
+                seq: 2,
+                formats: formats("two")
+            })
+        );
+        // Emptied while it is encoded.
+        slot.expect(3);
+        assert!(slot.take_if(3));
+        encode_clip(&to, 3, Arc::new(formats("three")));
+        assert!(woken.try_recv().is_err());
+        assert!(slot.take().is_none());
+        // Too large to encode: nothing is left waiting.
+        slot.expect(4);
+        encode_clip(
+            &to,
+            4,
+            Arc::new(vec![(String::new(), vec![0; proto::MAX_FRAME_LEN + 1])]),
+        );
+        assert!(!slot.expects(4));
+        assert!(woken.try_recv().is_err());
+    }
+
+    #[test]
+    fn offers_waiting_for_the_clipboard_give_way_to_newer_ones() {
+        use cliplink::tests::{Boxed, FakeClipboard, text};
+        let clip = Box::new(Boxed(FakeClipboard::default()));
+        let link = Arc::downgrade(&Arc::new(cliplink::ClipLink::start(clip).unwrap()));
+        let (tx, _rx) = mpsc::channel();
+        let (a, b) = (Arc::new(ClipSlot::default()), Arc::new(ClipSlot::default()));
+        let offer = |seq, slot: &Arc<ClipSlot>, formats, here: bool| {
+            slot.expect(seq);
+            ClipJob::Offer {
+                seq,
+                to: vec![(slot.clone(), tx.clone())],
+                formats: Arc::new(formats),
+                here: here.then(|| Here {
+                    link: link.clone(),
+                    seq,
+                    turn: 0,
+                }),
+            }
+        };
+        let waiting = |w: &ClipWaiting| -> Vec<(u32, bool)> {
+            w.jobs
+                .iter()
+                .map(|j| match j {
+                    ClipJob::Offer { seq, here, .. } => (*seq, here.is_some()),
+                    ClipJob::Joined { seq, .. } | ClipJob::Clear(_, seq) => (*seq, false),
+                })
+                .collect()
+        };
+        let mut w = ClipWaiting::default();
+        w.push(offer(1, &b, text("one"), true));
+        w.push(ClipJob::Clear(link.clone(), 1));
+        // To another client: the first is not put here, but b waits for it.
+        w.push(offer(2, &a, text("two"), true));
+        assert_eq!(waiting(&w), [(1, false), (2, true)]);
+        // Nobody is left to want the first two.
+        w.push(offer(3, &a, text("three"), true));
+        w.push(offer(4, &b, text("four"), false));
+        assert_eq!(waiting(&w), [(3, true), (4, false)]);
+        // A file list alone is put nowhere: what is before it still is.
+        let list = vec![(clip::files::MIME_FILES.to_owned(), b"file:///x".to_vec())];
+        w.push(offer(5, &a, list, true));
+        assert_eq!(waiting(&w), [(3, true), (4, false), (5, true)]);
+        // Copied here since: only what the clients wait for is left.
+        w.changed_here();
+        assert_eq!(waiting(&w), [(4, false), (5, false)]);
+    }
+
+    #[test]
+    fn files_copied_again_right_after_a_client_connected_are_sent() {
+        use cliplink::tests::Gated;
+        let t = Scratch::new("copied-again");
+        let gated = Gated::default();
+        let g = gated.clone();
+        let (_script, inputs) = mpsc::channel();
+        let (addr, watch) = start_in(
+            Some(t.0.join("server")),
+            config(vec![
+                Placement {
+                    name: Some("a".into()),
+                    ..Placement::unnamed(Side::Right)
+                },
+                Placement {
+                    name: Some("b".into()),
+                    ..Placement::unnamed(Side::Left)
+                },
+            ]),
+            scripted(Arc::default(), inputs),
+            move || Ok(Box::new(g.clone()) as Box<dyn Clipboard + Send>),
+        );
+        let path = t.0.join("one.txt");
+        std::fs::write(&path, b"one").unwrap();
+        let copy = || {
+            gated.change(vec![(
+                clip::files::MIME_FILES.to_owned(),
+                clip::files::uri_list(std::slice::from_ref(&path)),
+            )])
+        };
+        let (a, a_id) = hello_session(addr, "a", 100, 100);
+        let _a = answering(a);
+        let (_a_files, a_copies) = file_channel(addr, a_id, &t.0.join("a"));
+        wait_for("a's channel", || lock(&FILES_TAKEN).contains(&a_id));
+        assert_eq!(copy(), clip::Delivery::Sent);
+        a_copies.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(copy(), clip::Delivery::Echo);
+
+        let _b = answering(hello(addr, "b", 100, 100));
+        while watch.get().clients.len() < 2 {
+            thread::yield_now();
+        }
+        assert_eq!(copy(), clip::Delivery::Sent);
+        let (_, got) = a_copies.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(got, [("one.txt".to_owned(), b"one".to_vec())]);
+    }
+
+    #[test]
+    fn files_copied_right_after_large_texts_stay_on_the_clipboard() {
+        let two = two_clients("after-large", true, false);
+        let path = two.src.join("one.txt");
+        std::fs::write(&path, b"one").unwrap();
+        let seq = Arc::new(AtomicU32::new(0));
+        let (files, _copies) =
+            file_channel_numbered(two.addr, two.a_id, &two.src.join("a"), seq.clone());
+        wait_for("a's channel", || lock(&FILES_TAKEN).contains(&two.a_id));
+        for fill in *b"abcd" {
+            two.say_a(Msg::ClipOffer {
+                seq: seq.fetch_add(1, Ordering::Relaxed),
+                formats: big(fill),
+            });
+        }
+        files.send(vec![path]).unwrap();
+        let is_files = |f: &Formats| f[0].0 == clip::files::MIME_FILES;
+        wait_for("the files", || lock(&two.fake.sets).iter().any(is_files));
+        // The texts before them take a while to get ready.
+        thread::sleep(Duration::from_millis(1000));
+        assert!(
+            lock(&two.fake.sets).last().is_some_and(is_files),
+            "an older text went over the files"
+        );
+    }
+
+    #[test]
+    fn what_is_copied_after_a_large_offer_stays_on_the_clipboard() {
+        let two = two_clients("after-offer", true, true);
+        let path = two.src.join("one.txt");
+        std::fs::write(&path, b"one").unwrap();
+        let list = || {
+            vec![(
+                clip::files::MIME_FILES.to_owned(),
+                clip::files::uri_list(std::slice::from_ref(&path)),
+            )]
+        };
+        for (seq, what) in [(1, "b's files"), (2, "files here"), (3, "a text here")] {
+            let older = big(b'a' + seq as u8);
+            two.script
+                .send(Input::Hub(Event::ClipFrom(two.a_id, seq, older.clone())))
+                .unwrap();
+            // Taken by the hub, and far from ready.
+            thread::sleep(Duration::from_millis(30));
+            match what {
+                "b's files" => {
+                    two.b_files.0.send(vec![path.clone()]).unwrap();
+                }
+                "files here" => two.fake.change(list()),
+                _ => two.fake.change(cliplink::tests::text("newer")),
+            }
+            thread::sleep(Duration::from_millis(1500));
+            assert!(!lock(&two.fake.sets).contains(&older), "{what}");
+        }
+    }
+
+    #[test]
+    fn files_go_on_the_new_clipboard_though_an_offer_was_getting_ready_for_the_old() {
+        use cliplink::tests::{Boxed, FakeClipboard};
+        let t = Scratch::new("desktop-back");
+        let starts = AtomicU32::new(0);
+        let running = fake_capture(Arc::default());
+        let (tx, rx) = mpsc::channel();
+        let fakes: Arc<Mutex<Vec<FakeClipboard>>> = Arc::default();
+        let made = fakes.clone();
+        let (addr, _server) = start_in(
+            Some(t.0.join("server")),
+            single(),
+            Box::new(move |p| {
+                if starts.fetch_add(1, Ordering::AcqRel) > 0 {
+                    return running(p);
+                }
+                tx.send(p.events.clone()).unwrap();
+                Err(ServerError::CaptureHeld("wait".into()))
+            }),
+            move || {
+                let f = FakeClipboard::default();
+                lock(&made).push(f.clone());
+                Ok(Box::new(Boxed(f)) as Box<dyn Clipboard + Send>)
+            },
+        );
+        let (client, id) = hello_session(addr, "", 100, 100);
+        let _client = answering(client);
+        let hub = rx.recv().unwrap();
+        let changes = Arc::new(AtomicU32::new(5));
+        let (files, _copies) = file_channel_numbered(addr, id, &t.0.join("c"), changes);
+        wait_for("the channel", || lock(&FILES_TAKEN).contains(&id));
+        wait_for("the clipboard", || lock(&fakes).len() == 1);
+        hub.send(Event::ClipFrom(id, 1, big(b'a'))).unwrap();
+        hub.send(Event::CaptureAnswered).unwrap();
+        wait_for("the new clipboard", || lock(&fakes).len() == 2);
+        // The offer is done with.
+        thread::sleep(Duration::from_millis(1500));
+        let path = t.0.join("f.txt");
+        std::fs::write(&path, b"f").unwrap();
+        files.send(vec![path]).unwrap();
+        let new = lock(&fakes)[1].clone();
+        wait_for("the files", || {
+            lock(&new.now)
+                .iter()
+                .any(|(m, _)| m == clip::files::MIME_FILES)
+        });
+        assert!(lock(&lock(&fakes)[0].sets).is_empty());
+    }
+
+    /// Answers the pings of `client` and acknowledges the clipboard parts
+    /// it drops, and passes on when each key came.
+    fn key_times(client: Conn) -> (mpsc::Receiver<Instant>, Arc<Mutex<ConnWriter>>) {
+        let (mut reader, writer) = client.split();
+        let writer = Arc::new(Mutex::new(writer));
+        let (tx, rx) = mpsc::channel();
+        let w = writer.clone();
+        thread::spawn(move || {
+            while let Ok(m) = reader.recv() {
+                let now = Instant::now();
+                let _ = match m {
+                    Msg::Ping { t_us } => lock(&w).send(&Msg::Pong { t_us }),
+                    Msg::ClipPart { data, .. } => lock(&w).send(&Msg::ClipAck {
+                        len: data.len() as u32,
+                    }),
+                    Msg::Key { .. } if tx.send(now).is_err() => return,
+                    _ => Ok(()),
+                };
+            }
+        });
+        (rx, writer)
+    }
+
+    /// Measures how long keys take to the client while clipboards of 15 MiB
+    /// go to it; run by hand, in release:
+    /// `cargo test --release -p server keys_beside -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn keys_beside_a_large_clipboard_measured() {
+        use cliplink::tests::{Boxed, FakeClipboard};
+        let fake = FakeClipboard::default();
+        let f = fake.clone();
+        let (script, inputs) = mpsc::channel();
+        let cfg = config(vec![
+            Placement {
+                name: Some("a".into()),
+                ..Placement::unnamed(Side::Right)
+            },
+            Placement {
+                name: Some("b".into()),
+                ..Placement::unnamed(Side::Left)
+            },
+        ]);
+        let (addr, watch) = start(cfg, scripted(Arc::default(), inputs), move || {
+            Ok(Box::new(Boxed(f.clone())) as Box<dyn Clipboard + Send>)
+        });
+        let (keys, _a_say) = key_times(hello(addr, "a", 1920, 1080));
+        let (_b_keys, b_say) = key_times(hello(addr, "b", 1920, 1080));
+        wait_for("two clients", || watch.get().clients.len() == 2);
+        wait_for("the clipboard link", || lock(&fake.watcher).is_some());
+        script.send(Input::Local(1919, 76)).unwrap();
+        wait_for("the cursor on a", || {
+            watch.get().cursor == Cursor::Client("a".into())
+        });
+        for what in ["none", "from the server", "from a client"] {
+            // Made before the keys, as making them takes the memory's time.
+            let offers: Vec<Formats> = (0..10u8).map(|i| big(b'a' + i)).collect();
+            let (fake, b_say) = (fake.clone(), b_say.clone());
+            let copying = thread::spawn(move || {
+                for (i, formats) in offers.into_iter().enumerate() {
+                    match what {
+                        "none" => {}
+                        "from the server" => fake.change(formats),
+                        _ => lock(&b_say)
+                            .send(&Msg::ClipOffer {
+                                seq: 1 + i as u32,
+                                formats,
+                            })
+                            .unwrap(),
+                    }
+                    thread::sleep(Duration::from_millis(300));
+                }
+            });
+            let mut pressed = Vec::new();
+            while !copying.is_finished() {
+                pressed.push(Instant::now());
+                script
+                    .send(Input::Key(0x41, 0x1E, pressed.len() % 2 == 1))
+                    .unwrap();
+                thread::sleep(Duration::from_millis(1));
+            }
+            copying.join().unwrap();
+            let mut took: Vec<Duration> = pressed
+                .iter()
+                .map(|at| keys.recv_timeout(Duration::from_secs(5)).unwrap() - *at)
+                .collect();
+            took.sort();
+            let n = took.len();
+            println!(
+                "clipboard {what}: {n} keys, p50 {:?}, p99 {:?}, p99.9 {:?}, most {:?}",
+                took[n / 2],
+                took[n * 99 / 100],
+                took[n * 999 / 1000],
+                took[n - 1]
+            );
+        }
+    }
+
+    /// Measures how long keys take to one client while another connects and
+    /// is sent the 15 MiB the clipboard holds; run by hand, in release, as
+    /// [`keys_beside_a_large_clipboard_measured`].
+    #[test]
+    #[ignore = "a measurement"]
+    fn keys_beside_a_client_connecting_measured() {
+        use cliplink::tests::Gated;
+        let gated = Gated::default();
+        let g = gated.clone();
+        let (script, inputs) = mpsc::channel();
+        let cfg = config(vec![
+            Placement {
+                name: Some("a".into()),
+                ..Placement::unnamed(Side::Right)
+            },
+            Placement {
+                name: Some("b".into()),
+                ..Placement::unnamed(Side::Left)
+            },
+        ]);
+        let (addr, watch) = start(cfg, scripted(Arc::default(), inputs), move || {
+            Ok(Box::new(g.clone()) as Box<dyn Clipboard + Send>)
+        });
+        let (keys, _a_say) = key_times(hello(addr, "a", 1920, 1080));
+        wait_for("the client", || watch.get().clients.len() == 1);
+        script.send(Input::Local(1919, 76)).unwrap();
+        wait_for("the cursor on a", || {
+            watch.get().cursor == Cursor::Client("a".into())
+        });
+        for held in [false, true] {
+            if held {
+                wait_for("the clipboard watched", || {
+                    gated.change(big(b'z')) == clip::Delivery::Sent
+                });
+            }
+            thread::sleep(Duration::from_millis(500));
+            let connecting = thread::spawn(move || {
+                for _ in 0..10 {
+                    let (got, _say) = answering(hello(addr, "b", 1920, 1080));
+                    if held {
+                        wait_got(&got, 5, |m| {
+                            matches!(m, Msg::ClipOffer { .. }).then_some(())
+                        });
+                    }
+                    thread::sleep(Duration::from_millis(200));
+                }
+            });
+            let mut pressed = Vec::new();
+            while !connecting.is_finished() {
+                pressed.push(Instant::now());
+                script
+                    .send(Input::Key(0x41, 0x1E, pressed.len() % 2 == 1))
+                    .unwrap();
+                thread::sleep(Duration::from_millis(1));
+            }
+            connecting.join().unwrap();
+            let mut took: Vec<Duration> = pressed
+                .iter()
+                .map(|at| keys.recv_timeout(Duration::from_secs(5)).unwrap() - *at)
+                .collect();
+            took.sort();
+            let n = took.len();
+            println!(
+                "connecting, 15 MiB held {held}: {n} keys, p50 {:?}, p99 {:?}, p99.9 {:?}, most {:?}",
+                took[n / 2],
+                took[n * 99 / 100],
+                took[n * 999 / 1000],
+                took[n - 1]
+            );
+        }
     }
 
     #[test]

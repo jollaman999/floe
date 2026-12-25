@@ -10,10 +10,17 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::time::{Duration, Instant};
 
 use crate::convert::{normalize_html, normalize_text};
 use crate::{Formats, MIME_HTML, MIME_PNG, MIME_TEXT, OnChange, bitmap, canonical_mime};
+
+/// How long [`Gate::peer_put`] waits for a read of the clipboard: longer than
+/// a program is given to hand over its copy, but for one that never ends.
+const READ_MAX: Duration = Duration::from_secs(5);
+/// How often it asks meanwhile whether what is to be put is still wanted.
+const ASK_EVERY: Duration = Duration::from_millis(20);
 
 /// Bytes `proto::Msg::ClipOffer` takes for `formats`: tag, seq, count, then
 /// per format a length-prefixed MIME type and a length-prefixed body.
@@ -116,6 +123,8 @@ struct State {
     /// Bumped by every set and every read begun; a read delivers only while it
     /// is the latest.
     generation: u64,
+    /// The latest read begun, until what became of it is known.
+    reading: Option<u64>,
     /// The [`secret_digest`] of the text of the last copy marked secret,
     /// until a change of other content.
     secret: Option<Digest>,
@@ -152,6 +161,8 @@ fn secret_digest(text: &[u8]) -> Option<Digest> {
 /// Shared by a backend's threads and the caller of `set`.
 pub struct Gate {
     state: Arc<Mutex<State>>,
+    /// Told when `reading` is done with.
+    read: Condvar,
     on_change: Mutex<Option<OnChange>>,
 }
 
@@ -213,6 +224,7 @@ impl Default for Gate {
         drop(all);
         Gate {
             state,
+            read: Condvar::new(),
             on_change: Mutex::new(None),
         }
     }
@@ -248,8 +260,52 @@ impl Gate {
 
     /// Records that `formats` from the peer are being put on the clipboard.
     pub fn peer_set(&self, formats: &[(String, Vec<u8>)]) {
-        let fp = fingerprint(formats);
+        Self::put(&mut lock(&self.state), fingerprint(formats));
+    }
+
+    /// [`Gate::peer_set`] of formats of fingerprint `fp`, if they are still
+    /// `wanted`: false otherwise, and nothing is recorded. A change being
+    /// read is waited for first, and told: it may be what they are not
+    /// wanted for. Not waited for any more once they are not. Called right before they are put, and not while holding
+    /// what a read waits for.
+    pub fn peer_put(&self, fp: Option<u64>, wanted: &dyn Fn() -> bool) -> bool {
+        let until = Instant::now() + READ_MAX;
         let mut s = lock(&self.state);
+        loop {
+            while s.reading.is_some() {
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    s.reading = None;
+                    break;
+                }
+                s = self
+                    .read
+                    .wait_timeout(s, left.min(ASK_EVERY))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+                if s.reading.is_some() {
+                    drop(s);
+                    if !wanted() {
+                        return false;
+                    }
+                    s = lock(&self.state);
+                }
+            }
+            let generation = s.generation;
+            // Not asked under the lock: the watcher may hold what it takes.
+            drop(s);
+            if !wanted() {
+                return false;
+            }
+            s = lock(&self.state);
+            if s.generation == generation || Instant::now() >= until {
+                Self::put(&mut s, fp);
+                return true;
+            }
+        }
+    }
+
+    fn put(s: &mut State, fp: Option<u64>) {
         s.generation += 1;
         if fp.is_some() {
             s.shared = fp;
@@ -279,7 +335,17 @@ impl Gate {
     pub fn begin_read(&self) -> u64 {
         let mut s = lock(&self.state);
         s.generation += 1;
+        s.reading = Some(s.generation);
         s.generation
+    }
+
+    /// What became of the read begun as `generation` is known, and told.
+    fn read_done(&self, generation: u64) {
+        let mut s = lock(&self.state);
+        if s.reading == Some(generation) {
+            s.reading = None;
+            self.read.notify_all();
+        }
     }
 
     /// The clipboard, read since `generation`, holds something not to tell
@@ -301,8 +367,14 @@ impl Gate {
     /// not send ([`Delivery::Unsent`]) is not taken for what the peer
     /// holds.
     pub fn deliver(&self, generation: u64, formats: Formats) -> Delivery {
+        let d = self.report(generation, formats);
+        self.read_done(generation);
+        d
+    }
+
+    fn report(&self, generation: u64, formats: Formats) -> Delivery {
         if blank(&formats) {
-            return self.emptied(generation);
+            return self.report_emptied(generation);
         }
         let max = proto::MAX_FRAME_LEN;
         let len = offer_len(&formats);
@@ -373,6 +445,12 @@ impl Gate {
     /// it held what this side sent, an empty list is reported: the peer
     /// is to empty its own if it still holds that.
     pub fn emptied(&self, generation: u64) -> Delivery {
+        let d = self.report_emptied(generation);
+        self.read_done(generation);
+        d
+    }
+
+    fn report_emptied(&self, generation: u64) -> Delivery {
         let mut on_change = lock(&self.on_change);
         {
             let mut s = lock(&self.state);
@@ -406,7 +484,9 @@ impl Gate {
         if digest.is_some() {
             lock(&self.state).secret = digest;
         }
-        if !self.other(generation) {
+        let current = self.other(generation);
+        self.read_done(generation);
+        if !current {
             return Delivery::Stale;
         }
         eprintln!("clip: not shared: marked secret by the copying program ({mark})");
@@ -454,6 +534,55 @@ mod tests {
         let g = gate.begin_read();
         assert_eq!(gate.deliver(g, text("from here")), Delivery::Sent);
         assert_eq!(got.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn what_the_peer_sent_waits_for_a_change_being_read() {
+        let gate = Arc::new(Gate::new());
+        let newer = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let n = newer.clone();
+        gate.watch(Box::new(move |_| {
+            n.store(true, std::sync::atomic::Ordering::SeqCst);
+            true
+        }));
+        let put = |t: &str| {
+            let (gate, newer, fp) = (gate.clone(), newer.clone(), fingerprint(&text(t)));
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let wanted = || !newer.load(std::sync::atomic::Ordering::SeqCst);
+                let _ = tx.send(gate.peer_put(fp, &wanted));
+            });
+            rx
+        };
+        let wait = Duration::from_secs(3);
+        assert_eq!(put("peer").recv_timeout(wait), Ok(true));
+
+        // A program putting back what is there is not a newer copy.
+        let g = gate.begin_read();
+        let next = put("next");
+        assert!(next.recv_timeout(Duration::from_millis(50)).is_err());
+        assert_eq!(gate.deliver(g, text("peer")), Delivery::Echo);
+        assert_eq!(next.recv_timeout(wait), Ok(true));
+        assert!(gate.peer_clear(fingerprint(&text("next")).unwrap()));
+
+        // One of a secret, or of nothing, ends the wait too.
+        let g = gate.begin_read();
+        let next = put("next");
+        gate.secret(g, crate::mark::KDE_HINT, b"pw".to_vec());
+        assert_eq!(next.recv_timeout(wait), Ok(true));
+        let g = gate.begin_read();
+        let next = put("next");
+        gate.emptied(g);
+        assert_eq!(next.recv_timeout(wait), Ok(true));
+
+        // A newer copy is told, not taken for a stale read, and stays.
+        let g = gate.begin_read();
+        let next = put("older");
+        assert!(next.recv_timeout(Duration::from_millis(50)).is_err());
+        assert_eq!(gate.deliver(g, text("newer")), Delivery::Sent);
+        assert_eq!(next.recv_timeout(wait), Ok(false));
+        let g = gate.begin_read();
+        assert_eq!(gate.deliver(g, text("newer")), Delivery::Echo);
     }
 
     #[test]
