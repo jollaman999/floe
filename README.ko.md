@@ -54,13 +54,13 @@
 | macOS | 지원 | 지원 | 지원 | 지원 | 미지원 | 지원 |
 | X11의 Linux | 지원 | 지원 | 지원 | 받는 쪽만 | 미지원 | 지원 |
 | Wayland의 Linux | GNOME 46+, KDE Plasma 6.1+, wlroots | GNOME 46+, KDE Plasma 6.1+ | 지원 | GNOME 45+, KDE Plasma 6.1+, wlroots | 미지원 | GNOME 46+, KDE Plasma 6.1+ |
-| 커서 지연, 1000Hz 중앙값: 깨끗한 네트워크 / 손실 1% | 0.37 / 2.08ms | 0.61 / 3.32ms | 측정 안 함 | 0.42 / 6.07ms | 측정 안 함 | 측정 안 함 |
+| 커서 지연, 1000Hz 중앙값: 깨끗한 네트워크 / 손실 1% | 0.21 / 1.88ms | 0.42 / 2.91ms | 측정 안 함 | 0.24 / 5.72ms | 측정 안 함 | 측정 안 함 |
 | 클립보드 | 텍스트, 이미지 | 텍스트, 이미지 | 텍스트, 이미지 | 없음 | 텍스트, 이미지 | 텍스트, 이미지 |
 | 파일 | 복사해 붙여넣기, 가장자리 너머로 끌어 놓기 | 없음 | 끌어 놓기(Windows, macOS) | 없음 | 파일 하나: 복사(100MB까지)나 끌어 놓기 | Synergy 4 Plus, Max |
 | 암호화 | 항상 켜짐. 페어링 시크릿(CPace) | TLS, 기본으로 켜짐 | TLS, 기본으로 켜짐 | DTLS, 항상 켜짐 | AES-GCM, 공유 보안 키 | Synergy 3 Plus, Max에서 TLS |
 | 라이선스, 가격 | Apache-2.0, 무료 | GPL-2.0, 무료 | GPL-2.0, 무료 | GPL-3.0, 무료 | MIT, 무료(PowerToys에 포함) | 유료: Synergy 3 $49부터, 한 번 결제 |
 
-- 2026년 12월에 Floe 0.3.0, Deskflow 1.27.0, Input Leap 3.0.3, Lan Mouse 0.11.0,
+- 2026년 12월에 Floe 0.3.3, Deskflow 1.27.0, Input Leap 3.0.3, Lan Mouse 0.11.0,
   PowerToys 0.103과 Synergy 웹사이트를 각 프로젝트의 README, 문서, 소스로
   확인했습니다. Synergy 열은 다른 버전을 적지 않았으면 Synergy 3입니다. Input
   Leap 저장소는 보관(archived) 상태이고, Synergy 4는 얼리 액세스입니다.

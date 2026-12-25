@@ -51,13 +51,13 @@ Input Leap 混用。
 | macOS | 支持 | 支持 | 支持 | 支持 | 不支持 | 支持 |
 | X11 上的 Linux | 支持 | 支持 | 支持 | 仅接收端 | 不支持 | 支持 |
 | Wayland 上的 Linux | GNOME 46+、KDE Plasma 6.1+、wlroots | GNOME 46+、KDE Plasma 6.1+ | 支持 | GNOME 45+、KDE Plasma 6.1+、wlroots | 不支持 | GNOME 46+、KDE Plasma 6.1+ |
-| 光标延迟，1000 Hz 中位数：干净网络 / 1% 丢包 | 0.37 / 2.08 ms | 0.61 / 3.32 ms | 未测量 | 0.42 / 6.07 ms | 未测量 | 未测量 |
+| 光标延迟，1000 Hz 中位数：干净网络 / 1% 丢包 | 0.21 / 1.88 ms | 0.42 / 2.91 ms | 未测量 | 0.24 / 5.72 ms | 未测量 | 未测量 |
 | 剪贴板 | 文本、图片 | 文本、图片 | 文本、图片 | 无 | 文本、图片 | 文本、图片 |
 | 文件 | 复制粘贴，或拖过屏幕边缘 | 无 | 拖放（Windows、macOS） | 无 | 仅单个文件：复制（最大 100 MB）或拖放 | Synergy 4 Plus、Max |
 | 加密 | 始终开启；配对密钥（CPace） | TLS，默认开启 | TLS，默认开启 | DTLS，始终开启 | AES-GCM，共享安全密钥 | Synergy 3 Plus、Max 提供 TLS |
 | 许可证、价格 | Apache-2.0，免费 | GPL-2.0，免费 | GPL-2.0，免费 | GPL-3.0，免费 | MIT，免费（PowerToys 的一部分） | 付费：Synergy 3 起价 $49，一次性购买 |
 
-- 2026 年 12 月对照 Floe 0.3.0、Deskflow 1.27.0、Input Leap 3.0.3、Lan Mouse
+- 2026 年 12 月对照 Floe 0.3.3、Deskflow 1.27.0、Input Leap 3.0.3、Lan Mouse
   0.11.0、PowerToys 0.103 和 Synergy 官网，根据各项目的 README、文档和源代码核实。
   Synergy 一列除非注明其他版本，均指 Synergy 3。Input Leap 的仓库已归档，
   Synergy 4 处于抢先体验阶段。
