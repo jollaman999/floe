@@ -497,14 +497,18 @@ pub(crate) mod tests {
     }
 
     /// An address for documentation that no interface here has: a container
-    /// network may use one of them.
+    /// network may use one of them. Found by sending from it: binding to one
+    /// that is not here works where `net.ipv4.ip_nonlocal_bind` is set.
     #[cfg(target_os = "linux")]
     pub(crate) fn address_not_here() -> IpAddr {
+        let tx = UdpSocket::bind("0.0.0.0:0").unwrap();
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = rx.local_addr().unwrap();
         [[192, 0, 2, 1], [198, 51, 100, 1], [203, 0, 113, 1]]
             .map(IpAddr::from)
             .into_iter()
-            .find(|ip| UdpSocket::bind((*ip, 0)).is_err())
-            .expect("an address that is not here")
+            .find(|ip| send_from(&tx, b"motion", *ip, to).is_err())
+            .expect("sending from an address that is not here fails")
     }
 
     #[cfg(target_os = "linux")]
@@ -513,7 +517,7 @@ pub(crate) mod tests {
         let tx = UdpSocket::bind("0.0.0.0:0").unwrap();
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
         let to = rx.local_addr().unwrap();
-        assert!(send_from(&tx, b"motion", address_not_here(), to).is_err());
+        address_not_here();
         let v6 = "2001:db8::1".parse::<IpAddr>().unwrap();
         assert_eq!(
             send_from(&tx, b"motion", v6, to).unwrap_err().kind(),

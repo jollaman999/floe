@@ -2897,10 +2897,12 @@ mod motion_tests {
         let (mut out, _client) = motion_out(sock.local_addr().unwrap());
         out.set_direct();
         // For documentation, and not here: a container network may use one.
+        // Binding tells nothing where `net.ipv4.ip_nonlocal_bind` is set.
+        let tx = UdpSocket::bind("0.0.0.0:0").unwrap();
         let gone = [[192, 0, 2, 1], [198, 51, 100, 1], [203, 0, 113, 1]]
             .map(std::net::IpAddr::from)
             .into_iter()
-            .find(|ip| UdpSocket::bind((*ip, 0)).is_err())
+            .find(|ip| proto::sock::send_from(&tx, b"", *ip, sock.local_addr().unwrap()).is_err())
             .unwrap();
         lock(&out.targets.targets)
             .get_mut(&1)
