@@ -11,7 +11,9 @@
 //! keyboard are grabbed, the cursor is hidden and held in the middle of the
 //! monitor it entered from, and the moves are the raw (unaccelerated) motion
 //! values, as Raw Input gives them on Windows. Buttons, wheel (buttons 4 to 7)
-//! and keys come from the grab; an X key code is the evdev code plus 8.
+//! and keys come from the grab; an X key code is the evdev code plus 8. The
+//! raw events of the buttons say where among the moves each was (see
+//! `ButtonOrder`).
 //! Leaving lets go of the grabs and puts the cursor just inside the edge it
 //! left by.
 //!
@@ -817,6 +819,110 @@ struct Ungrabbed {
 /// How often the pointer grab is tried again after the file drag ended.
 const REGRAB_EVERY: Duration = Duration::from_millis(100);
 
+/// How long a button on one connection waits for the same one on the other.
+/// The X server writes both at once, so it is there or about to be; one whose
+/// other never comes (a button mapped to none) is not held up for longer.
+const BUTTON_BOTH: Duration = Duration::from_millis(2);
+
+/// Puts the buttons, which come on the grab's connection, among the moves,
+/// which come on the raw one: each is on both while grabbed, on the raw one
+/// in its place among the moves. Without this a button read together with
+/// moves made after it would go to the client at the place of the last one.
+#[derive(Debug, Default)]
+struct ButtonOrder {
+    /// The raw event of a button came: the grab's comes next, waited for
+    /// until then.
+    due: Option<Instant>,
+    /// The grab's event of a button whose raw one did not come yet, waited
+    /// for until then.
+    kept: Option<(XEvent, Instant)>,
+}
+
+impl ButtonOrder {
+    /// The next event of either connection, `None` when there is none now.
+    /// `raw` and `grab` read the next of theirs, waiting for it until the
+    /// time given, if any.
+    fn next<E>(
+        &mut self,
+        grabbed: bool,
+        mut raw: impl FnMut(Option<Instant>) -> Result<Option<XEvent>, E>,
+        mut grab: impl FnMut(Option<Instant>) -> Result<Option<XEvent>, E>,
+    ) -> Result<Option<XEvent>, E> {
+        if let Some(until) = self.due {
+            let ev = match self.kept.take() {
+                Some((ev, _)) => Some(ev),
+                None => grab(Some(until))?,
+            };
+            if ev.as_ref().is_none_or(is_button) {
+                self.due = None;
+            }
+            if ev.is_some() {
+                return Ok(ev);
+            }
+        }
+        if self.kept.is_none() {
+            if let Some(ev) = raw(None)? {
+                return Ok(Some(self.saw_raw(grabbed, ev)));
+            }
+            match grab(None)? {
+                Some(ev) if grabbed && is_button(&ev) => {
+                    self.kept = Some((ev, Instant::now() + BUTTON_BOTH));
+                }
+                ev => return Ok(ev),
+            }
+        }
+        let until = self.kept.as_ref().map(|k| k.1);
+        match raw(until)? {
+            Some(ev) => Ok(Some(self.saw_raw(grabbed, ev))),
+            None => Ok(self.kept.take().map(|k| k.0)),
+        }
+    }
+
+    fn saw_raw(&mut self, grabbed: bool, ev: XEvent) -> XEvent {
+        if let XEvent::XinputRawButtonPress(e) | XEvent::XinputRawButtonRelease(e) = &ev
+            && grabbed
+            && !WHEEL.contains(&e.detail)
+        {
+            self.due = Some(Instant::now() + BUTTON_BOTH);
+        }
+        ev
+    }
+}
+
+/// The X buttons that are the wheel's notches: they have no place.
+const WHEEL: std::ops::RangeInclusive<u32> = 4..=7;
+
+/// Whether `ev` is the grab's event of a button other than the wheel.
+fn is_button(ev: &XEvent) -> bool {
+    matches!(ev, XEvent::ButtonPress(e) | XEvent::ButtonRelease(e)
+        if !WHEEL.contains(&u32::from(e.detail)))
+}
+
+/// The next event on `conn`, waiting for it until `until`, if given.
+fn next_on(
+    conn: &RustConnection,
+    until: Option<Instant>,
+) -> Result<Option<XEvent>, x11rb::errors::ConnectionError> {
+    loop {
+        let ev = conn.poll_for_event()?;
+        let left = until.map_or(Duration::ZERO, |t| {
+            t.saturating_duration_since(Instant::now())
+        });
+        if ev.is_some() || left.is_zero() {
+            return Ok(ev);
+        }
+        let mut fds = [PollFd::new(conn.stream(), PollFlags::IN)];
+        let left = Timespec {
+            tv_sec: 0,
+            tv_nsec: left.subsec_nanos() as _,
+        };
+        match rustix::event::poll(&mut fds, Some(&left)) {
+            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            Err(e) => return Err(std::io::Error::from(e).into()),
+        }
+    }
+}
+
 /// What to do with the local cursor after an event.
 #[derive(Debug, Clone, Copy)]
 enum CursorAction {
@@ -857,6 +963,7 @@ struct Ctx {
     grab_failed: Option<Instant>,
     /// Remote without the pointer grab, while a file manager drags.
     ungrabbed: Option<Ungrabbed>,
+    order: ButtonOrder,
     x_errors: u64,
     stats: Stats,
 }
@@ -1252,10 +1359,11 @@ impl Ctx {
     /// newest position; an error when a connection broke.
     fn drain(&mut self) -> Result<(), String> {
         loop {
-            let ev = match self.x.raw.poll_for_event() {
-                Ok(None) => self.x.conn.poll_for_event(),
-                r => r,
-            };
+            let ev = self.order.next(
+                self.held.is_some(),
+                |until| next_on(&self.x.raw, until),
+                |until| next_on(&self.x.conn, until),
+            );
             match ev {
                 Ok(Some(ev)) => self.on_event(ev)?,
                 Ok(None) => {
@@ -1354,6 +1462,7 @@ fn capture_thread(p: CaptureParams, stop: Arc<Stop>, ready: mpsc::SyncSender<Res
         held: None,
         grab_failed: None,
         ungrabbed: None,
+        order: ButtonOrder::default(),
         x_errors: 0,
         stats: Stats::default(),
     };
@@ -1605,13 +1714,86 @@ mod tests {
             .unwrap()
     }
 
-    /// Starts an X server of its own, so run it alone:
-    /// `cargo test -p server --lib -- --ignored on_a_real_x_server`.
+    fn raw_event(event_type: u16, detail: u32) -> XEvent {
+        let e = xinput::RawButtonPressEvent {
+            event_type,
+            detail,
+            ..Default::default()
+        };
+        match event_type {
+            xinput::RAW_MOTION_EVENT => XEvent::XinputRawMotion(e),
+            _ => XEvent::XinputRawButtonPress(e),
+        }
+    }
+
+    fn grab_event(detail: u8) -> XEvent {
+        XEvent::ButtonPress(xproto::ButtonPressEvent {
+            detail,
+            ..Default::default()
+        })
+    }
+
+    /// What [`ButtonOrder`] makes of the events of both connections, those
+    /// that come only once waited for behind a `None`: `m` a move, `r` the raw
+    /// event of a button, `b` the grab's, `w` the grab's of the wheel.
+    fn ordered(grabbed: bool, raw: &[Option<XEvent>], grab: &[Option<XEvent>]) -> String {
+        type Events = std::collections::VecDeque<Option<XEvent>>;
+        fn read(q: &mut Events, until: Option<Instant>) -> Result<Option<XEvent>, ()> {
+            if until.is_some() && q.front().is_some_and(Option::is_none) {
+                q.pop_front();
+            }
+            Ok(q.front_mut().and_then(Option::take).inspect(|_| {
+                q.pop_front();
+            }))
+        }
+        let (mut raw, mut grab): (Events, Events) = (
+            raw.iter().cloned().collect(),
+            grab.iter().cloned().collect(),
+        );
+        let mut order = ButtonOrder::default();
+        let mut got = String::new();
+        while let Some(ev) = order
+            .next(grabbed, |t| read(&mut raw, t), |t| read(&mut grab, t))
+            .unwrap()
+        {
+            got.push(match ev {
+                XEvent::XinputRawMotion(_) => 'm',
+                XEvent::XinputRawButtonPress(_) => 'r',
+                XEvent::ButtonPress(e) if e.detail > 3 => 'w',
+                _ => 'b',
+            });
+        }
+        got
+    }
+
     #[test]
-    #[ignore = "needs Xvfb"]
-    fn on_a_real_x_server_an_idle_capture_sleeps_and_its_end_is_told() {
+    fn a_button_keeps_its_place_among_the_moves_whichever_connection_has_it_first() {
+        let m = || Some(raw_event(xinput::RAW_MOTION_EVENT, 0));
+        let r = |b| Some(raw_event(xinput::RAW_BUTTON_PRESS_EVENT, b));
+        let b = |b| Some(grab_event(b));
+        // Both read late.
+        let raw = [m(), r(1), m(), m(), r(1), m()];
+        assert_eq!(ordered(true, &raw, &[b(1), b(1)]), "mrbmmrbm");
+        // The grab's comes a little later than the raw one.
+        assert_eq!(ordered(true, &[m(), r(1), m()], &[None, b(1)]), "mrbm");
+        // The raw one, and a move before it, a little later than the grab's.
+        assert_eq!(ordered(true, &[None, m(), r(1), m()], &[b(1)]), "mrbm");
+        // One of them never comes.
+        assert_eq!(ordered(true, &[m(), r(1), m()], &[]), "mrm");
+        assert_eq!(ordered(true, &[m()], &[b(1)]), "mb");
+        // The wheel waits for nothing, and does not pass for the button.
+        assert_eq!(ordered(true, &[r(4), m(), None], &[b(4)]), "rmw");
+        assert_eq!(ordered(true, &[r(1), m()], &[b(4), b(1)]), "rwbm");
+        // Not grabbed: the raw events alone count.
+        assert_eq!(ordered(false, &[r(1), m()], &[]), "rm");
+    }
+
+    /// Starts an X server and makes it the one in `DISPLAY`, for as long as
+    /// the guard is kept: one test at a time.
+    fn x_server() -> (std::process::Child, std::sync::MutexGuard<'static, ()>) {
         use std::io::{BufRead, BufReader};
-        use x11rb::protocol::xtest::ConnectionExt as _;
+        static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
         let mut server = std::process::Command::new("Xvfb")
             .args(["-displayfd", "1", "-screen", "0", "1280x720x24"])
             .args(["-nolisten", "tcp", "-noreset"])
@@ -1623,9 +1805,18 @@ mod tests {
         BufReader::new(server.stdout.take().unwrap())
             .read_line(&mut n)
             .unwrap();
-        let display = format!(":{}", n.trim());
         // SAFETY: run alone, no other thread reads the environment now.
-        unsafe { std::env::set_var("DISPLAY", &display) };
+        unsafe { std::env::set_var("DISPLAY", format!(":{}", n.trim())) };
+        (server, alone)
+    }
+
+    /// Starts an X server of its own, so run it alone:
+    /// `cargo test -p server --lib -- --ignored on_a_real_x_server`.
+    #[test]
+    #[ignore = "needs Xvfb"]
+    fn on_a_real_x_server_an_idle_capture_sleeps_and_its_end_is_told() {
+        use x11rb::protocol::xtest::ConnectionExt as _;
+        let (mut server, _alone) = x_server();
 
         let plan = layout::Plan::new(vec![crate::Placement::unnamed(crate::Side::Right)]).unwrap();
         let live = Arc::new(layout::Live::new(plan.len()));
@@ -1713,6 +1904,106 @@ mod tests {
             Event::CaptureEnded(3, ServerError::Capture(_))
         ));
         capture.stop();
+    }
+
+    /// Starts an X server of its own, as the test above.
+    #[test]
+    #[ignore = "needs Xvfb"]
+    fn on_a_real_x_server_buttons_read_late_keep_their_place_among_the_moves() {
+        use x11rb::protocol::xtest::ConnectionExt as _;
+        let (mut server, _alone) = x_server();
+        let plan = layout::Plan::new(vec![crate::Placement::unnamed(crate::Side::Right)]).unwrap();
+        let live = Arc::new(layout::Live::new(plan.len()));
+        live.set(
+            0,
+            Some(layout::Present {
+                id: 7,
+                size: crate::edge::Size { w: 1280, h: 720 },
+                scale_pct: 100,
+                monitors: layout::Monitors::default(),
+            }),
+        );
+        let targets: crate::Motions = Arc::default();
+        crate::lock(&targets.lines).insert(
+            7,
+            crate::Line {
+                fine: Arc::default(),
+                strokes: Arc::new(AtomicBool::new(true)),
+                next: Arc::default(),
+            },
+        );
+        let x = X::connect().unwrap();
+        x.select_input().unwrap();
+        let engine = Engine::new(layout::Shared {
+            plan: Arc::new(plan),
+            live,
+        });
+        let (events, rx) = mpsc::channel();
+        let mut motion = MotionOut::start(targets, Arc::default()).unwrap();
+        motion.set_direct();
+        let mut c = Ctx {
+            roots: engine.roots(),
+            monitors: x.monitors(),
+            absolute: Absolute {
+                devices: x.absolute_devices(),
+                last: None,
+            },
+            x,
+            engine,
+            sink: SinkSlot::default(),
+            motion,
+            events,
+            out: Vec::new(),
+            moves: Accum::default(),
+            spare: Spare::default(),
+            held: None,
+            grab_failed: None,
+            ungrabbed: None,
+            order: ButtonOrder::default(),
+            x_errors: 0,
+            stats: Stats::default(),
+        };
+
+        let (user, screen) = RustConnection::connect(None).unwrap();
+        let root = user.setup().roots[screen].root;
+        let put = |ty: u8, detail: u8, x: i16| {
+            user.xtest_fake_input(ty, detail, 0, root, x, 0, 0).unwrap();
+        };
+        // The X server has written what came of the input so far.
+        let done = || {
+            user.get_input_focus().unwrap().reply().unwrap();
+        };
+        put(xproto::MOTION_NOTIFY_EVENT, 1, 2000);
+        done();
+        c.drain().unwrap();
+        assert!(c.held.is_some(), "not on the client");
+        put(xproto::MOTION_NOTIFY_EVENT, 1, 100);
+        done();
+        c.drain().unwrap();
+        while rx.try_recv().is_ok() {}
+        let start = c.engine.virtual_cursor().unwrap().0;
+
+        // All of a stroke, and the moves after it, before any of it is read.
+        let moves = |n: usize| (0..n).for_each(|_| put(xproto::MOTION_NOTIFY_EVENT, 1, 2));
+        moves(3);
+        put(xproto::BUTTON_PRESS_EVENT, 1, 0);
+        moves(10);
+        put(xproto::BUTTON_RELEASE_EVENT, 1, 0);
+        moves(11);
+        done();
+        c.drain().unwrap();
+        let buttons: Vec<_> = rx
+            .try_iter()
+            .filter_map(|e| match e {
+                Event::Send(Msg::ButtonAt { down, at, .. }) => Some((down, at.x - start)),
+                _ => None,
+            })
+            .collect();
+        let end = c.engine.virtual_cursor().unwrap().0 - start;
+        server.kill().unwrap();
+        server.wait().unwrap();
+        assert_eq!(end, 48);
+        assert_eq!(buttons, [(true, 6), (false, 26)]);
     }
 
     #[test]
