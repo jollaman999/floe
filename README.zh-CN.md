@@ -79,19 +79,19 @@ Input Leap 混用。
 
 与 Deskflow 和 Lan Mouse 更详细的对比：
 
-| | Deskflow（及基于它的 Synergy） | Lan Mouse | Floe |
+| | Floe | Deskflow（及基于它的 Synergy） | Lan Mouse |
 |---|---|---|---|
-| 光标移动 | TCP；一个包迟到，后面的移动都要等 | UDP（DTLS），每次发送位移（step）；丢包的位移就此丢失 | UDP，每次发送新位置；迟到或丢失的包不拖住后面 |
-| 按键、按钮 | TCP，与移动共用连接 | UDP，与移动共用通道，不重传 | TCP，独立连接；不丢键也不重复 |
-| 加密 | TLS 1.2 及以上（AES-256-GCM），默认开启 | DTLS 1.2（AES-128-GCM），始终开启 | ChaCha20-Poly1305，始终开启 |
-| 如何确认对方电脑 | 证书指纹 | 接收端校验发送端的证书指纹；发送端不校验接收端 | 配对密钥（CPace）加服务端自己的密钥 |
-| 剪贴板 | 文本、HTML、图片；Wayland 上仅在门户允许时支持文本和图片 | 无 | 文本、HTML、图片，双向 |
-| 复制的密码 | 不处理 | 无 | 标记为机密的不发送 |
-| 文件 | Deskflow 没有；Synergy 4（付费档） | 无 | 复制粘贴，或拖过屏幕边缘 |
-| Wayland 上的 Linux | GNOME 46+、KDE Plasma 6.1+；wlroots 上没有服务端 | GNOME 45+、KDE Plasma 6.1+、wlroots | GNOME 45+、KDE Plasma 6.1+、wlroots，服务端和客户端 |
-| X11 上的 Linux | 服务端和客户端 | 仅接收端 | 服务端和客户端 |
-| 屏幕布局 | 屏幕彼此环绕 | 每个客户端位于左、右、上或下 | 按实际桌面拖动摆放（错开或尺寸不同也行）；客户端之间也可相邻 |
-| 许可证 | GPL-2.0（Synergy：商业） | GPL-3.0 | Apache-2.0 |
+| 光标移动 | UDP，每次发送新位置；迟到或丢失的包不拖住后面 | TCP；一个包迟到，后面的移动都要等 | UDP（DTLS），每次发送位移（step）；丢包的位移就此丢失 |
+| 按键、按钮 | TCP，独立连接；不丢键也不重复 | TCP，与移动共用连接 | UDP，与移动共用通道，不重传 |
+| 加密 | ChaCha20-Poly1305，始终开启 | TLS 1.2 及以上（AES-256-GCM），默认开启 | DTLS 1.2（AES-128-GCM），始终开启 |
+| 如何确认对方电脑 | 配对密钥（CPace）加服务端自己的密钥 | 证书指纹 | 接收端校验发送端的证书指纹；发送端不校验接收端 |
+| 剪贴板 | 文本、HTML、图片，双向 | 文本、HTML、图片；Wayland 上仅在门户允许时支持文本和图片 | 无 |
+| 复制的密码 | 标记为机密的不发送 | 不处理 | 无 |
+| 文件 | 复制粘贴，或拖过屏幕边缘 | Deskflow 没有；Synergy 4（付费档） | 无 |
+| Wayland 上的 Linux | GNOME 45+、KDE Plasma 6.1+、wlroots，服务端和客户端 | GNOME 46+、KDE Plasma 6.1+；wlroots 上没有服务端 | GNOME 45+、KDE Plasma 6.1+、wlroots |
+| X11 上的 Linux | 服务端和客户端 | 服务端和客户端 | 仅接收端 |
+| 屏幕布局 | 按实际桌面拖动摆放（错开或尺寸不同也行）；客户端之间也可相邻 | 屏幕彼此环绕 | 每个客户端位于左、右、上或下 |
+| 许可证 | Apache-2.0 | GPL-2.0（Synergy：商业） | GPL-3.0 |
 
 2026 年 12 月对照 Deskflow v1.27.0、Lan Mouse v0.11.0 的源代码核实。Synergy 是
 Deskflow 的商业构建。

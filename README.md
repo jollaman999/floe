@@ -85,19 +85,19 @@ not work with Synergy, Deskflow or Input Leap.
 
 Against Deskflow and Lan Mouse in more detail:
 
-| | Deskflow (and Synergy, built on it) | Lan Mouse | Floe |
+| | Floe | Deskflow (and Synergy, built on it) | Lan Mouse |
 |---|---|---|---|
-| Cursor moves | TCP: one late packet holds up every move behind it | UDP (DTLS), each move as a step; a lost step is lost | UDP, each move as the new position; a late or lost packet holds nothing up |
-| Keys, buttons | TCP, with the moves | UDP, with the moves, no resend | TCP, on a connection of their own: none lost or repeated |
-| Encryption | TLS 1.2+ (AES-256-GCM), on by default | DTLS 1.2 (AES-128-GCM), always on | ChaCha20-Poly1305, always on |
-| How the computers know each other | Certificate fingerprints | The receiver checks the sender's certificate fingerprint; the sender does not check the receiver | Pairing secret (CPace), and the server's own key |
-| Clipboard | Text, HTML, images; on Wayland text and images only, if the portal allows | None | Text, HTML, images, both ways |
-| Copied passwords | Not handled | None | Not sent when marked secret |
-| Files | Not in Deskflow; Synergy 4 (paid tiers) | None | Copy and paste, or drag across the edge |
-| Linux on Wayland | GNOME 46+, KDE Plasma 6.1+; no server on wlroots | GNOME 45+, KDE Plasma 6.1+, wlroots | GNOME 45+, KDE Plasma 6.1+, wlroots, server and client |
-| Linux on X11 | Server and client | Receiving side only | Server and client |
-| Screen layout | Screens around each other | Each client left, right, above or below | Dragged to match the real desk, offset or of different sizes; clients beside clients |
-| License | GPL-2.0 (Synergy: commercial) | GPL-3.0 | Apache-2.0 |
+| Cursor moves | UDP, each move as the new position; a late or lost packet holds nothing up | TCP: one late packet holds up every move behind it | UDP (DTLS), each move as a step; a lost step is lost |
+| Keys, buttons | TCP, on a connection of their own: none lost or repeated | TCP, with the moves | UDP, with the moves, no resend |
+| Encryption | ChaCha20-Poly1305, always on | TLS 1.2+ (AES-256-GCM), on by default | DTLS 1.2 (AES-128-GCM), always on |
+| How the computers know each other | Pairing secret (CPace), and the server's own key | Certificate fingerprints | The receiver checks the sender's certificate fingerprint; the sender does not check the receiver |
+| Clipboard | Text, HTML, images, both ways | Text, HTML, images; on Wayland text and images only, if the portal allows | None |
+| Copied passwords | Not sent when marked secret | Not handled | None |
+| Files | Copy and paste, or drag across the edge | Not in Deskflow; Synergy 4 (paid tiers) | None |
+| Linux on Wayland | GNOME 45+, KDE Plasma 6.1+, wlroots, server and client | GNOME 46+, KDE Plasma 6.1+; no server on wlroots | GNOME 45+, KDE Plasma 6.1+, wlroots |
+| Linux on X11 | Server and client | Server and client | Receiving side only |
+| Screen layout | Dragged to match the real desk, offset or of different sizes; clients beside clients | Screens around each other | Each client left, right, above or below |
+| License | Apache-2.0 | GPL-2.0 (Synergy: commercial) | GPL-3.0 |
 
 Checked against Deskflow v1.27.0 and Lan Mouse v0.11.0 in December 2026.
 Synergy is the commercial build of Deskflow.
