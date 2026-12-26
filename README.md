@@ -74,8 +74,9 @@ not work with Synergy, Deskflow or Input Leap.
   clean network (0.44 ms, Mouse Without Borders 0.79 ms), and Mouse Without
   Borders with loss (2.05 ms, Floe 2.51 ms). Compare these only with each other.
 - The TLS ciphers are what OpenSSL picks by default when both computers have
-  TLS 1.3. Deskflow and Input Leap set none of their own, and Synergy's
-  security overview names OpenSSL and TLS 1.3 but not the cipher.
+  TLS 1.3. Deskflow and Input Leap set none of their own. Neither does the
+  Synergy 3.0.79.1-rc3 program for Linux: two of them, run against each other,
+  logged AES-256-GCM. Newer versions of Synergy were not run.
 - Clipboard on Wayland: Floe needs KDE Plasma 6.6 on a client and 6.7 on a
   server, and a GNOME server up to 50 has none. Deskflow needs GNOME 50+ or
   KDE Plasma 6.7.1+, Input Leap has none, and Synergy 3 has it from 3.7.1.

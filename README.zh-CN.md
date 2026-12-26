@@ -70,8 +70,8 @@ Input Leap 混用。
   Borders 为 0.79 ms），有丢包时 Mouse Without Borders 最低（2.05 ms，Floe 为
   2.51 ms）。这些数值只宜相互比较。
 - TLS 的加密算法是两台电脑都支持 TLS 1.3 时 OpenSSL 默认选用的；Deskflow 和
-  Input Leap 没有自行指定，Synergy 的安全文档只写明使用 OpenSSL 和 TLS 1.3，
-  未写算法名称。
+  Input Leap 没有自行指定。Synergy 3.0.79.1-rc3 的 Linux 程序也没有指定，实际运行
+  两个并互相连接后，日志显示 AES-256-GCM。更新版本的 Synergy 没有运行过。
 - Wayland 上的剪贴板：Floe 要求客户端为 KDE Plasma 6.6 及以上、服务端为 6.7 及以上，
   GNOME 50 及以下的服务端没有剪贴板。Deskflow 需要 GNOME 50+ 或 KDE Plasma 6.7.1+，
   Input Leap 不支持，Synergy 3 从 3.7.1 开始支持。
