@@ -56,7 +56,7 @@
 | macOS | 対応 | 対応 | 対応 | 対応 | 非対応 | 対応 |
 | X11 上の Linux | 対応 | 対応 | 対応 | 受信側のみ | 非対応 | 対応 |
 | Wayland 上の Linux | GNOME 46+、KDE Plasma 6.1+、wlroots | GNOME 46+、KDE Plasma 6.1+ | 対応 | GNOME 45+、KDE Plasma 6.1+、wlroots | 非対応 | GNOME 46+、KDE Plasma 6.1+ |
-| カーソルの遅延、1000 Hz の中央値: きれいなネットワーク / 損失 1% | 0.21 / 1.88 ms | 0.42 / 2.91 ms | 未測定 | 0.24 / 5.72 ms | 未測定 | 未測定 |
+| カーソルの遅延、1000 Hz の中央値: きれいなネットワーク / 損失 1% | 0.21 / 1.88 ms | 0.42 / 2.91 ms | 未測定 | 0.24 / 5.72 ms | 0.54 / 2.64 ms（仮想マシン間、下を参照） | 未測定 |
 | クリップボード | テキスト、画像 | テキスト、画像 | テキスト、画像 | なし | テキスト、画像 | テキスト、画像 |
 | ファイル | コピー＆ペースト、端をまたいだドラッグ | なし | ドラッグ(Windows、macOS) | なし | 1 ファイルのみ: コピー(100 MB まで)かドラッグ | Synergy 4 Plus、Max |
 | 暗号化 | 常に有効。ペアリングの秘密(CPace) | TLS、デフォルトで有効 | TLS、デフォルトで有効 | DTLS、常に有効 | AES-GCM、共有のセキュリティキー | Synergy 3 Plus、Max で TLS |
@@ -68,7 +68,13 @@
   いなければ Synergy 3 です。Input Leap のリポジトリはアーカイブ済みで、
   Synergy 4 はアーリーアクセスです。
 - 遅延は下のグラフと同じ測定で、後ろの数は損失 1%・揺らぎ 2 ms のときです。
-  Input Leap、Mouse Without Borders、Synergy は測っていません。
+  Input Leap と Synergy は測っていません。
+- Mouse Without Borders は Windows 同士でしか動かないため、Windows 11 の仮想
+  マシン 2 台の間で測りました。同じ条件の 1000 Hz で Floe は 0.37 / 2.04 ms、
+  Deskflow は 0.83 / 3.40 ms でした。125 Hz では、きれいなネットワークでは
+  Floe が最も低く（0.44 ms、Mouse Without Borders は 0.79 ms）、損失があると
+  Mouse Without Borders が最も低くなりました（2.05 ms、Floe は 2.51 ms）。
+  これらの値は互いの比較にだけ使ってください。
 - Wayland でのクリップボード: Floe はクライアントが KDE Plasma 6.6、サーバーが
   6.7 から使え、GNOME 50 までのサーバーにはありません。Deskflow は GNOME 50
   以降か KDE Plasma 6.7.1 以降が必要で、Input Leap にはなく、Synergy 3 は

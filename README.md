@@ -54,7 +54,7 @@ not work with Synergy, Deskflow or Input Leap.
 | macOS | Yes | Yes | Yes | Yes | No | Yes |
 | Linux on X11 | Yes | Yes | Yes | Receiving side only | No | Yes |
 | Linux on Wayland | GNOME 46+, KDE Plasma 6.1+, wlroots | GNOME 46+, KDE Plasma 6.1+ | Yes | GNOME 45+, KDE Plasma 6.1+, wlroots | No | GNOME 46+, KDE Plasma 6.1+ |
-| Cursor latency, 1000 Hz median: clean / 1% loss | 0.21 / 1.88 ms | 0.42 / 2.91 ms | Not measured | 0.24 / 5.72 ms | Not measured | Not measured |
+| Cursor latency, 1000 Hz median: clean / 1% loss | 0.21 / 1.88 ms | 0.42 / 2.91 ms | Not measured | 0.24 / 5.72 ms | 0.54 / 2.64 ms (between VMs, see below) | Not measured |
 | Clipboard | Text, images | Text, images | Text, images | No | Text, images | Text, images |
 | Files | Copy and paste, or drag across the edge | No | Drag, on Windows and macOS | No | One file: copy (up to 100 MB) or drag | Synergy 4 Plus and Max |
 | Encryption | Always on; pairing secret (CPace) | TLS, on by default | TLS, on by default | DTLS, always on | AES-GCM, shared security key | TLS in Synergy 3 Plus and Max |
@@ -66,8 +66,12 @@ not work with Synergy, Deskflow or Input Leap.
   unless another version is named. Input Leap's repository is archived, and
   Synergy 4 is in early access.
 - Latency is measured as in the chart below; the second number is with 1%
-  loss and 2 ms jitter. Input Leap, Mouse Without Borders and Synergy were not
-  measured.
+  loss and 2 ms jitter. Input Leap and Synergy were not measured.
+- Mouse Without Borders runs only between Windows computers, so it was measured
+  between two Windows 11 virtual machines. There, at 1000 Hz, Floe had
+  0.37 / 2.04 ms and Deskflow 0.83 / 3.40 ms. At 125 Hz Floe was lowest on a
+  clean network (0.44 ms, Mouse Without Borders 0.79 ms), and Mouse Without
+  Borders with loss (2.05 ms, Floe 2.51 ms). Compare these only with each other.
 - Clipboard on Wayland: Floe needs KDE Plasma 6.6 on a client and 6.7 on a
   server, and a GNOME server up to 50 has none. Deskflow needs GNOME 50+ or
   KDE Plasma 6.7.1+, Input Leap has none, and Synergy 3 has it from 3.7.1.
