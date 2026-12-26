@@ -55,7 +55,7 @@
 | Windows | 対応 | 対応 | 対応 | 対応 | 対応 | 対応 |
 | macOS | 対応 | 対応 | 対応 | 対応 | 非対応 | 対応 |
 | X11 上の Linux | 対応 | 対応 | 対応 | 受信側のみ | 非対応 | 対応 |
-| Wayland 上の Linux | GNOME 46+、KDE Plasma 6.1+、wlroots | GNOME 46+、KDE Plasma 6.1+ | 対応 | GNOME 45+、KDE Plasma 6.1+、wlroots | 非対応 | GNOME 46+、KDE Plasma 6.1+ |
+| Wayland 上の Linux | GNOME 45+、KDE Plasma 6.1+、wlroots | GNOME 46+、KDE Plasma 6.1+ | 対応 | GNOME 45+、KDE Plasma 6.1+、wlroots | 非対応 | GNOME 46+、KDE Plasma 6.1+ |
 | カーソルの遅延、1000 Hz の中央値: きれいなネットワーク / 損失 1% | 0.21 / 1.87 ms | 0.41 / 2.95 ms | 0.41 / 2.93 ms | 0.24 / 5.80 ms | 0.54 / 2.64 ms（仮想マシン間、下を参照） | 未測定 |
 | クリップボード | テキスト、画像 | テキスト、画像 | テキスト、画像 | なし | テキスト、画像 | テキスト、画像 |
 | ファイル | コピー＆ペースト、端をまたいだドラッグ | なし | ドラッグ(Windows、macOS) | なし | 1 ファイルのみ: コピー(100 MB まで)かドラッグ | Synergy 4 Plus、Max |

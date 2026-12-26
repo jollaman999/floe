@@ -53,7 +53,7 @@
 | Windows | 지원 | 지원 | 지원 | 지원 | 지원 | 지원 |
 | macOS | 지원 | 지원 | 지원 | 지원 | 미지원 | 지원 |
 | X11의 Linux | 지원 | 지원 | 지원 | 받는 쪽만 | 미지원 | 지원 |
-| Wayland의 Linux | GNOME 46+, KDE Plasma 6.1+, wlroots | GNOME 46+, KDE Plasma 6.1+ | 지원 | GNOME 45+, KDE Plasma 6.1+, wlroots | 미지원 | GNOME 46+, KDE Plasma 6.1+ |
+| Wayland의 Linux | GNOME 45+, KDE Plasma 6.1+, wlroots | GNOME 46+, KDE Plasma 6.1+ | 지원 | GNOME 45+, KDE Plasma 6.1+, wlroots | 미지원 | GNOME 46+, KDE Plasma 6.1+ |
 | 커서 지연, 1000Hz 중앙값: 깨끗한 네트워크 / 손실 1% | 0.21 / 1.87ms | 0.41 / 2.95ms | 0.41 / 2.93ms | 0.24 / 5.80ms | 0.54 / 2.64ms (가상 머신끼리, 아래 참고) | 측정 안 함 |
 | 클립보드 | 텍스트, 이미지 | 텍스트, 이미지 | 텍스트, 이미지 | 없음 | 텍스트, 이미지 | 텍스트, 이미지 |
 | 파일 | 복사해 붙여넣기, 가장자리 너머로 끌어 놓기 | 없음 | 끌어 놓기(Windows, macOS) | 없음 | 파일 하나: 복사(100MB까지)나 끌어 놓기 | Synergy 4 Plus, Max |

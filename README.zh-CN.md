@@ -50,7 +50,7 @@ Input Leap 混用。
 | Windows | 支持 | 支持 | 支持 | 支持 | 支持 | 支持 |
 | macOS | 支持 | 支持 | 支持 | 支持 | 不支持 | 支持 |
 | X11 上的 Linux | 支持 | 支持 | 支持 | 仅接收端 | 不支持 | 支持 |
-| Wayland 上的 Linux | GNOME 46+、KDE Plasma 6.1+、wlroots | GNOME 46+、KDE Plasma 6.1+ | 支持 | GNOME 45+、KDE Plasma 6.1+、wlroots | 不支持 | GNOME 46+、KDE Plasma 6.1+ |
+| Wayland 上的 Linux | GNOME 45+、KDE Plasma 6.1+、wlroots | GNOME 46+、KDE Plasma 6.1+ | 支持 | GNOME 45+、KDE Plasma 6.1+、wlroots | 不支持 | GNOME 46+、KDE Plasma 6.1+ |
 | 光标延迟，1000 Hz 中位数：干净网络 / 1% 丢包 | 0.21 / 1.87 ms | 0.41 / 2.95 ms | 0.41 / 2.93 ms | 0.24 / 5.80 ms | 0.54 / 2.64 ms（虚拟机之间，见下文） | 未测量 |
 | 剪贴板 | 文本、图片 | 文本、图片 | 文本、图片 | 无 | 文本、图片 | 文本、图片 |
 | 文件 | 复制粘贴，或拖过屏幕边缘 | 无 | 拖放（Windows、macOS） | 无 | 仅单个文件：复制（最大 100 MB）或拖放 | Synergy 4 Plus、Max |

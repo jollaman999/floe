@@ -53,7 +53,7 @@ not work with Synergy, Deskflow or Input Leap.
 | Windows | Yes | Yes | Yes | Yes | Yes | Yes |
 | macOS | Yes | Yes | Yes | Yes | No | Yes |
 | Linux on X11 | Yes | Yes | Yes | Receiving side only | No | Yes |
-| Linux on Wayland | GNOME 46+, KDE Plasma 6.1+, wlroots | GNOME 46+, KDE Plasma 6.1+ | Yes | GNOME 45+, KDE Plasma 6.1+, wlroots | No | GNOME 46+, KDE Plasma 6.1+ |
+| Linux on Wayland | GNOME 45+, KDE Plasma 6.1+, wlroots | GNOME 46+, KDE Plasma 6.1+ | Yes | GNOME 45+, KDE Plasma 6.1+, wlroots | No | GNOME 46+, KDE Plasma 6.1+ |
 | Cursor latency, 1000 Hz median: clean / 1% loss | 0.21 / 1.87 ms | 0.41 / 2.95 ms | 0.41 / 2.93 ms | 0.24 / 5.80 ms | 0.54 / 2.64 ms (between VMs, see below) | Not measured |
 | Clipboard | Text, images | Text, images | Text, images | No | Text, images | Text, images |
 | Files | Copy and paste, or drag across the edge | No | Drag, on Windows and macOS | No | One file: copy (up to 100 MB) or drag | Synergy 4 Plus and Max |
