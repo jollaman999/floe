@@ -54,7 +54,7 @@ not work with Synergy, Deskflow or Input Leap.
 | macOS | Yes | Yes | Yes | Yes | No | Yes |
 | Linux on X11 | Yes | Yes | Yes | Receiving side only | No | Yes |
 | Linux on Wayland | GNOME 46+, KDE Plasma 6.1+, wlroots | GNOME 46+, KDE Plasma 6.1+ | Yes | GNOME 45+, KDE Plasma 6.1+, wlroots | No | GNOME 46+, KDE Plasma 6.1+ |
-| Cursor latency, 1000 Hz median: clean / 1% loss | 0.21 / 1.88 ms | 0.42 / 2.91 ms | Not measured | 0.24 / 5.72 ms | 0.54 / 2.64 ms (between VMs, see below) | Not measured |
+| Cursor latency, 1000 Hz median: clean / 1% loss | 0.21 / 1.88 ms | 0.42 / 2.91 ms | 0.41 / 2.93 ms | 0.24 / 5.72 ms | 0.54 / 2.64 ms (between VMs, see below) | Not measured |
 | Clipboard | Text, images | Text, images | Text, images | No | Text, images | Text, images |
 | Files | Copy and paste, or drag across the edge | No | Drag, on Windows and macOS | No | One file: copy (up to 100 MB) or drag | Synergy 4 Plus and Max |
 | Encryption | ChaCha20-Poly1305, always on | TLS 1.2+ (AES-256-GCM), on by default | TLS (AES-256-GCM), on by default | DTLS 1.2 (AES-128-GCM), always on | AES-256-GCM, always on | TLS 1.2+ (AES-256-GCM), in Synergy 3 Plus and Max |
@@ -67,7 +67,8 @@ not work with Synergy, Deskflow or Input Leap.
   unless another version is named. Input Leap's repository is archived, and
   Synergy 4 is in early access.
 - Latency is measured as in the chart below; the second number is with 1%
-  loss and 2 ms jitter. Input Leap and Synergy were not measured.
+  loss and 2 ms jitter. Input Leap (3.0.2) was measured in a later run under the
+  same conditions. Synergy was not measured.
 - Mouse Without Borders runs only between Windows computers, so it was measured
   between two Windows 11 virtual machines. There, at 1000 Hz, Floe had
   0.37 / 2.04 ms and Deskflow 0.83 / 3.40 ms. At 125 Hz Floe was lowest on a

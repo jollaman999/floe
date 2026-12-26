@@ -51,7 +51,7 @@ Input Leap 混用。
 | macOS | 支持 | 支持 | 支持 | 支持 | 不支持 | 支持 |
 | X11 上的 Linux | 支持 | 支持 | 支持 | 仅接收端 | 不支持 | 支持 |
 | Wayland 上的 Linux | GNOME 46+、KDE Plasma 6.1+、wlroots | GNOME 46+、KDE Plasma 6.1+ | 支持 | GNOME 45+、KDE Plasma 6.1+、wlroots | 不支持 | GNOME 46+、KDE Plasma 6.1+ |
-| 光标延迟，1000 Hz 中位数：干净网络 / 1% 丢包 | 0.21 / 1.88 ms | 0.42 / 2.91 ms | 未测量 | 0.24 / 5.72 ms | 0.54 / 2.64 ms（虚拟机之间，见下文） | 未测量 |
+| 光标延迟，1000 Hz 中位数：干净网络 / 1% 丢包 | 0.21 / 1.88 ms | 0.42 / 2.91 ms | 0.41 / 2.93 ms | 0.24 / 5.72 ms | 0.54 / 2.64 ms（虚拟机之间，见下文） | 未测量 |
 | 剪贴板 | 文本、图片 | 文本、图片 | 文本、图片 | 无 | 文本、图片 | 文本、图片 |
 | 文件 | 复制粘贴，或拖过屏幕边缘 | 无 | 拖放（Windows、macOS） | 无 | 仅单个文件：复制（最大 100 MB）或拖放 | Synergy 4 Plus、Max |
 | 加密 | ChaCha20-Poly1305，始终开启 | TLS 1.2 及以上（AES-256-GCM），默认开启 | TLS（AES-256-GCM），默认开启 | DTLS 1.2（AES-128-GCM），始终开启 | AES-256-GCM，始终开启 | Synergy 3 Plus、Max 提供 TLS 1.2 及以上（AES-256-GCM） |
@@ -62,8 +62,8 @@ Input Leap 混用。
   0.11.0、PowerToys 0.103 和 Synergy 官网，根据各项目的 README、文档和源代码核实。
   Synergy 一列除非注明其他版本，均指 Synergy 3。Input Leap 的仓库已归档，
   Synergy 4 处于抢先体验阶段。
-- 延迟与下方图表是同一次测量，第二个数是 1% 丢包加 2 ms 抖动时的结果。Input Leap
-  和 Synergy 未测量。
+- 延迟与下方图表是同一次测量，第二个数是 1% 丢包加 2 ms 抖动时的结果。
+  Input Leap（3.0.2）是之后在相同条件下另行测量的。Synergy 未测量。
 - Mouse Without Borders 只能在 Windows 电脑之间使用，因此在两台 Windows 11
   虚拟机之间测量。同样条件下，1000 Hz 时 Floe 为 0.37 / 2.04 ms，Deskflow 为
   0.83 / 3.40 ms。125 Hz 时，干净网络下 Floe 最低（0.44 ms，Mouse Without
