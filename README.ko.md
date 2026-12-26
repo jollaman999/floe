@@ -54,7 +54,7 @@
 | macOS | 지원 | 지원 | 지원 | 지원 | 미지원 | 지원 |
 | X11의 Linux | 지원 | 지원 | 지원 | 받는 쪽만 | 미지원 | 지원 |
 | Wayland의 Linux | GNOME 46+, KDE Plasma 6.1+, wlroots | GNOME 46+, KDE Plasma 6.1+ | 지원 | GNOME 45+, KDE Plasma 6.1+, wlroots | 미지원 | GNOME 46+, KDE Plasma 6.1+ |
-| 커서 지연, 1000Hz 중앙값: 깨끗한 네트워크 / 손실 1% | 0.21 / 1.88ms | 0.42 / 2.91ms | 0.41 / 2.93ms | 0.24 / 5.72ms | 0.54 / 2.64ms (가상 머신끼리, 아래 참고) | 측정 안 함 |
+| 커서 지연, 1000Hz 중앙값: 깨끗한 네트워크 / 손실 1% | 0.21 / 1.87ms | 0.41 / 2.95ms | 0.41 / 2.93ms | 0.24 / 5.80ms | 0.54 / 2.64ms (가상 머신끼리, 아래 참고) | 측정 안 함 |
 | 클립보드 | 텍스트, 이미지 | 텍스트, 이미지 | 텍스트, 이미지 | 없음 | 텍스트, 이미지 | 텍스트, 이미지 |
 | 파일 | 복사해 붙여넣기, 가장자리 너머로 끌어 놓기 | 없음 | 끌어 놓기(Windows, macOS) | 없음 | 파일 하나: 복사(100MB까지)나 끌어 놓기 | Synergy 4 Plus, Max |
 | 암호화 | ChaCha20-Poly1305, 항상 켜짐 | TLS 1.2 이상(AES-256-GCM), 기본으로 켜짐 | TLS(AES-256-GCM), 기본으로 켜짐 | DTLS 1.2(AES-128-GCM), 항상 켜짐 | AES-256-GCM, 항상 켜짐 | Synergy 3 Plus, Max에서 TLS 1.2 이상(AES-256-GCM) |
@@ -66,7 +66,7 @@
   확인했습니다. Synergy 열은 다른 버전을 적지 않았으면 Synergy 3입니다. Input
   Leap 저장소는 보관(archived) 상태이고, Synergy 4는 얼리 액세스입니다.
 - 지연은 아래 그래프와 같은 측정이고, 뒤의 수는 손실 1%·흔들림 2ms입니다.
-  Input Leap(3.0.2)은 나중에 같은 조건으로 따로 쟀고, Synergy는 재지 않았습니다.
+  Input Leap은 3.0.2로 쟀고, Synergy는 재지 않았습니다.
 - Mouse Without Borders는 Windows끼리만 되므로 Windows 11 가상 머신 두 대
   사이에서 쟀습니다. 같은 조건의 1000Hz에서 Floe는 0.37 / 2.04ms, Deskflow는
   0.83 / 3.40ms였습니다. 125Hz에서는 깨끗한 네트워크에서 Floe가 가장
