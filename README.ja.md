@@ -77,9 +77,8 @@
   Mouse Without Borders が最も低くなりました（2.05 ms、Floe は 2.51 ms）。
   これらの値は互いの比較にだけ使ってください。
 - TLS の暗号方式は、両方のコンピューターが TLS 1.3 を使えるときに OpenSSL が
-  デフォルトで選ぶものです。Deskflow と Input Leap は独自に指定していません。
-  Synergy 3.0.79.1-rc3 の Linux 版プログラムも同じで、2 つを起動してつなぐと
-  ログに AES-256-GCM と出ました。より新しい Synergy は起動していません。
+  デフォルトで選ぶものです。Deskflow、Input Leap、Synergy（3.0.79.1-rc3 で確認）は
+  独自に指定していません。
 - Wayland でのクリップボード: Floe はクライアントが KDE Plasma 6.6、サーバーが
   6.7 から使え、GNOME 50 までのサーバーにはありません。Deskflow は GNOME 50
   以降か KDE Plasma 6.7.1 以降が必要で、Input Leap にはなく、Synergy 3 は
