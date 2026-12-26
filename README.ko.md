@@ -57,8 +57,8 @@
 | 커서 지연, 1000Hz 중앙값: 깨끗한 네트워크 / 손실 1% | 0.21 / 1.88ms | 0.42 / 2.91ms | 측정 안 함 | 0.24 / 5.72ms | 0.54 / 2.64ms (가상 머신끼리, 아래 참고) | 측정 안 함 |
 | 클립보드 | 텍스트, 이미지 | 텍스트, 이미지 | 텍스트, 이미지 | 없음 | 텍스트, 이미지 | 텍스트, 이미지 |
 | 파일 | 복사해 붙여넣기, 가장자리 너머로 끌어 놓기 | 없음 | 끌어 놓기(Windows, macOS) | 없음 | 파일 하나: 복사(100MB까지)나 끌어 놓기 | Synergy 4 Plus, Max |
-| 암호화 | ChaCha20-Poly1305, 항상 켜짐 | TLS 1.2 이상(AES-256-GCM), 기본으로 켜짐 | TLS(AES-256-GCM), 기본으로 켜짐 | DTLS 1.2(AES-128-GCM), 항상 켜짐 | AES-256-GCM, 항상 켜짐 | Synergy 3 Plus, Max에서 TLS. 암호 방식은 웹사이트에 없음 |
-| 상대 컴퓨터 확인 | 페어링 시크릿(CPace)과 서버 고유 키 | 인증서 지문 | 인증서 지문 | 받는 쪽이 보내는 쪽의 인증서 지문을 확인 | 공유 보안 키 | 웹사이트에 없음 |
+| 암호화 | ChaCha20-Poly1305, 항상 켜짐 | TLS 1.2 이상(AES-256-GCM), 기본으로 켜짐 | TLS(AES-256-GCM), 기본으로 켜짐 | DTLS 1.2(AES-128-GCM), 항상 켜짐 | AES-256-GCM, 항상 켜짐 | Synergy 3 Plus, Max에서 TLS 1.2 이상(AES-256-GCM) |
+| 상대 컴퓨터 확인 | 페어링 시크릿(CPace)과 서버 고유 키 | 인증서 지문 | 인증서 지문 | 받는 쪽이 보내는 쪽의 인증서 지문을 확인 | 공유 보안 키 | 인증서 지문. 두 화면에 뜬 코드를 비교 |
 | 라이선스, 가격 | Apache-2.0, 무료 | GPL-2.0, 무료 | GPL-2.0, 무료 | GPL-3.0, 무료 | MIT, 무료(PowerToys에 포함) | 유료: Synergy 3 $49부터, 한 번 결제 |
 
 - 2026년 12월에 Floe 0.3.3, Deskflow 1.27.0, Input Leap 3.0.3, Lan Mouse 0.11.0,
@@ -73,7 +73,8 @@
   낮았고(0.44ms, Mouse Without Borders 0.79ms), 손실이 있을 때는 Mouse Without
   Borders가 가장 낮았습니다(2.05ms, Floe 2.51ms). 이 값들은 서로만 비교하세요.
 - TLS의 암호 방식은 두 컴퓨터 모두 TLS 1.3을 쓸 때 OpenSSL이 기본으로 고르는
-  것입니다. Deskflow와 Input Leap은 따로 정하지 않습니다.
+  것입니다. Deskflow와 Input Leap은 따로 정하지 않고, Synergy의 보안 문서에는
+  OpenSSL과 TLS 1.3을 쓴다고만 있고 암호 방식 이름은 없습니다.
 - Wayland의 클립보드: Floe는 클라이언트가 KDE Plasma 6.6, 서버가 6.7부터이고,
   GNOME 50까지의 서버에는 없습니다. Deskflow는 GNOME 50 이상이나 KDE Plasma
   6.7.1 이상이 필요하고, Input Leap에는 없고, Synergy 3은 3.7.1부터 됩니다.

@@ -57,8 +57,8 @@ not work with Synergy, Deskflow or Input Leap.
 | Cursor latency, 1000 Hz median: clean / 1% loss | 0.21 / 1.88 ms | 0.42 / 2.91 ms | Not measured | 0.24 / 5.72 ms | 0.54 / 2.64 ms (between VMs, see below) | Not measured |
 | Clipboard | Text, images | Text, images | Text, images | No | Text, images | Text, images |
 | Files | Copy and paste, or drag across the edge | No | Drag, on Windows and macOS | No | One file: copy (up to 100 MB) or drag | Synergy 4 Plus and Max |
-| Encryption | ChaCha20-Poly1305, always on | TLS 1.2+ (AES-256-GCM), on by default | TLS (AES-256-GCM), on by default | DTLS 1.2 (AES-128-GCM), always on | AES-256-GCM, always on | TLS in Synergy 3 Plus and Max; cipher not stated on its website |
-| How the computers know each other | Pairing secret (CPace), and the server's own key | Certificate fingerprints | Certificate fingerprints | The receiving side checks the sender's certificate fingerprint | Shared security key | Not stated on its website |
+| Encryption | ChaCha20-Poly1305, always on | TLS 1.2+ (AES-256-GCM), on by default | TLS (AES-256-GCM), on by default | DTLS 1.2 (AES-128-GCM), always on | AES-256-GCM, always on | TLS 1.2+ (AES-256-GCM), in Synergy 3 Plus and Max |
+| How the computers know each other | Pairing secret (CPace), and the server's own key | Certificate fingerprints | Certificate fingerprints | The receiving side checks the sender's certificate fingerprint | Shared security key | Certificate fingerprints, as a code to compare on both screens |
 | License, price | Apache-2.0, free | GPL-2.0, free | GPL-2.0, free | GPL-3.0, free | MIT, free (part of PowerToys) | Paid: Synergy 3 from $49, once |
 
 - Checked in December 2026 against Floe 0.3.3, Deskflow 1.27.0, Input Leap
@@ -74,7 +74,8 @@ not work with Synergy, Deskflow or Input Leap.
   clean network (0.44 ms, Mouse Without Borders 0.79 ms), and Mouse Without
   Borders with loss (2.05 ms, Floe 2.51 ms). Compare these only with each other.
 - The TLS ciphers are what OpenSSL picks by default when both computers have
-  TLS 1.3; Deskflow and Input Leap set none of their own.
+  TLS 1.3. Deskflow and Input Leap set none of their own, and Synergy's
+  security overview names OpenSSL and TLS 1.3 but not the cipher.
 - Clipboard on Wayland: Floe needs KDE Plasma 6.6 on a client and 6.7 on a
   server, and a GNOME server up to 50 has none. Deskflow needs GNOME 50+ or
   KDE Plasma 6.7.1+, Input Leap has none, and Synergy 3 has it from 3.7.1.
