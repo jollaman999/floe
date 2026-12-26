@@ -72,9 +72,8 @@
   0.83 / 3.40ms였습니다. 125Hz에서는 깨끗한 네트워크에서 Floe가 가장
   낮았고(0.44ms, Mouse Without Borders 0.79ms), 손실이 있을 때는 Mouse Without
   Borders가 가장 낮았습니다(2.05ms, Floe 2.51ms). 이 값들은 서로만 비교하세요.
-- TLS의 암호 방식은 두 컴퓨터 모두 TLS 1.3을 쓸 때 OpenSSL이 기본으로 고르는
-  것입니다. Deskflow, Input Leap, Synergy(3.0.79.1-rc3에서 확인)는 따로 정하지
-  않습니다.
+- Deskflow, Input Leap, Synergy는 암호 방식을 OpenSSL에 맡기고, 두 컴퓨터 모두
+  TLS 1.3을 쓸 때 OpenSSL은 AES-256-GCM을 고릅니다.
 - Wayland의 클립보드: Floe는 클라이언트가 KDE Plasma 6.6, 서버가 6.7부터이고,
   GNOME 50까지의 서버에는 없습니다. Deskflow는 GNOME 50 이상이나 KDE Plasma
   6.7.1 이상이 필요하고, Input Leap에는 없고, Synergy 3은 3.7.1부터 됩니다.
