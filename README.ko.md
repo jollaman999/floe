@@ -61,7 +61,7 @@
 | 상대 컴퓨터 확인 | 페어링 시크릿(CPace)과 서버 고유 키 | 인증서 지문 | 인증서 지문 | 받는 쪽이 보내는 쪽의 인증서 지문을 확인 | 공유 보안 키 | 인증서 지문. 두 화면에 뜬 코드를 비교 |
 | 라이선스, 가격 | Apache-2.0, 무료 | GPL-2.0, 무료 | GPL-2.0, 무료 | GPL-3.0, 무료 | MIT, 무료(PowerToys에 포함) | 유료: Synergy 3 $49부터, 한 번 결제 |
 
-- 2026년 12월에 Floe 0.3.3, Deskflow 1.27.0, Input Leap 3.0.3, Lan Mouse 0.11.0,
+- 2026년 12월에 Floe 0.3.4, Deskflow 1.27.0, Input Leap 3.0.3, Lan Mouse 0.11.0,
   PowerToys 0.103과 Synergy 웹사이트를 각 프로젝트의 README, 문서, 소스로
   확인했습니다. Synergy 열은 다른 버전을 적지 않았으면 Synergy 3입니다. Input
   Leap 저장소는 보관(archived) 상태이고, Synergy 4는 얼리 액세스입니다.

@@ -58,7 +58,7 @@ Input Leap 混用。
 | 如何确认对方电脑 | 配对密钥（CPace）加服务端自己的密钥 | 证书指纹 | 证书指纹 | 接收端校验发送端的证书指纹 | 共享安全密钥 | 证书指纹，以两边屏幕上的代码核对 |
 | 许可证、价格 | Apache-2.0，免费 | GPL-2.0，免费 | GPL-2.0，免费 | GPL-3.0，免费 | MIT，免费（PowerToys 的一部分） | 付费：Synergy 3 起价 $49，一次性购买 |
 
-- 2026 年 12 月对照 Floe 0.3.3、Deskflow 1.27.0、Input Leap 3.0.3、Lan Mouse
+- 2026 年 12 月对照 Floe 0.3.4、Deskflow 1.27.0、Input Leap 3.0.3、Lan Mouse
   0.11.0、PowerToys 0.103 和 Synergy 官网，根据各项目的 README、文档和源代码核实。
   Synergy 一列除非注明其他版本，均指 Synergy 3。Input Leap 的仓库已归档，
   Synergy 4 处于抢先体验阶段。

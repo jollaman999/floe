@@ -61,7 +61,7 @@ not work with Synergy, Deskflow or Input Leap.
 | How the computers know each other | Pairing secret (CPace), and the server's own key | Certificate fingerprints | Certificate fingerprints | The receiving side checks the sender's certificate fingerprint | Shared security key | Certificate fingerprints, as a code to compare on both screens |
 | License, price | Apache-2.0, free | GPL-2.0, free | GPL-2.0, free | GPL-3.0, free | MIT, free (part of PowerToys) | Paid: Synergy 3 from $49, once |
 
-- Checked in December 2026 against Floe 0.3.3, Deskflow 1.27.0, Input Leap
+- Checked in December 2026 against Floe 0.3.4, Deskflow 1.27.0, Input Leap
   3.0.3, Lan Mouse 0.11.0, PowerToys 0.103 and the Synergy website, from each
   project's README, documentation and source. The Synergy column is Synergy 3
   unless another version is named. Input Leap's repository is archived, and
