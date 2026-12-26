@@ -1453,7 +1453,8 @@ fn without_role(line: &str) -> Option<&str> {
 /// changed to a client in the settings window started as the server again
 /// at the next login. Only by the program they start, the installed one or
 /// the package's: an older one would not know [`LOGIN_COMMAND`]. Entries
-/// without a role are left as they are, as the user may have changed them.
+/// without a role are left as they are, as the user may have changed them;
+/// on Windows but for the ones Floe wrote through conhost ([`conhost_args`]).
 /// A settings file that does not say its role yet is given `role`, the one
 /// this runs as, which the entries said: a server set up before the file
 /// said it would otherwise start as what its other keys suggest.
@@ -1523,38 +1524,83 @@ fn role_free_entry(text: &str, autostart: bool) -> Option<String> {
 
 #[cfg(windows)]
 fn refresh_own_entries() {
-    let run = hidden("reg.exe")
-        .args(["query", RUN_KEY, "/v", "Floe"])
-        .output();
-    if let Ok(o) = run
-        && o.status.success()
-        && run_value(&String::from_utf8_lossy(&o.stdout)).is_some_and(|v| without_role(v).is_some())
-    {
-        match set_autostart(true) {
-            Ok(()) => {
-                eprintln!("floe: the start at login runs the role the settings file says now")
-            }
-            Err(e) => eprintln!("floe: the start at login keeps its role: {e}"),
-        }
+    let bin = program();
+    match refresh_run(RUN_KEY, &bin) {
+        None => {}
+        Some(Ok(line)) => eprintln!("floe: the start at login runs {line} now"),
+        Some(Err(e)) => eprintln!("floe: the start at login stays as it was: {e}"),
     }
     let at = paths::shortcut();
-    if at.exists() && shortcut_args(&at).is_some_and(|a| without_role(&a).is_some()) {
-        let root = std::env::var("SystemRoot").ok();
-        match save_shortcut(&shortcut(&program(), root.as_deref()), &at) {
-            Ok(()) => eprintln!(
-                "floe: {} starts the role the settings file says now",
-                at.display()
-            ),
+    if at.exists() && shortcut_args(&at).is_some_and(|a| outdated(&a, &conhost_args(&bin))) {
+        match save_shortcut(&shortcut(&bin), &at) {
+            Ok(()) => eprintln!("floe: {} starts Floe as it is installed now", at.display()),
             Err(e) => eprintln!("floe: {}: {e}", at.display()),
         }
     }
 }
 
-/// The value of the Run key's entry in what `reg query` printed.
+/// Writes the start at login in the Run key `key` again when it is one an
+/// older Floe wrote ([`outdated`]) for `bin`: what it runs then. `None` when
+/// it is left alone, also when it is not there: turned off, it stays off.
+#[cfg(windows)]
+fn refresh_run(key: &str, bin: &Path) -> Option<Result<String, Error>> {
+    let now = registry_text(key, RUN_NAME)?;
+    if !outdated(&now, &conhost_line(bin)) {
+        return None;
+    }
+    let line = autostart_line(bin);
+    Some(set_run(key, Some(&line)).map(|()| line))
+}
+
+/// Whether what an entry runs, `line`, is what an older Floe wrote: with a
+/// role at its end, or `conhost`, what it ran through conhost.
 #[cfg(any(windows, test))]
-fn run_value(out: &str) -> Option<&str> {
-    out.lines()
-        .find_map(|l| l.split_once("REG_SZ").map(|(_, v)| v.trim()))
+fn outdated(line: &str, conhost: &str) -> bool {
+    without_role(line).is_some() || line.trim().eq_ignore_ascii_case(conhost)
+}
+
+/// What conhost was given to run `bin` without a console window, by Floe
+/// 0.3.3 and older: the arguments of the Start menu entry.
+#[cfg(any(windows, test))]
+fn conhost_args(bin: &Path) -> String {
+    format!("--headless \"{}\"", bin.display())
+}
+
+/// The start at login Floe 0.2.0 to 0.3.3 wrote.
+#[cfg(any(windows, test))]
+fn conhost_line(bin: &Path) -> String {
+    format!("conhost.exe {} {LOGIN_COMMAND}", conhost_args(bin))
+}
+
+/// The text value `name` of the current user's registry key `key`
+/// (`HKCU\...`), as it is there: what `reg query` prints loses the letters
+/// outside the console's code page. `None` when it is not there.
+#[cfg(windows)]
+fn registry_text(key: &str, name: &str) -> Option<String> {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    use windows::core::HSTRING;
+    let key = HSTRING::from(key.strip_prefix(r"HKCU\")?);
+    let mut text = [0u16; 2048];
+    let mut bytes = std::mem::size_of_val(&text) as u32;
+    // SAFETY: the buffer is as long as said, and the names live through the
+    // call.
+    let got = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            &key,
+            &HSTRING::from(name),
+            RRF_RT_REG_SZ,
+            None,
+            Some(text.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    };
+    if got != ERROR_SUCCESS {
+        return None;
+    }
+    let n = text.iter().position(|&c| c == 0).unwrap_or(text.len());
+    Some(String::from_utf16_lossy(&text[..n]))
 }
 
 /// What the shortcut file `at` runs its program with.
@@ -1635,9 +1681,24 @@ fn copy_self(to: &Path) -> std::io::Result<()> {
     let old = to.with_extension("old");
     let _ = fs::remove_file(&old);
     let _ = fs::rename(to, &old);
-    fs::copy(&me, to)?;
+    copy_program(&me, to)?;
     let _ = fs::remove_file(&old);
     Ok(())
+}
+
+/// Copies the program `from` to `to`.
+#[cfg(not(any(target_os = "macos", windows)))]
+fn copy_program(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::copy(from, to).map(drop)
+}
+
+/// Copies the program `from` to `to`: what is in it alone, as an update
+/// writes it. `fs::copy` would also copy the mark of a downloaded file, with
+/// which Windows looks the program up before it starts it at login (half a
+/// minute without the internet), and asks before the Start menu starts it.
+#[cfg(windows)]
+fn copy_program(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::write(to, fs::read(from)?)
 }
 
 /// Removes `p` if it is there.
@@ -1974,6 +2035,10 @@ const ICON: &[u8] = include_bytes!("../../assets/floe.ico");
 #[cfg(windows)]
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
+/// The name of Floe's value in [`RUN_KEY`].
+#[cfg(windows)]
+const RUN_NAME: &str = "Floe";
+
 /// Windows PowerShell, in [`system_dir`].
 #[cfg(any(windows, test))]
 const POWERSHELL: &str = r"WindowsPowerShell\v1.0\powershell.exe";
@@ -2079,7 +2144,7 @@ fn elevated_script(powershell: &Path, script: &str) -> String {
 #[cfg(windows)]
 pub fn autostart_enabled() -> bool {
     hidden("reg.exe")
-        .args(["query", RUN_KEY, "/v", "Floe"])
+        .args(["query", RUN_KEY, "/v", RUN_NAME])
         .output()
         .is_ok_and(|o| o.status.success())
 }
@@ -2095,42 +2160,41 @@ pub(crate) fn user_program() -> Option<PathBuf> {
     }
 }
 
-/// What the Run key starts at login: `bin` running [`LOGIN_COMMAND`],
-/// without a console window.
+/// What the Run key starts at login: `bin` itself running [`LOGIN_COMMAND`];
+/// a GUI program, it gets no console window. Not through conhost: at a login
+/// where no console program ran before it, the console driver is not loaded
+/// yet, and conhost ends at once with "path not found".
 #[cfg(any(windows, test))]
 fn autostart_line(bin: &Path) -> String {
-    format!(
-        "conhost.exe --headless \"{}\" {LOGIN_COMMAND}",
-        bin.display()
-    )
+    format!("\"{}\" {LOGIN_COMMAND}", bin.display())
 }
 
 /// Makes Floe start at login, as the role the settings file says, or not.
 #[cfg(windows)]
 pub fn set_autostart(on: bool) -> Result<(), Error> {
-    let args: Vec<String> = if on {
-        let bin = match managed() {
-            Some(m) => m.program,
-            None if paths::bin().exists() => paths::bin(),
-            None => std::env::current_exe().map_err(|e| Error::NoProgram(e.to_string()))?,
-        };
-        // Started without a console window at login.
-        let run = autostart_line(&bin);
-        [
-            "add", RUN_KEY, "/v", "Floe", "/t", "REG_SZ", "/d", &run, "/f",
-        ]
-        .map(String::from)
-        .to_vec()
-    } else {
+    if !on {
         if !autostart_enabled() {
             return Ok(());
         }
-        ["delete", RUN_KEY, "/v", "Floe", "/f"]
-            .map(String::from)
-            .to_vec()
+        return set_run(RUN_KEY, None);
+    }
+    let bin = match managed() {
+        Some(m) => m.program,
+        None if paths::bin().exists() => paths::bin(),
+        None => std::env::current_exe().map_err(|e| Error::NoProgram(e.to_string()))?,
     };
-    let ok = hidden("reg.exe")
-        .args(&args)
+    set_run(RUN_KEY, Some(&autostart_line(&bin)))
+}
+
+/// Has the Run key `key` run `line` as Floe's, or nothing.
+#[cfg(windows)]
+fn set_run(key: &str, line: Option<&str>) -> Result<(), Error> {
+    let mut reg = hidden("reg.exe");
+    match line {
+        Some(line) => reg.args(["add", key, "/v", RUN_NAME, "/t", "REG_SZ", "/d", line, "/f"]),
+        None => reg.args(["delete", key, "/v", RUN_NAME, "/f"]),
+    };
+    let ok = reg
         .output()
         .map_err(make(Part::Autostart))?
         .status
@@ -2160,8 +2224,7 @@ fn do_install(role: &str) -> Result<PathBuf, Error> {
     if let Err(e) = wrote {
         eprintln!("floe: no icon for the notifications: {e}");
     }
-    let root = std::env::var("SystemRoot").ok();
-    if let Err(e) = save_shortcut(&shortcut(&bin, root.as_deref()), &paths::shortcut()) {
+    if let Err(e) = save_shortcut(&shortcut(&bin), &paths::shortcut()) {
         eprintln!("floe: no Start menu entry: {e}");
     }
     if role == "server" {
@@ -2634,10 +2697,9 @@ pub fn mac_firewall_command(args: &[String]) -> ExitCode {
     }
 }
 
-/// The Start menu entry: it runs `bin` through conhost, without a
-/// console window, shows the program's icon, and carries the app id of
-/// Floe's windows and toasts (notify.rs), so that the taskbar groups and
-/// pins them as one.
+/// The Start menu entry: it runs `target`, shows the program's icon, and
+/// carries the app id of Floe's windows and toasts (notify.rs), so that the
+/// taskbar groups and pins them as one.
 #[cfg(any(windows, test))]
 #[derive(Debug, PartialEq, Eq)]
 struct Shortcut {
@@ -2647,17 +2709,14 @@ struct Shortcut {
     app_id: &'static str,
 }
 
-/// The Start menu entry for `bin`; `system_root` is `SystemRoot`. No role:
-/// started from it, Floe runs as the settings file says and opens the
-/// settings window, as the downloaded program does.
+/// The Start menu entry for `bin`: the program itself, as at login
+/// ([`autostart_line`]). No role: started from it, Floe runs as the settings
+/// file says and opens the settings window, as the downloaded program does.
 #[cfg(any(windows, test))]
-fn shortcut(bin: &Path, system_root: Option<&str>) -> Shortcut {
+fn shortcut(bin: &Path) -> Shortcut {
     Shortcut {
-        target: format!(
-            r"{}\System32\conhost.exe",
-            system_root.unwrap_or(r"C:\Windows")
-        ),
-        args: format!("--headless \"{}\"", bin.display()),
+        target: bin.display().to_string(),
+        args: String::new(),
         icon: bin.display().to_string(),
         app_id: crate::notify::APP_USER_MODEL_ID,
     }
@@ -4709,33 +4768,28 @@ mod mac_firewall_tests {
 mod shortcut_tests {
     use super::*;
 
+    const BIN: &str = r"C:\Users\u\AppData\Local\floe\floe.exe";
+    /// The start at login Floe 0.2.0 to 0.3.3 wrote.
+    const BEFORE: &str = r#"conhost.exe --headless "C:\Users\u\AppData\Local\floe\floe.exe" run"#;
+
     #[test]
     fn the_start_menu_entry_runs_floe_without_a_role_under_floes_app_id() {
-        let bin = Path::new(r"C:\Users\u\AppData\Local\floe\floe.exe");
         assert_eq!(
-            shortcut(bin, Some(r"D:\Win")),
+            shortcut(Path::new(BIN)),
             Shortcut {
-                target: r"D:\Win\System32\conhost.exe".into(),
-                args: r#"--headless "C:\Users\u\AppData\Local\floe\floe.exe""#.into(),
-                icon: r"C:\Users\u\AppData\Local\floe\floe.exe".into(),
+                target: BIN.into(),
+                args: "".into(),
+                icon: BIN.into(),
                 app_id: "Floe",
             }
-        );
-        assert_eq!(
-            shortcut(bin, None).target,
-            r"C:\Windows\System32\conhost.exe"
         );
     }
 
     #[test]
-    fn the_start_at_login_runs_the_role_of_the_settings_file() {
-        let bin = Path::new(r"C:\Users\u\AppData\Local\floe\floe.exe");
-        assert_eq!(
-            autostart_line(bin),
-            r#"conhost.exe --headless "C:\Users\u\AppData\Local\floe\floe.exe" run"#
-        );
-        assert_eq!(without_role(&autostart_line(bin)), None);
-        assert_eq!(without_role(&shortcut(bin, None).args), None);
+    fn the_start_at_login_runs_floe_itself_without_a_role() {
+        let line = autostart_line(Path::new(BIN));
+        assert_eq!(line, format!("\"{BIN}\" run"));
+        assert_eq!(without_role(&line), None);
     }
 
     #[test]
@@ -4749,12 +4803,94 @@ mod shortcut_tests {
         assert_eq!(without_role(r#"--headless "C:\floe.exe""#), None);
         assert_eq!(without_role(r#""C:\observer""#), None);
         assert_eq!(without_role("server"), None);
-        let printed = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n    Floe    REG_SZ    conhost.exe --headless \"C:\\f\\floe.exe\" client\r\n\r\n";
-        assert_eq!(
-            run_value(printed),
-            Some(r#"conhost.exe --headless "C:\f\floe.exe" client"#)
-        );
-        assert_eq!(run_value(""), None);
+    }
+
+    #[test]
+    fn only_entries_an_older_floe_wrote_are_written_again() {
+        let bin = Path::new(BIN);
+        assert_eq!(conhost_line(bin), BEFORE);
+        let old = |line: &str| outdated(line, &conhost_line(bin));
+        assert!(old(BEFORE));
+        assert!(old(&format!("{BEFORE} ")));
+        for role in ["server", "client"] {
+            assert!(old(&format!("conhost.exe --headless \"{BIN}\" {role}")));
+        }
+        assert!(!old(&autostart_line(bin)));
+        // The arguments of the Start menu entry.
+        let args = format!("--headless \"{BIN}\"");
+        assert!(outdated(&args, &conhost_args(bin)));
+        assert!(!outdated(&shortcut(bin).args, &conhost_args(bin)));
+        // Another program, or changed by the user.
+        for other in [
+            r#"conhost.exe --headless "D:\floe\floe.exe" run"#,
+            r#"conhost.exe --headless "C:\Users\u\AppData\Local\floe\floe.exe" run --verbose"#,
+            r#""C:\Users\u\AppData\Local\floe\floe.exe" run --verbose"#,
+        ] {
+            assert!(!old(other), "{other}");
+        }
+    }
+
+    /// A key of its own in place of the Run key: the real one is the user's.
+    #[cfg(windows)]
+    #[test]
+    fn the_start_at_login_is_written_again_only_while_it_is_on() {
+        struct Key(String);
+        impl Drop for Key {
+            fn drop(&mut self) {
+                let _ = hidden("reg.exe").args(["delete", &self.0, "/f"]).output();
+            }
+        }
+        let key = Key(format!(
+            r"HKCU\Software\floe-run-test-{}",
+            std::process::id()
+        ));
+        let key = key.0.as_str();
+        // Letters outside most consoles' code page, and a space.
+        let bin = Path::new(r"C:\Users\한글 é\AppData\Local\floe\floe.exe");
+        let text = || registry_text(key, RUN_NAME);
+        // Off: it stays off.
+        assert!(refresh_run(key, bin).is_none());
+        assert_eq!(text(), None);
+        let direct = autostart_line(bin);
+        let before = conhost_line(bin);
+        for old in [before.clone(), before.replace(" run", " client")] {
+            set_run(key, Some(&old)).unwrap();
+            assert_eq!(text().as_deref(), Some(old.as_str()));
+            assert_eq!(refresh_run(key, bin).unwrap().unwrap(), direct);
+            assert_eq!(text().as_deref(), Some(direct.as_str()));
+            assert!(refresh_run(key, bin).is_none());
+        }
+        // Changed by the user: left alone.
+        let own = format!("{direct} --verbose");
+        set_run(key, Some(&own)).unwrap();
+        assert!(refresh_run(key, bin).is_none());
+        assert_eq!(text(), Some(own));
+        // Turned off, or uninstalled: gone, and stays gone.
+        set_run(key, None).unwrap();
+        assert_eq!(text(), None);
+        assert!(refresh_run(key, bin).is_none());
+        assert_eq!(text(), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_downloaded_program_installed_loses_the_mark_of_one() {
+        let dir = std::env::temp_dir().join(format!("floe-mark-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (from, to) = (dir.join("download.exe"), dir.join("floe.exe"));
+        fs::write(&from, b"program").unwrap();
+        fs::write(
+            dir.join("download.exe:Zone.Identifier"),
+            "[ZoneTransfer]\r\nZoneId=3\r\n",
+        )
+        .unwrap();
+        assert!(fs::read(dir.join("download.exe:Zone.Identifier")).is_ok());
+        copy_program(&from, &to).unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"program");
+        assert!(fs::metadata(dir.join("floe.exe:Zone.Identifier")).is_err());
+        fs::remove_file(&from).unwrap();
+        fs::remove_file(&to).unwrap();
+        fs::remove_dir(&dir).unwrap();
     }
 
     #[test]
