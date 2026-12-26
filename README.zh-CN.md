@@ -54,7 +54,8 @@ Input Leap 混用。
 | 光标延迟，1000 Hz 中位数：干净网络 / 1% 丢包 | 0.21 / 1.88 ms | 0.42 / 2.91 ms | 未测量 | 0.24 / 5.72 ms | 0.54 / 2.64 ms（虚拟机之间，见下文） | 未测量 |
 | 剪贴板 | 文本、图片 | 文本、图片 | 文本、图片 | 无 | 文本、图片 | 文本、图片 |
 | 文件 | 复制粘贴，或拖过屏幕边缘 | 无 | 拖放（Windows、macOS） | 无 | 仅单个文件：复制（最大 100 MB）或拖放 | Synergy 4 Plus、Max |
-| 加密 | 始终开启；配对密钥（CPace） | TLS，默认开启 | TLS，默认开启 | DTLS，始终开启 | AES-GCM，共享安全密钥 | Synergy 3 Plus、Max 提供 TLS |
+| 加密 | ChaCha20-Poly1305，始终开启 | TLS 1.2 及以上（AES-256-GCM），默认开启 | TLS（AES-256-GCM），默认开启 | DTLS 1.2（AES-128-GCM），始终开启 | AES-256-GCM，始终开启 | Synergy 3 Plus、Max 提供 TLS；官网未注明加密算法 |
+| 如何确认对方电脑 | 配对密钥（CPace）加服务端自己的密钥 | 证书指纹 | 证书指纹 | 接收端校验发送端的证书指纹 | 共享安全密钥 | 官网未注明 |
 | 许可证、价格 | Apache-2.0，免费 | GPL-2.0，免费 | GPL-2.0，免费 | GPL-3.0，免费 | MIT，免费（PowerToys 的一部分） | 付费：Synergy 3 起价 $49，一次性购买 |
 
 - 2026 年 12 月对照 Floe 0.3.3、Deskflow 1.27.0、Input Leap 3.0.3、Lan Mouse
@@ -68,6 +69,8 @@ Input Leap 混用。
   0.83 / 3.40 ms。125 Hz 时，干净网络下 Floe 最低（0.44 ms，Mouse Without
   Borders 为 0.79 ms），有丢包时 Mouse Without Borders 最低（2.05 ms，Floe 为
   2.51 ms）。这些数值只宜相互比较。
+- TLS 的加密算法是两台电脑都支持 TLS 1.3 时 OpenSSL 默认选用的；Deskflow 和
+  Input Leap 没有自行指定。
 - Wayland 上的剪贴板：Floe 要求客户端为 KDE Plasma 6.6 及以上、服务端为 6.7 及以上，
   GNOME 50 及以下的服务端没有剪贴板。Deskflow 需要 GNOME 50+ 或 KDE Plasma 6.7.1+，
   Input Leap 不支持，Synergy 3 从 3.7.1 开始支持。
@@ -80,7 +83,8 @@ Input Leap 混用。
 |---|---|---|---|
 | 光标移动 | TCP；一个包迟到，后面的移动都要等 | UDP（DTLS），每次发送位移（step）；丢包的位移就此丢失 | UDP，每次发送新位置；迟到或丢失的包不拖住后面 |
 | 按键、按钮 | TCP，与移动共用连接 | UDP，与移动共用通道，不重传 | TCP，独立连接；不丢键也不重复 |
-| 加密 | TLS，默认开启 | DTLS，始终开启；发送端不校验接收端 | 始终开启；配对密钥（CPace）加服务端密钥 |
+| 加密 | TLS 1.2 及以上（AES-256-GCM），默认开启 | DTLS 1.2（AES-128-GCM），始终开启 | ChaCha20-Poly1305，始终开启 |
+| 如何确认对方电脑 | 证书指纹 | 接收端校验发送端的证书指纹；发送端不校验接收端 | 配对密钥（CPace）加服务端自己的密钥 |
 | 剪贴板 | 文本、HTML、图片；Wayland 上仅在门户允许时支持文本和图片 | 无 | 文本、HTML、图片，双向 |
 | 复制的密码 | 不处理 | 无 | 标记为机密的不发送 |
 | 文件 | Deskflow 没有；Synergy 4（付费档） | 无 | 复制粘贴，或拖过屏幕边缘 |

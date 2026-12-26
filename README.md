@@ -57,7 +57,8 @@ not work with Synergy, Deskflow or Input Leap.
 | Cursor latency, 1000 Hz median: clean / 1% loss | 0.21 / 1.88 ms | 0.42 / 2.91 ms | Not measured | 0.24 / 5.72 ms | 0.54 / 2.64 ms (between VMs, see below) | Not measured |
 | Clipboard | Text, images | Text, images | Text, images | No | Text, images | Text, images |
 | Files | Copy and paste, or drag across the edge | No | Drag, on Windows and macOS | No | One file: copy (up to 100 MB) or drag | Synergy 4 Plus and Max |
-| Encryption | Always on; pairing secret (CPace) | TLS, on by default | TLS, on by default | DTLS, always on | AES-GCM, shared security key | TLS in Synergy 3 Plus and Max |
+| Encryption | ChaCha20-Poly1305, always on | TLS 1.2+ (AES-256-GCM), on by default | TLS (AES-256-GCM), on by default | DTLS 1.2 (AES-128-GCM), always on | AES-256-GCM, always on | TLS in Synergy 3 Plus and Max; cipher not stated on its website |
+| How the computers know each other | Pairing secret (CPace), and the server's own key | Certificate fingerprints | Certificate fingerprints | The receiving side checks the sender's certificate fingerprint | Shared security key | Not stated on its website |
 | License, price | Apache-2.0, free | GPL-2.0, free | GPL-2.0, free | GPL-3.0, free | MIT, free (part of PowerToys) | Paid: Synergy 3 from $49, once |
 
 - Checked in December 2026 against Floe 0.3.3, Deskflow 1.27.0, Input Leap
@@ -72,6 +73,8 @@ not work with Synergy, Deskflow or Input Leap.
   0.37 / 2.04 ms and Deskflow 0.83 / 3.40 ms. At 125 Hz Floe was lowest on a
   clean network (0.44 ms, Mouse Without Borders 0.79 ms), and Mouse Without
   Borders with loss (2.05 ms, Floe 2.51 ms). Compare these only with each other.
+- The TLS ciphers are what OpenSSL picks by default when both computers have
+  TLS 1.3; Deskflow and Input Leap set none of their own.
 - Clipboard on Wayland: Floe needs KDE Plasma 6.6 on a client and 6.7 on a
   server, and a GNOME server up to 50 has none. Deskflow needs GNOME 50+ or
   KDE Plasma 6.7.1+, Input Leap has none, and Synergy 3 has it from 3.7.1.
@@ -85,7 +88,8 @@ Against Deskflow and Lan Mouse in more detail:
 |---|---|---|---|
 | Cursor moves | TCP: one late packet holds up every move behind it | UDP (DTLS), each move as a step; a lost step is lost | UDP, each move as the new position; a late or lost packet holds nothing up |
 | Keys, buttons | TCP, with the moves | UDP, with the moves, no resend | TCP, on a connection of their own: none lost or repeated |
-| Encryption | TLS, on by default | DTLS, always on; the sender does not check the receiver | Always on; pairing secret (CPace) and a server key |
+| Encryption | TLS 1.2+ (AES-256-GCM), on by default | DTLS 1.2 (AES-128-GCM), always on | ChaCha20-Poly1305, always on |
+| How the computers know each other | Certificate fingerprints | The receiver checks the sender's certificate fingerprint; the sender does not check the receiver | Pairing secret (CPace), and the server's own key |
 | Clipboard | Text, HTML, images; on Wayland text and images only, if the portal allows | None | Text, HTML, images, both ways |
 | Copied passwords | Not handled | None | Not sent when marked secret |
 | Files | Not in Deskflow; Synergy 4 (paid tiers) | None | Copy and paste, or drag across the edge |
