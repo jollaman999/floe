@@ -3,7 +3,7 @@ resolver = "3"
 members = ["proto", "server", "client", "clip", "dnd", "tray", "app"]
 
 [workspace.package]
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["jollaman999"]
