@@ -14,8 +14,10 @@
 //!
 //! When it last looked and what it told are kept beside the settings file
 //! ([`FILE`]), so that starting again (after an update, or a saved setting)
-//! neither asks GitHub nor tells again before its time. A failure to look
-//! goes to the log only, and it looks again after [`RETRY`].
+//! neither asks GitHub nor tells again before its time. The newer version
+//! found is kept too, for the tray's entry to be there from the start. A
+//! failure to look goes to the log only, and it looks again after
+//! [`RETRY`].
 //!
 //! The version that ran last is kept there too: a Floe that starts newer
 //! than it was updated, however that went, and says so once ([`started`]),
@@ -32,9 +34,9 @@ use crate::i18n::Lang;
 use crate::notify::{Offer, UpdateNote};
 use crate::update::Release;
 
-/// Beside the settings file: when it last looked, the version told, the
-/// input helper's version told, the version that ran last and the update
-/// yet to be told.
+/// Beside the settings file: when it last looked, the newer version that
+/// found, the version told, the input helper's version told, the version
+/// that ran last and the update yet to be told.
 pub const FILE: &str = "update-check";
 /// How long after the start it first looks: the start is busy enough.
 const FIRST_WAIT: Duration = Duration::from_secs(120);
@@ -70,6 +72,8 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 struct Seen {
     /// When it last looked, in seconds since 1970.
     checked: Option<u64>,
+    /// The newer version that look found.
+    found: Option<String>,
     /// The newer version told last.
     told: Option<String>,
     /// The input helper's version told last.
@@ -91,6 +95,7 @@ impl Seen {
         for line in text.lines() {
             match line.trim().split_once(' ') {
                 Some(("checked", v)) => s.checked = v.trim().parse().ok(),
+                Some(("found", v)) => s.found = Some(v.trim().to_string()),
                 Some(("told", v)) => s.told = Some(v.trim().to_string()),
                 Some(("helper", v)) => s.helper = Some(v.trim().to_string()),
                 Some(("ran", v)) => {
@@ -109,6 +114,9 @@ impl Seen {
         let mut out = String::new();
         if let Some(c) = self.checked {
             out.push_str(&format!("checked {c}\n"));
+        }
+        if let Some(v) = &self.found {
+            out.push_str(&format!("found {v}\n"));
         }
         if let Some(v) = &self.told {
             out.push_str(&format!("told {v}\n"));
@@ -337,6 +345,13 @@ fn to_look(
     }
 }
 
+/// The version `found` by a look before, unless this Floe, `own`, is that
+/// one or a newer one by now.
+fn still_newer(found: Option<String>, own: &str) -> Option<String> {
+    use crate::update::version_key;
+    found.filter(|v| version_key(v) > version_key(own))
+}
+
 /// Whether the newer `version` found is to be told: not the one told last.
 fn to_tell(told: Option<&str>, version: &str) -> bool {
     told != Some(version)
@@ -409,7 +424,33 @@ pub fn start() {
     }
 }
 
+/// Puts the entry that updates to `version` in the tray menu.
+fn offer(version: &str, lang: Lang) {
+    tray::offer_update(crate::notify::update_entry(version, lang), || {
+        let _ = std::thread::Builder::new()
+            .name("update".into())
+            .spawn(|| take(Offer::Update));
+    });
+}
+
+/// Offers again at a start what the last look found, which may not be due
+/// again for hours.
+fn offer_found() {
+    let mut found = None;
+    keep(|s, _| {
+        s.found = still_newer(s.found.take(), env!("CARGO_PKG_VERSION"));
+        found = s.found.clone();
+    });
+    let cfg = settings();
+    if let Some(v) = found
+        && cfg.update_check.unwrap_or(true)
+    {
+        offer(&v, lang_of(&cfg));
+    }
+}
+
 fn run() {
+    offer_found();
     std::thread::sleep(FIRST_WAIT);
     let mut first = true;
     // When the last look failed, until one goes.
@@ -437,9 +478,10 @@ fn run() {
                     }
                 }
             }
-            let floe_offered = lock(&FOUND)
-                .as_ref()
-                .is_some_and(|r| crate::update::update_elsewhere(&r.version).is_none());
+            let floe_offered = seen
+                .found
+                .as_deref()
+                .is_some_and(|v| crate::update::update_elsewhere(v).is_none());
             if crate::service::available()
                 && let Some(v) = helper_to_tell(
                     &crate::service::state(),
@@ -452,6 +494,7 @@ fn run() {
             }
             keep(|s, _| {
                 s.checked = seen.checked;
+                s.found = seen.found;
                 s.told = seen.told;
                 s.helper = seen.helper;
             });
@@ -473,18 +516,16 @@ fn look(
         Some(rel) => {
             eprintln!("floe: Floe {} is out", rel.version);
             let managed = crate::update::update_elsewhere(&rel.version);
-            tray::offer_update(crate::notify::update_entry(&rel.version, lang), || {
-                let _ = std::thread::Builder::new()
-                    .name("update".into())
-                    .spawn(|| take(Offer::Update));
-            });
+            offer(&rel.version, lang);
             if to_tell(seen.told.as_deref(), &rel.version) {
                 crate::notify::update(note_for(&rel.version, managed));
                 seen.told = Some(rel.version.clone());
             }
+            seen.found = Some(rel.version.clone());
             *lock(&FOUND) = Some(rel);
         }
         None => {
+            seen.found = None;
             *lock(&FOUND) = None;
             tray::withdraw_update();
         }
@@ -510,7 +551,7 @@ fn take(o: Offer) {
 /// the running one again. The info window does it instead, saying why,
 /// when a package manager other than a .deb's or .rpm's keeps this Floe or
 /// copies are going (starting again cuts them off, and it asks first) or
-/// none was found.
+/// none was found since this start ([`offer_found`]).
 fn update_now() {
     let rel = lock(&FOUND).clone();
     let Some(rel) = rel.filter(|r| {
@@ -636,6 +677,30 @@ mod tests {
     }
 
     #[test]
+    fn what_was_found_is_offered_again_after_a_start_until_it_is_installed() {
+        let mut seen = Seen::default();
+        let rel = Release::unreachable("999.0.0");
+        look(Ok(Some(rel)), &mut seen, 1234, Lang::En).unwrap();
+        // The next start reads the file.
+        let mut seen = Seen::parse(&seen.text());
+        assert_eq!(seen.checked, Some(1234));
+        assert_eq!(seen.found.as_deref(), Some("999.0.0"));
+        let own = |v: &str| still_newer(seen.found.clone(), v);
+        assert_eq!(own("0.3.4").as_deref(), Some("999.0.0"));
+        assert_eq!(own("999.0.0"), None);
+        assert_eq!(own("999.0.1"), None);
+        assert_eq!(still_newer(None, "0.3.4"), None);
+        assert_eq!(still_newer(Some("what".into()), "0.3.4"), None);
+        // A look that fails leaves it, one that finds nothing newer does not.
+        let e = Err(crate::update::Error::NoTag);
+        assert!(look(e, &mut seen, 5678, Lang::En).is_err());
+        assert_eq!(seen.found.as_deref(), Some("999.0.0"));
+        look(Ok(None), &mut seen, 5678, Lang::En).unwrap();
+        assert_eq!(seen.found, None);
+        assert_eq!(seen.checked, Some(5678));
+    }
+
+    #[test]
     fn a_version_is_told_once() {
         assert!(to_tell(None, "0.3.0"));
         assert!(!to_tell(Some("0.3.0"), "0.3.0"));
@@ -643,6 +708,7 @@ mod tests {
         let mut seen = Seen::parse("");
         assert_eq!(seen, Seen::default());
         seen.checked = Some(1234);
+        seen.found = Some("0.3.1".into());
         seen.told = Some("0.3.0".into());
         seen.helper = Some("0.2.0 (abc1234)".into());
         seen.ran = Some("0.2.0 (abc1234)".into());
