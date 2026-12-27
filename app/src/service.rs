@@ -1463,11 +1463,7 @@ mod win {
         let r = (|| {
             forget_running(&dir)?;
             fs::write(&new, program)?;
-            let _ = fs::remove_file(&old);
-            if bin.exists() {
-                fs::rename(&bin, &old)?;
-            }
-            fs::rename(&new, &bin)?;
+            crate::update::put_aside_and_in(&new, &bin, &old)?;
             let _ = fs::remove_file(&old);
             Ok::<_, io::Error>(())
         })();

@@ -872,11 +872,35 @@ fn replace(me: &Path, program: &[u8]) -> std::io::Result<()> {
         std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755))?;
     }
     if cfg!(windows) {
-        let old: PathBuf = me.with_extension("old.exe");
-        let _ = std::fs::remove_file(&old);
-        std::fs::rename(me, &old)?;
+        return put_aside_and_in(&new, me, &me.with_extension("old.exe"));
     }
     std::fs::rename(&new, me)
+}
+
+/// Moves the program at `bin`, which may run, aside to `old`, and `new` to
+/// `bin`. When `new` cannot go there, the one moved aside comes back: there
+/// is a program at `bin` either way.
+pub(crate) fn put_aside_and_in(new: &Path, bin: &Path, old: &Path) -> std::io::Result<()> {
+    let _ = std::fs::remove_file(old);
+    let aside = bin.exists();
+    if aside {
+        std::fs::rename(bin, old)?;
+    }
+    std::fs::rename(new, bin).map_err(|e| {
+        if !aside {
+            return e;
+        }
+        match std::fs::rename(old, bin) {
+            Ok(()) => e,
+            Err(back) => std::io::Error::new(
+                e.kind(),
+                format!(
+                    "{e}; {} could not be moved back either: {back}",
+                    old.display()
+                ),
+            ),
+        }
+    })
 }
 
 /// Removes what the last update moved aside (Windows). On macOS, run as
@@ -1476,5 +1500,46 @@ mod tests {
         }
         std::fs::remove_dir(&dir).unwrap();
         std::fs::remove_dir(&other).unwrap();
+    }
+
+    /// A folder for one test, empty.
+    fn folder(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("floe-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_program_that_cannot_be_put_in_place_leaves_the_one_before_it() {
+        let dir = folder("put-aside");
+        let (new, bin, old) = (
+            dir.join("floe.new"),
+            dir.join("floe.exe"),
+            dir.join("floe.old.exe"),
+        );
+        let read = |p: &Path| std::fs::read_to_string(p).ok();
+        // Put in place, the one before it aside, over one left there.
+        std::fs::write(&bin, "1").unwrap();
+        std::fs::write(&old, "0").unwrap();
+        std::fs::write(&new, "2").unwrap();
+        put_aside_and_in(&new, &bin, &old).unwrap();
+        assert_eq!(read(&bin).as_deref(), Some("2"));
+        assert_eq!(read(&old).as_deref(), Some("1"));
+        assert!(!new.exists());
+        // The new one gone (a virus scanner took it): that is the error, and
+        // the program is where it was.
+        let e = put_aside_and_in(&new, &bin, &old).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(read(&bin).as_deref(), Some("2"));
+        assert!(!old.exists());
+        // None there yet.
+        std::fs::remove_file(&bin).unwrap();
+        assert!(put_aside_and_in(&new, &bin, &old).is_err());
+        assert!(!bin.exists());
+        std::fs::write(&new, "3").unwrap();
+        put_aside_and_in(&new, &bin, &old).unwrap();
+        assert_eq!(read(&bin).as_deref(), Some("3"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
