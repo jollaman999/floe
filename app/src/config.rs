@@ -978,8 +978,38 @@ pub fn load_keeping_secret(path: &Path) -> Result<(Config, Option<Error>), Error
     load_with(path, false)
 }
 
+/// Reads the settings file at `path`, which holds the secret. One that other
+/// users can read, as an editor may leave it, is taken from them first (0600
+/// on Unix); where that is not allowed (a file of another user, a read-only
+/// file system a link leads to) it is read all the same, and told once.
+fn read_private(path: &Path) -> io::Result<String> {
+    let mut f = fs::File::open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        static TOLD: std::sync::Once = std::sync::Once::new();
+        let m = f.metadata()?;
+        let mode = m.permissions().mode();
+        if m.is_file()
+            && mode & 0o077 != 0
+            && let Err(e) = f.set_permissions(fs::Permissions::from_mode(mode & 0o600))
+        {
+            TOLD.call_once(|| {
+                eprintln!(
+                    "floe: {} holds the pairing secret and other users of this computer may \
+                     read it; its permissions cannot be changed: {e}",
+                    path.display()
+                );
+            });
+        }
+    }
+    let mut text = String::new();
+    io::Read::read_to_string(&mut f, &mut text)?;
+    Ok(text)
+}
+
 fn load_with(path: &Path, strict: bool) -> Result<(Config, Option<Error>), Error> {
-    match fs::read_to_string(path) {
+    match read_private(path) {
         Ok(text) => {
             let read =
                 parse_with(&text, strict).map_err(|e| Error::File(path.into(), Box::new(e)))?;
@@ -2090,6 +2120,41 @@ mod tests {
         #[cfg(unix)]
         assert_eq!(mode, 0o600);
         assert_eq!(load(&path).unwrap(), Config::default());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_settings_file_others_can_read_is_taken_from_them_as_it_is_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("floe-conf-mode-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (path, link) = (dir.join("floe.conf"), dir.join("link.conf"));
+        fs::write(&path, format!("secret = {SECRET}\n")).unwrap();
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        // Read at `at` with `mode`: the mode after.
+        let after = |at: &Path, mode: u32| {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(load(at).unwrap().secret.as_deref(), Some(SECRET));
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777
+        };
+        let modes = [
+            after(&path, 0o644),
+            after(&path, 0o444),
+            after(&path, 0o600),
+            after(&link, 0o664),
+        ];
+        fs::remove_dir_all(&dir).unwrap();
+        // One kept from being written stays so.
+        assert_eq!(modes, [0o600, 0o400, 0o600, 0o600]);
+    }
+
+    /// `/proc` takes no change of permissions, not even from root.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_settings_file_that_stays_open_to_others_is_still_read() {
+        let path = Path::new("/proc/sys/kernel/ostype");
+        let e = load(path).unwrap_err();
+        assert!(matches!(e, Error::File(..)), "read, and not settings: {e}");
     }
 
     #[test]
