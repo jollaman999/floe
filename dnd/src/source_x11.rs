@@ -68,6 +68,7 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use clip::portal::{FILES_MAX, list_too_long};
 use rustix::event::{PollFd, PollFlags, Timespec};
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::Event as XEvent;
@@ -101,8 +102,10 @@ const XDND_VERSION: u32 = 5;
 const DECLINE_WAIT: Duration = Duration::from_millis(200);
 /// `XIAllMasterDevices`.
 const ALL_MASTER_DEVICES: u16 = 1;
-/// The longest `text/uri-list` read, in 32-bit units.
-const LIST_MAX: u32 = 1 << 20;
+/// How long the next piece of a file list sent in pieces (`INCR`) may take,
+/// and all of them.
+const PIECE_WAIT: Duration = Duration::from_secs(2);
+const PIECES_WAIT: Duration = Duration::from_secs(30);
 /// How thick a server's strips are on Xwayland: its capture cannot hold
 /// the cursor at the border until a file drag is reported there, so a drag
 /// coming at the edge several pixels per event has to land on one before
@@ -209,6 +212,13 @@ pub fn strips(edges: &[Edge], monitors: &[Rect], thick: i32) -> Vec<Rect> {
         }
     }
     out
+}
+
+/// Tells the user that the files of a drag are not sent, their list being
+/// too long; what to log.
+fn too_long() -> String {
+    list_too_long();
+    "the file list is too long".into()
 }
 
 /// What the hub asks of the source thread.
@@ -407,11 +417,44 @@ struct Over {
     uri_list: bool,
     /// The `text/uri-list` was asked for.
     asked: bool,
+    /// Its `text/uri-list` as far as it came, while it comes in pieces.
+    pieces: Option<Pieces>,
     /// Its paths went to the hub.
     reported: bool,
     /// On a client: it crossed to the client with its files (see
     /// [`takes`]).
     carried: bool,
+}
+
+/// A file list coming in pieces (`INCR`): each is put in the property once
+/// the one before was read, and an empty one ends them.
+struct Pieces {
+    list: Vec<u8>,
+    started: Instant,
+    /// When the last piece came.
+    last: Instant,
+}
+
+impl Pieces {
+    fn new() -> Pieces {
+        let now = Instant::now();
+        Pieces {
+            list: Vec::new(),
+            started: now,
+            last: now,
+        }
+    }
+
+    fn late(&self) -> bool {
+        self.last.elapsed() >= PIECE_WAIT || self.started.elapsed() >= PIECES_WAIT
+    }
+}
+
+/// What [`Xdnd::read_list`] found.
+enum List {
+    Whole(Vec<u8>),
+    /// It comes in pieces from here on.
+    InPieces,
 }
 
 /// A source on Xwayland: what its windows are drawn with and what it was
@@ -581,7 +624,9 @@ impl Xdnd {
                 0,
                 xproto::WindowClass::INPUT_ONLY,
                 0,
-                &xproto::CreateWindowAux::new().override_redirect(1),
+                &xproto::CreateWindowAux::new()
+                    .override_redirect(1)
+                    .event_mask(xproto::EventMask::PROPERTY_CHANGE),
             )?,
             Some(on) => self.conn.create_window(
                 32,
@@ -600,7 +645,9 @@ impl Xdnd {
                     .border_pixel(0)
                     .background_pixel(0)
                     .event_mask(
-                        xproto::EventMask::POINTER_MOTION | xproto::EventMask::BUTTON_PRESS,
+                        xproto::EventMask::POINTER_MOTION
+                            | xproto::EventMask::BUTTON_PRESS
+                            | xproto::EventMask::PROPERTY_CHANGE,
                     ),
             )?,
         };
@@ -699,8 +746,9 @@ impl Xdnd {
             .unwrap_or_default()
     }
 
-    /// Reads the `text/uri-list` the drag source put on `strip`.
-    fn read_list(&self, strip: u32) -> Result<Vec<u8>, String> {
+    /// Reads the `text/uri-list` the drag source put on `strip`, or a piece
+    /// of it.
+    fn read_list(&self, strip: u32) -> Result<List, String> {
         let r = self
             .conn
             .get_property(
@@ -709,18 +757,48 @@ impl Xdnd {
                 self.atoms.prop,
                 xproto::AtomEnum::ANY,
                 0,
-                LIST_MAX,
+                (FILES_MAX / 4) as u32,
             )
             .map_err(|e| e.to_string())?
             .reply()
             .map_err(|e| e.to_string())?;
         if r.type_ == self.atoms.incr {
-            return Err("the drag source sends its file list in parts (INCR), not read".into());
+            return Ok(List::InPieces);
         }
         if r.bytes_after > 0 {
-            return Err("the file list is too long".into());
+            return Err(too_long());
         }
-        Ok(r.value)
+        Ok(List::Whole(r.value))
+    }
+
+    /// Reads the next piece of the file list of `o`; the list once it is
+    /// whole.
+    fn read_piece(&self, o: &mut Over) -> Result<Option<Vec<u8>>, String> {
+        let (Some(p), List::Whole(piece)) = (&mut o.pieces, self.read_list(o.strip)?) else {
+            return Ok(None);
+        };
+        if piece.is_empty() {
+            return Ok(o.pieces.take().map(|p| p.list));
+        }
+        if p.list.len() + piece.len() > FILES_MAX {
+            return Err(too_long());
+        }
+        p.list.extend(piece);
+        p.last = Instant::now();
+        Ok(None)
+    }
+
+    /// Reports the files in `list`, that of the drag `o`.
+    fn listed(&self, o: &mut Over, list: &[u8], declining: bool, on_files: &OnFiles) {
+        let paths = parse_uri_list(list);
+        if !paths.is_empty() && !declining {
+            o.reported = true;
+            (self.log)(format_args!(
+                "file drag at the edge: {} item(s)",
+                paths.len()
+            ));
+            on_files(paths);
+        }
     }
 
     /// The cover, on Xwayland on a server.
@@ -997,7 +1075,18 @@ impl Xdnd {
             let ev = match self.conn.poll_for_event() {
                 Ok(Some(ev)) => ev,
                 Ok(None) => {
-                    if let Some(n) = catching.take() {
+                    if let Some(o) = &mut over
+                        && o.pieces.as_ref().is_some_and(Pieces::late)
+                    {
+                        o.pieces = None;
+                        (self.log)(format_args!(
+                            "file drag: the drag source stopped sending its file list"
+                        ));
+                    }
+                    // The rest of a list still coming is reported before.
+                    if over.as_ref().is_none_or(|o| o.pieces.is_none())
+                        && let Some(n) = catching.take()
+                    {
                         on_files.caught_up(n);
                     }
                     let fd = self.conn.stream();
@@ -1075,6 +1164,7 @@ impl Xdnd {
                             uri_list: types.contains(&self.atoms.uri_list)
                                 && !types.contains(&self.atoms.own),
                             asked: false,
+                            pieces: None,
                             reported: false,
                             carried: false,
                         });
@@ -1162,18 +1252,27 @@ impl Xdnd {
                         continue;
                     };
                     match self.read_list(e.requestor) {
-                        Ok(list) => {
-                            let paths = parse_uri_list(&list);
-                            if !paths.is_empty() && !declining {
-                                o.reported = true;
-                                (self.log)(format_args!(
-                                    "file drag at the edge: {} item(s)",
-                                    paths.len()
-                                ));
-                                on_files(paths);
-                            }
-                        }
+                        Ok(List::Whole(list)) => self.listed(o, &list, declining, on_files),
+                        Ok(List::InPieces) => o.pieces = Some(Pieces::new()),
                         Err(why) => (self.log)(format_args!("file drag: {why}")),
+                    }
+                }
+                XEvent::PropertyNotify(e)
+                    if e.atom == self.atoms.prop && e.state == xproto::Property::NEW_VALUE =>
+                {
+                    let Some(o) = over
+                        .as_mut()
+                        .filter(|o| o.pieces.is_some() && o.strip == e.window)
+                    else {
+                        continue;
+                    };
+                    match self.read_piece(o) {
+                        Ok(Some(list)) => self.listed(o, &list, declining, on_files),
+                        Ok(None) => {}
+                        Err(why) => {
+                            o.pieces = None;
+                            (self.log)(format_args!("file drag: {why}"));
+                        }
                     }
                 }
                 XEvent::SelectionNotify(_) => {
@@ -1552,5 +1651,256 @@ mod tests {
             server_monitor: None,
         };
         assert_eq!(strips(&[e], &mons, 2), [r(0, 0, 1, 1)]);
+    }
+
+    struct Here;
+
+    impl crate::source::CursorState for Here {
+        fn away(&self) -> bool {
+            false
+        }
+        fn crossings(&self) -> u64 {
+            0
+        }
+    }
+
+    /// A program that drags files, answering by hand.
+    struct Dragger {
+        c: RustConnection,
+        root: u32,
+        win: u32,
+        atoms: Atoms,
+        /// Where the strip on the right border is.
+        at: (i16, i16),
+    }
+
+    impl Dragger {
+        fn open() -> Dragger {
+            let (c, screen) = RustConnection::connect(None).unwrap();
+            let s = &c.setup().roots[screen];
+            let root = s.root;
+            let at = (s.width_in_pixels as i16 - 1, s.height_in_pixels as i16 / 2);
+            let atoms = Atoms::new(&c).unwrap();
+            let win = c.generate_id().unwrap();
+            let aux = xproto::CreateWindowAux::new();
+            c.create_window(
+                0,
+                win,
+                root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                xproto::WindowClass::INPUT_ONLY,
+                0,
+                &aux,
+            )
+            .unwrap();
+            Dragger {
+                c,
+                root,
+                win,
+                atoms,
+                at,
+            }
+        }
+
+        fn button(&self, down: bool) {
+            let kind = if down {
+                xproto::BUTTON_PRESS_EVENT
+            } else {
+                xproto::BUTTON_RELEASE_EVENT
+            };
+            self.c
+                .xtest_fake_input(kind, 1, 0, self.root, 0, 0, 0)
+                .unwrap();
+            self.c.flush().unwrap();
+        }
+
+        /// The strip on the border, `None` when it is not up within
+        /// `wait`.
+        fn strip(&self, wait: Duration) -> Option<u32> {
+            let until = Instant::now() + wait;
+            loop {
+                let w = self
+                    .c
+                    .translate_coordinates(self.root, self.root, self.at.0, self.at.1)
+                    .unwrap()
+                    .reply()
+                    .unwrap()
+                    .child;
+                if w != x11rb::NONE {
+                    return Some(w);
+                }
+                if Instant::now() >= until {
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn tell(&self, strip: u32, kind: u32, data: [u32; 5]) {
+            let ev = xproto::ClientMessageEvent::new(32, strip, kind, data);
+            self.c
+                .send_event(false, strip, xproto::EventMask::NO_EVENT, ev)
+                .unwrap();
+            self.c.flush().unwrap();
+        }
+
+        /// Starts a drag of files with the button down and takes it over the
+        /// strip; returns the strip and the request for the file list.
+        fn drag(&self) -> (u32, xproto::SelectionRequestEvent) {
+            self.button(true);
+            thread::sleep(Duration::from_millis(50));
+            self.c
+                .set_selection_owner(self.win, self.atoms.selection, x11rb::CURRENT_TIME)
+                .unwrap();
+            self.c.flush().unwrap();
+            let strip = self.strip(Duration::from_secs(2)).expect("no strip came");
+            let a = &self.atoms;
+            self.tell(
+                strip,
+                a.enter,
+                [self.win, XDND_VERSION << 24, a.uri_list, 0, 0],
+            );
+            let at = (self.at.0 as u32) << 16 | self.at.1 as u32;
+            self.tell(strip, a.position, [self.win, 0, at, 0, a.copy]);
+            let req = self.next(|e| match e {
+                XEvent::SelectionRequest(r) => Some(r),
+                _ => None,
+            });
+            (strip, req.expect("the list was not asked for"))
+        }
+
+        /// The first event `pick` takes, `None` when none comes for 3 s.
+        fn next<T>(&self, mut pick: impl FnMut(XEvent) -> Option<T>) -> Option<T> {
+            let until = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < until {
+                match self.c.poll_for_event().unwrap().map(&mut pick) {
+                    Some(Some(t)) => return Some(t),
+                    Some(None) => {}
+                    None => thread::sleep(Duration::from_millis(1)),
+                }
+            }
+            None
+        }
+
+        fn put(&self, req: &xproto::SelectionRequestEvent, bytes: &[u8]) {
+            self.c
+                .change_property8(
+                    xproto::PropMode::REPLACE,
+                    req.requestor,
+                    req.property,
+                    self.atoms.uri_list,
+                    bytes,
+                )
+                .unwrap();
+            self.c.flush().unwrap();
+        }
+
+        /// Answers `req` in `pieces`; false when one was not read.
+        fn answer_in(&self, req: &xproto::SelectionRequestEvent, pieces: &[&[u8]]) -> bool {
+            let aux = xproto::ChangeWindowAttributesAux::new()
+                .event_mask(xproto::EventMask::PROPERTY_CHANGE);
+            self.c
+                .change_window_attributes(req.requestor, &aux)
+                .unwrap();
+            self.c
+                .change_property32(
+                    xproto::PropMode::REPLACE,
+                    req.requestor,
+                    req.property,
+                    self.atoms.incr,
+                    &[1],
+                )
+                .unwrap();
+            self.notify(req);
+            pieces.iter().chain([&&[][..]]).all(|piece| {
+                let read = self.next(|e| match e {
+                    XEvent::PropertyNotify(p)
+                        if p.atom == req.property && p.state == xproto::Property::DELETE =>
+                    {
+                        Some(())
+                    }
+                    _ => None,
+                });
+                self.put(req, piece);
+                read.is_some()
+            })
+        }
+
+        fn notify(&self, req: &xproto::SelectionRequestEvent) {
+            let ev = xproto::SelectionNotifyEvent {
+                response_type: xproto::SELECTION_NOTIFY_EVENT,
+                sequence: 0,
+                time: req.time,
+                requestor: req.requestor,
+                selection: req.selection,
+                target: req.target,
+                property: req.property,
+            };
+            self.c
+                .send_event(false, req.requestor, xproto::EventMask::NO_EVENT, ev)
+                .unwrap();
+            self.c.flush().unwrap();
+        }
+    }
+
+    /// A source watching the right border, and what it reports.
+    fn watching() -> (X11Source, Receiver<Vec<PathBuf>>) {
+        let (tx, rx) = mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let mut source = X11Source::new(|a| eprintln!("{a}"));
+        let edge = Edge {
+            side: Side::Right,
+            server_monitor: None,
+        };
+        let report = Box::new(move |paths| {
+            let _ = tx.lock().unwrap().send(paths);
+        });
+        source
+            .start(vec![edge], OnFiles::new(report, Arc::new(Here)))
+            .unwrap();
+        (source, rx)
+    }
+
+    /// Needs an X server of its own (`DISPLAY`), whose buttons it presses.
+    #[test]
+    #[ignore]
+    fn a_file_list_in_pieces_is_read_and_one_too_long_told() {
+        let told = Arc::new(std::sync::Mutex::new(0));
+        let t = told.clone();
+        clip::files::report_to(Some(Arc::new(move |_| *t.lock().unwrap() += 1)));
+        let (mut source, reports) = watching();
+        let d = Dragger::open();
+        let wait = Duration::from_secs(3);
+
+        let (strip, req) = d.drag();
+        let paths: Vec<PathBuf> = (0..100_000)
+            .map(|i| {
+                format!("/home/user/Pictures/a folder of many pictures/picture {i:06}.jpeg").into()
+            })
+            .collect();
+        let list = clip::files::uri_list(&paths);
+        assert!(d.answer_in(&req, &list.chunks(1 << 20).collect::<Vec<_>>()));
+        assert!(reports.recv_timeout(wait).as_ref() == Ok(&paths));
+        assert_eq!(*told.lock().unwrap(), 0);
+        d.tell(strip, d.atoms.leave, [d.win, 0, 0, 0, 0]);
+        assert_eq!(reports.recv_timeout(wait), Ok(vec![]));
+        d.button(false);
+        thread::sleep(LINGER + Duration::from_millis(200));
+
+        let (strip, req) = d.drag();
+        let mib = vec![b'a'; 1 << 20];
+        let long = vec![&mib[..]; (FILES_MAX >> 20) + 1];
+        d.answer_in(&req, &long);
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(*told.lock().unwrap(), 1);
+        d.tell(strip, d.atoms.leave, [d.win, 0, 0, 0, 0]);
+        d.button(false);
+        assert!(reports.recv_timeout(Duration::from_millis(300)).is_err());
+        clip::files::report_to(None);
+        source.stop();
     }
 }
