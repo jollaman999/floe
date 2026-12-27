@@ -473,7 +473,7 @@ fn run() {
                     Err(e) => {
                         let line = format!("floe: looking for updates: {e}");
                         if let Some(line) = failures.say(&line, Instant::now()) {
-                            eprintln!("{line}");
+                            proto::logln!("{line}");
                         }
                     }
                 }
