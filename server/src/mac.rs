@@ -37,7 +37,7 @@ use crate::engine::{Engine, Out};
 use crate::layout::{self, Root};
 use crate::mac_logic::{
     Accum, KEY_CAPS_LOCK, SinkCall, WheelUnits, button_number, button_of, desktop, engine_key,
-    modifier_down, monitor_at, source_size,
+    modifier_down, modifiers_down, monitor_at, source_size,
 };
 use crate::pointer;
 use crate::{Capture, CaptureParams, Event, MotionOut, ServerError, SinkSlot};
@@ -379,6 +379,10 @@ impl Ctx {
                 let monitors = &self.monitors;
                 let hits =
                     layout::probe(&self.roots, at, desk, monitors, || monitor_at(monitors, at));
+                if !hits.is_empty() {
+                    let (down, all) = modifiers_down(unsafe { CGEventGetFlags(event) });
+                    self.engine.sync_keys(all, down);
+                }
                 self.engine.on_local_move(&hits, out)
             }
             LEFT_MOUSE_DOWN => self.engine.on_button(BUTTON_LEFT, true, out),
@@ -402,6 +406,11 @@ impl Ctx {
             KEY_DOWN | KEY_UP => {
                 let keycode = int(KEYBOARD_KEYCODE) as u16;
                 let (vk, scan, ext) = engine_key(keycode);
+                // The tap sees no keys while a password is typed.
+                if !self.engine.is_remote() {
+                    let (down, all) = modifiers_down(unsafe { CGEventGetFlags(event) });
+                    self.engine.sync_keys(all, down);
+                }
                 let swallow = self.engine.on_key(vk, scan, ext, ty == KEY_DOWN, out);
                 if let Some(call) =
                     SinkCall::of_key(keycode, ty == KEY_DOWN, self.engine.is_remote())
@@ -491,6 +500,7 @@ impl Ctx {
         let now = monitors();
         if !now.is_empty() && now != self.monitors {
             log_screens(&now);
+            self.engine.set_monitors(&now);
             self.monitors = now;
         }
     }
@@ -702,10 +712,12 @@ fn capture_thread(
     log_screens(&monitors);
     let roots = p.engine.roots();
     let sink = p.sink.clone();
+    let mut engine = p.engine;
+    engine.set_monitors(&monitors);
     CTX.with(|c| {
         *c.borrow_mut() = Some(Ctx {
             roots,
-            engine: p.engine,
+            engine,
             motion: p.motion,
             events: p.events,
             out: Vec::new(),

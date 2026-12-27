@@ -8,7 +8,7 @@ use proto::{
 };
 
 use crate::edge::Rect;
-use crate::engine::Out;
+use crate::engine::{Out, key_bit};
 use crate::keymap;
 use crate::sink::ServerSink;
 
@@ -117,6 +117,16 @@ pub fn modifier_down(keycode: u16, flags: u64) -> Option<bool> {
         return Some(flags & own != 0);
     }
     Some(flags & any != 0)
+}
+
+/// The modifier keys down that `flags` tell of, and all there are, one bit
+/// for each evdev code (`engine::key_bit`).
+pub fn modifiers_down(flags: u64) -> (u128, u128) {
+    MODIFIERS.iter().fold((0, 0), |(down, all), m| {
+        let bit = mac_keys::mac_to_evdev(m.0).map_or(0, key_bit);
+        let is_down = modifier_down(m.0, flags) == Some(true);
+        (if is_down { down | bit } else { down }, all | bit)
+    })
 }
 
 /// `BUTTON_*` for a macOS mouse button number (kCGMouseEventButtonNumber).
@@ -265,6 +275,19 @@ mod tests {
     use proto::Msg;
     use std::path::PathBuf;
     use std::sync::Mutex;
+
+    #[test]
+    fn event_flags_tell_which_modifier_keys_are_down() {
+        let of = |flags| modifiers_down(flags).0;
+        assert_eq!(of(0), 0);
+        assert_eq!(of(FLAG_CONTROL | FLAG_RIGHT_CONTROL), key_bit(97));
+        assert_eq!(
+            of(FLAG_OPTION | FLAG_LEFT_OPTION | FLAG_COMMAND | FLAG_LEFT_COMMAND),
+            key_bit(56) | key_bit(125)
+        );
+        let all = [29, 97, 56, 100, 42, 54, 125, 126].map(key_bit);
+        assert_eq!(modifiers_down(0).1, all.iter().fold(0, |a, b| a | b));
+    }
 
     #[test]
     fn every_reachable_key_comes_out_of_the_engine_as_its_evdev_code() {
