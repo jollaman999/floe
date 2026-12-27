@@ -1673,13 +1673,19 @@ fn copy_self(to: &Path) -> std::io::Result<()> {
     if let Some(dir) = to.parent() {
         fs::create_dir_all(dir)?;
     }
+    put_copy(&me, to)
+}
+
+/// Puts a copy of the program `from` in place at `to`. It is written whole
+/// beside it first, so what is at `to` stays when that fails (a full disk).
+#[cfg(not(target_os = "macos"))]
+fn put_copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    let new = to.with_extension("new");
     // A running copy cannot be overwritten on Windows; moving it aside can.
     let old = to.with_extension("old");
-    let _ = fs::remove_file(&old);
-    let _ = fs::rename(to, &old);
-    copy_program(&me, to)?;
-    let _ = fs::remove_file(&old);
-    Ok(())
+    let r = copy_program(from, &new).and_then(|()| crate::update::put_aside_and_in(&new, to, &old));
+    let _ = fs::remove_file(if r.is_ok() { &old } else { &new });
+    r
 }
 
 /// Copies the program `from` to `to`.
@@ -5247,6 +5253,27 @@ mod mac_bundle_tests {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copy_that_fails_leaves_the_installed_program() {
+        let dir = std::env::temp_dir().join(format!("floe-put-copy-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (from, to) = (dir.join("floe-new"), dir.join("floe"));
+        fs::write(&to, b"installed").unwrap();
+        // Nothing there to copy.
+        assert!(put_copy(&from, &to).is_err());
+        assert_eq!(fs::read(&to).unwrap(), b"installed");
+        fs::write(&from, b"newer").unwrap();
+        put_copy(&from, &to).unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"newer");
+        let mut left: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["floe", "floe-new"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn the_version_file_says_this_program_as_it_reads_back() {
