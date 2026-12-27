@@ -15,7 +15,7 @@
 //! When it last looked and what it told are kept beside the settings file
 //! ([`FILE`]), so that starting again (after an update, or a saved setting)
 //! neither asks GitHub nor tells again before its time. A failure to look
-//! goes to the log only.
+//! goes to the log only, and it looks again after [`RETRY`].
 //!
 //! The version that ran last is kept there too: a Floe that starts newer
 //! than it was updated, however that went, and says so once ([`started`]),
@@ -24,7 +24,9 @@
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use proto::repeat::Repeats;
 
 use crate::i18n::Lang;
 use crate::notify::{Offer, UpdateNote};
@@ -39,6 +41,9 @@ const FIRST_WAIT: Duration = Duration::from_secs(120);
 /// The first look after a start is due once the last is this old, or the
 /// period, whichever is shorter (seconds).
 const START_GAP: u64 = 60 * 60;
+/// How long after a look that failed (no internet yet) it looks again, in
+/// seconds.
+const RETRY: u64 = 15 * 60;
 /// How often the settings are read again for whether it is due.
 const TICK: Duration = Duration::from_secs(60);
 
@@ -317,6 +322,21 @@ fn due(last: Option<u64>, now: u64, every_hours: u32, first: bool) -> bool {
     last.is_none_or(|l| now < l || now - l >= gap)
 }
 
+/// Whether to look at `now`: when it is [`due`], but after a look that
+/// failed, at `failed`, once [`RETRY`] passed.
+fn to_look(
+    last: Option<u64>,
+    failed: Option<u64>,
+    now: u64,
+    every_hours: u32,
+    first: bool,
+) -> bool {
+    match failed {
+        Some(f) => now < f || now - f >= RETRY,
+        None => due(last, now, every_hours, first),
+    }
+}
+
 /// Whether the newer `version` found is to be told: not the one told last.
 fn to_tell(told: Option<&str>, version: &str) -> bool {
     told != Some(version)
@@ -392,6 +412,9 @@ pub fn start() {
 fn run() {
     std::thread::sleep(FIRST_WAIT);
     let mut first = true;
+    // When the last look failed, until one goes.
+    let mut failed = None;
+    let mut failures = Repeats::new();
     loop {
         let cfg = settings();
         if cfg.update_check.unwrap_or(true) && !BUSY.load(Ordering::Acquire) {
@@ -401,9 +424,18 @@ fn run() {
                 .update_check_every
                 .unwrap_or(crate::config::UPDATE_EVERY_HOURS);
             let at = now();
-            if due(seen.checked, at, every, first) {
-                look(&mut seen, lang_of(&cfg));
-                seen.checked = Some(at);
+            if to_look(seen.checked, failed, at, every, first) {
+                let looked = look(crate::update::check(), &mut seen, at, lang_of(&cfg));
+                failed = looked.is_err().then_some(at);
+                match looked {
+                    Ok(()) => failures.over(),
+                    Err(e) => {
+                        let line = format!("floe: looking for updates: {e}");
+                        if let Some(line) = failures.say(&line, Instant::now()) {
+                            eprintln!("{line}");
+                        }
+                    }
+                }
             }
             let floe_offered = lock(&FOUND)
                 .as_ref()
@@ -429,10 +461,16 @@ fn run() {
     }
 }
 
-/// Asks for the latest release and tells of a newer one.
-fn look(seen: &mut Seen, lang: Lang) {
-    match crate::update::check() {
-        Ok(Some(rel)) => {
+/// Tells of a newer release that asking for the latest at `at` gave, and
+/// takes down that it looked: not when that failed, which this gives back.
+fn look(
+    latest: Result<Option<Release>, crate::update::Error>,
+    seen: &mut Seen,
+    at: u64,
+    lang: Lang,
+) -> Result<(), crate::update::Error> {
+    match latest? {
+        Some(rel) => {
             eprintln!("floe: Floe {} is out", rel.version);
             let managed = crate::update::update_elsewhere(&rel.version);
             tray::offer_update(crate::notify::update_entry(&rel.version, lang), || {
@@ -446,12 +484,13 @@ fn look(seen: &mut Seen, lang: Lang) {
             }
             *lock(&FOUND) = Some(rel);
         }
-        Ok(None) => {
+        None => {
             *lock(&FOUND) = None;
             tray::withdraw_update();
         }
-        Err(e) => eprintln!("floe: looking for updates: {e}"),
     }
+    seen.checked = Some(at);
+    Ok(())
 }
 
 /// Does what the button of a notification about updates, or the tray
@@ -565,6 +604,35 @@ mod tests {
         assert!(due(Some(now + H), now, 6, false));
         // No period is shorter than an hour.
         assert!(!due(Some(now - H + 1), now, 0, false));
+    }
+
+    #[test]
+    fn a_look_that_failed_is_made_again_soon_but_not_each_minute() {
+        let every = 6;
+        let mut seen = Seen {
+            checked: Some(1_000 * H - 2 * H),
+            ..Seen::default()
+        };
+        let mut failed = None;
+        let mut looks = Vec::new();
+        // No internet for two hours from the start on, looked at each minute.
+        for minute in 0..240 {
+            let at = 1_000 * H + minute * 60;
+            if to_look(seen.checked, failed, at, every, minute == 0) {
+                looks.push(minute);
+                let latest = if minute < 120 {
+                    Err(crate::update::Error::NoTag)
+                } else {
+                    Ok(None)
+                };
+                failed = look(latest, &mut seen, at, Lang::En).is_err().then_some(at);
+            }
+        }
+        assert_eq!(looks, [0, 15, 30, 45, 60, 75, 90, 105, 120]);
+        // Only the one that went counts as the last.
+        assert_eq!(seen.checked, Some(1_002 * H));
+        // The clock set back.
+        assert!(to_look(None, Some(1_000 * H), 999 * H, every, false));
     }
 
     #[test]
