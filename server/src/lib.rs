@@ -297,7 +297,9 @@ pub fn run_watched(
         if !mac::init_process(&status) {
             return Ok(());
         }
-        let (listener, udp) = held_ports(cfg.listen)?;
+        let Some((listener, udp)) = held_ports(cfg.listen, &status)? else {
+            return Ok(());
+        };
         log!("listening on {} (tcp+udp)", listener.local_addr()?);
         serve(
             listener,
@@ -353,22 +355,31 @@ const BIND_WAIT: Duration = Duration::from_secs(30);
 static PORTS: Mutex<Option<(SocketAddr, TcpListener, UdpSocket)>> = Mutex::new(None);
 
 /// Clones of the TCP and UDP sockets on `addr`, bound the first time (or when
-/// `addr` changed).
-pub(crate) fn held_ports(addr: SocketAddr) -> io::Result<(TcpListener, UdpSocket)> {
+/// `addr` changed); `None` as [`bind_ports`].
+pub(crate) fn held_ports(
+    addr: SocketAddr,
+    status: &Status,
+) -> io::Result<Option<(TcpListener, UdpSocket)>> {
     let mut held = lock(&PORTS);
     if !held.as_ref().is_some_and(|(a, _, _)| *a == addr) {
         *held = None;
-        let (l, u) = bind_ports(addr)?;
+        let Some((l, u)) = bind_ports(addr, status)? else {
+            return Ok(None);
+        };
         *held = Some((addr, l, u));
     }
     let (_, l, u) = held.as_ref().expect("bound above");
-    Ok((l.try_clone_private()?, u.try_clone_private()?))
+    Ok(Some((l.try_clone_private()?, u.try_clone_private()?)))
 }
 
 /// Binds TCP and UDP on `addr`, trying again for [`BIND_WAIT`] while either
 /// is in use: the server before this one lets go of both only as it ends.
+/// `None` when `status` was asked to quit meanwhile.
 /// The UDP socket, which carries the motion, is marked DSCP 46.
-pub(crate) fn bind_ports(addr: SocketAddr) -> io::Result<(TcpListener, UdpSocket)> {
+pub(crate) fn bind_ports(
+    addr: SocketAddr,
+    status: &Status,
+) -> io::Result<Option<(TcpListener, UdpSocket)>> {
     let until = Instant::now() + BIND_WAIT;
     loop {
         let r = TcpListener::bind(addr)
@@ -376,13 +387,55 @@ pub(crate) fn bind_ports(addr: SocketAddr) -> io::Result<(TcpListener, UdpSocket
             .map(|(u, l)| (l, u));
         match r {
             Err(e) if e.kind() == io::ErrorKind::AddrInUse && Instant::now() < until => {
+                if status.quit_requested() {
+                    log!("quit while {addr} is in use");
+                    return Ok(None);
+                }
                 thread::sleep(Duration::from_millis(200));
             }
             Ok((l, u)) => {
                 proto::sock::expedite(&u);
-                return Ok((l, u));
+                return Ok(Some((l, u)));
             }
-            r => return r,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// What [`serve`] runs beside its own thread. Ended as this is dropped,
+/// however [`serve`] returns: the hub lets go of the local input, and the
+/// threads holding the ports let go of them, so the next run in this process
+/// can bind them again.
+struct Serving {
+    hub: mpsc::Sender<Event>,
+    hub_thread: Option<thread::JoinHandle<()>>,
+    /// Ends the threads holding the ports.
+    stop: Arc<AtomicBool>,
+    punch: Option<thread::JoinHandle<()>>,
+    /// Where a connection wakes the thread that accepts them, once it runs.
+    wake: Option<SocketAddr>,
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        let _ = self.hub.send(Event::Quit);
+        if let Some(t) = self.hub_thread.take() {
+            let _ = t.join();
+        }
+        self.stop.store(true, Ordering::Release);
+        if let Some(wake) = self.wake {
+            let wake = SocketAddr::new(
+                if wake.ip().is_unspecified() {
+                    IpAddr::from([127, 0, 0, 1])
+                } else {
+                    wake.ip()
+                },
+                wake.port(),
+            );
+            let _ = TcpStream::connect_timeout(&wake, Duration::from_secs(1));
+        }
+        if let Some(t) = self.punch.take() {
+            let _ = t.join();
         }
     }
 }
@@ -428,6 +481,13 @@ where
             hub.run(&hub_rx)
         })?
     };
+    let mut serving = Serving {
+        hub: hub_tx.clone(),
+        hub_thread: Some(hub),
+        stop: Arc::default(),
+        punch: None,
+        wake: None,
+    };
     let net = Arc::new(Net {
         udp: udp.try_clone_private()?,
         secret: cfg.secret.clone(),
@@ -435,24 +495,21 @@ where
         hub: hub_tx,
         punchers: Arc::default(),
     });
-    // Set as this ends, so the threads holding the ports let go of them and
-    // the next run in this process can bind them again.
-    let stop = Arc::new(AtomicBool::new(false));
-    let punch = {
-        let (punchers, stop) = (net.punchers.clone(), stop.clone());
+    serving.punch = Some({
+        let (punchers, stop) = (net.punchers.clone(), serving.stop.clone());
         udp.set_read_timeout(Some(PUNCH_POLL))?;
         thread::Builder::new()
             .name("punch".into())
             .spawn(move || punch_loop(udp, punchers, stop))?
-    };
+    });
     status.set_waiting();
-    let wake = listener.local_addr()?;
+    serving.wake = Some(listener.local_addr()?);
     let files_to = Mutex::new(net.hub.clone());
     let incoming = filelink::listen(
         listener,
         cfg.secret.clone(),
         cfg.identity.clone(),
-        stop.clone(),
+        serving.stop.clone(),
         move |session, conn, socket| {
             let _ = lock(&files_to).send(Event::Files(session, conn, socket));
         },
@@ -461,19 +518,6 @@ where
         status.set_remote_session(session_lock::remote());
         if status.quit_requested() {
             log!("quit");
-            let _ = net.hub.send(Event::Quit);
-            let _ = hub.join();
-            stop.store(true, Ordering::Release);
-            let wake = SocketAddr::new(
-                if wake.ip().is_unspecified() {
-                    IpAddr::from([127, 0, 0, 1])
-                } else {
-                    wake.ip()
-                },
-                wake.port(),
-            );
-            let _ = TcpStream::connect_timeout(&wake, Duration::from_secs(1));
-            let _ = punch.join();
             return Ok(());
         }
         let filelink::Accepted {
@@ -1126,6 +1170,23 @@ pub(crate) trait Capture {
         true
     }
     fn stop(self: Box<Self>);
+}
+
+/// Has a thread asked to stop: `ask` again, a little apart, until it says
+/// the thread was told, `ended` that it is over, or `within` ran out. Whether
+/// the thread is over or will be: only then may it be waited for.
+#[cfg(any(windows, test))]
+fn ask_until(ask: impl Fn() -> bool, ended: impl Fn() -> bool, within: Duration) -> bool {
+    let until = Instant::now() + within;
+    loop {
+        if ended() || ask() {
+            return true;
+        }
+        if Instant::now() >= until {
+            return ended();
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// Motion sender of one session, with a peer address that can be updated from
@@ -3361,6 +3422,8 @@ pub(crate) fn session(
     let (mut reader, mut writer) = conn.split();
     writer.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let heard = reader.last_heard();
+    #[cfg(windows)]
+    let reading = reader.raw_socket();
     let clip = Arc::new(ClipSlot::default());
     let joined = Event::Joined(Box::new(Joined {
         id,
@@ -3489,6 +3552,8 @@ pub(crate) fn session(
                     break;
                 }
             }
+            // Its socket stays open until this thread is joined.
+            reader
         })
     };
 
@@ -3497,6 +3562,11 @@ pub(crate) fn session(
     lock(&punchers).remove(&id);
     lock(&pulse).ended = true;
     let _ = hub.send(Event::Gone(id));
+    // On Windows a shutdown from another handle does not end a read blocked
+    // in the socket: the join would wait for the client to send something or
+    // for its connection to go.
+    #[cfg(windows)]
+    proto::sock::cancel_reads(reading);
     let _ = reader_thread.join();
     result
 }
@@ -8306,6 +8376,65 @@ mod tests {
         stuck_stderr::end(
             took < Duration::from_secs(1) && !written && ended < Duration::from_secs(2),
             &format!("{got:?} after {took:?}; log written: {written}, given up after {ended:?}"),
+        );
+    }
+
+    #[test]
+    fn a_thread_is_asked_to_stop_until_it_hears_it_or_is_over() {
+        let (asked, soon) = (AtomicU32::new(0), Duration::from_secs(10));
+        let ask_on = |n| {
+            asked.store(0, Ordering::Relaxed);
+            let asked = &asked;
+            move || asked.fetch_add(1, Ordering::Relaxed) + 1 == n
+        };
+        assert!(ask_until(ask_on(3), || false, soon));
+        assert_eq!(asked.load(Ordering::Relaxed), 3);
+        let over = ask_on(u32::MAX);
+        assert!(ask_until(over, || asked.load(Ordering::Relaxed) == 4, soon));
+        // Neither: not waited for past the limit.
+        assert!(!ask_until(|| false, || false, Duration::from_millis(30)));
+    }
+
+    #[test]
+    fn a_quit_ends_the_wait_for_ports_in_use() {
+        let (_held, udp) = loopback_ports();
+        let addr = udp.local_addr().unwrap();
+        let status = Status::new();
+        let (tx, ended) = mpsc::channel();
+        thread::scope(|s| {
+            s.spawn(|| tx.send(bind_ports(addr, &status).map(|p| p.is_none())));
+            // Waiting, as the ports may come free.
+            assert!(ended.recv_timeout(Duration::from_millis(400)).is_err());
+            status.request_quit();
+            assert!(ended.recv_timeout(Duration::from_secs(5)).unwrap().unwrap());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_server_that_fails_to_start_ends_its_hub() {
+        use std::os::fd::OwnedFd;
+        let (listener, _udp) = loopback_ports();
+        // No socket: setting its timeout fails, with the hub running.
+        let udp = UdpSocket::from(OwnedFd::from(std::fs::File::open("/dev/null").unwrap()));
+        // Goes with the hub.
+        let (held, hub) = mpsc::channel::<()>();
+        let r = serve(
+            listener,
+            udp,
+            &single(),
+            Arc::default(),
+            Arc::default(),
+            move |_| {
+                let _ = &held;
+                Err(ServerError::Unsupported)
+            },
+            no_clipboard,
+        );
+        assert!(matches!(r, Err(ServerError::Io(_))), "{r:?}");
+        assert_eq!(
+            hub.recv_timeout(Duration::from_secs(5)),
+            Err(RecvTimeoutError::Disconnected)
         );
     }
 

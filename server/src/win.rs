@@ -6,7 +6,8 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -125,36 +126,71 @@ pub(crate) fn init_process() {
     }
 }
 
+/// How long [`WinCapture::stop`] tries to get [`WM_STOP`] through.
+const ASK_FOR: Duration = Duration::from_secs(2);
+
 struct WinCapture {
     thread_id: u32,
     thread: JoinHandle<()>,
+    /// Set for the thread to end at the next message it takes, whichever
+    /// that is: with its queue full, [`WM_STOP`] does not get in.
+    stop: Arc<AtomicBool>,
+    /// [`WM_STOP`] is in the thread's queue.
+    asked: AtomicBool,
+}
+
+impl WinCapture {
+    /// Posts [`WM_STOP`] unless it was posted before; whether it is posted.
+    fn ask(&self) -> bool {
+        self.stop.store(true, Ordering::Release);
+        if !self.asked.load(Ordering::Relaxed) {
+            // SAFETY: a plain call; it fails with the queue full, or once
+            // the thread ended.
+            let posted = unsafe { PostThreadMessageW(self.thread_id, WM_STOP, 0, 0) } != 0;
+            self.asked.store(posted, Ordering::Relaxed);
+        }
+        self.asked.load(Ordering::Relaxed)
+    }
 }
 
 impl Capture for WinCapture {
     fn ask_to_stop(&self) {
-        unsafe {
-            PostThreadMessageW(self.thread_id, WM_STOP, 0, 0);
-        }
+        self.ask();
     }
 
     /// It may wait for the Terminal Services once the input is let go of.
     fn stopped(&self) -> bool {
-        self.thread.is_finished()
+        let over = self.thread.is_finished();
+        if !over {
+            self.ask();
+        }
+        over
     }
 
     fn stop(self: Box<Self>) {
-        self.ask_to_stop();
-        let _ = self.thread.join();
+        let ended = || self.thread.is_finished();
+        if crate::ask_until(|| self.ask(), ended, ASK_FOR) {
+            let _ = self.thread.join();
+        } else {
+            log!("the input capture could not be asked to stop; it ends with its next message");
+        }
     }
 }
 
 pub(crate) fn start_capture(p: CaptureParams) -> Result<Box<dyn Capture>, ServerError> {
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let stop = Arc::new(AtomicBool::new(false));
+    let its = stop.clone();
     let thread = thread::Builder::new()
         .name("capture".into())
-        .spawn(move || capture_thread(p, ready_tx))?;
+        .spawn(move || capture_thread(p, &its, ready_tx))?;
     match ready_rx.recv() {
-        Ok(Ok(thread_id)) => Ok(Box::new(WinCapture { thread_id, thread })),
+        Ok(Ok(thread_id)) => Ok(Box::new(WinCapture {
+            thread_id,
+            thread,
+            stop,
+            asked: AtomicBool::new(false),
+        })),
         Ok(Err(e)) => {
             let _ = thread.join();
             Err(ServerError::Capture(e))
@@ -2033,7 +2069,11 @@ impl Drop for Resources {
     }
 }
 
-fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>) {
+fn capture_thread(
+    p: CaptureParams,
+    stop: &AtomicBool,
+    ready: mpsc::SyncSender<Result<u32, String>>,
+) {
     proto::prio::raise_current_thread("capture");
     let mut res = match Resources::new() {
         Ok(r) => r,
@@ -2102,6 +2142,9 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
     loop {
         let r = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
         if r == 0 || r == -1 || (msg.hwnd.is_null() && msg.message == WM_STOP) {
+            break;
+        }
+        if stop.load(Ordering::Acquire) {
             break;
         }
         if msg.hwnd.is_null() && msg.message == WM_REHOOK {

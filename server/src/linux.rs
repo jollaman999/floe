@@ -84,7 +84,9 @@ pub(crate) fn run(
         return Ok(());
     };
     let sessions = Arc::new(Sessions::new(first?, Arc::new(Backend::open)));
-    let (listener, udp) = crate::held_ports(cfg.listen)?;
+    let Some((listener, udp)) = crate::held_ports(cfg.listen, &status)? else {
+        return Ok(());
+    };
     log!("listening on {} (tcp+udp)", listener.local_addr()?);
     let (s1, s2) = (sessions.clone(), sessions);
     serve(

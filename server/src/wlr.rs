@@ -268,7 +268,9 @@ pub(crate) fn run(
     );
     drop((queue, globals, conn));
     let _running = Running::start();
-    let (listener, udp) = crate::held_ports(cfg.listen)?;
+    let Some((listener, udp)) = crate::held_ports(cfg.listen, &status)? else {
+        return Ok(());
+    };
     log!("listening on {} (tcp+udp)", listener.local_addr()?);
     serve(
         listener,

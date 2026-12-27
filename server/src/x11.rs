@@ -121,7 +121,9 @@ pub(crate) fn run(
     log!("X11 session: input capture through XInput 2 and grabs");
     log_monitors(&x.monitors());
     drop(x);
-    let (listener, udp) = crate::bind_ports(cfg.listen)?;
+    let Some((listener, udp)) = crate::bind_ports(cfg.listen, &status)? else {
+        return Ok(());
+    };
     log!("listening on {} (tcp+udp)", listener.local_addr()?);
     serve(
         listener,
