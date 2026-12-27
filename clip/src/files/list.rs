@@ -23,7 +23,8 @@ pub const PART_MAX: usize = 255;
 /// goes in parts of a frame each (`Msg::FileOfferMore`); this bounds what a
 /// receiver holds while they come.
 pub const OFFER_MAX: usize = 64 << 20;
-/// Deepest folder followed when listing.
+/// Deepest folder followed when listing, and taken in an offer: no Floe
+/// has ever offered a deeper one.
 pub const DEPTH_MAX: usize = 64;
 
 /// One entry of an offer: a file, or a folder when `dir`.
@@ -342,7 +343,8 @@ pub fn local_top_names(names: &[String]) -> Result<Vec<String>, NameFault> {
 /// The entries of a received offer, checked, named for a system of
 /// `rules`, and how many of them were renamed for it. Checked: names (see
 /// [`check_name`]), no repeats, at most [`MAX_ENTRIES`], sizes that add up
-/// within a `u64`, and every entry inside a folder listed before it. A name
+/// within a `u64`, no folder deeper than [`DEPTH_MAX`], and every entry
+/// inside a folder listed before it. A name
 /// the system cannot take (too long, or the same as another in its folder
 /// there) is cut short or gets a number (see [`Names::unique`]); what is in
 /// a renamed folder goes with it. How large a copy may be is up to the room
@@ -370,6 +372,9 @@ pub fn from_wire(files: &[(String, u64)], rules: Rules) -> Result<(Vec<Entry>, u
                 name: name.to_owned(),
                 size: *size,
             });
+        }
+        if dir && name.split('/').count() > DEPTH_MAX {
+            return Err(Fault::TooDeep(said(name).into()));
         }
         if !seen.insert(name) {
             return Err(Fault::Twice(name.to_owned()));
@@ -1042,6 +1047,35 @@ mod tests {
         assert_eq!(total_size(&big), u64::MAX);
         let many: Vec<(String, u64)> = (0..=MAX_ENTRIES).map(|i| (format!("f{i}"), 0)).collect();
         assert!(from_wire(&many, Rules::HERE).is_err());
+    }
+
+    #[test]
+    fn an_offer_goes_as_deep_as_a_listing_and_no_deeper() {
+        // Folders `depth` deep, one in the other, and a file in the last.
+        let offer = |depth: usize| -> Vec<(String, u64)> {
+            let mut files: Vec<(String, u64)> = (1..=depth)
+                .map(|n| (vec!["d"; n].join("/") + "/", 0))
+                .collect();
+            files.push((vec!["d"; depth].join("/") + "/f", 1));
+            files
+        };
+        let (got, _) = from_wire(&offer(DEPTH_MAX), Rules::HERE).unwrap();
+        assert_eq!(got.len(), DEPTH_MAX + 1);
+        assert!(matches!(
+            from_wire(&offer(DEPTH_MAX + 1), Rules::HERE),
+            Err(Fault::TooDeep(_))
+        ));
+
+        // The deepest that lists is taken; one more does not list.
+        let t = super::super::tests::TempDir::new("depth");
+        let top = t.path().join("d");
+        fs::create_dir_all(t.path().join(vec!["d"; DEPTH_MAX].join("/"))).unwrap();
+        let listed = expand(std::slice::from_ref(&top)).unwrap();
+        let wire: Vec<(String, u64)> = listed.iter().map(Entry::wire).collect();
+        assert_eq!(wire.len(), DEPTH_MAX);
+        assert_eq!(from_wire(&wire, Rules::HERE).unwrap().0.len(), DEPTH_MAX);
+        fs::create_dir_all(t.path().join(vec!["d"; DEPTH_MAX + 1].join("/"))).unwrap();
+        assert!(expand(&[top]).is_err());
     }
 
     #[test]
