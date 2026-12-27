@@ -8816,7 +8816,7 @@ fn install_update(
 ) {
     *state.lock().unwrap_or_else(|e| e.into_inner()) = UpdateState::Installing;
     let note = helper_note.clone();
-    run_update(state, ctx, move || match crate::update::install_held(&r) {
+    let running = run_update(state, ctx, move || match crate::update::install_held(&r) {
         Ok(()) => {
             // The input helper with it, as the update the notification
             // offers does: one Update for both.
@@ -8831,6 +8831,24 @@ fn install_update(
         }
         Err(e) => UpdateState::Failed(e),
     });
+    *UPDATING.lock().unwrap_or_else(|e| e.into_inner()) = Some(running);
+}
+
+/// The thread of the update a window here started last ([`install_update`]).
+static UPDATING: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> =
+    std::sync::Mutex::new(None);
+
+/// Waits, once the window is gone, for the update started in it: the process
+/// ending would break it off, before the running Floe starts again as the new
+/// one. `single`, the window's, goes first, so another can open meanwhile.
+fn finish_update(single: Option<Single>) {
+    let running = UPDATING.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let Some(running) = running.filter(|r| !r.is_finished()) else {
+        return;
+    };
+    eprintln!("floe: the window was closed during the update, which goes on");
+    drop(single);
+    let _ = running.join();
 }
 
 /// Looks for a newer release on a thread of its own, saying what it found
@@ -8848,13 +8866,13 @@ fn run_update(
     state: &std::sync::Arc<std::sync::Mutex<UpdateState>>,
     ctx: &egui::Context,
     job: impl FnOnce() -> UpdateState + Send + 'static,
-) {
+) -> std::thread::JoinHandle<()> {
     let (state, ctx) = (state.clone(), ctx.clone());
     std::thread::spawn(move || {
         let s = job();
         *state.lock().unwrap_or_else(|e| e.into_inner()) = s;
         ctx.request_repaint();
-    });
+    })
 }
 
 impl eframe::App for InfoApp {
@@ -9240,6 +9258,9 @@ pub fn run_info(display: Display) -> ExitCode {
         drawn.set(drawn.get() || opened.created);
         opened
     });
+    if let Some(app) = kept.borrow_mut().as_mut() {
+        finish_update(app.single.take());
+    }
     closed(&display, drawn.get(), true, r)
 }
 
@@ -9587,6 +9608,7 @@ fn run_settings(args: &[String], display: Display, start_when_ready: bool) -> Ex
     });
     if let Some(app) = kept.borrow_mut().as_mut() {
         app.wait_for_job();
+        finish_update(app.single.take());
     }
     closed(&display, drawn.get(), false, result)
 }
@@ -12883,6 +12905,20 @@ mod tests {
             opened_in_turn(vec![(Err("context lost"), true, false); 3]),
             (vec![Glow; 3], Err(vec!["context lost".into(); 3]))
         );
+    }
+
+    #[test]
+    fn an_update_goes_on_to_its_end_after_its_window_closed() {
+        let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let end = ended.clone();
+        *UPDATING.lock().unwrap() = Some(std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            end.store(true, std::sync::atomic::Ordering::Release);
+        }));
+        finish_update(None);
+        assert!(ended.load(std::sync::atomic::Ordering::Acquire));
+        // With none running it does not wait.
+        finish_update(None);
     }
 
     #[test]
