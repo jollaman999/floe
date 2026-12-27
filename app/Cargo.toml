@@ -36,7 +36,7 @@ tray = { path = "../tray" }
 # shader languages are left out of the program.
 eframe = { version = "0.38", default-features = false, features = ["wgpu_no_default_features"] }
 wgpu = { version = "30", default-features = false, features = ["dx12"] }
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Security",
