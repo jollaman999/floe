@@ -585,9 +585,10 @@ fn strip(
             ));
         }
         if let Some(Some(_)) = dots.get(i) {
-            // Next to the word, but not on the next one where they are close.
+            // Next to the word, but over its corner where that would be outside
+            // of its tab.
             let free = (part(i).right() - word.right()).max(0.0);
-            let close = (9.0 - 2.0 * free).clamp(0.0, 4.0);
+            let close = (1.0 + 2.0 * DOT - free).clamp(0.0, 6.0);
             let at = word.right_top() + vec2(1.0 + DOT - close, DOT - close * 0.75);
             let deep = body.half_at(at.x - rect.left()) - (at.y - rect.center().y).abs();
             let wet = (deep / DOT).clamp(0.0, 1.0);
@@ -889,8 +890,6 @@ impl Water {
 
 /// How many places along a drop its height is taken at.
 const POINTS: usize = 49;
-/// How many bands its colors are drawn in, from top to bottom.
-const BANDS: usize = 14;
 
 /// The shape of a drop, as high above its middle line as below it.
 struct Body {
@@ -941,7 +940,8 @@ impl Body {
 
     /// The water: `colors` from top to bottom, the light in it, and `clear`
     /// the part it loses of its colors when it is lifted. A mesh gets no soft
-    /// edge from egui, so the outermost pixel fades out here.
+    /// edge from egui, so the outermost pixel fades out here. The higher the
+    /// drop, the more bands its colors are drawn in.
     fn mesh(
         &self,
         origin: Pos2,
@@ -961,9 +961,12 @@ impl Body {
             } else {
                 mid.lerp_to_gamma(bottom, (part - 0.55) / 0.45)
             };
-            let far = ((pos2(x, y) - light) / reach).length();
-            let glow = glow.gamma_multiply((1.0 - far).max(0.0) * (0.7 + 0.3 * up));
-            body.gamma_multiply(1.0 - clear * up).blend(glow)
+            let body = body.gamma_multiply(1.0 - clear * up);
+            let far = ((pos2(x, y) - light) / reach).length_sq();
+            if far >= 1.0 {
+                return body;
+            }
+            body.blend(glow.gamma_multiply((1.0 - far.sqrt()) * (0.7 + 0.3 * up)))
         };
         let mut inner = self.moved(-pixel / 2.0);
         let outer = self.moved(pixel / 2.0);
@@ -971,19 +974,20 @@ impl Body {
         for p in &mut inner {
             p.0 = p.0.max(first).min(last.max(first));
         }
+        let bands = (high * 0.7).clamp(8.0, 14.0) as usize;
         let mut mesh = Mesh::default();
-        mesh.reserve_vertices(POINTS * (BANDS + 3));
-        mesh.reserve_triangles((POINTS - 1) * (BANDS + 2) * 2);
+        mesh.reserve_vertices(POINTS * (bands + 3));
+        mesh.reserve_triangles((POINTS - 1) * (bands + 2) * 2);
         let zero = origin + vec2(0.0, self.y);
         for ((x, h), (ox, oh)) in inner.into_iter().zip(outer) {
             mesh.colored_vertex(zero + vec2(ox, -oh), Color32::TRANSPARENT);
-            for band in 0..=BANDS {
-                let y = h * (2.0 * band as f32 / BANDS as f32 - 1.0);
+            for band in 0..=bands {
+                let y = h * (2.0 * band as f32 / bands as f32 - 1.0);
                 mesh.colored_vertex(zero + vec2(x, y), color(x, y));
             }
             mesh.colored_vertex(zero + vec2(ox, oh), Color32::TRANSPARENT);
         }
-        weave(&mut mesh, POINTS, BANDS + 3, false);
+        weave(&mut mesh, POINTS, bands + 3, false);
         Shape::mesh(mesh)
     }
 
@@ -1024,6 +1028,7 @@ impl Body {
 /// Joins `lines` of `each` vertices to a surface, the last line to the first
 /// one with `closed`.
 fn weave(mesh: &mut Mesh, lines: usize, each: usize, closed: bool) {
+    mesh.reserve_triangles(2 * lines * each);
     let (lines, each) = (lines as u32, each as u32);
     for i in 0..if closed { lines } else { lines - 1 } {
         let (a, b) = (i * each, (i + 1) % lines * each);
@@ -1065,7 +1070,7 @@ fn through(
         let mut mesh = Mesh::default();
         // Each letter is a rectangle: left top, right top, left bottom,
         // right bottom.
-        for letter in letters.vertices.chunks_exact(4) {
+        for letter in letters.vertices.as_chunks::<4>().0 {
             let grow = |p: Pos2| about + (from + p.to_vec2() - about) * scale;
             let place = Rect::from_min_max(grow(letter[0].pos), grow(letter[3].pos));
             let uv = Rect::from_min_max(letter[0].uv, letter[3].uv);
