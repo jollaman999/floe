@@ -37,6 +37,52 @@ pub(crate) fn part_mark(dir: &Path) -> PathBuf {
     dir.with_extension("part")
 }
 
+/// What makes a folder for this user alone (0700 on Unix).
+fn private_dir() -> fs::DirBuilder {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut b = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b
+}
+
+/// Makes the folder `root` copies are received into, if it is not there,
+/// for this user alone ([`private_dir`]), and [`narrow_root`]s one that is.
+/// What is received keeps the permissions of any new file: pasted or moved
+/// out of there, it is as if made where it lands.
+pub(crate) fn make_root(root: &Path) -> io::Result<()> {
+    private_dir().recursive(true).create(root)?;
+    narrow_root(root);
+    Ok(())
+}
+
+/// Takes the folder `root` copies are received into, and Floe's own above
+/// it, from everyone but this user (0700 on Unix), as an earlier Floe made
+/// them open to others. A link is left as it is, where it leads being the
+/// user's choice; one that cannot be changed is told once.
+pub(crate) fn narrow_root(root: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        static TOLD: std::sync::Once = std::sync::Once::new();
+        let floe = root.parent().filter(|p| p.ends_with("floe"));
+        for dir in floe.into_iter().chain([root]) {
+            let open = fs::symlink_metadata(dir)
+                .is_ok_and(|m| m.is_dir() && m.permissions().mode() & 0o077 != 0);
+            if open && let Err(e) = fs::set_permissions(dir, fs::Permissions::from_mode(0o700)) {
+                TOLD.call_once(|| {
+                    eprintln!(
+                        "clip: files: {} stays open to other users: {e}",
+                        dir.display()
+                    );
+                });
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = root;
+}
+
 /// Where entry `name` goes under `dir`.
 fn target(dir: &Path, name: &str) -> PathBuf {
     let mut p = dir.to_path_buf();
@@ -539,12 +585,12 @@ impl Incoming {
         let (entries, renamed) = list::from_wire(files, list::Rules::HERE)?;
         let dir = root.join(dir_name(id));
         let made = (|| -> io::Result<()> {
-            fs::create_dir_all(root)?;
+            make_root(root)?;
             fs::write(part_mark(&dir), mark_text())?;
             if dir.exists() {
                 fs::remove_dir_all(&dir)?;
             }
-            fs::create_dir(&dir)?;
+            private_dir().create(&dir)?;
             for e in entries.iter().filter(|e| e.dir) {
                 fs::create_dir(target(&dir, &e.name))?;
             }
@@ -1078,6 +1124,50 @@ mod tests {
             assert_eq!(&fs::read(target(&dir, n)).unwrap(), data, "{n}");
         }
         assert!(dir.join("d/hollow").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copies_land_where_only_this_user_looks_with_the_permissions_of_new_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let widen = |p: &Path| fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+        let t = TempDir::new("private");
+        widen(t.path());
+        let (paths, _) = sample(&t.path().join("src"));
+        let (msgs, _) = sent(&list::expand(&paths).unwrap(), 7);
+        let floe = t.path().join("floe");
+        let root = floe.join("incoming");
+        let dir = root.join(dir_name(7));
+        receive(&root, &msgs).unwrap();
+        assert_eq!([&floe, &root, &dir].map(|p| mode(p)), [0o700; 3]);
+        // The copy itself is as anything made here is: a file manager gives
+        // what it pastes the permissions it finds.
+        fs::create_dir(t.path().join("plain")).unwrap();
+        fs::write(t.path().join("plain.txt"), b"x").unwrap();
+        assert_eq!(mode(&dir.join("d")), mode(&t.path().join("plain")));
+        assert_eq!(mode(&dir.join("a.txt")), mode(&t.path().join("plain.txt")));
+
+        // Those an earlier Floe made: narrowed by the next copy, and as the
+        // program starts.
+        for p in [&floe, &root, &dir] {
+            widen(p);
+        }
+        receive(&root, &msgs).unwrap();
+        assert_eq!([&floe, &root, &dir].map(|p| mode(p)), [0o700; 3]);
+        widen(&floe);
+        widen(&root);
+        super::super::clean_stale(&root, super::super::STALE_AFTER);
+        assert_eq!([&floe, &root].map(|p| mode(p)), [0o700; 2]);
+        // Not a folder of another name above, nor where a link leads.
+        assert_eq!(mode(t.path()), 0o755);
+        let (real, linked) = (t.path().join("real"), t.path().join("linked"));
+        fs::create_dir(&real).unwrap();
+        widen(&real);
+        std::os::unix::fs::symlink(&real, &linked).unwrap();
+        receive(&linked, &msgs).unwrap();
+        assert_eq!(mode(&real), 0o755);
+        assert_eq!(mode(&real.join(dir_name(7))), 0o700);
     }
 
     #[test]

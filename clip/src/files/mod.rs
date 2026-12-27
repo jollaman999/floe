@@ -263,6 +263,7 @@ pub fn clean_stale(root: &Path, age: Duration) {
         .swap(false, Ordering::AcqRel)
         .then(this_computer)
         .flatten();
+    transfer::narrow_root(root);
     clean(root, age, here);
 }
 
@@ -1061,7 +1062,7 @@ impl Shared {
             .ok_or(Reason::Failed(Fault::SizeOverflow))?;
         let (free, limit) = self.room();
         let root = || self.root.clone();
-        fs::create_dir_all(&self.root)
+        transfer::make_root(&self.root)
             .map_err(|e| Reason::Failed(Fault::Making(root(), e.to_string())))?;
         let free = free(&self.root)
             .map_err(|e| Reason::Failed(Fault::FreeSpace(root(), e.to_string())))?;
