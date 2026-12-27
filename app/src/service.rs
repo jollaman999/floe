@@ -1267,7 +1267,13 @@ mod win {
             let exe = proto::exe::current_exe().map_err(|e| e.to_string())?;
             let program = fs::read(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
             stop_service()?;
-            put_program(&program)?;
+            if let Err(e) = put_program(&program) {
+                // The program from before is still there: it goes on.
+                return Err(match start_service() {
+                    Ok(()) => e,
+                    Err(again) => format!("{e}; starting the helper again: {again}"),
+                });
+            }
             describe_registered();
             log(format!("updated to Floe {OWN_VERSION}"));
             let from = log_len();
