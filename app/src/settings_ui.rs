@@ -152,6 +152,52 @@ enum Ask {
     Update,
 }
 
+/// What is looked at now and then on a thread of its own, as it takes a
+/// program run and waited for: what it was last is shown meanwhile.
+#[derive(Default)]
+struct Looked<V> {
+    /// When it was last looked at.
+    at: Option<Instant>,
+    /// Looked at now.
+    coming: Option<std::sync::mpsc::Receiver<V>>,
+    was: Option<V>,
+}
+
+impl<V: Copy + Send + 'static> Looked<V> {
+    /// What `look` said last, `None` before it first did; run again `every`
+    /// so often, and not while it still runs. `ctx` is drawn again once it
+    /// said.
+    fn every(
+        &mut self,
+        every: Duration,
+        ctx: &egui::Context,
+        look: impl FnOnce() -> V + Send + 'static,
+    ) -> Option<V> {
+        use std::sync::mpsc::TryRecvError;
+        if let Some(coming) = &self.coming {
+            match coming.try_recv() {
+                Err(TryRecvError::Empty) => return self.was,
+                Ok(v) => self.was = Some(v),
+                Err(TryRecvError::Disconnected) => {}
+            }
+            self.coming = None;
+        }
+        if self.at.is_none_or(|at| at.elapsed() >= every) {
+            self.at = Some(Instant::now());
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ctx = ctx.clone();
+            let started = std::thread::Builder::new()
+                .name("look".into())
+                .spawn(move || {
+                    let _ = tx.send(look());
+                    ctx.request_repaint();
+                });
+            self.coming = started.is_ok().then_some(rx);
+        }
+        self.was
+    }
+}
+
 /// What a thread of its own ([`SettingsApp::start_job`]) did for a button
 /// that waits: for administrator approval, or for the running one to quit.
 enum Did {
@@ -4988,9 +5034,9 @@ pub struct SettingsApp {
     close_after_job: bool,
     /// The input helper as last looked at (Windows client).
     helper: Option<(Instant, crate::service::State)>,
-    /// When the macOS firewall was last looked at for a server, and whether
-    /// it blocks all incoming connections then.
-    walled: Option<(Instant, bool)>,
+    /// Whether the macOS firewall blocks all incoming connections, looked
+    /// at for a server.
+    walled: Looked<bool>,
     /// What waits for the user's word, as it would cut off this many file
     /// copies in progress.
     asking: Option<(Ask, usize)>,
@@ -5183,7 +5229,7 @@ impl SettingsApp {
             job: None,
             close_after_job: false,
             helper: None,
-            walled: None,
+            walled: Looked::default(),
             asking: None,
             cut_ok: false,
             show_secret: false,
@@ -7008,16 +7054,13 @@ impl SettingsApp {
             ),
         };
         let helper = crate::service::available();
-        let walled = self.form.role == Role::Server && {
-            if self
-                .walled
-                .as_ref()
-                .is_none_or(|(at, _)| at.elapsed() >= FIREWALL_CHECK_EVERY)
-            {
-                self.walled = Some((Instant::now(), crate::install::mac_firewall_blocks_all()));
-            }
-            self.walled.is_some_and(|(_, w)| w)
-        };
+        let walled = cfg!(target_os = "macos")
+            && self.form.role == Role::Server
+            && self.walled.every(
+                FIREWALL_CHECK_EVERY,
+                ui.ctx(),
+                crate::install::mac_firewall_blocks_all,
+            ) == Some(true);
         let busy = self.job.is_some();
         let mut install = false;
         let mut uninstall = false;
@@ -11049,6 +11092,30 @@ mod tests {
         remove(&path, &dir);
         assert_eq!(declined, (true, Some(true)));
         assert_eq!(off, (false, Some(false)));
+    }
+
+    #[test]
+    fn what_takes_a_while_to_look_at_is_not_waited_for() {
+        let ctx = egui::Context::default();
+        let mut l = Looked::default();
+        let (answer, answered) = std::sync::mpsc::channel::<()>();
+        let first = l.every(Duration::ZERO, &ctx, move || {
+            let _ = answered.recv();
+            1
+        });
+        // Not again while that goes on.
+        let second = l.every(Duration::ZERO, &ctx, || 2);
+        answer.send(()).unwrap();
+        let end = Instant::now() + Duration::from_secs(30);
+        let mut got = None;
+        while got.is_none() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+            got = l.every(Duration::from_secs(3600), &ctx, || 3);
+        }
+        // Nor before it is due.
+        let kept = l.every(Duration::from_secs(3600), &ctx, || 4);
+        assert_eq!((first, second, got, kept), (None, None, Some(1), Some(1)));
+        assert!(l.coming.is_none());
     }
 
     #[test]
