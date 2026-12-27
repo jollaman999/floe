@@ -48,6 +48,7 @@ macro_rules! log {
 }
 
 mod cliplink;
+mod crossing;
 mod drag;
 #[cfg(target_os = "linux")]
 mod drag_escape;
@@ -82,6 +83,7 @@ mod x11;
 #[cfg(target_os = "macos")]
 pub use dnd::source_mac::pump_main;
 
+pub use crossing::set_crossing;
 pub use dnd::Side;
 pub use edge::Align;
 pub use layout::Placement;
@@ -110,16 +112,6 @@ pub struct ServerConfig {
     pub identity: Arc<Identity>,
     /// Where each client screen sits.
     pub clients: Vec<Placement>,
-}
-
-static CROSSING: Mutex<proto::Crossing> = Mutex::new(proto::Crossing {
-    cross: proto::Cross::Free,
-    next_screen: None,
-});
-
-/// How the cursor goes from screen to screen from now on.
-pub fn set_crossing(to: proto::Crossing) {
-    *CROSSING.lock().unwrap_or_else(|e| e.into_inner()) = to;
 }
 
 #[derive(Debug)]

@@ -2,14 +2,17 @@
 //! which client screen the cursor is on and what is sent to it.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use proto::{BUTTON_FORWARD, BUTTON_LEFT, Frac, HelperNote, Msg, SUBPIXELS};
+use proto::{
+    BUTTON_FORWARD, BUTTON_LEFT, Combo, Cross, Crossing, Frac, HelperNote, Mods, Msg, SUBPIXELS,
+};
 
 use crate::Side;
+use crate::crossing;
 use crate::drag::{DragState, RemoteDrag};
-use crate::edge::{self, Border, Size, Step};
+use crate::edge::{self, Border, Rect, Size, Step};
 use crate::keymap;
 use crate::layout::{self, Entry, Hop, Live, Piece, Plan, Present, Root};
 use crate::session_lock;
@@ -18,6 +21,8 @@ use crate::session_lock;
 pub enum LeaveReason {
     Edge,
     ScrollLock,
+    /// The hotkey to the next screen, on the last one.
+    Hotkey,
     /// The client the cursor was on went away.
     Gone,
     /// The capture is stopping (quit, or the session ended).
@@ -177,6 +182,70 @@ pub struct Engine {
     /// The input is to go to the client's other connection once no button
     /// is held (see [`Engine::check_live`]).
     waits: bool,
+    /// How the cursor goes from screen to screen (see `crossing`): read only
+    /// at a border and for keys, not for each move.
+    crossing: &'static AtomicU64,
+    /// The keys down, seen here or not swallowed: bit `n` for the evdev code
+    /// `n` (see [`key_bit`]).
+    down: u128,
+    /// Those of `down` that let the cursor go over from the server: they do
+    /// not go to the client, and their releases go on to the server's own
+    /// system, which saw them go down.
+    muted: u128,
+    /// The key that completed the hotkey, while down: neither the client nor
+    /// the server's own system gets it.
+    hot: Option<u32>,
+    /// Asks the system whether a key is down while the cursor is on the
+    /// server, where it can tell (see [`Engine::with_key_state`]).
+    key_state: Option<fn(u32) -> Option<bool>>,
+    /// The server's monitors, for the hotkey (see [`Engine::set_monitors`]).
+    monitors: Vec<Rect>,
+    /// See [`Engine::take_lone_modifier`].
+    lone_modifier: bool,
+}
+
+/// The evdev codes of the modifier keys, left and right, by kind.
+pub(crate) const MODIFIERS: [(Mods, [u32; 2]); 4] = [
+    (Mods::CTRL, [29, 97]),
+    (Mods::ALT, [56, 100]),
+    (Mods::SHIFT, [42, 54]),
+    (Mods::META, [125, 126]),
+];
+
+/// The bit of the evdev code `code` in [`Engine::down`]; none for the codes
+/// past it, which no [`Combo`] has.
+pub(crate) fn key_bit(code: u32) -> u128 {
+    1u128.checked_shl(code).unwrap_or(0)
+}
+
+fn pair_bits(pair: [u32; 2]) -> u128 {
+    key_bit(pair[0]) | key_bit(pair[1])
+}
+
+/// Every key of the kinds in `mods`.
+fn mods_bits(mods: Mods) -> u128 {
+    MODIFIERS
+        .iter()
+        .filter(|(m, _)| mods.has(*m))
+        .fold(0, |bits, (_, pair)| bits | pair_bits(*pair))
+}
+
+/// The kinds of modifier among the keys `down`.
+fn mods_of(down: u128) -> Mods {
+    MODIFIERS
+        .iter()
+        .filter(|(_, pair)| down & pair_bits(*pair) != 0)
+        .fold(Mods::NONE, |mods, (m, _)| mods.with(*m))
+}
+
+/// Every key `c` may be held with.
+fn combo_bits(c: Combo) -> u128 {
+    mods_bits(c.mods) | c.key.map_or(0, key_bit)
+}
+
+/// The middle of `r`.
+fn middle(r: Rect) -> (i32, i32) {
+    (r.left + r.width() / 2, r.top + r.height() / 2)
 }
 
 /// Whether the input went to another desktop than the capture's (Ctrl+Alt+Del,
@@ -366,6 +435,13 @@ impl Engine {
             remainder: (0, 0),
             lock: &session_lock::LOCKED,
             waits: false,
+            crossing: &crossing::CROSSING,
+            down: 0,
+            muted: 0,
+            hot: None,
+            key_state: None,
+            monitors: Vec::new(),
+            lone_modifier: false,
         }
     }
 
@@ -382,6 +458,277 @@ impl Engine {
     pub(crate) fn with_remote_drag(mut self, remote: Arc<RemoteDrag>) -> Self {
         self.remote = remote;
         self
+    }
+
+    /// Has `state` say whether the key of an evdev code is down, `None` when
+    /// it cannot tell, while the cursor is on the server: for a capture that
+    /// may miss keys there.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn with_key_state(mut self, state: fn(u32) -> Option<bool>) -> Self {
+        self.key_state = Some(state);
+        self
+    }
+
+    /// The server's monitors, numbered as `server_monitor` counts them, in
+    /// the coordinates of the local cursor. Without them the hotkey does not
+    /// take the cursor from the server.
+    pub fn set_monitors(&mut self, monitors: &[Rect]) {
+        if self.monitors != monitors {
+            self.monitors = monitors.to_vec();
+        }
+    }
+
+    /// How the cursor goes from screen to screen now.
+    pub fn crossing(&self) -> Crossing {
+        crossing::unpack(self.crossing.load(Ordering::Relaxed))
+    }
+
+    /// Of the keys `which`, those in `down` are down ([`key_bit`]), told
+    /// apart from their events: for a capture that may miss some.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub fn sync_keys(&mut self, which: u128, down: u128) {
+        self.down = self.down & !which | down & which;
+        self.muted &= self.down;
+    }
+
+    /// The modifiers down are `mods`, told by the system without which key
+    /// of each kind it is.
+    #[cfg(any(target_os = "linux", test))]
+    pub fn sync_mods(&mut self, mods: Mods) {
+        for (m, pair) in MODIFIERS {
+            if !mods.has(m) {
+                self.down &= !pair_bits(pair);
+            } else if self.down & pair_bits(pair) == 0 {
+                self.down |= key_bit(pair[0]);
+            }
+        }
+        self.muted &= self.down;
+    }
+
+    /// The key of `code` is up. When it was not known to be down, the other
+    /// one of its kind was taken for it ([`Engine::sync_mods`]).
+    fn released(&mut self, code: u32) {
+        let bit = key_bit(code);
+        self.down &= !match Mods::of_key(code) {
+            Some(kind) if self.down & bit == 0 => mods_bits(kind),
+            _ => bit,
+        };
+        self.muted &= self.down;
+    }
+
+    /// Whether every key of `c` is down; others may be too.
+    fn holds(&mut self, c: Combo) -> bool {
+        self.ask_keys(combo_bits(c));
+        mods_of(self.down).has(c.mods) && c.key.is_none_or(|k| self.down & key_bit(k) != 0)
+    }
+
+    /// Takes from the system which of `keys` are down, where it can tell.
+    fn ask_keys(&mut self, keys: u128) {
+        let Some(state) = self.key_state.filter(|_| !self.is_remote()) else {
+            return;
+        };
+        for code in (0..128).filter(|c| keys & key_bit(*c) != 0) {
+            match state(code) {
+                Some(true) => self.down |= key_bit(code),
+                Some(false) => self.down &= !key_bit(code),
+                None => {}
+            }
+        }
+    }
+
+    /// Whether the cursor may go over from the server at a border now.
+    fn may_cross(&mut self) -> bool {
+        match self.crossing().cross {
+            Cross::Free => true,
+            Cross::Held(keys) => self.holds(keys),
+            Cross::HotkeyOnly => false,
+        }
+    }
+
+    /// The cursor went over from the server with `keys` held for it.
+    fn mute(&mut self, keys: Option<Combo>) {
+        self.muted = keys.map_or(0, |c| self.down & combo_bits(c));
+        self.lone_modifier |= self.muted & mods_bits(Mods::ALT.with(Mods::META)) != 0;
+    }
+
+    /// The cursor went over to a client with Alt or the Windows key held for
+    /// it, since the last call: its release alone, which the server's own
+    /// system gets, may open a menu there.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn take_lone_modifier(&mut self) -> bool {
+        std::mem::take(&mut self.lone_modifier)
+    }
+
+    /// Follows the key of `code` and does what the hotkey says. Returns
+    /// whether to swallow it when it has to go no further here: one of the
+    /// hotkey, or one held for the cursor to go over.
+    fn on_combo_key(&mut self, code: u32, down: bool, out: &mut Vec<Out>) -> Option<bool> {
+        let bit = key_bit(code);
+        let repeat = self.down & bit != 0;
+        let muted = self.muted & bit != 0;
+        if down {
+            self.down |= bit;
+        } else {
+            self.released(code);
+        }
+        if self.hot == Some(code) {
+            if !down {
+                self.hot = None;
+            }
+            return Some(true);
+        }
+        if muted {
+            // The release goes on to the system that saw the press.
+            return Some(down);
+        }
+        if !down || repeat {
+            return None;
+        }
+        let hotkey = self.crossing().next_screen?;
+        if hotkey.key != Some(code) {
+            return None;
+        }
+        self.ask_keys(MODIFIERS.iter().fold(0, |b, (_, p)| b | pair_bits(*p)));
+        if mods_of(self.down) != hotkey.mods {
+            return None;
+        }
+        // On a client it goes nowhere, also when the cursor cannot go now.
+        let remote = self.is_remote();
+        if !self.next_screen(out) && !remote {
+            return None;
+        }
+        self.hot = Some(code);
+        Some(true)
+    }
+
+    /// Takes the cursor to the middle of the next connected client's screen,
+    /// in the order they are placed, and from the last one to the middle of
+    /// the server's. Not while a button is held or the server's session is
+    /// locked. Returns whether it went.
+    pub fn next_screen(&mut self, out: &mut Vec<Out>) -> bool {
+        self.check_live(out);
+        let dragging = self.drag.as_ref().is_some_and(|d| d.file_drag());
+        if self.locked()
+            || (self.local_buttons | self.held_buttons | self.orphan_buttons) != 0
+            || dragging
+        {
+            return false;
+        }
+        let from = match self.mode {
+            Mode::Local => 0,
+            Mode::Remote(r) => r.slot + 1,
+        };
+        let next = (from..self.plan.len())
+            .find_map(|slot| Some((slot, self.seen.1.get(slot).copied().flatten()?)));
+        match (self.mode, next) {
+            (Mode::Local, None) => false,
+            (Mode::Remote(r), None) => {
+                self.leave_to(LeaveReason::Hotkey, middle(r.border.monitor), out);
+                true
+            }
+            (Mode::Local, Some((slot, there))) => {
+                let Some(r) = self.placed_at(slot, there) else {
+                    return false;
+                };
+                self.mode = Mode::Remote(r);
+                self.late_drag = None;
+                self.sink_dropped = 0;
+                out.push(Out::Target(r.id));
+                out.push(Out::Entered {
+                    client: r.v,
+                    server: r.pin,
+                });
+                self.remote.set_on(Some(r.id));
+                if let Some(d) = &self.drag {
+                    d.set_away(true);
+                }
+                let mods = self.crossing().next_screen.map(|c| c.mods);
+                self.mute(mods.map(|mods| Combo { mods, key: None }));
+                true
+            }
+            (Mode::Remote(old), Some((slot, there))) => {
+                let Some(mut r) = self.placed_at(slot, there) else {
+                    return false;
+                };
+                // Back at a border it still goes to where it left from.
+                if r.root == old.root {
+                    (r.pin, r.border, r.root_side) = (old.pin, old.border, old.root_side);
+                }
+                self.late_drag = None;
+                self.release_held(true, out);
+                out.push(Out::Send(Msg::Leave));
+                out.push(Out::Target(r.id));
+                out.push(Out::Send(Msg::Enter { x: r.v.0, y: r.v.1 }));
+                self.remote.set_on(Some(r.id));
+                self.mode = Mode::Remote(r);
+                true
+            }
+        }
+    }
+
+    /// The cursor in the middle of the client `there` in `slot`, as if it
+    /// had gone there from the middle of the server's border that leads to
+    /// it; none while the server's monitors are not known.
+    fn placed_at(&self, slot: usize, there: Present) -> Option<Remote> {
+        let mut root = slot;
+        while let Some(up) = self.plan.parent(root) {
+            root = up;
+        }
+        let near = self.seen.1.get(root).copied().flatten().unwrap_or(there);
+        let (piece, v) = self.middle_of(slot, there);
+        let (root_piece, root_v) = self.middle_of(root, near);
+        let p = &self.plan.placements()[root];
+        let root_side = root_piece.map_or(p.side, |piece| piece.door.opposite());
+        let desk = crate::mac_logic::desktop(&self.monitors)?;
+        let border = match p.server_monitor.and_then(|n| self.monitors.get(n)) {
+            Some(&m) => Border {
+                monitor: m,
+                desk: m,
+            },
+            None => Border {
+                monitor: *self.monitors.iter().find(|m| match root_side {
+                    Side::Left => m.left == desk.left,
+                    Side::Right => m.right == desk.right,
+                    Side::Top => m.top == desk.top,
+                    Side::Bottom => m.bottom == desk.bottom,
+                })?,
+                desk,
+            },
+        };
+        let m = border.monitor;
+        let (x, y) = middle(m);
+        let pin = match root_side {
+            Side::Left => (m.left, y),
+            Side::Right => (m.right - 1, y),
+            Side::Top => (x, m.top),
+            Side::Bottom => (x, m.bottom - 1),
+        };
+        Some(Remote {
+            slot,
+            id: there.id,
+            size: there.size,
+            v,
+            frac: (0, 0),
+            pin,
+            border,
+            root,
+            root_size: near.size,
+            root_v,
+            root_side,
+            piece,
+            root_piece,
+        })
+    }
+
+    /// The middle of the screen of the client `there` in `slot`: of its first
+    /// monitor when it has several, as the middle of them all may be on a
+    /// seam or on none.
+    fn middle_of(&self, slot: usize, there: Present) -> (Option<Piece>, (i32, i32)) {
+        let v = match there.monitors.list() {
+            [m, _, ..] => (m.x + m.w as i32 / 2, m.y + m.h as i32 / 2),
+            _ => (there.size.w / 2, there.size.h / 2),
+        };
+        self.piece_at(slot, v)
     }
 
     /// Display scale in percent of the screen the moves for
@@ -486,7 +833,7 @@ impl Engine {
         if generation != self.seen.0 {
             self.take_live(generation);
         }
-        hits.iter().any(|hit| self.entry_point(hit).is_some())
+        hits.iter().any(|hit| self.entry_point(hit).is_some()) && self.may_cross()
     }
 
     /// Takes `live` as it is now, at `generation`.
@@ -637,6 +984,9 @@ impl Engine {
         if self.local_buttons & !sinking != 0 && !file_drag {
             return false;
         }
+        if !self.may_cross() {
+            return false;
+        }
         for hit in hits {
             let Some((v, pin, present, piece)) = self.entry_point(hit) else {
                 continue;
@@ -675,6 +1025,10 @@ impl Engine {
             out.push(Out::Entered {
                 client: v,
                 server: pin,
+            });
+            self.mute(match self.crossing().cross {
+                Cross::Held(keys) => Some(keys),
+                _ => None,
             });
             self.remote.set_on(Some(id));
             if let Some(d) = &self.drag {
@@ -910,6 +1264,11 @@ impl Engine {
             Some(piece) if side == piece.door => Hop::Server,
             piece => layout::hop(&self.plan, &self.seen.1, r.slot, side, at, piece.is_some()),
         };
+        let hop = if self.may_hop(r.slot, hop) {
+            hop
+        } else {
+            Hop::Stay
+        };
         let mut next = match hop {
             Hop::Stay => {
                 if at != r.v || past(at) != r.frac {
@@ -1037,6 +1396,20 @@ impl Engine {
         }
     }
 
+    /// Whether the cursor may go by `hop` at a border of the client in
+    /// `slot`. To the server no key has to be held. With only the hotkey to
+    /// move it and none set, it still goes back: nothing else would bring it.
+    fn may_hop(&mut self, slot: usize, hop: Hop) -> bool {
+        let c = self.crossing();
+        match (c.cross, hop) {
+            (_, Hop::Stay) | (Cross::Free, _) | (Cross::Held(_), Hop::Server) => true,
+            (Cross::Held(keys), Hop::Client { .. }) => self.holds(keys),
+            (Cross::HotkeyOnly, _) if c.next_screen.is_some() => false,
+            (Cross::HotkeyOnly, Hop::Server) => true,
+            (Cross::HotkeyOnly, Hop::Client { slot: to, .. }) => self.plan.parent(slot) == Some(to),
+        }
+    }
+
     fn moved(&mut self, mut r: Remote, to: (i32, i32), frac: Frac, out: &mut Vec<Out>) {
         r.v = to;
         r.frac = frac;
@@ -1057,6 +1430,12 @@ impl Engine {
         out: &mut Vec<Out>,
     ) -> bool {
         self.check_live(out);
+        if !keymap::is_fake_shift(scan, extended)
+            && let Some(code) = keymap::to_evdev(vk, scan, extended)
+            && let Some(swallow) = self.on_combo_key(code, down, out)
+        {
+            return swallow;
+        }
         if !self.is_remote() {
             return false;
         }
@@ -1112,6 +1491,9 @@ impl Engine {
     #[cfg(any(not(windows), test))]
     pub fn on_evdev_key(&mut self, code: u32, down: bool, out: &mut Vec<Out>) -> bool {
         self.check_live(out);
+        if let Some(swallow) = self.on_combo_key(code, down, out) {
+            return swallow;
+        }
         if !self.is_remote() {
             return false;
         }
@@ -1294,6 +1676,9 @@ impl Engine {
     /// either: one that went unseen would swallow the key's next press.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn let_go_unseen(&mut self, out: &mut Vec<Out>) -> bool {
+        self.down = 0;
+        self.muted = 0;
+        self.hot = None;
         if !self.is_remote() {
             return false;
         }
@@ -1325,23 +1710,25 @@ impl Engine {
     }
 
     fn leave(&mut self, reason: LeaveReason, out: &mut Vec<Out>) {
-        let Mode::Remote(r) = self.mode else {
-            return;
-        };
+        if let Mode::Remote(r) = self.mode {
+            self.leave_to(reason, self.return_point(&r), out);
+        }
+    }
+
+    /// Leaves remote mode, with the local cursor put at `warp`.
+    fn leave_to(&mut self, reason: LeaveReason, warp: (i32, i32), out: &mut Vec<Out>) {
         self.late_drag = None;
         self.cancel_carried(out);
         self.release_held(false, out);
         self.orphan_keys.clear();
         self.orphan_buttons = 0;
+        self.muted = 0;
         self.mode = Mode::Local;
         self.remote.set_on(None);
         if let Some(d) = &self.drag {
             d.set_away(false);
         }
-        out.push(Out::Left {
-            reason,
-            warp: self.return_point(&r),
-        });
+        out.push(Out::Left { reason, warp });
     }
 
     /// Where the local cursor goes back to from `r`: next to where it is on
@@ -4372,5 +4759,437 @@ pub(crate) mod tests {
         e.on_raw_motion(1, 0, &mut out);
         assert!(!e.is_remote(), "{out:?}");
         assert_eq!(edge_left(&out).map(|w| w.0), Some(1917));
+    }
+
+    /// Has `e` cross as `c` says, and returns where to change it later.
+    fn cross_by(e: &mut Engine, c: Crossing) -> &'static AtomicU64 {
+        let at: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(crossing::pack(c))));
+        e.crossing = at;
+        e.set_monitors(&[MON]);
+        at
+    }
+
+    fn combo(s: &str) -> Combo {
+        s.parse().unwrap()
+    }
+
+    fn held(keys: &str) -> Crossing {
+        Crossing {
+            cross: Cross::Held(combo(keys)),
+            next_screen: None,
+        }
+    }
+
+    fn hotkey(cross: Cross) -> Crossing {
+        Crossing {
+            cross,
+            next_screen: Some(combo("ctrl+alt+right")),
+        }
+    }
+
+    const CTRL: u32 = 29;
+    const ALT: u32 = 56;
+    const RIGHT_KEY: u32 = 106;
+    const SPACE: u32 = 57;
+    const KEY_A: u32 = 30;
+
+    fn key(code: u32, down: bool) -> Out {
+        Out::Send(Msg::Key { code, down })
+    }
+
+    /// Presses the hotkey's modifiers, then its key; whether that one was
+    /// swallowed.
+    fn press_hotkey(e: &mut Engine, out: &mut Vec<Out>) -> bool {
+        e.on_evdev_key(CTRL, true, out);
+        e.on_evdev_key(ALT, true, out);
+        e.on_evdev_key(RIGHT_KEY, true, out)
+    }
+
+    fn release_hotkey(e: &mut Engine, out: &mut Vec<Out>) {
+        for code in [RIGHT_KEY, ALT, CTRL] {
+            e.on_evdev_key(code, false, out);
+        }
+    }
+
+    fn keys_sent(out: &[Out]) -> Vec<(u32, bool)> {
+        out.iter()
+            .filter_map(|o| match o {
+                Out::Send(Msg::Key { code, down }) => Some((*code, *down)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn held_keys_let_the_cursor_go_over_and_do_not_go_with_it() {
+        for keys in ["ctrl", "ctrl+space"] {
+            let mut e = single(RIGHT, CLIENT);
+            cross_by(&mut e, held(keys));
+            let mut out = Vec::new();
+            assert!(!e.would_enter(&hit(1919, 540)));
+            assert!(!e.on_local_move(&hit(1919, 540), &mut out), "{keys}");
+            assert!(!e.on_evdev_key(CTRL, true, &mut out), "not kept from here");
+            if keys == "ctrl+space" {
+                assert!(!e.on_local_move(&hit(1919, 540), &mut out));
+                assert!(!e.on_evdev_key(SPACE, true, &mut out));
+            }
+            assert!(e.would_enter(&hit(1919, 540)));
+            assert!(out.is_empty());
+            assert!(e.on_local_move(&hit(1919, 540), &mut out));
+            out.clear();
+            // Its repeats and release are not the client's, and the release
+            // is the server's own system's.
+            assert!(e.on_evdev_key(CTRL, true, &mut out));
+            assert!(!e.on_evdev_key(CTRL, false, &mut out));
+            assert!(out.is_empty(), "{out:?}");
+            // Pressed again it is a key as any other.
+            assert!(e.on_evdev_key(CTRL, true, &mut out));
+            assert!(e.on_evdev_key(CTRL, false, &mut out));
+            assert_eq!(out, [key(CTRL, true), key(CTRL, false)]);
+        }
+    }
+
+    #[test]
+    fn either_key_of_a_pair_counts_and_other_keys_go_along() {
+        const RIGHT_CTRL: u32 = 97;
+        let mut e = single(RIGHT, CLIENT);
+        cross_by(&mut e, held("ctrl"));
+        let mut out = Vec::new();
+        e.on_key(0xA3, 0x1D, true, true, &mut out);
+        e.on_key(VK_A, 0x1E, false, true, &mut out);
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        out.clear();
+        assert!(e.on_key(0xA3, 0x1D, true, true, &mut out));
+        assert!(out.is_empty());
+        // Not one of the keys held for it: its repeat goes to the client.
+        assert!(e.on_key(VK_A, 0x1E, false, true, &mut out));
+        assert_eq!(out, [key(KEY_A, true)]);
+        assert!(!e.on_key(0xA3, 0x1D, true, false, &mut out));
+        assert_eq!(e.down & key_bit(RIGHT_CTRL), 0);
+    }
+
+    #[test]
+    fn back_to_the_server_no_key_is_needed_and_to_another_client_it_is() {
+        let (mut e, _s) = row();
+        cross_by(&mut e, held("ctrl"));
+        let mut out = Vec::new();
+        e.on_evdev_key(CTRL, true, &mut out);
+        assert!(e.on_local_move(&hit(1919, 300), &mut out));
+        e.on_evdev_key(CTRL, false, &mut out);
+        // Over to b not without the key: it stops at the border of a.
+        e.on_raw_motion(1919, 0, &mut out);
+        out.clear();
+        e.on_raw_motion(5, 0, &mut out);
+        assert_eq!(e.virtual_cursor(), Some((1919, 300)));
+        assert!(!out.contains(&Out::Target(20)));
+        e.on_evdev_key(CTRL, true, &mut out);
+        out.clear();
+        e.on_raw_motion(5, 0, &mut out);
+        assert_eq!(
+            out,
+            [
+                key(CTRL, false),
+                Out::Send(Msg::Leave),
+                Out::Target(20),
+                Out::Send(Msg::Enter { x: 0, y: 300 }),
+            ]
+        );
+        out.clear();
+        assert!(e.on_evdev_key(CTRL, true, &mut out));
+        assert!(e.on_evdev_key(CTRL, false, &mut out));
+        assert!(out.is_empty(), "{out:?}");
+        // From a to the server, with nothing held.
+        let (mut e, _s) = row();
+        cross_by(&mut e, held("ctrl"));
+        e.on_evdev_key(CTRL, true, &mut out);
+        assert!(e.on_local_move(&hit(1919, 300), &mut out));
+        e.on_evdev_key(CTRL, false, &mut out);
+        e.on_raw_motion(-1, 0, &mut out);
+        assert!(!e.is_remote());
+    }
+
+    #[test]
+    fn the_modifiers_the_desktop_tells_of_count_as_held() {
+        let mut e = single(RIGHT, CLIENT);
+        cross_by(&mut e, held("ctrl"));
+        let mut out = Vec::new();
+        e.sync_mods(Mods::CTRL);
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        out.clear();
+        // It was the right one: its release is known for the same key.
+        assert!(!e.on_evdev_key(97, false, &mut out));
+        assert_eq!((e.down, e.muted), (0, 0));
+        e.sync_mods(Mods::ALT);
+        e.sync_mods(Mods::NONE);
+        assert_eq!(e.down, 0);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn what_the_system_says_of_a_key_wins_on_the_server() {
+        // Ctrl went up unseen, or down unseen.
+        for (seen, is) in [(true, false), (false, true)] {
+            let mut e = single(RIGHT, CLIENT).with_key_state(if is {
+                |c| Some(c == CTRL)
+            } else {
+                |_| Some(false)
+            });
+            cross_by(&mut e, held("ctrl"));
+            let mut out = Vec::new();
+            e.on_evdev_key(CTRL, seen, &mut out);
+            assert_eq!(e.on_local_move(&hit(1919, 540), &mut out), is);
+        }
+        // Where it cannot tell, what was seen counts.
+        let mut e = single(RIGHT, CLIENT).with_key_state(|_| None);
+        cross_by(&mut e, held("ctrl"));
+        let mut out = Vec::new();
+        e.on_evdev_key(CTRL, true, &mut out);
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+    }
+
+    #[test]
+    fn keys_gone_unseen_are_not_held_any_more() {
+        let mut e = single(RIGHT, CLIENT);
+        cross_by(&mut e, held("ctrl"));
+        let mut out = Vec::new();
+        e.on_evdev_key(CTRL, true, &mut out);
+        e.let_go_unseen(&mut out);
+        assert!(!e.on_local_move(&hit(1919, 540), &mut out));
+    }
+
+    #[test]
+    fn a_lone_alt_or_windows_key_is_told_of_once() {
+        for (keys, code, lone) in [("alt", ALT, true), ("ctrl", CTRL, false)] {
+            let mut e = single(RIGHT, CLIENT);
+            cross_by(&mut e, held(keys));
+            let mut out = Vec::new();
+            e.on_evdev_key(code, true, &mut out);
+            assert!(!e.take_lone_modifier());
+            assert!(e.on_local_move(&hit(1919, 540), &mut out));
+            assert_eq!(e.take_lone_modifier(), lone);
+            assert!(!e.take_lone_modifier());
+        }
+    }
+
+    #[test]
+    fn with_the_hotkey_only_no_border_is_crossed_either_way() {
+        let mut e = single(RIGHT, CLIENT);
+        cross_by(&mut e, hotkey(Cross::HotkeyOnly));
+        let mut out = Vec::new();
+        assert!(!e.would_enter(&hit(1919, 540)));
+        assert!(!e.on_local_move(&hit(1919, 540), &mut out));
+        assert!(press_hotkey(&mut e, &mut out));
+        assert!(e.is_remote());
+        e.on_raw_motion(-5000, 0, &mut out);
+        assert!(e.is_remote());
+        assert_eq!(e.virtual_cursor(), Some((0, 720)));
+    }
+
+    #[test]
+    fn with_the_hotkey_only_and_none_set_the_cursor_can_still_go_back() {
+        let (mut e, _s) = row();
+        let c = cross_by(&mut e, Crossing::default());
+        let mut out = Vec::new();
+        assert!(e.on_local_move(&hit(1919, 300), &mut out));
+        e.on_raw_motion(1920, 0, &mut out);
+        assert_eq!(e.virtual_cursor(), Some((0, 300)), "on b");
+        let only = Crossing {
+            cross: Cross::HotkeyOnly,
+            next_screen: None,
+        };
+        c.store(crossing::pack(only), Ordering::Relaxed);
+        e.on_raw_motion(-1, 0, &mut out);
+        assert_eq!(e.virtual_cursor(), Some((1919, 300)), "on a");
+        e.on_raw_motion(1, 0, &mut out);
+        assert_eq!(e.virtual_cursor(), Some((1919, 300)), "not on to b");
+        e.on_raw_motion(-1920, 0, &mut out);
+        assert!(!e.is_remote());
+    }
+
+    #[test]
+    fn the_hotkey_goes_through_the_clients_and_back_to_the_middle_of_the_server() {
+        let (mut e, _s) = row();
+        cross_by(&mut e, hotkey(Cross::Free));
+        let mut out = Vec::new();
+        assert!(press_hotkey(&mut e, &mut out));
+        assert_eq!(
+            out,
+            [
+                Out::Target(10),
+                Out::Entered {
+                    client: (960, 540),
+                    server: (1919, 540)
+                }
+            ]
+        );
+        out.clear();
+        // Held on: not on to the next one, and nothing for the client.
+        for _ in 0..3 {
+            assert!(e.on_evdev_key(RIGHT_KEY, true, &mut out));
+        }
+        release_hotkey(&mut e, &mut out);
+        assert!(out.is_empty(), "{out:?}");
+
+        // The modifiers go to the client, as they may be for it; the key
+        // does not, and they go up before the cursor leaves.
+        assert!(press_hotkey(&mut e, &mut out));
+        assert_eq!(
+            out,
+            [
+                key(CTRL, true),
+                key(ALT, true),
+                key(ALT, false),
+                key(CTRL, false),
+                Out::Send(Msg::Leave),
+                Out::Target(20),
+                Out::Send(Msg::Enter { x: 640, y: 360 }),
+            ]
+        );
+        out.clear();
+        e.on_evdev_key(CTRL, true, &mut out);
+        release_hotkey(&mut e, &mut out);
+        assert!(out.is_empty(), "{out:?}");
+
+        // From the last one to the middle of the server.
+        assert!(press_hotkey(&mut e, &mut out));
+        assert_eq!(keys_sent(&out[..2]), [(CTRL, true), (ALT, true)]);
+        assert_eq!(
+            out.last(),
+            Some(&Out::Left {
+                reason: LeaveReason::Hotkey,
+                warp: (960, 540)
+            })
+        );
+        assert!(!e.is_remote());
+        out.clear();
+        // Held on there: neither back nor for the server's own system, which
+        // did not see it go down.
+        assert!(e.on_evdev_key(RIGHT_KEY, true, &mut out));
+        assert!(e.on_evdev_key(RIGHT_KEY, false, &mut out));
+        assert!(!e.is_remote() && out.is_empty());
+        assert!(e.on_evdev_key(RIGHT_KEY, true, &mut out), "pressed again");
+        assert!(e.is_remote());
+    }
+
+    #[test]
+    fn after_the_hotkey_a_border_leads_back_as_after_crossing_it() {
+        let mut e = single(RIGHT, CLIENT);
+        cross_by(&mut e, hotkey(Cross::Free));
+        let mut out = Vec::new();
+        press_hotkey(&mut e, &mut out);
+        out.clear();
+        e.on_raw_motion(-5000, 0, &mut out);
+        assert_eq!(
+            out,
+            [Out::Left {
+                reason: LeaveReason::Edge,
+                warp: (1917, 540)
+            }]
+        );
+    }
+
+    #[test]
+    fn the_hotkey_skips_a_client_that_is_gone() {
+        let (mut e, s) = row();
+        cross_by(&mut e, hotkey(Cross::Free));
+        s.live.set(0, None);
+        let mut out = Vec::new();
+        assert!(press_hotkey(&mut e, &mut out));
+        assert_eq!(out[0], Out::Target(20));
+        // With the one between gone, its border leads to the server.
+        out.clear();
+        e.on_raw_motion(-5000, 0, &mut out);
+        assert!(!e.is_remote());
+        assert_eq!(edge_left(&out).map(|w| w.0), Some(1917));
+        // With none there the keys are the server's own.
+        s.live.set(1, None);
+        release_hotkey(&mut e, &mut out);
+        out.clear();
+        assert!(!press_hotkey(&mut e, &mut out));
+        assert!(!e.on_evdev_key(RIGHT_KEY, false, &mut out));
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn the_hotkey_is_its_own_modifiers_and_no_others() {
+        let mut e = single(RIGHT, CLIENT);
+        cross_by(&mut e, hotkey(Cross::Free));
+        let mut out = Vec::new();
+        assert!(!e.on_evdev_key(CTRL, true, &mut out));
+        assert!(!e.on_evdev_key(RIGHT_KEY, true, &mut out));
+        e.on_evdev_key(RIGHT_KEY, false, &mut out);
+        e.on_evdev_key(42, true, &mut out);
+        assert!(!press_hotkey(&mut e, &mut out));
+        assert!(!e.is_remote());
+    }
+
+    #[test]
+    fn the_hotkey_moves_nothing_with_a_button_held_or_the_session_locked() {
+        static LOCK: AtomicBool = AtomicBool::new(false);
+        let mut e = single(RIGHT, CLIENT);
+        e.lock = &LOCK;
+        cross_by(&mut e, hotkey(Cross::Free));
+        let mut out = Vec::new();
+        e.on_button(BUTTON_LEFT, true, &mut out);
+        assert!(!press_hotkey(&mut e, &mut out));
+        release_hotkey(&mut e, &mut out);
+        e.on_button(BUTTON_LEFT, false, &mut out);
+        LOCK.store(true, Ordering::Relaxed);
+        assert!(!press_hotkey(&mut e, &mut out));
+        release_hotkey(&mut e, &mut out);
+        assert!(out.is_empty() && !e.is_remote());
+        LOCK.store(false, Ordering::Relaxed);
+        assert!(press_hotkey(&mut e, &mut out));
+        release_hotkey(&mut e, &mut out);
+        // On the client: the cursor stays, and the key is still not sent.
+        e.on_button(BUTTON_LEFT, true, &mut out);
+        out.clear();
+        assert!(press_hotkey(&mut e, &mut out));
+        assert!(e.is_remote());
+        assert_eq!(out, [key(CTRL, true), key(ALT, true)]);
+    }
+
+    #[test]
+    fn the_hotkey_goes_to_the_middle_of_a_clients_first_monitor() {
+        let mut e = single(RIGHT, CLIENT);
+        cross_by(&mut e, hotkey(Cross::Free));
+        let m = |x, w| proto::Monitor {
+            x,
+            y: 0,
+            w,
+            h: 1080,
+        };
+        e.live.set(
+            0,
+            Some(Present {
+                id: 1,
+                size: Size { w: 3200, h: 1080 },
+                scale_pct: 100,
+                monitors: Monitors::new(&[m(1280, 1920), m(0, 1280)]),
+            }),
+        );
+        let mut out = Vec::new();
+        assert!(press_hotkey(&mut e, &mut out));
+        assert_eq!(e.virtual_cursor(), Some((2240, 540)));
+    }
+
+    #[test]
+    fn a_change_of_how_to_cross_counts_from_the_next_event() {
+        let mut e = single(RIGHT, CLIENT);
+        let c = cross_by(&mut e, held("alt"));
+        let set = |to: Crossing| c.store(crossing::pack(to), Ordering::Relaxed);
+        let mut out = Vec::new();
+        e.on_evdev_key(CTRL, true, &mut out);
+        assert!(!e.on_local_move(&hit(1919, 540), &mut out));
+        // Ctrl is down already as it comes to be the key.
+        set(held("ctrl"));
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        set(hotkey(Cross::HotkeyOnly));
+        e.on_raw_motion(-5, 0, &mut out);
+        assert!(e.is_remote());
+        set(Crossing::default());
+        e.on_raw_motion(-5, 0, &mut out);
+        assert!(!e.is_remote());
+        assert!(!press_hotkey(&mut e, &mut out), "no hotkey any more");
     }
 }
