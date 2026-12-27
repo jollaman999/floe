@@ -62,7 +62,6 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rustix::event::{PollFd, PollFlags, Timespec};
 use wayland_client::protocol::wl_data_device_manager::DndAction;
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
@@ -77,6 +76,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_l
 use crate::Log;
 use crate::sink::{DragSink, Kept, Landing, Lease, Taking};
 use crate::sink_x11::format_uri_list;
+use crate::source_wayland::exchange;
 use crate::stream::Feed;
 use crate::stream_linux::{CalledOff, Mount};
 
@@ -775,22 +775,9 @@ fn run(
             (st.log)(format_args!("drag: Wayland: {e}"));
             break;
         }
-        if conn.flush().is_err() {
+        if let Err(e) = exchange(&conn, &queue, POLL) {
+            (st.log)(format_args!("drag: Wayland connection lost: {e}"));
             break;
-        }
-        if let Some(guard) = queue.prepare_read() {
-            let mut fds = [PollFd::from_borrowed_fd(
-                guard.connection_fd(),
-                PollFlags::IN,
-            )];
-            let t = Timespec::try_from(POLL).unwrap_or(Timespec {
-                tv_sec: 0,
-                tv_nsec: 20_000_000,
-            });
-            let ready = rustix::event::poll(&mut fds, Some(&t)).unwrap_or(0) > 0;
-            if ready && guard.read().is_err() {
-                break;
-            }
         }
     }
     if let Some(took) = st.took {

@@ -89,7 +89,7 @@
 //! sync) and the file list read for the drag over the strips are handled.
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -99,6 +99,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec};
+use wayland_client::backend::WaylandError;
 use wayland_client::protocol::wl_data_device_manager::DndAction;
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
@@ -502,20 +503,9 @@ struct St {
 }
 
 impl St {
-    fn open(
-        edges: Vec<Edge>,
-        on_files: OnFiles,
-        log: Log,
-        (late_drag, escape): (Duration, Option<OpenEscape>),
-        hold: bool,
-    ) -> Result<(Connection, EventQueue<St>, St), String> {
-        let conn = Connection::connect_to_env()
-            .map_err(|e| format!("cannot connect to the Wayland display: {e}"))?;
-        let mut queue = conn.new_event_queue();
-        let qh = queue.handle();
-        conn.display().get_registry(&qh, ());
+    fn new(on_files: OnFiles, log: Log, late_drag: Duration, hold: bool) -> St {
         let (lists_tx, lists) = mpsc::channel();
-        let mut st = St {
+        St {
             log,
             late_drag,
             on_files,
@@ -554,7 +544,22 @@ impl St {
             asked: 0,
             synced: None,
             declined: Vec::new(),
-        };
+        }
+    }
+
+    fn open(
+        edges: Vec<Edge>,
+        on_files: OnFiles,
+        log: Log,
+        (late_drag, escape): (Duration, Option<OpenEscape>),
+        hold: bool,
+    ) -> Result<(Connection, EventQueue<St>, St), String> {
+        let conn = Connection::connect_to_env()
+            .map_err(|e| format!("cannot connect to the Wayland display: {e}"))?;
+        let mut queue = conn.new_event_queue();
+        let qh = queue.handle();
+        conn.display().get_registry(&qh, ());
+        let mut st = St::new(on_files, log, late_drag, hold);
         queue.roundtrip(&mut st).map_err(|e| e.to_string())?;
         let (Some(compositor), Some(_), Some(seat), Some(ddm)) =
             (&st.compositor, &st.shm, &st.seat, &st.ddm)
@@ -965,6 +970,60 @@ impl St {
             self.reading = Some((id, Instant::now()));
         }
     }
+
+    /// Reports the file lists read since, of the drag over the strips.
+    fn take_lists(&mut self) {
+        while let Ok((id, paths)) = self.lists.try_recv() {
+            if self.reading.is_some_and(|(r, _)| r == id) {
+                self.reading = None;
+            }
+            if let Some(o) = &mut self.over
+                && o.offer.id().protocol_id() == id
+                && !paths.is_empty()
+                && !self.declining
+            {
+                o.reported = true;
+                (self.log)(format_args!(
+                    "file drag at the edge: {} item(s)",
+                    paths.len()
+                ));
+                (self.on_files)(paths);
+            }
+        }
+    }
+}
+
+/// Sends what is queued for the compositor, waits for its events at most
+/// `max` and reads them. A compositor that does not take everything now
+/// gets the rest as soon as it can: that is no error, nor is an event that
+/// came only in part.
+pub(crate) fn exchange<S>(
+    conn: &Connection,
+    queue: &EventQueue<S>,
+    max: Duration,
+) -> Result<(), WaylandError> {
+    let later = |e: WaylandError| match e {
+        WaylandError::Io(e) if e.kind() == ErrorKind::WouldBlock => Ok(()),
+        e => Err(e),
+    };
+    let mut flags = PollFlags::IN;
+    if let Err(e) = conn.flush() {
+        later(e)?;
+        flags |= PollFlags::OUT;
+    }
+    let Some(guard) = queue.prepare_read() else {
+        return Ok(());
+    };
+    let mut fds = [PollFd::from_borrowed_fd(guard.connection_fd(), flags)];
+    let t = Timespec::try_from(max).unwrap_or(Timespec {
+        tv_sec: 0,
+        tv_nsec: 20_000_000,
+    });
+    let _ = rustix::event::poll(&mut fds, Some(&t));
+    if fds[0].revents().intersects(!PollFlags::OUT) {
+        guard.read().map(|_| ()).or_else(later)?;
+    }
+    Ok(())
 }
 
 /// A rectangle: x, y, width, height.
@@ -1369,7 +1428,7 @@ fn run(
     cmds: &Receiver<Cmd>,
 ) {
     let qh = queue.handle();
-    while !stop.load(Ordering::Relaxed) {
+    'run: while !stop.load(Ordering::Relaxed) {
         loop {
             match cmds.try_recv() {
                 Ok(Cmd::Crossed(ack)) => {
@@ -1387,26 +1446,10 @@ fn run(
                     st.sweep(true, &qh);
                 }
                 Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => return,
+                Err(TryRecvError::Disconnected) => break 'run,
             }
         }
-        while let Ok((id, paths)) = st.lists.try_recv() {
-            if st.reading.is_some_and(|(r, _)| r == id) {
-                st.reading = None;
-            }
-            if let Some(o) = &mut st.over
-                && o.offer.id().protocol_id() == id
-                && !paths.is_empty()
-                && !st.declining
-            {
-                o.reported = true;
-                (st.log)(format_args!(
-                    "file drag at the edge: {} item(s)",
-                    paths.len()
-                ));
-                (st.on_files)(paths);
-            }
-        }
+        st.take_lists();
         // On a client the engine holds the cursor at the border while the
         // button is down: a drag that left the strips stays over them as
         // long as it may still cross (next to the dock, say).
@@ -1434,28 +1477,16 @@ fn run(
         }
         if let Err(e) = queue.dispatch_pending(&mut st) {
             (st.log)(format_args!("file drag: Wayland: {e}"));
-            return;
+            break;
         }
-        if conn.flush().is_err() {
-            return;
-        }
-        if let Some(guard) = queue.prepare_read() {
-            let mut fds = [PollFd::from_borrowed_fd(
-                guard.connection_fd(),
-                PollFlags::IN,
-            )];
-            let t = Timespec::try_from(POLL).unwrap_or(Timespec {
-                tv_sec: 0,
-                tv_nsec: 20_000_000,
-            });
-            let ready = rustix::event::poll(&mut fds, Some(&t)).unwrap_or(0) > 0;
-            if ready && let Err(e) = guard.read() {
-                (st.log)(format_args!("file drag: Wayland connection lost: {e}"));
-                return;
-            }
+        if let Err(e) = exchange(&conn, &queue, POLL) {
+            (st.log)(format_args!("file drag: Wayland connection lost: {e}"));
+            break;
         }
     }
     st.forget();
+    // Nothing more comes from here.
+    st.on_files.caught_up(u64::MAX);
     if let Some(c) = st.cover.take() {
         c.destroy();
     }
@@ -1826,6 +1857,8 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for St {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Mutex;
 
     const SIZE: (i32, i32) = (1213, 688);
 
@@ -2091,5 +2124,84 @@ mod tests {
         assert!(went_out(&all, SIZE, (500.0, 0.5), Some((500.0, 6.0))));
         assert!(went_out(&all, SIZE, (500.0, 687.0), Some((500.0, 680.0))));
         assert!(!went_out(&all, SIZE, (500.0, 680.0), Some((500.0, 687.0))));
+    }
+
+    /// What a source under test reports.
+    #[derive(Default)]
+    struct Told {
+        files: Mutex<Vec<Vec<PathBuf>>>,
+        caught: Mutex<Vec<u64>>,
+    }
+
+    impl crate::source::CursorState for Told {
+        fn away(&self) -> bool {
+            false
+        }
+        fn crossings(&self) -> u64 {
+            0
+        }
+        fn caught_up(&self, n: u64) {
+            self.caught.lock().unwrap().push(n);
+        }
+        fn near(&self) -> bool {
+            false
+        }
+    }
+
+    /// A source connected to a socket whose other end is the test, as the
+    /// compositor; `None` where there is no libwayland.
+    fn wired() -> Option<(UnixStream, Connection, EventQueue<St>, St, Arc<Told>)> {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let conn = match Connection::from_socket(theirs) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("no Wayland connection here ({e}): test skipped");
+                return None;
+            }
+        };
+        let told = Arc::new(Told::default());
+        let t = told.clone();
+        let on_files = OnFiles::new(
+            Box::new(move |f| t.files.lock().unwrap().push(f)),
+            told.clone(),
+        );
+        let st = St::new(on_files, |a| eprintln!("{a}"), Duration::ZERO, true);
+        let queue = conn.new_event_queue();
+        Some((ours, conn, queue, st, told))
+    }
+
+    #[test]
+    fn a_compositor_slow_to_read_is_waited_for() {
+        let Some((mut to, conn, queue, _st, _told)) = wired() else {
+            return;
+        };
+        let qh = queue.handle();
+        let full = (0..1_000_000).any(|_| {
+            conn.display().get_registry(&qh, ());
+            conn.flush().is_err()
+        });
+        assert!(full, "the socket never filled up");
+        let started = Instant::now();
+        exchange(&conn, &queue, Duration::from_millis(100)).unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(90), "no wait");
+        // Once it reads on, the rest goes.
+        to.set_nonblocking(true).unwrap();
+        let mut buf = vec![0; 1 << 20];
+        while to.read(&mut buf).is_ok_and(|n| n > 0) {}
+        exchange(&conn, &queue, Duration::from_millis(100)).unwrap();
+        conn.flush().unwrap();
+        drop(to);
+        assert!(exchange(&conn, &queue, Duration::from_secs(5)).is_err());
+    }
+
+    #[test]
+    fn a_lost_connection_answers_every_catch_up() {
+        let Some((to, conn, queue, st, told)) = wired() else {
+            return;
+        };
+        drop(to);
+        let (_cmds, rx) = mpsc::channel();
+        run(conn, queue, st, &AtomicBool::new(false), &rx);
+        assert_eq!(*told.caught.lock().unwrap(), [u64::MAX]);
     }
 }
