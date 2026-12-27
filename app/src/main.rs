@@ -45,13 +45,18 @@ const USAGE: &str = "usage:
       on the server: print a new pairing string, a secret and this server's key
       fingerprint; give it to each client. --save also writes it to the
       settings file
-  floe server [--secret SECRET] [--side left|right|top|bottom] [--listen ADDR:PORT]
+  floe server [--secret-file FILE | --secret SECRET]
+              [--side left|right|top|bottom] [--listen ADDR:PORT]
               [--align proportional|top|center|bottom] [--offset PIXELS]
               [--server-monitor N]
       share this computer's mouse and keyboard; --side says where the client's
       screen is (default listen 0.0.0.0:24900)
-  floe client [--server HOST[:PORT]] [--secret SECRET] [--name NAME]
+  floe client [--server HOST[:PORT]] [--secret-file FILE | --secret SECRET]
+              [--name NAME]
       take the mouse and keyboard of the server at HOST (default port 24900)
+  --secret-file reads the pairing string from FILE, or from the standard
+      input when FILE is -; use it rather than --secret, which other users of
+      this computer may see in the list of running programs
   floe settings
       open the settings window: pairing secret, address, and where the
       client screens are next to this one
@@ -1317,9 +1322,11 @@ fn start_again(command: &str, reopen: settings_ui::OpenWindows) -> ExitCode {
         Ok(exe) => exe,
         Err(e) => return fail(&format!("cannot start again: {e}")),
     });
-    cmd.arg(command)
-        .args(options_again(command))
-        .env(RESTARTED, "1");
+    let (options, secret) = config::secret_to_stdin(options_again(command));
+    cmd.arg(command).args(options).env(RESTARTED, "1");
+    if secret.is_some() {
+        cmd.stdin(std::process::Stdio::piped());
+    }
     if reopen != settings_ui::OpenWindows::default() {
         cmd.env(REOPEN, reopen.text());
     }
@@ -1343,7 +1350,14 @@ fn start_again(command: &str, reopen: settings_ui::OpenWindows) -> ExitCode {
         cmd.stderr(f);
     }
     match proto::child::spawn(&mut cmd) {
-        Ok(_) => ExitCode::SUCCESS,
+        Ok(mut child) => {
+            if let (Some(s), Some(mut to)) = (secret, child.stdin.take())
+                && let Err(e) = std::io::Write::write_all(&mut to, format!("{s}\n").as_bytes())
+            {
+                return fail(&format!("cannot hand the secret on: {e}"));
+            }
+            ExitCode::SUCCESS
+        }
         Err(e) => fail(&format!("cannot start again: {e}")),
     }
 }

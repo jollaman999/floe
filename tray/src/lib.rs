@@ -242,7 +242,8 @@ pub fn open_settings() {
 
 /// The options of this program passed on to the settings window: not
 /// `--verbose`, and not `--secret` with its value, which a command line shows
-/// to every user of the computer (`ps`, Task Manager).
+/// to every user of the computer (`ps`, Task Manager), nor `--secret-file`,
+/// which the window could not read again from the standard input or a pipe.
 #[cfg_attr(
     not(any(target_os = "linux", windows, target_os = "macos")),
     allow(dead_code)
@@ -253,7 +254,7 @@ fn settings_args(args: impl IntoIterator<Item = String>) -> Vec<String> {
     while let Some(a) = args.next() {
         match a.as_str() {
             "--verbose" => {}
-            "--secret" => {
+            "--secret" | "--secret-file" => {
                 args.next();
             }
             _ if a.starts_with("--secret=") => {}
@@ -536,6 +537,10 @@ mod tests {
             ["client", "--server", "h", "--name", "n"]
         );
         assert_eq!(args(&["client", "--secret"]), ["client"]);
+        assert_eq!(
+            args(&["client", "--secret-file", "-", "--name", "n"]),
+            ["client", "--name", "n"]
+        );
         assert_eq!(args(&[]), Vec::<String>::new());
     }
 

@@ -384,6 +384,11 @@ Deskflow 的商业构建。
 `default`），`profile.NAME.KEY` 是其他方案的布局键，如 `profile.Home.side`、
 `profile.Home.client.laptop.side`。
 
+运行 `floe server` 和 `floe client` 时，主要的键也可以用选项指定（见 `floe --help`）。
+配对字符串请保存在只有自己能读取的文件里，用 `--secret-file 文件` 传入；文件写成 `-`
+则从标准输入读取。不建议使用 `--secret`：写在它后面的内容会出现在进程列表里，同一台
+电脑上的其他用户可能会看到。
+
 ## 已知限制
 
 - 对整个系统的鼠标移动挂钩子的程序，会让两边的光标都变慢。在 Windows

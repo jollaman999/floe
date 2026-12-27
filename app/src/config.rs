@@ -4,7 +4,8 @@
 //! are skipped. Every key is optional, and a command line option wins over the
 //! same key in the file. Keys (the option of the same meaning in brackets):
 //!
-//! - `secret` (`--secret`): pairing string, the same on the server and its clients: the
+//! - `secret` (`--secret`, or `--secret-file` to read it from a file):
+//!   pairing string, the same on the server and its clients: the
 //!   secret, and when made on the server the fingerprint of its key after it
 //! - `listen` (`--listen`): server address and port, default `0.0.0.0:24900`
 //! - `side` (`--side`): where the client screen is: left, right, top, bottom
@@ -70,7 +71,7 @@ use std::fs;
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use clip::files::list::composed;
 use proto::{FINGERPRINT_TEXT_LEN, Fingerprint, Identity, Trust};
@@ -392,15 +393,19 @@ fn check_name(name: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// The option that names the file the secret is read from ([`secret_of`]).
+const SECRET_FILE: &str = "--secret-file";
+
 pub const SERVER_OPTIONS: &[&str] = &[
     "--secret",
+    SECRET_FILE,
     "--side",
     "--align",
     "--offset",
     "--server-monitor",
     "--listen",
 ];
-pub const CLIENT_OPTIONS: &[&str] = &["--server", "--secret", "--name"];
+pub const CLIENT_OPTIONS: &[&str] = &["--server", "--secret", SECRET_FILE, "--name"];
 
 /// Where the settings file is: `%APPDATA%\floe\floe.conf` on Windows,
 /// `$XDG_CONFIG_HOME/floe/floe.conf` or `~/.config/floe/floe.conf` elsewhere.
@@ -715,6 +720,13 @@ impl Config {
     pub fn from_options(opts: &[(&str, &str)]) -> Result<Self, Error> {
         let mut cfg = Config::default();
         for (opt, value) in opts {
+            if *opt == SECRET_FILE {
+                secret_of(value)
+                    .map_err(|e| Error::Read(value.into(), e.to_string()))
+                    .and_then(|s| cfg.set("secret", &s))
+                    .map_err(|e| Error::Key(opt.to_string(), Box::new(e)))?;
+                continue;
+            }
             let key = opt.trim_start_matches("--").replace('-', "_");
             cfg.set(&key, value)
                 .map_err(|e| Error::Key(opt.to_string(), Box::new(e)))?;
@@ -769,6 +781,55 @@ impl Config {
     pub fn reruns(&self, after: &Config) -> bool {
         ReadAtStart::of(self) != ReadAtStart::of(after)
     }
+}
+
+/// The secrets read for `--secret-file`, by the path given: the options are
+/// read again as the server or client runs again, and the standard input or
+/// a pipe gives its secret only once.
+static SECRETS_READ: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// The secret in the file at `path`, or on the standard input for `-`.
+fn secret_of(path: &str) -> io::Result<String> {
+    let mut read = SECRETS_READ.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, s)) = read.iter().find(|(p, _)| p == path) {
+        return Ok(s.clone());
+    }
+    let secret = if path == "-" {
+        first_line(io::stdin().lock())?
+    } else {
+        first_line(io::BufReader::new(fs::File::open(path)?))?
+    };
+    read.push((path.to_string(), secret.clone()));
+    Ok(secret)
+}
+
+/// The first line of `from`, without the space around it: a file `floe pair`
+/// wrote ends in a line break, and a secret typed ends with Enter.
+fn first_line(from: impl io::BufRead) -> io::Result<String> {
+    /// Far past any secret, so that a wrong file is not read whole.
+    const MOST: u64 = 4096;
+    let mut line = String::new();
+    io::BufRead::read_line(&mut io::Read::take(from, MOST), &mut line)?;
+    Ok(without_bom(&line).trim().to_string())
+}
+
+/// `args` to start this program again with, and the secret to write to its
+/// standard input: a `--secret-file` read here may give nothing a second time
+/// ([`SECRETS_READ`]), so the new process takes the secret from this one.
+pub fn secret_to_stdin(mut args: Vec<String>) -> (Vec<String>, Option<String>) {
+    let read = SECRETS_READ.lock().unwrap_or_else(|e| e.into_inner());
+    let mut secret = None;
+    // Options and their values take turns.
+    for pair in args.chunks_mut(2) {
+        if let [opt, path] = pair
+            && opt == SECRET_FILE
+            && let Some((_, s)) = read.iter().find(|(p, _)| p == path)
+        {
+            *path = "-".into();
+            secret = Some(s.clone());
+        }
+    }
+    (args, secret)
 }
 
 /// What a server or client takes of the settings only as it starts, with
@@ -2090,6 +2151,53 @@ mod tests {
         assert_eq!(left, 1);
         #[cfg(unix)]
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn the_secret_is_read_from_the_file_the_option_names() {
+        let dir = std::env::temp_dir().join(format!("floe-secret-file-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, text: &str| {
+            let p = dir.join(name);
+            fs::write(&p, text).unwrap();
+            p.to_str().unwrap().to_string()
+        };
+        let good = file("good", &format!("\u{feff}{SECRET}\r\nnot this\n"));
+        let bad = file("bad", "hunter2hunter2\n");
+        let empty = file("empty", "");
+        let none = dir.join("none").to_str().unwrap().to_string();
+        let read = |path: &str| Config::from_options(&[("--secret-file", path)]);
+        let from_good = read(&good);
+        let errors = [&bad, &empty, &none].map(|p| read(p).unwrap_err().to_string());
+        // As one started again is given it: a pipe reads only once.
+        fs::remove_file(&good).unwrap();
+        let again = read(&good);
+        let args = ["--secret-file", good.as_str(), "--side", "left"].map(String::from);
+        let to_new = secret_to_stdin(args.to_vec());
+        let other = ["--side", "left", "--secret", OTHER].map(String::from);
+        let as_given = secret_to_stdin(other.to_vec());
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(from_good.unwrap().secret.as_deref(), Some(SECRET));
+        assert_eq!(again.unwrap().secret.as_deref(), Some(SECRET));
+        for e in &errors[..2] {
+            assert!(e.starts_with("--secret-file: not a secret made"), "{e}");
+            assert!(!e.contains("hunter2"), "{e}");
+        }
+        assert!(errors[2].starts_with("--secret-file: ") && errors[2].contains("none"));
+        assert_eq!(
+            to_new,
+            (
+                ["--secret-file", "-", "--side", "left"]
+                    .map(String::from)
+                    .to_vec(),
+                Some(SECRET.to_string())
+            )
+        );
+        assert_eq!(as_given, (other.to_vec(), None));
+        for known in [SERVER_OPTIONS, CLIENT_OPTIONS] {
+            assert!(crate::options(&args[..2], known).is_ok());
+        }
     }
 
     #[test]

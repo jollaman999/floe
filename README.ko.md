@@ -432,6 +432,12 @@ Linux의 GNOME·KDE Plasma(Wayland)에서는 데스크톱이 서버에는 입력
 프로필의 이름이고(없으면 `default`), `profile.NAME.KEY`는 다른 프로필의 배치
 키입니다(예: `profile.집.side`, `profile.집.client.laptop.side`).
 
+주요 키는 `floe server`와 `floe client`를 실행할 때 옵션으로도 줄 수 있습니다(목록은
+`floe --help`). 페어링 문자열은 본인만 읽을 수 있는 파일에 넣어 두고
+`--secret-file 파일`로 넘기세요. 파일 자리에 `-`를 쓰면 표준 입력에서 읽습니다.
+`--secret` 뒤에 직접 쓴 값은 프로세스 목록에 그대로 드러나서, 같은 컴퓨터를 쓰는 다른
+사용자가 볼 수도 있습니다.
+
 ## 알려진 한계
 
 - 시스템 전체의 마우스 움직임에 훅을 거는 프로그램은 양쪽 커서를 느리게 합니다. Windows 클라이언트에서는 버튼을 누른 채 그린 선이 늦거나 모서리가

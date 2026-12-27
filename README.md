@@ -462,6 +462,12 @@ the name of the one in use (`default` when not given), and
 `profile.NAME.KEY` is a layout key of another profile, such as
 `profile.Home.side` or `profile.Home.client.laptop.side`.
 
+`floe server` and `floe client` also take the main keys as options
+(`floe --help` lists them). To give the pairing string this way, keep it in a
+file only you can read and pass `--secret-file FILE`, or `--secret-file -` to
+read it from standard input. Avoid `--secret`: what you type after it shows up
+in the process list, where other users of the computer may see it.
+
 ## Known limits
 
 - A program that hooks every mouse move of the whole system slows the
