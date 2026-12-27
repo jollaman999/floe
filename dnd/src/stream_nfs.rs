@@ -47,7 +47,8 @@
 //! system refuses a plain unmount while one is. One held open and unread
 //! for [`HOLD_MAX`] is unmounted anyway.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -1709,6 +1710,33 @@ fn next(failed: bool, seen: &Seen, ended: Instant, now: Instant, t: &Times) -> N
     }
 }
 
+/// The names of `paths`, the top-level entries of `feed` in its folder.
+fn top_names(paths: &[PathBuf], feed: &Feed) -> Result<Vec<OsString>, String> {
+    let known: HashSet<&OsStr> = feed
+        .entries()
+        .iter()
+        .map(|e| OsStr::new(e.name.as_str()))
+        .collect();
+    let names = paths
+        .iter()
+        .map(|p| {
+            let name = p
+                .file_name()
+                .filter(|_| p.parent() == Some(feed.dir()))
+                .ok_or_else(|| format!("{} is not in {}", p.display(), feed.dir().display()))?;
+            if known.contains(name) {
+                Ok(name.to_owned())
+            } else {
+                Err(format!("{} is not in the copy", p.display()))
+            }
+        })
+        .collect::<Result<Vec<OsString>, String>>()?;
+    if names.is_empty() {
+        return Err("no files".into());
+    }
+    Ok(names)
+}
+
 /// The files of a [`Feed`] mounted for the clipboard: see the module
 /// comment. Dropping it unmounts them at once: by force when a file of it
 /// is open.
@@ -1742,23 +1770,7 @@ impl Mount {
         feed: Arc<Feed>,
         prove_within: Duration,
     ) -> Result<Mount, String> {
-        let names = paths
-            .iter()
-            .map(|p| {
-                let name = p
-                    .file_name()
-                    .filter(|_| p.parent() == Some(feed.dir()))
-                    .ok_or_else(|| format!("{} is not in {}", p.display(), feed.dir().display()))?;
-                if feed.entries().iter().any(|e| name == e.name.as_str()) {
-                    Ok(name.to_owned())
-                } else {
-                    Err(format!("{} is not in the copy", p.display()))
-                }
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        if names.is_empty() {
-            return Err("no files".into());
-        }
+        let names = top_names(paths, &feed)?;
         let dir = root.join(format!("{:016x}", feed.id()));
         fs::create_dir_all(&dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
         let made = fs::metadata(&dir)
@@ -3453,5 +3465,27 @@ map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)";
             drop(m);
             assert!(!mounted(&live_dir));
         }
+    }
+
+    /// A copy of many files side by side, as when a folder's files are all
+    /// selected rather than the folder, is not looked through once per file.
+    #[test]
+    fn many_files_side_by_side_are_found_at_once() {
+        let t = TempDir::new("many");
+        let entries: Vec<_> = (0..60_000).map(|i| file(&format!("f{i}"), 1)).collect();
+        let feed = Feed::new(42, t.0.join("000000000000002a"), entries.into());
+        let mut paths: Vec<PathBuf> = feed
+            .entries()
+            .iter()
+            .map(|e| feed.dir().join(&e.name))
+            .collect();
+        // The last is not in the copy, so nothing is mounted.
+        paths.push(feed.dir().join("other"));
+        let at = Instant::now();
+        let r = Mount::at(&t.0.join("stream"), &paths, feed);
+        let took = at.elapsed();
+        eprintln!("{} files side by side: {took:?}", paths.len());
+        assert!(r.is_err_and(|e| e.ends_with("is not in the copy")));
+        assert!(took < Duration::from_secs(2), "{took:?}");
     }
 }

@@ -34,8 +34,8 @@
 //! or asking whether to replace a file with it), or a copy that opens the
 //! file, closes it unread and asks the user whether to replace one.
 
-use std::collections::HashMap;
-use std::ffi::OsString;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -652,6 +652,33 @@ impl Drop for Mount {
     }
 }
 
+/// The names of `paths`, the top-level entries of `feed` in its folder.
+fn top_names(paths: &[PathBuf], feed: &Feed) -> Result<Vec<OsString>, String> {
+    let known: HashSet<&OsStr> = feed
+        .entries()
+        .iter()
+        .map(|e| OsStr::new(e.name.as_str()))
+        .collect();
+    let names = paths
+        .iter()
+        .map(|p| {
+            let name = p
+                .file_name()
+                .filter(|_| p.parent() == Some(feed.dir()))
+                .ok_or_else(|| format!("{} is not in {}", p.display(), feed.dir().display()))?;
+            if known.contains(name) {
+                Ok(name.to_owned())
+            } else {
+                Err(format!("{} is not in the copy", p.display()))
+            }
+        })
+        .collect::<Result<Vec<OsString>, String>>()?;
+    if names.is_empty() {
+        return Err("no files".into());
+    }
+    Ok(names)
+}
+
 /// Where [`Mount::new`] mounts the copy `id` of a drag.
 pub fn drag_dir(id: u64) -> Option<PathBuf> {
     root().map(|r| r.join(format!("{id:016x}")))
@@ -677,23 +704,7 @@ impl Mount {
         feed: Arc<Feed>,
         give_up: GiveUp,
     ) -> Result<Mount, String> {
-        let names = paths
-            .iter()
-            .map(|p| {
-                let name = p
-                    .file_name()
-                    .filter(|_| p.parent() == Some(feed.dir()))
-                    .ok_or_else(|| format!("{} is not in {}", p.display(), feed.dir().display()))?;
-                if feed.entries().iter().any(|e| name == e.name.as_str()) {
-                    Ok(name.to_owned())
-                } else {
-                    Err(format!("{} is not in the copy", p.display()))
-                }
-            })
-            .collect::<Result<Vec<OsString>, String>>()?;
-        if names.is_empty() {
-            return Err("no files".into());
-        }
+        let names = top_names(paths, &feed)?;
         let stream = Arc::new(FeedStream::new(feed.clone(), give_up));
         let mounted = stream_fs::mount(root, feed.id(), stream.clone())?;
         mounted_now(mounted.path());
@@ -1763,5 +1774,27 @@ mod tests {
         assert!(mounted(&live_dir), "a live mount stays");
         drop(m);
         assert!(!mounted(&live_dir));
+    }
+
+    /// A copy of many files side by side, as when a folder's files are all
+    /// selected rather than the folder, is not looked through once per file.
+    #[test]
+    fn many_files_side_by_side_are_found_at_once() {
+        let t = TempDir::new("many");
+        let entries: Vec<_> = (0..60_000).map(|i| file(&format!("f{i}"), 1)).collect();
+        let feed = copy(&t, entries);
+        let mut paths: Vec<PathBuf> = feed
+            .entries()
+            .iter()
+            .map(|e| feed.dir().join(&e.name))
+            .collect();
+        // The last is not in the copy, so nothing is mounted.
+        paths.push(feed.dir().join("other"));
+        let at = Instant::now();
+        let r = Mount::at(&t.0.join("stream"), &paths, feed);
+        let took = at.elapsed();
+        eprintln!("{} files side by side: {took:?}", paths.len());
+        assert!(r.is_err_and(|e| e.ends_with("is not in the copy")));
+        assert!(took < Duration::from_secs(2), "{took:?}");
     }
 }
