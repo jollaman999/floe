@@ -30,12 +30,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use proto::bus::{Connection, Messages};
 use proto::{BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT};
-use zbus::blocking::connection::Builder;
-use zbus::blocking::{Connection, MessageIterator};
+use zbus::connection::Builder;
 use zbus::message::Type;
-use zbus::zvariant::{OwnedObjectPath, Value};
-use zbus::{MatchRule, Message};
+use zbus::{MatchRule, Message, OwnedObjectPath, Variant};
 
 use crate::portal::{
     self, Attempt, CALL_WAIT, DIALOG_WAIT, Dict, PERSIST_UNTIL_REVOKED, PORTAL, PORTAL_PATH,
@@ -438,8 +437,7 @@ fn open_portal(
     attempt: &Attempt,
     events: &Sender<Req>,
 ) -> Result<(Box<dyn Inputs>, u32), String> {
-    let conn = Builder::session()
-        .and_then(|b| b.method_timeout(METHOD_WAIT).build())
+    let conn = Connection::open(Builder::session().method_timeout(METHOD_WAIT))
         .map_err(|e| format!("session bus: {e}"))?;
     let token_file = portal::state_file(TOKEN_FILE);
     let (session, devices) = Session::open(conn, token_file.as_deref(), run, attempt, events)?;
@@ -645,7 +643,7 @@ impl Session {
         let responses = signals(&conn, handle.clone(), run, events.clone())?;
         let token = |n: u32| format!("floe_remote_{}_{run}_{n}", std::process::id());
 
-        let options: HashMap<&str, Value> = HashMap::from([
+        let options: HashMap<&str, Variant> = HashMap::from([
             ("handle_token", token(1).into()),
             ("session_handle_token", token(2).into()),
         ]);
@@ -666,7 +664,7 @@ impl Session {
         let session = Session { conn, path };
 
         let restore = token_file.and_then(portal::load_token);
-        let mut options: HashMap<&str, Value> = HashMap::from([
+        let mut options: HashMap<&str, Variant> = HashMap::from([
             ("handle_token", token(3).into()),
             ("types", (DEVICE_KEYBOARD | DEVICE_POINTER).into()),
             ("persist_mode", PERSIST_UNTIL_REVOKED.into()),
@@ -694,7 +692,7 @@ impl Session {
                  shows"
             }
         );
-        let options: HashMap<&str, Value> = HashMap::from([("handle_token", token(4).into())]);
+        let options: HashMap<&str, Variant> = HashMap::from([("handle_token", token(4).into())]);
         attempt.asking();
         let reply = session.conn.call_method(
             Some(PORTAL),
@@ -739,7 +737,7 @@ impl Session {
 impl Inputs for Session {
     fn escape(&self) -> Result<(), String> {
         for state in [1u32, 0] {
-            let none: HashMap<&str, Value> = HashMap::new();
+            let none: HashMap<&str, Variant> = HashMap::new();
             self.conn
                 .call_method(
                     Some(PORTAL),
@@ -754,7 +752,7 @@ impl Inputs for Session {
     }
 
     fn button(&self, code: u32, down: bool) -> Result<(), String> {
-        let none: HashMap<&str, Value> = HashMap::new();
+        let none: HashMap<&str, Variant> = HashMap::new();
         self.conn
             .call_method(
                 Some(PORTAL),
@@ -800,9 +798,9 @@ fn signals(
     let rule = MatchRule::builder()
         .msg_type(Type::Signal)
         .path_namespace(PORTAL_PATH)
-        .map_err(|e| e.to_string())?
-        .build();
-    let iter = MessageIterator::for_match_rule(rule, conn, Some(16)).map_err(|e| e.to_string())?;
+        .build()
+        .map_err(|e| e.to_string())?;
+    let iter = Messages::matching(rule, conn, 16).map_err(|e| e.to_string())?;
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
         .name("remote-desktop-signals".into())
@@ -869,6 +867,7 @@ fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proto::bus::block_on;
     use std::sync::atomic::{AtomicBool, AtomicU32};
 
     #[test]
@@ -1007,9 +1006,7 @@ mod tests {
     }
 
     fn connect(address: &str) -> Connection {
-        Builder::address(address)
-            .and_then(|b| b.method_timeout(METHOD_WAIT).build())
-            .unwrap()
+        Connection::open(Builder::address(address).method_timeout(METHOD_WAIT)).unwrap()
     }
 
     impl FakePortal {
@@ -1033,7 +1030,7 @@ mod tests {
                 .unwrap();
             let address = address.trim().to_owned();
             let bus = connect(&address);
-            bus.request_name(PORTAL).unwrap();
+            block_on(bus.inner().request_name(PORTAL)).unwrap();
             let failing = Arc::new(AtomicBool::new(false));
             let started = Arc::new(AtomicU32::new(0));
             let (told, calls) = mpsc::channel();
@@ -1041,7 +1038,7 @@ mod tests {
             let creates = create.clone();
             let (served, fails, starts) = (bus.clone(), failing.clone(), started.clone());
             // Listens before anyone can call.
-            let heard = MessageIterator::from(served.clone());
+            let heard = Messages::all(&served.clone());
             thread::spawn(move || {
                 let mut requests = 0;
                 let mut sessions = 0;
@@ -1062,9 +1059,14 @@ mod tests {
                     }
                     let how = *crate::lock(&creates);
                     match member.as_str() {
-                        "CreateSession" if how == Create::Refused => served
-                            .reply_error(&h, "org.freedesktop.DBus.Error.Failed", &"no")
-                            .unwrap(),
+                        "CreateSession" if how == Create::Refused => {
+                            block_on(served.inner().reply_error(
+                                &h,
+                                "org.freedesktop.DBus.Error.Failed",
+                                &"no",
+                            ))
+                            .unwrap()
+                        }
                         "CreateSession" | "SelectDevices" | "Start" => {
                             requests += 1;
                             sessions += u32::from(member == "CreateSession");
@@ -1072,8 +1074,8 @@ mod tests {
                             let request =
                                 format!("/org/freedesktop/portal/desktop/request/{requests}");
                             let path = OwnedObjectPath::try_from(request.as_str()).unwrap();
-                            served.reply(&h, &path).unwrap();
-                            let mut results: HashMap<&str, Value> = HashMap::from([
+                            block_on(served.inner().reply(&h, &path)).unwrap();
+                            let mut results: HashMap<&str, Variant> = HashMap::from([
                                 ("session_handle", session_path(sessions).into()),
                                 ("devices", (DEVICE_KEYBOARD | DEVICE_POINTER).into()),
                             ]);
@@ -1085,20 +1087,28 @@ mod tests {
                                 _ => {}
                             }
                             let to = h.sender().cloned();
-                            served
-                                .emit_signal(to, path, REQUEST, "Response", &(0u32, results))
-                                .unwrap();
+                            block_on(served.inner().emit_signal(
+                                to,
+                                path,
+                                REQUEST,
+                                "Response",
+                                &(0u32, results),
+                            ))
+                            .unwrap();
                         }
                         "NotifyPointerButton" => {
                             if fails.load(Ordering::Acquire) {
-                                served
-                                    .reply_error(&h, "org.freedesktop.DBus.Error.Failed", &"no")
-                                    .unwrap();
+                                block_on(served.inner().reply_error(
+                                    &h,
+                                    "org.freedesktop.DBus.Error.Failed",
+                                    &"no",
+                                ))
+                                .unwrap();
                             } else {
-                                served.reply(&h, &()).unwrap();
+                                block_on(served.inner().reply(&h, &())).unwrap();
                             }
                         }
-                        _ => served.reply(&h, &()).unwrap(),
+                        _ => block_on(served.inner().reply(&h, &())).unwrap(),
                     }
                 }
             });
@@ -1114,15 +1124,14 @@ mod tests {
         }
 
         fn close_session(&self, n: u32) {
-            self.bus
-                .emit_signal(
-                    None::<zbus::names::BusName>,
-                    session_path(n),
-                    SESSION,
-                    "Closed",
-                    &(Dict::new(),),
-                )
-                .unwrap();
+            block_on(self.bus.inner().emit_signal(
+                None::<zbus::names::BusName>,
+                session_path(n),
+                SESSION,
+                "Closed",
+                &(Dict::new(),),
+            ))
+            .unwrap();
         }
 
         /// The states of the buttons put in since the last look.

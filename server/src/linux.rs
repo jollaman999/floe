@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 
 use clip::portal::{PortalClipboard, Refresh};
 use clip::{ClipError, Clipboard};
+use proto::bus::Connection;
 use proto::status::Status;
 use proto::wake::Wake;
 use proto::{
@@ -43,8 +44,7 @@ use proto::{
 use reis::PendingRequestResult;
 use reis::ei;
 use reis::event::{DeviceCapability, EiEvent, EiEventConverter};
-use zbus::blocking::Connection;
-use zbus::zvariant::OwnedObjectPath;
+use zbus::OwnedObjectPath;
 
 use crate::edge::Rect;
 use crate::engine::{Engine, Out};

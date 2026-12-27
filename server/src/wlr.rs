@@ -194,7 +194,7 @@ impl Drop for Running {
 
 /// Whether the desktop portal has the InputCapture interface.
 fn input_capture_portal() -> bool {
-    let Ok(conn) = zbus::blocking::Connection::session() else {
+    let Ok(conn) = proto::bus::Connection::session() else {
         return false;
     };
     conn.call_method(

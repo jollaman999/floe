@@ -286,8 +286,8 @@ fn logging_apart(follow: impl FnOnce()) {
 
 #[cfg(target_os = "linux")]
 fn follow() {
-    use zbus::blocking::Connection;
-    use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+    use proto::bus::Connection;
+    use zbus::{OwnedObjectPath, OwnedVariant};
 
     const LOGIN1: &str = "org.freedesktop.login1";
     const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
@@ -300,7 +300,7 @@ fn follow() {
             return;
         }
     };
-    let get = |path: &str, interface: &str, name: &str| -> Result<OwnedValue, String> {
+    let get = |path: &str, interface: &str, name: &str| -> Result<OwnedVariant, String> {
         let reply = conn
             .call_method(
                 Some(LOGIN1),

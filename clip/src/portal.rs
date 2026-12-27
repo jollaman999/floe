@@ -13,9 +13,8 @@
 //!    session path.
 //!
 //! The portal accepts clipboard calls only from the connection that created the
-//! session, so the same [`zbus::blocking::Connection`] must be passed (an async
-//! `zbus::Connection` converts with `.into()`). This module never closes the
-//! connection or the session.
+//! session, so the same [`Connection`] must be passed. This module never closes
+//! the connection or the session.
 //!
 //! The server joins an InputCapture session (version 2) the same way. The
 //! portal lets it read the clipboard only while it captures input; see
@@ -37,10 +36,9 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use zbus::blocking::{Connection, MessageIterator};
+use proto::bus::{Connection, Messages};
 use zbus::message::Type;
-use zbus::zvariant::{self, ObjectPath, OwnedObjectPath, OwnedValue, Value};
-use zbus::{MatchRule, Message};
+use zbus::{MatchRule, Message, ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
 
 use crate::convert::{normalize_html, normalize_text};
 use crate::files::{self, MIME_FILES};
@@ -88,7 +86,7 @@ fn types_of(canonical: &str) -> &'static [&'static str] {
     }
 }
 
-type Dict = HashMap<String, OwnedValue>;
+type Dict = HashMap<String, OwnedVariant>;
 
 fn call_err(e: zbus::Error) -> ClipError {
     match e {
@@ -102,7 +100,7 @@ fn call_err(e: zbus::Error) -> ClipError {
 /// `Clipboard.RequestClipboard` on `session`; call it before `Start`, on the
 /// connection that created the session.
 pub fn request_clipboard(conn: &Connection, session: &ObjectPath<'_>) -> Result<(), ClipError> {
-    let none: HashMap<&str, Value> = HashMap::new();
+    let none: HashMap<&str, Variant> = HashMap::new();
     conn.call_method(
         Some(PORTAL),
         PORTAL_PATH,
@@ -288,18 +286,14 @@ pub struct PortalClipboard {
 impl PortalClipboard {
     /// Joins the clipboard of `session`, which was started with clipboard access
     /// on `conn` (see the module comment).
-    pub fn attach(
-        conn: impl Into<Connection>,
-        session: OwnedObjectPath,
-    ) -> Result<Self, ClipError> {
-        let conn = conn.into();
+    pub fn attach(conn: Connection, session: OwnedObjectPath) -> Result<Self, ClipError> {
         let rule = MatchRule::builder()
             .msg_type(Type::Signal)
             .path_namespace(PORTAL_PATH)
-            .map_err(call_err)?
-            .build();
+            .build()
+            .map_err(call_err)?;
         // Subscribed before anything else, so no signal after this is missed.
-        let iter = MessageIterator::for_match_rule(rule, &conn, Some(64)).map_err(call_err)?;
+        let iter = Messages::matching(rule, &conn, 64).map_err(call_err)?;
         let reply = conn
             .call_method(
                 Some(DBUS),
@@ -457,7 +451,7 @@ impl Clipboard for PortalClipboard {
 /// no `mime_types` at all: GNOME refuses an empty list (the portal does
 /// not say so) and keeps offering what was there, while without the key
 /// this session stops owning the clipboard.
-fn selection_options<'a>(types: Vec<&'a str>) -> HashMap<&'static str, Value<'a>> {
+fn selection_options<'a>(types: Vec<&'a str>) -> HashMap<&'static str, Variant<'a>> {
     if types.is_empty() {
         return HashMap::new();
     }
@@ -568,7 +562,7 @@ enum Signal {
 
 fn dict_bool(d: &Dict, key: &str) -> Option<bool> {
     match &**d.get(key)? {
-        Value::Bool(b) => Some(*b),
+        Variant::Bool(b) => Some(*b),
         _ => None,
     }
 }
@@ -580,17 +574,17 @@ fn dict_strs(d: &Dict, key: &str) -> Vec<String> {
 /// The strings of an array of strings. xdg-desktop-portal 1.18 (GNOME 45 and
 /// 46) sends `mime_types` wrapped in a structure, `(as)`; later ones send the
 /// array, `as`.
-fn strs(v: &Value) -> Vec<String> {
+fn strs(v: &Variant) -> Vec<String> {
     match v {
-        Value::Array(a) => a
+        Variant::Array(a) => a
             .iter()
             .filter_map(|v| match v {
-                Value::Str(s) => Some(s.to_string()),
+                Variant::Str(s) => Some(s.to_string()),
                 _ => None,
             })
             .collect(),
-        Value::Structure(s) => s.fields().iter().flat_map(strs).collect(),
-        Value::Value(v) => strs(v),
+        Variant::Structure(s) => s.fields().iter().flat_map(strs).collect(),
+        Variant::Variant(v) => strs(v),
         _ => Vec::new(),
     }
 }
@@ -639,7 +633,7 @@ fn signal_of(msg: &Message, portal: &str) -> Option<Signal> {
     })
 }
 
-fn signals(iter: MessageIterator, s: Arc<Shared>) {
+fn signals(iter: Messages, s: Arc<Shared>) {
     for m in iter {
         if s.closed.load(Ordering::Relaxed) {
             return;
@@ -868,7 +862,7 @@ fn write_selection(s: &Shared, serial: u32, data: &[u8]) -> Result<usize, String
             &(&s.session, serial),
         )
         .map_err(|e| format!("SelectionWrite: {e}"))?;
-    let fd: zvariant::OwnedFd = reply.body().deserialize().map_err(|e| e.to_string())?;
+    let fd: zbus::OwnedFd = reply.body().deserialize().map_err(|e| e.to_string())?;
     write_all(OwnedFd::from(fd), data, PIPE_WAIT).map_err(|e| e.to_string())
 }
 
@@ -883,7 +877,7 @@ fn read_selection(s: &Shared, mime: &str, limit: usize) -> io::Result<Vec<u8>> {
             &(&s.session, mime),
         )
         .map_err(|e| io::Error::other(format!("SelectionRead: {e}")))?;
-    let fd: zvariant::OwnedFd = reply.body().deserialize().map_err(io::Error::other)?;
+    let fd: zbus::OwnedFd = reply.body().deserialize().map_err(io::Error::other)?;
     let data = read_all(OwnedFd::from(fd), limit, PIPE_WAIT)?;
     s.read_failing.store(false, Ordering::Relaxed);
     Ok(data)
@@ -1057,19 +1051,16 @@ mod tests {
         let types = vec!["text/plain;charset=utf-8", "text/plain"];
         let options = super::selection_options(types.clone());
         assert_eq!(options.len(), 1);
-        assert_eq!(
-            options.get("mime_types"),
-            Some(&zbus::zvariant::Value::from(types))
-        );
+        assert_eq!(options.get("mime_types"), Some(&Variant::from(types)));
     }
 
     #[test]
     fn offered_types_are_read_bare_or_wrapped_in_a_structure() {
-        use zbus::zvariant::{OwnedValue, StructureBuilder, Value};
+        use zbus::{OwnedVariant, Structure, Variant};
         let types = vec!["text/plain;charset=utf-8", "text/uri-list"];
-        let bare: OwnedValue = Value::from(types.clone()).try_into().unwrap();
-        let wrapped: OwnedValue = Value::Structure(
-            StructureBuilder::new()
+        let bare: OwnedVariant = Variant::from(types.clone()).try_into().unwrap();
+        let wrapped: OwnedVariant = Variant::Structure(
+            Structure::builder()
                 .add_field(types.clone())
                 .build()
                 .unwrap(),
@@ -1117,25 +1108,25 @@ mod tests {
         assert!(o.changed(false, ms(6001)));
     }
 
-    fn dict(items: &[(&str, Value)]) -> Dict {
+    fn dict(items: &[(&str, Variant)]) -> Dict {
         items
             .iter()
-            .map(|(k, v)| ((*k).to_owned(), OwnedValue::try_from(v.clone()).unwrap()))
+            .map(|(k, v)| ((*k).to_owned(), OwnedVariant::try_from(v.clone()).unwrap()))
             .collect()
     }
 
     #[test]
     fn owner_changed_options() {
         let o = dict(&[
-            ("mime_types", Value::from(vec![MIME_TEXT, "text/html"])),
-            ("session_is_owner", Value::from(true)),
+            ("mime_types", Variant::from(vec![MIME_TEXT, "text/html"])),
+            ("session_is_owner", Variant::from(true)),
         ]);
         assert_eq!(
             parse_owner(&o),
             (vec![MIME_TEXT.to_owned(), "text/html".to_owned()], true)
         );
         assert_eq!(parse_owner(&dict(&[])), (Vec::new(), false));
-        let wrong = dict(&[("mime_types", Value::from(MIME_TEXT))]);
+        let wrong = dict(&[("mime_types", Variant::from(MIME_TEXT))]);
         assert_eq!(parse_owner(&wrong), (Vec::new(), false));
     }
 
@@ -1149,7 +1140,7 @@ mod tests {
         assert_eq!(&*map["UTF8_STRING"], b"t");
         assert_eq!(&*map[MIME_PNG], b"p");
         assert_eq!(map.len(), 4);
-        let v = Value::from(types);
+        let v = Variant::from(types);
         assert_eq!(v.value_signature().to_string(), "as");
     }
 

@@ -27,11 +27,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use proto::bus::{Connection, Messages};
 use proto::wake::Wake;
-use zbus::blocking::{Connection, MessageIterator};
 use zbus::message::Type;
-use zbus::zvariant::{self, OwnedObjectPath, OwnedValue, Value};
-use zbus::{MatchRule, Message};
+use zbus::{MatchRule, Message, ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
 
 use crate::Side;
 use crate::edge::Rect;
@@ -55,7 +54,7 @@ const LONGEST_TOKEN: usize = 256;
 /// Name used for the D-Bus tokens and the state folder.
 const APP: &str = "floe";
 
-pub(crate) type Dict = HashMap<String, OwnedValue>;
+pub(crate) type Dict = HashMap<String, OwnedVariant>;
 
 /// `$XDG_STATE_HOME/floe/input-capture-token`, or the same under `~/.local/state`.
 pub fn default_token_file() -> Option<PathBuf> {
@@ -119,45 +118,50 @@ pub(crate) fn forget_token(path: &Path) -> io::Result<()> {
 
 pub(crate) fn dict_str(d: &Dict, key: &str) -> Option<String> {
     match &**d.get(key)? {
-        Value::Str(s) => Some(s.to_string()),
-        Value::ObjectPath(p) => Some(p.to_string()),
+        Variant::Str(s) => Some(s.to_string()),
+        Variant::ObjectPath(p) => Some(p.to_string()),
         _ => None,
     }
 }
 
 fn dict_bool(d: &Dict, key: &str) -> Option<bool> {
     match &**d.get(key)? {
-        Value::Bool(b) => Some(*b),
+        Variant::Bool(b) => Some(*b),
         _ => None,
     }
 }
 
 pub(crate) fn dict_u32(d: &Dict, key: &str) -> Option<u32> {
     match &**d.get(key)? {
-        Value::U32(v) => Some(*v),
+        Variant::U32(v) => Some(*v),
         _ => None,
     }
 }
 
 fn dict_point(d: &Dict, key: &str) -> Option<(f64, f64)> {
-    let Value::Structure(s) = &**d.get(key)? else {
+    let Variant::Structure(s) = &**d.get(key)? else {
         return None;
     };
     match s.fields() {
-        [Value::F64(x), Value::F64(y)] => Some((*x, *y)),
+        [Variant::F64(x), Variant::F64(y)] => Some((*x, *y)),
         _ => None,
     }
 }
 
 /// `zones` of a `GetZones` answer as rectangles; entries of the wrong shape are skipped.
 fn dict_zones(d: &Dict, key: &str) -> Vec<Rect> {
-    let Some(Value::Array(a)) = d.get(key).map(|v| &**v) else {
+    let Some(Variant::Array(a)) = d.get(key).map(|v| &**v) else {
         return Vec::new();
     };
     a.iter()
         .filter_map(|v| match v {
-            Value::Structure(s) => match s.fields() {
-                [Value::U32(w), Value::U32(h), Value::I32(x), Value::I32(y)] => Some(Rect {
+            Variant::Structure(s) => match s.fields() {
+                [
+                    Variant::U32(w),
+                    Variant::U32(h),
+                    Variant::I32(x),
+                    Variant::I32(y),
+                ] => Some(Rect {
                     left: *x,
                     top: *y,
                     right: x.saturating_add(*w as i32),
@@ -171,12 +175,12 @@ fn dict_zones(d: &Dict, key: &str) -> Vec<Rect> {
 }
 
 fn dict_u32_list(d: &Dict, key: &str) -> Vec<u32> {
-    let Some(Value::Array(a)) = d.get(key).map(|v| &**v) else {
+    let Some(Variant::Array(a)) = d.get(key).map(|v| &**v) else {
         return Vec::new();
     };
     a.iter()
         .filter_map(|v| match v {
-            Value::U32(n) => Some(*n),
+            Variant::U32(n) => Some(*n),
             _ => None,
         })
         .collect()
@@ -374,9 +378,9 @@ fn subscribe(conn: &Connection, wake: Arc<Wake>) -> Result<Receiver<Raw>, String
     let rule = MatchRule::builder()
         .msg_type(Type::Signal)
         .path_namespace(PORTAL_PATH)
-        .map_err(|e| e.to_string())?
-        .build();
-    let iter = MessageIterator::for_match_rule(rule, conn, Some(256)).map_err(|e| e.to_string())?;
+        .build()
+        .map_err(|e| e.to_string())?;
+    let iter = Messages::matching(rule, conn, 256).map_err(|e| e.to_string())?;
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
         .name("portal-signals".into())
@@ -469,7 +473,7 @@ impl Portal {
             )
             .map_err(|e| e.to_string())
             .and_then(|r| {
-                let v: OwnedValue = r.body().deserialize().map_err(|e| e.to_string())?;
+                let v: OwnedVariant = r.body().deserialize().map_err(|e| e.to_string())?;
                 u32::try_from(v).map_err(|e| e.to_string())
             }),
         )?;
@@ -501,13 +505,12 @@ impl Portal {
         format!("{APP}_{}_{}", std::process::id(), self.tokens)
     }
 
-    fn session_path(&self) -> zvariant::ObjectPath<'_> {
-        zvariant::ObjectPath::try_from(self.path.as_str()).expect("checked when the session opened")
+    fn session_path(&self) -> ObjectPath<'_> {
+        ObjectPath::try_from(self.path.as_str()).expect("checked when the session opened")
     }
 
     fn set_path(&mut self, path: String) -> Result<(), String> {
-        zvariant::ObjectPath::try_from(path.as_str())
-            .map_err(|e| format!("session handle: {e}"))?;
+        ObjectPath::try_from(path.as_str()).map_err(|e| format!("session handle: {e}"))?;
         self.path = path;
         Ok(())
     }
@@ -578,7 +581,7 @@ impl Portal {
 
     fn create_v1(&mut self, log: &impl Fn(&str)) -> Result<(), String> {
         let (handle, session) = (self.token(), self.token());
-        let options: HashMap<&str, Value> = HashMap::from([
+        let options: HashMap<&str, Variant> = HashMap::from([
             ("handle_token", handle.into()),
             ("session_handle_token", session.into()),
             ("capabilities", (CAP_KEYBOARD | CAP_POINTER).into()),
@@ -601,7 +604,7 @@ impl Portal {
 
     fn start_v2(&mut self, token_file: Option<&Path>, log: &impl Fn(&str)) -> Result<(), String> {
         let session = self.token();
-        let options: HashMap<&str, Value> =
+        let options: HashMap<&str, Variant> =
             HashMap::from([("session_handle_token", session.into())]);
         let reply = self
             .conn
@@ -626,7 +629,7 @@ impl Portal {
 
         let restore = token_file.and_then(load_token);
         let handle = self.token();
-        let mut options: HashMap<&str, Value> = HashMap::from([
+        let mut options: HashMap<&str, Variant> = HashMap::from([
             ("handle_token", handle.into()),
             ("capabilities", (CAP_KEYBOARD | CAP_POINTER).into()),
             ("persist_mode", PERSIST_UNTIL_REVOKED.into()),
@@ -713,7 +716,7 @@ impl Portal {
     /// The monitors as zones, and the zone set the barriers have to name.
     pub fn zones(&mut self) -> Result<(Vec<Rect>, u32), String> {
         let handle = self.token();
-        let options: HashMap<&str, Value> = HashMap::from([("handle_token", handle.into())]);
+        let options: HashMap<&str, Variant> = HashMap::from([("handle_token", handle.into())]);
         let reply = self.conn.call_method(
             Some(PORTAL),
             PORTAL_PATH,
@@ -734,13 +737,13 @@ impl Portal {
         zone_set: u32,
     ) -> Result<Vec<u32>, String> {
         let handle = self.token();
-        let options: HashMap<&str, Value> = HashMap::from([("handle_token", handle.into())]);
-        let list: Vec<HashMap<&str, Value>> = barriers
+        let options: HashMap<&str, Variant> = HashMap::from([("handle_token", handle.into())]);
+        let list: Vec<HashMap<&str, Variant>> = barriers
             .iter()
             .map(|b| {
                 HashMap::from([
-                    ("barrier_id", Value::from(b.id)),
-                    ("position", Value::from(b.position)),
+                    ("barrier_id", Variant::from(b.id)),
+                    ("position", Variant::from(b.position)),
                 ])
             })
             .collect();
@@ -757,7 +760,7 @@ impl Portal {
 
     /// The libei socket that carries captured input.
     pub fn connect_to_eis(&self) -> Result<OwnedFd, String> {
-        let none: HashMap<&str, Value> = HashMap::new();
+        let none: HashMap<&str, Variant> = HashMap::new();
         let reply = self
             .conn
             .call_method(
@@ -768,14 +771,14 @@ impl Portal {
                 &(self.session_path(), none),
             )
             .map_err(call_err("ConnectToEIS"))?;
-        let fd: zvariant::OwnedFd = reply
+        let fd: zbus::OwnedFd = reply
             .body()
             .deserialize()
             .map_err(|e| format!("ConnectToEIS: {e}"))?;
         Ok(fd.into())
     }
 
-    fn simple(&self, method: &str, options: HashMap<&str, Value>) -> Result<(), String> {
+    fn simple(&self, method: &str, options: HashMap<&str, Variant>) -> Result<(), String> {
         self.conn
             .call_method(
                 Some(PORTAL),
@@ -798,12 +801,12 @@ impl Portal {
 
     /// Ends the capture `id` and puts the pointer at `cursor` (zone coordinates).
     pub fn release(&self, id: Option<u32>, cursor: Option<(f64, f64)>) -> Result<(), String> {
-        let mut options: HashMap<&str, Value> = HashMap::new();
+        let mut options: HashMap<&str, Variant> = HashMap::new();
         if let Some(id) = id {
             options.insert("activation_id", id.into());
         }
         if let Some(c) = cursor {
-            options.insert("cursor_position", Value::from(c));
+            options.insert("cursor_position", Variant::from(c));
         }
         self.simple("Release", options)
     }
@@ -865,6 +868,7 @@ impl Drop for Portal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proto::bus::block_on;
 
     #[test]
     fn no_input_capture_portal_says_what_to_do() {
@@ -912,12 +916,12 @@ mod tests {
         // SAFETY: run alone, no other thread reads the environment now.
         unsafe { std::env::set_var("DBUS_SESSION_BUS_ADDRESS", address.trim()) };
         let bus = Connection::session().unwrap();
-        bus.request_name(PORTAL).unwrap();
+        block_on(bus.inner().request_name(PORTAL)).unwrap();
         let request = "/org/freedesktop/portal/desktop/request/1";
         let (told, calls) = mpsc::channel();
         let served = bus.clone();
         thread::spawn(move || {
-            for m in MessageIterator::from(served.clone()).flatten() {
+            for m in Messages::all(&served.clone()).flatten() {
                 let h = m.header();
                 if h.message_type() != Type::MethodCall {
                     continue;
@@ -925,16 +929,16 @@ mod tests {
                 let member = h.member().unwrap().to_string();
                 let path = |p: &str| OwnedObjectPath::try_from(p).unwrap();
                 let _ = match member.as_str() {
-                    "Get" => served.reply(&h, &Value::from(2u32)),
+                    "Get" => block_on(served.inner().reply(&h, &Variant::from(2u32))),
                     "CreateSession2" => {
                         let d = HashMap::from([(
                             "session_handle",
-                            Value::from("/org/freedesktop/portal/desktop/session/1"),
+                            Variant::from("/org/freedesktop/portal/desktop/session/1"),
                         )]);
-                        served.reply(&h, &d)
+                        block_on(served.inner().reply(&h, &d))
                     }
-                    "Start" => served.reply(&h, &path(request)),
-                    _ => served.reply(&h, &()),
+                    "Start" => block_on(served.inner().reply(&h, &path(request))),
+                    _ => block_on(served.inner().reply(&h, &())),
                 };
                 let at = h.path().map(|p| p.to_string()).unwrap_or_default();
                 if told.send((member, at)).is_err() {
@@ -1055,11 +1059,11 @@ mod tests {
     #[test]
     fn signals_and_zones_are_read_from_the_portal_dicts() {
         let mut d = Dict::new();
-        d.insert("activation_id".into(), OwnedValue::from(7u32));
-        d.insert("barrier_id".into(), OwnedValue::from(2u32));
+        d.insert("activation_id".into(), OwnedVariant::from(7u32));
+        d.insert("barrier_id".into(), OwnedVariant::from(2u32));
         d.insert(
             "cursor_position".into(),
-            OwnedValue::try_from(Value::from((1024.0f64, 400.5f64))).unwrap(),
+            OwnedVariant::try_from(Variant::from((1024.0f64, 400.5f64))).unwrap(),
         );
         assert_eq!(
             parse_signal("Activated", &d),
@@ -1082,7 +1086,7 @@ mod tests {
         let mut z = Dict::new();
         z.insert(
             "zones".into(),
-            OwnedValue::try_from(Value::from(vec![
+            OwnedVariant::try_from(Variant::from(vec![
                 (1024u32, 768u32, 0i32, 0i32),
                 (800, 600, 1024, -100),
             ]))
@@ -1090,7 +1094,7 @@ mod tests {
         );
         z.insert(
             "failed_barriers".into(),
-            OwnedValue::try_from(Value::from(vec![3u32])).unwrap(),
+            OwnedVariant::try_from(Variant::from(vec![3u32])).unwrap(),
         );
         assert_eq!(
             dict_zones(&z, "zones"),

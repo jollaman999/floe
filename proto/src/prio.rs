@@ -549,8 +549,9 @@ mod linux {
     use std::time::Instant;
     use std::{io, thread};
 
-    use zbus::blocking::{Proxy, connection, proxy};
-    use zbus::proxy::CacheProperties;
+    use zbus::connection::Builder;
+
+    use crate::bus::{Connection, Proxy};
 
     use super::{
         CONTROL, Entry, Gate, Limits, NEXT_ID, NICE, PrioOutcome, THREADS, WAIT, decide, lock,
@@ -728,25 +729,17 @@ mod linux {
 
     /// A proxy for rtkit on a new system bus connection; `Err` says why
     /// rtkit is not asked.
-    fn open(gate: &mut Gate) -> Result<Proxy<'static>, String> {
+    fn open(gate: &mut Gate) -> Result<Proxy, String> {
         if let Some(why) = gate.closed(Instant::now()) {
             return Err(why);
         }
         let started = Instant::now();
-        let conn = connection::Builder::system()
-            .and_then(|b| b.method_timeout(WAIT).build())
-            .map_err(|e| {
-                let e = format!("system bus: {e}");
-                gate.answered(Some(&e), started.elapsed(), Instant::now());
-                e
-            })?;
-        proxy::Builder::new(&conn)
-            .destination(RTKIT)
-            .and_then(|b| b.path(RTKIT_PATH))
-            .and_then(|b| b.interface(RTKIT))
-            .map(|b| b.cache_properties(CacheProperties::No))
-            .and_then(|b| b.build())
-            .map_err(|e| e.to_string())
+        let conn = Connection::open(Builder::system().method_timeout(WAIT)).map_err(|e| {
+            let e = format!("system bus: {e}");
+            gate.answered(Some(&e), started.elapsed(), Instant::now());
+            e
+        })?;
+        Proxy::new(&conn, RTKIT, RTKIT_PATH, RTKIT).map_err(|e| e.to_string())
     }
 
     /// Lowers thread `tid`'s nice value with setpriority: to [`NICE`] where

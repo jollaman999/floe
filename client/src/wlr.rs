@@ -107,7 +107,7 @@ fn log(msg: impl AsRef<str>) {
 /// RemoteDesktop portal cannot hand out libei (GNOME and KDE keep the portal),
 /// and the compositor offers a virtual pointer and a virtual keyboard.
 pub(crate) fn chosen() -> bool {
-    let portal = zbus::blocking::Connection::session()
+    let portal = proto::bus::Connection::session()
         .map_err(|e| format!("session bus: {e}"))
         .and_then(|c| portal::check_remote_desktop(&c));
     if portal.is_ok() {

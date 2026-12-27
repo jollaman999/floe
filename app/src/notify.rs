@@ -2403,8 +2403,9 @@ mod backend {
     use std::thread;
     use std::time::Duration;
 
-    use zbus::blocking::{Connection, Proxy, connection};
-    use zbus::zvariant::Value;
+    use proto::bus::{Connection, Proxy};
+    use zbus::Variant;
+    use zbus::connection::Builder;
 
     use super::{
         Backend, Group, Kind, Offer, Offered, OnCancel, PACE_LINUX, Pace, Show, cancel_arg,
@@ -2791,9 +2792,7 @@ mod backend {
 
         fn conn(&mut self) -> Option<Connection> {
             if self.conn.is_none() {
-                let made =
-                    connection::Builder::session().and_then(|b| b.method_timeout(ANSWER).build());
-                match made {
+                match Connection::open(Builder::session().method_timeout(ANSWER)) {
                     Ok(c) => self.conn = Some(c),
                     Err(e) => self.fail(e),
                 }
@@ -2897,25 +2896,25 @@ mod backend {
         &'a str,
         &'a str,
         Vec<&'a str>,
-        HashMap<&'static str, Value<'static>>,
+        HashMap<&'static str, Variant<'static>>,
         i32,
     ) {
         let mut hints = HashMap::new();
         let category = match kind {
             Kind::Progress(pct) => {
-                hints.insert("transient", Value::from(true));
-                hints.insert("suppress-sound", Value::from(true));
+                hints.insert("transient", Variant::from(true));
+                hints.insert("suppress-sound", Variant::from(true));
                 if bar {
-                    hints.insert("value", Value::from(i32::from(pct)));
+                    hints.insert("value", Variant::from(i32::from(pct)));
                 }
                 "transfer"
             }
             Kind::Done => "transfer.complete",
             Kind::Failed => "transfer.error",
         };
-        hints.insert("category", Value::from(category));
-        hints.insert("urgency", Value::from(urgency));
-        hints.insert("desktop-entry", Value::from(crate::settings_ui::APP_ID));
+        hints.insert("category", Variant::from(category));
+        hints.insert("urgency", Variant::from(urgency));
+        hints.insert("desktop-entry", Variant::from(crate::settings_ui::APP_ID));
         let actions = action.map_or_else(Vec::new, |(key, text)| vec![key, text]);
         ("Floe", replaces_id, "", title, body, actions, hints, -1)
     }
@@ -3046,9 +3045,9 @@ mod backend {
                 Some(text) if server.actions => vec!["default", o.details, o.about.arg(), text],
                 _ => Vec::new(),
             };
-            let mut hints: HashMap<&str, Value> = HashMap::new();
-            hints.insert("urgency", Value::from(NORMAL));
-            hints.insert("desktop-entry", Value::from(crate::settings_ui::APP_ID));
+            let mut hints: HashMap<&str, Variant> = HashMap::new();
+            hints.insert("urgency", Variant::from(NORMAL));
+            hints.insert("desktop-entry", Variant::from(crate::settings_ui::APP_ID));
             let body = body_text(&o.body, server.markup);
             let r = conn
                 .call_method(
@@ -4188,6 +4187,9 @@ mod tests {
     use std::collections::HashMap;
     #[cfg(target_os = "linux")]
     use std::sync::Arc;
+
+    #[cfg(target_os = "linux")]
+    use proto::bus::{Connection, block_on};
 
     const ID: u64 = 0xab;
 
@@ -6126,9 +6128,9 @@ mod tests {
             Some((&key, "취소")),
         );
         assert_eq!(actions, [key.as_str(), "취소"]);
-        assert_eq!(hints["urgency"], zbus::zvariant::Value::from(backend::LOW));
-        assert_eq!(hints["suppress-sound"], zbus::zvariant::Value::from(true));
-        assert_eq!(hints["value"], zbus::zvariant::Value::from(1i32));
+        assert_eq!(hints["urgency"], zbus::Variant::from(backend::LOW));
+        assert_eq!(hints["suppress-sound"], zbus::Variant::from(true));
+        assert_eq!(hints["value"], zbus::Variant::from(1i32));
         // No bar (xfce4-notifyd): the percent is in the text only.
         let (.., hints, _) =
             backend::notify_args(0, "t", "b", Kind::Progress(1), backend::LOW, false, None);
@@ -6136,10 +6138,7 @@ mod tests {
         let (.., actions, hints, _) =
             backend::notify_args(0, "t", "b", Kind::Done, backend::NORMAL, true, None);
         assert!(actions.is_empty());
-        assert_eq!(
-            hints["urgency"],
-            zbus::zvariant::Value::from(backend::NORMAL)
-        );
+        assert_eq!(hints["urgency"], zbus::Variant::from(backend::NORMAL));
         assert!(!hints.contains_key("suppress-sound"));
         assert!(!hints.contains_key("value"));
     }
@@ -6313,7 +6312,7 @@ mod tests {
             _title: String,
             _body: String,
             _actions: Vec<String>,
-            hints: HashMap<String, zbus::zvariant::OwnedValue>,
+            hints: HashMap<String, zbus::OwnedVariant>,
             _timeout: i32,
         ) -> u32 {
             // As KDE Plasma: the id asked to be replaced is answered, closed
@@ -6367,14 +6366,12 @@ mod tests {
     #[test]
     #[ignore = "needs a session bus without a notification server"]
     fn a_server_that_does_not_answer_holds_up_no_notice_for_long() {
-        let conn = zbus::blocking::connection::Builder::session()
-            .unwrap()
-            .name("org.freedesktop.Notifications")
-            .unwrap()
-            .serve_at("/org/freedesktop/Notifications", DeafServer)
-            .unwrap()
-            .build()
-            .unwrap();
+        let conn = Connection::open(
+            zbus::connection::Builder::session()
+                .name("org.freedesktop.Notifications")
+                .serve_at("/org/freedesktop/Notifications", DeafServer),
+        )
+        .unwrap();
         let mut bus = backend::open(Arc::new(|_| {}));
         let started = Instant::now();
         bus.show(&note(Kind::Done, Some(ID)), "Cancel");
@@ -6420,14 +6417,12 @@ mod tests {
                 notified: notified.clone(),
                 closed: closed.clone(),
             };
-            let conn = zbus::blocking::connection::Builder::session()
-                .unwrap()
-                .name(DEST)
-                .unwrap()
-                .serve_at(PATH, fake)
-                .unwrap()
-                .build()
-                .unwrap();
+            let conn = Connection::open(
+                zbus::connection::Builder::session()
+                    .name(DEST)
+                    .serve_at(PATH, fake),
+            )
+            .unwrap();
             (conn, notified, closed)
         };
         let calls = |n: &Arc<Mutex<Vec<(u32, u8, bool, u32)>>>| std::mem::take(&mut *lock(n));
@@ -6453,7 +6448,7 @@ mod tests {
             [(0, NORMAL, false, 3), (3, LOW, false, 3)]
         );
         drop(bus);
-        conn.release_name(DEST).unwrap();
+        block_on(conn.inner().release_name(DEST)).unwrap();
         drop(conn);
         wait();
 
@@ -6464,13 +6459,13 @@ mod tests {
         bus.show(&progress(10), "Cancel");
         assert_eq!(calls(&notified), [(0, LOW, true, 1)]);
         let gone = |id: u32, reason: u32| {
-            conn.emit_signal(
+            block_on(conn.inner().emit_signal(
                 None::<&str>,
                 PATH,
                 DEST,
                 "NotificationClosed",
                 &(id, reason),
-            )
+            ))
             .unwrap();
             wait();
         };
@@ -6510,7 +6505,7 @@ mod tests {
         bus.show(&first, "Cancel");
         assert_eq!(calls(&notified), [(0, NORMAL, false, 6)]);
         drop(bus);
-        conn.release_name(DEST).unwrap();
+        block_on(conn.inner().release_name(DEST)).unwrap();
         drop(conn);
         wait();
 

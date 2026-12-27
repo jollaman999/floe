@@ -8006,9 +8006,8 @@ fn follow_theme(ctx: &egui::Context, theme: Theme) {
 #[cfg(target_os = "linux")]
 mod system_theme {
     use eframe::egui;
-    use zbus::blocking::{Connection, Proxy, proxy};
-    use zbus::proxy::CacheProperties;
-    use zbus::zvariant::{OwnedValue, Value};
+    use proto::bus::{Connection, Proxy};
+    use zbus::{OwnedVariant, Variant};
 
     const PORTAL: &str = "org.freedesktop.portal.Desktop";
     const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
@@ -8028,14 +8027,9 @@ mod system_theme {
 
     fn watch(ctx: &egui::Context) -> zbus::Result<()> {
         let conn = Connection::session()?;
-        let portal: Proxy = proxy::Builder::new(&conn)
-            .destination(PORTAL)?
-            .path(PORTAL_PATH)?
-            .interface(SETTINGS)?
-            .cache_properties(CacheProperties::No)
-            .build()?;
+        let portal = Proxy::new(&conn, PORTAL, PORTAL_PATH, SETTINGS)?;
         let changes = portal.receive_signal("SettingChanged")?;
-        let now: zbus::Result<OwnedValue> = portal.call("ReadOne", &(APPEARANCE, COLOR_SCHEME));
+        let now: zbus::Result<OwnedVariant> = portal.call("ReadOne", &(APPEARANCE, COLOR_SCHEME));
         let now = match now {
             Ok(v) => v,
             Err(_) => portal.call("Read", &(APPEARANCE, COLOR_SCHEME))?,
@@ -8043,7 +8037,7 @@ mod system_theme {
         set(ctx, &now);
         for m in changes {
             let Ok((namespace, key, value)) =
-                m.body().deserialize::<(String, String, OwnedValue)>()
+                m.body().deserialize::<(String, String, OwnedVariant)>()
             else {
                 continue;
             };
@@ -8054,7 +8048,7 @@ mod system_theme {
         Ok(())
     }
 
-    fn set(ctx: &egui::Context, value: &Value<'_>) {
+    fn set(ctx: &egui::Context, value: &Variant<'_>) {
         if let Some(theme) = color_scheme(value).and_then(super::theme_of_color_scheme) {
             ctx.options_mut(|o| o.fallback_theme = theme);
             ctx.request_repaint();
@@ -8062,10 +8056,10 @@ mod system_theme {
     }
 
     /// The number in `value`; `Read` wraps it in one more variant.
-    fn color_scheme(value: &Value<'_>) -> Option<u32> {
+    fn color_scheme(value: &Variant<'_>) -> Option<u32> {
         match value {
-            Value::U32(n) => Some(*n),
-            Value::Value(inner) => color_scheme(inner),
+            Variant::U32(n) => Some(*n),
+            Variant::Variant(inner) => color_scheme(inner),
             _ => None,
         }
     }

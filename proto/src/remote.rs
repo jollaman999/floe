@@ -92,8 +92,9 @@ fn cached(look: fn() -> Option<bool>) -> Option<bool> {
 mod linux {
     use std::sync::OnceLock;
 
-    use zbus::blocking::Connection;
-    use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+    use zbus::{OwnedObjectPath, OwnedVariant};
+
+    use crate::bus::Connection;
 
     const LOGIN1: &str = "org.freedesktop.login1";
     const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
@@ -104,7 +105,7 @@ mod linux {
         CONN.get_or_init(|| Connection::system().ok()).as_ref()
     }
 
-    fn get(conn: &Connection, path: &str, interface: &str, name: &str) -> Option<OwnedValue> {
+    fn get(conn: &Connection, path: &str, interface: &str, name: &str) -> Option<OwnedVariant> {
         let reply = conn
             .call_method(
                 Some(LOGIN1),

@@ -43,11 +43,10 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use proto::bus::{Connection, Messages};
 use proto::wake::Wake;
-use zbus::blocking::{Connection, MessageIterator};
 use zbus::message::Type;
-use zbus::zvariant::{self, OwnedObjectPath, OwnedValue, Value};
-use zbus::{MatchRule, Message};
+use zbus::{MatchRule, Message, ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
 
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
@@ -69,7 +68,7 @@ const CALL_WAIT: Duration = Duration::from_secs(10);
 pub const DIALOG_WAIT: Duration = Duration::from_secs(300);
 const LONGEST_TOKEN: usize = 256;
 
-type Dict = HashMap<String, OwnedValue>;
+type Dict = HashMap<String, OwnedVariant>;
 
 /// `$XDG_STATE_HOME/<APP>/portal-token`, or the same under `~/.local/state`.
 pub fn default_token_file() -> Option<PathBuf> {
@@ -168,22 +167,22 @@ pub fn forget_token(path: &Path) -> io::Result<()> {
 
 fn dict_str(d: &Dict, key: &str) -> Option<String> {
     match &**d.get(key)? {
-        Value::Str(s) => Some(s.to_string()),
-        Value::ObjectPath(p) => Some(p.to_string()),
+        Variant::Str(s) => Some(s.to_string()),
+        Variant::ObjectPath(p) => Some(p.to_string()),
         _ => None,
     }
 }
 
 fn dict_bool(d: &Dict, key: &str) -> Option<bool> {
     match &**d.get(key)? {
-        Value::Bool(b) => Some(*b),
+        Variant::Bool(b) => Some(*b),
         _ => None,
     }
 }
 
 fn dict_u32(d: &Dict, key: &str) -> Option<u32> {
     match &**d.get(key)? {
-        Value::U32(v) => Some(*v),
+        Variant::U32(v) => Some(*v),
         _ => None,
     }
 }
@@ -313,9 +312,9 @@ fn subscribe(conn: &Connection, wake: Arc<Wake>) -> Result<Receiver<Signal>, Str
     let rule = MatchRule::builder()
         .msg_type(Type::Signal)
         .path_namespace(PORTAL_PATH)
-        .map_err(|e| e.to_string())?
-        .build();
-    let iter = MessageIterator::for_match_rule(rule, conn, Some(64)).map_err(|e| e.to_string())?;
+        .build()
+        .map_err(|e| e.to_string())?;
+    let iter = Messages::matching(rule, conn, 64).map_err(|e| e.to_string())?;
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
         .name("portal-signals".into())
@@ -434,7 +433,7 @@ pub(crate) fn check_remote_desktop(conn: &Connection) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())
         .and_then(|r| {
-            let v: OwnedValue = r.body().deserialize().map_err(|e| e.to_string())?;
+            let v: OwnedVariant = r.body().deserialize().map_err(|e| e.to_string())?;
             u32::try_from(v).map_err(|e| e.to_string())
         });
     let connect_to_eis = conn
@@ -473,7 +472,7 @@ pub fn open(token_file: Option<&Path>, log: impl Fn(&str)) -> Result<(Session, O
     let wake = Arc::new(Wake::new().map_err(|e| format!("eventfd: {e}"))?);
     let signals = subscribe(&conn, wake.clone())?;
 
-    let options: HashMap<&str, Value> = HashMap::from([
+    let options: HashMap<&str, Variant> = HashMap::from([
         ("handle_token", token(1).into()),
         ("session_handle_token", token(2).into()),
     ]);
@@ -498,8 +497,8 @@ pub fn open(token_file: Option<&Path>, log: impl Fn(&str)) -> Result<(Session, O
         wake,
         clipboard: false,
     };
-    let session_path = zvariant::ObjectPath::try_from(path.as_str())
-        .map_err(|e| format!("session handle: {e}"))?;
+    let session_path =
+        ObjectPath::try_from(path.as_str()).map_err(|e| format!("session handle: {e}"))?;
     let clipboard_asked = match clip::portal::request_clipboard(&conn, &session_path) {
         Ok(()) => true,
         Err(e) => {
@@ -516,7 +515,7 @@ pub fn open(token_file: Option<&Path>, log: impl Fn(&str)) -> Result<(Session, O
             "the saved permission came without the clipboard, which can be asked for now: asking again",
         );
     }
-    let mut options: HashMap<&str, Value> = HashMap::from([
+    let mut options: HashMap<&str, Variant> = HashMap::from([
         ("handle_token", token(3).into()),
         ("types", (DEVICE_KEYBOARD | DEVICE_POINTER).into()),
         ("persist_mode", PERSIST_UNTIL_REVOKED.into()),
@@ -542,7 +541,7 @@ pub fn open(token_file: Option<&Path>, log: impl Fn(&str)) -> Result<(Session, O
     } else {
         "starting the remote desktop session: allow it in the dialog your desktop shows"
     });
-    let options: HashMap<&str, Value> = HashMap::from([("handle_token", token(4).into())]);
+    let options: HashMap<&str, Variant> = HashMap::from([("handle_token", token(4).into())]);
     let request = request_of(
         conn.call_method(
             Some(PORTAL),
@@ -584,7 +583,7 @@ pub fn open(token_file: Option<&Path>, log: impl Fn(&str)) -> Result<(Session, O
         ));
     }
 
-    let none: HashMap<&str, Value> = HashMap::new();
+    let none: HashMap<&str, Variant> = HashMap::new();
     let reply = conn
         .call_method(
             Some(PORTAL),
@@ -594,7 +593,7 @@ pub fn open(token_file: Option<&Path>, log: impl Fn(&str)) -> Result<(Session, O
             &(&session_path, none),
         )
         .map_err(call_err("ConnectToEIS"))?;
-    let fd: zvariant::OwnedFd = reply
+    let fd: zbus::OwnedFd = reply
         .body()
         .deserialize()
         .map_err(|e| format!("ConnectToEIS: {e}"))?;
@@ -726,11 +725,11 @@ mod tests {
                 restore_token: None
             }
         );
-        d.insert("devices".into(), OwnedValue::from(3u32));
-        d.insert("clipboard_enabled".into(), OwnedValue::from(true));
+        d.insert("devices".into(), OwnedVariant::from(3u32));
+        d.insert("clipboard_enabled".into(), OwnedVariant::from(true));
         d.insert(
             "restore_token".into(),
-            OwnedValue::try_from(Value::from("tok-1")).unwrap(),
+            OwnedVariant::try_from(Variant::from("tok-1")).unwrap(),
         );
         assert_eq!(
             parse_start(&d),
