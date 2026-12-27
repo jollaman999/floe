@@ -433,6 +433,8 @@ struct Over {
     reported: bool,
     /// It offers a file list.
     files: bool,
+    /// The number of the reading of its file list ([`St::read_list`]).
+    list: Option<u64>,
     /// On a client: it crossed to the client with its files (see
     /// [`answer`]).
     carried: bool,
@@ -479,9 +481,13 @@ struct St {
     /// coordinates.
     hole: Option<(i32, i32)>,
     nudge: Option<Nudge>,
-    /// File lists read, from the reader threads: offer id and paths.
-    lists_tx: Sender<(u32, Vec<PathBuf>)>,
-    lists: Receiver<(u32, Vec<PathBuf>)>,
+    /// File lists read, from the reader threads: the number of the reading
+    /// and paths. Not the offer's id, which the compositor gives to a later
+    /// offer again.
+    lists_tx: Sender<(u64, Vec<PathBuf>)>,
+    lists: Receiver<(u64, Vec<PathBuf>)>,
+    /// How many readings were started.
+    readings: u64,
     errors: u32,
     /// Ends a stale drag with Escape (layer shell only).
     escape: Option<Box<dyn StaleEscape>>,
@@ -493,8 +499,8 @@ struct St {
     active: bool,
     /// On a client: when a drag was last said to be on its way.
     wanted: Option<Instant>,
-    /// The offer whose file list is being read, and since when.
-    reading: Option<(u32, Instant)>,
+    /// The number of the reading going on, and since when.
+    reading: Option<(u64, Instant)>,
     /// The last catch-up asked for, and the newest whose sync came back.
     asked: u64,
     synced: Option<u64>,
@@ -534,6 +540,7 @@ impl St {
             nudge: None,
             lists_tx,
             lists,
+            readings: 0,
             errors: 0,
             escape: None,
             hold,
@@ -946,17 +953,17 @@ impl St {
     }
 
     /// Starts reading the uri list of `offer` on a thread of its own; it
-    /// sends what it read, nothing when the read failed.
-    fn read_list(&mut self, offer: &wl_data_offer::WlDataOffer, conn: &Connection) {
-        let Ok((r, w)) = std::io::pipe() else {
-            return;
-        };
+    /// sends what it read, nothing when the read failed. Returns the number
+    /// it sends it under.
+    fn read_list(&mut self, offer: &wl_data_offer::WlDataOffer, conn: &Connection) -> Option<u64> {
+        let (r, w) = std::io::pipe().ok()?;
         offer.receive(URI_LIST.into(), w.as_fd());
         let _ = conn.flush();
         drop(w);
-        let id = offer.id().protocol_id();
+        self.readings += 1;
+        let id = self.readings;
         let tx = self.lists_tx.clone();
-        let spawned = thread::Builder::new()
+        thread::Builder::new()
             .name("drag-list".into())
             .spawn(move || {
                 let mut data = Vec::new();
@@ -965,10 +972,10 @@ impl St {
                     Err(_) => Vec::new(),
                 };
                 let _ = tx.send((id, paths));
-            });
-        if spawned.is_ok() {
-            self.reading = Some((id, Instant::now()));
-        }
+            })
+            .ok()?;
+        self.reading = Some((id, Instant::now()));
+        Some(id)
     }
 
     /// Reports the file lists read since, of the drag over the strips.
@@ -978,7 +985,7 @@ impl St {
                 self.reading = None;
             }
             if let Some(o) = &mut self.over
-                && o.offer.id().protocol_id() == id
+                && o.list == Some(id)
                 && !paths.is_empty()
                 && !self.declining
             {
@@ -1799,14 +1806,17 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for St {
                 match &mut st.over {
                     Some(o) if same => o.serial = serial,
                     _ => {
-                        if files && !st.declining {
-                            st.read_list(&offer, conn);
-                        }
+                        let list = if files && !st.declining {
+                            st.read_list(&offer, conn)
+                        } else {
+                            None
+                        };
                         st.over = Some(Over {
                             offer,
                             serial,
                             reported: false,
                             files,
+                            list,
                             carried: false,
                         });
                     }
@@ -1857,6 +1867,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for St {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use std::os::unix::net::UnixStream;
     use std::sync::Mutex;
 
@@ -2168,6 +2179,89 @@ mod tests {
         let st = St::new(on_files, |a| eprintln!("{a}"), Duration::ZERO, true);
         let queue = conn.new_event_queue();
         Some((ours, conn, queue, st, told))
+    }
+
+    /// The bytes of event `opcode` of object `id` with `args`.
+    fn event(id: u32, opcode: u32, args: &[&[u8]]) -> Vec<u8> {
+        let len = 8 + args.iter().map(|a| a.len()).sum::<usize>() as u32;
+        let mut out = id.to_ne_bytes().to_vec();
+        out.extend((len << 16 | opcode).to_ne_bytes());
+        args.iter().for_each(|a| out.extend(*a));
+        out
+    }
+
+    /// A string argument.
+    fn string(s: &str) -> Vec<u8> {
+        let mut out = (s.len() as u32 + 1).to_ne_bytes().to_vec();
+        out.extend(s.as_bytes());
+        out.resize(4 + (s.len() + 1).next_multiple_of(4), 0);
+        out
+    }
+
+    #[test]
+    fn a_late_file_list_is_not_taken_for_the_next_drags() {
+        let Some((mut to, conn, mut queue, mut st, told)) = wired() else {
+            return;
+        };
+        let qh = queue.handle();
+        let mut send = |bytes: Vec<u8>, st: &mut St| {
+            to.write_all(&bytes).unwrap();
+            exchange(&conn, &queue, Duration::from_secs(5)).unwrap();
+            queue.dispatch_pending(st).unwrap();
+        };
+        let registry = conn.display().get_registry(&qh, ());
+        let mut globals = Vec::new();
+        for (name, interface) in ["wl_compositor", "wl_seat", "wl_data_device_manager"]
+            .into_iter()
+            .enumerate()
+        {
+            globals.extend(event(
+                registry.id().protocol_id(),
+                0,
+                &[
+                    &(name as u32).to_ne_bytes(),
+                    &string(interface),
+                    &3u32.to_ne_bytes(),
+                ],
+            ));
+        }
+        send(globals, &mut st);
+        let device = st
+            .ddm
+            .as_ref()
+            .unwrap()
+            .get_data_device(st.seat.as_ref().unwrap(), &qh, ())
+            .id()
+            .protocol_id();
+        let surface = st.compositor.as_ref().unwrap().create_surface(&qh, ());
+        let surface = surface.id().protocol_id();
+        // Both drags' offers get the first id of the compositor's.
+        let offer = 0xff00_0000u32;
+        let mut drag = |st: &mut St| {
+            let mut e = event(device, 0, &[&offer.to_ne_bytes()]);
+            e.extend(event(offer, 0, &[&string(URI_LIST)]));
+            let word = |v: u32| v.to_ne_bytes();
+            e.extend(event(
+                device,
+                1,
+                &[&word(1), &word(surface), &word(0), &word(0), &word(offer)],
+            ));
+            send(e, st);
+            let o = st.over.as_ref().expect("a drag over the strips");
+            assert_eq!(o.offer.id().protocol_id(), offer);
+            o.list.expect("its list is being read")
+        };
+        let first = drag(&mut st);
+        st.forget();
+        let second = drag(&mut st);
+        let list = |n: &str| vec![PathBuf::from(n)];
+        st.lists_tx.send((first, list("/old"))).unwrap();
+        st.take_lists();
+        assert!(told.files.lock().unwrap().is_empty(), "the drag before's");
+        assert!(st.reading.is_some(), "its own is still being read");
+        st.lists_tx.send((second, list("/new"))).unwrap();
+        st.take_lists();
+        assert_eq!(*told.files.lock().unwrap(), [list("/new")]);
     }
 
     #[test]
