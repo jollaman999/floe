@@ -186,14 +186,24 @@ fn connected_line(server: SocketAddr, session: u64, app: &str, (w, h): (u32, u32
     )
 }
 
-/// Waits for the injector's first screen layout.
-pub(crate) fn wait_screen(events: &Receiver<Event>) -> Result<Screen, ClientError> {
+/// Waits for the injector's first screen layout, which takes as long as no
+/// monitor is on; `None` after a quit request in `status`.
+pub(crate) fn wait_screen(
+    events: &Receiver<Event>,
+    status: &Status,
+) -> Result<Option<Screen>, ClientError> {
     loop {
-        match events.recv() {
-            Ok(Event::Screen(s)) => return Ok(s),
+        match events.recv_timeout(QUIT_POLL) {
+            Ok(Event::Screen(s)) => return Ok(Some(s)),
             Ok(Event::InjectorFailed(r)) => return Err(ClientError::Injector(r)),
-            Ok(Event::Stop) | Err(_) => return Err(ClientError::Injector("stopped".into())),
-            Ok(Event::ConnEnded { .. }) => {}
+            Err(RecvTimeoutError::Timeout) if status.quit_requested() => {
+                log("quit");
+                return Ok(None);
+            }
+            Err(RecvTimeoutError::Timeout) | Ok(Event::ConnEnded { .. }) => {}
+            Ok(Event::Stop) | Err(RecvTimeoutError::Disconnected) => {
+                return Err(ClientError::Injector("stopped".into()));
+            }
         }
     }
 }
@@ -6351,6 +6361,24 @@ mod tests {
             );
         }
         conn.end(true);
+    }
+
+    #[test]
+    fn a_quit_ends_the_wait_for_a_screen() {
+        let status = Arc::new(Status::new());
+        let (events_tx, events) = mpsc::channel();
+        let (done_tx, done) = mpsc::channel();
+        let waiting = {
+            let status = status.clone();
+            thread::spawn(move || {
+                let _ = done_tx.send(wait_screen(&events, &status).unwrap());
+            })
+        };
+        assert!(done.recv_timeout(Duration::from_millis(300)).is_err());
+        status.request_quit();
+        assert_eq!(done.recv_timeout(Duration::from_secs(5)).unwrap(), None);
+        waiting.join().unwrap();
+        drop(events_tx);
     }
 
     /// Not a test of its own: a client whose server is off, run by the next

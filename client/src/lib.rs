@@ -207,8 +207,14 @@ pub fn run_with(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientErro
                 }
             });
         }
-        let screen = session::wait_screen(&events)?;
-        let r = session::serve(&cfg, screen, &inj, &status, &events_tx, &events);
+        let r = match session::wait_screen(&events, &status)? {
+            Some(screen) => {
+                // It may have waited for a monitor, which showed as an error.
+                status.set_connecting(&cfg.server.to_string());
+                session::serve(&cfg, screen, &inj, &status, &events_tx, &events)
+            }
+            None => Ok(()),
+        };
         // The injector applies what is queued, the release of held keys
         // included, and stops once its last command sender is gone.
         drop(inj);
@@ -223,7 +229,9 @@ pub fn run_with(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientErro
         if let Some(link) = &inj.clip {
             filelink::enable(link);
         }
-        let screen = session::wait_screen(&events)?;
+        let Some(screen) = session::wait_screen(&events, &status)? else {
+            return Ok(());
+        };
         // Takes turns with the input helper when its service runs.
         let mode = session::Mode {
             turn: &windesk::UserTurn::new(),
@@ -257,7 +265,9 @@ pub fn run_with(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientErro
 pub fn run_agent(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientError> {
     let (events_tx, events) = std::sync::mpsc::channel();
     let (inj, injector) = win::start(events_tx.clone(), status.clone(), true)?;
-    let screen = session::wait_screen(&events)?;
+    let Some(screen) = session::wait_screen(&events, &status)? else {
+        return Ok(());
+    };
     // The helper takes its turn only in the session at the console
     // (`AgentTurn`), not in one used from another computer.
     let mode = session::Mode {

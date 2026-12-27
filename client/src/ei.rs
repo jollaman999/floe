@@ -35,8 +35,11 @@ use crate::inject::{
 use crate::portal;
 use crate::session::{Event, InjectorHandle};
 
-/// Longest wait for libei to offer an absolute pointer after the session starts.
+/// How long after the session starts libei has to offer an absolute pointer
+/// before the user is told there is none.
 const DEVICE_WAIT: Duration = Duration::from_secs(10);
+/// Told then.
+const NO_SCREEN: &str = "libei offered no absolute pointer with a region";
 const STATS_EVERY: Duration = Duration::from_secs(1);
 /// How much later one more absolute move and frame before the newest of a
 /// burst makes the newest (see [`crate::inject::STROKE_BUDGET`]). The
@@ -94,6 +97,7 @@ pub(crate) fn start(
                 }
             ));
             let core = Arc::new(Mutex::new(Core::default()));
+            let shown = status.clone();
             let stop = Arc::new(AtomicBool::new(false));
             let wake = session.waker();
             let out = Out {
@@ -116,7 +120,8 @@ pub(crate) fn start(
                     core: ei_core,
                     sequence: 0,
                     events: ei_events,
-                    started: Instant::now(),
+                    status: shown,
+                    tell_at: Some(Instant::now() + DEVICE_WAIT),
                     stop: ei_stop,
                     out: ei_out,
                 };
@@ -409,7 +414,9 @@ struct Reader {
     core: Arc<Mutex<Core>>,
     sequence: u32,
     events: Sender<Event>,
-    started: Instant,
+    status: Arc<Status>,
+    /// When to tell that there is no absolute pointer; `None` once told.
+    tell_at: Option<Instant>,
     /// Set by the `inject` thread, with a wake, when it ends.
     stop: Arc<AtomicBool>,
     out: Out,
@@ -422,7 +429,10 @@ fn now_us() -> u64 {
 
 impl Reader {
     /// Runs until the `inject` thread ends (`None`) or libei or the portal
-    /// session cannot go on (`Some(why)`).
+    /// session cannot go on (`Some(why)`). With no absolute pointer, as while
+    /// no monitor is on, it waits for one with the session open: the desktop
+    /// offers it as soon as there is a monitor, and opening the session again
+    /// may ask the user again.
     fn run(&mut self) -> Option<String> {
         loop {
             if self.stop.load(Ordering::Acquire) {
@@ -435,14 +445,19 @@ impl Reader {
                 return Some(why);
             }
             let full = self.out.flush_rest();
-            let timeout = if lock(&self.core).state.is_none() {
-                let left = DEVICE_WAIT.saturating_sub(self.started.elapsed());
-                if left.is_zero() {
-                    return Some("libei offered no absolute pointer with a region".into());
+            let timeout = match self.tell_at {
+                Some(at) if lock(&self.core).state.is_none() => {
+                    let left = at.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        self.tell_at = None;
+                        log(format!("{NO_SCREEN}: waiting for a monitor"));
+                        self.status.set_error(NO_SCREEN);
+                        None
+                    } else {
+                        Some(left)
+                    }
                 }
-                Some(left)
-            } else {
-                None
+                _ => None,
             };
             if let Err(e) = wait(self.ctx.as_fd(), &self.out.wake, full, timeout) {
                 return Some(format!("libei poll: {e}"));
@@ -1006,7 +1021,8 @@ mod tests {
                     core: core2,
                     sequence: 0,
                     events,
-                    started: Instant::now(),
+                    status: Arc::new(Status::new()),
+                    tell_at: Some(Instant::now() + DEVICE_WAIT),
                     stop: stop2,
                     out: out2,
                 }
@@ -1111,5 +1127,122 @@ mod tests {
         assert_eq!(r.comp.keys, [(30, true), (30, false)]);
         assert_eq!(r.turns.load(Ordering::Relaxed), before);
         r.end();
+    }
+
+    /// The desktop's end of `socket`: offers a seat with no device, as with
+    /// every monitor off, then a pointer on `monitor` once told to.
+    fn desktop(socket: UnixStream, on: mpsc::Receiver<()>, monitor: Rect) {
+        use reis::eis;
+        use reis::handshake::EisHandshaker;
+        use reis::request::EisRequestConverter;
+        let ctx = eis::Context::new(socket).unwrap();
+        let mut shaking = EisHandshaker::new(&ctx, 1);
+        let mut conv: Option<EisRequestConverter> = None;
+        let mut seat = None;
+        let mut offered = false;
+        loop {
+            proto::wake::readable(ctx.as_fd(), Some(Duration::from_millis(10))).unwrap();
+            // The client is gone: the test is over.
+            if ctx.read().is_err() {
+                return;
+            }
+            while let Some(r) = ctx.pending_request() {
+                let PendingRequestResult::Request(r) = r else {
+                    panic!("a broken request");
+                };
+                if let Some(conv) = &mut conv {
+                    conv.handle_request(r).unwrap();
+                } else if let Some(resp) = shaking.handle_request(r).unwrap() {
+                    let c = conv.insert(EisRequestConverter::new(&ctx, resp, 1));
+                    seat = Some(c.handle().add_seat(
+                        Some("seat"),
+                        DeviceCapability::PointerAbsolute | DeviceCapability::Button,
+                    ));
+                }
+            }
+            if let Some(seat) = &seat
+                && !offered
+                && on.try_recv().is_ok()
+            {
+                offered = true;
+                seat.add_device(
+                    Some("pointer"),
+                    eis::device::DeviceType::Virtual,
+                    DeviceCapability::PointerAbsolute | DeviceCapability::Button,
+                    |d| {
+                        d.device().region(
+                            monitor.x as u32,
+                            monitor.y as u32,
+                            monitor.w,
+                            monitor.h,
+                            1.0,
+                        )
+                    },
+                )
+                .resumed();
+            }
+            let _ = ctx.flush();
+        }
+    }
+
+    #[test]
+    fn with_no_monitor_it_waits_with_the_session_open_and_goes_on_once_one_is_there() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let (on, monitor_on) = mpsc::channel();
+        let monitor = r(0, 0, 1920, 1080);
+        let desktop = thread::spawn(move || desktop(theirs, monitor_on, monitor));
+        let (events, got) = mpsc::channel();
+        let status = Arc::new(Status::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(Wake::new().unwrap());
+        let reading = {
+            let (status, stop, wake) = (status.clone(), stop.clone(), wake.clone());
+            thread::spawn(move || {
+                let ctx = ei::Context::new(ours).unwrap();
+                let resp = reis::handshake::ei_handshake_blocking(
+                    &ctx,
+                    crate::APP,
+                    ei::handshake::ContextType::Sender,
+                )
+                .unwrap();
+                let mut reader = Reader {
+                    closed: Box::new(|| None),
+                    conv: EiEventConverter::new(&ctx, resp),
+                    out: Out {
+                        ctx: ctx.clone(),
+                        full: Arc::default(),
+                        wake,
+                    },
+                    ctx,
+                    core: Arc::default(),
+                    sequence: 0,
+                    events,
+                    status,
+                    tell_at: Some(Instant::now() + Duration::from_millis(100)),
+                    stop,
+                };
+                reader.run()
+            })
+        };
+        // Told, and the session goes on.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while status.snapshot().error.is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(status.snapshot().error, NO_SCREEN);
+        thread::sleep(Duration::from_millis(300));
+        assert!(!reading.is_finished(), "it gave the session up");
+        // The monitor comes on.
+        let at = Instant::now();
+        on.send(()).unwrap();
+        match got.recv_timeout(Duration::from_secs(10)) {
+            Ok(Event::Screen(s)) => assert_eq!(s, Screen::new(vec![monitor]).unwrap()),
+            e => panic!("{e:?}"),
+        }
+        assert!(at.elapsed() < Duration::from_secs(2), "{:?}", at.elapsed());
+        stop.store(true, Ordering::Release);
+        wake.wake();
+        assert_eq!(reading.join().unwrap(), None);
+        desktop.join().unwrap();
     }
 }
