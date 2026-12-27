@@ -89,7 +89,7 @@
 //! sync) and the file list read for the drag over the strips are handled.
 
 use std::fs::File;
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, PipeReader, Read};
 use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -98,6 +98,7 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use proto::wake;
 use rustix::event::{PollFd, PollFlags, Timespec};
 use wayland_client::backend::WaylandError;
 use wayland_client::protocol::wl_data_device_manager::DndAction;
@@ -151,6 +152,9 @@ const LIST_MAX: u64 = 4 << 20;
 /// its way to them, so that the drop (or leave) that follows the release
 /// still reaches them.
 const LINGER: Duration = Duration::from_millis(500);
+/// How long a drag source may take to write its file list and close the
+/// pipe.
+const LIST_READ: Duration = Duration::from_secs(30);
 /// How long a catch-up waits at most for the file list being read.
 const LIST_WAIT: Duration = Duration::from_secs(2);
 /// How long `crossed` on a client waits at most for the compositor to have
@@ -962,14 +966,16 @@ impl St {
         drop(w);
         self.readings += 1;
         let id = self.readings;
-        let tx = self.lists_tx.clone();
+        let (tx, log) = (self.lists_tx.clone(), self.log);
         thread::Builder::new()
             .name("drag-list".into())
             .spawn(move || {
-                let mut data = Vec::new();
-                let paths = match r.take(LIST_MAX).read_to_end(&mut data) {
-                    Ok(_) => parse_uri_list(&data),
-                    Err(_) => Vec::new(),
+                let paths = match read_to_end(r, LIST_READ) {
+                    Ok(data) => parse_uri_list(&data),
+                    Err(e) => {
+                        log(format_args!("file drag: reading its file list: {e}"));
+                        Vec::new()
+                    }
                 };
                 let _ = tx.send((id, paths));
             })
@@ -996,6 +1002,30 @@ impl St {
                 ));
                 (self.on_files)(paths);
             }
+        }
+    }
+}
+
+/// What comes through `r` until its other end is closed, at most
+/// [`LIST_MAX`]; an error when that takes longer than `wait`.
+fn read_to_end(r: PipeReader, wait: Duration) -> std::io::Result<Vec<u8>> {
+    let end = Instant::now() + wait;
+    let mut r = r.take(LIST_MAX);
+    let mut data = Vec::new();
+    let mut buf = vec![0; 64 << 10];
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        if !wake::readable(r.get_ref().as_fd(), Some(left))? {
+            continue;
+        }
+        match r.read(&mut buf) {
+            Ok(0) => return Ok(data),
+            Ok(n) => data.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
         }
     }
 }
@@ -2297,5 +2327,25 @@ mod tests {
         let (_cmds, rx) = mpsc::channel();
         run(conn, queue, st, &AtomicBool::new(false), &rx);
         assert_eq!(*told.caught.lock().unwrap(), [u64::MAX]);
+    }
+
+    #[test]
+    fn a_file_list_whose_pipe_stays_open_is_given_up_on() {
+        let (r, mut w) = std::io::pipe().unwrap();
+        w.write_all(b"file:///a\r\n").unwrap();
+        let started = Instant::now();
+        let e = read_to_end(r, Duration::from_millis(100)).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let (r, mut w) = std::io::pipe().unwrap();
+        let writes = thread::spawn(move || {
+            for part in [&b"file:///a\r\n"[..], b"file:///b\r\n"] {
+                w.write_all(part).unwrap();
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let list = read_to_end(r, Duration::from_secs(5)).unwrap();
+        writes.join().unwrap();
+        assert_eq!(list, b"file:///a\r\nfile:///b\r\n");
     }
 }
