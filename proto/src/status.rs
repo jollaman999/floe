@@ -12,7 +12,7 @@
 //! [`verbose`] says whether the once-a-second rate and statistics lines are
 //! logged: off unless [`set_verbose`] turned them on or `FLOE_LOG=debug`.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -148,7 +148,7 @@ struct Link {
 #[derive(Debug, Default)]
 pub struct Status {
     link: Mutex<Link>,
-    rate: Mutex<RateWindow>,
+    rate: RateWindow,
     /// See [`Status::set_rate`].
     told_rate: Mutex<Option<Rate>>,
     quit: AtomicBool,
@@ -226,7 +226,7 @@ impl Status {
 
     /// Connected to `peer`; the rate starts over.
     pub fn set_connected(&self, peer: &str) {
-        *lock(&self.rate) = RateWindow::default();
+        self.rate.reset();
         *lock(&self.told_rate) = None;
         self.set(LinkState::Connected, Some(peer), "");
     }
@@ -300,9 +300,10 @@ impl Status {
         lock(&self.screens).clone()
     }
 
-    /// One motion sent (server) or injected (client) now.
+    /// One motion sent (server) or injected (client) now. Waits for no
+    /// other thread: it is called for each motion.
     pub fn count_motion(&self) {
-        lock(&self.rate).record(Instant::now());
+        self.rate.record(Instant::now());
     }
 
     /// The rate of the motion injected for this client by its input helper,
@@ -312,7 +313,7 @@ impl Status {
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        let counted = lock(&self.rate).read(Instant::now());
+        let counted = self.rate.read(Instant::now());
         let rate = lock(&self.told_rate).unwrap_or(counted);
         let mismatch = self.mismatch();
         let link = lock(&self.link);
@@ -420,77 +421,122 @@ impl Status {
     }
 }
 
-/// Measures the motion rate from the times motions happen.
-#[derive(Debug, Clone, Default)]
+/// Measures the motion rate from the times motions happen. Any thread may
+/// record and read at once, and none waits for another: the threads that
+/// carry the motion run ahead of the one that shows the rate. One that reads
+/// between the steps of a record may see the rate measured last, or one off
+/// by a motion.
+#[derive(Debug)]
 pub struct RateWindow {
-    /// First motion of the burst being measured.
-    first: Option<Instant>,
-    /// Latest motion, in or after the burst.
-    last: Option<Instant>,
+    /// What the times below count from.
+    base: Instant,
+    /// First motion of the burst being measured, in nanoseconds after
+    /// `base`, plus 1; 0 for none.
+    first: AtomicU64,
+    /// Latest motion, in or after the burst; as `first`.
+    last: AtomicU64,
     /// Motions in the burst being measured, the first one included.
-    count: u64,
-    /// Rate of the latest burst or window that was measured.
-    measured: Option<u32>,
+    count: AtomicU64,
+    /// Rate of the latest burst or window that was measured; 0 for none.
+    measured: AtomicU32,
+}
+
+impl Default for RateWindow {
+    fn default() -> RateWindow {
+        RateWindow {
+            base: Instant::now(),
+            first: AtomicU64::new(0),
+            last: AtomicU64::new(0),
+            count: AtomicU64::new(0),
+            measured: AtomicU32::new(0),
+        }
+    }
 }
 
 impl RateWindow {
-    pub fn record(&mut self, now: Instant) {
-        match (self.first, self.last) {
-            (Some(first), Some(last)) => {
-                if now.saturating_duration_since(last) > RATE_GAP {
-                    self.close();
-                    self.start(now);
-                    return;
-                }
-                self.count += 1;
-                self.last = Some(now);
-                if now.saturating_duration_since(first) >= RATE_WINDOW {
-                    self.close();
-                    self.start(now);
-                }
+    pub fn record(&self, now: Instant) {
+        let now = self.at(now);
+        // Not back for a thread held up since it took `now`.
+        let last = self.last.fetch_max(now, Ordering::AcqRel);
+        let first = self.first.load(Ordering::Acquire);
+        let mut count = self.count.load(Ordering::Acquire);
+        let mut end = last;
+        if first != 0 && now.saturating_sub(last) <= nanos(RATE_GAP) {
+            count = self.count.fetch_add(1, Ordering::AcqRel) + 1;
+            end = now;
+            if now.saturating_sub(first) < nanos(RATE_WINDOW) {
+                return;
             }
-            _ => self.start(now),
+        }
+        // The next burst or window starts here; of two threads that see so,
+        // one starts it.
+        if self
+            .first
+            .compare_exchange(first, now, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        self.count.store(1, Ordering::Release);
+        if let Some(r) = burst_rate(first, end, count) {
+            self.measured.store(r, Ordering::Release);
         }
     }
 
-    pub fn read(&mut self, now: Instant) -> Rate {
-        let Some(last) = self.last else {
-            return Rate::Unknown;
+    pub fn read(&self, now: Instant) -> Rate {
+        let mut first = self.first.load(Ordering::Acquire);
+        let (last, count, measured) = loop {
+            let read = (
+                self.last.load(Ordering::Acquire),
+                self.count.load(Ordering::Acquire),
+                self.measured.load(Ordering::Acquire),
+            );
+            // All of one burst, unless the next began meanwhile.
+            let again = self.first.load(Ordering::Acquire);
+            if again == first {
+                break read;
+            }
+            first = again;
         };
-        let quiet = now.saturating_duration_since(last);
-        if self.first.is_some() && quiet > RATE_GAP {
-            self.close();
+        if last == 0 {
+            return Rate::Unknown;
         }
-        if quiet > RATE_IDLE {
-            return self.measured.map_or(Rate::Unknown, Rate::Last);
-        }
-        self.burst_rate()
-            .or(self.measured)
-            .map_or(Rate::Unknown, Rate::Live)
+        let rate = burst_rate(first, last, count).or((measured != 0).then_some(measured));
+        let quiet = self.at(now).saturating_sub(last);
+        rate.map_or(Rate::Unknown, |r| {
+            if quiet > nanos(RATE_IDLE) {
+                Rate::Last(r)
+            } else {
+                Rate::Live(r)
+            }
+        })
     }
 
-    fn start(&mut self, now: Instant) {
-        self.first = Some(now);
-        self.last = Some(now);
-        self.count = 1;
+    /// Starts over, with no rate measured.
+    fn reset(&self) {
+        self.first.store(0, Ordering::Release);
+        self.last.store(0, Ordering::Release);
+        self.count.store(0, Ordering::Release);
+        self.measured.store(0, Ordering::Release);
     }
 
-    fn close(&mut self) {
-        if let Some(r) = self.burst_rate() {
-            self.measured = Some(r);
-        }
-        self.first = None;
-        self.count = 0;
+    fn at(&self, t: Instant) -> u64 {
+        nanos(t.saturating_duration_since(self.base)) + 1
     }
+}
 
-    /// Intervals per second in the open burst, once it is long enough.
-    fn burst_rate(&self) -> Option<u32> {
-        let span = self.last?.saturating_duration_since(self.first?);
-        if self.count < 2 || span < RATE_MIN_SPAN {
-            return None;
-        }
-        Some(((self.count - 1) as f64 / span.as_secs_f64()).round() as u32)
+fn nanos(d: Duration) -> u64 {
+    d.as_nanos() as u64
+}
+
+/// Intervals per second in a burst of `count` motions, once it is long
+/// enough.
+fn burst_rate(first: u64, last: u64, count: u64) -> Option<u32> {
+    let span = last.saturating_sub(first);
+    if first == 0 || count < 2 || span < nanos(RATE_MIN_SPAN) {
+        return None;
     }
+    Some(((count - 1) as f64 / (span as f64 / 1e9)).round() as u32)
 }
 
 #[cfg(test)]
@@ -498,7 +544,7 @@ mod tests {
     use super::*;
 
     /// Records motions every `every` from `from` for `len`; returns the end.
-    fn moving(w: &mut RateWindow, from: Instant, every: Duration, len: Duration) -> Instant {
+    fn moving(w: &RateWindow, from: Instant, every: Duration, len: Duration) -> Instant {
         let mut t = from;
         while t < from + len {
             w.record(t);
@@ -554,9 +600,9 @@ mod tests {
     #[test]
     fn steady_motion_reads_its_rate_and_keeps_it_when_it_stops() {
         let t0 = Instant::now();
-        let mut w = RateWindow::default();
+        let w = RateWindow::default();
         assert_eq!(w.read(t0), Rate::Unknown);
-        let end = moving(&mut w, t0, MS, Duration::from_millis(3500));
+        let end = moving(&w, t0, MS, Duration::from_millis(3500));
         assert_eq!(w.read(end), Rate::Live(1000));
         assert_eq!(w.read(end + Duration::from_millis(900)), Rate::Live(1000));
         assert_eq!(w.read(end + Duration::from_millis(1500)), Rate::Last(1000));
@@ -566,18 +612,18 @@ mod tests {
     #[test]
     fn the_rate_follows_the_mouse_within_a_window() {
         let t0 = Instant::now();
-        let mut w = RateWindow::default();
-        let end = moving(&mut w, t0, MS, Duration::from_secs(2));
+        let w = RateWindow::default();
+        let end = moving(&w, t0, MS, Duration::from_secs(2));
         let us = Duration::from_micros(125);
-        let end = moving(&mut w, end + us, us, Duration::from_millis(1500));
+        let end = moving(&w, end + us, us, Duration::from_millis(1500));
         assert_eq!(w.read(end), Rate::Live(8000));
     }
 
     #[test]
     fn a_short_flick_is_measured_once_it_ends() {
         let t0 = Instant::now();
-        let mut w = RateWindow::default();
-        let end = moving(&mut w, t0, 2 * MS, Duration::from_millis(300));
+        let w = RateWindow::default();
+        let end = moving(&w, t0, 2 * MS, Duration::from_millis(300));
         assert_eq!(w.read(end), Rate::Live(500));
         assert_eq!(w.read(end + Duration::from_millis(300)), Rate::Live(500));
         assert_eq!(w.read(end + Duration::from_secs(2)), Rate::Last(500));
@@ -586,10 +632,10 @@ mod tests {
     #[test]
     fn pauses_between_bursts_do_not_lower_the_rate() {
         let t0 = Instant::now();
-        let mut w = RateWindow::default();
-        let end = moving(&mut w, t0, MS, Duration::from_millis(500));
+        let w = RateWindow::default();
+        let end = moving(&w, t0, MS, Duration::from_millis(500));
         let t1 = end + Duration::from_millis(500);
-        let end = moving(&mut w, t1, MS, Duration::from_millis(500));
+        let end = moving(&w, t1, MS, Duration::from_millis(500));
         assert_eq!(w.read(end), Rate::Live(1000));
         assert_eq!(w.read(end + Duration::from_secs(5)), Rate::Last(1000));
     }
@@ -597,13 +643,37 @@ mod tests {
     #[test]
     fn lone_motions_give_no_rate() {
         let t0 = Instant::now();
-        let mut w = RateWindow::default();
+        let w = RateWindow::default();
         for i in 0..5 {
             w.record(t0 + Duration::from_millis(500) * i);
         }
         let end = t0 + Duration::from_secs(2);
         assert_eq!(w.read(end), Rate::Unknown);
         assert_eq!(w.read(end + Duration::from_secs(5)), Rate::Unknown);
+    }
+
+    #[test]
+    fn motions_of_several_threads_are_all_counted() {
+        let t0 = Instant::now();
+        let w = RateWindow::default();
+        w.record(t0);
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    // 2000 a second each, within one window.
+                    for i in 1..=1800 {
+                        w.record(t0 + Duration::from_micros(500) * i);
+                    }
+                });
+            }
+        });
+        assert_eq!(w.count.load(Ordering::Acquire), 3601);
+        let end = t0 + Duration::from_millis(900);
+        assert_eq!(w.read(end), Rate::Live(4000));
+        // And one that starts the next burst counts from there.
+        w.record(end + Duration::from_millis(201));
+        assert_eq!(w.count.load(Ordering::Acquire), 1);
+        assert_eq!(w.read(end + Duration::from_secs(2)), Rate::Last(4000));
     }
 
     #[test]
@@ -671,9 +741,7 @@ mod tests {
             (LinkState::Error, "server:24900", "cannot connect")
         );
         {
-            let mut w = lock(&s.rate);
-            let t0 = Instant::now() - Duration::from_millis(500);
-            moving(&mut w, t0, MS, Duration::from_millis(400));
+            moving(&s.rate, Instant::now(), MS, Duration::from_millis(400));
         }
         assert_eq!(s.snapshot().rate, Rate::Live(1000));
         s.set_connected("desk (10.0.0.2)");
